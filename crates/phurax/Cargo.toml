@@ -132,6 +132,10 @@ name = "messaging"
 required-features = ["messaging", "devservices", "testing"]
 
 [[test]]
+name = "idempotent"
+required-features = ["postgres", "messaging", "devservices", "testing"]
+
+[[test]]
 name = "outbox"
 required-features = ["postgres", "messaging", "devservices", "testing"]
 

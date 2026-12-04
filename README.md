@@ -582,7 +582,8 @@ impl Billing {
 - With the feature `otel`, publishing and handling are spans (`orders.created publish` /
   `orders.created process`) and the W3C trace context travels in Kafka and NATS headers, so a
   trace continues from the HTTP request through the broker into the consumer – also into the
-  dead-letter topic. Only `traceparent`/`tracestate` are read from messages.
+  dead-letter topic. Only `traceparent`/`tracestate` and `phurax-message-id` are read from
+  message headers.
 - Kafka: consumer groups, offsets committed after handling (at-least-once), idempotent producer;
   extra librdkafka settings under `[messaging.kafka]`, delivery-critical ones cannot be overridden.
 - NATS: queue groups, or durable JetStream consumers with `messaging.nats.jetstream = true`
@@ -591,6 +592,25 @@ impl Billing {
 - Transport security: TLS and SASL (SCRAM, PLAIN over TLS) for Kafka, TLS/mTLS, token and
   user/password for NATS. In `prod` an unencrypted broker connection is a startup error unless
   `messaging.allow_plaintext = true`; turning off certificate or hostname verification is refused.
+
+**Idempotent consumers.** Brokers deliver at least once: after a crash, a lost acknowledgement or a
+resend from the outbox, a message arrives again. With `postgres`, mark the consumer `idempotent`:
+
+```rust
+#[incoming("orders.placed", idempotent)]
+async fn on_order(&self, order: OrderPlaced) -> Result<()> { … }
+```
+
+- Every message carries a `phurax-message-id` header: a UUID, or your own id with
+  `messaging.publish_with_id("orders.placed", &order_no, &event)`. Without one (other producers)
+  the Kafka partition/offset or JetStream sequence serves as the id.
+- The id is recorded per consumer in `phurax_processed_messages`, in a transaction that commits
+  only when the handler succeeds: redeliveries are skipped, a failed handler records nothing (so a
+  replay from the dead-letter topic works), and two deliveries at the same moment run once.
+- The handler's own writes are not in that transaction. For exactly-once effects, take
+  `id: MessageId` as a second parameter and call `processed.first_time(&mut tx, "billing", &id)` in
+  your own transaction.
+- Records are kept for `[idempotency] retention_hours` (168) and then purged.
 
 ### Transactional outbox
 
@@ -614,7 +634,9 @@ tx.commit().await?; // the order and its message, or neither
   ever sent for data that was not committed, and none is lost while the broker is down.
 - A relay on every instance sends committed rows in order and deletes them. Rows are claimed with
   `FOR UPDATE SKIP LOCKED`, so instances share the work.
-- Delivery is **at least once**: a crash between sending and deleting sends a message again.
+- Delivery is **at least once**: a crash between sending and deleting sends a message again, with
+  the same message id, so `idempotent` consumers skip it. `outbox.publish_with_id` records your own
+  id.
 - Failures are retried with exponential backoff (`max_backoff_secs`, 300). After `max_attempts`
   (50) a message is given up: it is logged as an error, kept with `last_error`, and counted by
   `outbox.failed()`.

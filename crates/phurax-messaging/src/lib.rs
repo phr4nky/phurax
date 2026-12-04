@@ -37,6 +37,12 @@
 //! and acknowledged, so a single poisoned message never blocks a consumer.
 //! On Kafka offsets are committed only after the handler (or the
 //! dead-letter publish) finished: at-least-once.
+//!
+//! Every published message carries a `phurax-message-id` header (a UUID, or
+//! the id given to [`Messaging::publish_with_id`]). A consumer method may
+//! take a [`MessageId`] after the message; with `#[incoming("…",
+//! idempotent)]` (features `postgres` and a broker) a message id is handled
+//! at most once per consumer, so redeliveries are skipped.
 
 use std::future::Future;
 use std::sync::{Arc, Mutex};
@@ -83,6 +89,70 @@ fn check_topic(topic: &str) -> Result<()> {
     }
 }
 
+/// The header that carries a message's id.
+pub const MESSAGE_ID_HEADER: &str = "phurax-message-id";
+
+/// The longest accepted message id.
+pub const MAX_MESSAGE_ID_LEN: usize = 200;
+
+/// The identity of a message, the same on every redelivery: the
+/// `phurax-message-id` header, else the message's position in the broker
+/// (Kafka topic/partition/offset, JetStream stream sequence). Core NATS has
+/// neither and no redelivery: such messages get a random id.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct MessageId(String);
+
+impl MessageId {
+    /// The id, e.g. a UUID or `kafka:orders:0:42`.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// `true` for an id the producer assigned (not a broker position).
+    pub fn is_assigned(&self) -> bool {
+        !self.0.contains(':')
+    }
+
+    fn from_header(headers: &[(String, String)]) -> Option<Self> {
+        headers
+            .iter()
+            .find(|(k, _)| k == MESSAGE_ID_HEADER)
+            .map(|(_, v)| v.as_str())
+            .filter(|v| valid_message_id(v))
+            .map(|v| Self(v.to_string()))
+    }
+}
+
+impl TryFrom<String> for MessageId {
+    type Error = Error;
+
+    /// An application id (see [`valid_message_id`]), e.g. to look it up with
+    /// `Processed::contains`.
+    fn try_from(id: String) -> Result<Self> {
+        if valid_message_id(&id) {
+            Ok(Self(id))
+        } else {
+            Err(Error::bad_request("invalid message id"))
+        }
+    }
+}
+
+impl std::fmt::Display for MessageId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// An id the application assigns: 1 to 200 ASCII letters, digits, `.`, `_`,
+/// `-` (a UUID, an order number); no `:`, which marks broker positions.
+pub fn valid_message_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= MAX_MESSAGE_ID_LEN
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+}
+
 /// Why a message could not be handled.
 #[derive(Debug)]
 pub enum HandleError {
@@ -92,8 +162,9 @@ pub enum HandleError {
     Handler(Error),
 }
 
-type HandlerFn =
-    dyn Fn(Vec<u8>) -> BoxFuture<'static, std::result::Result<(), HandleError>> + Send + Sync;
+type HandlerFn = dyn Fn(Vec<u8>, MessageId) -> BoxFuture<'static, std::result::Result<(), HandleError>>
+    + Send
+    + Sync;
 
 /// A message handler. Built by `#[consumer]`; rarely used directly.
 #[derive(Clone)]
@@ -107,20 +178,30 @@ impl Handler {
         F: Fn(T) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<()>> + Send + 'static,
     {
+        Self::json_with_id(move |value: T, _: MessageId| f(value))
+    }
+
+    /// Like [`json`](Self::json); `f` also gets the message's id.
+    pub fn json_with_id<T, F, Fut>(f: F) -> Self
+    where
+        T: DeserializeOwned + Send + 'static,
+        F: Fn(T, MessageId) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<()>> + Send + 'static,
+    {
         let f = Arc::new(f);
-        Handler(Arc::new(move |payload: Vec<u8>| {
+        Handler(Arc::new(move |payload: Vec<u8>, id: MessageId| {
             let f = f.clone();
             Box::pin(async move {
                 // The decode error names the field and position, never the value.
                 let value: T = serde_json::from_slice(&payload)
                     .map_err(|e| HandleError::Decode(redact_decode_error(&e)))?;
-                f(value).await.map_err(HandleError::Handler)
+                f(value, id).await.map_err(HandleError::Handler)
             })
         }))
     }
 
-    async fn call(&self, payload: Vec<u8>) -> std::result::Result<(), HandleError> {
-        (self.0)(payload).await
+    async fn call(&self, payload: Vec<u8>, id: MessageId) -> std::result::Result<(), HandleError> {
+        (self.0)(payload, id).await
     }
 }
 
@@ -181,15 +262,16 @@ pub fn consumers() -> Vec<(&'static str, &'static str)> {
 /// (`traceparent`, `tracestate`), never application data.
 type TraceHeaders = Vec<(String, String)>;
 
-const TRACE_HEADERS: [&str; 2] = ["traceparent", "tracestate"];
+const TRACE_HEADERS: [&str; 3] = ["traceparent", "tracestate", MESSAGE_ID_HEADER];
 
-/// Keeps the W3C trace context headers of a message, bounded in size.
+/// Keeps the W3C trace context headers and the message id of a message,
+/// bounded in size.
 fn trace_context<'a>(headers: impl IntoIterator<Item = (&'a str, &'a str)>) -> TraceHeaders {
     headers
         .into_iter()
         .filter(|(k, v)| TRACE_HEADERS.iter().any(|t| t.eq_ignore_ascii_case(k)) && v.len() <= 512)
         .map(|(k, v)| (k.to_ascii_lowercase(), v.to_string()))
-        .take(2)
+        .take(3)
         .collect()
 }
 
@@ -249,6 +331,30 @@ impl Messaging {
         .await
     }
 
+    /// Publishes `value` as JSON under an id of the application (an order
+    /// number, an idempotency key): idempotent consumers handle a message id
+    /// once, however often it is published. See [`valid_message_id`].
+    pub async fn publish_with_id<T: Serialize + ?Sized>(
+        &self,
+        topic: &str,
+        id: &str,
+        value: &T,
+    ) -> Result<()> {
+        if !valid_message_id(id) {
+            return Err(Error::bad_request(
+                "invalid message id: 1 to 200 letters, digits, `.`, `_` or `-`",
+            ));
+        }
+        self.publish_in_trace(
+            topic,
+            None,
+            None,
+            Some(id),
+            serde_json::to_vec(value).map_err(Error::internal)?,
+        )
+        .await
+    }
+
     /// Publishes `value` as JSON with a key (Kafka: same key, same partition,
     /// so per-key order is kept; NATS ignores the key).
     pub async fn publish_keyed<T: Serialize + ?Sized>(
@@ -272,20 +378,22 @@ impl Messaging {
         key: Option<&[u8]>,
         payload: Vec<u8>,
     ) -> Result<()> {
-        self.publish_in_trace(topic, key, None, payload).await
+        self.publish_in_trace(topic, key, None, None, payload).await
     }
 
     /// Publishes a message recorded earlier (transactional outbox) as part
     /// of the trace it was recorded in (`trace`: from
-    /// [`current_trace_context`] at that time).
+    /// [`current_trace_context`] at that time) and with the id it was
+    /// recorded under, so a message published twice is still one message.
     pub async fn publish_recorded(
         &self,
         topic: &str,
         key: Option<&[u8]>,
         trace: &[(String, String)],
+        id: &str,
         payload: Vec<u8>,
     ) -> Result<()> {
-        self.publish_in_trace(topic, key, Some(trace), payload)
+        self.publish_in_trace(topic, key, Some(trace), Some(id), payload)
             .await
     }
 
@@ -294,9 +402,15 @@ impl Messaging {
         topic: &str,
         key: Option<&[u8]>,
         parent: Option<&[(String, String)]>,
+        id: Option<&str>,
         payload: Vec<u8>,
     ) -> Result<()> {
         check_topic(topic)?;
+        let id = match id {
+            Some(id) if valid_message_id(id) => id.to_string(),
+            Some(_) => return Err(Error::bad_request("invalid message id")),
+            None => uuid::Uuid::new_v4().to_string(),
+        };
         if payload.len() > self.max_payload {
             return Err(Error::bad_request(format!(
                 "message of {} bytes exceeds messaging.max_payload_bytes ({})",
@@ -319,13 +433,15 @@ impl Messaging {
             );
         }
         async {
-            let headers = match parent {
+            let mut headers = match parent {
                 // Without `otel` the recorded context is passed on as is.
                 Some(p) if !cfg!(feature = "otel") => {
                     trace_context(p.iter().map(|(k, v)| (k.as_str(), v.as_str())))
                 }
                 _ => outgoing_trace_context(),
             };
+            headers.retain(|(k, _)| k != MESSAGE_ID_HEADER);
+            headers.push((MESSAGE_ID_HEADER.to_string(), id));
             self.broker.publish(topic, key, &headers, payload).await
         }
         .instrument(span)
@@ -372,7 +488,15 @@ struct Dispatch {
 }
 
 impl Dispatch {
-    async fn handle(&self, key: Option<Vec<u8>>, headers: TraceHeaders, payload: Vec<u8>) {
+    /// `position`: where the broker keeps the message (the same on every
+    /// redelivery), used as its id when the producer assigned none.
+    async fn handle(
+        &self,
+        key: Option<Vec<u8>>,
+        headers: TraceHeaders,
+        payload: Vec<u8>,
+        position: Option<String>,
+    ) {
         let span = tracing::info_span!(
             "messaging.process",
             otel.name = %format_args!("{} process", self.topic),
@@ -386,12 +510,21 @@ impl Dispatch {
             &span,
             headers.iter().map(|(k, v)| (k.as_str(), v.as_str())),
         );
-        self.handle_in_span(key, headers, payload)
+        let id = MessageId::from_header(&headers).unwrap_or_else(|| {
+            MessageId(position.unwrap_or_else(|| format!("random:{}", uuid::Uuid::new_v4())))
+        });
+        self.handle_in_span(key, headers, payload, id)
             .instrument(span)
             .await
     }
 
-    async fn handle_in_span(&self, key: Option<Vec<u8>>, headers: TraceHeaders, payload: Vec<u8>) {
+    async fn handle_in_span(
+        &self,
+        key: Option<Vec<u8>>,
+        headers: TraceHeaders,
+        payload: Vec<u8>,
+        id: MessageId,
+    ) {
         let failure = if payload.len() > self.max_payload {
             Some(format!(
                 "payload of {} bytes exceeds messaging.max_payload_bytes ({})",
@@ -399,7 +532,7 @@ impl Dispatch {
                 self.max_payload
             ))
         } else {
-            match self.handler.call(payload.clone()).await {
+            match self.handler.call(payload.clone(), id).await {
                 Ok(()) => None,
                 Err(HandleError::Decode(e)) => Some(e),
                 Err(HandleError::Handler(e)) => Some(e.to_string()),
@@ -616,8 +749,18 @@ mod tests {
             id: u32,
         }
         let h = Handler::json(|_: Order| async { Ok(()) });
-        assert!(h.call(br#"{"id": 7}"#.to_vec()).await.is_ok());
-        match h.call(br#"{"id": "secret-value"}"#.to_vec()).await {
+        assert!(
+            h.call(br#"{"id": 7}"#.to_vec(), MessageId("t-1".into()))
+                .await
+                .is_ok()
+        );
+        match h
+            .call(
+                br#"{"id": "secret-value"}"#.to_vec(),
+                MessageId("t-2".into()),
+            )
+            .await
+        {
             Err(HandleError::Decode(e)) => {
                 assert!(!e.contains("secret-value"), "{e}");
                 assert!(e.contains("does not match"), "{e}");
@@ -626,7 +769,9 @@ mod tests {
         }
         let failing = Handler::json(|_: Order| async { Err(Error::bad_request("nope")) });
         assert!(matches!(
-            failing.call(br#"{"id": 1}"#.to_vec()).await,
+            failing
+                .call(br#"{"id": 1}"#.to_vec(), MessageId("t-3".into()))
+                .await,
             Err(HandleError::Handler(_))
         ));
     }
@@ -740,7 +885,7 @@ mod trace_tests {
                     messaging: messaging.clone(),
                 };
                 dispatch
-                    .handle(None, headers.clone(), payload.clone())
+                    .handle(None, headers.clone(), payload.clone(), None)
                     .await;
                 assert_eq!(
                     trace_id(&seen.lock().unwrap()).as_deref(),
@@ -752,7 +897,7 @@ mod trace_tests {
                     handler: Handler::json(|_: u32| async { Err(Error::conflict("no")) }),
                     ..dispatch
                 };
-                failing.handle(None, headers, payload).await;
+                failing.handle(None, headers, payload, None).await;
                 let (topic, dlq_headers, _) = memory.0.lock().unwrap().pop().unwrap();
                 assert_eq!(topic, "orders.created.dlq");
                 assert_eq!(trace_id(&dlq_headers).as_deref(), Some(root_id.as_str()));
@@ -774,5 +919,27 @@ mod trace_tests {
         ]);
         assert_eq!(kept.len(), 1);
         assert_eq!(kept[0].0, "traceparent");
+    }
+
+    #[test]
+    fn message_ids() {
+        assert!(valid_message_id("order-42"));
+        assert!(valid_message_id(&uuid::Uuid::new_v4().to_string()));
+        for bad in ["", "a:b", "a b", "ä", &"x".repeat(201)] {
+            assert!(!valid_message_id(bad), "{bad:?}");
+        }
+        let headers = trace_context([("Phurax-Message-Id", "order-42"), ("x-other", "1")]);
+        assert_eq!(
+            MessageId::from_header(&headers).unwrap().as_str(),
+            "order-42"
+        );
+        // A forged broker position is not accepted from a header.
+        let forged = trace_context([("phurax-message-id", "kafka:orders:0:1")]);
+        assert!(MessageId::from_header(&forged).is_none());
+        assert!(
+            MessageId::try_from("order-42".to_string())
+                .unwrap()
+                .is_assigned()
+        );
     }
 }

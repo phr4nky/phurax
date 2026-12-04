@@ -203,7 +203,9 @@ impl Broker for KafkaBroker {
                         let key = msg.key().map(<[u8]>::to_vec);
                         let payload = msg.payload().map(<[u8]>::to_vec).unwrap_or_default();
                         let headers = kafka_trace_context(&msg);
-                        dispatch.handle(key, headers, payload).await;
+                        let position =
+                            format!("kafka:{}:{}:{}", msg.topic(), msg.partition(), msg.offset());
+                        dispatch.handle(key, headers, payload, Some(position)).await;
                         if let Err(e) = consumer.commit_message(&msg, CommitMode::Async) {
                             tracing::warn!(topic = %topic, error = %e, "offset commit failed");
                         }

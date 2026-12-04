@@ -81,6 +81,9 @@ pub use phurax_observability::otel;
 #[cfg(feature = "redis")]
 pub use phurax_redis::{Redis, redis};
 
+/// Idempotent consumers (features `postgres` and `nats`/`kafka`).
+#[cfg(all(feature = "postgres", feature = "messaging"))]
+pub mod idempotency;
 /// Transactional outbox (features `postgres` and `nats`/`kafka`).
 #[cfg(all(feature = "postgres", feature = "messaging"))]
 pub mod outbox;
@@ -157,6 +160,8 @@ pub mod prelude {
     pub use crate::ai::{Progress, PromptMessage};
     #[cfg(feature = "postgres")]
     pub use crate::db::{Db, Repository};
+    #[cfg(feature = "messaging")]
+    pub use crate::messaging::MessageId;
     pub use crate::{Scheduler, scheduled};
     pub use crate::{consumer, incoming};
 }
@@ -219,6 +224,25 @@ macro_rules! __messaging_required {
         ::core::compile_error!(
             "#[consumer] needs a message broker: enable the `nats` or `kafka` feature of phurax \
              (`cargo phurax add nats`)"
+        );
+    };
+}
+
+#[cfg(all(feature = "postgres", feature = "messaging"))]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __idempotency_required {
+    () => {};
+}
+
+#[cfg(not(all(feature = "postgres", feature = "messaging")))]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __idempotency_required {
+    () => {
+        ::core::compile_error!(
+            "#[incoming(…, idempotent)] records handled messages in Postgres: enable the \
+             `postgres` feature of phurax"
         );
     };
 }

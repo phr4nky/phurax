@@ -144,6 +144,13 @@ All notable changes to this project are documented here. The format follows
   them in order (`FOR UPDATE SKIP LOCKED`, at least once, exponential backoff, gives up after
   `max_attempts` without blocking later messages) and continues the recorded trace;
   `Messaging::publish_recorded`, `phurax::messaging::current_trace_context`.
+- Idempotent consumers: `#[incoming("topic", idempotent)]` handles a message at most once per
+  consumer (`phurax_processed_messages`, recorded only when the handler succeeds, kept for
+  `idempotency.retention_hours`); `Processed::first_time` records it in the handler's own
+  transaction for exactly-once effects. Every message carries a `phurax-message-id` header
+  (`Messaging::publish_with_id`, `Outbox::publish_with_id`; the outbox keeps the id across
+  resends); consumer methods may take a `MessageId`. Without a header, Kafka and JetStream
+  positions serve as the id.
 - REST client (feature `rest-client`): named clients from `[rest_clients.<name>]` injected via
   `#[rest_client("name")]`, default `RestClient`; SSRF protection in the resolver (loopback,
   private, link-local/metadata, CGNAT, multicast, reserved, embedded IPv4), on IP literals and on
