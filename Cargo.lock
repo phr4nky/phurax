@@ -2136,6 +2136,7 @@ name = "phurax-client"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "metrics",
  "phurax-core",
  "phurax-observability",
  "reqwest",

@@ -105,7 +105,7 @@ fn init_metrics(config: &Config) -> Result<()> {
     if let Some(provider) = otel_metrics::provider(config)? {
         let recorder = PrometheusBuilder::new().build_recorder();
         let handle = recorder.handle();
-        let fanout = otel_metrics::Fanout::new(recorder, &provider);
+        let fanout = otel_metrics::Fanout::new(recorder, &provider, otel_metrics::names(config)?);
         let installed = metrics::set_global_recorder(fanout).is_ok();
         if installed {
             // `install_recorder` leaves upkeep to the caller as well; keep

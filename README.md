@@ -824,9 +824,24 @@ sample_ratio = 0.25       # of new traces; a caller's sampling decision is kept
 **Metrics** go the same way. Every metric recorded with the `metrics` facade is exported via OTLP
 (every `metrics_interval_secs`, default 60) and is still served under `/q/metrics`. That covers
 Phurax's own metrics such as `http_server_requests_total` and your own, recorded with
-`phurax::metrics::counter!("orders_placed_total", "channel" => "web").increment(1)`. Names and
-labels are kept, and labels become attributes. Set `metrics = false` under `[otel]` to export
-traces only.
+`phurax::metrics::counter!("orders_placed_total", "channel" => "web").increment(1)`. Your names
+are kept, and labels become attributes. Set `metrics = false` under `[otel]` to export traces only.
+
+Phurax's HTTP metrics go to OpenTelemetry under the semantic-convention names, so dashboards and
+alerts made for any OpenTelemetry service work unchanged. `/q/metrics` keeps the Prometheus names:
+
+| Prometheus (`/q/metrics`)              | OpenTelemetry                                                   |
+|----------------------------------------|-----------------------------------------------------------------|
+| `http_server_request_duration_seconds` | `http.server.request.duration` (s)                              |
+| `http_server_requests_total`           | not sent: it is the count of `http.server.request.duration`     |
+| `http_client_request_duration_seconds` | `http.client.request.duration` (s), REST client calls           |
+
+The labels become `http.request.method`, `http.route`, `http.response.status_code`,
+`server.address` and `error.type` (5xx on the server; 4xx, 5xx, `timeout`, `connect`, `refused`
+and `response_too_large` on the client), and the histograms use the conventions' bucket boundaries.
+The REST client's `server_address` is the host of a named client's `base_url`. The default client
+reaches any host and reports `other`, so the label stays bounded. `metric_names = "prometheus"`
+under `[otel]` exports every metric as recorded.
 
 ## Container images
 
