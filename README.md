@@ -420,6 +420,12 @@ Server-side request forgery is refused by default:
 Defaults for all clients go in `[rest_client]`; the default `RestClient` (absolute URLs only) is
 injectable as well.
 
+Every call runs in a `rest.client` span with the method, host and status. The path and query are
+left out, because paths often carry personal data and queries carry secrets. With the
+`otel` feature the request carries the W3C `traceparent` of the current trace, so the callee's
+spans join it. Set `propagate_trace = false` on clients for third parties that should not see
+trace ids.
+
 ### Audit, attack surface, supply chain
 
 - `#[audited]` writes one structured event per request (who, what, outcome) to the tracing target

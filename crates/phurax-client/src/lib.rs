@@ -77,6 +77,10 @@ pub struct ClientConfig {
     pub allow_http: Option<bool>,
     /// `User-Agent` header (default `phurax`).
     pub user_agent: Option<String>,
+    /// Send the W3C trace context (`traceparent`) with requests (default
+    /// `true`, needs the `otel` feature). Turn it off for third parties that
+    /// should not see trace ids.
+    pub propagate_trace: Option<bool>,
 }
 
 impl ClientConfig {
@@ -103,6 +107,7 @@ impl ClientConfig {
                 .user_agent
                 .clone()
                 .or_else(|| defaults.user_agent.clone()),
+            propagate_trace: self.propagate_trace.or(defaults.propagate_trace),
         }
     }
 }
@@ -223,6 +228,8 @@ struct Inner {
     allowed_hosts: Vec<String>,
     allow_http: bool,
     max_response_bytes: usize,
+    #[cfg_attr(not(feature = "otel"), allow(dead_code))]
+    propagate_trace: bool,
 }
 
 impl RestClient {
@@ -313,6 +320,7 @@ impl RestClient {
                 allowed_hosts,
                 allow_http,
                 max_response_bytes: cfg.max_response_bytes.unwrap_or(10 << 20),
+                propagate_trace: cfg.propagate_trace.unwrap_or(true),
             }),
         })
     }
@@ -487,6 +495,26 @@ impl Request {
 
     /// Sends the request; any status is returned (see [`Response::ok`]).
     pub async fn send_raw(self) -> Result<Response> {
+        // One span per call (OpenTelemetry HTTP client conventions). Spans
+        // leave the process, so they carry the host but not the path or
+        // query: paths often hold personal data (`/users/alice@…`) and
+        // queries secrets. The path is in the local debug log only.
+        let span = match &self.url {
+            Ok(u) => tracing::info_span!(
+                "rest.client",
+                otel.name = %format_args!("{} {}", self.method, u.host_str().unwrap_or("")),
+                otel.kind = "client",
+                rest.client = %self.client.inner.name,
+                http.request.method = %self.method,
+                server.address = u.host_str().unwrap_or(""),
+                http.response.status_code = tracing::field::Empty,
+            ),
+            Err(_) => tracing::Span::none(),
+        };
+        tracing::Instrument::instrument(self.send_in_span(span.clone()), span).await
+    }
+
+    async fn send_in_span(self, span: tracing::Span) -> Result<Response> {
         let inner = &self.client.inner;
         let mut url = self.url?;
         if !self.query.is_empty() {
@@ -495,6 +523,17 @@ impl Request {
         let mut req = inner.http.request(self.method.clone(), url.clone());
         for (k, v) in &self.headers {
             req = req.header(k.as_str(), v.as_str());
+        }
+        #[cfg(feature = "otel")]
+        if inner.propagate_trace
+            && !self
+                .headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("traceparent"))
+        {
+            for (k, v) in phurax_observability::otel::current_trace_headers() {
+                req = req.header(k, v);
+            }
         }
         if let Some(body) = self.body {
             req = req.body(body?);
@@ -511,6 +550,7 @@ impl Request {
             .await
             .map_err(|e| transport_error(&inner.name, &target, &e))?;
         let status = res.status();
+        span.record("http.response.status_code", status.as_u16());
         let mut body = Vec::new();
         while let Some(chunk) = res
             .chunk()
