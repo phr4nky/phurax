@@ -1,0 +1,5 @@
+error: #[retry] needs a function returning `Result<T>`: failures are what it reacts to
+ --> tests/ui/retry_without_result.rs:4:10
+  |
+4 | async fn fetch() -> u32 {
+  |          ^^^^^

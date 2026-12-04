@@ -2041,6 +2041,7 @@ dependencies = [
  "inventory",
  "jsonwebtoken",
  "phurax-ai",
+ "phurax-client",
  "phurax-core",
  "phurax-devservices",
  "phurax-macros",
@@ -2048,6 +2049,7 @@ dependencies = [
  "phurax-observability",
  "phurax-openapi",
  "phurax-redis",
+ "phurax-scheduler",
  "phurax-security",
  "phurax-sqlx",
  "phurax-web",
@@ -2077,6 +2079,20 @@ dependencies = [
  "tokio",
  "tracing",
  "uuid",
+]
+
+[[package]]
+name = "phurax-client"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "phurax-core",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "url",
 ]
 
 [[package]]
@@ -2181,6 +2197,18 @@ dependencies = [
  "phurax-core",
  "phurax-devservices",
  "redis",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "phurax-scheduler"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "inventory",
+ "phurax-core",
+ "serde",
  "tokio",
  "tracing",
 ]

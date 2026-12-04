@@ -118,3 +118,24 @@ pub(crate) fn brokers() -> Vec<&'static str> {
     #[cfg(not(feature = "messaging"))]
     Vec::new()
 }
+
+/// Scheduled jobs (static: name, schedule as declared, handler).
+pub(crate) fn jobs() -> Vec<Value> {
+    let mut list: Vec<Value> = phurax_scheduler::registrations()
+        .into_iter()
+        .map(|j| {
+            let schedule = match j.schedule {
+                phurax_scheduler::Schedule::Every(e) => format!("every {e}"),
+                phurax_scheduler::Schedule::Cron(c) => format!("cron {c} (UTC)"),
+            };
+            serde_json::json!({
+                "name": j.name,
+                "handler": j.handler,
+                "schedule": schedule,
+                "description": j.description,
+            })
+        })
+        .collect();
+    list.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+    list
+}

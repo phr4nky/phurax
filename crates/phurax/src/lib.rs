@@ -28,6 +28,7 @@
 
 mod app;
 mod devui;
+pub mod fault;
 mod introspect;
 #[cfg(feature = "testing")]
 pub mod testing;
@@ -40,6 +41,8 @@ pub use phurax_macros::{
     application, audited, authenticated, config, controller, delete, get, patch,
     permissions_allowed, permit_all, post, put, roles_allowed, service, test,
 };
+/// Fault tolerance: `#[retry]`, `#[timeout]`, `#[circuit_breaker]`.
+pub use phurax_macros::{circuit_breaker, retry, timeout};
 pub use phurax_web as web;
 pub use phurax_web::{Created, NoContent};
 
@@ -68,16 +71,28 @@ pub use phurax_observability::otel;
 #[cfg(feature = "redis")]
 pub use phurax_redis::{Redis, redis};
 
+#[cfg(feature = "rest-client")]
+pub use phurax_client as rest;
+#[cfg(feature = "rest-client")]
+pub use phurax_client::{RestClient, RestClients};
+/// REST client with SSRF protection (feature `rest-client`).
+#[cfg(feature = "rest-client")]
+pub use phurax_macros::rest_client;
+
 /// OpenID Connect authentication (feature `oidc`).
 #[cfg(feature = "oidc")]
 pub use phurax_security as security;
 
+/// Scheduled jobs: `#[scheduled]` with `#[every]` / `#[cron]` methods.
+pub use phurax_macros::scheduled;
 pub use phurax_macros::{consumer, incoming};
 /// Messaging: `Messaging`, `#[consumer]`, `#[incoming]` (features `nats`, `kafka`).
 #[cfg(feature = "messaging")]
 pub use phurax_messaging as messaging;
 #[cfg(feature = "messaging")]
 pub use phurax_messaging::Messaging;
+pub use phurax_scheduler as scheduler;
+pub use phurax_scheduler::Scheduler;
 
 /// Dev Services (feature `devservices`).
 #[cfg(feature = "devservices")]
@@ -90,10 +105,14 @@ pub use phurax_openapi as openapi;
 /// Everything an application usually needs: `use phurax::prelude::*;`
 pub mod prelude {
     pub use crate::Validate;
+    #[cfg(feature = "rest-client")]
+    pub use crate::rest::{RestClient, RestClients};
+    #[cfg(feature = "rest-client")]
+    pub use crate::rest_client;
     pub use crate::{
         Created, Error, Json, NoContent, Phurax, Policy, Principal, Query, Result, Tenant,
-        application, audited, authenticated, config, controller, delete, get, patch,
-        permissions_allowed, permit_all, post, put, roles_allowed, service,
+        application, audited, authenticated, circuit_breaker, config, controller, delete, get,
+        patch, permissions_allowed, permit_all, post, put, retry, roles_allowed, service, timeout,
     };
     pub use crate::{tool, tools};
     pub use std::sync::Arc;
@@ -108,6 +127,7 @@ pub mod prelude {
     pub use crate::ai::{Progress, PromptMessage};
     #[cfg(feature = "postgres")]
     pub use crate::db::{Db, Repository};
+    pub use crate::{Scheduler, scheduled};
     pub use crate::{consumer, incoming};
 }
 

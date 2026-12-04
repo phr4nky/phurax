@@ -100,10 +100,13 @@ audit trail, problem-details errors, health checks, metrics and an OpenAPI docum
 | `@ConfigMapping`                | `#[config("prefix")]` struct                        |
 | Hibernate Panache               | `#[derive(Entity)]` + `Repository<T>`               |
 | Dev Services                    | Dev Services (Postgres, Redis, Keycloak)            |
+| SmallRye Fault Tolerance        | `#[retry]`, `#[timeout]`, `#[circuit_breaker]`      |
 | `quarkus dev`                   | `cargo phurax dev`                                  |
 | `quarkus ext add`               | `cargo phurax add`                                  |
+| REST Client `@RegisterRestClient` | `#[rest_client("name")]` + `[rest_clients.<name>]` (SSRF-safe) |
 | SmallRye Health / Metrics       | `/q/health/live`, `/q/health/ready`, `/q/metrics`   |
 | SmallRye OpenAPI                | `/q/openapi`, `/q/swagger-ui`                       |
+| Quarkus Scheduler `@Scheduled`  | `#[scheduled]` with `#[every("5m")]` / `#[cron("0 3 * * *")]` |
 | GraalVM native image            | not needed – it's Rust                              |
 
 ## Security model
@@ -335,6 +338,51 @@ Header values can be changed under `[http.headers]` (`hsts`, `content_security_p
 `frame_options`, `referrer_policy`, `cross_origin_resource_policy`). Swagger UI runs under its own
 CSP that only allows the pinned, integrity-checked bundle.
 
+### Outgoing calls: REST client with SSRF protection
+
+Feature `rest-client`. Named clients come from configuration, like Quarkus' REST Client:
+
+```toml
+[rest_clients.payments]
+base_url = "https://payments.internal:8443/v1"
+```
+
+```rust
+#[rest_client("payments")]
+pub struct PaymentsApi;
+
+#[service]
+struct Checkout {
+    #[inject]
+    payments: PaymentsApi,
+}
+
+// in a method:
+let receipt: Receipt = self.payments.post("/charges").json(&charge).send_json().await?;
+let user: Option<User> = self.payments.get_json_opt(&format!("/users/{}", encode_segment(&id))).await?;
+```
+
+Server-side request forgery is refused by default:
+
+- Addresses are checked where the connection is made: a name that resolves to loopback, private,
+  link-local (cloud metadata `169.254.169.254`), CGNAT, multicast or reserved ranges is refused,
+  also after DNS rebinding. IP literals are checked before the request, including IPv4 mapped
+  into IPv6, NAT64, 6to4 and decimal forms like `http://2130706433/`.
+- The `base_url` host of a named client is trusted (an operator wrote it). Paths cannot leave
+  it (`//evil.example`, `../`), and absolute URLs to other hosts need `allowed_hosts`.
+- Redirects: at most 5, each checked like the first request, never from `https` to `http`.
+- Only `http` and `https`, no credentials in URLs; plain `http` in `prod` needs `allow_http`.
+- Environment proxies are ignored (a proxy would resolve names and bypass the check).
+- Internal ranges a client may reach go in `allowed_networks = ["10.20.0.0/16"]`;
+  `allow_private_networks = true` switches the check off.
+- Response bodies are limited (`max_response_bytes`, 10 MiB) and requests time out (connect
+  5 s, total 30 s). Upstream answers never reach your callers: timeouts, connection errors,
+  `429` and `5xx` become `503` (retryable with `#[retry]`), other `4xx` become `500`; the
+  upstream body is logged at debug level only.
+
+Defaults for all clients go in `[rest_client]`; the default `RestClient` (absolute URLs only) is
+injectable as well.
+
 ### Audit, attack surface, supply chain
 
 - `#[audited]` writes one structured event per request (who, what, outcome) to the tracing target
@@ -376,6 +424,7 @@ Enable with `cargo phurax add <name>` (or Cargo features of `phurax`):
 | `otel`          | OpenTelemetry tracing: OTLP/HTTP export, W3C `traceparent`             |
 | `postgres`      | `Db`, `#[derive(Entity)]`, `Repository<T>`, migrations at startup          |
 | `redis`         | injectable `Redis` client                                                 |
+| `rest-client`   | `RestClient`, `#[rest_client("name")]` with SSRF protection                |
 | `ai`            | MCP tools, resources, prompts with access rules; injection guards          |
 | `oidc`          | bearer-token authentication, `#[authenticated]`, `#[roles_allowed]`, `#[permissions_allowed]` |
 | `openapi`       | `/q/openapi`, `/q/swagger-ui`; schemas for types with `#[derive(JsonSchema)]` |
@@ -383,6 +432,34 @@ Enable with `cargo phurax add <name>` (or Cargo features of `phurax`):
 | `kafka`         | messaging on Apache Kafka (consumer groups, at-least-once)                 |
 | `devservices`   | Docker containers for Postgres, Redis, Keycloak, NATS, Kafka in dev and test |
 | `testing`       | `TestApp`, `TestIdentity`                                                 |
+
+### Scheduled jobs
+
+Built in, no feature needed:
+
+```rust
+#[scheduled]
+impl Housekeeping {
+    /// Removes expired sessions.
+    #[every("5m")]
+    async fn expire_sessions(&self) -> Result<()> { … }
+
+    /// Nightly report, 03:00 UTC.
+    #[cron("0 3 * * *")]
+    async fn nightly_report(&self) -> Result<()> { … }
+}
+```
+
+- `#[every("30s", delay = "5s")]` runs at a fixed rate; `#[cron("…")]` takes 5 fields (or 6 with
+  seconds first), names like `MON` and `JAN`, and is evaluated in UTC.
+- A job never overlaps with itself; failures and panics are logged and counted, the job stays
+  scheduled.
+- `[scheduler.jobs.<name>]` switches a job off (`enabled = false`) or replaces its schedule
+  (`every`/`cron`) per environment; unknown job names and invalid schedules stop the startup.
+  Periods and the shape of cron expressions are checked at compile time.
+- `/q/dev/jobs` shows runs, failures, last outcome and next run; `cargo phurax routes` lists the jobs.
+- Tests: `scheduler.enabled = false` and `Scheduler::trigger("name").await` run a job on demand.
+- Every instance runs the jobs; guard work that must happen once per cluster (e.g. a database lock).
 
 ### Messaging
 
@@ -423,6 +500,31 @@ impl Billing {
 - Transport security: TLS and SASL (SCRAM, PLAIN over TLS) for Kafka, TLS/mTLS, token and
   user/password for NATS. In `prod` an unencrypted broker connection is a startup error unless
   `messaging.allow_plaintext = true`; turning off certificate or hostname verification is refused.
+
+### Fault tolerance
+
+`#[retry]`, `#[timeout]` and `#[circuit_breaker]` go on any `async fn … -> Result<T>`, typically
+the service method that calls another system:
+
+```rust
+impl Payments {
+    #[circuit_breaker(failures = 5, open_for = "30s")]
+    #[retry(max = 3, delay = "100ms", backoff = 2.0)]
+    #[timeout("2s")]
+    pub async fn charge(&self, order: Order) -> Result<Receipt> { … }
+}
+```
+
+- The order is fixed, however the attributes are written: the breaker sees the result after all
+  retries, and each attempt has its own timeout.
+- Only server errors are retried and counted (internal errors, timeouts, unavailable
+  dependencies). A `404` or a validation error is an answer, not a fault.
+- Retries wait with exponential backoff (capped by `max_delay`, default 10 s) and ±25 % jitter.
+  At most 10 retries; arguments are cloned for every attempt.
+- A timeout and an open breaker are `503` responses with an error id; the cause (and nothing from
+  the failed call) appears only in the log.
+- `Error::unavailable("…")` marks a dependency as down from your own code.
+- Options are checked at compile time; the attributes refuse functions that return no `Result`.
 
 ## Configuration
 
@@ -559,6 +661,7 @@ arm64, signed with Sigstore (keyless) and with SBOM and SLSA provenance attestat
 | `phurax-security`     | OIDC / JWT                                               |
 | `phurax-sqlx`         | Postgres, entities, repositories                         |
 | `phurax-redis`        | Redis                                                    |
+| `phurax-client`       | outgoing HTTP (REST client) with SSRF protection         |
 | `phurax-openapi`      | OpenAPI and Swagger UI                                   |
 | `phurax-ai`           | MCP server, tool-call authorization, prompt-injection guards |
 | `phurax-observability`| logging, health, metrics                                 |

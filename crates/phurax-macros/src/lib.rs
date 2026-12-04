@@ -3,14 +3,21 @@
 
 use proc_macro::TokenStream;
 
+// REST clients: #[rest_client("name")].
+mod rest_client;
+
 mod application;
 mod consumer;
 mod controller;
 mod entity;
+mod scheduled;
 mod service;
 mod tools;
 mod util;
 mod validate;
+
+// Fault tolerance: #[retry], #[timeout], #[circuit_breaker].
+mod fault;
 
 /// Turns `async fn main()` into a Phurax application entry point with a
 /// multi-threaded Tokio runtime.
@@ -52,6 +59,16 @@ pub fn config(attr: TokenStream, item: TokenStream) -> TokenStream {
 #[proc_macro_attribute]
 pub fn controller(attr: TokenStream, item: TokenStream) -> TokenStream {
     controller::expand(attr.into(), item.into())
+        .unwrap_or_else(|e| e.to_compile_error())
+        .into()
+}
+
+/// Marks an impl block whose `#[every("30s")]` / `#[cron("0 3 * * *")]`
+/// methods run on a schedule. Methods: `async fn job(&self) -> Result<()>`.
+/// Options: `#[every("1h", delay = "10s", name = "…")]`, `#[cron("…", name = "…")]`.
+#[proc_macro_attribute]
+pub fn scheduled(attr: TokenStream, item: TokenStream) -> TokenStream {
+    scheduled::expand(attr.into(), item.into())
         .unwrap_or_else(|e| e.to_compile_error())
         .into()
 }
@@ -146,6 +163,16 @@ pub fn tools(attr: TokenStream, item: TokenStream) -> TokenStream {
         .into()
 }
 
+/// An injectable REST client configured under `[rest_clients.<name>]`:
+/// `#[rest_client("payments")] pub struct PaymentsApi;` – then
+/// `#[inject] payments: PaymentsApi` and `self.payments.get_json("/x")`.
+#[proc_macro_attribute]
+pub fn rest_client(attr: TokenStream, item: TokenStream) -> TokenStream {
+    rest_client::expand(attr.into(), item.into())
+        .unwrap_or_else(|e| e.to_compile_error())
+        .into()
+}
+
 /// An MCP tool: `#[tool]`, `#[tool(read_only)]`, `#[tool(destructive)]`,
 /// `#[tool(name = "search")]`. Only inside `#[tools]`.
 #[proc_macro_attribute]
@@ -157,4 +184,32 @@ pub fn tool(_attr: TokenStream, item: TokenStream) -> TokenStream {
     )
     .to_compile_error();
     quote::quote!(#err #item2).into()
+}
+
+/// Retries a failing `async fn … -> Result<T>` on server errors:
+/// `#[retry]`, `#[retry(max = 3, delay = "100ms", backoff = 2.0, max_delay = "10s", jitter = true)]`.
+/// Arguments are cloned for every attempt.
+#[proc_macro_attribute]
+pub fn retry(attr: TokenStream, item: TokenStream) -> TokenStream {
+    fault::expand("retry", attr.into(), item.into())
+        .unwrap_or_else(|e| e.to_compile_error())
+        .into()
+}
+
+/// Limits an `async fn … -> Result<T>`: `#[timeout("2s")]`; too slow → `503`.
+/// With `#[retry]`, per attempt.
+#[proc_macro_attribute]
+pub fn timeout(attr: TokenStream, item: TokenStream) -> TokenStream {
+    fault::expand("timeout", attr.into(), item.into())
+        .unwrap_or_else(|e| e.to_compile_error())
+        .into()
+}
+
+/// Fails fast with `503` after repeated server errors:
+/// `#[circuit_breaker(failures = 5, open_for = "30s")]`.
+#[proc_macro_attribute]
+pub fn circuit_breaker(attr: TokenStream, item: TokenStream) -> TokenStream {
+    fault::expand("circuit_breaker", attr.into(), item.into())
+        .unwrap_or_else(|e| e.to_compile_error())
+        .into()
 }
