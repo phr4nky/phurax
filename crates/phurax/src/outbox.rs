@@ -1,0 +1,319 @@
+//! Transactional outbox (features `postgres` and `nats`/`kafka`): publish
+//! messages in the same database transaction as the data they describe.
+//!
+//! ```ignore
+//! let mut tx = self.db.pool().begin().await?;
+//! sqlx::query("INSERT INTO orders …").execute(&mut *tx).await?;
+//! self.outbox.publish(&mut tx, "orders.placed", &OrderPlaced { … }).await?;
+//! tx.commit().await?;   // the order and its message, or neither
+//! ```
+//!
+//! - The message is a row in `phurax_outbox` (created at startup), written
+//!   with the caller's transaction: a rollback drops it, a commit keeps it.
+//!   No message is ever sent for data that was not committed, and none is
+//!   lost when the broker is down.
+//! - A relay on every instance sends committed rows and deletes them. Rows
+//!   are claimed with `FOR UPDATE SKIP LOCKED`, so instances share the work
+//!   without sending a row twice at the same time.
+//! - **At least once:** a crash between sending and deleting sends the
+//!   message again; consumers must tolerate duplicates.
+//! - Order: rows are sent in insertion order; after a failure the relay
+//!   stops the batch and retries later with exponential backoff (up to
+//!   `max_backoff_secs`), so later messages do not overtake it. After
+//!   `max_attempts` a message is given up (logged as an error, kept in the
+//!   table with `last_error`, counted by [`Outbox::failed`]) so it cannot
+//!   block the outbox forever.
+//! - The trace context of the transaction is stored and continued when the
+//!   message is sent (`otel`).
+//!
+//! ```toml
+//! [outbox]
+//! poll_interval_ms = 500
+//! batch_size = 100
+//! max_backoff_secs = 300
+//! max_attempts = 50
+//! ```
+
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use phurax_core::{BoxFuture, Component, Container, Error, Extension, Result};
+use phurax_messaging::Messaging;
+use phurax_sqlx::sqlx::{self, PgConnection, PgPool, Row};
+use serde::{Deserialize, Serialize};
+use tokio::sync::watch;
+
+const CREATE: &str = "CREATE TABLE IF NOT EXISTS phurax_outbox (
+    id BIGSERIAL PRIMARY KEY,
+    topic TEXT NOT NULL,
+    msg_key BYTEA,
+    trace JSONB NOT NULL DEFAULT '[]',
+    payload BYTEA NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    attempts INT NOT NULL DEFAULT 0,
+    next_attempt_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    last_error TEXT
+)";
+
+const INSERT: &str =
+    "INSERT INTO phurax_outbox (topic, msg_key, trace, payload) VALUES ($1, $2, $3, $4)";
+
+const CLAIM: &str = "SELECT id, topic, msg_key, trace, payload, attempts FROM phurax_outbox
+WHERE next_attempt_at <= now() AND attempts < $2
+ORDER BY id
+LIMIT $1
+FOR UPDATE SKIP LOCKED";
+
+const DONE: &str = "DELETE FROM phurax_outbox WHERE id = ANY($1)";
+
+const FAILED: &str = "UPDATE phurax_outbox
+SET attempts = attempts + 1,
+    next_attempt_at = now() + make_interval(secs => LEAST($2::float8 * power(2, attempts), $3::float8)),
+    last_error = $4
+WHERE id = $1";
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct OutboxConfig {
+    poll_interval_ms: u64,
+    batch_size: i64,
+    max_backoff_secs: u64,
+    max_attempts: i32,
+}
+
+impl Default for OutboxConfig {
+    fn default() -> Self {
+        Self {
+            poll_interval_ms: 500,
+            batch_size: 100,
+            max_backoff_secs: 300,
+            max_attempts: 50,
+        }
+    }
+}
+
+/// Records messages in the caller's transaction. Inject it with
+/// `#[inject] outbox: Outbox`.
+#[derive(Clone)]
+pub struct Outbox {
+    messaging: Arc<Messaging>,
+    pool: PgPool,
+    max_attempts: i32,
+}
+
+impl Component for Outbox {
+    fn build(c: &Container) -> BoxFuture<'_, Result<Self>> {
+        Box::pin(async move {
+            let db = c.get::<phurax_sqlx::Db>().await?;
+            let cfg: OutboxConfig = c.config().get_section("outbox")?;
+            Ok(Self {
+                messaging: c.get::<Messaging>().await?,
+                pool: db.pool().clone(),
+                max_attempts: cfg.max_attempts,
+            })
+        })
+    }
+}
+
+impl Outbox {
+    /// Records `value` as JSON for `topic`; sent after `tx` commits.
+    pub async fn publish<T: Serialize + ?Sized>(
+        &self,
+        tx: &mut PgConnection,
+        topic: &str,
+        value: &T,
+    ) -> Result<()> {
+        let payload = serde_json::to_vec(value).map_err(Error::internal)?;
+        self.publish_raw(tx, topic, None, payload).await
+    }
+
+    /// Like [`publish`](Self::publish), with a key (Kafka partitioning).
+    pub async fn publish_keyed<T: Serialize + ?Sized>(
+        &self,
+        tx: &mut PgConnection,
+        topic: &str,
+        key: &str,
+        value: &T,
+    ) -> Result<()> {
+        let payload = serde_json::to_vec(value).map_err(Error::internal)?;
+        self.publish_raw(tx, topic, Some(key.as_bytes()), payload)
+            .await
+    }
+
+    /// Records raw bytes for `topic`; sent after `tx` commits. Invalid
+    /// topics and oversized payloads are refused here, not by the relay.
+    pub async fn publish_raw(
+        &self,
+        tx: &mut PgConnection,
+        topic: &str,
+        key: Option<&[u8]>,
+        payload: Vec<u8>,
+    ) -> Result<()> {
+        if !phurax_messaging::valid_topic(topic) {
+            return Err(Error::bad_request(format!("invalid topic `{topic}`")));
+        }
+        let limit = self.messaging.max_payload_bytes();
+        if payload.len() > limit {
+            return Err(Error::bad_request(format!(
+                "message of {} bytes exceeds messaging.max_payload_bytes ({limit})",
+                payload.len()
+            )));
+        }
+        let trace = serde_json::to_value(phurax_messaging::current_trace_context())
+            .map_err(Error::internal)?;
+        sqlx::query(INSERT)
+            .bind(topic)
+            .bind(key)
+            .bind(trace)
+            .bind(payload)
+            .execute(tx)
+            .await
+            .map_err(Error::internal)?;
+        Ok(())
+    }
+
+    /// Messages that failed `max_attempts` times and are no longer sent
+    /// (see `last_error` in `phurax_outbox`).
+    pub async fn failed(&self) -> Result<i64> {
+        sqlx::query_scalar("SELECT count(*) FROM phurax_outbox WHERE attempts >= $1")
+            .bind(self.max_attempts)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(Error::internal)
+    }
+
+    /// Messages not sent yet (including those waiting for a retry and
+    /// those that failed for good).
+    pub async fn pending(&self) -> Result<i64> {
+        sqlx::query_scalar("SELECT count(*) FROM phurax_outbox")
+            .fetch_one(&self.pool)
+            .await
+            .map_err(Error::internal)
+    }
+}
+
+/// One relay pass: sends up to `batch` due messages; returns how many were
+/// sent.
+async fn relay_once(pool: &PgPool, messaging: &Messaging, cfg: &OutboxConfig) -> Result<usize> {
+    let mut tx = pool.begin().await.map_err(Error::internal)?;
+    let rows = sqlx::query(CLAIM)
+        .bind(cfg.batch_size)
+        .bind(cfg.max_attempts)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(Error::internal)?;
+    let mut sent = Vec::new();
+    for row in &rows {
+        let id: i64 = row.get("id");
+        let topic: String = row.get("topic");
+        let key: Option<Vec<u8>> = row.get("msg_key");
+        let trace: serde_json::Value = row.get("trace");
+        let trace: Vec<(String, String)> = serde_json::from_value(trace).unwrap_or_default();
+        let payload: Vec<u8> = row.get("payload");
+        match messaging
+            .publish_recorded(&topic, key.as_deref(), &trace, payload)
+            .await
+        {
+            Ok(()) => sent.push(id),
+            Err(e) => {
+                let attempts: i32 = row.get("attempts");
+                if attempts + 1 >= cfg.max_attempts {
+                    tracing::error!(outbox_id = id, %topic, error = %e, "outbox: giving up after {} attempts; the row stays in phurax_outbox", attempts + 1);
+                } else {
+                    tracing::warn!(outbox_id = id, %topic, error = %e, "outbox: publish failed, will retry");
+                }
+                let msg: String = e.to_string().chars().take(500).collect();
+                sqlx::query(FAILED)
+                    .bind(id)
+                    .bind(cfg.poll_interval_ms.max(100) as f64 / 1000.0)
+                    .bind(cfg.max_backoff_secs as f64)
+                    .bind(msg)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(Error::internal)?;
+                // Keep the order: later rows wait for this one.
+                break;
+            }
+        }
+    }
+    if !sent.is_empty() {
+        sqlx::query(DONE)
+            .bind(&sent)
+            .execute(&mut *tx)
+            .await
+            .map_err(Error::internal)?;
+    }
+    tx.commit().await.map_err(Error::internal)?;
+    Ok(sent.len())
+}
+
+/// Creates the table and runs the relay when the database and a broker are
+/// configured.
+#[derive(Default)]
+pub(crate) struct OutboxExtension {
+    stop: Mutex<Option<(watch::Sender<bool>, tokio::task::JoinHandle<()>)>>,
+}
+
+#[async_trait]
+impl Extension for OutboxExtension {
+    fn name(&self) -> &'static str {
+        "outbox"
+    }
+
+    async fn on_start(&self, container: &Arc<Container>) -> Result<()> {
+        let (Some(db), true) = (
+            container.try_get::<phurax_sqlx::Db>(),
+            phurax_messaging::is_active(container.config())?,
+        ) else {
+            return Ok(());
+        };
+        let cfg: OutboxConfig = container.config().get_section("outbox")?;
+        if cfg.batch_size < 1 || cfg.poll_interval_ms == 0 || cfg.max_attempts < 1 {
+            return Err(Error::config(
+                "outbox: batch_size, poll_interval_ms and max_attempts must be at least 1",
+            ));
+        }
+        let pool = db.pool().clone();
+        // Two instances creating the table at once may collide on the
+        // catalog; the second attempt then sees the table.
+        for attempt in 0..3 {
+            match sqlx::query(CREATE).execute(&pool).await {
+                Ok(_) => break,
+                Err(_) if attempt < 2 => tokio::time::sleep(Duration::from_millis(100)).await,
+                Err(e) => return Err(Error::internal(e)),
+            }
+        }
+        let messaging = container.get::<Messaging>().await?;
+        let (tx, mut rx) = watch::channel(false);
+        let task = tokio::spawn(async move {
+            let idle = Duration::from_millis(cfg.poll_interval_ms);
+            loop {
+                let pause = match relay_once(&pool, &messaging, &cfg).await {
+                    // A full batch: more may be waiting.
+                    Ok(n) if n as i64 == cfg.batch_size => Duration::ZERO,
+                    Ok(_) => idle,
+                    Err(e) => {
+                        tracing::warn!(error = %e, "outbox relay");
+                        idle
+                    }
+                };
+                tokio::select! {
+                    _ = rx.changed() => break,
+                    _ = tokio::time::sleep(pause) => {}
+                }
+            }
+        });
+        *self.stop.lock().unwrap_or_else(|e| e.into_inner()) = Some((tx, task));
+        Ok(())
+    }
+
+    async fn on_stop(&self) {
+        let running = self.stop.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some((tx, task)) = running {
+            let _ = tx.send(true);
+            // Let a pass in progress finish (it commits or rolls back).
+            let _ = tokio::time::timeout(Duration::from_secs(10), task).await;
+        }
+    }
+}

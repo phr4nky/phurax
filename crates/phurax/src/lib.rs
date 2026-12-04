@@ -71,6 +71,10 @@ pub use phurax_observability::otel;
 #[cfg(feature = "redis")]
 pub use phurax_redis::{Redis, redis};
 
+/// Transactional outbox (features `postgres` and `nats`/`kafka`).
+#[cfg(all(feature = "postgres", feature = "messaging"))]
+pub mod outbox;
+
 #[cfg(feature = "rest-client")]
 pub use phurax_client as rest;
 #[cfg(feature = "rest-client")]

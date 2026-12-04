@@ -75,6 +75,8 @@ impl PhuraxBuilder {
         extensions.push(Box::new(phurax_openapi::OpenApiExtension));
         #[cfg(feature = "messaging")]
         extensions.push(Box::new(phurax_messaging::MessagingExtension::default()));
+        #[cfg(all(feature = "postgres", feature = "messaging"))]
+        extensions.push(Box::new(crate::outbox::OutboxExtension::default()));
         extensions.push(Box::new(phurax_scheduler::SchedulerExtension::default()));
         Self {
             extensions,

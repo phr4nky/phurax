@@ -193,6 +193,12 @@ fn trace_context<'a>(headers: impl IntoIterator<Item = (&'a str, &'a str)>) -> T
         .collect()
 }
 
+/// The W3C trace context of the current span, to store with a message that
+/// is published later (empty without the `otel` feature).
+pub fn current_trace_context() -> Vec<(String, String)> {
+    outgoing_trace_context()
+}
+
 /// The trace context of the current span (empty without the `otel` feature).
 fn outgoing_trace_context() -> TraceHeaders {
     #[cfg(feature = "otel")]
@@ -266,6 +272,30 @@ impl Messaging {
         key: Option<&[u8]>,
         payload: Vec<u8>,
     ) -> Result<()> {
+        self.publish_in_trace(topic, key, None, payload).await
+    }
+
+    /// Publishes a message recorded earlier (transactional outbox) as part
+    /// of the trace it was recorded in (`trace`: from
+    /// [`current_trace_context`] at that time).
+    pub async fn publish_recorded(
+        &self,
+        topic: &str,
+        key: Option<&[u8]>,
+        trace: &[(String, String)],
+        payload: Vec<u8>,
+    ) -> Result<()> {
+        self.publish_in_trace(topic, key, Some(trace), payload)
+            .await
+    }
+
+    async fn publish_in_trace(
+        &self,
+        topic: &str,
+        key: Option<&[u8]>,
+        parent: Option<&[(String, String)]>,
+        payload: Vec<u8>,
+    ) -> Result<()> {
         check_topic(topic)?;
         if payload.len() > self.max_payload {
             return Err(Error::bad_request(format!(
@@ -281,8 +311,21 @@ impl Messaging {
             messaging.system = self.kind,
             messaging.destination.name = %topic,
         );
+        #[cfg(feature = "otel")]
+        if let Some(parent) = parent {
+            phurax_observability::otel::continue_trace(
+                &span,
+                parent.iter().map(|(k, v)| (k.as_str(), v.as_str())),
+            );
+        }
         async {
-            let headers = outgoing_trace_context();
+            let headers = match parent {
+                // Without `otel` the recorded context is passed on as is.
+                Some(p) if !cfg!(feature = "otel") => {
+                    trace_context(p.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+                }
+                _ => outgoing_trace_context(),
+            };
             self.broker.publish(topic, key, &headers, payload).await
         }
         .instrument(span)
@@ -292,6 +335,11 @@ impl Messaging {
     /// `"nats"` or `"kafka"`.
     pub fn broker(&self) -> &'static str {
         self.kind
+    }
+
+    /// `messaging.max_payload_bytes`: larger messages are refused.
+    pub fn max_payload_bytes(&self) -> usize {
+        self.max_payload
     }
 }
 
