@@ -53,6 +53,7 @@ async fn dev_ui_pages_and_json() {
         "/health",
         "/messaging",
         "/tools",
+        "/jobs",
         "/security",
     ] {
         let (status, body) = get(format!("{base}/q/dev{page}")).await;

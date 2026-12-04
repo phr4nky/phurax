@@ -25,6 +25,8 @@ oidc = ["security", "dep:phurax-security"]
 postgres = ["dep:phurax-sqlx", "phurax-core/sqlx"]
 ## Redis client.
 redis = ["dep:phurax-redis", "phurax-core/redis"]
+## REST client with SSRF protection: RestClient, #[rest_client("name")].
+rest-client = ["dep:phurax-client"]
 ## AI security: MCP server for #[tools] with access rules, prompt-injection guards.
 ai = ["dep:phurax-ai"]
 ## Alias of `ai`.
@@ -43,6 +45,7 @@ devservices = ["dep:phurax-devservices", "phurax-sqlx?/devservices", "phurax-red
 testing = []
 
 [dependencies]
+phurax-scheduler.workspace = true
 phurax-core.workspace = true
 phurax-macros.workspace = true
 phurax-web.workspace = true
@@ -51,6 +54,7 @@ phurax-security = { workspace = true, optional = true }
 phurax-sqlx = { workspace = true, optional = true }
 phurax-ai = { workspace = true, optional = true }
 phurax-redis = { workspace = true, optional = true }
+phurax-client = { workspace = true, optional = true }
 phurax-openapi = { workspace = true, optional = true }
 phurax-devservices = { workspace = true, optional = true }
 phurax-messaging = { workspace = true, optional = true }
@@ -101,3 +105,7 @@ required-features = ["security", "testing"]
 [[test]]
 name = "messaging"
 required-features = ["messaging", "devservices", "testing"]
+
+[[test]]
+name = "rest_client"
+required-features = ["rest-client"]

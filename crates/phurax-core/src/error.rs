@@ -33,6 +33,9 @@ pub enum Error {
     /// 409 – the request conflicts with the current state.
     #[error("{0}")]
     Conflict(String),
+    /// 503 – a dependency is unavailable (timeout, open circuit breaker).
+    #[error("{0}")]
+    Unavailable(String),
     /// 422 – fields of the request failed validation (`#[derive(Validate)]`).
     #[error("the request is invalid: {}", crate::validate::summary(.0))]
     Validation(Vec<crate::validate::FieldError>),
@@ -68,6 +71,10 @@ impl Error {
     pub fn conflict(msg: impl Into<String>) -> Self {
         Self::Conflict(msg.into())
     }
+    /// 503 Service Unavailable (a dependency is down or too slow).
+    pub fn unavailable(msg: impl Into<String>) -> Self {
+        Self::Unavailable(msg.into())
+    }
     /// A configuration error.
     pub fn config(msg: impl Into<String>) -> Self {
         Self::Config(msg.into())
@@ -85,6 +92,7 @@ impl Error {
             Self::Forbidden(_) => StatusCode::FORBIDDEN,
             Self::NotFound(_) => StatusCode::NOT_FOUND,
             Self::Conflict(_) => StatusCode::CONFLICT,
+            Self::Unavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
             Self::Validation(_) => StatusCode::UNPROCESSABLE_ENTITY,
             Self::Config(_) | Self::Injection(_) | Self::Internal(_) => {
                 StatusCode::INTERNAL_SERVER_ERROR

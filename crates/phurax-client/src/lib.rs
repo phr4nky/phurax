@@ -1,0 +1,783 @@
+//! REST client with SSRF protection.
+//!
+//! ```toml
+//! [rest_client]                     # defaults for every client
+//! timeout_secs = 30
+//!
+//! [rest_clients.payments]           # a named client: #[rest_client("payments")]
+//! base_url = "https://payments.internal:8443"
+//! ```
+//!
+//! ```ignore
+//! #[rest_client("payments")]
+//! pub struct PaymentsApi;
+//!
+//! let receipt: Receipt = self.payments.post("/charges").json(&charge).send_json().await?;
+//! ```
+//!
+//! Protection, on by default:
+//! - Addresses are checked where the connection is made (in the resolver),
+//!   so names resolving to loopback, private, link-local (cloud metadata),
+//!   CGNAT, multicast or reserved addresses are refused, also after DNS
+//!   rebinding and for every redirect. IP literals (including IPv4 mapped
+//!   into IPv6, NAT64, 6to4 and the decimal forms URLs allow) are checked
+//!   before the request.
+//! - A named client's `base_url` host is trusted (an operator wrote it);
+//!   paths cannot leave its origin (`//evil.example` is refused), and
+//!   absolute URLs to other hosts need `allowed_hosts`.
+//! - Only `http`/`https`; plain `http` in `prod` needs `allow_http = true`.
+//!   Redirects: at most 5 (configurable), never from `https` to `http`.
+//! - Environment proxies (`HTTP_PROXY` …) are ignored: a proxy would resolve
+//!   names itself and bypass the address check.
+//! - Response bodies are limited (`max_response_bytes`, 10 MiB); timeouts
+//!   for connecting (5 s) and the whole request (30 s).
+//! - Failures map to Phurax errors without leaking upstream bodies:
+//!   timeouts, connection errors, `429` and `5xx` answers are `503`
+//!   (retryable with `#[retry]`), other `4xx` answers are `500`.
+
+pub mod ssrf;
+
+use std::collections::BTreeMap;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use phurax_core::{BoxFuture, Component, Config, Container, Error, Extension, Profile, Result};
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
+use reqwest::{Method, StatusCode, Url};
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
+
+pub use reqwest;
+pub use ssrf::{AddressPolicy, Network};
+
+/// Settings of a client: `[rest_client]` for all, `[rest_clients.<name>]`
+/// per named client.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ClientConfig {
+    /// Base URL of a named client; its host is trusted.
+    pub base_url: Option<String>,
+    /// Whole request, in seconds (default 30).
+    pub timeout_secs: Option<u64>,
+    /// Connection setup, in seconds (default 5).
+    pub connect_timeout_secs: Option<u64>,
+    /// Largest accepted response body (default 10 MiB).
+    pub max_response_bytes: Option<usize>,
+    /// Redirects followed (default 5, `0` = none).
+    pub max_redirects: Option<usize>,
+    /// Turns the address check off.
+    pub allow_private_networks: Option<bool>,
+    /// Internal ranges reachable nonetheless, e.g. `["10.20.0.0/16"]`.
+    pub allowed_networks: Option<Vec<String>>,
+    /// Hosts reachable with absolute URLs (`api.example.com`, `*.example.com`).
+    pub allowed_hosts: Option<Vec<String>>,
+    /// Allow plain `http` in `prod`.
+    pub allow_http: Option<bool>,
+    /// `User-Agent` header (default `phurax`).
+    pub user_agent: Option<String>,
+}
+
+impl ClientConfig {
+    fn merged(&self, defaults: &ClientConfig) -> ClientConfig {
+        ClientConfig {
+            base_url: self.base_url.clone(),
+            timeout_secs: self.timeout_secs.or(defaults.timeout_secs),
+            connect_timeout_secs: self.connect_timeout_secs.or(defaults.connect_timeout_secs),
+            max_response_bytes: self.max_response_bytes.or(defaults.max_response_bytes),
+            max_redirects: self.max_redirects.or(defaults.max_redirects),
+            allow_private_networks: self
+                .allow_private_networks
+                .or(defaults.allow_private_networks),
+            allowed_networks: self
+                .allowed_networks
+                .clone()
+                .or_else(|| defaults.allowed_networks.clone()),
+            allowed_hosts: self
+                .allowed_hosts
+                .clone()
+                .or_else(|| defaults.allowed_hosts.clone()),
+            allow_http: self.allow_http.or(defaults.allow_http),
+            user_agent: self
+                .user_agent
+                .clone()
+                .or_else(|| defaults.user_agent.clone()),
+        }
+    }
+}
+
+/// Resolves names and refuses internal addresses.
+struct GuardedResolver {
+    policy: Arc<AddressPolicy>,
+}
+
+impl Resolve for GuardedResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        let policy = self.policy.clone();
+        let host = name.as_str().to_string();
+        Box::pin(async move {
+            let addrs: Vec<SocketAddr> =
+                tokio::net::lookup_host((host.as_str(), 0)).await?.collect();
+            if !policy.is_trusted(&host) {
+                for a in &addrs {
+                    if let Err(reason) = policy.check(a.ip()) {
+                        tracing::warn!(host = %host, ip = %a.ip(), reason, "request refused (SSRF protection)");
+                        return Err(format!("`{host}` resolves to a {reason} address").into());
+                    }
+                }
+            }
+            let addrs: Addrs = Box::new(addrs.into_iter());
+            Ok(addrs)
+        })
+    }
+}
+
+/// Matches `api.example.com` or `*.example.com` (subdomains only).
+fn host_allowed(patterns: &[String], host: &str) -> bool {
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    patterns.iter().any(|p| {
+        let p = p.to_ascii_lowercase();
+        match p.strip_prefix("*.") {
+            Some(suffix) => host.ends_with(&format!(".{suffix}")),
+            None => host == p,
+        }
+    })
+}
+
+/// Checks scheme and IP literals of a URL; names are checked by the resolver.
+fn check_url(
+    url: &Url,
+    policy: &AddressPolicy,
+    allow_http: bool,
+) -> std::result::Result<(), String> {
+    match url.scheme() {
+        "https" => {}
+        "http" if allow_http => {}
+        "http" => return Err("plain http is not allowed (set allow_http = true)".into()),
+        other => return Err(format!("scheme `{other}` is not allowed")),
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("credentials in the URL are not allowed".into());
+    }
+    let ip = match url.host() {
+        Some(url::Host::Ipv4(v4)) => IpAddr::V4(v4),
+        Some(url::Host::Ipv6(v6)) => IpAddr::V6(v6),
+        Some(url::Host::Domain(d)) => {
+            return if d.is_empty() {
+                Err("no host".into())
+            } else {
+                Ok(())
+            };
+        }
+        None => return Err("no host".into()),
+    };
+    if policy.is_trusted(&ip.to_string()) || policy.is_trusted(url.host_str().unwrap_or("")) {
+        return Ok(());
+    }
+    policy
+        .check(ip)
+        .map_err(|reason| format!("{reason} addresses are not reachable"))
+}
+
+/// Why a redirect must not be followed, or `None`.
+fn redirect_refusal(
+    url: &Url,
+    previous: &[Url],
+    max_redirects: usize,
+    policy: &AddressPolicy,
+    allow_http: bool,
+    base: Option<&Url>,
+    allowed_hosts: &[String],
+) -> Option<String> {
+    if previous.len() > max_redirects {
+        return Some("too many redirects".into());
+    }
+    if url.scheme() == "http" && previous.iter().any(|p| p.scheme() == "https") {
+        return Some("redirect from https to http refused".into());
+    }
+    if let Err(e) = check_url(url, policy, allow_http) {
+        return Some(format!("redirect refused: {e}"));
+    }
+    let host = url.host_str().unwrap_or("");
+    let same_origin = base.is_some_and(|b| b.origin() == url.origin());
+    if base.is_some() && !same_origin && !host_allowed(allowed_hosts, host) {
+        return Some(format!(
+            "redirect to `{host}` refused (not in allowed_hosts)"
+        ));
+    }
+    None
+}
+
+/// An HTTP client with SSRF protection. Cheap to clone.
+#[derive(Clone)]
+pub struct RestClient {
+    inner: Arc<Inner>,
+}
+
+struct Inner {
+    name: String,
+    http: reqwest::Client,
+    base: Option<Url>,
+    policy: Arc<AddressPolicy>,
+    allowed_hosts: Vec<String>,
+    allow_http: bool,
+    max_response_bytes: usize,
+}
+
+impl RestClient {
+    /// Builds a client from settings (normally done by the extension).
+    pub fn new(name: &str, cfg: &ClientConfig, profile: Profile) -> Result<Self> {
+        let err = |m: String| Error::config(format!("REST client `{name}`: {m}"));
+        let base = cfg
+            .base_url
+            .as_deref()
+            .map(|b| {
+                let mut u = Url::parse(b).map_err(|e| err(format!("invalid base_url: {e}")))?;
+                if !u.path().ends_with('/') {
+                    let p = format!("{}/", u.path());
+                    u.set_path(&p);
+                }
+                if u.query().is_some() || u.fragment().is_some() {
+                    return Err(err("base_url must not have a query or fragment".into()));
+                }
+                Ok(u)
+            })
+            .transpose()?;
+        let allow_http = cfg.allow_http.unwrap_or(profile != Profile::Prod);
+        let mut networks = Vec::new();
+        for n in cfg.allowed_networks.iter().flatten() {
+            networks.push(Network::parse(n).ok_or_else(|| {
+                err(format!(
+                    "allowed_networks: `{n}` is not an address range like 10.0.0.0/8"
+                ))
+            })?);
+        }
+        let mut policy = AddressPolicy {
+            allow_private_networks: cfg.allow_private_networks.unwrap_or(false),
+            allowed_networks: networks,
+            trusted_hosts: Vec::new(),
+        };
+        if let Some(b) = &base {
+            if b.scheme() == "http" && !allow_http {
+                return Err(err(
+                    "base_url uses plain http; use https or set allow_http = true".into(),
+                ));
+            }
+            if !matches!(b.scheme(), "http" | "https") {
+                return Err(err(format!("scheme `{}` is not allowed", b.scheme())));
+            }
+            if let Some(h) = b.host_str() {
+                policy
+                    .trusted_hosts
+                    .push(h.trim_start_matches('[').trim_end_matches(']').to_string());
+            }
+        }
+        let policy = Arc::new(policy);
+        let max_redirects = cfg.max_redirects.unwrap_or(5);
+        let redirect_policy = policy.clone();
+        let allowed_hosts = cfg.allowed_hosts.clone().unwrap_or_default();
+        let redirect_hosts = allowed_hosts.clone();
+        let redirect_base = base.clone();
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .dns_resolver(Arc::new(GuardedResolver {
+                policy: policy.clone(),
+            }))
+            .connect_timeout(Duration::from_secs(cfg.connect_timeout_secs.unwrap_or(5)))
+            .timeout(Duration::from_secs(cfg.timeout_secs.unwrap_or(30)))
+            .user_agent(cfg.user_agent.clone().unwrap_or_else(|| "phurax".into()))
+            .redirect(reqwest::redirect::Policy::custom(move |attempt| {
+                let refusal = redirect_refusal(
+                    attempt.url(),
+                    attempt.previous(),
+                    max_redirects,
+                    &redirect_policy,
+                    allow_http,
+                    redirect_base.as_ref(),
+                    &redirect_hosts,
+                );
+                match refusal {
+                    Some(why) => attempt.error(why),
+                    None => attempt.follow(),
+                }
+            }))
+            .build()
+            .map_err(|e| err(e.to_string()))?;
+        Ok(Self {
+            inner: Arc::new(Inner {
+                name: name.to_string(),
+                http,
+                base,
+                policy,
+                allowed_hosts,
+                allow_http,
+                max_response_bytes: cfg.max_response_bytes.unwrap_or(10 << 20),
+            }),
+        })
+    }
+
+    /// The client's name (`default` for the unnamed one).
+    pub fn name(&self) -> &str {
+        &self.inner.name
+    }
+
+    /// The configured base URL.
+    pub fn base_url(&self) -> Option<&Url> {
+        self.inner.base.as_ref()
+    }
+
+    /// Resolves a path against the base URL, or checks an absolute URL.
+    pub fn url(&self, path_or_url: &str) -> Result<Url> {
+        let refuse = |why: String| {
+            tracing::warn!(client = %self.inner.name, target = %path_or_url, why = %why, "request refused (SSRF protection)");
+            Error::bad_request(format!("the request target is not allowed: {why}"))
+        };
+        let url = match (&self.inner.base, Url::parse(path_or_url)) {
+            (_, Ok(abs)) => {
+                let host = abs.host_str().unwrap_or("");
+                let same_origin = self
+                    .inner
+                    .base
+                    .as_ref()
+                    .is_some_and(|b| b.origin() == abs.origin());
+                if self.inner.base.is_some()
+                    && !same_origin
+                    && !host_allowed(&self.inner.allowed_hosts, host)
+                {
+                    return Err(refuse(format!("`{host}` is not in allowed_hosts")));
+                }
+                if self.inner.base.is_none()
+                    && !self.inner.allowed_hosts.is_empty()
+                    && !host_allowed(&self.inner.allowed_hosts, host)
+                {
+                    return Err(refuse(format!("`{host}` is not in allowed_hosts")));
+                }
+                abs
+            }
+            (Some(base), Err(_)) => {
+                let rel = path_or_url.trim_start_matches('/');
+                if path_or_url.starts_with("//") || path_or_url.contains('\\') {
+                    return Err(refuse("the path would leave the base URL".into()));
+                }
+                let joined = base.join(rel).map_err(|e| refuse(e.to_string()))?;
+                if joined.origin() != base.origin() || !joined.path().starts_with(base.path()) {
+                    return Err(refuse("the path would leave the base URL".into()));
+                }
+                joined
+            }
+            (None, Err(e)) => return Err(refuse(format!("not an absolute URL ({e})"))),
+        };
+        check_url(&url, &self.inner.policy, self.inner.allow_http).map_err(refuse)?;
+        Ok(url)
+    }
+
+    /// A request; `path_or_url` is relative to the base URL.
+    pub fn request(&self, method: Method, path_or_url: &str) -> Request {
+        Request {
+            client: self.clone(),
+            method,
+            url: self.url(path_or_url),
+            headers: Vec::new(),
+            query: Vec::new(),
+            body: None,
+        }
+    }
+
+    /// `GET`
+    pub fn get(&self, path: &str) -> Request {
+        self.request(Method::GET, path)
+    }
+    /// `POST`
+    pub fn post(&self, path: &str) -> Request {
+        self.request(Method::POST, path)
+    }
+    /// `PUT`
+    pub fn put(&self, path: &str) -> Request {
+        self.request(Method::PUT, path)
+    }
+    /// `PATCH`
+    pub fn patch(&self, path: &str) -> Request {
+        self.request(Method::PATCH, path)
+    }
+    /// `DELETE`
+    pub fn delete(&self, path: &str) -> Request {
+        self.request(Method::DELETE, path)
+    }
+
+    /// `GET` and decode JSON.
+    pub async fn get_json<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
+        self.get(path).send_json().await
+    }
+
+    /// `GET` and decode JSON; `None` for `404`.
+    pub async fn get_json_opt<T: DeserializeOwned>(&self, path: &str) -> Result<Option<T>> {
+        let res = self.get(path).send_raw().await?;
+        if res.status == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        res.ok()?.json().map(Some)
+    }
+}
+
+impl Component for RestClient {
+    fn build(c: &Container) -> BoxFuture<'_, Result<Self>> {
+        Box::pin(async move {
+            c.try_get::<RestClients>()
+                .map(|r| r.default.clone())
+                .ok_or_else(|| {
+                    Error::Injection(
+                        "`RestClient` is provided by the rest-client extension (feature `rest-client`)"
+                            .into(),
+                    )
+                })
+        })
+    }
+}
+
+/// Percent-encodes a value for use as one path segment:
+/// `format!("/users/{}", encode_segment(id))`.
+pub fn encode_segment(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// A request being built.
+pub struct Request {
+    client: RestClient,
+    method: Method,
+    url: Result<Url>,
+    headers: Vec<(String, String)>,
+    query: Vec<(String, String)>,
+    body: Option<Result<Vec<u8>>>,
+}
+
+impl Request {
+    /// Adds a header.
+    pub fn header(mut self, name: &str, value: impl Into<String>) -> Self {
+        self.headers.push((name.to_string(), value.into()));
+        self
+    }
+
+    /// `Authorization: Bearer …`
+    pub fn bearer_auth(self, token: &str) -> Self {
+        self.header("authorization", format!("Bearer {token}"))
+    }
+
+    /// Adds a query parameter (encoded).
+    pub fn query(mut self, key: &str, value: impl ToString) -> Self {
+        self.query.push((key.to_string(), value.to_string()));
+        self
+    }
+
+    /// A JSON body.
+    pub fn json<B: serde::Serialize + ?Sized>(mut self, body: &B) -> Self {
+        self.body = Some(serde_json::to_vec(body).map_err(Error::internal));
+        self.headers
+            .push(("content-type".into(), "application/json".into()));
+        self
+    }
+
+    /// Sends the request; any status is returned (see [`Response::ok`]).
+    pub async fn send_raw(self) -> Result<Response> {
+        let inner = &self.client.inner;
+        let mut url = self.url?;
+        if !self.query.is_empty() {
+            url.query_pairs_mut().extend_pairs(self.query.iter());
+        }
+        let mut req = inner.http.request(self.method.clone(), url.clone());
+        for (k, v) in &self.headers {
+            req = req.header(k.as_str(), v.as_str());
+        }
+        if let Some(body) = self.body {
+            req = req.body(body?);
+        }
+        let started = Instant::now();
+        let target = format!(
+            "{} {}{}",
+            self.method,
+            url.host_str().unwrap_or(""),
+            url.path()
+        );
+        let mut res = req
+            .send()
+            .await
+            .map_err(|e| transport_error(&inner.name, &target, &e))?;
+        let status = res.status();
+        let mut body = Vec::new();
+        while let Some(chunk) = res
+            .chunk()
+            .await
+            .map_err(|e| transport_error(&inner.name, &target, &e))?
+        {
+            if body.len() + chunk.len() > inner.max_response_bytes {
+                tracing::warn!(client = %inner.name, target = %target, limit = inner.max_response_bytes, "response too large");
+                return Err(Error::internal(std::io::Error::other(format!(
+                    "REST client `{}`: response of {target} exceeds {} bytes",
+                    inner.name, inner.max_response_bytes
+                ))));
+            }
+            body.extend_from_slice(&chunk);
+        }
+        tracing::debug!(client = %inner.name, target = %target, status = status.as_u16(), elapsed_ms = started.elapsed().as_millis() as u64, "rest call");
+        Ok(Response {
+            client: inner.name.clone(),
+            target,
+            status,
+            body,
+        })
+    }
+
+    /// Sends the request and fails on non-2xx answers.
+    pub async fn send(self) -> Result<Response> {
+        self.send_raw().await?.ok()
+    }
+
+    /// Sends the request and decodes a JSON answer.
+    pub async fn send_json<T: DeserializeOwned>(self) -> Result<T> {
+        self.send().await?.json()
+    }
+}
+
+fn transport_error(client: &str, target: &str, e: &reqwest::Error) -> Error {
+    // The source chain carries the SSRF refusal reason.
+    let mut detail = e.to_string();
+    let mut src = std::error::Error::source(e);
+    while let Some(s) = src {
+        detail = format!("{detail}: {s}");
+        src = s.source();
+    }
+    if detail.contains("not reachable")
+        || detail.contains("resolves to a")
+        || detail.contains("redirect")
+    {
+        tracing::warn!(client, target, error = %detail, "request refused");
+        return Error::bad_request("the request target is not allowed");
+    }
+    tracing::warn!(client, target, error = %detail, timeout = e.is_timeout(), "rest call failed");
+    Error::unavailable(format!("REST client `{client}`: {target} failed"))
+}
+
+/// A complete response (the body is already read and size-limited).
+#[derive(Debug)]
+pub struct Response {
+    client: String,
+    target: String,
+    /// The status code.
+    pub status: StatusCode,
+    /// The body.
+    pub body: Vec<u8>,
+}
+
+impl Response {
+    /// `Ok(self)` for 2xx; otherwise the matching error (`503` for 429/5xx,
+    /// `500` for other answers). The upstream body is logged at debug level
+    /// only, never returned.
+    pub fn ok(self) -> Result<Self> {
+        if self.status.is_success() {
+            return Ok(self);
+        }
+        let msg = format!(
+            "REST client `{}`: {} answered {}",
+            self.client, self.target, self.status
+        );
+        tracing::warn!(client = %self.client, target = %self.target, status = self.status.as_u16(), "unexpected answer");
+        tracing::debug!(client = %self.client, body = %String::from_utf8_lossy(&self.body[..self.body.len().min(2048)]), "unexpected answer body");
+        if self.status.is_server_error() || self.status == StatusCode::TOO_MANY_REQUESTS {
+            Err(Error::unavailable(msg))
+        } else {
+            Err(Error::internal(std::io::Error::other(msg)))
+        }
+    }
+
+    /// Decodes the body as JSON.
+    pub fn json<T: DeserializeOwned>(&self) -> Result<T> {
+        serde_json::from_slice(&self.body).map_err(|e| {
+            Error::internal(std::io::Error::other(format!(
+                "REST client `{}`: {} returned JSON that does not fit: {e}",
+                self.client, self.target
+            )))
+        })
+    }
+
+    /// The body as text.
+    pub fn text(&self) -> String {
+        String::from_utf8_lossy(&self.body).into_owned()
+    }
+}
+
+/// All configured clients: the default one and `[rest_clients.<name>]`.
+#[derive(Clone)]
+pub struct RestClients {
+    default: RestClient,
+    named: BTreeMap<String, RestClient>,
+}
+
+impl RestClients {
+    /// A named client.
+    pub fn client(&self, name: &str) -> Result<RestClient> {
+        self.named.get(name).cloned().ok_or_else(|| {
+            Error::config(format!(
+                "no REST client `{name}`: add [rest_clients.{name}] with base_url to phurax.toml"
+            ))
+        })
+    }
+
+    /// The names of the configured clients.
+    pub fn names(&self) -> Vec<String> {
+        self.named.keys().cloned().collect()
+    }
+
+    /// The default client (absolute URLs only).
+    pub fn default_client(&self) -> &RestClient {
+        &self.default
+    }
+}
+
+impl Component for RestClients {
+    fn build(c: &Container) -> BoxFuture<'_, Result<Self>> {
+        Box::pin(async move {
+            c.try_get::<RestClients>()
+                .map(|r| (*r).clone())
+                .ok_or_else(|| {
+                    Error::Injection(
+                    "`RestClients` is provided by the rest-client extension (feature `rest-client`)"
+                        .into(),
+                )
+                })
+        })
+    }
+}
+
+/// Builds the clients from configuration at startup.
+#[derive(Default)]
+pub struct RestClientExtension;
+
+/// Reads `[rest_client]` and `[rest_clients.*]`.
+pub fn clients_from_config(config: &Config) -> Result<RestClients> {
+    let defaults: ClientConfig = config.get_section("rest_client")?;
+    if defaults.base_url.is_some() {
+        return Err(Error::config(
+            "[rest_client] holds defaults; put base_url under [rest_clients.<name>]",
+        ));
+    }
+    let named: BTreeMap<String, ClientConfig> = config.get_section("rest_clients")?;
+    let profile = config.profile();
+    let mut clients = BTreeMap::new();
+    for (name, cfg) in named {
+        let cfg = cfg.merged(&defaults);
+        if cfg.base_url.is_none() {
+            return Err(Error::config(format!(
+                "REST client `{name}`: base_url is missing in [rest_clients.{name}]"
+            )));
+        }
+        clients.insert(name.clone(), RestClient::new(&name, &cfg, profile)?);
+    }
+    Ok(RestClients {
+        default: RestClient::new("default", &defaults, profile)?,
+        named: clients,
+    })
+}
+
+#[async_trait]
+impl Extension for RestClientExtension {
+    fn name(&self) -> &'static str {
+        "rest-client"
+    }
+
+    async fn register(&self, container: &Arc<Container>) -> Result<()> {
+        let clients = clients_from_config(container.config())?;
+        container.insert(clients.default.clone());
+        container.insert(clients);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn client(base: Option<&str>, profile: Profile) -> RestClient {
+        let cfg = ClientConfig {
+            base_url: base.map(String::from),
+            allowed_hosts: Some(vec!["*.partner.example".into()]),
+            ..Default::default()
+        };
+        RestClient::new("t", &cfg, profile).unwrap()
+    }
+
+    #[test]
+    fn urls_stay_inside_the_base() {
+        let c = client(Some("https://api.example.com/v1"), Profile::Prod);
+        assert_eq!(
+            c.url("/users/1").unwrap().as_str(),
+            "https://api.example.com/v1/users/1"
+        );
+        assert_eq!(
+            c.url("users?x=1").unwrap().as_str(),
+            "https://api.example.com/v1/users?x=1"
+        );
+        for bad in [
+            "//evil.example/x",
+            "\\\\evil.example",
+            "../admin",
+            "/../../admin",
+            "https://evil.example/",
+            "http://api.example.com/v1/x",
+        ] {
+            assert!(c.url(bad).is_err(), "{bad}");
+        }
+        assert!(c.url("https://api.example.com/v1/x").is_ok());
+        assert!(c.url("https://a.partner.example/x").is_ok());
+        assert!(c.url("https://partner.example/x").is_err());
+    }
+
+    #[test]
+    fn literal_addresses_are_checked() {
+        let c = client(None, Profile::Test);
+        for bad in [
+            "http://127.0.0.1/",
+            "http://2130706433/",
+            "http://0x7f.1/",
+            "http://[::1]/",
+            "http://[::ffff:127.0.0.1]/",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://[fd00::1]/",
+            "http://0/",
+            "file:///etc/passwd",
+            "gopher://x.example/",
+            "https://user:pw@api.example.com/",
+            "/relative",
+        ] {
+            assert!(c.url(bad).is_err(), "{bad}");
+        }
+        assert!(c.url("https://x.partner.example/x").is_ok());
+        // With allowed_hosts, other hosts are refused even when public.
+        assert!(c.url("https://api.example.com/x").is_err());
+        let open = RestClient::new("o", &ClientConfig::default(), Profile::Prod).unwrap();
+        assert!(open.url("https://api.example.com/x").is_ok());
+        assert!(open.url("http://api.example.com/").is_err());
+    }
+
+    #[test]
+    fn segments_are_encoded() {
+        assert_eq!(encode_segment("a b/../c?d"), "a%20b%2F..%2Fc%3Fd");
+        assert_eq!(encode_segment("ok-1_2.3~"), "ok-1_2.3~");
+    }
+
+    #[test]
+    fn hosts() {
+        let p = vec!["api.example.com".to_string(), "*.example.org".to_string()];
+        assert!(host_allowed(&p, "API.example.com"));
+        assert!(host_allowed(&p, "a.b.example.org"));
+        assert!(!host_allowed(&p, "example.org"));
+        assert!(!host_allowed(&p, "evilexample.org"));
+    }
+}
