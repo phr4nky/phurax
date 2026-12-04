@@ -149,3 +149,6 @@ All notable changes to this project are documented here. The format follows
 - REST client tracing: a `rest.client` span per call (method, host, status; no path or query);
   with `otel` the W3C `traceparent` is sent along, per client switchable with
   `propagate_trace = false`.
+- `#[cached(store = "redis")]`: a cache shared by all instances, with hashed keys, per-tenant
+  entries, stale values replaced after type changes and no outage when Redis is down.
+  `cache::invalidate` and `cache::invalidate_all` are now `async`.

@@ -49,7 +49,7 @@ async fn cached_methods() {
 
     let first = c.count().await.unwrap();
     assert_eq!(c.count().await.unwrap(), first);
-    assert!(phurax::cache::invalidate("catalog.count"));
+    assert!(phurax::cache::invalidate("catalog.count").await);
     assert_ne!(c.count().await.unwrap(), first);
 
     let stats = phurax::cache::stats();

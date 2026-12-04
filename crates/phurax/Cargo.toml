@@ -24,7 +24,7 @@ oidc = ["security", "dep:phurax-security"]
 ## PostgreSQL via SQLx, #[derive(Entity)] and Repository<T>.
 postgres = ["dep:phurax-sqlx", "phurax-core/sqlx"]
 ## Redis client.
-redis = ["dep:phurax-redis", "phurax-core/redis"]
+redis = ["dep:phurax-redis", "phurax-core/redis", "dep:sha2"]
 ## REST client with SSRF protection: RestClient, #[rest_client("name")].
 rest-client = ["dep:phurax-client"]
 ## AI security: MCP server for #[tools] with access rules, prompt-injection guards.
@@ -67,6 +67,7 @@ serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+sha2 = { version = "0.11", optional = true }
 
 [dev-dependencies]
 schemars.workspace = true
@@ -101,6 +102,10 @@ required-features = ["otel"]
 [[test]]
 name = "tenancy"
 required-features = ["postgres", "devservices", "testing", "security"]
+
+[[test]]
+name = "cached_redis"
+required-features = ["redis", "devservices"]
 
 [[test]]
 name = "cluster_jobs"

@@ -1,5 +1,5 @@
-//! `#[cached(ttl = "5m", max = 10_000, name = "…")]` on an async function
-//! returning `Result<T>`: every parameter is part of the key.
+//! `#[cached(ttl = "5m", max = 10_000, name = "…", store = "redis")]` on an
+//! async function returning `Result<T>`: every parameter is part of the key.
 
 use proc_macro2::TokenStream;
 use quote::quote;
@@ -13,6 +13,8 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
     let mut ttl_ms = 60_000u64;
     let mut max = 10_000usize;
     let mut name: Option<LitStr> = None;
+    let mut redis = false;
+    let mut max_given: Option<proc_macro2::Span> = None;
     let parser = syn::meta::parser(|meta| {
         if meta.path.is_ident("ttl") {
             let lit: LitStr = meta.value()?.parse()?;
@@ -26,6 +28,7 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
                 }
             };
         } else if meta.path.is_ident("max") {
+            max_given = Some(meta.path.span());
             let e: Expr = meta.value()?.parse()?;
             max = match &e {
                 Expr::Lit(l) => match &l.lit {
@@ -39,14 +42,32 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
             }
         } else if meta.path.is_ident("name") {
             name = Some(meta.value()?.parse()?);
+        } else if meta.path.is_ident("store") {
+            let lit: LitStr = meta.value()?.parse()?;
+            redis = match lit.value().as_str() {
+                "memory" => false,
+                "redis" => true,
+                _ => {
+                    return Err(syn::Error::new(
+                        lit.span(),
+                        "unknown store; supported: \"memory\" (default), \"redis\"",
+                    ));
+                }
+            };
         } else {
             return Err(meta.error(
-                "unknown #[cached] option; supported: ttl = \"5m\", max = 10_000, name = \"…\"",
+                "unknown #[cached] option; supported: ttl = \"5m\", max = 10_000, name = \"…\", store = \"redis\"",
             ));
         }
         Ok(())
     });
     syn::parse::Parser::parse2(parser, attr)?;
+    if redis && let Some(span) = max_given {
+        return Err(syn::Error::new(
+            span,
+            "`max` applies to memory caches; Redis evicts by its own `maxmemory` policy",
+        ));
+    }
 
     let mut f: ItemFn = syn::parse2(item)?;
     let sig = &f.sig;
@@ -144,9 +165,19 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
         None => quote!(::core::concat!(::core::module_path!(), "::", #fn_name)),
     };
     let block = &f.block;
+    let (cache_ty, cache_new) = if redis {
+        (
+            quote!(::phurax::cache::RedisCache<(#(#key_tys,)*), #value_ty>),
+            quote!(::phurax::cache::RedisCache::new(#name, ::std::time::Duration::from_millis(#ttl_ms))),
+        )
+    } else {
+        (
+            quote!(::phurax::cache::Cache<(#(#key_tys,)*), #value_ty>),
+            quote!(::phurax::cache::Cache::new(#name, ::std::time::Duration::from_millis(#ttl_ms), #max)),
+        )
+    };
     f.block = syn::parse_quote!({
-        static __PHURAX_CACHE: ::phurax::cache::Cache<(#(#key_tys,)*), #value_ty> =
-            ::phurax::cache::Cache::new(#name, ::std::time::Duration::from_millis(#ttl_ms), #max);
+        static __PHURAX_CACHE: #cache_ty = #cache_new;
         let __key = (#(#key_exprs,)*);
         __PHURAX_CACHE.get_or_try_insert(__key, async move #block).await
     });

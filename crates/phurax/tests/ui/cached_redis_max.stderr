@@ -1,0 +1,11 @@
+error: `max` applies to memory caches; Redis evicts by its own `maxmemory` policy
+ --> tests/ui/cached_redis_max.rs:8:26
+  |
+8 |     #[cached(ttl = "5m", max = 100, store = "redis")]
+  |                          ^^^
+
+error: unknown store; supported: "memory" (default), "redis"
+  --> tests/ui/cached_redis_max.rs:13:34
+   |
+13 |     #[cached(ttl = "5m", store = "disk")]
+   |                                  ^^^^^^

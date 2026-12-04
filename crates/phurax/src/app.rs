@@ -150,6 +150,8 @@ impl PhuraxBuilder {
         for ext in &self.extensions {
             ext.register(&container).await?;
         }
+        #[cfg(feature = "redis")]
+        crate::cache::connect(&container)?;
         container.init_all().await?;
 
         let mut router = phurax_web::controllers_router(&container).await?;
