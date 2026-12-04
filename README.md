@@ -544,17 +544,20 @@ arm64, signed with Sigstore (keyless) and with SBOM and SLSA provenance attestat
 
 Done: permissions and policies, SLSA build provenance, signed container images, messaging (NATS
 with JetStream, Kafka, TLS/SASL), MCP server with tools, resources, prompts and SSE progress,
-prompt-injection guards, the full Dev UI.
+prompt-injection guards, the full Dev UI, HTTP hardening by default, validation (REST and MCP),
+scheduler, fault tolerance (`#[retry]`, `#[timeout]`, `#[circuit_breaker]`), REST client with
+SSRF protection, OpenTelemetry tracing (HTTP and messaging).
 
 Next:
 
-- HTTP hardening by default: security headers, CORS (deny by default), body size and request
-  time limits, per-client rate limits
-- Validation of request bodies with field errors that never echo values
-- Scheduler: `#[scheduled(every = "…")]` / cron jobs, visible in the Dev UI and `cargo phurax routes`
-- Fault tolerance: `#[retry]`, `#[timeout]`, circuit breaker
-- REST client with SSRF protection (host allow-list, no redirects to private addresses)
-- OpenTelemetry tracing (OTLP export, trace context in messages)
+- Trace context and `#[retry]`-friendly errors in the REST client out of the box
+- Cluster-wide scheduled jobs (one instance runs a job, via a Postgres advisory lock)
+- `#[cached]` with in-memory and Redis backends, keyed per tenant
+- WebSockets and server-sent events with the same access rules as endpoints
+- Kubernetes manifests from the application (`cargo phurax kube`): probes, security context,
+  resource limits
+- Transactional outbox: publish messages in the same database transaction as the data
+- OpenTelemetry metrics next to Prometheus
 
 ## License
 
