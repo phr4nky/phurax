@@ -94,6 +94,9 @@ All notable changes to this project are documented here. The format follows
   (deny-by-default, enforced at compile time), `#[audited]`, `#[derive(Entity)]`, `#[phurax::test]`.
 - Extensions: observability (logs, health, Prometheus metrics), PostgreSQL (`Repository<T>`,
   migrations), Redis, OIDC/JWT, OpenAPI 3.1 + Swagger UI, Dev Services (Postgres, Redis, Keycloak).
+- Fault tolerance: `#[retry]` (exponential backoff with jitter, server errors only),
+  `#[timeout]` (per attempt, `503`) and `#[circuit_breaker]` (fails fast with `503`, half-open
+  trial) on any `async fn … -> Result<T>`, in a fixed order; `Error::unavailable` (503).
 - HTTP hardening for every application: security headers (CSP, HSTS in prod, nosniff, frame and
   referrer policies, COOP/CORP), `no-store` for authenticated responses, CORS only for listed
   origins (`"*"` with credentials refused), body size limit (413) and request timeout (503) as
@@ -104,5 +107,14 @@ All notable changes to this project are documented here. The format follows
   `current_trace_headers` / `continue_trace` to propagate context; flush on shutdown. Request
   spans (with or without `otel`) no longer record the URI, so query strings never reach logs.
 - Security Dev UI at `/q/dev/security`, audit events on `phurax::audit`.
+- Scheduler (built in): `#[scheduled]` impl blocks with `#[every("30s")]` and `#[cron("0 3 * * *")]`
+  methods (UTC, 5 or 6 fields), no overlapping runs, failures and panics logged and counted,
+  per-job switches and schedule overrides under `[scheduler.jobs.<name>]`, injectable `Scheduler`
+  with job status and `trigger`, Dev UI page `/q/dev/jobs`, jobs in `cargo phurax routes`.
 - CLI `cargo phurax`: `new`, `add`, `list`, `dev`, `routes`, `sbom`, `audit`.
 - Examples `hello` and `users`.
+- REST client (feature `rest-client`): named clients from `[rest_clients.<name>]` injected via
+  `#[rest_client("name")]`, default `RestClient`; SSRF protection in the resolver (loopback,
+  private, link-local/metadata, CGNAT, multicast, reserved, embedded IPv4), on IP literals and on
+  every redirect; paths cannot leave the base URL; no environment proxies; response size limit
+  and timeouts; upstream failures mapped to `503`/`500` without leaking upstream bodies.
