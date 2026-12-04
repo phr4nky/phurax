@@ -361,10 +361,15 @@ async fn admins_can_create_users() {
 
 ## Roadmap
 
-- Build provenance (SLSA) for released binaries
-- Messaging extension (Kafka/NATS) with Dev Services
-- AI security extensions: MCP server support, prompt-injection guards, tool-call authorization
-- Full Dev UI (configuration, components, Dev Services)
+Done in the current cycle: permissions and policies, SLSA build provenance, messaging (NATS,
+Kafka), MCP server with tool-call authorization and prompt-injection guards, the full Dev UI.
+
+Next:
+
+- Kafka over TLS/SASL (librdkafka with SSL) and NATS JetStream for durable consumers
+- MCP resources, prompts and streaming responses (SSE)
+- Messaging and MCP tools in the Dev UI and in `cargo phurax routes`
+- Signed container images for the examples
 
 ## License
 
