@@ -59,6 +59,11 @@ pub use phurax_macros::Entity;
 #[cfg(feature = "postgres")]
 pub use phurax_sqlx as db;
 
+/// OpenTelemetry tracing (feature `otel`): trace context for outgoing calls
+/// and messages.
+#[cfg(feature = "otel")]
+pub use phurax_observability::otel;
+
 /// Redis client (feature `redis`).
 #[cfg(feature = "redis")]
 pub use phurax_redis::{Redis, redis};

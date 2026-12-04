@@ -16,6 +16,13 @@
 //! [metrics]
 //! enabled = true
 //! ```
+//!
+//! With the feature `otel`, spans are exported via OTLP (see [`otel`]).
+//! Request spans carry method, route template and status – never the URL
+//! with its query string, which may hold secrets.
+
+#[cfg(feature = "otel")]
+pub mod otel;
 
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
@@ -29,7 +36,47 @@ use axum::response::{IntoResponse, Response};
 use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
 use phurax_core::{Config, Container, Extension, HealthStatus, Profile, Result};
 use tower_http::trace::TraceLayer;
-use tracing_subscriber::EnvFilter;
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::util::SubscriberInitExt;
+use tracing_subscriber::{EnvFilter, Layer, Registry};
+
+type BoxedLayer = Box<dyn Layer<Registry> + Send + Sync>;
+
+/// The span of one HTTP request: method, route template, status. Continues
+/// the caller's W3C trace with the feature `otel`.
+fn request_span(req: &Request) -> tracing::Span {
+    let route = req
+        .extensions()
+        .get::<MatchedPath>()
+        .map(|p| p.as_str())
+        .unwrap_or("unmatched");
+    let method = method_label(req.method());
+    let span = tracing::info_span!(
+        "http.request",
+        otel.name = %format_args!("{method} {route}"),
+        otel.kind = "server",
+        http.request.method = %method,
+        http.route = %route,
+        http.response.status_code = tracing::field::Empty,
+        otel.status_code = tracing::field::Empty,
+    );
+    #[cfg(feature = "otel")]
+    otel::set_parent_from(&span, req.headers());
+    span
+}
+
+fn record_response(res: &Response, latency: std::time::Duration, span: &tracing::Span) {
+    let status = res.status();
+    span.record("http.response.status_code", status.as_u16());
+    if status.is_server_error() {
+        span.record("otel.status_code", "ERROR");
+    }
+    tracing::debug!(
+        status = status.as_u16(),
+        latency_ms = latency.as_millis() as u64,
+        "request finished"
+    );
+}
 
 /// The observability extension (enabled by default).
 #[derive(Default)]
@@ -52,18 +99,27 @@ pub fn init_logging(config: &Config) -> Result<()> {
         "pretty"
     };
     let format: String = config.get_or("log.format", default_format.to_string())?;
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| {
-        EnvFilter::new(format!(
-            "{level},phurax::audit=info,tower_http=info,sqlx=warn"
-        ))
-    });
-    let builder = tracing_subscriber::fmt().with_env_filter(filter);
-    // `try_init` fails if a subscriber already exists (e.g. in tests); that is fine.
-    let _ = if format == "json" {
-        builder.json().flatten_event(true).try_init()
-    } else {
-        builder.compact().try_init()
+    let filter = || {
+        EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+            EnvFilter::new(format!(
+                "{level},phurax::audit=info,tower_http=info,sqlx=warn"
+            ))
+        })
     };
+    let fmt = tracing_subscriber::fmt::layer();
+    let fmt: BoxedLayer = if format == "json" {
+        fmt.json().flatten_event(true).with_filter(filter()).boxed()
+    } else {
+        fmt.compact().with_filter(filter()).boxed()
+    };
+    #[allow(unused_mut)]
+    let mut layers = vec![fmt];
+    #[cfg(feature = "otel")]
+    if let Some(otel) = otel::layer::<Registry>(config)? {
+        layers.push(otel.with_filter(filter()).boxed());
+    }
+    // `try_init` fails if a subscriber already exists (e.g. in tests); that is fine.
+    let _ = tracing_subscriber::registry().with(layers).try_init();
     Ok(())
 }
 
@@ -112,7 +168,16 @@ impl Extension for ObservabilityExtension {
         if container.config().get_or("metrics.enabled", true)? && prometheus().is_some() {
             router = router.layer(axum::middleware::from_fn(track_metrics));
         }
-        Ok(router.layer(TraceLayer::new_for_http()))
+        Ok(router.layer(
+            TraceLayer::new_for_http()
+                .make_span_with(request_span as fn(&Request) -> tracing::Span)
+                .on_response(record_response as fn(&Response, std::time::Duration, &tracing::Span)),
+        ))
+    }
+
+    async fn on_stop(&self) {
+        #[cfg(feature = "otel")]
+        otel::flush();
     }
 }
 

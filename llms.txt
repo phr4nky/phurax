@@ -5,6 +5,7 @@
 Key facts for code generation:
 
 - Depend only on `phurax` (plus `serde`; `schemars` for OpenAPI schemas). `use phurax::prelude::*;`
+- Tracing (feature `otel`): `[otel] endpoint = "http://collector:4318"`, `service_name`, `sample_ratio`; `phurax::otel::current_trace_headers()` for outgoing calls, `phurax::otel::continue_trace(headers)` for incoming messages. Use `tracing::info_span!`/`#[tracing::instrument]` for own spans.
 - Entry point: `#[application] async fn main() { Phurax::run().await; }`
 - Services: `#[service] struct S { #[inject] dep: Other }` – `dep` becomes `Arc<Other>`; non-injected fields use `Default`.
 - Config: `#[config("section")] struct C { field: T }` reads `[section]` of `phurax.toml`; env `PHURAX_SECTION__FIELD` overrides.

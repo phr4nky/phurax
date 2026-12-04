@@ -99,6 +99,10 @@ All notable changes to this project are documented here. The format follows
   origins (`"*"` with credentials refused), body size limit (413) and request timeout (503) as
   problem responses, optional per-client rate limit with trusted proxies (`[http]`). Swagger UI
   under its own CSP without inline scripts.
+- OpenTelemetry tracing (feature `otel`): OTLP/HTTP export with batching, parent-based sampling,
+  `service.name`; request spans named after the route, continuing W3C `traceparent`; helpers
+  `current_trace_headers` / `continue_trace` to propagate context; flush on shutdown. Request
+  spans (with or without `otel`) no longer record the URI, so query strings never reach logs.
 - Security Dev UI at `/q/dev/security`, audit events on `phurax::audit`.
 - CLI `cargo phurax`: `new`, `add`, `list`, `dev`, `routes`, `sbom`, `audit`.
 - Examples `hello` and `users`.

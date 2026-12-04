@@ -8,12 +8,21 @@ license.workspace = true
 repository.workspace = true
 authors.workspace = true
 
+[features]
+## OpenTelemetry tracing with OTLP export.
+otel = ["dep:opentelemetry", "dep:opentelemetry_sdk", "dep:opentelemetry-otlp", "dep:tracing-opentelemetry"]
+
 [dependencies]
+opentelemetry = { workspace = true, optional = true }
+opentelemetry_sdk = { workspace = true, optional = true }
+opentelemetry-otlp = { workspace = true, optional = true }
+tracing-opentelemetry = { workspace = true, optional = true }
 phurax-core.workspace = true
 async-trait.workspace = true
 axum.workspace = true
 metrics.workspace = true
 metrics-exporter-prometheus.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 tower-http.workspace = true
 tracing.workspace = true
