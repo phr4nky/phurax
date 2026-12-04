@@ -614,11 +614,18 @@ fn render_jobs(d: &Json) -> (String, String) {
             None if j["running"] == true => "running".into(),
             None => "–".into(),
         };
-        let schedule = if j["enabled"] == false {
+        let mut schedule = if j["enabled"] == false {
             format!("{} <span class=muted>(off)</span>", text(&j["schedule"]))
         } else {
             text(&j["schedule"])
         };
+        if j["cluster"] == true {
+            let _ = write!(
+                schedule,
+                "<div class=muted>once per cluster; {} ticks ran elsewhere</div>",
+                j["ran_elsewhere"].as_u64().unwrap_or_default()
+            );
+        }
         let _ = write!(
             b,
             "<tr><td><code>{}</code><div class=muted>{}</div></td><td>{schedule}</td><td>{}</td><td>{}</td><td>{}</td><td>{outcome}</td><td>{}</td><td><code>{}</code></td></tr>",

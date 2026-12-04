@@ -85,6 +85,10 @@ name = "tenancy"
 required-features = ["postgres", "devservices", "testing", "security"]
 
 [[test]]
+name = "cluster_jobs"
+required-features = ["postgres", "devservices"]
+
+[[test]]
 name = "ui_postgres"
 required-features = ["postgres"]
 
