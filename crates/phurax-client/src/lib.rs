@@ -545,19 +545,44 @@ impl Request {
             url.host_str().unwrap_or(""),
             url.path()
         );
-        let mut res = req
-            .send()
-            .await
-            .map_err(|e| transport_error(&inner.name, &target, &e))?;
+        let server_address = match &inner.base {
+            // Named clients reach one host; the default client reaches any,
+            // which would make the label unbounded.
+            Some(base) => base.host_str().unwrap_or("other").to_string(),
+            None => "other".to_string(),
+        };
+        let record = |status: Option<u16>, error: &'static str| {
+            let labels = [
+                ("client", inner.name.clone()),
+                ("method", method_label(&self.method)),
+                ("server_address", server_address.clone()),
+                (
+                    "status",
+                    status.map_or_else(|| "none".to_string(), |s| s.to_string()),
+                ),
+                ("error_type", error.to_string()),
+            ];
+            metrics::histogram!("http_client_request_duration_seconds", &labels)
+                .record(started.elapsed().as_secs_f64());
+        };
+        let mut res = req.send().await.map_err(|e| {
+            record(None, error_type(&e));
+            transport_error(&inner.name, &target, &e)
+        })?;
         let status = res.status();
         span.record("http.response.status_code", status.as_u16());
         let mut body = Vec::new();
-        while let Some(chunk) = res
-            .chunk()
-            .await
-            .map_err(|e| transport_error(&inner.name, &target, &e))?
-        {
+        loop {
+            let chunk = match res.chunk().await {
+                Ok(Some(chunk)) => chunk,
+                Ok(None) => break,
+                Err(e) => {
+                    record(Some(status.as_u16()), error_type(&e));
+                    return Err(transport_error(&inner.name, &target, &e));
+                }
+            };
             if body.len() + chunk.len() > inner.max_response_bytes {
+                record(Some(status.as_u16()), "response_too_large");
                 tracing::warn!(client = %inner.name, target = %target, limit = inner.max_response_bytes, "response too large");
                 return Err(Error::internal(std::io::Error::other(format!(
                     "REST client `{}`: response of {target} exceeds {} bytes",
@@ -566,6 +591,7 @@ impl Request {
             }
             body.extend_from_slice(&chunk);
         }
+        record(Some(status.as_u16()), "none");
         tracing::debug!(client = %inner.name, target = %target, status = status.as_u16(), elapsed_ms = started.elapsed().as_millis() as u64, "rest call");
         Ok(Response {
             client: inner.name.clone(),
@@ -583,6 +609,46 @@ impl Request {
     /// Sends the request and decodes a JSON answer.
     pub async fn send_json<T: DeserializeOwned>(self) -> Result<T> {
         self.send().await?.json()
+    }
+}
+
+/// A bounded label for the method (custom methods are `other`).
+fn method_label(method: &reqwest::Method) -> String {
+    use reqwest::Method;
+    match *method {
+        Method::GET
+        | Method::HEAD
+        | Method::POST
+        | Method::PUT
+        | Method::PATCH
+        | Method::DELETE
+        | Method::OPTIONS => method.as_str().to_string(),
+        _ => "other".to_string(),
+    }
+}
+
+/// The `error_type` label of a failed call.
+fn error_type(e: &reqwest::Error) -> &'static str {
+    // The same test as `transport_error`: the source chain carries the SSRF
+    // refusal reason.
+    let mut detail = e.to_string();
+    let mut src = std::error::Error::source(e);
+    while let Some(s) = src {
+        detail = format!("{detail}: {s}");
+        src = s.source();
+    }
+    if detail.contains("not reachable")
+        || detail.contains("resolves to a")
+        || detail.contains("redirect")
+    {
+        return "refused";
+    }
+    if e.is_timeout() {
+        "timeout"
+    } else if e.is_connect() {
+        "connect"
+    } else {
+        "transport"
     }
 }
 

@@ -7,11 +7,25 @@
 //! endpoint = "http://otel-collector:4318"
 //! metrics = true                 # default: on when export is on
 //! metrics_interval_secs = 60
+//! metric_names = "semantic"      # or "prometheus"
 //! ```
 //!
-//! Names and labels are kept as they are (`http_server_requests_total` with
-//! `method`, `route`, `status`). Counters, gauges and histograms are
-//! supported; `absolute` counter values are not forwarded to OpenTelemetry.
+//! Phurax's HTTP metrics go to OpenTelemetry under the semantic-convention
+//! names, so dashboards and alerts built for any OpenTelemetry service work:
+//!
+//! | Prometheus (`/q/metrics`)              | OpenTelemetry                                     |
+//! |----------------------------------------|---------------------------------------------------|
+//! | `http_server_request_duration_seconds` | `http.server.request.duration` (s)                |
+//! | `http_server_requests_total`           | – (the count of `http.server.request.duration`)   |
+//! | `http_client_request_duration_seconds` | `http.client.request.duration` (s)                |
+//!
+//! Their labels become `http.request.method`, `http.route`,
+//! `http.response.status_code`, `server.address` and `error.type`; the
+//! histograms use the convention's bucket boundaries. All other metrics
+//! (yours included) keep their names, and labels become attributes. With
+//! `metric_names = "prometheus"` nothing is renamed. Counters, gauges and
+//! histograms are supported; `absolute` counter values are not forwarded to
+//! OpenTelemetry.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -32,6 +46,129 @@ use phurax_core::{Config, Error, Result};
 use crate::otel::OtelConfig;
 
 static PROVIDER: Mutex<Option<SdkMeterProvider>> = Mutex::new(None);
+
+/// Names for metrics sent to OpenTelemetry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Names {
+    /// Semantic-convention names for Phurax's HTTP metrics.
+    Semantic,
+    /// As recorded.
+    Prometheus,
+}
+
+/// `otel.metric_names`.
+pub(crate) fn names(config: &Config) -> Result<Names> {
+    let cfg: OtelConfig = config.get_section("otel")?;
+    match cfg.metric_names.as_deref() {
+        None | Some("semantic") => Ok(Names::Semantic),
+        Some("prometheus") => Ok(Names::Prometheus),
+        Some(other) => Err(Error::config(format!(
+            "otel.metric_names: `{other}` is neither \"semantic\" nor \"prometheus\""
+        ))),
+    }
+}
+
+/// Bucket boundaries of the HTTP duration histograms (semantic conventions).
+const HTTP_DURATION_BUCKETS: &[f64] = &[
+    0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.25, 0.5, 0.75, 1.0, 2.5, 5.0, 7.5, 10.0,
+];
+
+/// A Prometheus metric under its semantic-convention name.
+struct Convention {
+    name: &'static str,
+    unit: &'static str,
+    description: &'static str,
+    attributes: fn(&Key) -> Vec<KeyValue>,
+}
+
+/// How a metric goes to OpenTelemetry.
+enum Target {
+    /// Name and labels as recorded.
+    AsRecorded,
+    /// Covered by another metric (not sent).
+    Skip,
+    /// Renamed.
+    Convention(&'static Convention),
+}
+
+static HTTP_SERVER_DURATION: Convention = Convention {
+    name: "http.server.request.duration",
+    unit: "s",
+    description: "Duration of HTTP server requests.",
+    attributes: server_attributes,
+};
+
+static HTTP_CLIENT_DURATION: Convention = Convention {
+    name: "http.client.request.duration",
+    unit: "s",
+    description: "Duration of HTTP client requests.",
+    attributes: client_attributes,
+};
+
+fn target(names: Names, name: &str) -> Target {
+    if names == Names::Prometheus {
+        return Target::AsRecorded;
+    }
+    match name {
+        "http_server_request_duration_seconds" => Target::Convention(&HTTP_SERVER_DURATION),
+        "http_client_request_duration_seconds" => Target::Convention(&HTTP_CLIENT_DURATION),
+        "http_server_requests_total" => Target::Skip,
+        _ => Target::AsRecorded,
+    }
+}
+
+fn status_attributes(status: &str, errors_from: u16, out: &mut Vec<KeyValue>) {
+    if let Ok(code) = status.parse::<u16>() {
+        out.push(KeyValue::new("http.response.status_code", i64::from(code)));
+        if code >= errors_from {
+            out.push(KeyValue::new("error.type", status.to_string()));
+        }
+    }
+}
+
+/// `method`, `route`, `status` of `http_server_*`.
+fn server_attributes(key: &Key) -> Vec<KeyValue> {
+    let mut out = Vec::new();
+    for l in key.labels() {
+        match l.key() {
+            "method" => out.push(KeyValue::new("http.request.method", l.value().to_string())),
+            "route" if l.value() != "unmatched" => {
+                out.push(KeyValue::new("http.route", l.value().to_string()));
+            }
+            "route" => {}
+            // Server errors are 5xx only: a 4xx is the client's mistake.
+            "status" => status_attributes(l.value(), 500, &mut out),
+            other => out.push(KeyValue::new(other.to_string(), l.value().to_string())),
+        }
+    }
+    out
+}
+
+/// `client`, `method`, `server_address`, `status`, `error_type` of
+/// `http_client_*`.
+fn client_attributes(key: &Key) -> Vec<KeyValue> {
+    let mut out = Vec::new();
+    for l in key.labels() {
+        match l.key() {
+            "client" => out.push(KeyValue::new(
+                "phurax.rest_client.name",
+                l.value().to_string(),
+            )),
+            "method" => out.push(KeyValue::new("http.request.method", l.value().to_string())),
+            "server_address" if l.value() != "other" => {
+                out.push(KeyValue::new("server.address", l.value().to_string()));
+            }
+            "server_address" => {}
+            "status" => status_attributes(l.value(), 400, &mut out),
+            "error_type" if l.value() != "none" => {
+                out.push(KeyValue::new("error.type", l.value().to_string()));
+            }
+            "error_type" => {}
+            other => out.push(KeyValue::new(other.to_string(), l.value().to_string())),
+        }
+    }
+    out
+}
 
 /// The meter provider when metric export is configured.
 pub(crate) fn provider(config: &Config) -> Result<Option<SdkMeterProvider>> {
@@ -88,6 +225,7 @@ pub(crate) fn flush() {
 pub(crate) struct Fanout {
     prometheus: PrometheusRecorder,
     meter: Meter,
+    names: Names,
     counters: Mutex<HashMap<String, opentelemetry::metrics::Counter<u64>>>,
     gauges: Mutex<HashMap<String, opentelemetry::metrics::Gauge<f64>>>,
     /// Current value per gauge and label set: `gauge!` registers a new
@@ -98,10 +236,15 @@ pub(crate) struct Fanout {
 }
 
 impl Fanout {
-    pub(crate) fn new(prometheus: PrometheusRecorder, provider: &SdkMeterProvider) -> Self {
+    pub(crate) fn new(
+        prometheus: PrometheusRecorder,
+        provider: &SdkMeterProvider,
+        names: Names,
+    ) -> Self {
         Self {
             prometheus,
             meter: provider.meter("phurax"),
+            names,
             counters: Mutex::default(),
             gauges: Mutex::default(),
             gauge_values: Mutex::default(),
@@ -120,6 +263,35 @@ impl Fanout {
             None => (String::new(), None),
         }
     }
+
+    /// The OpenTelemetry name, description, unit and attributes of a key;
+    /// `None` if it is not sent.
+    #[allow(clippy::type_complexity)]
+    fn otel_target(
+        &self,
+        key: &Key,
+    ) -> Option<(String, String, Option<String>, Arc<[KeyValue]>, bool)> {
+        match target(self.names, key.name()) {
+            Target::Skip => None,
+            Target::AsRecorded => {
+                let (description, unit) = self.description(key.name());
+                Some((
+                    key.name().to_string(),
+                    description,
+                    unit,
+                    attributes(key),
+                    false,
+                ))
+            }
+            Target::Convention(c) => Some((
+                c.name.to_string(),
+                c.description.to_string(),
+                Some(c.unit.to_string()),
+                (c.attributes)(key).into(),
+                true,
+            )),
+        }
+    }
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -134,14 +306,16 @@ fn attributes(key: &Key) -> Arc<[KeyValue]> {
 
 struct FanCounter {
     prometheus: Counter,
-    otel: opentelemetry::metrics::Counter<u64>,
+    otel: Option<opentelemetry::metrics::Counter<u64>>,
     attrs: Arc<[KeyValue]>,
 }
 
 impl CounterFn for FanCounter {
     fn increment(&self, value: u64) {
         self.prometheus.increment(value);
-        self.otel.add(value, &self.attrs);
+        if let Some(c) = &self.otel {
+            c.add(value, &self.attrs);
+        }
     }
 
     fn absolute(&self, value: u64) {
@@ -151,7 +325,7 @@ impl CounterFn for FanCounter {
 
 struct FanGauge {
     prometheus: Gauge,
-    otel: opentelemetry::metrics::Gauge<f64>,
+    otel: Option<opentelemetry::metrics::Gauge<f64>>,
     attrs: Arc<[KeyValue]>,
     value: Arc<AtomicU64>,
 }
@@ -168,7 +342,9 @@ impl FanGauge {
                 Ordering::Relaxed,
             ) {
                 Ok(_) => {
-                    self.otel.record(next, &self.attrs);
+                    if let Some(g) = &self.otel {
+                        g.record(next, &self.attrs);
+                    }
                     return;
                 }
                 Err(actual) => current = actual,
@@ -196,14 +372,16 @@ impl GaugeFn for FanGauge {
 
 struct FanHistogram {
     prometheus: Histogram,
-    otel: opentelemetry::metrics::Histogram<f64>,
+    otel: Option<opentelemetry::metrics::Histogram<f64>>,
     attrs: Arc<[KeyValue]>,
 }
 
 impl HistogramFn for FanHistogram {
     fn record(&self, value: f64) {
         self.prometheus.record(value);
-        self.otel.record(value, &self.attrs);
+        if let Some(h) = &self.otel {
+            h.record(value, &self.attrs);
+        }
     }
 }
 
@@ -224,42 +402,50 @@ impl Recorder for Fanout {
     }
 
     fn register_counter(&self, key: &Key, metadata: &Metadata<'_>) -> Counter {
-        let name = key.name().to_string();
-        let otel = lock(&self.counters)
-            .entry(name.clone())
-            .or_insert_with(|| {
-                let (description, unit) = self.description(&name);
-                let mut b = self.meter.u64_counter(name).with_description(description);
-                if let Some(u) = unit {
-                    b = b.with_unit(u);
-                }
-                b.build()
-            })
-            .clone();
+        let target = self.otel_target(key);
+        let otel = target.as_ref().map(|(name, description, unit, _, _)| {
+            lock(&self.counters)
+                .entry(name.clone())
+                .or_insert_with(|| {
+                    let mut b = self
+                        .meter
+                        .u64_counter(name.clone())
+                        .with_description(description.clone());
+                    if let Some(u) = unit {
+                        b = b.with_unit(u.clone());
+                    }
+                    b.build()
+                })
+                .clone()
+        });
         Counter::from_arc(Arc::new(FanCounter {
             prometheus: self.prometheus.register_counter(key, metadata),
             otel,
-            attrs: attributes(key),
+            attrs: target.map(|t| t.3).unwrap_or_else(|| Arc::new([])),
         }))
     }
 
     fn register_gauge(&self, key: &Key, metadata: &Metadata<'_>) -> Gauge {
-        let name = key.name().to_string();
-        let otel = lock(&self.gauges)
-            .entry(name.clone())
-            .or_insert_with(|| {
-                let (description, unit) = self.description(&name);
-                let mut b = self.meter.f64_gauge(name).with_description(description);
-                if let Some(u) = unit {
-                    b = b.with_unit(u);
-                }
-                b.build()
-            })
-            .clone();
+        let target = self.otel_target(key);
+        let otel = target.as_ref().map(|(name, description, unit, _, _)| {
+            lock(&self.gauges)
+                .entry(name.clone())
+                .or_insert_with(|| {
+                    let mut b = self
+                        .meter
+                        .f64_gauge(name.clone())
+                        .with_description(description.clone());
+                    if let Some(u) = unit {
+                        b = b.with_unit(u.clone());
+                    }
+                    b.build()
+                })
+                .clone()
+        });
         Gauge::from_arc(Arc::new(FanGauge {
             prometheus: self.prometheus.register_gauge(key, metadata),
             otel,
-            attrs: attributes(key),
+            attrs: target.map(|t| t.3).unwrap_or_else(|| Arc::new([])),
             value: lock(&self.gauge_values)
                 .entry(key.clone())
                 .or_insert_with(|| Arc::new(AtomicU64::new(0f64.to_bits())))
@@ -268,22 +454,31 @@ impl Recorder for Fanout {
     }
 
     fn register_histogram(&self, key: &Key, metadata: &Metadata<'_>) -> Histogram {
-        let name = key.name().to_string();
-        let otel = lock(&self.histograms)
-            .entry(name.clone())
-            .or_insert_with(|| {
-                let (description, unit) = self.description(&name);
-                let mut b = self.meter.f64_histogram(name).with_description(description);
-                if let Some(u) = unit {
-                    b = b.with_unit(u);
-                }
-                b.build()
-            })
-            .clone();
+        let target = self.otel_target(key);
+        let otel = target
+            .as_ref()
+            .map(|(name, description, unit, _, convention)| {
+                lock(&self.histograms)
+                    .entry(name.clone())
+                    .or_insert_with(|| {
+                        let mut b = self
+                            .meter
+                            .f64_histogram(name.clone())
+                            .with_description(description.clone());
+                        if let Some(u) = unit {
+                            b = b.with_unit(u.clone());
+                        }
+                        if *convention {
+                            b = b.with_boundaries(HTTP_DURATION_BUCKETS.to_vec());
+                        }
+                        b.build()
+                    })
+                    .clone()
+            });
         Histogram::from_arc(Arc::new(FanHistogram {
             prometheus: self.prometheus.register_histogram(key, metadata),
             otel,
-            attrs: attributes(key),
+            attrs: target.map(|t| t.3).unwrap_or_else(|| Arc::new([])),
         }))
     }
 }
@@ -301,7 +496,7 @@ mod tests {
             .build();
         let prometheus = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
         let handle = prometheus.handle();
-        let fanout = Fanout::new(prometheus, &provider);
+        let fanout = Fanout::new(prometheus, &provider, Names::Prometheus);
         metrics::with_local_recorder(&fanout, || {
             for _ in 0..3 {
                 metrics::gauge!("open_connections", "kind" => "ws").increment(1.0);
@@ -318,5 +513,97 @@ mod tests {
         let prom = handle.render();
         assert!(prom.contains("open_connections{kind=\"ws\"} 2"), "{prom}");
         assert!(prom.contains("jobs_total 5"), "{prom}");
+    }
+
+    fn export(names: Names, record: impl FnOnce()) -> (String, String) {
+        let exporter = InMemoryMetricExporter::default();
+        let provider = SdkMeterProvider::builder()
+            .with_reader(PeriodicReader::builder(exporter.clone()).build())
+            .build();
+        let prometheus = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = prometheus.handle();
+        let fanout = Fanout::new(prometheus, &provider, names);
+        metrics::with_local_recorder(&fanout, record);
+        provider.force_flush().unwrap();
+        (
+            format!("{:?}", exporter.get_finished_metrics().unwrap()),
+            handle.render(),
+        )
+    }
+
+    fn http_metrics() {
+        let server = [
+            ("method", "GET".to_string()),
+            ("route", "/orders/{id}".to_string()),
+            ("status", "503".to_string()),
+        ];
+        metrics::counter!("http_server_requests_total", &server).increment(1);
+        metrics::histogram!("http_server_request_duration_seconds", &server).record(0.2);
+        let unmatched = [
+            ("method", "GET".to_string()),
+            ("route", "unmatched".to_string()),
+            ("status", "404".to_string()),
+        ];
+        metrics::histogram!("http_server_request_duration_seconds", &unmatched).record(0.001);
+        let client = [
+            ("client", "payments".to_string()),
+            ("method", "POST".to_string()),
+            ("server_address", "payments.internal".to_string()),
+            ("status", "none".to_string()),
+            ("error_type", "timeout".to_string()),
+        ];
+        metrics::histogram!("http_client_request_duration_seconds", &client).record(1.5);
+        metrics::counter!("orders_placed_total", "channel" => "web").increment(1);
+    }
+
+    #[test]
+    fn http_metrics_use_semantic_conventions() {
+        let (otel, prom) = export(Names::Semantic, http_metrics);
+        for expected in [
+            "http.server.request.duration",
+            "http.request.method",
+            "http.route",
+            "/orders/{id}",
+            "http.response.status_code",
+            "error.type",
+            "http.client.request.duration",
+            "server.address",
+            "payments.internal",
+            "phurax.rest_client.name",
+            "timeout",
+            // Convention bucket boundaries.
+            "0.075",
+            // Other metrics keep their names.
+            "orders_placed_total",
+        ] {
+            assert!(otel.contains(expected), "{expected} missing: {otel}");
+        }
+        for absent in [
+            "http_server_requests_total",
+            "http_server_request_duration_seconds",
+            "http_client_request_duration_seconds",
+            "unmatched",
+        ] {
+            assert!(!otel.contains(absent), "{absent} exported: {otel}");
+        }
+        // Prometheus is unchanged.
+        for expected in [
+            "http_server_requests_total",
+            "http_server_request_duration_seconds",
+            "http_client_request_duration_seconds",
+        ] {
+            assert!(prom.contains(expected), "{expected}: {prom}");
+        }
+    }
+
+    #[test]
+    fn prometheus_names_on_request() {
+        let (otel, _) = export(Names::Prometheus, http_metrics);
+        assert!(otel.contains("http_server_requests_total"), "{otel}");
+        assert!(
+            otel.contains("http_server_request_duration_seconds"),
+            "{otel}"
+        );
+        assert!(!otel.contains("http.server.request.duration"), "{otel}");
     }
 }

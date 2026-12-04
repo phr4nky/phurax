@@ -49,6 +49,8 @@ async fn metrics_go_to_otlp_and_prometheus() {
         .build()
         .await
         .unwrap();
+    #[cfg(feature = "rest-client")]
+    let app_client = app.container().get::<RestClient>().await.unwrap();
     let listener = app.bind().await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move { app.serve_on(listener).await.unwrap() });
@@ -63,12 +65,21 @@ async fn metrics_go_to_otlp_and_prometheus() {
         assert_eq!(r.status(), 204);
     }
 
+    // A REST call to an internal address is refused before it is sent and
+    // still measured.
+    #[cfg(feature = "rest-client")]
+    {
+        let rest = app_client.clone();
+        let r: Result<serde_json::Value> = rest.get_json("http://localhost:9/latest").await;
+        assert_eq!(r.unwrap_err().status().as_u16(), 400);
+    }
+
     let mut exported = Vec::new();
     let contains = |hay: &[u8], needle: &[u8]| hay.windows(needle.len()).any(|w| w == needle);
     for _ in 0..50 {
         exported = bodies.lock().unwrap().concat();
         if contains(&exported, b"orders_placed_total")
-            && contains(&exported, b"http_server_requests_total")
+            && contains(&exported, b"http.server.request.duration")
         {
             break;
         }
@@ -79,8 +90,13 @@ async fn metrics_go_to_otlp_and_prometheus() {
         "application metric exported"
     );
     assert!(
-        contains(&exported, b"http_server_requests_total"),
-        "framework metric exported"
+        contains(&exported, b"http.server.request.duration"),
+        "framework metric exported under its semantic-convention name"
+    );
+    assert!(contains(&exported, b"http.route"), "route attribute");
+    assert!(
+        !contains(&exported, b"http_server_requests_total"),
+        "the request count is part of the duration histogram"
     );
     assert!(contains(&exported, b"metrics-test"), "service name");
     assert!(contains(&exported, b"channel"), "labels become attributes");
@@ -98,4 +114,12 @@ async fn metrics_go_to_otlp_and_prometheus() {
         "{prom}"
     );
     assert!(prom.contains("http_server_requests_total"), "{prom}");
+    #[cfg(feature = "rest-client")]
+    {
+        assert!(
+            prom.contains("http_client_request_duration_seconds_count{client=\"default\",method=\"GET\",server_address=\"other\",status=\"none\",error_type=\"refused\"} 1"),
+            "{prom}"
+        );
+        assert!(contains(&exported, b"http.client.request.duration"));
+    }
 }

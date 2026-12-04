@@ -44,6 +44,9 @@ pub struct OtelConfig {
     pub metrics: Option<bool>,
     /// Seconds between metric exports (default 60).
     pub metrics_interval_secs: Option<u64>,
+    /// `semantic` (default): Phurax's HTTP metrics under the OpenTelemetry
+    /// semantic-convention names; `prometheus`: every metric as recorded.
+    pub metric_names: Option<String>,
 }
 
 /// The resource describing this service.

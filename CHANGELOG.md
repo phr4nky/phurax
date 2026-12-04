@@ -113,6 +113,11 @@ All notable changes to this project are documented here. The format follows
   origins (`"*"` with credentials refused), body size limit (413) and request timeout (503) as
   problem responses, optional per-client rate limit with trusted proxies (`[http]`). Swagger UI
   under its own CSP without inline scripts.
+- OpenTelemetry semantic-convention names for the HTTP metrics: `http.server.request.duration` and
+  `http.client.request.duration` (new: REST client calls, `http_client_request_duration_seconds`
+  in Prometheus) with `http.request.method`, `http.route`, `http.response.status_code`,
+  `server.address`, `error.type` and the conventions' buckets; `/q/metrics` is unchanged;
+  `[otel] metric_names = "prometheus"` keeps the old names.
 - OpenTelemetry metrics (feature `otel`): every `metrics` metric (framework and application) is
   exported via OTLP next to Prometheus (`[otel] metrics`, `metrics_interval_secs`), flushed on
   shutdown; `phurax::metrics` re-export for application metrics; Prometheus histogram upkeep.
