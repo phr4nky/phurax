@@ -334,12 +334,10 @@ impl Dispatch {
             messaging.consumer.handler = self.handler_name,
         );
         #[cfg(feature = "otel")]
-        {
-            let _entered = span.enter();
-            phurax_observability::otel::continue_trace(
-                headers.iter().map(|(k, v)| (k.as_str(), v.as_str())),
-            );
-        }
+        phurax_observability::otel::continue_trace(
+            &span,
+            headers.iter().map(|(k, v)| (k.as_str(), v.as_str())),
+        );
         self.handle_in_span(key, headers, payload)
             .instrument(span)
             .await
