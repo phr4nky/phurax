@@ -107,10 +107,13 @@ impl WsPolicy {
         let Some((scheme, authority)) = origin.split_once("://") else {
             return Some("opaque Origin");
         };
+        // HTTP/1.1 sends `Host`; HTTP/2 (RFC 8441) carries `:authority` in
+        // the URI instead.
         let host = parts
             .headers
             .get(header::HOST)
             .and_then(|h| h.to_str().ok())
+            .or_else(|| parts.uri.authority().map(|a| a.as_str()))
             .map(str::to_ascii_lowercase);
         match host {
             Some(host) if same_authority(scheme, authority, &host) => None,
@@ -232,6 +235,23 @@ mod tests {
             p.refuse_origin(&parts(Some("https://app.example.com/"), "api.example.com")),
             None
         );
+        // HTTP/2: no Host header, the authority is in the URI.
+        let h2 = Request::builder()
+            .uri("https://api.example.com/ws")
+            .header(header::ORIGIN, "https://api.example.com")
+            .body(())
+            .unwrap()
+            .into_parts()
+            .0;
+        assert_eq!(p.refuse_origin(&h2), None);
+        let h2_evil = Request::builder()
+            .uri("https://api.example.com/ws")
+            .header(header::ORIGIN, "https://evil.test")
+            .body(())
+            .unwrap()
+            .into_parts()
+            .0;
+        assert!(p.refuse_origin(&h2_evil).is_some());
         for evil in [
             "https://evil.test",
             "null",
