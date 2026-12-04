@@ -117,6 +117,9 @@ All notable changes to this project are documented here. The format follows
   methods (UTC, 5 or 6 fields), no overlapping runs, failures and panics logged and counted,
   per-job switches and schedule overrides under `[scheduler.jobs.<name>]`, injectable `Scheduler`
   with job status and `trigger`, Dev UI page `/q/dev/jobs`, jobs in `cargo phurax routes`.
+- Cluster-wide jobs: `cluster` runs a job on one instance per tick, with a Postgres lock table
+  (`phurax_job_locks`, database clock, crash-safe expiry `lock_at_most`); `ClusterLock` trait for
+  other stores; Dev UI shows how many ticks ran elsewhere.
 - CLI `cargo phurax`: `new`, `add`, `list`, `dev`, `routes`, `sbom`, `audit`.
 - Examples `hello` and `users`.
 - REST client (feature `rest-client`): named clients from `[rest_clients.<name>]` injected via

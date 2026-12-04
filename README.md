@@ -462,7 +462,13 @@ impl Housekeeping {
   Periods and the shape of cron expressions are checked at compile time.
 - `/q/dev/jobs` shows runs, failures, last outcome and next run; `cargo phurax routes` lists the jobs.
 - Tests: `scheduler.enabled = false` and `Scheduler::trigger("name").await` run a job on demand.
-- Every instance runs the jobs; guard work that must happen once per cluster (e.g. a database lock).
+- `cluster` (`#[every("5m", cluster)]`, `#[cron("0 3 * * *", cluster)]` or
+  `[scheduler.jobs.<name>] cluster = true`) runs a job on one instance per tick. With the
+  `postgres` feature the lock lives in the table `phurax_job_locks` (created on first use) and
+  uses the database clock; it is held for 90 % of the time to the next run, so instances started
+  at different times still run the job once per period. A crashed instance frees the job after
+  `lock_at_most` (default `15m`). Without a lock provider such a job stops the startup.
+  Other jobs run on every instance.
 
 ### Messaging
 

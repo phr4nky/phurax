@@ -27,6 +27,8 @@
 //! See the README for the full guide.
 
 mod app;
+#[cfg(feature = "postgres")]
+pub mod cluster_lock;
 mod devui;
 pub mod fault;
 mod introspect;
