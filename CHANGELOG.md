@@ -36,6 +36,10 @@ All notable changes to this project are documented here. The format follows
 - Swagger UI: assets are pinned to swagger-ui-dist 5.36.0 with Subresource Integrity.
 - CI: third-party GitHub Actions are pinned to commit SHAs (Dependabot keeps them current).
 
+### Fixed
+- Extensions stop in reverse start order: the scheduler and messaging stop before the database,
+  and observability flushes spans and metrics last instead of first.
+
 ### Added
 - `cargo phurax kube`: hardened Kubernetes manifests (Deployment with probes and a restricted
   pod security context, Service, ServiceAccount without token, NetworkPolicy, PodDisruptionBudget).
