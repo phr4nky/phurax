@@ -1,4 +1,5 @@
-//! MCP server (Streamable HTTP transport, JSON responses).
+//! MCP server (Streamable HTTP transport: JSON responses, or an SSE stream
+//! with progress notifications for tool calls that ask for it).
 //!
 //! ```toml
 //! [mcp]
@@ -10,11 +11,15 @@
 //! resource = "https://api.example.com/mcp"   # public URL, for OAuth metadata behind proxies
 //! ```
 //!
-//! Tool-call authorization: `tools/list` only shows the tools the caller may
-//! call; calling any other tool fails exactly like calling a tool that does
-//! not exist. Every call is written to the audit log.
+//! Authorization: `tools/list`, `resources/list`, `resources/templates/list`
+//! and `prompts/list` only show what the caller may use; using anything else
+//! fails exactly like using something that does not exist. Every tool call,
+//! resource read and prompt get is written to the audit log and counts
+//! against the caller's rate limit. Tool output and resource content pass the
+//! output guard.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::convert::Infallible;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -23,13 +28,17 @@ use axum::Router;
 use axum::body::Body;
 use axum::extract::Request;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use phurax_core::{Access, Container, Extension, Principal, Result};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::guard::{self, OutputGuard};
-use crate::{ToolFn, ToolRegistration, tools};
+use crate::{
+    Progress, PromptRegistration, ResourceRegistration, ToolFn, ToolRegistration, match_template,
+    prompt_arguments, prompts, resources, tools,
+};
 
 /// MCP protocol versions this server speaks, newest first.
 pub const PROTOCOL_VERSIONS: [&str; 3] = ["2025-11-25", "2025-06-18", "2025-03-26"];
@@ -67,6 +76,8 @@ struct State {
     require_auth: bool,
     issuer: Option<String>,
     tools: OnceLock<Vec<(&'static ToolRegistration, ToolFn)>>,
+    resources: OnceLock<Vec<(&'static ResourceRegistration, ToolFn)>>,
+    prompts: OnceLock<Vec<(&'static PromptRegistration, ToolFn)>>,
     calls: Mutex<HashMap<String, (Instant, u32)>>,
 }
 
@@ -77,7 +88,28 @@ pub struct McpExtension {
 }
 
 fn active(config: &McpConfig) -> bool {
-    config.enabled.unwrap_or(!tools().is_empty())
+    config
+        .enabled
+        .unwrap_or(!tools().is_empty() || !resources().is_empty() || !prompts().is_empty())
+}
+
+/// Two tools (or prompts, or resources) with the same name would shadow each
+/// other, with possibly different access rules: refuse to start.
+fn check_unique() -> Result<()> {
+    fn dup<'a>(kind: &str, names: impl Iterator<Item = &'a str>) -> Result<()> {
+        let mut seen = HashSet::new();
+        for n in names {
+            if !seen.insert(n) {
+                return Err(phurax_core::Error::config(format!(
+                    "two MCP {kind}s are named `{n}`: names must be unique"
+                )));
+            }
+        }
+        Ok(())
+    }
+    dup("tool", tools().iter().map(|t| t.name))?;
+    dup("prompt", prompts().iter().map(|p| p.name))?;
+    dup("resource", resources().iter().map(|r| r.uri))
 }
 
 #[async_trait]
@@ -94,15 +126,20 @@ impl Extension for McpExtension {
         if !config.path.starts_with('/') {
             return Err(phurax_core::Error::config("mcp.path must start with `/`"));
         }
-        let require_auth = config
-            .require_auth
-            .unwrap_or_else(|| tools().iter().any(|t| t.access != Access::Public));
+        check_unique()?;
+        let require_auth = config.require_auth.unwrap_or_else(|| {
+            tools().iter().any(|t| t.access != Access::Public)
+                || resources().iter().any(|r| r.access != Access::Public)
+                || prompts().iter().any(|p| p.access != Access::Public)
+        });
         let issuer: Option<String> = container.config().get_opt("auth.oidc.issuer")?;
         let state = Arc::new(State {
             config: config.clone(),
             require_auth,
             issuer,
             tools: OnceLock::new(),
+            resources: OnceLock::new(),
+            prompts: OnceLock::new(),
             calls: Mutex::new(HashMap::new()),
         });
         let _ = self.state.set(state.clone());
@@ -112,7 +149,7 @@ impl Extension for McpExtension {
             &config.path,
             axum::routing::post(move |req: Request| {
                 let state = post_state.clone();
-                async move { handle(&state, req).await }
+                async move { handle(state, req).await }
             })
             .get(method_not_allowed)
             .delete(method_not_allowed),
@@ -129,6 +166,8 @@ impl Extension for McpExtension {
         tracing::info!(
             path = %config.path,
             tools = tools().len(),
+            resources = resources().len(),
+            prompts = prompts().len(),
             require_auth,
             "MCP server enabled"
         );
@@ -144,6 +183,16 @@ impl Extension for McpExtension {
             built.push((reg, (reg.build)(container).await?));
         }
         let _ = state.tools.set(built);
+        let mut built = Vec::new();
+        for reg in resources() {
+            built.push((reg, (reg.build)(container).await?));
+        }
+        let _ = state.resources.set(built);
+        let mut built = Vec::new();
+        for reg in prompts() {
+            built.push((reg, (reg.build)(container).await?));
+        }
+        let _ = state.prompts.set(built);
         Ok(())
     }
 }
@@ -152,7 +201,8 @@ async fn method_not_allowed() -> Response {
     (
         StatusCode::METHOD_NOT_ALLOWED,
         [(header::ALLOW, "POST")],
-        "this MCP server answers POST requests with JSON (no SSE stream)",
+        "this MCP server answers POST requests (JSON, or SSE for streamed tool calls); \
+         it offers no standalone GET stream",
     )
         .into_response()
 }
@@ -177,10 +227,15 @@ fn protected_resource_metadata(state: &State, headers: &HeaderMap) -> Response {
 }
 
 fn rpc_result(id: &Value, result: Value) -> Response {
-    json_response(
-        StatusCode::OK,
-        json!({ "jsonrpc": "2.0", "id": id, "result": result }),
-    )
+    json_response(StatusCode::OK, result_msg(id, result))
+}
+
+fn result_msg(id: &Value, result: Value) -> Value {
+    json!({ "jsonrpc": "2.0", "id": id, "result": result })
+}
+
+fn error_msg(id: &Value, code: i64, message: &str) -> Value {
+    json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
 }
 
 fn rpc_error(status: StatusCode, id: &Value, code: i64, message: &str) -> Response {
@@ -222,7 +277,8 @@ fn unauthorized(state: &State, headers: &HeaderMap) -> Response {
     res
 }
 
-async fn handle(state: &State, req: Request) -> Response {
+async fn handle(state: Arc<State>, req: Request) -> Response {
+    let state = &state;
     let headers = req.headers().clone();
     // DNS rebinding / cross-site protection required by the MCP spec.
     if let Some(origin) = headers.get(header::ORIGIN) {
@@ -287,19 +343,307 @@ async fn handle(state: &State, req: Request) -> Response {
             } else {
                 PROTOCOL_VERSIONS[0]
             };
+            let mut capabilities = serde_json::Map::new();
+            if !tools().is_empty() {
+                capabilities.insert("tools".into(), json!({ "listChanged": false }));
+            }
+            if !resources().is_empty() {
+                capabilities.insert(
+                    "resources".into(),
+                    json!({ "listChanged": false, "subscribe": false }),
+                );
+            }
+            if !prompts().is_empty() {
+                capabilities.insert("prompts".into(), json!({ "listChanged": false }));
+            }
             rpc_result(
                 &id,
                 json!({
                     "protocolVersion": version,
-                    "capabilities": { "tools": { "listChanged": false } },
+                    "capabilities": capabilities,
                     "serverInfo": { "name": "phurax", "version": env!("CARGO_PKG_VERSION") },
                 }),
             )
         }
         "ping" => rpc_result(&id, json!({})),
         "tools/list" => rpc_result(&id, json!({ "tools": list(state, principal.as_ref()) })),
-        "tools/call" => call(state, &id, params, principal).await,
+        "tools/call" => {
+            let token = params
+                .get("_meta")
+                .and_then(|m| m.get("progressToken"))
+                .filter(|t| t.is_string() || t.is_i64() || t.is_u64())
+                .cloned();
+            let wants_stream = headers
+                .get(header::ACCEPT)
+                .and_then(|a| a.to_str().ok())
+                .is_some_and(|a| a.contains("text/event-stream"));
+            match token {
+                Some(token) if wants_stream => {
+                    stream_call(state.clone(), id, params, principal, token)
+                }
+                _ => json_response(
+                    StatusCode::OK,
+                    call(state, &id, params, principal, Progress::default()).await,
+                ),
+            }
+        }
+        "resources/list" => rpc_result(
+            &id,
+            json!({ "resources": list_resources(state, principal.as_ref(), false) }),
+        ),
+        "resources/templates/list" => rpc_result(
+            &id,
+            json!({ "resourceTemplates": list_resources(state, principal.as_ref(), true) }),
+        ),
+        "resources/read" => {
+            json_response(StatusCode::OK, read(state, &id, &params, principal).await)
+        }
+        "prompts/list" => rpc_result(
+            &id,
+            json!({ "prompts": list_prompts(state, principal.as_ref()) }),
+        ),
+        "prompts/get" => json_response(
+            StatusCode::OK,
+            get_prompt(state, &id, &params, principal).await,
+        ),
         _ => rpc_error(StatusCode::OK, &id, -32601, "method not found"),
+    }
+}
+
+/// Runs a tool call and streams its progress notifications, then the
+/// response, as Server-Sent Events.
+fn stream_call(
+    state: Arc<State>,
+    id: Value,
+    params: Value,
+    principal: Option<Principal>,
+    token: Value,
+) -> Response {
+    let (tx, rx) = tokio::sync::mpsc::channel::<Value>(64);
+    let progress = Progress::streaming(token, tx.clone());
+    tokio::spawn(async move {
+        let response = call(&state, &id, params, principal, progress).await;
+        // Waits for room: the final response must not be dropped.
+        let _ = tx.send(response).await;
+    });
+    let events = futures_util::stream::unfold(rx, |mut rx| async move {
+        let msg = rx.recv().await?;
+        let event = Event::default().event("message").data(msg.to_string());
+        Some((Ok::<_, Infallible>(event), rx))
+    });
+    Sse::new(events)
+        .keep_alive(KeepAlive::default())
+        .into_response()
+}
+
+fn caller(principal: Option<&Principal>) -> String {
+    principal
+        .map(|p| p.subject.clone())
+        .unwrap_or_else(|| "anonymous".into())
+}
+
+fn audit(handler: &str, action: &str, principal: Option<&Principal>, status: u16) {
+    phurax_core::audit::record(handler, "MCP", action, principal, status);
+}
+
+/// The text of a failed call: client errors as they are, server errors as
+/// an error id (the details go to the log only).
+fn error_text(handler: &str, e: &phurax_core::Error) -> String {
+    if e.status().is_server_error() {
+        let error_id = uuid::Uuid::new_v4().simple().to_string();
+        tracing::error!(%error_id, handler, error = ?e, "MCP handler failed");
+        format!("internal error (error id {error_id})")
+    } else {
+        e.to_string()
+    }
+}
+
+/// Applies the output guard; `Err` if the content must be withheld.
+fn guard_output(state: &State, handler: &str, value: &mut Value) -> std::result::Result<(), ()> {
+    if state.config.output_guard == OutputGuard::Off {
+        return Ok(());
+    }
+    let scan = guard::sanitize_json(value);
+    if scan.is_clean() {
+        return Ok(());
+    }
+    tracing::warn!(
+        handler,
+        findings = ?scan.findings,
+        guard = ?state.config.output_guard,
+        "possible prompt injection in MCP output"
+    );
+    if state.config.output_guard == OutputGuard::Block {
+        Err(())
+    } else {
+        Ok(())
+    }
+}
+
+fn list_resources(state: &State, principal: Option<&Principal>, templates: bool) -> Vec<Value> {
+    state
+        .resources
+        .get()
+        .into_iter()
+        .flatten()
+        .filter(|(r, _)| r.is_template() == templates && r.access.check(principal).is_ok())
+        .map(|(r, _)| {
+            let key = if templates { "uriTemplate" } else { "uri" };
+            let mut v = json!({ key: r.uri, "name": r.name, "mimeType": r.mime_type });
+            if let Some(d) = r.description {
+                v["description"] = d.into();
+            }
+            v
+        })
+        .collect()
+}
+
+async fn read(state: &State, id: &Value, params: &Value, principal: Option<Principal>) -> Value {
+    let uri = params["uri"].as_str().unwrap_or_default();
+    let action = format!(
+        "resources/read {}",
+        uri.chars().take(200).collect::<String>()
+    );
+    let visible = state
+        .resources
+        .get()
+        .into_iter()
+        .flatten()
+        .filter(|(r, _)| r.access.check(principal.as_ref()).is_ok());
+    // Exact URIs win over templates.
+    let mut found = None;
+    for (reg, f) in visible {
+        if !reg.is_template() && reg.uri == uri {
+            found = Some((reg, f, Value::Object(Default::default())));
+            break;
+        }
+        if found.is_none()
+            && reg.is_template()
+            && let Some(vars) = match_template(reg.uri, uri)
+        {
+            found = Some((reg, f, Value::Object(vars)));
+        }
+    }
+    // Hidden and unknown resources are indistinguishable for the caller.
+    let Some((reg, f, vars)) = found else {
+        audit("mcp", &action, principal.as_ref(), 404);
+        return error_msg(id, -32002, "resource not found");
+    };
+    if !within_rate_limit(state, &caller(principal.as_ref())) {
+        audit(reg.handler, &action, principal.as_ref(), 429);
+        return error_msg(id, -32000, "rate limit exceeded: try again later");
+    }
+    let mut value = match f.call(principal.clone(), Progress::default(), vars).await {
+        Ok(v) => v,
+        Err(e) => {
+            audit(
+                reg.handler,
+                &action,
+                principal.as_ref(),
+                e.status().as_u16(),
+            );
+            let code = if e.status() == StatusCode::NOT_FOUND {
+                -32002
+            } else if e.status().is_client_error() {
+                -32602
+            } else {
+                -32603
+            };
+            return error_msg(id, code, &error_text(reg.handler, &e));
+        }
+    };
+    if guard_output(state, reg.handler, &mut value).is_err() {
+        audit(reg.handler, &action, principal.as_ref(), 422);
+        return error_msg(
+            id,
+            -32603,
+            "content withheld: it looks like a prompt injection",
+        );
+    }
+    audit(reg.handler, &action, principal.as_ref(), 200);
+    let text = match value {
+        Value::String(s) => s,
+        other => serde_json::to_string(&other).unwrap_or_default(),
+    };
+    result_msg(
+        id,
+        json!({ "contents": [{ "uri": uri, "mimeType": reg.mime_type, "text": text }] }),
+    )
+}
+
+fn list_prompts(state: &State, principal: Option<&Principal>) -> Vec<Value> {
+    state
+        .prompts
+        .get()
+        .into_iter()
+        .flatten()
+        .filter(|(p, _)| p.access.check(principal).is_ok())
+        .map(|(p, _)| {
+            let mut v =
+                json!({ "name": p.name, "arguments": prompt_arguments(&(p.arguments_schema)()) });
+            if let Some(d) = p.description {
+                v["description"] = d.into();
+            }
+            v
+        })
+        .collect()
+}
+
+async fn get_prompt(
+    state: &State,
+    id: &Value,
+    params: &Value,
+    principal: Option<Principal>,
+) -> Value {
+    let name = params["name"].as_str().unwrap_or_default();
+    let action = format!("prompts/get {}", name.chars().take(64).collect::<String>());
+    let Some((reg, f)) = state
+        .prompts
+        .get()
+        .into_iter()
+        .flatten()
+        .find(|(p, _)| p.name == name && p.access.check(principal.as_ref()).is_ok())
+    else {
+        audit("mcp", &action, principal.as_ref(), 404);
+        return error_msg(id, -32602, "unknown prompt");
+    };
+    if !within_rate_limit(state, &caller(principal.as_ref())) {
+        audit(reg.handler, &action, principal.as_ref(), 429);
+        return error_msg(id, -32000, "rate limit exceeded: try again later");
+    }
+    let mut args = match params.get("arguments") {
+        None | Some(Value::Null) => json!({}),
+        Some(v) if v.is_object() => v.clone(),
+        Some(_) => {
+            audit(reg.handler, &action, principal.as_ref(), 400);
+            return error_msg(id, -32602, "arguments must be an object");
+        }
+    };
+    // Arguments end up in the prompt: strip invisible characters first.
+    let _ = guard::sanitize_json(&mut args);
+    match f.call(principal.clone(), Progress::default(), args).await {
+        Ok(messages) => {
+            audit(reg.handler, &action, principal.as_ref(), 200);
+            let mut result = json!({ "messages": messages });
+            if let Some(d) = reg.description {
+                result["description"] = d.into();
+            }
+            result_msg(id, result)
+        }
+        Err(e) => {
+            audit(
+                reg.handler,
+                &action,
+                principal.as_ref(),
+                e.status().as_u16(),
+            );
+            let code = if e.status().is_client_error() {
+                -32602
+            } else {
+                -32603
+            };
+            error_msg(id, code, &error_text(reg.handler, &e))
+        }
     }
 }
 
@@ -353,80 +697,53 @@ fn within_rate_limit(state: &State, caller: &str) -> bool {
     entry.1 <= limit
 }
 
-async fn call(state: &State, id: &Value, params: Value, principal: Option<Principal>) -> Response {
+async fn call(
+    state: &State,
+    id: &Value,
+    params: Value,
+    principal: Option<Principal>,
+    progress: Progress,
+) -> Value {
     let name = params["name"].as_str().unwrap_or_default().to_string();
     let args = match params.get("arguments") {
         None | Some(Value::Null) => json!({}),
         Some(v) => v.clone(),
     };
-    let audit = |handler: &str, status: u16| {
-        phurax_core::audit::record(
-            handler,
-            "MCP",
-            &format!("tools/call {name}"),
-            principal.as_ref(),
-            status,
-        );
-    };
+    let action = format!("tools/call {}", name.chars().take(64).collect::<String>());
+    let p = principal.as_ref();
     // Hidden and unknown tools are indistinguishable for the caller.
-    let Some((reg, tool)) = visible(state, principal.as_ref()).find(|(r, _)| r.name == name) else {
-        audit("mcp", 403);
-        return rpc_error(StatusCode::OK, id, -32602, "unknown tool");
+    let Some((reg, tool)) = visible(state, p).find(|(r, _)| r.name == name) else {
+        audit("mcp", &action, p, 403);
+        return error_msg(id, -32602, "unknown tool");
     };
-    let caller = principal
-        .as_ref()
-        .map(|p| p.subject.clone())
-        .unwrap_or_else(|| "anonymous".into());
-    if !within_rate_limit(state, &caller) {
-        audit(reg.handler, 429);
-        return rpc_error(
-            StatusCode::OK,
-            id,
-            -32000,
-            "rate limit exceeded: try again later",
-        );
+    if !within_rate_limit(state, &caller(p)) {
+        audit(reg.handler, &action, p, 429);
+        return error_msg(id, -32000, "rate limit exceeded: try again later");
     }
     if !args.is_object() {
-        audit(reg.handler, 400);
-        return rpc_error(StatusCode::OK, id, -32602, "arguments must be an object");
+        audit(reg.handler, &action, p, 400);
+        return error_msg(id, -32602, "arguments must be an object");
     }
-    let result = tool.call(principal.clone(), args).await;
+    let result = tool.call(principal.clone(), progress, args).await;
     let (status, mut value, is_error) = match result {
         Ok(v) => (200, v, false),
-        Err(e) => {
-            let status = e.status();
-            let text = if status.is_server_error() {
-                let error_id = uuid::Uuid::new_v4().simple().to_string();
-                tracing::error!(%error_id, tool = reg.handler, error = ?e, "tool failed");
-                format!("internal error (error id {error_id})")
-            } else {
-                e.to_string()
-            };
-            (status.as_u16(), Value::String(text), true)
-        }
+        Err(e) => (
+            e.status().as_u16(),
+            Value::String(error_text(reg.handler, &e)),
+            true,
+        ),
     };
-    if !is_error && state.config.output_guard != OutputGuard::Off {
-        let scan = guard::sanitize_json(&mut value);
-        if !scan.is_clean() {
-            tracing::warn!(
-                tool = reg.handler,
-                findings = ?scan.findings,
-                guard = ?state.config.output_guard,
-                "possible prompt injection in tool output"
-            );
-            if state.config.output_guard == OutputGuard::Block {
-                audit(reg.handler, 422);
-                return rpc_result(
-                    id,
-                    json!({
-                        "content": [{ "type": "text", "text": "output withheld: it looks like a prompt injection" }],
-                        "isError": true,
-                    }),
-                );
-            }
-        }
+    if !is_error && guard_output(state, reg.handler, &mut value).is_err() {
+        audit(reg.handler, &action, p, 422);
+        return result_msg(
+            id,
+            json!({
+                "content": [{ "type": "text", "text": "output withheld: it looks like a prompt injection" }],
+                "isError": true,
+            }),
+        );
     }
-    audit(reg.handler, status);
+    audit(reg.handler, &action, p, status);
     let text = match &value {
         Value::String(s) => s.clone(),
         other => serde_json::to_string(other).unwrap_or_default(),
@@ -435,5 +752,5 @@ async fn call(state: &State, id: &Value, params: Value, principal: Option<Princi
     if value.is_object() {
         result["structuredContent"] = value;
     }
-    rpc_result(id, result)
+    result_msg(id, result)
 }

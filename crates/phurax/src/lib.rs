@@ -96,6 +96,8 @@ pub mod prelude {
     pub use crate::Messaging;
     #[cfg(feature = "redis")]
     pub use crate::Redis;
+    #[cfg(feature = "ai")]
+    pub use crate::ai::{Progress, PromptMessage};
     #[cfg(feature = "postgres")]
     pub use crate::db::{Db, Repository};
     pub use crate::{consumer, incoming};

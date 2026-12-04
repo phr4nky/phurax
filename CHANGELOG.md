@@ -37,6 +37,13 @@ All notable changes to this project are documented here. The format follows
 - CI: third-party GitHub Actions are pinned to commit SHAs (Dependabot keeps them current).
 
 ### Added
+- MCP resources (`#[resource("scheme://path/{var}")]`, static and templated, compile-time checked
+  against the parameters) and prompts (`#[prompt]`), each with a mandatory access rule, per-caller
+  visibility, audit and rate limit; resource content passes the output guard, prompt arguments are
+  sanitized. Shown in the Dev UI (MCP Tools page), `cargo phurax routes` and the security overview.
+- MCP streaming: tools take `progress: Progress`; calls with a `progressToken` that accept
+  `text/event-stream` are answered as SSE with `notifications/progress`, then the result.
+- MCP refuses to start with two tools/prompts of the same name or two resources with the same URI.
 - Dev UI pages **Messaging** (broker, consumers with groups and dead-letter topics) and **MCP Tools**
   (access rules, read-only/destructive), with JSON twins; `cargo phurax routes` lists MCP tools and
   consumers too. `PHURAX_PRINT_ROUTES` now prints `{"routes": [...], "tools": [...], "consumers": [...]}`

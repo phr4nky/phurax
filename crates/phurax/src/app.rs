@@ -177,6 +177,22 @@ impl PhuraxBuilder {
                     format!("{}{flags}", tool.access.describe()),
                 ));
             }
+            #[cfg(feature = "ai")]
+            for r in phurax_ai::resources() {
+                framework.push((
+                    "MCP".into(),
+                    format!("resource {}", r.uri),
+                    r.access.describe(),
+                ));
+            }
+            #[cfg(feature = "ai")]
+            for p in phurax_ai::prompts() {
+                framework.push((
+                    "MCP".into(),
+                    format!("prompt {}", p.name),
+                    p.access.describe(),
+                ));
+            }
             router = router.merge(phurax_web::security_dev_ui(framework));
             router = router.merge(crate::devui::router(crate::devui::DevInfo {
                 container: container.clone(),
@@ -383,6 +399,8 @@ fn print_routes() {
     let all = serde_json::json!({
         "routes": routes,
         "tools": crate::introspect::tools(),
+        "resources": crate::introspect::resources(),
+        "prompts": crate::introspect::prompts(),
         "consumers": crate::introspect::consumers(None),
     });
     println!("{}", serde_json::to_string_pretty(&all).unwrap_or_default());

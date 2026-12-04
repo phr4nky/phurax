@@ -95,7 +95,7 @@ const EXTENSIONS: &[Extension] = &[
         name: "ai",
         features: &["ai"],
         deps: &[("schemars", r#"{ version = "1", features = ["uuid1"] }"#)],
-        about: "MCP server for #[tools] with access rules, audit, rate limits; prompt-injection guards",
+        about: "MCP server: #[tools] with tools, resources, prompts; access rules, audit, rate limits, SSE progress; prompt-injection guards",
     },
     Extension {
         name: "oidc",
@@ -465,11 +465,22 @@ fn routes(json: bool) -> Result<()> {
     }
     let all: serde_json::Value = serde_json::from_str(&text)?;
     // Older applications print only the route array.
-    let (routes, tools, consumers) = match &all {
-        serde_json::Value::Array(a) => (a.clone(), Vec::new(), Vec::new()),
-        other => {
-            let list = |k: &str| other[k].as_array().cloned().unwrap_or_default();
-            (list("routes"), list("tools"), list("consumers"))
+    let list = |k: &str| all[k].as_array().cloned().unwrap_or_default();
+    let (routes, tools, resources, prompts, consumers) = match &all {
+        serde_json::Value::Array(a) => (a.clone(), vec![], vec![], vec![], vec![]),
+        _ => (
+            list("routes"),
+            list("tools"),
+            list("resources"),
+            list("prompts"),
+            list("consumers"),
+        ),
+    };
+    let access_of = |v: &serde_json::Value| {
+        if v["access"]["kind"] == "public" {
+            "PUBLIC".to_string()
+        } else {
+            v["access_text"].as_str().unwrap_or("?").to_string()
         }
     };
     let mut public = 0;
@@ -532,6 +543,25 @@ fn routes(json: bool) -> Result<()> {
             );
         }
         println!("\n{} tools, {public_tools} public", tools.len());
+    }
+    if !resources.is_empty() || !prompts.is_empty() {
+        println!("\nMCP resources and prompts");
+        for r in &resources {
+            println!(
+                "RESOURCE {:<39} {:<24} {}",
+                r["uri"].as_str().unwrap_or(""),
+                access_of(r),
+                r["handler"].as_str().unwrap_or("")
+            );
+        }
+        for p in &prompts {
+            println!(
+                "PROMPT  {:<40} {:<24} {}",
+                p["name"].as_str().unwrap_or(""),
+                access_of(p),
+                p["handler"].as_str().unwrap_or("")
+            );
+        }
     }
     if !consumers.is_empty() {
         println!("\nMessage consumers");

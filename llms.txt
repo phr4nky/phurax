@@ -22,6 +22,8 @@ Key facts for code generation:
 
 ## AI / MCP (feature `ai`)
 - Tools: `#[tools] impl X { /// description \n #[tool(read_only)] #[permissions_allowed("res:read")] async fn name(&self, args: Args, principal: Principal) -> Result<T> }` – `Args: Deserialize + schemars::JsonSchema`, `Principal`/`Option<Principal>` optional, every tool needs an access rule.
+- Resources: `#[resource("scheme://path/{var}", mime = "…")]` on `async fn(&self, var: T /* FromStr */) -> Result<T: Serialize>` (String → text/plain, else JSON). Prompts: `#[prompt]` / `#[prompt(name = "…")]` on `async fn(&self, args: Args) -> Result<String | PromptMessage | Vec<PromptMessage>>`. Both need an access rule.
+- Progress: a tool parameter `progress: Progress` → `progress.report(done, Some(total), Some("msg"))`; streamed as SSE when the client sends `_meta.progressToken` and accepts `text/event-stream`.
 - Served at `/mcp`; `[mcp]` config: `allowed_origins`, `max_calls_per_minute`, `output_guard` (`sanitize`|`block`|`off`), `require_auth`, `resource`.
 - Untrusted text for prompts: `phurax::ai::guard::{scan, sanitize, wrap_untrusted}`.
 
