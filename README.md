@@ -251,7 +251,8 @@ Internal errors are logged with an error id; the client only gets the id.
 
 - `#[audited]` writes one structured event per request (who, what, outcome) to the tracing target
   `phurax::audit`.
-- `/q/dev/security` (dev profile) and `cargo phurax routes [--json]` show every endpoint with its rule.
+- `/q/dev/security` (dev profile) and `cargo phurax routes [--json]` show every endpoint with its rule,
+  every MCP tool with its rule and every message consumer.
 - The Dev UI at `/q/dev` (dev profile, localhost only) shows the effective configuration with
   secrets masked, the components in the container, running Dev Services and live health checks.
 - `cargo phurax sbom` writes a CycloneDX SBOM; `cargo phurax audit` runs `cargo deny`/`cargo audit`.
@@ -438,7 +439,6 @@ Next:
 
 - Kafka over TLS/SASL (librdkafka with SSL) and NATS JetStream for durable consumers
 - MCP resources, prompts and streaming responses (SSE)
-- Messaging and MCP tools in the Dev UI and in `cargo phurax routes`
 - Signed container images for the examples
 
 ## License

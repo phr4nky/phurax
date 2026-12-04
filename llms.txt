@@ -18,7 +18,7 @@ Key facts for code generation:
 - Multi-tenancy: `#[tenant] tenant: String` field in the entity; handler parameter `tenant: Tenant`; `repo.tenant(&tenant).list_all()` etc. (unscoped calls do not compile).
 - Tests: `#[phurax::test]`, `phurax::testing::TestApp::start().await`, `app.url("/path")`; `TestIdentity` + header `x-phurax-test-user: alice@acme; admin` (`@acme` = tenant).
 - CLI: `cargo phurax new|add|list|dev|routes --json|sbom|audit`.
-- Built-in endpoints: `/q/health/live`, `/q/health/ready`, `/q/metrics`, `/q/openapi`, `/q/swagger-ui`, `/q/dev` Dev UI (dev only: config with secrets masked, components, Dev Services, health, security; append `.json`, index at `/q/dev/index.json`).
+- Built-in endpoints: `/q/health/live`, `/q/health/ready`, `/q/metrics`, `/q/openapi`, `/q/swagger-ui`, `/q/dev` Dev UI (dev only: config with secrets masked, components, Dev Services, health, security; append `.json`, index at `/q/dev/index.json`; also `/q/dev/messaging.json`, `/q/dev/tools.json`).
 
 ## AI / MCP (feature `ai`)
 - Tools: `#[tools] impl X { /// description \n #[tool(read_only)] #[permissions_allowed("res:read")] async fn name(&self, args: Args, principal: Principal) -> Result<T> }` – `Args: Deserialize + schemars::JsonSchema`, `Principal`/`Option<Principal>` optional, every tool needs an access rule.

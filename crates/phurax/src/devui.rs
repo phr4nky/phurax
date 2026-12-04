@@ -59,6 +59,10 @@ pub(crate) fn router(info: DevInfo) -> Router {
             get(page(devservices, render_devservices)),
         )
         .route("/q/dev/devservices.json", get(json_of(devservices)))
+        .route("/q/dev/messaging", get(page(messaging, render_messaging)))
+        .route("/q/dev/messaging.json", get(json_of(messaging)))
+        .route("/q/dev/tools", get(page(mcp_tools, render_tools)))
+        .route("/q/dev/tools.json", get(json_of(mcp_tools)))
         .route(
             "/q/dev/health",
             get(move || {
@@ -93,12 +97,16 @@ fn overview(info: &DevInfo) -> Json {
         "endpoints": routes.len(),
         "public_endpoints": public,
         "components": info.container.component_names().len(),
+        "mcp_tools": crate::introspect::tools().len(),
+        "consumers": crate::introspect::consumers(None).len(),
         "phurax_version": env!("CARGO_PKG_VERSION"),
         "pages": {
             "config": "/q/dev/config.json",
             "components": "/q/dev/components.json",
             "devservices": "/q/dev/devservices.json",
             "health": "/q/dev/health.json",
+            "messaging": "/q/dev/messaging.json",
+            "tools": "/q/dev/tools.json",
             "security": "/q/dev/security.json",
         },
     })
@@ -175,6 +183,39 @@ fn devservices(_: &DevInfo) -> Json {
     json!({ "enabled": false, "services": [] })
 }
 
+fn messaging(info: &DevInfo) -> Json {
+    let config = info.container.config();
+    let brokers = crate::introspect::brokers();
+    #[cfg(feature = "messaging")]
+    let active = phurax_messaging::is_active(config).unwrap_or(false);
+    #[cfg(not(feature = "messaging"))]
+    let active = false;
+    let url = config
+        .get_opt::<String>("messaging.url")
+        .ok()
+        .flatten()
+        .map(|u| mask_url_password(&u));
+    json!({
+        "brokers": brokers,
+        "active": active,
+        "broker": config.get_opt::<String>("messaging.broker").ok().flatten()
+            .or_else(|| (brokers.len() == 1).then(|| brokers[0].to_string())),
+        "url": url,
+        "consumers": crate::introspect::consumers(Some(config)),
+    })
+}
+
+fn mcp_tools(info: &DevInfo) -> Json {
+    let config = info.container.config();
+    let tools = crate::introspect::tools();
+    json!({
+        "enabled": cfg!(feature = "ai"),
+        "path": config.get_or("mcp.path", "/mcp".to_string()).unwrap_or_else(|_| "/mcp".into()),
+        "public_tools": tools.iter().filter(|t| t["access"]["kind"] == "public").count(),
+        "tools": tools,
+    })
+}
+
 async fn health(info: &DevInfo) -> Json {
     let mut checks = Vec::new();
     for check in info.container.health_checks() {
@@ -214,12 +255,14 @@ fn text(v: &Json) -> String {
 }
 
 fn layout(title: &str, body: &str) -> String {
-    const NAV: [(&str, &str); 6] = [
+    const NAV: [(&str, &str); 8] = [
         ("/q/dev", "Overview"),
         ("/q/dev/config", "Config"),
         ("/q/dev/components", "Components"),
         ("/q/dev/devservices", "Dev Services"),
         ("/q/dev/health", "Health"),
+        ("/q/dev/messaging", "Messaging"),
+        ("/q/dev/tools", "MCP Tools"),
         ("/q/dev/security", "Security"),
     ];
     let nav: String = NAV
@@ -267,6 +310,13 @@ fn render_overview(d: &Json) -> (String, String) {
             ),
         ),
         ("Components", d["components"].to_string()),
+        (
+            "Agents and messaging",
+            format!(
+                "<a href=\"/q/dev/tools\">{} MCP tools</a>, <a href=\"/q/dev/messaging\">{} consumers</a>",
+                d["mcp_tools"], d["consumers"]
+            ),
+        ),
         ("Phurax", text(&d["phurax_version"])),
     ];
     for (k, v) in rows {
@@ -352,6 +402,83 @@ fn render_devservices(d: &Json) -> (String, String) {
     }
     b.push_str(&json_link("/q/dev/devservices.json"));
     ("Dev Services".into(), b)
+}
+
+fn render_messaging(d: &Json) -> (String, String) {
+    let mut b = String::new();
+    let brokers = d["brokers"].as_array().cloned().unwrap_or_default();
+    if brokers.is_empty() {
+        b.push_str("<p>No broker compiled in: <code>cargo phurax add nats</code> or <code>cargo phurax add kafka</code>.</p>");
+        b.push_str(&json_link("/q/dev/messaging.json"));
+        return ("Messaging".into(), b);
+    }
+    let _ = write!(
+        b,
+        "<p>Broker: <b>{}</b> · {} · URL <code>{}</code></p>",
+        text(&d["broker"]),
+        if d["active"] == true {
+            "<span class=up>active</span>"
+        } else {
+            "<span class=muted>inactive (no consumers, no messaging.url)</span>"
+        },
+        text(&d["url"])
+    );
+    b.push_str("<table><tr><th>Topic</th><th>Group</th><th>Handler</th><th>Dead letters</th></tr>");
+    for c in d["consumers"].as_array().into_iter().flatten() {
+        let _ = write!(
+            b,
+            "<tr><td><code>{}</code></td><td>{}</td><td><code>{}</code></td><td class=muted><code>{}</code></td></tr>",
+            text(&c["topic"]),
+            text(&c["group"]),
+            text(&c["handler"]),
+            text(&c["dead_letter_topic"])
+        );
+    }
+    b.push_str("</table>");
+    b.push_str(&json_link("/q/dev/messaging.json"));
+    ("Messaging".into(), b)
+}
+
+fn render_tools(d: &Json) -> (String, String) {
+    let mut b = String::new();
+    if d["enabled"] != true {
+        b.push_str("<p>The MCP server is not compiled in: <code>cargo phurax add ai</code>.</p>");
+        b.push_str(&json_link("/q/dev/tools.json"));
+        return ("MCP Tools".into(), b);
+    }
+    let tools = d["tools"].as_array().cloned().unwrap_or_default();
+    let _ = write!(
+        b,
+        "<p>{} tools at <code>{}</code>, {} callable without login. Agents only see the tools their access rule allows.</p>\
+<table><tr><th>Tool</th><th>Access</th><th>Kind</th><th>Handler</th><th>Description</th></tr>",
+        tools.len(),
+        text(&d["path"]),
+        d["public_tools"]
+    );
+    for t in &tools {
+        let access = if t["access"]["kind"] == "public" {
+            "<span class=masked>public</span>".to_string()
+        } else {
+            text(&t["access_text"])
+        };
+        let kind = if t["destructive"] == true {
+            "<span class=down>destructive</span>"
+        } else if t["read_only"] == true {
+            "read-only"
+        } else {
+            ""
+        };
+        let _ = write!(
+            b,
+            "<tr><td><code>{}</code></td><td>{access}</td><td>{kind}</td><td><code>{}</code></td><td>{}</td></tr>",
+            text(&t["name"]),
+            text(&t["handler"]),
+            text(&t["description"])
+        );
+    }
+    b.push_str("</table>");
+    b.push_str(&json_link("/q/dev/tools.json"));
+    ("MCP Tools".into(), b)
 }
 
 fn render_health(d: &Json) -> (String, String) {

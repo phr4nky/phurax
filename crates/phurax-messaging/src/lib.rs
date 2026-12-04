@@ -146,6 +146,27 @@ pub struct ConsumerRegistration {
 
 inventory::collect!(ConsumerRegistration);
 
+/// All registered consumer methods.
+pub fn registrations() -> Vec<&'static ConsumerRegistration> {
+    inventory::iter::<ConsumerRegistration>
+        .into_iter()
+        .collect()
+}
+
+/// The consumer group used when `#[incoming]` names none: `messaging.group`,
+/// else `app.name`, else `phurax`.
+pub fn default_group(config: &Config) -> Result<String> {
+    Ok(match config.get_opt::<String>("messaging.group")? {
+        Some(g) => g,
+        None => config.get_or("app.name", "phurax".to_string())?,
+    })
+}
+
+/// `true` if the messaging extension runs with this configuration.
+pub fn is_active(config: &Config) -> Result<bool> {
+    active(config)
+}
+
 /// All registered consumers as `(topic, handler)`.
 pub fn consumers() -> Vec<(&'static str, &'static str)> {
     inventory::iter::<ConsumerRegistration>
@@ -414,10 +435,7 @@ impl Extension for MessagingExtension {
             return Ok(());
         }
         let messaging = container.get::<Messaging>().await?;
-        let default_group: String = match config.get_opt::<String>("messaging.group")? {
-            Some(g) => g,
-            None => config.get_or("app.name", "phurax".to_string())?,
-        };
+        let default_group = default_group(config)?;
         let dead_letter: bool = config.get_or("messaging.dead_letter", true)?;
         for reg in inventory::iter::<ConsumerRegistration> {
             let handler = (reg.build)(container).await?;

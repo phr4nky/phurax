@@ -463,7 +463,15 @@ fn routes(json: bool) -> Result<()> {
         print!("{text}");
         return Ok(());
     }
-    let routes: Vec<serde_json::Value> = serde_json::from_str(&text)?;
+    let all: serde_json::Value = serde_json::from_str(&text)?;
+    // Older applications print only the route array.
+    let (routes, tools, consumers) = match &all {
+        serde_json::Value::Array(a) => (a.clone(), Vec::new(), Vec::new()),
+        other => {
+            let list = |k: &str| other[k].as_array().cloned().unwrap_or_default();
+            (list("routes"), list("tools"), list("consumers"))
+        }
+    };
     let mut public = 0;
     for r in &routes {
         let access = match r["access"]["kind"].as_str() {
@@ -499,6 +507,46 @@ fn routes(json: bool) -> Result<()> {
         );
     }
     println!("\n{} endpoints, {public} public", routes.len());
+    if !tools.is_empty() {
+        println!("\nMCP tools");
+        let mut public_tools = 0;
+        for t in &tools {
+            let access = if t["access"]["kind"] == "public" {
+                public_tools += 1;
+                "PUBLIC".to_string()
+            } else {
+                t["access_text"].as_str().unwrap_or("?").to_string()
+            };
+            let kind = if t["destructive"] == true {
+                "  [destructive]"
+            } else if t["read_only"] == true {
+                "  [read-only]"
+            } else {
+                ""
+            };
+            println!(
+                "TOOL    {:<40} {:<24} {}{kind}",
+                t["name"].as_str().unwrap_or(""),
+                access,
+                t["handler"].as_str().unwrap_or("")
+            );
+        }
+        println!("\n{} tools, {public_tools} public", tools.len());
+    }
+    if !consumers.is_empty() {
+        println!("\nMessage consumers");
+        for c in &consumers {
+            println!(
+                "CONSUME {:<40} {:<24} {}",
+                c["topic"].as_str().unwrap_or(""),
+                c["group"]
+                    .as_str()
+                    .map(|g| format!("group {g}"))
+                    .unwrap_or_else(|| "default group".into()),
+                c["handler"].as_str().unwrap_or("")
+            );
+        }
+    }
     Ok(())
 }
 

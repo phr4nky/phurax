@@ -301,3 +301,41 @@ async fn origins_and_rate_limits() {
     let (_, _, other) = rpc(&app, Some("bob; user"), call("customer_note", json!({}))).await;
     assert!(other.get("result").is_some());
 }
+
+#[phurax::test]
+async fn tools_in_dev_ui() {
+    let app = Phurax::builder_bare()
+        .extension(phurax::ai::McpExtension::default())
+        .config(Config::from_toml_str("", Profile::Dev).unwrap())
+        .set("server.port", 0i64)
+        .build()
+        .await
+        .unwrap();
+    let listener = app.bind().await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { app.serve_on(listener).await.unwrap() });
+    let tools: Value = reqwest::get(format!("http://{addr}/q/dev/tools.json"))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(tools["enabled"], true);
+    assert_eq!(tools["public_tools"], 1);
+    let delete = tools["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "delete_order")
+        .unwrap()
+        .clone();
+    assert_eq!(delete["access_text"], "permissions: orders:delete");
+    assert_eq!(delete["destructive"], true);
+    let html = reqwest::get(format!("http://{addr}/q/dev/tools"))
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(html.contains("delete_order") && html.contains("destructive"));
+}
