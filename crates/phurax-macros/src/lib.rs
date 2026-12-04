@@ -1,0 +1,97 @@
+//! Procedural macros of Phurax. Use them through the `phurax` crate
+//! (`use phurax::prelude::*;`); the generated code refers to `::phurax`.
+
+use proc_macro::TokenStream;
+
+mod application;
+mod controller;
+mod entity;
+mod service;
+mod util;
+
+/// Turns `async fn main()` into a Phurax application entry point with a
+/// multi-threaded Tokio runtime.
+#[proc_macro_attribute]
+pub fn application(attr: TokenStream, item: TokenStream) -> TokenStream {
+    application::expand(attr.into(), item.into(), false)
+        .unwrap_or_else(|e| e.to_compile_error())
+        .into()
+}
+
+/// Like `#[tokio::test]`, for tests of Phurax applications.
+#[proc_macro_attribute]
+pub fn test(attr: TokenStream, item: TokenStream) -> TokenStream {
+    application::expand(attr.into(), item.into(), true)
+        .unwrap_or_else(|e| e.to_compile_error())
+        .into()
+}
+
+/// Makes a struct an injectable singleton. Fields marked `#[inject]` are
+/// resolved from the container, fields marked `#[config("key")]` from the
+/// configuration, all others use `Default`.
+#[proc_macro_attribute]
+pub fn service(attr: TokenStream, item: TokenStream) -> TokenStream {
+    service::expand_service(attr.into(), item.into())
+        .unwrap_or_else(|e| e.to_compile_error())
+        .into()
+}
+
+/// Binds a configuration section to a struct: `#[config("app.mail")]`.
+#[proc_macro_attribute]
+pub fn config(attr: TokenStream, item: TokenStream) -> TokenStream {
+    service::expand_config(attr.into(), item.into())
+        .unwrap_or_else(|e| e.to_compile_error())
+        .into()
+}
+
+/// Exposes the methods of a `#[service]` as REST endpoints:
+/// `#[controller("/api/users")] impl UserService { … }`.
+#[proc_macro_attribute]
+pub fn controller(attr: TokenStream, item: TokenStream) -> TokenStream {
+    controller::expand(attr.into(), item.into())
+        .unwrap_or_else(|e| e.to_compile_error())
+        .into()
+}
+
+macro_rules! marker_attribute {
+    ($($(#[$m:meta])* $name:ident),* $(,)?) => {$(
+        $(#[$m])*
+        #[proc_macro_attribute]
+        pub fn $name(_attr: TokenStream, item: TokenStream) -> TokenStream {
+            let msg = concat!("#[", stringify!($name), "] can only be used on methods inside a #[controller] impl block");
+            let item2: proc_macro2::TokenStream = item.into();
+            let err = syn::Error::new(proc_macro2::Span::call_site(), msg).to_compile_error();
+            quote::quote!(#err #item2).into()
+        }
+    )*};
+}
+
+marker_attribute!(
+    /// `GET` endpoint inside a `#[controller]`.
+    get,
+    /// `POST` endpoint inside a `#[controller]`.
+    post,
+    /// `PUT` endpoint inside a `#[controller]`.
+    put,
+    /// `PATCH` endpoint inside a `#[controller]`.
+    patch,
+    /// `DELETE` endpoint inside a `#[controller]`.
+    delete,
+    /// Endpoint is public (no authentication).
+    permit_all,
+    /// Endpoint requires an authenticated caller.
+    authenticated,
+    /// Endpoint requires one of the roles.
+    roles_allowed,
+    /// Endpoint emits an audit event per request.
+    audited,
+);
+
+/// Derives `Entity` (table mapping) and the row mapping for a struct, giving
+/// it a ready-made `Repository<T>` with CRUD operations.
+#[proc_macro_derive(Entity, attributes(entity, id))]
+pub fn derive_entity(item: TokenStream) -> TokenStream {
+    entity::expand(item.into())
+        .unwrap_or_else(|e| e.to_compile_error())
+        .into()
+}

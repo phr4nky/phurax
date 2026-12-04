@@ -1,0 +1,22 @@
+//! Compile-time guarantees of the macros. Regenerate the expected output with
+//! `TRYBUILD=overwrite cargo test -p phurax --test ui`.
+
+// The expected diagnostics depend on the enabled features, so the UI tests run
+// with the default features only: `cargo test -p phurax --test ui`.
+#[cfg(not(any(
+    feature = "security",
+    feature = "postgres",
+    feature = "redis",
+    feature = "openapi",
+    feature = "testing"
+)))]
+#[test]
+fn ui() {
+    let t = trybuild::TestCases::new();
+    t.pass("tests/ui/pass_*.rs");
+    t.compile_fail("tests/ui/missing_access_rule.rs");
+    t.compile_fail("tests/ui/unknown_path_param.rs");
+    t.compile_fail("tests/ui/roles_without_security.rs");
+    t.compile_fail("tests/ui/not_a_component.rs");
+    t.compile_fail("tests/ui/two_access_rules.rs");
+}

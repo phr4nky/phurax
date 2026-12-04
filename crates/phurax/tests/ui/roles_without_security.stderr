@@ -1,0 +1,7 @@
+error: #[authenticated] and #[roles_allowed] need an authentication mechanism: enable the `oidc` feature of phurax (`cargo phurax add oidc`)
+  --> tests/ui/roles_without_security.rs:10:14
+   |
+10 |     async fn clear(&self) -> Result<()> {
+   |              ^^^^^
+   |
+   = note: this error originates in the macro `::phurax::__security_required` (in Nightly builds, run with -Z macro-backtrace for more info)

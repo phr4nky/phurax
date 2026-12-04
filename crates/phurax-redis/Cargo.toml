@@ -1,0 +1,23 @@
+[package]
+name = "phurax-redis"
+description = "Redis client extension for Phurax"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[features]
+devservices = ["dep:phurax-devservices"]
+
+[dependencies]
+phurax-core = { workspace = true, features = ["redis"] }
+phurax-devservices = { workspace = true, optional = true }
+async-trait.workspace = true
+redis.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,19 @@
+[package]
+name = "users"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+phurax = { workspace = true, features = ["postgres", "redis", "oidc", "openapi", "devservices"] }
+serde.workspace = true
+schemars.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+phurax = { workspace = true, features = ["postgres", "redis", "oidc", "openapi", "devservices", "testing"] }
+reqwest.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

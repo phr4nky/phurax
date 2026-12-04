@@ -1,0 +1,135 @@
+//! # Phurax
+//!
+//! A secure-by-design application framework for Rust, inspired by Quarkus.
+//!
+//! ```no_run
+//! use phurax::prelude::*;
+//!
+//! #[service]
+//! struct Greeter;
+//!
+//! #[controller("/hello")]
+//! impl Greeter {
+//!     /// Says hello.
+//!     #[get("/{name}")]
+//!     #[permit_all]
+//!     async fn hello(&self, name: String) -> Result<String> {
+//!         Ok(format!("Hello, {name}!"))
+//!     }
+//! }
+//!
+//! #[application]
+//! async fn main() {
+//!     Phurax::run().await;
+//! }
+//! ```
+//!
+//! See the README for the full guide.
+
+mod app;
+#[cfg(feature = "testing")]
+pub mod testing;
+
+pub use app::{App, Phurax, PhuraxBuilder};
+
+pub use phurax_core as core;
+pub use phurax_core::{Config, Error, Principal, Profile, Result};
+pub use phurax_macros::{
+    application, audited, authenticated, config, controller, delete, get, patch, permit_all, post,
+    put, roles_allowed, service, test,
+};
+pub use phurax_web as web;
+pub use phurax_web::{Created, NoContent};
+
+/// Request extractors and response types from axum.
+pub use axum::{Json, extract::Query};
+
+#[cfg(feature = "postgres")]
+pub use phurax_macros::Entity;
+/// Persistence: `Db`, `Entity`, `Repository<T>` (feature `postgres`).
+#[cfg(feature = "postgres")]
+pub use phurax_sqlx as db;
+
+/// Redis client (feature `redis`).
+#[cfg(feature = "redis")]
+pub use phurax_redis::{Redis, redis};
+
+/// OpenID Connect authentication (feature `oidc`).
+#[cfg(feature = "oidc")]
+pub use phurax_security as security;
+
+/// Dev Services (feature `devservices`).
+#[cfg(feature = "devservices")]
+pub use phurax_devservices as devservices;
+
+/// OpenAPI support (feature `openapi`).
+#[cfg(feature = "openapi")]
+pub use phurax_openapi as openapi;
+
+/// Everything an application usually needs: `use phurax::prelude::*;`
+pub mod prelude {
+    pub use crate::{
+        Created, Error, Json, NoContent, Phurax, Principal, Query, Result, application, audited,
+        authenticated, config, controller, delete, get, patch, permit_all, post, put,
+        roles_allowed, service,
+    };
+    pub use std::sync::Arc;
+
+    #[cfg(feature = "postgres")]
+    pub use crate::Entity;
+    #[cfg(feature = "redis")]
+    pub use crate::Redis;
+    #[cfg(feature = "postgres")]
+    pub use crate::db::{Db, Repository};
+}
+
+#[doc(hidden)]
+pub mod __private {
+    pub use axum;
+    pub use inventory;
+    pub use serde;
+    pub use tokio;
+}
+
+#[cfg(feature = "security")]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __security_required {
+    () => {};
+}
+
+#[cfg(not(feature = "security"))]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __security_required {
+    () => {
+        ::core::compile_error!(
+            "#[authenticated] and #[roles_allowed] need an authentication mechanism: \
+             enable the `oidc` feature of phurax (`cargo phurax add oidc`)"
+        );
+    };
+}
+
+#[cfg(feature = "openapi")]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __schema_of {
+    ($t:ty) => {
+        ::core::option::Option::Some(
+            (|| {
+                #[allow(unused_imports)]
+                use $crate::openapi::probe::{NoSchema as _, ViaJsonSchema as _};
+                (&$crate::openapi::probe::Probe::<$t>::new()).schema()
+            }) as $crate::web::SchemaFn,
+        )
+    };
+}
+
+#[cfg(not(feature = "openapi"))]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __schema_of {
+    ($t:ty) => {
+        ::core::option::Option::None
+    };
+}

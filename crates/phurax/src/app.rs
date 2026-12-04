@@ -1,0 +1,295 @@
+//! Application lifecycle.
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Instant;
+
+use axum::Router;
+use phurax_core::{Access, Config, Container, Error, Extension, Profile, Result};
+
+/// Entry point of a Phurax application.
+pub struct Phurax;
+
+impl Phurax {
+    /// Starts the application with the default extensions (selected through
+    /// Cargo features) and serves until Ctrl+C / SIGTERM. Startup errors are
+    /// printed and end the process with exit code 1.
+    pub async fn run() {
+        if std::env::var_os("PHURAX_PRINT_ROUTES").is_some() {
+            print_routes();
+            return;
+        }
+        if let Err(e) = Self::builder().run().await {
+            eprintln!("\nphurax: the application could not start\n\n  {e}\n");
+            std::process::exit(1);
+        }
+    }
+
+    /// A builder for customising the startup.
+    pub fn builder() -> PhuraxBuilder {
+        PhuraxBuilder::new()
+    }
+
+    /// A builder without the default extensions.
+    pub fn builder_bare() -> PhuraxBuilder {
+        PhuraxBuilder::bare()
+    }
+}
+
+/// Customises the startup: profile, configuration overrides, extra extensions.
+pub struct PhuraxBuilder {
+    extensions: Vec<Box<dyn Extension>>,
+    profile: Option<Profile>,
+    config: Option<Config>,
+    overrides: Vec<(String, toml::Value)>,
+}
+
+mod toml {
+    pub use phurax_core::config::Value;
+}
+
+impl Default for PhuraxBuilder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PhuraxBuilder {
+    /// A builder with the extensions enabled by Cargo features.
+    #[allow(unused_mut, clippy::vec_init_then_push)]
+    pub fn new() -> Self {
+        let mut extensions: Vec<Box<dyn Extension>> = Vec::new();
+        #[cfg(feature = "observability")]
+        extensions.push(Box::new(phurax_observability::ObservabilityExtension));
+        #[cfg(feature = "postgres")]
+        extensions.push(Box::new(phurax_sqlx::PostgresExtension));
+        #[cfg(feature = "redis")]
+        extensions.push(Box::new(phurax_redis::RedisExtension));
+        #[cfg(feature = "oidc")]
+        extensions.push(Box::new(phurax_security::OidcExtension));
+        #[cfg(feature = "openapi")]
+        extensions.push(Box::new(phurax_openapi::OpenApiExtension));
+        Self {
+            extensions,
+            profile: None,
+            config: None,
+            overrides: Vec::new(),
+        }
+    }
+
+    /// A builder without any extension (add them with [`PhuraxBuilder::extension`]).
+    pub fn bare() -> Self {
+        Self {
+            extensions: Vec::new(),
+            profile: None,
+            config: None,
+            overrides: Vec::new(),
+        }
+    }
+
+    /// Removes a default extension by name (e.g. `"oidc"` in tests that use
+    /// `TestIdentity`).
+    pub fn without(mut self, name: &str) -> Self {
+        self.extensions.retain(|e| e.name() != name);
+        self
+    }
+
+    /// Forces a profile instead of reading `PHURAX_PROFILE`.
+    pub fn profile(mut self, profile: Profile) -> Self {
+        self.profile = Some(profile);
+        self
+    }
+
+    /// Uses this configuration instead of loading `phurax.toml`.
+    pub fn config(mut self, config: Config) -> Self {
+        self.config = Some(config);
+        self
+    }
+
+    /// Overrides one configuration property.
+    pub fn set(mut self, key: &str, value: impl Into<toml::Value>) -> Self {
+        self.overrides.push((key.to_string(), value.into()));
+        self
+    }
+
+    /// Adds an extension.
+    pub fn extension(mut self, extension: impl Extension) -> Self {
+        self.extensions.push(Box::new(extension));
+        self
+    }
+
+    /// Runs the lifecycle up to a ready router, without binding a port.
+    pub async fn build(self) -> Result<App> {
+        let started = Instant::now();
+        let mut config = match self.config {
+            Some(c) => c,
+            None => Config::load(match self.profile {
+                Some(p) => p,
+                None => Profile::from_env()?,
+            })?,
+        };
+        for (k, v) in self.overrides {
+            config.set(&k, v);
+        }
+        for ext in &self.extensions {
+            ext.configure(&mut config).await?;
+        }
+        let profile = config.profile();
+        let container = Arc::new(Container::new(config));
+        for ext in &self.extensions {
+            ext.register(&container).await?;
+        }
+        container.init_all().await?;
+
+        let mut router = phurax_web::controllers_router(&container).await?;
+        for ext in &self.extensions {
+            if let Some(r) = ext.routes(&container)? {
+                router = router.merge(r);
+            }
+        }
+        if profile == Profile::Dev {
+            let mut framework = vec![(
+                "GET".to_string(),
+                "/q/dev/security".to_string(),
+                "dev only".to_string(),
+            )];
+            if cfg!(feature = "observability") {
+                framework.push(("GET".into(), "/q/health/*".into(), "public".into()));
+                framework.push(("GET".into(), "/q/metrics".into(), "public".into()));
+            }
+            if cfg!(feature = "openapi") {
+                framework.push(("GET".into(), "/q/openapi".into(), "public".into()));
+            }
+            router = router.merge(phurax_web::security_dev_ui(framework));
+        }
+        router = router.fallback(phurax_web::not_found);
+        for ext in self.extensions.iter().rev() {
+            router = ext.wrap(router, &container)?;
+        }
+
+        let routes = phurax_web::routes();
+        let public = routes.iter().filter(|r| r.access == Access::Public).count();
+        tracing::info!(
+            profile = %profile,
+            endpoints = routes.len(),
+            public_endpoints = public,
+            extensions = %self.extensions.iter().map(|e| e.name()).collect::<Vec<_>>().join(", "),
+            "application built in {:?}",
+            started.elapsed()
+        );
+        Ok(App {
+            router,
+            container,
+            extensions: self.extensions,
+            started,
+        })
+    }
+
+    /// Builds and serves the application.
+    pub async fn run(self) -> Result<()> {
+        self.build().await?.serve().await
+    }
+}
+
+/// A built application, ready to serve.
+pub struct App {
+    router: Router,
+    container: Arc<Container>,
+    extensions: Vec<Box<dyn Extension>>,
+    started: Instant,
+}
+
+impl App {
+    /// The complete router (useful for in-process tests with `tower::ServiceExt`).
+    pub fn router(&self) -> Router {
+        self.router.clone()
+    }
+
+    /// The dependency-injection container.
+    pub fn container(&self) -> &Arc<Container> {
+        &self.container
+    }
+
+    /// The address from `server.host` / `server.port`. Defaults: port 8080
+    /// (0 = random in `test`), host 127.0.0.1 in dev/test and 0.0.0.0 in prod.
+    pub fn address(&self) -> Result<SocketAddr> {
+        let config = self.container.config();
+        let profile = config.profile();
+        let default_host = if profile.is_dev_or_test() {
+            "127.0.0.1"
+        } else {
+            "0.0.0.0"
+        };
+        let host: String = config.get_or("server.host", default_host.to_string())?;
+        let port: u16 = config.get_or(
+            "server.port",
+            if profile == Profile::Test { 0 } else { 8080 },
+        )?;
+        format!("{host}:{port}")
+            .parse()
+            .or_else(|_| {
+                use std::net::ToSocketAddrs;
+                format!("{host}:{port}")
+                    .to_socket_addrs()
+                    .ok()
+                    .and_then(|mut a| a.next())
+                    .ok_or(())
+            })
+            .map_err(|_| Error::config(format!("invalid server address {host}:{port}")))
+    }
+
+    /// Binds the configured address.
+    pub async fn bind(&self) -> Result<tokio::net::TcpListener> {
+        let addr = self.address()?;
+        tokio::net::TcpListener::bind(addr)
+            .await
+            .map_err(|e| Error::config(format!("cannot listen on {addr}: {e}")))
+    }
+
+    /// Serves until Ctrl+C / SIGTERM, then runs the extensions' stop hooks.
+    pub async fn serve(self) -> Result<()> {
+        let listener = self.bind().await?;
+        self.serve_on(listener).await
+    }
+
+    /// Serves on an existing listener.
+    pub async fn serve_on(self, listener: tokio::net::TcpListener) -> Result<()> {
+        let addr = listener.local_addr().map_err(Error::internal)?;
+        let profile = self.container.config().profile();
+        tracing::info!(
+            "phurax {} started in {:?}, listening on http://{addr}",
+            env!("CARGO_PKG_VERSION"),
+            self.started.elapsed()
+        );
+        if profile == Profile::Dev {
+            tracing::info!("security overview: http://{addr}/q/dev/security");
+        }
+        let result = phurax_web::serve(self.router, listener).await;
+        for ext in &self.extensions {
+            ext.on_stop().await;
+        }
+        result
+    }
+}
+
+/// Prints all endpoints as JSON and exits (used by `cargo phurax routes`).
+fn print_routes() {
+    let routes: Vec<serde_json::Value> = phurax_web::routes()
+        .into_iter()
+        .map(|r| {
+            serde_json::json!({
+                "method": r.method,
+                "path": r.path,
+                "handler": r.handler,
+                "access": r.access,
+                "audited": r.audited,
+                "summary": r.summary,
+                "status": r.status,
+            })
+        })
+        .collect();
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&routes).unwrap_or_default()
+    );
+}

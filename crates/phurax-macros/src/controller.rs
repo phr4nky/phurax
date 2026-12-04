@@ -1,0 +1,563 @@
+//! `#[controller]`: turns methods of a service into HTTP endpoints.
+//!
+//! Rules (all checked at compile time):
+//! - every endpoint declares its access rule (deny by default),
+//! - every `{placeholder}` in the path has a parameter of the same name,
+//! - a method has at most one HTTP verb.
+
+use std::collections::BTreeSet;
+
+use proc_macro2::{Span, TokenStream};
+use quote::{format_ident, quote, quote_spanned};
+use syn::punctuated::Punctuated;
+use syn::spanned::Spanned;
+use syn::{
+    Attribute, Expr, FnArg, ImplItem, ImplItemFn, ItemImpl, Lit, LitStr, Meta, Pat, ReturnType,
+    Token, Type,
+};
+
+use crate::util::{first_generic, is_unit, last_ident, private, take_attrs};
+
+const VERBS: [&str; 5] = ["get", "post", "put", "patch", "delete"];
+const ACCESS: [&str; 3] = ["permit_all", "authenticated", "roles_allowed"];
+
+#[derive(Clone)]
+enum AccessRule {
+    Public,
+    Authenticated,
+    Roles(Vec<LitStr>),
+}
+
+impl AccessRule {
+    fn parse(attrs: &[Attribute]) -> syn::Result<Option<(AccessRule, Span)>> {
+        let mut found: Option<(AccessRule, Span)> = None;
+        for a in attrs {
+            let rule = if a.path().is_ident("permit_all") {
+                AccessRule::Public
+            } else if a.path().is_ident("authenticated") {
+                AccessRule::Authenticated
+            } else if a.path().is_ident("roles_allowed") {
+                let roles: Punctuated<LitStr, Token![,]> = match &a.meta {
+                    Meta::List(l) => l.parse_args_with(Punctuated::parse_terminated)?,
+                    _ => Punctuated::new(),
+                };
+                if roles.is_empty() {
+                    return Err(syn::Error::new(
+                        a.span(),
+                        "#[roles_allowed] needs at least one role: #[roles_allowed(\"admin\")]",
+                    ));
+                }
+                AccessRule::Roles(roles.into_iter().collect())
+            } else {
+                continue;
+            };
+            if found.is_some() {
+                return Err(syn::Error::new(
+                    a.span(),
+                    "only one of #[permit_all], #[authenticated] or #[roles_allowed] per endpoint",
+                ));
+            }
+            found = Some((rule, a.span()));
+        }
+        Ok(found)
+    }
+
+    fn tokens(&self) -> TokenStream {
+        match self {
+            AccessRule::Public => quote!(::phurax::core::Access::Public),
+            AccessRule::Authenticated => quote!(::phurax::core::Access::Authenticated),
+            AccessRule::Roles(r) => quote!(::phurax::core::Access::Roles(&[#(#r),*])),
+        }
+    }
+}
+
+fn join_path(base: &str, sub: &str) -> String {
+    let joined = format!("/{}/{}", base.trim_matches('/'), sub.trim_matches('/'));
+    let mut out = String::new();
+    for c in joined.chars() {
+        if c == '/' && out.ends_with('/') {
+            continue;
+        }
+        out.push(c);
+    }
+    if out.len() > 1 && out.ends_with('/') {
+        out.pop();
+    }
+    out
+}
+
+fn placeholders(path: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = path;
+    while let Some(start) = rest.find('{') {
+        let Some(end) = rest[start..].find('}') else {
+            break;
+        };
+        out.push(
+            rest[start + 1..start + end]
+                .trim_start_matches('*')
+                .to_string(),
+        );
+        rest = &rest[start + end + 1..];
+    }
+    out
+}
+
+fn doc_text(attrs: &[Attribute]) -> Option<String> {
+    let lines: Vec<String> = attrs
+        .iter()
+        .filter(|a| a.path().is_ident("doc"))
+        .filter_map(|a| match &a.meta {
+            Meta::NameValue(nv) => match &nv.value {
+                Expr::Lit(syn::ExprLit {
+                    lit: Lit::Str(s), ..
+                }) => Some(s.value().trim().to_string()),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
+    let text = lines.join("\n").trim().to_string();
+    (!text.is_empty()).then_some(text)
+}
+
+fn opt_str(s: &Option<String>) -> TokenStream {
+    match s {
+        Some(s) => quote!(::core::option::Option::Some(#s)),
+        None => quote!(::core::option::Option::None),
+    }
+}
+
+fn schema_of(ty: &Type) -> TokenStream {
+    quote!(::phurax::__schema_of!(#ty))
+}
+
+/// How a handler's return value becomes a response.
+enum ReplyKind {
+    /// `()` → 204
+    NoContent,
+    /// passed through `IntoResponse`
+    Raw,
+    /// serialized as JSON with status 200
+    Json,
+}
+
+fn reply_kind(ty: &Type) -> ReplyKind {
+    if is_unit(ty) {
+        return ReplyKind::NoContent;
+    }
+    if matches!(ty, Type::ImplTrait(_) | Type::Tuple(_)) {
+        return ReplyKind::Raw;
+    }
+    match last_ident(ty).as_deref() {
+        Some(
+            "Response" | "Created" | "NoContent" | "Json" | "Html" | "StatusCode" | "Redirect"
+            | "Sse" | "Bytes" | "String" | "str" | "Body" | "Problem",
+        ) => ReplyKind::Raw,
+        _ => ReplyKind::Json,
+    }
+}
+
+/// The schema type and success status shown in OpenAPI.
+fn response_doc(ty: &Type) -> (Option<Type>, u16) {
+    if is_unit(ty) {
+        return (None, 204);
+    }
+    match last_ident(ty).as_deref() {
+        Some("Created") => (first_generic(ty).cloned(), 201),
+        Some("NoContent") => (None, 204),
+        Some("Json") => (first_generic(ty).cloned(), 200),
+        _ => match reply_kind(ty) {
+            ReplyKind::Json => (Some(ty.clone()), 200),
+            _ => (None, 200),
+        },
+    }
+}
+
+struct Route {
+    verb: String,
+    path: String,
+    method: ImplItemFn,
+    access: AccessRule,
+    audited: bool,
+}
+
+pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> {
+    let base: LitStr = if attr.is_empty() {
+        LitStr::new("/", Span::call_site())
+    } else {
+        syn::parse2(attr)?
+    };
+    let mut imp: ItemImpl = syn::parse2(item)?;
+    if imp.trait_.is_some() {
+        return Err(syn::Error::new(
+            imp.span(),
+            "#[controller] goes on an inherent impl block, not a trait impl",
+        ));
+    }
+    if !imp.generics.params.is_empty() {
+        return Err(syn::Error::new(
+            imp.generics.span(),
+            "#[controller] does not support generic impl blocks",
+        ));
+    }
+    let class_attrs = take_attrs(&mut imp.attrs, &ACCESS);
+    let class_access = AccessRule::parse(&class_attrs)?.map(|(r, _)| r);
+    let class_audited = !take_attrs(&mut imp.attrs, &["audited"]).is_empty();
+
+    let mut routes = Vec::new();
+    for item in imp.items.iter_mut() {
+        let ImplItem::Fn(method) = item else { continue };
+        let verbs = take_attrs(&mut method.attrs, &VERBS);
+        let access_attrs = take_attrs(&mut method.attrs, &ACCESS);
+        let audited_attrs = take_attrs(&mut method.attrs, &["audited"]);
+        if verbs.is_empty() {
+            if let Some(a) = access_attrs.first().or(audited_attrs.first()) {
+                return Err(syn::Error::new(
+                    a.span(),
+                    "access and audit attributes need an HTTP verb such as #[get(\"/\")] on the same method",
+                ));
+            }
+            continue;
+        }
+        if verbs.len() > 1 {
+            return Err(syn::Error::new(
+                verbs[1].span(),
+                "only one HTTP verb per method",
+            ));
+        }
+        let verb_attr = &verbs[0];
+        let sub: String = match &verb_attr.meta {
+            Meta::Path(_) => String::new(),
+            Meta::List(l) => syn::parse2::<LitStr>(l.tokens.clone())?.value(),
+            Meta::NameValue(nv) => return Err(syn::Error::new(nv.span(), "use #[get(\"/path\")]")),
+        };
+        let verb = verb_attr
+            .path()
+            .get_ident()
+            .map(|i| i.to_string())
+            .unwrap_or_default();
+        let access = match AccessRule::parse(&access_attrs)? {
+            Some((r, _)) => r,
+            None => match &class_access {
+                Some(r) => r.clone(),
+                None => {
+                    return Err(syn::Error::new(
+                        method.sig.ident.span(),
+                        format!(
+                            "endpoint `{}` declares no access rule. Phurax is deny-by-default: add \
+                             #[permit_all], #[authenticated] or #[roles_allowed(\"role\")] to the method \
+                             (or after #[controller] on the impl block)",
+                            method.sig.ident
+                        ),
+                    ));
+                }
+            },
+        };
+        if method.sig.asyncness.is_none() {
+            return Err(syn::Error::new(
+                method.sig.fn_token.span,
+                "endpoint methods must be `async`",
+            ));
+        }
+        routes.push(Route {
+            verb,
+            path: join_path(&base.value(), &sub),
+            method: method.clone(),
+            access,
+            audited: class_audited || !audited_attrs.is_empty(),
+        });
+    }
+
+    let self_ty = &imp.self_ty;
+    let type_name = last_ident(self_ty).unwrap_or_else(|| "Controller".into());
+    let mut route_regs = Vec::new();
+    let mut route_infos = Vec::new();
+    for r in &routes {
+        let (reg, info) = expand_route(r, &type_name)?;
+        route_regs.push(reg);
+        route_infos.push(info);
+    }
+
+    let p = private();
+    let reg_fn = format_ident!("__phurax_router");
+    let info_fn = format_ident!("__phurax_routes");
+    Ok(quote! {
+        #imp
+
+        impl #self_ty {
+            #[doc(hidden)]
+            pub fn #reg_fn(this: ::std::sync::Arc<Self>) -> #p::axum::Router {
+                #[allow(unused_mut)]
+                let mut router = #p::axum::Router::new();
+                #(#route_regs)*
+                router
+            }
+
+            #[doc(hidden)]
+            pub fn #info_fn() -> ::std::vec::Vec<::phurax::web::RouteInfo> {
+                ::std::vec![#(#route_infos),*]
+            }
+        }
+
+        #p::inventory::submit! {
+            ::phurax::web::ControllerRegistration {
+                name: #type_name,
+                build: |c| ::std::boxed::Box::pin(async move {
+                    let this = c.get::<#self_ty>().await?;
+                    ::std::result::Result::Ok(<#self_ty>::#reg_fn(this))
+                }),
+                routes: <#self_ty>::#info_fn,
+            }
+        }
+    })
+}
+
+fn expand_route(r: &Route, type_name: &str) -> syn::Result<(TokenStream, TokenStream)> {
+    let p = private();
+    let m = &r.method;
+    let name = &m.sig.ident;
+    let span = name.span();
+    let path = &r.path;
+    let verb_fn = format_ident!("{}", r.verb);
+    let verb_upper = r.verb.to_uppercase();
+    let action = format!("{type_name}::{name}");
+
+    // Parameters.
+    let wanted: Vec<String> = placeholders(path);
+    let mut has_self = false;
+    let mut path_args: Vec<(String, Type)> = Vec::new();
+    let mut other_args: Vec<(syn::Ident, Type)> = Vec::new();
+    let mut call_args = Vec::new();
+    let mut body_ty: Option<Type> = None;
+    let mut query_ty: Option<Type> = None;
+    for (i, arg) in m.sig.inputs.iter().enumerate() {
+        match arg {
+            FnArg::Receiver(rcv) => {
+                if rcv.reference.is_none() || rcv.mutability.is_some() {
+                    return Err(syn::Error::new(rcv.span(), "endpoint methods take `&self`"));
+                }
+                has_self = true;
+            }
+            FnArg::Typed(pt) => {
+                let ident = match &*pt.pat {
+                    Pat::Ident(pi) => Some(pi.ident.to_string()),
+                    _ => None,
+                };
+                let ty = (*pt.ty).clone();
+                if let Some(id) = ident.as_ref().filter(|id| wanted.contains(id)) {
+                    let local = format_ident!("{}", id);
+                    call_args.push(quote!(#local));
+                    path_args.push((id.clone(), ty));
+                } else {
+                    let local = format_ident!("__arg{}", i);
+                    call_args.push(quote!(#local));
+                    match last_ident(&ty).as_deref() {
+                        Some("Json") => body_ty = first_generic(&ty).cloned(),
+                        Some("Query") => query_ty = first_generic(&ty).cloned(),
+                        _ => {}
+                    }
+                    other_args.push((local, ty));
+                }
+            }
+        }
+    }
+    let present: BTreeSet<&String> = path_args.iter().map(|(n, _)| n).collect();
+    for w in &wanted {
+        if !present.contains(w) {
+            return Err(syn::Error::new(
+                span,
+                format!(
+                    "path `{path}` has the placeholder `{{{w}}}`, but `{name}` has no parameter named `{w}`"
+                ),
+            ));
+        }
+    }
+    // Path extraction in placeholder order.
+    let ordered: Vec<(syn::Ident, Type)> = wanted
+        .iter()
+        .map(|w| {
+            let (_, ty) = path_args
+                .iter()
+                .find(|(n, _)| n == w)
+                .expect("checked above");
+            (format_ident!("{}", w), ty.clone())
+        })
+        .collect();
+    let path_extractor = match ordered.len() {
+        0 => quote!(),
+        1 => {
+            let (id, ty) = &ordered[0];
+            quote!(#p::axum::extract::Path(#id): #p::axum::extract::Path<#ty>,)
+        }
+        _ => {
+            let ids = ordered.iter().map(|(i, _)| i);
+            let tys = ordered.iter().map(|(_, t)| t);
+            quote!(#p::axum::extract::Path((#(#ids),*)): #p::axum::extract::Path<(#(#tys),*)>,)
+        }
+    };
+
+    let access = r.access.tokens();
+    let needs_principal = !matches!(r.access, AccessRule::Public) || r.audited;
+    let principal_param = if needs_principal {
+        quote!(__principal: ::core::option::Option<::phurax::Principal>,)
+    } else {
+        quote!()
+    };
+    let principal_ref = if needs_principal {
+        quote!(__principal.as_ref())
+    } else {
+        quote!(::core::option::Option::None)
+    };
+    let security_gate = if matches!(r.access, AccessRule::Public) {
+        quote!()
+    } else {
+        quote_spanned!(span=> ::phurax::__security_required!();)
+    };
+    let audit = if r.audited {
+        quote!(::phurax::core::audit::record(#action, #verb_upper, #path, __principal.as_ref(), __response.status().as_u16());)
+    } else {
+        quote!()
+    };
+    let other_params = other_args.iter().map(|(id, ty)| quote!(#id: #ty,));
+    let call = if has_self {
+        quote!(__this.#name(#(#call_args),*).await)
+    } else {
+        quote!(Self::#name(#(#call_args),*).await)
+    };
+
+    // Response conversion.
+    let (value_ty, is_result) = match &m.sig.output {
+        ReturnType::Default => (syn::parse_quote!(()), false),
+        ReturnType::Type(_, ty) => {
+            if last_ident(ty).as_deref() == Some("Result") {
+                (
+                    first_generic(ty)
+                        .cloned()
+                        .unwrap_or_else(|| syn::parse_quote!(())),
+                    true,
+                )
+            } else {
+                ((**ty).clone(), false)
+            }
+        }
+    };
+    let convert = match reply_kind(&value_ty) {
+        ReplyKind::NoContent => quote!(::phurax::web::no_content()),
+        ReplyKind::Raw => quote!(#p::axum::response::IntoResponse::into_response(__value)),
+        ReplyKind::Json => quote!(::phurax::web::json(&__value)),
+    };
+    let bind = if matches!(reply_kind(&value_ty), ReplyKind::NoContent) {
+        quote!(_)
+    } else {
+        quote!(__value)
+    };
+    let to_response = if is_result {
+        quote! {
+            match __result {
+                ::std::result::Result::Ok(#bind) => #convert,
+                ::std::result::Result::Err(__err) => #p::axum::response::IntoResponse::into_response(__err),
+            }
+        }
+    } else {
+        quote!({ let #bind = __result; #convert })
+    };
+
+    let reg = quote_spanned! {span=>
+        {
+            let __this = ::std::sync::Arc::clone(&this);
+            router = router.route(#path, #p::axum::routing::#verb_fn(
+                move |#principal_param #path_extractor #(#other_params)*| {
+                    #[allow(unused_variables)]
+                    let __this = ::std::sync::Arc::clone(&__this);
+                    async move {
+                        #security_gate
+                        const __ACCESS: ::phurax::core::Access = #access;
+                        let __response: #p::axum::response::Response =
+                            match __ACCESS.check(#principal_ref) {
+                                ::std::result::Result::Err(__err) => #p::axum::response::IntoResponse::into_response(__err),
+                                ::std::result::Result::Ok(()) => {
+                                    let __result = #call;
+                                    #to_response
+                                }
+                            };
+                        #audit
+                        __response
+                    }
+                }
+            ));
+        }
+    };
+
+    // OpenAPI / Dev UI metadata.
+    let doc = doc_text(&m.attrs);
+    let (summary, description) = match &doc {
+        Some(d) => {
+            let mut parts = d.splitn(2, '\n');
+            let s = parts.next().map(|s| s.trim().to_string());
+            let rest = parts
+                .next()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            (s, rest)
+        }
+        None => (None, None),
+    };
+    let summary = opt_str(&summary);
+    let description = opt_str(&description);
+    let params = ordered.iter().map(|(id, ty)| {
+        let n = id.to_string();
+        let s = schema_of(ty);
+        quote!(::phurax::web::ParamInfo { name: #n, schema: #s })
+    });
+    let body = body_ty
+        .as_ref()
+        .map(schema_of)
+        .unwrap_or_else(|| quote!(::core::option::Option::None));
+    let query = query_ty
+        .as_ref()
+        .map(schema_of)
+        .unwrap_or_else(|| quote!(::core::option::Option::None));
+    let (resp_ty, status) = response_doc(&value_ty);
+    let response = resp_ty
+        .as_ref()
+        .map(schema_of)
+        .unwrap_or_else(|| quote!(::core::option::Option::None));
+    let audited = r.audited;
+    let info = quote! {
+        ::phurax::web::RouteInfo {
+            method: #verb_upper,
+            path: #path,
+            handler: #action,
+            tag: #type_name,
+            access: #access,
+            audited: #audited,
+            summary: #summary,
+            description: #description,
+            path_params: ::std::vec![#(#params),*],
+            query: #query,
+            body: #body,
+            response: #response,
+            status: #status,
+        }
+    };
+    Ok((reg, info))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn joins_paths() {
+        assert_eq!(join_path("/api/users", "/{id}"), "/api/users/{id}");
+        assert_eq!(join_path("/api/users/", ""), "/api/users");
+        assert_eq!(join_path("/", "/"), "/");
+        assert_eq!(join_path("", "health"), "/health");
+    }
+
+    #[test]
+    fn finds_placeholders() {
+        assert_eq!(placeholders("/a/{id}/b/{*rest}"), vec!["id", "rest"]);
+    }
+}

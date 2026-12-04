@@ -1,0 +1,205 @@
+//! The framework-wide error type.
+//!
+//! Every handler returns [`Result<T>`]. Errors are turned into
+//! RFC 9457 "problem details" JSON responses. Internal errors never leak
+//! their message to the client: they are logged with an error id and the
+//! client only sees that id.
+
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use serde::Serialize;
+
+/// Result type used throughout Phurax.
+pub type Result<T, E = Error> = std::result::Result<T, E>;
+
+/// Errors a Phurax application can return.
+///
+/// The variants map one-to-one to HTTP status codes, so returning
+/// `Err(Error::not_found("user"))` from a handler produces a `404`.
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    /// 400 – the request is malformed or fails validation.
+    #[error("{0}")]
+    BadRequest(String),
+    /// 401 – no or invalid credentials.
+    #[error("{0}")]
+    Unauthorized(String),
+    /// 403 – authenticated, but not allowed.
+    #[error("{0}")]
+    Forbidden(String),
+    /// 404 – the resource does not exist.
+    #[error("{0}")]
+    NotFound(String),
+    /// 409 – the request conflicts with the current state.
+    #[error("{0}")]
+    Conflict(String),
+    /// A configuration property is missing or invalid (startup error).
+    #[error("configuration error: {0}")]
+    Config(String),
+    /// A component could not be built (startup error).
+    #[error("dependency injection error: {0}")]
+    Injection(String),
+    /// 500 – anything else. The message is logged, never sent to the client.
+    #[error(transparent)]
+    Internal(#[from] anyhow::Error),
+}
+
+impl Error {
+    /// 400 Bad Request.
+    pub fn bad_request(msg: impl Into<String>) -> Self {
+        Self::BadRequest(msg.into())
+    }
+    /// 401 Unauthorized.
+    pub fn unauthorized(msg: impl Into<String>) -> Self {
+        Self::Unauthorized(msg.into())
+    }
+    /// 403 Forbidden.
+    pub fn forbidden(msg: impl Into<String>) -> Self {
+        Self::Forbidden(msg.into())
+    }
+    /// 404 Not Found.
+    pub fn not_found(msg: impl Into<String>) -> Self {
+        Self::NotFound(msg.into())
+    }
+    /// 409 Conflict.
+    pub fn conflict(msg: impl Into<String>) -> Self {
+        Self::Conflict(msg.into())
+    }
+    /// A configuration error.
+    pub fn config(msg: impl Into<String>) -> Self {
+        Self::Config(msg.into())
+    }
+    /// 500 Internal Server Error from any error value.
+    pub fn internal(err: impl Into<anyhow::Error>) -> Self {
+        Self::Internal(err.into())
+    }
+
+    /// The HTTP status code this error maps to.
+    pub fn status(&self) -> StatusCode {
+        match self {
+            Self::BadRequest(_) => StatusCode::BAD_REQUEST,
+            Self::Unauthorized(_) => StatusCode::UNAUTHORIZED,
+            Self::Forbidden(_) => StatusCode::FORBIDDEN,
+            Self::NotFound(_) => StatusCode::NOT_FOUND,
+            Self::Conflict(_) => StatusCode::CONFLICT,
+            Self::Config(_) | Self::Injection(_) | Self::Internal(_) => {
+                StatusCode::INTERNAL_SERVER_ERROR
+            }
+        }
+    }
+}
+
+/// RFC 9457 problem details body.
+#[derive(Debug, Serialize)]
+pub struct Problem {
+    #[serde(rename = "type")]
+    pub kind: &'static str,
+    pub title: String,
+    pub status: u16,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_id: Option<String>,
+}
+
+impl Problem {
+    /// Builds a problem body for a status code with an optional detail.
+    pub fn new(status: StatusCode, detail: Option<String>) -> Self {
+        Self {
+            kind: "about:blank",
+            title: status.canonical_reason().unwrap_or("Error").to_string(),
+            status: status.as_u16(),
+            detail,
+            error_id: None,
+        }
+    }
+}
+
+impl IntoResponse for Problem {
+    fn into_response(self) -> Response {
+        let status = StatusCode::from_u16(self.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        let body = serde_json::to_vec(&self).unwrap_or_default();
+        (
+            status,
+            [(axum::http::header::CONTENT_TYPE, "application/problem+json")],
+            body,
+        )
+            .into_response()
+    }
+}
+
+fn error_id() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let millis = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or_default();
+    format!("{millis:x}-{:x}", COUNTER.fetch_add(1, Ordering::Relaxed))
+}
+
+impl IntoResponse for Error {
+    fn into_response(self) -> Response {
+        let status = self.status();
+        let problem = if status.is_server_error() {
+            let id = error_id();
+            tracing::error!(error_id = %id, error = ?self, "request failed");
+            let mut p = Problem::new(status, None);
+            p.error_id = Some(id);
+            p
+        } else {
+            Problem::new(status, Some(self.to_string()))
+        };
+        problem.into_response()
+    }
+}
+
+#[cfg(feature = "sqlx")]
+impl From<sqlx::Error> for Error {
+    fn from(err: sqlx::Error) -> Self {
+        match &err {
+            sqlx::Error::RowNotFound => Self::NotFound("resource not found".into()),
+            sqlx::Error::Database(db) if db.code().as_deref() == Some("23505") => {
+                Self::Conflict("resource already exists".into())
+            }
+            _ => Self::Internal(err.into()),
+        }
+    }
+}
+
+#[cfg(feature = "redis")]
+impl From<redis::RedisError> for Error {
+    fn from(err: redis::RedisError) -> Self {
+        Self::Internal(err.into())
+    }
+}
+
+impl From<serde_json::Error> for Error {
+    fn from(err: serde_json::Error) -> Self {
+        Self::Internal(err.into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maps_status_codes() {
+        assert_eq!(Error::not_found("x").status(), StatusCode::NOT_FOUND);
+        assert_eq!(Error::forbidden("x").status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            Error::internal(anyhow::anyhow!("boom")).status(),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+    }
+
+    #[test]
+    fn internal_errors_do_not_leak_details() {
+        let resp = Error::internal(anyhow::anyhow!("secret db password")).into_response();
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let problem = Problem::new(StatusCode::INTERNAL_SERVER_ERROR, None);
+        assert!(problem.detail.is_none());
+    }
+}

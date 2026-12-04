@@ -1,0 +1,142 @@
+use proc_macro2::TokenStream;
+use quote::quote;
+use syn::spanned::Spanned;
+use syn::{Data, DeriveInput, Fields, LitStr, Meta};
+
+fn snake_case(s: &str) -> String {
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if c.is_uppercase() {
+            if i > 0 {
+                out.push('_');
+            }
+            out.extend(c.to_lowercase());
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+pub fn expand(item: TokenStream) -> syn::Result<TokenStream> {
+    let input: DeriveInput = syn::parse2(item)?;
+    let ident = &input.ident;
+    if !input.generics.params.is_empty() {
+        return Err(syn::Error::new(
+            input.generics.span(),
+            "#[derive(Entity)] does not support generics",
+        ));
+    }
+    let Data::Struct(data) = &input.data else {
+        return Err(syn::Error::new(
+            input.span(),
+            "#[derive(Entity)] works on structs with named fields",
+        ));
+    };
+    let Fields::Named(fields) = &data.fields else {
+        return Err(syn::Error::new(
+            input.span(),
+            "#[derive(Entity)] works on structs with named fields",
+        ));
+    };
+
+    let mut table = format!("{}s", snake_case(&ident.to_string()));
+    for a in input.attrs.iter().filter(|a| a.path().is_ident("entity")) {
+        a.parse_nested_meta(|meta| {
+            if meta.path.is_ident("table") {
+                table = meta.value()?.parse::<LitStr>()?.value();
+                Ok(())
+            } else {
+                Err(meta.error("supported: #[entity(table = \"name\")]"))
+            }
+        })?;
+    }
+    if !table
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
+    {
+        return Err(syn::Error::new(
+            input.span(),
+            "table names may only contain letters, digits, `_` and `.`",
+        ));
+    }
+
+    let mut id_field = None;
+    for f in &fields.named {
+        if f.attrs
+            .iter()
+            .any(|a| matches!(&a.meta, Meta::Path(p) if p.is_ident("id")))
+        {
+            if id_field.is_some() {
+                return Err(syn::Error::new(
+                    f.span(),
+                    "only one #[id] field is supported",
+                ));
+            }
+            id_field = Some(f);
+        }
+    }
+    let id_field = match id_field {
+        Some(f) => f,
+        None => fields
+            .named
+            .iter()
+            .find(|f| f.ident.as_ref().is_some_and(|i| i == "id"))
+            .ok_or_else(|| {
+                syn::Error::new(
+                    input.span(),
+                    "mark the primary key with #[id] (or name it `id`)",
+                )
+            })?,
+    };
+    let id_ident = id_field.ident.as_ref().expect("named field");
+    let id_ty = &id_field.ty;
+    let id_col = id_ident.to_string();
+
+    let idents: Vec<_> = fields
+        .named
+        .iter()
+        .map(|f| f.ident.clone().expect("named"))
+        .collect();
+    let cols: Vec<String> = idents
+        .iter()
+        .map(|i| i.to_string().trim_start_matches("r#").to_string())
+        .collect();
+
+    Ok(quote! {
+        impl ::phurax::db::Entity for #ident {
+            type Id = #id_ty;
+            const TABLE: &'static str = #table;
+            const ID_COLUMN: &'static str = #id_col;
+            const COLUMNS: &'static [&'static str] = &[#(#cols),*];
+
+            fn id(&self) -> &Self::Id {
+                &self.#id_ident
+            }
+
+            fn bind_columns(&self, binder: &mut ::phurax::db::Binder) -> ::phurax::Result<()> {
+                #(binder.bind(&self.#idents)?;)*
+                ::std::result::Result::Ok(())
+            }
+        }
+
+        impl<'r> ::phurax::db::sqlx::FromRow<'r, ::phurax::db::sqlx::postgres::PgRow> for #ident {
+            fn from_row(row: &'r ::phurax::db::sqlx::postgres::PgRow)
+                -> ::std::result::Result<Self, ::phurax::db::sqlx::Error>
+            {
+                use ::phurax::db::sqlx::Row as _;
+                ::std::result::Result::Ok(Self {
+                    #(#idents: row.try_get(#cols)?,)*
+                })
+            }
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn snake() {
+        assert_eq!(super::snake_case("UserAccount"), "user_account");
+    }
+}

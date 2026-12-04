@@ -1,0 +1,10 @@
+# Configuration. Every key can be overridden by an environment variable:
+# app.greeting -> PHURAX_APP__GREETING. Profile sections ([dev], [test],
+# [prod]) override the top-level values; select with PHURAX_PROFILE.
+
+[app]
+name = "{{name}}"
+greeting = "Hello"
+
+[dev]
+app.greeting = "Hello from dev mode"

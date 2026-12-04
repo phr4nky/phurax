@@ -1,0 +1,58 @@
+[workspace]
+resolver = "3"
+members = ["crates/*", "examples/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.94"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/phr4nky/phurax"
+authors = ["phr4nky"]
+
+[workspace.dependencies]
+phurax = { path = "crates/phurax", version = "0.1.0" }
+phurax-core = { path = "crates/phurax-core", version = "0.1.0" }
+phurax-macros = { path = "crates/phurax-macros", version = "0.1.0" }
+phurax-web = { path = "crates/phurax-web", version = "0.1.0" }
+phurax-security = { path = "crates/phurax-security", version = "0.1.0" }
+phurax-sqlx = { path = "crates/phurax-sqlx", version = "0.1.0" }
+phurax-redis = { path = "crates/phurax-redis", version = "0.1.0" }
+phurax-openapi = { path = "crates/phurax-openapi", version = "0.1.0" }
+phurax-observability = { path = "crates/phurax-observability", version = "0.1.0" }
+phurax-devservices = { path = "crates/phurax-devservices", version = "0.1.0" }
+
+anyhow = "1"
+async-trait = "0.1"
+axum = "0.8"
+inventory = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "time", "process", "sync"] }
+toml = "1"
+tower = "0.5"
+tower-http = { version = "0.7", features = ["trace"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json", "fmt"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+schemars = { version = "1", features = ["uuid1"] }
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "uuid", "chrono", "migrate", "macros"] }
+redis = { version = "1.8", features = ["tokio-comp", "connection-manager"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
+jsonwebtoken = { version = "12", features = ["rust_crypto"] }
+metrics = "0.25"
+metrics-exporter-prometheus = { version = "0.19", default-features = false }
+syn = { version = "2", features = ["full", "extra-traits"] }
+quote = "1"
+proc-macro2 = "1"
+clap = { version = "4", features = ["derive"] }
+notify = "9"
+toml_edit = "0.25"
+trybuild = "1"
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+
+[profile.dev.package."*"]
+debug = false

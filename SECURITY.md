@@ -1,0 +1,37 @@
+# Security policy
+
+Security is the core promise of Phurax, so we take reports seriously.
+
+## Supported versions
+
+Phurax is pre-1.0. Security fixes go into the latest release only.
+
+## Reporting a vulnerability
+
+Please **do not open a public issue**. Report privately through
+[GitHub Security Advisories](https://github.com/phr4nky/phurax/security/advisories/new).
+
+Include the affected version or commit, a description, steps to reproduce (ideally a minimal
+application) and the impact you see. We aim to acknowledge reports within 3 working days and to
+agree on a disclosure date with you. Credit is given in the advisory unless you prefer otherwise.
+
+## Scope
+
+In scope: the crates in this repository, including the generated code of the macros, the default
+configuration and the CLI. Especially interesting:
+
+- bypassing access rules (`#[permit_all]`, `#[authenticated]`, `#[roles_allowed]`),
+- token validation flaws in `phurax-security`,
+- SQL injection through `Repository` APIs,
+- information leaks in error responses or logs,
+- Dev Services or test helpers that can be enabled in production.
+
+Out of scope: vulnerabilities in applications built with Phurax that stem from their own code,
+and issues in third-party dependencies (please report those upstream; we will update quickly).
+
+## Notes
+
+- `crates/phurax-security/tests/fixtures/test-only-private.pem` is a throwaway RSA key used only to
+  sign tokens in tests. It protects nothing.
+- The Keycloak Dev Service realm contains fixed development passwords and only runs in the
+  `dev` and `test` profiles, bound to `127.0.0.1`.

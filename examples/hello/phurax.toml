@@ -1,0 +1,8 @@
+# Configuration of the hello example.
+# Override any key with an environment variable: app.greeting -> PHURAX_APP__GREETING
+
+[app]
+greeting = "Hello"
+
+[dev]
+app.greeting = "Hello from dev mode"

@@ -1,0 +1,62 @@
+[package]
+name = "phurax"
+description = "The cloud-native, security-first enterprise framework for Rust that AI agents love to work with"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+readme = "../../README.md"
+keywords = ["framework", "web", "rest", "dependency-injection", "security"]
+categories = ["web-programming::http-server"]
+
+[features]
+default = ["observability"]
+## Logging, /q/health and /q/metrics.
+observability = ["dep:phurax-observability"]
+## Role-based access control (#[authenticated], #[roles_allowed]). Enabled by `oidc`.
+security = []
+## OpenID Connect / JWT bearer authentication.
+oidc = ["security", "dep:phurax-security"]
+## PostgreSQL via SQLx, #[derive(Entity)] and Repository<T>.
+postgres = ["dep:phurax-sqlx", "phurax-core/sqlx"]
+## Redis client.
+redis = ["dep:phurax-redis", "phurax-core/redis"]
+## OpenAPI document and Swagger UI.
+openapi = ["dep:phurax-openapi"]
+## Dev Services: start Postgres, Redis and Keycloak in Docker for dev and test.
+devservices = ["dep:phurax-devservices", "phurax-sqlx?/devservices", "phurax-redis?/devservices", "phurax-security?/devservices"]
+## Helpers for integration tests.
+testing = []
+
+[dependencies]
+phurax-core.workspace = true
+phurax-macros.workspace = true
+phurax-web.workspace = true
+phurax-observability = { workspace = true, optional = true }
+phurax-security = { workspace = true, optional = true }
+phurax-sqlx = { workspace = true, optional = true }
+phurax-redis = { workspace = true, optional = true }
+phurax-openapi = { workspace = true, optional = true }
+phurax-devservices = { workspace = true, optional = true }
+async-trait.workspace = true
+axum.workspace = true
+inventory.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+jsonwebtoken = { workspace = true, features = ["use_pem"] }
+serde_json.workspace = true
+reqwest.workspace = true
+trybuild.workspace = true
+
+[lints]
+workspace = true
+
+[[test]]
+name = "security"
+required-features = ["oidc", "testing"]

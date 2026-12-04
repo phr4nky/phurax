@@ -1,0 +1,32 @@
+[package]
+name = "phurax-security"
+description = "OpenID Connect / JWT authentication for Phurax"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[features]
+devservices = ["dep:phurax-devservices"]
+
+[dependencies]
+phurax-core.workspace = true
+phurax-devservices = { workspace = true, optional = true }
+async-trait.workspace = true
+axum.workspace = true
+jsonwebtoken.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+jsonwebtoken = { workspace = true, features = ["use_pem"] }
+tower.workspace = true

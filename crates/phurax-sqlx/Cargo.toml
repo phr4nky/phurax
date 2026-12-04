@@ -1,0 +1,24 @@
+[package]
+name = "phurax-sqlx"
+description = "PostgreSQL persistence for Phurax: connection pool, entities and repositories"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[features]
+devservices = ["dep:phurax-devservices"]
+
+[dependencies]
+phurax-core = { workspace = true, features = ["sqlx"] }
+phurax-devservices = { workspace = true, optional = true }
+anyhow.workspace = true
+async-trait.workspace = true
+sqlx.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true

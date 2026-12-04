@@ -1,0 +1,24 @@
+[package]
+name = "phurax-web"
+description = "HTTP layer of the Phurax framework: controllers, responses, router and server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+phurax-core.workspace = true
+axum.workspace = true
+inventory.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tower.workspace = true
+
+[lints]
+workspace = true

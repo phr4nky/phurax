@@ -1,0 +1,127 @@
+//! Helpers for integration tests (feature `testing`).
+//!
+//! ```ignore
+//! #[phurax::test]
+//! async fn hello_works() {
+//!     let app = phurax::testing::TestApp::start().await;
+//!     let body = reqwest::get(app.url("/hello/world")).await.unwrap().text().await.unwrap();
+//!     assert_eq!(body, "Hello, world!");
+//! }
+//! ```
+
+use std::net::SocketAddr;
+
+use async_trait::async_trait;
+use axum::Router;
+use axum::extract::Request;
+use axum::middleware::Next;
+use phurax_core::{Config, Container, Error, Extension, Principal, Profile, Result};
+
+use crate::PhuraxBuilder;
+
+/// A running application on a random local port, in the `test` profile.
+pub struct TestApp {
+    addr: SocketAddr,
+    handle: tokio::task::JoinHandle<()>,
+}
+
+impl TestApp {
+    /// Starts the application with the default builder.
+    ///
+    /// # Panics
+    /// If the application fails to start.
+    pub async fn start() -> Self {
+        Self::start_with(crate::Phurax::builder()).await
+    }
+
+    /// Starts the application from a builder (the profile is forced to `test`
+    /// and the port to a random one).
+    pub async fn start_with(builder: PhuraxBuilder) -> Self {
+        match Self::try_start_with(builder).await {
+            Ok(app) => app,
+            Err(e) => panic!("the application could not start: {e}"),
+        }
+    }
+
+    /// Like [`TestApp::start_with`], returning errors.
+    pub async fn try_start_with(builder: PhuraxBuilder) -> Result<Self> {
+        let app = builder
+            .profile(Profile::Test)
+            .set("server.port", 0i64)
+            .build()
+            .await?;
+        let listener = app.bind().await?;
+        let addr = listener.local_addr().map_err(Error::internal)?;
+        let handle = tokio::spawn(async move {
+            if let Err(e) = app.serve_on(listener).await {
+                tracing::error!(error = %e, "test server stopped");
+            }
+        });
+        Ok(Self { addr, handle })
+    }
+
+    /// The server address.
+    pub fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    /// Absolute URL for a path: `app.url("/api/users")`.
+    pub fn url(&self, path: &str) -> String {
+        format!("http://{}{}", self.addr, path)
+    }
+}
+
+impl Drop for TestApp {
+    fn drop(&mut self) {
+        self.handle.abort();
+    }
+}
+
+/// Test-only authentication: the header `x-phurax-test-user: alice; admin, user`
+/// logs in `alice` with the roles `admin` and `user`.
+///
+/// Refuses to start outside the `test` profile, so it can never weaken a
+/// production deployment.
+#[derive(Default)]
+pub struct TestIdentity;
+
+/// The header read by [`TestIdentity`].
+pub const TEST_USER_HEADER: &str = "x-phurax-test-user";
+
+#[async_trait]
+impl Extension for TestIdentity {
+    fn name(&self) -> &'static str {
+        "test-identity"
+    }
+
+    async fn configure(&self, config: &mut Config) -> Result<()> {
+        if config.profile() != Profile::Test {
+            return Err(Error::config(
+                "TestIdentity may only be used in the `test` profile",
+            ));
+        }
+        Ok(())
+    }
+
+    fn wrap(&self, router: Router, _: &std::sync::Arc<Container>) -> Result<Router> {
+        Ok(router.layer(axum::middleware::from_fn(
+            |mut req: Request, next: Next| async move {
+                let principal = req
+                    .headers()
+                    .get(TEST_USER_HEADER)
+                    .and_then(|v| v.to_str().ok())
+                    .map(|v| {
+                        let (user, roles) = v.split_once(';').unwrap_or((v, ""));
+                        Principal::new(
+                            user.trim(),
+                            roles.split(',').map(str::trim).filter(|r| !r.is_empty()),
+                        )
+                    });
+                if let Some(p) = principal {
+                    req.extensions_mut().insert(p);
+                }
+                next.run(req).await
+            },
+        )))
+    }
+}

@@ -1,0 +1,22 @@
+//! Core building blocks of Phurax.
+//!
+//! Application code normally uses the `phurax` facade crate; this crate holds
+//! the pieces every extension needs: [`Config`], the [`Container`] for
+//! dependency injection, the [`Error`] type, the security model
+//! ([`Principal`], [`Access`]) and the [`Extension`] API.
+
+pub mod audit;
+pub mod config;
+pub mod container;
+pub mod error;
+pub mod extension;
+pub mod security;
+
+pub use config::{Config, Profile};
+pub use container::{BoxFuture, Component, ComponentRegistration, Container};
+pub use error::{Error, Result};
+pub use extension::{Extension, HealthCheck, HealthStatus};
+pub use security::{Access, Principal};
+
+#[doc(hidden)]
+pub use inventory;

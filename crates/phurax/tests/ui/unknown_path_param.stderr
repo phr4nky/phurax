@@ -1,0 +1,5 @@
+error: path `/users/{id}` has the placeholder `{id}`, but `find` has no parameter named `id`
+  --> tests/ui/unknown_path_param.rs:10:14
+   |
+10 |     async fn find(&self, user_id: u64) -> Result<u64> {
+   |              ^^^^

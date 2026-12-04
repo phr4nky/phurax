@@ -1,0 +1,60 @@
+# AGENTS.md
+
+Guidance for AI coding agents (and humans) working on the Phurax framework itself.
+For applications built *with* Phurax, `cargo phurax new` generates a separate AGENTS.md.
+
+## Project in one paragraph
+
+Phurax is a cloud-native, security-first enterprise framework for Rust inspired by Quarkus.
+Applications depend on the facade crate `phurax`; its Cargo features enable extensions.
+Procedural macros (`phurax-macros`) generate code that refers to `::phurax::…` paths only.
+The framework is **deny-by-default**: every endpoint must declare an access rule, enforced at
+compile time.
+
+## Commands
+
+| Task                    | Command                                                              |
+|-------------------------|----------------------------------------------------------------------|
+| Build everything        | `cargo build --workspace --all-features`                             |
+| All tests              | `cargo test --workspace --all-features`                              |
+| Macro diagnostics      | `cargo test -p phurax --test ui` (default features only)             |
+| Lints (must be clean)   | `cargo clippy --workspace --all-targets --all-features -- -D warnings` |
+| Format                  | `cargo fmt --all`                                                    |
+| Update UI test output   | `TRYBUILD=overwrite cargo test -p phurax --test ui`                  |
+| Dependency policy       | `cargo deny check`                                                   |
+| Run an example          | `cd examples/hello && cargo run` (or `cargo phurax dev`)             |
+
+Tests in `examples/users` start Postgres and Redis containers; they skip themselves without Docker.
+
+## Layout
+
+- `crates/phurax-core` – `Config`, `Container`/`Component` (DI), `Error`, `Access`/`Principal`, `Extension`
+- `crates/phurax-macros` – `#[service]`, `#[config]`, `#[controller]` + verbs/access attributes, `#[derive(Entity)]`, `#[application]`
+- `crates/phurax-web` – controller registry (`inventory`), `RouteInfo`, responses, server, Security Dev UI
+- `crates/phurax` – facade, lifecycle (`Phurax`, `PhuraxBuilder`, `App`), `testing`
+- `crates/phurax-{security,sqlx,redis,openapi,observability,devservices}` – extensions
+- `crates/cargo-phurax` – CLI (`new`, `add`, `list`, `dev`, `routes`, `sbom`, `audit`); templates in `templates/`
+- `examples/` – `hello` (minimal), `users` (Postgres, Redis, OIDC, OpenAPI)
+
+## Rules
+
+1. **Security first.** Never weaken a default to make something work: no bypass of access rules,
+   no leaking of internal error messages, no symmetric JWT algorithms, no SQL built from runtime
+   strings. If a change touches authentication, authorization, token handling or SQL, add a test
+   that proves the attack fails.
+2. **Generated code uses absolute paths** (`::phurax::…`, `::core::…`, `::std::…`) so it works in
+   any user crate. Generated code must not require the user to depend on crates other than `phurax`
+   (exceptions: `serde` for their own derives, `schemars` for OpenAPI schemas).
+3. **Errors must say how to fix them.** Compile errors (`syn::Error`) and startup errors
+   (`Error::Config`) name the attribute, key or environment variable to add.
+4. **Low learning curve.** Prefer one obvious idiom over options. New public API needs a doc
+   comment and, when user-facing, a README entry.
+5. **Keep the build clean**: `cargo fmt`, clippy with `-D warnings`, all tests green. `unsafe` is
+   denied workspace-wide.
+6. Use `phurax.toml`, `PHURAX_*` and the `phurax` name consistently.
+7. Changes to macro diagnostics need updated `.stderr` files in `crates/phurax/tests/ui`.
+8. Record user-visible changes in `CHANGELOG.md` under *Unreleased*.
+
+## Commits
+
+Conventional style (`feat(macros): …`, `fix(security): …`, `docs: …`). Small, focused commits.

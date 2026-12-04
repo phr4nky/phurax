@@ -1,0 +1,304 @@
+//! OpenAPI 3.1 document and Swagger UI, generated from the `#[controller]`
+//! metadata. Types with `#[derive(schemars::JsonSchema)]` get full schemas;
+//! all other types appear without a schema – no extra annotations needed.
+//!
+//! | Path             | Content                                             |
+//! |------------------|-----------------------------------------------------|
+//! | `/q/openapi`     | the OpenAPI document (JSON)                         |
+//! | `/q/swagger-ui`  | Swagger UI (on by default in dev, off in prod)      |
+//!
+//! ```toml
+//! [openapi]
+//! title = "My API"
+//! version = "1.0.0"
+//! swagger_ui = true
+//! ```
+
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use axum::Router;
+use axum::response::Html;
+use phurax_core::{Access, Config, Container, Extension, Profile, Result};
+use phurax_web::RouteInfo;
+use serde_json::{Map, Value, json};
+
+/// Schema detection without trait bounds on user types.
+#[doc(hidden)]
+pub mod probe {
+    use std::marker::PhantomData;
+
+    use schemars::{JsonSchema, SchemaGenerator, generate::SchemaSettings};
+
+    pub struct Probe<T: ?Sized>(PhantomData<T>);
+
+    impl<T: ?Sized> Probe<T> {
+        #[allow(clippy::new_without_default)]
+        pub fn new() -> Self {
+            Self(PhantomData)
+        }
+    }
+
+    /// Chosen when `T: JsonSchema`.
+    pub trait ViaJsonSchema {
+        fn schema(&self) -> Option<serde_json::Value>;
+    }
+
+    impl<T: JsonSchema + ?Sized> ViaJsonSchema for Probe<T> {
+        fn schema(&self) -> Option<serde_json::Value> {
+            let generator = SchemaGenerator::new(SchemaSettings::draft2020_12());
+            serde_json::to_value(generator.into_root_schema_for::<T>()).ok()
+        }
+    }
+
+    /// Fallback for all other types.
+    pub trait NoSchema {
+        fn schema(&self) -> Option<serde_json::Value>;
+    }
+
+    impl<T: ?Sized> NoSchema for &Probe<T> {
+        fn schema(&self) -> Option<serde_json::Value> {
+            None
+        }
+    }
+}
+
+/// The OpenAPI extension.
+#[derive(Default)]
+pub struct OpenApiExtension;
+
+#[async_trait]
+impl Extension for OpenApiExtension {
+    fn name(&self) -> &'static str {
+        "openapi"
+    }
+
+    fn routes(&self, container: &Arc<Container>) -> Result<Option<Router>> {
+        let config = container.config();
+        let spec = Arc::new(build_document(config, &phurax_web::routes())?);
+        let mut router = Router::new().route(
+            "/q/openapi",
+            axum::routing::get(move || {
+                let spec = spec.clone();
+                async move { axum::Json((*spec).clone()) }
+            }),
+        );
+        let ui_default = config.profile() != Profile::Prod;
+        if config.get_or("openapi.swagger_ui", ui_default)? {
+            router = router.route(
+                "/q/swagger-ui",
+                axum::routing::get(|| async { Html(SWAGGER_UI) }),
+            );
+        }
+        Ok(Some(router))
+    }
+}
+
+const SWAGGER_UI: &str = r##"<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>Phurax · Swagger UI</title>
+<link rel="stylesheet" href="https://unpkg.com/swagger-ui-dist@5/swagger-ui.css" crossorigin="anonymous">
+</head><body><div id="ui"></div>
+<script src="https://unpkg.com/swagger-ui-dist@5/swagger-ui-bundle.js" crossorigin="anonymous"></script>
+<script>SwaggerUIBundle({ url: "/q/openapi", dom_id: "#ui" });</script>
+</body></html>"##;
+
+/// Moves `$defs` of a generated schema into `components.schemas` and rewrites
+/// the references.
+fn hoist(mut schema: Value, components: &mut Map<String, Value>) -> Value {
+    if let Some(Value::Object(defs)) = schema.as_object_mut().and_then(|o| o.remove("$defs")) {
+        for (name, mut def) in defs {
+            rewrite_refs(&mut def);
+            components.insert(name, def);
+        }
+    }
+    if let Some(o) = schema.as_object_mut() {
+        o.remove("$schema");
+    }
+    rewrite_refs(&mut schema);
+    schema
+}
+
+fn rewrite_refs(v: &mut Value) {
+    match v {
+        Value::Object(o) => {
+            if let Some(Value::String(r)) = o.get_mut("$ref")
+                && let Some(name) = r.strip_prefix("#/$defs/")
+            {
+                *r = format!("#/components/schemas/{name}");
+            }
+            o.values_mut().for_each(rewrite_refs);
+        }
+        Value::Array(a) => a.iter_mut().for_each(rewrite_refs),
+        _ => {}
+    }
+}
+
+fn problem_response(description: &str) -> Value {
+    json!({
+        "description": description,
+        "content": { "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } } }
+    })
+}
+
+/// Builds the OpenAPI document for a set of routes.
+pub fn build_document(config: &Config, routes: &[RouteInfo]) -> Result<Value> {
+    let title: String = config.get_or(
+        "openapi.title",
+        config.get_or("app.name", "Phurax application".to_string())?,
+    )?;
+    let version: String = config.get_or("openapi.version", "1.0.0".to_string())?;
+    let mut components = Map::new();
+    components.insert(
+        "Problem".into(),
+        json!({
+            "type": "object",
+            "description": "RFC 9457 problem details",
+            "properties": {
+                "type": { "type": "string" },
+                "title": { "type": "string" },
+                "status": { "type": "integer" },
+                "detail": { "type": "string" },
+                "error_id": { "type": "string" }
+            },
+            "required": ["type", "title", "status"]
+        }),
+    );
+    let mut paths = Map::new();
+    let mut any_secured = false;
+    for r in routes {
+        let mut op = Map::new();
+        op.insert("operationId".into(), json!(r.handler.replace("::", "_")));
+        op.insert("tags".into(), json!([r.tag]));
+        if let Some(s) = r.summary {
+            op.insert("summary".into(), json!(s));
+        }
+        if let Some(d) = r.description {
+            op.insert("description".into(), json!(d));
+        }
+        let mut params = Vec::new();
+        for p in &r.path_params {
+            let schema = p
+                .schema
+                .and_then(|f| f())
+                .map(|s| hoist(s, &mut components))
+                .unwrap_or(json!({}));
+            params
+                .push(json!({ "name": p.name, "in": "path", "required": true, "schema": schema }));
+        }
+        if let Some(q) = r.query.and_then(|f| f()) {
+            let q = hoist(q, &mut components);
+            let required: Vec<String> = q["required"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|v| v.as_str().map(String::from))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if let Some(props) = q["properties"].as_object() {
+                for (name, schema) in props {
+                    params.push(json!({
+                        "name": name, "in": "query",
+                        "required": required.contains(name),
+                        "schema": schema
+                    }));
+                }
+            }
+        }
+        if !params.is_empty() {
+            op.insert("parameters".into(), Value::Array(params));
+        }
+        if let Some(b) = r.body.and_then(|f| f()) {
+            let b = hoist(b, &mut components);
+            op.insert(
+                "requestBody".into(),
+                json!({ "required": true, "content": { "application/json": { "schema": b } } }),
+            );
+        }
+        let mut responses = Map::new();
+        let mut ok = json!({ "description": "success" });
+        if let Some(s) = r.response.and_then(|f| f()) {
+            ok["content"] = json!({ "application/json": { "schema": hoist(s, &mut components) } });
+        }
+        responses.insert(r.status.to_string(), ok);
+        if r.body.is_some() || r.query.is_some() || !r.path_params.is_empty() {
+            responses.insert("400".into(), problem_response("bad request"));
+        }
+        match r.access {
+            Access::Public => {
+                op.insert("security".into(), json!([]));
+            }
+            Access::Authenticated => {
+                any_secured = true;
+                op.insert("security".into(), json!([{ "bearerAuth": [] }]));
+                responses.insert("401".into(), problem_response("not authenticated"));
+            }
+            Access::Roles(roles) => {
+                any_secured = true;
+                op.insert("security".into(), json!([{ "bearerAuth": roles }]));
+                responses.insert("401".into(), problem_response("not authenticated"));
+                responses.insert("403".into(), problem_response("missing role"));
+            }
+        }
+        op.insert("x-phurax-access".into(), json!(r.access.describe()));
+        responses.insert("500".into(), problem_response("internal error"));
+        op.insert("responses".into(), Value::Object(responses));
+        let entry = paths.entry(r.path.to_string()).or_insert_with(|| json!({}));
+        entry[r.method.to_ascii_lowercase()] = Value::Object(op);
+    }
+    let mut doc = json!({
+        "openapi": "3.1.0",
+        "info": { "title": title, "version": version },
+        "paths": paths,
+        "components": { "schemas": components }
+    });
+    if any_secured {
+        doc["components"]["securitySchemes"] =
+            json!({ "bearerAuth": { "type": "http", "scheme": "bearer", "bearerFormat": "JWT" } });
+    }
+    Ok(doc)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(schemars::JsonSchema)]
+    #[allow(dead_code)]
+    struct Inner {
+        x: u32,
+    }
+
+    #[derive(schemars::JsonSchema)]
+    #[allow(dead_code)]
+    struct Outer {
+        inner: Inner,
+        list: Vec<Inner>,
+    }
+
+    struct NotSchema;
+
+    #[test]
+    fn probe_detects_json_schema() {
+        #[allow(unused_imports)]
+        use probe::{NoSchema as _, ViaJsonSchema as _};
+        assert!(probe::Probe::<Outer>::new().schema().is_some());
+        assert!((&probe::Probe::<NotSchema>::new()).schema().is_none());
+    }
+
+    #[test]
+    fn hoists_definitions() {
+        #[allow(unused_imports)]
+        use probe::{NoSchema as _, ViaJsonSchema as _};
+        let mut components = Map::new();
+        let s = hoist(
+            probe::Probe::<Outer>::new().schema().unwrap(),
+            &mut components,
+        );
+        assert!(components.contains_key("Inner"));
+        assert_eq!(
+            s["properties"]["inner"]["$ref"],
+            "#/components/schemas/Inner"
+        );
+    }
+}

@@ -1,0 +1,623 @@
+//! `cargo phurax` – the Phurax command line.
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::io::BufRead;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail};
+use clap::{Parser, Subcommand};
+use toml_edit::{Array, DocumentMut, InlineTable, Item, Value};
+
+const GIT_URL: &str = "https://github.com/phr4nky/phurax";
+
+#[derive(Parser)]
+#[command(name = "cargo", bin_name = "cargo")]
+enum CargoCli {
+    /// The Phurax command line.
+    Phurax(Cli),
+}
+
+#[derive(Parser)]
+#[command(version, about = "The Phurax command line")]
+struct Cli {
+    #[command(subcommand)]
+    command: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Create a new Phurax application.
+    New {
+        /// Directory and package name.
+        name: String,
+        /// Extensions to enable right away (postgres, redis, oidc, openapi).
+        #[arg(short, long, value_delimiter = ',')]
+        ext: Vec<String>,
+        /// Use a local checkout of Phurax instead of the git repository.
+        #[arg(long)]
+        phurax_path: Option<PathBuf>,
+    },
+    /// Enable extensions in the current project.
+    Add {
+        /// postgres, redis, oidc, openapi
+        #[arg(required = true)]
+        extensions: Vec<String>,
+    },
+    /// List the available extensions.
+    List,
+    /// Run in dev mode: rebuild and restart on every change.
+    Dev {
+        /// Binary to run if the package has several.
+        #[arg(long)]
+        bin: Option<String>,
+    },
+    /// Print every endpoint with its access rule.
+    Routes {
+        /// Machine-readable output.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Write a CycloneDX SBOM of all dependencies to sbom.cdx.json.
+    Sbom {
+        /// Output file.
+        #[arg(short, long, default_value = "sbom.cdx.json")]
+        output: PathBuf,
+    },
+    /// Check dependencies for known vulnerabilities and license issues.
+    Audit,
+}
+
+struct Extension {
+    name: &'static str,
+    features: &'static [&'static str],
+    deps: &'static [(&'static str, &'static str)],
+    about: &'static str,
+}
+
+const EXTENSIONS: &[Extension] = &[
+    Extension {
+        name: "postgres",
+        features: &["postgres", "devservices"],
+        deps: &[("uuid", r#"{ version = "1", features = ["v4", "serde"] }"#)],
+        about: "PostgreSQL: Db, #[derive(Entity)], Repository<T>, migrations; Dev Service in dev/test",
+    },
+    Extension {
+        name: "redis",
+        features: &["redis", "devservices"],
+        deps: &[],
+        about: "Redis client (injectable `Redis`); Dev Service in dev/test",
+    },
+    Extension {
+        name: "oidc",
+        features: &["oidc", "devservices"],
+        deps: &[],
+        about: "OpenID Connect bearer tokens, #[authenticated], #[roles_allowed]; Keycloak Dev Service",
+    },
+    Extension {
+        name: "openapi",
+        features: &["openapi"],
+        deps: &[("schemars", r#"{ version = "1", features = ["uuid1"] }"#)],
+        about: "OpenAPI 3.1 at /q/openapi, Swagger UI at /q/swagger-ui",
+    },
+];
+
+fn main() {
+    let CargoCli::Phurax(cli) = CargoCli::parse();
+    let result = match cli.command {
+        Cmd::New {
+            name,
+            ext,
+            phurax_path,
+        } => new_project(&name, &ext, phurax_path.as_deref()),
+        Cmd::Add { extensions } => add(Path::new("."), &extensions),
+        Cmd::List => {
+            for e in EXTENSIONS {
+                println!("{:<10} {}", e.name, e.about);
+            }
+            Ok(())
+        }
+        Cmd::Dev { bin } => dev(bin.as_deref()),
+        Cmd::Routes { json } => routes(json),
+        Cmd::Sbom { output } => sbom(&output),
+        Cmd::Audit => audit(),
+    };
+    if let Err(e) = result {
+        eprintln!("error: {e:#}");
+        std::process::exit(1);
+    }
+}
+
+fn valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        && name.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
+}
+
+fn phurax_dependency(path: Option<&Path>, features: &[&str]) -> Result<String> {
+    let mut table = InlineTable::new();
+    match path {
+        Some(p) => {
+            let abs = p
+                .canonicalize()
+                .with_context(|| format!("{} does not exist", p.display()))?;
+            let crate_dir = if abs.join("crates/phurax").is_dir() {
+                abs.join("crates/phurax")
+            } else {
+                abs
+            };
+            table.insert("path", Value::from(crate_dir.display().to_string()));
+        }
+        None => {
+            table.insert("git", Value::from(GIT_URL));
+        }
+    }
+    if !features.is_empty() {
+        table.insert(
+            "features",
+            Value::Array(features.iter().copied().collect::<Array>()),
+        );
+    }
+    Ok(table.to_string())
+}
+
+fn new_project(name: &str, ext: &[String], phurax_path: Option<&Path>) -> Result<()> {
+    if !valid_name(name) {
+        bail!(
+            "`{name}` is not a valid package name (letters, digits, `-`, `_`; starts with a letter)"
+        );
+    }
+    let dir = Path::new(name);
+    if dir.exists() {
+        bail!("{} already exists", dir.display());
+    }
+    fs::create_dir_all(dir.join("src"))?;
+    fs::create_dir_all(dir.join("tests"))?;
+    let manifest = format!(
+        r#"[package]
+name = "{name}"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+phurax = {dep}
+serde = {{ version = "1", features = ["derive"] }}
+
+[dev-dependencies]
+phurax = {dev_dep}
+reqwest = {{ version = "0.13", default-features = false, features = ["json", "rustls"] }}
+serde_json = "1"
+"#,
+        dep = phurax_dependency(phurax_path, &[])?,
+        dev_dep = phurax_dependency(phurax_path, &["testing"])?,
+    );
+    fs::write(dir.join("Cargo.toml"), manifest)?;
+    fs::write(
+        dir.join("src/main.rs"),
+        include_str!("../templates/main.rs"),
+    )?;
+    fs::write(
+        dir.join("tests/api.rs"),
+        include_str!("../templates/api_test.rs"),
+    )?;
+    fs::write(
+        dir.join("phurax.toml"),
+        include_str!("../templates/phurax.toml").replace("{{name}}", name),
+    )?;
+    fs::write(
+        dir.join("AGENTS.md"),
+        include_str!("../templates/AGENTS.md"),
+    )?;
+    fs::write(
+        dir.join(".gitignore"),
+        include_str!("../templates/gitignore"),
+    )?;
+    if !ext.is_empty() {
+        add(dir, ext)?;
+    }
+    println!(
+        "Created {name}.\n\n  cd {name}\n  cargo phurax dev\n\nThen open http://127.0.0.1:8080/hello/world"
+    );
+    Ok(())
+}
+
+fn set_features(item: &mut Item, wanted: &[&str]) -> Result<()> {
+    if let Some(s) = item.as_str() {
+        let mut t = InlineTable::new();
+        t.insert("version", Value::from(s));
+        *item = Item::Value(Value::InlineTable(t));
+    }
+    let table = item
+        .as_table_like_mut()
+        .context("unexpected form of the phurax dependency")?;
+    let mut features: BTreeSet<String> = table
+        .get("features")
+        .and_then(|f| f.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default();
+    features.extend(wanted.iter().map(|s| s.to_string()));
+    table.insert(
+        "features",
+        Item::Value(Value::Array(features.iter().map(String::as_str).collect())),
+    );
+    Ok(())
+}
+
+fn add(dir: &Path, names: &[String]) -> Result<()> {
+    let path = dir.join("Cargo.toml");
+    let text =
+        fs::read_to_string(&path).with_context(|| format!("no Cargo.toml in {}", dir.display()))?;
+    let mut doc: DocumentMut = text.parse()?;
+    for name in names {
+        let ext = EXTENSIONS
+            .iter()
+            .find(|e| e.name == name)
+            .with_context(|| format!("unknown extension `{name}` (see `cargo phurax list`)"))?;
+        for section in ["dependencies", "dev-dependencies"] {
+            if let Some(item) = doc.get_mut(section).and_then(|d| d.get_mut("phurax")) {
+                set_features(item, ext.features)?;
+            }
+        }
+        if doc
+            .get("dependencies")
+            .and_then(|d| d.get("phurax"))
+            .is_none()
+        {
+            bail!("Cargo.toml has no `phurax` dependency");
+        }
+        for (dep, spec) in ext.deps {
+            let deps = doc["dependencies"]
+                .as_table_like_mut()
+                .context("[dependencies] is not a table")?;
+            if deps.get(dep).is_none() {
+                let value: Value = spec.parse()?;
+                deps.insert(dep, Item::Value(value));
+            }
+        }
+        if ext.name == "postgres" {
+            fs::create_dir_all(dir.join("migrations"))?;
+        }
+        println!("added {} – {}", ext.name, ext.about);
+    }
+    fs::write(&path, doc.to_string())?;
+    Ok(())
+}
+
+/// Builds the package and returns the path of its binary.
+fn build(bin: Option<&str>) -> Result<Option<PathBuf>> {
+    let mut cmd = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()));
+    cmd.args(["build", "--message-format=json-render-diagnostics"]);
+    if let Some(b) = bin {
+        cmd.args(["--bin", b]);
+    }
+    let out = cmd
+        .stderr(Stdio::inherit())
+        .output()
+        .context("cannot run cargo")?;
+    if !out.status.success() {
+        return Ok(None);
+    }
+    let mut exe = None;
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        let Ok(msg) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        if msg["reason"] == "compiler-artifact"
+            && msg["target"]["kind"]
+                .as_array()
+                .is_some_and(|k| k.iter().any(|v| v == "bin"))
+            && let Some(path) = msg["executable"].as_str()
+        {
+            exe = Some(PathBuf::from(path));
+        }
+    }
+    exe.map(Some).context("the package has no binary target")
+}
+
+fn stop(child: &mut Child) {
+    #[cfg(unix)]
+    {
+        let _ = Command::new("kill")
+            .args(["-TERM", &child.id().to_string()])
+            .status();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if matches!(child.try_wait(), Ok(Some(_))) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+enum DevEvent {
+    Changed,
+    Restart,
+    Quit,
+}
+
+fn dev(bin: Option<&str>) -> Result<()> {
+    let (tx, rx) = mpsc::channel::<DevEvent>();
+    let (ftx, frx) = mpsc::channel::<notify::Result<notify::Event>>();
+    let mut watcher = notify::recommended_watcher(ftx)?;
+    for p in [
+        "src",
+        "migrations",
+        "templates",
+        "static",
+        "phurax.toml",
+        "Cargo.toml",
+    ] {
+        let path = Path::new(p);
+        if path.exists() {
+            use notify::Watcher;
+            watcher.watch(path, notify::RecursiveMode::Recursive)?;
+        }
+    }
+    let changes = tx.clone();
+    std::thread::spawn(move || {
+        for ev in frx.into_iter().flatten() {
+            if matches!(ev.kind, notify::EventKind::Access(_)) {
+                continue;
+            }
+            if changes.send(DevEvent::Changed).is_err() {
+                break;
+            }
+        }
+    });
+    let keys = tx;
+    std::thread::spawn(move || {
+        for line in std::io::stdin()
+            .lock()
+            .lines()
+            .map_while(std::result::Result::ok)
+        {
+            let ev = match line.trim() {
+                "q" => DevEvent::Quit,
+                "r" | "s" | "" => DevEvent::Restart,
+                _ => continue,
+            };
+            if keys.send(ev).is_err() {
+                break;
+            }
+        }
+    });
+
+    println!("phurax dev mode – Enter or r: restart, q: quit");
+    let mut child: Option<Child> = None;
+    loop {
+        match build(bin)? {
+            Some(exe) => {
+                if let Some(mut c) = child.take() {
+                    stop(&mut c);
+                }
+                child = Some(
+                    Command::new(&exe)
+                        .env("PHURAX_PROFILE", "dev")
+                        .spawn()
+                        .with_context(|| format!("cannot start {}", exe.display()))?,
+                );
+            }
+            None => eprintln!("build failed – the previous version keeps running"),
+        }
+        // Wait for the next event, then debounce bursts of file events.
+        let first = rx.recv()?;
+        if matches!(first, DevEvent::Quit) {
+            break;
+        }
+        let deadline = Instant::now() + Duration::from_millis(300);
+        while let Ok(ev) = rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            if matches!(ev, DevEvent::Quit) {
+                if let Some(mut c) = child.take() {
+                    stop(&mut c);
+                }
+                return Ok(());
+            }
+        }
+        println!("change detected – rebuilding");
+    }
+    if let Some(mut c) = child.take() {
+        stop(&mut c);
+    }
+    Ok(())
+}
+
+fn routes(json: bool) -> Result<()> {
+    let exe = build(None)?.context("build failed")?;
+    let out = Command::new(exe).env("PHURAX_PRINT_ROUTES", "1").output()?;
+    if !out.status.success() {
+        bail!("the application could not list its routes");
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    if json {
+        print!("{text}");
+        return Ok(());
+    }
+    let routes: Vec<serde_json::Value> = serde_json::from_str(&text)?;
+    let mut public = 0;
+    for r in &routes {
+        let access = match r["access"]["kind"].as_str() {
+            Some("public") => {
+                public += 1;
+                "PUBLIC".to_string()
+            }
+            Some("roles") => format!(
+                "roles: {}",
+                r["access"]["roles"]
+                    .as_array()
+                    .map(|a| a
+                        .iter()
+                        .filter_map(|v| v.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", "))
+                    .unwrap_or_default()
+            ),
+            Some(other) => other.to_string(),
+            None => "?".into(),
+        };
+        println!(
+            "{:<7} {:<40} {:<24} {}{}",
+            r["method"].as_str().unwrap_or(""),
+            r["path"].as_str().unwrap_or(""),
+            access,
+            r["handler"].as_str().unwrap_or(""),
+            if r["audited"] == true {
+                "  [audited]"
+            } else {
+                ""
+            }
+        );
+    }
+    println!("\n{} endpoints, {public} public", routes.len());
+    Ok(())
+}
+
+fn sbom(output: &Path) -> Result<()> {
+    let out = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()))
+        .args(["metadata", "--format-version", "1", "--locked"])
+        .output()
+        .context("cannot run cargo metadata")?;
+    if !out.status.success() {
+        bail!(
+            "cargo metadata failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let meta: serde_json::Value = serde_json::from_slice(&out.stdout)?;
+    let members: BTreeSet<&str> = meta["workspace_members"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|v| v.as_str()).collect())
+        .unwrap_or_default();
+    let resolved: BTreeSet<&str> = meta["resolve"]["nodes"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|n| n["id"].as_str()).collect())
+        .unwrap_or_default();
+    let mut components = Vec::new();
+    let mut root = None;
+    for p in meta["packages"].as_array().into_iter().flatten() {
+        let id = p["id"].as_str().unwrap_or_default();
+        if !resolved.contains(id) {
+            continue;
+        }
+        let name = p["name"].as_str().unwrap_or_default();
+        let version = p["version"].as_str().unwrap_or_default();
+        let mut c = serde_json::json!({
+            "type": if members.contains(id) { "application" } else { "library" },
+            "bom-ref": id,
+            "name": name,
+            "version": version,
+            "purl": format!("pkg:cargo/{name}@{version}"),
+        });
+        if let Some(l) = p["license"].as_str() {
+            c["licenses"] = serde_json::json!([{ "expression": l }]);
+        }
+        if let Some(src) = p["source"].as_str() {
+            c["externalReferences"] = serde_json::json!([{ "type": "distribution", "url": src }]);
+        }
+        if members.contains(id) && root.is_none() {
+            root = Some(c);
+        } else {
+            components.push(c);
+        }
+    }
+    let bom = serde_json::json!({
+        "bomFormat": "CycloneDX",
+        "specVersion": "1.5",
+        "version": 1,
+        "metadata": {
+            "tools": [{ "vendor": "phurax", "name": "cargo-phurax", "version": env!("CARGO_PKG_VERSION") }],
+            "component": root,
+        },
+        "components": components,
+    });
+    fs::write(output, serde_json::to_string_pretty(&bom)?)?;
+    println!(
+        "wrote {} ({} components)",
+        output.display(),
+        components.len()
+    );
+    Ok(())
+}
+
+fn audit() -> Result<()> {
+    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+    let has = |sub: &str| {
+        Command::new(&cargo)
+            .args([sub, "--version"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    };
+    if has("deny") {
+        let status = Command::new(&cargo).args(["deny", "check"]).status()?;
+        if !status.success() {
+            bail!("cargo deny found problems");
+        }
+    } else if has("audit") {
+        let status = Command::new(&cargo).arg("audit").status()?;
+        if !status.success() {
+            bail!("cargo audit found problems");
+        }
+    } else {
+        bail!(
+            "install cargo-deny (`cargo install --locked cargo-deny`) or cargo-audit to run audits"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_bad_names() {
+        assert!(valid_name("my-app"));
+        assert!(!valid_name("../evil"));
+        assert!(!valid_name("1app"));
+    }
+
+    #[test]
+    fn add_merges_features() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("Cargo.toml"),
+            "[package]\nname = \"x\"\n\n[dependencies]\nphurax = { git = \"g\" }\n\n[dev-dependencies]\nphurax = { git = \"g\", features = [\"testing\"] }\n",
+        )
+        .unwrap();
+        add(dir.path(), &["postgres".into(), "openapi".into()]).unwrap();
+        let text = fs::read_to_string(dir.path().join("Cargo.toml")).unwrap();
+        let doc: DocumentMut = text.parse().unwrap();
+        let features = |section: &str| -> Vec<String> {
+            doc[section]["phurax"]["features"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_str().unwrap().to_string())
+                .collect()
+        };
+        assert_eq!(
+            features("dependencies"),
+            ["devservices", "openapi", "postgres"]
+        );
+        assert_eq!(
+            features("dev-dependencies"),
+            ["devservices", "openapi", "postgres", "testing"]
+        );
+        assert!(doc["dependencies"].get("schemars").is_some());
+        assert!(dir.path().join("migrations").is_dir());
+    }
+}

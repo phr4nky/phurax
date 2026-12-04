@@ -1,0 +1,25 @@
+# Phurax
+
+> The cloud-native, security-first enterprise framework for Rust that AI agents love to work with. Quarkus-style developer experience (DI, declarative REST, typed config, Dev Services, dev mode) on Tokio/Axum/SQLx, deny-by-default security enforced at compile time.
+
+Key facts for code generation:
+
+- Depend only on `phurax` (plus `serde`; `schemars` for OpenAPI schemas). `use phurax::prelude::*;`
+- Entry point: `#[application] async fn main() { Phurax::run().await; }`
+- Services: `#[service] struct S { #[inject] dep: Other }` – `dep` becomes `Arc<Other>`; non-injected fields use `Default`.
+- Config: `#[config("section")] struct C { field: T }` reads `[section]` of `phurax.toml`; env `PHURAX_SECTION__FIELD` overrides.
+- Endpoints: `#[controller("/base")] impl S { #[get("/{id}")] #[authenticated] async fn f(&self, id: Uuid) -> Result<T> }`.
+  Path placeholders bind to parameters of the same name; other parameters are axum extractors (`Json<T>` last, `Query<T>`, `Principal`).
+  Return `Result<T>` (JSON 200), `Result<Created<T>>` (201), `Result<()>` (204).
+- Every endpoint needs exactly one of `#[permit_all]`, `#[authenticated]`, `#[roles_allowed("r")]` (compile error otherwise). `#[audited]` logs an audit event.
+- Errors: `Error::bad_request|unauthorized|forbidden|not_found|conflict(msg)`, `Error::internal(e)`; `?` works for sqlx/redis errors.
+- Persistence (feature `postgres`): `#[derive(Entity)] #[entity(table = "t")]` struct with `id` (or `#[id]`) field; inject `Repository<T>`: `get`, `find_by_id`, `list_all`, `page`, `count`, `persist`, `update`, `delete_by_id`, `find("col = $1").bind(v).all()/one()/optional()`. SQL files in `migrations/`.
+- Tests: `#[phurax::test]`, `phurax::testing::TestApp::start().await`, `app.url("/path")`; `TestIdentity` + header `x-phurax-test-user: alice; admin`.
+- CLI: `cargo phurax new|add|list|dev|routes --json|sbom|audit`.
+- Built-in endpoints: `/q/health/live`, `/q/health/ready`, `/q/metrics`, `/q/openapi`, `/q/swagger-ui`, `/q/dev/security` (dev).
+
+## Docs
+
+- [README](https://github.com/phr4nky/phurax/blob/main/README.md): guide and reference
+- [AGENTS.md](https://github.com/phr4nky/phurax/blob/main/AGENTS.md): rules for contributing agents
+- [examples/users](https://github.com/phr4nky/phurax/tree/main/examples/users): complete application
