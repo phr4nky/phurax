@@ -478,13 +478,19 @@ arm64, signed with Sigstore (keyless) and with SBOM and SLSA provenance attestat
 
 ## Roadmap
 
-Done in the current cycle: permissions and policies, SLSA build provenance, messaging (NATS,
-Kafka), MCP server with tool-call authorization and prompt-injection guards, the full Dev UI.
+Done: permissions and policies, SLSA build provenance, signed container images, messaging (NATS
+with JetStream, Kafka, TLS/SASL), MCP server with tools, resources, prompts and SSE progress,
+prompt-injection guards, the full Dev UI.
 
 Next:
 
-- Kafka over TLS/SASL (librdkafka with SSL) and NATS JetStream for durable consumers
-- MCP resources, prompts and streaming responses (SSE)
+- HTTP hardening by default: security headers, CORS (deny by default), body size and request
+  time limits, per-client rate limits
+- Validation of request bodies with field errors that never echo values
+- Scheduler: `#[scheduled(every = "…")]` / cron jobs, visible in the Dev UI and `cargo phurax routes`
+- Fault tolerance: `#[retry]`, `#[timeout]`, circuit breaker
+- REST client with SSRF protection (host allow-list, no redirects to private addresses)
+- OpenTelemetry tracing (OTLP export, trace context in messages)
 
 ## License
 
