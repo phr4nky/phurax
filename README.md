@@ -247,6 +247,32 @@ For text you pass to a model yourself, `phurax::ai::guard` has `scan`, `sanitize
 Handlers return `phurax::Result<T>`. Client errors become RFC 9457 problem-details responses.
 Internal errors are logged with an error id; the client only gets the id.
 
+### HTTP hardening by default
+
+Every response carries `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`,
+`Referrer-Policy: no-referrer`, `Cross-Origin-Opener-Policy`/`-Resource-Policy: same-origin`, a
+Content Security Policy that allows nothing (HTML pages: inline styles, no scripts), and in `prod`
+`Strict-Transport-Security`. Responses to requests with an `Authorization` header get
+`Cache-Control: no-store` unless the handler sets its own.
+
+```toml
+[http]
+max_body_bytes = 1048576        # 413 problem response beyond
+request_timeout_secs = 30       # 503 problem response, 0 = off
+
+[http.cors]                     # no CORS headers at all unless origins are listed
+allowed_origins = ["https://app.example.com"]
+allow_credentials = true        # "*" together with credentials is a startup error
+
+[http.rate_limit]
+requests_per_minute = 600       # per client IP (0 = off); /q/health is never limited
+trusted_proxies = ["10.0.0.1"]  # X-Forwarded-For is only believed from these
+```
+
+Header values can be changed under `[http.headers]` (`hsts`, `content_security_policy`,
+`frame_options`, `referrer_policy`, `cross_origin_resource_policy`). Swagger UI runs under its own
+CSP that only allows the pinned, integrity-checked bundle.
+
 ### Audit, attack surface, supply chain
 
 - `#[audited]` writes one structured event per request (who, what, outcome) to the tracing target
@@ -368,6 +394,10 @@ with the name of the variable to set.
 | `auth.oidc.issuer`     | Keycloak Dev Service in dev/test; `https` required in prod |
 | `auth.oidc.audience`   | required in prod                         |
 | `devservices.enabled`  | `true`                                   |
+| `http.max_body_bytes`  | `1048576`                                |
+| `http.request_timeout_secs` | `30`                                |
+| `http.cors.allowed_origins` | `[]` (no CORS)                      |
+| `http.rate_limit.requests_per_minute` | `0` (off)                 |
 
 ## Dev Services
 
