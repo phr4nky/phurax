@@ -85,6 +85,30 @@ enum Cmd {
         /// A Secret whose keys become environment variables (e.g. PHURAX_DB__URL).
         #[arg(long)]
         env_from_secret: Option<String>,
+        /// One environment variable from a Secret key: NAME=secret/key (repeatable).
+        #[arg(long, value_name = "NAME=SECRET/KEY")]
+        secret_env: Vec<String>,
+        /// Public host name: adds an Ingress with TLS.
+        #[arg(long)]
+        host: Option<String>,
+        /// TLS Secret of the Ingress (default `<name>-tls`).
+        #[arg(long)]
+        tls_secret: Option<String>,
+        /// ingressClassName of the Ingress.
+        #[arg(long)]
+        ingress_class: Option<String>,
+        /// cert-manager ClusterIssuer for the TLS certificate.
+        #[arg(long)]
+        cert_manager_issuer: Option<String>,
+        /// Namespace of the ingress controller: only it may reach the pods.
+        #[arg(long)]
+        ingress_namespace: Option<String>,
+        /// Adds a HorizontalPodAutoscaler from --replicas up to this many pods.
+        #[arg(long)]
+        max_replicas: Option<u32>,
+        /// Average CPU utilisation (percent) the autoscaler aims at.
+        #[arg(long, default_value_t = 70)]
+        cpu_target: u32,
         /// Output file (`-` for stdout).
         #[arg(short, long, default_value = "kubernetes.yaml")]
         output: PathBuf,
@@ -179,6 +203,14 @@ fn main() {
             namespace,
             replicas,
             env_from_secret,
+            secret_env,
+            host,
+            tls_secret,
+            ingress_class,
+            cert_manager_issuer,
+            ingress_namespace,
+            max_replicas,
+            cpu_target,
             output,
         } => kube_cmd(
             kube::KubeOptions {
@@ -186,6 +218,14 @@ fn main() {
                 namespace,
                 replicas,
                 env_from_secret,
+                secret_env,
+                host,
+                tls_secret,
+                ingress_class,
+                cert_manager_issuer,
+                ingress_namespace,
+                max_replicas,
+                cpu_target,
                 ..Default::default()
             },
             &output,
@@ -207,14 +247,20 @@ fn kube_cmd(options: kube::KubeOptions, output: &Path) -> Result<()> {
         print!("{yaml}");
     } else {
         fs::write(output, yaml)?;
+        let mut kinds = vec!["Deployment", "Service", "ServiceAccount", "NetworkPolicy"];
+        if options.host.is_some() {
+            kinds.push("Ingress");
+        }
+        if options.max_replicas.is_some() {
+            kinds.push("HorizontalPodAutoscaler");
+        }
+        if options.replicas > 1 {
+            kinds.push("PodDisruptionBudget");
+        }
         println!(
-            "wrote {} (Deployment, Service, ServiceAccount, NetworkPolicy{}): review it, then `kubectl apply -f {}`",
+            "wrote {} ({}): review it, then `kubectl apply -f {}`",
             output.display(),
-            if options.replicas > 1 {
-                ", PodDisruptionBudget"
-            } else {
-                ""
-            },
+            kinds.join(", "),
             output.display()
         );
     }
