@@ -120,10 +120,15 @@ async fn readiness(container: Arc<Container>) -> Response {
     let mut checks = Vec::new();
     for check in container.health_checks() {
         let result = tokio_timeout(check.check()).await;
+        // The error text of a failing check (driver messages with user names,
+        // hosts, TLS details) is logged, never returned: the endpoint is public.
+        if let Err(error) = &result {
+            tracing::warn!(check = check.name(), %error, "health check failed");
+        }
         checks.push(HealthStatus {
             name: check.name().to_string(),
             status: if result.is_ok() { "UP" } else { "DOWN" },
-            error: result.err(),
+            error: None,
         });
     }
     let up = checks.iter().all(|c| c.status == "UP");
@@ -151,9 +156,27 @@ async fn tokio_timeout(
         .unwrap_or_else(|_| Err("timed out".into()))
 }
 
+/// A bounded label for the HTTP method: clients can send any method token,
+/// and every distinct label value would be a new series kept forever.
+fn method_label(method: &axum::http::Method) -> String {
+    use axum::http::Method;
+    match *method {
+        Method::GET
+        | Method::HEAD
+        | Method::POST
+        | Method::PUT
+        | Method::PATCH
+        | Method::DELETE
+        | Method::OPTIONS
+        | Method::TRACE
+        | Method::CONNECT => method.as_str().to_string(),
+        _ => "other".to_string(),
+    }
+}
+
 async fn track_metrics(req: Request, next: Next) -> Response {
     let start = Instant::now();
-    let method = req.method().to_string();
+    let method = method_label(req.method());
     let route = req
         .extensions()
         .get::<MatchedPath>()
@@ -166,4 +189,47 @@ async fn track_metrics(req: Request, next: Next) -> Response {
     metrics::histogram!("http_server_request_duration_seconds", &labels)
         .record(start.elapsed().as_secs_f64());
     response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::method_label;
+    use axum::http::Method;
+
+    struct Failing;
+
+    #[async_trait::async_trait]
+    impl phurax_core::HealthCheck for Failing {
+        fn name(&self) -> &str {
+            "db"
+        }
+        async fn check(&self) -> std::result::Result<(), String> {
+            Err("password authentication failed for user \"MARKER_USER\"".into())
+        }
+    }
+
+    #[tokio::test]
+    async fn readiness_does_not_leak_check_errors() {
+        let config = phurax_core::Config::from_toml_str("", phurax_core::Profile::Prod).unwrap();
+        let container = std::sync::Arc::new(phurax_core::Container::new(config));
+        container.add_health_check(std::sync::Arc::new(Failing));
+        let response = super::readiness(container).await;
+        assert_eq!(response.status(), 503);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body = String::from_utf8(body.to_vec()).unwrap();
+        assert!(body.contains("DOWN"), "{body}");
+        assert!(!body.contains("MARKER_USER"), "{body}");
+    }
+
+    #[test]
+    fn method_label_is_bounded() {
+        assert_eq!(method_label(&Method::GET), "GET");
+        assert_eq!(method_label(&Method::DELETE), "DELETE");
+        let custom = Method::from_bytes(b"MARKER0001").unwrap();
+        assert_eq!(method_label(&custom), "other");
+        let long = Method::from_bytes("X".repeat(100_000).as_bytes()).unwrap();
+        assert_eq!(method_label(&long), "other");
+    }
 }
