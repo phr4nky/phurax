@@ -1,5 +1,5 @@
 [package]
-name = "phurax-rest-client"
+name = "phurax-client"
 description = "REST client with SSRF protection for Phurax"
 version.workspace = true
 edition.workspace = true

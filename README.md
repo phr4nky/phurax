@@ -578,7 +578,7 @@ arm64, signed with Sigstore (keyless) and with SBOM and SLSA provenance attestat
 | `phurax-security`     | OIDC / JWT                                               |
 | `phurax-sqlx`         | Postgres, entities, repositories                         |
 | `phurax-redis`        | Redis                                                    |
-| `phurax-rest-client`  | outgoing HTTP with SSRF protection                       |
+| `phurax-client`       | outgoing HTTP (REST client) with SSRF protection         |
 | `phurax-openapi`      | OpenAPI and Swagger UI                                   |
 | `phurax-ai`           | MCP server, tool-call authorization, prompt-injection guards |
 | `phurax-observability`| logging, health, metrics                                 |

@@ -63,13 +63,13 @@ pub use phurax_sqlx as db;
 #[cfg(feature = "redis")]
 pub use phurax_redis::{Redis, redis};
 
+#[cfg(feature = "rest-client")]
+pub use phurax_client as rest;
+#[cfg(feature = "rest-client")]
+pub use phurax_client::{RestClient, RestClients};
 /// REST client with SSRF protection (feature `rest-client`).
 #[cfg(feature = "rest-client")]
 pub use phurax_macros::rest_client;
-#[cfg(feature = "rest-client")]
-pub use phurax_rest_client as rest;
-#[cfg(feature = "rest-client")]
-pub use phurax_rest_client::{RestClient, RestClients};
 
 /// OpenID Connect authentication (feature `oidc`).
 #[cfg(feature = "oidc")]
@@ -93,6 +93,10 @@ pub use phurax_openapi as openapi;
 /// Everything an application usually needs: `use phurax::prelude::*;`
 pub mod prelude {
     pub use crate::Validate;
+    #[cfg(feature = "rest-client")]
+    pub use crate::rest::{RestClient, RestClients};
+    #[cfg(feature = "rest-client")]
+    pub use crate::rest_client;
     pub use crate::{
         Created, Error, Json, NoContent, Phurax, Policy, Principal, Query, Result, Tenant,
         application, audited, authenticated, config, controller, delete, get, patch,
@@ -111,8 +115,6 @@ pub mod prelude {
     pub use crate::ai::{Progress, PromptMessage};
     #[cfg(feature = "postgres")]
     pub use crate::db::{Db, Repository};
-    #[cfg(feature = "rest-client")]
-    pub use crate::{RestClient, RestClients, rest_client};
     pub use crate::{consumer, incoming};
 }
 
