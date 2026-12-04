@@ -116,11 +116,13 @@ pub use phurax_devservices as devservices;
 #[cfg(feature = "openapi")]
 pub use phurax_openapi as openapi;
 
-/// Everything an application usually needs: `use phurax::prelude::*;`
 /// WebSocket endpoints (feature `websockets`): take a [`ws::WsUpgrade`]
-/// parameter and answer with `ws.on_upgrade(…)`.
+/// parameter and answer with `ws.on_upgrade(…)`; browsers authenticate with
+/// [`ws::WsTickets`].
 #[cfg(feature = "websockets")]
 pub use phurax_web::ws;
+#[cfg(feature = "websockets")]
+mod ws_tickets;
 
 /// Server-sent events: an endpoint returns
 /// `Sse<impl Stream<Item = Result<Event, Infallible>>>`; its access rule is
@@ -129,6 +131,7 @@ pub mod sse {
     pub use axum::response::sse::{Event, KeepAlive, Sse};
 }
 
+/// Everything an application usually needs: `use phurax::prelude::*;`
 pub mod prelude {
     pub use crate::Validate;
     pub use crate::cached;

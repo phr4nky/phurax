@@ -41,6 +41,9 @@ All notable changes to this project are documented here. The format follows
   and observability flushes spans and metrics last instead of first.
 
 ### Added
+- WebSockets: browser authentication with short-lived, single-use tickets (`WsTickets::issue`),
+  offered as a `phurax.ticket.<ticket>` subprotocol instead of a token in the URL; in memory or,
+  for several instances, in Redis (`[http.websockets] ticket_store = "redis"`).
 - `cargo phurax kube`: hardened Kubernetes manifests (Deployment with probes and a restricted
   pod security context, Service, ServiceAccount without token, NetworkPolicy, PodDisruptionBudget).
 - Messaging transport security: Kafka with TLS/SASL (librdkafka built with OpenSSL), NATS with

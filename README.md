@@ -375,6 +375,47 @@ impl Live {
 - `request_timeout_secs` covers the time until the response headers, so it does not cut off
   streams.
 
+**Browsers** cannot set an `Authorization` header on a WebSocket handshake, and a token in the URL
+ends up in access logs, proxies and the browser history. Instead, the page fetches a ticket from an
+authenticated endpoint and offers it as a subprotocol:
+
+```rust
+#[service]
+struct Tickets {
+    #[inject]
+    tickets: WsTickets, // phurax::ws::WsTickets
+}
+
+#[controller("/api")]
+impl Tickets {
+    #[post("/ws-ticket")]
+    #[authenticated]
+    async fn ticket(&self, principal: Principal) -> Result<WsTicket> {
+        self.tickets.issue(&principal).await
+    }
+}
+```
+
+```js
+const { protocol } = await (await fetch("/api/ws-ticket", { method: "POST",
+    headers: { Authorization: `Bearer ${token}` } })).json();
+const socket = new WebSocket("wss://api.example.com/live/prices", [protocol]);
+```
+
+The handshake then runs as the principal the ticket was issued to, with the endpoint's access rule
+and the origin check as usual. A ticket works once and expires after `ticket_ttl_secs` (default 30);
+unknown, used or expired tickets get `401`. The ticket is removed from the handshake before the
+endpoint sees it and is never echoed as the selected subprotocol. With several instances, set
+`ticket_store = "redis"` (feature `redis`): a ticket issued by one instance works on any other, still
+only once, and Redis holds only SHA-256 hashes of the tickets.
+
+```toml
+[http.websockets]
+ticket_ttl_secs = 30
+max_tickets = 10000      # unused tickets held at once (memory store)
+ticket_store = "memory"  # or "redis"
+```
+
 ### Outgoing calls: REST client with SSRF protection
 
 Feature `rest-client`. Named clients come from configuration, like Quarkus' REST Client:
@@ -474,7 +515,7 @@ Enable with `cargo phurax add <name>` (or Cargo features of `phurax`):
 | `nats`          | messaging on NATS: `#[consumer]`, `#[incoming("topic")]`, `Messaging`      |
 | `kafka`         | messaging on Apache Kafka (consumer groups, at-least-once)                 |
 | `devservices`   | Docker containers for Postgres, Redis, Keycloak, NATS, Kafka in dev and test |
-| `websockets`    | `WsUpgrade` endpoints with origin check, message and connection limits     |
+| `websockets`    | `WsUpgrade` endpoints with origin check, limits and browser tickets       |
 | `testing`       | `TestApp`, `TestIdentity`                                                 |
 
 ### Scheduled jobs

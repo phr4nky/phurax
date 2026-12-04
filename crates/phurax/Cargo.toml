@@ -44,7 +44,7 @@ devservices = ["dep:phurax-devservices", "phurax-sqlx?/devservices", "phurax-red
 ## Helpers for integration tests.
 testing = []
 ## WebSocket endpoints (`WsUpgrade`) with origin checks and limits.
-websockets = ["phurax-web/ws"]
+websockets = ["phurax-web/ws", "dep:sha2"]
 
 [dependencies]
 phurax-scheduler.workspace = true
@@ -67,6 +67,7 @@ serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+sha2 = { version = "0.11", optional = true }
 
 [dev-dependencies]
 schemars.workspace = true
@@ -136,4 +137,8 @@ required-features = ["rest-client"]
 
 [[test]]
 name = "websockets"
+required-features = ["websockets", "security", "testing"]
+
+[[test]]
+name = "ws_tickets"
 required-features = ["websockets", "security", "testing"]

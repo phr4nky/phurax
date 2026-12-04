@@ -121,7 +121,7 @@ const EXTENSIONS: &[Extension] = &[
         name: "websockets",
         features: &["websockets"],
         deps: &[],
-        about: "WebSocket endpoints (WsUpgrade) with access rules, origin check and limits under [http.websockets]",
+        about: "WebSocket endpoints (WsUpgrade) with access rules, origin check, limits and browser tickets under [http.websockets]",
     },
     Extension {
         name: "ai",
