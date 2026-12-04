@@ -115,3 +115,32 @@ async fn publish_consume_and_dead_letter() {
         .unwrap();
     assert_eq!(health["status"], "UP", "{health}");
 }
+
+#[phurax::test]
+async fn consumers_in_dev_ui() {
+    // No broker is started: the extension is switched off, the inventory is still shown.
+    let app = Phurax::builder_bare()
+        .config(phurax::Config::from_toml_str("", phurax::Profile::Dev).unwrap())
+        .set("server.port", 0i64)
+        .set("messaging.enabled", false)
+        .set("messaging.group", "billing")
+        .build()
+        .await
+        .unwrap();
+    let listener = app.bind().await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { app.serve_on(listener).await.unwrap() });
+    let m: serde_json::Value = reqwest::get(format!("http://{addr}/q/dev/messaging.json"))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(m["active"], false);
+    let consumers = m["consumers"].as_array().unwrap();
+    assert_eq!(consumers.len(), 2);
+    assert_eq!(consumers[0]["topic"], "it.orders");
+    assert_eq!(consumers[0]["group"], "billing");
+    assert_eq!(consumers[0]["dead_letter_topic"], "it.orders.dlq");
+    assert_eq!(consumers[1]["group"], "dlq-watch");
+}

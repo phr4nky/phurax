@@ -380,10 +380,12 @@ fn print_routes() {
             })
         })
         .collect();
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&routes).unwrap_or_default()
-    );
+    let all = serde_json::json!({
+        "routes": routes,
+        "tools": crate::introspect::tools(),
+        "consumers": crate::introspect::consumers(None),
+    });
+    println!("{}", serde_json::to_string_pretty(&all).unwrap_or_default());
 }
 
 #[cfg(test)]

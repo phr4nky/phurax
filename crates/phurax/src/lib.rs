@@ -28,6 +28,7 @@
 
 mod app;
 mod devui;
+mod introspect;
 #[cfg(feature = "testing")]
 pub mod testing;
 
