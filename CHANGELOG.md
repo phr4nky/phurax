@@ -37,6 +37,8 @@ All notable changes to this project are documented here. The format follows
 - CI: third-party GitHub Actions are pinned to commit SHAs (Dependabot keeps them current).
 
 ### Added
+- `cargo phurax kube`: hardened Kubernetes manifests (Deployment with probes and a restricted
+  pod security context, Service, ServiceAccount without token, NetworkPolicy, PodDisruptionBudget).
 - Messaging transport security: Kafka with TLS/SASL (librdkafka built with OpenSSL), NATS with
   TLS/mTLS, token or user/password. Prod refuses unencrypted broker connections unless
   `messaging.allow_plaintext = true`; disabling certificate/hostname verification and SASL/PLAIN
