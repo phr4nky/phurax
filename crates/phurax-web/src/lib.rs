@@ -1,6 +1,8 @@
 //! HTTP layer: controller registry, response helpers, router assembly, server
 //! and the Security Dev UI.
 
+pub mod hardening;
+
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::sync::Arc;

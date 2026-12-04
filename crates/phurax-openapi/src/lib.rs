@@ -85,10 +85,28 @@ impl Extension for OpenApiExtension {
         );
         let ui_default = config.profile() != Profile::Prod;
         if config.get_or("openapi.swagger_ui", ui_default)? {
-            router = router.route(
-                "/q/swagger-ui",
-                axum::routing::get(|| async { Html(SWAGGER_UI) }),
-            );
+            router = router
+                .route(
+                    "/q/swagger-ui",
+                    axum::routing::get(|| async {
+                        (
+                            [(axum::http::header::CONTENT_SECURITY_POLICY, SWAGGER_CSP)],
+                            Html(SWAGGER_UI),
+                        )
+                    }),
+                )
+                .route(
+                    "/q/swagger-ui/init.js",
+                    axum::routing::get(|| async {
+                        (
+                            [(
+                                axum::http::header::CONTENT_TYPE,
+                                "text/javascript; charset=utf-8",
+                            )],
+                            SWAGGER_INIT,
+                        )
+                    }),
+                );
         }
         Ok(Some(router))
     }
@@ -98,12 +116,21 @@ impl Extension for OpenApiExtension {
 // Integrity, so a compromised or changed CDN file is refused by the browser.
 // When bumping the version, recompute both hashes:
 // `curl -s <url> | openssl dgst -sha384 -binary | openssl base64 -A`.
+// No inline script: the page may only run the pinned Swagger UI bundle and
+// its own init script.
+const SWAGGER_CSP: &str = "default-src 'none'; \
+    script-src 'self' https://unpkg.com/swagger-ui-dist@5.36.0/; \
+    style-src 'unsafe-inline' https://unpkg.com/swagger-ui-dist@5.36.0/; \
+    img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
+
+const SWAGGER_INIT: &str = r##"SwaggerUIBundle({ url: "/q/openapi", dom_id: "#ui" });"##;
+
 const SWAGGER_UI: &str = r##"<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8"><title>Phurax · Swagger UI</title>
 <link rel="stylesheet" href="https://unpkg.com/swagger-ui-dist@5.36.0/swagger-ui.css" integrity="sha384-z/AtSaOHGn5MJ5auAHXUypohywlIWLBZo1jeGmhdpVIbCnFhxAH92cwdV41oyINc" crossorigin="anonymous">
 </head><body><div id="ui"></div>
 <script src="https://unpkg.com/swagger-ui-dist@5.36.0/swagger-ui-bundle.js" integrity="sha384-fUpRgC19yPykTqzdrUbdAg8NTiu16NEKf9U12J+IJWCg8/1mEI8f2+PEIz60Wyd+" crossorigin="anonymous"></script>
-<script>SwaggerUIBundle({ url: "/q/openapi", dom_id: "#ui" });</script>
+<script src="/q/swagger-ui/init.js"></script>
 </body></html>"##;
 
 /// Moves `$defs` of a generated schema into `components.schemas` and rewrites

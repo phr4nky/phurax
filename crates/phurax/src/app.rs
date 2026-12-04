@@ -222,6 +222,7 @@ impl PhuraxBuilder {
         for ext in self.extensions.iter().rev() {
             router = ext.wrap(router, &container)?;
         }
+        router = phurax_web::hardening::harden(router, container.config())?;
         if profile == Profile::Dev && binds_loopback(container.config())? {
             // A dev server on localhost must only answer requests addressed to
             // localhost: otherwise a web page the developer visits can reach it
