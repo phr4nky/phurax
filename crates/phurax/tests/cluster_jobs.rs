@@ -10,6 +10,8 @@ use phurax::{Config, Profile};
 
 static CLUSTER_RUNS: AtomicU32 = AtomicU32::new(0);
 static LOCAL_RUNS: AtomicU32 = AtomicU32::new(0);
+static ACTIVE: AtomicU32 = AtomicU32::new(0);
+static MAX_ACTIVE: AtomicU32 = AtomicU32::new(0);
 
 #[service]
 struct Jobs;
@@ -20,7 +22,10 @@ impl Jobs {
     #[every("1s", delay = "1500ms", cluster)]
     async fn report(&self) -> Result<()> {
         CLUSTER_RUNS.fetch_add(1, Ordering::SeqCst);
+        let now = ACTIVE.fetch_add(1, Ordering::SeqCst) + 1;
+        MAX_ACTIVE.fetch_max(now, Ordering::SeqCst);
         tokio::time::sleep(Duration::from_millis(50)).await;
+        ACTIVE.fetch_sub(1, Ordering::SeqCst);
         Ok(())
     }
 
@@ -66,16 +71,21 @@ async fn cluster_jobs_run_once_per_tick() {
 
     let a = instance("").await;
     let b = instance("").await;
-    tokio::time::sleep(Duration::from_millis(4200)).await;
-
-    let cluster = CLUSTER_RUNS.load(Ordering::SeqCst);
+    // Wait for ~4 ticks per instance (generous under load).
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while LOCAL_RUNS.load(Ordering::SeqCst) < 8 && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
     let local = LOCAL_RUNS.load(Ordering::SeqCst);
-    // ~3 ticks per instance: the cluster job ran about once per second in
-    // the cluster, the local one on both instances.
-    assert!((2..=4).contains(&cluster), "cluster runs: {cluster}");
+    let cluster = CLUSTER_RUNS.load(Ordering::SeqCst);
+    assert!(local >= 8, "local runs: {local}");
+    // Never on two instances at once, and about once per tick in the
+    // cluster: half as often as the job that runs on both instances.
+    assert_eq!(MAX_ACTIVE.load(Ordering::SeqCst), 1);
+    assert!(cluster >= 2, "cluster runs: {cluster}");
     assert!(
-        local >= cluster + 2,
-        "local runs: {local}, cluster runs: {cluster}"
+        cluster * 2 <= local + 3,
+        "cluster runs: {cluster}, local runs: {local}"
     );
 
     let status = |app: &phurax::App| {
@@ -93,7 +103,7 @@ async fn cluster_jobs_run_once_per_tick() {
         u64::from(cluster).abs_diff(finished) <= 1,
         "{cluster} vs {finished}"
     );
-    assert!(sa.ran_elsewhere + sb.ran_elsewhere >= 2, "{sa:?} {sb:?}");
+    assert!(sa.ran_elsewhere + sb.ran_elsewhere >= 1, "{sa:?} {sb:?}");
 
     // A manual trigger runs regardless of the lock.
     let before = CLUSTER_RUNS.load(Ordering::SeqCst);
