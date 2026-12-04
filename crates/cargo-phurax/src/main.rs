@@ -92,6 +92,12 @@ const EXTENSIONS: &[Extension] = &[
         about: "Redis client (injectable `Redis`); Dev Service in dev/test",
     },
     Extension {
+        name: "ai",
+        features: &["ai"],
+        deps: &[("schemars", r#"{ version = "1", features = ["uuid1"] }"#)],
+        about: "MCP server for #[tools] with access rules, audit, rate limits; prompt-injection guards",
+    },
+    Extension {
         name: "oidc",
         features: &["oidc", "devservices"],
         deps: &[],
@@ -102,12 +108,6 @@ const EXTENSIONS: &[Extension] = &[
         features: &["openapi"],
         deps: &[("schemars", r#"{ version = "1", features = ["uuid1"] }"#)],
         about: "OpenAPI 3.1 at /q/openapi, Swagger UI at /q/swagger-ui",
-    },
-    Extension {
-        name: "ai",
-        features: &["ai"],
-        deps: &[("schemars", r#"{ version = "1", features = ["uuid1"] }"#)],
-        about: "MCP server for #[tools] with access rules, audit, rate limits; prompt-injection guards",
     },
 ];
 

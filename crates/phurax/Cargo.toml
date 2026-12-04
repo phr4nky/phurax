@@ -78,9 +78,9 @@ name = "ui_postgres"
 required-features = ["postgres"]
 
 [[test]]
-name = "policies"
-required-features = ["security", "testing"]
-
-[[test]]
 name = "mcp"
 required-features = ["ai", "security", "testing"]
+
+[[test]]
+name = "policies"
+required-features = ["security", "testing"]

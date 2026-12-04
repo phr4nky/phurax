@@ -37,11 +37,6 @@ All notable changes to this project are documented here. The format follows
 - CI: third-party GitHub Actions are pinned to commit SHAs (Dependabot keeps them current).
 
 ### Added
-- AI security (feature `ai`): MCP server (Streamable HTTP) for `#[tools]` / `#[tool]` methods
-  with compile-time deny-by-default access rules, per-caller tool visibility, audit records,
-  rate limits, origin checks and OAuth protected resource metadata; prompt-injection guards
-  (`scan`, `sanitize`, `wrap_untrusted`) applied to tool output. MCP tools are listed in the
-  Security Dev UI.
 - Permissions: `#[permissions_allowed("documents:delete")]`, role → permission mapping in
   `[auth.permissions]` with `resource:*` and `*` wildcards, and `auth.oidc.permissions_claim` to
   read permissions from the token. Wildcards in required permissions are a compile error.
@@ -53,6 +48,11 @@ All notable changes to this project are documented here. The format follows
   tenant-scoped entities is a compile error. `TestIdentity` accepts `user@tenant; roles`.
 - Core: typed configuration (`phurax.toml`, profiles, `PHURAX_*` overrides), dependency injection
   with startup cycle detection, problem-details errors, extension API.
+- AI security (feature `ai`): MCP server (Streamable HTTP) for `#[tools]` / `#[tool]` methods
+  with compile-time deny-by-default access rules, per-caller tool visibility, audit records,
+  rate limits, origin checks and OAuth protected resource metadata; prompt-injection guards
+  (`scan`, `sanitize`, `wrap_untrusted`) applied to tool output. MCP tools are listed in the
+  Security Dev UI.
 - Macros: `#[application]`, `#[service]`, `#[config]`, `#[controller]` with `#[get]`/`#[post]`/
   `#[put]`/`#[patch]`/`#[delete]`, `#[permit_all]`/`#[authenticated]`/`#[roles_allowed]`
   (deny-by-default, enforced at compile time), `#[audited]`, `#[derive(Entity)]`, `#[phurax::test]`.

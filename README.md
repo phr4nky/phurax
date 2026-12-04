@@ -281,9 +281,9 @@ Enable with `cargo phurax add <name>` (or Cargo features of `phurax`):
 | `observability` | (default) logs (pretty in dev, JSON in prod), `/q/health/*`, `/q/metrics` |
 | `postgres`      | `Db`, `#[derive(Entity)]`, `Repository<T>`, migrations at startup          |
 | `redis`         | injectable `Redis` client                                                 |
+| `ai`            | MCP server for `#[tools]` with access rules; prompt-injection guards       |
 | `oidc`          | bearer-token authentication, `#[authenticated]`, `#[roles_allowed]`, `#[permissions_allowed]` |
 | `openapi`       | `/q/openapi`, `/q/swagger-ui`; schemas for types with `#[derive(JsonSchema)]` |
-| `ai`            | MCP server for `#[tools]` with access rules; prompt-injection guards       |
 | `devservices`   | Docker containers for Postgres, Redis, Keycloak in dev and test            |
 | `testing`       | `TestApp`, `TestIdentity`                                                 |
 
@@ -394,6 +394,7 @@ async fn admins_can_create_users() {
 
 - Build provenance (SLSA) for released binaries
 - Messaging extension (Kafka/NATS) with Dev Services
+- AI security extensions: MCP server support, prompt-injection guards, tool-call authorization
 - Full Dev UI (configuration, components, Dev Services)
 
 ## License
