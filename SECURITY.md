@@ -35,3 +35,15 @@ and issues in third-party dependencies (please report those upstream; we will up
   sign tokens in tests. It protects nothing.
 - The Keycloak Dev Service realm contains fixed development passwords and only runs in the
   `dev` and `test` profiles, bound to `127.0.0.1`.
+
+## Verifying release binaries
+
+Every `cargo-phurax` release archive is built by GitHub Actions from the tagged commit with
+`--locked` and ships with a CycloneDX SBOM (`*.cdx.json`), SHA-256 checksums and a signed
+[SLSA build provenance](https://slsa.dev/provenance) attestation. Verify an archive before use:
+
+```sh
+gh attestation verify cargo-phurax-v0.1.0-x86_64-unknown-linux-gnu.tar.gz --repo phr4nky/phurax
+```
+
+The attestation proves which workflow, commit and runner produced the file.

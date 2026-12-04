@@ -2,7 +2,10 @@ name: Release
 
 # After a release/* (or hotfix/*) branch is merged into main: tag the version
 # from Cargo.toml, publish a GitHub release with the CHANGELOG section and
-# open the back-merge pull request main -> develop.
+# open the back-merge pull request main -> develop. The `binaries` job then
+# builds cargo-phurax per platform and attaches it with an SBOM and a signed
+# SLSA build provenance attestation (verify: `gh attestation verify <file>
+# --repo phr4nky/phurax`).
 
 on:
   push:
@@ -19,6 +22,9 @@ concurrency:
 jobs:
   tag:
     runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+      released: ${{ steps.release.outputs.released }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -30,6 +36,7 @@ jobs:
           echo "tag=v$version" >> "$GITHUB_OUTPUT"
           echo "version=$version" >> "$GITHUB_OUTPUT"
       - name: Tag and release
+        id: release
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.version.outputs.tag }}
@@ -51,6 +58,7 @@ jobs:
           git tag -a "$TAG" -m "Release $TAG"
           git push origin "$TAG"
           gh release create "$TAG" --title "Phurax $TAG" --notes-file notes.md --verify-tag
+          echo "released=true" >> "$GITHUB_OUTPUT"
       - name: Open back-merge pull request
         env:
           GH_TOKEN: ${{ github.token }}
@@ -63,3 +71,51 @@ jobs:
           gh pr create --base develop --head main \
             --title "chore: merge $TAG back into develop" \
             --body "Back-merge after release $TAG." || echo "back-merge PR already open"
+
+  binaries:
+    needs: tag
+    if: needs.tag.outputs.released == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-24.04, target: x86_64-unknown-linux-gnu }
+          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu }
+          - { os: macos-15, target: aarch64-apple-darwin }
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    env:
+      TAG: ${{ needs.tag.outputs.tag }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.tag.outputs.tag }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - name: Build
+        # --locked: exactly the reviewed Cargo.lock, no resolution at build time.
+        run: cargo build --release --locked -p cargo-phurax --target ${{ matrix.target }}
+      - name: Package
+        id: package
+        run: |
+          name="cargo-phurax-$TAG-${{ matrix.target }}"
+          mkdir "$name"
+          cp "target/${{ matrix.target }}/release/cargo-phurax" LICENSE-MIT LICENSE-APACHE README.md "$name/"
+          tar -czf "$name.tar.gz" "$name"
+          "target/${{ matrix.target }}/release/cargo-phurax" phurax sbom --output "$name.cdx.json"
+          shasum -a 256 "$name.tar.gz" "$name.cdx.json" > "$name.sha256"
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            ${{ steps.package.outputs.name }}.tar.gz
+            ${{ steps.package.outputs.name }}.cdx.json
+      - name: Upload to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NAME: ${{ steps.package.outputs.name }}
+        run: gh release upload "$TAG" "$NAME.tar.gz" "$NAME.cdx.json" "$NAME.sha256" --clobber --repo "$GITHUB_REPOSITORY"
