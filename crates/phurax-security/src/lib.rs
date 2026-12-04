@@ -10,14 +10,20 @@
 //! - only asymmetric algorithms (RS*, PS*, ES*, EdDSA); `HS*` and `none` are
 //!   rejected, which rules out algorithm-confusion attacks,
 //! - issuer, expiry and not-before are always checked (30 s leeway),
-//!   audience when configured,
-//! - unknown key ids trigger at most one JWKS refresh per 30 s,
+//! - outside `dev`/`test` an `audience` is mandatory and the `aud` claim is
+//!   required, so tokens issued to other clients of the same IdP are rejected,
+//! - ID tokens and other non-access tokens (`typ` header or claim) are rejected,
+//! - outside `dev`/`test` the issuer, JWKS URL and discovered `jwks_uri` must be
+//!   `https`, redirects are not followed, and the discovery document's
+//!   `issuer` must match the configured one,
+//! - unknown key ids trigger at most one JWKS refresh per 30 s; concurrent
+//!   refreshes are coalesced and failed fetches are not retried for 5 s,
 //! - tokens and verification details never appear in responses.
 //!
 //! ```toml
 //! [auth.oidc]
 //! issuer = "https://idp.example.com/realms/main"  # omitted in dev/test: Keycloak Dev Service
-//! audience = "my-api"                             # optional
+//! audience = "my-api"                             # required outside dev/test
 //! roles_claim = "realm_access.roles"              # default (Keycloak); e.g. "groups"
 //! tenant_claim = "tenant"                         # optional, fills Principal::tenant
 //! jwks_url = "…"                                  # optional, default from discovery
@@ -55,6 +61,8 @@ const ALLOWED: &[Algorithm] = &[
 
 const JWKS_TTL: Duration = Duration::from_secs(600);
 const REFRESH_COOLDOWN: Duration = Duration::from_secs(30);
+/// Minimum time between two JWKS/discovery fetches, successful or not.
+const MIN_FETCH_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Settings under `auth.oidc`.
 #[derive(Clone, Debug, Deserialize)]
@@ -97,6 +105,9 @@ pub struct Verifier {
     http: reqwest::Client,
     jwks_url: RwLock<Option<String>>,
     keys: RwLock<Option<Keys>>,
+    /// Serializes fetches and remembers when the last one started.
+    last_fetch: tokio::sync::Mutex<Option<Instant>>,
+    allow_http: bool,
 }
 
 /// Why a token was rejected (logged at debug level, never sent to clients).
@@ -104,10 +115,23 @@ pub struct Verifier {
 pub struct Rejected(pub String);
 
 impl Verifier {
-    /// Creates a verifier. Keys are fetched lazily on the first token.
+    /// Creates a verifier that only talks to the IdP over `https`. Keys are
+    /// fetched lazily on the first token.
     pub fn new(config: OidcConfig) -> Self {
+        Self::build(config, false)
+    }
+
+    /// Like [`Verifier::new`], but also accepts plain-`http` issuer and JWKS
+    /// URLs. Only for `dev` and `test` (e.g. the Keycloak Dev Service).
+    pub fn new_allowing_http(config: OidcConfig) -> Self {
+        Self::build(config, true)
+    }
+
+    fn build(config: OidcConfig, allow_http: bool) -> Self {
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(10))
+            .https_only(!allow_http)
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .unwrap_or_default();
         let jwks_url = config.jwks_url.clone();
@@ -116,6 +140,16 @@ impl Verifier {
             http,
             jwks_url: RwLock::new(jwks_url),
             keys: RwLock::new(None),
+            last_fetch: tokio::sync::Mutex::new(None),
+            allow_http,
+        }
+    }
+
+    fn check_scheme(&self, what: &str, url: &str) -> std::result::Result<(), Rejected> {
+        if self.allow_http || url.starts_with("https://") {
+            Ok(())
+        } else {
+            Err(Rejected(format!("{what} must use https: {url}")))
         }
     }
 
@@ -125,8 +159,10 @@ impl Verifier {
         }
         #[derive(Deserialize)]
         struct Discovery {
+            issuer: String,
             jwks_uri: String,
         }
+        self.check_scheme("the OIDC issuer", &self.config.issuer)?;
         let url = format!(
             "{}/.well-known/openid-configuration",
             self.config.issuer.trim_end_matches('/')
@@ -141,12 +177,32 @@ impl Verifier {
             .json()
             .await
             .map_err(|e| Rejected(format!("invalid discovery document: {e}")))?;
+        if d.issuer.trim_end_matches('/') != self.config.issuer.trim_end_matches('/') {
+            return Err(Rejected(format!(
+                "discovery document names issuer {}, expected {}",
+                d.issuer, self.config.issuer
+            )));
+        }
+        self.check_scheme("the discovered jwks_uri", &d.jwks_uri)?;
         *self.jwks_url.write().await = Some(d.jwks_uri.clone());
         Ok(d.jwks_uri)
     }
 
+    /// Fetches the keys unless another request did so (or tried to) in the
+    /// last [`MIN_FETCH_INTERVAL`]: concurrent refreshes are coalesced and an
+    /// unreachable IdP is not hammered by every incoming token.
+    async fn refresh_keys(&self) -> std::result::Result<(), Rejected> {
+        let mut last = self.last_fetch.lock().await;
+        if last.is_some_and(|t| t.elapsed() < MIN_FETCH_INTERVAL) {
+            return Ok(());
+        }
+        *last = Some(Instant::now());
+        self.fetch_keys().await
+    }
+
     async fn fetch_keys(&self) -> std::result::Result<(), Rejected> {
         let url = self.jwks_url().await?;
+        self.check_scheme("the JWKS URL", &url)?;
         let set: JwkSet = self
             .http
             .get(&url)
@@ -190,7 +246,7 @@ impl Verifier {
             if !refresh {
                 break;
             }
-            self.fetch_keys().await?;
+            self.refresh_keys().await?;
         }
         Err(Rejected("no matching signing key".into()))
     }
@@ -205,18 +261,43 @@ impl Verifier {
                 header.alg
             )));
         }
+        if let Some(typ) = &header.typ {
+            let typ = typ.to_ascii_lowercase();
+            let typ = typ.strip_prefix("application/").unwrap_or(&typ);
+            if typ != "jwt" && typ != "at+jwt" {
+                return Err(Rejected(format!(
+                    "token type {typ:?} is not an access token"
+                )));
+            }
+        }
         let key = self.key_for(header.kid.as_deref()).await?;
         let mut validation = Validation::new(header.alg);
         validation.set_issuer(&[self.config.issuer.as_str()]);
         validation.leeway = self.config.leeway;
         validation.validate_nbf = true;
-        validation.set_required_spec_claims(&["exp", "iss", "sub"]);
         match &self.config.audience {
-            Some(aud) => validation.set_audience(&[aud.as_str()]),
-            None => validation.validate_aud = false,
+            Some(aud) => {
+                // jsonwebtoken only compares `aud` when the claim is present;
+                // requiring it closes the gap for tokens without `aud`.
+                validation.set_required_spec_claims(&["exp", "iss", "sub", "aud"]);
+                validation.set_audience(&[aud.as_str()]);
+            }
+            None => {
+                validation.set_required_spec_claims(&["exp", "iss", "sub"]);
+                validation.validate_aud = false;
+            }
         }
         let data = jsonwebtoken::decode::<serde_json::Value>(token, &key, &validation)
             .map_err(|e| Rejected(format!("invalid token: {e}")))?;
+        // Keycloak marks its tokens with a `typ` claim: `Bearer` for access
+        // tokens, `ID`, `Refresh`, `Logout` … for the others.
+        if let Some(typ) = data.claims.get("typ").and_then(|v| v.as_str())
+            && !typ.eq_ignore_ascii_case("bearer")
+        {
+            return Err(Rejected(format!(
+                "token type {typ:?} is not an access token"
+            )));
+        }
         Ok(self.principal(data.claims))
     }
 
@@ -326,6 +407,30 @@ impl Extension for OidcExtension {
             ));
         }
         let oidc: OidcConfig = config.get_section("auth.oidc")?;
+        if config.profile().is_dev_or_test() {
+            container.insert(Verifier::new_allowing_http(oidc));
+            return Ok(());
+        }
+        if oidc.audience.as_deref().is_none_or(str::is_empty) {
+            return Err(Error::config(
+                "the oidc extension needs `auth.oidc.audience` outside dev/test, otherwise tokens \
+                 issued to any other client of the identity provider are accepted: set it in \
+                 phurax.toml under [auth.oidc] or via PHURAX_AUTH__OIDC__AUDIENCE",
+            ));
+        }
+        for (key, url) in [
+            ("auth.oidc.issuer", Some(&oidc.issuer)),
+            ("auth.oidc.jwks_url", oidc.jwks_url.as_ref()),
+        ] {
+            if let Some(url) = url
+                && !url.starts_with("https://")
+            {
+                return Err(Error::config(format!(
+                    "`{key}` must be an https URL outside dev/test (got {url}): plain http lets \
+                     anyone on the network path replace the signing keys"
+                )));
+            }
+        }
         container.insert(Verifier::new(oidc));
         Ok(())
     }
@@ -347,10 +452,20 @@ mod devservice {
     const REALM: &str = include_str!("../devservices/phurax-realm.json");
 
     pub async fn start_keycloak(config: &mut Config) -> Result<()> {
-        let dir = std::env::temp_dir().join("phurax-devservices");
-        std::fs::create_dir_all(&dir).map_err(Error::internal)?;
+        let dir = private_dir()?;
         let realm_file = dir.join("phurax-realm.json");
-        std::fs::write(&realm_file, REALM).map_err(Error::internal)?;
+        // Replace, never follow: a symlink planted at the path is removed, not written through.
+        match std::fs::remove_file(&realm_file) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(Error::internal(e)),
+        }
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&realm_file)
+            .and_then(|mut f| std::io::Write::write_all(&mut f, REALM.as_bytes()))
+            .map_err(Error::internal)?;
         let image: String = config.get_or(
             "devservices.keycloak.image",
             "quay.io/keycloak/keycloak:26.4".to_string(),
@@ -387,6 +502,45 @@ mod devservice {
         );
         config.set("auth.oidc.issuer", issuer);
         Ok(())
+    }
+
+    /// A directory only the current user can write to. The shared temp
+    /// directory is not used: on multi-user hosts another user could pre-create
+    /// it and swap the realm file before Keycloak imports it.
+    fn private_dir() -> Result<std::path::PathBuf> {
+        let base = std::env::var_os("XDG_CACHE_HOME")
+            .map(std::path::PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .or_else(|| std::env::home_dir().map(|h| h.join(".cache")))
+            .ok_or_else(|| {
+                Error::config(
+                    "Dev Services need a home directory (HOME) for the Keycloak realm file",
+                )
+            })?;
+        let dir = base.join("phurax").join("devservices");
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        builder.create(&dir).map_err(Error::internal)?;
+        let meta = std::fs::symlink_metadata(&dir).map_err(Error::internal)?;
+        if !meta.is_dir() {
+            return Err(Error::config(format!(
+                "{} must be a directory, not a symlink",
+                dir.display()
+            )));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if meta.permissions().mode() & 0o022 != 0 {
+                return Err(Error::config(format!(
+                    "{} is writable by other users; run `chmod 700` on it",
+                    dir.display()
+                )));
+            }
+        }
+        Ok(dir)
     }
 }
 
