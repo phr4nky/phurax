@@ -78,7 +78,8 @@ impl Drop for TestApp {
 }
 
 /// Test-only authentication: the header `x-phurax-test-user: alice; admin, user`
-/// logs in `alice` with the roles `admin` and `user`.
+/// logs in `alice` with the roles `admin` and `user`; `alice@acme; admin`
+/// additionally assigns the tenant `acme`.
 ///
 /// Refuses to start outside the `test` profile, so it can never weaken a
 /// production deployment.
@@ -112,10 +113,16 @@ impl Extension for TestIdentity {
                     .and_then(|v| v.to_str().ok())
                     .map(|v| {
                         let (user, roles) = v.split_once(';').unwrap_or((v, ""));
-                        Principal::new(
-                            user.trim(),
+                        let (user, tenant) = match user.trim().split_once('@') {
+                            Some((u, t)) => (u, Some(t.trim().to_string())),
+                            None => (user.trim(), None),
+                        };
+                        let mut p = Principal::new(
+                            user,
                             roles.split(',').map(str::trim).filter(|r| !r.is_empty()),
-                        )
+                        );
+                        p.tenant = tenant;
+                        p
                     });
                 if let Some(p) = principal {
                     req.extensions_mut().insert(p);

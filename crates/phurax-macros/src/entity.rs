@@ -93,6 +93,45 @@ pub fn expand(item: TokenStream) -> syn::Result<TokenStream> {
     let id_ty = &id_field.ty;
     let id_col = id_ident.to_string();
 
+    let mut tenant_field = None;
+    for f in &fields.named {
+        if f.attrs
+            .iter()
+            .any(|a| matches!(&a.meta, Meta::Path(p) if p.is_ident("tenant")))
+        {
+            if tenant_field.is_some() {
+                return Err(syn::Error::new(
+                    f.span(),
+                    "only one #[tenant] field is supported",
+                ));
+            }
+            if std::ptr::eq(f, id_field) {
+                return Err(syn::Error::new(
+                    f.span(),
+                    "the primary key cannot be the tenant column",
+                ));
+            }
+            tenant_field = f.ident.clone();
+        }
+    }
+    let tenancy = match &tenant_field {
+        Some(t) => {
+            let col = t.to_string();
+            quote! {
+                const TENANT_COLUMN: ::core::option::Option<&'static str> = ::core::option::Option::Some(#col);
+                fn tenant(&self) -> ::core::option::Option<&str> {
+                    ::core::option::Option::Some(::core::convert::AsRef::<str>::as_ref(&self.#t))
+                }
+            }
+        }
+        None => quote!(),
+    };
+    let scope_impl = if tenant_field.is_some() {
+        quote!(impl ::phurax::db::TenantScoped for #ident {})
+    } else {
+        quote!(impl ::phurax::db::Unscoped for #ident {})
+    };
+
     let idents: Vec<_> = fields
         .named
         .iter()
@@ -114,11 +153,15 @@ pub fn expand(item: TokenStream) -> syn::Result<TokenStream> {
                 &self.#id_ident
             }
 
+            #tenancy
+
             fn bind_columns(&self, binder: &mut ::phurax::db::Binder) -> ::phurax::Result<()> {
                 #(binder.bind(&self.#idents)?;)*
                 ::std::result::Result::Ok(())
             }
         }
+
+        #scope_impl
 
         impl<'r> ::phurax::db::sqlx::FromRow<'r, ::phurax::db::sqlx::postgres::PgRow> for #ident {
             fn from_row(row: &'r ::phurax::db::sqlx::postgres::PgRow)

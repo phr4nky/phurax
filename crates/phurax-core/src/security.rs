@@ -131,6 +131,55 @@ impl<S: Send + Sync> OptionalFromRequestParts<S> for Principal {
     }
 }
 
+/// The caller's tenant, for multi-tenant data access.
+///
+/// Put it into a handler's parameter list. It only comes from a verified
+/// [`Principal`] (the `tenant_claim` of the token): `401` without a login,
+/// `403` if the caller has no tenant. Pass it to `repo.tenant(&tenant)`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize)]
+pub struct Tenant(String);
+
+impl Tenant {
+    /// The tenant of an authenticated principal (`403` if it has none).
+    pub fn from_principal(principal: &Principal) -> Result<Self> {
+        principal
+            .tenant
+            .clone()
+            .filter(|t| !t.is_empty())
+            .map(Tenant)
+            .ok_or_else(|| Error::forbidden("no tenant assigned to the caller"))
+    }
+
+    /// A tenant from a trusted source that is not a request, e.g. a
+    /// background job or a test. Never build it from request input.
+    pub fn new_unchecked(id: impl Into<String>) -> Self {
+        Tenant(id.into())
+    }
+
+    /// The tenant id.
+    pub fn id(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for Tenant {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl<S: Send + Sync> FromRequestParts<S> for Tenant {
+    type Rejection = Error;
+
+    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self> {
+        let principal = parts
+            .extensions
+            .get::<Principal>()
+            .ok_or_else(|| Error::unauthorized("authentication required"))?;
+        Tenant::from_principal(principal)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -145,5 +194,16 @@ mod tests {
         assert!(matches!(rule.check(None), Err(Error::Unauthorized(_))));
         assert!(Access::Authenticated.check(Some(&user)).is_ok());
         assert!(Access::Public.check(None).is_ok());
+    }
+
+    #[test]
+    fn tenant_requires_assignment() {
+        let mut p = Principal::new("alice", ["user"]);
+        assert!(matches!(
+            Tenant::from_principal(&p),
+            Err(Error::Forbidden(_))
+        ));
+        p.tenant = Some("acme".into());
+        assert_eq!(Tenant::from_principal(&p).unwrap().id(), "acme");
     }
 }

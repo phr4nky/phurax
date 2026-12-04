@@ -134,6 +134,35 @@ The `oidc` extension verifies bearer tokens against your identity provider's JWK
 
 The handler receives the caller as a typed `Principal` parameter.
 
+### Multi-tenancy, enforced by the type system
+
+Mark the tenant column of an entity and every access must name a tenant:
+
+```rust
+#[derive(Entity, Serialize)]
+pub struct Document {
+    pub id: Uuid,
+    #[tenant]
+    pub tenant: String,
+    pub title: String,
+}
+
+#[get("/")]
+#[authenticated]
+async fn list(&self, tenant: Tenant) -> Result<Vec<Document>> {
+    self.docs.tenant(&tenant).list_all().await
+}
+```
+
+- `self.docs.list_all()` on a tenant-scoped entity **does not compile**
+  ("`Document` is tenant-scoped, so it can only be accessed for one tenant").
+- `Tenant` only comes from a verified token (`auth.oidc.tenant_claim`): `401` without login,
+  `403` without a tenant.
+- Every statement is filtered by the tenant column; rows of other tenants are invisible
+  (`404`, so their ids are not revealed) and writing a row for another tenant fails with `403`.
+- Custom filters are wrapped in parentheses before the tenant filter is added, so an `OR` in
+  `find("…")` cannot widen the result to other tenants.
+
 ### Errors that do not leak
 
 Handlers return `phurax::Result<T>`. Client errors become RFC 9457 problem-details responses.
@@ -159,7 +188,8 @@ Phurax is deliberately easy for coding agents to get right:
   variable to add.
 - **Machine-readable introspection.** `cargo phurax routes --json`, `/q/openapi`,
   `/q/dev/security.json`.
-- **Guard rails instead of guidelines.** An agent cannot forget authorization; the build fails.
+- **Guard rails instead of guidelines.** An agent cannot forget authorization or a tenant filter;
+  the build fails.
 - **Instructions included.** Every generated project has an `AGENTS.md`; this repository has
   [AGENTS.md](AGENTS.md) and [llms.txt](llms.txt).
 
@@ -280,7 +310,6 @@ async fn admins_can_create_users() {
 
 ## Roadmap
 
-- Multi-tenancy with enforced tenant isolation in repositories
 - Policy engine (attribute-based rules next to roles)
 - Build provenance (SLSA) for released binaries
 - Messaging extension (Kafka/NATS) with Dev Services

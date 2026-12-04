@@ -18,6 +18,7 @@ compile time.
 | Build everything        | `cargo build --workspace --all-features`                             |
 | All tests              | `cargo test --workspace --all-features`                              |
 | Macro diagnostics      | `cargo test -p phurax --test ui` (default features only)             |
+| Persistence diagnostics| `cargo test -p phurax --features postgres --test ui_postgres`        |
 | Lints (must be clean)   | `cargo clippy --workspace --all-targets --all-features -- -D warnings` |
 | Format                  | `cargo fmt --all`                                                    |
 | Update UI test output   | `TRYBUILD=overwrite cargo test -p phurax --test ui`                  |

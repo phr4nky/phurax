@@ -49,6 +49,8 @@ tokio.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+uuid.workspace = true
+serde.workspace = true
 jsonwebtoken = { workspace = true, features = ["use_pem"] }
 serde_json.workspace = true
 reqwest.workspace = true
@@ -60,3 +62,11 @@ workspace = true
 [[test]]
 name = "security"
 required-features = ["oidc", "testing"]
+
+[[test]]
+name = "tenancy"
+required-features = ["postgres", "devservices", "testing", "security"]
+
+[[test]]
+name = "ui_postgres"
+required-features = ["postgres"]

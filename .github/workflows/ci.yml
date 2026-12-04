@@ -31,6 +31,7 @@ jobs:
       - run: cargo test --workspace --all-features
       # Compiler diagnostics depend on the feature set; check them with the defaults.
       - run: cargo test -p phurax --test ui
+      - run: cargo test -p phurax --features postgres --test ui_postgres
 
   msrv:
     name: minimum supported Rust version
