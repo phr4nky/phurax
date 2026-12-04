@@ -116,6 +116,10 @@ All notable changes to this project are documented here. The format follows
 - Messaging with `otel`: producer and consumer spans, W3C trace context in Kafka and NATS
   (core and JetStream) headers, kept for dead letters; other message headers are ignored.
 - Security Dev UI at `/q/dev/security`, audit events on `phurax::audit`.
+- WebSockets (feature `websockets`): `WsUpgrade` endpoint parameter with the endpoint's access
+  rule on the handshake, cross-site WebSocket hijacking protection (same origin or
+  `[http.websockets] allowed_origins`), `max_message_bytes` and `max_connections` (503);
+  `phurax::sse` for server-sent events.
 - Scheduler (built in): `#[scheduled]` impl blocks with `#[every("30s")]` and `#[cron("0 3 * * *")]`
   methods (UTC, 5 or 6 fields), no overlapping runs, failures and panics logged and counted,
   per-job switches and schedule overrides under `[scheduler.jobs.<name>]`, injectable `Scheduler`
