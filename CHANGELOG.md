@@ -37,6 +37,9 @@ All notable changes to this project are documented here. The format follows
 - CI: third-party GitHub Actions are pinned to commit SHAs (Dependabot keeps them current).
 
 ### Added
+- Dev UI at `/q/dev` (dev profile, localhost only): overview, effective configuration with secrets
+  and URL passwords masked, components, running Dev Services and live health checks; every page
+  has a JSON twin for agents (`/q/dev/index.json`, …).
 - Permissions: `#[permissions_allowed("documents:delete")]`, role → permission mapping in
   `[auth.permissions]` with `resource:*` and `*` wildcards, and `auth.oidc.permissions_claim` to
   read permissions from the token. Wildcards in required permissions are a compile error.

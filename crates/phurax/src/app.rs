@@ -150,7 +150,7 @@ impl PhuraxBuilder {
         if profile == Profile::Dev {
             let mut framework = vec![(
                 "GET".to_string(),
-                "/q/dev/security".to_string(),
+                "/q/dev/*".to_string(),
                 "dev only".to_string(),
             )];
             if cfg!(feature = "observability") {
@@ -161,6 +161,11 @@ impl PhuraxBuilder {
                 framework.push(("GET".into(), "/q/openapi".into(), "public".into()));
             }
             router = router.merge(phurax_web::security_dev_ui(framework));
+            router = router.merge(crate::devui::router(crate::devui::DevInfo {
+                container: container.clone(),
+                extensions: self.extensions.iter().map(|e| e.name()).collect(),
+                startup: started.elapsed(),
+            }));
         }
         router = router.fallback(phurax_web::not_found);
         // Role → permission mapping. Added before the extensions' layers, so it

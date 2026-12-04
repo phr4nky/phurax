@@ -223,6 +223,8 @@ Internal errors are logged with an error id; the client only gets the id.
 - `#[audited]` writes one structured event per request (who, what, outcome) to the tracing target
   `phurax::audit`.
 - `/q/dev/security` (dev profile) and `cargo phurax routes [--json]` show every endpoint with its rule.
+- The Dev UI at `/q/dev` (dev profile, localhost only) shows the effective configuration with
+  secrets masked, the components in the container, running Dev Services and live health checks.
 - `cargo phurax sbom` writes a CycloneDX SBOM; `cargo phurax audit` runs `cargo deny`/`cargo audit`.
 - `Repository::find` only accepts SQL clauses as string literals; values always go through `bind`.
 - Dev Service ports bind to `127.0.0.1`; the server binds to `127.0.0.1` in dev/test.
@@ -236,8 +238,9 @@ Phurax is deliberately easy for coding agents to get right:
 - **One way to do things.** Services, controllers, config, persistence – each has a single idiom.
 - **Errors explain the fix.** Compile and startup errors name the attribute, property or environment
   variable to add.
-- **Machine-readable introspection.** `cargo phurax routes --json`, `/q/openapi`,
-  `/q/dev/security.json`.
+- **Machine-readable introspection.** `cargo phurax routes --json`, `/q/openapi`, and a JSON twin
+  of every Dev UI page (`/q/dev/index.json`, `config.json`, `components.json`, `devservices.json`,
+  `health.json`, `security.json`).
 - **Guard rails instead of guidelines.** An agent cannot forget authorization or a tenant filter;
   the build fails.
 - **Instructions included.** Every generated project has an `AGENTS.md`; this repository has
@@ -364,7 +367,6 @@ async fn admins_can_create_users() {
 - Build provenance (SLSA) for released binaries
 - Messaging extension (Kafka/NATS) with Dev Services
 - AI security extensions: MCP server support, prompt-injection guards, tool-call authorization
-- Full Dev UI (configuration, components, Dev Services)
 
 ## License
 

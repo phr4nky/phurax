@@ -323,7 +323,7 @@ fn render_security_page(rows: &[SecurityRow], extra: &[(String, String, String)]
 <style>body{{font:14px system-ui,sans-serif;margin:2rem;color:#222}}table{{border-collapse:collapse;width:100%}}\
 td,th{{border-bottom:1px solid #ddd;padding:.4rem .6rem;text-align:left}}th{{background:#f5f5f5}}\
 .pub{{color:#b45309;font-weight:600}}.fw td{{color:#666}}</style></head><body>\
-<h1>Security overview</h1><p>{} endpoints, {} public. Phurax is deny-by-default: every endpoint below declared its rule.</p>\
+<p><a href=\"/q/dev\">&larr; Dev UI</a></p><h1>Security overview</h1><p>{} endpoints, {} public. Phurax is deny-by-default: every endpoint below declared its rule.</p>\
 <table><tr><th>Method</th><th>Path</th><th>Access</th><th>Audited</th><th>Handler</th></tr>{}</table>\
 <p><a href=\"/q/dev/security.json\">JSON</a></p></body></html>",
         rows.len(),

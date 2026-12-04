@@ -52,6 +52,7 @@ pub struct Container {
     instances: Mutex<HashMap<TypeId, Instance>>,
     resolving: Mutex<Vec<&'static str>>,
     health: Mutex<Vec<Arc<dyn HealthCheck>>>,
+    names: Mutex<Vec<&'static str>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -66,6 +67,7 @@ impl Container {
             instances: Mutex::new(HashMap::new()),
             resolving: Mutex::new(Vec::new()),
             health: Mutex::new(Vec::new()),
+            names: Mutex::new(Vec::new()),
         }
     }
 
@@ -78,8 +80,18 @@ impl Container {
     /// extension. Returns the shared handle.
     pub fn insert<T: Send + Sync + 'static>(&self, value: T) -> Arc<T> {
         let arc = Arc::new(value);
-        lock(&self.instances).insert(TypeId::of::<T>(), arc.clone());
+        if lock(&self.instances)
+            .insert(TypeId::of::<T>(), arc.clone())
+            .is_none()
+        {
+            lock(&self.names).push(type_name::<T>());
+        }
         arc
+    }
+
+    /// Type names of all built or inserted components, in creation order.
+    pub fn component_names(&self) -> Vec<&'static str> {
+        lock(&self.names).clone()
     }
 
     /// Returns an instance if it was already built or inserted.
@@ -116,7 +128,12 @@ impl Container {
                 other => Error::Injection(format!("cannot build `{name}`: {other}")),
             })?;
             let arc = Arc::new(value);
-            lock(&self.instances).insert(TypeId::of::<T>(), arc.clone());
+            if lock(&self.instances)
+                .insert(TypeId::of::<T>(), arc.clone())
+                .is_none()
+            {
+                lock(&self.names).push(name);
+            }
             Ok(arc)
         })
     }
@@ -187,6 +204,9 @@ mod tests {
         assert_eq!(b.leaf.0, 42);
         let leaf = c.get::<Leaf>().await.unwrap();
         assert!(Arc::ptr_eq(&leaf, &b.leaf));
+        let names = c.component_names();
+        assert_eq!(names.len(), 2);
+        assert!(names[0].ends_with("::Leaf") && names[1].ends_with("::Branch"));
     }
 
     #[tokio::test]

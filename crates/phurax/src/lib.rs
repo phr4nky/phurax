@@ -27,6 +27,7 @@
 //! See the README for the full guide.
 
 mod app;
+mod devui;
 #[cfg(feature = "testing")]
 pub mod testing;
 
