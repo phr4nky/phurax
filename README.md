@@ -479,6 +479,7 @@ Kafka), MCP server with tool-call authorization and prompt-injection guards, the
 Next:
 
 - Kafka over TLS/SASL (librdkafka with SSL) and NATS JetStream for durable consumers
+- MCP resources, prompts and streaming responses (SSE)
 
 ## License
 
