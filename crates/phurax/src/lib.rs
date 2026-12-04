@@ -27,6 +27,7 @@
 //! See the README for the full guide.
 
 mod app;
+pub mod cache;
 mod devui;
 pub mod fault;
 mod introspect;
@@ -37,6 +38,8 @@ pub use app::{App, Phurax, PhuraxBuilder};
 
 pub use phurax_core as core;
 pub use phurax_core::{Config, Error, Policy, Principal, Profile, Result, Tenant};
+/// In-memory caching of results: `#[cached(ttl = "5m")]`.
+pub use phurax_macros::cached;
 pub use phurax_macros::{
     application, audited, authenticated, config, controller, delete, get, patch,
     permissions_allowed, permit_all, post, put, roles_allowed, service, test,
@@ -100,6 +103,7 @@ pub use phurax_openapi as openapi;
 /// Everything an application usually needs: `use phurax::prelude::*;`
 pub mod prelude {
     pub use crate::Validate;
+    pub use crate::cached;
     #[cfg(feature = "rest-client")]
     pub use crate::rest::{RestClient, RestClients};
     #[cfg(feature = "rest-client")]

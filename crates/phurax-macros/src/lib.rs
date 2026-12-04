@@ -7,6 +7,7 @@ use proc_macro::TokenStream;
 mod rest_client;
 
 mod application;
+mod cached;
 mod consumer;
 mod controller;
 mod entity;
@@ -210,6 +211,16 @@ pub fn timeout(attr: TokenStream, item: TokenStream) -> TokenStream {
 #[proc_macro_attribute]
 pub fn circuit_breaker(attr: TokenStream, item: TokenStream) -> TokenStream {
     fault::expand("circuit_breaker", attr.into(), item.into())
+        .unwrap_or_else(|e| e.to_compile_error())
+        .into()
+}
+
+/// Caches the `Ok` results of an `async fn … -> Result<T>` in memory, keyed
+/// by all parameters: `#[cached(ttl = "5m", max = 10_000)]`. See
+/// `phurax::cache`.
+#[proc_macro_attribute]
+pub fn cached(attr: TokenStream, item: TokenStream) -> TokenStream {
+    cached::expand(attr.into(), item.into())
         .unwrap_or_else(|e| e.to_compile_error())
         .into()
 }

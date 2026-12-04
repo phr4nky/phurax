@@ -97,6 +97,9 @@ All notable changes to this project are documented here. The format follows
 - Fault tolerance: `#[retry]` (exponential backoff with jitter, server errors only),
   `#[timeout]` (per attempt, `503`) and `#[circuit_breaker]` (fails fast with `503`, half-open
   trial) on any `async fn … -> Result<T>`, in a fixed order; `Error::unavailable` (503).
+- `#[cached(ttl, max, name)]`: in-memory caching of `Ok` results keyed by all parameters
+  (tenant-safe, `Principal` refused at compile time), single computation per key, expiry and
+  size bound, `phurax::cache::invalidate`/`invalidate_all`/`stats`, Dev UI page `/q/dev/caches`.
 - HTTP hardening for every application: security headers (CSP, HSTS in prod, nosniff, frame and
   referrer policies, COOP/CORP), `no-store` for authenticated responses, CORS only for listed
   origins (`"*"` with credentials refused), body size limit (413) and request timeout (503) as

@@ -65,6 +65,8 @@ pub(crate) fn router(info: DevInfo) -> Router {
         .route("/q/dev/tools.json", get(json_of(mcp_tools)))
         .route("/q/dev/jobs", get(page(jobs, render_jobs)))
         .route("/q/dev/jobs.json", get(json_of(jobs)))
+        .route("/q/dev/caches", get(page(caches, render_caches)))
+        .route("/q/dev/caches.json", get(json_of(caches)))
         .route(
             "/q/dev/health",
             get(move || {
@@ -86,6 +88,11 @@ pub(crate) fn router(info: DevInfo) -> Router {
 }
 
 // ---------------------------------------------------------------- data
+
+/// `#[cached]` functions used so far, with hit rates.
+fn caches(_info: &DevInfo) -> Json {
+    json!({ "caches": crate::cache::stats() })
+}
 
 /// Scheduled jobs with their live state (runs, failures, next run).
 fn jobs(info: &DevInfo) -> Json {
@@ -283,7 +290,7 @@ fn text(v: &Json) -> String {
 }
 
 fn layout(title: &str, body: &str) -> String {
-    const NAV: [(&str, &str); 9] = [
+    const NAV: [(&str, &str); 10] = [
         ("/q/dev", "Overview"),
         ("/q/dev/config", "Config"),
         ("/q/dev/components", "Components"),
@@ -291,6 +298,7 @@ fn layout(title: &str, body: &str) -> String {
         ("/q/dev/health", "Health"),
         ("/q/dev/messaging", "Messaging"),
         ("/q/dev/jobs", "Jobs"),
+        ("/q/dev/caches", "Caches"),
         ("/q/dev/tools", "MCP Tools"),
         ("/q/dev/security", "Security"),
     ];
@@ -634,6 +642,34 @@ fn render_jobs(d: &Json) -> (String, String) {
     b.push_str("</table>");
     b.push_str(&json_link("/q/dev/jobs.json"));
     ("Jobs".into(), b)
+}
+
+fn render_caches(d: &Json) -> (String, String) {
+    let mut b = String::new();
+    let caches = d["caches"].as_array().cloned().unwrap_or_default();
+    if caches.is_empty() {
+        b.push_str("<p>No cache used yet. <code>#[cached(ttl = \"5m\")]</code> on an <code>async fn … -&gt; Result&lt;T&gt;</code> caches its results; caches appear here after their first call.</p>");
+    } else {
+        b.push_str("<table><tr><th>Cache</th><th>Entries</th><th>Hits</th><th>Misses</th><th>Hit rate</th></tr>");
+        for c in &caches {
+            let hits = c["hits"].as_u64().unwrap_or_default();
+            let misses = c["misses"].as_u64().unwrap_or_default();
+            let rate = if hits + misses == 0 {
+                "–".to_string()
+            } else {
+                format!("{:.0} %", 100.0 * hits as f64 / (hits + misses) as f64)
+            };
+            let _ = write!(
+                b,
+                "<tr><td><code>{}</code></td><td>{}</td><td>{hits}</td><td>{misses}</td><td>{rate}</td></tr>",
+                text(&c["name"]),
+                c["entries"].as_u64().unwrap_or_default(),
+            );
+        }
+        b.push_str("</table>");
+    }
+    b.push_str(&json_link("/q/dev/caches.json"));
+    ("Caches".into(), b)
 }
 
 #[cfg(test)]

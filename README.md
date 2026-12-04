@@ -101,6 +101,7 @@ audit trail, problem-details errors, health checks, metrics and an OpenAPI docum
 | Hibernate Panache               | `#[derive(Entity)]` + `Repository<T>`               |
 | Dev Services                    | Dev Services (Postgres, Redis, Keycloak)            |
 | SmallRye Fault Tolerance        | `#[retry]`, `#[timeout]`, `#[circuit_breaker]`      |
+| Quarkus Cache `@CacheResult`    | `#[cached(ttl = "5m")]`                             |
 | `quarkus dev`                   | `cargo phurax dev`                                  |
 | `quarkus ext add`               | `cargo phurax add`                                  |
 | REST Client `@RegisterRestClient` | `#[rest_client("name")]` + `[rest_clients.<name>]` (SSRF-safe) |
@@ -520,6 +521,24 @@ impl Payments {
   the failed call) appears only in the log.
 - `Error::unavailable("…")` marks a dependency as down from your own code.
 - Options are checked at compile time; the attributes refuse functions that return no `Result`.
+
+### Caching
+
+`#[cached]` keeps the `Ok` results of an `async fn … -> Result<T>` in memory:
+
+```rust
+impl Catalog {
+    #[cached(ttl = "5m", max = 10_000)]
+    pub async fn product(&self, id: Uuid, tenant: Tenant) -> Result<Product> { … }
+}
+```
+
+- Every parameter is part of the key, so a `Tenant` parameter keeps tenants apart. A `Principal`
+  parameter does not compile: pass what the result really depends on.
+- Errors are never cached. Concurrent calls with the same key wait for one computation.
+- Entries expire after `ttl` (default 1 min); at most `max` (default 10 000) are kept.
+- `phurax::cache::invalidate("module::fn")` (or the `name = "…"` you gave) and
+  `phurax::cache::invalidate_all()` empty caches after writes; `/q/dev/caches` shows hit rates.
 
 ## Configuration
 

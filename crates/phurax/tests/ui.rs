@@ -20,6 +20,7 @@ fn ui() {
     t.compile_fail("tests/ui/resource_template_mismatch.rs");
     t.compile_fail("tests/ui/tools_without_ai.rs");
     t.compile_fail("tests/ui/unknown_path_param.rs");
+    t.compile_fail("tests/ui/cached_principal.rs");
     t.compile_fail("tests/ui/roles_without_security.rs");
     t.compile_fail("tests/ui/not_a_component.rs");
     t.compile_fail("tests/ui/scheduled_bad_period.rs");
