@@ -1,4 +1,4 @@
-error: endpoint `list` declares no access rule. Phurax is deny-by-default: add #[permit_all], #[authenticated] or #[roles_allowed("role")] to the method (or after #[controller] on the impl block)
+error: endpoint `list` declares no access rule. Phurax is deny-by-default: add #[permit_all], #[authenticated], #[roles_allowed("role")] or #[permissions_allowed("resource:action")] to the method (or after #[controller] on the impl block)
  --> tests/ui/missing_access_rule.rs:9:14
   |
 9 |     async fn list(&self) -> Result<Vec<String>> {

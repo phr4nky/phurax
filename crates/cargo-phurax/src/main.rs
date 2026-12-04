@@ -453,9 +453,9 @@ fn routes(json: bool) -> Result<()> {
                 public += 1;
                 "PUBLIC".to_string()
             }
-            Some("roles") => format!(
-                "roles: {}",
-                r["access"]["roles"]
+            Some(kind @ ("roles" | "permissions")) => format!(
+                "{kind}: {}",
+                r["access"]["values"]
                     .as_array()
                     .map(|a| a
                         .iter()

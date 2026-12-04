@@ -19,13 +19,19 @@ use syn::{
 use crate::util::{first_generic, is_unit, last_ident, private, take_attrs};
 
 const VERBS: [&str; 5] = ["get", "post", "put", "patch", "delete"];
-const ACCESS: [&str; 3] = ["permit_all", "authenticated", "roles_allowed"];
+const ACCESS: [&str; 4] = [
+    "permit_all",
+    "authenticated",
+    "roles_allowed",
+    "permissions_allowed",
+];
 
 #[derive(Clone)]
 enum AccessRule {
     Public,
     Authenticated,
     Roles(Vec<LitStr>),
+    Permissions(Vec<LitStr>),
 }
 
 impl AccessRule {
@@ -48,13 +54,34 @@ impl AccessRule {
                     ));
                 }
                 AccessRule::Roles(roles.into_iter().collect())
+            } else if a.path().is_ident("permissions_allowed") {
+                let perms: Punctuated<LitStr, Token![,]> = match &a.meta {
+                    Meta::List(l) => l.parse_args_with(Punctuated::parse_terminated)?,
+                    _ => Punctuated::new(),
+                };
+                if perms.is_empty() {
+                    return Err(syn::Error::new(
+                        a.span(),
+                        "#[permissions_allowed] needs at least one permission: #[permissions_allowed(\"documents:read\")]",
+                    ));
+                }
+                for perm in &perms {
+                    let v = perm.value();
+                    if v.is_empty() || v.contains('*') || v.chars().any(char::is_whitespace) {
+                        return Err(syn::Error::new(
+                            perm.span(),
+                            "a required permission is a concrete name like \"documents:read\" (no spaces, no `*`; wildcards belong in the granted permissions)",
+                        ));
+                    }
+                }
+                AccessRule::Permissions(perms.into_iter().collect())
             } else {
                 continue;
             };
             if found.is_some() {
                 return Err(syn::Error::new(
                     a.span(),
-                    "only one of #[permit_all], #[authenticated] or #[roles_allowed] per endpoint",
+                    "only one of #[permit_all], #[authenticated], #[roles_allowed] or #[permissions_allowed] per endpoint",
                 ));
             }
             found = Some((rule, a.span()));
@@ -67,6 +94,9 @@ impl AccessRule {
             AccessRule::Public => quote!(::phurax::core::Access::Public),
             AccessRule::Authenticated => quote!(::phurax::core::Access::Authenticated),
             AccessRule::Roles(r) => quote!(::phurax::core::Access::Roles(&[#(#r),*])),
+            AccessRule::Permissions(p) => {
+                quote!(::phurax::core::Access::Permissions(&[#(#p),*]))
+            }
         }
     }
 }
@@ -246,7 +276,7 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
                         method.sig.ident.span(),
                         format!(
                             "endpoint `{}` declares no access rule. Phurax is deny-by-default: add \
-                             #[permit_all], #[authenticated] or #[roles_allowed(\"role\")] to the method \
+                             #[permit_all], #[authenticated], #[roles_allowed(\"role\")] or #[permissions_allowed(\"resource:action\")] to the method \
                              (or after #[controller] on the impl block)",
                             method.sig.ident
                         ),
