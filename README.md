@@ -775,6 +775,26 @@ kubectl apply -f kubernetes.yaml
 - Service, NetworkPolicy (only the HTTP port is reachable) and, with more than one replica, a
   PodDisruptionBudget. Resource requests and limits are set (100m/1 CPU, 128Mi/512Mi).
 
+For production traffic, add an Ingress and an autoscaler, and map single secrets:
+
+```sh
+cargo phurax kube --image ghcr.io/acme/orders:1.4.0 --namespace shop \
+  --host orders.example.com --ingress-class nginx --cert-manager-issuer letsencrypt \
+  --ingress-namespace ingress-nginx \
+  --replicas 2 --max-replicas 10 --cpu-target 70 \
+  --secret-env PHURAX_DB__URL=orders-db/url
+```
+
+- `--host` adds an Ingress that serves the host over TLS only, using the Secret `--tls-secret`
+  (default `<name>-tls`). `--cert-manager-issuer` lets cert-manager issue it. With
+  `--ingress-namespace` the NetworkPolicy admits only the ingress controller's namespace.
+- `--max-replicas` adds a HorizontalPodAutoscaler between `--replicas` and that bound at
+  `--cpu-target` percent CPU, with a five-minute scale-down window. The Deployment then leaves
+  the replica count to it, so `kubectl apply` does not reset it.
+- `--secret-env NAME=secret/key` (repeatable) maps one key of a Secret to one variable. The
+  manifest only holds references, never values; a value passed by mistake is refused without
+  being echoed.
+
 ## Repository layout
 
 | Crate                 | Purpose                                                  |

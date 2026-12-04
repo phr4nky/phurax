@@ -5,6 +5,11 @@
 //! PodDisruptionBudget. The pod runs as the distroless `nonroot` user with a
 //! read-only root filesystem, no privilege escalation, all capabilities
 //! dropped and the runtime's seccomp profile; probes use `/q/health/*`.
+//!
+//! Optional: an Ingress with TLS only (`--host`), a HorizontalPodAutoscaler
+//! (`--max-replicas`) and single environment variables from Secrets
+//! (`--secret-env NAME=secret/key`). Secret values never appear in the
+//! manifests, only references.
 
 use std::fmt::Write as _;
 use std::fs;
@@ -28,6 +33,22 @@ pub struct KubeOptions {
     pub cpu: (String, String),
     /// Memory request / limit.
     pub memory: (String, String),
+    /// Ingress host: an Ingress with TLS is generated.
+    pub host: Option<String>,
+    /// TLS Secret of the Ingress (default `<name>-tls`).
+    pub tls_secret: Option<String>,
+    /// `ingressClassName`.
+    pub ingress_class: Option<String>,
+    /// cert-manager ClusterIssuer that issues the TLS certificate.
+    pub cert_manager_issuer: Option<String>,
+    /// Namespace of the ingress controller: only it may reach the pods.
+    pub ingress_namespace: Option<String>,
+    /// Upper bound of a HorizontalPodAutoscaler (`replicas` is the lower).
+    pub max_replicas: Option<u32>,
+    /// Average CPU utilisation the autoscaler aims at, in percent.
+    pub cpu_target: u32,
+    /// `NAME=secret/key`: environment variable from one key of a Secret.
+    pub secret_env: Vec<String>,
 }
 
 impl Default for KubeOptions {
@@ -39,6 +60,14 @@ impl Default for KubeOptions {
             env_from_secret: None,
             cpu: ("100m".into(), "1".into()),
             memory: ("128Mi".into(), "512Mi".into()),
+            host: None,
+            tls_secret: None,
+            ingress_class: None,
+            cert_manager_issuer: None,
+            ingress_namespace: None,
+            max_replicas: None,
+            cpu_target: 70,
+            secret_env: Vec::new(),
         }
     }
 }
@@ -60,6 +89,73 @@ fn k8s_name(name: &str) -> Result<String> {
         bail!("`{name}` cannot be a Kubernetes name (lowercase letters, digits, `-`, at most 63)");
     }
     Ok(n)
+}
+
+/// A DNS name for an Ingress host (no wildcard, no port, no scheme).
+fn host_name(host: &str) -> Result<String> {
+    let h = host.to_ascii_lowercase();
+    let ok = !h.is_empty()
+        && h.len() <= 253
+        && h.split('.').all(|l| {
+            !l.is_empty()
+                && l.len() <= 63
+                && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+                && !l.starts_with('-')
+                && !l.ends_with('-')
+        })
+        && h.contains('.');
+    if !ok {
+        bail!(
+            "`{host}` is not a host name for an Ingress (e.g. shop.example.com, no scheme, port or wildcard)"
+        );
+    }
+    Ok(h)
+}
+
+/// An environment variable name for `--secret-env`.
+fn env_name(name: &str) -> Result<()> {
+    let ok = !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+        && !name.starts_with(|c: char| c.is_ascii_digit());
+    if !ok {
+        bail!("`{name}` is not an environment variable name (A-Z, 0-9, _)");
+    }
+    if matches!(name, "PHURAX_PROFILE" | "PHURAX_SERVER__PORT") {
+        bail!("`{name}` is set by the manifest itself");
+    }
+    Ok(())
+}
+
+/// `NAME=secret/key` → (name, secret, key).
+fn secret_env(spec: &str) -> Result<(String, String, String)> {
+    let parsed = spec.split_once('=').and_then(|(name, r)| {
+        let (secret, key) = r.split_once('/')?;
+        Some((name, secret, key))
+    });
+    // The right-hand side is never echoed: it may be a secret value given by
+    // mistake.
+    let Some((name, secret, key)) = parsed else {
+        let name = spec.split_once('=').map_or("", |(n, _)| n);
+        bail!(
+            "--secret-env {name}=…: expected NAME=secret/key (a reference such as \
+             PHURAX_DB__URL=db-credentials/url, never the value itself)"
+        );
+    };
+    env_name(name)?;
+    let key_ok = !key.is_empty()
+        && key.len() <= 253
+        && key
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c));
+    if !key_ok {
+        bail!(
+            "--secret-env {name}=…: the key is not a Secret key (letters, digits, -, _, .); \
+             give a reference such as PHURAX_DB__URL=db-credentials/url, never the value itself"
+        );
+    }
+    Ok((name.to_string(), k8s_name(secret)?, key.to_string()))
 }
 
 /// YAML scalar: quoted unless it is plainly safe.
@@ -119,6 +215,33 @@ pub fn project(dir: &Path) -> Result<(String, String, u16)> {
 /// Renders all manifests as one multi-document YAML.
 pub fn render(name: &str, version: &str, port: u16, o: &KubeOptions) -> Result<String> {
     let app = k8s_name(name)?;
+    if let Some(max) = o.max_replicas
+        && max < o.replicas
+    {
+        bail!(
+            "--max-replicas ({max}) is below --replicas ({})",
+            o.replicas
+        );
+    }
+    if !(1..=100).contains(&o.cpu_target) {
+        bail!("--cpu-target must be a percentage between 1 and 100");
+    }
+    let host = o.host.as_deref().map(host_name).transpose()?;
+    if host.is_none()
+        && (o.tls_secret.is_some()
+            || o.ingress_class.is_some()
+            || o.cert_manager_issuer.is_some()
+            || o.ingress_namespace.is_some())
+    {
+        bail!(
+            "--tls-secret, --ingress-class, --cert-manager-issuer and --ingress-namespace need --host"
+        );
+    }
+    let secret_envs = o
+        .secret_env
+        .iter()
+        .map(|s| secret_env(s))
+        .collect::<Result<Vec<_>>>()?;
     let image = o
         .image
         .clone()
@@ -166,8 +289,7 @@ metadata:
   name: {app}{ns}
   labels:
     {labels}
-spec:
-  replicas: {replicas}
+spec:{replicas}
   revisionHistoryLimit: 3
   selector:
     matchLabels:
@@ -202,10 +324,23 @@ spec:
             - name: PHURAX_SERVER__PORT
               value: "{port}"
 "#,
-        replicas = o.replicas,
+        // With an autoscaler the replica count is its business: a fixed
+        // value would be reset on every `kubectl apply`.
+        replicas = if o.max_replicas.is_some() {
+            String::new()
+        } else {
+            format!("\n  replicas: {}", o.replicas)
+        },
         version = q(version),
         image = q(&image),
     );
+    for (name, secret, key) in &secret_envs {
+        let _ = write!(
+            y,
+            "            - name: {name}\n              valueFrom:\n                secretKeyRef:\n                  name: {secret}\n                  key: {}\n",
+            q(key)
+        );
+    }
     if let Some(secret) = &o.env_from_secret {
         let _ = write!(
             y,
@@ -266,12 +401,97 @@ spec:
   ingress:
     - ports:
         - port: http
-"#,
+{from}"#,
+        from = match &o.ingress_namespace {
+            // Only the ingress controller's namespace reaches the pods.
+            Some(ns) => format!(
+                "      from:\n        - namespaceSelector:\n            matchLabels:\n              kubernetes.io/metadata.name: {}\n",
+                k8s_name(ns)?
+            ),
+            None => String::new(),
+        },
         cpu_req = q(&o.cpu.0),
         cpu_lim = q(&o.cpu.1),
         mem_req = q(&o.memory.0),
         mem_lim = q(&o.memory.1),
     );
+    if let Some(host) = &host {
+        let tls_secret = match &o.tls_secret {
+            Some(s) => k8s_name(s)?,
+            None => format!("{app}-tls"),
+        };
+        let mut annotations = String::new();
+        if let Some(issuer) = &o.cert_manager_issuer {
+            let _ = write!(
+                annotations,
+                "\n  annotations:\n    cert-manager.io/cluster-issuer: {}",
+                k8s_name(issuer)?
+            );
+        }
+        let class = match &o.ingress_class {
+            Some(c) => format!("\n  ingressClassName: {}", k8s_name(c)?),
+            None => String::new(),
+        };
+        let _ = write!(
+            y,
+            r#"---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: {app}{ns}
+  labels:
+    {labels}{annotations}
+spec:{class}
+  tls:
+    - hosts:
+        - {host}
+      secretName: {tls_secret}
+  rules:
+    - host: {host}
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: {app}
+                port:
+                  name: http
+"#
+        );
+    }
+    if let Some(max) = o.max_replicas {
+        let _ = write!(
+            y,
+            r#"---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: {app}{ns}
+  labels:
+    {labels}
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: {app}
+  minReplicas: {min}
+  maxReplicas: {max}
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: {target}
+  behavior:
+    scaleDown:
+      stabilizationWindowSeconds: 300
+"#,
+            min = o.replicas,
+            target = o.cpu_target,
+        );
+    }
     if o.replicas > 1 {
         let _ = write!(
             y,
@@ -331,6 +551,9 @@ mod tests {
             assert!(y.contains(needle), "missing `{needle}`:\n{y}");
         }
         assert_eq!(y.matches("\n---\n").count(), 4);
+        assert!(y.contains("  replicas: 2"));
+        assert!(!y.contains("kind: Ingress"));
+        assert!(!y.contains("HorizontalPodAutoscaler"));
         let single = render(
             "a",
             "1",
@@ -342,6 +565,112 @@ mod tests {
         )
         .unwrap();
         assert!(!single.contains("PodDisruptionBudget"));
+    }
+
+    #[test]
+    fn ingress_autoscaler_and_secret_env() {
+        let y = render(
+            "shop",
+            "1.0.0",
+            8080,
+            &KubeOptions {
+                host: Some("Shop.Example.com".into()),
+                ingress_class: Some("nginx".into()),
+                cert_manager_issuer: Some("letsencrypt".into()),
+                ingress_namespace: Some("ingress-nginx".into()),
+                max_replicas: Some(10),
+                secret_env: vec![
+                    "PHURAX_DB__URL=db-credentials/url".into(),
+                    "PHURAX_AUTH__OIDC__AUDIENCE=oidc/audience".into(),
+                ],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        for needle in [
+            "kind: Ingress",
+            "ingressClassName: nginx",
+            "cert-manager.io/cluster-issuer: letsencrypt",
+            "        - shop.example.com",
+            "secretName: shop-tls",
+            "    - host: shop.example.com",
+            "kubernetes.io/metadata.name: ingress-nginx",
+            "kind: HorizontalPodAutoscaler",
+            "minReplicas: 2",
+            "maxReplicas: 10",
+            "averageUtilization: 70",
+            "- name: PHURAX_DB__URL\n              valueFrom:\n                secretKeyRef:\n                  name: db-credentials\n                  key: url",
+            "name: oidc",
+        ] {
+            assert!(y.contains(needle), "missing `{needle}`:\n{y}");
+        }
+        // The autoscaler owns the replica count.
+        assert!(!y.contains("  replicas: 2"), "{y}");
+        assert_eq!(y.matches("\n---\n").count(), 6);
+
+        let bad = |o: KubeOptions| render("shop", "1", 8080, &o).unwrap_err().to_string();
+        for (o, msg) in [
+            (
+                KubeOptions {
+                    host: Some("https://shop.example.com".into()),
+                    ..Default::default()
+                },
+                "host name",
+            ),
+            (
+                KubeOptions {
+                    host: Some("*.example.com".into()),
+                    ..Default::default()
+                },
+                "host name",
+            ),
+            (
+                KubeOptions {
+                    tls_secret: Some("x".into()),
+                    ..Default::default()
+                },
+                "need --host",
+            ),
+            (
+                KubeOptions {
+                    max_replicas: Some(1),
+                    ..Default::default()
+                },
+                "below --replicas",
+            ),
+            (
+                KubeOptions {
+                    cpu_target: 0,
+                    ..Default::default()
+                },
+                "cpu-target",
+            ),
+            (
+                KubeOptions {
+                    secret_env: vec!["db-url=x/y".into()],
+                    ..Default::default()
+                },
+                "environment variable",
+            ),
+            (
+                KubeOptions {
+                    secret_env: vec!["PHURAX_DB__URL=postgres://u:p@h/db".into()],
+                    ..Default::default()
+                },
+                "",
+            ),
+            (
+                KubeOptions {
+                    secret_env: vec!["PHURAX_PROFILE=x/y".into()],
+                    ..Default::default()
+                },
+                "set by the manifest",
+            ),
+        ] {
+            let e = bad(o);
+            assert!(e.contains(msg), "{e}");
+            assert!(!e.contains("u:p@h"), "secret value echoed: {e}");
+        }
     }
 
     #[test]

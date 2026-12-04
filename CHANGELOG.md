@@ -43,6 +43,11 @@ All notable changes to this project are documented here. The format follows
 ### Added
 - `cargo phurax kube`: hardened Kubernetes manifests (Deployment with probes and a restricted
   pod security context, Service, ServiceAccount without token, NetworkPolicy, PodDisruptionBudget).
+- `cargo phurax kube`: `--host` adds an Ingress with TLS only (`--tls-secret`, `--ingress-class`,
+  `--cert-manager-issuer`; `--ingress-namespace` limits the NetworkPolicy to the ingress
+  controller), `--max-replicas`/`--cpu-target` a HorizontalPodAutoscaler (the Deployment then
+  leaves the replica count to it), `--secret-env NAME=secret/key` single variables from Secret
+  keys (references only).
 - Messaging transport security: Kafka with TLS/SASL (librdkafka built with OpenSSL), NATS with
   TLS/mTLS, token or user/password. Prod refuses unencrypted broker connections unless
   `messaging.allow_plaintext = true`; disabling certificate/hostname verification and SASL/PLAIN
