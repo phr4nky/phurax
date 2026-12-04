@@ -19,4 +19,5 @@ fn ui() {
     t.compile_fail("tests/ui/roles_without_security.rs");
     t.compile_fail("tests/ui/not_a_component.rs");
     t.compile_fail("tests/ui/two_access_rules.rs");
+    t.compile_fail("tests/ui/mut_self_endpoint.rs");
 }

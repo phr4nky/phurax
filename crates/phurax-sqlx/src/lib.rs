@@ -545,9 +545,10 @@ impl<E: Entity> Find<E> {
     /// Binds the next `$n` parameter.
     pub fn bind<'t, T: Encode<'t, Postgres> + Type<Postgres>>(mut self, value: T) -> Self {
         if self.error.is_none()
-            && let Err(e) = self.binder.bind(value) {
-                self.error = Some(e);
-            }
+            && let Err(e) = self.binder.bind(value)
+        {
+            self.error = Some(e);
+        }
         self
     }
 

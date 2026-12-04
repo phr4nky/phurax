@@ -334,7 +334,9 @@ fn expand_route(r: &Route, type_name: &str) -> syn::Result<(TokenStream, TokenSt
     for (i, arg) in m.sig.inputs.iter().enumerate() {
         match arg {
             FnArg::Receiver(rcv) => {
-                if rcv.reference.is_none() || rcv.mutability.is_some() {
+                // Only `&self`: not `self`, `mut self`, `&mut self` or `self: Type`.
+                let shared_ref = matches!(rcv.kind, syn::ReceiverKind::Reference(_, _, None));
+                if !shared_ref || rcv.mutability.is_some() {
                     return Err(syn::Error::new(rcv.span(), "endpoint methods take `&self`"));
                 }
                 has_self = true;
