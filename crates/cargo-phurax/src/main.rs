@@ -465,6 +465,7 @@ fn routes(json: bool) -> Result<()> {
     }
     let all: serde_json::Value = serde_json::from_str(&text)?;
     // Older applications print only the route array.
+    let jobs = all["jobs"].as_array().cloned().unwrap_or_default();
     let (routes, tools, consumers) = match &all {
         serde_json::Value::Array(a) => (a.clone(), Vec::new(), Vec::new()),
         other => {
@@ -544,6 +545,17 @@ fn routes(json: bool) -> Result<()> {
                     .map(|g| format!("group {g}"))
                     .unwrap_or_else(|| "default group".into()),
                 c["handler"].as_str().unwrap_or("")
+            );
+        }
+    }
+    if !jobs.is_empty() {
+        println!("\nScheduled jobs");
+        for j in &jobs {
+            println!(
+                "JOB     {:<40} {:<24} {}",
+                j["name"].as_str().unwrap_or(""),
+                j["schedule"].as_str().unwrap_or(""),
+                j["handler"].as_str().unwrap_or("")
             );
         }
     }

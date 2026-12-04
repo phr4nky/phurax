@@ -26,4 +26,5 @@ fn ui() {
     t.compile_fail("tests/ui/wildcard_permission_required.rs");
     t.compile_fail("tests/ui/consumer_without_broker.rs");
     t.compile_fail("tests/ui/consumer_wildcard_topic.rs");
+    t.compile_fail("tests/ui/scheduled_bad_period.rs");
 }

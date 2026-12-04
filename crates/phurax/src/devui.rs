@@ -63,6 +63,8 @@ pub(crate) fn router(info: DevInfo) -> Router {
         .route("/q/dev/messaging.json", get(json_of(messaging)))
         .route("/q/dev/tools", get(page(mcp_tools, render_tools)))
         .route("/q/dev/tools.json", get(json_of(mcp_tools)))
+        .route("/q/dev/jobs", get(page(jobs, render_jobs)))
+        .route("/q/dev/jobs.json", get(json_of(jobs)))
         .route(
             "/q/dev/health",
             get(move || {
@@ -85,6 +87,26 @@ pub(crate) fn router(info: DevInfo) -> Router {
 
 // ---------------------------------------------------------------- data
 
+/// Scheduled jobs with their live state (runs, failures, next run).
+fn jobs(info: &DevInfo) -> Json {
+    let config = info.container.config();
+    let live = info
+        .container
+        .try_get::<phurax_scheduler::Scheduler>()
+        .map(|s| s.jobs());
+    json!({
+        "enabled": config.get_or("scheduler.enabled", true).unwrap_or(true),
+        "now": std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or_default(),
+        "jobs": match live {
+            Some(jobs) => serde_json::to_value(jobs).unwrap_or_default(),
+            None => Json::Array(crate::introspect::jobs()),
+        },
+    })
+}
+
 fn overview(info: &DevInfo) -> Json {
     let config = info.container.config();
     let routes = phurax_web::routes();
@@ -99,6 +121,7 @@ fn overview(info: &DevInfo) -> Json {
         "components": info.container.component_names().len(),
         "mcp_tools": crate::introspect::tools().len(),
         "consumers": crate::introspect::consumers(None).len(),
+        "jobs": crate::introspect::jobs().len(),
         "phurax_version": env!("CARGO_PKG_VERSION"),
         "pages": {
             "config": "/q/dev/config.json",
@@ -107,6 +130,7 @@ fn overview(info: &DevInfo) -> Json {
             "health": "/q/dev/health.json",
             "messaging": "/q/dev/messaging.json",
             "tools": "/q/dev/tools.json",
+            "jobs": "/q/dev/jobs.json",
             "security": "/q/dev/security.json",
         },
     })
@@ -255,13 +279,14 @@ fn text(v: &Json) -> String {
 }
 
 fn layout(title: &str, body: &str) -> String {
-    const NAV: [(&str, &str); 8] = [
+    const NAV: [(&str, &str); 9] = [
         ("/q/dev", "Overview"),
         ("/q/dev/config", "Config"),
         ("/q/dev/components", "Components"),
         ("/q/dev/devservices", "Dev Services"),
         ("/q/dev/health", "Health"),
         ("/q/dev/messaging", "Messaging"),
+        ("/q/dev/jobs", "Jobs"),
         ("/q/dev/tools", "MCP Tools"),
         ("/q/dev/security", "Security"),
     ];
@@ -316,6 +341,10 @@ fn render_overview(d: &Json) -> (String, String) {
                 "<a href=\"/q/dev/tools\">{} MCP tools</a>, <a href=\"/q/dev/messaging\">{} consumers</a>",
                 d["mcp_tools"], d["consumers"]
             ),
+        ),
+        (
+            "Scheduled jobs",
+            format!("<a href=\"/q/dev/jobs\">{}</a>", d["jobs"]),
         ),
         ("Phurax", text(&d["phurax_version"])),
     ];
@@ -502,6 +531,53 @@ fn render_health(d: &Json) -> (String, String) {
     b.push_str("</table>");
     b.push_str(&json_link("/q/dev/health.json"));
     ("Health".into(), b)
+}
+
+fn render_jobs(d: &Json) -> (String, String) {
+    let mut b = String::new();
+    let jobs = d["jobs"].as_array().cloned().unwrap_or_default();
+    if jobs.is_empty() {
+        b.push_str("<p>No scheduled jobs. Add <code>#[scheduled]</code> to an impl block with <code>#[every(\"5m\")]</code> or <code>#[cron(\"0 3 * * *\")]</code> methods.</p>");
+        b.push_str(&json_link("/q/dev/jobs.json"));
+        return ("Jobs".into(), b);
+    }
+    if d["enabled"] != true {
+        b.push_str("<p class=down>The scheduler is disabled (<code>scheduler.enabled = false</code>): jobs only run when triggered.</p>");
+    }
+    let now = d["now"].as_u64().unwrap_or_default();
+    let ago = |v: &Json| match v.as_u64() {
+        Some(t) if t <= now => format!("{} s ago", now - t),
+        Some(t) => format!("in {} s", t - now),
+        None => "–".into(),
+    };
+    b.push_str("<table><tr><th>Job</th><th>Schedule</th><th>Runs</th><th>Failures</th><th>Last run</th><th>Outcome</th><th>Next run</th><th>Handler</th></tr>");
+    for j in &jobs {
+        let outcome = match j["last_outcome"].as_str() {
+            Some("ok") => "<span class=up>ok</span>".to_string(),
+            Some(o) => format!("<span class=down>{}</span>", escape(o)),
+            None if j["running"] == true => "running".into(),
+            None => "–".into(),
+        };
+        let schedule = if j["enabled"] == false {
+            format!("{} <span class=muted>(off)</span>", text(&j["schedule"]))
+        } else {
+            text(&j["schedule"])
+        };
+        let _ = write!(
+            b,
+            "<tr><td><code>{}</code><div class=muted>{}</div></td><td>{schedule}</td><td>{}</td><td>{}</td><td>{}</td><td>{outcome}</td><td>{}</td><td><code>{}</code></td></tr>",
+            text(&j["name"]),
+            text(&j["description"]),
+            j["runs"].as_u64().unwrap_or_default(),
+            j["failures"].as_u64().unwrap_or_default(),
+            ago(&j["last_run"]),
+            ago(&j["next_run"]),
+            text(&j["handler"]),
+        );
+    }
+    b.push_str("</table>");
+    b.push_str(&json_link("/q/dev/jobs.json"));
+    ("Jobs".into(), b)
 }
 
 #[cfg(test)]

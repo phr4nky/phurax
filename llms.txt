@@ -16,6 +16,7 @@ Key facts for code generation:
 - Errors: `Error::bad_request|unauthorized|forbidden|not_found|conflict(msg)`, `Error::internal(e)`; `?` works for sqlx/redis errors.
 - Persistence (feature `postgres`): `#[derive(Entity)] #[entity(table = "t")]` struct with `id` (or `#[id]`) field; inject `Repository<T>`: `get`, `find_by_id`, `list_all`, `page`, `count`, `persist`, `update`, `delete_by_id`, `find("col = $1").bind(v).all()/one()/optional()`. SQL files in `migrations/`.
 - Multi-tenancy: `#[tenant] tenant: String` field in the entity; handler parameter `tenant: Tenant`; `repo.tenant(&tenant).list_all()` etc. (unscoped calls do not compile).
+- Scheduled jobs: `#[scheduled] impl S { #[every("5m")] async fn a(&self) -> Result<()>; #[cron("0 3 * * *")] async fn b(&self) -> Result<()> }` (UTC); `[scheduler.jobs.<name>] enabled|every|cron`; in tests `scheduler.enabled = false` + inject `Scheduler` and `trigger("name").await`.
 - Tests: `#[phurax::test]`, `phurax::testing::TestApp::start().await`, `app.url("/path")`; `TestIdentity` + header `x-phurax-test-user: alice@acme; admin` (`@acme` = tenant).
 - CLI: `cargo phurax new|add|list|dev|routes --json|sbom|audit`.
 - Built-in endpoints: `/q/health/live`, `/q/health/ready`, `/q/metrics`, `/q/openapi`, `/q/swagger-ui`, `/q/dev` Dev UI (dev only: config with secrets masked, components, Dev Services, health, security; append `.json`, index at `/q/dev/index.json`; also `/q/dev/messaging.json`, `/q/dev/tools.json`).

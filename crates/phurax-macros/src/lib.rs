@@ -7,6 +7,7 @@ mod application;
 mod consumer;
 mod controller;
 mod entity;
+mod scheduled;
 mod service;
 mod tools;
 mod util;
@@ -51,6 +52,16 @@ pub fn config(attr: TokenStream, item: TokenStream) -> TokenStream {
 #[proc_macro_attribute]
 pub fn controller(attr: TokenStream, item: TokenStream) -> TokenStream {
     controller::expand(attr.into(), item.into())
+        .unwrap_or_else(|e| e.to_compile_error())
+        .into()
+}
+
+/// Marks an impl block whose `#[every("30s")]` / `#[cron("0 3 * * *")]`
+/// methods run on a schedule. Methods: `async fn job(&self) -> Result<()>`.
+/// Options: `#[every("1h", delay = "10s", name = "…")]`, `#[cron("…", name = "…")]`.
+#[proc_macro_attribute]
+pub fn scheduled(attr: TokenStream, item: TokenStream) -> TokenStream {
+    scheduled::expand(attr.into(), item.into())
         .unwrap_or_else(|e| e.to_compile_error())
         .into()
 }

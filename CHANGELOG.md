@@ -76,5 +76,9 @@ All notable changes to this project are documented here. The format follows
 - Extensions: observability (logs, health, Prometheus metrics), PostgreSQL (`Repository<T>`,
   migrations), Redis, OIDC/JWT, OpenAPI 3.1 + Swagger UI, Dev Services (Postgres, Redis, Keycloak).
 - Security Dev UI at `/q/dev/security`, audit events on `phurax::audit`.
+- Scheduler (built in): `#[scheduled]` impl blocks with `#[every("30s")]` and `#[cron("0 3 * * *")]`
+  methods (UTC, 5 or 6 fields), no overlapping runs, failures and panics logged and counted,
+  per-job switches and schedule overrides under `[scheduler.jobs.<name>]`, injectable `Scheduler`
+  with job status and `trigger`, Dev UI page `/q/dev/jobs`, jobs in `cargo phurax routes`.
 - CLI `cargo phurax`: `new`, `add`, `list`, `dev`, `routes`, `sbom`, `audit`.
 - Examples `hello` and `users`.

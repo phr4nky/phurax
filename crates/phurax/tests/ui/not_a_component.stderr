@@ -13,11 +13,16 @@ help: the trait `phurax::phurax_core::Component` is not implemented for `Mailer`
   | ^^^^^^^^^^^^^
   = note: annotate the type with #[service] or #[config("prefix")]
   = note: types like `Db` or `Redis` are provided by extensions: enable the matching feature of `phurax` (e.g. `postgres`, `redis`)
-help: the trait `phurax::phurax_core::Component` is implemented for `Signup`
+help: the following other types implement trait `phurax::phurax_core::Component`
  --> tests/ui/not_a_component.rs:5:1
   |
 5 | #[service]
-  | ^^^^^^^^^^
+  | ^^^^^^^^^^ `Signup`
+  |
+ ::: $WORKSPACE/crates/phurax-scheduler/src/lib.rs
+  |
+  | impl Component for Scheduler {
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `Scheduler`
 note: required by a bound in `Container::get`
  --> $WORKSPACE/crates/phurax-core/src/container.rs
   |
