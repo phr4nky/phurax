@@ -1,0 +1,8 @@
+error: invalid pattern: regex parse error:
+           ^[a-z+$
+            ^
+       error: unclosed character class
+ --> tests/ui/validate_bad_pattern.rs:5:26
+  |
+5 |     #[validate(pattern = "^[a-z+$")]
+  |                          ^^^^^^^^^

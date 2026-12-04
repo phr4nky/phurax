@@ -10,6 +10,7 @@ mod entity;
 mod service;
 mod tools;
 mod util;
+mod validate;
 
 /// Turns `async fn main()` into a Phurax application entry point with a
 /// multi-threaded Tokio runtime.
@@ -117,6 +118,17 @@ marker_attribute!(
 /// it a ready-made `Repository<T>` with CRUD operations. Mark the primary key
 /// with `#[id]` (default: the field `id`) and, for multi-tenant data, the
 /// tenant column with `#[tenant]`.
+/// Validation rules for request data: `#[validate(length(min = 1, max = 100))]`,
+/// `range(min, max)`, `email`, `url`, `pattern = "regex"`, `not_blank`,
+/// `required` (Option), `nested`, `custom = "path::to::fn"`. `Json<T>` and
+/// `Query<T>` endpoint parameters are validated before the handler runs.
+#[proc_macro_derive(Validate, attributes(validate))]
+pub fn derive_validate(item: TokenStream) -> TokenStream {
+    validate::expand(item.into())
+        .unwrap_or_else(|e| e.to_compile_error())
+        .into()
+}
+
 #[proc_macro_derive(Entity, attributes(entity, id, tenant))]
 pub fn derive_entity(item: TokenStream) -> TokenStream {
     entity::expand(item.into())

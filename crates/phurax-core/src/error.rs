@@ -33,6 +33,9 @@ pub enum Error {
     /// 409 – the request conflicts with the current state.
     #[error("{0}")]
     Conflict(String),
+    /// 422 – fields of the request failed validation (`#[derive(Validate)]`).
+    #[error("the request is invalid: {}", crate::validate::summary(.0))]
+    Validation(Vec<crate::validate::FieldError>),
     /// A configuration property is missing or invalid (startup error).
     #[error("configuration error: {0}")]
     Config(String),
@@ -82,6 +85,7 @@ impl Error {
             Self::Forbidden(_) => StatusCode::FORBIDDEN,
             Self::NotFound(_) => StatusCode::NOT_FOUND,
             Self::Conflict(_) => StatusCode::CONFLICT,
+            Self::Validation(_) => StatusCode::UNPROCESSABLE_ENTITY,
             Self::Config(_) | Self::Injection(_) | Self::Internal(_) => {
                 StatusCode::INTERNAL_SERVER_ERROR
             }
@@ -100,6 +104,9 @@ pub struct Problem {
     pub detail: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error_id: Option<String>,
+    /// Field errors of a failed validation.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub errors: Vec<crate::validate::FieldError>,
 }
 
 impl Problem {
@@ -111,6 +118,7 @@ impl Problem {
             status: status.as_u16(),
             detail,
             error_id: None,
+            errors: Vec::new(),
         }
     }
 }
@@ -147,6 +155,10 @@ impl IntoResponse for Error {
             tracing::error!(error_id = %id, error = ?self, "request failed");
             let mut p = Problem::new(status, None);
             p.error_id = Some(id);
+            p
+        } else if let Self::Validation(errors) = self {
+            let mut p = Problem::new(status, Some("the request is invalid".into()));
+            p.errors = errors;
             p
         } else {
             Problem::new(status, Some(self.to_string()))

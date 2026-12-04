@@ -70,6 +70,11 @@ All notable changes to this project are documented here. The format follows
   compile-time topic validation, health checks and NATS/Kafka Dev Services. Kafka uses consumer
   groups with commits after handling and an idempotent producer.
 - `Extension::on_start` hook, `DevService::host_port`, `TestApp::container`.
+- Validation: `#[derive(Validate)]` with `length`, `range`, `email`, `url`, `pattern`, `not_blank`,
+  `required`, `nested`, `custom`; `Json<T>`/`Query<T>` endpoint parameters are validated
+  automatically, failures are `422` problem responses with field paths and messages that never echo
+  values; the rules appear in the OpenAPI schema. JSON body errors are problem responses without
+  the submitted values (`400` malformed, `415` wrong content type, `422` wrong content).
 - Core: typed configuration (`phurax.toml`, profiles, `PHURAX_*` overrides), dependency injection
   with startup cycle detection, problem-details errors, extension API.
 - AI security (feature `ai`): MCP server (Streamable HTTP) for `#[tools]` / `#[tool]` methods
