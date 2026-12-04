@@ -28,6 +28,7 @@
 
 mod app;
 mod devui;
+pub mod fault;
 mod introspect;
 #[cfg(feature = "testing")]
 pub mod testing;
@@ -67,6 +68,8 @@ pub use phurax_redis::{Redis, redis};
 #[cfg(feature = "oidc")]
 pub use phurax_security as security;
 
+/// Fault tolerance: `#[retry]`, `#[timeout]`, `#[circuit_breaker]`.
+pub use phurax_macros::{circuit_breaker, retry, timeout};
 pub use phurax_macros::{consumer, incoming};
 /// Messaging: `Messaging`, `#[consumer]`, `#[incoming]` (features `nats`, `kafka`).
 #[cfg(feature = "messaging")]
@@ -103,6 +106,7 @@ pub mod prelude {
     pub use crate::ai::{Progress, PromptMessage};
     #[cfg(feature = "postgres")]
     pub use crate::db::{Db, Repository};
+    pub use crate::{circuit_breaker, retry, timeout};
     pub use crate::{consumer, incoming};
 }
 

@@ -104,6 +104,7 @@ audit trail, problem-details errors, health checks, metrics and an OpenAPI docum
 | `quarkus ext add`               | `cargo phurax add`                                  |
 | SmallRye Health / Metrics       | `/q/health/live`, `/q/health/ready`, `/q/metrics`   |
 | SmallRye OpenAPI                | `/q/openapi`, `/q/swagger-ui`                       |
+| SmallRye Fault Tolerance        | `#[retry]`, `#[timeout]`, `#[circuit_breaker]`      |
 | GraalVM native image            | not needed – it's Rust                              |
 
 ## Security model
@@ -418,6 +419,31 @@ impl Billing {
 - Transport security: TLS and SASL (SCRAM, PLAIN over TLS) for Kafka, TLS/mTLS, token and
   user/password for NATS. In `prod` an unencrypted broker connection is a startup error unless
   `messaging.allow_plaintext = true`; turning off certificate or hostname verification is refused.
+
+### Fault tolerance
+
+`#[retry]`, `#[timeout]` and `#[circuit_breaker]` go on any `async fn … -> Result<T>`, typically
+the service method that calls another system:
+
+```rust
+impl Payments {
+    #[circuit_breaker(failures = 5, open_for = "30s")]
+    #[retry(max = 3, delay = "100ms", backoff = 2.0)]
+    #[timeout("2s")]
+    pub async fn charge(&self, order: Order) -> Result<Receipt> { … }
+}
+```
+
+- The order is fixed, however the attributes are written: the breaker sees the result after all
+  retries, and each attempt has its own timeout.
+- Only server errors are retried and counted (internal errors, timeouts, unavailable
+  dependencies). A `404` or a validation error is an answer, not a fault.
+- Retries wait with exponential backoff (capped by `max_delay`, default 10 s) and ±25 % jitter.
+  At most 10 retries; arguments are cloned for every attempt.
+- A timeout and an open breaker are `503` responses with an error id; the cause (and nothing from
+  the failed call) appears only in the log.
+- `Error::unavailable("…")` marks a dependency as down from your own code.
+- Options are checked at compile time; the attributes refuse functions that return no `Result`.
 
 ## Configuration
 

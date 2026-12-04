@@ -100,5 +100,8 @@ All notable changes to this project are documented here. The format follows
   problem responses, optional per-client rate limit with trusted proxies (`[http]`). Swagger UI
   under its own CSP without inline scripts.
 - Security Dev UI at `/q/dev/security`, audit events on `phurax::audit`.
+- Fault tolerance: `#[retry]` (exponential backoff with jitter, server errors only),
+  `#[timeout]` (per attempt, `503`) and `#[circuit_breaker]` (fails fast with `503`, half-open
+  trial) on any `async fn … -> Result<T>`, in a fixed order; `Error::unavailable` (503).
 - CLI `cargo phurax`: `new`, `add`, `list`, `dev`, `routes`, `sbom`, `audit`.
 - Examples `hello` and `users`.
