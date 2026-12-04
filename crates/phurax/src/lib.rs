@@ -63,6 +63,14 @@ pub use phurax_sqlx as db;
 #[cfg(feature = "redis")]
 pub use phurax_redis::{Redis, redis};
 
+/// REST client with SSRF protection (feature `rest-client`).
+#[cfg(feature = "rest-client")]
+pub use phurax_macros::rest_client;
+#[cfg(feature = "rest-client")]
+pub use phurax_rest_client as rest;
+#[cfg(feature = "rest-client")]
+pub use phurax_rest_client::{RestClient, RestClients};
+
 /// OpenID Connect authentication (feature `oidc`).
 #[cfg(feature = "oidc")]
 pub use phurax_security as security;
@@ -103,6 +111,8 @@ pub mod prelude {
     pub use crate::ai::{Progress, PromptMessage};
     #[cfg(feature = "postgres")]
     pub use crate::db::{Db, Repository};
+    #[cfg(feature = "rest-client")]
+    pub use crate::{RestClient, RestClients, rest_client};
     pub use crate::{consumer, incoming};
 }
 

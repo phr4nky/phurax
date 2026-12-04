@@ -102,3 +102,8 @@ All notable changes to this project are documented here. The format follows
 - Security Dev UI at `/q/dev/security`, audit events on `phurax::audit`.
 - CLI `cargo phurax`: `new`, `add`, `list`, `dev`, `routes`, `sbom`, `audit`.
 - Examples `hello` and `users`.
+- REST client (feature `rest-client`): named clients from `[rest_clients.<name>]` injected via
+  `#[rest_client("name")]`, default `RestClient`; SSRF protection in the resolver (loopback,
+  private, link-local/metadata, CGNAT, multicast, reserved, embedded IPv4), on IP literals and on
+  every redirect; paths cannot leave the base URL; no environment proxies; response size limit
+  and timeouts; upstream failures mapped to `503`/`500` without leaking upstream bodies.

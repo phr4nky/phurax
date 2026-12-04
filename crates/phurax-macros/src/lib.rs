@@ -3,6 +3,9 @@
 
 use proc_macro::TokenStream;
 
+// REST clients: #[rest_client("name")].
+mod rest_client;
+
 mod application;
 mod consumer;
 mod controller;
@@ -142,6 +145,16 @@ pub fn derive_entity(item: TokenStream) -> TokenStream {
 #[proc_macro_attribute]
 pub fn tools(attr: TokenStream, item: TokenStream) -> TokenStream {
     tools::expand(attr.into(), item.into())
+        .unwrap_or_else(|e| e.to_compile_error())
+        .into()
+}
+
+/// An injectable REST client configured under `[rest_clients.<name>]`:
+/// `#[rest_client("payments")] pub struct PaymentsApi;` – then
+/// `#[inject] payments: PaymentsApi` and `self.payments.get_json("/x")`.
+#[proc_macro_attribute]
+pub fn rest_client(attr: TokenStream, item: TokenStream) -> TokenStream {
+    rest_client::expand(attr.into(), item.into())
         .unwrap_or_else(|e| e.to_compile_error())
         .into()
 }
