@@ -80,3 +80,36 @@ jobs:
         with:
           name: sbom
           path: sbom.cdx.json
+
+  images:
+    name: container images
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        example: [hello, users]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Build (not pushed)
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: examples/Dockerfile
+          build-args: EXAMPLE=${{ matrix.example }}
+          push: false
+          load: true
+          tags: phurax-${{ matrix.example }}:ci
+      - name: Runs as non-root and answers health checks
+        env:
+          EXAMPLE: ${{ matrix.example }}
+        run: |
+          test "$(docker inspect "phurax-$EXAMPLE:ci" --format '{{.Config.User}}')" = "nonroot:nonroot"
+          if [ "$EXAMPLE" = hello ]; then
+            docker run -d --name app -p 127.0.0.1:8080:8080 "phurax-$EXAMPLE:ci"
+            for i in $(seq 1 30); do curl -fsS localhost:8080/q/health/live && break; sleep 1; done
+            curl -fsS localhost:8080/q/health/ready
+            docker rm -f app
+          fi

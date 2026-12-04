@@ -409,6 +409,19 @@ async fn admins_can_create_users() {
 `TestApp` runs the real application on a random port in the `test` profile, with Dev Services.
 `TestIdentity` refuses to start outside the `test` profile.
 
+## Container images
+
+`examples/Dockerfile` builds any example into a small distroless image that runs as a non-root
+user, with base images pinned by digest and `cargo build --locked`:
+
+```sh
+docker build -f examples/Dockerfile --build-arg EXAMPLE=users -t users .
+```
+
+Releases publish `ghcr.io/phr4nky/phurax-hello` and `ghcr.io/phr4nky/phurax-users` for amd64 and
+arm64, signed with Sigstore (keyless) and with SBOM and SLSA provenance attestations – see
+[SECURITY.md](SECURITY.md#verifying-container-images).
+
 ## Repository layout
 
 | Crate                 | Purpose                                                  |
@@ -439,7 +452,6 @@ Next:
 - Kafka over TLS/SASL (librdkafka with SSL) and NATS JetStream for durable consumers
 - MCP resources, prompts and streaming responses (SSE)
 - Messaging and MCP tools in the Dev UI and in `cargo phurax routes`
-- Signed container images for the examples
 
 ## License
 
