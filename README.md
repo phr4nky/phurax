@@ -545,19 +545,22 @@ arm64, signed with Sigstore (keyless) and with SBOM and SLSA provenance attestat
 Done: permissions and policies, SLSA build provenance, signed container images, messaging (NATS
 with JetStream, Kafka, TLS/SASL), MCP server with tools, resources, prompts and SSE progress,
 prompt-injection guards, the full Dev UI, HTTP hardening by default, validation (REST and MCP),
-scheduler, fault tolerance (`#[retry]`, `#[timeout]`, `#[circuit_breaker]`), REST client with
-SSRF protection, OpenTelemetry tracing (HTTP and messaging).
+scheduler with cluster-wide jobs, fault tolerance (`#[retry]`, `#[timeout]`,
+`#[circuit_breaker]`), REST client with SSRF protection and trace propagation, OpenTelemetry
+tracing and metrics (HTTP, messaging, REST client), in-memory `#[cached]`, WebSockets and
+server-sent events under the endpoint access rules, transactional outbox, Kubernetes manifests
+(`cargo phurax kube`).
 
 Next:
 
-- Trace context and `#[retry]`-friendly errors in the REST client out of the box
-- Cluster-wide scheduled jobs (one instance runs a job, via a Postgres advisory lock)
-- `#[cached]` with in-memory and Redis backends, keyed per tenant
-- WebSockets and server-sent events with the same access rules as endpoints
-- Kubernetes manifests from the application (`cargo phurax kube`): probes, security context,
-  resource limits
-- Transactional outbox: publish messages in the same database transaction as the data
-- OpenTelemetry metrics next to Prometheus
+- Redis backend for `#[cached]`, shared by all instances and keyed per tenant
+- Browser authentication for WebSockets with short-lived, single-use tickets (no tokens in URLs)
+- Dev UI pages for the outbox (pending and given-up messages) and the OpenTelemetry export
+- OpenTelemetry semantic-convention names (`http.server.request.duration`) next to the
+  Prometheus names
+- `cargo phurax kube`: Ingress with TLS, HorizontalPodAutoscaler, and secrets from the
+  environment
+- Idempotent consumers: a deduplication table for at-least-once messages
 
 ## License
 
