@@ -527,7 +527,7 @@ sample_ratio = 0.25       # of new traces; a caller's sampling decision is kept
   callers cannot add attributes to your spans.
 - Spans never contain the URL with its query string or request bodies, only the route template.
 - Pass the trace on: `phurax::otel::current_trace_headers()` gives the `traceparent` header for
-  outgoing calls and messages; `phurax::otel::continue_trace(headers)` picks it up on the other side.
+  outgoing calls and messages; `phurax::otel::continue_trace(&span, headers)` picks it up on the other side.
 - Collector credentials belong in `OTEL_EXPORTER_OTLP_HEADERS`, not in `phurax.toml`.
 - Buffered spans are flushed on shutdown. Invalid settings stop the startup.
 
