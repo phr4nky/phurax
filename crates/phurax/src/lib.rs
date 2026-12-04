@@ -27,7 +27,6 @@
 //! See the README for the full guide.
 
 mod app;
-pub mod cache;
 mod devui;
 pub mod fault;
 mod introspect;
@@ -40,6 +39,8 @@ pub use phurax_core as core;
 pub use phurax_core::{Config, Error, Policy, Principal, Profile, Result, Tenant};
 /// In-memory caching of results: `#[cached(ttl = "5m")]`.
 pub use phurax_macros::cached;
+
+pub mod cache;
 pub use phurax_macros::{
     application, audited, authenticated, config, controller, delete, get, patch,
     permissions_allowed, permit_all, post, put, roles_allowed, service, test,
