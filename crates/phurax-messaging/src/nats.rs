@@ -223,14 +223,35 @@ impl NatsBroker {
     }
 }
 
+fn nats_trace_context(headers: Option<&async_nats::HeaderMap>) -> super::TraceHeaders {
+    let Some(h) = headers else {
+        return Vec::new();
+    };
+    super::trace_context(
+        super::TRACE_HEADERS
+            .iter()
+            .filter_map(|k| h.get(*k).map(|v| (*k, v.as_str()))),
+    )
+}
+
 #[async_trait]
 impl Broker for NatsBroker {
-    async fn publish(&self, topic: &str, _key: Option<&[u8]>, payload: Vec<u8>) -> Result<()> {
+    async fn publish(
+        &self,
+        topic: &str,
+        _key: Option<&[u8]>,
+        headers: &[(String, String)],
+        payload: Vec<u8>,
+    ) -> Result<()> {
+        let mut map = async_nats::HeaderMap::new();
+        for (k, v) in headers {
+            map.insert(k.as_str(), v.as_str());
+        }
         if let Some(js) = &self.jetstream {
             // The second await waits for the stream's acknowledgement: stored.
             let stored = js
                 .context
-                .publish(topic.to_string(), payload.into())
+                .publish_with_headers(topic.to_string(), map, payload.into())
                 .await
                 .map_err(Error::internal)?
                 .await;
@@ -242,7 +263,7 @@ impl Broker for NatsBroker {
             });
         }
         self.client
-            .publish(topic.to_string(), payload.into())
+            .publish_with_headers(topic.to_string(), map, payload.into())
             .await
             .map_err(Error::internal)?;
         // Wait until the server has the message, so a returned Ok means sent.
@@ -282,7 +303,8 @@ impl Broker for NatsBroker {
                 while let Some(next) = messages.next().await {
                     match next {
                         Ok(msg) => {
-                            dispatch.handle(None, msg.payload.to_vec()).await;
+                            let headers = nats_trace_context(msg.headers.as_ref());
+                            dispatch.handle(None, headers, msg.payload.to_vec()).await;
                             if let Err(e) = msg.ack().await {
                                 tracing::warn!(topic = %topic, error = %e, "JetStream ack failed");
                             }
@@ -304,7 +326,8 @@ impl Broker for NatsBroker {
         self.client.flush().await.map_err(Error::internal)?;
         Ok(tokio::spawn(async move {
             while let Some(msg) = sub.next().await {
-                dispatch.handle(None, msg.payload.to_vec()).await;
+                let headers = nats_trace_context(msg.headers.as_ref());
+                dispatch.handle(None, headers, msg.payload.to_vec()).await;
             }
         }))
     }

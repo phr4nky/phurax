@@ -106,6 +106,8 @@ All notable changes to this project are documented here. The format follows
   `service.name`; request spans named after the route, continuing W3C `traceparent`; helpers
   `current_trace_headers` / `continue_trace` to propagate context; flush on shutdown. Request
   spans (with or without `otel`) no longer record the URI, so query strings never reach logs.
+- Messaging with `otel`: producer and consumer spans, W3C trace context in Kafka and NATS
+  (core and JetStream) headers, kept for dead letters; other message headers are ignored.
 - Security Dev UI at `/q/dev/security`, audit events on `phurax::audit`.
 - Scheduler (built in): `#[scheduled]` impl blocks with `#[every("30s")]` and `#[cron("0 3 * * *")]`
   methods (UTC, 5 or 6 fields), no overlapping runs, failures and panics logged and counted,

@@ -493,6 +493,10 @@ impl Billing {
   consumer. Decode errors are logged without the payload.
 - Topics are checked at compile time and before publishing: no wildcards, so a topic built from
   user input reaches exactly one subject.
+- With the feature `otel`, publishing and handling are spans (`orders.created publish` /
+  `orders.created process`) and the W3C trace context travels in Kafka and NATS headers, so a
+  trace continues from the HTTP request through the broker into the consumer – also into the
+  dead-letter topic. Only `traceparent`/`tracestate` are read from messages.
 - Kafka: consumer groups, offsets committed after handling (at-least-once), idempotent producer;
   extra librdkafka settings under `[messaging.kafka]`, delivery-critical ones cannot be overridden.
 - NATS: queue groups, or durable JetStream consumers with `messaging.nats.jetstream = true`
