@@ -725,6 +725,12 @@ async fn call(
         return error_msg(id, -32602, "arguments must be an object");
     }
     let result = tool.call(principal.clone(), progress, args).await;
+    // Field errors go back as structured content, so the agent can correct
+    // its arguments (they name rules, never the submitted values).
+    let field_errors = match &result {
+        Err(phurax_core::Error::Validation(errors)) => serde_json::to_value(errors).ok(),
+        _ => None,
+    };
     let (status, mut value, is_error) = match result {
         Ok(v) => (200, v, false),
         Err(e) => (
@@ -751,6 +757,8 @@ async fn call(
     let mut result = json!({ "content": [{ "type": "text", "text": text }], "isError": is_error });
     if value.is_object() {
         result["structuredContent"] = value;
+    } else if let Some(errors) = field_errors {
+        result["structuredContent"] = json!({ "errors": errors });
     }
     result_msg(id, result)
 }

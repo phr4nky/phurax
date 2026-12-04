@@ -263,6 +263,8 @@ impl Shop {
 - Tool calls that send a `progressToken` and accept `text/event-stream` get an SSE stream:
   `notifications/progress` (monotonic, sanitized, bounded buffer), then the result.
 - Argument errors never echo the agent's input; internal errors return only an error id.
+- Argument types with `#[derive(Validate)]` are validated before the tool runs, like request
+  bodies; the agent gets `structuredContent.errors` (`field`, `code`, `message`) to fix its call.
 - Tool output and resource content are scanned for prompt injection: invisible Unicode (zero-width, bidi overrides,
   tag characters) is removed and findings are logged, or the output is withheld
   (`mcp.output_guard = "block"`).

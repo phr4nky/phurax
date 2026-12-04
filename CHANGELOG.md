@@ -88,6 +88,8 @@ All notable changes to this project are documented here. The format follows
   sanitized. Shown in the Dev UI (MCP Tools page), `cargo phurax routes` and the security overview.
 - MCP streaming: tools take `progress: Progress`; calls with a `progressToken` that accept
   `text/event-stream` are answered as SSE with `notifications/progress`, then the result.
+- MCP tool and prompt arguments with `#[derive(Validate)]` are validated before the call; field
+  errors are returned as `structuredContent.errors` without echoing values.
 - MCP refuses to start with two tools/prompts of the same name or two resources with the same URI.
 - Macros: `#[application]`, `#[service]`, `#[config]`, `#[controller]` with `#[get]`/`#[post]`/
   `#[put]`/`#[patch]`/`#[delete]`, `#[permit_all]`/`#[authenticated]`/`#[roles_allowed]`
