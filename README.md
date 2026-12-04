@@ -396,6 +396,7 @@ async fn admins_can_create_users() {
 ## Roadmap
 
 - Build provenance (SLSA) for released binaries
+- Messaging extension (Kafka/NATS) with Dev Services
 - AI security extensions: MCP server support, prompt-injection guards, tool-call authorization
 - Full Dev UI (configuration, components, Dev Services)
 
