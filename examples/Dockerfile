@@ -7,7 +7,7 @@
 # - runtime: distroless, no shell or package manager, non-root user
 ARG EXAMPLE=hello
 
-FROM rust:1.94-slim-bookworm@sha256:cf9dd0ec73e75f827fe59123fff9dc65af1a1c8363c3c31ee8d7f8ad0b6a5fb2 AS build
+FROM rust:1.100-slim-bookworm@sha256:e7e97f5b70b6b2ddad4aa07a235d2cf56863618ea254483aebf9e93fbac6f3bc AS build
 ARG EXAMPLE
 WORKDIR /src
 COPY . .
