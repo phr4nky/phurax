@@ -36,7 +36,13 @@ All notable changes to this project are documented here. The format follows
 - Swagger UI: assets are pinned to swagger-ui-dist 5.36.0 with Subresource Integrity.
 - CI: third-party GitHub Actions are pinned to commit SHAs (Dependabot keeps them current).
 
+### Fixed
+- Extensions stop in reverse start order: the scheduler and messaging stop before the database,
+  and observability flushes spans and metrics last instead of first.
+
 ### Added
+- `cargo phurax kube`: hardened Kubernetes manifests (Deployment with probes and a restricted
+  pod security context, Service, ServiceAccount without token, NetworkPolicy, PodDisruptionBudget).
 - Messaging transport security: Kafka with TLS/SASL (librdkafka built with OpenSSL), NATS with
   TLS/mTLS, token or user/password. Prod refuses unencrypted broker connections unless
   `messaging.allow_plaintext = true`; disabling certificate/hostname verification and SASL/PLAIN
@@ -88,6 +94,8 @@ All notable changes to this project are documented here. The format follows
   sanitized. Shown in the Dev UI (MCP Tools page), `cargo phurax routes` and the security overview.
 - MCP streaming: tools take `progress: Progress`; calls with a `progressToken` that accept
   `text/event-stream` are answered as SSE with `notifications/progress`, then the result.
+- MCP tool and prompt arguments with `#[derive(Validate)]` are validated before the call; field
+  errors are returned as `structuredContent.errors` without echoing values.
 - MCP refuses to start with two tools/prompts of the same name or two resources with the same URI.
 - Macros: `#[application]`, `#[service]`, `#[config]`, `#[controller]` with `#[get]`/`#[post]`/
   `#[put]`/`#[patch]`/`#[delete]`, `#[permit_all]`/`#[authenticated]`/`#[roles_allowed]`
@@ -97,6 +105,9 @@ All notable changes to this project are documented here. The format follows
 - Fault tolerance: `#[retry]` (exponential backoff with jitter, server errors only),
   `#[timeout]` (per attempt, `503`) and `#[circuit_breaker]` (fails fast with `503`, half-open
   trial) on any `async fn … -> Result<T>`, in a fixed order; `Error::unavailable` (503).
+- `#[cached(ttl, max, name)]`: in-memory caching of `Ok` results keyed by all parameters
+  (tenant-safe, `Principal` refused at compile time), single computation per key, expiry and
+  size bound, `phurax::cache::invalidate`/`invalidate_all`/`stats`, Dev UI page `/q/dev/caches`.
 - HTTP hardening for every application: security headers (CSP, HSTS in prod, nosniff, frame and
   referrer policies, COOP/CORP), `no-store` for authenticated responses, CORS only for listed
   origins (`"*"` with credentials refused), body size limit (413) and request timeout (503) as
@@ -109,10 +120,17 @@ All notable changes to this project are documented here. The format follows
 - Messaging with `otel`: producer and consumer spans, W3C trace context in Kafka and NATS
   (core and JetStream) headers, kept for dead letters; other message headers are ignored.
 - Security Dev UI at `/q/dev/security`, audit events on `phurax::audit`.
+- WebSockets (feature `websockets`): `WsUpgrade` endpoint parameter with the endpoint's access
+  rule on the handshake, cross-site WebSocket hijacking protection (same origin or
+  `[http.websockets] allowed_origins`), `max_message_bytes` and `max_connections` (503);
+  `phurax::sse` for server-sent events.
 - Scheduler (built in): `#[scheduled]` impl blocks with `#[every("30s")]` and `#[cron("0 3 * * *")]`
   methods (UTC, 5 or 6 fields), no overlapping runs, failures and panics logged and counted,
   per-job switches and schedule overrides under `[scheduler.jobs.<name>]`, injectable `Scheduler`
   with job status and `trigger`, Dev UI page `/q/dev/jobs`, jobs in `cargo phurax routes`.
+- Cluster-wide jobs: `cluster` runs a job on one instance per tick, with a Postgres lock table
+  (`phurax_job_locks`, database clock, crash-safe expiry `lock_at_most`); `ClusterLock` trait for
+  other stores; Dev UI shows how many ticks ran elsewhere.
 - CLI `cargo phurax`: `new`, `add`, `list`, `dev`, `routes`, `sbom`, `audit`.
 - Examples `hello` and `users`.
 - Transactional outbox (`postgres` + `nats`/`kafka`): `Outbox::publish(&mut tx, topic, &value)`

@@ -2,6 +2,8 @@
 //! and the Security Dev UI.
 
 pub mod hardening;
+#[cfg(feature = "ws")]
+pub mod ws;
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;

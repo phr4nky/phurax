@@ -101,12 +101,14 @@ audit trail, problem-details errors, health checks, metrics and an OpenAPI docum
 | Hibernate Panache               | `#[derive(Entity)]` + `Repository<T>`               |
 | Dev Services                    | Dev Services (Postgres, Redis, Keycloak)            |
 | SmallRye Fault Tolerance        | `#[retry]`, `#[timeout]`, `#[circuit_breaker]`      |
+| Quarkus Cache `@CacheResult`    | `#[cached(ttl = "5m")]`                             |
 | `quarkus dev`                   | `cargo phurax dev`                                  |
 | `quarkus ext add`               | `cargo phurax add`                                  |
 | REST Client `@RegisterRestClient` | `#[rest_client("name")]` + `[rest_clients.<name>]` (SSRF-safe) |
 | SmallRye Health / Metrics       | `/q/health/live`, `/q/health/ready`, `/q/metrics`   |
 | SmallRye OpenAPI                | `/q/openapi`, `/q/swagger-ui`                       |
 | Quarkus Scheduler `@Scheduled`  | `#[scheduled]` with `#[every("5m")]` / `#[cron("0 3 * * *")]` |
+| Quarkus Kubernetes extension    | `cargo phurax kube` (hardened manifests)            |
 | GraalVM native image            | not needed – it's Rust                              |
 
 ## Security model
@@ -266,6 +268,8 @@ impl Shop {
 - Tool calls that send a `progressToken` and accept `text/event-stream` get an SSE stream:
   `notifications/progress` (monotonic, sanitized, bounded buffer), then the result.
 - Argument errors never echo the agent's input; internal errors return only an error id.
+- Argument types with `#[derive(Validate)]` are validated before the tool runs, like request
+  bodies; the agent gets `structuredContent.errors` (`field`, `code`, `message`) to fix its call.
 - Tool output and resource content are scanned for prompt injection: invisible Unicode (zero-width, bidi overrides,
   tag characters) is removed and findings are logged, or the output is withheld
   (`mcp.output_guard = "block"`).
@@ -337,6 +341,39 @@ trusted_proxies = ["10.0.0.1"]  # X-Forwarded-For is only believed from these
 Header values can be changed under `[http.headers]` (`hsts`, `content_security_policy`,
 `frame_options`, `referrer_policy`, `cross_origin_resource_policy`). Swagger UI runs under its own
 CSP that only allows the pinned, integrity-checked bundle.
+
+### WebSockets and server-sent events
+
+Both are ordinary endpoints, so the same access rules apply, and they are checked before the
+handshake or the first event:
+
+```rust
+use phurax::sse::{Event, Sse};
+use phurax::ws::{Message, Response, WsUpgrade}; // feature `websockets`
+
+#[controller("/live")]
+impl Live {
+    #[get("/prices")]
+    #[roles_allowed("trader")]
+    async fn prices(&self, ws: WsUpgrade, principal: Principal) -> Response {
+        ws.on_upgrade(move |mut socket| async move {
+            let _ = socket.send(Message::text(format!("hello {}", principal.subject))).await;
+        })
+    }
+
+    #[get("/ticks")]
+    #[authenticated]
+    async fn ticks(&self) -> Sse<impl Stream<Item = Result<Event, Infallible>> + use<>> { … }
+}
+```
+
+- **Cross-site WebSocket hijacking** is refused. A handshake with an `Origin` header (that is, from a
+  browser) must come from the same origin as the request's `Host` or from
+  `[http.websockets] allowed_origins`; otherwise it gets `403`, even with valid credentials.
+- `max_message_bytes` (default 64 KiB) closes connections that send larger messages, and
+  `max_connections` (default 10 000) answers further handshakes with `503`.
+- `request_timeout_secs` covers the time until the response headers, so it does not cut off
+  streams.
 
 ### Outgoing calls: REST client with SSRF protection
 
@@ -431,6 +468,7 @@ Enable with `cargo phurax add <name>` (or Cargo features of `phurax`):
 | `nats`          | messaging on NATS: `#[consumer]`, `#[incoming("topic")]`, `Messaging`      |
 | `kafka`         | messaging on Apache Kafka (consumer groups, at-least-once)                 |
 | `devservices`   | Docker containers for Postgres, Redis, Keycloak, NATS, Kafka in dev and test |
+| `websockets`    | `WsUpgrade` endpoints with origin check, message and connection limits     |
 | `testing`       | `TestApp`, `TestIdentity`                                                 |
 
 ### Scheduled jobs
@@ -459,7 +497,13 @@ impl Housekeeping {
   Periods and the shape of cron expressions are checked at compile time.
 - `/q/dev/jobs` shows runs, failures, last outcome and next run; `cargo phurax routes` lists the jobs.
 - Tests: `scheduler.enabled = false` and `Scheduler::trigger("name").await` run a job on demand.
-- Every instance runs the jobs; guard work that must happen once per cluster (e.g. a database lock).
+- `cluster` (`#[every("5m", cluster)]`, `#[cron("0 3 * * *", cluster)]` or
+  `[scheduler.jobs.<name>] cluster = true`) runs a job on one instance per tick. With the
+  `postgres` feature the lock lives in the table `phurax_job_locks` (created on first use) and
+  uses the database clock; it is held for 90 % of the time to the next run, so instances started
+  at different times still run the job once per period. A crashed instance frees the job after
+  `lock_at_most` (default `15m`). Without a lock provider such a job stops the startup.
+  Other jobs run on every instance.
 
 ### Messaging
 
@@ -556,6 +600,24 @@ impl Payments {
   the failed call) appears only in the log.
 - `Error::unavailable("…")` marks a dependency as down from your own code.
 - Options are checked at compile time; the attributes refuse functions that return no `Result`.
+
+### Caching
+
+`#[cached]` keeps the `Ok` results of an `async fn … -> Result<T>` in memory:
+
+```rust
+impl Catalog {
+    #[cached(ttl = "5m", max = 10_000)]
+    pub async fn product(&self, id: Uuid, tenant: Tenant) -> Result<Product> { … }
+}
+```
+
+- Every parameter is part of the key, so a `Tenant` parameter keeps tenants apart. A `Principal`
+  parameter does not compile: pass what the result really depends on.
+- Errors are never cached. Concurrent calls with the same key wait for one computation.
+- Entries expire after `ttl` (default 1 min); at most `max` (default 10 000) are kept.
+- `phurax::cache::invalidate("module::fn")` (or the `name = "…"` you gave) and
+  `phurax::cache::invalidate_all()` empty caches after writes; `/q/dev/caches` shows hit rates.
 
 ## Configuration
 
@@ -681,6 +743,25 @@ Releases publish `ghcr.io/phr4nky/phurax-hello` and `ghcr.io/phr4nky/phurax-user
 arm64, signed with Sigstore (keyless) and with SBOM and SLSA provenance attestations – see
 [SECURITY.md](SECURITY.md#verifying-container-images).
 
+## Kubernetes
+
+`cargo phurax kube` writes `kubernetes.yaml` for the application in the current directory:
+
+```sh
+cargo phurax kube --image ghcr.io/acme/orders:1.4.0 --namespace shop --replicas 3 \
+  --env-from-secret orders-secrets
+kubectl apply -f kubernetes.yaml
+```
+
+- Deployment with startup, liveness (`/q/health/live`) and readiness (`/q/health/ready`) probes,
+  `PHURAX_PROFILE=prod` and the port from `phurax.toml`; secrets come from a Secret as
+  `PHURAX_*` variables (`PHURAX_DB__URL`, …), never from the manifest.
+- Pod hardening: non-root (`65532`, the distroless `nonroot` user), read-only root filesystem with
+  a small `/tmp`, no privilege escalation, all capabilities dropped, `RuntimeDefault` seccomp,
+  no service account token, no service links.
+- Service, NetworkPolicy (only the HTTP port is reachable) and, with more than one replica, a
+  PodDisruptionBudget. Resource requests and limits are set (100m/1 CPU, 128Mi/512Mi).
+
 ## Repository layout
 
 | Crate                 | Purpose                                                  |
@@ -706,17 +787,23 @@ arm64, signed with Sigstore (keyless) and with SBOM and SLSA provenance attestat
 
 Done: permissions and policies, SLSA build provenance, signed container images, messaging (NATS
 with JetStream, Kafka, TLS/SASL), MCP server with tools, resources, prompts and SSE progress,
-prompt-injection guards, the full Dev UI.
+prompt-injection guards, the full Dev UI, HTTP hardening by default, validation (REST and MCP),
+scheduler with cluster-wide jobs, fault tolerance (`#[retry]`, `#[timeout]`,
+`#[circuit_breaker]`), REST client with SSRF protection and trace propagation, OpenTelemetry
+tracing and metrics (HTTP, messaging, REST client), in-memory `#[cached]`, WebSockets and
+server-sent events under the endpoint access rules, transactional outbox, Kubernetes manifests
+(`cargo phurax kube`).
 
 Next:
 
-- HTTP hardening by default: security headers, CORS (deny by default), body size and request
-  time limits, per-client rate limits
-- Validation of request bodies with field errors that never echo values
-- Scheduler: `#[scheduled(every = "…")]` / cron jobs, visible in the Dev UI and `cargo phurax routes`
-- Fault tolerance: `#[retry]`, `#[timeout]`, circuit breaker
-- REST client with SSRF protection (host allow-list, no redirects to private addresses)
-- OpenTelemetry tracing (OTLP export, trace context in messages)
+- Redis backend for `#[cached]`, shared by all instances and keyed per tenant
+- Browser authentication for WebSockets with short-lived, single-use tickets (no tokens in URLs)
+- Dev UI pages for the outbox (pending and given-up messages) and the OpenTelemetry export
+- OpenTelemetry semantic-convention names (`http.server.request.duration`) next to the
+  Prometheus names
+- `cargo phurax kube`: Ingress with TLS, HorizontalPodAutoscaler, and secrets from the
+  environment
+- Idempotent consumers: a deduplication table for at-least-once messages
 
 ## License
 

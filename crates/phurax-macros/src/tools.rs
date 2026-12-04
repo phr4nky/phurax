@@ -387,7 +387,15 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
         }
         let (decode, schema) = match &args_ty {
             Some(ty) => (
-                quote!(let __args: #ty = ::phurax::ai::decode_args(__raw)?;),
+                quote! {
+                    let __args: #ty = ::phurax::ai::decode_args(__raw)?;
+                    // Types with #[derive(Validate)] are checked before the call.
+                    {
+                        #[allow(unused_imports)]
+                        use ::phurax::core::validate::{ViaNothing as _, ViaValidate as _};
+                        (&&::phurax::core::validate::Probe(&__args)).__phurax_validate()?;
+                    }
+                },
                 quote!(::phurax::ai::schema_for::<#ty>()),
             ),
             None if matches!(kind, Kind::Resource(_)) => {
