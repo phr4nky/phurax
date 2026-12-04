@@ -90,6 +90,9 @@ pub(crate) struct Fanout {
     meter: Meter,
     counters: Mutex<HashMap<String, opentelemetry::metrics::Counter<u64>>>,
     gauges: Mutex<HashMap<String, opentelemetry::metrics::Gauge<f64>>>,
+    /// Current value per gauge and label set: `gauge!` registers a new
+    /// handle on every call, so the value must outlive the handle.
+    gauge_values: Mutex<HashMap<Key, Arc<AtomicU64>>>,
     histograms: Mutex<HashMap<String, opentelemetry::metrics::Histogram<f64>>>,
     descriptions: Mutex<HashMap<String, (SharedString, Option<Unit>)>>,
 }
@@ -101,6 +104,7 @@ impl Fanout {
             meter: provider.meter("phurax"),
             counters: Mutex::default(),
             gauges: Mutex::default(),
+            gauge_values: Mutex::default(),
             histograms: Mutex::default(),
             descriptions: Mutex::default(),
         }
@@ -149,7 +153,7 @@ struct FanGauge {
     prometheus: Gauge,
     otel: opentelemetry::metrics::Gauge<f64>,
     attrs: Arc<[KeyValue]>,
-    value: AtomicU64,
+    value: Arc<AtomicU64>,
 }
 
 impl FanGauge {
@@ -256,7 +260,10 @@ impl Recorder for Fanout {
             prometheus: self.prometheus.register_gauge(key, metadata),
             otel,
             attrs: attributes(key),
-            value: AtomicU64::new(0f64.to_bits()),
+            value: lock(&self.gauge_values)
+                .entry(key.clone())
+                .or_insert_with(|| Arc::new(AtomicU64::new(0f64.to_bits())))
+                .clone(),
         }))
     }
 
@@ -278,5 +285,38 @@ impl Recorder for Fanout {
             otel,
             attrs: attributes(key),
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use opentelemetry_sdk::metrics::{InMemoryMetricExporter, PeriodicReader};
+
+    #[test]
+    fn gauges_keep_their_value_across_registrations() {
+        let exporter = InMemoryMetricExporter::default();
+        let provider = SdkMeterProvider::builder()
+            .with_reader(PeriodicReader::builder(exporter.clone()).build())
+            .build();
+        let prometheus = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = prometheus.handle();
+        let fanout = Fanout::new(prometheus, &provider);
+        metrics::with_local_recorder(&fanout, || {
+            for _ in 0..3 {
+                metrics::gauge!("open_connections", "kind" => "ws").increment(1.0);
+            }
+            metrics::gauge!("open_connections", "kind" => "ws").decrement(1.0);
+            metrics::counter!("jobs_total").increment(2);
+            metrics::counter!("jobs_total").increment(3);
+        });
+        provider.force_flush().unwrap();
+        let text = format!("{:?}", exporter.get_finished_metrics().unwrap());
+        assert!(text.contains("open_connections"), "{text}");
+        assert!(text.contains("value: 2.0"), "gauge is 3 - 1: {text}");
+        assert!(text.contains("value: 5"), "counter sums deltas: {text}");
+        let prom = handle.render();
+        assert!(prom.contains("open_connections{kind=\"ws\"} 2"), "{prom}");
+        assert!(prom.contains("jobs_total 5"), "{prom}");
     }
 }
