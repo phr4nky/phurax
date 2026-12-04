@@ -677,17 +677,23 @@ arm64, signed with Sigstore (keyless) and with SBOM and SLSA provenance attestat
 
 Done: permissions and policies, SLSA build provenance, signed container images, messaging (NATS
 with JetStream, Kafka, TLS/SASL), MCP server with tools, resources, prompts and SSE progress,
-prompt-injection guards, the full Dev UI.
+prompt-injection guards, the full Dev UI, HTTP hardening by default, validation (REST and MCP),
+scheduler with cluster-wide jobs, fault tolerance (`#[retry]`, `#[timeout]`,
+`#[circuit_breaker]`), REST client with SSRF protection and trace propagation, OpenTelemetry
+tracing and metrics (HTTP, messaging, REST client), in-memory `#[cached]`, WebSockets and
+server-sent events under the endpoint access rules, transactional outbox, Kubernetes manifests
+(`cargo phurax kube`).
 
 Next:
 
-- HTTP hardening by default: security headers, CORS (deny by default), body size and request
-  time limits, per-client rate limits
-- Validation of request bodies with field errors that never echo values
-- Scheduler: `#[scheduled(every = "…")]` / cron jobs, visible in the Dev UI and `cargo phurax routes`
-- Fault tolerance: `#[retry]`, `#[timeout]`, circuit breaker
-- REST client with SSRF protection (host allow-list, no redirects to private addresses)
-- OpenTelemetry tracing (OTLP export, trace context in messages)
+- Redis backend for `#[cached]`, shared by all instances and keyed per tenant
+- Browser authentication for WebSockets with short-lived, single-use tickets (no tokens in URLs)
+- Dev UI pages for the outbox (pending and given-up messages) and the OpenTelemetry export
+- OpenTelemetry semantic-convention names (`http.server.request.duration`) next to the
+  Prometheus names
+- `cargo phurax kube`: Ingress with TLS, HorizontalPodAutoscaler, and secrets from the
+  environment
+- Idempotent consumers: a deduplication table for at-least-once messages
 
 ## License
 
