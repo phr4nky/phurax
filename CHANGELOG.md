@@ -133,6 +133,11 @@ All notable changes to this project are documented here. The format follows
   other stores; Dev UI shows how many ticks ran elsewhere.
 - CLI `cargo phurax`: `new`, `add`, `list`, `dev`, `routes`, `sbom`, `audit`.
 - Examples `hello` and `users`.
+- Transactional outbox (`postgres` + `nats`/`kafka`): `Outbox::publish(&mut tx, topic, &value)`
+  records messages in the caller's transaction (`phurax_outbox`); a relay on every instance sends
+  them in order (`FOR UPDATE SKIP LOCKED`, at least once, exponential backoff, gives up after
+  `max_attempts` without blocking later messages) and continues the recorded trace;
+  `Messaging::publish_recorded`, `phurax::messaging::current_trace_context`.
 - REST client (feature `rest-client`): named clients from `[rest_clients.<name>]` injected via
   `#[rest_client("name")]`, default `RestClient`; SSRF protection in the resolver (loopback,
   private, link-local/metadata, CGNAT, multicast, reserved, embedded IPv4), on IP literals and on

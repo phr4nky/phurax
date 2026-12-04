@@ -123,6 +123,10 @@ name = "messaging"
 required-features = ["messaging", "devservices", "testing"]
 
 [[test]]
+name = "outbox"
+required-features = ["postgres", "messaging", "devservices", "testing"]
+
+[[test]]
 name = "rest_client"
 required-features = ["rest-client"]
 

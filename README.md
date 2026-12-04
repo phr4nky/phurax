@@ -551,6 +551,37 @@ impl Billing {
   user/password for NATS. In `prod` an unencrypted broker connection is a startup error unless
   `messaging.allow_plaintext = true`; turning off certificate or hostname verification is refused.
 
+### Transactional outbox
+
+With `postgres` and a broker, `Outbox` publishes messages in the same transaction as the data
+they describe:
+
+```rust
+#[service]
+struct Orders {
+    #[inject] db: Db,
+    #[inject] outbox: Outbox, // phurax::outbox::Outbox
+}
+
+let mut tx = self.db.pool().begin().await?;
+sqlx::query("INSERT INTO orders (id) VALUES ($1)").bind(id).execute(&mut *tx).await?;
+self.outbox.publish(&mut tx, "orders.placed", &OrderPlaced { id }).await?;
+tx.commit().await?; // the order and its message, or neither
+```
+
+- The message is a row in `phurax_outbox`, created at startup. A rollback drops it, so no event is
+  ever sent for data that was not committed, and none is lost while the broker is down.
+- A relay on every instance sends committed rows in order and deletes them. Rows are claimed with
+  `FOR UPDATE SKIP LOCKED`, so instances share the work.
+- Delivery is **at least once**: a crash between sending and deleting sends a message again.
+- Failures are retried with exponential backoff (`max_backoff_secs`, 300). After `max_attempts`
+  (50) a message is given up: it is logged as an error, kept with `last_error`, and counted by
+  `outbox.failed()`.
+- Topic and size are checked when the message is recorded. The trace context of the
+  transaction is continued when the message is sent.
+- `[outbox]` settings: `poll_interval_ms` (500), `batch_size` (100), `max_backoff_secs`,
+  `max_attempts`.
+
 ### Fault tolerance
 
 `#[retry]`, `#[timeout]` and `#[circuit_breaker]` go on any `async fn … -> Result<T>`, typically
