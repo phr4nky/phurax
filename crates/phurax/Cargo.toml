@@ -79,6 +79,10 @@ name = "security"
 required-features = ["oidc", "testing"]
 
 [[test]]
+name = "otel"
+required-features = ["otel"]
+
+[[test]]
 name = "tenancy"
 required-features = ["postgres", "devservices", "testing", "security"]
 
@@ -97,7 +101,3 @@ required-features = ["security", "testing"]
 [[test]]
 name = "messaging"
 required-features = ["messaging", "devservices", "testing"]
-
-[[test]]
-name = "otel"
-required-features = ["otel"]
