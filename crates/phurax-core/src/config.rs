@@ -215,8 +215,12 @@ impl Config {
         };
         value
             .map(|v| {
-                v.try_into::<T>()
-                    .map_err(|e| Error::config(format!("invalid value for `{key}`: {e}")))
+                v.try_into::<T>().map_err(|e| {
+                    Error::config(format!(
+                        "invalid value for `{key}`: {}",
+                        redact(&e.to_string())
+                    ))
+                })
             })
             .transpose()
     }
@@ -233,8 +237,9 @@ impl Config {
         };
         value.try_into::<T>().map_err(|e| {
             Error::config(format!(
-                "invalid configuration section `{key}`: {e} (set it in phurax.toml under [{key}] \
+                "invalid configuration section `{key}`: {} (set it in phurax.toml under [{key}] \
                  or via {}__<FIELD>)",
+                redact(&e.to_string()),
                 env_name(key)
             ))
         })
@@ -267,6 +272,36 @@ impl Config {
 /// The environment variable name for a config key: `db.url` → `PHURAX_DB__URL`.
 pub fn env_name(key: &str) -> String {
     format!("PHURAX_{}", key.replace('.', "__").to_ascii_uppercase())
+}
+
+/// Removes the offending value from a deserialization error. Serde quotes
+/// it (`invalid type: integer `123`, expected a string`), and configuration
+/// values are often secrets that must not end up in startup logs.
+fn redact(msg: &str) -> String {
+    let mut out = String::with_capacity(msg.len());
+    let mut rest = msg;
+    while let Some(pos) = ["invalid type: ", "invalid value: ", "invalid length "]
+        .iter()
+        .filter_map(|m| rest.find(m).map(|i| (i, m.len())))
+        .min()
+    {
+        let (i, len) = pos;
+        out.push_str(&rest[..i + len]);
+        rest = &rest[i + len..];
+        // Copy the kind ("integer", "string" …) up to the opening backtick.
+        let Some(open) = rest.find('`') else { break };
+        if rest[..open].contains(',') {
+            continue;
+        }
+        let Some(close) = rest[open + 1..].find('`') else {
+            break;
+        };
+        out.push_str(&rest[..open]);
+        out.push_str("`<redacted>`");
+        rest = &rest[open + 1 + close + 1..];
+    }
+    out.push_str(rest);
+    out
 }
 
 fn parse_env_value(raw: &str) -> Value {
@@ -302,6 +337,16 @@ mod tests {
         app.greeting = "hello dev"
         server.port = 9000
     "#;
+
+    #[test]
+    fn errors_do_not_echo_values() {
+        let msg = "invalid type: integer `987654321`, expected a string in `password`";
+        assert_eq!(
+            redact(msg),
+            "invalid type: integer `<redacted>`, expected a string in `password`"
+        );
+        assert!(!redact("invalid value: string `hunter2`, expected u16").contains("hunter2"));
+    }
 
     #[test]
     fn profile_table_overrides_base() {
