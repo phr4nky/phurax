@@ -79,11 +79,18 @@ fn user(sub: &str, roles: &[&str]) -> String {
 }
 
 async fn jwks_server() -> String {
+    jwks_server_with(JWKS.to_string()).await
+}
+
+async fn jwks_server_with(jwks: String) -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let router = axum::Router::new().route(
         "/jwks",
-        axum::routing::get(|| async { ([("content-type", "application/json")], JWKS) }),
+        axum::routing::get(move || {
+            let jwks = jwks.clone();
+            async move { ([("content-type", "application/json")], jwks) }
+        }),
     );
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
     format!("http://{addr}/jwks")
@@ -338,4 +345,49 @@ async fn prod_requires_an_audience_and_https() {
         .expect("must not start with an http issuer");
     assert!(err.to_string().contains("https"), "{err}");
     assert!(build(ISSUER, Some("my-api")).await.is_ok());
+}
+
+#[phurax::test]
+async fn array_issuer_and_empty_subject_are_rejected() {
+    let app = app().await;
+    let get = reqwest::Method::GET;
+    let array_iss =
+        token(json!({ "iss": [ISSUER, "https://other.test"], "sub": "bob", "exp": now() + 300 }));
+    assert_eq!(
+        call(&app, get.clone(), "/reports/mine", Some(&array_iss)).await,
+        401
+    );
+    let empty_sub = token(json!({ "iss": ISSUER, "sub": "", "exp": now() + 300 }));
+    assert_eq!(
+        call(&app, get.clone(), "/reports/mine", Some(&empty_sub)).await,
+        401
+    );
+}
+
+#[phurax::test]
+async fn encryption_keys_and_other_algorithms_do_not_verify() {
+    for (field, value) in [("use", "enc"), ("alg", "PS256")] {
+        let mut jwks: serde_json::Value = serde_json::from_str(JWKS).unwrap();
+        jwks["keys"][0][field] = json!(value);
+        let url = jwks_server_with(jwks.to_string()).await;
+        let app = TestApp::start_with(
+            Phurax::builder_bare()
+                .set("auth.oidc.issuer", ISSUER)
+                .set("auth.oidc.jwks_url", url.as_str())
+                .set("devservices.enabled", false)
+                .extension(OidcExtension),
+        )
+        .await;
+        assert_eq!(
+            call(
+                &app,
+                reqwest::Method::GET,
+                "/reports/mine",
+                Some(&user("bob", &[]))
+            )
+            .await,
+            401,
+            "{field}={value}"
+        );
+    }
 }

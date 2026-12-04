@@ -25,6 +25,16 @@ All notable changes to this project are documented here. The format follows
 - Config: deserialization errors no longer echo the offending value.
 - Dev Services: the Keycloak realm file is written to a private per-user directory
   (`$XDG_CACHE_HOME` or `~/.cache/phurax/devservices`) instead of the shared temp directory.
+- OIDC: keys published for encryption (`use: enc`), without `verify` in `key_ops` or for a
+  different algorithm are not used to verify signatures; tokens with an array `iss` or an empty
+  `sub` are rejected; while the identity provider is unreachable, keys already trusted stay
+  usable for up to 24 h instead of every token being rejected.
+- Dev mode: the dev server only answers requests addressed to localhost (DNS rebinding).
+- `TestIdentity` refuses release builds and non-loopback `server.host`, in addition to the `test`
+  profile check.
+- Dev Services: image references are validated before they reach `docker run`.
+- Swagger UI: assets are pinned to swagger-ui-dist 5.36.0 with Subresource Integrity.
+- CI: third-party GitHub Actions are pinned to commit SHAs (Dependabot keeps them current).
 
 ### Added
 - Multi-tenancy: `#[tenant]` column in `#[derive(Entity)]`, `Tenant` extractor from the verified

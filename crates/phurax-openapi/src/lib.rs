@@ -94,11 +94,15 @@ impl Extension for OpenApiExtension {
     }
 }
 
+// Swagger UI is loaded from a CDN at an exact version with Subresource
+// Integrity, so a compromised or changed CDN file is refused by the browser.
+// When bumping the version, recompute both hashes:
+// `curl -s <url> | openssl dgst -sha384 -binary | openssl base64 -A`.
 const SWAGGER_UI: &str = r##"<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8"><title>Phurax · Swagger UI</title>
-<link rel="stylesheet" href="https://unpkg.com/swagger-ui-dist@5/swagger-ui.css" crossorigin="anonymous">
+<link rel="stylesheet" href="https://unpkg.com/swagger-ui-dist@5.36.0/swagger-ui.css" integrity="sha384-z/AtSaOHGn5MJ5auAHXUypohywlIWLBZo1jeGmhdpVIbCnFhxAH92cwdV41oyINc" crossorigin="anonymous">
 </head><body><div id="ui"></div>
-<script src="https://unpkg.com/swagger-ui-dist@5/swagger-ui-bundle.js" crossorigin="anonymous"></script>
+<script src="https://unpkg.com/swagger-ui-dist@5.36.0/swagger-ui-bundle.js" integrity="sha384-fUpRgC19yPykTqzdrUbdAg8NTiu16NEKf9U12J+IJWCg8/1mEI8f2+PEIz60Wyd+" crossorigin="anonymous"></script>
 <script>SwaggerUIBundle({ url: "/q/openapi", dom_id: "#ui" });</script>
 </body></html>"##;
 

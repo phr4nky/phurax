@@ -166,6 +166,12 @@ impl PhuraxBuilder {
         for ext in self.extensions.iter().rev() {
             router = ext.wrap(router, &container)?;
         }
+        if profile == Profile::Dev && binds_loopback(container.config())? {
+            // A dev server on localhost must only answer requests addressed to
+            // localhost: otherwise a web page the developer visits can reach it
+            // (and the Dev UI) through DNS rebinding.
+            router = router.layer(axum::middleware::from_fn(local_host_only));
+        }
 
         let routes = phurax_web::routes();
         let public = routes.iter().filter(|r| r.access == Access::Public).count();
@@ -272,6 +278,48 @@ impl App {
     }
 }
 
+fn binds_loopback(config: &Config) -> Result<bool> {
+    let host: String = config.get_or("server.host", "127.0.0.1".to_string())?;
+    Ok(host == "localhost"
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback()))
+}
+
+/// `true` if a `Host` header names this machine (any port).
+fn is_local_host(host: &str) -> bool {
+    let name = if let Some(rest) = host.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        host.rsplit_once(':').map_or(host, |(h, _)| h)
+    };
+    let name = name.trim_end_matches('.').to_ascii_lowercase();
+    name == "localhost"
+        || name.ends_with(".localhost")
+        || name
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+async fn local_host_only(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let host = req
+        .headers()
+        .get(axum::http::header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .or_else(|| req.uri().authority().map(|a| a.as_str()))
+        .unwrap_or("");
+    if is_local_host(host) {
+        next.run(req).await
+    } else {
+        axum::response::IntoResponse::into_response(Error::forbidden(
+            "the dev server only answers requests for localhost",
+        ))
+    }
+}
+
 /// Prints all endpoints as JSON and exits (used by `cargo phurax routes`).
 fn print_routes() {
     let routes: Vec<serde_json::Value> = phurax_web::routes()
@@ -292,4 +340,31 @@ fn print_routes() {
         "{}",
         serde_json::to_string_pretty(&routes).unwrap_or_default()
     );
+}
+
+#[cfg(test)]
+mod host_tests {
+    use super::is_local_host;
+
+    #[test]
+    fn only_local_hosts_pass() {
+        for ok in [
+            "localhost",
+            "localhost:8080",
+            "127.0.0.1:8080",
+            "[::1]:8080",
+            "app.localhost:1",
+        ] {
+            assert!(is_local_host(ok), "{ok}");
+        }
+        for bad in [
+            "",
+            "evil.test",
+            "evil.test:8080",
+            "127.0.0.1.evil.test",
+            "localhost.evil.test",
+        ] {
+            assert!(!is_local_host(bad), "{bad}");
+        }
+    }
 }

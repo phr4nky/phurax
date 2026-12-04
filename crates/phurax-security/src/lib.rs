@@ -61,6 +61,8 @@ const ALLOWED: &[Algorithm] = &[
 
 const JWKS_TTL: Duration = Duration::from_secs(600);
 const REFRESH_COOLDOWN: Duration = Duration::from_secs(30);
+/// How long cached keys stay usable while the IdP cannot be reached.
+const MAX_STALE: Duration = Duration::from_secs(24 * 60 * 60);
 /// Minimum time between two JWKS/discovery fetches, successful or not.
 const MIN_FETCH_INTERVAL: Duration = Duration::from_secs(5);
 
@@ -220,23 +222,37 @@ impl Verifier {
         Ok(())
     }
 
-    async fn key_for(&self, kid: Option<&str>) -> std::result::Result<DecodingKey, Rejected> {
+    async fn key_for(
+        &self,
+        kid: Option<&str>,
+        alg: Algorithm,
+    ) -> std::result::Result<DecodingKey, Rejected> {
+        // A key whose cache has expired, kept in case the refresh fails.
+        let mut stale: Option<jsonwebtoken::jwk::Jwk> = None;
         for attempt in 0..2 {
             let refresh = {
                 let keys = self.keys.read().await;
                 match keys.as_ref() {
                     None => true,
                     Some(k) => {
+                        let usable: Vec<&jsonwebtoken::jwk::Jwk> =
+                            k.set.keys.iter().filter(|j| signs_with(j, alg)).collect();
                         let found = match kid {
-                            Some(kid) => k.set.find(kid),
-                            None if k.set.keys.len() == 1 => k.set.keys.first(),
+                            Some(kid) => usable
+                                .iter()
+                                .find(|j| j.common.key_id.as_deref() == Some(kid))
+                                .copied(),
+                            None if usable.len() == 1 => usable.first().copied(),
                             None => None,
                         };
-                        if let Some(jwk) = found
-                            && k.fetched.elapsed() < JWKS_TTL
-                        {
-                            return DecodingKey::from_jwk(jwk)
-                                .map_err(|e| Rejected(format!("unusable key: {e}")));
+                        if let Some(jwk) = found {
+                            if k.fetched.elapsed() < JWKS_TTL {
+                                return DecodingKey::from_jwk(jwk)
+                                    .map_err(|e| Rejected(format!("unusable key: {e}")));
+                            }
+                            if k.fetched.elapsed() < MAX_STALE {
+                                stale = Some(jwk.clone());
+                            }
                         }
                         attempt == 0 && k.fetched.elapsed() > REFRESH_COOLDOWN
                             || k.fetched.elapsed() >= JWKS_TTL
@@ -246,7 +262,18 @@ impl Verifier {
             if !refresh {
                 break;
             }
-            self.refresh_keys().await?;
+            if let Err(e) = self.refresh_keys().await {
+                // The IdP is unreachable: keep accepting tokens signed with a
+                // key we already trusted instead of locking everybody out.
+                return match stale {
+                    Some(jwk) => {
+                        tracing::warn!(error = %e.0, "JWKS refresh failed; using cached keys");
+                        DecodingKey::from_jwk(&jwk)
+                            .map_err(|e| Rejected(format!("unusable key: {e}")))
+                    }
+                    None => Err(e),
+                };
+            }
         }
         Err(Rejected("no matching signing key".into()))
     }
@@ -270,7 +297,7 @@ impl Verifier {
                 )));
             }
         }
-        let key = self.key_for(header.kid.as_deref()).await?;
+        let key = self.key_for(header.kid.as_deref(), header.alg).await?;
         let mut validation = Validation::new(header.alg);
         validation.set_issuer(&[self.config.issuer.as_str()]);
         validation.leeway = self.config.leeway;
@@ -289,6 +316,19 @@ impl Verifier {
         }
         let data = jsonwebtoken::decode::<serde_json::Value>(token, &key, &validation)
             .map_err(|e| Rejected(format!("invalid token: {e}")))?;
+        // jsonwebtoken also accepts an array `iss` with one matching element,
+        // and an empty `sub`: neither is a token this API should trust.
+        if !data.claims.get("iss").is_some_and(|v| v.is_string()) {
+            return Err(Rejected("the iss claim must be a single string".into()));
+        }
+        if data
+            .claims
+            .get("sub")
+            .and_then(|v| v.as_str())
+            .is_none_or(|s| s.trim().is_empty())
+        {
+            return Err(Rejected("the sub claim must not be empty".into()));
+        }
         // Keycloak marks its tokens with a `typ` claim: `Bearer` for access
         // tokens, `ID`, `Refresh`, `Logout` … for the others.
         if let Some(typ) = data.claims.get("typ").and_then(|v| v.as_str())
@@ -334,6 +374,27 @@ impl Verifier {
             tenant,
             claims,
         }
+    }
+}
+
+/// `true` if the JWK may verify a signature made with `alg`: keys published
+/// for encryption (`use: enc`) or for a different algorithm are skipped.
+fn signs_with(jwk: &jsonwebtoken::jwk::Jwk, alg: Algorithm) -> bool {
+    use jsonwebtoken::jwk::{KeyOperations, PublicKeyUse};
+    if matches!(
+        jwk.common.public_key_use,
+        Some(PublicKeyUse::Encryption | PublicKeyUse::Other(_))
+    ) {
+        return false;
+    }
+    if let Some(ops) = &jwk.common.key_operations
+        && !ops.iter().any(|o| matches!(o, KeyOperations::Verify))
+    {
+        return false;
+    }
+    match &jwk.common.key_algorithm {
+        Some(key_alg) => format!("{key_alg:?}") == format!("{alg:?}"),
+        None => true,
     }
 }
 
