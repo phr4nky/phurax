@@ -102,6 +102,9 @@ All notable changes to this project are documented here. The format follows
   origins (`"*"` with credentials refused), body size limit (413) and request timeout (503) as
   problem responses, optional per-client rate limit with trusted proxies (`[http]`). Swagger UI
   under its own CSP without inline scripts.
+- OpenTelemetry metrics (feature `otel`): every `metrics` metric (framework and application) is
+  exported via OTLP next to Prometheus (`[otel] metrics`, `metrics_interval_secs`), flushed on
+  shutdown; `phurax::metrics` re-export for application metrics; Prometheus histogram upkeep.
 - OpenTelemetry tracing (feature `otel`): OTLP/HTTP export with batching, parent-based sampling,
   `service.name`; request spans named after the route, continuing W3C `traceparent`; helpers
   `current_trace_headers` / `continue_trace` to propagate context; flush on shutdown. Request

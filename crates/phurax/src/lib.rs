@@ -62,6 +62,10 @@ pub use phurax_macros::Entity;
 #[cfg(feature = "postgres")]
 pub use phurax_sqlx as db;
 
+/// Application metrics (feature `observability`), served under `/q/metrics`
+/// and, with `otel`, exported via OTLP: `phurax::metrics::counter!("…")`.
+#[cfg(feature = "observability")]
+pub use phurax_observability::metrics;
 /// OpenTelemetry tracing (feature `otel`): trace context for outgoing calls
 /// and messages.
 #[cfg(feature = "otel")]

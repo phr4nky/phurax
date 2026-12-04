@@ -40,6 +40,26 @@ pub struct OtelConfig {
     pub sample_ratio: Option<f64>,
     /// Export timeout in seconds (default 10).
     pub timeout_secs: Option<u64>,
+    /// Export metrics too (default: when export is on).
+    pub metrics: Option<bool>,
+    /// Seconds between metric exports (default 60).
+    pub metrics_interval_secs: Option<u64>,
+}
+
+/// The resource describing this service.
+pub(crate) fn resource(cfg: &OtelConfig) -> Resource {
+    let service_name = cfg
+        .service_name
+        .clone()
+        .or_else(|| std::env::var("OTEL_SERVICE_NAME").ok())
+        .unwrap_or_else(|| "phurax".into());
+    Resource::builder()
+        .with_service_name(service_name)
+        .with_attribute(opentelemetry::KeyValue::new(
+            "telemetry.sdk.framework",
+            concat!("phurax ", env!("CARGO_PKG_VERSION")),
+        ))
+        .build()
 }
 
 static PROVIDER: OnceLock<Mutex<Option<SdkTracerProvider>>> = OnceLock::new();
@@ -91,10 +111,6 @@ where
     let exporter = exporter
         .build()
         .map_err(|e| Error::config(format!("OpenTelemetry exporter: {e}")))?;
-    let service_name = cfg
-        .service_name
-        .or_else(|| std::env::var("OTEL_SERVICE_NAME").ok())
-        .unwrap_or_else(|| "phurax".into());
     let processor =
         opentelemetry_sdk::trace::span_processor_with_async_runtime::BatchSpanProcessor::builder(
             exporter,
@@ -106,15 +122,7 @@ where
         .with_sampler(Sampler::ParentBased(Box::new(Sampler::TraceIdRatioBased(
             ratio,
         ))))
-        .with_resource(
-            Resource::builder()
-                .with_service_name(service_name)
-                .with_attribute(opentelemetry::KeyValue::new(
-                    "telemetry.sdk.framework",
-                    concat!("phurax ", env!("CARGO_PKG_VERSION")),
-                ))
-                .build(),
-        )
+        .with_resource(resource(&cfg))
         .build();
     let tracer = provider.tracer("phurax");
     opentelemetry::global::set_tracer_provider(provider.clone());

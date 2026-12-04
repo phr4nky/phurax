@@ -87,6 +87,10 @@ name = "otel"
 required-features = ["otel"]
 
 [[test]]
+name = "otel_metrics"
+required-features = ["otel"]
+
+[[test]]
 name = "tenancy"
 required-features = ["postgres", "devservices", "testing", "security"]
 

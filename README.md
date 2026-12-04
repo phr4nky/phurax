@@ -633,6 +633,13 @@ sample_ratio = 0.25       # of new traces; a caller's sampling decision is kept
 - Collector credentials belong in `OTEL_EXPORTER_OTLP_HEADERS`, not in `phurax.toml`.
 - Buffered spans are flushed on shutdown. Invalid settings stop the startup.
 
+**Metrics** go the same way. Every metric recorded with the `metrics` facade is exported via OTLP
+(every `metrics_interval_secs`, default 60) and is still served under `/q/metrics`. That covers
+Phurax's own metrics such as `http_server_requests_total` and your own, recorded with
+`phurax::metrics::counter!("orders_placed_total", "channel" => "web").increment(1)`. Names and
+labels are kept, and labels become attributes. Set `metrics = false` under `[otel]` to export
+traces only.
+
 ## Container images
 
 `examples/Dockerfile` builds any example into a small distroless image that runs as a non-root
