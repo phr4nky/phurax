@@ -124,8 +124,9 @@ pub fn derive_entity(item: TokenStream) -> TokenStream {
         .into()
 }
 
-/// Marks an impl block whose `#[tool]` methods are offered to AI agents
-/// over MCP (feature `ai`). Every tool needs an access rule.
+/// Marks an impl block whose `#[tool]`, `#[resource("uri")]` and `#[prompt]`
+/// methods are offered to AI agents over MCP (feature `ai`). Each needs an
+/// access rule.
 #[proc_macro_attribute]
 pub fn tools(attr: TokenStream, item: TokenStream) -> TokenStream {
     tools::expand(attr.into(), item.into())

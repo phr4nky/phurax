@@ -17,6 +17,7 @@ fn ui() {
     t.pass("tests/ui/pass_*.rs");
     t.compile_fail("tests/ui/missing_access_rule.rs");
     t.compile_fail("tests/ui/tool_without_access_rule.rs");
+    t.compile_fail("tests/ui/resource_template_mismatch.rs");
     t.compile_fail("tests/ui/tools_without_ai.rs");
     t.compile_fail("tests/ui/unknown_path_param.rs");
     t.compile_fail("tests/ui/roles_without_security.rs");

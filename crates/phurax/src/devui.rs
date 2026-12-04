@@ -208,11 +208,15 @@ fn messaging(info: &DevInfo) -> Json {
 fn mcp_tools(info: &DevInfo) -> Json {
     let config = info.container.config();
     let tools = crate::introspect::tools();
+    let resources = crate::introspect::resources();
+    let prompts = crate::introspect::prompts();
     json!({
         "enabled": cfg!(feature = "ai"),
         "path": config.get_or("mcp.path", "/mcp".to_string()).unwrap_or_else(|_| "/mcp".into()),
         "public_tools": tools.iter().filter(|t| t["access"]["kind"] == "public").count(),
         "tools": tools,
+        "resources": resources,
+        "prompts": prompts,
     })
 }
 
@@ -477,6 +481,58 @@ fn render_tools(d: &Json) -> (String, String) {
         );
     }
     b.push_str("</table>");
+    let access_cell = |v: &Json| {
+        if v["access"]["kind"] == "public" {
+            "<span class=masked>public</span>".to_string()
+        } else {
+            text(&v["access_text"])
+        }
+    };
+    let resources = d["resources"].as_array().cloned().unwrap_or_default();
+    if !resources.is_empty() {
+        b.push_str("<h2>Resources</h2><table><tr><th>URI</th><th>Access</th><th>MIME type</th><th>Handler</th><th>Description</th></tr>");
+        for r in &resources {
+            let _ = write!(
+                b,
+                "<tr><td><code>{}</code></td><td>{}</td><td>{}</td><td><code>{}</code></td><td>{}</td></tr>",
+                text(&r["uri"]),
+                access_cell(r),
+                text(&r["mime_type"]),
+                text(&r["handler"]),
+                text(&r["description"])
+            );
+        }
+        b.push_str("</table>");
+    }
+    let prompts = d["prompts"].as_array().cloned().unwrap_or_default();
+    if !prompts.is_empty() {
+        b.push_str("<h2>Prompts</h2><table><tr><th>Prompt</th><th>Access</th><th>Arguments</th><th>Handler</th><th>Description</th></tr>");
+        for p in &prompts {
+            let args: Vec<String> = p["arguments"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|a| {
+                    let name = a["name"].as_str().unwrap_or("");
+                    if a["required"] == true {
+                        name.to_string()
+                    } else {
+                        format!("{name}?")
+                    }
+                })
+                .collect();
+            let _ = write!(
+                b,
+                "<tr><td><code>{}</code></td><td>{}</td><td>{}</td><td><code>{}</code></td><td>{}</td></tr>",
+                text(&p["name"]),
+                access_cell(p),
+                escape(&args.join(", ")),
+                text(&p["handler"]),
+                text(&p["description"])
+            );
+        }
+        b.push_str("</table>");
+    }
     b.push_str(&json_link("/q/dev/tools.json"));
     ("MCP Tools".into(), b)
 }

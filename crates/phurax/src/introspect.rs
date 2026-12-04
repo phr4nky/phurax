@@ -1,5 +1,5 @@
-//! What the application exposes besides HTTP endpoints: MCP tools and
-//! message consumers. Shared by the Dev UI and `PHURAX_PRINT_ROUTES`
+//! What the application exposes besides HTTP endpoints: MCP tools,
+//! resources and prompts, and message consumers. Shared by the Dev UI and `PHURAX_PRINT_ROUTES`
 //! (`cargo phurax routes`).
 
 #[allow(unused_imports)]
@@ -23,6 +23,56 @@ pub(crate) fn tools() -> Vec<Value> {
                     "read_only": t.read_only,
                     "destructive": t.destructive,
                     "description": t.description,
+                })
+            })
+            .collect();
+        list.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+        list
+    }
+    #[cfg(not(feature = "ai"))]
+    Vec::new()
+}
+
+/// MCP resources and resource templates (empty without the `ai` feature).
+pub(crate) fn resources() -> Vec<Value> {
+    #[cfg(feature = "ai")]
+    {
+        let mut list: Vec<Value> = phurax_ai::resources()
+            .into_iter()
+            .map(|r| {
+                json!({
+                    "uri": r.uri,
+                    "template": r.is_template(),
+                    "name": r.name,
+                    "mime_type": r.mime_type,
+                    "handler": r.handler,
+                    "access": r.access,
+                    "access_text": r.access.describe(),
+                    "description": r.description,
+                })
+            })
+            .collect();
+        list.sort_by(|a, b| a["uri"].as_str().cmp(&b["uri"].as_str()));
+        list
+    }
+    #[cfg(not(feature = "ai"))]
+    Vec::new()
+}
+
+/// MCP prompts (empty without the `ai` feature).
+pub(crate) fn prompts() -> Vec<Value> {
+    #[cfg(feature = "ai")]
+    {
+        let mut list: Vec<Value> = phurax_ai::prompts()
+            .into_iter()
+            .map(|p| {
+                json!({
+                    "name": p.name,
+                    "handler": p.handler,
+                    "access": p.access,
+                    "access_text": p.access.describe(),
+                    "arguments": phurax_ai::prompt_arguments(&(p.arguments_schema)()),
+                    "description": p.description,
                 })
             })
             .collect();

@@ -77,6 +77,13 @@ All notable changes to this project are documented here. The format follows
   rate limits, origin checks and OAuth protected resource metadata; prompt-injection guards
   (`scan`, `sanitize`, `wrap_untrusted`) applied to tool output. MCP tools are listed in the
   Security Dev UI.
+- MCP resources (`#[resource("scheme://path/{var}")]`, static and templated, compile-time checked
+  against the parameters) and prompts (`#[prompt]`), each with a mandatory access rule, per-caller
+  visibility, audit and rate limit; resource content passes the output guard, prompt arguments are
+  sanitized. Shown in the Dev UI (MCP Tools page), `cargo phurax routes` and the security overview.
+- MCP streaming: tools take `progress: Progress`; calls with a `progressToken` that accept
+  `text/event-stream` are answered as SSE with `notifications/progress`, then the result.
+- MCP refuses to start with two tools/prompts of the same name or two resources with the same URI.
 - Macros: `#[application]`, `#[service]`, `#[config]`, `#[controller]` with `#[get]`/`#[post]`/
   `#[put]`/`#[patch]`/`#[delete]`, `#[permit_all]`/`#[authenticated]`/`#[roles_allowed]`
   (deny-by-default, enforced at compile time), `#[audited]`, `#[derive(Entity)]`, `#[phurax::test]`.
