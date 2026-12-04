@@ -165,6 +165,11 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
         None => quote!(::core::concat!(::core::module_path!(), "::", #fn_name)),
     };
     let block = &f.block;
+    let required = if redis {
+        quote!(::phurax::__redis_cache_required!();)
+    } else {
+        quote!()
+    };
     let (cache_ty, cache_new) = if redis {
         (
             quote!(::phurax::cache::RedisCache<(#(#key_tys,)*), #value_ty>),
@@ -177,6 +182,7 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
         )
     };
     f.block = syn::parse_quote!({
+        #required
         static __PHURAX_CACHE: #cache_ty = #cache_new;
         let __key = (#(#key_exprs,)*);
         __PHURAX_CACHE.get_or_try_insert(__key, async move #block).await

@@ -513,19 +513,35 @@ mod redis_store {
     }
 }
 
-/// `#[cached(store = "redis")]` without the `redis` feature: a compile error.
+#[cfg(feature = "redis")]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __redis_cache_required {
+    () => {};
+}
+
 #[cfg(not(feature = "redis"))]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __redis_cache_required {
+    () => {
+        ::core::compile_error!(
+            "#[cached(store = \"redis\")] needs the `redis` feature of phurax (`cargo phurax add redis`)"
+        );
+    };
+}
+
+/// Placeholder without the `redis` feature: `#[cached(store = "redis")]`
+/// then fails to compile with `__redis_cache_required!`, and this type only
+/// keeps further errors out of the message.
+#[cfg(not(feature = "redis"))]
+#[doc(hidden)]
 pub struct RedisCache<K, V>(std::marker::PhantomData<fn() -> (K, V)>);
 
 #[cfg(not(feature = "redis"))]
 impl<K, V> RedisCache<K, V> {
-    const NEEDS_REDIS: () =
-        panic!("#[cached(store = \"redis\")] needs the `redis` feature of phurax");
-
     #[doc(hidden)]
-    #[allow(clippy::let_unit_value)]
     pub const fn new(_: &'static str, _: Duration) -> Self {
-        let () = Self::NEEDS_REDIS;
         Self(std::marker::PhantomData)
     }
 
