@@ -33,10 +33,10 @@ pub mod testing;
 pub use app::{App, Phurax, PhuraxBuilder};
 
 pub use phurax_core as core;
-pub use phurax_core::{Config, Error, Principal, Profile, Result, Tenant};
+pub use phurax_core::{Config, Error, Policy, Principal, Profile, Result, Tenant};
 pub use phurax_macros::{
-    application, audited, authenticated, config, controller, delete, get, patch, permit_all, post,
-    put, roles_allowed, service, test,
+    application, audited, authenticated, config, controller, delete, get, patch,
+    permissions_allowed, permit_all, post, put, roles_allowed, service, test,
 };
 pub use phurax_web as web;
 pub use phurax_web::{Created, NoContent};
@@ -69,9 +69,9 @@ pub use phurax_openapi as openapi;
 /// Everything an application usually needs: `use phurax::prelude::*;`
 pub mod prelude {
     pub use crate::{
-        Created, Error, Json, NoContent, Phurax, Principal, Query, Result, Tenant, application,
-        audited, authenticated, config, controller, delete, get, patch, permit_all, post, put,
-        roles_allowed, service,
+        Created, Error, Json, NoContent, Phurax, Policy, Principal, Query, Result, Tenant,
+        application, audited, authenticated, config, controller, delete, get, patch,
+        permissions_allowed, permit_all, post, put, roles_allowed, service,
     };
     pub use std::sync::Arc;
 
@@ -104,7 +104,7 @@ macro_rules! __security_required {
 macro_rules! __security_required {
     () => {
         ::core::compile_error!(
-            "#[authenticated] and #[roles_allowed] need an authentication mechanism: \
+            "#[authenticated], #[roles_allowed] and #[permissions_allowed] need an authentication mechanism: \
              enable the `oidc` feature of phurax (`cargo phurax add oidc`)"
         );
     };

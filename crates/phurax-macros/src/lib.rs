@@ -83,6 +83,8 @@ marker_attribute!(
     authenticated,
     /// Endpoint requires one of the roles.
     roles_allowed,
+    /// Endpoint requires one of the permissions (e.g. `"documents:write"`).
+    permissions_allowed,
     /// Endpoint emits an audit event per request.
     audited,
 );

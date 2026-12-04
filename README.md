@@ -114,7 +114,8 @@ Every endpoint must say who may call it. Forgetting it is a build error, not a v
 
 ```text
 error: endpoint `list` declares no access rule. Phurax is deny-by-default: add #[permit_all],
-       #[authenticated] or #[roles_allowed("role")] to the method (or after #[controller] on the impl block)
+       #[authenticated], #[roles_allowed("role")] or #[permissions_allowed("resource:action")]
+       to the method (or after #[controller] on the impl block)
 ```
 
 The compiler also rejects path placeholders without a matching parameter, two conflicting access
@@ -139,6 +140,49 @@ The `oidc` extension verifies bearer tokens against your identity provider's JWK
 - roles and tenant read from configurable claims (Keycloak defaults).
 
 The handler receives the caller as a typed `Principal` parameter.
+
+### Permissions and policies
+
+Roles say who someone is; permissions say what they may do. Map roles to permissions in
+`phurax.toml` (or read them from a token claim with `auth.oidc.permissions_claim = "scope"`) and
+require them per endpoint:
+
+```toml
+[auth.permissions]
+admin  = ["*"]
+editor = ["documents:*"]          # covers documents:read, documents:delete, …
+user   = ["documents:read"]
+```
+
+```rust
+#[delete("/{id}")]
+#[permissions_allowed("documents:delete")]
+async fn delete(&self, id: Uuid) -> Result<()> { … }
+```
+
+Decisions that depend on the resource – "only the author may edit" – are policies: small, named,
+unit-testable types. A denial is answered with `403` and logged with the policy's name:
+
+```rust
+struct EditDocument;
+
+impl Policy<Document> for EditDocument {
+    fn allows(&self, p: &Principal, doc: &Document) -> bool {
+        doc.author == p.subject || p.has_permission("documents:edit-any")
+    }
+}
+
+#[put("/{id}")]
+#[authenticated]
+async fn edit(&self, id: Uuid, principal: Principal, body: Json<Edit>) -> Result<Document> {
+    let doc = self.docs.find_by_id(id).await?;
+    principal.authorize(&doc, &EditDocument)?;
+    …
+}
+```
+
+Required permissions are concrete names; a wildcard in `#[permissions_allowed]` is a compile error,
+so a typo can never grant more than intended.
 
 ### Multi-tenancy, enforced by the type system
 
@@ -208,7 +252,7 @@ Enable with `cargo phurax add <name>` (or Cargo features of `phurax`):
 | `observability` | (default) logs (pretty in dev, JSON in prod), `/q/health/*`, `/q/metrics` |
 | `postgres`      | `Db`, `#[derive(Entity)]`, `Repository<T>`, migrations at startup          |
 | `redis`         | injectable `Redis` client                                                 |
-| `oidc`          | bearer-token authentication, `#[authenticated]`, `#[roles_allowed]`       |
+| `oidc`          | bearer-token authentication, `#[authenticated]`, `#[roles_allowed]`, `#[permissions_allowed]` |
 | `openapi`       | `/q/openapi`, `/q/swagger-ui`; schemas for types with `#[derive(JsonSchema)]` |
 | `devservices`   | Docker containers for Postgres, Redis, Keycloak in dev and test            |
 | `testing`       | `TestApp`, `TestIdentity`                                                 |
@@ -317,7 +361,6 @@ async fn admins_can_create_users() {
 
 ## Roadmap
 
-- Policy engine (attribute-based rules next to roles)
 - Build provenance (SLSA) for released binaries
 - Messaging extension (Kafka/NATS) with Dev Services
 - AI security extensions: MCP server support, prompt-injection guards, tool-call authorization

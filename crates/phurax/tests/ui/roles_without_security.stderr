@@ -1,4 +1,4 @@
-error: #[authenticated] and #[roles_allowed] need an authentication mechanism: enable the `oidc` feature of phurax (`cargo phurax add oidc`)
+error: #[authenticated], #[roles_allowed] and #[permissions_allowed] need an authentication mechanism: enable the `oidc` feature of phurax (`cargo phurax add oidc`)
   --> tests/ui/roles_without_security.rs:10:14
    |
 10 |     async fn clear(&self) -> Result<()> {

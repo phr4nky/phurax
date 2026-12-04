@@ -70,3 +70,7 @@ required-features = ["postgres", "devservices", "testing", "security"]
 [[test]]
 name = "ui_postgres"
 required-features = ["postgres"]
+
+[[test]]
+name = "policies"
+required-features = ["security", "testing"]

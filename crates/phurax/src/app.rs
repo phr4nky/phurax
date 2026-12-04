@@ -163,6 +163,24 @@ impl PhuraxBuilder {
             router = router.merge(phurax_web::security_dev_ui(framework));
         }
         router = router.fallback(phurax_web::not_found);
+        // Role → permission mapping. Added before the extensions' layers, so it
+        // runs after authentication and before the endpoints' access checks.
+        let permissions: phurax_core::PermissionMap =
+            container.config().get_section("auth.permissions")?;
+        if !permissions.is_empty() {
+            let permissions = Arc::new(permissions);
+            router = router.layer(axum::middleware::from_fn(
+                move |mut req: axum::extract::Request, next: axum::middleware::Next| {
+                    let permissions = permissions.clone();
+                    async move {
+                        if let Some(p) = req.extensions_mut().get_mut::<phurax_core::Principal>() {
+                            permissions.apply(p);
+                        }
+                        next.run(req).await
+                    }
+                },
+            ));
+        }
         for ext in self.extensions.iter().rev() {
             router = ext.wrap(router, &container)?;
         }

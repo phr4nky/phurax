@@ -243,6 +243,12 @@ pub fn build_document(config: &Config, routes: &[RouteInfo]) -> Result<Value> {
                 responses.insert("401".into(), problem_response("not authenticated"));
                 responses.insert("403".into(), problem_response("missing role"));
             }
+            Access::Permissions(perms) => {
+                any_secured = true;
+                op.insert("security".into(), json!([{ "bearerAuth": perms }]));
+                responses.insert("401".into(), problem_response("not authenticated"));
+                responses.insert("403".into(), problem_response("missing permission"));
+            }
         }
         op.insert("x-phurax-access".into(), json!(r.access.describe()));
         responses.insert("500".into(), problem_response("internal error"));

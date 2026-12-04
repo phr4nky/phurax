@@ -16,7 +16,7 @@ pub use config::{Config, Profile};
 pub use container::{BoxFuture, Component, ComponentRegistration, Container};
 pub use error::{Error, Result};
 pub use extension::{Extension, HealthCheck, HealthStatus};
-pub use security::{Access, Principal, Tenant};
+pub use security::{Access, PermissionMap, Policy, Principal, Tenant};
 
 #[doc(hidden)]
 pub use inventory;

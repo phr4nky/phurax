@@ -11,7 +11,8 @@ Key facts for code generation:
 - Endpoints: `#[controller("/base")] impl S { #[get("/{id}")] #[authenticated] async fn f(&self, id: Uuid) -> Result<T> }`.
   Path placeholders bind to parameters of the same name; other parameters are axum extractors (`Json<T>` last, `Query<T>`, `Principal`).
   Return `Result<T>` (JSON 200), `Result<Created<T>>` (201), `Result<()>` (204).
-- Every endpoint needs exactly one of `#[permit_all]`, `#[authenticated]`, `#[roles_allowed("r")]` (compile error otherwise). `#[audited]` logs an audit event.
+- Every endpoint needs exactly one of `#[permit_all]`, `#[authenticated]`, `#[roles_allowed("r")]`, `#[permissions_allowed("res:action")]` (compile error otherwise). `#[audited]` logs an audit event.
+- Permissions come from `[auth.permissions]` (role -> list, `res:*` and `*` wildcards) and `auth.oidc.permissions_claim`. Resource-dependent rules: implement `Policy<R>` and call `principal.authorize(&resource, &MyPolicy)?`.
 - Errors: `Error::bad_request|unauthorized|forbidden|not_found|conflict(msg)`, `Error::internal(e)`; `?` works for sqlx/redis errors.
 - Persistence (feature `postgres`): `#[derive(Entity)] #[entity(table = "t")]` struct with `id` (or `#[id]`) field; inject `Repository<T>`: `get`, `find_by_id`, `list_all`, `page`, `count`, `persist`, `update`, `delete_by_id`, `find("col = $1").bind(v).all()/one()/optional()`. SQL files in `migrations/`.
 - Multi-tenancy: `#[tenant] tenant: String` field in the entity; handler parameter `tenant: Tenant`; `repo.tenant(&tenant).list_all()` etc. (unscoped calls do not compile).

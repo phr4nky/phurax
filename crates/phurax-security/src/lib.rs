@@ -26,6 +26,7 @@
 //! audience = "my-api"                             # required outside dev/test
 //! roles_claim = "realm_access.roles"              # default (Keycloak); e.g. "groups"
 //! tenant_claim = "tenant"                         # optional, fills Principal::tenant
+//! permissions_claim = "scope"                     # optional, fills Principal::permissions
 //! jwks_url = "…"                                  # optional, default from discovery
 //! ```
 
@@ -80,6 +81,10 @@ pub struct OidcConfig {
     /// Dotted path to the tenant claim.
     #[serde(default)]
     pub tenant_claim: Option<String>,
+    /// Dotted path to granted permissions (array or space-separated string,
+    /// e.g. `scope` or `permissions`). Off by default.
+    #[serde(default)]
+    pub permissions_claim: Option<String>,
     /// JWKS endpoint; discovered from the issuer if omitted.
     #[serde(default)]
     pub jwks_url: Option<String>,
@@ -342,16 +347,11 @@ impl Verifier {
     }
 
     fn principal(&self, claims: serde_json::Value) -> Principal {
-        let roles: BTreeSet<String> = claim_path(&claims, &self.config.roles_claim)
-            .map(|v| match v {
-                serde_json::Value::Array(a) => a
-                    .iter()
-                    .filter_map(|r| r.as_str().map(String::from))
-                    .collect(),
-                serde_json::Value::String(s) => s.split_whitespace().map(String::from).collect(),
-                _ => BTreeSet::new(),
-            })
-            .unwrap_or_default();
+        let roles = string_set(claim_path(&claims, &self.config.roles_claim));
+        let permissions = match self.config.permissions_claim.as_deref() {
+            Some(path) => string_set(claim_path(&claims, path)),
+            None => BTreeSet::new(),
+        };
         let tenant = self
             .config
             .tenant_claim
@@ -372,6 +372,7 @@ impl Verifier {
             name,
             roles,
             tenant,
+            permissions,
             claims,
         }
     }
@@ -395,6 +396,18 @@ fn signs_with(jwk: &jsonwebtoken::jwk::Jwk, alg: Algorithm) -> bool {
     match &jwk.common.key_algorithm {
         Some(key_alg) => format!("{key_alg:?}") == format!("{alg:?}"),
         None => true,
+    }
+}
+
+/// Reads an array of strings or a space-separated string.
+fn string_set(value: Option<&serde_json::Value>) -> BTreeSet<String> {
+    match value {
+        Some(serde_json::Value::Array(a)) => a
+            .iter()
+            .filter_map(|r| r.as_str().map(String::from))
+            .collect(),
+        Some(serde_json::Value::String(s)) => s.split_whitespace().map(String::from).collect(),
+        _ => BTreeSet::new(),
     }
 }
 
@@ -616,17 +629,21 @@ mod tests {
             audience: None,
             roles_claim: "realm_access.roles".into(),
             tenant_claim: Some("org.id".into()),
+            permissions_claim: Some("scope".into()),
             jwks_url: None,
             leeway: 0,
         });
         let p = v.principal(serde_json::json!({
             "sub": "123", "preferred_username": "alice",
             "realm_access": { "roles": ["admin", "user"] },
-            "org": { "id": "acme" }
+            "org": { "id": "acme" },
+            "scope": "openid documents:read"
         }));
         assert_eq!(p.subject, "123");
         assert_eq!(p.name.as_deref(), Some("alice"));
         assert!(p.has_role("admin"));
         assert_eq!(p.tenant.as_deref(), Some("acme"));
+        assert!(p.has_permission("documents:read"));
+        assert!(!p.has_permission("documents:write"));
     }
 }
