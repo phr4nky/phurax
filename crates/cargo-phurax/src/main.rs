@@ -1,5 +1,7 @@
 //! `cargo phurax` – the Phurax command line.
 
+mod kube;
+
 use std::collections::BTreeSet;
 use std::fs;
 use std::io::BufRead;
@@ -69,6 +71,24 @@ enum Cmd {
     },
     /// Check dependencies for known vulnerabilities and license issues.
     Audit,
+    /// Write hardened Kubernetes manifests (Deployment, Service, NetworkPolicy, …).
+    Kube {
+        /// Container image (default `<name>:<version>`).
+        #[arg(long)]
+        image: Option<String>,
+        /// Namespace.
+        #[arg(long)]
+        namespace: Option<String>,
+        /// Number of pods.
+        #[arg(long, default_value_t = 2)]
+        replicas: u32,
+        /// A Secret whose keys become environment variables (e.g. PHURAX_DB__URL).
+        #[arg(long)]
+        env_from_secret: Option<String>,
+        /// Output file (`-` for stdout).
+        #[arg(short, long, default_value = "kubernetes.yaml")]
+        output: PathBuf,
+    },
 }
 
 struct Extension {
@@ -96,6 +116,12 @@ const EXTENSIONS: &[Extension] = &[
         features: &["rest-client"],
         deps: &[],
         about: "REST client with SSRF protection: RestClient, #[rest_client(\"name\")] with [rest_clients.<name>]",
+    },
+    Extension {
+        name: "websockets",
+        features: &["websockets"],
+        deps: &[],
+        about: "WebSocket endpoints (WsUpgrade) with access rules, origin check and limits under [http.websockets]",
     },
     Extension {
         name: "ai",
@@ -148,11 +174,51 @@ fn main() {
         Cmd::Routes { json } => routes(json),
         Cmd::Sbom { output } => sbom(&output),
         Cmd::Audit => audit(),
+        Cmd::Kube {
+            image,
+            namespace,
+            replicas,
+            env_from_secret,
+            output,
+        } => kube_cmd(
+            kube::KubeOptions {
+                image,
+                namespace,
+                replicas,
+                env_from_secret,
+                ..Default::default()
+            },
+            &output,
+        ),
     };
     if let Err(e) = result {
         eprintln!("error: {e:#}");
         std::process::exit(1);
     }
+}
+
+fn kube_cmd(options: kube::KubeOptions, output: &Path) -> Result<()> {
+    if options.replicas == 0 {
+        bail!("--replicas must be at least 1");
+    }
+    let (name, version, port) = kube::project(Path::new("."))?;
+    let yaml = kube::render(&name, &version, port, &options)?;
+    if output == Path::new("-") {
+        print!("{yaml}");
+    } else {
+        fs::write(output, yaml)?;
+        println!(
+            "wrote {} (Deployment, Service, ServiceAccount, NetworkPolicy{}): review it, then `kubectl apply -f {}`",
+            output.display(),
+            if options.replicas > 1 {
+                ", PodDisruptionBudget"
+            } else {
+                ""
+            },
+            output.display()
+        );
+    }
+    Ok(())
 }
 
 fn valid_name(name: &str) -> bool {

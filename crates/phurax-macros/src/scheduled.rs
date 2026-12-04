@@ -14,6 +14,7 @@ struct JobAttr {
     spec: LitStr,
     delay: Option<LitStr>,
     name: Option<LitStr>,
+    cluster: bool,
 }
 
 /// Same grammar as `phurax_scheduler::parse_duration`.
@@ -68,6 +69,7 @@ fn parse_job(attr: &syn::Attribute) -> syn::Result<JobAttr> {
             spec,
             delay: None,
             name: None,
+            cluster: false,
         };
         while input.peek(Token![,]) {
             input.parse::<Token![,]>()?;
@@ -75,6 +77,10 @@ fn parse_job(attr: &syn::Attribute) -> syn::Result<JobAttr> {
                 break;
             }
             let key: syn::Ident = input.parse()?;
+            if key == "cluster" {
+                job.cluster = true;
+                continue;
+            }
             input.parse::<Token![=]>()?;
             let value: LitStr = input.parse()?;
             match key.to_string().as_str() {
@@ -92,9 +98,9 @@ fn parse_job(attr: &syn::Attribute) -> syn::Result<JobAttr> {
                     return Err(syn::Error::new(
                         key.span(),
                         if cron {
-                            "unknown #[cron] option; supported: name = \"…\""
+                            "unknown #[cron] option; supported: name = \"…\", cluster"
                         } else {
-                            "unknown #[every] option; supported: delay = \"…\", name = \"…\""
+                            "unknown #[every] option; supported: delay = \"…\", name = \"…\", cluster"
                         },
                     ));
                 }
@@ -173,6 +179,7 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
             .map(LitStr::value)
             .unwrap_or_else(|| ident.to_string());
         let spec = &job.spec;
+        let cluster = job.cluster;
         let schedule = if job.cron {
             quote!(::phurax::scheduler::Schedule::Cron(#spec))
         } else {
@@ -209,6 +216,7 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
                     description: #description,
                     schedule: #schedule,
                     initial_delay: #delay,
+                    cluster: #cluster,
                     build: #build_fn,
                 }
             }

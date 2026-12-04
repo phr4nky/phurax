@@ -63,6 +63,8 @@ impl PhuraxBuilder {
         extensions.push(Box::new(phurax_observability::ObservabilityExtension));
         #[cfg(feature = "postgres")]
         extensions.push(Box::new(phurax_sqlx::PostgresExtension));
+        #[cfg(feature = "postgres")]
+        extensions.push(Box::new(crate::cluster_lock::ClusterLockExtension));
         #[cfg(feature = "redis")]
         extensions.push(Box::new(phurax_redis::RedisExtension));
         #[cfg(feature = "rest-client")]

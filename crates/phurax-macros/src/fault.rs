@@ -10,7 +10,7 @@ use syn::{Expr, FnArg, ItemFn, Lit, LitStr, Meta, Pat, ReturnType};
 use crate::util::{last_ident, take_attrs};
 
 /// `500ms`, `2s`, `5m`, `1h`, `1h30m` → milliseconds.
-fn parse_ms(s: &str) -> Option<u64> {
+pub(crate) fn parse_ms(s: &str) -> Option<u64> {
     let mut rest = s;
     let mut total = 0u64;
     if rest.is_empty() {
