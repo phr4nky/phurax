@@ -146,7 +146,29 @@ pub async fn start(config: &Config, spec: &DevService) -> Result<Running> {
     }
 }
 
+/// `true` for a plausible image reference (`registry/repo:tag@digest`). It
+/// must not start with `-`: it is passed to `docker run` as an argument and
+/// would otherwise be parsed as an option.
+fn valid_image(image: &str) -> bool {
+    !image.is_empty()
+        && image.len() <= 512
+        && image
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphanumeric())
+        && image
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "._-/:@".contains(c))
+}
+
 async fn start_locked(config: &Config, spec: &DevService) -> Result<Running> {
+    if !valid_image(&spec.image) {
+        return Err(Error::config(format!(
+            "invalid Dev Services image `{}` for `{}`: expected an image reference such as \
+             `postgres:17-alpine` (set devservices.{}.image)",
+            spec.image, spec.name, spec.name
+        )));
+    }
     let key = format!("{}-{}", project_name(config), spec.name);
     if docker(&[s("info"), s("--format"), s("{{.ServerVersion}}")])
         .await
@@ -274,6 +296,17 @@ where
 mod tests {
     use super::*;
     use phurax_core::Profile;
+
+    #[test]
+    fn image_references_are_validated() {
+        assert!(valid_image("postgres:17-alpine"));
+        assert!(valid_image("quay.io/keycloak/keycloak:26.4"));
+        assert!(valid_image("redis@sha256:0123abcd"));
+        assert!(!valid_image("--privileged"));
+        assert!(!valid_image("-v/:/host"));
+        assert!(!valid_image("alpine sh"));
+        assert!(!valid_image(""));
+    }
 
     #[test]
     fn project_name_is_label_safe() {
