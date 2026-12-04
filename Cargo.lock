@@ -2142,13 +2142,18 @@ dependencies = [
  "async-trait",
  "futures-util",
  "inventory",
+ "opentelemetry",
+ "opentelemetry_sdk",
  "phurax-core",
  "phurax-devservices",
+ "phurax-observability",
  "rdkafka",
  "serde",
  "serde_json",
  "tokio",
  "tracing",
+ "tracing-opentelemetry",
+ "tracing-subscriber",
 ]
 
 [[package]]

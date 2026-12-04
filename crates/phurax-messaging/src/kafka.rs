@@ -136,10 +136,38 @@ impl KafkaBroker {
     }
 }
 
+fn kafka_trace_context(msg: &rdkafka::message::BorrowedMessage<'_>) -> super::TraceHeaders {
+    use rdkafka::message::{Headers, Message};
+    let Some(h) = msg.headers() else {
+        return Vec::new();
+    };
+    let pairs: Vec<(&str, &str)> = h
+        .iter()
+        .filter_map(|h| Some((h.key, std::str::from_utf8(h.value?).ok()?)))
+        .collect();
+    super::trace_context(pairs)
+}
+
 #[async_trait]
 impl Broker for KafkaBroker {
-    async fn publish(&self, topic: &str, key: Option<&[u8]>, payload: Vec<u8>) -> Result<()> {
+    async fn publish(
+        &self,
+        topic: &str,
+        key: Option<&[u8]>,
+        headers: &[(String, String)],
+        payload: Vec<u8>,
+    ) -> Result<()> {
         let mut record = FutureRecord::<[u8], [u8]>::to(topic).payload(&payload);
+        if !headers.is_empty() {
+            let mut owned = rdkafka::message::OwnedHeaders::new_with_capacity(headers.len());
+            for (k, v) in headers {
+                owned = owned.insert(rdkafka::message::Header {
+                    key: k,
+                    value: Some(v.as_bytes()),
+                });
+            }
+            record = record.headers(owned);
+        }
         if let Some(k) = key {
             record = record.key(k);
         }
@@ -174,7 +202,8 @@ impl Broker for KafkaBroker {
                     Ok(msg) => {
                         let key = msg.key().map(<[u8]>::to_vec);
                         let payload = msg.payload().map(<[u8]>::to_vec).unwrap_or_default();
-                        dispatch.handle(key, payload).await;
+                        let headers = kafka_trace_context(&msg);
+                        dispatch.handle(key, headers, payload).await;
                         if let Err(e) = consumer.commit_message(&msg, CommitMode::Async) {
                             tracing::warn!(topic = %topic, error = %e, "offset commit failed");
                         }

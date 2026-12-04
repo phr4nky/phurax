@@ -41,6 +41,8 @@
 use std::future::Future;
 use std::sync::{Arc, Mutex};
 
+use tracing::Instrument;
+
 use async_trait::async_trait;
 use phurax_core::{BoxFuture, Component, Config, Container, Error, Extension, HealthCheck, Result};
 use serde::Serialize;
@@ -175,9 +177,44 @@ pub fn consumers() -> Vec<(&'static str, &'static str)> {
         .collect()
 }
 
+/// Message headers carried for tracing: only W3C trace context
+/// (`traceparent`, `tracestate`), never application data.
+type TraceHeaders = Vec<(String, String)>;
+
+const TRACE_HEADERS: [&str; 2] = ["traceparent", "tracestate"];
+
+/// Keeps the W3C trace context headers of a message, bounded in size.
+fn trace_context<'a>(headers: impl IntoIterator<Item = (&'a str, &'a str)>) -> TraceHeaders {
+    headers
+        .into_iter()
+        .filter(|(k, v)| TRACE_HEADERS.iter().any(|t| t.eq_ignore_ascii_case(k)) && v.len() <= 512)
+        .map(|(k, v)| (k.to_ascii_lowercase(), v.to_string()))
+        .take(2)
+        .collect()
+}
+
+/// The trace context of the current span (empty without the `otel` feature).
+fn outgoing_trace_context() -> TraceHeaders {
+    #[cfg(feature = "otel")]
+    {
+        let h = phurax_observability::otel::current_trace_headers();
+        trace_context(h.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+    }
+    #[cfg(not(feature = "otel"))]
+    {
+        Vec::new()
+    }
+}
+
 #[async_trait]
 trait Broker: Send + Sync + 'static {
-    async fn publish(&self, topic: &str, key: Option<&[u8]>, payload: Vec<u8>) -> Result<()>;
+    async fn publish(
+        &self,
+        topic: &str,
+        key: Option<&[u8]>,
+        headers: &[(String, String)],
+        payload: Vec<u8>,
+    ) -> Result<()>;
     async fn consume(
         &self,
         topic: &str,
@@ -237,7 +274,19 @@ impl Messaging {
                 self.max_payload
             )));
         }
-        self.broker.publish(topic, key, payload).await
+        let span = tracing::info_span!(
+            "messaging.publish",
+            otel.name = %format_args!("{topic} publish"),
+            otel.kind = "producer",
+            messaging.system = self.kind,
+            messaging.destination.name = %topic,
+        );
+        async {
+            let headers = outgoing_trace_context();
+            self.broker.publish(topic, key, &headers, payload).await
+        }
+        .instrument(span)
+        .await
     }
 
     /// `"nats"` or `"kafka"`.
@@ -275,7 +324,26 @@ struct Dispatch {
 }
 
 impl Dispatch {
-    async fn handle(&self, key: Option<Vec<u8>>, payload: Vec<u8>) {
+    async fn handle(&self, key: Option<Vec<u8>>, headers: TraceHeaders, payload: Vec<u8>) {
+        let span = tracing::info_span!(
+            "messaging.process",
+            otel.name = %format_args!("{} process", self.topic),
+            otel.kind = "consumer",
+            messaging.system = self.messaging.kind,
+            messaging.destination.name = %self.topic,
+            messaging.consumer.handler = self.handler_name,
+        );
+        #[cfg(feature = "otel")]
+        phurax_observability::otel::continue_trace(
+            &span,
+            headers.iter().map(|(k, v)| (k.as_str(), v.as_str())),
+        );
+        self.handle_in_span(key, headers, payload)
+            .instrument(span)
+            .await
+    }
+
+    async fn handle_in_span(&self, key: Option<Vec<u8>>, headers: TraceHeaders, payload: Vec<u8>) {
         let failure = if payload.len() > self.max_payload {
             Some(format!(
                 "payload of {} bytes exceeds messaging.max_payload_bytes ({})",
@@ -312,7 +380,7 @@ impl Dispatch {
             if let Err(e) = self
                 .messaging
                 .broker
-                .publish(&dlq, key.as_deref(), body)
+                .publish(&dlq, key.as_deref(), &headers, body)
                 .await
             {
                 tracing::error!(topic = %dlq, error = %e, "dead-letter publish failed");
@@ -523,5 +591,140 @@ mod tests {
         let mut config = config;
         config.set("messaging.broker", "mqtt");
         assert!(broker_kind(&config).is_err());
+    }
+}
+
+#[cfg(all(test, feature = "otel"))]
+mod trace_tests {
+    use super::*;
+    use opentelemetry::trace::TracerProvider as _;
+    use tracing_subscriber::layer::SubscriberExt;
+
+    type Sent = (String, TraceHeaders, Vec<u8>);
+
+    #[derive(Default)]
+    struct Memory(Mutex<Vec<Sent>>);
+
+    #[async_trait]
+    impl Broker for Memory {
+        async fn publish(
+            &self,
+            topic: &str,
+            _key: Option<&[u8]>,
+            headers: &[(String, String)],
+            payload: Vec<u8>,
+        ) -> Result<()> {
+            self.0
+                .lock()
+                .unwrap()
+                .push((topic.to_string(), headers.to_vec(), payload));
+            Ok(())
+        }
+        async fn consume(
+            &self,
+            _topic: &str,
+            _group: &str,
+            _dispatch: Arc<Dispatch>,
+        ) -> Result<tokio::task::JoinHandle<()>> {
+            unreachable!()
+        }
+        async fn health(&self) -> std::result::Result<(), String> {
+            Ok(())
+        }
+    }
+
+    fn trace_id(headers: &[(String, String)]) -> Option<String> {
+        headers
+            .iter()
+            .find(|(k, _)| k == "traceparent")
+            .and_then(|(_, v)| v.split('-').nth(1).map(String::from))
+    }
+
+    #[test]
+    fn trace_context_flows_through_messages() {
+        let provider = opentelemetry_sdk::trace::SdkTracerProvider::builder().build();
+        let subscriber = tracing_subscriber::registry()
+            .with(tracing_opentelemetry::layer().with_tracer(provider.tracer("test")));
+        tracing::subscriber::with_default(subscriber, || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async {
+                let memory = Arc::new(Memory::default());
+                let messaging = Messaging {
+                    broker: memory.clone(),
+                    kind: "memory",
+                    max_payload: 1024,
+                };
+                let root = tracing::info_span!("root");
+                let root_id = {
+                    let _e = root.enter();
+                    trace_id(&outgoing_trace_context()).expect("root span has a trace")
+                };
+                messaging
+                    .publish("orders.created", &7u32)
+                    .instrument(root.clone())
+                    .await
+                    .unwrap();
+                let (_, headers, payload) = memory.0.lock().unwrap().pop().unwrap();
+                assert_eq!(trace_id(&headers).as_deref(), Some(root_id.as_str()));
+                // Outside any span the publish span starts a new trace.
+                messaging.publish("orders.created", &8u32).await.unwrap();
+                let fresh = trace_id(&memory.0.lock().unwrap().pop().unwrap().1).unwrap();
+                assert_ne!(fresh, root_id);
+
+                // The consumer continues the publisher's trace.
+                let seen: Arc<Mutex<TraceHeaders>> = Arc::default();
+                let sink = seen.clone();
+                let dispatch = Dispatch {
+                    topic: "orders.created".into(),
+                    handler_name: "Test::on_order",
+                    handler: Handler::json(move |_: u32| {
+                        let sink = sink.clone();
+                        async move {
+                            *sink.lock().unwrap() = outgoing_trace_context();
+                            Ok(())
+                        }
+                    }),
+                    max_payload: 1024,
+                    dead_letter: true,
+                    messaging: messaging.clone(),
+                };
+                dispatch
+                    .handle(None, headers.clone(), payload.clone())
+                    .await;
+                assert_eq!(
+                    trace_id(&seen.lock().unwrap()).as_deref(),
+                    Some(root_id.as_str())
+                );
+
+                // Dead letters keep the trace.
+                let failing = Dispatch {
+                    handler: Handler::json(|_: u32| async { Err(Error::conflict("no")) }),
+                    ..dispatch
+                };
+                failing.handle(None, headers, payload).await;
+                let (topic, dlq_headers, _) = memory.0.lock().unwrap().pop().unwrap();
+                assert_eq!(topic, "orders.created.dlq");
+                assert_eq!(trace_id(&dlq_headers).as_deref(), Some(root_id.as_str()));
+            });
+        });
+    }
+
+    #[test]
+    fn only_trace_context_is_kept() {
+        let long = "x".repeat(600);
+        let kept = trace_context([
+            ("x-api-key", "secret"),
+            (
+                "TraceParent",
+                "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+            ),
+            ("tracestate", long.as_str()),
+            ("baggage", "user=alice"),
+        ]);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].0, "traceparent");
     }
 }
