@@ -107,6 +107,7 @@ audit trail, problem-details errors, health checks, metrics and an OpenAPI docum
 | SmallRye Health / Metrics       | `/q/health/live`, `/q/health/ready`, `/q/metrics`   |
 | SmallRye OpenAPI                | `/q/openapi`, `/q/swagger-ui`                       |
 | Quarkus Scheduler `@Scheduled`  | `#[scheduled]` with `#[every("5m")]` / `#[cron("0 3 * * *")]` |
+| Quarkus Kubernetes extension    | `cargo phurax kube` (hardened manifests)            |
 | GraalVM native image            | not needed – it's Rust                              |
 
 ## Security model
@@ -621,6 +622,25 @@ docker build -f examples/Dockerfile --build-arg EXAMPLE=users -t users .
 Releases publish `ghcr.io/phr4nky/phurax-hello` and `ghcr.io/phr4nky/phurax-users` for amd64 and
 arm64, signed with Sigstore (keyless) and with SBOM and SLSA provenance attestations – see
 [SECURITY.md](SECURITY.md#verifying-container-images).
+
+## Kubernetes
+
+`cargo phurax kube` writes `kubernetes.yaml` for the application in the current directory:
+
+```sh
+cargo phurax kube --image ghcr.io/acme/orders:1.4.0 --namespace shop --replicas 3 \
+  --env-from-secret orders-secrets
+kubectl apply -f kubernetes.yaml
+```
+
+- Deployment with startup, liveness (`/q/health/live`) and readiness (`/q/health/ready`) probes,
+  `PHURAX_PROFILE=prod` and the port from `phurax.toml`; secrets come from a Secret as
+  `PHURAX_*` variables (`PHURAX_DB__URL`, …), never from the manifest.
+- Pod hardening: non-root (`65532`, the distroless `nonroot` user), read-only root filesystem with
+  a small `/tmp`, no privilege escalation, all capabilities dropped, `RuntimeDefault` seccomp,
+  no service account token, no service links.
+- Service, NetworkPolicy (only the HTTP port is reachable) and, with more than one replica, a
+  PodDisruptionBudget. Resource requests and limits are set (100m/1 CPU, 128Mi/512Mi).
 
 ## Repository layout
 
