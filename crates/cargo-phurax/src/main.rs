@@ -103,6 +103,12 @@ const EXTENSIONS: &[Extension] = &[
         deps: &[("schemars", r#"{ version = "1", features = ["uuid1"] }"#)],
         about: "OpenAPI 3.1 at /q/openapi, Swagger UI at /q/swagger-ui",
     },
+    Extension {
+        name: "ai",
+        features: &["ai"],
+        deps: &[("schemars", r#"{ version = "1", features = ["uuid1"] }"#)],
+        about: "MCP server for #[tools] with access rules, audit, rate limits; prompt-injection guards",
+    },
 ];
 
 fn main() {

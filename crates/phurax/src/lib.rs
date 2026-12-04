@@ -41,6 +41,11 @@ pub use phurax_macros::{
 pub use phurax_web as web;
 pub use phurax_web::{Created, NoContent};
 
+/// AI security: MCP tools, prompt-injection guards (feature `ai`).
+#[cfg(feature = "ai")]
+pub use phurax_ai as ai;
+pub use phurax_macros::{tool, tools};
+
 /// Request extractors and response types from axum.
 pub use axum::{Json, extract::Query};
 
@@ -73,6 +78,7 @@ pub mod prelude {
         application, audited, authenticated, config, controller, delete, get, patch,
         permissions_allowed, permit_all, post, put, roles_allowed, service,
     };
+    pub use crate::{tool, tools};
     pub use std::sync::Arc;
 
     #[cfg(feature = "postgres")]
@@ -89,6 +95,22 @@ pub mod __private {
     pub use inventory;
     pub use serde;
     pub use tokio;
+}
+
+#[cfg(feature = "ai")]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __ai_required {
+    () => {};
+}
+
+#[cfg(not(feature = "ai"))]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __ai_required {
+    () => {
+        ::core::compile_error!("#[tools] needs the `ai` feature of phurax (`cargo phurax add ai`)");
+    };
 }
 
 #[cfg(feature = "security")]

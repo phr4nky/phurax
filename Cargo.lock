@@ -1829,6 +1829,7 @@ dependencies = [
  "axum",
  "inventory",
  "jsonwebtoken",
+ "phurax-ai",
  "phurax-core",
  "phurax-devservices",
  "phurax-macros",
@@ -1839,11 +1840,29 @@ dependencies = [
  "phurax-sqlx",
  "phurax-web",
  "reqwest",
+ "schemars",
  "serde",
  "serde_json",
  "tokio",
  "tracing",
  "trybuild",
+ "uuid",
+]
+
+[[package]]
+name = "phurax-ai"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "inventory",
+ "phurax-core",
+ "phurax-web",
+ "schemars",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
  "uuid",
 ]
 

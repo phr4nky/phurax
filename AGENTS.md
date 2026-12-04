@@ -33,7 +33,7 @@ Tests in `examples/users` start Postgres and Redis containers; they skip themsel
 - `crates/phurax-macros` – `#[service]`, `#[config]`, `#[controller]` + verbs/access attributes, `#[derive(Entity)]`, `#[application]`
 - `crates/phurax-web` – controller registry (`inventory`), `RouteInfo`, responses, server, Security Dev UI
 - `crates/phurax` – facade, lifecycle (`Phurax`, `PhuraxBuilder`, `App`), `testing`
-- `crates/phurax-{security,sqlx,redis,openapi,observability,devservices}` – extensions
+- `crates/phurax-{security,sqlx,redis,openapi,observability,devservices,ai}` – extensions (`ai`: MCP server and prompt-injection guards; `#[tools]` in `phurax-macros/src/tools.rs`)
 - `crates/cargo-phurax` – CLI (`new`, `add`, `list`, `dev`, `routes`, `sbom`, `audit`); templates in `templates/`
 - `examples/` – `hello` (minimal), `users` (Postgres, Redis, OIDC, OpenAPI)
 

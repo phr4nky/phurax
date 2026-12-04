@@ -67,6 +67,8 @@ impl PhuraxBuilder {
         extensions.push(Box::new(phurax_redis::RedisExtension));
         #[cfg(feature = "oidc")]
         extensions.push(Box::new(phurax_security::OidcExtension));
+        #[cfg(feature = "ai")]
+        extensions.push(Box::new(phurax_ai::McpExtension::default()));
         #[cfg(feature = "openapi")]
         extensions.push(Box::new(phurax_openapi::OpenApiExtension));
         Self {
@@ -160,6 +162,19 @@ impl PhuraxBuilder {
             if cfg!(feature = "openapi") {
                 framework.push(("GET".into(), "/q/openapi".into(), "public".into()));
             }
+            #[cfg(feature = "ai")]
+            for tool in phurax_ai::tools() {
+                let flags = match (tool.read_only, tool.destructive) {
+                    (true, _) => " (read-only)",
+                    (_, true) => " (destructive)",
+                    _ => "",
+                };
+                framework.push((
+                    "MCP".into(),
+                    format!("tool {}", tool.name),
+                    format!("{}{flags}", tool.access.describe()),
+                ));
+            }
             router = router.merge(phurax_web::security_dev_ui(framework));
         }
         router = router.fallback(phurax_web::not_found);
@@ -189,6 +204,10 @@ impl PhuraxBuilder {
             // localhost: otherwise a web page the developer visits can reach it
             // (and the Dev UI) through DNS rebinding.
             router = router.layer(axum::middleware::from_fn(local_host_only));
+        }
+
+        for ext in &self.extensions {
+            ext.on_start(&container).await?;
         }
 
         let routes = phurax_web::routes();

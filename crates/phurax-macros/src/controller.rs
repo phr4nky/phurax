@@ -19,7 +19,7 @@ use syn::{
 use crate::util::{first_generic, is_unit, last_ident, private, take_attrs};
 
 const VERBS: [&str; 5] = ["get", "post", "put", "patch", "delete"];
-const ACCESS: [&str; 4] = [
+pub(crate) const ACCESS: [&str; 4] = [
     "permit_all",
     "authenticated",
     "roles_allowed",
@@ -27,7 +27,7 @@ const ACCESS: [&str; 4] = [
 ];
 
 #[derive(Clone)]
-enum AccessRule {
+pub(crate) enum AccessRule {
     Public,
     Authenticated,
     Roles(Vec<LitStr>),
@@ -35,7 +35,7 @@ enum AccessRule {
 }
 
 impl AccessRule {
-    fn parse(attrs: &[Attribute]) -> syn::Result<Option<(AccessRule, Span)>> {
+    pub(crate) fn parse(attrs: &[Attribute]) -> syn::Result<Option<(AccessRule, Span)>> {
         let mut found: Option<(AccessRule, Span)> = None;
         for a in attrs {
             let rule = if a.path().is_ident("permit_all") {
@@ -89,7 +89,7 @@ impl AccessRule {
         Ok(found)
     }
 
-    fn tokens(&self) -> TokenStream {
+    pub(crate) fn tokens(&self) -> TokenStream {
         match self {
             AccessRule::Public => quote!(::phurax::core::Access::Public),
             AccessRule::Authenticated => quote!(::phurax::core::Access::Authenticated),
@@ -133,7 +133,7 @@ fn placeholders(path: &str) -> Vec<String> {
     out
 }
 
-fn doc_text(attrs: &[Attribute]) -> Option<String> {
+pub(crate) fn doc_text(attrs: &[Attribute]) -> Option<String> {
     let lines: Vec<String> = attrs
         .iter()
         .filter(|a| a.path().is_ident("doc"))

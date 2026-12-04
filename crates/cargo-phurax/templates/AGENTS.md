@@ -6,7 +6,7 @@ This is a [Phurax](https://github.com/phr4nky/phurax) application. Notes for AI 
 - `cargo phurax dev` – run with hot restart (profile `dev`, Dev Services in Docker)
 - `cargo test` – tests (profile `test`)
 - `cargo phurax routes --json` – every endpoint with its access rule
-- `cargo phurax add <extension>` – enable postgres, redis, oidc, openapi
+- `cargo phurax add <extension>` – enable postgres, redis, oidc, openapi, ai
 - `cargo clippy --all-targets -- -D warnings` – must stay clean
 
 ## Conventions
