@@ -45,6 +45,9 @@ All notable changes to this project are documented here. The format follows
 - Policies: attribute-based rules as `Policy<R>` types, checked with `principal.authorize(&r, &P)`;
   denials return `403` and are logged with the policy name. OpenAPI, the Security Dev UI and
   `cargo phurax routes` show permission rules.
+- Dev UI at `/q/dev` (dev profile, localhost only): overview, effective configuration with secrets
+  and URL passwords masked, components, running Dev Services and live health checks; every page
+  has a JSON twin for agents (`/q/dev/index.json`, …).
 - Multi-tenancy: `#[tenant]` column in `#[derive(Entity)]`, `Tenant` extractor from the verified
   token, `Repository::tenant(&tenant)` with tenant-filtered queries; unscoped access to
   tenant-scoped entities is a compile error. `TestIdentity` accepts `user@tenant; roles`.

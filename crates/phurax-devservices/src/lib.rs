@@ -140,10 +140,39 @@ fn s(v: &str) -> String {
 pub async fn start(config: &Config, spec: &DevService) -> Result<Running> {
     static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _guard = LOCK.lock().await;
-    match start_locked(config, spec).await {
+    let running = match start_locked(config, spec).await {
         Err(e) if e.to_string().contains("is already in use") => start_locked(config, spec).await,
         other => other,
-    }
+    }?;
+    let mut list = STARTED.lock().unwrap_or_else(|e| e.into_inner());
+    list.retain(|s| s.name != spec.name);
+    list.push(Started {
+        name: spec.name.clone(),
+        image: spec.image.clone(),
+        container_port: spec.port,
+        running: running.clone(),
+    });
+    Ok(running)
+}
+
+static STARTED: std::sync::Mutex<Vec<Started>> = std::sync::Mutex::new(Vec::new());
+
+/// A Dev Service this process started or reused (shown in the Dev UI).
+#[derive(Clone, Debug)]
+pub struct Started {
+    /// Service name, e.g. `postgres`.
+    pub name: String,
+    /// Image.
+    pub image: String,
+    /// Port inside the container.
+    pub container_port: u16,
+    /// Container and published address.
+    pub running: Running,
+}
+
+/// All Dev Services started or reused by this process.
+pub fn started() -> Vec<Started> {
+    STARTED.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
 /// `true` for a plausible image reference (`registry/repo:tag@digest`). It

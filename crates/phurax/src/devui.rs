@@ -1,0 +1,402 @@
+//! The Dev UI at `/q/dev` (profile `dev` only, answering only on localhost).
+//!
+//! Every page has a JSON twin (`/q/dev/config.json`, …), so a coding agent can
+//! read the same facts a developer sees: configuration (secrets masked),
+//! components, Dev Services, health and the security overview.
+
+use std::fmt::Write as _;
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::Router;
+use axum::response::{Html, IntoResponse};
+use axum::routing::get;
+use phurax_core::config::{Value, env_name, is_secret_key, mask_url_password};
+use phurax_core::{Access, Container};
+use serde_json::{Value as Json, json};
+
+/// What the Dev UI knows about the running application.
+pub(crate) struct DevInfo {
+    pub container: Arc<Container>,
+    pub extensions: Vec<&'static str>,
+    pub startup: Duration,
+}
+
+pub(crate) fn router(info: DevInfo) -> Router {
+    let info = Arc::new(info);
+    let page = |f: fn(&DevInfo) -> Json, render: fn(&Json) -> (String, String)| {
+        let info = info.clone();
+        move || {
+            let info = info.clone();
+            async move {
+                let data = f(&info);
+                let (title, body) = render(&data);
+                Html(layout(&title, &body)).into_response()
+            }
+        }
+    };
+    let json_of = |f: fn(&DevInfo) -> Json| {
+        let info = info.clone();
+        move || {
+            let info = info.clone();
+            async move { phurax_web::json(&f(&info)) }
+        }
+    };
+    let health_info = info.clone();
+    let health_json_info = info.clone();
+    Router::new()
+        .route("/q/dev", get(page(overview, render_overview)))
+        .route("/q/dev/index.json", get(json_of(overview)))
+        .route("/q/dev/config", get(page(config, render_config)))
+        .route("/q/dev/config.json", get(json_of(config)))
+        .route(
+            "/q/dev/components",
+            get(page(components, render_components)),
+        )
+        .route("/q/dev/components.json", get(json_of(components)))
+        .route(
+            "/q/dev/devservices",
+            get(page(devservices, render_devservices)),
+        )
+        .route("/q/dev/devservices.json", get(json_of(devservices)))
+        .route(
+            "/q/dev/health",
+            get(move || {
+                let info = health_info.clone();
+                async move {
+                    let data = health(&info).await;
+                    let (title, body) = render_health(&data);
+                    Html(layout(&title, &body)).into_response()
+                }
+            }),
+        )
+        .route(
+            "/q/dev/health.json",
+            get(move || {
+                let info = health_json_info.clone();
+                async move { phurax_web::json(&health(&info).await) }
+            }),
+        )
+}
+
+// ---------------------------------------------------------------- data
+
+fn overview(info: &DevInfo) -> Json {
+    let config = info.container.config();
+    let routes = phurax_web::routes();
+    let public = routes.iter().filter(|r| r.access == Access::Public).count();
+    json!({
+        "profile": config.profile().name(),
+        "config_file": config.source().map(|p| p.display().to_string()),
+        "startup_ms": info.startup.as_millis() as u64,
+        "extensions": info.extensions,
+        "endpoints": routes.len(),
+        "public_endpoints": public,
+        "components": info.container.component_names().len(),
+        "phurax_version": env!("CARGO_PKG_VERSION"),
+        "pages": {
+            "config": "/q/dev/config.json",
+            "components": "/q/dev/components.json",
+            "devservices": "/q/dev/devservices.json",
+            "health": "/q/dev/health.json",
+            "security": "/q/dev/security.json",
+        },
+    })
+}
+
+/// Shows a value unless the key or the value looks secret.
+fn display_value(key: &str, value: &Value) -> (String, bool) {
+    if is_secret_key(key) {
+        return ("***".into(), true);
+    }
+    match value {
+        Value::String(s) => {
+            let masked = mask_url_password(s);
+            let secret = masked != *s;
+            (masked, secret)
+        }
+        other => (other.to_string(), false),
+    }
+}
+
+fn config(info: &DevInfo) -> Json {
+    let entries: Vec<Json> = info
+        .container
+        .config()
+        .entries()
+        .into_iter()
+        .filter(|(k, _)| !["dev.", "test.", "prod."].iter().any(|p| k.starts_with(p)))
+        .map(|(k, v)| {
+            let (value, masked) = display_value(&k, &v);
+            json!({ "key": k, "value": value, "masked": masked, "env": env_name(&k) })
+        })
+        .collect();
+    json!({ "profile": info.container.config().profile().name(), "properties": entries })
+}
+
+fn components(info: &DevInfo) -> Json {
+    let built = info.container.component_names();
+    let registered: Vec<&str> = inventory::iter::<phurax_core::container::ComponentRegistration>
+        .into_iter()
+        .map(|r| r.type_name)
+        .collect();
+    let list: Vec<Json> = built
+        .iter()
+        .map(|name| {
+            json!({
+                "type": name,
+                "source": if registered.contains(name) { "application" } else { "extension" },
+            })
+        })
+        .collect();
+    json!({ "components": list })
+}
+
+#[cfg(feature = "devservices")]
+fn devservices(_: &DevInfo) -> Json {
+    let list: Vec<Json> = phurax_devservices::started()
+        .into_iter()
+        .map(|s| {
+            json!({
+                "name": s.name,
+                "image": s.image,
+                "address": format!("{}:{}", s.running.host, s.running.port),
+                "container_port": s.container_port,
+                "container_id": s.running.id.chars().take(12).collect::<String>(),
+                "reused": s.running.reused,
+            })
+        })
+        .collect();
+    json!({ "enabled": true, "services": list })
+}
+
+#[cfg(not(feature = "devservices"))]
+fn devservices(_: &DevInfo) -> Json {
+    json!({ "enabled": false, "services": [] })
+}
+
+async fn health(info: &DevInfo) -> Json {
+    let mut checks = Vec::new();
+    for check in info.container.health_checks() {
+        let started = std::time::Instant::now();
+        let result = tokio::time::timeout(Duration::from_secs(5), check.check()).await;
+        let (status, error) = match result {
+            Ok(Ok(())) => ("UP", None),
+            Ok(Err(e)) => ("DOWN", Some(e)),
+            Err(_) => ("DOWN", Some("timed out after 5 s".to_string())),
+        };
+        checks.push(json!({
+            "name": check.name(),
+            "status": status,
+            "error": error,
+            "ms": started.elapsed().as_millis() as u64,
+        }));
+    }
+    let up = checks.iter().all(|c| c["status"] == "UP");
+    json!({ "status": if up { "UP" } else { "DOWN" }, "checks": checks })
+}
+
+// ---------------------------------------------------------------- html
+
+fn escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+fn text(v: &Json) -> String {
+    match v {
+        Json::String(s) => escape(s),
+        Json::Null => String::new(),
+        other => escape(&other.to_string()),
+    }
+}
+
+fn layout(title: &str, body: &str) -> String {
+    const NAV: [(&str, &str); 6] = [
+        ("/q/dev", "Overview"),
+        ("/q/dev/config", "Config"),
+        ("/q/dev/components", "Components"),
+        ("/q/dev/devservices", "Dev Services"),
+        ("/q/dev/health", "Health"),
+        ("/q/dev/security", "Security"),
+    ];
+    let nav: String = NAV
+        .iter()
+        .map(|(href, label)| format!("<a href=\"{href}\">{label}</a>"))
+        .collect();
+    format!(
+        "<!DOCTYPE html><html lang=en><head><meta charset=utf-8><title>Phurax · {title}</title>\
+<style>body{{font:14px system-ui,sans-serif;margin:0;color:#222}}nav{{background:#1f2937;padding:.6rem 2rem}}\
+nav a{{color:#e5e7eb;margin-right:1.2rem;text-decoration:none}}nav a:hover{{color:#fff}}main{{margin:1.5rem 2rem}}\
+table{{border-collapse:collapse;width:100%}}td,th{{border-bottom:1px solid #ddd;padding:.4rem .6rem;text-align:left;vertical-align:top}}\
+th{{background:#f5f5f5}}code{{font-size:13px}}.muted{{color:#666}}.up{{color:#15803d;font-weight:600}}.down{{color:#b91c1c;font-weight:600}}\
+.masked{{color:#b45309}}</style></head><body><nav>{nav}</nav><main><h1>{title}</h1>{body}</main></body></html>"
+    )
+}
+
+fn json_link(path: &str) -> String {
+    format!("<p class=muted>Machine-readable: <a href=\"{path}\">{path}</a></p>")
+}
+
+fn render_overview(d: &Json) -> (String, String) {
+    let mut b = String::from("<table>");
+    let rows = [
+        ("Profile", text(&d["profile"])),
+        (
+            "Configuration file",
+            match &d["config_file"] {
+                Json::Null => "<span class=muted>none (defaults and environment)</span>".into(),
+                v => format!("<code>{}</code>", text(v)),
+            },
+        ),
+        ("Startup", format!("{} ms", d["startup_ms"])),
+        (
+            "Extensions",
+            d["extensions"]
+                .as_array()
+                .map(|a| a.iter().map(text).collect::<Vec<_>>().join(", "))
+                .unwrap_or_default(),
+        ),
+        (
+            "Endpoints",
+            format!(
+                "{} (<a href=\"/q/dev/security\">{} public</a>)",
+                d["endpoints"], d["public_endpoints"]
+            ),
+        ),
+        ("Components", d["components"].to_string()),
+        ("Phurax", text(&d["phurax_version"])),
+    ];
+    for (k, v) in rows {
+        let _ = write!(b, "<tr><th>{k}</th><td>{v}</td></tr>");
+    }
+    b.push_str("</table>");
+    b.push_str(&json_link("/q/dev/index.json"));
+    ("Dev UI".into(), b)
+}
+
+fn render_config(d: &Json) -> (String, String) {
+    let mut b = format!(
+        "<p>Effective configuration in profile <b>{}</b>. Secrets are masked.</p>\
+<table><tr><th>Property</th><th>Value</th><th>Environment variable</th></tr>",
+        text(&d["profile"])
+    );
+    for p in d["properties"].as_array().into_iter().flatten() {
+        let class = if p["masked"] == true {
+            " class=masked"
+        } else {
+            ""
+        };
+        let _ = write!(
+            b,
+            "<tr><td><code>{}</code></td><td{class}><code>{}</code></td><td class=muted><code>{}</code></td></tr>",
+            text(&p["key"]),
+            text(&p["value"]),
+            text(&p["env"])
+        );
+    }
+    b.push_str("</table>");
+    b.push_str(&json_link("/q/dev/config.json"));
+    ("Configuration".into(), b)
+}
+
+fn render_components(d: &Json) -> (String, String) {
+    let mut b = String::from(
+        "<p>Singletons in the container, in the order they were built.</p>\
+<table><tr><th>Type</th><th>Source</th></tr>",
+    );
+    for c in d["components"].as_array().into_iter().flatten() {
+        let _ = write!(
+            b,
+            "<tr><td><code>{}</code></td><td class=muted>{}</td></tr>",
+            text(&c["type"]),
+            text(&c["source"])
+        );
+    }
+    b.push_str("</table>");
+    b.push_str(&json_link("/q/dev/components.json"));
+    ("Components".into(), b)
+}
+
+fn render_devservices(d: &Json) -> (String, String) {
+    let mut b = String::new();
+    let services = d["services"].as_array().cloned().unwrap_or_default();
+    if d["enabled"] != true {
+        b.push_str(
+            "<p>Dev Services are not compiled in: <code>cargo phurax add devservices</code>.</p>",
+        );
+    } else if services.is_empty() {
+        b.push_str("<p>No Dev Service was needed: every service is configured explicitly.</p>");
+    } else {
+        b.push_str(
+            "<table><tr><th>Service</th><th>Image</th><th>Address</th><th>Container</th><th></th></tr>",
+        );
+        for s in &services {
+            let _ = write!(
+                b,
+                "<tr><td>{}</td><td><code>{}</code></td><td><code>{}</code></td><td><code>{}</code></td><td class=muted>{}</td></tr>",
+                text(&s["name"]),
+                text(&s["image"]),
+                text(&s["address"]),
+                text(&s["container_id"]),
+                if s["reused"] == true {
+                    "reused"
+                } else {
+                    "started"
+                }
+            );
+        }
+        b.push_str("</table><p class=muted>Remove all: <code>docker rm -f $(docker ps -aq --filter label=phurax.devservice)</code></p>");
+    }
+    b.push_str(&json_link("/q/dev/devservices.json"));
+    ("Dev Services".into(), b)
+}
+
+fn render_health(d: &Json) -> (String, String) {
+    let class = |s: &Json| if *s == "UP" { "up" } else { "down" };
+    let mut b = format!(
+        "<p>Overall: <span class={}>{}</span></p><table><tr><th>Check</th><th>Status</th><th>Time</th><th>Error</th></tr>",
+        class(&d["status"]),
+        text(&d["status"])
+    );
+    for c in d["checks"].as_array().into_iter().flatten() {
+        let _ = write!(
+            b,
+            "<tr><td>{}</td><td class={}>{}</td><td>{} ms</td><td><code>{}</code></td></tr>",
+            text(&c["name"]),
+            class(&c["status"]),
+            text(&c["status"]),
+            c["ms"],
+            text(&c["error"])
+        );
+    }
+    b.push_str("</table>");
+    b.push_str(&json_link("/q/dev/health.json"));
+    ("Health".into(), b)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn secrets_never_shown() {
+        let (v, m) = display_value("auth.oidc.client_secret", &Value::String("abc".into()));
+        assert_eq!((v.as_str(), m), ("***", true));
+        let (v, m) = display_value("db.url", &Value::String("postgres://u:pw@h/db".into()));
+        assert_eq!((v.as_str(), m), ("postgres://u:***@h/db", true));
+        let (v, m) = display_value("server.port", &Value::Integer(8080));
+        assert_eq!((v.as_str(), m), ("8080", false));
+    }
+
+    #[test]
+    fn html_is_escaped() {
+        let (_, body) = render_components(&json!({ "components": [
+            { "type": "<script>alert(1)</script>", "source": "application" }
+        ]}));
+        assert!(!body.contains("<script>"));
+        assert!(body.contains("&lt;script&gt;"));
+    }
+}

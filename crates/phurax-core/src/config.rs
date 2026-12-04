@@ -250,6 +250,27 @@ impl Config {
         Ok(self.get_opt(key)?.unwrap_or(default))
     }
 
+    /// All leaf properties as `(dotted.key, value)`, sorted by key.
+    pub fn entries(&self) -> Vec<(String, Value)> {
+        fn walk(prefix: &str, table: &Table, out: &mut Vec<(String, Value)>) {
+            for (k, v) in table {
+                let key = if prefix.is_empty() {
+                    k.clone()
+                } else {
+                    format!("{prefix}.{k}")
+                };
+                match v {
+                    Value::Table(t) => walk(&key, t, out),
+                    other => out.push((key, other.clone())),
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk("", &self.root, &mut out);
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
+    }
+
     /// Sets a property (highest priority). Used by Dev Services to inject
     /// the URLs of the containers they started.
     pub fn set(&mut self, key: &str, value: impl Into<Value>) {
@@ -266,6 +287,45 @@ impl Config {
             table = entry.as_table_mut().expect("just ensured a table");
         }
         table.insert((*last).to_string(), value.into());
+    }
+}
+
+/// `true` for keys whose values are secrets (`password`, `secret`, `token`,
+/// `key`, `credential`, …). Such values are never shown in the Dev UI.
+pub fn is_secret_key(key: &str) -> bool {
+    const MARKERS: [&str; 8] = [
+        "password",
+        "passwd",
+        "secret",
+        "token",
+        "credential",
+        "private",
+        "apikey",
+        "api_key",
+    ];
+    let k = key.to_ascii_lowercase();
+    let last = k.rsplit('.').next().unwrap_or(&k);
+    MARKERS.iter().any(|m| k.contains(m)) || last == "key" || last.ends_with("_key")
+}
+
+/// Masks the password of a URL such as `postgres://user:pw@host/db`.
+pub fn mask_url_password(value: &str) -> String {
+    let Some(scheme_end) = value.find("://") else {
+        return value.to_string();
+    };
+    let rest = &value[scheme_end + 3..];
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let Some(at) = rest[..authority_end].rfind('@') else {
+        return value.to_string();
+    };
+    match rest[..at].find(':') {
+        Some(colon) => format!(
+            "{}://{}:***{}",
+            &value[..scheme_end],
+            &rest[..colon],
+            &rest[at..]
+        ),
+        None => value.to_string(),
     }
 }
 
@@ -327,6 +387,33 @@ fn merge(base: &mut Table, other: Table) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn secrets_are_recognised_and_masked() {
+        assert!(is_secret_key("auth.oidc.client_secret"));
+        assert!(is_secret_key("db.password"));
+        assert!(is_secret_key("payment.api_key"));
+        assert!(is_secret_key("signing.key"));
+        assert!(!is_secret_key("server.port"));
+        assert!(!is_secret_key("app.keyboard_layout"));
+        assert_eq!(
+            mask_url_password("postgres://app:s3cr3t@localhost:5432/app"),
+            "postgres://app:***@localhost:5432/app"
+        );
+        assert_eq!(
+            mask_url_password("redis://localhost:6379"),
+            "redis://localhost:6379"
+        );
+        assert_eq!(mask_url_password("http://h/p@x"), "http://h/p@x");
+    }
+
+    #[test]
+    fn entries_are_flattened() {
+        let c =
+            Config::from_toml_str("a = 1\n[b]\nc = \"x\"\n[b.d]\ne = true", Profile::Dev).unwrap();
+        let keys: Vec<String> = c.entries().into_iter().map(|(k, _)| k).collect();
+        assert_eq!(keys, ["a", "b.c", "b.d.e"]);
+    }
+
     use super::*;
 
     const TOML: &str = r#"
