@@ -71,6 +71,10 @@ impl PhuraxBuilder {
         extensions.push(Box::new(phurax_client::RestClientExtension));
         #[cfg(feature = "oidc")]
         extensions.push(Box::new(phurax_security::OidcExtension));
+        // After `oidc` and `redis`: its layer runs inside authentication and
+        // its store may use Redis.
+        #[cfg(feature = "websockets")]
+        extensions.push(Box::new(crate::ws_tickets::WsTicketsExtension));
         #[cfg(feature = "ai")]
         extensions.push(Box::new(phurax_ai::McpExtension::default()));
         #[cfg(feature = "openapi")]

@@ -1,0 +1,184 @@
+//! Browser authentication for WebSockets: short-lived, single-use tickets
+//! offered as a subprotocol, never in the URL.
+
+use futures_util::StreamExt;
+use phurax::prelude::*;
+use phurax::testing::{TEST_USER_HEADER, TestApp, TestIdentity};
+use phurax::ws::{Message, Response, WsTicket, WsTickets, WsUpgrade};
+use phurax::{Config, Profile};
+use tokio_tungstenite::tungstenite::{self, client::IntoClientRequest, http::HeaderValue};
+
+#[service]
+struct Live {
+    #[inject]
+    tickets: WsTickets,
+}
+
+#[controller("/live")]
+impl Live {
+    /// Hands out a ticket to the logged-in caller.
+    #[post("/ticket")]
+    #[authenticated]
+    async fn ticket(&self, principal: Principal) -> Result<WsTicket> {
+        self.tickets.issue(&principal).await
+    }
+
+    /// Who am I (a plain request, not a handshake).
+    #[get("/me")]
+    #[authenticated]
+    async fn me(&self, principal: Principal) -> Result<String> {
+        Ok(principal.subject)
+    }
+
+    /// Greets the caller once and closes.
+    #[get("/hello")]
+    #[roles_allowed("trader")]
+    async fn hello(&self, ws: WsUpgrade, principal: Principal) -> Response {
+        ws.protocols(["chat"])
+            .on_upgrade(move |mut socket| async move {
+                let msg = format!("hello {} ({})", principal.subject, principal.claims);
+                let _ = socket.send(Message::text(msg)).await;
+            })
+    }
+}
+
+async fn app(store: &str) -> TestApp {
+    TestApp::start_with(
+        Phurax::builder()
+            .config(
+                Config::from_toml_str(
+                    &format!(
+                        "[http.websockets]\nticket_ttl_secs = 1\nticket_store = \"{store}\"\n"
+                    ),
+                    Profile::Test,
+                )
+                .unwrap(),
+            )
+            .extension(TestIdentity),
+    )
+    .await
+}
+
+async fn issue(app: &TestApp, user: &str) -> String {
+    let res = reqwest::Client::new()
+        .post(app.url("/live/ticket"))
+        .header(TEST_USER_HEADER, user)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200);
+    let body: serde_json::Value = res.json().await.unwrap();
+    assert_eq!(body["expires_in_secs"], 1);
+    body["protocol"].as_str().unwrap().to_string()
+}
+
+fn handshake(app: &TestApp, protocols: &str) -> tungstenite::handshake::client::Request {
+    let url = app.url("/live/hello").replacen("http://", "ws://", 1);
+    let mut req = url.into_client_request().unwrap();
+    req.headers_mut().insert(
+        "sec-websocket-protocol",
+        HeaderValue::from_str(protocols).unwrap(),
+    );
+    req
+}
+
+/// Opens the socket and returns the greeting and the selected subprotocol,
+/// or the HTTP status of the refusal.
+async fn connect(app: &TestApp, protocols: &str) -> Result<(String, String), u16> {
+    match tokio_tungstenite::connect_async(handshake(app, protocols)).await {
+        Ok((mut ws, res)) => {
+            let selected = res.headers()["sec-websocket-protocol"]
+                .to_str()
+                .unwrap()
+                .to_string();
+            let msg = ws.next().await.unwrap().unwrap();
+            Ok((msg.into_text().unwrap().to_string(), selected))
+        }
+        Err(tungstenite::Error::Http(r)) => Err(r.status().as_u16()),
+        Err(other) => panic!("unexpected handshake error: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn tickets_authenticate_browser_handshakes() {
+    let app = app("memory").await;
+
+    // Without a ticket the handshake is anonymous.
+    assert_eq!(connect(&app, "chat").await, Err(401));
+
+    let ticket = issue(&app, "alice; trader").await;
+    assert!(ticket.starts_with("phurax.ticket."), "{ticket}");
+    let (greeting, selected) = connect(&app, &format!("chat, {ticket}")).await.unwrap();
+    assert!(greeting.starts_with("hello alice"), "{greeting}");
+    // The ticket is never echoed back as the selected subprotocol.
+    assert_eq!(selected, "chat");
+
+    // Single use.
+    assert_eq!(connect(&app, &format!("chat, {ticket}")).await, Err(401));
+    // Unknown and malformed tickets.
+    let forged = format!("phurax.ticket.{}", "0".repeat(64));
+    assert_eq!(connect(&app, &format!("chat, {forged}")).await, Err(401));
+    assert_eq!(connect(&app, "chat, phurax.ticket.../../x").await, Err(401));
+
+    // The endpoint's access rule still applies to the ticket's principal.
+    let bob = issue(&app, "bob; user").await;
+    assert_eq!(connect(&app, &format!("chat, {bob}")).await, Err(403));
+
+    // Tickets expire.
+    let late = issue(&app, "alice; trader").await;
+    tokio::time::sleep(std::time::Duration::from_millis(1300)).await;
+    assert_eq!(connect(&app, &format!("chat, {late}")).await, Err(401));
+}
+
+#[tokio::test]
+async fn tickets_only_work_on_handshakes() {
+    let app = app("memory").await;
+    let ticket = issue(&app, "alice; trader").await;
+    // A plain request offering the ticket stays anonymous ...
+    let res = reqwest::Client::new()
+        .get(app.url("/live/me"))
+        .header("sec-websocket-protocol", &ticket)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 401);
+    // ... and does not use the ticket up.
+    let (greeting, _) = connect(&app, &format!("chat, {ticket}")).await.unwrap();
+    assert!(greeting.starts_with("hello alice"), "{greeting}");
+}
+
+#[tokio::test]
+async fn ticket_store_is_validated() {
+    for (toml, expected) in [
+        ("ticket_ttl_secs = 0", "ticket_ttl_secs"),
+        ("ticket_ttl_secs = 3600", "ticket_ttl_secs"),
+        ("ticket_store = \"disk\"", "ticket_store"),
+        ("max_tickets = 0", "max_tickets"),
+    ] {
+        let err = TestApp::try_start_with(
+            Phurax::builder()
+                .config(
+                    Config::from_toml_str(&format!("[http.websockets]\n{toml}\n"), Profile::Test)
+                        .unwrap(),
+                )
+                .extension(TestIdentity),
+        )
+        .await
+        .err()
+        .unwrap_or_else(|| panic!("{toml} was accepted"));
+        assert!(err.to_string().contains(expected), "{toml}: {err}");
+    }
+}
+
+/// With Redis, a ticket issued by one instance works on another, once.
+#[cfg(feature = "redis")]
+#[tokio::test]
+async fn redis_tickets_are_shared_between_instances() {
+    let a = app("redis").await;
+    let b = app("redis").await;
+    let ticket = issue(&a, "alice; trader").await;
+    let (greeting, _) = connect(&b, &format!("chat, {ticket}")).await.unwrap();
+    assert!(greeting.starts_with("hello alice"), "{greeting}");
+    assert_eq!(connect(&a, &format!("chat, {ticket}")).await, Err(401));
+    assert_eq!(connect(&b, &format!("chat, {ticket}")).await, Err(401));
+}

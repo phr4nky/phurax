@@ -24,23 +24,36 @@
 //!   connection; at most `max_connections` (default 10 000) are open at once,
 //!   further handshakes get `503`.
 //!
+//! - **Browsers** cannot send an `Authorization` header on a WebSocket
+//!   handshake. They fetch a short-lived, single-use ticket from an
+//!   authenticated endpoint ([`WsTickets::issue`]) and offer it as a
+//!   subprotocol; the ticket never appears in a URL (and so not in access
+//!   logs, proxies or the browser history). See [`WsTickets`].
+//!
 //! ```toml
 //! [http.websockets]
 //! allowed_origins = ["https://app.example.com"]
 //! max_message_bytes = 65536
 //! max_connections = 10000
+//! ticket_ttl_secs = 30        # how long an unused ticket stays valid (1..=300)
+//! max_tickets = 10000         # unused tickets held at once (memory store)
+//! ticket_store = "memory"     # or "redis" (feature `redis`) for several instances
 //! ```
 
+use std::collections::{BTreeSet, HashMap};
 use std::future::Future;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
-use axum::extract::FromRequestParts;
 use axum::extract::ws::WebSocketUpgrade;
-use axum::http::header;
+use axum::extract::{FromRequestParts, Request};
 use axum::http::request::Parts;
+use axum::http::{HeaderValue, header};
+use axum::middleware::Next;
 use axum::response::IntoResponse;
-use phurax_core::Error;
-use serde::Deserialize;
+use phurax_core::error::Problem;
+use phurax_core::{BoxFuture, Component, Container, Error, Principal, Result};
+use serde::{Deserialize, Serialize};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 pub use axum::extract::ws::{CloseFrame, Message, Utf8Bytes, WebSocket};
@@ -54,6 +67,9 @@ pub(crate) struct WsConfig {
     pub(crate) allowed_origins: Vec<String>,
     pub(crate) max_message_bytes: usize,
     pub(crate) max_connections: usize,
+    pub(crate) ticket_ttl_secs: u64,
+    pub(crate) max_tickets: usize,
+    pub(crate) ticket_store: String,
 }
 
 impl Default for WsConfig {
@@ -62,6 +78,9 @@ impl Default for WsConfig {
             allowed_origins: Vec::new(),
             max_message_bytes: 64 * 1024,
             max_connections: 10_000,
+            ticket_ttl_secs: 30,
+            max_tickets: 10_000,
+            ticket_store: "memory".into(),
         }
     }
 }
@@ -193,6 +212,288 @@ impl<S: Send + Sync> FromRequestParts<S> for WsUpgrade {
             inner: inner.max_message_size(max).max_frame_size(max),
             permit,
         })
+    }
+}
+
+impl WsConfig {
+    pub(crate) fn validate(&self) -> Result<()> {
+        if self.max_message_bytes == 0 || self.max_connections == 0 || self.max_tickets == 0 {
+            return Err(Error::config(
+                "http.websockets: max_message_bytes, max_connections and max_tickets must be at least 1",
+            ));
+        }
+        if !(1..=300).contains(&self.ticket_ttl_secs) {
+            return Err(Error::config(
+                "http.websockets.ticket_ttl_secs must be between 1 and 300: a ticket is a \
+                 credential and should only live until the browser opens the socket",
+            ));
+        }
+        if !matches!(self.ticket_store.as_str(), "memory" | "redis") {
+            return Err(Error::config(format!(
+                "http.websockets.ticket_store: `{}` is not a ticket store (memory, redis)",
+                self.ticket_store
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Subprotocol prefix that carries a ticket on the handshake.
+pub const TICKET_PROTOCOL_PREFIX: &str = "phurax.ticket.";
+
+/// Where unused tickets are kept until they are redeemed or expire. The
+/// value is opaque to the store; `take` must remove and return it atomically,
+/// so that a ticket works exactly once even with several instances.
+pub trait TicketStore: Send + Sync + 'static {
+    /// Stores `value` under `ticket` for `ttl`.
+    fn put<'a>(
+        &'a self,
+        ticket: &'a str,
+        value: Vec<u8>,
+        ttl: Duration,
+    ) -> BoxFuture<'a, Result<()>>;
+    /// Removes and returns the value, `None` if unknown or expired.
+    fn take<'a>(&'a self, ticket: &'a str) -> BoxFuture<'a, Result<Option<Vec<u8>>>>;
+}
+
+/// Tickets in the memory of this instance: enough for a single instance or
+/// sticky sessions. Holds at most `max` unused tickets.
+pub struct MemoryTicketStore {
+    max: usize,
+    tickets: Mutex<HashMap<String, (Instant, Vec<u8>)>>,
+}
+
+impl MemoryTicketStore {
+    /// A store for at most `max` unused tickets.
+    pub fn new(max: usize) -> Self {
+        Self {
+            max,
+            tickets: Mutex::new(HashMap::new()),
+        }
+    }
+}
+
+impl TicketStore for MemoryTicketStore {
+    fn put<'a>(
+        &'a self,
+        ticket: &'a str,
+        value: Vec<u8>,
+        ttl: Duration,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let now = Instant::now();
+            let mut tickets = self.tickets.lock().unwrap_or_else(|e| e.into_inner());
+            if tickets.len() >= self.max {
+                tickets.retain(|_, (expires, _)| *expires > now);
+            }
+            if tickets.len() >= self.max {
+                return Err(Error::unavailable("too many unused WebSocket tickets"));
+            }
+            tickets.insert(ticket.to_string(), (now + ttl, value));
+            Ok(())
+        })
+    }
+
+    fn take<'a>(&'a self, ticket: &'a str) -> BoxFuture<'a, Result<Option<Vec<u8>>>> {
+        Box::pin(async move {
+            let mut tickets = self.tickets.lock().unwrap_or_else(|e| e.into_inner());
+            Ok(tickets
+                .remove(ticket)
+                .filter(|(expires, _)| *expires > Instant::now())
+                .map(|(_, v)| v))
+        })
+    }
+}
+
+/// A ticket handed to a browser: offer [`protocol`](Self::protocol) as a
+/// WebSocket subprotocol within [`expires_in_secs`](Self::expires_in_secs).
+///
+/// ```js
+/// const { protocol } = await (await fetch("/api/ws-ticket", { method: "POST",
+///     headers: { Authorization: `Bearer ${token}` } })).json();
+/// const socket = new WebSocket("wss://api.example.com/live/prices", [protocol]);
+/// ```
+#[derive(Clone, Debug, Serialize)]
+pub struct WsTicket {
+    /// `phurax.ticket.<ticket>`: the subprotocol to offer on the handshake.
+    pub protocol: String,
+    /// Seconds until an unused ticket expires.
+    pub expires_in_secs: u64,
+}
+
+/// The principal as a ticket carries it (claims included).
+#[derive(Serialize, Deserialize)]
+struct Carried {
+    subject: String,
+    name: Option<String>,
+    roles: BTreeSet<String>,
+    tenant: Option<String>,
+    permissions: BTreeSet<String>,
+    claims: serde_json::Value,
+}
+
+impl From<&Principal> for Carried {
+    fn from(p: &Principal) -> Self {
+        Self {
+            subject: p.subject.clone(),
+            name: p.name.clone(),
+            roles: p.roles.clone(),
+            tenant: p.tenant.clone(),
+            permissions: p.permissions.clone(),
+            claims: p.claims.clone(),
+        }
+    }
+}
+
+impl From<Carried> for Principal {
+    fn from(c: Carried) -> Self {
+        let mut p = Principal::new(c.subject, c.roles);
+        p.name = c.name;
+        p.tenant = c.tenant;
+        p.permissions = c.permissions;
+        p.claims = c.claims;
+        p
+    }
+}
+
+/// Short-lived, single-use tickets that authenticate browser WebSocket
+/// handshakes. Inject it into the endpoint that hands out tickets:
+///
+/// ```ignore
+/// #[controller("/api")]
+/// impl Tickets {
+///     #[post("/ws-ticket")]
+///     #[authenticated]
+///     async fn ticket(&self, principal: Principal) -> Result<WsTicket> {
+///         self.tickets.issue(&principal).await
+///     }
+/// }
+/// ```
+///
+/// A handshake that offers `phurax.ticket.<ticket>` as a subprotocol runs as
+/// the principal the ticket was issued to: the endpoint's access rule and the
+/// origin check apply as usual. The ticket is removed from the handshake
+/// before the endpoint sees it and is never selected as the subprotocol. An
+/// unknown, expired or already used ticket is answered with `401`.
+pub struct WsTickets {
+    store: Arc<dyn TicketStore>,
+    ttl: Duration,
+}
+
+impl WsTickets {
+    /// Tickets in `store` that stay valid for `ttl`.
+    pub fn new(store: Arc<dyn TicketStore>, ttl: Duration) -> Self {
+        Self { store, ttl }
+    }
+
+    /// Issues a ticket for `principal`.
+    pub async fn issue(&self, principal: &Principal) -> Result<WsTicket> {
+        let ticket = format!(
+            "{}{}",
+            uuid::Uuid::new_v4().simple(),
+            uuid::Uuid::new_v4().simple()
+        );
+        let value = serde_json::to_vec(&Carried::from(principal)).map_err(Error::internal)?;
+        self.store.put(&ticket, value, self.ttl).await?;
+        Ok(WsTicket {
+            protocol: format!("{TICKET_PROTOCOL_PREFIX}{ticket}"),
+            expires_in_secs: self.ttl.as_secs(),
+        })
+    }
+
+    /// Redeems a ticket (without the prefix): the principal it was issued
+    /// to, `None` if it is unknown, expired or used.
+    pub async fn redeem(&self, ticket: &str) -> Result<Option<Principal>> {
+        if ticket.len() != 64 || !ticket.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Ok(None);
+        }
+        let Some(value) = self.store.take(ticket).await? else {
+            return Ok(None);
+        };
+        let carried: Carried = serde_json::from_slice(&value).map_err(Error::internal)?;
+        Ok(Some(carried.into()))
+    }
+}
+
+impl Component for WsTickets {
+    fn build(c: &Container) -> BoxFuture<'_, Result<Self>> {
+        Box::pin(async move {
+            let t = c.try_get::<WsTickets>().ok_or_else(|| {
+                Error::Injection(
+                    "`WsTickets` is provided by the `websockets` feature of `phurax`".into(),
+                )
+            })?;
+            Ok(Self {
+                store: t.store.clone(),
+                ttl: t.ttl,
+            })
+        })
+    }
+}
+
+/// Splits `Sec-WebSocket-Protocol` into the ticket (if any) and the other
+/// offered subprotocols.
+fn split_protocols(req: &Request) -> (Option<String>, Vec<String>) {
+    let mut ticket = None;
+    let mut rest = Vec::new();
+    for value in req.headers().get_all(header::SEC_WEBSOCKET_PROTOCOL) {
+        let Ok(value) = value.to_str() else { continue };
+        for p in value.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+            match p.strip_prefix(TICKET_PROTOCOL_PREFIX) {
+                Some(t) if ticket.is_none() => ticket = Some(t.to_string()),
+                Some(_) => {}
+                None => rest.push(p.to_string()),
+            }
+        }
+    }
+    (ticket, rest)
+}
+
+fn is_handshake(req: &Request) -> bool {
+    req.headers()
+        .get(header::UPGRADE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("websocket"))
+        // HTTP/2 (RFC 8441): extended CONNECT.
+        || req.method() == axum::http::Method::CONNECT
+}
+
+/// Middleware: redeems a ticket offered on a WebSocket handshake and runs the
+/// request as its principal. Only handshakes are considered; a request that
+/// already carries a principal (bearer token) keeps it and its ticket is not
+/// used.
+pub async fn redeem_tickets(tickets: Arc<WsTickets>, mut req: Request, next: Next) -> Response {
+    if !is_handshake(&req) {
+        return next.run(req).await;
+    }
+    let (ticket, rest) = split_protocols(&req);
+    let Some(ticket) = ticket else {
+        return next.run(req).await;
+    };
+    let headers = req.headers_mut();
+    headers.remove(header::SEC_WEBSOCKET_PROTOCOL);
+    if !rest.is_empty()
+        && let Ok(v) = HeaderValue::from_str(&rest.join(", "))
+    {
+        headers.insert(header::SEC_WEBSOCKET_PROTOCOL, v);
+    }
+    if req.extensions().get::<Principal>().is_some() {
+        return next.run(req).await;
+    }
+    match tickets.redeem(&ticket).await {
+        Ok(Some(principal)) => {
+            req.extensions_mut().insert(principal);
+            next.run(req).await
+        }
+        Ok(None) => {
+            tracing::warn!(target: "phurax::audit", "WebSocket ticket refused: unknown, expired or used");
+            Problem::new(
+                axum::http::StatusCode::UNAUTHORIZED,
+                Some("invalid or expired WebSocket ticket".into()),
+            )
+            .into_response()
+        }
+        Err(e) => e.into_response(),
     }
 }
 

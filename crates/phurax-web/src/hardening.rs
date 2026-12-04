@@ -167,11 +167,7 @@ pub fn harden(mut router: Router, config: &Config) -> Result<Router> {
                 )));
             }
         }
-        if http.websockets.max_message_bytes == 0 || http.websockets.max_connections == 0 {
-            return Err(Error::config(
-                "http.websockets: max_message_bytes and max_connections must be at least 1",
-            ));
-        }
+        http.websockets.validate()?;
         let policy = crate::ws::WsPolicy::from_config(&http.websockets);
         router = router.layer(axum::Extension(policy));
     }
