@@ -13,6 +13,9 @@ mod tools;
 mod util;
 mod validate;
 
+// Fault tolerance: #[retry], #[timeout], #[circuit_breaker].
+mod fault;
+
 /// Turns `async fn main()` into a Phurax application entry point with a
 /// multi-threaded Tokio runtime.
 #[proc_macro_attribute]
@@ -168,4 +171,32 @@ pub fn tool(_attr: TokenStream, item: TokenStream) -> TokenStream {
     )
     .to_compile_error();
     quote::quote!(#err #item2).into()
+}
+
+/// Retries a failing `async fn … -> Result<T>` on server errors:
+/// `#[retry]`, `#[retry(max = 3, delay = "100ms", backoff = 2.0, max_delay = "10s", jitter = true)]`.
+/// Arguments are cloned for every attempt.
+#[proc_macro_attribute]
+pub fn retry(attr: TokenStream, item: TokenStream) -> TokenStream {
+    fault::expand("retry", attr.into(), item.into())
+        .unwrap_or_else(|e| e.to_compile_error())
+        .into()
+}
+
+/// Limits an `async fn … -> Result<T>`: `#[timeout("2s")]`; too slow → `503`.
+/// With `#[retry]`, per attempt.
+#[proc_macro_attribute]
+pub fn timeout(attr: TokenStream, item: TokenStream) -> TokenStream {
+    fault::expand("timeout", attr.into(), item.into())
+        .unwrap_or_else(|e| e.to_compile_error())
+        .into()
+}
+
+/// Fails fast with `503` after repeated server errors:
+/// `#[circuit_breaker(failures = 5, open_for = "30s")]`.
+#[proc_macro_attribute]
+pub fn circuit_breaker(attr: TokenStream, item: TokenStream) -> TokenStream {
+    fault::expand("circuit_breaker", attr.into(), item.into())
+        .unwrap_or_else(|e| e.to_compile_error())
+        .into()
 }

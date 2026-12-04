@@ -25,6 +25,7 @@ fn ui() {
     t.compile_fail("tests/ui/scheduled_bad_period.rs");
     t.compile_fail("tests/ui/two_access_rules.rs");
     t.compile_fail("tests/ui/mut_self_endpoint.rs");
+    t.compile_fail("tests/ui/retry_without_result.rs");
     t.compile_fail("tests/ui/wildcard_permission_required.rs");
     t.compile_fail("tests/ui/consumer_without_broker.rs");
     t.compile_fail("tests/ui/consumer_wildcard_topic.rs");
