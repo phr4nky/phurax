@@ -167,9 +167,20 @@ pub fn current_trace_headers() -> Vec<(String, String)> {
     c.0
 }
 
-/// Continues a trace from headers of an incoming message or request in the
-/// current span: the counterpart of [`current_trace_headers`].
-pub fn continue_trace<'a>(headers: impl IntoIterator<Item = (&'a str, &'a str)>) {
+/// Makes `span` continue the trace in `headers` of an incoming message or
+/// request: the counterpart of [`current_trace_headers`]. Call it right
+/// after creating the span, before it is entered (a started span keeps its
+/// parent).
+///
+/// ```ignore
+/// let span = tracing::info_span!("import");
+/// phurax::otel::continue_trace(&span, headers.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+/// async { … }.instrument(span).await;
+/// ```
+pub fn continue_trace<'a>(
+    span: &tracing::Span,
+    headers: impl IntoIterator<Item = (&'a str, &'a str)>,
+) {
     struct Map(Vec<(String, String)>);
     impl Extractor for Map {
         fn get(&self, key: &str) -> Option<&str> {
@@ -187,5 +198,5 @@ pub fn continue_trace<'a>(headers: impl IntoIterator<Item = (&'a str, &'a str)>)
         .map(|(k, v)| (k.to_string(), v.to_string()))
         .collect());
     let parent = TraceContextPropagator::new().extract(&map);
-    let _ = tracing::Span::current().set_parent(parent);
+    let _ = span.set_parent(parent);
 }

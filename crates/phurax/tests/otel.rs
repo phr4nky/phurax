@@ -67,6 +67,13 @@ async fn spans_are_exported_and_continue_the_trace() {
     // The handler sees the continued trace and can pass it on.
     assert!(body.starts_with(&format!("42 00-{trace_id}-")), "{body}");
 
+    // Picking up a trace from message headers.
+    let span = tracing::info_span!("consume");
+    let incoming = format!("00-{trace_id}-00f067aa0ba902b7-01");
+    phurax::otel::continue_trace(&span, [("traceparent", incoming.as_str())]);
+    let passed_on = span.in_scope(phurax::otel::current_trace_headers);
+    assert!(passed_on[0].1.contains(trace_id), "{passed_on:?}");
+
     phurax::otel::flush();
     let mut exported = Vec::new();
     for _ in 0..50 {
