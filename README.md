@@ -421,6 +421,7 @@ Enable with `cargo phurax add <name>` (or Cargo features of `phurax`):
 | Name            | Gives you                                                                 |
 |-----------------|---------------------------------------------------------------------------|
 | `observability` | (default) logs (pretty in dev, JSON in prod), `/q/health/*`, `/q/metrics` |
+| `otel`          | OpenTelemetry tracing: OTLP/HTTP export, W3C `traceparent`             |
 | `postgres`      | `Db`, `#[derive(Entity)]`, `Repository<T>`, migrations at startup          |
 | `redis`         | injectable `Redis` client                                                 |
 | `rest-client`   | `RestClient`, `#[rest_client("name")]` with SSRF protection                |
@@ -567,6 +568,8 @@ with the name of the variable to set.
 | `http.request_timeout_secs` | `30`                                |
 | `http.cors.allowed_origins` | `[]` (no CORS)                      |
 | `http.rate_limit.requests_per_minute` | `0` (off)                 |
+| `otel.endpoint` (feature `otel`) | unset: no export (`OTEL_EXPORTER_OTLP_ENDPOINT` works too) |
+| `otel.sample_ratio`    | `1.0` (parent-based)                    |
 
 ## Dev Services
 
@@ -608,6 +611,27 @@ async fn admins_can_create_users() {
 
 `TestApp` runs the real application on a random port in the `test` profile, with Dev Services.
 `TestIdentity` refuses to start outside the `test` profile.
+
+## Tracing with OpenTelemetry
+
+Feature `otel`. Every request gets a span named after its route (`GET /items/{id}`) with method,
+route and status; spans from `tracing` in your code become children. Export goes to any OTLP/HTTP
+collector (Jaeger, Tempo, Honeycomb, the OpenTelemetry Collector):
+
+```toml
+[otel]
+endpoint = "http://otel-collector:4318"
+service_name = "orders"   # or OTEL_SERVICE_NAME
+sample_ratio = 0.25       # of new traces; a caller's sampling decision is kept
+```
+
+- Incoming W3C `traceparent`/`tracestate` continue the caller's trace. Baggage is not read, so
+  callers cannot add attributes to your spans.
+- Spans never contain the URL with its query string or request bodies, only the route template.
+- Pass the trace on: `phurax::otel::current_trace_headers()` gives the `traceparent` header for
+  outgoing calls and messages; `phurax::otel::continue_trace(&span, headers)` picks it up on the other side.
+- Collector credentials belong in `OTEL_EXPORTER_OTLP_HEADERS`, not in `phurax.toml`.
+- Buffered spans are flushed on shutdown. Invalid settings stop the startup.
 
 ## Container images
 
