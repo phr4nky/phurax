@@ -335,7 +335,10 @@ impl App {
             tracing::info!("security overview: http://{addr}/q/dev/security");
         }
         let result = phurax_web::serve(self.router, listener).await;
-        for ext in &self.extensions {
+        // Reverse start order: what started last (and may depend on the
+        // others, e.g. the scheduler on the database) stops first, and
+        // observability flushes its spans and metrics at the very end.
+        for ext in self.extensions.iter().rev() {
             ext.on_stop().await;
         }
         result
