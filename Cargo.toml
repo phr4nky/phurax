@@ -21,6 +21,7 @@ phurax-redis = { path = "crates/phurax-redis", version = "0.1.0" }
 phurax-openapi = { path = "crates/phurax-openapi", version = "0.1.0" }
 phurax-observability = { path = "crates/phurax-observability", version = "0.1.0" }
 phurax-devservices = { path = "crates/phurax-devservices", version = "0.1.0" }
+phurax-messaging = { path = "crates/phurax-messaging", version = "0.1.0" }
 
 anyhow = "1"
 async-trait = "0.1"
@@ -50,6 +51,9 @@ clap = { version = "4", features = ["derive"] }
 notify = "9"
 toml_edit = "0.25"
 trybuild = "1"
+async-nats = { version = "0.53", default-features = false, features = ["ring", "nuid"] }
+rdkafka = { version = "0.40", default-features = false, features = ["tokio", "libz", "cmake-build"] }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
 
 [workspace.lints.rust]
 unsafe_code = "deny"

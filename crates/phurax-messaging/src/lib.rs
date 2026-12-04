@@ -1,0 +1,509 @@
+//! Messaging: typed consumers and publishers on NATS or Kafka.
+//!
+//! ```ignore
+//! use phurax::prelude::*;
+//!
+//! #[derive(Serialize, Deserialize)]
+//! struct OrderPlaced { id: Uuid, total_cents: u64 }
+//!
+//! #[service]
+//! struct Billing {
+//!     #[inject]
+//!     messaging: Arc<Messaging>,
+//! }
+//!
+//! #[consumer]
+//! impl Billing {
+//!     #[incoming("orders.placed")]
+//!     async fn on_order(&self, order: OrderPlaced) -> Result<()> {
+//!         self.messaging.publish("invoices.requested", &order).await
+//!     }
+//! }
+//! ```
+//!
+//! ```toml
+//! [messaging]
+//! url = "nats://localhost:4222"    # Kafka: "localhost:9092"; omitted in dev/test: a Dev Service starts
+//! broker = "nats"                  # only needed when both `nats` and `kafka` are compiled in
+//! group = "billing"                # consumer group, default: app.name
+//! max_payload_bytes = 1048576      # larger messages go to the dead-letter topic unread
+//! dead_letter = true               # failed messages go to "<topic>.dlq"
+//! enabled = true                   # default: on if the application has consumers or messaging.url is set
+//! ```
+//!
+//! Delivery: every message is handled by one instance of a consumer group.
+//! A message whose payload is too large or not valid JSON for the handler's
+//! type, or whose handler returns an error, is published to `<topic>.dlq`
+//! and acknowledged, so a single poisoned message never blocks a consumer.
+//! On Kafka offsets are committed only after the handler (or the
+//! dead-letter publish) finished: at-least-once.
+
+use std::future::Future;
+use std::sync::{Arc, Mutex};
+
+use async_trait::async_trait;
+use phurax_core::{BoxFuture, Component, Config, Container, Error, Extension, HealthCheck, Result};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+
+#[cfg(feature = "kafka")]
+mod kafka;
+#[cfg(feature = "nats")]
+mod nats;
+
+#[cfg(not(any(feature = "nats", feature = "kafka")))]
+compile_error!("phurax-messaging needs a broker: enable the `nats` or `kafka` feature");
+
+/// The longest allowed topic name (Kafka's limit).
+pub const MAX_TOPIC_LEN: usize = 249;
+
+/// `true` for a concrete topic name: ASCII letters, digits, `.`, `_`, `-`.
+/// Wildcards (`*`, `>`) and spaces are rejected, so a topic built from user
+/// input can never subscribe or publish to more than one subject.
+pub fn valid_topic(topic: &str) -> bool {
+    !topic.is_empty()
+        && topic.len() <= MAX_TOPIC_LEN
+        && !topic.starts_with('.')
+        && !topic.ends_with('.')
+        && !topic.contains("..")
+        && topic
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+}
+
+fn check_topic(topic: &str) -> Result<()> {
+    if valid_topic(topic) {
+        Ok(())
+    } else {
+        Err(Error::bad_request(
+            "invalid topic name: use letters, digits, `.`, `_` and `-` (no wildcards)",
+        ))
+    }
+}
+
+/// Why a message could not be handled.
+#[derive(Debug)]
+pub enum HandleError {
+    /// The payload is not valid for the handler's type.
+    Decode(String),
+    /// The handler returned an error.
+    Handler(Error),
+}
+
+type HandlerFn =
+    dyn Fn(Vec<u8>) -> BoxFuture<'static, std::result::Result<(), HandleError>> + Send + Sync;
+
+/// A message handler. Built by `#[consumer]`; rarely used directly.
+#[derive(Clone)]
+pub struct Handler(Arc<HandlerFn>);
+
+impl Handler {
+    /// A handler that decodes the payload as JSON into `T` before calling `f`.
+    pub fn json<T, F, Fut>(f: F) -> Self
+    where
+        T: DeserializeOwned + Send + 'static,
+        F: Fn(T) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<()>> + Send + 'static,
+    {
+        let f = Arc::new(f);
+        Handler(Arc::new(move |payload: Vec<u8>| {
+            let f = f.clone();
+            Box::pin(async move {
+                // The decode error names the field and position, never the value.
+                let value: T = serde_json::from_slice(&payload)
+                    .map_err(|e| HandleError::Decode(redact_decode_error(&e)))?;
+                f(value).await.map_err(HandleError::Handler)
+            })
+        }))
+    }
+
+    async fn call(&self, payload: Vec<u8>) -> std::result::Result<(), HandleError> {
+        (self.0)(payload).await
+    }
+}
+
+fn redact_decode_error(e: &serde_json::Error) -> String {
+    let kind = match e.classify() {
+        serde_json::error::Category::Io => "I/O error",
+        serde_json::error::Category::Syntax => "invalid JSON",
+        serde_json::error::Category::Data => "JSON does not match the expected type",
+        serde_json::error::Category::Eof => "truncated JSON",
+    };
+    format!("{kind} at line {} column {}", e.line(), e.column())
+}
+
+/// A consumer method, registered by `#[consumer]` / `#[incoming("topic")]`.
+pub struct ConsumerRegistration {
+    /// The topic (NATS subject) to consume.
+    pub topic: &'static str,
+    /// The consumer group; `None` = `messaging.group`.
+    pub group: Option<&'static str>,
+    /// `Type::method`, for logs and the Dev UI.
+    pub handler: &'static str,
+    /// Resolves the service and returns its handler.
+    pub build: fn(&Arc<Container>) -> BoxFuture<'_, Result<Handler>>,
+}
+
+inventory::collect!(ConsumerRegistration);
+
+/// All registered consumers as `(topic, handler)`.
+pub fn consumers() -> Vec<(&'static str, &'static str)> {
+    inventory::iter::<ConsumerRegistration>
+        .into_iter()
+        .map(|r| (r.topic, r.handler))
+        .collect()
+}
+
+#[async_trait]
+trait Broker: Send + Sync + 'static {
+    async fn publish(&self, topic: &str, key: Option<&[u8]>, payload: Vec<u8>) -> Result<()>;
+    async fn consume(
+        &self,
+        topic: &str,
+        group: &str,
+        dispatch: Arc<Dispatch>,
+    ) -> Result<tokio::task::JoinHandle<()>>;
+    async fn health(&self) -> std::result::Result<(), String>;
+}
+
+/// Publishes messages. Inject it with `#[inject] messaging: Arc<Messaging>`.
+#[derive(Clone)]
+pub struct Messaging {
+    broker: Arc<dyn Broker>,
+    kind: &'static str,
+    max_payload: usize,
+}
+
+impl Messaging {
+    /// Publishes `value` as JSON.
+    pub async fn publish<T: Serialize + ?Sized>(&self, topic: &str, value: &T) -> Result<()> {
+        self.publish_raw(
+            topic,
+            None,
+            serde_json::to_vec(value).map_err(Error::internal)?,
+        )
+        .await
+    }
+
+    /// Publishes `value` as JSON with a key (Kafka: same key, same partition,
+    /// so per-key order is kept; NATS ignores the key).
+    pub async fn publish_keyed<T: Serialize + ?Sized>(
+        &self,
+        topic: &str,
+        key: &str,
+        value: &T,
+    ) -> Result<()> {
+        self.publish_raw(
+            topic,
+            Some(key.as_bytes()),
+            serde_json::to_vec(value).map_err(Error::internal)?,
+        )
+        .await
+    }
+
+    /// Publishes raw bytes.
+    pub async fn publish_raw(
+        &self,
+        topic: &str,
+        key: Option<&[u8]>,
+        payload: Vec<u8>,
+    ) -> Result<()> {
+        check_topic(topic)?;
+        if payload.len() > self.max_payload {
+            return Err(Error::bad_request(format!(
+                "message of {} bytes exceeds messaging.max_payload_bytes ({})",
+                payload.len(),
+                self.max_payload
+            )));
+        }
+        self.broker.publish(topic, key, payload).await
+    }
+
+    /// `"nats"` or `"kafka"`.
+    pub fn broker(&self) -> &'static str {
+        self.kind
+    }
+}
+
+impl Component for Messaging {
+    fn build(c: &Container) -> BoxFuture<'_, Result<Self>> {
+        Box::pin(async move {
+            c.try_get::<Messaging>()
+                .map(|m| (*m).clone())
+                .ok_or_else(|| {
+                    Error::Injection(
+                        "`Messaging` is provided by the messaging extension, which is not active: \
+                     the application has no #[consumer]. Set messaging.enabled = true (or \
+                     messaging.url) to publish only"
+                            .into(),
+                    )
+                })
+        })
+    }
+}
+
+/// Runs one consumer's handler for a message: size limit, decoding, dead
+/// letters, logging. Never fails, so the broker loop always acknowledges.
+struct Dispatch {
+    topic: String,
+    handler_name: &'static str,
+    handler: Handler,
+    max_payload: usize,
+    dead_letter: bool,
+    messaging: Messaging,
+}
+
+impl Dispatch {
+    async fn handle(&self, key: Option<Vec<u8>>, payload: Vec<u8>) {
+        let failure = if payload.len() > self.max_payload {
+            Some(format!(
+                "payload of {} bytes exceeds messaging.max_payload_bytes ({})",
+                payload.len(),
+                self.max_payload
+            ))
+        } else {
+            match self.handler.call(payload.clone()).await {
+                Ok(()) => None,
+                Err(HandleError::Decode(e)) => Some(e),
+                Err(HandleError::Handler(e)) => Some(e.to_string()),
+            }
+        };
+        let Some(reason) = failure else {
+            tracing::debug!(topic = %self.topic, handler = self.handler_name, "message handled");
+            return;
+        };
+        tracing::warn!(
+            topic = %self.topic,
+            handler = self.handler_name,
+            reason = %reason,
+            dead_letter = self.dead_letter,
+            "message could not be handled"
+        );
+        if self.dead_letter {
+            let dlq = format!("{}.dlq", self.topic);
+            // Oversized payloads are not forwarded (they would be rejected
+            // again); the dead letter records the reason only.
+            let body = if payload.len() > self.max_payload {
+                Vec::new()
+            } else {
+                payload
+            };
+            if let Err(e) = self
+                .messaging
+                .broker
+                .publish(&dlq, key.as_deref(), body)
+                .await
+            {
+                tracing::error!(topic = %dlq, error = %e, "dead-letter publish failed");
+            }
+        }
+    }
+}
+
+struct MessagingHealth(Messaging);
+
+#[async_trait]
+impl HealthCheck for MessagingHealth {
+    fn name(&self) -> &str {
+        self.0.kind
+    }
+    async fn check(&self) -> std::result::Result<(), String> {
+        self.0.broker.health().await
+    }
+}
+
+/// The extension runs if `messaging.enabled` says so, or by default when the
+/// application has consumers or names a broker URL. Compiling the feature in
+/// alone (e.g. through `--all-features`) starts nothing.
+fn active(config: &Config) -> Result<bool> {
+    Ok(match config.get_opt::<bool>("messaging.enabled")? {
+        Some(v) => v,
+        None => config.contains("messaging.url") || !consumers().is_empty(),
+    })
+}
+
+/// The brokers compiled in: `"nats"`, `"kafka"`.
+pub fn available_brokers() -> Vec<&'static str> {
+    [
+        cfg!(feature = "nats").then_some("nats"),
+        cfg!(feature = "kafka").then_some("kafka"),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
+}
+
+/// Which broker to use: `messaging.broker`, or the only one compiled in.
+fn broker_kind(config: &Config) -> Result<&'static str> {
+    let configured: Option<String> = config.get_opt("messaging.broker")?;
+    let compiled = available_brokers();
+    match configured.as_deref() {
+        Some(name) => compiled.iter().copied().find(|c| *c == name).ok_or_else(|| {
+            Error::config(format!(
+                "messaging.broker is `{name}`, but only {} is compiled in (enable the phurax feature `{name}`)",
+                compiled.join(" and ")
+            ))
+        }),
+        None if compiled.len() == 1 => Ok(compiled[0]),
+        None => Err(Error::config(
+            "both `nats` and `kafka` are enabled: set messaging.broker = \"nats\" or \"kafka\"",
+        )),
+    }
+}
+
+/// Starts the broker client, registers [`Messaging`] and runs the consumers.
+#[derive(Default)]
+pub struct MessagingExtension {
+    tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
+}
+
+#[async_trait]
+impl Extension for MessagingExtension {
+    fn name(&self) -> &'static str {
+        "messaging"
+    }
+
+    #[allow(unused_variables)]
+    async fn configure(&self, config: &mut Config) -> Result<()> {
+        if !active(config)? {
+            return Ok(());
+        }
+        let kind = broker_kind(config)?;
+        #[cfg(feature = "devservices")]
+        if !config.contains("messaging.url") && phurax_devservices::enabled(config) {
+            let url = match kind {
+                #[cfg(feature = "nats")]
+                "nats" => nats::dev_service(config).await?,
+                #[cfg(feature = "kafka")]
+                "kafka" => kafka::dev_service(config).await?,
+                _ => unreachable!("broker_kind returns a compiled-in broker"),
+            };
+            config.set("messaging.url", url);
+        }
+        Ok(())
+    }
+
+    async fn register(&self, container: &Arc<Container>) -> Result<()> {
+        let config = container.config();
+        if !active(config)? {
+            return Ok(());
+        }
+        let kind = broker_kind(config)?;
+        let url: String = config.get("messaging.url")?;
+        let max_payload: usize = config.get_or("messaging.max_payload_bytes", 1024 * 1024)?;
+        let broker: Arc<dyn Broker> = match kind {
+            #[cfg(feature = "nats")]
+            "nats" => Arc::new(nats::NatsBroker::connect(&url).await?),
+            #[cfg(feature = "kafka")]
+            "kafka" => Arc::new(kafka::KafkaBroker::connect(config, &url)?),
+            _ => unreachable!("broker_kind returns a compiled-in broker"),
+        };
+        let messaging = Messaging {
+            broker,
+            kind,
+            max_payload,
+        };
+        container.add_health_check(Arc::new(MessagingHealth(messaging.clone())));
+        container.insert(messaging);
+        Ok(())
+    }
+
+    async fn on_start(&self, container: &Arc<Container>) -> Result<()> {
+        let config = container.config();
+        if !active(config)? {
+            return Ok(());
+        }
+        let messaging = container.get::<Messaging>().await?;
+        let default_group: String = match config.get_opt::<String>("messaging.group")? {
+            Some(g) => g,
+            None => config.get_or("app.name", "phurax".to_string())?,
+        };
+        let dead_letter: bool = config.get_or("messaging.dead_letter", true)?;
+        for reg in inventory::iter::<ConsumerRegistration> {
+            let handler = (reg.build)(container).await?;
+            let group = reg.group.unwrap_or(&default_group);
+            let dispatch = Arc::new(Dispatch {
+                topic: reg.topic.to_string(),
+                handler_name: reg.handler,
+                handler,
+                max_payload: messaging.max_payload,
+                dead_letter,
+                messaging: (*messaging).clone(),
+            });
+            let task = messaging.broker.consume(reg.topic, group, dispatch).await?;
+            tracing::info!(
+                topic = reg.topic,
+                group,
+                handler = reg.handler,
+                "consumer started"
+            );
+            self.tasks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(task);
+        }
+        Ok(())
+    }
+
+    async fn on_stop(&self) {
+        for task in self
+            .tasks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain(..)
+        {
+            task.abort();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn topic_names() {
+        for ok in ["orders", "orders.placed", "a_b-c.9"] {
+            assert!(valid_topic(ok), "{ok}");
+        }
+        for bad in [
+            "", "orders.*", "orders.>", ">", "a b", ".a", "a.", "a..b", "ä",
+        ] {
+            assert!(!valid_topic(bad), "{bad}");
+        }
+        assert!(!valid_topic(&"a".repeat(MAX_TOPIC_LEN + 1)));
+    }
+
+    #[tokio::test]
+    async fn json_handler_decodes_without_echoing_values() {
+        #[derive(serde::Deserialize)]
+        struct Order {
+            #[allow(dead_code)]
+            id: u32,
+        }
+        let h = Handler::json(|_: Order| async { Ok(()) });
+        assert!(h.call(br#"{"id": 7}"#.to_vec()).await.is_ok());
+        match h.call(br#"{"id": "secret-value"}"#.to_vec()).await {
+            Err(HandleError::Decode(e)) => {
+                assert!(!e.contains("secret-value"), "{e}");
+                assert!(e.contains("does not match"), "{e}");
+            }
+            _ => panic!("expected a decode error"),
+        }
+        let failing = Handler::json(|_: Order| async { Err(Error::bad_request("nope")) });
+        assert!(matches!(
+            failing.call(br#"{"id": 1}"#.to_vec()).await,
+            Err(HandleError::Handler(_))
+        ));
+    }
+
+    #[test]
+    fn broker_selection() {
+        let config = Config::empty(phurax_core::Profile::Test);
+        let compiled = cfg!(feature = "nats") as usize + cfg!(feature = "kafka") as usize;
+        assert_eq!(broker_kind(&config).is_ok(), compiled == 1);
+        let mut config = config;
+        config.set("messaging.broker", "mqtt");
+        assert!(broker_kind(&config).is_err());
+    }
+}

@@ -25,8 +25,14 @@ postgres = ["dep:phurax-sqlx", "phurax-core/sqlx"]
 redis = ["dep:phurax-redis", "phurax-core/redis"]
 ## OpenAPI document and Swagger UI.
 openapi = ["dep:phurax-openapi"]
-## Dev Services: start Postgres, Redis and Keycloak in Docker for dev and test.
-devservices = ["dep:phurax-devservices", "phurax-sqlx?/devservices", "phurax-redis?/devservices", "phurax-security?/devservices"]
+## Messaging on NATS: #[consumer], #[incoming("topic")], Messaging::publish.
+nats = ["messaging", "phurax-messaging/nats"]
+## Messaging on Apache Kafka (consumer groups, at-least-once).
+kafka = ["messaging", "phurax-messaging/kafka"]
+## Broker-independent messaging API (enabled by `nats` or `kafka`).
+messaging = ["dep:phurax-messaging"]
+## Dev Services: start Postgres, Redis, Keycloak, NATS and Kafka in Docker for dev and test.
+devservices = ["dep:phurax-devservices", "phurax-sqlx?/devservices", "phurax-redis?/devservices", "phurax-security?/devservices", "phurax-messaging?/devservices"]
 ## Helpers for integration tests.
 testing = []
 
@@ -40,6 +46,7 @@ phurax-sqlx = { workspace = true, optional = true }
 phurax-redis = { workspace = true, optional = true }
 phurax-openapi = { workspace = true, optional = true }
 phurax-devservices = { workspace = true, optional = true }
+phurax-messaging = { workspace = true, optional = true }
 async-trait.workspace = true
 axum.workspace = true
 inventory.workspace = true
@@ -74,3 +81,7 @@ required-features = ["postgres"]
 [[test]]
 name = "policies"
 required-features = ["security", "testing"]
+
+[[test]]
+name = "messaging"
+required-features = ["messaging", "devservices", "testing"]

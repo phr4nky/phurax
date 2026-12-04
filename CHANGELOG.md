@@ -51,6 +51,11 @@ All notable changes to this project are documented here. The format follows
 - Multi-tenancy: `#[tenant]` column in `#[derive(Entity)]`, `Tenant` extractor from the verified
   token, `Repository::tenant(&tenant)` with tenant-filtered queries; unscoped access to
   tenant-scoped entities is a compile error. `TestIdentity` accepts `user@tenant; roles`.
+- Messaging (features `nats`, `kafka`): `#[consumer]` / `#[incoming("topic")]` with typed JSON
+  payloads, `Messaging::publish`, dead-letter topics for oversized, undecodable and failed messages,
+  compile-time topic validation, health checks and NATS/Kafka Dev Services. Kafka uses consumer
+  groups with commits after handling and an idempotent producer.
+- `Extension::on_start` hook, `DevService::host_port`, `TestApp::container`.
 - Core: typed configuration (`phurax.toml`, profiles, `PHURAX_*` overrides), dependency injection
   with startup cycle detection, problem-details errors, extension API.
 - Macros: `#[application]`, `#[service]`, `#[config]`, `#[controller]` with `#[get]`/`#[post]`/

@@ -1,0 +1,117 @@
+//! Messaging against real brokers (Dev Services); skipped without Docker.
+//! Run once per broker: `--features nats,devservices,testing` and
+//! `--features kafka,devservices,testing`.
+
+use std::sync::Mutex;
+use std::time::Duration;
+
+use phurax::prelude::*;
+use phurax::testing::TestApp;
+use serde::{Deserialize, Serialize};
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+struct OrderPlaced {
+    id: u32,
+    total_cents: u64,
+}
+
+static RECEIVED: Mutex<Vec<OrderPlaced>> = Mutex::new(Vec::new());
+static DEAD: Mutex<Vec<serde_json::Value>> = Mutex::new(Vec::new());
+
+#[service]
+struct Billing;
+
+#[consumer]
+impl Billing {
+    #[incoming("it.orders")]
+    async fn on_order(&self, order: OrderPlaced) -> Result<()> {
+        if order.id == 13 {
+            return Err(Error::bad_request("unlucky order"));
+        }
+        RECEIVED.lock().unwrap().push(order);
+        Ok(())
+    }
+
+    /// Reads the dead-letter topic of `it.orders`.
+    #[incoming("it.orders.dlq", group = "dlq-watch")]
+    async fn on_dead(&self, raw: serde_json::Value) -> Result<()> {
+        DEAD.lock().unwrap().push(raw);
+        Ok(())
+    }
+}
+
+fn docker_available() -> bool {
+    std::process::Command::new("docker")
+        .args(["info", "--format", "{{.ServerVersion}}"])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+async fn eventually(what: &str, mut f: impl FnMut() -> bool) {
+    for _ in 0..120 {
+        if f() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    panic!("timed out waiting for {what}");
+}
+
+#[phurax::test]
+async fn publish_consume_and_dead_letter() {
+    if !docker_available() {
+        eprintln!("skipped: Docker is not available");
+        return;
+    }
+    // PHURAX_IT_BROKER picks the broker when both are compiled in.
+    let brokers = phurax::messaging::available_brokers();
+    let broker = std::env::var("PHURAX_IT_BROKER").unwrap_or_else(|_| brokers[0].to_string());
+    eprintln!("broker: {broker}");
+    let app = TestApp::start_with(
+        Phurax::builder()
+            .set("app.name", "phurax-it")
+            .set("messaging.broker", broker),
+    )
+    .await;
+    let messaging = app.container().get::<Messaging>().await.unwrap();
+
+    let order = OrderPlaced {
+        id: 1,
+        total_cents: 4200,
+    };
+    messaging
+        .publish_keyed("it.orders", "1", &order)
+        .await
+        .unwrap();
+    eventually("the order", || RECEIVED.lock().unwrap().contains(&order)).await;
+
+    // Handler error and a payload of the wrong type both end in the DLQ.
+    messaging
+        .publish(
+            "it.orders",
+            &OrderPlaced {
+                id: 13,
+                total_cents: 1,
+            },
+        )
+        .await
+        .unwrap();
+    messaging
+        .publish("it.orders", &"not an order")
+        .await
+        .unwrap();
+    eventually("two dead letters", || DEAD.lock().unwrap().len() >= 2).await;
+    assert!(RECEIVED.lock().unwrap().iter().all(|o| o.id != 13));
+
+    // Topics are validated before anything is sent.
+    assert!(messaging.publish("it.*", &order).await.is_err());
+
+    let health: serde_json::Value = reqwest::get(app.url("/q/health/ready"))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(health["status"], "UP", "{health}");
+}
