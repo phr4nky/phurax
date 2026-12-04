@@ -101,6 +101,23 @@ impl Extension for TestIdentity {
                 "TestIdentity may only be used in the `test` profile",
             ));
         }
+        // Defense in depth: the profile is only an environment variable. A
+        // release build or a server reachable from other hosts is never a test.
+        if !cfg!(debug_assertions) {
+            return Err(Error::config(
+                "TestIdentity may only be used in debug builds (`cargo test`, not `--release`)",
+            ));
+        }
+        let host: String = config.get_or("server.host", "127.0.0.1".to_string())?;
+        let loopback = host == "localhost"
+            || host
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback());
+        if !loopback {
+            return Err(Error::config(format!(
+                "TestIdentity only listens on loopback addresses, but server.host is `{host}`"
+            )));
+        }
         Ok(())
     }
 
