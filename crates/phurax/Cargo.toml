@@ -41,6 +41,8 @@ messaging = ["dep:phurax-messaging"]
 devservices = ["dep:phurax-devservices", "phurax-sqlx?/devservices", "phurax-redis?/devservices", "phurax-security?/devservices", "phurax-messaging?/devservices"]
 ## Helpers for integration tests.
 testing = []
+## WebSocket endpoints (`WsUpgrade`) with origin checks and limits.
+websockets = ["phurax-web/ws"]
 
 [dependencies]
 phurax-scheduler.workspace = true
@@ -72,6 +74,8 @@ jsonwebtoken = { workspace = true, features = ["use_pem"] }
 serde_json.workspace = true
 reqwest.workspace = true
 trybuild.workspace = true
+tokio-tungstenite = { version = "0.29", default-features = false, features = ["connect", "handshake"] }
+futures-util = { workspace = true, features = ["sink"] }
 
 [lints]
 workspace = true
@@ -103,3 +107,7 @@ required-features = ["messaging", "devservices", "testing"]
 [[test]]
 name = "rest_client"
 required-features = ["rest-client"]
+
+[[test]]
+name = "websockets"
+required-features = ["websockets", "security", "testing"]

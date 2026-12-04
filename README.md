@@ -338,6 +338,39 @@ Header values can be changed under `[http.headers]` (`hsts`, `content_security_p
 `frame_options`, `referrer_policy`, `cross_origin_resource_policy`). Swagger UI runs under its own
 CSP that only allows the pinned, integrity-checked bundle.
 
+### WebSockets and server-sent events
+
+Both are ordinary endpoints, so the same access rules apply, and they are checked before the
+handshake or the first event:
+
+```rust
+use phurax::sse::{Event, Sse};
+use phurax::ws::{Message, Response, WsUpgrade}; // feature `websockets`
+
+#[controller("/live")]
+impl Live {
+    #[get("/prices")]
+    #[roles_allowed("trader")]
+    async fn prices(&self, ws: WsUpgrade, principal: Principal) -> Response {
+        ws.on_upgrade(move |mut socket| async move {
+            let _ = socket.send(Message::text(format!("hello {}", principal.subject))).await;
+        })
+    }
+
+    #[get("/ticks")]
+    #[authenticated]
+    async fn ticks(&self) -> Sse<impl Stream<Item = Result<Event, Infallible>> + use<>> { … }
+}
+```
+
+- **Cross-site WebSocket hijacking** is refused. A handshake with an `Origin` header (that is, from a
+  browser) must come from the same origin as the request's `Host` or from
+  `[http.websockets] allowed_origins`; otherwise it gets `403`, even with valid credentials.
+- `max_message_bytes` (default 64 KiB) closes connections that send larger messages, and
+  `max_connections` (default 10 000) answers further handshakes with `503`.
+- `request_timeout_secs` covers the time until the response headers, so it does not cut off
+  streams.
+
 ### Outgoing calls: REST client with SSRF protection
 
 Feature `rest-client`. Named clients come from configuration, like Quarkus' REST Client:
@@ -430,6 +463,7 @@ Enable with `cargo phurax add <name>` (or Cargo features of `phurax`):
 | `nats`          | messaging on NATS: `#[consumer]`, `#[incoming("topic")]`, `Messaging`      |
 | `kafka`         | messaging on Apache Kafka (consumer groups, at-least-once)                 |
 | `devservices`   | Docker containers for Postgres, Redis, Keycloak, NATS, Kafka in dev and test |
+| `websockets`    | `WsUpgrade` endpoints with origin check, message and connection limits     |
 | `testing`       | `TestApp`, `TestIdentity`                                                 |
 
 ### Scheduled jobs

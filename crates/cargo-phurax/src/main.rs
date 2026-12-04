@@ -98,6 +98,12 @@ const EXTENSIONS: &[Extension] = &[
         about: "REST client with SSRF protection: RestClient, #[rest_client(\"name\")] with [rest_clients.<name>]",
     },
     Extension {
+        name: "websockets",
+        features: &["websockets"],
+        deps: &[],
+        about: "WebSocket endpoints (WsUpgrade) with access rules, origin check and limits under [http.websockets]",
+    },
+    Extension {
         name: "ai",
         features: &["ai"],
         deps: &[("schemars", r#"{ version = "1", features = ["uuid1"] }"#)],

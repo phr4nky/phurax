@@ -52,6 +52,10 @@ struct HttpConfig {
     headers: HeadersConfig,
     cors: CorsConfig,
     rate_limit: RateLimitConfig,
+    #[cfg(feature = "ws")]
+    websockets: crate::ws::WsConfig,
+    #[cfg(not(feature = "ws"))]
+    websockets: serde::de::IgnoredAny,
 }
 
 impl Default for HttpConfig {
@@ -62,6 +66,7 @@ impl Default for HttpConfig {
             headers: HeadersConfig::default(),
             cors: CorsConfig::default(),
             rate_limit: RateLimitConfig::default(),
+            websockets: Default::default(),
         }
     }
 }
@@ -152,6 +157,23 @@ pub fn harden(mut router: Router, config: &Config) -> Result<Router> {
                 async move { apply_headers(&headers, req, next).await }
             },
         ));
+    }
+    #[cfg(feature = "ws")]
+    {
+        for o in &http.websockets.allowed_origins {
+            if !valid_origin(o) {
+                return Err(Error::config(format!(
+                    "http.websockets.allowed_origins: `{o}` is not an origin (scheme://host[:port], no path, no wildcard)"
+                )));
+            }
+        }
+        if http.websockets.max_message_bytes == 0 || http.websockets.max_connections == 0 {
+            return Err(Error::config(
+                "http.websockets: max_message_bytes and max_connections must be at least 1",
+            ));
+        }
+        let policy = crate::ws::WsPolicy::from_config(&http.websockets);
+        router = router.layer(axum::Extension(policy));
     }
     if let Some(cors) = cors_layer(&http.cors, profile)? {
         router = router.layer(cors);
