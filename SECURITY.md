@@ -47,3 +47,15 @@ gh attestation verify cargo-phurax-v0.1.0-x86_64-unknown-linux-gnu.tar.gz --repo
 ```
 
 The attestation proves which workflow, commit and runner produced the file.
+
+## Verifying container images
+
+The example images on GHCR are built by the release workflow, signed keylessly with Sigstore and
+carry SBOM and SLSA provenance attestations:
+
+```sh
+cosign verify ghcr.io/phr4nky/phurax-users:v0.1.0 \
+  --certificate-identity-regexp '^https://github.com/phr4nky/phurax/.github/workflows/release.yml@' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+gh attestation verify oci://ghcr.io/phr4nky/phurax-users:v0.1.0 --repo phr4nky/phurax
+```

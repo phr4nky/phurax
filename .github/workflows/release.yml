@@ -5,7 +5,8 @@ name: Release
 # open the back-merge pull request main -> develop. The `binaries` job then
 # builds cargo-phurax per platform and attaches it with an SBOM and a signed
 # SLSA build provenance attestation (verify: `gh attestation verify <file>
-# --repo phr4nky/phurax`).
+# --repo phr4nky/phurax`). The `images` job publishes signed container images
+# of the examples to GHCR.
 
 on:
   push:
@@ -119,3 +120,55 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           NAME: ${{ steps.package.outputs.name }}
         run: gh release upload "$TAG" "$NAME.tar.gz" "$NAME.cdx.json" "$NAME.sha256" --clobber --repo "$GITHUB_REPOSITORY"
+
+  images:
+    needs: tag
+    if: needs.tag.outputs.released == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        example: [hello, users]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    env:
+      IMAGE: ghcr.io/${{ github.repository_owner }}/phurax-${{ matrix.example }}
+      TAG: ${{ needs.tag.outputs.tag }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.tag.outputs.tag }}
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Build and push
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: examples/Dockerfile
+          build-args: EXAMPLE=${{ matrix.example }}
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ env.IMAGE }}:${{ env.TAG }}
+          # BuildKit SBOM and SLSA provenance attestations in the registry.
+          sbom: true
+          provenance: mode=max
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      - name: Sign (keyless, Sigstore)
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: cosign sign --yes "$IMAGE@$DIGEST"
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true

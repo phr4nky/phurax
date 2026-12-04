@@ -41,6 +41,9 @@ All notable changes to this project are documented here. The format follows
   (access rules, read-only/destructive), with JSON twins; `cargo phurax routes` lists MCP tools and
   consumers too. `PHURAX_PRINT_ROUTES` now prints `{"routes": [...], "tools": [...], "consumers": [...]}`
   (the CLI still reads the old array).
+- Container images of the examples (`examples/Dockerfile`: distroless, non-root, digest-pinned
+  bases, `--locked`), published to GHCR on release for amd64/arm64, signed with cosign (keyless)
+  and attested (SBOM, SLSA provenance); CI builds and smoke-tests them on every pull request.
 - Releases: `cargo-phurax` binaries for Linux (x86_64, aarch64) and macOS (aarch64) with SBOM,
   checksums and signed SLSA build provenance (`gh attestation verify`).
 - Permissions: `#[permissions_allowed("documents:delete")]`, role → permission mapping in
