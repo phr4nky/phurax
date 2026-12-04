@@ -13,6 +13,12 @@ const PRIVATE_KEY: &[u8] =
     include_bytes!("../../phurax-security/tests/fixtures/test-only-private.pem");
 const JWKS: &str = include_str!("../../phurax-security/tests/fixtures/test-only-jwks.json");
 
+#[derive(serde::Deserialize)]
+struct NewReport {
+    #[allow(dead_code)]
+    title: String,
+}
+
 #[service]
 struct Reports;
 
@@ -28,6 +34,14 @@ impl Reports {
     #[authenticated]
     async fn mine(&self, principal: Principal) -> Result<String> {
         Ok(principal.subject)
+    }
+
+    #[post("/")]
+    #[roles_allowed("admin")]
+    #[audited]
+    async fn create(&self, Json(report): Json<NewReport>) -> Result<()> {
+        let _ = report;
+        Ok(())
     }
 
     #[delete("/{id}")]
@@ -76,15 +90,20 @@ async fn jwks_server() -> String {
 }
 
 async fn app() -> TestApp {
+    app_with_audience(None).await
+}
+
+async fn app_with_audience(audience: Option<&str>) -> TestApp {
     let jwks = jwks_server().await;
-    TestApp::start_with(
-        Phurax::builder_bare()
-            .set("auth.oidc.issuer", ISSUER)
-            .set("auth.oidc.jwks_url", jwks.as_str())
-            .set("devservices.enabled", false)
-            .extension(OidcExtension),
-    )
-    .await
+    let mut builder = Phurax::builder_bare()
+        .set("auth.oidc.issuer", ISSUER)
+        .set("auth.oidc.jwks_url", jwks.as_str())
+        .set("devservices.enabled", false)
+        .extension(OidcExtension);
+    if let Some(aud) = audience {
+        builder = builder.set("auth.oidc.audience", aud);
+    }
+    TestApp::start_with(builder).await
 }
 
 async fn call(app: &TestApp, method: reqwest::Method, path: &str, token: Option<&str>) -> u16 {
@@ -193,4 +212,130 @@ async fn forged_and_invalid_tokens_are_rejected() {
         call(&app, get.clone(), "/reports/public", Some("not-a-jwt")).await,
         401
     );
+}
+
+#[phurax::test]
+async fn configured_audience_requires_the_aud_claim() {
+    let app = app_with_audience(Some("my-api")).await;
+    let get = reqwest::Method::GET;
+    let claims = |aud: Option<&str>| {
+        let mut c = json!({ "iss": ISSUER, "sub": "bob", "exp": now() + 300 });
+        if let Some(aud) = aud {
+            c["aud"] = json!(aud);
+        }
+        token(c)
+    };
+    // A token without `aud` used to pass the audience check.
+    assert_eq!(
+        call(&app, get.clone(), "/reports/mine", Some(&claims(None))).await,
+        401
+    );
+    assert_eq!(
+        call(
+            &app,
+            get.clone(),
+            "/reports/mine",
+            Some(&claims(Some("other")))
+        )
+        .await,
+        401
+    );
+    assert_eq!(
+        call(
+            &app,
+            get.clone(),
+            "/reports/mine",
+            Some(&claims(Some("my-api")))
+        )
+        .await,
+        200
+    );
+}
+
+#[phurax::test]
+async fn id_and_other_non_access_tokens_are_rejected() {
+    let app = app().await;
+    let get = reqwest::Method::GET;
+    let id_token = token(json!({ "iss": ISSUER, "sub": "bob", "exp": now() + 300, "typ": "ID" }));
+    assert_eq!(
+        call(&app, get.clone(), "/reports/mine", Some(&id_token)).await,
+        401
+    );
+    let access = token(json!({ "iss": ISSUER, "sub": "bob", "exp": now() + 300, "typ": "Bearer" }));
+    assert_eq!(
+        call(&app, get.clone(), "/reports/mine", Some(&access)).await,
+        200
+    );
+    let mut header = Header::new(Algorithm::RS256);
+    header.kid = Some("test-key".into());
+    header.typ = Some("logout+jwt".into());
+    let logout = jsonwebtoken::encode(
+        &header,
+        &json!({ "iss": ISSUER, "sub": "bob", "exp": now() + 300 }),
+        &EncodingKey::from_rsa_pem(PRIVATE_KEY).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        call(&app, get.clone(), "/reports/mine", Some(&logout)).await,
+        401
+    );
+}
+
+#[phurax::test]
+async fn access_rule_is_checked_before_the_body_is_parsed() {
+    let app = app().await;
+    let client = reqwest::Client::new();
+    // Anonymous, malformed body: 401, not a 422 that describes the schema.
+    let anon = client
+        .post(app.url("/reports"))
+        .header("content-type", "application/json")
+        .body("{}")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(anon.status(), 401);
+    assert!(!anon.text().await.unwrap().contains("missing field"));
+    let forbidden = client
+        .post(app.url("/reports"))
+        .bearer_auth(user("bob", &["user"]))
+        .header("content-type", "application/json")
+        .body("{}")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(forbidden.status(), 403);
+    let admin = client
+        .post(app.url("/reports"))
+        .bearer_auth(user("alice", &["admin"]))
+        .header("content-type", "application/json")
+        .body("{}")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(admin.status(), 422);
+}
+
+#[phurax::test]
+async fn prod_requires_an_audience_and_https() {
+    let build = |issuer: &str, audience: Option<&str>| {
+        let mut b = Phurax::builder_bare()
+            .profile(phurax::Profile::Prod)
+            .set("auth.oidc.issuer", issuer)
+            .extension(OidcExtension);
+        if let Some(aud) = audience {
+            b = b.set("auth.oidc.audience", aud);
+        }
+        b.build()
+    };
+    let err = build(ISSUER, None)
+        .await
+        .err()
+        .expect("must not start without an audience");
+    assert!(err.to_string().contains("auth.oidc.audience"), "{err}");
+    let err = build("http://issuer.test/realms/phurax", Some("my-api"))
+        .await
+        .err()
+        .expect("must not start with an http issuer");
+    assert!(err.to_string().contains("https"), "{err}");
+    assert!(build(ISSUER, Some("my-api")).await.is_ok());
 }

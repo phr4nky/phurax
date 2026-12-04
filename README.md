@@ -127,9 +127,15 @@ The `oidc` extension verifies bearer tokens against your identity provider's JWK
 
 - only asymmetric algorithms (RS\*, PS\*, ES\*, EdDSA) – `HS*` and `none` are rejected, which rules
   out algorithm-confusion attacks;
-- issuer, expiry and not-before always checked; audience when configured;
+- issuer, expiry and not-before always checked;
+- outside dev/test `auth.oidc.audience` is mandatory and tokens must carry a matching `aud`, so
+  tokens issued to other clients of the same identity provider are rejected;
+- ID tokens and other non-access tokens (`typ` header or claim) are rejected;
+- outside dev/test the issuer and JWKS URLs must be `https`, redirects are not followed and the
+  discovery document must name the configured issuer;
+- the access rule is checked before the request body or parameters are parsed;
 - an invalid token is rejected even on public endpoints (no silent downgrade to anonymous);
-- key rotation handled with a rate-limited JWKS refresh;
+- key rotation handled with a rate-limited, coalesced JWKS refresh;
 - roles and tenant read from configurable claims (Keycloak defaults).
 
 The handler receives the caller as a typed `Principal` parameter.
@@ -246,7 +252,8 @@ with the name of the variable to set.
 | `db.url`               | Dev Service in dev/test                  |
 | `db.migrate_at_start`  | `true` in dev/test, `false` in prod      |
 | `redis.url`            | Dev Service in dev/test                  |
-| `auth.oidc.issuer`     | Keycloak Dev Service in dev/test         |
+| `auth.oidc.issuer`     | Keycloak Dev Service in dev/test; `https` required in prod |
+| `auth.oidc.audience`   | required in prod                         |
 | `devservices.enabled`  | `true`                                   |
 
 ## Dev Services

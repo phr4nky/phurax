@@ -1,6 +1,7 @@
 # In dev and test, Dev Services start Postgres, Redis and Keycloak in Docker
 # because no URLs are configured. In prod, set them (env vars work too):
-#   PHURAX_DB__URL, PHURAX_REDIS__URL, PHURAX_AUTH__OIDC__ISSUER
+#   PHURAX_DB__URL, PHURAX_REDIS__URL, PHURAX_AUTH__OIDC__ISSUER (https),
+#   PHURAX_AUTH__OIDC__AUDIENCE (the API's client id; prod refuses to start without it)
 
 [app]
 name = "users"

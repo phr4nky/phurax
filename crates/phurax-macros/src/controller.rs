@@ -400,7 +400,7 @@ fn expand_route(r: &Route, type_name: &str) -> syn::Result<(TokenStream, TokenSt
     };
 
     let access = r.access.tokens();
-    let needs_principal = !matches!(r.access, AccessRule::Public) || r.audited;
+    let needs_principal = !matches!(r.access, AccessRule::Public);
     let principal_param = if needs_principal {
         quote!(__principal: ::core::option::Option<::phurax::Principal>,)
     } else {
@@ -416,10 +416,10 @@ fn expand_route(r: &Route, type_name: &str) -> syn::Result<(TokenStream, TokenSt
     } else {
         quote_spanned!(span=> ::phurax::__security_required!();)
     };
-    let audit = if r.audited {
-        quote!(::phurax::core::audit::record(#action, #verb_upper, #path, __principal.as_ref(), __response.status().as_u16());)
+    let audit_meta = if r.audited {
+        quote!(::core::option::Option::Some((#action, #path)))
     } else {
-        quote!()
+        quote!(::core::option::Option::None)
     };
     let other_params = other_args.iter().map(|(id, ty)| quote!(#id: #ty,));
     let call = if has_self {
@@ -468,26 +468,29 @@ fn expand_route(r: &Route, type_name: &str) -> syn::Result<(TokenStream, TokenSt
     let reg = quote_spanned! {span=>
         {
             let __this = ::std::sync::Arc::clone(&this);
+            const __ACCESS: ::phurax::core::Access = #access;
             router = router.route(#path, #p::axum::routing::#verb_fn(
                 move |#principal_param #path_extractor #(#other_params)*| {
                     #[allow(unused_variables)]
                     let __this = ::std::sync::Arc::clone(&__this);
                     async move {
                         #security_gate
-                        const __ACCESS: ::phurax::core::Access = #access;
-                        let __response: #p::axum::response::Response =
-                            match __ACCESS.check(#principal_ref) {
-                                ::std::result::Result::Err(__err) => #p::axum::response::IntoResponse::into_response(__err),
-                                ::std::result::Result::Ok(()) => {
-                                    let __result = #call;
-                                    #to_response
-                                }
-                            };
-                        #audit
-                        __response
+                        // Checked again here (defense in depth); the route
+                        // layer below already ran it before any extractor.
+                        match __ACCESS.check(#principal_ref) {
+                            ::std::result::Result::Err(__err) => #p::axum::response::IntoResponse::into_response(__err),
+                            ::std::result::Result::Ok(()) => {
+                                let __result = #call;
+                                #to_response
+                            }
+                        }
                     }
                 }
-            ));
+            ).route_layer(#p::axum::middleware::from_fn(
+                |__req: #p::axum::extract::Request, __next: #p::axum::middleware::Next| {
+                    ::phurax::web::__guard(__ACCESS, #audit_meta, __req, __next)
+                }
+            )));
         }
     };
 

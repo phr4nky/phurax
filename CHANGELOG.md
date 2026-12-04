@@ -5,6 +5,27 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Security
+- OIDC: a configured `auth.oidc.audience` is now enforced for tokens without an `aud` claim
+  (previously such tokens were accepted).
+- OIDC: outside dev/test `auth.oidc.audience` is mandatory, so tokens issued to other clients of
+  the same identity provider are no longer accepted by default. ID tokens and other non-access
+  tokens (`typ` header or claim) are rejected.
+- OIDC: outside dev/test the issuer, JWKS URL and discovered `jwks_uri` must be `https`; redirects
+  are not followed; the discovery document must name the configured issuer. JWKS refreshes are
+  coalesced and a failed fetch is not retried for 5 s.
+- Endpoints: the access rule now runs before any extractor, so anonymous callers no longer reach
+  body/parameter parsing of protected endpoints or learn their schema from rejection messages.
+- Audit: `#[audited]` endpoints also record requests rejected by the access rule or an extractor,
+  and requests aborted by a client disconnect (status `499`).
+- Metrics: the HTTP method label is limited to the standard methods (`other` otherwise); custom
+  method tokens no longer create unbounded Prometheus series.
+- Health: `/q/health` and `/q/health/ready` no longer return the error text of failing checks
+  (it is logged instead).
+- Config: deserialization errors no longer echo the offending value.
+- Dev Services: the Keycloak realm file is written to a private per-user directory
+  (`$XDG_CACHE_HOME` or `~/.cache/phurax/devservices`) instead of the shared temp directory.
+
 ### Added
 - Multi-tenancy: `#[tenant]` column in `#[derive(Entity)]`, `Tenant` extractor from the verified
   token, `Repository::tenant(&tenant)` with tenant-filtered queries; unscoped access to
