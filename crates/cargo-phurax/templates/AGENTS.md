@@ -19,6 +19,8 @@ This is a [Phurax](https://github.com/phr4nky/phurax) application. Notes for AI 
 - Return `phurax::Result<T>`; use `Error::not_found(..)`, `Error::bad_request(..)` etc.
   Internal errors are logged and hidden from clients automatically.
 - Configuration goes into `phurax.toml` and is read through `#[config("section")]` structs.
+- Multi-tenant data: put `#[tenant]` on the tenant column and access it through
+  `repo.tenant(&tenant)` with `tenant: Tenant` as handler parameter.
 - SQL: use `Repository<T>`; custom filters with `repo.find("col = $1").bind(v)`; never
   build SQL with `format!`.
 - Do not commit secrets; production values come from `PHURAX_*` environment variables.

@@ -88,8 +88,10 @@ marker_attribute!(
 );
 
 /// Derives `Entity` (table mapping) and the row mapping for a struct, giving
-/// it a ready-made `Repository<T>` with CRUD operations.
-#[proc_macro_derive(Entity, attributes(entity, id))]
+/// it a ready-made `Repository<T>` with CRUD operations. Mark the primary key
+/// with `#[id]` (default: the field `id`) and, for multi-tenant data, the
+/// tenant column with `#[tenant]`.
+#[proc_macro_derive(Entity, attributes(entity, id, tenant))]
 pub fn derive_entity(item: TokenStream) -> TokenStream {
     entity::expand(item.into())
         .unwrap_or_else(|e| e.to_compile_error())

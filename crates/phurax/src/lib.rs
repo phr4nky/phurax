@@ -33,7 +33,7 @@ pub mod testing;
 pub use app::{App, Phurax, PhuraxBuilder};
 
 pub use phurax_core as core;
-pub use phurax_core::{Config, Error, Principal, Profile, Result};
+pub use phurax_core::{Config, Error, Principal, Profile, Result, Tenant};
 pub use phurax_macros::{
     application, audited, authenticated, config, controller, delete, get, patch, permit_all, post,
     put, roles_allowed, service, test,
@@ -69,8 +69,8 @@ pub use phurax_openapi as openapi;
 /// Everything an application usually needs: `use phurax::prelude::*;`
 pub mod prelude {
     pub use crate::{
-        Created, Error, Json, NoContent, Phurax, Principal, Query, Result, application, audited,
-        authenticated, config, controller, delete, get, patch, permit_all, post, put,
+        Created, Error, Json, NoContent, Phurax, Principal, Query, Result, Tenant, application,
+        audited, authenticated, config, controller, delete, get, patch, permit_all, post, put,
         roles_allowed, service,
     };
     pub use std::sync::Arc;

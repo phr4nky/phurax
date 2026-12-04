@@ -14,6 +14,9 @@
 //! // users.find_by_id(&id), users.list_all(), users.persist(&user),
 //! // users.update(&user), users.delete_by_id(&id), users.count(),
 //! // users.find("email = $1").bind(email).one()
+//!
+//! // Multi-tenant: mark the column with #[tenant]; then only
+//! // docs.tenant(&tenant).list_all() etc. compile.
 //! ```
 //!
 //! Configuration:
@@ -33,7 +36,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use phurax_core::{BoxFuture, Component, Config, Container, Error, Extension, HealthCheck, Result};
+use phurax_core::{
+    BoxFuture, Component, Config, Container, Error, Extension, HealthCheck, Result, Tenant,
+};
 use sqlx::postgres::{PgArguments, PgPoolOptions, PgRow};
 use sqlx::{Arguments, AssertSqlSafe, Encode, FromRow, PgPool, Postgres, Type};
 
@@ -99,11 +104,32 @@ pub trait Entity: for<'r> FromRow<'r, PgRow> + Send + Sync + Unpin + 'static {
     const ID_COLUMN: &'static str;
     /// All columns, in field order.
     const COLUMNS: &'static [&'static str];
+    /// The tenant column of a multi-tenant entity (`#[tenant]` field).
+    const TENANT_COLUMN: Option<&'static str> = None;
     /// The primary key value.
     fn id(&self) -> &Self::Id;
+    /// The tenant the row belongs to (multi-tenant entities only).
+    fn tenant(&self) -> Option<&str> {
+        None
+    }
     /// Binds all columns in [`Entity::COLUMNS`] order.
     fn bind_columns(&self, binder: &mut Binder) -> Result<()>;
 }
+
+/// An entity without a tenant column: the [`Repository`] methods work directly.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` is tenant-scoped, so it can only be accessed for one tenant",
+    label = "needs a tenant",
+    note = "use `repo.tenant(&tenant).<method>(..)` and take `tenant: Tenant` as a handler parameter"
+)]
+pub trait Unscoped: Entity {}
+
+/// An entity with a `#[tenant]` column: access goes through [`Repository::tenant`].
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` has no tenant column",
+    note = "mark the tenant column with #[tenant] in #[derive(Entity)], or use the repository directly"
+)]
+pub trait TenantScoped: Entity {}
 
 fn quote_ident(name: &str) -> String {
     name.split('.')
@@ -117,7 +143,14 @@ fn short_name<E>() -> &'static str {
     full.rsplit("::").next().unwrap_or(full)
 }
 
+fn not_found<E>() -> Error {
+    Error::not_found(format!("{} not found", short_name::<E>()))
+}
+
 /// CRUD operations for an entity. Inject it: `#[inject] users: Repository<User>`.
+///
+/// For tenant-scoped entities (`#[tenant]` field) every operation goes through
+/// [`Repository::tenant`]; calling the unscoped methods does not compile.
 pub struct Repository<E> {
     db: Db,
     _entity: PhantomData<fn() -> E>,
@@ -144,20 +177,15 @@ impl<E: Entity> Component for Repository<E> {
     }
 }
 
-impl<E: Entity> Repository<E> {
-    /// A repository on an explicit pool (useful in tests).
-    pub fn new(db: Db) -> Self {
-        Self {
-            db,
-            _entity: PhantomData,
-        }
-    }
+/// The SQL behind both the unscoped and the tenant-scoped API. `tenant` adds
+/// `AND tenant_column = $n` to every statement.
+struct Ops<'a, E> {
+    db: &'a Db,
+    tenant: Option<&'a str>,
+    _entity: PhantomData<fn() -> E>,
+}
 
-    /// The pool, for hand-written queries.
-    pub fn db(&self) -> &Db {
-        &self.db
-    }
-
+impl<'a, E: Entity> Ops<'a, E> {
     fn columns() -> String {
         E::COLUMNS
             .iter()
@@ -170,60 +198,89 @@ impl<E: Entity> Repository<E> {
         format!("SELECT {} FROM {}", Self::columns(), quote_ident(E::TABLE))
     }
 
-    /// Loads by primary key.
-    pub async fn find_by_id(&self, id: &E::Id) -> Result<Option<E>> {
+    /// ` AND "tenant" = $n` (or `WHERE …` when `first`), if scoped.
+    fn tenant_filter(&self, param: usize, first: bool) -> Result<String> {
+        match self.tenant {
+            None => Ok(String::new()),
+            Some(_) => {
+                let col = E::TENANT_COLUMN.ok_or_else(|| {
+                    Error::internal(anyhow::anyhow!("entity has no tenant column"))
+                })?;
+                let kw = if first { "WHERE" } else { "AND" };
+                Ok(format!(" {kw} {} = ${param}", quote_ident(col)))
+            }
+        }
+    }
+
+    fn check_owner(&self, entity: &E) -> Result<()> {
+        match self.tenant {
+            Some(t) if entity.tenant() != Some(t) => {
+                Err(Error::forbidden("the entity belongs to another tenant"))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    async fn find_by_id(&self, id: &E::Id) -> Result<Option<E>> {
         let sql = format!(
-            "{} WHERE {} = $1",
+            "{} WHERE {} = $1{}",
             Self::select(),
+            quote_ident(E::ID_COLUMN),
+            self.tenant_filter(2, false)?
+        );
+        let mut q = sqlx::query_as::<Postgres, E>(AssertSqlSafe(sql)).bind(id);
+        if let Some(t) = self.tenant {
+            q = q.bind(t);
+        }
+        Ok(q.fetch_optional(self.db.pool()).await?)
+    }
+
+    async fn list_all(&self) -> Result<Vec<E>> {
+        let sql = format!(
+            "{}{} ORDER BY {}",
+            Self::select(),
+            self.tenant_filter(1, true)?,
             quote_ident(E::ID_COLUMN)
         );
-        Ok(sqlx::query_as::<Postgres, E>(AssertSqlSafe(sql))
-            .bind(id)
-            .fetch_optional(self.db.pool())
-            .await?)
+        let mut q = sqlx::query_as::<Postgres, E>(AssertSqlSafe(sql));
+        if let Some(t) = self.tenant {
+            q = q.bind(t);
+        }
+        Ok(q.fetch_all(self.db.pool()).await?)
     }
 
-    /// Loads by primary key, `404` if it does not exist.
-    pub async fn get(&self, id: &E::Id) -> Result<E> {
-        self.find_by_id(id)
-            .await?
-            .ok_or_else(|| Error::not_found(format!("{} not found", short_name::<E>())))
-    }
-
-    /// All rows, ordered by primary key.
-    pub async fn list_all(&self) -> Result<Vec<E>> {
-        let sql = format!("{} ORDER BY {}", Self::select(), quote_ident(E::ID_COLUMN));
-        Ok(sqlx::query_as::<Postgres, E>(AssertSqlSafe(sql))
-            .fetch_all(self.db.pool())
-            .await?)
-    }
-
-    /// One page of rows (pages start at 0), ordered by primary key.
-    pub async fn page(&self, page: u32, size: u32) -> Result<Vec<E>> {
+    async fn page(&self, page: u32, size: u32) -> Result<Vec<E>> {
         let size = size.clamp(1, 1000) as i64;
         let sql = format!(
-            "{} ORDER BY {} LIMIT $1 OFFSET $2",
+            "{}{} ORDER BY {} LIMIT $1 OFFSET $2",
             Self::select(),
+            self.tenant_filter(3, true)?,
             quote_ident(E::ID_COLUMN)
         );
-        Ok(sqlx::query_as::<Postgres, E>(AssertSqlSafe(sql))
+        let mut q = sqlx::query_as::<Postgres, E>(AssertSqlSafe(sql))
             .bind(size)
-            .bind(page as i64 * size)
-            .fetch_all(self.db.pool())
-            .await?)
+            .bind(page as i64 * size);
+        if let Some(t) = self.tenant {
+            q = q.bind(t);
+        }
+        Ok(q.fetch_all(self.db.pool()).await?)
     }
 
-    /// Number of rows.
-    pub async fn count(&self) -> Result<i64> {
-        let sql = format!("SELECT COUNT(*) FROM {}", quote_ident(E::TABLE));
-        let (n,): (i64,) = sqlx::query_as(AssertSqlSafe(sql))
-            .fetch_one(self.db.pool())
-            .await?;
-        Ok(n)
+    async fn count(&self) -> Result<i64> {
+        let sql = format!(
+            "SELECT COUNT(*) FROM {}{}",
+            quote_ident(E::TABLE),
+            self.tenant_filter(1, true)?
+        );
+        let mut q = sqlx::query_as::<Postgres, (i64,)>(AssertSqlSafe(sql));
+        if let Some(t) = self.tenant {
+            q = q.bind(t);
+        }
+        Ok(q.fetch_one(self.db.pool()).await?.0)
     }
 
-    /// Inserts a row and returns it as stored. `409` on a duplicate key.
-    pub async fn persist(&self, entity: &E) -> Result<E> {
+    async fn persist(&self, entity: &E) -> Result<E> {
+        self.check_owner(entity)?;
         let placeholders = (1..=E::COLUMNS.len())
             .map(|i| format!("${i}"))
             .collect::<Vec<_>>()
@@ -243,8 +300,8 @@ impl<E: Entity> Repository<E> {
         )
     }
 
-    /// Updates all columns of a row by primary key. `404` if it does not exist.
-    pub async fn update(&self, entity: &E) -> Result<E> {
+    async fn update(&self, entity: &E) -> Result<E> {
+        self.check_owner(entity)?;
         let id_pos = E::COLUMNS
             .iter()
             .position(|c| *c == E::ID_COLUMN)
@@ -253,47 +310,48 @@ impl<E: Entity> Repository<E> {
         let sets = E::COLUMNS
             .iter()
             .enumerate()
-            .filter(|(_, c)| **c != E::ID_COLUMN)
+            .filter(|(_, c)| **c != E::ID_COLUMN && Some(**c) != E::TENANT_COLUMN)
             .map(|(i, c)| format!("{} = ${}", quote_ident(c), i + 1))
             .collect::<Vec<_>>()
             .join(", ");
+        let mut binder = Binder::default();
+        entity.bind_columns(&mut binder)?;
+        let tenant_param = E::COLUMNS.len() + 1;
+        let filter = self.tenant_filter(tenant_param, false)?;
+        if let Some(t) = self.tenant {
+            binder.bind(t)?;
+        }
         let sql = format!(
-            "UPDATE {} SET {sets} WHERE {} = ${id_pos} RETURNING {}",
+            "UPDATE {} SET {sets} WHERE {} = ${id_pos}{filter} RETURNING {}",
             quote_ident(E::TABLE),
             quote_ident(E::ID_COLUMN),
             Self::columns()
         );
-        let mut binder = Binder::default();
-        entity.bind_columns(&mut binder)?;
         sqlx::query_as_with::<Postgres, E, _>(AssertSqlSafe(sql), binder.args)
             .fetch_optional(self.db.pool())
             .await?
-            .ok_or_else(|| Error::not_found(format!("{} not found", short_name::<E>())))
+            .ok_or_else(not_found::<E>)
     }
 
-    /// Deletes by primary key; `true` if a row was deleted.
-    pub async fn delete_by_id(&self, id: &E::Id) -> Result<bool> {
+    async fn delete_by_id(&self, id: &E::Id) -> Result<bool> {
         let sql = format!(
-            "DELETE FROM {} WHERE {} = $1",
+            "DELETE FROM {} WHERE {} = $1{}",
             quote_ident(E::TABLE),
-            quote_ident(E::ID_COLUMN)
+            quote_ident(E::ID_COLUMN),
+            self.tenant_filter(2, false)?
         );
-        let done = sqlx::query::<Postgres>(AssertSqlSafe(sql))
-            .bind(id)
-            .execute(self.db.pool())
-            .await?;
-        Ok(done.rows_affected() > 0)
+        let mut q = sqlx::query::<Postgres>(AssertSqlSafe(sql)).bind(id);
+        if let Some(t) = self.tenant {
+            q = q.bind(t);
+        }
+        Ok(q.execute(self.db.pool()).await?.rows_affected() > 0)
     }
 
-    /// A query with a `WHERE` clause and bind parameters:
-    /// `users.find("email = $1").bind(email).one().await`.
-    ///
-    /// The clause must be a string literal (`&'static str`). Values go in
-    /// through `bind`, never through string formatting, so this API cannot
-    /// be used for SQL injection by accident.
-    pub fn find(&self, where_clause: &'static str) -> Find<E> {
+    fn find(&self, where_clause: &'static str) -> Find<E> {
         Find {
-            sql: format!("{} WHERE {where_clause}", Self::select()),
+            clause: where_clause,
+            order: None,
+            tenant: self.tenant.map(String::from),
             binder: Binder::default(),
             error: None,
             db: self.db.clone(),
@@ -302,9 +360,181 @@ impl<E: Entity> Repository<E> {
     }
 }
 
-/// A query built by [`Repository::find`].
+impl<E: Entity> Repository<E> {
+    /// A repository on an explicit pool (useful in tests).
+    pub fn new(db: Db) -> Self {
+        Self {
+            db,
+            _entity: PhantomData,
+        }
+    }
+
+    /// The pool, for hand-written queries.
+    pub fn db(&self) -> &Db {
+        &self.db
+    }
+
+    fn ops(&self) -> Ops<'_, E> {
+        Ops {
+            db: &self.db,
+            tenant: None,
+            _entity: PhantomData,
+        }
+    }
+
+    /// The operations for one tenant. Every query is filtered by the tenant
+    /// column, and writes of rows of other tenants fail with `403`.
+    pub fn tenant<'a>(&'a self, tenant: &'a Tenant) -> Scoped<'a, E>
+    where
+        E: TenantScoped,
+    {
+        Scoped {
+            ops: Ops {
+                db: &self.db,
+                tenant: Some(tenant.id()),
+                _entity: PhantomData,
+            },
+        }
+    }
+
+    /// Loads by primary key.
+    pub async fn find_by_id(&self, id: &E::Id) -> Result<Option<E>>
+    where
+        E: Unscoped,
+    {
+        self.ops().find_by_id(id).await
+    }
+
+    /// Loads by primary key, `404` if it does not exist.
+    pub async fn get(&self, id: &E::Id) -> Result<E>
+    where
+        E: Unscoped,
+    {
+        self.ops().find_by_id(id).await?.ok_or_else(not_found::<E>)
+    }
+
+    /// All rows, ordered by primary key.
+    pub async fn list_all(&self) -> Result<Vec<E>>
+    where
+        E: Unscoped,
+    {
+        self.ops().list_all().await
+    }
+
+    /// One page of rows (pages start at 0), ordered by primary key.
+    pub async fn page(&self, page: u32, size: u32) -> Result<Vec<E>>
+    where
+        E: Unscoped,
+    {
+        self.ops().page(page, size).await
+    }
+
+    /// Number of rows.
+    pub async fn count(&self) -> Result<i64>
+    where
+        E: Unscoped,
+    {
+        self.ops().count().await
+    }
+
+    /// Inserts a row and returns it as stored. `409` on a duplicate key.
+    pub async fn persist(&self, entity: &E) -> Result<E>
+    where
+        E: Unscoped,
+    {
+        self.ops().persist(entity).await
+    }
+
+    /// Updates all columns of a row by primary key. `404` if it does not exist.
+    pub async fn update(&self, entity: &E) -> Result<E>
+    where
+        E: Unscoped,
+    {
+        self.ops().update(entity).await
+    }
+
+    /// Deletes by primary key; `true` if a row was deleted.
+    pub async fn delete_by_id(&self, id: &E::Id) -> Result<bool>
+    where
+        E: Unscoped,
+    {
+        self.ops().delete_by_id(id).await
+    }
+
+    /// A query with a `WHERE` clause and bind parameters:
+    /// `users.find("email = $1").bind(email).one().await`.
+    ///
+    /// The clause must be a string literal (`&'static str`). Values go in
+    /// through `bind`, never through string formatting, so this API cannot
+    /// be used for SQL injection by accident.
+    pub fn find(&self, where_clause: &'static str) -> Find<E>
+    where
+        E: Unscoped,
+    {
+        self.ops().find(where_clause)
+    }
+}
+
+/// The repository operations for one tenant, from [`Repository::tenant`].
+pub struct Scoped<'a, E> {
+    ops: Ops<'a, E>,
+}
+
+impl<E: Entity> Scoped<'_, E> {
+    /// Loads by primary key within the tenant.
+    pub async fn find_by_id(&self, id: &E::Id) -> Result<Option<E>> {
+        self.ops.find_by_id(id).await
+    }
+
+    /// Loads by primary key within the tenant, `404` otherwise (also when the
+    /// row belongs to another tenant, so ids of other tenants are not revealed).
+    pub async fn get(&self, id: &E::Id) -> Result<E> {
+        self.ops.find_by_id(id).await?.ok_or_else(not_found::<E>)
+    }
+
+    /// All rows of the tenant.
+    pub async fn list_all(&self) -> Result<Vec<E>> {
+        self.ops.list_all().await
+    }
+
+    /// One page of the tenant's rows.
+    pub async fn page(&self, page: u32, size: u32) -> Result<Vec<E>> {
+        self.ops.page(page, size).await
+    }
+
+    /// Number of rows of the tenant.
+    pub async fn count(&self) -> Result<i64> {
+        self.ops.count().await
+    }
+
+    /// Inserts a row; `403` if the entity's tenant is not this tenant.
+    pub async fn persist(&self, entity: &E) -> Result<E> {
+        self.ops.persist(entity).await
+    }
+
+    /// Updates a row of the tenant; `403` for a foreign entity, `404` if the
+    /// row does not exist in this tenant.
+    pub async fn update(&self, entity: &E) -> Result<E> {
+        self.ops.update(entity).await
+    }
+
+    /// Deletes a row of the tenant; `false` if there is none.
+    pub async fn delete_by_id(&self, id: &E::Id) -> Result<bool> {
+        self.ops.delete_by_id(id).await
+    }
+
+    /// Like [`Repository::find`]; the clause is wrapped in parentheses and
+    /// combined with the tenant filter, so `OR` in the clause cannot widen it.
+    pub fn find(&self, where_clause: &'static str) -> Find<E> {
+        self.ops.find(where_clause)
+    }
+}
+
+/// A query built by [`Repository::find`] or [`Scoped::find`].
 pub struct Find<E> {
-    sql: String,
+    clause: &'static str,
+    order: Option<&'static str>,
+    tenant: Option<String>,
     binder: Binder,
     error: Option<Error>,
     db: Db,
@@ -315,49 +545,60 @@ impl<E: Entity> Find<E> {
     /// Binds the next `$n` parameter.
     pub fn bind<'t, T: Encode<'t, Postgres> + Type<Postgres>>(mut self, value: T) -> Self {
         if self.error.is_none()
-            && let Err(e) = self.binder.bind(value)
-        {
-            self.error = Some(e);
-        }
+            && let Err(e) = self.binder.bind(value) {
+                self.error = Some(e);
+            }
         self
     }
 
-    /// Appends `ORDER BY` (literal only, like the clause).
+    /// Sets `ORDER BY` (literal only, like the clause).
     pub fn order_by(mut self, order: &'static str) -> Self {
-        self.sql.push_str(" ORDER BY ");
-        self.sql.push_str(order);
+        self.order = Some(order);
         self
+    }
+
+    fn prepare(mut self) -> Result<(String, PgArguments, Db)> {
+        if let Some(e) = self.error {
+            return Err(e);
+        }
+        let mut sql = format!("{} WHERE ({})", Ops::<E>::select(), self.clause);
+        if let Some(t) = self.tenant.take() {
+            let col = E::TENANT_COLUMN
+                .ok_or_else(|| Error::internal(anyhow::anyhow!("entity has no tenant column")))?;
+            let param = self.binder.args.len() + 1;
+            sql.push_str(&format!(" AND {} = ${param}", quote_ident(col)));
+            self.binder.bind(t)?;
+        }
+        if let Some(order) = self.order {
+            sql.push_str(" ORDER BY ");
+            sql.push_str(order);
+        }
+        Ok((sql, self.binder.args, self.db))
     }
 
     /// All matching rows.
     pub async fn all(self) -> Result<Vec<E>> {
-        if let Some(e) = self.error {
-            return Err(e);
-        }
+        let (sql, args, db) = self.prepare()?;
         Ok(
-            sqlx::query_as_with::<Postgres, E, _>(AssertSqlSafe(self.sql), self.binder.args)
-                .fetch_all(self.db.pool())
+            sqlx::query_as_with::<Postgres, E, _>(AssertSqlSafe(sql), args)
+                .fetch_all(db.pool())
                 .await?,
         )
     }
 
     /// The first matching row, if any.
     pub async fn optional(self) -> Result<Option<E>> {
-        if let Some(e) = self.error {
-            return Err(e);
-        }
+        let (sql, args, db) = self.prepare()?;
         Ok(
-            sqlx::query_as_with::<Postgres, E, _>(AssertSqlSafe(self.sql), self.binder.args)
-                .fetch_optional(self.db.pool())
+            sqlx::query_as_with::<Postgres, E, _>(AssertSqlSafe(sql), args)
+                .fetch_optional(db.pool())
                 .await?,
         )
     }
 
     /// The first matching row, `404` if none.
     pub async fn one(self) -> Result<E> {
-        self.optional()
-            .await?
-            .ok_or_else(|| Error::not_found(format!("{} not found", short_name::<E>())))
+        self.optional().await?.ok_or_else(not_found::<E>)
     }
 }
 

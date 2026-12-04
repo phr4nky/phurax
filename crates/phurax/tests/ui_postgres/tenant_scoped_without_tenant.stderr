@@ -1,0 +1,65 @@
+error[E0277]: `Doc` is tenant-scoped, so it can only be accessed for one tenant
+  --> tests/ui_postgres/tenant_scoped_without_tenant.rs:18:19
+   |
+18 |         self.docs.list_all().await
+   |                   ^^^^^^^^ needs a tenant
+   |
+help: the trait `Unscoped` is not implemented for `Doc`
+  --> tests/ui_postgres/tenant_scoped_without_tenant.rs:4:1
+   |
+ 4 | struct Doc {
+   | ^^^^^^^^^^
+   = note: use `repo.tenant(&tenant).<method>(..)` and take `tenant: Tenant` as a handler parameter
+note: required by a bound in `phurax::prelude::Repository::<E>::list_all`
+  --> $WORKSPACE/crates/phurax-sqlx/src/lib.rs
+   |
+   | impl<E: Entity> Repository<E> {
+...
+   |     pub async fn list_all(&self) -> Result<Vec<E>>
+   |     where
+   |         E: Unscoped,
+   |            ^^^^^^^^ required by this bound in `Repository::<E>::list_all`
+
+error[E0277]: `Doc` is tenant-scoped, so it can only be accessed for one tenant
+  --> tests/ui_postgres/tenant_scoped_without_tenant.rs:18:9
+   |
+18 |         self.docs.list_all().await
+   |         ^^^^^^^^^^^^^^^^^^^^ needs a tenant
+   |
+help: the trait `Unscoped` is not implemented for `Doc`
+  --> tests/ui_postgres/tenant_scoped_without_tenant.rs:4:1
+   |
+ 4 | struct Doc {
+   | ^^^^^^^^^^
+   = note: use `repo.tenant(&tenant).<method>(..)` and take `tenant: Tenant` as a handler parameter
+note: required by a bound in `phurax::prelude::Repository::<E>::list_all`
+  --> $WORKSPACE/crates/phurax-sqlx/src/lib.rs
+   |
+   | impl<E: Entity> Repository<E> {
+...
+   |     pub async fn list_all(&self) -> Result<Vec<E>>
+   |     where
+   |         E: Unscoped,
+   |            ^^^^^^^^ required by this bound in `Repository::<E>::list_all`
+
+error[E0277]: `Doc` is tenant-scoped, so it can only be accessed for one tenant
+  --> tests/ui_postgres/tenant_scoped_without_tenant.rs:18:30
+   |
+18 |         self.docs.list_all().await
+   |                              ^^^^^ needs a tenant
+   |
+help: the trait `Unscoped` is not implemented for `Doc`
+  --> tests/ui_postgres/tenant_scoped_without_tenant.rs:4:1
+   |
+ 4 | struct Doc {
+   | ^^^^^^^^^^
+   = note: use `repo.tenant(&tenant).<method>(..)` and take `tenant: Tenant` as a handler parameter
+note: required by a bound in `phurax::prelude::Repository::<E>::list_all`
+  --> $WORKSPACE/crates/phurax-sqlx/src/lib.rs
+   |
+   | impl<E: Entity> Repository<E> {
+...
+   |     pub async fn list_all(&self) -> Result<Vec<E>>
+   |     where
+   |         E: Unscoped,
+   |            ^^^^^^^^ required by this bound in `Repository::<E>::list_all`
