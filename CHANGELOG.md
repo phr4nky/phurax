@@ -120,6 +120,6 @@ All notable changes to this project are documented here. The format follows
   private, link-local/metadata, CGNAT, multicast, reserved, embedded IPv4), on IP literals and on
   every redirect; paths cannot leave the base URL; no environment proxies; response size limit
   and timeouts; upstream failures mapped to `503`/`500` without leaking upstream bodies.
-- REST client tracing: a `rest.client` span per call (method, host, path without query, status);
+- REST client tracing: a `rest.client` span per call (method, host, status; no path or query);
   with `otel` the W3C `traceparent` is sent along, per client switchable with
   `propagate_trace = false`.

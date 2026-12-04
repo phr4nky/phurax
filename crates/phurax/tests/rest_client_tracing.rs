@@ -23,8 +23,13 @@ impl Gateway {
     #[get("/both")]
     #[permit_all]
     async fn both(&self) -> Result<String> {
-        let a = self.internal.get("/echo").send().await?.text();
-        let b = self.partner.get("/echo").send().await?.text();
+        let a = self
+            .internal
+            .get("/people/alice-at-example/echo")
+            .send()
+            .await?
+            .text();
+        let b = self.partner.get("/people/bob/echo").send().await?.text();
         Ok(format!("{a}|{b}"))
     }
 }
@@ -33,7 +38,7 @@ impl Gateway {
 async fn trace_context_reaches_upstream() {
     // Upstream echoes the traceparent it received.
     let upstream = axum::Router::new().route(
-        "/echo",
+        "/people/{who}/echo",
         axum::routing::get(|h: axum::http::HeaderMap| async move {
             h.get("traceparent")
                 .and_then(|v| v.to_str().ok())
@@ -45,9 +50,24 @@ async fn trace_context_reaches_upstream() {
     let up = listener.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
 
-    // No collector: export failures are only logged.
+    // A fake OTLP collector keeps the exported spans.
+    let bodies: std::sync::Arc<std::sync::Mutex<Vec<Vec<u8>>>> = Default::default();
+    let sink = bodies.clone();
+    let collector = axum::Router::new().route(
+        "/v1/traces",
+        axum::routing::post(move |body: axum::body::Bytes| {
+            let sink = sink.clone();
+            async move {
+                sink.lock().unwrap().push(body.to_vec());
+                ""
+            }
+        }),
+    );
+    let cl = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let collector_addr = cl.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(cl, collector).await.unwrap() });
     let toml = format!(
-        "[otel]\nendpoint = \"http://127.0.0.1:9\"\n\n\
+        "[otel]\nendpoint = \"http://{collector_addr}\"\n\n\
          [rest_clients.internal]\nbase_url = \"http://{up}\"\n\n\
          [rest_clients.partner]\nbase_url = \"http://{up}\"\npropagate_trace = false\n"
     );
@@ -78,4 +98,24 @@ async fn trace_context_reaches_upstream() {
     assert!(!internal.contains(parent_span), "{body}");
     assert!(internal.ends_with("-01"), "{body}");
     assert_eq!(partner, "-", "propagate_trace = false");
+
+    // Exported client spans name the host, never the path.
+    phurax::otel::flush();
+    let mut exported = Vec::new();
+    let contains = |hay: &[u8], needle: &[u8]| hay.windows(needle.len()).any(|w| w == needle);
+    for _ in 0..50 {
+        exported = bodies.lock().unwrap().concat();
+        if contains(&exported, b"rest.client") {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(
+        contains(&exported, format!("GET {}", up.ip()).as_bytes()),
+        "client span exported"
+    );
+    assert!(
+        !contains(&exported, b"alice-at-example"),
+        "no path in spans"
+    );
 }

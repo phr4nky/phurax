@@ -495,16 +495,18 @@ impl Request {
 
     /// Sends the request; any status is returned (see [`Response::ok`]).
     pub async fn send_raw(self) -> Result<Response> {
-        // One span per call (OpenTelemetry HTTP client conventions); the URL
-        // is recorded without its query, which may carry secrets.
+        // One span per call (OpenTelemetry HTTP client conventions). Spans
+        // leave the process, so they carry the host but not the path or
+        // query: paths often hold personal data (`/users/alice@…`) and
+        // queries secrets. The path is in the local debug log only.
         let span = match &self.url {
             Ok(u) => tracing::info_span!(
                 "rest.client",
+                otel.name = %format_args!("{} {}", self.method, u.host_str().unwrap_or("")),
                 otel.kind = "client",
                 rest.client = %self.client.inner.name,
                 http.request.method = %self.method,
                 server.address = u.host_str().unwrap_or(""),
-                url.path = u.path(),
                 http.response.status_code = tracing::field::Empty,
             ),
             Err(_) => tracing::Span::none(),
