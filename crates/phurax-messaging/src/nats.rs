@@ -304,7 +304,13 @@ impl Broker for NatsBroker {
                     match next {
                         Ok(msg) => {
                             let headers = nats_trace_context(msg.headers.as_ref());
-                            dispatch.handle(None, headers, msg.payload.to_vec()).await;
+                            let position = msg
+                                .info()
+                                .ok()
+                                .map(|i| format!("nats:{}:{}", i.stream, i.stream_sequence));
+                            dispatch
+                                .handle(None, headers, msg.payload.to_vec(), position)
+                                .await;
                             if let Err(e) = msg.ack().await {
                                 tracing::warn!(topic = %topic, error = %e, "JetStream ack failed");
                             }
@@ -327,7 +333,9 @@ impl Broker for NatsBroker {
         Ok(tokio::spawn(async move {
             while let Some(msg) = sub.next().await {
                 let headers = nats_trace_context(msg.headers.as_ref());
-                dispatch.handle(None, headers, msg.payload.to_vec()).await;
+                dispatch
+                    .handle(None, headers, msg.payload.to_vec(), None)
+                    .await;
             }
         }))
     }

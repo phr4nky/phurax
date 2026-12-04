@@ -22,6 +22,7 @@ fn valid_topic(topic: &str) -> bool {
 struct Incoming {
     topic: LitStr,
     group: Option<LitStr>,
+    idempotent: bool,
 }
 
 fn parse_incoming(attr: &syn::Attribute) -> syn::Result<Incoming> {
@@ -33,6 +34,7 @@ fn parse_incoming(attr: &syn::Attribute) -> syn::Result<Incoming> {
     };
     let mut topic = None;
     let mut group = None;
+    let mut idempotent = false;
     list.parse_args_with(|input: syn::parse::ParseStream| {
         topic = Some(input.parse::<LitStr>()?);
         while input.peek(Token![,]) {
@@ -41,16 +43,18 @@ fn parse_incoming(attr: &syn::Attribute) -> syn::Result<Incoming> {
                 break;
             }
             let key: syn::Ident = input.parse()?;
-            input.parse::<Token![=]>()?;
-            let value: LitStr = input.parse()?;
-            if key == "group" {
-                group = Some(value);
-            } else {
+            if key == "idempotent" && !input.peek(Token![=]) {
+                idempotent = true;
+                continue;
+            }
+            if key != "group" {
                 return Err(syn::Error::new(
                     key.span(),
-                    "unknown #[incoming] option; supported: group = \"name\"",
+                    "unknown #[incoming] option; supported: group = \"name\", idempotent",
                 ));
             }
+            input.parse::<Token![=]>()?;
+            group = Some(input.parse::<LitStr>()?);
         }
         Ok(())
     })?;
@@ -73,7 +77,11 @@ fn parse_incoming(attr: &syn::Attribute) -> syn::Result<Incoming> {
             "invalid group: use letters, digits, `.`, `_` and `-`",
         ));
     }
-    Ok(Incoming { topic, group })
+    Ok(Incoming {
+        topic,
+        group,
+        idempotent,
+    })
 }
 
 pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> {
@@ -120,12 +128,21 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
                 ));
             }
         }
-        let payload_ty: Type = match (inputs.next(), inputs.next()) {
-            (Some(FnArg::Typed(pt)), None) => (*pt.ty).clone(),
+        let (payload_ty, wants_id): (Type, bool) = match (
+            inputs.next(),
+            inputs.next(),
+            inputs.next(),
+        ) {
+            (Some(FnArg::Typed(pt)), None, None) => ((*pt.ty).clone(), false),
+            (Some(FnArg::Typed(pt)), Some(FnArg::Typed(id)), None)
+                if last_ident(&id.ty).as_deref() == Some("MessageId") =>
+            {
+                ((*pt.ty).clone(), true)
+            }
             _ => {
                 return Err(syn::Error::new(
                     sig.inputs.span(),
-                    "consumer methods take exactly one message parameter after `&self`",
+                    "consumer methods take the message after `&self`, optionally followed by its `MessageId`: async fn on_order(&self, order: Order, id: MessageId)",
                 ));
             }
         };
@@ -142,6 +159,33 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
         };
         let build_fn = format_ident!("__phurax_consumer_{}", name);
         let handler_name = format!("{type_name}::{name}");
+        let call = if wants_id {
+            quote!(__this.#name(__msg, ::core::clone::Clone::clone(&__id)))
+        } else {
+            quote!(__this.#name(__msg))
+        };
+        let handler = if incoming.idempotent {
+            quote! {
+                ::phurax::__idempotency_required!();
+                let __processed = __c.get::<::phurax::idempotency::Processed>().await?;
+                ::std::result::Result::Ok(::phurax::messaging::Handler::json_with_id(
+                    move |__msg: #payload_ty, __id: ::phurax::messaging::MessageId| {
+                        let __this = ::std::sync::Arc::clone(&__this);
+                        let __processed = ::std::sync::Arc::clone(&__processed);
+                        async move { __processed.run(#handler_name, &__id, #call).await }
+                    },
+                ))
+            }
+        } else {
+            quote! {
+                ::std::result::Result::Ok(::phurax::messaging::Handler::json_with_id(
+                    move |__msg: #payload_ty, __id: ::phurax::messaging::MessageId| {
+                        let __this = ::std::sync::Arc::clone(&__this);
+                        async move { #call.await }
+                    },
+                ))
+            }
+        };
         let span = method.sig.ident.span();
         registrations.push(quote_spanned! {span=>
             #[allow(non_snake_case)]
@@ -150,12 +194,7 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
             ) -> ::phurax::core::BoxFuture<'_, ::phurax::Result<::phurax::messaging::Handler>> {
                 ::std::boxed::Box::pin(async move {
                     let __this = __c.get::<#self_ty>().await?;
-                    ::std::result::Result::Ok(::phurax::messaging::Handler::json(
-                        move |__msg: #payload_ty| {
-                            let __this = ::std::sync::Arc::clone(&__this);
-                            async move { __this.#name(__msg).await }
-                        },
-                    ))
+                    #handler
                 })
             }
             #p::inventory::submit! {

@@ -79,6 +79,8 @@ impl PhuraxBuilder {
         extensions.push(Box::new(phurax_messaging::MessagingExtension::default()));
         #[cfg(all(feature = "postgres", feature = "messaging"))]
         extensions.push(Box::new(crate::outbox::OutboxExtension::default()));
+        #[cfg(all(feature = "postgres", feature = "messaging"))]
+        extensions.push(Box::new(crate::idempotency::IdempotencyExtension::default()));
         extensions.push(Box::new(phurax_scheduler::SchedulerExtension::default()));
         Self {
             extensions,

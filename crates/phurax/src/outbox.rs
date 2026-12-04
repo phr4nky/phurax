@@ -16,7 +16,8 @@
 //!   are claimed with `FOR UPDATE SKIP LOCKED`, so instances share the work
 //!   without sending a row twice at the same time.
 //! - **At least once:** a crash between sending and deleting sends the
-//!   message again; consumers must tolerate duplicates.
+//!   message again, with the same `phurax-message-id`: consumers marked
+//!   `#[incoming("…", idempotent)]` skip the duplicate.
 //! - Order: rows are sent in insertion order; after a failure the relay
 //!   stops the batch and retries later with exponential backoff (up to
 //!   `max_backoff_secs`), so later messages do not overtake it. After
@@ -53,13 +54,19 @@ const CREATE: &str = "CREATE TABLE IF NOT EXISTS phurax_outbox (
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     attempts INT NOT NULL DEFAULT 0,
     next_attempt_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-    last_error TEXT
+    last_error TEXT,
+    message_id TEXT NOT NULL DEFAULT gen_random_uuid()::text
 )";
 
-const INSERT: &str =
-    "INSERT INTO phurax_outbox (topic, msg_key, trace, payload) VALUES ($1, $2, $3, $4)";
+/// Tables created before message ids existed.
+const ADD_MESSAGE_ID: &str = "ALTER TABLE phurax_outbox
+ADD COLUMN IF NOT EXISTS message_id TEXT NOT NULL DEFAULT gen_random_uuid()::text";
 
-const CLAIM: &str = "SELECT id, topic, msg_key, trace, payload, attempts FROM phurax_outbox
+const INSERT: &str = "INSERT INTO phurax_outbox (topic, msg_key, trace, payload, message_id)
+VALUES ($1, $2, $3, $4, COALESCE($5, gen_random_uuid()::text))";
+
+const CLAIM: &str =
+    "SELECT id, topic, msg_key, trace, payload, attempts, message_id FROM phurax_outbox
 WHERE next_attempt_at <= now() AND attempts < $2
 ORDER BY id
 LIMIT $1
@@ -141,6 +148,25 @@ impl Outbox {
             .await
     }
 
+    /// Like [`publish`](Self::publish), under an id of the application (an
+    /// order number): idempotent consumers handle an id once, however often
+    /// it is recorded. See [`phurax_messaging::valid_message_id`].
+    pub async fn publish_with_id<T: Serialize + ?Sized>(
+        &self,
+        tx: &mut PgConnection,
+        topic: &str,
+        id: &str,
+        value: &T,
+    ) -> Result<()> {
+        if !phurax_messaging::valid_message_id(id) {
+            return Err(Error::bad_request(
+                "invalid message id: 1 to 200 letters, digits, `.`, `_` or `-`",
+            ));
+        }
+        let payload = serde_json::to_vec(value).map_err(Error::internal)?;
+        self.record(tx, topic, None, Some(id), payload).await
+    }
+
     /// Records raw bytes for `topic`; sent after `tx` commits. Invalid
     /// topics and oversized payloads are refused here, not by the relay.
     pub async fn publish_raw(
@@ -148,6 +174,17 @@ impl Outbox {
         tx: &mut PgConnection,
         topic: &str,
         key: Option<&[u8]>,
+        payload: Vec<u8>,
+    ) -> Result<()> {
+        self.record(tx, topic, key, None, payload).await
+    }
+
+    async fn record(
+        &self,
+        tx: &mut PgConnection,
+        topic: &str,
+        key: Option<&[u8]>,
+        id: Option<&str>,
         payload: Vec<u8>,
     ) -> Result<()> {
         if !phurax_messaging::valid_topic(topic) {
@@ -167,6 +204,7 @@ impl Outbox {
             .bind(key)
             .bind(trace)
             .bind(payload)
+            .bind(id)
             .execute(tx)
             .await
             .map_err(Error::internal)?;
@@ -211,8 +249,9 @@ async fn relay_once(pool: &PgPool, messaging: &Messaging, cfg: &OutboxConfig) ->
         let trace: serde_json::Value = row.get("trace");
         let trace: Vec<(String, String)> = serde_json::from_value(trace).unwrap_or_default();
         let payload: Vec<u8> = row.get("payload");
+        let message_id: String = row.get("message_id");
         match messaging
-            .publish_recorded(&topic, key.as_deref(), &trace, payload)
+            .publish_recorded(&topic, key.as_deref(), &trace, &message_id, payload)
             .await
         {
             Ok(()) => sent.push(id),
@@ -278,7 +317,11 @@ impl Extension for OutboxExtension {
         // Two instances creating the table at once may collide on the
         // catalog; the second attempt then sees the table.
         for attempt in 0..3 {
-            match sqlx::query(CREATE).execute(&pool).await {
+            let created = match sqlx::query(CREATE).execute(&pool).await {
+                Ok(_) => sqlx::query(ADD_MESSAGE_ID).execute(&pool).await,
+                Err(e) => Err(e),
+            };
+            match created {
                 Ok(_) => break,
                 Err(_) if attempt < 2 => tokio::time::sleep(Duration::from_millis(100)).await,
                 Err(e) => return Err(Error::internal(e)),
