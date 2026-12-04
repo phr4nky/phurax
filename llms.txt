@@ -22,6 +22,7 @@ Key facts for code generation:
 - Multi-tenancy: `#[tenant] tenant: String` field in the entity; handler parameter `tenant: Tenant`; `repo.tenant(&tenant).list_all()` etc. (unscoped calls do not compile).
 - Scheduled jobs: `#[scheduled] impl S { #[every("5m")] async fn a(&self) -> Result<()>; #[cron("0 3 * * *")] async fn b(&self) -> Result<()> }` (UTC); `[scheduler.jobs.<name>] enabled|every|cron`; in tests `scheduler.enabled = false` + inject `Scheduler` and `trigger("name").await`.
 - Tests: `#[phurax::test]`, `phurax::testing::TestApp::start().await`, `app.url("/path")`; `TestIdentity` + header `x-phurax-test-user: alice@acme; admin` (`@acme` = tenant).
+- REST client calls run in a `rest.client` span; with feature `otel` they send `traceparent` (per client `propagate_trace = false` to turn off).
 - HTTP hardening is always on: security headers + CSP, `[http]` `max_body_bytes` (413), `request_timeout_secs` (503), `[http.cors]` `allowed_origins` (none by default), `[http.rate_limit]` `requests_per_minute`, `trusted_proxies`.
 - CLI: `cargo phurax new|add|list|dev|routes --json|sbom|audit`.
 - Built-in endpoints: `/q/health/live`, `/q/health/ready`, `/q/metrics`, `/q/openapi`, `/q/swagger-ui`, `/q/dev` Dev UI (dev only: config with secrets masked, components, Dev Services, health, security; append `.json`, index at `/q/dev/index.json`; also `/q/dev/messaging.json`, `/q/dev/tools.json`).

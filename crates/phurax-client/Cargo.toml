@@ -17,6 +17,11 @@ serde_json.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 url.workspace = true
+phurax-observability = { workspace = true, optional = true }
+
+[features]
+## W3C trace context (`traceparent`) on outgoing requests.
+otel = ["dep:phurax-observability", "phurax-observability/otel"]
 
 [lints]
 workspace = true

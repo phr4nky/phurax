@@ -2087,6 +2087,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "phurax-core",
+ "phurax-observability",
  "reqwest",
  "serde",
  "serde_json",
