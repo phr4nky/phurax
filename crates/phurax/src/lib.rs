@@ -41,6 +41,8 @@ pub use phurax_macros::{
     application, audited, authenticated, config, controller, delete, get, patch,
     permissions_allowed, permit_all, post, put, roles_allowed, service, test,
 };
+/// Fault tolerance: `#[retry]`, `#[timeout]`, `#[circuit_breaker]`.
+pub use phurax_macros::{circuit_breaker, retry, timeout};
 pub use phurax_web as web;
 pub use phurax_web::{Created, NoContent};
 
@@ -68,8 +70,6 @@ pub use phurax_redis::{Redis, redis};
 #[cfg(feature = "oidc")]
 pub use phurax_security as security;
 
-/// Fault tolerance: `#[retry]`, `#[timeout]`, `#[circuit_breaker]`.
-pub use phurax_macros::{circuit_breaker, retry, timeout};
 pub use phurax_macros::{consumer, incoming};
 /// Messaging: `Messaging`, `#[consumer]`, `#[incoming]` (features `nats`, `kafka`).
 #[cfg(feature = "messaging")]
@@ -90,8 +90,8 @@ pub mod prelude {
     pub use crate::Validate;
     pub use crate::{
         Created, Error, Json, NoContent, Phurax, Policy, Principal, Query, Result, Tenant,
-        application, audited, authenticated, config, controller, delete, get, patch,
-        permissions_allowed, permit_all, post, put, roles_allowed, service,
+        application, audited, authenticated, circuit_breaker, config, controller, delete, get,
+        patch, permissions_allowed, permit_all, post, put, retry, roles_allowed, service, timeout,
     };
     pub use crate::{tool, tools};
     pub use std::sync::Arc;
@@ -106,7 +106,6 @@ pub mod prelude {
     pub use crate::ai::{Progress, PromptMessage};
     #[cfg(feature = "postgres")]
     pub use crate::db::{Db, Repository};
-    pub use crate::{circuit_breaker, retry, timeout};
     pub use crate::{consumer, incoming};
 }
 

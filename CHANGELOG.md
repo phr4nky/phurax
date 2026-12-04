@@ -94,14 +94,14 @@ All notable changes to this project are documented here. The format follows
   (deny-by-default, enforced at compile time), `#[audited]`, `#[derive(Entity)]`, `#[phurax::test]`.
 - Extensions: observability (logs, health, Prometheus metrics), PostgreSQL (`Repository<T>`,
   migrations), Redis, OIDC/JWT, OpenAPI 3.1 + Swagger UI, Dev Services (Postgres, Redis, Keycloak).
+- Fault tolerance: `#[retry]` (exponential backoff with jitter, server errors only),
+  `#[timeout]` (per attempt, `503`) and `#[circuit_breaker]` (fails fast with `503`, half-open
+  trial) on any `async fn … -> Result<T>`, in a fixed order; `Error::unavailable` (503).
 - HTTP hardening for every application: security headers (CSP, HSTS in prod, nosniff, frame and
   referrer policies, COOP/CORP), `no-store` for authenticated responses, CORS only for listed
   origins (`"*"` with credentials refused), body size limit (413) and request timeout (503) as
   problem responses, optional per-client rate limit with trusted proxies (`[http]`). Swagger UI
   under its own CSP without inline scripts.
 - Security Dev UI at `/q/dev/security`, audit events on `phurax::audit`.
-- Fault tolerance: `#[retry]` (exponential backoff with jitter, server errors only),
-  `#[timeout]` (per attempt, `503`) and `#[circuit_breaker]` (fails fast with `503`, half-open
-  trial) on any `async fn … -> Result<T>`, in a fixed order; `Error::unavailable` (503).
 - CLI `cargo phurax`: `new`, `add`, `list`, `dev`, `routes`, `sbom`, `audit`.
 - Examples `hello` and `users`.

@@ -100,11 +100,11 @@ audit trail, problem-details errors, health checks, metrics and an OpenAPI docum
 | `@ConfigMapping`                | `#[config("prefix")]` struct                        |
 | Hibernate Panache               | `#[derive(Entity)]` + `Repository<T>`               |
 | Dev Services                    | Dev Services (Postgres, Redis, Keycloak)            |
+| SmallRye Fault Tolerance        | `#[retry]`, `#[timeout]`, `#[circuit_breaker]`      |
 | `quarkus dev`                   | `cargo phurax dev`                                  |
 | `quarkus ext add`               | `cargo phurax add`                                  |
 | SmallRye Health / Metrics       | `/q/health/live`, `/q/health/ready`, `/q/metrics`   |
 | SmallRye OpenAPI                | `/q/openapi`, `/q/swagger-ui`                       |
-| SmallRye Fault Tolerance        | `#[retry]`, `#[timeout]`, `#[circuit_breaker]`      |
 | GraalVM native image            | not needed – it's Rust                              |
 
 ## Security model
