@@ -87,11 +87,41 @@ pub struct JobRegistration {
     /// `delay = "…"`: wait before the first run of an `every` job (default:
     /// one period).
     pub initial_delay: Option<&'static str>,
+    /// `cluster`: runs on one instance of the cluster per schedule tick.
+    pub cluster: bool,
     /// Resolves the service and returns the callable job.
     pub build: fn(&Arc<Container>) -> BoxFuture<'_, Result<JobFn>>,
 }
 
 inventory::collect!(JobRegistration);
+
+/// Decides which instance of a cluster runs a `cluster` job. Provided by
+/// the `postgres` feature (table `phurax_job_locks`); register your own
+/// as [`ClusterLocks`] for other stores.
+#[async_trait]
+pub trait ClusterLock: Send + Sync + 'static {
+    /// `Some(lease)` if this instance may run `job` now. The lock expires
+    /// after `at_most` if the instance dies; after a release it is held
+    /// until `at_least` has passed since acquiring, so instances whose
+    /// clocks differ a little do not run the same tick twice.
+    async fn try_acquire(
+        &self,
+        job: &str,
+        at_most: Duration,
+        at_least: Duration,
+    ) -> Result<Option<Box<dyn ClusterLease>>>;
+}
+
+/// A held cluster lock.
+#[async_trait]
+pub trait ClusterLease: Send {
+    /// Ends the run (the lock stays until `at_least` has passed).
+    async fn release(self: Box<Self>);
+}
+
+/// The cluster lock in use; inserted into the container by its provider.
+#[derive(Clone)]
+pub struct ClusterLocks(pub Arc<dyn ClusterLock>);
 
 /// All registered jobs.
 pub fn registrations() -> Vec<&'static JobRegistration> {
@@ -120,6 +150,10 @@ struct JobConfig {
     enabled: Option<bool>,
     every: Option<String>,
     cron: Option<String>,
+    /// Run on one instance per tick (overrides the attribute).
+    cluster: Option<bool>,
+    /// Upper bound of a run for the cluster lock (default 15m).
+    lock_at_most: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -158,6 +192,10 @@ pub struct JobStatus {
     pub failures: u64,
     /// Runs skipped because the previous one was still going.
     pub skipped: u64,
+    /// `true` if the job runs on one instance of the cluster per tick.
+    pub cluster: bool,
+    /// Ticks another instance of the cluster ran.
+    pub ran_elsewhere: u64,
     /// Start of the last run (Unix seconds).
     pub last_run: Option<u64>,
     /// Duration of the last run in milliseconds.
@@ -172,6 +210,9 @@ struct Job {
     reg: &'static JobRegistration,
     plan: Plan,
     enabled: bool,
+    cluster: bool,
+    lock_at_most: Duration,
+    locks: Mutex<Option<ClusterLocks>>,
     call: Mutex<Option<JobFn>>,
     running: AtomicBool,
     status: Mutex<JobStatus>,
@@ -188,7 +229,58 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+impl Plan {
+    /// Time until the next scheduled run (for a tick that just fired).
+    fn until_next(&self) -> Duration {
+        match self {
+            Plan::Every { period, .. } => *period,
+            Plan::Cron(c) => {
+                let now = now_secs();
+                match c.next_after(now) {
+                    Some(next) => Duration::from_secs(next.saturating_sub(now).max(1)),
+                    None => Duration::from_secs(60),
+                }
+            }
+        }
+    }
+}
+
 impl Job {
+    /// A scheduled tick: for `cluster` jobs only if this instance gets the
+    /// lock. Manual triggers ([`Scheduler::trigger`]) skip the lock.
+    async fn tick(&self) -> Result<bool> {
+        if !self.cluster {
+            return self.run().await;
+        }
+        let Some(locks) = lock(&self.locks).clone() else {
+            return Err(Error::internal(std::io::Error::other("no cluster lock")));
+        };
+        // Held for 90 % of the time to the next run: the same tick fired a
+        // little later by another instance (other start time, other clock)
+        // finds the lock taken, so the job runs once per period in the cluster.
+        let at_least = self.plan.until_next().mul_f64(0.9);
+        let lease = match locks
+            .0
+            .try_acquire(self.reg.name, self.lock_at_most, at_least)
+            .await
+        {
+            Ok(Some(lease)) => lease,
+            Ok(None) => {
+                lock(&self.status).ran_elsewhere += 1;
+                tracing::debug!(job = self.reg.name, "runs on another instance this time");
+                return Ok(false);
+            }
+            Err(e) => {
+                tracing::warn!(job = self.reg.name, error = %e, "cluster lock unavailable, run skipped");
+                lock(&self.status).last_outcome = Some("skipped: cluster lock unavailable".into());
+                return Err(e);
+            }
+        };
+        let outcome = self.run().await;
+        lease.release().await;
+        outcome
+    }
+
     /// Runs the job unless it is already running. `Ok(false)` = skipped.
     async fn run(&self) -> Result<bool> {
         if self.running.swap(true, Ordering::AcqRel) {
@@ -346,10 +438,19 @@ fn load(config: &Config) -> Result<(bool, Vec<Arc<Job>>)> {
         let jc = cfg.jobs.get(reg.name);
         let (plan, schedule) = plan_for(reg, jc)?;
         let enabled = jc.and_then(|j| j.enabled).unwrap_or(true);
+        let cluster = jc.and_then(|j| j.cluster).unwrap_or(reg.cluster);
+        let lock_at_most = match jc.and_then(|j| j.lock_at_most.as_deref()) {
+            Some(s) => parse_duration(s)
+                .map_err(|e| Error::config(format!("job `{}`: lock_at_most: {e}", reg.name)))?,
+            None => Duration::from_secs(15 * 60),
+        };
         jobs.push(Arc::new(Job {
             reg,
             plan,
             enabled,
+            cluster,
+            lock_at_most,
+            locks: Mutex::new(None),
             call: Mutex::new(None),
             running: AtomicBool::new(false),
             status: Mutex::new(JobStatus {
@@ -362,6 +463,8 @@ fn load(config: &Config) -> Result<(bool, Vec<Arc<Job>>)> {
                 runs: 0,
                 failures: 0,
                 skipped: 0,
+                cluster,
+                ran_elsewhere: 0,
                 last_run: None,
                 last_duration_ms: None,
                 last_outcome: None,
@@ -383,7 +486,7 @@ async fn drive(job: Arc<Job>) {
                     Some(now_secs() + ticks.period().as_secs().min(delay.as_secs()));
                 ticks.tick().await;
                 lock(&job.status).next_run = Some(now_secs() + period.as_secs());
-                let _ = job.run().await;
+                let _ = job.tick().await;
             }
         }
         Plan::Cron(cron) => loop {
@@ -398,7 +501,7 @@ async fn drive(job: Arc<Job>) {
             let wait = Duration::from_secs(next.saturating_sub(now)).min(Duration::from_secs(60));
             tokio::time::sleep(wait).await;
             if now_secs() >= next {
-                let _ = job.run().await;
+                let _ = job.tick().await;
             }
         },
     }
@@ -434,8 +537,18 @@ impl Extension for SchedulerExtension {
         let Some((enabled, scheduler)) = lock(&self.scheduler).clone() else {
             return Ok(());
         };
+        let locks = container.try_get::<ClusterLocks>().map(|l| (*l).clone());
         for job in scheduler.jobs.iter() {
             *lock(&job.call) = Some((job.reg.build)(container).await?);
+            if job.cluster && job.enabled && enabled && locks.is_none() {
+                return Err(Error::config(format!(
+                    "job `{}` runs once per cluster, which needs a cluster lock: enable the \
+                     `postgres` feature (table phurax_job_locks) or set \
+                     [scheduler.jobs.{}] cluster = false",
+                    job.reg.name, job.reg.name
+                )));
+            }
+            *lock(&job.locks) = locks.clone();
         }
         if !enabled {
             tracing::info!(
@@ -475,6 +588,7 @@ mod tests {
             description: None,
             schedule,
             initial_delay: delay,
+            cluster: false,
             build,
         }
     }
@@ -499,5 +613,87 @@ mod tests {
         assert!(plan_for(&reg(Schedule::Cron("61 * * * *"), None), None).is_err());
         let (plan, _) = plan_for(&reg(Schedule::Every("1h"), Some("5s")), None).unwrap();
         assert!(matches!(plan, Plan::Every { delay, .. } if delay == Duration::from_secs(5)));
+    }
+
+    struct Fake(Option<bool>, Arc<Mutex<Vec<Duration>>>);
+
+    struct Lease;
+
+    #[async_trait]
+    impl ClusterLease for Lease {
+        async fn release(self: Box<Self>) {}
+    }
+
+    #[async_trait]
+    impl ClusterLock for Fake {
+        async fn try_acquire(
+            &self,
+            _job: &str,
+            _at_most: Duration,
+            at_least: Duration,
+        ) -> Result<Option<Box<dyn ClusterLease>>> {
+            lock(&self.1).push(at_least);
+            match self.0 {
+                Some(true) => Ok(Some(Box::new(Lease))),
+                Some(false) => Ok(None),
+                None => Err(Error::internal(std::io::Error::other("db down"))),
+            }
+        }
+    }
+
+    fn cluster_job(answer: Option<bool>, seen: Arc<Mutex<Vec<Duration>>>) -> Job {
+        let reg: &'static JobRegistration = Box::leak(Box::new(reg(Schedule::Every("10s"), None)));
+        let (plan, schedule) = plan_for(reg, None).unwrap();
+        Job {
+            reg,
+            plan,
+            enabled: true,
+            cluster: true,
+            lock_at_most: Duration::from_secs(900),
+            locks: Mutex::new(Some(ClusterLocks(Arc::new(Fake(answer, seen))))),
+            call: Mutex::new(Some(JobFn::new(|| async { Ok(()) }))),
+            running: AtomicBool::new(false),
+            status: Mutex::new(JobStatus {
+                name: reg.name,
+                handler: reg.handler,
+                description: None,
+                schedule,
+                enabled: true,
+                running: false,
+                runs: 0,
+                failures: 0,
+                skipped: 0,
+                cluster: true,
+                ran_elsewhere: 0,
+                last_run: None,
+                last_duration_ms: None,
+                last_outcome: None,
+                next_run: None,
+            }),
+        }
+    }
+
+    #[tokio::test]
+    async fn cluster_ticks_follow_the_lock() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let mine = cluster_job(Some(true), seen.clone());
+        assert!(mine.tick().await.unwrap());
+        assert_eq!(lock(&mine.status).runs, 1);
+        // The lock is held for 90 % of the period.
+        assert_eq!(lock(&seen)[0], Duration::from_secs(9));
+
+        let elsewhere = cluster_job(Some(false), seen.clone());
+        assert!(!elsewhere.tick().await.unwrap());
+        let s = lock(&elsewhere.status).clone();
+        assert_eq!((s.runs, s.ran_elsewhere), (0, 1));
+
+        let down = cluster_job(None, seen);
+        assert!(down.tick().await.is_err());
+        let s = lock(&down.status).clone();
+        assert_eq!(s.runs, 0);
+        assert_eq!(
+            s.last_outcome.as_deref(),
+            Some("skipped: cluster lock unavailable")
+        );
     }
 }

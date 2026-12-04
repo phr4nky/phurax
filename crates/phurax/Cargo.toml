@@ -16,7 +16,7 @@ default = ["observability"]
 ## Logging, /q/health and /q/metrics.
 observability = ["dep:phurax-observability"]
 ## OpenTelemetry tracing: OTLP export, W3C trace context (implies `observability`).
-otel = ["observability", "phurax-observability/otel"]
+otel = ["observability", "phurax-observability/otel", "phurax-messaging?/otel"]
 ## Role-based access control (#[authenticated], #[roles_allowed]). Enabled by `oidc`.
 security = []
 ## OpenID Connect / JWT bearer authentication.
@@ -43,6 +43,8 @@ messaging = ["dep:phurax-messaging"]
 devservices = ["dep:phurax-devservices", "phurax-sqlx?/devservices", "phurax-redis?/devservices", "phurax-security?/devservices", "phurax-messaging?/devservices"]
 ## Helpers for integration tests.
 testing = []
+## WebSocket endpoints (`WsUpgrade`) with origin checks and limits.
+websockets = ["phurax-web/ws"]
 
 [dependencies]
 phurax-scheduler.workspace = true
@@ -74,6 +76,8 @@ jsonwebtoken = { workspace = true, features = ["use_pem"] }
 serde_json.workspace = true
 reqwest.workspace = true
 trybuild.workspace = true
+tokio-tungstenite = { version = "0.29", default-features = false, features = ["connect", "handshake"] }
+futures-util = { workspace = true, features = ["sink"] }
 
 [lints]
 workspace = true
@@ -95,12 +99,20 @@ name = "tenancy"
 required-features = ["postgres", "devservices", "testing", "security"]
 
 [[test]]
+name = "cluster_jobs"
+required-features = ["postgres", "devservices"]
+
+[[test]]
 name = "ui_postgres"
 required-features = ["postgres"]
 
 [[test]]
 name = "mcp"
 required-features = ["ai", "security", "testing"]
+
+[[test]]
+name = "mcp_validation"
+required-features = ["ai", "testing"]
 
 [[test]]
 name = "policies"
@@ -113,3 +125,7 @@ required-features = ["messaging", "devservices", "testing"]
 [[test]]
 name = "rest_client"
 required-features = ["rest-client"]
+
+[[test]]
+name = "websockets"
+required-features = ["websockets", "security", "testing"]

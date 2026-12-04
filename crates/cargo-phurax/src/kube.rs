@@ -1,0 +1,392 @@
+//! `cargo phurax kube`: Kubernetes manifests with secure defaults.
+//!
+//! Deployment, Service, ServiceAccount (no API token), NetworkPolicy (only
+//! the HTTP port is reachable) and, with more than one replica, a
+//! PodDisruptionBudget. The pod runs as the distroless `nonroot` user with a
+//! read-only root filesystem, no privilege escalation, all capabilities
+//! dropped and the runtime's seccomp profile; probes use `/q/health/*`.
+
+use std::fmt::Write as _;
+use std::fs;
+use std::path::Path;
+
+use anyhow::{Context, Result, bail};
+use toml_edit::DocumentMut;
+
+/// Options of `cargo phurax kube`.
+#[derive(Debug, Clone)]
+pub struct KubeOptions {
+    /// Container image; default `<name>:<version>`.
+    pub image: Option<String>,
+    /// Kubernetes namespace (omitted when `None`).
+    pub namespace: Option<String>,
+    /// Number of pods.
+    pub replicas: u32,
+    /// A Secret whose keys become environment variables (`PHURAX_*`).
+    pub env_from_secret: Option<String>,
+    /// CPU request / limit, memory request / limit.
+    pub cpu: (String, String),
+    /// Memory request / limit.
+    pub memory: (String, String),
+}
+
+impl Default for KubeOptions {
+    fn default() -> Self {
+        Self {
+            image: None,
+            namespace: None,
+            replicas: 2,
+            env_from_secret: None,
+            cpu: ("100m".into(), "1".into()),
+            memory: ("128Mi".into(), "512Mi".into()),
+        }
+    }
+}
+
+/// A DNS-1123 label: what Kubernetes accepts as a name.
+fn k8s_name(name: &str) -> Result<String> {
+    let n: String = name
+        .to_ascii_lowercase()
+        .chars()
+        .map(|c| if c == '_' { '-' } else { c })
+        .collect();
+    let ok = !n.is_empty()
+        && n.len() <= 63
+        && n.chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+        && n.starts_with(|c: char| c.is_ascii_lowercase())
+        && !n.ends_with('-');
+    if !ok {
+        bail!("`{name}` cannot be a Kubernetes name (lowercase letters, digits, `-`, at most 63)");
+    }
+    Ok(n)
+}
+
+/// YAML scalar: quoted unless it is plainly safe.
+fn q(s: &str) -> String {
+    let plain = !s.is_empty()
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_./:@".contains(c))
+        && !s.starts_with(|c: char| c.is_ascii_digit() || c == '-' || c == ':' || c == '@')
+        && !matches!(s, "true" | "false" | "null" | "yes" | "no" | "on" | "off");
+    if plain {
+        s.to_string()
+    } else {
+        format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
+    }
+}
+
+/// Reads the package name and version from `Cargo.toml` and the port from
+/// `phurax.toml` (`[prod]` overrides the top level).
+pub fn project(dir: &Path) -> Result<(String, String, u16)> {
+    let text = fs::read_to_string(dir.join("Cargo.toml"))
+        .with_context(|| format!("no Cargo.toml in {}", dir.display()))?;
+    let doc: DocumentMut = text.parse()?;
+    let pkg = doc
+        .get("package")
+        .context("Cargo.toml has no [package] (run this in the application's directory)")?;
+    let name = pkg
+        .get("name")
+        .and_then(|v| v.as_str())
+        .context("package.name missing")?
+        .to_string();
+    let version = pkg
+        .get("version")
+        .and_then(|v| v.as_str())
+        .unwrap_or("latest")
+        .to_string();
+    let mut port = 8080u16;
+    if let Ok(cfg) = fs::read_to_string(dir.join("phurax.toml")) {
+        let cfg: DocumentMut = cfg.parse().context("phurax.toml is not valid TOML")?;
+        let read = |t: Option<&toml_edit::Item>| {
+            t.and_then(|s| s.get("server"))
+                .and_then(|s| s.get("port"))
+                .and_then(|p| p.as_integer())
+        };
+        if let Some(p) = read(Some(cfg.as_item())) {
+            port = u16::try_from(p).context("server.port out of range")?;
+        }
+        if let Some(p) = read(cfg.get("prod")) {
+            port = u16::try_from(p).context("[prod] server.port out of range")?;
+        }
+    }
+    if port == 0 {
+        bail!("server.port is 0 (random); set a fixed port for Kubernetes");
+    }
+    Ok((name, version, port))
+}
+
+/// Renders all manifests as one multi-document YAML.
+pub fn render(name: &str, version: &str, port: u16, o: &KubeOptions) -> Result<String> {
+    let app = k8s_name(name)?;
+    let image = o
+        .image
+        .clone()
+        .unwrap_or_else(|| format!("{app}:{version}"));
+    if image.contains(char::is_whitespace) {
+        bail!("invalid image `{image}`");
+    }
+    let ns = match &o.namespace {
+        Some(n) => format!("\n  namespace: {}", k8s_name(n)?),
+        None => String::new(),
+    };
+    let labels = format!(
+        "app.kubernetes.io/name: {app}\n    app.kubernetes.io/version: {}\n    app.kubernetes.io/managed-by: cargo-phurax",
+        q(version)
+    );
+    let mut y = String::new();
+    let _ = write!(
+        y,
+        r#"# Generated by `cargo phurax kube` – review before applying.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {app}{ns}
+  labels:
+    {labels}
+automountServiceAccountToken: false
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {app}{ns}
+  labels:
+    {labels}
+spec:
+  selector:
+    app.kubernetes.io/name: {app}
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {app}{ns}
+  labels:
+    {labels}
+spec:
+  replicas: {replicas}
+  revisionHistoryLimit: 3
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: {app}
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: {app}
+        app.kubernetes.io/version: {version}
+    spec:
+      serviceAccountName: {app}
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: app
+          image: {image}
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: {port}
+          env:
+            - name: PHURAX_PROFILE
+              value: prod
+            - name: PHURAX_SERVER__PORT
+              value: "{port}"
+"#,
+        replicas = o.replicas,
+        version = q(version),
+        image = q(&image),
+    );
+    if let Some(secret) = &o.env_from_secret {
+        let _ = write!(
+            y,
+            "          envFrom:\n            - secretRef:\n                name: {}\n",
+            k8s_name(secret)?
+        );
+    }
+    let _ = write!(
+        y,
+        r#"          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            privileged: false
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: {cpu_req}
+              memory: {mem_req}
+            limits:
+              cpu: {cpu_lim}
+              memory: {mem_lim}
+          startupProbe:
+            httpGet:
+              path: /q/health/live
+              port: http
+            periodSeconds: 2
+            failureThreshold: 30
+          livenessProbe:
+            httpGet:
+              path: /q/health/live
+              port: http
+            periodSeconds: 10
+          readinessProbe:
+            httpGet:
+              path: /q/health/ready
+              port: http
+            periodSeconds: 5
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {app}{ns}
+  labels:
+    {labels}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: {app}
+  policyTypes: ["Ingress"]
+  ingress:
+    - ports:
+        - port: http
+"#,
+        cpu_req = q(&o.cpu.0),
+        cpu_lim = q(&o.cpu.1),
+        mem_req = q(&o.memory.0),
+        mem_lim = q(&o.memory.1),
+    );
+    if o.replicas > 1 {
+        let _ = write!(
+            y,
+            r#"---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {app}{ns}
+  labels:
+    {labels}
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: {app}
+"#
+        );
+    }
+    Ok(y)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn manifests_are_hardened() {
+        let y = render(
+            "my_shop",
+            "0.3.1",
+            9000,
+            &KubeOptions {
+                env_from_secret: Some("shop-secrets".into()),
+                namespace: Some("prod".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        for needle in [
+            "name: my-shop",
+            "namespace: prod",
+            "image: my-shop:0.3.1",
+            "containerPort: 9000",
+            "value: \"9000\"",
+            "runAsNonRoot: true",
+            "readOnlyRootFilesystem: true",
+            "allowPrivilegeEscalation: false",
+            "drop: [\"ALL\"]",
+            "type: RuntimeDefault",
+            "automountServiceAccountToken: false",
+            "path: /q/health/ready",
+            "name: shop-secrets",
+            "kind: NetworkPolicy",
+            "kind: PodDisruptionBudget",
+            "app.kubernetes.io/version: \"0.3.1\"",
+        ] {
+            assert!(y.contains(needle), "missing `{needle}`:\n{y}");
+        }
+        assert_eq!(y.matches("\n---\n").count(), 4);
+        let single = render(
+            "a",
+            "1",
+            8080,
+            &KubeOptions {
+                replicas: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!single.contains("PodDisruptionBudget"));
+    }
+
+    #[test]
+    fn names_and_scalars() {
+        assert!(k8s_name("Bad Name").is_err());
+        assert!(k8s_name("-x").is_err());
+        assert_eq!(k8s_name("Hello_World").unwrap(), "hello-world");
+        assert_eq!(q("true"), "\"true\"");
+        assert_eq!(q("1"), "\"1\"");
+        assert_eq!(q("ghcr.io/a/b:1.0"), "ghcr.io/a/b:1.0");
+        assert_eq!(q("a\"b"), "\"a\\\"b\"");
+        assert!(
+            render(
+                "a",
+                "1",
+                8080,
+                &KubeOptions {
+                    image: Some("x y".into()),
+                    ..Default::default()
+                }
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn reads_the_project() {
+        let dir = std::env::temp_dir().join(format!("phurax-kube-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("Cargo.toml"),
+            "[package]\nname = \"orders\"\nversion = \"1.2.0\"\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("phurax.toml"),
+            "[server]\nport = 8081\n[prod]\nserver.port = 9090\n",
+        )
+        .unwrap();
+        assert_eq!(
+            project(&dir).unwrap(),
+            ("orders".into(), "1.2.0".into(), 9090)
+        );
+        fs::write(dir.join("phurax.toml"), "[server]\nport = 0\n").unwrap();
+        assert!(project(&dir).is_err());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+}

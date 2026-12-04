@@ -63,6 +63,8 @@ impl PhuraxBuilder {
         extensions.push(Box::new(phurax_observability::ObservabilityExtension));
         #[cfg(feature = "postgres")]
         extensions.push(Box::new(phurax_sqlx::PostgresExtension));
+        #[cfg(feature = "postgres")]
+        extensions.push(Box::new(crate::cluster_lock::ClusterLockExtension));
         #[cfg(feature = "redis")]
         extensions.push(Box::new(phurax_redis::RedisExtension));
         #[cfg(feature = "rest-client")]
@@ -335,7 +337,10 @@ impl App {
             tracing::info!("security overview: http://{addr}/q/dev/security");
         }
         let result = phurax_web::serve(self.router, listener).await;
-        for ext in &self.extensions {
+        // Reverse start order: what started last (and may depend on the
+        // others, e.g. the scheduler on the database) stops first, and
+        // observability flushes its spans and metrics at the very end.
+        for ext in self.extensions.iter().rev() {
             ext.on_stop().await;
         }
         result
