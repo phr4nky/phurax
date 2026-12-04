@@ -58,6 +58,13 @@ pub use phurax_redis::{Redis, redis};
 #[cfg(feature = "oidc")]
 pub use phurax_security as security;
 
+pub use phurax_macros::{consumer, incoming};
+/// Messaging: `Messaging`, `#[consumer]`, `#[incoming]` (features `nats`, `kafka`).
+#[cfg(feature = "messaging")]
+pub use phurax_messaging as messaging;
+#[cfg(feature = "messaging")]
+pub use phurax_messaging::Messaging;
+
 /// Dev Services (feature `devservices`).
 #[cfg(feature = "devservices")]
 pub use phurax_devservices as devservices;
@@ -77,10 +84,13 @@ pub mod prelude {
 
     #[cfg(feature = "postgres")]
     pub use crate::Entity;
+    #[cfg(feature = "messaging")]
+    pub use crate::Messaging;
     #[cfg(feature = "redis")]
     pub use crate::Redis;
     #[cfg(feature = "postgres")]
     pub use crate::db::{Db, Repository};
+    pub use crate::{consumer, incoming};
 }
 
 #[doc(hidden)]
@@ -106,6 +116,25 @@ macro_rules! __security_required {
         ::core::compile_error!(
             "#[authenticated], #[roles_allowed] and #[permissions_allowed] need an authentication mechanism: \
              enable the `oidc` feature of phurax (`cargo phurax add oidc`)"
+        );
+    };
+}
+
+#[cfg(feature = "messaging")]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __messaging_required {
+    () => {};
+}
+
+#[cfg(not(feature = "messaging"))]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __messaging_required {
+    () => {
+        ::core::compile_error!(
+            "#[consumer] needs a message broker: enable the `nats` or `kafka` feature of phurax \
+             (`cargo phurax add nats`)"
         );
     };
 }

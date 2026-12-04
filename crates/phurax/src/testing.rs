@@ -22,6 +22,7 @@ use crate::PhuraxBuilder;
 /// A running application on a random local port, in the `test` profile.
 pub struct TestApp {
     addr: SocketAddr,
+    container: std::sync::Arc<phurax_core::Container>,
     handle: tokio::task::JoinHandle<()>,
 }
 
@@ -50,6 +51,7 @@ impl TestApp {
             .set("server.port", 0i64)
             .build()
             .await?;
+        let container = app.container().clone();
         let listener = app.bind().await?;
         let addr = listener.local_addr().map_err(Error::internal)?;
         let handle = tokio::spawn(async move {
@@ -57,12 +59,21 @@ impl TestApp {
                 tracing::error!(error = %e, "test server stopped");
             }
         });
-        Ok(Self { addr, handle })
+        Ok(Self {
+            addr,
+            container,
+            handle,
+        })
     }
 
     /// The server address.
     pub fn addr(&self) -> SocketAddr {
         self.addr
+    }
+
+    /// The application's container, e.g. to get a component in a test.
+    pub fn container(&self) -> &std::sync::Arc<phurax_core::Container> {
+        &self.container
     }
 
     /// Absolute URL for a path: `app.url("/api/users")`.

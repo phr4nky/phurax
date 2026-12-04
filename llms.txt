@@ -25,3 +25,8 @@ Key facts for code generation:
 - [README](https://github.com/phr4nky/phurax/blob/main/README.md): guide and reference
 - [AGENTS.md](https://github.com/phr4nky/phurax/blob/main/AGENTS.md): rules for contributing agents
 - [examples/users](https://github.com/phr4nky/phurax/tree/main/examples/users): complete application
+
+## Messaging (features `nats` / `kafka`)
+- Consumer: `#[service] struct X;` + `#[consumer] impl X { #[incoming("orders.placed")] async fn on(&self, msg: T) -> Result<()> }` (T: Deserialize; optional `group = "name"`).
+- Publish: inject `messaging: Arc<Messaging>`, then `self.messaging.publish("topic", &value).await?` (`publish_keyed` for Kafka partition keys).
+- Topics: letters, digits, `.`, `_`, `-` only. Failures go to `<topic>.dlq`. Config under `[messaging]` (`url`, `broker`, `group`, `max_payload_bytes`, `dead_letter`, `enabled`).

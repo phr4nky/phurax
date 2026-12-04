@@ -46,6 +46,10 @@ jobs:
       - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
       # Docker is available on GitHub runners, so the Dev Service tests run too.
       - run: cargo test --workspace --all-features
+      # The messaging test picks NATS by default; run it against Kafka as well.
+      - run: cargo test -p phurax --all-features --test messaging
+        env:
+          PHURAX_IT_BROKER: kafka
       # Compiler diagnostics depend on the feature set; check them with the defaults.
       - run: cargo test -p phurax --test ui
       - run: cargo test -p phurax --features postgres --test ui_postgres

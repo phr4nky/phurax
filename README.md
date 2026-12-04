@@ -254,8 +254,41 @@ Enable with `cargo phurax add <name>` (or Cargo features of `phurax`):
 | `redis`         | injectable `Redis` client                                                 |
 | `oidc`          | bearer-token authentication, `#[authenticated]`, `#[roles_allowed]`, `#[permissions_allowed]` |
 | `openapi`       | `/q/openapi`, `/q/swagger-ui`; schemas for types with `#[derive(JsonSchema)]` |
-| `devservices`   | Docker containers for Postgres, Redis, Keycloak in dev and test            |
+| `nats`          | messaging on NATS: `#[consumer]`, `#[incoming("topic")]`, `Messaging`      |
+| `kafka`         | messaging on Apache Kafka (consumer groups, at-least-once)                 |
+| `devservices`   | Docker containers for Postgres, Redis, Keycloak, NATS, Kafka in dev and test |
 | `testing`       | `TestApp`, `TestIdentity`                                                 |
+
+### Messaging
+
+```rust
+#[derive(Serialize, Deserialize)]
+struct OrderPlaced { id: Uuid, total_cents: u64 }
+
+#[service]
+struct Billing {
+    #[inject]
+    messaging: Arc<Messaging>,
+}
+
+#[consumer]
+impl Billing {
+    #[incoming("orders.placed")]
+    async fn on_order(&self, order: OrderPlaced) -> Result<()> {
+        self.messaging.publish("invoices.requested", &order).await
+    }
+}
+```
+
+- Payloads are typed; JSON that does not fit the type never reaches the handler.
+- A message that is too large (`messaging.max_payload_bytes`, 1 MiB), cannot be decoded or makes
+  the handler fail goes to `<topic>.dlq` and is acknowledged – one poisoned message never blocks a
+  consumer. Decode errors are logged without the payload.
+- Topics are checked at compile time and before publishing: no wildcards, so a topic built from
+  user input reaches exactly one subject.
+- Kafka: consumer groups, offsets committed after handling (at-least-once), idempotent producer;
+  extra librdkafka settings under `[messaging.kafka]`, delivery-critical ones cannot be overridden.
+- NATS: queue groups; Kafka and NATS Dev Services start automatically in dev and test.
 
 ## Configuration
 
@@ -355,6 +388,7 @@ async fn admins_can_create_users() {
 | `phurax-openapi`      | OpenAPI and Swagger UI                                   |
 | `phurax-observability`| logging, health, metrics                                 |
 | `phurax-devservices`  | Docker-based Dev Services                                |
+| `phurax-messaging`    | NATS and Kafka consumers and publishers                  |
 | `cargo-phurax`        | the CLI                                                  |
 | `examples/hello`      | minimal application                                      |
 | `examples/users`      | Postgres, Redis, OIDC, OpenAPI                           |
@@ -362,7 +396,6 @@ async fn admins_can_create_users() {
 ## Roadmap
 
 - Build provenance (SLSA) for released binaries
-- Messaging extension (Kafka/NATS) with Dev Services
 - AI security extensions: MCP server support, prompt-injection guards, tool-call authorization
 - Full Dev UI (configuration, components, Dev Services)
 

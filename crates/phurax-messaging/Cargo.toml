@@ -1,0 +1,35 @@
+[package]
+name = "phurax-messaging"
+description = "Messaging extension for Phurax: typed consumers and publishers on NATS or Kafka"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[features]
+## NATS (core NATS with queue groups).
+nats = ["dep:async-nats"]
+## Apache Kafka (consumer groups, manual commits) via librdkafka.
+kafka = ["dep:rdkafka"]
+devservices = ["dep:phurax-devservices"]
+
+[dependencies]
+phurax-core.workspace = true
+phurax-devservices = { workspace = true, optional = true }
+async-trait.workspace = true
+futures-util.workspace = true
+inventory.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+async-nats = { workspace = true, optional = true }
+rdkafka = { workspace = true, optional = true }
+
+[dev-dependencies]
+tokio.workspace = true
+
+[lints]
+workspace = true

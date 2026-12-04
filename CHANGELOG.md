@@ -37,6 +37,11 @@ All notable changes to this project are documented here. The format follows
 - CI: third-party GitHub Actions are pinned to commit SHAs (Dependabot keeps them current).
 
 ### Added
+- Messaging (features `nats`, `kafka`): `#[consumer]` / `#[incoming("topic")]` with typed JSON
+  payloads, `Messaging::publish`, dead-letter topics for oversized, undecodable and failed messages,
+  compile-time topic validation, health checks and NATS/Kafka Dev Services. Kafka uses consumer
+  groups with commits after handling and an idempotent producer.
+- `Extension::on_start` hook, `DevService::host_port`, `TestApp::container`.
 - Permissions: `#[permissions_allowed("documents:delete")]`, role → permission mapping in
   `[auth.permissions]` with `resource:*` and `*` wildcards, and `auth.oidc.permissions_claim` to
   read permissions from the token. Wildcards in required permissions are a compile error.

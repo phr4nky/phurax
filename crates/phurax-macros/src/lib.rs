@@ -4,6 +4,7 @@
 use proc_macro::TokenStream;
 
 mod application;
+mod consumer;
 mod controller;
 mod entity;
 mod service;
@@ -51,6 +52,28 @@ pub fn controller(attr: TokenStream, item: TokenStream) -> TokenStream {
     controller::expand(attr.into(), item.into())
         .unwrap_or_else(|e| e.to_compile_error())
         .into()
+}
+
+/// Marks an impl block whose `#[incoming("topic")]` methods consume
+/// messages (features `nats` / `kafka`).
+#[proc_macro_attribute]
+pub fn consumer(attr: TokenStream, item: TokenStream) -> TokenStream {
+    consumer::expand(attr.into(), item.into())
+        .unwrap_or_else(|e| e.to_compile_error())
+        .into()
+}
+
+/// Consumes a topic: `#[incoming("orders.placed")]` or
+/// `#[incoming("orders.placed", group = "billing")]`. Only inside `#[consumer]`.
+#[proc_macro_attribute]
+pub fn incoming(_attr: TokenStream, item: TokenStream) -> TokenStream {
+    let item2: proc_macro2::TokenStream = item.into();
+    let err = syn::Error::new(
+        proc_macro2::Span::call_site(),
+        "#[incoming] can only be used on methods inside a #[consumer] impl block",
+    )
+    .to_compile_error();
+    quote::quote!(#err #item2).into()
 }
 
 macro_rules! marker_attribute {

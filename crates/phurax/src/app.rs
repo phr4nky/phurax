@@ -69,6 +69,8 @@ impl PhuraxBuilder {
         extensions.push(Box::new(phurax_security::OidcExtension));
         #[cfg(feature = "openapi")]
         extensions.push(Box::new(phurax_openapi::OpenApiExtension));
+        #[cfg(feature = "messaging")]
+        extensions.push(Box::new(phurax_messaging::MessagingExtension::default()));
         Self {
             extensions,
             profile: None,
@@ -189,6 +191,10 @@ impl PhuraxBuilder {
             // localhost: otherwise a web page the developer visits can reach it
             // (and the Dev UI) through DNS rebinding.
             router = router.layer(axum::middleware::from_fn(local_host_only));
+        }
+
+        for ext in &self.extensions {
+            ext.on_start(&container).await?;
         }
 
         let routes = phurax_web::routes();

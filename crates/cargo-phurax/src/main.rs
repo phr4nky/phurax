@@ -103,6 +103,18 @@ const EXTENSIONS: &[Extension] = &[
         deps: &[("schemars", r#"{ version = "1", features = ["uuid1"] }"#)],
         about: "OpenAPI 3.1 at /q/openapi, Swagger UI at /q/swagger-ui",
     },
+    Extension {
+        name: "nats",
+        features: &["nats", "devservices"],
+        deps: &[],
+        about: "Messaging on NATS: #[consumer], #[incoming(\"topic\")], Messaging; Dev Service in dev/test",
+    },
+    Extension {
+        name: "kafka",
+        features: &["kafka", "devservices"],
+        deps: &[],
+        about: "Messaging on Apache Kafka (consumer groups, at-least-once); Dev Service in dev/test",
+    },
 ];
 
 fn main() {

@@ -30,10 +30,10 @@ Tests in `examples/users` start Postgres and Redis containers; they skip themsel
 ## Layout
 
 - `crates/phurax-core` – `Config`, `Container`/`Component` (DI), `Error`, `Access`/`Principal`, `Extension`
-- `crates/phurax-macros` – `#[service]`, `#[config]`, `#[controller]` + verbs/access attributes, `#[derive(Entity)]`, `#[application]`
+- `crates/phurax-macros` – `#[service]`, `#[config]`, `#[controller]` + verbs/access attributes, `#[consumer]`/`#[incoming]`, `#[derive(Entity)]`, `#[application]`
 - `crates/phurax-web` – controller registry (`inventory`), `RouteInfo`, responses, server, Security Dev UI
 - `crates/phurax` – facade, lifecycle (`Phurax`, `PhuraxBuilder`, `App`), `testing`
-- `crates/phurax-{security,sqlx,redis,openapi,observability,devservices}` – extensions
+- `crates/phurax-{security,sqlx,redis,openapi,observability,devservices,messaging}` – extensions (`messaging`: NATS/Kafka consumers, `#[consumer]` in `phurax-macros/src/consumer.rs`)
 - `crates/cargo-phurax` – CLI (`new`, `add`, `list`, `dev`, `routes`, `sbom`, `audit`); templates in `templates/`
 - `examples/` – `hello` (minimal), `users` (Postgres, Redis, OIDC, OpenAPI)
 

@@ -34,6 +34,8 @@ pub struct DevService {
     pub args: Vec<String>,
     /// Read-only bind mounts `(host path, container path)`.
     pub mounts: Vec<(PathBuf, String)>,
+    /// Fixed host port (default: a random free port).
+    pub host_port: Option<u16>,
 }
 
 impl DevService {
@@ -46,7 +48,15 @@ impl DevService {
             env: Vec::new(),
             args: Vec::new(),
             mounts: Vec::new(),
+            host_port: None,
         }
+    }
+
+    /// Publishes the port on a fixed host port, for services that must
+    /// advertise their own address (Kafka).
+    pub fn host_port(mut self, port: u16) -> Self {
+        self.host_port = Some(port);
+        self
     }
 
     /// Adds an environment variable.
@@ -222,7 +232,10 @@ async fn start_locked(config: &Config, spec: &DevService) -> Result<Running> {
                 s("--name"),
                 format!("phurax-{key}"),
                 s("-p"),
-                format!("127.0.0.1::{}", spec.port),
+                match spec.host_port {
+                    Some(hp) => format!("127.0.0.1:{hp}:{}", spec.port),
+                    None => format!("127.0.0.1::{}", spec.port),
+                },
             ];
             for (k, v) in &spec.env {
                 args.push(s("-e"));
