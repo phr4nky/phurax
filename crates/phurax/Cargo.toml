@@ -16,7 +16,7 @@ default = ["observability"]
 ## Logging, /q/health and /q/metrics.
 observability = ["dep:phurax-observability"]
 ## OpenTelemetry tracing: OTLP export, W3C trace context (implies `observability`).
-otel = ["observability", "phurax-observability/otel"]
+otel = ["observability", "phurax-observability/otel", "phurax-messaging?/otel"]
 ## Role-based access control (#[authenticated], #[roles_allowed]). Enabled by `oidc`.
 security = []
 ## OpenID Connect / JWT bearer authentication.

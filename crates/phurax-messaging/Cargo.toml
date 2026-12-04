@@ -14,10 +14,13 @@ nats = ["dep:async-nats"]
 ## Apache Kafka (consumer groups, manual commits) via librdkafka.
 kafka = ["dep:rdkafka"]
 devservices = ["dep:phurax-devservices"]
+## W3C trace context in message headers (OpenTelemetry).
+otel = ["dep:phurax-observability", "phurax-observability/otel"]
 
 [dependencies]
 phurax-core.workspace = true
 phurax-devservices = { workspace = true, optional = true }
+phurax-observability = { workspace = true, optional = true }
 async-trait.workspace = true
 futures-util.workspace = true
 inventory.workspace = true
@@ -30,6 +33,10 @@ rdkafka = { workspace = true, optional = true }
 
 [dev-dependencies]
 tokio.workspace = true
+opentelemetry.workspace = true
+opentelemetry_sdk.workspace = true
+tracing-opentelemetry.workspace = true
+tracing-subscriber.workspace = true
 
 [lints]
 workspace = true
