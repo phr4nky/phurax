@@ -884,24 +884,25 @@ kubectl apply -f kubernetes.yaml
 ## Roadmap
 
 Done: permissions and policies, SLSA build provenance, signed container images, messaging (NATS
-with JetStream, Kafka, TLS/SASL), MCP server with tools, resources, prompts and SSE progress,
-prompt-injection guards, the full Dev UI, HTTP hardening by default, validation (REST and MCP),
-scheduler with cluster-wide jobs, fault tolerance (`#[retry]`, `#[timeout]`,
-`#[circuit_breaker]`), REST client with SSRF protection and trace propagation, OpenTelemetry
-tracing and metrics (HTTP, messaging, REST client), in-memory `#[cached]`, WebSockets and
-server-sent events under the endpoint access rules, transactional outbox, Kubernetes manifests
-(`cargo phurax kube`).
+with JetStream, Kafka, TLS/SASL) with message ids and idempotent consumers, MCP server with tools,
+resources, prompts and SSE progress, prompt-injection guards, the full Dev UI (including outbox and
+OpenTelemetry pages), HTTP hardening by default, validation (REST and MCP), scheduler with
+cluster-wide jobs, fault tolerance (`#[retry]`, `#[timeout]`, `#[circuit_breaker]`), REST client
+with SSRF protection and trace propagation, OpenTelemetry tracing and metrics with
+semantic-convention names, `#[cached]` in memory or in Redis, WebSockets (with single-use browser
+tickets) and server-sent events under the endpoint access rules, transactional outbox, Kubernetes
+manifests with Ingress, autoscaler and secret references (`cargo phurax kube`).
 
 Next:
 
-- Redis backend for `#[cached]`, shared by all instances and keyed per tenant
-- Browser authentication for WebSockets with short-lived, single-use tickets (no tokens in URLs)
-- Dev UI pages for the outbox (pending and given-up messages) and the OpenTelemetry export
-- OpenTelemetry semantic-convention names (`http.server.request.duration`) next to the
-  Prometheus names
-- `cargo phurax kube`: Ingress with TLS, HorizontalPodAutoscaler, and secrets from the
-  environment
-- Idempotent consumers: a deduplication table for at-least-once messages
+- REST client authentication: OAuth2 client credentials with token caching, and mTLS client
+  certificates
+- Rate limits per principal and per tenant, shared between instances through Redis
+- Messaging metrics (`messaging.process.duration`, `messaging.client.sent.messages`) and a
+  readiness signal when the outbox backlog grows
+- Per-subject limits for unused WebSocket tickets
+- Cookie sessions for browser frontends (backend-for-frontend): login via OIDC code flow with
+  PKCE, `HttpOnly`/`SameSite` cookies and CSRF protection
 
 ## License
 
