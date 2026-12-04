@@ -1952,6 +1952,7 @@ dependencies = [
  "axum",
  "inventory",
  "redis",
+ "regex",
  "serde",
  "serde_json",
  "sqlx",
@@ -1977,6 +1978,7 @@ version = "0.1.0"
 dependencies = [
  "proc-macro2",
  "quote",
+ "regex-syntax",
  "syn 3.0.10",
 ]
 

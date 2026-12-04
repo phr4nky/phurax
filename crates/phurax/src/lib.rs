@@ -50,6 +50,8 @@ pub use phurax_macros::{tool, tools};
 
 /// Request extractors and response types from axum.
 pub use axum::{Json, extract::Query};
+pub use phurax_core::validate::{FieldError, Validate};
+pub use phurax_macros::Validate;
 
 #[cfg(feature = "postgres")]
 pub use phurax_macros::Entity;
@@ -82,6 +84,7 @@ pub use phurax_openapi as openapi;
 
 /// Everything an application usually needs: `use phurax::prelude::*;`
 pub mod prelude {
+    pub use crate::Validate;
     pub use crate::{
         Created, Error, Json, NoContent, Phurax, Policy, Principal, Query, Result, Tenant,
         application, audited, authenticated, config, controller, delete, get, patch,
