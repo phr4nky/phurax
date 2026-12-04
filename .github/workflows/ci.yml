@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, develop, "release/**", "hotfix/**"]
   pull_request:
   workflow_dispatch:
 
@@ -14,6 +14,23 @@ env:
   RUSTFLAGS: -D warnings
 
 jobs:
+  branch-policy:
+    name: branch policy
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Only release/* and hotfix/* may target main
+        env:
+          BASE: ${{ github.base_ref }}
+          HEAD: ${{ github.head_ref }}
+        run: |
+          if [ "$BASE" = "main" ]; then
+            case "$HEAD" in
+              release/*|hotfix/*) echo "ok: $HEAD -> main" ;;
+              *) echo "::error::PRs into main must come from release/* or hotfix/* (got $HEAD). Target develop instead."; exit 1 ;;
+            esac
+          fi
+
   check:
     name: fmt, clippy, test
     runs-on: ubuntu-latest

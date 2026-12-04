@@ -19,6 +19,25 @@ so contributions that lower the learning curve or raise the security bar are esp
 3. Try the examples: `cd examples/hello && cargo run`, then open
    http://127.0.0.1:8080/hello/world.
 
+## Branching and releases
+
+```
+feature/*  ──PR──▶  develop  ──▶  release/x.y.z  ──PR──▶  main  ──▶  tag vx.y.z
+fix/*      ──PR──▶     ▲                                   │
+                       └────────── back-merge PR ◀──────────┘
+hotfix/*   ──PR──▶  main (urgent fixes only), then back-merge into develop
+```
+
+- Start every change from `develop`: `git switch develop && git pull && git switch -c feature/<topic>`
+  (`fix/<topic>` for bug fixes). Open the pull request against `develop` (the default branch).
+- A release starts from `develop`: `git switch -c release/x.y.z`, bump `version` in the root
+  `Cargo.toml`, move the *Unreleased* entries in `CHANGELOG.md` under `## [x.y.z] - YYYY-MM-DD`,
+  then open a pull request into `main`. Only fixes go onto a release branch.
+- After the merge into `main` the *Release* workflow tags `vx.y.z`, publishes the GitHub release
+  with the CHANGELOG section and opens the back-merge pull request `main` → `develop`.
+- CI rejects pull requests into `main` that do not come from `release/*` or `hotfix/*`.
+- Nobody commits to `main` or `develop` directly.
+
 ## Workflow
 
 - Open an issue first for larger changes, so we can agree on the design.

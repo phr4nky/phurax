@@ -55,6 +55,12 @@ Tests in `examples/users` start Postgres and Redis containers; they skip themsel
 7. Changes to macro diagnostics need updated `.stderr` files in `crates/phurax/tests/ui`.
 8. Record user-visible changes in `CHANGELOG.md` under *Unreleased*.
 
+## Branches
+
+`feature/*` (or `fix/*`) → PR into `develop` → `release/x.y.z` → PR into `main` → tag `vx.y.z`
+(automatic) → back-merge into `develop`. Never commit to `main` or `develop` directly; never merge
+pull requests on your own. Details in CONTRIBUTING.md.
+
 ## Commits
 
 Conventional style (`feat(macros): …`, `fix(security): …`, `docs: …`). Small, focused commits.
