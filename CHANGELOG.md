@@ -37,6 +37,8 @@ All notable changes to this project are documented here. The format follows
 - CI: third-party GitHub Actions are pinned to commit SHAs (Dependabot keeps them current).
 
 ### Added
+- Releases: `cargo-phurax` binaries for Linux (x86_64, aarch64) and macOS (aarch64) with SBOM,
+  checksums and signed SLSA build provenance (`gh attestation verify`).
 - Permissions: `#[permissions_allowed("documents:delete")]`, role → permission mapping in
   `[auth.permissions]` with `resource:*` and `*` wildcards, and `auth.oidc.permissions_claim` to
   read permissions from the token. Wildcards in required permissions are a compile error.

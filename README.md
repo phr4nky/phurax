@@ -224,6 +224,8 @@ Internal errors are logged with an error id; the client only gets the id.
   `phurax::audit`.
 - `/q/dev/security` (dev profile) and `cargo phurax routes [--json]` show every endpoint with its rule.
 - `cargo phurax sbom` writes a CycloneDX SBOM; `cargo phurax audit` runs `cargo deny`/`cargo audit`.
+- Released `cargo-phurax` binaries come with an SBOM and a signed SLSA build provenance
+  attestation: `gh attestation verify cargo-phurax-*.tar.gz --repo phr4nky/phurax`.
 - `Repository::find` only accepts SQL clauses as string literals; values always go through `bind`.
 - Dev Service ports bind to `127.0.0.1`; the server binds to `127.0.0.1` in dev/test.
 
@@ -361,7 +363,6 @@ async fn admins_can_create_users() {
 
 ## Roadmap
 
-- Build provenance (SLSA) for released binaries
 - Messaging extension (Kafka/NATS) with Dev Services
 - AI security extensions: MCP server support, prompt-injection guards, tool-call authorization
 - Full Dev UI (configuration, components, Dev Services)
