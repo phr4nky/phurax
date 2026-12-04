@@ -324,7 +324,12 @@ impl Billing {
   user input reaches exactly one subject.
 - Kafka: consumer groups, offsets committed after handling (at-least-once), idempotent producer;
   extra librdkafka settings under `[messaging.kafka]`, delivery-critical ones cannot be overridden.
-- NATS: queue groups; Kafka and NATS Dev Services start automatically in dev and test.
+- NATS: queue groups, or durable JetStream consumers with `messaging.nats.jetstream = true`
+  (publish waits for the stream's acknowledgement, consumers ack after handling); Kafka and NATS
+  Dev Services start automatically in dev and test.
+- Transport security: TLS and SASL (SCRAM, PLAIN over TLS) for Kafka, TLS/mTLS, token and
+  user/password for NATS. In `prod` an unencrypted broker connection is a startup error unless
+  `messaging.allow_plaintext = true`; turning off certificate or hostname verification is refused.
 
 ## Configuration
 
@@ -450,7 +455,6 @@ Kafka), MCP server with tool-call authorization and prompt-injection guards, the
 
 Next:
 
-- Kafka over TLS/SASL (librdkafka with SSL) and NATS JetStream for durable consumers
 - MCP resources, prompts and streaming responses (SSE)
 
 ## License

@@ -52,6 +52,41 @@ impl DevService {
         }
     }
 
+    /// Image plus a hash of everything else that shapes the container, so a
+    /// changed command, environment or port mapping recreates it.
+    fn fingerprint(&self) -> String {
+        // FNV-1a: stable across Rust versions, unlike `DefaultHasher`.
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut feed = |s: &str| {
+            for b in s.bytes().chain([0u8]) {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(0x0100_0000_01b3);
+            }
+        };
+        feed(&self.port.to_string());
+        feed(&self.host_port.map(|p| p.to_string()).unwrap_or_default());
+        for (k, v) in &self.env {
+            feed(k);
+            feed(v);
+        }
+        for a in &self.args {
+            feed(a);
+        }
+        for (host, container) in &self.mounts {
+            feed(&host.display().to_string());
+            feed(container);
+        }
+        if self.env.is_empty()
+            && self.args.is_empty()
+            && self.mounts.is_empty()
+            && self.host_port.is_none()
+        {
+            // Keep the plain image for simple services, so existing containers are reused.
+            return self.image.clone();
+        }
+        format!("{}#{h:016x}", self.image)
+    }
+
     /// Publishes the port on a fixed host port, for services that must
     /// advertise their own address (Kafka).
     pub fn host_port(mut self, port: u16) -> Self {
@@ -237,7 +272,7 @@ async fn start_locked(config: &Config, spec: &DevService) -> Result<Running> {
             parts.next().unwrap_or(""),
             parts.next().unwrap_or(""),
         );
-        if image == spec.image {
+        if image == spec.fingerprint() {
             if state != "running" {
                 docker(&[s("start"), s(cid)]).await?;
             }
@@ -257,7 +292,7 @@ async fn start_locked(config: &Config, spec: &DevService) -> Result<Running> {
                 s("--label"),
                 format!("{LABEL}={key}"),
                 s("--label"),
-                format!("{IMAGE_LABEL}={}", spec.image),
+                format!("{IMAGE_LABEL}={}", spec.fingerprint()),
                 s("--name"),
                 format!("phurax-{key}"),
                 s("-p"),
@@ -348,6 +383,22 @@ mod tests {
         assert!(!valid_image("-v/:/host"));
         assert!(!valid_image("alpine sh"));
         assert!(!valid_image(""));
+    }
+
+    #[test]
+    fn fingerprint_changes_with_the_command() {
+        let plain = DevService::new("redis", "redis:7", 6379);
+        assert_eq!(plain.fingerprint(), "redis:7");
+        let js = DevService::new("nats", "nats:2", 4222).args(["-js"]);
+        let other = DevService::new("nats", "nats:2", 4222).args(["-DV"]);
+        assert!(js.fingerprint().starts_with("nats:2#"));
+        assert_ne!(js.fingerprint(), other.fingerprint());
+        assert_eq!(
+            js.fingerprint(),
+            DevService::new("nats", "nats:2", 4222)
+                .args(["-js"])
+                .fingerprint()
+        );
     }
 
     #[test]

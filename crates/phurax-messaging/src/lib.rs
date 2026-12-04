@@ -414,7 +414,7 @@ impl Extension for MessagingExtension {
         let max_payload: usize = config.get_or("messaging.max_payload_bytes", 1024 * 1024)?;
         let broker: Arc<dyn Broker> = match kind {
             #[cfg(feature = "nats")]
-            "nats" => Arc::new(nats::NatsBroker::connect(&url).await?),
+            "nats" => Arc::new(nats::NatsBroker::connect(config, &url).await?),
             #[cfg(feature = "kafka")]
             "kafka" => Arc::new(kafka::KafkaBroker::connect(config, &url)?),
             _ => unreachable!("broker_kind returns a compiled-in broker"),
