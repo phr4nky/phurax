@@ -44,6 +44,8 @@ pub(crate) fn router(info: DevInfo) -> Router {
     };
     let health_info = info.clone();
     let health_json_info = info.clone();
+    let outbox_info = info.clone();
+    let outbox_json_info = info.clone();
     Router::new()
         .route("/q/dev", get(page(overview, render_overview)))
         .route("/q/dev/index.json", get(json_of(overview)))
@@ -67,6 +69,26 @@ pub(crate) fn router(info: DevInfo) -> Router {
         .route("/q/dev/jobs.json", get(json_of(jobs)))
         .route("/q/dev/caches", get(page(caches, render_caches)))
         .route("/q/dev/caches.json", get(json_of(caches)))
+        .route("/q/dev/otel", get(page(otel, render_otel)))
+        .route("/q/dev/otel.json", get(json_of(otel)))
+        .route(
+            "/q/dev/outbox",
+            get(move || {
+                let info = outbox_info.clone();
+                async move {
+                    let data = outbox(&info).await;
+                    let (title, body) = render_outbox(&data);
+                    Html(layout(&title, &body)).into_response()
+                }
+            }),
+        )
+        .route(
+            "/q/dev/outbox.json",
+            get(move || {
+                let info = outbox_json_info.clone();
+                async move { phurax_web::json(&outbox(&info).await) }
+            }),
+        )
         .route(
             "/q/dev/health",
             get(move || {
@@ -88,6 +110,80 @@ pub(crate) fn router(info: DevInfo) -> Router {
 }
 
 // ---------------------------------------------------------------- data
+
+/// Messages waiting in the transactional outbox (no payloads).
+#[allow(unused_variables)]
+async fn outbox(info: &DevInfo) -> Json {
+    #[cfg(all(feature = "postgres", feature = "messaging"))]
+    {
+        let active = info.container.try_get::<phurax_sqlx::Db>().is_some()
+            && phurax_messaging::is_active(info.container.config()).unwrap_or(false);
+        if !active {
+            return json!({ "available": false, "reason": "the outbox runs when both a database and a message broker are configured" });
+        }
+        let outbox = match info.container.get::<crate::outbox::Outbox>().await {
+            Ok(o) => o,
+            Err(e) => return json!({ "available": false, "reason": e.to_string() }),
+        };
+        let (pending, failed, entries) =
+            tokio::join!(outbox.pending(), outbox.failed(), outbox.entries(100));
+        match (pending, failed, entries) {
+            (Ok(pending), Ok(failed), Ok(entries)) => json!({
+                "available": true,
+                "pending": pending,
+                "failed": failed,
+                "entries": entries,
+            }),
+            (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => {
+                json!({ "available": false, "reason": format!("cannot read phurax_outbox: {e}") })
+            }
+        }
+    }
+    #[cfg(not(all(feature = "postgres", feature = "messaging")))]
+    json!({ "available": false, "reason": "the outbox needs the `postgres` feature and a broker (`nats` or `kafka`)" })
+}
+
+/// OpenTelemetry export settings as they take effect (no header values).
+fn otel(info: &DevInfo) -> Json {
+    let config = info.container.config();
+    let get = |key: &str| config.get_opt::<Json>(key).ok().flatten();
+    let env = |key: &str| std::env::var(key).ok();
+    let endpoint = get("otel.endpoint")
+        .and_then(|v| v.as_str().map(String::from))
+        .or_else(|| env("OTEL_EXPORTER_OTLP_ENDPOINT"));
+    let enabled = get("otel.enabled")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(endpoint.is_some());
+    let metrics = enabled
+        && get("otel.metrics")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+    #[cfg(feature = "otel")]
+    let current: Vec<(String, String)> = phurax_observability::otel::current_trace_headers();
+    #[cfg(not(feature = "otel"))]
+    let current: Vec<(String, String)> = Vec::new();
+    json!({
+        "compiled": cfg!(feature = "otel"),
+        "traces": enabled,
+        "endpoint": endpoint.map(|e| mask_url_password(&e)),
+        "service_name": get("otel.service_name")
+            .and_then(|v| v.as_str().map(String::from))
+            .or_else(|| env("OTEL_SERVICE_NAME"))
+            .unwrap_or_else(|| "phurax".into()),
+        "sample_ratio": get("otel.sample_ratio").and_then(|v| v.as_f64()).unwrap_or(1.0),
+        "metrics": metrics,
+        "metrics_interval_secs": get("otel.metrics_interval_secs").and_then(|v| v.as_i64()).unwrap_or(60),
+        "metric_names": get("otel.metric_names")
+            .and_then(|v| v.as_str().map(String::from))
+            .unwrap_or_else(|| "semantic".into()),
+        // Only whether they are set: they usually hold collector credentials.
+        "headers_from_env": env("OTEL_EXPORTER_OTLP_HEADERS").is_some(),
+        "traceparent_of_this_page": current
+            .iter()
+            .find(|(k, _)| k == "traceparent")
+            .map(|(_, v)| v.clone()),
+    })
+}
 
 /// `#[cached]` functions used so far, with hit rates.
 fn caches(_info: &DevInfo) -> Json {
@@ -290,7 +386,7 @@ fn text(v: &Json) -> String {
 }
 
 fn layout(title: &str, body: &str) -> String {
-    const NAV: [(&str, &str); 10] = [
+    const NAV: [(&str, &str); 12] = [
         ("/q/dev", "Overview"),
         ("/q/dev/config", "Config"),
         ("/q/dev/components", "Components"),
@@ -299,6 +395,8 @@ fn layout(title: &str, body: &str) -> String {
         ("/q/dev/messaging", "Messaging"),
         ("/q/dev/jobs", "Jobs"),
         ("/q/dev/caches", "Caches"),
+        ("/q/dev/outbox", "Outbox"),
+        ("/q/dev/otel", "OpenTelemetry"),
         ("/q/dev/tools", "MCP Tools"),
         ("/q/dev/security", "Security"),
     ];
@@ -649,6 +747,110 @@ fn render_jobs(d: &Json) -> (String, String) {
     b.push_str("</table>");
     b.push_str(&json_link("/q/dev/jobs.json"));
     ("Jobs".into(), b)
+}
+
+fn render_outbox(d: &Json) -> (String, String) {
+    let mut b = String::new();
+    if d["available"] != true {
+        let _ = write!(b, "<p class=muted>{}</p>", text(&d["reason"]));
+        b.push_str(&json_link("/q/dev/outbox.json"));
+        return ("Outbox".into(), b);
+    }
+    let pending = d["pending"].as_i64().unwrap_or_default();
+    let failed = d["failed"].as_i64().unwrap_or_default();
+    let _ = write!(
+        b,
+        "<p>{pending} message(s) not sent yet, <span class={}>{failed} given up</span> (kept in <code>phurax_outbox</code> with their last error).</p>",
+        if failed > 0 { "down" } else { "muted" }
+    );
+    let entries = d["entries"].as_array().cloned().unwrap_or_default();
+    if entries.is_empty() {
+        b.push_str(
+            "<p class=muted>The outbox is empty: every committed message has been sent.</p>",
+        );
+    } else {
+        b.push_str("<table><tr><th>#</th><th>Topic</th><th>Message id</th><th>Bytes</th><th>Recorded</th><th>Attempts</th><th>Next attempt</th><th>Last error</th></tr>");
+        for e in &entries {
+            let state = if e["given_up"] == true {
+                "<span class=down>given up</span>".to_string()
+            } else {
+                text(&e["next_attempt_at"])
+            };
+            let _ = write!(
+                b,
+                "<tr><td>{}</td><td><code>{}</code></td><td><code>{}</code></td><td>{}</td><td>{}</td><td>{}</td><td>{state}</td><td>{}</td></tr>",
+                text(&e["id"]),
+                text(&e["topic"]),
+                text(&e["message_id"]),
+                text(&e["payload_bytes"]),
+                text(&e["created_at"]),
+                text(&e["attempts"]),
+                text(&e["last_error"]),
+            );
+        }
+        b.push_str("</table>");
+        if entries.len() == 100 {
+            b.push_str("<p class=muted>The oldest 100 are shown.</p>");
+        }
+    }
+    b.push_str(&json_link("/q/dev/outbox.json"));
+    ("Outbox".into(), b)
+}
+
+fn render_otel(d: &Json) -> (String, String) {
+    let mut b = String::new();
+    if d["compiled"] != true {
+        b.push_str("<p class=muted>OpenTelemetry is not compiled in: enable the <code>otel</code> feature (<code>cargo phurax add otel</code>) and set <code>[otel] endpoint</code>.</p>");
+        b.push_str(&json_link("/q/dev/otel.json"));
+        return ("OpenTelemetry".into(), b);
+    }
+    let on = |v: &Json| {
+        if v == true {
+            "<span class=up>exported</span>"
+        } else {
+            "<span class=muted>off</span>"
+        }
+    };
+    b.push_str("<table>");
+    let rows = [
+        ("Traces", on(&d["traces"]).to_string()),
+        ("Metrics", on(&d["metrics"]).to_string()),
+        (
+            "Endpoint",
+            match &d["endpoint"] {
+                Json::Null => "<span class=muted>none: set <code>[otel] endpoint</code> or <code>OTEL_EXPORTER_OTLP_ENDPOINT</code></span>".into(),
+                v => format!("<code>{}</code>", text(v)),
+            },
+        ),
+        ("service.name", format!("<code>{}</code>", text(&d["service_name"]))),
+        ("Sample ratio", text(&d["sample_ratio"])),
+        ("Metric interval", format!("{} s", text(&d["metrics_interval_secs"]))),
+        ("Metric names", text(&d["metric_names"])),
+        (
+            "OTEL_EXPORTER_OTLP_HEADERS",
+            if d["headers_from_env"] == true {
+                "set (not shown)".into()
+            } else {
+                "<span class=muted>not set</span>".into()
+            },
+        ),
+        (
+            "traceparent of this page",
+            match &d["traceparent_of_this_page"] {
+                Json::Null => "<span class=muted>none (export off)</span>".into(),
+                v => format!("<code>{}</code>", text(v)),
+            },
+        ),
+    ];
+    for (k, v) in rows {
+        let _ = write!(b, "<tr><th>{k}</th><td>{v}</td></tr>");
+    }
+    b.push_str("</table>");
+    if d["metric_names"] == "semantic" {
+        b.push_str("<p>HTTP metrics go to OpenTelemetry as <code>http.server.request.duration</code> and <code>http.client.request.duration</code>; <code>/q/metrics</code> keeps the Prometheus names.</p>");
+    }
+    b.push_str(&json_link("/q/dev/otel.json"));
+    ("OpenTelemetry".into(), b)
 }
 
 fn render_caches(d: &Json) -> (String, String) {

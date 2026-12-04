@@ -221,6 +221,38 @@ impl Outbox {
             .map_err(Error::internal)
     }
 
+    /// The oldest `limit` messages not sent yet, in sending order, without
+    /// their payloads (for the Dev UI and operations tooling).
+    pub async fn entries(&self, limit: i64) -> Result<Vec<OutboxEntry>> {
+        let rows = sqlx::query(
+            "SELECT id, topic, message_id, attempts, length(payload) AS payload_bytes, last_error,
+                    to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS created_at,
+                    to_char(next_attempt_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS next_attempt_at
+             FROM phurax_outbox ORDER BY id LIMIT $1",
+        )
+        .bind(limit.clamp(1, 1000))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(Error::internal)?;
+        Ok(rows
+            .iter()
+            .map(|r| {
+                let attempts: i32 = r.get("attempts");
+                OutboxEntry {
+                    id: r.get("id"),
+                    topic: r.get("topic"),
+                    message_id: r.get("message_id"),
+                    attempts,
+                    given_up: attempts >= self.max_attempts,
+                    payload_bytes: r.get::<Option<i32>, _>("payload_bytes").unwrap_or(0),
+                    created_at: r.get("created_at"),
+                    next_attempt_at: r.get("next_attempt_at"),
+                    last_error: r.get("last_error"),
+                }
+            })
+            .collect())
+    }
+
     /// Messages not sent yet (including those waiting for a retry and
     /// those that failed for good).
     pub async fn pending(&self) -> Result<i64> {
@@ -229,6 +261,29 @@ impl Outbox {
             .await
             .map_err(Error::internal)
     }
+}
+
+/// A message waiting in the outbox (see [`Outbox::entries`]).
+#[derive(Clone, Debug, Serialize)]
+pub struct OutboxEntry {
+    /// Row id (sending order).
+    pub id: i64,
+    /// Destination topic.
+    pub topic: String,
+    /// `phurax-message-id` it will carry.
+    pub message_id: String,
+    /// Failed sends so far.
+    pub attempts: i32,
+    /// `true` once `max_attempts` is reached: no longer sent.
+    pub given_up: bool,
+    /// Payload size (the payload itself is not exposed).
+    pub payload_bytes: i32,
+    /// When it was recorded (UTC).
+    pub created_at: String,
+    /// When the relay tries next (UTC).
+    pub next_attempt_at: String,
+    /// The last send error.
+    pub last_error: Option<String>,
 }
 
 /// One relay pass: sends up to `batch` due messages; returns how many were

@@ -474,7 +474,10 @@ trace ids.
 - `/q/dev/security` (dev profile) and `cargo phurax routes [--json]` show every endpoint with its rule,
   every MCP tool with its rule and every message consumer.
 - The Dev UI at `/q/dev` (dev profile, localhost only) shows the effective configuration with
-  secrets masked, the components in the container, running Dev Services and live health checks.
+  secrets masked, the components in the container, running Dev Services and live health checks,
+  plus messaging, jobs, caches, the outbox (messages not sent yet and given-up ones with their last
+  error; sizes, never payloads) and the effective OpenTelemetry export (endpoint with the password
+  masked, sampling, metric names, the current page's `traceparent`).
 - `cargo phurax sbom` writes a CycloneDX SBOM; `cargo phurax audit` runs `cargo deny`/`cargo audit`.
 - Released `cargo-phurax` binaries come with an SBOM and a signed SLSA build provenance
   attestation: `gh attestation verify cargo-phurax-*.tar.gz --repo phr4nky/phurax`.
@@ -492,7 +495,7 @@ Phurax is deliberately easy for coding agents to get right:
   variable to add.
 - **Machine-readable introspection.** `cargo phurax routes --json`, `/q/openapi`, and a JSON twin
   of every Dev UI page (`/q/dev/index.json`, `config.json`, `components.json`, `devservices.json`,
-  `health.json`, `security.json`).
+  `health.json`, `security.json`, `outbox.json`, `otel.json`).
 - **Guard rails instead of guidelines.** An agent cannot forget authorization or a tenant filter;
   the build fails.
 - **Instructions included.** Every generated project has an `AGENTS.md`; this repository has

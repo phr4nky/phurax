@@ -157,4 +157,24 @@ async fn messages_follow_the_transaction() {
             .await
             .unwrap();
     assert!(error.is_some_and(|e| e.contains("topic")));
+
+    // What the Dev UI shows: the given-up row with its error, no payload.
+    let entries = outbox.entries(100).await.unwrap();
+    let given_up = entries.iter().find(|e| e.topic == "bad topic!").unwrap();
+    assert!(given_up.given_up);
+    assert_eq!(given_up.payload_bytes, 2);
+    assert!(
+        given_up
+            .last_error
+            .as_deref()
+            .is_some_and(|e| e.contains("topic"))
+    );
+    assert!(!given_up.message_id.is_empty());
+    assert!(
+        given_up.created_at.ends_with('Z'),
+        "{}",
+        given_up.created_at
+    );
+    let json = serde_json::to_string(&entries).unwrap();
+    assert!(!json.contains("payload\""), "{json}");
 }
