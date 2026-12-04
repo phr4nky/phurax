@@ -24,6 +24,11 @@
 #[cfg(feature = "otel")]
 pub mod otel;
 
+/// The `metrics` facade: `metrics::counter!("orders_placed_total").increment(1)`.
+pub use metrics;
+#[cfg(feature = "otel")]
+mod otel_metrics;
+
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
@@ -90,6 +95,40 @@ fn prometheus() -> Option<PrometheusHandle> {
         .clone()
 }
 
+/// Installs the global metrics recorder once per process: Prometheus, and
+/// with `otel` metric export also OpenTelemetry.
+fn init_metrics(config: &Config) -> Result<()> {
+    if PROMETHEUS.get().is_some() {
+        return Ok(());
+    }
+    #[cfg(feature = "otel")]
+    if let Some(provider) = otel_metrics::provider(config)? {
+        let recorder = PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let fanout = otel_metrics::Fanout::new(recorder, &provider);
+        let installed = metrics::set_global_recorder(fanout).is_ok();
+        if installed {
+            // `install_recorder` leaves upkeep to the caller as well; keep
+            // histograms drained between scrapes.
+            let upkeep = handle.clone();
+            std::thread::Builder::new()
+                .name("phurax-metrics-upkeep".into())
+                .spawn(move || {
+                    loop {
+                        std::thread::sleep(std::time::Duration::from_secs(5));
+                        upkeep.run_upkeep();
+                    }
+                })
+                .map_err(phurax_core::Error::internal)?;
+        }
+        let _ = PROMETHEUS.set(installed.then_some(handle));
+        return Ok(());
+    }
+    let _ = config;
+    prometheus();
+    Ok(())
+}
+
 /// Initialises the global tracing subscriber (only once per process).
 pub fn init_logging(config: &Config) -> Result<()> {
     let level: String = config.get_or("log.level", "info".to_string())?;
@@ -130,7 +169,11 @@ impl Extension for ObservabilityExtension {
     }
 
     async fn configure(&self, config: &mut Config) -> Result<()> {
-        init_logging(config)
+        init_logging(config)?;
+        if config.get_or("metrics.enabled", true)? {
+            init_metrics(config)?;
+        }
+        Ok(())
     }
 
     fn routes(&self, container: &Arc<Container>) -> Result<Option<Router>> {
@@ -178,6 +221,8 @@ impl Extension for ObservabilityExtension {
     async fn on_stop(&self) {
         #[cfg(feature = "otel")]
         otel::flush();
+        #[cfg(feature = "otel")]
+        otel_metrics::flush();
     }
 }
 
