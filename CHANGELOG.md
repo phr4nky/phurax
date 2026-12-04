@@ -58,6 +58,10 @@ All notable changes to this project are documented here. The format follows
 - NATS JetStream (`messaging.nats.jetstream = true`): acknowledged publishes, durable pull
   consumers with explicit ack, stream created in dev/test.
 - Dev Services recreate a container when its command, environment or ports change.
+- Dev UI pages **Outbox** (messages not sent yet and given-up ones with attempts, next attempt and
+  last error; payload sizes only, `Outbox::entries`) and **OpenTelemetry** (effective export
+  settings, collector password masked, `OTEL_EXPORTER_OTLP_HEADERS` only as set/unset, the
+  page's own `traceparent`), with JSON twins.
 - Dev UI pages **Messaging** (broker, consumers with groups and dead-letter topics) and **MCP Tools**
   (access rules, read-only/destructive), with JSON twins; `cargo phurax routes` lists MCP tools and
   consumers too. `PHURAX_PRINT_ROUTES` now prints `{"routes": [...], "tools": [...], "consumers": [...]}`

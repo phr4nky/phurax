@@ -22,6 +22,9 @@ greeting = "hello"
 url = "postgres://app:hunter2@localhost/app"
 [auth.oidc]
 client_secret = "hunter3"
+[otel]
+endpoint = "http://collector:hunter4@otel.internal:4318"
+metric_names = "prometheus"
 "#;
 
 async fn serve(profile: Profile) -> String {
@@ -55,6 +58,8 @@ async fn dev_ui_pages_and_json() {
         "/tools",
         "/jobs",
         "/caches",
+        "/outbox",
+        "/otel",
         "/security",
     ] {
         let (status, body) = get(format!("{base}/q/dev{page}")).await;
@@ -88,6 +93,20 @@ async fn dev_ui_pages_and_json() {
 
     let (_, html) = get(format!("{base}/q/dev/config")).await;
     assert!(!html.contains("hunter2") && !html.contains("hunter3"));
+
+    // OpenTelemetry: effective settings, the collector password masked.
+    let (_, otel) = get(format!("{base}/q/dev/otel.json")).await;
+    assert!(!otel.contains("hunter4"), "{otel}");
+    let otel: serde_json::Value = serde_json::from_str(&otel).unwrap();
+    assert_eq!(otel["endpoint"], "http://collector:***@otel.internal:4318");
+    assert_eq!(otel["traces"], true);
+    assert_eq!(otel["metric_names"], "prometheus");
+    let (_, html) = get(format!("{base}/q/dev/otel")).await;
+    assert!(!html.contains("hunter4"));
+    // Outbox: no database and broker in this application.
+    let (_, outbox) = get(format!("{base}/q/dev/outbox.json")).await;
+    let outbox: serde_json::Value = serde_json::from_str(&outbox).unwrap();
+    assert_eq!(outbox["available"], false);
 
     let (_, components) = get(format!("{base}/q/dev/components.json")).await;
     assert!(components.contains("devui::Hello"), "{components}");
