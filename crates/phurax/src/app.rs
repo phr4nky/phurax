@@ -65,6 +65,8 @@ impl PhuraxBuilder {
         extensions.push(Box::new(phurax_sqlx::PostgresExtension));
         #[cfg(feature = "redis")]
         extensions.push(Box::new(phurax_redis::RedisExtension));
+        #[cfg(feature = "rest-client")]
+        extensions.push(Box::new(phurax_client::RestClientExtension));
         #[cfg(feature = "oidc")]
         extensions.push(Box::new(phurax_security::OidcExtension));
         #[cfg(feature = "ai")]

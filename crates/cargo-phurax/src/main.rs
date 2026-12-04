@@ -92,6 +92,12 @@ const EXTENSIONS: &[Extension] = &[
         about: "Redis client (injectable `Redis`); Dev Service in dev/test",
     },
     Extension {
+        name: "rest-client",
+        features: &["rest-client"],
+        deps: &[],
+        about: "REST client with SSRF protection: RestClient, #[rest_client(\"name\")] with [rest_clients.<name>]",
+    },
+    Extension {
         name: "ai",
         features: &["ai"],
         deps: &[("schemars", r#"{ version = "1", features = ["uuid1"] }"#)],
