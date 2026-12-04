@@ -100,5 +100,9 @@ All notable changes to this project are documented here. The format follows
   problem responses, optional per-client rate limit with trusted proxies (`[http]`). Swagger UI
   under its own CSP without inline scripts.
 - Security Dev UI at `/q/dev/security`, audit events on `phurax::audit`.
+- Scheduler (built in): `#[scheduled]` impl blocks with `#[every("30s")]` and `#[cron("0 3 * * *")]`
+  methods (UTC, 5 or 6 fields), no overlapping runs, failures and panics logged and counted,
+  per-job switches and schedule overrides under `[scheduler.jobs.<name>]`, injectable `Scheduler`
+  with job status and `trigger`, Dev UI page `/q/dev/jobs`, jobs in `cargo phurax routes`.
 - CLI `cargo phurax`: `new`, `add`, `list`, `dev`, `routes`, `sbom`, `audit`.
 - Examples `hello` and `users`.

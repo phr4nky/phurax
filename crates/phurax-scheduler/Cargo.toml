@@ -1,0 +1,20 @@
+[package]
+name = "phurax-scheduler"
+description = "Scheduled jobs for Phurax: #[scheduled] with #[every] and #[cron]"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+phurax-core.workspace = true
+async-trait.workspace = true
+inventory.workspace = true
+serde.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true

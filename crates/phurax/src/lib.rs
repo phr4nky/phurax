@@ -67,12 +67,16 @@ pub use phurax_redis::{Redis, redis};
 #[cfg(feature = "oidc")]
 pub use phurax_security as security;
 
+/// Scheduled jobs: `#[scheduled]` with `#[every]` / `#[cron]` methods.
+pub use phurax_macros::scheduled;
 pub use phurax_macros::{consumer, incoming};
 /// Messaging: `Messaging`, `#[consumer]`, `#[incoming]` (features `nats`, `kafka`).
 #[cfg(feature = "messaging")]
 pub use phurax_messaging as messaging;
 #[cfg(feature = "messaging")]
 pub use phurax_messaging::Messaging;
+pub use phurax_scheduler as scheduler;
+pub use phurax_scheduler::Scheduler;
 
 /// Dev Services (feature `devservices`).
 #[cfg(feature = "devservices")]
@@ -103,6 +107,7 @@ pub mod prelude {
     pub use crate::ai::{Progress, PromptMessage};
     #[cfg(feature = "postgres")]
     pub use crate::db::{Db, Repository};
+    pub use crate::{Scheduler, scheduled};
     pub use crate::{consumer, incoming};
 }
 

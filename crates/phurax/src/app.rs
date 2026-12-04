@@ -73,6 +73,7 @@ impl PhuraxBuilder {
         extensions.push(Box::new(phurax_openapi::OpenApiExtension));
         #[cfg(feature = "messaging")]
         extensions.push(Box::new(phurax_messaging::MessagingExtension::default()));
+        extensions.push(Box::new(phurax_scheduler::SchedulerExtension::default()));
         Self {
             extensions,
             profile: None,
@@ -403,6 +404,7 @@ fn print_routes() {
         "resources": crate::introspect::resources(),
         "prompts": crate::introspect::prompts(),
         "consumers": crate::introspect::consumers(None),
+        "jobs": crate::introspect::jobs(),
     });
     println!("{}", serde_json::to_string_pretty(&all).unwrap_or_default());
 }

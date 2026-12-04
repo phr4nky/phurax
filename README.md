@@ -104,6 +104,7 @@ audit trail, problem-details errors, health checks, metrics and an OpenAPI docum
 | `quarkus ext add`               | `cargo phurax add`                                  |
 | SmallRye Health / Metrics       | `/q/health/live`, `/q/health/ready`, `/q/metrics`   |
 | SmallRye OpenAPI                | `/q/openapi`, `/q/swagger-ui`                       |
+| Quarkus Scheduler `@Scheduled`  | `#[scheduled]` with `#[every("5m")]` / `#[cron("0 3 * * *")]` |
 | GraalVM native image            | not needed – it's Rust                              |
 
 ## Security model
@@ -382,6 +383,34 @@ Enable with `cargo phurax add <name>` (or Cargo features of `phurax`):
 | `kafka`         | messaging on Apache Kafka (consumer groups, at-least-once)                 |
 | `devservices`   | Docker containers for Postgres, Redis, Keycloak, NATS, Kafka in dev and test |
 | `testing`       | `TestApp`, `TestIdentity`                                                 |
+
+### Scheduled jobs
+
+Built in, no feature needed:
+
+```rust
+#[scheduled]
+impl Housekeeping {
+    /// Removes expired sessions.
+    #[every("5m")]
+    async fn expire_sessions(&self) -> Result<()> { … }
+
+    /// Nightly report, 03:00 UTC.
+    #[cron("0 3 * * *")]
+    async fn nightly_report(&self) -> Result<()> { … }
+}
+```
+
+- `#[every("30s", delay = "5s")]` runs at a fixed rate; `#[cron("…")]` takes 5 fields (or 6 with
+  seconds first), names like `MON` and `JAN`, and is evaluated in UTC.
+- A job never overlaps with itself; failures and panics are logged and counted, the job stays
+  scheduled.
+- `[scheduler.jobs.<name>]` switches a job off (`enabled = false`) or replaces its schedule
+  (`every`/`cron`) per environment; unknown job names and invalid schedules stop the startup.
+  Periods and the shape of cron expressions are checked at compile time.
+- `/q/dev/jobs` shows runs, failures, last outcome and next run; `cargo phurax routes` lists the jobs.
+- Tests: `scheduler.enabled = false` and `Scheduler::trigger("name").await` run a job on demand.
+- Every instance runs the jobs; guard work that must happen once per cluster (e.g. a database lock).
 
 ### Messaging
 

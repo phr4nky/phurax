@@ -41,6 +41,7 @@ devservices = ["dep:phurax-devservices", "phurax-sqlx?/devservices", "phurax-red
 testing = []
 
 [dependencies]
+phurax-scheduler.workspace = true
 phurax-core.workspace = true
 phurax-macros.workspace = true
 phurax-web.workspace = true
