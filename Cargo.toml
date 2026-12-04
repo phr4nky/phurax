@@ -52,8 +52,8 @@ clap = { version = "4", features = ["derive"] }
 notify = "9"
 toml_edit = "0.25"
 trybuild = "1"
-async-nats = { version = "0.53", default-features = false, features = ["ring", "nuid"] }
-rdkafka = { version = "0.40", default-features = false, features = ["tokio", "libz", "cmake-build"] }
+async-nats = { version = "0.53", default-features = false, features = ["ring", "nuid", "jetstream"] }
+rdkafka = { version = "0.40", default-features = false, features = ["tokio", "libz", "cmake-build", "ssl-vendored"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 
 [workspace.lints.rust]

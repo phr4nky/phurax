@@ -68,10 +68,13 @@ async fn publish_consume_and_dead_letter() {
     let brokers = phurax::messaging::available_brokers();
     let broker = std::env::var("PHURAX_IT_BROKER").unwrap_or_else(|_| brokers[0].to_string());
     eprintln!("broker: {broker}");
+    // PHURAX_IT_JETSTREAM=1 runs the NATS test with durable JetStream consumers.
+    let jetstream = std::env::var_os("PHURAX_IT_JETSTREAM").is_some();
     let app = TestApp::start_with(
         Phurax::builder()
             .set("app.name", "phurax-it")
-            .set("messaging.broker", broker),
+            .set("messaging.broker", broker)
+            .set("messaging.nats.jetstream", jetstream),
     )
     .await;
     let messaging = app.container().get::<Messaging>().await.unwrap();
