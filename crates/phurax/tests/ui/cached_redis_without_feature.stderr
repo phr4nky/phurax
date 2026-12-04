@@ -1,0 +1,16 @@
+error[E0080]: evaluation panicked: #[cached(store = "redis")] needs the `redis` feature of phurax
+ --> $RUST/core/src/panic.rs
+  |
+  |         $crate::panicking::panic_fmt($crate::const_format_args!($($t)+));
+  |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ evaluation of `phurax::cache::RedisCache::<(std::string::String,), u32>::NEEDS_REDIS` failed here
+  |
+ ::: src/cache.rs
+  |
+  |         panic!("#[cached(store = \"redis\")] needs the `redis` feature of phurax");
+  |         -------------------------------------------------------------------------- in this macro invocation
+
+note: erroneous constant encountered
+ --> src/cache.rs
+  |
+  |         let () = Self::NEEDS_REDIS;
+  |                  ^^^^^^^^^^^^^^^^^

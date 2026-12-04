@@ -663,8 +663,30 @@ impl Catalog {
   parameter does not compile: pass what the result really depends on.
 - Errors are never cached. Concurrent calls with the same key wait for one computation.
 - Entries expire after `ttl` (default 1 min); at most `max` (default 10 000) are kept.
-- `phurax::cache::invalidate("module::fn")` (or the `name = "…"` you gave) and
-  `phurax::cache::invalidate_all()` empty caches after writes; `/q/dev/caches` shows hit rates.
+- `phurax::cache::invalidate("module::fn").await` (or the `name = "…"` you gave) and
+  `phurax::cache::invalidate_all().await` empty caches after writes; `/q/dev/caches` shows hit
+  rates.
+
+With several instances, `store = "redis"` (feature `redis`) shares one cache between all of them:
+
+```rust
+#[cached(ttl = "5m", store = "redis")]
+pub async fn product(&self, id: Uuid, tenant: Tenant) -> Result<Product> { … }
+```
+
+- Parameters must be `Serialize`, the value `Serialize + DeserializeOwned`. The key is a SHA-256
+  hash of the parameters, so e-mail addresses or tenant ids never appear in Redis key names, and
+  tenants stay apart as in memory.
+- A value that no longer decodes (its type changed in a new release) counts as a miss and is
+  replaced, so rolling deployments need no cache flush.
+- If Redis is down, values are computed without the cache: Redis never takes the application
+  down with it. `invalidate` removes the entries for every instance.
+
+```toml
+[cache.redis]
+prefix = "phurax:cache"     # one prefix per application sharing a Redis
+max_value_bytes = 1048576   # larger values are returned but not stored
+```
 
 ## Configuration
 

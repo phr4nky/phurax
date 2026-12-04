@@ -1,4 +1,5 @@
-//! In-memory caching behind `#[cached]`.
+//! Caching behind `#[cached]`: in memory, or in Redis with
+//! `store = "redis"` (feature `redis`).
 //!
 //! ```ignore
 //! impl Catalog {
@@ -17,6 +18,30 @@
 //! - Entries expire after `ttl`; at most `max` entries are kept (expired and
 //!   then the oldest entries make room).
 //! - [`invalidate`] / [`invalidate_all`] empty caches, e.g. after a write.
+//!
+//! # Redis
+//!
+//! `#[cached(ttl = "5m", store = "redis")]` shares the cache between all
+//! instances ([`RedisCache`]). Parameters must be `Serialize`, the value
+//! `Serialize + DeserializeOwned`.
+//!
+//! - Keys are `<prefix>:<cache name>:<SHA-256 of the parameters>`: parameter
+//!   values (e-mail addresses, tenant ids) never appear in Redis key names,
+//!   and tenants stay apart exactly as in memory.
+//! - Values are JSON. A value that no longer decodes (the type changed in a
+//!   new release) counts as a miss and is replaced.
+//! - Values larger than `max_value_bytes` are returned but not stored.
+//! - If Redis cannot be reached, the value is computed (a cache never turns
+//!   an outage of Redis into an outage of the application); a warning is
+//!   logged at most every 30 s per cache.
+//! - Concurrent calls with the same key on one instance wait for one
+//!   computation; Redis evicts by its own `maxmemory` policy (no `max`).
+//!
+//! ```toml
+//! [cache.redis]
+//! prefix = "phurax:cache"      # several applications on one Redis: one prefix each
+//! max_value_bytes = 1048576
+//! ```
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -25,12 +50,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Once};
 use std::time::{Duration, Instant};
 
-use phurax_core::Result;
+use phurax_core::{BoxFuture, Result};
 use serde::Serialize;
 use tokio::sync::OnceCell;
 
 trait Clear: Send + Sync {
-    fn clear(&self);
+    fn clear(&self) -> BoxFuture<'_, ()>;
     fn stats(&self) -> CacheStats;
 }
 
@@ -45,7 +70,9 @@ fn registry() -> std::sync::MutexGuard<'static, Vec<&'static dyn Clear>> {
 pub struct CacheStats {
     /// `module::method` or the `name = "…"` of the attribute.
     pub name: &'static str,
-    /// Entries currently held (some may be expired).
+    /// `memory` or `redis`.
+    pub store: &'static str,
+    /// Entries held in memory (some may be expired); `0` for Redis caches.
     pub entries: usize,
     /// Calls answered from the cache.
     pub hits: u64,
@@ -53,21 +80,25 @@ pub struct CacheStats {
     pub misses: u64,
 }
 
-/// Empties the cache with this name; `false` if there is none (yet).
-pub fn invalidate(name: &str) -> bool {
-    let caches = registry();
-    let mut found = false;
-    for c in caches.iter().filter(|c| c.stats().name == name) {
-        c.clear();
-        found = true;
+/// Empties the cache with this name (in Redis for every instance); `false`
+/// if it has not been used yet on this instance.
+pub async fn invalidate(name: &str) -> bool {
+    let caches: Vec<&'static dyn Clear> = registry()
+        .iter()
+        .copied()
+        .filter(|c| c.stats().name == name)
+        .collect();
+    for c in &caches {
+        c.clear().await;
     }
-    found
+    !caches.is_empty()
 }
 
-/// Empties every cache.
-pub fn invalidate_all() {
-    for c in registry().iter() {
-        c.clear();
+/// Empties every cache used on this instance.
+pub async fn invalidate_all() {
+    let caches: Vec<&'static dyn Clear> = registry().clone();
+    for c in caches {
+        c.clear().await;
     }
 }
 
@@ -118,13 +149,15 @@ where
     K: Send,
     V: Send + Sync,
 {
-    fn clear(&self) {
+    fn clear(&self) -> BoxFuture<'_, ()> {
         *self.map() = None;
+        Box::pin(async {})
     }
 
     fn stats(&self) -> CacheStats {
         CacheStats {
             name: self.name,
+            store: "memory",
             entries: self.map().as_ref().map_or(0, HashMap::len),
             hits: self.hits.load(Ordering::Relaxed),
             misses: self.misses.load(Ordering::Relaxed),
@@ -212,6 +245,299 @@ where
     }
 }
 
+#[cfg(feature = "redis")]
+pub use self::redis_store::RedisCache;
+#[cfg(feature = "redis")]
+pub(crate) use self::redis_store::connect;
+
+#[cfg(feature = "redis")]
+mod redis_store {
+    use std::collections::HashMap;
+    use std::future::Future;
+    use std::hash::Hash;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex, Once, RwLock};
+    use std::time::{Duration, Instant};
+
+    use phurax_core::{BoxFuture, Config, Container, Result};
+    use phurax_redis::redis::{self, aio::ConnectionManager};
+    use serde::Serialize;
+    use serde::de::DeserializeOwned;
+    use sha2::{Digest, Sha256};
+    use tokio::sync::OnceCell;
+
+    use super::{CacheStats, Clear, registry};
+
+    struct Shared {
+        conn: ConnectionManager,
+        prefix: String,
+        max_value_bytes: usize,
+    }
+
+    static SHARED: RwLock<Option<Arc<Shared>>> = RwLock::new(None);
+
+    fn shared() -> Option<Arc<Shared>> {
+        SHARED.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Points `store = "redis"` caches at the application's Redis.
+    pub(crate) fn connect(container: &Container) -> Result<()> {
+        let Some(redis) = container.try_get::<phurax_redis::Redis>() else {
+            return Ok(());
+        };
+        let config: &Config = container.config();
+        let prefix: String = config.get_or("cache.redis.prefix", "phurax:cache".to_string())?;
+        let max: i64 = config.get_or("cache.redis.max_value_bytes", 1_048_576i64)?;
+        if prefix.is_empty() || prefix.contains(['*', '?', '[', ']', '\\']) {
+            return Err(phurax_core::Error::config(
+                "cache.redis.prefix must not be empty or contain glob characters (* ? [ ] \\)",
+            ));
+        }
+        if max < 1 {
+            return Err(phurax_core::Error::config(
+                "cache.redis.max_value_bytes must be at least 1",
+            ));
+        }
+        *SHARED.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(Shared {
+            conn: redis.connection(),
+            prefix,
+            max_value_bytes: max as usize,
+        }));
+        Ok(())
+    }
+
+    fn escape_glob(s: &str) -> String {
+        let mut out = String::with_capacity(s.len());
+        for c in s.chars() {
+            if matches!(c, '*' | '?' | '[' | ']' | '\\') {
+                out.push('\\');
+            }
+            out.push(c);
+        }
+        out
+    }
+
+    /// A cache in Redis, shared by all instances (one per
+    /// `#[cached(store = "redis")]` function).
+    pub struct RedisCache<K, V> {
+        name: &'static str,
+        ttl: Duration,
+        inflight: Mutex<Option<HashMap<K, Arc<OnceCell<V>>>>>,
+        registered: Once,
+        hits: AtomicU64,
+        misses: AtomicU64,
+        last_warning: Mutex<Option<Instant>>,
+    }
+
+    impl<K, V> RedisCache<K, V> {
+        /// An empty cache.
+        pub const fn new(name: &'static str, ttl: Duration) -> Self {
+            Self {
+                name,
+                ttl,
+                inflight: Mutex::new(None),
+                registered: Once::new(),
+                hits: AtomicU64::new(0),
+                misses: AtomicU64::new(0),
+                last_warning: Mutex::new(None),
+            }
+        }
+
+        fn warn(&self, what: &str, error: &dyn std::fmt::Display) {
+            let mut last = self.last_warning.lock().unwrap_or_else(|e| e.into_inner());
+            if last.is_none_or(|t| t.elapsed() > Duration::from_secs(30)) {
+                *last = Some(Instant::now());
+                tracing::warn!(cache = self.name, %error, "Redis cache: {what}; computing without the cache");
+            }
+        }
+    }
+
+    impl<K: Send, V: Send + Sync> Clear for RedisCache<K, V> {
+        fn clear(&self) -> BoxFuture<'_, ()> {
+            Box::pin(async move {
+                let Some(shared) = shared() else { return };
+                let pattern = format!("{}:{}:*", shared.prefix, escape_glob(self.name));
+                let mut conn = shared.conn.clone();
+                let mut cursor = 0u64;
+                loop {
+                    let res: redis::RedisResult<(u64, Vec<String>)> = redis::cmd("SCAN")
+                        .arg(cursor)
+                        .arg("MATCH")
+                        .arg(&pattern)
+                        .arg("COUNT")
+                        .arg(1000)
+                        .query_async(&mut conn)
+                        .await;
+                    let (next, keys) = match res {
+                        Ok(r) => r,
+                        Err(e) => {
+                            tracing::warn!(cache = self.name, error = %e, "Redis cache could not be invalidated");
+                            return;
+                        }
+                    };
+                    if !keys.is_empty()
+                        && let Err(e) = redis::cmd("UNLINK")
+                            .arg(&keys)
+                            .query_async::<()>(&mut conn)
+                            .await
+                    {
+                        tracing::warn!(cache = self.name, error = %e, "Redis cache could not be invalidated");
+                        return;
+                    }
+                    if next == 0 {
+                        return;
+                    }
+                    cursor = next;
+                }
+            })
+        }
+
+        fn stats(&self) -> CacheStats {
+            CacheStats {
+                name: self.name,
+                store: "redis",
+                entries: 0,
+                hits: self.hits.load(Ordering::Relaxed),
+                misses: self.misses.load(Ordering::Relaxed),
+            }
+        }
+    }
+
+    impl<K, V> RedisCache<K, V>
+    where
+        K: Hash + Eq + Clone + Serialize + Send + 'static,
+        V: Clone + Serialize + DeserializeOwned + Send + Sync + 'static,
+    {
+        fn redis_key(&self, shared: &Shared, key: &K) -> Option<String> {
+            let bytes = serde_json::to_vec(key).ok()?;
+            let hash = Sha256::digest(&bytes);
+            let hex: String = hash.iter().map(|b| format!("{b:02x}")).collect();
+            Some(format!("{}:{}:{hex}", shared.prefix, self.name))
+        }
+
+        /// The cached value for `key`, or the result of `compute` (stored
+        /// when it is `Ok`).
+        pub async fn get_or_try_insert<F>(&'static self, key: K, compute: F) -> Result<V>
+        where
+            F: Future<Output = Result<V>>,
+        {
+            self.registered.call_once(|| registry().push(self));
+            let (cell, leader) = {
+                let mut guard = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
+                let map = guard.get_or_insert_with(HashMap::new);
+                match map.get(&key) {
+                    Some(c) => (c.clone(), false),
+                    None => {
+                        let c = Arc::new(OnceCell::new());
+                        map.insert(key.clone(), c.clone());
+                        (c, true)
+                    }
+                }
+            };
+            if !leader {
+                // Another call on this instance is loading the same key.
+                let mut computed = false;
+                let r = cell
+                    .get_or_try_init(|| {
+                        computed = true;
+                        self.load(&key, compute)
+                    })
+                    .await
+                    .cloned();
+                if !computed {
+                    self.hits.fetch_add(1, Ordering::Relaxed);
+                }
+                return r;
+            }
+            let result = cell
+                .get_or_try_init(|| self.load(&key, compute))
+                .await
+                .cloned();
+            let mut guard = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(map) = guard.as_mut()
+                && map.get(&key).is_some_and(|c| Arc::ptr_eq(c, &cell))
+            {
+                map.remove(&key);
+            }
+            result
+        }
+
+        async fn load<F>(&self, key: &K, compute: F) -> Result<V>
+        where
+            F: Future<Output = Result<V>>,
+        {
+            let target = shared().and_then(|s| self.redis_key(&s, key).map(|k| (s, k)));
+            let Some((shared, rkey)) = target else {
+                self.misses.fetch_add(1, Ordering::Relaxed);
+                return compute.await;
+            };
+            let mut conn = shared.conn.clone();
+            match redis::cmd("GET")
+                .arg(&rkey)
+                .query_async::<Option<Vec<u8>>>(&mut conn)
+                .await
+            {
+                Ok(Some(bytes)) => match serde_json::from_slice::<V>(&bytes) {
+                    Ok(v) => {
+                        self.hits.fetch_add(1, Ordering::Relaxed);
+                        return Ok(v);
+                    }
+                    Err(e) => {
+                        tracing::debug!(cache = self.name, error = %e, "stale cache entry replaced")
+                    }
+                },
+                Ok(None) => {}
+                Err(e) => self.warn("Redis is unavailable", &e),
+            }
+            self.misses.fetch_add(1, Ordering::Relaxed);
+            let value = compute.await?;
+            match serde_json::to_vec(&value) {
+                Ok(bytes) if bytes.len() <= shared.max_value_bytes => {
+                    let ttl_ms = self.ttl.as_millis().max(1) as u64;
+                    if let Err(e) = redis::cmd("SET")
+                        .arg(&rkey)
+                        .arg(bytes)
+                        .arg("PX")
+                        .arg(ttl_ms)
+                        .query_async::<()>(&mut conn)
+                        .await
+                    {
+                        self.warn("the value could not be stored", &e);
+                    }
+                }
+                Ok(_) => self.warn("value larger than max_value_bytes", &"not stored"),
+                Err(e) => self.warn("the value cannot be encoded", &e),
+            }
+            Ok(value)
+        }
+    }
+}
+
+/// `#[cached(store = "redis")]` without the `redis` feature: a compile error.
+#[cfg(not(feature = "redis"))]
+pub struct RedisCache<K, V>(std::marker::PhantomData<fn() -> (K, V)>);
+
+#[cfg(not(feature = "redis"))]
+impl<K, V> RedisCache<K, V> {
+    const NEEDS_REDIS: () =
+        panic!("#[cached(store = \"redis\")] needs the `redis` feature of phurax");
+
+    #[doc(hidden)]
+    #[allow(clippy::let_unit_value)]
+    pub const fn new(_: &'static str, _: Duration) -> Self {
+        let () = Self::NEEDS_REDIS;
+        Self(std::marker::PhantomData)
+    }
+
+    #[doc(hidden)]
+    pub async fn get_or_try_insert<F>(&'static self, _: K, compute: F) -> Result<V>
+    where
+        F: Future<Output = Result<V>>,
+    {
+        compute.await
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -241,7 +567,7 @@ mod tests {
         assert_eq!(CALLS.load(Ordering::SeqCst), 4);
         let s = stats().into_iter().find(|s| s.name == "test::a").unwrap();
         assert_eq!((s.entries, s.hits, s.misses), (2, 1, 4));
-        assert!(invalidate("test::a"));
+        assert!(invalidate("test::a").await);
         assert_eq!(get(1).await.unwrap(), "v1");
         assert_eq!(CALLS.load(Ordering::SeqCst), 5);
     }

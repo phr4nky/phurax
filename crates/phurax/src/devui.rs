@@ -657,7 +657,7 @@ fn render_caches(d: &Json) -> (String, String) {
     if caches.is_empty() {
         b.push_str("<p>No cache used yet. <code>#[cached(ttl = \"5m\")]</code> on an <code>async fn … -&gt; Result&lt;T&gt;</code> caches its results; caches appear here after their first call.</p>");
     } else {
-        b.push_str("<table><tr><th>Cache</th><th>Entries</th><th>Hits</th><th>Misses</th><th>Hit rate</th></tr>");
+        b.push_str("<table><tr><th>Cache</th><th>Store</th><th>Entries</th><th>Hits</th><th>Misses</th><th>Hit rate</th></tr>");
         for c in &caches {
             let hits = c["hits"].as_u64().unwrap_or_default();
             let misses = c["misses"].as_u64().unwrap_or_default();
@@ -668,9 +668,14 @@ fn render_caches(d: &Json) -> (String, String) {
             };
             let _ = write!(
                 b,
-                "<tr><td><code>{}</code></td><td>{}</td><td>{hits}</td><td>{misses}</td><td>{rate}</td></tr>",
+                "<tr><td><code>{}</code></td><td>{}</td><td>{}</td><td>{hits}</td><td>{misses}</td><td>{rate}</td></tr>",
                 text(&c["name"]),
-                c["entries"].as_u64().unwrap_or_default(),
+                text(&c["store"]),
+                if c["store"] == "redis" {
+                    "–".to_string()
+                } else {
+                    c["entries"].as_u64().unwrap_or_default().to_string()
+                },
             );
         }
         b.push_str("</table>");
