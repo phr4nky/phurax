@@ -99,6 +99,10 @@ name = "mcp"
 required-features = ["ai", "security", "testing"]
 
 [[test]]
+name = "mcp_validation"
+required-features = ["ai", "testing"]
+
+[[test]]
 name = "policies"
 required-features = ["security", "testing"]
 
