@@ -23,6 +23,10 @@ oidc = ["security", "dep:phurax-security"]
 postgres = ["dep:phurax-sqlx", "phurax-core/sqlx"]
 ## Redis client.
 redis = ["dep:phurax-redis", "phurax-core/redis"]
+## AI security: MCP server for #[tools] with access rules, prompt-injection guards.
+ai = ["dep:phurax-ai"]
+## Alias of `ai`.
+mcp = ["ai"]
 ## OpenAPI document and Swagger UI.
 openapi = ["dep:phurax-openapi"]
 ## Messaging on NATS: #[consumer], #[incoming("topic")], Messaging::publish.
@@ -43,6 +47,7 @@ phurax-web.workspace = true
 phurax-observability = { workspace = true, optional = true }
 phurax-security = { workspace = true, optional = true }
 phurax-sqlx = { workspace = true, optional = true }
+phurax-ai = { workspace = true, optional = true }
 phurax-redis = { workspace = true, optional = true }
 phurax-openapi = { workspace = true, optional = true }
 phurax-devservices = { workspace = true, optional = true }
@@ -56,6 +61,7 @@ tokio.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+schemars.workspace = true
 uuid.workspace = true
 serde.workspace = true
 jsonwebtoken = { workspace = true, features = ["use_pem"] }
@@ -77,6 +83,10 @@ required-features = ["postgres", "devservices", "testing", "security"]
 [[test]]
 name = "ui_postgres"
 required-features = ["postgres"]
+
+[[test]]
+name = "mcp"
+required-features = ["ai", "security", "testing"]
 
 [[test]]
 name = "policies"

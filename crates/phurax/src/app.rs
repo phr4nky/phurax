@@ -67,6 +67,8 @@ impl PhuraxBuilder {
         extensions.push(Box::new(phurax_redis::RedisExtension));
         #[cfg(feature = "oidc")]
         extensions.push(Box::new(phurax_security::OidcExtension));
+        #[cfg(feature = "ai")]
+        extensions.push(Box::new(phurax_ai::McpExtension::default()));
         #[cfg(feature = "openapi")]
         extensions.push(Box::new(phurax_openapi::OpenApiExtension));
         #[cfg(feature = "messaging")]
@@ -161,6 +163,19 @@ impl PhuraxBuilder {
             }
             if cfg!(feature = "openapi") {
                 framework.push(("GET".into(), "/q/openapi".into(), "public".into()));
+            }
+            #[cfg(feature = "ai")]
+            for tool in phurax_ai::tools() {
+                let flags = match (tool.read_only, tool.destructive) {
+                    (true, _) => " (read-only)",
+                    (_, true) => " (destructive)",
+                    _ => "",
+                };
+                framework.push((
+                    "MCP".into(),
+                    format!("tool {}", tool.name),
+                    format!("{}{flags}", tool.access.describe()),
+                ));
             }
             router = router.merge(phurax_web::security_dev_ui(framework));
             router = router.merge(crate::devui::router(crate::devui::DevInfo {

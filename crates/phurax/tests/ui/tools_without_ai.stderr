@@ -1,0 +1,7 @@
+error: #[tools] needs the `ai` feature of phurax (`cargo phurax add ai`)
+ --> tests/ui/tools_without_ai.rs:6:1
+  |
+6 | #[tools]
+  | ^^^^^^^^
+  |
+  = note: this error originates in the macro `::phurax::__ai_required` which comes from the expansion of the attribute macro `tools` (in Nightly builds, run with -Z macro-backtrace for more info)

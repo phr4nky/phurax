@@ -8,6 +8,7 @@ mod consumer;
 mod controller;
 mod entity;
 mod service;
+mod tools;
 mod util;
 
 /// Turns `async fn main()` into a Phurax application entry point with a
@@ -121,4 +122,26 @@ pub fn derive_entity(item: TokenStream) -> TokenStream {
     entity::expand(item.into())
         .unwrap_or_else(|e| e.to_compile_error())
         .into()
+}
+
+/// Marks an impl block whose `#[tool]` methods are offered to AI agents
+/// over MCP (feature `ai`). Every tool needs an access rule.
+#[proc_macro_attribute]
+pub fn tools(attr: TokenStream, item: TokenStream) -> TokenStream {
+    tools::expand(attr.into(), item.into())
+        .unwrap_or_else(|e| e.to_compile_error())
+        .into()
+}
+
+/// An MCP tool: `#[tool]`, `#[tool(read_only)]`, `#[tool(destructive)]`,
+/// `#[tool(name = "search")]`. Only inside `#[tools]`.
+#[proc_macro_attribute]
+pub fn tool(_attr: TokenStream, item: TokenStream) -> TokenStream {
+    let item2: proc_macro2::TokenStream = item.into();
+    let err = syn::Error::new(
+        proc_macro2::Span::call_site(),
+        "#[tool] can only be used on methods inside a #[tools] impl block",
+    )
+    .to_compile_error();
+    quote::quote!(#err #item2).into()
 }

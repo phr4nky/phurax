@@ -36,6 +36,7 @@ Tests in `examples/users` start Postgres and Redis containers; they skip themsel
 - `crates/phurax-{security,sqlx,redis,openapi,observability,devservices,messaging}` – extensions (`messaging`: NATS/Kafka consumers, `#[consumer]` in `phurax-macros/src/consumer.rs`)
 - `crates/cargo-phurax` – CLI (`new`, `add`, `list`, `dev`, `routes`, `sbom`, `audit`); templates in `templates/`
 - `examples/` – `hello` (minimal), `users` (Postgres, Redis, OIDC, OpenAPI)
+- `crates/phurax-ai` – MCP server (`mcp.rs`), prompt-injection guards (`guard.rs`); `#[tools]`/`#[tool]` in `phurax-macros/src/tools.rs`
 
 ## Rules
 

@@ -20,6 +20,11 @@ Key facts for code generation:
 - CLI: `cargo phurax new|add|list|dev|routes --json|sbom|audit`.
 - Built-in endpoints: `/q/health/live`, `/q/health/ready`, `/q/metrics`, `/q/openapi`, `/q/swagger-ui`, `/q/dev` Dev UI (dev only: config with secrets masked, components, Dev Services, health, security; append `.json`, index at `/q/dev/index.json`).
 
+## AI / MCP (feature `ai`)
+- Tools: `#[tools] impl X { /// description \n #[tool(read_only)] #[permissions_allowed("res:read")] async fn name(&self, args: Args, principal: Principal) -> Result<T> }` – `Args: Deserialize + schemars::JsonSchema`, `Principal`/`Option<Principal>` optional, every tool needs an access rule.
+- Served at `/mcp`; `[mcp]` config: `allowed_origins`, `max_calls_per_minute`, `output_guard` (`sanitize`|`block`|`off`), `require_auth`, `resource`.
+- Untrusted text for prompts: `phurax::ai::guard::{scan, sanitize, wrap_untrusted}`.
+
 ## Docs
 
 - [README](https://github.com/phr4nky/phurax/blob/main/README.md): guide and reference

@@ -213,6 +213,35 @@ async fn list(&self, tenant: Tenant) -> Result<Vec<Document>> {
 - Custom filters are wrapped in parentheses before the tenant filter is added, so an `OR` in
   `find("…")` cannot widen the result to other tenants.
 
+### AI agents: MCP tools and prompt-injection guards
+
+Offer functionality to AI agents as MCP tools – with the same deny-by-default rules as endpoints:
+
+```rust
+#[tools]
+impl Shop {
+    /// Deletes an order.
+    #[tool(destructive)]
+    #[permissions_allowed("orders:delete")]
+    async fn delete_order(&self, args: OrderId, principal: Principal) -> Result<Deleted> { … }
+}
+```
+
+- A tool without an access rule does not compile.
+- `/mcp` (Streamable HTTP) authenticates like every endpoint (bearer token, OAuth protected
+  resource metadata at `/.well-known/oauth-protected-resource`).
+- `tools/list` shows a caller only the tools they may call; any other tool is "unknown", so agents
+  cannot discover capabilities they lack.
+- Every tool call is audited and rate-limited per caller (`mcp.max_calls_per_minute`); requests
+  from browser origins not in `mcp.allowed_origins` are rejected (DNS rebinding).
+- Argument errors never echo the agent's input; internal errors return only an error id.
+- Tool output is scanned for prompt injection: invisible Unicode (zero-width, bidi overrides,
+  tag characters) is removed and findings are logged, or the output is withheld
+  (`mcp.output_guard = "block"`).
+
+For text you pass to a model yourself, `phurax::ai::guard` has `scan`, `sanitize` and
+`wrap_untrusted` (a randomly delimited block the text cannot break out of).
+
 ### Errors that do not leak
 
 Handlers return `phurax::Result<T>`. Client errors become RFC 9457 problem-details responses.
@@ -257,6 +286,7 @@ Enable with `cargo phurax add <name>` (or Cargo features of `phurax`):
 | `observability` | (default) logs (pretty in dev, JSON in prod), `/q/health/*`, `/q/metrics` |
 | `postgres`      | `Db`, `#[derive(Entity)]`, `Repository<T>`, migrations at startup          |
 | `redis`         | injectable `Redis` client                                                 |
+| `ai`            | MCP server for `#[tools]` with access rules; prompt-injection guards       |
 | `oidc`          | bearer-token authentication, `#[authenticated]`, `#[roles_allowed]`, `#[permissions_allowed]` |
 | `openapi`       | `/q/openapi`, `/q/swagger-ui`; schemas for types with `#[derive(JsonSchema)]` |
 | `nats`          | messaging on NATS: `#[consumer]`, `#[incoming("topic")]`, `Messaging`      |
@@ -391,6 +421,7 @@ async fn admins_can_create_users() {
 | `phurax-sqlx`         | Postgres, entities, repositories                         |
 | `phurax-redis`        | Redis                                                    |
 | `phurax-openapi`      | OpenAPI and Swagger UI                                   |
+| `phurax-ai`           | MCP server, tool-call authorization, prompt-injection guards |
 | `phurax-observability`| logging, health, metrics                                 |
 | `phurax-devservices`  | Docker-based Dev Services                                |
 | `phurax-messaging`    | NATS and Kafka consumers and publishers                  |

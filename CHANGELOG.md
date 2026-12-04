@@ -58,6 +58,11 @@ All notable changes to this project are documented here. The format follows
 - `Extension::on_start` hook, `DevService::host_port`, `TestApp::container`.
 - Core: typed configuration (`phurax.toml`, profiles, `PHURAX_*` overrides), dependency injection
   with startup cycle detection, problem-details errors, extension API.
+- AI security (feature `ai`): MCP server (Streamable HTTP) for `#[tools]` / `#[tool]` methods
+  with compile-time deny-by-default access rules, per-caller tool visibility, audit records,
+  rate limits, origin checks and OAuth protected resource metadata; prompt-injection guards
+  (`scan`, `sanitize`, `wrap_untrusted`) applied to tool output. MCP tools are listed in the
+  Security Dev UI.
 - Macros: `#[application]`, `#[service]`, `#[config]`, `#[controller]` with `#[get]`/`#[post]`/
   `#[put]`/`#[patch]`/`#[delete]`, `#[permit_all]`/`#[authenticated]`/`#[roles_allowed]`
   (deny-by-default, enforced at compile time), `#[audited]`, `#[derive(Entity)]`, `#[phurax::test]`.
