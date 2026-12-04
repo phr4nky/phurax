@@ -1,0 +1,5 @@
+error: URI template variable `page` has no parameter `page: T` (T: FromStr)
+ --> tests/ui/resource_template_mismatch.rs:9:16
+  |
+9 |     #[resource("docs://{space}/pages/{page}")]
+  |                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

@@ -37,6 +37,13 @@ All notable changes to this project are documented here. The format follows
 - CI: third-party GitHub Actions are pinned to commit SHAs (Dependabot keeps them current).
 
 ### Added
+- Messaging transport security: Kafka with TLS/SASL (librdkafka built with OpenSSL), NATS with
+  TLS/mTLS, token or user/password. Prod refuses unencrypted broker connections unless
+  `messaging.allow_plaintext = true`; disabling certificate/hostname verification and SASL/PLAIN
+  without TLS are startup errors.
+- NATS JetStream (`messaging.nats.jetstream = true`): acknowledged publishes, durable pull
+  consumers with explicit ack, stream created in dev/test.
+- Dev Services recreate a container when its command, environment or ports change.
 - Dev UI pages **Messaging** (broker, consumers with groups and dead-letter topics) and **MCP Tools**
   (access rules, read-only/destructive), with JSON twins; `cargo phurax routes` lists MCP tools and
   consumers too. `PHURAX_PRINT_ROUTES` now prints `{"routes": [...], "tools": [...], "consumers": [...]}`
@@ -63,6 +70,11 @@ All notable changes to this project are documented here. The format follows
   compile-time topic validation, health checks and NATS/Kafka Dev Services. Kafka uses consumer
   groups with commits after handling and an idempotent producer.
 - `Extension::on_start` hook, `DevService::host_port`, `TestApp::container`.
+- Validation: `#[derive(Validate)]` with `length`, `range`, `email`, `url`, `pattern`, `not_blank`,
+  `required`, `nested`, `custom`; `Json<T>`/`Query<T>` endpoint parameters are validated
+  automatically, failures are `422` problem responses with field paths and messages that never echo
+  values; the rules appear in the OpenAPI schema. JSON body errors are problem responses without
+  the submitted values (`400` malformed, `415` wrong content type, `422` wrong content).
 - Core: typed configuration (`phurax.toml`, profiles, `PHURAX_*` overrides), dependency injection
   with startup cycle detection, problem-details errors, extension API.
 - AI security (feature `ai`): MCP server (Streamable HTTP) for `#[tools]` / `#[tool]` methods
@@ -70,11 +82,23 @@ All notable changes to this project are documented here. The format follows
   rate limits, origin checks and OAuth protected resource metadata; prompt-injection guards
   (`scan`, `sanitize`, `wrap_untrusted`) applied to tool output. MCP tools are listed in the
   Security Dev UI.
+- MCP resources (`#[resource("scheme://path/{var}")]`, static and templated, compile-time checked
+  against the parameters) and prompts (`#[prompt]`), each with a mandatory access rule, per-caller
+  visibility, audit and rate limit; resource content passes the output guard, prompt arguments are
+  sanitized. Shown in the Dev UI (MCP Tools page), `cargo phurax routes` and the security overview.
+- MCP streaming: tools take `progress: Progress`; calls with a `progressToken` that accept
+  `text/event-stream` are answered as SSE with `notifications/progress`, then the result.
+- MCP refuses to start with two tools/prompts of the same name or two resources with the same URI.
 - Macros: `#[application]`, `#[service]`, `#[config]`, `#[controller]` with `#[get]`/`#[post]`/
   `#[put]`/`#[patch]`/`#[delete]`, `#[permit_all]`/`#[authenticated]`/`#[roles_allowed]`
   (deny-by-default, enforced at compile time), `#[audited]`, `#[derive(Entity)]`, `#[phurax::test]`.
 - Extensions: observability (logs, health, Prometheus metrics), PostgreSQL (`Repository<T>`,
   migrations), Redis, OIDC/JWT, OpenAPI 3.1 + Swagger UI, Dev Services (Postgres, Redis, Keycloak).
+- HTTP hardening for every application: security headers (CSP, HSTS in prod, nosniff, frame and
+  referrer policies, COOP/CORP), `no-store` for authenticated responses, CORS only for listed
+  origins (`"*"` with credentials refused), body size limit (413) and request timeout (503) as
+  problem responses, optional per-client rate limit with trusted proxies (`[http]`). Swagger UI
+  under its own CSP without inline scripts.
 - Security Dev UI at `/q/dev/security`, audit events on `phurax::audit`.
 - Scheduler (built in): `#[scheduled]` impl blocks with `#[every("30s")]` and `#[cron("0 3 * * *")]`
   methods (UTC, 5 or 6 fields), no overlapping runs, failures and panics logged and counted,

@@ -178,6 +178,22 @@ impl PhuraxBuilder {
                     format!("{}{flags}", tool.access.describe()),
                 ));
             }
+            #[cfg(feature = "ai")]
+            for r in phurax_ai::resources() {
+                framework.push((
+                    "MCP".into(),
+                    format!("resource {}", r.uri),
+                    r.access.describe(),
+                ));
+            }
+            #[cfg(feature = "ai")]
+            for p in phurax_ai::prompts() {
+                framework.push((
+                    "MCP".into(),
+                    format!("prompt {}", p.name),
+                    p.access.describe(),
+                ));
+            }
             router = router.merge(phurax_web::security_dev_ui(framework));
             router = router.merge(crate::devui::router(crate::devui::DevInfo {
                 container: container.clone(),
@@ -207,6 +223,7 @@ impl PhuraxBuilder {
         for ext in self.extensions.iter().rev() {
             router = ext.wrap(router, &container)?;
         }
+        router = phurax_web::hardening::harden(router, container.config())?;
         if profile == Profile::Dev && binds_loopback(container.config())? {
             // A dev server on localhost must only answer requests addressed to
             // localhost: otherwise a web page the developer visits can reach it
@@ -384,6 +401,8 @@ fn print_routes() {
     let all = serde_json::json!({
         "routes": routes,
         "tools": crate::introspect::tools(),
+        "resources": crate::introspect::resources(),
+        "prompts": crate::introspect::prompts(),
         "consumers": crate::introspect::consumers(None),
         "jobs": crate::introspect::jobs(),
     });

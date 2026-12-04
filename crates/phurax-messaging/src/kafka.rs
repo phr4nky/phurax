@@ -1,10 +1,24 @@
 //! Kafka backend: consumer groups with manual commits after handling
 //! (at-least-once), idempotent producer.
 //!
-//! Extra librdkafka properties go under `[messaging.kafka]`, e.g.
-//! `"security.protocol" = "SASL_SSL"`. Properties that would weaken the
-//! delivery guarantees (`enable.auto.commit`, `group.id`, `enable.idempotence`)
-//! are set by Phurax and cannot be overridden there.
+//! Extra librdkafka properties go under `[messaging.kafka]`:
+//!
+//! ```toml
+//! [messaging.kafka]
+//! "security.protocol" = "SASL_SSL"
+//! "sasl.mechanism" = "SCRAM-SHA-512"
+//! "sasl.username" = "billing"
+//! "sasl.password" = "…"            # keep secrets out of the repository (env-specific config)
+//! "ssl.ca.location" = "/etc/ssl/kafka-ca.pem"
+//! ```
+//!
+//! Rules (checked at startup):
+//! - properties that weaken delivery guarantees (`enable.auto.commit`,
+//!   `group.id`, `enable.idempotence`, `bootstrap.servers`) are managed by Phurax;
+//! - certificate and hostname verification cannot be switched off;
+//! - SASL/PLAIN only over TLS (`SASL_SSL`): the password would travel in clear text;
+//! - in the `prod` profile the connection must use TLS (`SSL` or `SASL_SSL`)
+//!   unless `messaging.allow_plaintext = true` (e.g. inside a service mesh with mTLS).
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -49,12 +63,51 @@ pub(crate) struct KafkaBroker {
     base: ClientConfig,
 }
 
+/// Startup checks of the effective client properties (see the module docs).
+pub(crate) fn check_security(
+    props: &BTreeMap<String, String>,
+    profile: phurax_core::Profile,
+    allow_plaintext: bool,
+) -> Result<()> {
+    let get = |k: &str| props.get(k).map(|v| v.trim().to_ascii_lowercase());
+    if get("enable.ssl.certificate.verification").as_deref() == Some("false") {
+        return Err(Error::config(
+            "messaging.kafka.\"enable.ssl.certificate.verification\" = false is not allowed: \
+             configure \"ssl.ca.location\" with the CA that signed the broker certificates",
+        ));
+    }
+    if get("ssl.endpoint.identification.algorithm").as_deref() == Some("none") {
+        return Err(Error::config(
+            "messaging.kafka.\"ssl.endpoint.identification.algorithm\" = \"none\" is not allowed: \
+             it disables hostname verification",
+        ));
+    }
+    let protocol = get("security.protocol").unwrap_or_else(|| "plaintext".into());
+    let mechanism = get("sasl.mechanism").or_else(|| get("sasl.mechanisms"));
+    if protocol == "sasl_plaintext" && mechanism.as_deref().unwrap_or("gssapi") == "plain" {
+        return Err(Error::config(
+            "SASL/PLAIN over SASL_PLAINTEXT sends the password in clear text: use \
+             \"security.protocol\" = \"SASL_SSL\"",
+        ));
+    }
+    let tls = matches!(protocol.as_str(), "ssl" | "sasl_ssl");
+    if !tls && profile == phurax_core::Profile::Prod && !allow_plaintext {
+        return Err(Error::config(format!(
+            "Kafka connection without TLS (security.protocol = {protocol}) in prod: set \
+             messaging.kafka.\"security.protocol\" = \"SSL\" or \"SASL_SSL\", or \
+             messaging.allow_plaintext = true if the network already encrypts (service mesh)"
+        )));
+    }
+    Ok(())
+}
+
 impl KafkaBroker {
     pub(crate) fn connect(config: &Config, url: &str) -> Result<Self> {
         let extra: BTreeMap<String, phurax_core::config::Value> =
             config.get_section("messaging.kafka")?;
         let mut base = ClientConfig::new();
         base.set("bootstrap.servers", url);
+        let mut props = BTreeMap::new();
         for (k, v) in extra {
             if RESERVED.contains(&k.as_str()) {
                 return Err(Error::config(format!(
@@ -65,8 +118,14 @@ impl KafkaBroker {
                 phurax_core::config::Value::String(s) => s,
                 other => other.to_string(),
             };
+            props.insert(k.clone(), value.clone());
             base.set(k, value);
         }
+        check_security(
+            &props,
+            config.profile(),
+            config.get_or("messaging.allow_plaintext", false)?,
+        )?;
         let producer: FutureProducer = base
             .clone()
             .set("enable.idempotence", "true")
@@ -205,4 +264,74 @@ pub(crate) async fn dev_service(config: &Config) -> Result<String> {
     })
     .await?;
     Ok(url)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use phurax_core::Profile;
+
+    fn props(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn plaintext_only_outside_prod_or_when_allowed() {
+        assert!(check_security(&props(&[]), Profile::Dev, false).is_ok());
+        let err = check_security(&props(&[]), Profile::Prod, false).unwrap_err();
+        assert!(err.to_string().contains("without TLS"), "{err}");
+        assert!(check_security(&props(&[]), Profile::Prod, true).is_ok());
+        assert!(
+            check_security(
+                &props(&[("security.protocol", "SASL_SSL")]),
+                Profile::Prod,
+                false
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn verification_cannot_be_disabled() {
+        let p = props(&[
+            ("security.protocol", "SSL"),
+            ("enable.ssl.certificate.verification", "false"),
+        ]);
+        assert!(check_security(&p, Profile::Dev, true).is_err());
+        let p = props(&[
+            ("security.protocol", "SSL"),
+            ("ssl.endpoint.identification.algorithm", "NONE"),
+        ]);
+        assert!(check_security(&p, Profile::Dev, true).is_err());
+    }
+
+    #[test]
+    fn sasl_plain_needs_tls() {
+        let p = props(&[
+            ("security.protocol", "SASL_PLAINTEXT"),
+            ("sasl.mechanism", "PLAIN"),
+        ]);
+        assert!(check_security(&p, Profile::Dev, true).is_err());
+        let p = props(&[
+            ("security.protocol", "SASL_SSL"),
+            ("sasl.mechanism", "PLAIN"),
+        ]);
+        assert!(check_security(&p, Profile::Prod, false).is_ok());
+    }
+
+    #[test]
+    fn tls_and_sasl_are_compiled_in() {
+        // librdkafka rejects these at creation time if built without SSL/SASL support.
+        let producer: std::result::Result<FutureProducer, _> = ClientConfig::new()
+            .set("bootstrap.servers", "127.0.0.1:1")
+            .set("security.protocol", "SASL_SSL")
+            .set("sasl.mechanism", "SCRAM-SHA-512")
+            .set("sasl.username", "u")
+            .set("sasl.password", "p")
+            .create();
+        assert!(producer.is_ok(), "{:?}", producer.err());
+    }
 }

@@ -1,6 +1,8 @@
 //! HTTP layer: controller registry, response helpers, router assembly, server
 //! and the Security Dev UI.
 
+pub mod hardening;
+
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -330,4 +332,123 @@ td,th{{border-bottom:1px solid #ddd;padding:.4rem .6rem;text-align:left}}th{{bac
         public,
         body
     )
+}
+
+/// The JSON body extractor behind `Json<T>` endpoint parameters: rejections
+/// become problem responses that name the problem, never the submitted
+/// values (`invalid type: string "s3cr3t", expected u32` → `invalid type:
+/// string, expected u32`). Used by the generated code; write `Json<T>`.
+#[doc(hidden)]
+pub struct JsonBody<T>(pub T);
+
+impl<T, S> axum::extract::FromRequest<S> for JsonBody<T>
+where
+    T: serde::de::DeserializeOwned,
+    S: Send + Sync,
+{
+    type Rejection = Response;
+
+    async fn from_request(
+        req: axum::extract::Request,
+        state: &S,
+    ) -> std::result::Result<Self, Response> {
+        let json = req
+            .headers()
+            .get(axum::http::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.split(';').next())
+            .map(|v| v.trim().to_ascii_lowercase())
+            .is_some_and(|v| {
+                v == "application/json" || (v.starts_with("application/") && v.ends_with("+json"))
+            });
+        if !json {
+            return Err(Problem::new(
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                Some("expected a JSON body (Content-Type: application/json)".into()),
+            )
+            .into_response());
+        }
+        let bytes = axum::body::Bytes::from_request(req, state)
+            .await
+            .map_err(|rejection| {
+                let status = rejection.status();
+                let detail = if status == StatusCode::PAYLOAD_TOO_LARGE {
+                    "the request body is too large"
+                } else {
+                    "the request body could not be read"
+                };
+                Problem::new(status, Some(detail.into())).into_response()
+            })?;
+        serde_json::from_slice(&bytes).map(JsonBody).map_err(|e| {
+            // Well-formed JSON with the wrong content: 422; broken JSON: 400.
+            let (status, detail) = match e.classify() {
+                serde_json::error::Category::Data => (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    format!("invalid JSON body: {}", redact_serde(&e.to_string())),
+                ),
+                _ => (
+                    StatusCode::BAD_REQUEST,
+                    format!(
+                        "malformed JSON body (line {}, column {})",
+                        e.line(),
+                        e.column()
+                    ),
+                ),
+            };
+            Problem::new(status, Some(detail)).into_response()
+        })
+    }
+}
+
+/// Removes quoted values from serde messages; keeps field names and types.
+fn redact_serde(msg: &str) -> String {
+    // `unknown variant `x`, expected one of …` / `unknown field `x`, …`: the
+    // quoted name comes from the request.
+    for prefix in ["unknown variant", "unknown field"] {
+        if msg.starts_with(prefix) {
+            let tail = msg.find(", expected").map_or("", |i| &msg[i..]);
+            return format!("{prefix}{tail}");
+        }
+    }
+    if !msg.starts_with("invalid") {
+        return msg.to_string();
+    }
+    let (head, tail) = match msg.find(", expected") {
+        Some(i) => (&msg[..i], &msg[i..]),
+        None => (msg, ""),
+    };
+    let head = match head.find(['"', '`', '\'']) {
+        Some(i) => head[..i].trim_end(),
+        None => head,
+    };
+    format!("{head}{tail}")
+}
+
+#[cfg(test)]
+mod json_tests {
+    use super::redact_serde;
+
+    #[test]
+    fn values_are_not_echoed() {
+        assert_eq!(
+            redact_serde("invalid type: string \"s3cr3t\", expected u32 at line 1 column 9"),
+            "invalid type: string, expected u32 at line 1 column 9"
+        );
+        assert_eq!(
+            redact_serde("invalid value: integer `-1`, expected u8 at line 1 column 3"),
+            "invalid value: integer, expected u8 at line 1 column 3"
+        );
+        assert_eq!(
+            redact_serde("unknown variant `<script>`, expected `a` or `b` at line 1 column 9"),
+            "unknown variant, expected `a` or `b` at line 1 column 9"
+        );
+        assert_eq!(
+            redact_serde("unknown field `pwned`, expected `name` at line 1 column 9"),
+            "unknown field, expected `name` at line 1 column 9"
+        );
+        assert_eq!(
+            redact_serde("missing field `name` at line 1 column 2"),
+            "missing field `name` at line 1 column 2"
+        );
+    }
 }

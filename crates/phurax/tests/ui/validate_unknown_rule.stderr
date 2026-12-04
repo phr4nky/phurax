@@ -1,0 +1,5 @@
+error: unknown validation rule; supported: length(min, max, equal), range(min, max), email, url, pattern = "regex", not_blank, required, nested, custom = "path::to::fn"
+ --> tests/ui/validate_unknown_rule.rs:5:16
+  |
+5 |     #[validate(lenght(min = 1))]
+  |                ^^^^^^

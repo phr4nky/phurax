@@ -11,6 +11,7 @@ pub mod container;
 pub mod error;
 pub mod extension;
 pub mod security;
+pub mod validate;
 
 pub use config::{Config, Profile};
 pub use container::{BoxFuture, Component, ComponentRegistration, Container};

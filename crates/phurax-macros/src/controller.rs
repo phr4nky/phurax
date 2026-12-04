@@ -361,6 +361,7 @@ fn expand_route(r: &Route, type_name: &str) -> syn::Result<(TokenStream, TokenSt
     let mut call_args = Vec::new();
     let mut body_ty: Option<Type> = None;
     let mut query_ty: Option<Type> = None;
+    let mut prepare: Vec<TokenStream> = Vec::new();
     for (i, arg) in m.sig.inputs.iter().enumerate() {
         match arg {
             FnArg::Receiver(rcv) => {
@@ -385,8 +386,41 @@ fn expand_route(r: &Route, type_name: &str) -> syn::Result<(TokenStream, TokenSt
                     let local = format_ident!("__arg{}", i);
                     call_args.push(quote!(#local));
                     match last_ident(&ty).as_deref() {
-                        Some("Json") => body_ty = first_generic(&ty).cloned(),
-                        Some("Query") => query_ty = first_generic(&ty).cloned(),
+                        Some("Json") => {
+                            body_ty = first_generic(&ty).cloned();
+                            // Extract with Phurax's JSON extractor (problem
+                            // responses that never echo the body), validate,
+                            // then hand the handler the type it asked for.
+                            if let Some(inner) = &body_ty {
+                                prepare.push(quote! {
+                                    if let ::std::result::Result::Err(__err) = {
+                                        #[allow(unused_imports)]
+                                        use ::phurax::core::validate::{ViaNothing as _, ViaValidate as _};
+                                        (&&::phurax::core::validate::Probe(&#local.0)).__phurax_validate()
+                                    } {
+                                        return #p::axum::response::IntoResponse::into_response(__err);
+                                    }
+                                    let #local: #ty = ::core::convert::From::from(#local.0);
+                                });
+                                other_args.push((
+                                    local,
+                                    syn::parse_quote!(::phurax::web::JsonBody<#inner>),
+                                ));
+                                continue;
+                            }
+                        }
+                        Some("Query") => {
+                            query_ty = first_generic(&ty).cloned();
+                            prepare.push(quote! {
+                                if let ::std::result::Result::Err(__err) = {
+                                    #[allow(unused_imports)]
+                                    use ::phurax::core::validate::{ViaNothing as _, ViaValidate as _};
+                                    (&&::phurax::core::validate::Probe(&#local.0)).__phurax_validate()
+                                } {
+                                    return #p::axum::response::IntoResponse::into_response(__err);
+                                }
+                            });
+                        }
                         _ => {}
                     }
                     other_args.push((local, ty));
@@ -510,6 +544,7 @@ fn expand_route(r: &Route, type_name: &str) -> syn::Result<(TokenStream, TokenSt
                         match __ACCESS.check(#principal_ref) {
                             ::std::result::Result::Err(__err) => #p::axum::response::IntoResponse::into_response(__err),
                             ::std::result::Result::Ok(()) => {
+                                #(#prepare)*
                                 let __result = #call;
                                 #to_response
                             }
