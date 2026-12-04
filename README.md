@@ -105,6 +105,7 @@ audit trail, problem-details errors, health checks, metrics and an OpenAPI docum
 | `quarkus dev`                   | `cargo phurax dev`                                  |
 | `quarkus ext add`               | `cargo phurax add`                                  |
 | REST Client `@RegisterRestClient` | `#[rest_client("name")]` + `[rest_clients.<name>]` (SSRF-safe) |
+| OIDC Client / `quarkus-oidc-client-filter` | `[rest_clients.<name>.oauth2]` (client credentials, cached tokens) |
 | SmallRye Health / Metrics       | `/q/health/live`, `/q/health/ready`, `/q/metrics`   |
 | SmallRye OpenAPI                | `/q/openapi`, `/q/swagger-ui`                       |
 | Quarkus Scheduler `@Scheduled`  | `#[scheduled]` with `#[every("5m")]` / `#[cron("0 3 * * *")]` |
@@ -466,6 +467,35 @@ left out, because paths often carry personal data and queries carry secrets. Wit
 `otel` feature the request carries the W3C `traceparent` of the current trace, so the callee's
 spans join it. Set `propagate_trace = false` on clients for third parties that should not see
 trace ids.
+
+#### Authenticating outgoing calls: OAuth2 client credentials and mTLS
+
+```toml
+[rest_clients.payments.oauth2]
+token_url = "https://sso.example.com/realms/prod/protocol/openid-connect/token"
+client_id = "orders"
+scope = "payments:write"
+# client_secret from PHURAX_REST_CLIENTS__PAYMENTS__OAUTH2__CLIENT_SECRET
+
+[rest_clients.payments.tls]
+client_cert = "/var/run/secrets/tls/tls.crt"   # PEM; the key may be in the same file
+client_key = "/var/run/secrets/tls/tls.key"
+ca_cert = "/var/run/secrets/tls/ca.crt"        # an internal CA, added to the system roots
+```
+
+- Tokens are fetched on the first call and cached until shortly before `expires_in`
+  (`refresh_margin_secs`, 30 s). Concurrent calls wait for a single token request.
+- **Token scope:** the token goes only to the client's own `base_url` origin. Absolute URLs to
+  `allowed_hosts` don't get it, and redirects to other hosts drop it.
+- **Retry on `401`:** a `401` discards the token and repeats the request once with a new one, for
+  example after a key rotation. A header the caller sets with `.bearer_auth(…)` wins.
+- **Token endpoint checks:** the endpoint follows the client's address and `allow_http` rules
+  and never follows redirects, which would carry the secret elsewhere. Its error description is
+  never passed on, only the OAuth2 error code (`503 … invalid_client`).
+- **Credentials:** `basic` (default, RFC 6749 form-encoded) or `auth_method = "post"`. `oauth2`
+  is per client; `[rest_client]` refuses it. The secret is masked in the Dev UI and in `Debug`.
+- **mTLS:** the client certificate is presented to the API and to the token endpoint
+  (certificate-bound tokens, RFC 8705). `tls` set under `[rest_client]` applies to every client.
 
 ### Audit, attack surface, supply chain
 

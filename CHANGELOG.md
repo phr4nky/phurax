@@ -41,6 +41,14 @@ All notable changes to this project are documented here. The format follows
   and observability flushes spans and metrics last instead of first.
 
 ### Added
+- REST client authentication: `[rest_clients.<name>.oauth2]`.
+  - Client credentials, with tokens cached until shortly before they expire.
+  - A single token request for concurrent calls, and one retry with a new token after `401`.
+  - Tokens go only to the client's own origin.
+  - The secret is never shown in logs, errors or `Debug`.
+- REST client mTLS: `[rest_clients.<name>.tls]`, with a client certificate (also for the token
+  endpoint) and an extra trusted CA. The `http_client_request_duration_seconds` label
+  `error_type` gains `auth` for token failures.
 - WebSockets: browser authentication with short-lived, single-use tickets (`WsTickets::issue`),
   offered as a `phurax.ticket.<ticket>` subprotocol instead of a token in the URL; in memory or,
   for several instances, in Redis (`[http.websockets] ticket_store = "redis"`).
