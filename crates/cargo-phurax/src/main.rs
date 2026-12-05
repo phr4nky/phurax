@@ -1,6 +1,7 @@
 //! `cargo phurax` – the Phurax command line.
 
 mod kube;
+mod skill;
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -64,6 +65,19 @@ enum Cmd {
         /// Machine-readable output.
         #[arg(long)]
         json: bool,
+    },
+    /// Check the project the way a reviewer would: format, lints, tests, and
+    /// the access rule of every endpoint. Run it before calling work done.
+    Verify,
+    /// Install the Phurax skill for coding agents (guide, reference, tested
+    /// recipes) into .claude/skills of this project.
+    Skill {
+        /// Install for all projects of this user (~/.claude/skills).
+        #[arg(long)]
+        global: bool,
+        /// Another skills directory, e.g. `.agents/skills`.
+        #[arg(long, value_name = "DIR")]
+        dir: Option<PathBuf>,
     },
     /// Write the .proto files of the #[grpc] services, for clients in any language.
     Proto {
@@ -271,6 +285,17 @@ fn main() {
         }
         Cmd::Dev { bin } => dev(bin.as_deref()),
         Cmd::Routes { json } => routes(json),
+        Cmd::Verify => verify(),
+        Cmd::Skill { global, dir } => skill::skills_dir(global, dir.as_deref())
+            .and_then(|skills| skill::install(&skills))
+            .map(|target| {
+                println!(
+                    "Installed the Phurax skill in {} ({} files).
+Agents that read skills from                      this directory now know how to build with Phurax; run the command again                      after updating cargo-phurax.",
+                    target.display(),
+                    skill::FILES.len()
+                )
+            }),
         Cmd::Proto { output } => proto(&output),
         Cmd::Sbom { output } => sbom(&output),
         Cmd::Audit => audit(),
@@ -433,6 +458,9 @@ serde_json = "1"
         dir.join("AGENTS.md"),
         include_str!("../templates/AGENTS.md"),
     )?;
+    // Claude Code reads CLAUDE.md; one source for all agents.
+    fs::write(dir.join("CLAUDE.md"), "@AGENTS.md\n")?;
+    skill::install(&dir.join(skill::PROJECT_DIR))?;
     fs::write(
         dir.join(".gitignore"),
         include_str!("../templates/gitignore"),
@@ -441,7 +469,9 @@ serde_json = "1"
         add(dir, ext)?;
     }
     println!(
-        "Created {name}.\n\n  cd {name}\n  cargo phurax dev\n\nThen open http://127.0.0.1:8080/hello/world"
+        "Created {name}.\n\n  cd {name}\n  cargo phurax dev\n\nThen open http://127.0.0.1:8080/hello/world\n\n\
+         Coding agents: AGENTS.md and the Phurax skill (.claude/skills/phurax) are in the project;\n\
+         `cargo phurax verify` checks their work."
     );
     Ok(())
 }
@@ -689,13 +719,113 @@ fn proto(output: &Path) -> Result<()> {
     Ok(())
 }
 
-fn routes(json: bool) -> Result<()> {
+/// What the application exposes, as it reports it itself (JSON).
+fn route_report() -> Result<String> {
     let exe = build(None)?.context("build failed")?;
     let out = Command::new(exe).env("PHURAX_PRINT_ROUTES", "1").output()?;
     if !out.status.success() {
         bail!("the application could not list its routes");
     }
-    let text = String::from_utf8_lossy(&out.stdout);
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// The public entries of a route report: `METHOD path (handler)`.
+fn public_entries(report: &serde_json::Value) -> Vec<String> {
+    let list = |key: &str| report[key].as_array().cloned().unwrap_or_default();
+    let routes = match report {
+        serde_json::Value::Array(a) => a.clone(),
+        _ => list("routes"),
+    };
+    let public = |v: &&serde_json::Value| v["access"]["kind"] == "public";
+    let text = |v: &serde_json::Value, key: &str| v[key].as_str().unwrap_or("?").to_string();
+    let mut out: Vec<String> = routes
+        .iter()
+        .filter(public)
+        .map(|r| {
+            format!(
+                "{} {} ({})",
+                text(r, "method"),
+                text(r, "path"),
+                text(r, "handler")
+            )
+        })
+        .collect();
+    for (key, label, name) in [
+        ("tools", "TOOL", "name"),
+        ("resources", "RESOURCE", "uri"),
+        ("prompts", "PROMPT", "name"),
+    ] {
+        out.extend(
+            list(key)
+                .iter()
+                .filter(public)
+                .map(|t| format!("{label} {} ({})", text(t, name), text(t, "handler"))),
+        );
+    }
+    out
+}
+
+/// One gate for "is this done?": format, lints, tests, access rules.
+fn verify() -> Result<()> {
+    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+    let steps: [(&str, &[&str], &str); 3] = [
+        (
+            "format",
+            &["fmt", "--all", "--", "--check"],
+            "run `cargo fmt --all` (missing rustfmt: `rustup component add rustfmt`)",
+        ),
+        (
+            "lints",
+            &["clippy", "--all-targets", "--", "-D", "warnings"],
+            "fix the warnings above; do not silence them with #[allow] unless the code is right              (missing clippy: `rustup component add clippy`)",
+        ),
+        (
+            "tests",
+            &["test"],
+            "fix the failing tests above (tests of extensions with Dev Services need Docker)",
+        ),
+    ];
+    for (name, args, fix) in steps {
+        println!("==> {name}: cargo {}", args.join(" "));
+        let status = Command::new(&cargo)
+            .args(args)
+            .status()
+            .context("cannot run cargo")?;
+        if !status.success() {
+            bail!("verify failed at `{name}`: {fix}");
+        }
+    }
+    println!("==> access rules");
+    let report: serde_json::Value = serde_json::from_str(&route_report()?)?;
+    let count = |key: &str| report[key].as_array().map_or(0, Vec::len);
+    let endpoints = match &report {
+        serde_json::Value::Array(a) => a.len(),
+        _ => count("routes"),
+    };
+    let public = public_entries(&report);
+    println!(
+        "{endpoints} endpoints, {} tools, {} consumers, {} jobs; every one declares its access rule.",
+        count("tools"),
+        count("consumers"),
+        count("jobs")
+    );
+    if public.is_empty() {
+        println!("Nothing is public.");
+    } else {
+        println!(
+            "{} public (callable without a login). Each must be public on purpose:",
+            public.len()
+        );
+        for entry in &public {
+            println!("  PUBLIC {entry}");
+        }
+    }
+    println!("\nverify passed");
+    Ok(())
+}
+
+fn routes(json: bool) -> Result<()> {
+    let text = route_report()?;
     if json {
         print!("{text}");
         return Ok(());
@@ -930,6 +1060,30 @@ fn audit() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn public_entries_of_a_report() {
+        use super::public_entries;
+        let report = serde_json::json!({
+            "routes": [
+                { "method": "GET", "path": "/a", "handler": "A::a", "access": { "kind": "public" } },
+                { "method": "POST", "path": "/b", "handler": "A::b", "access": { "kind": "roles", "values": ["admin"] } },
+                { "method": "GRPC", "path": "/s.S/M", "handler": "S::m", "access": { "kind": "public" } }
+            ],
+            "tools": [
+                { "name": "wipe", "handler": "T::wipe", "access": { "kind": "permissions" } },
+                { "name": "ping", "handler": "T::ping", "access": { "kind": "public" } }
+            ]
+        });
+        assert_eq!(
+            public_entries(&report),
+            ["GET /a (A::a)", "GRPC /s.S/M (S::m)", "TOOL ping (T::ping)"]
+        );
+        // Older applications print only the routes.
+        let old = serde_json::json!([
+            { "method": "GET", "path": "/a", "handler": "A::a", "access": { "kind": "public" } }
+        ]);
+        assert_eq!(public_entries(&old), ["GET /a (A::a)"]);
+    }
 
     #[test]
     fn proto_file_names() {

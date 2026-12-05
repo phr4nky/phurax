@@ -1,0 +1,95 @@
+---
+name: phurax
+description: Build, extend, test and deploy backend services in Rust with Phurax, the security-first framework (REST, gRPC, messaging, scheduled jobs, Postgres, MCP servers). Use it whenever the project depends on `phurax` (Cargo.toml, phurax.toml), or the user asks for a new service, API, microservice, backend or MCP server in Rust, or wants an endpoint, consumer, job, entity or access rule added to one. Also use it for Phurax compile errors and for "is this endpoint protected?" questions.
+---
+
+# Building services with Phurax
+
+Phurax is a Rust framework where the compiler checks what frameworks usually leave to review:
+every endpoint declares who may call it, tenant data cannot be read unscoped, SQL is never built
+from strings. Work with these checks, not around them: when the build refuses something, the fix
+is in the error message.
+
+## The loop
+
+```bash
+cargo phurax new shop --ext postgres,oidc   # once: project, test, AGENTS.md, this skill
+cargo phurax add nats                       # later: more extensions (cargo phurax list)
+cargo phurax dev                            # run with hot restart; databases start in Docker
+cargo phurax verify                         # the gate: format, lints, tests, access rules
+```
+
+1. **Find the pattern.** Open the recipe that matches the task (table below). Recipes are complete
+   files that are compiled with every Phurax release; copy their shape.
+2. **Write it.** Logic in a `#[service]` struct, endpoints in a `#[controller]` impl of that
+   struct, configuration in a `#[config]` struct. Depend only on `phurax` (plus `serde`,
+   `schemars` and `uuid` when the task needs them).
+3. **Test it** through HTTP with `TestApp` (recipe `api_test.rs`): at least one call that is
+   allowed and one that is refused for every protected endpoint.
+4. **Run `cargo fmt --all`, then `cargo phurax verify`**, and fix what it reports. Do not call the task done before it
+   passes. Read its list of public endpoints: each one must be public on purpose.
+
+## Recipes
+
+| Task | Extension | Recipe |
+|---|---|---|
+| REST endpoints, config, validation, errors, access rules, a policy per resource | `oidc` as soon as an endpoint is protected | `recipes/rest.rs` |
+| Tests through HTTP with a test identity, without Docker | none | `recipes/api_test.rs` |
+| Tables, queries, migrations, data per tenant | `postgres` | `recipes/postgres.rs` |
+| Events between services, scheduled jobs | `nats` or `kafka` | `recipes/events_jobs.rs` |
+| gRPC, unary and streaming | `grpc` | `recipes/grpc.rs` |
+
+Everything else (caching, retries and circuit breakers, REST clients, WebSockets, MCP tools,
+sessions for browsers, API keys, secrets, tracing, Kubernetes manifests) is in
+`references/reference.md`: a dense fact sheet with the exact attribute, config key and call of
+every feature. Search it for the feature name (`grep -n "Caching" …`) before writing code from
+memory; do not read it top to bottom.
+
+## Rules the build enforces
+
+- **Every endpoint, RPC and tool has exactly one access rule.** Choose it from what the feature
+  needs, never to make the build pass:
+
+  | Rule | Who gets in |
+  |---|---|
+  | `#[permissions_allowed("orders:write")]` | callers granted that permission (preferred for business actions) |
+  | `#[roles_allowed("admin")]` | callers with the role |
+  | `#[authenticated]` | any logged-in caller |
+  | `#[permit_all]` | everyone on the network: health-like, login and public catalogue endpoints only |
+
+  A rule on the `impl` block applies to all its methods. If you are unsure which rule fits, ask
+  the user; do not default to `#[permit_all]`. When the answer depends on the resource ("the
+  owner, or a moderator"), use `#[authenticated]` plus a `Policy` (recipe `rest.rs`). The first
+  protected endpoint of a project needs `cargo phurax add oidc`.
+- **Data of a tenant** is read and written through `repo.tenant(&tenant)`, with `tenant: Tenant`
+  as a handler parameter. Unscoped calls on such an entity do not compile.
+- **SQL** goes through `Repository<T>`; filters are `repo.find("col = $1").bind(value)`. Never
+  `format!` a query.
+- **Errors** are `Error::not_found(..)`, `bad_request`, `conflict`, `forbidden`,
+  `unauthorized`, `unavailable`; anything else (`?` on a database or I/O error) becomes a 500
+  whose message is logged and never sent. Do not put internal details into the first group.
+- **Input** is a struct with `#[derive(Deserialize, Validate)]`; `Json<T>` and `Query<T>`
+  parameters are validated before the handler runs.
+
+## Habits that keep a service healthy
+
+- Mark state-changing endpoints that matter for compliance with `#[audited]`.
+- Configuration lives in `phurax.toml`; secrets never do. Production values come from
+  `PHURAX_SECTION__KEY` environment variables or `[secrets]`.
+- Calls to other systems get `#[timeout("2s")]`, and `#[retry]` / `#[circuit_breaker]` where a
+  failure should not spread.
+- Publish events in the same transaction as the data change (the outbox, see the reference),
+  not after it.
+- `cargo phurax routes --json` is the ground truth of what the service exposes: every endpoint,
+  RPC, tool, consumer and job with its access rule. Read it instead of guessing from the code.
+
+## When the build or the start fails
+
+Phurax errors name the attribute, feature or config key to add. Do what they say; the common
+ones, with the right and the wrong fix, are in `references/errors.md`.
+
+## Shipping
+
+`cargo phurax kube --image <image> --host <name>` writes hardened Kubernetes manifests;
+`cargo phurax sbom` and `cargo phurax audit` cover the supply chain; `cargo phurax proto` writes
+`.proto` files for gRPC clients. Options are in the reference.

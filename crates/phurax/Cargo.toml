@@ -198,3 +198,11 @@ required-features = ["websockets", "security", "testing"]
 [[test]]
 name = "ws_tickets"
 required-features = ["websockets", "security", "testing"]
+
+[[test]]
+name = "skill_recipes"
+required-features = ["security", "testing"]
+
+[[test]]
+name = "skill_recipes_compile"
+required-features = ["postgres", "nats", "grpc", "security"]

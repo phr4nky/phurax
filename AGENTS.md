@@ -34,7 +34,7 @@ Tests in `examples/users` start Postgres and Redis containers; they skip themsel
 - `crates/phurax-web` – controller registry (`inventory`), `RouteInfo`, responses, server, Security Dev UI, gRPC runtime (`grpc.rs`; `#[grpc]`/`#[grpc_message]` in `phurax-macros/src/grpc.rs`)
 - `crates/phurax` – facade, lifecycle (`Phurax`, `PhuraxBuilder`, `App`), `testing`
 - `crates/phurax-{security,sqlx,redis,openapi,observability,devservices,messaging}` – extensions (`messaging`: NATS/Kafka consumers, `#[consumer]` in `phurax-macros/src/consumer.rs`)
-- `crates/cargo-phurax` – CLI (`new`, `add`, `list`, `dev`, `routes`, `proto`, `sbom`, `audit`, `kube`); templates in `templates/`
+- `crates/cargo-phurax` – CLI (`new`, `add`, `list`, `dev`, `verify`, `skill`, `routes`, `proto`, `sbom`, `audit`, `kube`); templates in `templates/`; the skill for coding agents in `skill/` (recipes compiled by `crates/phurax/tests/skill_recipes*.rs`; `references/reference.md` is a copy of `llms.txt`, kept equal by a test)
 - `examples/` – `hello` (minimal), `users` (Postgres, Redis, OIDC, OpenAPI)
 - `crates/phurax-ai` – MCP server (`mcp.rs`), prompt-injection guards (`guard.rs`); `#[tools]`/`#[tool]` in `phurax-macros/src/tools.rs`
 
@@ -56,6 +56,9 @@ Tests in `examples/users` start Postgres and Redis containers; they skip themsel
 6. Use `phurax.toml`, `PHURAX_*` and the `phurax` name consistently.
 7. Changes to macro diagnostics need updated `.stderr` files in `crates/phurax/tests/ui`.
 8. Record user-visible changes in `CHANGELOG.md` under *Unreleased*.
+9. Keep agents current: a new user-facing feature gets an `llms.txt` entry (copy the file to
+   `crates/cargo-phurax/skill/references/reference.md`), and a recipe in the skill when it is a
+   common task. New diagnostics get a row in `skill/references/errors.md`.
 
 ## Branches
 

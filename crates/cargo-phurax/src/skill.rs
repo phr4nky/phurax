@@ -1,0 +1,199 @@
+//! The Phurax skill for coding agents: a guide, a reference, and recipes
+//! that are compiled and tested with the framework
+//! (`crates/phurax/tests/skill_recipes*.rs`). Embedded here, so the skill an
+//! agent reads always matches the installed `cargo phurax`.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, bail};
+
+/// Directory name of the skill.
+pub const NAME: &str = "phurax";
+
+/// Where Claude Code looks for the skills of a project.
+pub const PROJECT_DIR: &str = ".claude/skills";
+
+/// The files of the skill: path inside the skill directory → content.
+pub const FILES: &[(&str, &str)] = &[
+    ("SKILL.md", include_str!("../skill/SKILL.md")),
+    (
+        "references/reference.md",
+        include_str!("../skill/references/reference.md"),
+    ),
+    (
+        "references/errors.md",
+        include_str!("../skill/references/errors.md"),
+    ),
+    ("recipes/rest.rs", include_str!("../skill/recipes/rest.rs")),
+    (
+        "recipes/api_test.rs",
+        include_str!("../skill/recipes/api_test.rs"),
+    ),
+    (
+        "recipes/postgres.rs",
+        include_str!("../skill/recipes/postgres.rs"),
+    ),
+    (
+        "recipes/events_jobs.rs",
+        include_str!("../skill/recipes/events_jobs.rs"),
+    ),
+    ("recipes/grpc.rs", include_str!("../skill/recipes/grpc.rs")),
+];
+
+/// The directory that holds skills: `--dir`, the user's home with
+/// `--global`, else the project.
+pub fn skills_dir(global: bool, dir: Option<&Path>) -> Result<PathBuf> {
+    match (dir, global) {
+        (Some(_), true) => bail!("use either --global or --dir, not both"),
+        (Some(dir), false) => Ok(dir.to_path_buf()),
+        (None, true) => {
+            let home = std::env::var_os("HOME")
+                .or_else(|| std::env::var_os("USERPROFILE"))
+                .context("cannot find the home directory: pass --dir <skills directory>")?;
+            Ok(PathBuf::from(home).join(PROJECT_DIR))
+        }
+        (None, false) => Ok(PathBuf::from(PROJECT_DIR)),
+    }
+}
+
+/// Writes the skill to `<skills>/phurax` and returns that directory. An
+/// earlier version of the skill is replaced; anything else is left alone.
+pub fn install(skills: &Path) -> Result<PathBuf> {
+    let target = skills.join(NAME);
+    let existing = target.join("SKILL.md");
+    if existing.exists() {
+        let text = fs::read_to_string(&existing)
+            .with_context(|| format!("cannot read {}", existing.display()))?;
+        if !text.lines().any(|l| l.trim() == format!("name: {NAME}")) {
+            bail!(
+                "{} holds another skill: remove it or install with --dir <other directory>",
+                target.display()
+            );
+        }
+    }
+    for (path, content) in FILES {
+        let file = target.join(path);
+        if let Some(parent) = file.parent() {
+            fs::create_dir_all(parent)
+                .with_context(|| format!("cannot create {}", parent.display()))?;
+        }
+        fs::write(&file, content).with_context(|| format!("cannot write {}", file.display()))?;
+    }
+    Ok(target)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn file(path: &str) -> &'static str {
+        FILES
+            .iter()
+            .find(|(p, _)| *p == path)
+            .map(|(_, c)| *c)
+            .unwrap_or_else(|| panic!("{path} is not part of the skill"))
+    }
+
+    /// Agents find a skill by its front matter.
+    #[test]
+    fn the_skill_has_valid_front_matter() {
+        let skill = file("SKILL.md");
+        let rest = skill.strip_prefix("---\n").expect("front matter");
+        let (front, body) = rest.split_once("\n---\n").expect("end of front matter");
+        let value = |key: &str| {
+            front
+                .lines()
+                .find_map(|l| l.strip_prefix(&format!("{key}: ")))
+                .unwrap_or_else(|| panic!("no `{key}`"))
+        };
+        assert_eq!(value("name"), NAME);
+        let description = value("description");
+        assert!(
+            (100..=1024).contains(&description.len()),
+            "{}",
+            description.len()
+        );
+        // Short enough to be read in full every time it is used.
+        assert!(body.lines().count() < 200, "{}", body.lines().count());
+    }
+
+    /// Every file the guide points to is shipped, and every shipped file is
+    /// pointed to.
+    #[test]
+    fn the_guide_and_the_files_agree() {
+        let skill = file("SKILL.md");
+        for (path, _) in FILES.iter().filter(|(p, _)| *p != "SKILL.md") {
+            assert!(skill.contains(path), "SKILL.md never mentions {path}");
+        }
+        for word in skill.split(|c: char| c.is_whitespace() || c == '`' || c == '|') {
+            if word.starts_with("recipes/") || word.starts_with("references/") {
+                let path = word.trim_end_matches(|c: char| !c.is_alphanumeric());
+                file(path);
+            }
+        }
+    }
+
+    /// The reference of the skill is llms.txt.
+    #[test]
+    fn the_reference_is_llms_txt() {
+        let llms = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../llms.txt");
+        let llms = fs::read_to_string(llms).unwrap();
+        assert!(
+            llms == file("references/reference.md"),
+            "llms.txt changed: copy it to crates/cargo-phurax/skill/references/reference.md"
+        );
+    }
+
+    /// The guide names only commands and extensions that exist.
+    #[test]
+    fn the_guide_names_real_commands() {
+        let skill = file("SKILL.md");
+        for command in [
+            "new", "add", "list", "dev", "verify", "routes", "kube", "sbom", "audit", "proto",
+        ] {
+            assert!(
+                skill.contains(&format!("cargo phurax {command}")),
+                "{command}"
+            );
+        }
+    }
+
+    #[test]
+    fn installs_updates_and_keeps_other_skills() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = install(dir.path()).unwrap();
+        assert_eq!(target, dir.path().join("phurax"));
+        for (path, content) in FILES {
+            assert_eq!(fs::read_to_string(target.join(path)).unwrap(), *content);
+        }
+        // An update replaces the files.
+        fs::write(target.join("recipes/rest.rs"), "old").unwrap();
+        install(dir.path()).unwrap();
+        assert_ne!(
+            fs::read_to_string(target.join("recipes/rest.rs")).unwrap(),
+            "old"
+        );
+        // A different skill of the same name is not overwritten.
+        fs::write(target.join("SKILL.md"), "---\nname: other\n---\n").unwrap();
+        let err = install(dir.path()).unwrap_err().to_string();
+        assert!(err.contains("another skill"), "{err}");
+        assert_eq!(
+            fs::read_to_string(target.join("SKILL.md")).unwrap(),
+            "---\nname: other\n---\n"
+        );
+    }
+
+    #[test]
+    fn where_skills_go() {
+        assert_eq!(
+            skills_dir(false, None).unwrap(),
+            PathBuf::from(".claude/skills")
+        );
+        assert_eq!(
+            skills_dir(false, Some(Path::new(".agents/skills"))).unwrap(),
+            PathBuf::from(".agents/skills")
+        );
+        assert!(skills_dir(true, Some(Path::new("x"))).is_err());
+    }
+}
