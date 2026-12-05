@@ -87,7 +87,8 @@ async fn messages_follow_the_transaction() {
             .set("app.name", "phurax-outbox-it")
             .set("messaging.broker", broker)
             .set("outbox.poll_interval_ms", 100i64)
-            .set("outbox.max_attempts", 2i64),
+            .set("outbox.max_attempts", 2i64)
+            .set("outbox.ready_max_age_secs", 3600i64),
     )
     .await;
     let db = app.container().get::<Db>().await.unwrap();
@@ -157,6 +158,18 @@ async fn messages_follow_the_transaction() {
             .await
             .unwrap();
     assert!(error.is_some_and(|e| e.contains("topic")));
+
+    // The backlog: the given-up row counts as failed, not pending.
+    let backlog = outbox.backlog().await.unwrap();
+    assert_eq!((backlog.pending, backlog.failed), (0, 1), "{backlog:?}");
+    // The readiness check is registered (a limit is set) and passes.
+    let check = app
+        .container()
+        .health_checks()
+        .into_iter()
+        .find(|c| c.name() == "outbox")
+        .expect("outbox readiness check");
+    assert_eq!(check.check().await, Ok(()));
 
     // What the Dev UI shows: the given-up row with its error, no payload.
     let entries = outbox.entries(100).await.unwrap();

@@ -117,6 +117,26 @@ async fn publish_consume_and_dead_letter() {
         .await
         .unwrap();
     assert_eq!(health["status"], "UP", "{health}");
+
+    // Producer and consumer metrics, with the failure kinds.
+    let metrics = reqwest::get(app.url("/q/metrics"))
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    for expected in [
+        "messaging_client_sent_messages_total{",
+        "messaging_client_operation_duration_seconds_count{",
+        "messaging_process_duration_seconds_count{",
+        "messaging_client_consumed_messages_total{",
+        "destination=\"it.orders\"",
+        "error_type=\"handler\"",
+        "error_type=\"decode\"",
+        "messaging_dead_letters_total{",
+    ] {
+        assert!(metrics.contains(expected), "{expected} missing:\n{metrics}");
+    }
 }
 
 #[phurax::test]

@@ -2286,6 +2286,7 @@ dependencies = [
  "async-trait",
  "futures-util",
  "inventory",
+ "metrics",
  "opentelemetry",
  "opentelemetry_sdk",
  "phurax-core",

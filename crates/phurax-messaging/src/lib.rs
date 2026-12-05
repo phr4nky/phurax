@@ -46,6 +46,7 @@
 
 use std::future::Future;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use tracing::Instrument;
 
@@ -432,7 +433,8 @@ impl Messaging {
                 parent.iter().map(|(k, v)| (k.as_str(), v.as_str())),
             );
         }
-        async {
+        let started = Instant::now();
+        let result = async {
             let mut headers = match parent {
                 // Without `otel` the recorded context is passed on as is.
                 Some(p) if !cfg!(feature = "otel") => {
@@ -445,7 +447,18 @@ impl Messaging {
             self.broker.publish(topic, key, &headers, payload).await
         }
         .instrument(span)
-        .await
+        .await;
+        record_publish(
+            self.kind,
+            topic,
+            started,
+            if result.is_ok() {
+                "none"
+            } else {
+                "publish_failed"
+            },
+        );
+        result
     }
 
     /// `"nats"` or `"kafka"`.
@@ -474,6 +487,41 @@ impl Component for Messaging {
                 })
         })
     }
+}
+
+/// Topics seen as metric labels; beyond this many, further topics are
+/// recorded as `other` (topics built from data must not grow the metric
+/// set without bound).
+const MAX_TOPIC_LABELS: usize = 200;
+
+fn destination_label(topic: &str) -> String {
+    static SEEN: std::sync::Mutex<Option<std::collections::HashSet<String>>> =
+        std::sync::Mutex::new(None);
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    let seen = seen.get_or_insert_with(Default::default);
+    if seen.contains(topic) {
+        return topic.to_string();
+    }
+    if seen.len() < MAX_TOPIC_LABELS {
+        seen.insert(topic.to_string());
+        return topic.to_string();
+    }
+    "other".to_string()
+}
+
+/// Records one publish: `messaging_client_operation_duration_seconds` and
+/// `messaging_client_sent_messages_total` (OpenTelemetry:
+/// `messaging.client.operation.duration`, `messaging.client.sent.messages`).
+fn record_publish(system: &'static str, topic: &str, started: Instant, error_type: &'static str) {
+    let labels = [
+        ("system", system.to_string()),
+        ("operation", "send".to_string()),
+        ("destination", destination_label(topic)),
+        ("error_type", error_type.to_string()),
+    ];
+    metrics::histogram!("messaging_client_operation_duration_seconds", &labels)
+        .record(started.elapsed().as_secs_f64());
+    metrics::counter!("messaging_client_sent_messages_total", &labels).increment(1);
 }
 
 /// Runs one consumer's handler for a message: size limit, decoding, dead
@@ -525,20 +573,38 @@ impl Dispatch {
         payload: Vec<u8>,
         id: MessageId,
     ) {
+        let started = Instant::now();
         let failure = if payload.len() > self.max_payload {
-            Some(format!(
-                "payload of {} bytes exceeds messaging.max_payload_bytes ({})",
-                payload.len(),
-                self.max_payload
+            Some((
+                "too_large",
+                format!(
+                    "payload of {} bytes exceeds messaging.max_payload_bytes ({})",
+                    payload.len(),
+                    self.max_payload
+                ),
             ))
         } else {
             match self.handler.call(payload.clone(), id).await {
                 Ok(()) => None,
-                Err(HandleError::Decode(e)) => Some(e),
-                Err(HandleError::Handler(e)) => Some(e.to_string()),
+                Err(HandleError::Decode(e)) => Some(("decode", e)),
+                Err(HandleError::Handler(e)) => Some(("handler", e.to_string())),
             }
         };
-        let Some(reason) = failure else {
+        let destination = destination_label(&self.topic);
+        let labels = [
+            ("system", self.messaging.kind.to_string()),
+            ("operation", "process".to_string()),
+            ("destination", destination.clone()),
+            ("handler", self.handler_name.to_string()),
+            (
+                "error_type",
+                failure.as_ref().map_or("none", |(t, _)| *t).to_string(),
+            ),
+        ];
+        metrics::histogram!("messaging_process_duration_seconds", &labels)
+            .record(started.elapsed().as_secs_f64());
+        metrics::counter!("messaging_client_consumed_messages_total", &labels).increment(1);
+        let Some((_, reason)) = failure else {
             tracing::debug!(topic = %self.topic, handler = self.handler_name, "message handled");
             return;
         };
@@ -558,12 +624,19 @@ impl Dispatch {
             } else {
                 payload
             };
-            if let Err(e) = self
+            let sent = self
                 .messaging
                 .broker
                 .publish(&dlq, key.as_deref(), &headers, body)
-                .await
-            {
+                .await;
+            metrics::counter!(
+                "messaging_dead_letters_total",
+                "system" => self.messaging.kind,
+                "destination" => destination,
+                "error_type" => if sent.is_ok() { "none" } else { "publish_failed" },
+            )
+            .increment(1);
+            if let Err(e) = sent {
                 tracing::error!(topic = %dlq, error = %e, "dead-letter publish failed");
             }
         }

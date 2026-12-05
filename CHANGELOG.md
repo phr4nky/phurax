@@ -146,6 +146,16 @@ All notable changes to this project are documented here. The format follows
   in Prometheus) with `http.request.method`, `http.route`, `http.response.status_code`,
   `server.address`, `error.type` and the conventions' buckets; `/q/metrics` is unchanged;
   `[otel] metric_names = "prometheus"` keeps the old names.
+- Messaging metrics: `messaging_client_operation_duration_seconds`,
+  `messaging_client_sent_messages_total`, `messaging_process_duration_seconds`,
+  `messaging_client_consumed_messages_total` (OpenTelemetry: `messaging.client.operation.duration`,
+  `messaging.client.sent.messages`, `messaging.process.duration`,
+  `messaging.client.consumed.messages`) and `messaging_dead_letters_total`.
+  - Labels cover system, topic (at most 200 topics, then `other`), handler and error type.
+- Outbox backlog:
+  - The gauges `outbox_pending_messages`, `outbox_failed_messages` and
+    `outbox_oldest_pending_age_seconds`, plus `Outbox::backlog()`.
+  - An optional readiness check (`[outbox] ready_max_pending`, `ready_max_age_secs`).
 - OpenTelemetry metrics (feature `otel`): every `metrics` metric (framework and application) is
   exported via OTLP next to Prometheus (`[otel] metrics`, `metrics_interval_secs`), flushed on
   shutdown; `phurax::metrics` re-export for application metrics; Prometheus histogram upkeep.

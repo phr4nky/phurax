@@ -33,7 +33,18 @@
 //! batch_size = 100
 //! max_backoff_secs = 300
 //! max_attempts = 50
+//! ready_max_pending = 10000      # readiness DOWN above this backlog (off by default)
+//! ready_max_age_secs = 300       # … or when the oldest message waits longer
 //! ```
+//!
+//! Every 10 seconds the relay records the backlog as gauges:
+//! `outbox_pending_messages`, `outbox_failed_messages` and
+//! `outbox_oldest_pending_age_seconds`. With `ready_max_pending` or
+//! `ready_max_age_secs`, the readiness check `outbox` reports DOWN while the
+//! backlog is over the limit: the platform stops sending traffic that would
+//! only grow it. All instances share one outbox, so all of them turn
+//! unready together: set the limits well above normal peaks and alert on
+//! the gauges first.
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -87,6 +98,8 @@ struct OutboxConfig {
     batch_size: i64,
     max_backoff_secs: u64,
     max_attempts: i32,
+    ready_max_pending: Option<i64>,
+    ready_max_age_secs: Option<u64>,
 }
 
 impl Default for OutboxConfig {
@@ -96,6 +109,86 @@ impl Default for OutboxConfig {
             batch_size: 100,
             max_backoff_secs: 300,
             max_attempts: 50,
+            ready_max_pending: None,
+            ready_max_age_secs: None,
+        }
+    }
+}
+
+const BACKLOG: &str = "SELECT
+    count(*) FILTER (WHERE attempts < $1) AS pending,
+    count(*) FILTER (WHERE attempts >= $1) AS failed,
+    COALESCE(EXTRACT(EPOCH FROM now() - min(created_at) FILTER (WHERE attempts < $1)), 0)::float8 AS oldest
+FROM phurax_outbox";
+
+/// The outbox backlog at one moment.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
+pub struct Backlog {
+    /// Messages still to be sent (including those waiting for a retry).
+    pub pending: i64,
+    /// Messages given up after `max_attempts`.
+    pub failed: i64,
+    /// How long the oldest pending message has been waiting, in seconds.
+    pub oldest_pending_age_secs: f64,
+}
+
+async fn backlog(pool: &PgPool, max_attempts: i32) -> Result<Backlog> {
+    let row = sqlx::query(BACKLOG)
+        .bind(max_attempts)
+        .fetch_one(pool)
+        .await
+        .map_err(Error::internal)?;
+    let b = Backlog {
+        pending: row.get("pending"),
+        failed: row.get("failed"),
+        oldest_pending_age_secs: row.get("oldest"),
+    };
+    metrics::gauge!("outbox_pending_messages").set(b.pending as f64);
+    metrics::gauge!("outbox_failed_messages").set(b.failed as f64);
+    metrics::gauge!("outbox_oldest_pending_age_seconds").set(b.oldest_pending_age_secs);
+    Ok(b)
+}
+
+/// Why the backlog is over a readiness limit, or `None`.
+fn over_limit(b: &Backlog, max_pending: Option<i64>, max_age_secs: Option<u64>) -> Option<String> {
+    if let Some(max) = max_pending
+        && b.pending > max
+    {
+        return Some(format!(
+            "{} messages waiting in the outbox (ready_max_pending = {max})",
+            b.pending
+        ));
+    }
+    if let Some(max) = max_age_secs
+        && b.oldest_pending_age_secs > max as f64
+    {
+        return Some(format!(
+            "the oldest outbox message waits for {:.0} s (ready_max_age_secs = {max})",
+            b.oldest_pending_age_secs
+        ));
+    }
+    None
+}
+
+/// Readiness from the last backlog the relay measured.
+struct BacklogHealth {
+    last: Arc<Mutex<Option<Backlog>>>,
+    max_pending: Option<i64>,
+    max_age_secs: Option<u64>,
+}
+
+#[async_trait]
+impl phurax_core::HealthCheck for BacklogHealth {
+    fn name(&self) -> &str {
+        "outbox"
+    }
+
+    async fn check(&self) -> std::result::Result<(), String> {
+        let last = *self.last.lock().unwrap_or_else(|e| e.into_inner());
+        match last {
+            Some(b) => over_limit(&b, self.max_pending, self.max_age_secs).map_or(Ok(()), Err),
+            // Not measured yet: the database check reports database trouble.
+            None => Ok(()),
         }
     }
 }
@@ -253,6 +346,11 @@ impl Outbox {
             .collect())
     }
 
+    /// The current backlog (also updates the outbox gauges).
+    pub async fn backlog(&self) -> Result<Backlog> {
+        backlog(&self.pool, self.max_attempts).await
+    }
+
     /// Messages not sent yet (including those waiting for a retry and
     /// those that failed for good).
     pub async fn pending(&self) -> Result<i64> {
@@ -342,6 +440,9 @@ async fn relay_once(pool: &PgPool, messaging: &Messaging, cfg: &OutboxConfig) ->
     Ok(sent.len())
 }
 
+/// How often the relay measures the backlog.
+const BACKLOG_INTERVAL: Duration = Duration::from_secs(10);
+
 /// Creates the table and runs the relay when the database and a broker are
 /// configured.
 #[derive(Default)]
@@ -383,10 +484,26 @@ impl Extension for OutboxExtension {
             }
         }
         let messaging = container.get::<Messaging>().await?;
+        let last = Arc::new(Mutex::new(None));
+        if cfg.ready_max_pending.is_some() || cfg.ready_max_age_secs.is_some() {
+            container.add_health_check(Arc::new(BacklogHealth {
+                last: last.clone(),
+                max_pending: cfg.ready_max_pending,
+                max_age_secs: cfg.ready_max_age_secs,
+            }));
+        }
         let (tx, mut rx) = watch::channel(false);
         let task = tokio::spawn(async move {
             let idle = Duration::from_millis(cfg.poll_interval_ms);
+            let mut measured: Option<std::time::Instant> = None;
             loop {
+                if measured.is_none_or(|t| t.elapsed() >= BACKLOG_INTERVAL) {
+                    measured = Some(std::time::Instant::now());
+                    match backlog(&pool, cfg.max_attempts).await {
+                        Ok(b) => *last.lock().unwrap_or_else(|e| e.into_inner()) = Some(b),
+                        Err(e) => tracing::warn!(error = %e, "outbox backlog"),
+                    }
+                }
                 let pause = match relay_once(&pool, &messaging, &cfg).await {
                     // A full batch: more may be waiting.
                     Ok(n) if n as i64 == cfg.batch_size => Duration::ZERO,
@@ -413,5 +530,27 @@ impl Extension for OutboxExtension {
             // Let a pass in progress finish (it commits or rolls back).
             let _ = tokio::time::timeout(Duration::from_secs(10), task).await;
         }
+    }
+}
+
+#[cfg(test)]
+mod backlog_tests {
+    use super::*;
+
+    #[test]
+    fn readiness_limits() {
+        let b = Backlog {
+            pending: 50,
+            failed: 3,
+            oldest_pending_age_secs: 120.0,
+        };
+        assert_eq!(over_limit(&b, None, None), None);
+        assert_eq!(over_limit(&b, Some(50), Some(120)), None);
+        assert!(
+            over_limit(&b, Some(49), None)
+                .unwrap()
+                .contains("50 messages")
+        );
+        assert!(over_limit(&b, None, Some(60)).unwrap().contains("120 s"));
     }
 }
