@@ -31,6 +31,8 @@ struct Cli {
 }
 
 #[derive(Subcommand)]
+// Parsed once per run: the size of the largest variant does not matter.
+#[allow(clippy::large_enum_variant)]
 enum Cmd {
     /// Create a new Phurax application.
     New {
@@ -100,6 +102,9 @@ enum Cmd {
         /// One environment variable from a Secret key: NAME=secret/key (repeatable).
         #[arg(long, value_name = "NAME=SECRET/KEY")]
         secret_env: Vec<String>,
+        /// A Secret mounted as files and reloaded when it changes (`[secrets] dir`).
+        #[arg(long, value_name = "SECRET")]
+        secret_files: Option<String>,
         /// Public host name: adds an Ingress with TLS.
         #[arg(long)]
         host: Option<String>,
@@ -152,6 +157,12 @@ const EXTENSIONS: &[Extension] = &[
         features: &["rest-client"],
         deps: &[],
         about: "REST client with SSRF protection: RestClient, #[rest_client(\"name\")] with [rest_clients.<name>]",
+    },
+    Extension {
+        name: "vault",
+        features: &["vault"],
+        deps: &[],
+        about: "Secrets from HashiCorp Vault (KV v2) under [secrets.vault], reloaded while running",
     },
     Extension {
         name: "websockets",
@@ -261,6 +272,7 @@ fn main() {
             replicas,
             env_from_secret,
             secret_env,
+            secret_files,
             host,
             tls_secret,
             ingress_class,
@@ -276,6 +288,7 @@ fn main() {
                 replicas,
                 env_from_secret,
                 secret_env,
+                secret_files,
                 host,
                 tls_secret,
                 ingress_class,

@@ -8,8 +8,9 @@
 //!
 //! Optional: an Ingress with TLS only (`--host`), a HorizontalPodAutoscaler
 //! (`--max-replicas`) and single environment variables from Secrets
-//! (`--secret-env NAME=secret/key`). Secret values never appear in the
-//! manifests, only references.
+//! (`--secret-env NAME=secret/key`) or a Secret mounted as files that the
+//! application reloads (`--secret-files`). Secret values never appear in
+//! the manifests, only references.
 
 use std::fmt::Write as _;
 use std::fs;
@@ -49,6 +50,9 @@ pub struct KubeOptions {
     pub cpu_target: u32,
     /// `NAME=secret/key`: environment variable from one key of a Secret.
     pub secret_env: Vec<String>,
+    /// A Secret mounted as files and read as `[secrets] dir`: its values are
+    /// reloaded when Kubernetes updates them.
+    pub secret_files: Option<String>,
 }
 
 impl Default for KubeOptions {
@@ -68,6 +72,7 @@ impl Default for KubeOptions {
             max_replicas: None,
             cpu_target: 70,
             secret_env: Vec::new(),
+            secret_files: None,
         }
     }
 }
@@ -127,6 +132,9 @@ fn env_name(name: &str) -> Result<()> {
     }
     Ok(())
 }
+
+/// Where `--secret-files` mounts the Secret.
+const SECRET_FILES_DIR: &str = "/run/secrets/phurax";
 
 /// `NAME=secret/key` → (name, secret, key).
 fn secret_env(spec: &str) -> Result<(String, String, String)> {
@@ -242,6 +250,7 @@ pub fn render(name: &str, version: &str, port: u16, o: &KubeOptions) -> Result<S
         .iter()
         .map(|s| secret_env(s))
         .collect::<Result<Vec<_>>>()?;
+    let secret_files = o.secret_files.as_deref().map(k8s_name).transpose()?;
     let image = o
         .image
         .clone()
@@ -334,6 +343,14 @@ spec:{replicas}
         version = q(version),
         image = q(&image),
     );
+    if secret_files.is_some() {
+        // `[secrets] dir`: every key of the Secret is one file, read again
+        // while running, so a rotated value needs no restart.
+        let _ = writeln!(
+            y,
+            "            - name: PHURAX_SECRETS__DIR\n              value: {SECRET_FILES_DIR}"
+        );
+    }
     for (name, secret, key) in &secret_envs {
         let _ = write!(
             y,
@@ -382,11 +399,11 @@ spec:{replicas}
           volumeMounts:
             - name: tmp
               mountPath: /tmp
-      volumes:
+{secret_mount}      volumes:
         - name: tmp
           emptyDir:
             sizeLimit: 64Mi
----
+{secret_volume}---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -407,6 +424,20 @@ spec:
             Some(ns) => format!(
                 "      from:\n        - namespaceSelector:\n            matchLabels:\n              kubernetes.io/metadata.name: {}\n",
                 k8s_name(ns)?
+            ),
+            None => String::new(),
+        },
+        secret_mount = if secret_files.is_some() {
+            format!(
+                "            - name: secrets\n              mountPath: {SECRET_FILES_DIR}\n              readOnly: true\n"
+            )
+        } else {
+            String::new()
+        },
+        secret_volume = match &secret_files {
+            // Readable by the pod's user and group only.
+            Some(secret) => format!(
+                "        - name: secrets\n          secret:\n            secretName: {secret}\n            defaultMode: 0440\n"
             ),
             None => String::new(),
         },
@@ -565,6 +596,39 @@ mod tests {
         )
         .unwrap();
         assert!(!single.contains("PodDisruptionBudget"));
+    }
+
+    #[test]
+    fn secret_files_are_mounted_read_only() {
+        let y = render(
+            "shop",
+            "1.0.0",
+            8080,
+            &KubeOptions {
+                secret_files: Some("shop-secrets".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        for needle in [
+            "- name: PHURAX_SECRETS__DIR\n              value: /run/secrets/phurax\n",
+            "            - name: secrets\n              mountPath: /run/secrets/phurax\n              readOnly: true\n      volumes:",
+            "        - name: secrets\n          secret:\n            secretName: shop-secrets\n            defaultMode: 0440\n---",
+        ] {
+            assert!(y.contains(needle), "missing `{needle}`:\n{y}");
+        }
+        let plain = render("shop", "1.0.0", 8080, &KubeOptions::default()).unwrap();
+        assert!(!plain.contains("PHURAX_SECRETS__DIR") && !plain.contains("name: secrets"));
+        let bad = render(
+            "shop",
+            "1.0.0",
+            8080,
+            &KubeOptions {
+                secret_files: Some("not a name".into()),
+                ..Default::default()
+            },
+        );
+        assert!(bad.is_err());
     }
 
     #[test]
