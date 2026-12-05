@@ -1,0 +1,651 @@
+//! API keys for machine clients (feature `security`; issuing and revoking
+//! at runtime needs `postgres`).
+//!
+//! A client sends `X-API-Key: phx_<id>_<secret>`. The request then runs as
+//! the key's principal: its subject, roles, permissions and tenant, so the
+//! endpoints' access rules (`#[permissions_allowed("orders:read")]` …) apply
+//! as for tokens.
+//!
+//! ```toml
+//! [auth.api_keys]
+//! enabled = true
+//! cache_secs = 30                 # how long a verified key is trusted without a lookup
+//!
+//! # Keys without a database: `cargo phurax api-key billing` prints the key
+//! # (give it to the client) and this entry (it holds only a hash).
+//! [auth.api_keys.keys.billing]
+//! id = "3f9c0a7d5e2b4c18"
+//! hash = "sha256:…"
+//! permissions = ["invoices:write"]
+//! ```
+//!
+//! With `postgres`, [`ApiKeys::issue`] creates keys at runtime (table
+//! `phurax_api_keys`), [`ApiKeys::revoke`] withdraws them and
+//! [`ApiKeys::list`] shows them without secrets.
+//!
+//! - Only a SHA-256 hash of the secret is stored; the key is shown once.
+//!   Secrets carry 256 random bits, so a fast hash is enough: there is
+//!   nothing to guess.
+//! - Hashes are compared in constant time; unknown, expired and revoked keys
+//!   all get the same `401`, and failures are audited (`phurax::audit`)
+//!   with the key id, never the secret.
+//! - **Rotation without downtime:** a client may hold several valid keys.
+//!   Issue a new one, deploy it, revoke the old one.
+//! - A revoked key stops working on every instance within `cache_secs`.
+//! - Keys are not accepted in URLs, only in the header.
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use async_trait::async_trait;
+use axum::Router;
+use axum::extract::Request;
+use axum::http::{HeaderValue, StatusCode, header};
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Response};
+use phurax_core::error::Problem;
+use phurax_core::{BoxFuture, Component, Container, Error, Extension, Principal, Result};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+/// Prefix of every key.
+pub const KEY_PREFIX: &str = "phx_";
+
+/// `[auth.api_keys]`.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct ApiKeyConfig {
+    enabled: bool,
+    header: String,
+    cache_secs: u64,
+    keys: BTreeMap<String, ConfigKey>,
+}
+
+impl Default for ApiKeyConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            header: "x-api-key".into(),
+            cache_secs: 30,
+            keys: BTreeMap::new(),
+        }
+    }
+}
+
+/// A key declared in the configuration (`[auth.api_keys.keys.<name>]`).
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConfigKey {
+    id: String,
+    hash: String,
+    #[serde(default)]
+    subject: Option<String>,
+    #[serde(default)]
+    roles: Vec<String>,
+    #[serde(default)]
+    permissions: Vec<String>,
+    #[serde(default)]
+    tenant: Option<String>,
+    /// Unix seconds.
+    #[serde(default)]
+    expires_at: Option<i64>,
+}
+
+/// A key as stored (the secret only as a hash).
+#[derive(Clone, Debug)]
+struct StoredKey {
+    id: String,
+    name: String,
+    hash: String,
+    subject: String,
+    roles: Vec<String>,
+    permissions: Vec<String>,
+    tenant: Option<String>,
+    expires_at: Option<i64>,
+    revoked: bool,
+}
+
+/// What to issue with [`ApiKeys::issue`].
+#[derive(Clone, Debug, Default)]
+pub struct NewApiKey {
+    /// A label, e.g. the client's name (`billing-service`).
+    pub name: String,
+    /// The principal's subject; default `api-key:<name>`.
+    pub subject: Option<String>,
+    /// Roles of the principal.
+    pub roles: Vec<String>,
+    /// Permissions of the principal (`orders:read`).
+    pub permissions: Vec<String>,
+    /// Tenant of the principal.
+    pub tenant: Option<String>,
+    /// Lifetime; `None` = until revoked.
+    pub expires_in: Option<Duration>,
+}
+
+/// A freshly issued key: hand [`key`](Self::key) to the client, it is not
+/// shown again.
+#[derive(Clone, Serialize)]
+pub struct IssuedApiKey {
+    /// The public id (for listing and revoking).
+    pub id: String,
+    /// The complete key: `phx_<id>_<secret>`.
+    pub key: String,
+}
+
+impl std::fmt::Debug for IssuedApiKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IssuedApiKey")
+            .field("id", &self.id)
+            .field("key", &"phx_***")
+            .finish()
+    }
+}
+
+/// A key without its secret (see [`ApiKeys::list`]).
+#[derive(Clone, Debug, Serialize)]
+pub struct ApiKeyInfo {
+    /// Public id.
+    pub id: String,
+    /// Label.
+    pub name: String,
+    /// The principal's subject.
+    pub subject: String,
+    /// Roles.
+    pub roles: Vec<String>,
+    /// Permissions.
+    pub permissions: Vec<String>,
+    /// Tenant.
+    pub tenant: Option<String>,
+    /// Unix seconds, if it expires.
+    pub expires_at: Option<i64>,
+    /// Withdrawn with [`ApiKeys::revoke`].
+    pub revoked: bool,
+    /// `config` or `database`.
+    pub source: &'static str,
+}
+
+fn now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or_default()
+}
+
+fn hash(secret: &str) -> String {
+    let digest = Sha256::digest(secret.as_bytes());
+    format!(
+        "sha256:{}",
+        digest
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    )
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+fn random_hex(uuids: usize) -> String {
+    (0..uuids)
+        .map(|_| uuid::Uuid::new_v4().simple().to_string())
+        .collect()
+}
+
+/// Creates a key: `(id, key, hash)`. The secret has 244 random bits.
+pub fn generate() -> (String, String, String) {
+    let id = random_hex(1)[..16].to_string();
+    let secret = random_hex(2);
+    let key = format!("{KEY_PREFIX}{id}_{secret}");
+    (id, key, hash(&secret))
+}
+
+/// Splits `phx_<id>_<secret>`; `None` if it does not have that form.
+fn parse(key: &str) -> Option<(&str, &str)> {
+    let rest = key.strip_prefix(KEY_PREFIX)?;
+    let (id, secret) = rest.split_once('_')?;
+    let hex = |s: &str, len: std::ops::RangeInclusive<usize>| {
+        len.contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit())
+    };
+    (hex(id, 16..=16) && hex(secret, 32..=128)).then_some((id, secret))
+}
+
+/// Issues, revokes and verifies API keys. Inject it with
+/// `#[inject] api_keys: ApiKeys`.
+#[derive(Clone)]
+pub struct ApiKeys {
+    inner: Arc<Inner>,
+}
+
+struct Inner {
+    configured: HashMap<String, StoredKey>,
+    #[cfg(feature = "postgres")]
+    pool: Option<phurax_sqlx::sqlx::PgPool>,
+    cache_ttl: Duration,
+    cache: Mutex<HashMap<String, (Instant, Option<StoredKey>)>>,
+    touched: Mutex<HashMap<String, Instant>>,
+}
+
+#[cfg(feature = "postgres")]
+mod db {
+    pub(super) const CREATE: &str = "CREATE TABLE IF NOT EXISTS phurax_api_keys (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    secret_hash TEXT NOT NULL,
+    subject TEXT NOT NULL,
+    roles TEXT[] NOT NULL DEFAULT '{}',
+    permissions TEXT[] NOT NULL DEFAULT '{}',
+    tenant TEXT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    expires_at TIMESTAMPTZ,
+    revoked_at TIMESTAMPTZ,
+    last_used_at TIMESTAMPTZ
+)";
+    macro_rules! select {
+        ($tail:literal) => {
+            concat!(
+                "SELECT id, name, secret_hash, subject, roles, permissions, tenant,
+    EXTRACT(EPOCH FROM expires_at)::bigint AS expires_at, revoked_at IS NOT NULL AS revoked
+FROM phurax_api_keys ",
+                $tail
+            )
+        };
+    }
+    pub(super) const SELECT_ALL: &str = select!("ORDER BY created_at");
+    pub(super) const SELECT_ONE: &str = select!("WHERE id = $1");
+}
+
+impl ApiKeys {
+    fn database(&self) -> Result<&phurax_sqlx_pool::Pool> {
+        #[cfg(feature = "postgres")]
+        if let Some(pool) = &self.inner.pool {
+            return Ok(pool);
+        }
+        Err(Error::config(
+            "issuing and revoking API keys at runtime needs a database (feature `postgres`); \
+             declare keys under [auth.api_keys.keys.<name>] instead",
+        ))
+    }
+
+    /// Issues a key (stored as a hash in `phurax_api_keys`).
+    pub async fn issue(&self, new: NewApiKey) -> Result<IssuedApiKey> {
+        let pool = self.database()?;
+        if new.name.trim().is_empty() || new.name.len() > 200 {
+            return Err(Error::bad_request(
+                "an API key needs a name (at most 200 characters)",
+            ));
+        }
+        let (id, key, hash) = generate();
+        let subject = new
+            .subject
+            .unwrap_or_else(|| format!("api-key:{}", new.name));
+        #[cfg(feature = "postgres")]
+        {
+            use phurax_sqlx::sqlx;
+            sqlx::query(
+                "INSERT INTO phurax_api_keys (id, name, secret_hash, subject, roles, permissions, tenant, expires_at)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, CASE WHEN $8::bigint IS NULL THEN NULL ELSE now() + make_interval(secs => $8::bigint) END)",
+            )
+            .bind(&id)
+            .bind(&new.name)
+            .bind(&hash)
+            .bind(&subject)
+            .bind(&new.roles)
+            .bind(&new.permissions)
+            .bind(&new.tenant)
+            .bind(new.expires_in.map(|d| d.as_secs() as i64))
+            .execute(pool)
+            .await
+            .map_err(Error::internal)?;
+        }
+        let _ = (pool, &subject, &hash);
+        tracing::info!(target: "phurax::audit", key_id = %id, name = %new.name, "API key issued");
+        Ok(IssuedApiKey { id, key })
+    }
+
+    /// Withdraws a key: it stops working on every instance within
+    /// `cache_secs`. `false` if there is no such key in the database.
+    pub async fn revoke(&self, id: &str) -> Result<bool> {
+        let pool = self.database()?;
+        #[cfg(not(feature = "postgres"))]
+        let done = false;
+        #[cfg(feature = "postgres")]
+        let done = {
+            use phurax_sqlx::sqlx;
+            sqlx::query(
+                "UPDATE phurax_api_keys SET revoked_at = now() WHERE id = $1 AND revoked_at IS NULL",
+            )
+            .bind(id)
+            .execute(pool)
+            .await
+            .map_err(Error::internal)?
+            .rows_affected()
+                == 1
+        };
+        let _ = pool;
+        self.lock_cache().remove(id);
+        if done {
+            tracing::info!(target: "phurax::audit", key_id = %id, "API key revoked");
+        }
+        Ok(done)
+    }
+
+    /// All keys, without secrets or hashes.
+    pub async fn list(&self) -> Result<Vec<ApiKeyInfo>> {
+        let info = |k: &StoredKey, source| ApiKeyInfo {
+            id: k.id.clone(),
+            name: k.name.clone(),
+            subject: k.subject.clone(),
+            roles: k.roles.clone(),
+            permissions: k.permissions.clone(),
+            tenant: k.tenant.clone(),
+            expires_at: k.expires_at,
+            revoked: k.revoked,
+            source,
+        };
+        let mut out: Vec<ApiKeyInfo> = self
+            .inner
+            .configured
+            .values()
+            .map(|k| info(k, "config"))
+            .collect();
+        #[cfg(feature = "postgres")]
+        if let Some(pool) = &self.inner.pool {
+            use phurax_sqlx::sqlx;
+            let rows = sqlx::query(db::SELECT_ALL)
+                .fetch_all(pool)
+                .await
+                .map_err(Error::internal)?;
+            out.extend(rows.iter().map(|r| info(&row_key(r), "database")));
+        }
+        out.sort_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));
+        Ok(out)
+    }
+
+    fn lock_cache(
+        &self,
+    ) -> std::sync::MutexGuard<'_, HashMap<String, (Instant, Option<StoredKey>)>> {
+        self.inner.cache.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    async fn lookup(&self, id: &str) -> Result<Option<StoredKey>> {
+        if let Some(k) = self.inner.configured.get(id) {
+            return Ok(Some(k.clone()));
+        }
+        if let Some((at, k)) = self.lock_cache().get(id)
+            && at.elapsed() < self.inner.cache_ttl
+        {
+            return Ok(k.clone());
+        }
+        #[allow(unused_mut)]
+        let mut found = None;
+        #[cfg(feature = "postgres")]
+        if let Some(pool) = &self.inner.pool {
+            use phurax_sqlx::sqlx;
+            found = sqlx::query(db::SELECT_ONE)
+                .bind(id)
+                .fetch_optional(pool)
+                .await
+                .map_err(Error::internal)?
+                .map(|r| row_key(&r));
+        }
+        let mut cache = self.lock_cache();
+        if cache.len() > 10_000 {
+            let ttl = self.inner.cache_ttl;
+            cache.retain(|_, (at, _)| at.elapsed() < ttl);
+        }
+        cache.insert(id.to_string(), (Instant::now(), found.clone()));
+        Ok(found)
+    }
+
+    /// The principal of a key, `None` if it is unknown, expired, revoked or
+    /// malformed.
+    pub async fn verify(&self, key: &str) -> Result<Option<Principal>> {
+        let Some((id, secret)) = parse(key) else {
+            return Ok(None);
+        };
+        let Some(stored) = self.lookup(id).await? else {
+            return Ok(None);
+        };
+        if !constant_time_eq(hash(secret).as_bytes(), stored.hash.as_bytes())
+            || stored.revoked
+            || stored.expires_at.is_some_and(|t| t <= now())
+        {
+            return Ok(None);
+        }
+        self.touch(&stored.id);
+        let mut p = Principal::new(stored.subject.clone(), stored.roles.clone());
+        p.name = Some(stored.name.clone());
+        p.permissions = stored.permissions.iter().cloned().collect();
+        p.tenant = stored.tenant.clone();
+        p.claims = serde_json::json!({ "auth": "api_key", "api_key_id": stored.id });
+        Ok(Some(p))
+    }
+
+    /// Records the last use (at most once a minute per key and instance).
+    fn touch(&self, _id: &str) {
+        #[cfg(feature = "postgres")]
+        if let Some(pool) = self.inner.pool.clone() {
+            let mut touched = self.inner.touched.lock().unwrap_or_else(|e| e.into_inner());
+            if touched
+                .get(_id)
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(60))
+            {
+                return;
+            }
+            if touched.len() > 10_000 {
+                touched.clear();
+            }
+            touched.insert(_id.to_string(), Instant::now());
+            let id = _id.to_string();
+            tokio::spawn(async move {
+                use phurax_sqlx::sqlx;
+                let _ =
+                    sqlx::query("UPDATE phurax_api_keys SET last_used_at = now() WHERE id = $1")
+                        .bind(id)
+                        .execute(&pool)
+                        .await;
+            });
+        }
+        let _ = &self.inner.touched;
+    }
+}
+
+#[cfg(feature = "postgres")]
+mod phurax_sqlx_pool {
+    pub(super) type Pool = phurax_sqlx::sqlx::PgPool;
+}
+#[cfg(not(feature = "postgres"))]
+mod phurax_sqlx_pool {
+    pub(super) type Pool = ();
+}
+
+#[cfg(feature = "postgres")]
+fn row_key(r: &phurax_sqlx::sqlx::postgres::PgRow) -> StoredKey {
+    use phurax_sqlx::sqlx::Row;
+    StoredKey {
+        id: r.get("id"),
+        name: r.get("name"),
+        hash: r.get("secret_hash"),
+        subject: r.get("subject"),
+        roles: r.get("roles"),
+        permissions: r.get("permissions"),
+        tenant: r.get("tenant"),
+        expires_at: r.get("expires_at"),
+        revoked: r.get("revoked"),
+    }
+}
+
+impl Component for ApiKeys {
+    fn build(c: &Container) -> BoxFuture<'_, Result<Self>> {
+        Box::pin(async move {
+            c.try_get::<ApiKeys>().map(|k| (*k).clone()).ok_or_else(|| {
+                Error::Injection(
+                    "`ApiKeys` needs `[auth.api_keys] enabled = true` (feature `security`)".into(),
+                )
+            })
+        })
+    }
+}
+
+fn unauthorized() -> Response {
+    let mut r =
+        Problem::new(StatusCode::UNAUTHORIZED, Some("invalid API key".into())).into_response();
+    r.headers_mut()
+        .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("ApiKey"));
+    r
+}
+
+async fn authenticate(keys: ApiKeys, header: Arc<str>, mut req: Request, next: Next) -> Response {
+    let Some(value) = req.headers().get(&*header) else {
+        return next.run(req).await;
+    };
+    // Two credentials for one request: ambiguous, refused.
+    if req.extensions().get::<Principal>().is_some()
+        || req.headers().contains_key(header::AUTHORIZATION)
+    {
+        return Problem::new(
+            StatusCode::BAD_REQUEST,
+            Some("send either an API key or a bearer token, not both".into()),
+        )
+        .into_response();
+    }
+    let key = value.to_str().unwrap_or_default().trim().to_string();
+    match keys.verify(&key).await {
+        Ok(Some(principal)) => {
+            req.extensions_mut().insert(principal);
+            next.run(req).await
+        }
+        Ok(None) => {
+            let id = parse(&key).map(|(id, _)| id).unwrap_or("malformed");
+            tracing::warn!(target: "phurax::audit", key_id = id, path = %req.uri().path(), "API key refused");
+            unauthorized()
+        }
+        Err(e) => e.into_response(),
+    }
+}
+
+/// Registers [`ApiKeys`] and authenticates requests carrying a key.
+#[derive(Default)]
+pub struct ApiKeyExtension;
+
+#[async_trait]
+impl Extension for ApiKeyExtension {
+    fn name(&self) -> &'static str {
+        "api-keys"
+    }
+
+    async fn register(&self, container: &Arc<Container>) -> Result<()> {
+        let cfg: ApiKeyConfig = container.config().get_section("auth.api_keys")?;
+        if !cfg.enabled {
+            return Ok(());
+        }
+        let mut configured = HashMap::new();
+        for (name, k) in &cfg.keys {
+            let hex_ok = k
+                .hash
+                .strip_prefix("sha256:")
+                .is_some_and(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()));
+            if k.id.len() != 16 || !k.id.bytes().all(|b| b.is_ascii_hexdigit()) || !hex_ok {
+                return Err(Error::config(format!(
+                    "auth.api_keys.keys.{name}: id must be 16 hex digits and hash `sha256:<64 hex>` (create both with `cargo phurax api-key {name}`)"
+                )));
+            }
+            let stored = StoredKey {
+                id: k.id.to_ascii_lowercase(),
+                name: name.clone(),
+                hash: k.hash.to_ascii_lowercase(),
+                subject: k
+                    .subject
+                    .clone()
+                    .unwrap_or_else(|| format!("api-key:{name}")),
+                roles: k.roles.clone(),
+                permissions: k.permissions.clone(),
+                tenant: k.tenant.clone(),
+                expires_at: k.expires_at,
+                revoked: false,
+            };
+            if configured.insert(stored.id.clone(), stored).is_some() {
+                return Err(Error::config(format!(
+                    "auth.api_keys.keys.{name}: id `{}` is used twice",
+                    k.id
+                )));
+            }
+        }
+        #[cfg(feature = "postgres")]
+        let pool = match container.try_get::<phurax_sqlx::Db>() {
+            Some(db) => {
+                use phurax_sqlx::sqlx;
+                let pool = db.pool().clone();
+                sqlx::query(db::CREATE)
+                    .execute(&pool)
+                    .await
+                    .map_err(Error::internal)?;
+                Some(pool)
+            }
+            None => None,
+        };
+        container.insert(ApiKeys {
+            inner: Arc::new(Inner {
+                configured,
+                #[cfg(feature = "postgres")]
+                pool,
+                cache_ttl: Duration::from_secs(cfg.cache_secs),
+                cache: Mutex::new(HashMap::new()),
+                touched: Mutex::new(HashMap::new()),
+            }),
+        });
+        Ok(())
+    }
+
+    fn provides_identity(&self) -> bool {
+        true
+    }
+
+    fn wrap(&self, router: Router, container: &Arc<Container>) -> Result<Router> {
+        let Some(keys) = container.try_get::<ApiKeys>() else {
+            return Ok(router);
+        };
+        let cfg: ApiKeyConfig = container.config().get_section("auth.api_keys")?;
+        let header: Arc<str> = cfg.header.to_ascii_lowercase().into();
+        let keys = (*keys).clone();
+        Ok(router.layer(axum::middleware::from_fn(
+            move |req: Request, next: Next| authenticate(keys.clone(), header.clone(), req, next),
+        )))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keys_have_a_fixed_form() {
+        let (id, key, h) = generate();
+        let (pid, secret) = parse(&key).unwrap();
+        assert_eq!(pid, id);
+        assert_eq!(hash(secret), h);
+        assert!(!h.contains(secret));
+        for bad in [
+            "",
+            "phx_",
+            "phx_zz_00",
+            &key.replace("phx_", "pk_"),
+            &format!("{key}?"),
+            "phx_0123456789abcdef_short",
+        ] {
+            assert!(parse(bad).is_none(), "{bad}");
+        }
+        assert!(
+            !format!(
+                "{:?}",
+                IssuedApiKey {
+                    id,
+                    key: key.clone()
+                }
+            )
+            .contains(&key)
+        );
+    }
+}

@@ -389,8 +389,10 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "getrandom 0.4.3",
  "notify",
  "serde_json",
+ "sha2",
  "tempfile",
  "toml_edit",
 ]
