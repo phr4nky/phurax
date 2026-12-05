@@ -39,7 +39,8 @@ enum Cmd {
     New {
         /// Directory and package name.
         name: String,
-        /// Extensions to enable right away (postgres, redis, oidc, openapi).
+        /// Extensions to enable right away (postgres, mysql, sqlite, mssql,
+        /// oracle, mongodb, cassandra, redis, oidc, openapi, …).
         #[arg(short, long, value_delimiter = ',')]
         ext: Vec<String>,
         /// Use a local checkout of Phurax instead of the git repository.
@@ -56,7 +57,7 @@ enum Cmd {
     },
     /// Enable extensions in the current project.
     Add {
-        /// postgres, redis, oidc, openapi
+        /// postgres, mysql, sqlite, mssql, oracle, mongodb, cassandra, redis, oidc, openapi, …
         #[arg(required = true)]
         extensions: Vec<String>,
     },
@@ -173,6 +174,42 @@ const EXTENSIONS: &[Extension] = &[
         features: &["postgres", "devservices"],
         deps: &[("uuid", r#"{ version = "1", features = ["v4", "serde"] }"#)],
         about: "PostgreSQL: Db, #[derive(Entity)], Repository<T>, migrations; Dev Service in dev/test",
+    },
+    Extension {
+        name: "mysql",
+        features: &["mysql", "devservices"],
+        deps: &[("uuid", r#"{ version = "1", features = ["v4", "serde"] }"#)],
+        about: "MySQL 8 / MariaDB 10.6+: same API as postgres (placeholders `?`); Dev Service in dev/test",
+    },
+    Extension {
+        name: "sqlite",
+        features: &["sqlite"],
+        deps: &[("uuid", r#"{ version = "1", features = ["v4", "serde"] }"#)],
+        about: "SQLite, bundled: same API as postgres (placeholders `?`); a file in target/ for dev, one per test",
+    },
+    Extension {
+        name: "mssql",
+        features: &["mssql", "devservices"],
+        deps: &[("uuid", r#"{ version = "1", features = ["v4", "serde"] }"#)],
+        about: "Microsoft SQL Server / Azure SQL: same API as postgres (placeholders `@P1`); Dev Service in dev/test",
+    },
+    Extension {
+        name: "oracle",
+        features: &["oracle", "devservices"],
+        deps: &[("uuid", r#"{ version = "1", features = ["v4", "serde"] }"#)],
+        about: "Oracle Database (needs the Oracle Instant Client): same API as postgres (placeholders `:1`); Dev Service in dev/test",
+    },
+    Extension {
+        name: "mongodb",
+        features: &["mongodb", "devservices"],
+        deps: &[("uuid", r#"{ version = "1", features = ["v4", "serde"] }"#)],
+        about: "MongoDB: #[derive(Entity)] documents, Repository<T> with BSON filters, transactions; replica-set Dev Service",
+    },
+    Extension {
+        name: "cassandra",
+        features: &["cassandra", "devservices"],
+        deps: &[("uuid", r#"{ version = "1", features = ["v4", "serde"] }"#)],
+        about: "Apache Cassandra / ScyllaDB: Repository<T> on CQL, lightweight transactions; no outbox or idempotent consumers",
     },
     Extension {
         name: "redis",
@@ -564,7 +601,21 @@ serde_json = "1"
     Ok(())
 }
 
-fn set_features(item: &mut Item, wanted: &[&str]) -> Result<()> {
+/// Database features of `phurax`: an application enables one.
+const DATABASES: &[&str] = &[
+    "postgres",
+    "mysql",
+    "sqlite",
+    "mssql",
+    "oracle",
+    "mongodb",
+    "cassandra",
+];
+
+/// Adds `wanted` to the features of a `phurax` dependency. A database
+/// feature replaces another database feature (an application uses one);
+/// returns the replaced ones.
+fn set_features(item: &mut Item, wanted: &[&str]) -> Result<Vec<String>> {
     if let Some(s) = item.as_str() {
         let mut t = InlineTable::new();
         t.insert("version", Value::from(s));
@@ -582,12 +633,20 @@ fn set_features(item: &mut Item, wanted: &[&str]) -> Result<()> {
                 .collect()
         })
         .unwrap_or_default();
+    let mut replaced = Vec::new();
+    if wanted.iter().any(|w| DATABASES.contains(w)) {
+        for db in DATABASES {
+            if !wanted.contains(db) && features.remove(*db) {
+                replaced.push(db.to_string());
+            }
+        }
+    }
     features.extend(wanted.iter().map(|s| s.to_string()));
     table.insert(
         "features",
         Item::Value(Value::Array(features.iter().map(String::as_str).collect())),
     );
-    Ok(())
+    Ok(replaced)
 }
 
 fn add(dir: &Path, names: &[String]) -> Result<()> {
@@ -600,10 +659,18 @@ fn add(dir: &Path, names: &[String]) -> Result<()> {
             .iter()
             .find(|e| e.name == name)
             .with_context(|| format!("unknown extension `{name}` (see `cargo phurax list`)"))?;
+        let mut replaced = BTreeSet::new();
         for section in ["dependencies", "dev-dependencies"] {
             if let Some(item) = doc.get_mut(section).and_then(|d| d.get_mut("phurax")) {
-                set_features(item, ext.features)?;
+                replaced.extend(set_features(item, ext.features)?);
             }
+        }
+        for old in &replaced {
+            println!(
+                "replaced {old} by {}: an application uses one database (move its tables and \
+                 migrations yourself)",
+                ext.name
+            );
         }
         if doc
             .get("dependencies")
@@ -621,7 +688,8 @@ fn add(dir: &Path, names: &[String]) -> Result<()> {
                 deps.insert(dep, Item::Value(value));
             }
         }
-        if ext.name == "postgres" {
+        // SQL and CQL schemas; MongoDB creates collections on first use.
+        if DATABASES.contains(&ext.name) && ext.name != "mongodb" {
             fs::create_dir_all(dir.join("migrations"))?;
         }
         println!("added {} – {}", ext.name, ext.about);
@@ -1303,5 +1371,27 @@ mod tests {
         );
         assert!(doc["dependencies"].get("schemars").is_some());
         assert!(dir.path().join("migrations").is_dir());
+    }
+
+    #[test]
+    fn a_database_replaces_the_other() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("Cargo.toml"),
+            "[package]\nname = \"x\"\n\n[dependencies]\nphurax = { git = \"g\", features = [\"postgres\", \"redis\"] }\n",
+        )
+        .unwrap();
+        add(dir.path(), &["mysql".into()]).unwrap();
+        let doc: DocumentMut = fs::read_to_string(dir.path().join("Cargo.toml"))
+            .unwrap()
+            .parse()
+            .unwrap();
+        let features: Vec<&str> = doc["dependencies"]["phurax"]["features"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert_eq!(features, ["devservices", "mysql", "redis"]);
     }
 }
