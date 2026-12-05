@@ -10,6 +10,7 @@ pub mod config;
 pub mod container;
 pub mod error;
 pub mod extension;
+pub mod net;
 pub mod secrets;
 pub mod security;
 pub mod validate;
@@ -18,6 +19,7 @@ pub use config::{Config, Profile};
 pub use container::{BoxFuture, Component, ComponentRegistration, Container};
 pub use error::{Error, Result};
 pub use extension::{Extension, HealthCheck, HealthStatus};
+pub use net::NetworkConfig;
 pub use secrets::{Secret, SecretSource, Secrets};
 pub use security::{Access, PermissionMap, Policy, Principal, Tenant};
 

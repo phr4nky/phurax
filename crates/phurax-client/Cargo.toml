@@ -9,7 +9,7 @@ repository.workspace = true
 authors.workspace = true
 
 [dependencies]
-phurax-core.workspace = true
+phurax-core = { workspace = true, features = ["http-client"] }
 async-trait.workspace = true
 reqwest.workspace = true
 serde.workspace = true

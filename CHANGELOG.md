@@ -5,6 +5,20 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- Enterprise environments ([ENTERPRISE.md](ENTERPRISE.md)):
+  - `[network]`: `ca_certs` are trusted by every outgoing HTTP connection (identity provider,
+    Vault, OpenTelemetry collector, REST clients); `proxy` and `no_proxy` route the connections
+    Phurax opens itself through an egress proxy. REST clients opt in with
+    `[rest_clients.<name>] proxy = true` and then reach only their `base_url` and `allowed_hosts`.
+  - `[auth.oidc.role_mapping]` maps values of the roles claim (directory group ids) to roles; with
+    a mapping only mapped values grant roles.
+  - `[auth.oidc.issuers.<name>]` accepts tokens of further identity providers, each with its own
+    keys, audience, claims and mapping.
+  - `[devservices] registry` pulls every Dev Service image from a registry mirror.
+  - `cargo phurax new --phurax-git <url>` / `--phurax-registry <name>` (defaults from `PHURAX_GIT`
+    / `PHURAX_REGISTRY`) take Phurax from an internal mirror or Cargo registry.
+
 ### Security
 - OIDC: a configured `auth.oidc.audience` is now enforced for tokens without an `aud` claim
   (previously such tokens were accepted).

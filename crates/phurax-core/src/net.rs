@@ -1,0 +1,214 @@
+//! Outgoing HTTP in corporate networks: internal certificate authorities and
+//! an egress proxy, configured once.
+//!
+//! ```toml
+//! [network]
+//! ca_certs = ["/etc/ssl/corp/root-ca.pem"]   # trusted in addition to the system roots
+//! proxy = "http://proxy.corp.example:3128"   # egress proxy
+//! no_proxy = ["vault.corp.example", ".svc.cluster.local", "10.0.0.0/8"]
+//! ```
+//!
+//! Applies to every HTTP connection Phurax opens itself: the identity
+//! provider (OIDC discovery, keys, session tokens), Vault and the
+//! OpenTelemetry collector. REST clients trust `ca_certs` too, and use the
+//! proxy when they ask for it (`[rest_clients.<name>] proxy = true`).
+//!
+//! - A proxy with credentials (`http://user:password@proxy:3128`) belongs
+//!   in the environment (`PHURAX_NETWORK__PROXY`) or a secret, not in
+//!   phurax.toml. It is never logged with its credentials.
+//! - Databases and brokers bring their own TLS settings (`sslrootcert` in
+//!   the database URL, `[messaging.nats] root_ca`, `[messaging.kafka]`).
+
+use std::path::PathBuf;
+
+use serde::Deserialize;
+
+use crate::{Config, Error, Result};
+
+/// The `[network]` section.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct NetworkConfig {
+    /// PEM files with certificate authorities to trust in addition to the
+    /// system roots.
+    pub ca_certs: Vec<PathBuf>,
+    /// Egress proxy: `http://host:port` or `https://host:port`.
+    pub proxy: Option<String>,
+    /// Hosts reached without the proxy: names, `.suffix` domains, IP
+    /// addresses and CIDR ranges.
+    pub no_proxy: Vec<String>,
+}
+
+const CERT_MARKER: &str = "-----BEGIN CERTIFICATE-----";
+
+impl NetworkConfig {
+    /// Reads and checks `[network]`: a mistake stops the start with the key
+    /// to fix, not the first connection in production.
+    pub fn load(config: &Config) -> Result<Self> {
+        let net: Self = config.get_section("network")?;
+        net.ca_bundles()?;
+        if let Some(proxy) = &net.proxy {
+            let rest = proxy
+                .strip_prefix("http://")
+                .or_else(|| proxy.strip_prefix("https://"))
+                .ok_or_else(|| {
+                    Error::config("network.proxy must be `http://host:port` or `https://host:port`")
+                })?;
+            let host = rest.rsplit('@').next().unwrap_or(rest);
+            if host.is_empty() || host.starts_with(['/', ':']) || host.contains(char::is_whitespace)
+            {
+                return Err(Error::config(
+                    "network.proxy names no host: use `http://host:port`",
+                ));
+            }
+        } else if !net.no_proxy.is_empty() {
+            return Err(Error::config(
+                "network.no_proxy is set without network.proxy: add the proxy or remove the list",
+            ));
+        }
+        if let Some(bad) = net
+            .no_proxy
+            .iter()
+            .find(|h| h.is_empty() || h.contains([',', ' ']))
+        {
+            return Err(Error::config(format!(
+                "network.no_proxy: `{bad}` is not one host, `.domain`, address or CIDR range; \
+                 write a list: [\"a\", \"b\"]"
+            )));
+        }
+        Ok(net)
+    }
+
+    /// `true` if nothing is configured.
+    pub fn is_default(&self) -> bool {
+        self.ca_certs.is_empty() && self.proxy.is_none()
+    }
+
+    /// The content of every `ca_certs` file.
+    pub fn ca_bundles(&self) -> Result<Vec<Vec<u8>>> {
+        self.ca_certs
+            .iter()
+            .map(|path| {
+                let pem = std::fs::read(path).map_err(|e| {
+                    Error::config(format!(
+                        "network.ca_certs: cannot read {}: {e}",
+                        path.display()
+                    ))
+                })?;
+                if !String::from_utf8_lossy(&pem).contains(CERT_MARKER) {
+                    return Err(Error::config(format!(
+                        "network.ca_certs: {} holds no PEM certificate (`{CERT_MARKER}`)",
+                        path.display()
+                    )));
+                }
+                Ok(pem)
+            })
+            .collect()
+    }
+
+    /// The proxy without credentials, for logs.
+    pub fn proxy_for_logs(&self) -> Option<String> {
+        let proxy = self.proxy.as_deref()?;
+        let (scheme, rest) = proxy.split_once("://")?;
+        let host = rest.rsplit('@').next().unwrap_or(rest);
+        Some(format!("{scheme}://{host}"))
+    }
+
+    /// Trusts `ca_certs` in an HTTP client.
+    #[cfg(feature = "http-client")]
+    pub fn trust(&self, mut builder: reqwest::ClientBuilder) -> Result<reqwest::ClientBuilder> {
+        for (pem, path) in self.ca_bundles()?.iter().zip(&self.ca_certs) {
+            let certs = reqwest::Certificate::from_pem_bundle(pem).map_err(|e| {
+                Error::config(format!(
+                    "network.ca_certs: {} is not usable: {e}",
+                    path.display()
+                ))
+            })?;
+            builder = builder.tls_certs_merge(certs);
+        }
+        Ok(builder)
+    }
+
+    /// Sends the requests of an HTTP client through the proxy, if one is
+    /// configured.
+    #[cfg(feature = "http-client")]
+    pub fn route(&self, builder: reqwest::ClientBuilder) -> Result<reqwest::ClientBuilder> {
+        let Some(url) = &self.proxy else {
+            return Ok(builder);
+        };
+        // reqwest's error could quote the URL with its credentials.
+        let proxy = reqwest::Proxy::all(url)
+            .map_err(|_| Error::config("network.proxy is not a usable proxy URL"))?
+            .no_proxy(reqwest::NoProxy::from_string(&self.no_proxy.join(",")));
+        Ok(builder.proxy(proxy))
+    }
+
+    /// [`trust`](Self::trust) and [`route`](Self::route): for the
+    /// connections Phurax opens itself.
+    #[cfg(feature = "http-client")]
+    pub fn apply(&self, builder: reqwest::ClientBuilder) -> Result<reqwest::ClientBuilder> {
+        self.route(self.trust(builder)?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Profile;
+
+    fn load(toml: &str) -> Result<NetworkConfig> {
+        NetworkConfig::load(&Config::from_toml_str(toml, Profile::Test).unwrap())
+    }
+
+    #[test]
+    fn nothing_configured_is_fine() {
+        let net = load("").unwrap();
+        assert!(net.is_default() && net.proxy_for_logs().is_none());
+    }
+
+    #[test]
+    fn mistakes_stop_the_start_and_name_the_key() {
+        for (toml, needle) in [
+            ("[network]\nproxy = \"proxy:3128\"", "network.proxy must be"),
+            (
+                "[network]\nproxy = \"socks5://proxy:1080\"",
+                "network.proxy must be",
+            ),
+            ("[network]\nproxy = \"http://\"", "names no host"),
+            ("[network]\nno_proxy = [\"a\"]", "without network.proxy"),
+            (
+                "[network]\nproxy = \"http://p:1\"\nno_proxy = [\"a, b\"]",
+                "is not one host",
+            ),
+            (
+                "[network]\nca_certs = [\"/nonexistent/ca.pem\"]",
+                "cannot read /nonexistent/ca.pem",
+            ),
+            ("[network]\nproxies = \"x\"", "proxies"),
+        ] {
+            let err = load(toml).unwrap_err().to_string();
+            assert!(err.contains(needle), "{toml}: {err}");
+        }
+    }
+
+    #[test]
+    fn a_file_without_a_certificate_is_refused() {
+        let path = std::env::temp_dir().join(format!("phurax-net-{}.pem", std::process::id()));
+        std::fs::write(&path, "-----BEGIN PRIVATE KEY-----\nabc\n").unwrap();
+        let err = load(&format!("[network]\nca_certs = [{path:?}]"))
+            .unwrap_err()
+            .to_string();
+        std::fs::remove_file(&path).unwrap();
+        assert!(err.contains("holds no PEM certificate"), "{err}");
+    }
+
+    #[test]
+    fn credentials_never_reach_the_log() {
+        let net = load("[network]\nproxy = \"http://svc:s3cr3t@proxy.corp:3128\"").unwrap();
+        assert_eq!(
+            net.proxy_for_logs().as_deref(),
+            Some("http://proxy.corp:3128")
+        );
+        assert!(!format!("{:?}", net.proxy_for_logs()).contains("s3cr3t"));
+    }
+}

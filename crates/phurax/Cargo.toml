@@ -28,7 +28,7 @@ redis = ["dep:phurax-redis", "phurax-core/redis", "dep:sha2"]
 ## REST client with SSRF protection: RestClient, #[rest_client("name")].
 rest-client = ["dep:phurax-client"]
 ## Secrets from HashiCorp Vault (KV v2) via `[secrets.vault]`.
-vault = ["dep:reqwest", "dep:url"]
+vault = ["dep:reqwest", "dep:url", "phurax-core/http-client"]
 ## AI security: MCP server for #[tools] with access rules, prompt-injection guards.
 ai = ["dep:phurax-ai"]
 ## Alias of `ai`.

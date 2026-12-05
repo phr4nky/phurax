@@ -29,7 +29,7 @@ Tests in `examples/users` start Postgres and Redis containers; they skip themsel
 
 ## Layout
 
-- `crates/phurax-core` – `Config`, `Container`/`Component` (DI), `Error`, `Access`/`Principal`, `Extension`, `Secrets` (files; Vault source in `phurax/src/secrets.rs`)
+- `crates/phurax-core` – `Config`, `Container`/`Component` (DI), `Error`, `Access`/`Principal`, `Extension`, `Secrets` (files; Vault source in `phurax/src/secrets.rs`), `NetworkConfig` (`net.rs`: internal CAs and egress proxy for every outgoing HTTP client)
 - `crates/phurax-macros` – `#[service]`, `#[config]`, `#[controller]` + verbs/access attributes, `#[consumer]`/`#[incoming]`, `#[derive(Entity)]`, `#[application]`
 - `crates/phurax-web` – controller registry (`inventory`), `RouteInfo`, responses, server, Security Dev UI, gRPC runtime (`grpc.rs`; `#[grpc]`/`#[grpc_message]` in `phurax-macros/src/grpc.rs`)
 - `crates/phurax` – facade, lifecycle (`Phurax`, `PhuraxBuilder`, `App`), `testing`

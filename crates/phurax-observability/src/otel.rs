@@ -80,6 +80,24 @@ pub(crate) const LOG_EXCLUDED: &[&str] = &[
     "rustls",
 ];
 
+/// The HTTP client for the collector when `[network]` names certificate
+/// authorities or an egress proxy; `None` leaves the exporter's own client.
+pub(crate) fn http_client(config: &Config) -> Result<Option<reqwest::Client>> {
+    let network = phurax_core::NetworkConfig::load(config)?;
+    if network.is_default() {
+        return Ok(None);
+    }
+    network
+        .apply(reqwest::Client::builder())?
+        .build()
+        .map(Some)
+        .map_err(|e| {
+            Error::config(format!(
+                "the HTTP client for the OpenTelemetry collector could not be built (check [network]): {e}"
+            ))
+        })
+}
+
 /// Whether OTLP export is on (configured endpoint, environment or
 /// `enabled`).
 fn export_on(cfg: &OtelConfig) -> bool {
@@ -183,6 +201,9 @@ pub(crate) fn log_layer(config: &Config) -> Result<Option<(LogLayer, Option<Stri
     if let Some(endpoint) = &cfg.endpoint {
         exporter = exporter.with_endpoint(format!("{}/v1/logs", endpoint.trim_end_matches('/')));
     }
+    if let Some(client) = http_client(config)? {
+        exporter = exporter.with_http_client(client);
+    }
     let exporter = exporter
         .build()
         .map_err(|e| Error::config(format!("OpenTelemetry log exporter: {e}")))?;
@@ -245,6 +266,9 @@ where
         .with_headers(Default::default());
     if let Some(endpoint) = &cfg.endpoint {
         exporter = exporter.with_endpoint(format!("{}/v1/traces", endpoint.trim_end_matches('/')));
+    }
+    if let Some(client) = http_client(config)? {
+        exporter = exporter.with_http_client(client);
     }
     let exporter = exporter
         .build()

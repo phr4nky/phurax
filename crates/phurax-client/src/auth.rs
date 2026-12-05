@@ -31,8 +31,8 @@ use phurax_core::{Error, Result};
 use reqwest::Url;
 use serde::Deserialize;
 
+use crate::check_url;
 use crate::ssrf::AddressPolicy;
-use crate::{GuardedResolver, check_url};
 
 /// `[rest_clients.<name>.oauth2]`: the client credentials grant (RFC 6749 §4.4).
 #[derive(Clone, Default, Deserialize)]
@@ -163,6 +163,7 @@ impl TokenSource {
         policy: &AddressPolicy,
         timeouts: (Duration, Duration),
         tls: Option<&TlsConfig>,
+        egress: crate::Egress<'_>,
     ) -> Result<Self> {
         let err = |m: String| Error::config(format!("REST client `{client}`: oauth2.{m}"));
         for (field, value) in [
@@ -196,11 +197,8 @@ impl TokenSource {
         if url.fragment().is_some() {
             return Err(err("token_url must not have a fragment".into()));
         }
-        let builder = reqwest::Client::builder()
-            .no_proxy()
-            .dns_resolver(Arc::new(GuardedResolver {
-                policy: Arc::new(policy),
-            }))
+        let builder = egress
+            .builder(&policy)?
             .connect_timeout(timeouts.0)
             .timeout(timeouts.1)
             .user_agent("phurax")

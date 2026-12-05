@@ -11,6 +11,8 @@ authors.workspace = true
 [features]
 sqlx = ["dep:sqlx"]
 redis = ["dep:redis"]
+## `NetworkConfig::apply` for reqwest clients.
+http-client = ["dep:reqwest"]
 
 [dependencies]
 anyhow.workspace = true
@@ -26,6 +28,7 @@ tracing.workspace = true
 tokio = { workspace = true, features = ["sync", "time", "rt"] }
 sqlx = { workspace = true, optional = true }
 redis = { workspace = true, optional = true }
+reqwest = { workspace = true, optional = true }
 
 [dev-dependencies]
 tokio.workspace = true

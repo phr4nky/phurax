@@ -382,6 +382,13 @@ pub struct Sessions {
 }
 
 impl Sessions {
+    /// Reaches the identity provider as `[network]` says (egress proxy,
+    /// internal certificate authorities).
+    pub fn with_network(mut self, network: &phurax_core::NetworkConfig) -> Result<Self> {
+        self.http = crate::idp_client(self.allow_http, network)?;
+        Ok(self)
+    }
+
     /// Sessions for the identity provider `issuer`, verified by `verifier`.
     /// `allow_http` only in dev/test.
     pub fn new(

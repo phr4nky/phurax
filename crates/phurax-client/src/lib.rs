@@ -28,7 +28,11 @@
 //! - Only `http`/`https`; plain `http` in `prod` needs `allow_http = true`.
 //!   Redirects: at most 5 (configurable), never from `https` to `http`.
 //! - Environment proxies (`HTTP_PROXY` …) are ignored: a proxy would resolve
-//!   names itself and bypass the address check.
+//!   names itself and bypass the address check. Where egress must go
+//!   through a proxy, a named client opts in with `proxy = true` and uses
+//!   the proxy of `[network]`; it then reaches only its `base_url` and
+//!   `allowed_hosts`, and the address check is the proxy's job.
+//! - The certificate authorities of `[network] ca_certs` are trusted.
 //! - Response bodies are limited (`max_response_bytes`, 10 MiB); timeouts
 //!   for connecting (5 s) and the whole request (30 s).
 //! - Failures map to Phurax errors without leaking upstream bodies:
@@ -91,6 +95,10 @@ pub struct ClientConfig {
     pub oauth2: Option<OAuth2Config>,
     /// Client certificate (mTLS) and extra trusted roots.
     pub tls: Option<TlsConfig>,
+    /// Send requests through the egress proxy of `[network]` (named clients
+    /// only). The proxy then resolves names, so the address check is its
+    /// job; the client still only reaches `base_url` and `allowed_hosts`.
+    pub proxy: Option<bool>,
 }
 
 impl ClientConfig {
@@ -121,7 +129,45 @@ impl ClientConfig {
             // Credentials belong to one client; never inherited.
             oauth2: self.oauth2.clone(),
             tls: self.tls.clone().or_else(|| defaults.tls.clone()),
+            // A decision per destination; never inherited.
+            proxy: self.proxy,
         }
+    }
+}
+
+/// How a client leaves the host: directly, with the address check in the
+/// resolver, or through the egress proxy of `[network]`.
+#[derive(Clone, Copy)]
+pub(crate) struct Egress<'a> {
+    pub(crate) network: &'a phurax_core::NetworkConfig,
+    pub(crate) proxied: bool,
+}
+
+impl Egress<'_> {
+    /// A client builder that trusts the configured certificate authorities
+    /// and connects as this egress says.
+    pub(crate) fn builder(&self, policy: &AddressPolicy) -> Result<reqwest::ClientBuilder> {
+        let mut policy = policy.clone();
+        let builder = if self.proxied {
+            // The proxy is operator configuration, and usually internal:
+            // its own address is not subject to the check.
+            let host = self
+                .network
+                .proxy
+                .as_deref()
+                .and_then(|p| Url::parse(p).ok())
+                .and_then(|u| u.host_str().map(str::to_string));
+            policy.trusted_hosts.extend(host);
+            self.network.route(reqwest::Client::builder())?
+        } else {
+            // Environment proxies are ignored: a proxy would resolve names
+            // itself and bypass the address check.
+            reqwest::Client::builder().no_proxy()
+        };
+        self.network
+            .trust(builder.dns_resolver(Arc::new(GuardedResolver {
+                policy: Arc::new(policy),
+            })))
     }
 }
 
@@ -249,7 +295,34 @@ struct Inner {
 impl RestClient {
     /// Builds a client from settings (normally done by the extension).
     pub fn new(name: &str, cfg: &ClientConfig, profile: Profile) -> Result<Self> {
+        Self::with_network(name, cfg, profile, &phurax_core::NetworkConfig::default())
+    }
+
+    /// Like [`RestClient::new`], in a network described by `[network]`:
+    /// its certificate authorities are trusted, and `proxy = true` sends
+    /// the client's requests through its egress proxy.
+    pub fn with_network(
+        name: &str,
+        cfg: &ClientConfig,
+        profile: Profile,
+        network: &phurax_core::NetworkConfig,
+    ) -> Result<Self> {
         let err = |m: String| Error::config(format!("REST client `{name}`: {m}"));
+        let proxied = cfg.proxy.unwrap_or(false);
+        if proxied && network.proxy.is_none() {
+            return Err(err(
+                "proxy = true needs the egress proxy: set [network] proxy = \"http://host:port\""
+                    .into(),
+            ));
+        }
+        if proxied && cfg.base_url.is_none() {
+            return Err(err(
+                "proxy = true needs base_url: through a proxy the address check is the proxy's \
+                 job, so the client must name where it goes (base_url, allowed_hosts)"
+                    .into(),
+            ));
+        }
+        let egress = Egress { network, proxied };
         let base = cfg
             .base_url
             .as_deref()
@@ -309,6 +382,7 @@ impl RestClient {
                 &policy,
                 (connect_timeout, timeout),
                 cfg.tls.as_ref(),
+                egress,
             )?),
             None => None,
         };
@@ -318,11 +392,8 @@ impl RestClient {
         let allowed_hosts = cfg.allowed_hosts.clone().unwrap_or_default();
         let redirect_hosts = allowed_hosts.clone();
         let redirect_base = base.clone();
-        let builder = reqwest::Client::builder()
-            .no_proxy()
-            .dns_resolver(Arc::new(GuardedResolver {
-                policy: policy.clone(),
-            }))
+        let builder = egress
+            .builder(&policy)?
             .connect_timeout(connect_timeout)
             .timeout(timeout)
             .user_agent(cfg.user_agent.clone().unwrap_or_else(|| "phurax".into()))
@@ -851,6 +922,12 @@ pub fn clients_from_config(config: &Config) -> Result<RestClients> {
     }
     let named: BTreeMap<String, ClientConfig> = config.get_section("rest_clients")?;
     let profile = config.profile();
+    let network = phurax_core::NetworkConfig::load(config)?;
+    if defaults.proxy.is_some() {
+        return Err(Error::config(
+            "[rest_client] holds defaults; put proxy under [rest_clients.<name>] (a decision per destination)",
+        ));
+    }
     let mut clients = BTreeMap::new();
     for (name, cfg) in named {
         let cfg = cfg.merged(&defaults);
@@ -859,10 +936,13 @@ pub fn clients_from_config(config: &Config) -> Result<RestClients> {
                 "REST client `{name}`: base_url is missing in [rest_clients.{name}]"
             )));
         }
-        clients.insert(name.clone(), RestClient::new(&name, &cfg, profile)?);
+        clients.insert(
+            name.clone(),
+            RestClient::with_network(&name, &cfg, profile, &network)?,
+        );
     }
     Ok(RestClients {
-        default: RestClient::new("default", &defaults, profile)?,
+        default: RestClient::with_network("default", &defaults, profile, &network)?,
         named: clients,
     })
 }
