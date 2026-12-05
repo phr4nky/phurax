@@ -37,6 +37,10 @@ All notable changes to this project are documented here. The format follows
 - CI: third-party GitHub Actions are pinned to commit SHAs (Dependabot keeps them current).
 
 ### Fixed
+- Tests that start several applications with the `oidc` extension at once failed with
+  `File exists (os error 17)`: each start deleted and re-created the realm file of the Keycloak
+  Dev Service. The file is now replaced in one step.
+- The files of a new project (`cargo phurax new`) were not formatted as `cargo fmt` formats them.
 - Callers that stop waiting (a request that times out, a client that disconnects) no longer leave
   state behind:
   - A job started with `Scheduler::trigger` was marked as running for ever and never ran again.
@@ -55,6 +59,14 @@ All notable changes to this project are documented here. The format follows
     `flush` could then wait forever on a finished runtime.
 
 ### Added
+- For coding agents:
+  - The Phurax skill: a guide, a reference, errors with their fixes, and recipes for REST, tests,
+    Postgres with tenants, events and jobs, and gRPC. The recipes are compiled with the framework
+    and the REST recipe runs with its tests. `cargo phurax skill [--global | --dir DIR]` installs
+    it; `cargo phurax new` puts it into every project, with a `CLAUDE.md` that points to
+    `AGENTS.md`.
+  - `cargo phurax verify`: format check, clippy with `-D warnings`, tests, and a list of every
+    endpoint, RPC and tool that is callable without a login.
 - gRPC services (feature `grpc`, `cargo phurax add grpc`):
   - `#[grpc("package.Service")]` on an impl block makes its `#[rpc]` methods gRPC methods,
     served over HTTP/2 on the application's port. `#[grpc_message]` makes a struct a protobuf

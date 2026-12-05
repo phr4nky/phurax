@@ -534,18 +534,7 @@ mod devservice {
     pub async fn start_keycloak(config: &mut Config) -> Result<()> {
         let dir = private_dir()?;
         let realm_file = dir.join("phurax-realm.json");
-        // Replace, never follow: a symlink planted at the path is removed, not written through.
-        match std::fs::remove_file(&realm_file) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(Error::internal(e)),
-        }
-        std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&realm_file)
-            .and_then(|mut f| std::io::Write::write_all(&mut f, REALM.as_bytes()))
-            .map_err(Error::internal)?;
+        write_replacing(&realm_file, REALM.as_bytes())?;
         let image: String = config.get_or(
             "devservices.keycloak.image",
             "quay.io/keycloak/keycloak:26.4".to_string(),
@@ -582,6 +571,40 @@ mod devservice {
         );
         config.set("auth.oidc.issuer", issuer);
         Ok(())
+    }
+
+    /// Writes `content` to `path`, replacing what is there in one step.
+    ///
+    /// Several applications start at once (tests run in parallel), so the
+    /// file is written under a name of its own and renamed over the target:
+    /// no caller sees a missing or half-written file, and none fails because
+    /// another one was faster. A symlink planted at the path is replaced,
+    /// never written through.
+    pub(super) fn write_replacing(path: &std::path::Path, content: &[u8]) -> Result<()> {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let mut name = path.file_name().unwrap_or_default().to_os_string();
+        name.push(format!(
+            ".{}.{}.tmp",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let tmp = path.with_file_name(name);
+        // Left behind by a process with the same id that died half-way.
+        match std::fs::remove_file(&tmp) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(Error::internal(e)),
+        }
+        let written = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .and_then(|mut f| std::io::Write::write_all(&mut f, content))
+            .and_then(|()| std::fs::rename(&tmp, path));
+        if written.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        written.map_err(Error::internal)
     }
 
     /// A directory only the current user can write to. The shared temp
@@ -627,6 +650,39 @@ mod devservice {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Tests start applications in parallel, and each one writes the realm
+    /// file of the Keycloak Dev Service.
+    #[cfg(feature = "devservices")]
+    #[test]
+    fn the_realm_file_survives_parallel_starts() {
+        let dir = std::env::temp_dir().join(format!("phurax-realm-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("realm.json");
+        let content = vec![b'x'; 64 * 1024];
+        std::thread::scope(|scope| {
+            let writers: Vec<_> = (0..16)
+                .map(|_| {
+                    scope.spawn(|| {
+                        for _ in 0..20 {
+                            devservice::write_replacing(&file, &content).unwrap();
+                            // Never missing, never half-written.
+                            assert_eq!(std::fs::read(&file).unwrap().len(), content.len());
+                        }
+                    })
+                })
+                .collect();
+            for writer in writers {
+                writer.join().unwrap();
+            }
+        });
+        let left: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(left, ["realm.json"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn reads_nested_claims() {

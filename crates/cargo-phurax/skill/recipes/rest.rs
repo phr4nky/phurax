@@ -1,0 +1,152 @@
+//! Recipe: REST endpoints with configuration, validation, errors, access
+//! rules and a policy.
+//!
+//! Protected endpoints need a way to log in: run `cargo phurax add oidc`
+//! once (without it `#[authenticated]` and the other rules do not build).
+//! Tests need no login server, see `api_test.rs`.
+//!
+//! In a project this is `src/main.rs` (or a module of it), followed by:
+//!
+//! ```ignore
+//! #[application]
+//! async fn main() {
+//!     Phurax::run().await;
+//! }
+//! ```
+
+use std::sync::Mutex;
+
+use phurax::prelude::*;
+use serde::{Deserialize, Serialize};
+
+/// Typed configuration: the `[shop]` section of phurax.toml. Fields are
+/// any type serde can read; a missing key stops the start with a message
+/// that names it, unless the field is an `Option`.
+#[config("shop")]
+pub struct ShopConfig {
+    pub currency: String,
+    pub max_quantity: u32,
+    pub note: Option<String>,
+}
+
+/// Input: validated before the handler runs (422 with the failing fields).
+#[derive(Deserialize, Validate)]
+pub struct NewOrder {
+    #[validate(length(min = 1, max = 40), not_blank)]
+    pub sku: String,
+    #[validate(range(min = 1, max = 1000))]
+    pub quantity: u32,
+}
+
+#[derive(Serialize, Clone)]
+pub struct Order {
+    pub id: u64,
+    pub sku: String,
+    pub quantity: u32,
+    pub currency: String,
+    pub ordered_by: String,
+}
+
+/// A rule that depends on the resource: who may cancel an order. Use a
+/// policy when an attribute cannot say it ("the owner, or someone with a
+/// permission").
+pub struct MayCancel;
+
+impl Policy<Order> for MayCancel {
+    fn allows(&self, principal: &Principal, order: &Order) -> bool {
+        order.ordered_by == principal.subject || principal.has_permission("orders:manage")
+    }
+}
+
+/// A service: one instance, dependencies injected. Fields without
+/// `#[inject]` start from `Default`.
+#[service]
+pub struct Orders {
+    #[inject]
+    config: ShopConfig,
+    orders: Mutex<Vec<Order>>,
+}
+
+#[controller("/api/orders")]
+impl Orders {
+    /// Lists the orders.
+    #[get("/")]
+    #[permissions_allowed("orders:read")]
+    async fn list(&self) -> Result<Vec<Order>> {
+        Ok(self.orders.lock().unwrap().clone())
+    }
+
+    /// One order. `{id}` binds to the parameter of the same name.
+    #[get("/{id}")]
+    #[permissions_allowed("orders:read")]
+    async fn find(&self, id: u64) -> Result<Order> {
+        self.orders
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|o| o.id == id)
+            .cloned()
+            .ok_or_else(|| Error::not_found("no such order"))
+    }
+
+    /// Places an order. `Principal` is the caller; the JSON body comes last.
+    #[post("/")]
+    #[permissions_allowed("orders:write")]
+    #[audited]
+    async fn create(
+        &self,
+        principal: Principal,
+        Json(new): Json<NewOrder>,
+    ) -> Result<Created<Order>> {
+        // A business rule beyond field validation.
+        if new.quantity > self.config.max_quantity {
+            return Err(Error::bad_request(format!(
+                "at most {} per order",
+                self.config.max_quantity
+            )));
+        }
+        let mut orders = self.orders.lock().unwrap();
+        let order = Order {
+            id: orders.len() as u64 + 1,
+            sku: new.sku,
+            quantity: new.quantity,
+            currency: self.config.currency.clone(),
+            ordered_by: principal.subject,
+        };
+        orders.push(order.clone());
+        Ok(Created(order))
+    }
+
+    /// Cancels an order: 204, 404, or 403 from the policy. The attribute
+    /// lets every logged-in caller in; the policy decides per order, and a
+    /// refusal is written to the audit log.
+    #[delete("/{id}")]
+    #[authenticated]
+    #[audited]
+    async fn cancel(&self, id: u64, principal: Principal) -> Result<()> {
+        let mut orders = self.orders.lock().unwrap();
+        let position = orders
+            .iter()
+            .position(|o| o.id == id)
+            .ok_or_else(|| Error::not_found("no such order"))?;
+        principal.authorize(&orders[position], &MayCancel)?;
+        orders.remove(position);
+        Ok(())
+    }
+
+    /// Removes all orders: a role instead of a permission.
+    #[delete("/")]
+    #[roles_allowed("admin")]
+    #[audited]
+    async fn clear(&self) -> Result<()> {
+        self.orders.lock().unwrap().clear();
+        Ok(())
+    }
+
+    /// Public on purpose: nothing here depends on the caller.
+    #[get("/currency")]
+    #[permit_all]
+    async fn currency(&self) -> Result<String> {
+        Ok(self.config.currency.clone())
+    }
+}
