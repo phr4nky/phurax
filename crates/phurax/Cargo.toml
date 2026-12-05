@@ -27,6 +27,8 @@ postgres = ["dep:phurax-sqlx", "phurax-core/sqlx"]
 redis = ["dep:phurax-redis", "phurax-core/redis", "dep:sha2"]
 ## REST client with SSRF protection: RestClient, #[rest_client("name")].
 rest-client = ["dep:phurax-client"]
+## Secrets from HashiCorp Vault (KV v2) via `[secrets.vault]`.
+vault = ["dep:reqwest", "dep:url"]
 ## AI security: MCP server for #[tools] with access rules, prompt-injection guards.
 ai = ["dep:phurax-ai"]
 ## Alias of `ai`.
@@ -60,6 +62,8 @@ phurax-client = { workspace = true, optional = true }
 phurax-openapi = { workspace = true, optional = true }
 phurax-devservices = { workspace = true, optional = true }
 phurax-messaging = { workspace = true, optional = true }
+reqwest = { workspace = true, optional = true }
+url = { workspace = true, optional = true }
 async-trait.workspace = true
 axum.workspace = true
 inventory.workspace = true
@@ -143,6 +147,10 @@ required-features = ["security", "testing"]
 [[test]]
 name = "endpoint_rate_limit"
 required-features = ["security", "testing"]
+
+[[test]]
+name = "secrets"
+required-features = ["testing"]
 
 [[test]]
 name = "rate_limit"

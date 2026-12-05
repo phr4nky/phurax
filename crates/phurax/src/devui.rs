@@ -11,7 +11,7 @@ use std::time::Duration;
 use axum::Router;
 use axum::response::{Html, IntoResponse};
 use axum::routing::get;
-use phurax_core::config::{Value, env_name, is_secret_key, mask_url_password};
+use phurax_core::config::{Value, env_name, mask_url_password};
 use phurax_core::{Access, Container};
 use serde_json::{Value as Json, json};
 
@@ -240,8 +240,14 @@ fn overview(info: &DevInfo) -> Json {
 }
 
 /// Shows a value unless the key or the value looks secret.
+#[cfg(test)]
 fn display_value(key: &str, value: &Value) -> (String, bool) {
-    if is_secret_key(key) {
+    display_value_with(value, phurax_core::config::is_secret_key(key))
+}
+
+/// Shows a value unless it is secret (`secret`) or looks secret.
+fn display_value_with(value: &Value, secret: bool) -> (String, bool) {
+    if secret {
         return ("***".into(), true);
     }
     match value {
@@ -262,7 +268,8 @@ fn config(info: &DevInfo) -> Json {
         .into_iter()
         .filter(|(k, _)| !["dev.", "test.", "prod."].iter().any(|p| k.starts_with(p)))
         .map(|(k, v)| {
-            let (value, masked) = display_value(&k, &v);
+            let secret = info.container.config().is_secret(&k);
+            let (value, masked) = display_value_with(&v, secret);
             json!({ "key": k, "value": value, "masked": masked, "env": env_name(&k) })
         })
         .collect();

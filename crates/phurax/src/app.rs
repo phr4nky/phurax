@@ -61,6 +61,9 @@ impl PhuraxBuilder {
         let mut extensions: Vec<Box<dyn Extension>> = Vec::new();
         #[cfg(feature = "observability")]
         extensions.push(Box::new(phurax_observability::ObservabilityExtension));
+        // Before every extension that reads configuration it may hold; after
+        // logging, which reads only `log.*`, `metrics.*` and `otel.*`.
+        extensions.push(Box::new(crate::secrets::SecretsExtension::default()));
         #[cfg(feature = "postgres")]
         extensions.push(Box::new(phurax_sqlx::PostgresExtension));
         #[cfg(feature = "postgres")]

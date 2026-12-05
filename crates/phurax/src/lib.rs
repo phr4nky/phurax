@@ -38,7 +38,7 @@ pub mod testing;
 pub use app::{App, Phurax, PhuraxBuilder};
 
 pub use phurax_core as core;
-pub use phurax_core::{Config, Error, Policy, Principal, Profile, Result, Tenant};
+pub use phurax_core::{Config, Error, Policy, Principal, Profile, Result, Secret, Secrets, Tenant};
 /// In-memory caching of results: `#[cached(ttl = "5m")]`.
 pub use phurax_macros::cached;
 
@@ -134,6 +134,9 @@ pub mod rate_limit;
 /// API keys for machine clients (`[auth.api_keys]`, feature `security`).
 #[cfg(feature = "security")]
 pub mod api_keys;
+
+/// Secrets from files and Vault, reloaded while running (`[secrets]`).
+pub mod secrets;
 
 /// Cookie sessions for browser frontends (`[auth.session]`, feature `oidc`).
 #[cfg(feature = "oidc")]

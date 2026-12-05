@@ -656,6 +656,8 @@ impl Extension for PostgresExtension {
     async fn register(&self, container: &Arc<Container>) -> Result<()> {
         let config = container.config();
         let url: String = config.get("db.url")?;
+        let password: Option<String> = config.get_opt("db.password")?;
+        let connect = connect_options(&url, password.as_deref())?;
         let max: u32 = config.get_or("db.max_connections", 10)?;
         let options = PgPoolOptions::new()
             .max_connections(max)
@@ -667,10 +669,10 @@ impl Extension for PostgresExtension {
         };
         let pool = retry(Duration::from_secs(wait), || {
             let options = options.clone();
-            let url = url.clone();
+            let connect = connect.clone();
             async move {
                 options
-                    .connect(&url)
+                    .connect_with(connect)
                     .await
                     .map_err(|e| Error::config(format!("cannot connect to the database: {e}")))
             }
@@ -693,9 +695,64 @@ impl Extension for PostgresExtension {
             }
         }
         container.add_health_check(Arc::new(PgHealth(pool.clone())));
+        if let Some(secrets) = container.try_get::<phurax_core::Secrets>() {
+            rotate_credentials(pool.clone(), (*secrets).clone(), url, password);
+        }
         container.insert(Db(pool));
         Ok(())
     }
+}
+
+/// Connection options from `db.url`, with `db.password` (if set) replacing
+/// the URL's password.
+fn connect_options(url: &str, password: Option<&str>) -> Result<sqlx::postgres::PgConnectOptions> {
+    let options: sqlx::postgres::PgConnectOptions = url
+        .parse()
+        .map_err(|_| Error::config("db.url is not a valid PostgreSQL URL"))?;
+    Ok(match password {
+        Some(p) => options.password(p),
+        None => options,
+    })
+}
+
+/// Follows rotated `db.url` / `db.password` secrets: new connections use
+/// the new credentials, open ones are kept until the pool retires them.
+fn rotate_credentials(
+    pool: PgPool,
+    secrets: phurax_core::Secrets,
+    url: String,
+    password: Option<String>,
+) {
+    let mut changes = secrets.subscribe();
+    let mut current = (url, password);
+    tokio::spawn(async move {
+        while changes.changed().await.is_ok() {
+            if pool.is_closed() {
+                return;
+            }
+            let next = (
+                secrets
+                    .get("db.url")
+                    .map(|s| s.expose().to_string())
+                    .unwrap_or_else(|| current.0.clone()),
+                secrets
+                    .get("db.password")
+                    .map(|s| s.expose().to_string())
+                    .or_else(|| current.1.clone()),
+            );
+            if next == current {
+                continue;
+            }
+            match connect_options(&next.0, next.1.as_deref()) {
+                Ok(options) => {
+                    pool.set_connect_options(options);
+                    tracing::info!(target: "phurax::audit", "database credentials rotated: new connections use them");
+                    current = next;
+                }
+                Err(e) => tracing::warn!(error = %e, "rotated database credentials not applied"),
+            }
+        }
+    });
 }
 
 async fn retry<T, F, Fut>(timeout: Duration, mut op: F) -> Result<T>
