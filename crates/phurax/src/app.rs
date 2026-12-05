@@ -71,6 +71,10 @@ impl PhuraxBuilder {
         extensions.push(Box::new(phurax_client::RestClientExtension));
         #[cfg(feature = "oidc")]
         extensions.push(Box::new(phurax_security::OidcExtension));
+        // Inside bearer authentication (a token wins over the cookie) and
+        // outside the layers that need the principal.
+        #[cfg(feature = "oidc")]
+        extensions.push(Box::new(crate::session::SessionExtension));
         // After `oidc` and `redis`: its layer runs inside authentication and
         // its store may use Redis.
         #[cfg(feature = "websockets")]
@@ -136,8 +140,14 @@ impl PhuraxBuilder {
     pub fn extension(mut self, extension: impl Extension) -> Self {
         if extension.provides_identity() {
             // First in the list = outermost layer: every other layer sees
-            // the principal.
-            self.extensions.insert(0, Box::new(extension));
+            // the principal. Behind identity extensions added before, so
+            // they keep their order (a session needs OIDC registered).
+            let at = self
+                .extensions
+                .iter()
+                .take_while(|e| e.provides_identity())
+                .count();
+            self.extensions.insert(at, Box::new(extension));
         } else {
             self.extensions.push(Box::new(extension));
         }

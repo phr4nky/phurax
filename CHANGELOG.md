@@ -57,6 +57,19 @@ All notable changes to this project are documented here. The format follows
 - REST client mTLS: `[rest_clients.<name>.tls]`, with a client certificate (also for the token
   endpoint) and an extra trusted CA. The `http_client_request_duration_seconds` label
   `error_type` gains `auth` for token failures.
+- Cookie sessions for browser frontends (`[auth.session]`, backend-for-frontend):
+  - **Login:** OIDC authorization code flow with PKCE, bound to the browser by a `state` cookie,
+    single use, `return_to` local paths only.
+  - **Endpoints:** `/auth/login`, `/auth/callback`, `/auth/session` and `/auth/logout`, which
+    returns the identity provider's logout URL.
+  - **Cookie:** `__Host-phurax-session` (`HttpOnly`, `Secure`, `SameSite=Lax`), with a new id
+    for every login.
+  - **Session data:** encrypted with AES-256-GCM under a key derived from the cookie value, in
+    memory or Redis.
+  - **Tokens:** access tokens are renewed with the refresh token.
+  - **CSRF:** changing requests need `X-CSRF-Token`, and cross-site requests are refused.
+  - **Extension order:** identity extensions added with `PhuraxBuilder::extension` keep their
+    order among each other.
 - WebSockets: browser authentication with short-lived, single-use tickets (`WsTickets::issue`),
   offered as a `phurax.ticket.<ticket>` subprotocol instead of a token in the URL; in memory or,
   for several instances, in Redis (`[http.websockets] ticket_store = "redis"`).

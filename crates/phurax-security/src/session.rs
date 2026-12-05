@@ -1,0 +1,990 @@
+//! Cookie sessions for browser frontends (backend-for-frontend).
+//!
+//! The browser never sees a token: it logs in through the OpenID Connect
+//! authorization code flow with PKCE, and the server keeps the tokens in a
+//! session that the browser refers to with an `HttpOnly` cookie.
+//!
+//! ```toml
+//! [auth.session]
+//! enabled = true
+//! client_id = "web"
+//! client_secret = "…"                 # PHURAX_AUTH__SESSION__CLIENT_SECRET
+//! redirect_uri = "https://app.example.com/auth/callback"
+//! post_logout_redirect_uri = "https://app.example.com/"
+//! scopes = "openid profile email"
+//! max_age_secs = 28800                # absolute lifetime (8 h)
+//! idle_timeout_secs = 1800            # ends after 30 min without requests
+//! store = "memory"                    # or "redis" for several instances
+//! ```
+//!
+//! Endpoints (under `path`, default `/auth`):
+//! - `GET /auth/login?return_to=/orders` starts a login and redirects to the
+//!   identity provider. `return_to` must be a local path (no open redirect).
+//! - `GET /auth/callback` finishes it: state and PKCE are checked, the code
+//!   is exchanged, the access token is verified like a bearer token, and a
+//!   new session (new id: no session fixation) is created.
+//! - `GET /auth/session` tells the frontend whether it is logged in, who it
+//!   is and the CSRF token to send with changing requests.
+//! - `POST /auth/logout` ends the session and returns the identity
+//!   provider's logout URL.
+//!
+//! Every request with the session cookie (and without a bearer token) runs
+//! as the session's principal, so the endpoints' access rules apply as for
+//! bearer tokens. Expiring access tokens are renewed with the refresh token.
+//!
+//! Protection:
+//! - The cookie is `__Host-` prefixed, `Secure`, `HttpOnly`, `SameSite=Lax`
+//!   and holds 256 random bits; the server stores only a hash of it.
+//! - Session data (tokens) is encrypted with AES-256-GCM under a key derived
+//!   from the cookie value: a copy of the store (a Redis dump) contains no
+//!   usable token.
+//! - **CSRF:** `POST`, `PUT`, `PATCH` and `DELETE` with a session need the
+//!   header `X-CSRF-Token` (from `/auth/session`); browsers that announce a
+//!   cross-site request (`Sec-Fetch-Site: cross-site`) are refused as well.
+//!   Bearer-token requests are not affected.
+//! - The login is bound to the browser by a second cookie holding the
+//!   `state`; the PKCE verifier stays on the server; a login can be finished
+//!   once, within 10 minutes.
+//! - The identity provider's answers never reach the browser.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use aws_lc_rs::aead::{AES_256_GCM, Aad, LessSafeKey, NONCE_LEN, Nonce, UnboundKey};
+use axum::Router;
+use axum::extract::{Query, Request, State};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use phurax_core::error::Problem;
+use phurax_core::{BoxFuture, Error, Principal, Result};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::Verifier;
+
+/// Name of the session cookie.
+pub const SESSION_COOKIE: &str = "__Host-phurax-session";
+/// Name of the cookie that binds a login to the browser.
+pub const LOGIN_COOKIE: &str = "__Host-phurax-login";
+/// Header carrying the CSRF token on changing requests.
+pub const CSRF_HEADER: &str = "x-csrf-token";
+
+const LOGIN_TTL: Duration = Duration::from_secs(600);
+/// Renew access tokens this long before they expire.
+const REFRESH_MARGIN: u64 = 30;
+/// `last_seen` is written at most this often (fewer store writes).
+const TOUCH_INTERVAL: u64 = 60;
+
+/// `[auth.session]`.
+#[derive(Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SessionConfig {
+    /// Turns cookie sessions on.
+    pub enabled: bool,
+    /// The OIDC client of the frontend.
+    pub client_id: Option<String>,
+    /// Its secret (confidential client; required outside dev/test).
+    pub client_secret: Option<String>,
+    /// Where the identity provider sends the browser back; a path such as
+    /// `/auth/callback` is resolved against the request in dev/test only.
+    pub redirect_uri: String,
+    /// Where the browser goes after logging out.
+    pub post_logout_redirect_uri: Option<String>,
+    /// Requested scopes.
+    pub scopes: String,
+    /// Absolute session lifetime, in seconds.
+    pub max_age_secs: u64,
+    /// The session ends after this long without requests.
+    pub idle_timeout_secs: u64,
+    /// `memory` or `redis` (read by `phurax`).
+    pub store: String,
+    /// Sessions held at once by the memory store.
+    pub max_sessions: usize,
+    /// Prefix of the endpoints.
+    pub path: String,
+}
+
+impl Default for SessionConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            client_id: None,
+            client_secret: None,
+            redirect_uri: "/auth/callback".into(),
+            post_logout_redirect_uri: None,
+            scopes: "openid profile email".into(),
+            max_age_secs: 8 * 3600,
+            idle_timeout_secs: 1800,
+            store: "memory".into(),
+            max_sessions: 100_000,
+            path: "/auth".into(),
+        }
+    }
+}
+
+impl std::fmt::Debug for SessionConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionConfig")
+            .field("client_id", &self.client_id)
+            .field("client_secret", &self.client_secret.as_ref().map(|_| "***"))
+            .field("redirect_uri", &self.redirect_uri)
+            .field("store", &self.store)
+            .finish_non_exhaustive()
+    }
+}
+
+impl SessionConfig {
+    /// Checks the settings; `dev_or_test` relaxes the URL rules.
+    pub fn validate(&self, dev_or_test: bool) -> Result<()> {
+        let err = |m: String| Err(Error::config(format!("auth.session: {m}")));
+        if self.client_id.as_deref().is_none_or(str::is_empty) {
+            return err("client_id is missing".into());
+        }
+        if self.idle_timeout_secs == 0 || self.max_age_secs < self.idle_timeout_secs {
+            return err("idle_timeout_secs must be at least 1 and at most max_age_secs".into());
+        }
+        if !self.path.starts_with('/') || self.path.ends_with('/') || self.path.len() < 2 {
+            return err(format!("path `{}` must look like /auth", self.path));
+        }
+        if !matches!(self.store.as_str(), "memory" | "redis") {
+            return err(format!(
+                "store `{}` is unknown (use \"memory\" or \"redis\")",
+                self.store
+            ));
+        }
+        if !dev_or_test {
+            if !self.redirect_uri.starts_with("https://") {
+                return err(format!(
+                    "redirect_uri must be an absolute https URL outside dev/test (got `{}`)",
+                    self.redirect_uri
+                ));
+            }
+            if self.client_secret.as_deref().is_none_or(str::is_empty) {
+                return err(
+                    "client_secret is required outside dev/test: a backend-for-frontend is a \
+                     confidential client (PHURAX_AUTH__SESSION__CLIENT_SECRET)"
+                        .into(),
+                );
+            }
+        } else if !self.redirect_uri.starts_with('/') && !self.redirect_uri.starts_with("http") {
+            return err("redirect_uri must be a URL or a path".into());
+        }
+        Ok(())
+    }
+}
+
+/// Where sessions and pending logins are kept. Values are opaque and
+/// already encrypted; `take` must remove and return atomically.
+pub trait SessionStore: Send + Sync + 'static {
+    /// Stores `value` under `key` for `ttl`.
+    fn put<'a>(&'a self, key: &'a str, value: Vec<u8>, ttl: Duration) -> BoxFuture<'a, Result<()>>;
+    /// The value, `None` if unknown or expired.
+    fn get<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<Vec<u8>>>>;
+    /// Removes and returns the value.
+    fn take<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<Vec<u8>>>>;
+    /// Removes the value.
+    fn delete<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<()>>;
+}
+
+/// Sessions in the memory of this instance (one instance or sticky
+/// sessions). Holds at most `max` entries.
+pub struct MemorySessionStore {
+    max: usize,
+    entries: Mutex<HashMap<String, (Instant, Vec<u8>)>>,
+}
+
+impl MemorySessionStore {
+    /// A store for at most `max` sessions and pending logins.
+    pub fn new(max: usize) -> Self {
+        Self {
+            max,
+            entries: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, (Instant, Vec<u8>)>> {
+        self.entries.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+impl SessionStore for MemorySessionStore {
+    fn put<'a>(&'a self, key: &'a str, value: Vec<u8>, ttl: Duration) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let now = Instant::now();
+            let mut entries = self.lock();
+            if entries.len() >= self.max && !entries.contains_key(key) {
+                entries.retain(|_, (expires, _)| *expires > now);
+                if entries.len() >= self.max {
+                    return Err(Error::unavailable("too many sessions"));
+                }
+            }
+            entries.insert(key.to_string(), (now + ttl, value));
+            Ok(())
+        })
+    }
+
+    fn get<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<Vec<u8>>>> {
+        Box::pin(async move {
+            Ok(self
+                .lock()
+                .get(key)
+                .filter(|(expires, _)| *expires > Instant::now())
+                .map(|(_, v)| v.clone()))
+        })
+    }
+
+    fn take<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<Vec<u8>>>> {
+        Box::pin(async move {
+            Ok(self
+                .lock()
+                .remove(key)
+                .filter(|(expires, _)| *expires > Instant::now())
+                .map(|(_, v)| v))
+        })
+    }
+
+    fn delete<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            self.lock().remove(key);
+            Ok(())
+        })
+    }
+}
+
+// ------------------------------------------------------------------ crypto
+
+fn random(bytes: usize) -> String {
+    let mut buf = vec![0u8; bytes];
+    getrandom::fill(&mut buf).expect("the operating system's random generator failed");
+    URL_SAFE_NO_PAD.encode(buf)
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The store key for a secret (cookie value or login state): a hash, so the
+/// store never holds the secret.
+fn store_key(kind: &str, secret: &str) -> String {
+    let mut h = Sha256::new();
+    h.update(b"phurax-session-id:");
+    h.update(secret.as_bytes());
+    format!("{kind}:{}", hex(&h.finalize()))
+}
+
+fn cipher(secret: &str) -> LessSafeKey {
+    let mut h = Sha256::new();
+    h.update(b"phurax-session-key:");
+    h.update(secret.as_bytes());
+    let key = h.finalize();
+    LessSafeKey::new(UnboundKey::new(&AES_256_GCM, &key).expect("a 32-byte key"))
+}
+
+fn seal(secret: &str, plain: &[u8]) -> Vec<u8> {
+    let mut nonce = [0u8; NONCE_LEN];
+    getrandom::fill(&mut nonce).expect("the operating system's random generator failed");
+    let mut data = plain.to_vec();
+    cipher(secret)
+        .seal_in_place_append_tag(Nonce::assume_unique_for_key(nonce), Aad::empty(), &mut data)
+        .expect("sealing cannot fail for in-memory data");
+    let mut out = nonce.to_vec();
+    out.extend(data);
+    out
+}
+
+fn open(secret: &str, sealed: &[u8]) -> Option<Vec<u8>> {
+    if sealed.len() < NONCE_LEN {
+        return None;
+    }
+    let (nonce, data) = sealed.split_at(NONCE_LEN);
+    let mut data = data.to_vec();
+    let nonce = Nonce::try_assume_unique_for_key(nonce).ok()?;
+    let plain = cipher(secret)
+        .open_in_place(nonce, Aad::empty(), &mut data)
+        .ok()?;
+    Some(plain.to_vec())
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or_default()
+}
+
+// ------------------------------------------------------------------- state
+
+#[derive(Serialize, Deserialize)]
+struct Record {
+    access_token: String,
+    refresh_token: Option<String>,
+    id_token: Option<String>,
+    access_expires: u64,
+    created: u64,
+    last_seen: u64,
+    csrf: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct PendingLogin {
+    verifier: String,
+    return_to: String,
+    redirect_uri: String,
+}
+
+#[derive(Deserialize)]
+struct TokenResponse {
+    access_token: String,
+    token_type: String,
+    expires_in: Option<u64>,
+    refresh_token: Option<String>,
+    id_token: Option<String>,
+}
+
+#[derive(Clone, Deserialize)]
+struct Endpoints {
+    issuer: String,
+    authorization_endpoint: String,
+    token_endpoint: String,
+    end_session_endpoint: Option<String>,
+}
+
+/// Facts about the current session, next to its [`Principal`] in the
+/// request extensions.
+#[derive(Clone, Debug)]
+pub struct SessionInfo {
+    /// The CSRF token for changing requests.
+    pub csrf_token: String,
+    /// Seconds until the session ends at the latest.
+    pub expires_in_secs: u64,
+}
+
+/// Cookie sessions: the login endpoints and the middleware.
+pub struct Sessions {
+    cfg: SessionConfig,
+    issuer: String,
+    store: Arc<dyn SessionStore>,
+    verifier: Arc<Verifier>,
+    http: reqwest::Client,
+    allow_http: bool,
+    endpoints: tokio::sync::OnceCell<Endpoints>,
+    /// One refresh at a time per session (in this instance).
+    refreshing: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+}
+
+impl Sessions {
+    /// Sessions for the identity provider `issuer`, verified by `verifier`.
+    /// `allow_http` only in dev/test.
+    pub fn new(
+        cfg: SessionConfig,
+        issuer: &str,
+        verifier: Arc<Verifier>,
+        store: Arc<dyn SessionStore>,
+        allow_http: bool,
+    ) -> Self {
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .https_only(!allow_http)
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap_or_default();
+        Self {
+            cfg,
+            issuer: issuer.trim_end_matches('/').to_string(),
+            store,
+            verifier,
+            http,
+            allow_http,
+            endpoints: tokio::sync::OnceCell::new(),
+            refreshing: Mutex::new(HashMap::new()),
+        }
+    }
+
+    async fn endpoints(&self) -> Result<&Endpoints> {
+        self.endpoints
+            .get_or_try_init(|| async {
+                let url = format!("{}/.well-known/openid-configuration", self.issuer);
+                let fail = |why: String| {
+                    tracing::warn!(%url, why, "OIDC discovery for sessions failed");
+                    Error::unavailable("the identity provider is not reachable")
+                };
+                let d: Endpoints = self
+                    .http
+                    .get(&url)
+                    .send()
+                    .await
+                    .and_then(|r| r.error_for_status())
+                    .map_err(|e| fail(e.to_string()))?
+                    .json()
+                    .await
+                    .map_err(|e| fail(e.to_string()))?;
+                if d.issuer.trim_end_matches('/') != self.issuer {
+                    return Err(fail(format!("discovery names issuer {}", d.issuer)));
+                }
+                for url in [&d.authorization_endpoint, &d.token_endpoint]
+                    .into_iter()
+                    .chain(d.end_session_endpoint.as_ref())
+                {
+                    if !self.allow_http && !url.starts_with("https://") {
+                        return Err(fail(format!("{url} is not https")));
+                    }
+                }
+                Ok(d)
+            })
+            .await
+    }
+
+    fn redirect_uri(&self, headers: &HeaderMap) -> Result<String> {
+        absolute(&self.cfg.redirect_uri, headers)
+    }
+
+    /// The routes under `path`.
+    pub fn routes(self: &Arc<Self>) -> Router {
+        let p = &self.cfg.path;
+        Router::new()
+            .route(&format!("{p}/login"), get(login))
+            .route(&format!("{p}/callback"), get(callback))
+            .route(&format!("{p}/session"), get(session_info))
+            .route(&format!("{p}/logout"), post(logout))
+            .with_state(self.clone())
+    }
+
+    async fn load(&self, id: &str) -> Result<Option<Record>> {
+        let Some(sealed) = self.store.get(&store_key("session", id)).await? else {
+            return Ok(None);
+        };
+        Ok(open(id, &sealed).and_then(|plain| serde_json::from_slice(&plain).ok()))
+    }
+
+    async fn save(&self, id: &str, record: &Record) -> Result<()> {
+        let plain = serde_json::to_vec(record).map_err(Error::internal)?;
+        let left = (record.created + self.cfg.max_age_secs).saturating_sub(now());
+        let ttl = left.min(self.cfg.idle_timeout_secs).max(1);
+        self.store
+            .put(
+                &store_key("session", id),
+                seal(id, &plain),
+                Duration::from_secs(ttl),
+            )
+            .await
+    }
+
+    async fn token_request(&self, form: &[(&str, &str)]) -> Result<TokenResponse> {
+        let endpoints = self.endpoints().await?;
+        let client_id = self.cfg.client_id.as_deref().unwrap_or_default();
+        let mut pairs: Vec<(&str, &str)> = form.to_vec();
+        let mut req = self.http.post(&endpoints.token_endpoint);
+        match self.cfg.client_secret.as_deref().filter(|s| !s.is_empty()) {
+            Some(secret) => req = req.basic_auth(form_encode(client_id), Some(form_encode(secret))),
+            None => pairs.push(("client_id", client_id)),
+        }
+        let body = url::form_urlencoded::Serializer::new(String::new())
+            .extend_pairs(pairs)
+            .finish();
+        let res = req
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .header(header::ACCEPT, "application/json")
+            .body(body)
+            .send()
+            .await
+            .map_err(|e| {
+                tracing::warn!(error = %e, "token endpoint not reachable");
+                Error::unavailable("the identity provider is not reachable")
+            })?;
+        let status = res.status();
+        let bytes = res
+            .bytes()
+            .await
+            .map_err(|_| Error::unavailable("the identity provider is not reachable"))?;
+        if !status.is_success() {
+            let code = serde_json::from_slice::<serde_json::Value>(&bytes)
+                .ok()
+                .and_then(|v| v["error"].as_str().map(String::from))
+                .filter(|c| c.len() <= 64 && c.bytes().all(|b| b.is_ascii_graphic()))
+                .unwrap_or_default();
+            tracing::warn!(status = status.as_u16(), error = %code, "token request refused");
+            return Err(Error::unauthorized("the login could not be completed"));
+        }
+        let t: TokenResponse = serde_json::from_slice(&bytes)
+            .map_err(|_| Error::unauthorized("the login could not be completed"))?;
+        if !t.token_type.eq_ignore_ascii_case("bearer") || t.access_token.is_empty() {
+            return Err(Error::unauthorized("the login could not be completed"));
+        }
+        Ok(t)
+    }
+
+    /// The session's principal, renewing its access token if needed.
+    async fn principal(&self, id: &str) -> Result<Option<(Principal, SessionInfo)>> {
+        let Some(mut record) = self.load(id).await? else {
+            return Ok(None);
+        };
+        let t = now();
+        if t >= record.created + self.cfg.max_age_secs
+            || t >= record.last_seen + self.cfg.idle_timeout_secs
+        {
+            self.store.delete(&store_key("session", id)).await?;
+            return Ok(None);
+        }
+        if t + REFRESH_MARGIN >= record.access_expires {
+            let Some(r) = self.refresh(id).await? else {
+                return Ok(None);
+            };
+            record = r;
+        }
+        let principal = match self.verifier.verify(&record.access_token).await {
+            Ok(p) => p,
+            Err(crate::Rejected(reason)) => {
+                tracing::debug!(%reason, "session token rejected");
+                self.store.delete(&store_key("session", id)).await?;
+                return Ok(None);
+            }
+        };
+        if t >= record.last_seen + TOUCH_INTERVAL {
+            record.last_seen = t;
+            self.save(id, &record).await?;
+        }
+        let info = SessionInfo {
+            csrf_token: record.csrf.clone(),
+            expires_in_secs: (record.created + self.cfg.max_age_secs).saturating_sub(t),
+        };
+        Ok(Some((principal, info)))
+    }
+
+    /// Renews the access token; `None` ends the session.
+    async fn refresh(&self, id: &str) -> Result<Option<Record>> {
+        let lock = {
+            let mut map = self.refreshing.lock().unwrap_or_else(|e| e.into_inner());
+            if map.len() > 10_000 {
+                map.retain(|_, l| Arc::strong_count(l) > 1);
+            }
+            map.entry(store_key("session", id)).or_default().clone()
+        };
+        let _guard = lock.lock().await;
+        // Another request may have renewed it while this one waited.
+        let Some(mut record) = self.load(id).await? else {
+            return Ok(None);
+        };
+        if now() + REFRESH_MARGIN < record.access_expires {
+            return Ok(Some(record));
+        }
+        let Some(refresh) = record.refresh_token.clone() else {
+            self.store.delete(&store_key("session", id)).await?;
+            return Ok(None);
+        };
+        match self
+            .token_request(&[("grant_type", "refresh_token"), ("refresh_token", &refresh)])
+            .await
+        {
+            Ok(t) => {
+                record.access_token = t.access_token;
+                record.access_expires = now() + t.expires_in.unwrap_or(300);
+                if t.refresh_token.is_some() {
+                    record.refresh_token = t.refresh_token;
+                }
+                if t.id_token.is_some() {
+                    record.id_token = t.id_token;
+                }
+                self.save(id, &record).await?;
+                Ok(Some(record))
+            }
+            Err(e) if e.status() == StatusCode::UNAUTHORIZED => {
+                tracing::info!(target: "phurax::audit", "session ended: refresh refused");
+                self.store.delete(&store_key("session", id)).await?;
+                Ok(None)
+            }
+            Err(e) => Err(e),
+        }
+    }
+}
+
+fn form_encode(s: &str) -> String {
+    url::form_urlencoded::byte_serialize(s.as_bytes()).collect()
+}
+
+/// An absolute URL for a configured URL or path (paths only in dev/test:
+/// the configuration check refuses them elsewhere).
+fn absolute(configured: &str, headers: &HeaderMap) -> Result<String> {
+    if !configured.starts_with('/') {
+        return Ok(configured.to_string());
+    }
+    let host = headers
+        .get(header::HOST)
+        .and_then(|h| h.to_str().ok())
+        .filter(|h| {
+            !h.is_empty()
+                && h.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b".-:[]".contains(&b))
+        })
+        .ok_or_else(|| Error::bad_request("missing or invalid Host header"))?;
+    Ok(format!("http://{host}{configured}"))
+}
+
+fn cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(';'))
+        .filter_map(|c| c.trim().split_once('='))
+        .find(|(k, _)| *k == name)
+        .map(|(_, v)| v.trim())
+        .filter(|v| !v.is_empty() && v.len() <= 128)
+}
+
+fn set_cookie(res: &mut Response, name: &str, value: &str, max_age: u64) {
+    let c = format!("{name}={value}; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age={max_age}");
+    if let Ok(v) = HeaderValue::from_str(&c) {
+        res.headers_mut().append(header::SET_COOKIE, v);
+    }
+}
+
+fn clear_cookie(res: &mut Response, name: &str) {
+    set_cookie(res, name, "", 0);
+}
+
+fn no_store(res: &mut Response) {
+    res.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+}
+
+/// A local path to return to after the login: never another site.
+fn safe_return_to(value: Option<&str>) -> Option<String> {
+    let v = value.unwrap_or("/");
+    let ok = v.starts_with('/')
+        && !v.starts_with("//")
+        && !v.starts_with("/\\")
+        && v.len() <= 2048
+        && v.bytes().all(|b| b.is_ascii_graphic() && b != b'\\');
+    ok.then(|| v.to_string())
+}
+
+fn redirect(to: &str, status: StatusCode) -> Response {
+    let mut res = status.into_response();
+    if let Ok(v) = HeaderValue::from_str(to) {
+        res.headers_mut().insert(header::LOCATION, v);
+    }
+    no_store(&mut res);
+    res
+}
+
+#[derive(Deserialize)]
+struct LoginQuery {
+    return_to: Option<String>,
+}
+
+async fn login(
+    State(s): State<Arc<Sessions>>,
+    headers: HeaderMap,
+    Query(q): Query<LoginQuery>,
+) -> Result<Response> {
+    let return_to = safe_return_to(q.return_to.as_deref())
+        .ok_or_else(|| Error::bad_request("return_to must be a local path"))?;
+    let endpoints = s.endpoints().await?;
+    let redirect_uri = s.redirect_uri(&headers)?;
+    let state = random(32);
+    let verifier = random(32);
+    let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+    let pending = serde_json::to_vec(&PendingLogin {
+        verifier,
+        return_to,
+        redirect_uri: redirect_uri.clone(),
+    })
+    .map_err(Error::internal)?;
+    s.store
+        .put(
+            &store_key("login", &state),
+            seal(&state, &pending),
+            LOGIN_TTL,
+        )
+        .await?;
+    let mut url = reqwest::Url::parse(&endpoints.authorization_endpoint)
+        .map_err(|_| Error::unavailable("the identity provider is not reachable"))?;
+    url.query_pairs_mut()
+        .append_pair("response_type", "code")
+        .append_pair("client_id", s.cfg.client_id.as_deref().unwrap_or_default())
+        .append_pair("redirect_uri", &redirect_uri)
+        .append_pair("scope", &s.cfg.scopes)
+        .append_pair("state", &state)
+        .append_pair("code_challenge", &challenge)
+        .append_pair("code_challenge_method", "S256");
+    let mut res = redirect(url.as_str(), StatusCode::FOUND);
+    set_cookie(&mut res, LOGIN_COOKIE, &state, LOGIN_TTL.as_secs());
+    Ok(res)
+}
+
+#[derive(Deserialize)]
+struct CallbackQuery {
+    code: Option<String>,
+    state: Option<String>,
+    error: Option<String>,
+}
+
+async fn callback(
+    State(s): State<Arc<Sessions>>,
+    headers: HeaderMap,
+    Query(q): Query<CallbackQuery>,
+) -> Result<Response> {
+    let state = q.state.as_deref().unwrap_or_default();
+    let bound = cookie(&headers, LOGIN_COOKIE).unwrap_or_default();
+    if state.is_empty() || !constant_time_eq(state.as_bytes(), bound.as_bytes()) {
+        tracing::warn!(target: "phurax::audit", "login refused: state does not match this browser");
+        return Err(Error::bad_request(
+            "the login was not started in this browser: start it again",
+        ));
+    }
+    let pending = s
+        .store
+        .take(&store_key("login", state))
+        .await?
+        .and_then(|sealed| open(state, &sealed))
+        .and_then(|plain| serde_json::from_slice::<PendingLogin>(&plain).ok())
+        .ok_or_else(|| Error::bad_request("the login expired: start it again"))?;
+    if let Some(error) = q.error {
+        let error: String = error
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .take(64)
+            .collect();
+        tracing::info!(target: "phurax::audit", %error, "login refused by the identity provider");
+        return Err(Error::unauthorized(format!("login failed: {error}")));
+    }
+    let code = q
+        .code
+        .filter(|c| !c.is_empty() && c.len() <= 4096)
+        .ok_or_else(|| Error::bad_request("the login answer has no code"))?;
+    let t = s
+        .token_request(&[
+            ("grant_type", "authorization_code"),
+            ("code", &code),
+            ("redirect_uri", &pending.redirect_uri),
+            ("code_verifier", &pending.verifier),
+        ])
+        .await?;
+    let principal = s.verifier.verify(&t.access_token).await.map_err(|crate::Rejected(reason)| {
+        tracing::warn!(target: "phurax::audit", %reason, "login refused: the access token is not accepted");
+        Error::unauthorized("the login could not be completed")
+    })?;
+    // A new id for every login: a cookie planted before cannot be upgraded.
+    if let Some(old) = cookie(&headers, SESSION_COOKIE) {
+        s.store.delete(&store_key("session", old)).await?;
+    }
+    let id = random(32);
+    let created = now();
+    let record = Record {
+        access_token: t.access_token,
+        refresh_token: t.refresh_token,
+        id_token: t.id_token,
+        access_expires: created + t.expires_in.unwrap_or(300),
+        created,
+        last_seen: created,
+        csrf: random(32),
+    };
+    s.save(&id, &record).await?;
+    tracing::info!(target: "phurax::audit", subject = %principal.subject, "session login");
+    let mut res = redirect(&pending.return_to, StatusCode::SEE_OTHER);
+    set_cookie(&mut res, SESSION_COOKIE, &id, s.cfg.max_age_secs);
+    clear_cookie(&mut res, LOGIN_COOKIE);
+    Ok(res)
+}
+
+async fn session_info(
+    principal: Option<axum::Extension<Principal>>,
+    info: Option<axum::Extension<SessionInfo>>,
+) -> Response {
+    let body = match (principal, info) {
+        (Some(p), Some(i)) => serde_json::json!({
+            "authenticated": true,
+            "subject": p.subject,
+            "name": p.name,
+            "roles": p.roles,
+            "tenant": p.tenant,
+            "csrf_token": i.csrf_token,
+            "expires_in_secs": i.expires_in_secs,
+        }),
+        _ => serde_json::json!({ "authenticated": false }),
+    };
+    let mut res = axum::Json(body).into_response();
+    no_store(&mut res);
+    res
+}
+
+async fn logout(State(s): State<Arc<Sessions>>, headers: HeaderMap) -> Result<Response> {
+    let mut hint = None;
+    if let Some(id) = cookie(&headers, SESSION_COOKIE) {
+        if let Some(record) = s.load(id).await? {
+            hint = record.id_token;
+        }
+        s.store.delete(&store_key("session", id)).await?;
+        tracing::info!(target: "phurax::audit", "session logout");
+    }
+    let after = s
+        .cfg
+        .post_logout_redirect_uri
+        .as_deref()
+        .map(|u| absolute(u, &headers))
+        .transpose()?;
+    let logout_url = match (
+        s.endpoints()
+            .await
+            .ok()
+            .and_then(|e| e.end_session_endpoint.clone()),
+        &after,
+    ) {
+        (Some(end), _) => {
+            let mut url = reqwest::Url::parse(&end)
+                .map_err(|_| Error::unavailable("the identity provider is not reachable"))?;
+            {
+                let mut q = url.query_pairs_mut();
+                q.append_pair("client_id", s.cfg.client_id.as_deref().unwrap_or_default());
+                if let Some(after) = &after {
+                    q.append_pair("post_logout_redirect_uri", after);
+                }
+                if let Some(hint) = &hint {
+                    q.append_pair("id_token_hint", hint);
+                }
+            }
+            url.to_string()
+        }
+        (None, Some(after)) => after.clone(),
+        (None, None) => "/".to_string(),
+    };
+    let mut res = axum::Json(serde_json::json!({ "logout_url": logout_url })).into_response();
+    clear_cookie(&mut res, SESSION_COOKIE);
+    no_store(&mut res);
+    Ok(res)
+}
+
+fn forbidden(why: &str) -> Response {
+    Problem::new(StatusCode::FORBIDDEN, Some(why.to_string())).into_response()
+}
+
+/// The middleware: runs requests that carry the session cookie (and no
+/// bearer token) as the session's principal, with CSRF checks.
+pub async fn authenticate_session(
+    sessions: Arc<Sessions>,
+    mut req: Request,
+    next: Next,
+) -> Response {
+    if req.extensions().get::<Principal>().is_some()
+        || req.headers().contains_key(header::AUTHORIZATION)
+    {
+        return next.run(req).await;
+    }
+    let Some(id) = cookie(req.headers(), SESSION_COOKIE).map(str::to_string) else {
+        return next.run(req).await;
+    };
+    let found = match sessions.principal(&id).await {
+        Ok(found) => found,
+        Err(e) => return e.into_response(),
+    };
+    let Some((principal, info)) = found else {
+        // Expired or unknown: continue anonymously and drop the cookie.
+        let mut res = next.run(req).await;
+        clear_cookie(&mut res, SESSION_COOKIE);
+        return res;
+    };
+    let changing = !matches!(
+        *req.method(),
+        Method::GET | Method::HEAD | Method::OPTIONS | Method::TRACE
+    );
+    if changing {
+        let cross_site = req
+            .headers()
+            .get("sec-fetch-site")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.eq_ignore_ascii_case("cross-site"));
+        let token_ok = req
+            .headers()
+            .get(CSRF_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|t| constant_time_eq(t.as_bytes(), info.csrf_token.as_bytes()));
+        if cross_site || !token_ok {
+            tracing::warn!(target: "phurax::audit", subject = %principal.subject, method = %req.method(), path = %req.uri().path(), cross_site, "request refused: missing or invalid CSRF token");
+            return forbidden(
+                "missing or invalid CSRF token (send the X-CSRF-Token header from /auth/session)",
+            );
+        }
+    }
+    req.extensions_mut().insert(principal);
+    req.extensions_mut().insert(info);
+    next.run(req).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sealed_data_needs_the_cookie_value() {
+        let sealed = seal("cookie-a", b"refresh-token");
+        assert!(!sealed.windows(13).any(|w| w == b"refresh-token"));
+        assert_eq!(open("cookie-a", &sealed).unwrap(), b"refresh-token");
+        assert!(open("cookie-b", &sealed).is_none());
+        assert_ne!(
+            store_key("session", "cookie-a"),
+            store_key("session", "cookie-b")
+        );
+        assert!(!store_key("session", "cookie-a").contains("cookie-a"));
+    }
+
+    #[test]
+    fn return_to_stays_local() {
+        assert_eq!(safe_return_to(None).unwrap(), "/");
+        assert_eq!(safe_return_to(Some("/orders?x=1")).unwrap(), "/orders?x=1");
+        for bad in [
+            "https://evil.example",
+            "//evil.example",
+            "/\\evil.example",
+            "orders",
+            "/a b",
+            "/a\\b",
+        ] {
+            assert!(safe_return_to(Some(bad)).is_none(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn cookies_are_parsed_strictly() {
+        let mut h = HeaderMap::new();
+        h.insert(
+            header::COOKIE,
+            HeaderValue::from_static("a=1; __Host-phurax-session=abc ; b=2"),
+        );
+        assert_eq!(cookie(&h, SESSION_COOKIE), Some("abc"));
+        assert_eq!(cookie(&h, "missing"), None);
+    }
+
+    #[test]
+    fn configuration_rules() {
+        let ok = SessionConfig {
+            enabled: true,
+            client_id: Some("web".into()),
+            client_secret: Some("s".into()),
+            redirect_uri: "https://app.example.com/auth/callback".into(),
+            ..Default::default()
+        };
+        assert!(ok.validate(false).is_ok());
+        let relative = SessionConfig {
+            redirect_uri: "/auth/callback".into(),
+            ..ok.clone()
+        };
+        assert!(relative.validate(true).is_ok());
+        assert!(relative.validate(false).is_err());
+        let public = SessionConfig {
+            client_secret: None,
+            ..ok.clone()
+        };
+        assert!(public.validate(true).is_ok());
+        assert!(public.validate(false).is_err());
+        assert!(!format!("{ok:?}").contains("\"s\""));
+    }
+}

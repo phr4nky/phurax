@@ -1,0 +1,164 @@
+//! Wires [`Sessions`](phurax_security::session::Sessions) into the
+//! application: `[auth.session]`, the store (memory or Redis), the login
+//! endpoints and the session middleware.
+
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use axum::Router;
+use axum::extract::Request;
+use axum::middleware::Next;
+use phurax_core::{Container, Error, Extension, Result};
+use phurax_security::session::{
+    MemorySessionStore, SessionConfig, SessionStore, Sessions, authenticate_session,
+};
+use phurax_security::{OidcConfig, Verifier};
+
+/// Cookie sessions for browser frontends (`[auth.session] enabled = true`).
+#[derive(Default)]
+pub struct SessionExtension;
+
+#[async_trait]
+impl Extension for SessionExtension {
+    fn name(&self) -> &'static str {
+        "session"
+    }
+
+    async fn register(&self, container: &Arc<Container>) -> Result<()> {
+        let config = container.config();
+        let mut cfg: SessionConfig = config.get_section("auth.session")?;
+        if !cfg.enabled {
+            return Ok(());
+        }
+        let dev_or_test = config.profile().is_dev_or_test();
+        // The Keycloak Dev Service's realm has a public client for this.
+        if cfg.client_id.is_none() && dev_or_test {
+            cfg.client_id = Some("phurax-app".into());
+        }
+        cfg.validate(dev_or_test)?;
+        let verifier = container.try_get::<Verifier>().ok_or_else(|| {
+            Error::config("auth.session needs the oidc extension (`[auth.oidc] issuer`)")
+        })?;
+        let oidc: OidcConfig = config.get_section("auth.oidc")?;
+        let store: Arc<dyn SessionStore> = match cfg.store.as_str() {
+            "redis" => redis_store(container)?,
+            _ => Arc::new(MemorySessionStore::new(cfg.max_sessions.max(1))),
+        };
+        container.insert(Sessions::new(
+            cfg,
+            &oidc.issuer,
+            verifier,
+            store,
+            dev_or_test,
+        ));
+        Ok(())
+    }
+
+    fn routes(&self, container: &Arc<Container>) -> Result<Option<Router>> {
+        Ok(container.try_get::<Sessions>().map(|s| s.routes()))
+    }
+
+    fn provides_identity(&self) -> bool {
+        true
+    }
+
+    fn wrap(&self, router: Router, container: &Arc<Container>) -> Result<Router> {
+        let Some(sessions) = container.try_get::<Sessions>() else {
+            return Ok(router);
+        };
+        Ok(router.layer(axum::middleware::from_fn(
+            move |req: Request, next: Next| authenticate_session(sessions.clone(), req, next),
+        )))
+    }
+}
+
+#[cfg(not(feature = "redis"))]
+fn redis_store(_: &Container) -> Result<Arc<dyn SessionStore>> {
+    Err(Error::config(
+        "auth.session.store = \"redis\" needs the `redis` feature of phurax (`cargo phurax add redis`)",
+    ))
+}
+
+#[cfg(feature = "redis")]
+fn redis_store(container: &Container) -> Result<Arc<dyn SessionStore>> {
+    let redis = container.try_get::<phurax_redis::Redis>().ok_or_else(|| {
+        Error::config("auth.session.store = \"redis\" needs the redis extension (`[redis] url`)")
+    })?;
+    Ok(Arc::new(redis_store::RedisSessionStore(redis.connection())))
+}
+
+#[cfg(feature = "redis")]
+mod redis_store {
+    use std::time::Duration;
+
+    use phurax_core::{BoxFuture, Error, Result};
+    use phurax_redis::redis::{self, aio::ConnectionManager};
+    use phurax_security::session::SessionStore;
+
+    /// Sessions in Redis, shared by all instances. Keys are hashes and
+    /// values are encrypted (see `phurax_security::session`).
+    pub(super) struct RedisSessionStore(pub(super) ConnectionManager);
+
+    fn key(k: &str) -> String {
+        format!("phurax:{k}")
+    }
+
+    fn unavailable(e: redis::RedisError) -> Error {
+        tracing::warn!(error = %e, "session store unavailable");
+        Error::unavailable("the session store is unavailable")
+    }
+
+    impl SessionStore for RedisSessionStore {
+        fn put<'a>(
+            &'a self,
+            k: &'a str,
+            value: Vec<u8>,
+            ttl: Duration,
+        ) -> BoxFuture<'a, Result<()>> {
+            Box::pin(async move {
+                let mut c = self.0.clone();
+                redis::cmd("SET")
+                    .arg(key(k))
+                    .arg(value)
+                    .arg("PX")
+                    .arg(ttl.as_millis() as u64)
+                    .query_async::<()>(&mut c)
+                    .await
+                    .map_err(unavailable)
+            })
+        }
+
+        fn get<'a>(&'a self, k: &'a str) -> BoxFuture<'a, Result<Option<Vec<u8>>>> {
+            Box::pin(async move {
+                let mut c = self.0.clone();
+                redis::cmd("GET")
+                    .arg(key(k))
+                    .query_async::<Option<Vec<u8>>>(&mut c)
+                    .await
+                    .map_err(unavailable)
+            })
+        }
+
+        fn take<'a>(&'a self, k: &'a str) -> BoxFuture<'a, Result<Option<Vec<u8>>>> {
+            Box::pin(async move {
+                let mut c = self.0.clone();
+                redis::cmd("GETDEL")
+                    .arg(key(k))
+                    .query_async::<Option<Vec<u8>>>(&mut c)
+                    .await
+                    .map_err(unavailable)
+            })
+        }
+
+        fn delete<'a>(&'a self, k: &'a str) -> BoxFuture<'a, Result<()>> {
+            Box::pin(async move {
+                let mut c = self.0.clone();
+                redis::cmd("DEL")
+                    .arg(key(k))
+                    .query_async::<()>(&mut c)
+                    .await
+                    .map_err(unavailable)
+            })
+        }
+    }
+}

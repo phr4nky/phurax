@@ -359,6 +359,55 @@ Header values can be changed under `[http.headers]` (`hsts`, `content_security_p
 `frame_options`, `referrer_policy`, `cross_origin_resource_policy`). Swagger UI runs under its own
 CSP that only allows the pinned, integrity-checked bundle.
 
+### Browser frontends: cookie sessions (backend-for-frontend)
+
+A single-page app does not need to handle tokens. With `[auth.session]` the server signs the browser
+in through the OpenID Connect authorization code flow with PKCE and keeps the tokens itself. The
+browser only holds an `HttpOnly` cookie:
+
+```toml
+[auth.session]
+enabled = true
+client_id = "web"                       # dev/test default: the Dev Service's `phurax-app`
+redirect_uri = "https://app.example.com/auth/callback"   # a path like /auth/callback in dev/test
+post_logout_redirect_uri = "https://app.example.com/"
+max_age_secs = 28800                    # absolute lifetime
+idle_timeout_secs = 1800
+store = "redis"                         # "memory" by default; Redis for several instances
+# client_secret from PHURAX_AUTH__SESSION__CLIENT_SECRET (required outside dev/test)
+```
+
+```js
+location.href = "/auth/login?return_to=/orders";                // log in
+const s = await (await fetch("/auth/session")).json();          // {authenticated, subject, roles, csrf_token, …}
+await fetch("/api/orders", { method: "POST", headers: { "X-CSRF-Token": s.csrf_token }, body });
+const { logout_url } = await (await fetch("/auth/logout", { method: "POST",
+    headers: { "X-CSRF-Token": s.csrf_token } })).json();
+location.href = logout_url;                                     // also ends the IdP session
+```
+
+A request with the session cookie runs as the session's principal, so `#[authenticated]`,
+`#[roles_allowed]`, policies and rate limits apply exactly as for bearer tokens. A bearer token,
+if present, wins over the cookie.
+
+- **Cookie:** `__Host-phurax-session` is `Secure`, `HttpOnly` and `SameSite=Lax` and holds 256
+  random bits. Every login creates a new id, so a planted session cookie cannot be upgraded
+  (no session fixation).
+- **Storage:** the server stores a hash of the id, never the id itself. The session data is
+  encrypted with AES-256-GCM under a key derived from the cookie value, so a dump of the store
+  (Redis) contains no usable token.
+- **CSRF:** `POST`, `PUT`, `PATCH` and `DELETE` need the `X-CSRF-Token` header from
+  `/auth/session`. Requests the browser marks as cross-site (`Sec-Fetch-Site`) are refused.
+  Bearer-token requests are not affected.
+- **Login:** it is bound to the browser by a second cookie that holds the `state`. The PKCE
+  verifier never leaves the server, and a login completes once, within 10 minutes.
+  `return_to` only accepts local paths, so there is no open redirect.
+- **Token checks:** the access token is verified like a bearer token: issuer, audience,
+  signature. Shortly before it expires, it is renewed with the refresh token. A refused
+  refresh, the idle timeout or the absolute lifetime ends the session.
+- **Errors:** the identity provider's error descriptions never reach the browser. Logins,
+  logouts and CSRF refusals go to the `phurax::audit` log.
+
 ### WebSockets and server-sent events
 
 Both are ordinary endpoints, so the same access rules apply, and they are checked before the
@@ -823,6 +872,7 @@ with the name of the variable to set.
 | `http.rate_limit.requests_per_minute` | `0` (off)                 |
 | `http.rate_limit.per_principal`       | `0` (off)                 |
 | `http.rate_limit.per_tenant`          | `0` (off)                 |
+| `auth.session.enabled`                | `false`                   |
 | `otel.endpoint` (feature `otel`) | unset: no export (`OTEL_EXPORTER_OTLP_ENDPOINT` works too) |
 | `otel.sample_ratio`    | `1.0` (parent-based)                    |
 
