@@ -132,6 +132,10 @@ name = "policies"
 required-features = ["security", "testing"]
 
 [[test]]
+name = "endpoint_rate_limit"
+required-features = ["security", "testing"]
+
+[[test]]
 name = "rate_limit"
 required-features = ["security", "testing"]
 

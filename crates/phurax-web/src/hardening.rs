@@ -181,6 +181,7 @@ pub fn harden(mut router: Router, config: &Config) -> Result<Router> {
     if let Some(cors) = cors_layer(&http.cors, profile)? {
         router = router.layer(cors);
     }
+    let trusted: Arc<[IpAddr]> = http.rate_limit.trusted_proxies.clone().into();
     if http.rate_limit.requests_per_minute > 0 {
         let limiter = Arc::new(RateLimiter {
             limit: http.rate_limit.requests_per_minute,
@@ -194,6 +195,15 @@ pub fn harden(mut router: Router, config: &Config) -> Result<Router> {
             },
         ));
     }
+    // Outermost: every later layer and endpoint sees the client address.
+    router = router.layer(axum::middleware::from_fn(
+        move |mut req: Request, next: Next| {
+            if let Some(ip) = client_ip(&req, &trusted) {
+                req.extensions_mut().insert(ClientIp(ip));
+            }
+            next.run(req)
+        },
+    ));
     Ok(router)
 }
 
@@ -382,6 +392,37 @@ fn cors_layer(cfg: &CorsConfig, profile: Profile) -> Result<Option<CorsLayer>> {
     ))
 }
 
+/// The client's address, as a request extension: the peer, or behind a
+/// trusted proxy (`http.rate_limit.trusted_proxies`) the last
+/// `X-Forwarded-For` entry that is not itself a trusted proxy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClientIp(pub IpAddr);
+
+fn client_ip(req: &Request, trusted: &[IpAddr]) -> Option<IpAddr> {
+    let peer = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|c| c.0.ip())?;
+    if !trusted.contains(&peer) {
+        return Some(peer);
+    }
+    let forwarded = req
+        .headers()
+        .get_all("x-forwarded-for")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .filter_map(|ip| ip.trim().parse::<IpAddr>().ok())
+        .collect::<Vec<_>>();
+    Some(
+        forwarded
+            .into_iter()
+            .rev()
+            .find(|ip| !trusted.contains(ip))
+            .unwrap_or(peer),
+    )
+}
+
 struct RateLimiter {
     limit: u32,
     trusted: Vec<IpAddr>,
@@ -392,28 +433,7 @@ impl RateLimiter {
     /// The client address: the peer, or behind a trusted proxy the last
     /// X-Forwarded-For entry that is not itself a trusted proxy.
     fn client(&self, req: &Request) -> Option<IpAddr> {
-        let peer = req
-            .extensions()
-            .get::<ConnectInfo<SocketAddr>>()
-            .map(|c| c.0.ip())?;
-        if !self.trusted.contains(&peer) {
-            return Some(peer);
-        }
-        let forwarded = req
-            .headers()
-            .get_all("x-forwarded-for")
-            .iter()
-            .filter_map(|v| v.to_str().ok())
-            .flat_map(|v| v.split(','))
-            .filter_map(|ip| ip.trim().parse::<IpAddr>().ok())
-            .collect::<Vec<_>>();
-        Some(
-            forwarded
-                .into_iter()
-                .rev()
-                .find(|ip| !self.trusted.contains(ip))
-                .unwrap_or(peer),
-        )
+        client_ip(req, &self.trusted)
     }
 
     async fn check(&self, req: Request, next: Next) -> Response {

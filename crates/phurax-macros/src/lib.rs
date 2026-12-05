@@ -130,6 +130,9 @@ marker_attribute!(
     permissions_allowed,
     /// Endpoint emits an audit event per request.
     audited,
+    /// Endpoint limit per principal (or client address):
+    /// `#[rate_limit(per_minute = 10)]`, also `per_second` and `per_hour`.
+    rate_limit,
 );
 
 /// Derives `Entity` (table mapping) and the row mapping for a struct, giving

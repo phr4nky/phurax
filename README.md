@@ -355,6 +355,25 @@ store = "redis"                 # share these counters between instances ("memor
 - **Custom extensions:** an extension that authenticates requests returns `true` from
   `Extension::provides_identity`, so the limits see its principal.
 
+**Limits per endpoint.** Expensive or sensitive endpoints get a tighter limit of their own,
+on top of the global limits:
+
+```rust
+#[post("/login")]
+#[permit_all]
+#[rate_limit(per_minute = 5)]     // also per_second, per_hour; or on the whole #[controller]
+async fn login(&self, Json(form): Json<Login>) -> Result<Session> { … }
+```
+
+- **Separate counters:** each endpoint counts per principal. Anonymous requests count per client
+  address, with `X-Forwarded-For` honored only behind `trusted_proxies`.
+- **Refused requests count:** the limit is checked before the access rule, so failed attempts use
+  up the budget too and a brute-force attempt is limited whether it succeeds or not.
+- **Same store and answer as the global limits:** memory or Redis, `429` with `Retry-After`, an
+  audit entry and `http_server_rate_limited_total{scope="endpoint"}`.
+- **Visible:** `cargo phurax routes` shows the limit, and OpenAPI documents the `429` and
+  `x-phurax-rate-limit`.
+
 Header values can be changed under `[http.headers]` (`hsts`, `content_security_policy`,
 `frame_options`, `referrer_policy`, `cross_origin_resource_policy`). Swagger UI runs under its own
 CSP that only allows the pinned, integrity-checked bundle.

@@ -121,6 +121,31 @@ pub struct RouteInfo {
     pub response: Option<SchemaFn>,
     /// Success status code.
     pub status: u16,
+    /// `#[rate_limit(…)]` of the endpoint.
+    pub rate_limit: Option<EndpointLimit>,
+}
+
+/// The limit of a `#[rate_limit(per_minute = 10)]` endpoint: at most `max`
+/// requests per `period_secs`, counted per principal (or per client address
+/// for anonymous requests).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EndpointLimit {
+    /// Requests allowed per period.
+    pub max: u64,
+    /// Length of the period in seconds (1, 60 or 3600).
+    pub period_secs: u64,
+}
+
+impl std::fmt::Display for EndpointLimit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let unit = match self.period_secs {
+            1 => "s",
+            60 => "min",
+            3600 => "h",
+            _ => return write!(f, "{}/{}s", self.max, self.period_secs),
+        };
+        write!(f, "{}/{unit}", self.max)
+    }
 }
 
 /// A controller, submitted by `#[controller]`.

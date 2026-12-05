@@ -49,6 +49,16 @@ All notable changes to this project are documented here. The format follows
   - `store = "redis"` shares the counters between instances, with hashed keys. While Redis is
     down, each instance counts on its own.
   - New `Extension::provides_identity`: authenticating extensions are wrapped outermost.
+- Rate limits per endpoint: `#[rate_limit(per_second | per_minute | per_hour = N)]` on an
+  endpoint or a whole controller.
+  - Counted per principal, and per client address for anonymous requests. Refused requests count
+    too.
+  - Uses the same store as the global limits (memory or Redis); the answer is `429` with
+    `Retry-After`.
+  - Shown by `cargo phurax routes` and in OpenAPI (`429`, `x-phurax-rate-limit`).
+  - The client address is available to handlers and layers as the request extension
+    `phurax::web::hardening::ClientIp`.
+  - `RateStore::hit_period` serves windows other than a minute.
 - REST client authentication: `[rest_clients.<name>.oauth2]`.
   - Client credentials, with tokens cached until shortly before they expire.
   - A single token request for concurrent calls, and one retry with a new token after `401`.
