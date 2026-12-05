@@ -18,11 +18,18 @@
 //!
 //! An RPC is the route `POST /shop.v1.Orders/GetOrder` of the application's
 //! router, so authentication, HTTP hardening and rate limits apply to it as
-//! to every endpoint. This module is the wire format (unary calls, protobuf
-//! messages, no compression), the mapping of [`Error`] to gRPC status codes,
-//! and the `.proto` files of the services ([`proto_files`]).
+//! to every endpoint. This module is the wire format (unary and streaming
+//! calls, protobuf messages, no compression), the mapping of [`Error`] to
+//! gRPC status codes, and the `.proto` files of the services
+//! ([`proto_files`]).
 //!
-//! - The access rule runs before the request message is read.
+//! [`Streaming`] as the request and [`ResponseStream`] as the response make
+//! a method streaming.
+//!
+//! - The access rule runs before the request message, or the first message
+//!   of a request stream, is read.
+//! - Every message of a request stream is limited to `http.max_body_bytes`
+//!   and validated.
 //! - Only `application/grpc` requests over HTTP/2 are accepted.
 //! - Internal errors reach the client as `INTERNAL` with an error id, never
 //!   with their message.
@@ -30,6 +37,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::future::Future;
+use std::pin::Pin;
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use axum::body::{Body, Bytes};
@@ -39,6 +48,7 @@ use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, Version};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
+use futures_util::{Stream, StreamExt as _};
 use http_body_util::BodyExt;
 use phurax_core::error::Problem;
 use phurax_core::{Access, Error, Principal};
@@ -46,6 +56,11 @@ use tracing::Instrument;
 
 #[doc(hidden)]
 pub use prost as __prost;
+
+/// Largest message of a request stream when `[http]` sets no limit.
+const DEFAULT_MAX_MESSAGE: usize = 1024 * 1024;
+/// Longest deadline a caller can ask for.
+const MAX_DEADLINE: Duration = Duration::from_secs(365 * 24 * 3600);
 
 /// A gRPC status code.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -250,16 +265,15 @@ fn finish(mut res: Response, code: Code) -> Response {
 }
 
 /// A successful unary response: one message, then the status as trailers.
-fn message_response(message: Vec<u8>) -> Response {
-    let mut frame = Vec::with_capacity(message.len() + 5);
-    frame.push(0);
-    frame.extend_from_slice(&(message.len() as u32).to_be_bytes());
-    frame.extend_from_slice(&message);
+fn message_response(frame: Bytes) -> Response {
     let mut trailers = HeaderMap::new();
     set_status(&mut trailers, Code::Ok, "");
-    let body = http_body_util::Full::new(Bytes::from(frame)).with_trailers(std::future::ready(
-        Some(Ok::<_, std::convert::Infallible>(trailers)),
-    ));
+    let body = http_body_util::Full::new(frame).with_trailers(std::future::ready(Some(Ok::<
+        _,
+        std::convert::Infallible,
+    >(
+        trailers
+    ))));
     finish(Response::new(Body::new(body)), Code::Ok)
 }
 
@@ -388,12 +402,8 @@ pub async fn __extract<T: FromRequestParts<()>>(parts: &mut Parts) -> Result<T, 
         })
 }
 
-async fn read_message<Req: prost::Message + Default>(
-    parts: &Parts,
-    body: Body,
-) -> Result<Req, Status> {
-    if parts
-        .headers
+fn refuse_compression(headers: &HeaderMap) -> Result<(), Status> {
+    if headers
         .get("grpc-encoding")
         .is_some_and(|v| v.as_bytes() != b"identity")
     {
@@ -402,6 +412,13 @@ async fn read_message<Req: prost::Message + Default>(
             "compressed messages are not supported",
         ));
     }
+    Ok(())
+}
+
+async fn read_message<Req: prost::Message + Default>(
+    parts: &Parts,
+    body: Body,
+) -> Result<Req, Status> {
     // Through the `Bytes` extractor, so `http.max_body_bytes` applies.
     let mut carrier = Request::new(body);
     *carrier.extensions_mut() = parts.extensions.clone();
@@ -439,25 +456,451 @@ async fn read_message<Req: prost::Message + Default>(
     })
 }
 
-/// Serves one unary call: reads the message, calls the method, answers
-/// with the message or a status.
+/// The messages a caller sends to a client-streaming or bidirectional RPC:
+///
+/// ```ignore
+/// #[rpc]
+/// #[authenticated]
+/// async fn upload(&self, mut request: Streaming<Chunk>) -> Result<Summary> {
+///     let mut bytes = 0;
+///     while let Some(chunk) = request.message().await? {
+///         bytes += chunk.data.len() as u64;
+///     }
+///     Ok(Summary { bytes })
+/// }
+/// ```
+///
+/// Every message is limited to `http.max_body_bytes` and checked against its
+/// `#[derive(Validate)]` rules before the method sees it.
+pub struct Streaming<T> {
+    body: Body,
+    buf: Vec<u8>,
+    max: usize,
+    done: bool,
+    validate: fn(&T) -> Result<(), Error>,
+}
+
+impl<T> std::fmt::Debug for Streaming<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Streaming")
+            .field("done", &self.done)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<T: prost::Message + Default> Streaming<T> {
+    /// The next message, or `None` when the caller has sent all of them.
+    ///
+    /// A message that is too large, broken or invalid is an error; the
+    /// stream ends there. Return the error (`?`) to answer the caller with
+    /// the matching status.
+    pub async fn message(&mut self) -> Result<Option<T>, Error> {
+        if self.done {
+            return Ok(None);
+        }
+        let next = self.read().await;
+        if !matches!(next, Ok(Some(_))) {
+            self.done = true;
+            self.buf = Vec::new();
+        }
+        next
+    }
+
+    async fn read(&mut self) -> Result<Option<T>, Error> {
+        loop {
+            if self.buf.len() >= 5 {
+                if self.buf[0] != 0 {
+                    return Err(Error::bad_request("compressed messages are not supported"));
+                }
+                let len = u32::from_be_bytes([self.buf[1], self.buf[2], self.buf[3], self.buf[4]])
+                    as usize;
+                // Refused before the message is buffered.
+                if len > self.max {
+                    return Err(Error::too_many_requests(format!(
+                        "a message of the request stream is larger than {} bytes",
+                        self.max
+                    )));
+                }
+                if self.buf.len() - 5 >= len {
+                    // Nothing of the message is echoed.
+                    let message = T::decode(&self.buf[5..5 + len]).map_err(|_| {
+                        Error::bad_request("a message of the request stream could not be decoded")
+                    })?;
+                    self.buf.drain(..5 + len);
+                    (self.validate)(&message)?;
+                    return Ok(Some(message));
+                }
+            }
+            match self.body.frame().await {
+                Some(Ok(frame)) => {
+                    if let Ok(data) = frame.into_data() {
+                        self.buf.extend_from_slice(&data);
+                    }
+                }
+                Some(Err(_)) => {
+                    return Err(Error::bad_request("the request stream could not be read"));
+                }
+                None if self.buf.is_empty() => return Ok(None),
+                None => {
+                    return Err(Error::bad_request(
+                        "the request stream ended inside a message",
+                    ));
+                }
+            }
+        }
+    }
+
+    /// Sets the validation of the message type (generated by `#[grpc]`).
+    #[doc(hidden)]
+    pub fn __validated(mut self, validate: fn(&T) -> Result<(), Error>) -> Self {
+        self.validate = validate;
+        self
+    }
+}
+
+/// Where the method of a streaming RPC puts its response messages. See
+/// [`ResponseStream::new`].
+pub struct ResponseSink<T> {
+    tx: tokio::sync::mpsc::Sender<T>,
+}
+
+impl<T> Clone for ResponseSink<T> {
+    fn clone(&self) -> Self {
+        Self {
+            tx: self.tx.clone(),
+        }
+    }
+}
+
+impl<T> std::fmt::Debug for ResponseSink<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ResponseSink").finish_non_exhaustive()
+    }
+}
+
+impl<T> ResponseSink<T> {
+    /// Sends one message. Waits while the caller reads slower than the
+    /// method writes, so a slow caller never makes the server buffer.
+    ///
+    /// Fails when the call is over (the caller went away or its deadline
+    /// passed).
+    pub async fn send(&self, message: T) -> Result<(), Error> {
+        self.tx
+            .send(message)
+            .await
+            .map_err(|_| Error::unavailable("the gRPC call is over"))
+    }
+}
+
+type Messages<T> = Pin<Box<dyn Stream<Item = Result<T, Error>> + Send>>;
+
+/// The messages a server-streaming or bidirectional RPC answers with:
+///
+/// ```ignore
+/// #[rpc]
+/// #[permissions_allowed("orders:read")]
+/// async fn watch(&self, request: Watch) -> Result<ResponseStream<Order>> {
+///     let orders = self.orders.clone();
+///     Ok(ResponseStream::new(move |out| async move {
+///         for order in orders.since(&request.cursor).await? {
+///             out.send(order).await?;
+///         }
+///         Ok(())
+///     }))
+/// }
+/// ```
+///
+/// An error ends the stream with its status (internal errors with an error
+/// id only). When the caller goes away or its deadline passes, the stream
+/// and everything it holds are dropped.
+pub struct ResponseStream<T> {
+    messages: Messages<T>,
+}
+
+impl<T> std::fmt::Debug for ResponseStream<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ResponseStream").finish_non_exhaustive()
+    }
+}
+
+impl<T: Send + 'static> ResponseStream<T> {
+    /// A stream of the messages `produce` sends. `produce` runs while the
+    /// caller reads: it is not a background task, and it stops at the next
+    /// `.await` once the call is over.
+    pub fn new<F, Fut>(produce: F) -> Self
+    where
+        F: FnOnce(ResponseSink<T>) -> Fut,
+        Fut: Future<Output = Result<(), Error>> + Send + 'static,
+    {
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        Self {
+            messages: Box::pin(Produced {
+                rx,
+                producer: Some(Box::pin(produce(ResponseSink { tx }))),
+                failed: None,
+            }),
+        }
+    }
+
+    /// The messages of a stream (`futures`, `tokio-stream`, …).
+    pub fn from_stream<S, E>(stream: S) -> Self
+    where
+        S: Stream<Item = Result<T, E>> + Send + 'static,
+        E: Into<Error>,
+    {
+        Self {
+            messages: Box::pin(stream.map(|item| item.map_err(Into::into))),
+        }
+    }
+
+    /// Messages that are already there.
+    pub fn from_messages<I>(messages: I) -> Self
+    where
+        I: IntoIterator<Item = T>,
+        I::IntoIter: Send + 'static,
+    {
+        Self {
+            messages: Box::pin(futures_util::stream::iter(messages.into_iter().map(Ok))),
+        }
+    }
+}
+
+type Producer = Pin<Box<dyn Future<Output = Result<(), Error>> + Send>>;
+
+/// The stream behind [`ResponseStream::new`]: yields what the producer
+/// sends and polls the producer in place.
+struct Produced<T> {
+    rx: tokio::sync::mpsc::Receiver<T>,
+    producer: Option<Producer>,
+    failed: Option<Error>,
+}
+
+impl<T> Stream for Produced<T> {
+    type Item = Result<T, Error>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = &mut *self;
+        loop {
+            let closed = match this.rx.poll_recv(cx) {
+                Poll::Ready(Some(message)) => return Poll::Ready(Some(Ok(message))),
+                Poll::Ready(None) => true,
+                Poll::Pending => false,
+            };
+            match this.producer.as_mut() {
+                Some(producer) => match producer.as_mut().poll(cx) {
+                    Poll::Ready(result) => {
+                        // Messages sent before the end are delivered first.
+                        this.producer = None;
+                        this.failed = result.err();
+                    }
+                    Poll::Pending => return Poll::Pending,
+                },
+                None if closed => return Poll::Ready(this.failed.take().map(Err)),
+                // A clone of the sink lives on elsewhere, e.g. in a task.
+                None => return Poll::Pending,
+            }
+        }
+    }
+}
+
+/// Span and metrics of one call; finished exactly once, with its code.
+struct Recorder {
+    rpc: &'static Rpc,
+    started: Instant,
+    span: tracing::Span,
+}
+
+impl Recorder {
+    fn new(rpc: &'static Rpc) -> Self {
+        Self {
+            rpc,
+            started: Instant::now(),
+            span: tracing::info_span!(
+                "grpc.request",
+                rpc.system = "grpc",
+                rpc.service = rpc.service,
+                rpc.method = rpc.method,
+                rpc.grpc.status_code = tracing::field::Empty,
+                otel.status_code = tracing::field::Empty,
+            ),
+        }
+    }
+
+    fn finish(self, code: Code) {
+        self.span.record("rpc.grpc.status_code", code as u8);
+        if matches!(
+            code,
+            Code::Internal | Code::Unknown | Code::Unavailable | Code::DeadlineExceeded
+        ) {
+            self.span.record("otel.status_code", "ERROR");
+        }
+        let labels = [
+            ("rpc_service", self.rpc.service.to_string()),
+            ("rpc_method", self.rpc.method.to_string()),
+            ("rpc_grpc_status_code", (code as u8).to_string()),
+        ];
+        metrics::counter!("rpc_server_requests_total", &labels).increment(1);
+        metrics::histogram!("rpc_server_duration_seconds", &labels)
+            .record(self.started.elapsed().as_secs_f64());
+    }
+}
+
+fn frame_of(message: &impl prost::Message) -> Result<Bytes, Status> {
+    let len = message.encoded_len();
+    let Ok(header) = u32::try_from(len) else {
+        return Err(Status::from(Error::internal(std::io::Error::other(
+            "gRPC response message larger than 4 GiB",
+        ))));
+    };
+    let mut frame = Vec::with_capacity(len + 5);
+    frame.push(0);
+    frame.extend_from_slice(&header.to_be_bytes());
+    frame.extend_from_slice(&message.encode_to_vec());
+    Ok(Bytes::from(frame))
+}
+
+/// The body of a streamed response: one frame per message, then the status
+/// as trailers.
+struct StreamBody<T> {
+    messages: Option<Messages<T>>,
+    deadline: Option<Pin<Box<tokio::time::Sleep>>>,
+    recorder: Option<Recorder>,
+}
+
+impl<T: prost::Message> http_body::Body for StreamBody<T> {
+    type Data = Bytes;
+    type Error = std::convert::Infallible;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<http_body::Frame<Bytes>, Self::Error>>> {
+        let this = &mut *self;
+        let Some(messages) = this.messages.as_mut() else {
+            return Poll::Ready(None);
+        };
+        let span = this.recorder.as_ref().map(|r| r.span.clone());
+        let _entered = span.as_ref().map(tracing::Span::enter);
+        let expired = this
+            .deadline
+            .as_mut()
+            .is_some_and(|d| d.as_mut().poll(cx).is_ready());
+        let end = if expired {
+            Status::new(Code::DeadlineExceeded, "the deadline of the call passed")
+        } else {
+            match messages.as_mut().poll_next(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Some(Ok(message))) => match frame_of(&message) {
+                    Ok(frame) => return Poll::Ready(Some(Ok(http_body::Frame::data(frame)))),
+                    Err(status) => status,
+                },
+                Poll::Ready(Some(Err(err))) => Status::from(err),
+                Poll::Ready(None) => Status::new(Code::Ok, ""),
+            }
+        };
+        // Dropped here, so the method stops with the stream.
+        this.messages = None;
+        this.deadline = None;
+        if let Some(recorder) = this.recorder.take() {
+            recorder.finish(end.code);
+        }
+        let mut trailers = HeaderMap::new();
+        set_status(&mut trailers, end.code, &end.message);
+        Poll::Ready(Some(Ok(http_body::Frame::trailers(trailers))))
+    }
+}
+
+impl<T> Drop for StreamBody<T> {
+    fn drop(&mut self) {
+        // The caller went away before the stream ended.
+        if let Some(recorder) = self.recorder.take() {
+            recorder.finish(Code::Cancelled);
+        }
+    }
+}
+
+/// What an RPC method takes: one message or [`Streaming`].
 #[doc(hidden)]
-pub async fn __unary<Req, Res, F, Fut>(rpc: &'static Rpc, req: Request, call: F) -> Response
+pub trait __Incoming: Sized {
+    fn read(parts: &Parts, body: Body) -> impl Future<Output = Result<Self, Status>> + Send;
+}
+
+impl<T: prost::Message + Default> __Incoming for T {
+    fn read(parts: &Parts, body: Body) -> impl Future<Output = Result<Self, Status>> + Send {
+        read_message(parts, body)
+    }
+}
+
+impl<T: prost::Message + Default> __Incoming for Streaming<T> {
+    fn read(parts: &Parts, body: Body) -> impl Future<Output = Result<Self, Status>> + Send {
+        let max = parts
+            .extensions
+            .get::<crate::hardening::MaxBodyBytes>()
+            .map_or(DEFAULT_MAX_MESSAGE, |m| m.0);
+        std::future::ready(Ok(Self {
+            body,
+            buf: Vec::new(),
+            max,
+            done: false,
+            validate: |_| Ok(()),
+        }))
+    }
+}
+
+/// What an RPC method answers with: one message or [`ResponseStream`].
+#[doc(hidden)]
+pub trait __Outgoing {
+    #[doc(hidden)]
+    fn __respond(self, call: __Call) -> Response;
+}
+
+/// The call an answer belongs to.
+#[doc(hidden)]
+pub struct __Call {
+    recorder: Recorder,
+    deadline: Option<tokio::time::Instant>,
+}
+
+impl<T: prost::Message> __Outgoing for T {
+    fn __respond(self, call: __Call) -> Response {
+        match frame_of(&self) {
+            Ok(frame) => {
+                call.recorder.finish(Code::Ok);
+                message_response(frame)
+            }
+            Err(status) => {
+                call.recorder.finish(status.code);
+                status.response()
+            }
+        }
+    }
+}
+
+impl<T: prost::Message + 'static> __Outgoing for ResponseStream<T> {
+    fn __respond(self, call: __Call) -> Response {
+        let body = StreamBody {
+            messages: Some(self.messages),
+            deadline: call
+                .deadline
+                .map(|at| Box::pin(tokio::time::sleep_until(at))),
+            recorder: Some(call.recorder),
+        };
+        finish(Response::new(Body::new(body)), Code::Ok)
+    }
+}
+
+/// Serves one call: reads the message (or hands over the request stream),
+/// calls the method, answers with its message, its stream or a status.
+#[doc(hidden)]
+pub async fn __call<In, Out, F, Fut>(rpc: &'static Rpc, req: Request, call: F) -> Response
 where
-    Req: prost::Message + Default,
-    Res: prost::Message,
-    F: FnOnce(Parts, Req) -> Fut,
-    Fut: Future<Output = Result<Res, Status>>,
+    In: __Incoming,
+    Out: __Outgoing,
+    F: FnOnce(Parts, In) -> Fut,
+    Fut: Future<Output = Result<Out, Status>>,
 {
-    let started = Instant::now();
-    let span = tracing::info_span!(
-        "grpc.request",
-        rpc.system = "grpc",
-        rpc.service = rpc.service,
-        rpc.method = rpc.method,
-        rpc.grpc.status_code = tracing::field::Empty,
-        otel.status_code = tracing::field::Empty,
-    );
+    let recorder = Recorder::new(rpc);
+    let span = recorder.span.clone();
     let result = async {
         let (parts, body) = req.into_parts();
         // Checked again here (defense in depth); `__guard` already ran it
@@ -465,48 +908,28 @@ where
         rpc.access
             .check(parts.extensions.get::<Principal>())
             .map_err(Status::from)?;
-        let limit = deadline(&parts.headers)?;
-        let message: Req = read_message(&parts, body).await?;
+        let limit =
+            deadline(&parts.headers)?.map(|d| tokio::time::Instant::now() + d.min(MAX_DEADLINE));
+        refuse_compression(&parts.headers)?;
+        let message = In::read(&parts, body).await?;
         let reply = match limit {
-            Some(limit) => tokio::time::timeout(limit, call(parts, message))
+            Some(at) => tokio::time::timeout_at(at, call(parts, message))
                 .await
                 .map_err(|_| {
                     Status::new(Code::DeadlineExceeded, "the deadline of the call passed")
                 })?,
             None => call(parts, message).await,
         }?;
-        let bytes = reply.encode_to_vec();
-        if u32::try_from(bytes.len()).is_err() {
-            return Err(Status::from(Error::internal(std::io::Error::other(
-                "gRPC response message larger than 4 GiB",
-            ))));
-        }
-        Ok(bytes)
+        Ok::<_, Status>((reply, limit))
     }
-    .instrument(span.clone())
+    .instrument(span)
     .await;
-    let code = match &result {
-        Ok(_) => Code::Ok,
-        Err(status) => status.code,
-    };
-    span.record("rpc.grpc.status_code", code as u8);
-    if matches!(
-        code,
-        Code::Internal | Code::Unknown | Code::Unavailable | Code::DeadlineExceeded
-    ) {
-        span.record("otel.status_code", "ERROR");
-    }
-    let labels = [
-        ("rpc_service", rpc.service.to_string()),
-        ("rpc_method", rpc.method.to_string()),
-        ("rpc_grpc_status_code", (code as u8).to_string()),
-    ];
-    metrics::counter!("rpc_server_requests_total", &labels).increment(1);
-    metrics::histogram!("rpc_server_duration_seconds", &labels)
-        .record(started.elapsed().as_secs_f64());
     match result {
-        Ok(bytes) => message_response(bytes),
-        Err(status) => status.response(),
+        Ok((reply, deadline)) => reply.__respond(__Call { recorder, deadline }),
+        Err(status) => {
+            recorder.finish(status.code);
+            status.response()
+        }
     }
 }
 
@@ -581,6 +1004,10 @@ pub struct RpcInfo {
     pub request: fn() -> MessageSchema,
     /// Response message.
     pub response: fn() -> MessageSchema,
+    /// The caller sends a stream of request messages.
+    pub client_streaming: bool,
+    /// The method answers with a stream of response messages.
+    pub server_streaming: bool,
 }
 
 /// A service, submitted by `#[grpc]`.
@@ -655,10 +1082,15 @@ pub fn proto_files() -> BTreeMap<String, String> {
                 let (request, response) = ((rpc.request)(), (rpc.response)());
                 comment(&mut out, "  ", rpc.doc);
                 let _ = writeln!(out, "  // Access: {}", rpc.access.describe());
+                let stream = |on: bool| if on { "stream " } else { "" };
                 let _ = writeln!(
                     out,
-                    "  rpc {} ({}) returns ({});",
-                    rpc.name, request.name, response.name
+                    "  rpc {} ({}{}) returns ({}{});",
+                    rpc.name,
+                    stream(rpc.client_streaming),
+                    request.name,
+                    stream(rpc.server_streaming),
+                    response.name
                 );
                 collect(request, &mut messages);
                 collect(response, &mut messages);

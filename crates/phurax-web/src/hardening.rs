@@ -222,7 +222,12 @@ async fn timeout(limit: Duration, req: Request, next: Next) -> Response {
     }
 }
 
-async fn body_limit(max: usize, req: Request, next: Next) -> Response {
+/// `http.max_body_bytes`, for code that reads a body in pieces (gRPC
+/// request streams) and so past the extractors that enforce the limit.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct MaxBodyBytes(#[cfg_attr(not(feature = "grpc"), allow(dead_code))] pub usize);
+
+async fn body_limit(max: usize, mut req: Request, next: Next) -> Response {
     let declared = req
         .headers()
         .get(header::CONTENT_LENGTH)
@@ -235,6 +240,7 @@ async fn body_limit(max: usize, req: Request, next: Next) -> Response {
         )
         .into_response();
     }
+    req.extensions_mut().insert(MaxBodyBytes(max));
     next.run(req).await
 }
 

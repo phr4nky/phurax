@@ -171,6 +171,8 @@ pub mod prelude {
     };
     pub use crate::{grpc, grpc_message, rpc};
     pub use crate::{tool, tools};
+    #[cfg(feature = "grpc")]
+    pub use phurax_web::grpc::{ResponseStream, Streaming};
     pub use std::sync::Arc;
 
     #[cfg(feature = "postgres")]

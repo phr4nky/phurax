@@ -216,6 +216,8 @@ pub fn grpc_message(attr: TokenStream, item: TokenStream) -> TokenStream {
 }
 
 /// A gRPC method: `#[rpc]` or `#[rpc("MethodName")]`. Only inside `#[grpc]`.
+/// `Streaming<Message>` as the request and `Result<ResponseStream<Message>>`
+/// as the return type make it a streaming method.
 #[proc_macro_attribute]
 pub fn rpc(_attr: TokenStream, item: TokenStream) -> TokenStream {
     let item2: proc_macro2::TokenStream = item.into();
