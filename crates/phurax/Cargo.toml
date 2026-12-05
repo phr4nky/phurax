@@ -101,6 +101,14 @@ name = "otel"
 required-features = ["otel"]
 
 [[test]]
+name = "otel_logs"
+required-features = ["otel"]
+
+[[test]]
+name = "otel_logs_trace"
+required-features = ["otel"]
+
+[[test]]
 name = "otel_metrics"
 required-features = ["otel"]
 

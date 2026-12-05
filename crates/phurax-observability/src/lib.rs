@@ -145,6 +145,14 @@ pub fn init_logging(config: &Config) -> Result<()> {
             ))
         })
     };
+    #[cfg(feature = "otel")]
+    otel::validate(config)?;
+    // One subscriber per process. A later start (several applications in
+    // one test binary) must not create exporters it never attaches: their
+    // batch processors would run on that start's runtime and outlive it.
+    if tracing::dispatcher::has_been_set() {
+        return Ok(());
+    }
     let fmt = tracing_subscriber::fmt::layer();
     let fmt: BoxedLayer = if format == "json" {
         fmt.json().flatten_event(true).with_filter(filter()).boxed()
@@ -156,6 +164,21 @@ pub fn init_logging(config: &Config) -> Result<()> {
     #[cfg(feature = "otel")]
     if let Some(otel) = otel::layer::<Registry>(config)? {
         layers.push(otel.with_filter(filter()).boxed());
+    }
+    #[cfg(feature = "otel")]
+    if let Some((logs, logs_level)) = otel::log_layer(config)? {
+        let mut log_filter = match logs_level {
+            Some(l) => EnvFilter::new(format!("{l},phurax::audit=info")),
+            None => filter(),
+        };
+        for target in otel::LOG_EXCLUDED {
+            log_filter = log_filter.add_directive(
+                format!("{target}=off")
+                    .parse()
+                    .map_err(|e| phurax_core::Error::config(format!("log filter: {e}")))?,
+            );
+        }
+        layers.push(logs.with_filter(log_filter).boxed());
     }
     // `try_init` fails if a subscriber already exists (e.g. in tests); that is fine.
     let _ = tracing_subscriber::registry().with(layers).try_init();

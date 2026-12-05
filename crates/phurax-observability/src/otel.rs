@@ -1,11 +1,20 @@
-//! OpenTelemetry tracing: spans from `tracing`, exported via OTLP/HTTP.
+//! OpenTelemetry: spans and log events from `tracing`, exported via
+//! OTLP/HTTP.
 //!
 //! ```toml
 //! [otel]
 //! endpoint = "http://otel-collector:4318"   # or OTEL_EXPORTER_OTLP_ENDPOINT
 //! service_name = "orders"                   # or OTEL_SERVICE_NAME; default "phurax"
 //! sample_ratio = 0.25                       # of new traces; callers' decisions are kept
+//! logs = true                               # export log events (default: with export)
+//! logs_level = "info"                       # least severe level exported (default: log.level)
 //! ```
+//!
+//! Log records carry the trace and span id of the request they belong to,
+//! so a collector links them to its trace. Audit events (`phurax::audit`)
+//! are always exported at `info`. Events of the exporter's own HTTP stack
+//! and of the OpenTelemetry SDK are never exported: a log about an export
+//! would be exported again.
 //!
 //! Export starts when an endpoint is configured (or `enabled = true`);
 //! collector credentials go in `OTEL_EXPORTER_OTLP_HEADERS`, never in
@@ -18,8 +27,11 @@ use std::time::Duration;
 use axum::http::HeaderMap;
 use opentelemetry::propagation::{Extractor, Injector, TextMapPropagator};
 use opentelemetry::trace::TracerProvider as _;
+use opentelemetry_appender_tracing::layer::OpenTelemetryTracingBridge;
 use opentelemetry_otlp::{WithExportConfig, WithHttpConfig};
 use opentelemetry_sdk::Resource;
+use opentelemetry_sdk::error::OTelSdkResult;
+use opentelemetry_sdk::logs::{LogBatch, LogExporter, SdkLogger, SdkLoggerProvider};
 use opentelemetry_sdk::propagation::TraceContextPropagator;
 use opentelemetry_sdk::trace::{Sampler, SdkTracerProvider};
 use phurax_core::{Config, Error, Result};
@@ -47,6 +59,148 @@ pub struct OtelConfig {
     /// `semantic` (default): Phurax's HTTP metrics under the OpenTelemetry
     /// semantic-convention names; `prometheus`: every metric as recorded.
     pub metric_names: Option<String>,
+    /// Export log events (default: when export is on).
+    pub logs: Option<bool>,
+    /// Least severe level exported as logs (default: `log.level`).
+    pub logs_level: Option<String>,
+}
+
+/// Targets whose events are never exported as logs: the exporter's HTTP
+/// stack and the SDK itself.
+pub(crate) const LOG_EXCLUDED: &[&str] = &[
+    "opentelemetry",
+    "opentelemetry_sdk",
+    "opentelemetry_otlp",
+    "opentelemetry_http",
+    "opentelemetry_appender_tracing",
+    "hyper",
+    "hyper_util",
+    "reqwest",
+    "h2",
+    "rustls",
+];
+
+/// Whether OTLP export is on (configured endpoint, environment or
+/// `enabled`).
+fn export_on(cfg: &OtelConfig) -> bool {
+    let env_endpoint = std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT")
+        .or_else(|_| std::env::var("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"))
+        .ok();
+    cfg.enabled
+        .unwrap_or(cfg.endpoint.is_some() || env_endpoint.is_some())
+}
+
+/// Checks `[otel]` without creating anything.
+pub(crate) fn validate(config: &Config) -> Result<()> {
+    let cfg: OtelConfig = config.get_section("otel")?;
+    // Set either way: incoming trace ids are kept in logs and passed on.
+    opentelemetry::global::set_text_map_propagator(TraceContextPropagator::new());
+    if !export_on(&cfg) {
+        return Ok(());
+    }
+    if !(0.0..=1.0).contains(&cfg.sample_ratio.unwrap_or(1.0)) {
+        return Err(Error::config(
+            "otel.sample_ratio must be between 0.0 and 1.0",
+        ));
+    }
+    if let Some(level) = &cfg.logs_level
+        && level.parse::<tracing::Level>().is_err()
+    {
+        return Err(Error::config(format!(
+            "otel.logs_level: `{level}` is not a level (trace, debug, info, warn, error)"
+        )));
+    }
+    check_endpoint(&cfg)
+}
+
+fn check_endpoint(cfg: &OtelConfig) -> Result<()> {
+    if let Some(e) = &cfg.endpoint
+        && !(e.starts_with("http://") || e.starts_with("https://"))
+    {
+        return Err(Error::config(format!(
+            "otel.endpoint must be an http(s) URL of an OTLP/HTTP collector, e.g. http://localhost:4318 (got `{e}`)"
+        )));
+    }
+    Ok(())
+}
+
+/// Runs every export with telemetry suppressed: events that the exporter's
+/// HTTP client logs while sending a batch are dropped instead of becoming
+/// the next batch (a feedback loop at `debug` or `trace`).
+#[derive(Debug)]
+struct QuietExporter<E>(E);
+
+impl<E: LogExporter> LogExporter for QuietExporter<E> {
+    fn export(
+        &self,
+        batch: LogBatch<'_>,
+    ) -> impl std::future::Future<Output = OTelSdkResult> + Send {
+        use opentelemetry::context::FutureExt as _;
+        self.0
+            .export(batch)
+            .with_context(opentelemetry::Context::current().with_telemetry_suppressed())
+    }
+
+    fn shutdown_with_timeout(&self, timeout: Duration) -> OTelSdkResult {
+        self.0.shutdown_with_timeout(timeout)
+    }
+
+    fn event_enabled(
+        &self,
+        level: opentelemetry::logs::Severity,
+        target: &str,
+        name: Option<&str>,
+    ) -> bool {
+        self.0.event_enabled(level, target, name)
+    }
+
+    fn set_resource(&mut self, resource: &Resource) {
+        self.0.set_resource(resource);
+    }
+}
+
+/// The `tracing` layer that turns events into log records.
+pub(crate) type LogLayer = OpenTelemetryTracingBridge<SdkLoggerProvider, SdkLogger>;
+
+static LOG_PROVIDER: OnceLock<Mutex<Option<SdkLoggerProvider>>> = OnceLock::new();
+
+fn log_provider_slot() -> &'static Mutex<Option<SdkLoggerProvider>> {
+    LOG_PROVIDER.get_or_init(|| Mutex::new(None))
+}
+
+/// The layer that exports log events, and the configured `logs_level`, or
+/// `None` when log export is off.
+pub(crate) fn log_layer(config: &Config) -> Result<Option<(LogLayer, Option<String>)>> {
+    let cfg: OtelConfig = config.get_section("otel")?;
+    // Endpoint and level are checked by `validate`.
+    if !export_on(&cfg) || !cfg.logs.unwrap_or(true) {
+        return Ok(None);
+    }
+    let mut exporter = opentelemetry_otlp::LogExporter::builder()
+        .with_http()
+        .with_timeout(Duration::from_secs(cfg.timeout_secs.unwrap_or(10)))
+        .with_headers(Default::default());
+    if let Some(endpoint) = &cfg.endpoint {
+        exporter = exporter.with_endpoint(format!("{}/v1/logs", endpoint.trim_end_matches('/')));
+    }
+    let exporter = exporter
+        .build()
+        .map_err(|e| Error::config(format!("OpenTelemetry log exporter: {e}")))?;
+    let processor =
+        opentelemetry_sdk::logs::log_processor_with_async_runtime::BatchLogProcessor::builder(
+            QuietExporter(exporter),
+            opentelemetry_sdk::runtime::Tokio,
+        )
+        .build();
+    let provider = SdkLoggerProvider::builder()
+        .with_log_processor(processor)
+        .with_resource(resource(&cfg))
+        .build();
+    let layer = OpenTelemetryTracingBridge::new(&provider);
+    *log_provider_slot()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner()) = Some(provider);
+    Ok(Some((layer, cfg.logs_level.clone())))
 }
 
 /// The resource describing this service.
@@ -80,30 +234,11 @@ where
     S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>,
 {
     let cfg: OtelConfig = config.get_section("otel")?;
-    let env_endpoint = std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT")
-        .or_else(|_| std::env::var("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"))
-        .ok();
-    let enabled = cfg
-        .enabled
-        .unwrap_or(cfg.endpoint.is_some() || env_endpoint.is_some());
-    // The propagator is set either way: incoming trace ids are kept in logs.
-    opentelemetry::global::set_text_map_propagator(TraceContextPropagator::new());
-    if !enabled {
+    if !export_on(&cfg) {
         return Ok(None);
     }
+    // Checked by `validate`.
     let ratio = cfg.sample_ratio.unwrap_or(1.0);
-    if !(0.0..=1.0).contains(&ratio) {
-        return Err(Error::config(
-            "otel.sample_ratio must be between 0.0 and 1.0",
-        ));
-    }
-    if let Some(e) = &cfg.endpoint
-        && !(e.starts_with("http://") || e.starts_with("https://"))
-    {
-        return Err(Error::config(format!(
-            "otel.endpoint must be an http(s) URL of an OTLP/HTTP collector, e.g. http://localhost:4318 (got `{e}`)"
-        )));
-    }
     let mut exporter = opentelemetry_otlp::SpanExporter::builder()
         .with_http()
         .with_timeout(Duration::from_secs(cfg.timeout_secs.unwrap_or(10)))
@@ -133,8 +268,17 @@ where
     Ok(Some(tracing_opentelemetry::layer().with_tracer(tracer)))
 }
 
-/// Sends buffered spans (called on shutdown).
+/// Sends buffered spans and log records (called on shutdown).
 pub fn flush() {
+    let logs = log_provider_slot()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone();
+    if let Some(p) = logs
+        && let Err(e) = p.force_flush()
+    {
+        eprintln!("phurax: could not export the last log records: {e}");
+    }
     let provider = provider_slot()
         .lock()
         .unwrap_or_else(|p| p.into_inner())
