@@ -37,6 +37,10 @@ A start error is a `configuration error:` line that names the key or environment
 | No Docker in `dev` or `test` | Dev Services need Docker. Start it, or set the URL of an existing database (`PHURAX_DB__URL`, …). Tests of services with `oidc` need no Keycloak: `Phurax::builder().without("oidc").extension(TestIdentity)`. |
 | A test starts without the values of phurax.toml | `.config(…)` replaces phurax.toml. Use `.set("section.key", value)` to change single keys instead. |
 | A job is named in `[scheduler.jobs.<name>]` but does not exist | The key must be the job's name (method name unless `name = "…"`). |
+| A certificate error towards the identity provider, Vault or an internal API | Name the internal authority once: `[network] ca_certs = ["/path/root-ca.pem"]`. Never turn certificate checks off. |
+| The identity provider or a partner API is only reachable through a proxy | `[network] proxy = "http://host:port"`; a REST client also needs `proxy = true` and a `base_url`. Setting `HTTP_PROXY` does nothing for REST clients, on purpose. |
+| Users have the right directory groups but get `403` | The token carries group ids, not role names: map them in `[auth.oidc.role_mapping]`. With a mapping only mapped values grant roles. |
+| Dev Service images cannot be pulled | `[devservices] registry = "registry.corp/mirror"`, or one image with `[devservices.<name>] image`. |
 
 ## Responses that surprise
 

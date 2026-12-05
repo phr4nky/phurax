@@ -31,8 +31,8 @@ and issues in third-party dependencies (please report those upstream; we will up
 
 ## Notes
 
-- `crates/phurax-security/tests/fixtures/test-only-private.pem` is a throwaway RSA key used only to
-  sign tokens in tests. It protects nothing.
+- `crates/phurax-security/tests/fixtures/test-only-private.pem` and `test-only-private-2.pem` are
+  throwaway RSA keys used only to sign tokens in tests. They protect nothing.
 - The Keycloak Dev Service realm contains fixed development passwords and only runs in the
   `dev` and `test` profiles, bound to `127.0.0.1`.
 

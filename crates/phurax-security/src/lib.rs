@@ -30,7 +30,7 @@
 //! jwks_url = "…"                                  # optional, default from discovery
 //! ```
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -93,6 +93,79 @@ pub struct OidcConfig {
     /// Clock skew tolerance in seconds.
     #[serde(default = "default_leeway")]
     pub leeway: u64,
+    /// Maps values of `roles_claim` to roles of the application, e.g. the
+    /// object id of a directory group to `admin`. With a mapping, only
+    /// mapped values grant roles.
+    #[serde(default)]
+    pub role_mapping: BTreeMap<String, Roles>,
+    /// Further identity providers whose tokens are accepted, by name:
+    /// `[auth.oidc.issuers.<name>]` with the same keys as `[auth.oidc]`.
+    #[serde(default)]
+    pub issuers: BTreeMap<String, OidcConfig>,
+}
+
+/// The roles a mapped value grants: one name or a list.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(untagged)]
+pub enum Roles {
+    /// `"<group>" = "admin"`
+    One(String),
+    /// `"<group>" = ["reader", "auditor"]`
+    Many(Vec<String>),
+}
+
+impl Roles {
+    fn names(&self) -> &[String] {
+        match self {
+            Roles::One(role) => std::slice::from_ref(role),
+            Roles::Many(roles) => roles,
+        }
+    }
+}
+
+impl OidcConfig {
+    /// This provider and the ones under `issuers`, with the name to use in
+    /// error messages (`auth.oidc`, `auth.oidc.issuers.<name>`).
+    fn providers(&self) -> Vec<(String, &OidcConfig)> {
+        let mut all = vec![("auth.oidc".to_string(), self)];
+        all.extend(
+            self.issuers
+                .iter()
+                .map(|(name, cfg)| (format!("auth.oidc.issuers.{name}"), cfg)),
+        );
+        all
+    }
+
+    /// Mistakes that would only show as refused tokens later.
+    fn check(&self) -> Result<()> {
+        let mut seen = BTreeSet::new();
+        for (key, cfg) in self.providers() {
+            if cfg.issuer.trim().is_empty() {
+                return Err(Error::config(format!("`{key}.issuer` is missing")));
+            }
+            if !seen.insert(cfg.issuer.trim_end_matches('/')) {
+                return Err(Error::config(format!(
+                    "`{key}.issuer` {} is configured twice: every identity provider needs its own issuer",
+                    cfg.issuer
+                )));
+            }
+            if key != "auth.oidc" && !cfg.issuers.is_empty() {
+                return Err(Error::config(format!(
+                    "`{key}.issuers` is not supported: list every identity provider under [auth.oidc.issuers.<name>]"
+                )));
+            }
+            if let Some((from, _)) = cfg
+                .role_mapping
+                .iter()
+                .find(|(_, to)| to.names().iter().any(|r| r.trim().is_empty()))
+            {
+                return Err(Error::config(format!(
+                    "`{key}.role_mapping`: \"{from}\" maps to an empty role name"
+                )));
+            }
+        }
+        Ok(())
+    }
 }
 
 fn default_roles_claim() -> String {
@@ -108,6 +181,27 @@ struct Keys {
     fetched: Instant,
 }
 
+/// The HTTP client for the identity provider: no redirects, `https` only
+/// outside dev/test, routed and trusted as `[network]` says.
+pub(crate) fn idp_client(
+    allow_http: bool,
+    network: &phurax_core::NetworkConfig,
+) -> Result<reqwest::Client> {
+    network
+        .apply(
+            reqwest::Client::builder()
+                .timeout(Duration::from_secs(10))
+                .https_only(!allow_http)
+                .redirect(reqwest::redirect::Policy::none()),
+        )?
+        .build()
+        .map_err(|e| {
+            Error::config(format!(
+                "the HTTP client for the identity provider could not be built (check [network]): {e}"
+            ))
+        })
+}
+
 /// Verifies bearer tokens.
 pub struct Verifier {
     config: OidcConfig,
@@ -117,6 +211,8 @@ pub struct Verifier {
     /// Serializes fetches and remembers when the last one started.
     last_fetch: tokio::sync::Mutex<Option<Instant>>,
     allow_http: bool,
+    /// Verifiers for `auth.oidc.issuers`.
+    additional: Vec<Verifier>,
 }
 
 /// Why a token was rejected (logged at debug level, never sent to clients).
@@ -136,6 +232,19 @@ impl Verifier {
         Self::build(config, true)
     }
 
+    /// A verifier that reaches the identity provider as `[network]` says:
+    /// through the egress proxy, trusting the internal certificate
+    /// authorities. `allow_http` only in dev/test.
+    pub fn with_network(
+        config: OidcConfig,
+        allow_http: bool,
+        network: &phurax_core::NetworkConfig,
+    ) -> Result<Self> {
+        config.check()?;
+        let http = idp_client(allow_http, network)?;
+        Ok(Self::with_client(config, allow_http, http))
+    }
+
     fn build(config: OidcConfig, allow_http: bool) -> Self {
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(10))
@@ -143,8 +252,17 @@ impl Verifier {
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .unwrap_or_default();
+        Self::with_client(config, allow_http, http)
+    }
+
+    fn with_client(mut config: OidcConfig, allow_http: bool, http: reqwest::Client) -> Self {
+        let additional = std::mem::take(&mut config.issuers)
+            .into_values()
+            .map(|cfg| Self::with_client(cfg, allow_http, http.clone()))
+            .collect();
         let jwks_url = config.jwks_url.clone();
         Self {
+            additional,
             config,
             http,
             jwks_url: RwLock::new(jwks_url),
@@ -286,7 +404,22 @@ impl Verifier {
     }
 
     /// Verifies a token and maps its claims to a [`Principal`].
+    ///
+    /// With several identity providers the token's `iss` claim only selects
+    /// whose keys and rules apply; the signature decides.
     pub async fn verify(&self, token: &str) -> std::result::Result<Principal, Rejected> {
+        if self.additional.is_empty() {
+            return self.verify_own(token).await;
+        }
+        let issuer = unverified_issuer(token)?;
+        let provider = std::iter::once(self)
+            .chain(&self.additional)
+            .find(|v| v.config.issuer == issuer)
+            .ok_or_else(|| Rejected(format!("issuer {issuer:?} is not accepted")))?;
+        Box::pin(provider.verify_own(token)).await
+    }
+
+    async fn verify_own(&self, token: &str) -> std::result::Result<Principal, Rejected> {
         let header = jsonwebtoken::decode_header(token)
             .map_err(|e| Rejected(format!("malformed token: {e}")))?;
         if !ALLOWED.contains(&header.alg) {
@@ -349,7 +482,14 @@ impl Verifier {
     }
 
     fn principal(&self, claims: serde_json::Value) -> Principal {
-        let roles = string_set(claim_path(&claims, &self.config.roles_claim));
+        let mut roles = string_set(claim_path(&claims, &self.config.roles_claim));
+        if !self.config.role_mapping.is_empty() {
+            roles = roles
+                .iter()
+                .filter_map(|value| self.config.role_mapping.get(value))
+                .flat_map(|mapped| mapped.names().iter().cloned())
+                .collect();
+        }
         let permissions = match self.config.permissions_claim.as_deref() {
             Some(path) => string_set(claim_path(&claims, path)),
             None => BTreeSet::new(),
@@ -402,6 +542,22 @@ fn signs_with(jwk: &jsonwebtoken::jwk::Jwk, alg: Algorithm) -> bool {
 }
 
 /// Reads an array of strings or a space-separated string.
+/// The `iss` claim of a token whose signature has not been checked yet.
+fn unverified_issuer(token: &str) -> std::result::Result<String, Rejected> {
+    use base64::Engine;
+    let malformed = || Rejected("malformed token: no readable iss claim".into());
+    let payload = token.split('.').nth(1).ok_or_else(malformed)?;
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(payload)
+        .map_err(|_| malformed())?;
+    let claims: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| malformed())?;
+    claims
+        .get("iss")
+        .and_then(|v| v.as_str())
+        .map(String::from)
+        .ok_or_else(malformed)
+}
+
 fn string_set(value: Option<&serde_json::Value>) -> BTreeSet<String> {
     match value {
         Some(serde_json::Value::Array(a)) => a
@@ -483,31 +639,35 @@ impl Extension for OidcExtension {
             ));
         }
         let oidc: OidcConfig = config.get_section("auth.oidc")?;
+        let network = phurax_core::NetworkConfig::load(config)?;
         if config.profile().is_dev_or_test() {
-            container.insert(Verifier::new_allowing_http(oidc));
+            container.insert(Verifier::with_network(oidc, true, &network)?);
             return Ok(());
         }
-        if oidc.audience.as_deref().is_none_or(str::is_empty) {
-            return Err(Error::config(
-                "the oidc extension needs `auth.oidc.audience` outside dev/test, otherwise tokens \
-                 issued to any other client of the identity provider are accepted: set it in \
-                 phurax.toml under [auth.oidc] or via PHURAX_AUTH__OIDC__AUDIENCE",
-            ));
-        }
-        for (key, url) in [
-            ("auth.oidc.issuer", Some(&oidc.issuer)),
-            ("auth.oidc.jwks_url", oidc.jwks_url.as_ref()),
-        ] {
-            if let Some(url) = url
-                && !url.starts_with("https://")
-            {
+        for (section, provider) in oidc.providers() {
+            if provider.audience.as_deref().is_none_or(str::is_empty) {
+                let env = section.replace('.', "__").to_uppercase();
                 return Err(Error::config(format!(
-                    "`{key}` must be an https URL outside dev/test (got {url}): plain http lets \
-                     anyone on the network path replace the signing keys"
+                    "the oidc extension needs `{section}.audience` outside dev/test, otherwise \
+                     tokens issued to any other client of the identity provider are accepted: \
+                     set it in phurax.toml under [{section}] or via PHURAX_{env}__AUDIENCE"
                 )));
             }
+            for (key, url) in [
+                ("issuer", Some(&provider.issuer)),
+                ("jwks_url", provider.jwks_url.as_ref()),
+            ] {
+                if let Some(url) = url
+                    && !url.starts_with("https://")
+                {
+                    return Err(Error::config(format!(
+                        "`{section}.{key}` must be an https URL outside dev/test (got {url}): \
+                         plain http lets anyone on the network path replace the signing keys"
+                    )));
+                }
+            }
         }
-        container.insert(Verifier::new(oidc));
+        container.insert(Verifier::with_network(oidc, false, &network)?);
         Ok(())
     }
 
@@ -535,10 +695,8 @@ mod devservice {
         let dir = private_dir()?;
         let realm_file = dir.join("phurax-realm.json");
         write_replacing(&realm_file, REALM.as_bytes())?;
-        let image: String = config.get_or(
-            "devservices.keycloak.image",
-            "quay.io/keycloak/keycloak:26.4".to_string(),
-        )?;
+        let image =
+            phurax_devservices::image(config, "keycloak", "quay.io/keycloak/keycloak:26.4")?;
         let spec = phurax_devservices::DevService::new("keycloak", image, 8080)
             .env("KC_BOOTSTRAP_ADMIN_USERNAME", "admin")
             .env("KC_BOOTSTRAP_ADMIN_PASSWORD", "admin")
@@ -651,6 +809,61 @@ mod devservice {
 mod tests {
     use super::*;
 
+    /// The identity provider is often reachable through the egress proxy
+    /// only: `.invalid` never resolves, so keys prove the proxy was asked.
+    #[tokio::test]
+    async fn keys_are_fetched_through_the_egress_proxy() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        const JWKS: &str = include_str!("../tests/fixtures/test-only-jwks.json");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (seen_tx, seen) = std::sync::mpsc::channel();
+        tokio::spawn(async move {
+            loop {
+                let (mut tcp, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 4096];
+                let mut read = 0;
+                while !buf[..read].windows(4).any(|w| w == b"\r\n\r\n") {
+                    read += tcp.read(&mut buf[read..]).await.unwrap();
+                }
+                let head = String::from_utf8_lossy(&buf[..read]).to_string();
+                seen_tx
+                    .send(head.lines().next().unwrap().to_string())
+                    .unwrap();
+                let answer = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{JWKS}",
+                    JWKS.len()
+                );
+                tcp.write_all(answer.as_bytes()).await.unwrap();
+            }
+        });
+        let oidc = OidcConfig {
+            issuer: "http://login.corp.invalid/realms/main".into(),
+            audience: None,
+            roles_claim: default_roles_claim(),
+            tenant_claim: None,
+            permissions_claim: None,
+            jwks_url: Some("http://login.corp.invalid/realms/main/certs".into()),
+            leeway: 30,
+            role_mapping: BTreeMap::new(),
+            issuers: BTreeMap::new(),
+        };
+        let network = phurax_core::NetworkConfig {
+            proxy: Some(format!("http://127.0.0.1:{port}")),
+            ..Default::default()
+        };
+        let direct = Verifier::new_allowing_http(oidc.clone());
+        assert!(direct.fetch_keys().await.is_err());
+
+        let proxied = Verifier::with_network(oidc, true, &network).unwrap();
+        proxied.fetch_keys().await.map_err(|e| e.0).unwrap();
+        assert!(proxied.keys.read().await.is_some());
+        assert_eq!(
+            seen.try_recv().unwrap(),
+            "GET http://login.corp.invalid/realms/main/certs HTTP/1.1"
+        );
+    }
+
     /// Tests start applications in parallel, and each one writes the realm
     /// file of the Keycloak Dev Service.
     #[cfg(feature = "devservices")]
@@ -694,6 +907,8 @@ mod tests {
             permissions_claim: Some("scope".into()),
             jwks_url: None,
             leeway: 0,
+            role_mapping: BTreeMap::new(),
+            issuers: BTreeMap::new(),
         });
         let p = v.principal(serde_json::json!({
             "sub": "123", "preferred_username": "alice",
@@ -707,5 +922,172 @@ mod tests {
         assert_eq!(p.tenant.as_deref(), Some("acme"));
         assert!(p.has_permission("documents:read"));
         assert!(!p.has_permission("documents:write"));
+    }
+
+    // ------------------------------------------- enterprise identity providers
+
+    const STAFF: &str = "https://login.corp.example/realms/staff";
+    const DIRECTORY: &str = "https://login.directory.example/tenant-1/v2.0";
+    const ADMINS: &str = "7c9e6679-7425-40de-944b-e07fc1f90ae7";
+
+    /// Two providers with different signing keys; the directory names its
+    /// groups by id and maps them to roles.
+    async fn two_providers() -> Verifier {
+        let config: OidcConfig = toml::from_str(&format!(
+            r#"
+            issuer = "{STAFF}"
+            audience = "orders"
+
+            [issuers.directory]
+            issuer = "{DIRECTORY}"
+            audience = "api://orders"
+            roles_claim = "groups"
+
+            [issuers.directory.role_mapping]
+            "{ADMINS}" = "admin"
+            "11111111-2222-3333-4444-555555555555" = ["reader", "auditor"]
+            "#
+        ))
+        .unwrap();
+        let v = Verifier::with_network(config, false, &Default::default()).unwrap();
+        for (provider, jwks) in [
+            (&v, include_str!("../tests/fixtures/test-only-jwks.json")),
+            (
+                &v.additional[0],
+                include_str!("../tests/fixtures/test-only-jwks-2.json"),
+            ),
+        ] {
+            *provider.jwks_url.write().await = Some("https://unused.invalid/certs".into());
+            *provider.keys.write().await = Some(Keys {
+                set: serde_json::from_str(jwks).unwrap(),
+                fetched: Instant::now(),
+            });
+        }
+        v
+    }
+
+    enum Key {
+        Staff,
+        Directory,
+    }
+
+    fn sign(key: Key, claims: serde_json::Value) -> String {
+        let (pem, kid): (&[u8], _) = match key {
+            Key::Staff => (
+                include_bytes!("../tests/fixtures/test-only-private.pem"),
+                "test-key",
+            ),
+            Key::Directory => (
+                include_bytes!("../tests/fixtures/test-only-private-2.pem"),
+                "test-only-2",
+            ),
+        };
+        let mut header = jsonwebtoken::Header::new(Algorithm::RS256);
+        header.kid = Some(kid.into());
+        let mut claims = claims;
+        claims["exp"] = (std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + 300)
+            .into();
+        let key = jsonwebtoken::EncodingKey::from_rsa_pem(pem).unwrap();
+        jsonwebtoken::encode(&header, &claims, &key).unwrap()
+    }
+
+    #[tokio::test]
+    async fn every_provider_is_verified_by_its_own_rules() {
+        let v = two_providers().await;
+        let staff = sign(
+            Key::Staff,
+            serde_json::json!({
+                "iss": STAFF, "sub": "alice", "aud": "orders",
+                "realm_access": { "roles": ["admin"] }
+            }),
+        );
+        assert!(v.verify(&staff).await.unwrap().has_role("admin"));
+
+        let directory = sign(
+            Key::Directory,
+            serde_json::json!({
+                "iss": DIRECTORY, "sub": "bob", "aud": "api://orders",
+                "groups": [ADMINS, "99999999-0000-0000-0000-000000000000", "admin"],
+                // Not this provider's roles claim.
+                "realm_access": { "roles": ["superuser"] }
+            }),
+        );
+        let bob = v.verify(&directory).await.unwrap();
+        // Only mapped values grant roles: neither the unknown group nor a
+        // group that happens to be called like a role.
+        assert_eq!(
+            bob.roles.iter().map(String::as_str).collect::<Vec<_>>(),
+            ["admin"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_provider_cannot_speak_for_another() {
+        let v = two_providers().await;
+        let admin = |iss: &str, aud: &str| {
+            serde_json::json!({
+                "iss": iss, "sub": "mallory", "aud": aud,
+                "groups": [ADMINS], "realm_access": { "roles": ["admin"] }
+            })
+        };
+        for (what, token) in [
+            (
+                "directory key, staff issuer",
+                sign(Key::Directory, admin(STAFF, "orders")),
+            ),
+            (
+                "staff key, directory issuer",
+                sign(Key::Staff, admin(DIRECTORY, "api://orders")),
+            ),
+            (
+                "directory token for the staff audience",
+                sign(Key::Directory, admin(DIRECTORY, "orders")),
+            ),
+            (
+                "unknown issuer",
+                sign(Key::Staff, admin("https://evil.example", "orders")),
+            ),
+            (
+                "issuer that only starts like a known one",
+                sign(Key::Staff, admin(&format!("{STAFF}/"), "orders")),
+            ),
+            (
+                "issuer as a list",
+                sign(
+                    Key::Staff,
+                    serde_json::json!({
+                        "iss": [STAFF, DIRECTORY], "sub": "mallory", "aud": "orders"
+                    }),
+                ),
+            ),
+        ] {
+            assert!(v.verify(&token).await.is_err(), "accepted: {what}");
+        }
+        assert!(v.verify("not-a-token").await.is_err());
+    }
+
+    #[test]
+    fn provider_mistakes_stop_the_start() {
+        let check = |toml: &str| {
+            let config: OidcConfig = toml::from_str(toml).unwrap();
+            Verifier::with_network(config, false, &Default::default())
+                .err()
+                .map(|e| e.to_string())
+                .unwrap_or_default()
+        };
+        let twice =
+            check("issuer = \"https://a.example\"\n[issuers.b]\nissuer = \"https://a.example/\"");
+        assert!(twice.contains("configured twice"), "{twice}");
+        let empty = check("issuer = \"https://a.example\"\n[role_mapping]\ngroup = \"\"");
+        assert!(empty.contains("maps to an empty role name"), "{empty}");
+        let nested = check(
+            "issuer = \"https://a.example\"\n[issuers.b]\nissuer = \"https://b.example\"\n\
+             [issuers.b.issuers.c]\nissuer = \"https://c.example\"",
+        );
+        assert!(nested.contains("is not supported"), "{nested}");
     }
 }

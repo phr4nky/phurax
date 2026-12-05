@@ -126,6 +126,47 @@ pub struct Running {
     pub reused: bool,
 }
 
+/// The image of the Dev Service `name`: `devservices.<name>.image` if set,
+/// else `default`, pulled through `devservices.registry` when a registry
+/// mirror is configured.
+///
+/// ```toml
+/// [devservices]
+/// registry = "registry.corp.example/mirror"
+/// ```
+///
+/// The mirror path follows the upstream repository without its host:
+/// `postgres:17-alpine` becomes `<registry>/library/postgres:17-alpine`,
+/// `quay.io/keycloak/keycloak:26.4` becomes `<registry>/keycloak/keycloak:26.4`.
+pub fn image(config: &Config, name: &str, default: &str) -> Result<String> {
+    if let Some(image) = config.get_opt::<String>(&format!("devservices.{name}.image"))? {
+        return Ok(image);
+    }
+    let Some(registry) = config.get_opt::<String>("devservices.registry")? else {
+        return Ok(default.to_string());
+    };
+    let registry = registry.trim_end_matches('/');
+    if registry.is_empty() || registry.contains("://") || registry.contains(char::is_whitespace) {
+        return Err(Error::config(
+            "devservices.registry must be a registry path like `registry.corp.example/mirror` (no scheme)",
+        ));
+    }
+    Ok(format!("{registry}/{}", mirror_path(default)))
+}
+
+/// The repository path of an image below a mirror: without the upstream
+/// host, and with `library/` for Docker Hub's official images.
+fn mirror_path(image: &str) -> String {
+    let (first, rest) = image.split_once('/').unwrap_or(("", image));
+    let has_host = first.contains(['.', ':']) || first == "localhost";
+    let path = if has_host { rest } else { image };
+    if path.contains('/') {
+        path.to_string()
+    } else {
+        format!("library/{path}")
+    }
+}
+
 /// `true` if Dev Services should run: `dev`/`test` profile and not disabled.
 pub fn enabled(config: &Config) -> bool {
     config.profile().is_dev_or_test() && config.get_or("devservices.enabled", true).unwrap_or(true)
@@ -373,6 +414,50 @@ where
 mod tests {
     use super::*;
     use phurax_core::Profile;
+
+    #[test]
+    fn images_come_from_the_registry_mirror() {
+        let config = |toml: &str| Config::from_toml_str(toml, Profile::Dev).unwrap();
+        let direct = config("");
+        assert_eq!(
+            image(&direct, "postgres", "postgres:17-alpine").unwrap(),
+            "postgres:17-alpine"
+        );
+        let mirrored = config(
+            "[devservices]\nregistry = \"registry.corp.example/mirror/\"\n\
+             [devservices.redis]\nimage = \"registry.corp.example/base/redis:7\"",
+        );
+        for (name, default, expected) in [
+            (
+                "postgres",
+                "postgres:17-alpine",
+                "registry.corp.example/mirror/library/postgres:17-alpine",
+            ),
+            (
+                "kafka",
+                "apache/kafka:4.3.2",
+                "registry.corp.example/mirror/apache/kafka:4.3.2",
+            ),
+            (
+                "keycloak",
+                "quay.io/keycloak/keycloak:26.4",
+                "registry.corp.example/mirror/keycloak/keycloak:26.4",
+            ),
+            // An explicit image wins.
+            (
+                "redis",
+                "redis:7-alpine",
+                "registry.corp.example/base/redis:7",
+            ),
+        ] {
+            let image = image(&mirrored, name, default).unwrap();
+            assert_eq!(image, expected);
+            assert!(valid_image(&image), "{image}");
+        }
+        let scheme = config("[devservices]\nregistry = \"https://registry.corp.example\"");
+        let err = image(&scheme, "nats", "nats:2.15-alpine").unwrap_err();
+        assert!(err.to_string().contains("no scheme"), "{err}");
+    }
 
     #[test]
     fn image_references_are_validated() {

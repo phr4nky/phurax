@@ -75,8 +75,7 @@ impl Extension for RedisExtension {
     async fn configure(&self, config: &mut Config) -> Result<()> {
         #[cfg(feature = "devservices")]
         if !config.contains("redis.url") && phurax_devservices::enabled(config) {
-            let image: String =
-                config.get_or("devservices.redis.image", "redis:7-alpine".to_string())?;
+            let image = phurax_devservices::image(config, "redis", "redis:7-alpine")?;
             let spec = phurax_devservices::DevService::new("redis", image, 6379);
             let running = phurax_devservices::start(config, &spec).await?;
             config.set(

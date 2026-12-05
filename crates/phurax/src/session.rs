@@ -44,13 +44,11 @@ impl Extension for SessionExtension {
             "redis" => redis_store(container)?,
             _ => Arc::new(MemorySessionStore::new(cfg.max_sessions.max(1))),
         };
-        container.insert(Sessions::new(
-            cfg,
-            &oidc.issuer,
-            verifier,
-            store,
-            dev_or_test,
-        ));
+        let network = phurax_core::NetworkConfig::load(config)?;
+        container.insert(
+            Sessions::new(cfg, &oidc.issuer, verifier, store, dev_or_test)
+                .with_network(&network)?,
+        );
         Ok(())
     }
 

@@ -131,7 +131,11 @@ mod vault {
     }
 
     impl VaultSecrets {
-        pub(super) fn from_config(cfg: VaultConfig, dev_or_test: bool) -> Result<Self> {
+        pub(super) fn from_config(
+            cfg: VaultConfig,
+            dev_or_test: bool,
+            network: &phurax_core::NetworkConfig,
+        ) -> Result<Self> {
             let url = url::Url::parse(&cfg.address)
                 .map_err(|_| Error::config("secrets.vault.address is not a URL"))?;
             match url.scheme() {
@@ -182,9 +186,11 @@ mod vault {
                     )));
                 }
             };
-            let mut http = reqwest::Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .timeout(Duration::from_secs(cfg.timeout_secs.max(1)));
+            let mut http = network.apply(
+                reqwest::Client::builder()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .timeout(Duration::from_secs(cfg.timeout_secs.max(1))),
+            )?;
             if let Some(ca) = &cfg.ca_cert {
                 let pem = std::fs::read(ca).map_err(|e| {
                     Error::config(format!("secrets.vault.ca_cert {}: {e}", ca.display()))
@@ -352,7 +358,12 @@ impl Extension for SecretsExtension {
         #[cfg(feature = "vault")]
         if let Some(vault) = config.get_opt::<vault::VaultConfig>("secrets.vault")? {
             let dev_or_test = config.profile().is_dev_or_test();
-            extra.push(Arc::new(VaultSecrets::from_config(vault, dev_or_test)?));
+            let network = phurax_core::NetworkConfig::load(config)?;
+            extra.push(Arc::new(VaultSecrets::from_config(
+                vault,
+                dev_or_test,
+                &network,
+            )?));
         }
         #[cfg(not(feature = "vault"))]
         if config.contains("secrets.vault") {
