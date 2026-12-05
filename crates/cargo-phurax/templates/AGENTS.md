@@ -13,8 +13,9 @@ attribute and config key (`references/reference.md`) and the fixes for build err
 - `cargo phurax dev` – run with hot restart (profile `dev`, Dev Services in Docker)
 - `cargo test` – tests (profile `test`)
 - `cargo phurax routes --json` – every endpoint, RPC, tool, consumer and job with its access rule
-- `cargo phurax list` / `cargo phurax add <extension>` – show and enable extensions (postgres,
-  redis, oidc, openapi, nats, kafka, grpc, websockets, rest-client, ai, vault)
+- `cargo phurax list` / `cargo phurax add <extension>` – show and enable extensions (one database:
+  postgres, mysql, sqlite, mssql, oracle, mongodb or cassandra; redis, oidc, openapi, nats, kafka,
+  grpc, websockets, rest-client, ai, vault)
 
 ## Conventions
 - Business logic lives in `#[service]` structs; dependencies come in through `#[inject]` fields.

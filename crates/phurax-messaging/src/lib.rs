@@ -41,7 +41,7 @@
 //! Every published message carries a `phurax-message-id` header (a UUID, or
 //! the id given to [`Messaging::publish_with_id`]). A consumer method may
 //! take a [`MessageId`] after the message; with `#[incoming("…",
-//! idempotent)]` (features `postgres` and a broker) a message id is handled
+//! idempotent)]` (a database with transactions and a broker) a message id is handled
 //! at most once per consumer, so redeliveries are skipped.
 
 use std::future::Future;

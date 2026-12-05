@@ -138,10 +138,6 @@ marker_attribute!(
     rate_limit,
 );
 
-/// Derives `Entity` (table mapping) and the row mapping for a struct, giving
-/// it a ready-made `Repository<T>` with CRUD operations. Mark the primary key
-/// with `#[id]` (default: the field `id`) and, for multi-tenant data, the
-/// tenant column with `#[tenant]`.
 /// Validation rules for request data: `#[validate(length(min = 1, max = 100))]`,
 /// `range(min, max)`, `email`, `url`, `pattern = "regex"`, `not_blank`,
 /// `required` (Option), `nested`, `custom = "path::to::fn"`. `Json<T>` and
@@ -153,6 +149,10 @@ pub fn derive_validate(item: TokenStream) -> TokenStream {
         .into()
 }
 
+/// Derives `Entity` (table mapping) and the row mapping for a struct, giving
+/// it a ready-made `Repository<T>` with CRUD operations. Mark the primary key
+/// with `#[id]` (default: the field `id`) and, for multi-tenant data, the
+/// tenant column with `#[tenant]`. Works on every database backend.
 #[proc_macro_derive(Entity, attributes(entity, id, tenant))]
 pub fn derive_entity(item: TokenStream) -> TokenStream {
     entity::expand(item.into())

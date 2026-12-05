@@ -1,0 +1,35 @@
+[package]
+name = "phurax-cassandra"
+description = "Apache Cassandra and ScyllaDB persistence for Phurax: session, entities and repositories"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[features]
+devservices = ["dep:phurax-devservices"]
+
+[dependencies]
+phurax-core.workspace = true
+phurax-devservices = { workspace = true, optional = true }
+anyhow.workspace = true
+async-trait.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+# The ScyllaDB driver, fully compatible with Apache Cassandra. `chrono-04`:
+# `chrono` timestamps as entity fields; `rustls-023`: `db.tls`.
+scylla = { version = "1", features = ["chrono-04", "rustls-023"] }
+futures-util.workspace = true
+bytes = "1"
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
+rustls-native-certs = "0.8"
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["full"] }
+
+[lints]
+workspace = true

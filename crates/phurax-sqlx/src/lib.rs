@@ -1,4 +1,9 @@
-//! PostgreSQL persistence in the style of Hibernate Panache.
+//! SQL persistence on SQLx in the style of Hibernate Panache, for
+//! PostgreSQL ([`postgres`]), MySQL/MariaDB ([`mysql`]) and SQLite
+//! ([`sqlite`]).
+//!
+//! An application uses one of them through `phurax::db`, chosen by the
+//! feature of `phurax` (`postgres`, `mysql` or `sqlite`):
 //!
 //! ```ignore
 //! #[derive(Entity, Serialize)]
@@ -13,7 +18,8 @@
 //!
 //! // users.find_by_id(&id), users.list_all(), users.persist(&user),
 //! // users.update(&user), users.delete_by_id(&id), users.count(),
-//! // users.find("email = $1").bind(email).one()
+//! // users.find("email = $1").bind(email).one()    -- PostgreSQL
+//! // users.find("email = ?").bind(email).one()     -- MySQL, SQLite
 //!
 //! // Multi-tenant: mark the column with #[tenant]; then only
 //! // docs.tenant(&tenant).list_all() etc. compile.
@@ -23,12 +29,24 @@
 //!
 //! ```toml
 //! [db]
-//! url = "postgres://user:pass@localhost/app"   # omitted in dev/test: a Dev Service starts
-//! max_connections = 10
+//! url = "postgres://user:pass@localhost/app"   # or mysql://…, sqlite://…
+//! max_connections = 10                          # omitted url in dev/test: a Dev Service
 //! migrate_at_start = true                       # default: true in dev/test, false in prod
 //! migrations = "migrations"
 //! ```
 
+// Without a dialect feature only the generic core is built.
+#![cfg_attr(
+    not(any(feature = "postgres", feature = "mysql", feature = "sqlite")),
+    allow(dead_code, unused_imports, unused_macros)
+)]
+
+// SQLite needs no Dev Service container.
+#[cfg(all(
+    feature = "devservices",
+    not(any(feature = "postgres", feature = "mysql"))
+))]
+use phurax_devservices as _;
 use std::marker::PhantomData;
 use std::ops::Deref;
 use std::path::Path;
@@ -39,65 +57,117 @@ use async_trait::async_trait;
 use phurax_core::{
     BoxFuture, Component, Config, Container, Error, Extension, HealthCheck, Result, Tenant,
 };
-use sqlx::postgres::{PgArguments, PgPoolOptions, PgRow};
-use sqlx::{Arguments, AssertSqlSafe, Encode, FromRow, PgPool, Postgres, Type};
+use sqlx::pool::PoolOptions;
+use sqlx::{Arguments, Decode, Encode, Pool, Type};
 
 pub use sqlx;
 
-/// The connection pool, injectable with `#[inject] db: Db`.
-#[derive(Clone, Debug)]
-pub struct Db(PgPool);
+mod dialect;
+#[cfg(feature = "mysql")]
+pub mod mysql;
+#[cfg(feature = "postgres")]
+pub mod postgres;
+#[cfg(feature = "sqlite")]
+pub mod sqlite;
 
-impl Db {
+pub use dialect::{Dialect, Exec};
+
+/// The connection pool, injectable with `#[inject] db: Db`.
+#[derive(Debug)]
+pub struct Db<D: Dialect>(Pool<D>);
+
+impl<D: Dialect> Clone for Db<D> {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+impl<D: Dialect> Db<D> {
     /// Wraps a pool (useful in tests).
-    pub fn new(pool: PgPool) -> Self {
+    pub fn new(pool: Pool<D>) -> Self {
         Self(pool)
     }
 
     /// The underlying SQLx pool, for hand-written queries.
-    pub fn pool(&self) -> &PgPool {
+    pub fn pool(&self) -> &Pool<D> {
+        &self.0
+    }
+
+    /// Starts a transaction: `let mut tx = db.begin().await?; …; tx.commit().await?`.
+    pub async fn begin(&self) -> Result<sqlx::Transaction<'static, D>> {
+        Ok(self.0.begin().await?)
+    }
+}
+
+impl<D: Dialect> Deref for Db<D> {
+    type Target = Pool<D>;
+    fn deref(&self) -> &Pool<D> {
         &self.0
     }
 }
 
-impl Deref for Db {
-    type Target = PgPool;
-    fn deref(&self) -> &PgPool {
-        &self.0
-    }
-}
-
-impl Component for Db {
+impl<D: Dialect> Component for Db<D> {
     fn build(c: &Container) -> BoxFuture<'_, Result<Self>> {
         Box::pin(async move {
-            c.try_get::<Db>().map(|d| (*d).clone()).ok_or_else(|| {
-                Error::Injection(
-                    "`Db` is provided by the postgres extension, which did not start".into(),
-                )
+            c.try_get::<Db<D>>().map(|d| (*d).clone()).ok_or_else(|| {
+                Error::Injection(format!(
+                    "`Db` is provided by the {} extension, which did not start",
+                    D::KIND
+                ))
             })
         })
     }
 }
 
 /// Collects bind parameters. Used by the code `#[derive(Entity)]` generates.
-#[derive(Default)]
-pub struct Binder {
-    args: PgArguments,
+pub struct Binder<D: Dialect> {
+    args: D::Arguments,
 }
 
-impl Binder {
-    /// Adds a parameter.
-    pub fn bind<'t, T: Encode<'t, Postgres> + Type<Postgres>>(&mut self, value: T) -> Result<()> {
+impl<D: Dialect> Default for Binder<D> {
+    fn default() -> Self {
+        Self {
+            args: Default::default(),
+        }
+    }
+}
+
+impl<D: Dialect> Binder<D> {
+    /// Adds a parameter. `column` names it (used by document databases;
+    /// SQL binds by position).
+    pub fn bind<'t, T: Encode<'t, D> + Type<D>>(
+        &mut self,
+        column: &'static str,
+        value: T,
+    ) -> Result<()> {
+        let _ = column;
+        self.push(value)
+    }
+
+    fn push<'t, T: Encode<'t, D> + Type<D>>(&mut self, value: T) -> Result<()> {
         self.args
             .add(value)
             .map_err(|e| Error::internal(anyhow::anyhow!("cannot encode parameter: {e}")))
     }
+
+    fn len(&self) -> usize {
+        self.args.len()
+    }
+}
+
+/// Reads column `name` of `row` (used by the code `#[derive(Entity)]`
+/// generates).
+pub fn column<D: Dialect, T>(row: &D::Row, name: &str) -> Result<T>
+where
+    T: for<'r> Decode<'r, D> + Type<D>,
+{
+    Ok(D::get(row, name)?)
 }
 
 /// A table mapping. Derive it with `#[derive(Entity)]`.
-pub trait Entity: for<'r> FromRow<'r, PgRow> + Send + Sync + Unpin + 'static {
+pub trait Entity<D: Dialect>: Sized + Send + Sync + Unpin + 'static {
     /// Type of the primary key.
-    type Id: for<'q> Encode<'q, Postgres> + Type<Postgres> + Send + Sync;
+    type Id: for<'q> Encode<'q, D> + Type<D> + Send + Sync;
     /// Table name.
     const TABLE: &'static str;
     /// Primary key column.
@@ -113,7 +183,9 @@ pub trait Entity: for<'r> FromRow<'r, PgRow> + Send + Sync + Unpin + 'static {
         None
     }
     /// Binds all columns in [`Entity::COLUMNS`] order.
-    fn bind_columns(&self, binder: &mut Binder) -> Result<()>;
+    fn bind_columns(&self, binder: &mut Binder<D>) -> Result<()>;
+    /// Reads a row with all [`Entity::COLUMNS`].
+    fn from_row(row: &D::Row) -> Result<Self>;
 }
 
 /// An entity without a tenant column: the [`Repository`] methods work directly.
@@ -122,21 +194,14 @@ pub trait Entity: for<'r> FromRow<'r, PgRow> + Send + Sync + Unpin + 'static {
     label = "needs a tenant",
     note = "use `repo.tenant(&tenant).<method>(..)` and take `tenant: Tenant` as a handler parameter"
 )]
-pub trait Unscoped: Entity {}
+pub trait Unscoped<D: Dialect>: Entity<D> {}
 
 /// An entity with a `#[tenant]` column: access goes through [`Repository::tenant`].
 #[diagnostic::on_unimplemented(
     message = "`{Self}` has no tenant column",
     note = "mark the tenant column with #[tenant] in #[derive(Entity)], or use the repository directly"
 )]
-pub trait TenantScoped: Entity {}
-
-fn quote_ident(name: &str) -> String {
-    name.split('.')
-        .map(|p| format!("\"{}\"", p.replace('"', "\"\"")))
-        .collect::<Vec<_>>()
-        .join(".")
-}
+pub trait TenantScoped<D: Dialect>: Entity<D> {}
 
 fn short_name<E>() -> &'static str {
     let full = std::any::type_name::<E>();
@@ -151,12 +216,12 @@ fn not_found<E>() -> Error {
 ///
 /// For tenant-scoped entities (`#[tenant]` field) every operation goes through
 /// [`Repository::tenant`]; calling the unscoped methods does not compile.
-pub struct Repository<E> {
-    db: Db,
+pub struct Repository<E, D: Dialect> {
+    db: Db<D>,
     _entity: PhantomData<fn() -> E>,
 }
 
-impl<E> Clone for Repository<E> {
+impl<E, D: Dialect> Clone for Repository<E, D> {
     fn clone(&self) -> Self {
         Self {
             db: self.db.clone(),
@@ -165,10 +230,10 @@ impl<E> Clone for Repository<E> {
     }
 }
 
-impl<E: Entity> Component for Repository<E> {
+impl<E: Entity<D>, D: Dialect> Component for Repository<E, D> {
     fn build(c: &Container) -> BoxFuture<'_, Result<Self>> {
         Box::pin(async move {
-            let db = c.get::<Db>().await?;
+            let db = c.get::<Db<D>>().await?;
             Ok(Self {
                 db: (*db).clone(),
                 _entity: PhantomData,
@@ -178,27 +243,35 @@ impl<E: Entity> Component for Repository<E> {
 }
 
 /// The SQL behind both the unscoped and the tenant-scoped API. `tenant` adds
-/// `AND tenant_column = $n` to every statement.
-struct Ops<'a, E> {
-    db: &'a Db,
+/// `AND tenant_column = <param>` to every statement.
+struct Ops<'a, E, D: Dialect> {
+    db: &'a Db<D>,
     tenant: Option<&'a str>,
     _entity: PhantomData<fn() -> E>,
 }
 
-impl<'a, E: Entity> Ops<'a, E> {
+impl<'a, E: Entity<D>, D: Dialect> Ops<'a, E, D> {
     fn columns() -> String {
         E::COLUMNS
             .iter()
-            .map(|c| quote_ident(c))
+            .map(|c| D::quote(c))
             .collect::<Vec<_>>()
             .join(", ")
     }
 
     fn select() -> String {
-        format!("SELECT {} FROM {}", Self::columns(), quote_ident(E::TABLE))
+        format!("SELECT {} FROM {}", Self::columns(), D::quote(E::TABLE))
     }
 
-    /// ` AND "tenant" = $n` (or `WHERE …` when `first`), if scoped.
+    fn id_filter(param: usize) -> String {
+        format!(
+            " WHERE {} = {}",
+            D::quote(E::ID_COLUMN),
+            D::placeholder(param)
+        )
+    }
+
+    /// ` AND "tenant" = <param>` (or `WHERE …` when `first`), if scoped.
     fn tenant_filter(&self, param: usize, first: bool) -> Result<String> {
         match self.tenant {
             None => Ok(String::new()),
@@ -207,8 +280,19 @@ impl<'a, E: Entity> Ops<'a, E> {
                     Error::internal(anyhow::anyhow!("entity has no tenant column"))
                 })?;
                 let kw = if first { "WHERE" } else { "AND" };
-                Ok(format!(" {kw} {} = ${param}", quote_ident(col)))
+                Ok(format!(
+                    " {kw} {} = {}",
+                    D::quote(col),
+                    D::placeholder(param)
+                ))
             }
+        }
+    }
+
+    fn bind_tenant(&self, binder: &mut Binder<D>) -> Result<()> {
+        match self.tenant {
+            Some(t) => D::bind_string(&mut binder.args, t.to_string()),
+            None => Ok(()),
         }
     }
 
@@ -221,18 +305,24 @@ impl<'a, E: Entity> Ops<'a, E> {
         }
     }
 
-    async fn find_by_id(&self, id: &E::Id) -> Result<Option<E>> {
+    async fn find_by_id_in(&self, ex: Exec<'_, D>, id: &E::Id) -> Result<Option<E>> {
         let sql = format!(
-            "{} WHERE {} = $1{}",
+            "{}{}{}",
             Self::select(),
-            quote_ident(E::ID_COLUMN),
+            Self::id_filter(1),
             self.tenant_filter(2, false)?
         );
-        let mut q = sqlx::query_as::<Postgres, E>(AssertSqlSafe(sql)).bind(id);
-        if let Some(t) = self.tenant {
-            q = q.bind(t);
-        }
-        Ok(q.fetch_optional(self.db.pool()).await?)
+        let mut b = Binder::<D>::default();
+        b.push(id)?;
+        self.bind_tenant(&mut b)?;
+        D::fetch_optional(ex, sql, b.args)
+            .await?
+            .map(|r| E::from_row(&r))
+            .transpose()
+    }
+
+    async fn find_by_id(&self, id: &E::Id) -> Result<Option<E>> {
+        self.find_by_id_in(Exec::Pool(self.db.pool()), id).await
     }
 
     async fn list_all(&self) -> Result<Vec<E>> {
@@ -240,64 +330,75 @@ impl<'a, E: Entity> Ops<'a, E> {
             "{}{} ORDER BY {}",
             Self::select(),
             self.tenant_filter(1, true)?,
-            quote_ident(E::ID_COLUMN)
+            D::quote(E::ID_COLUMN)
         );
-        let mut q = sqlx::query_as::<Postgres, E>(AssertSqlSafe(sql));
-        if let Some(t) = self.tenant {
-            q = q.bind(t);
-        }
-        Ok(q.fetch_all(self.db.pool()).await?)
+        let mut b = Binder::<D>::default();
+        self.bind_tenant(&mut b)?;
+        D::fetch_all(Exec::Pool(self.db.pool()), sql, b.args)
+            .await?
+            .iter()
+            .map(E::from_row)
+            .collect()
     }
 
     async fn page(&self, page: u32, size: u32) -> Result<Vec<E>> {
         let size = size.clamp(1, 1000) as i64;
+        let scoped = usize::from(self.tenant.is_some());
         let sql = format!(
-            "{}{} ORDER BY {} LIMIT $1 OFFSET $2",
+            "{}{} ORDER BY {} {}",
             Self::select(),
-            self.tenant_filter(3, true)?,
-            quote_ident(E::ID_COLUMN)
+            self.tenant_filter(1, true)?,
+            D::quote(E::ID_COLUMN),
+            D::limit_offset(1 + scoped, 2 + scoped)
         );
-        let mut q = sqlx::query_as::<Postgres, E>(AssertSqlSafe(sql))
-            .bind(size)
-            .bind(page as i64 * size);
-        if let Some(t) = self.tenant {
-            q = q.bind(t);
-        }
-        Ok(q.fetch_all(self.db.pool()).await?)
+        let mut b = Binder::<D>::default();
+        self.bind_tenant(&mut b)?;
+        D::bind_i64(&mut b.args, size)?;
+        D::bind_i64(&mut b.args, page as i64 * size)?;
+        D::fetch_all(Exec::Pool(self.db.pool()), sql, b.args)
+            .await?
+            .iter()
+            .map(E::from_row)
+            .collect()
     }
 
     async fn count(&self) -> Result<i64> {
         let sql = format!(
             "SELECT COUNT(*) FROM {}{}",
-            quote_ident(E::TABLE),
+            D::quote(E::TABLE),
             self.tenant_filter(1, true)?
         );
-        let mut q = sqlx::query_as::<Postgres, (i64,)>(AssertSqlSafe(sql));
-        if let Some(t) = self.tenant {
-            q = q.bind(t);
-        }
-        Ok(q.fetch_one(self.db.pool()).await?.0)
+        let mut b = Binder::<D>::default();
+        self.bind_tenant(&mut b)?;
+        let row = D::fetch_one(Exec::Pool(self.db.pool()), sql, b.args).await?;
+        D::get_count(&row)
     }
 
     async fn persist(&self, entity: &E) -> Result<E> {
         self.check_owner(entity)?;
         let placeholders = (1..=E::COLUMNS.len())
-            .map(|i| format!("${i}"))
+            .map(D::placeholder)
             .collect::<Vec<_>>()
             .join(", ");
-        let sql = format!(
-            "INSERT INTO {} ({}) VALUES ({placeholders}) RETURNING {}",
-            quote_ident(E::TABLE),
+        let insert = format!(
+            "INSERT INTO {} ({}) VALUES ({placeholders})",
+            D::quote(E::TABLE),
             Self::columns(),
-            Self::columns()
         );
         let mut binder = Binder::default();
         entity.bind_columns(&mut binder)?;
-        Ok(
-            sqlx::query_as_with::<Postgres, E, _>(AssertSqlSafe(sql), binder.args)
-                .fetch_one(self.db.pool())
-                .await?,
-        )
+        if D::RETURNING {
+            let sql = format!("{insert} RETURNING {}", Self::columns());
+            let row = D::fetch_one(Exec::Pool(self.db.pool()), sql, binder.args).await?;
+            return E::from_row(&row);
+        }
+        let mut tx = self.db.begin().await?;
+        D::execute(Exec::Conn(&mut *tx), insert, binder.args).await?;
+        let stored = self
+            .find_by_id_in(Exec::Conn(&mut *tx), entity.id())
+            .await?;
+        tx.commit().await?;
+        stored.ok_or_else(not_found::<E>)
     }
 
     async fn update(&self, entity: &E) -> Result<E> {
@@ -305,49 +406,71 @@ impl<'a, E: Entity> Ops<'a, E> {
         let id_pos = E::COLUMNS
             .iter()
             .position(|c| *c == E::ID_COLUMN)
-            .ok_or_else(|| Error::internal(anyhow::anyhow!("id column missing in COLUMNS")))?
-            + 1;
-        let sets = E::COLUMNS
-            .iter()
-            .enumerate()
-            .filter(|(_, c)| **c != E::ID_COLUMN && Some(**c) != E::TENANT_COLUMN)
-            .map(|(i, c)| format!("{} = ${}", quote_ident(c), i + 1))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let mut binder = Binder::default();
+            .ok_or_else(|| Error::internal(anyhow::anyhow!("id column missing in COLUMNS")))?;
+        let mut binder = Binder::<D>::default();
         entity.bind_columns(&mut binder)?;
-        let tenant_param = E::COLUMNS.len() + 1;
+        let (sets, id_param) = if D::NUMBERED {
+            // Key and tenant columns keep their values.
+            let sets = E::COLUMNS
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| **c != E::ID_COLUMN && Some(**c) != E::TENANT_COLUMN)
+                .map(|(i, c)| format!("{} = {}", D::quote(c), D::placeholder(i + 1)))
+                .collect::<Vec<_>>()
+                .join(", ");
+            (sets, id_pos + 1)
+        } else {
+            // Positional parameters bind in statement order: every column
+            // in field order (key and tenant set to the values they already
+            // have, which the filters below guarantee), then the filters.
+            let sets = E::COLUMNS
+                .iter()
+                .map(|c| format!("{} = ?", D::quote(c)))
+                .collect::<Vec<_>>()
+                .join(", ");
+            binder.push(entity.id())?;
+            (sets, 0)
+        };
+        let tenant_param = binder.len() + 1;
         let filter = self.tenant_filter(tenant_param, false)?;
-        if let Some(t) = self.tenant {
-            binder.bind(t)?;
-        }
-        let sql = format!(
-            "UPDATE {} SET {sets} WHERE {} = ${id_pos}{filter} RETURNING {}",
-            quote_ident(E::TABLE),
-            quote_ident(E::ID_COLUMN),
-            Self::columns()
+        self.bind_tenant(&mut binder)?;
+        let update = format!(
+            "UPDATE {} SET {sets}{}{filter}",
+            D::quote(E::TABLE),
+            Self::id_filter(id_param),
         );
-        sqlx::query_as_with::<Postgres, E, _>(AssertSqlSafe(sql), binder.args)
-            .fetch_optional(self.db.pool())
-            .await?
-            .ok_or_else(not_found::<E>)
+        if D::RETURNING {
+            let sql = format!("{update} RETURNING {}", Self::columns());
+            return D::fetch_optional(Exec::Pool(self.db.pool()), sql, binder.args)
+                .await?
+                .map(|r| E::from_row(&r))
+                .transpose()?
+                .ok_or_else(not_found::<E>);
+        }
+        let mut tx = self.db.begin().await?;
+        D::execute(Exec::Conn(&mut *tx), update, binder.args).await?;
+        // MySQL counts changed rows, not matched ones: read back instead.
+        let stored = self
+            .find_by_id_in(Exec::Conn(&mut *tx), entity.id())
+            .await?;
+        tx.commit().await?;
+        stored.ok_or_else(not_found::<E>)
     }
 
     async fn delete_by_id(&self, id: &E::Id) -> Result<bool> {
         let sql = format!(
-            "DELETE FROM {} WHERE {} = $1{}",
-            quote_ident(E::TABLE),
-            quote_ident(E::ID_COLUMN),
+            "DELETE FROM {}{}{}",
+            D::quote(E::TABLE),
+            Self::id_filter(1),
             self.tenant_filter(2, false)?
         );
-        let mut q = sqlx::query::<Postgres>(AssertSqlSafe(sql)).bind(id);
-        if let Some(t) = self.tenant {
-            q = q.bind(t);
-        }
-        Ok(q.execute(self.db.pool()).await?.rows_affected() > 0)
+        let mut b = Binder::<D>::default();
+        b.push(id)?;
+        self.bind_tenant(&mut b)?;
+        Ok(D::execute(Exec::Pool(self.db.pool()), sql, b.args).await? > 0)
     }
 
-    fn find(&self, where_clause: &'static str) -> Find<E> {
+    fn find(&self, where_clause: &'static str) -> Find<E, D> {
         Find {
             clause: where_clause,
             order: None,
@@ -360,9 +483,9 @@ impl<'a, E: Entity> Ops<'a, E> {
     }
 }
 
-impl<E: Entity> Repository<E> {
+impl<E: Entity<D>, D: Dialect> Repository<E, D> {
     /// A repository on an explicit pool (useful in tests).
-    pub fn new(db: Db) -> Self {
+    pub fn new(db: Db<D>) -> Self {
         Self {
             db,
             _entity: PhantomData,
@@ -370,11 +493,11 @@ impl<E: Entity> Repository<E> {
     }
 
     /// The pool, for hand-written queries.
-    pub fn db(&self) -> &Db {
+    pub fn db(&self) -> &Db<D> {
         &self.db
     }
 
-    fn ops(&self) -> Ops<'_, E> {
+    fn ops(&self) -> Ops<'_, E, D> {
         Ops {
             db: &self.db,
             tenant: None,
@@ -384,9 +507,9 @@ impl<E: Entity> Repository<E> {
 
     /// The operations for one tenant. Every query is filtered by the tenant
     /// column, and writes of rows of other tenants fail with `403`.
-    pub fn tenant<'a>(&'a self, tenant: &'a Tenant) -> Scoped<'a, E>
+    pub fn tenant<'a>(&'a self, tenant: &'a Tenant) -> Scoped<'a, E, D>
     where
-        E: TenantScoped,
+        E: TenantScoped<D>,
     {
         Scoped {
             ops: Ops {
@@ -400,7 +523,7 @@ impl<E: Entity> Repository<E> {
     /// Loads by primary key.
     pub async fn find_by_id(&self, id: &E::Id) -> Result<Option<E>>
     where
-        E: Unscoped,
+        E: Unscoped<D>,
     {
         self.ops().find_by_id(id).await
     }
@@ -408,7 +531,7 @@ impl<E: Entity> Repository<E> {
     /// Loads by primary key, `404` if it does not exist.
     pub async fn get(&self, id: &E::Id) -> Result<E>
     where
-        E: Unscoped,
+        E: Unscoped<D>,
     {
         self.ops().find_by_id(id).await?.ok_or_else(not_found::<E>)
     }
@@ -416,7 +539,7 @@ impl<E: Entity> Repository<E> {
     /// All rows, ordered by primary key.
     pub async fn list_all(&self) -> Result<Vec<E>>
     where
-        E: Unscoped,
+        E: Unscoped<D>,
     {
         self.ops().list_all().await
     }
@@ -424,7 +547,7 @@ impl<E: Entity> Repository<E> {
     /// One page of rows (pages start at 0), ordered by primary key.
     pub async fn page(&self, page: u32, size: u32) -> Result<Vec<E>>
     where
-        E: Unscoped,
+        E: Unscoped<D>,
     {
         self.ops().page(page, size).await
     }
@@ -432,7 +555,7 @@ impl<E: Entity> Repository<E> {
     /// Number of rows.
     pub async fn count(&self) -> Result<i64>
     where
-        E: Unscoped,
+        E: Unscoped<D>,
     {
         self.ops().count().await
     }
@@ -440,7 +563,7 @@ impl<E: Entity> Repository<E> {
     /// Inserts a row and returns it as stored. `409` on a duplicate key.
     pub async fn persist(&self, entity: &E) -> Result<E>
     where
-        E: Unscoped,
+        E: Unscoped<D>,
     {
         self.ops().persist(entity).await
     }
@@ -448,7 +571,7 @@ impl<E: Entity> Repository<E> {
     /// Updates all columns of a row by primary key. `404` if it does not exist.
     pub async fn update(&self, entity: &E) -> Result<E>
     where
-        E: Unscoped,
+        E: Unscoped<D>,
     {
         self.ops().update(entity).await
     }
@@ -456,31 +579,32 @@ impl<E: Entity> Repository<E> {
     /// Deletes by primary key; `true` if a row was deleted.
     pub async fn delete_by_id(&self, id: &E::Id) -> Result<bool>
     where
-        E: Unscoped,
+        E: Unscoped<D>,
     {
         self.ops().delete_by_id(id).await
     }
 
     /// A query with a `WHERE` clause and bind parameters:
-    /// `users.find("email = $1").bind(email).one().await`.
+    /// `users.find("email = $1").bind(email).one().await` (PostgreSQL;
+    /// `?` on MySQL and SQLite).
     ///
     /// The clause must be a string literal (`&'static str`). Values go in
     /// through `bind`, never through string formatting, so this API cannot
     /// be used for SQL injection by accident.
-    pub fn find(&self, where_clause: &'static str) -> Find<E>
+    pub fn find(&self, where_clause: &'static str) -> Find<E, D>
     where
-        E: Unscoped,
+        E: Unscoped<D>,
     {
         self.ops().find(where_clause)
     }
 }
 
 /// The repository operations for one tenant, from [`Repository::tenant`].
-pub struct Scoped<'a, E> {
-    ops: Ops<'a, E>,
+pub struct Scoped<'a, E, D: Dialect> {
+    ops: Ops<'a, E, D>,
 }
 
-impl<E: Entity> Scoped<'_, E> {
+impl<E: Entity<D>, D: Dialect> Scoped<'_, E, D> {
     /// Loads by primary key within the tenant.
     pub async fn find_by_id(&self, id: &E::Id) -> Result<Option<E>> {
         self.ops.find_by_id(id).await
@@ -525,27 +649,27 @@ impl<E: Entity> Scoped<'_, E> {
 
     /// Like [`Repository::find`]; the clause is wrapped in parentheses and
     /// combined with the tenant filter, so `OR` in the clause cannot widen it.
-    pub fn find(&self, where_clause: &'static str) -> Find<E> {
+    pub fn find(&self, where_clause: &'static str) -> Find<E, D> {
         self.ops.find(where_clause)
     }
 }
 
 /// A query built by [`Repository::find`] or [`Scoped::find`].
-pub struct Find<E> {
+pub struct Find<E, D: Dialect> {
     clause: &'static str,
     order: Option<&'static str>,
     tenant: Option<String>,
-    binder: Binder,
+    binder: Binder<D>,
     error: Option<Error>,
-    db: Db,
+    db: Db<D>,
     _entity: PhantomData<fn() -> E>,
 }
 
-impl<E: Entity> Find<E> {
-    /// Binds the next `$n` parameter.
-    pub fn bind<'t, T: Encode<'t, Postgres> + Type<Postgres>>(mut self, value: T) -> Self {
+impl<E: Entity<D>, D: Dialect> Find<E, D> {
+    /// Binds the next parameter (`$n` on PostgreSQL, `?` elsewhere).
+    pub fn bind<'t, T: Encode<'t, D> + Type<D>>(mut self, value: T) -> Self {
         if self.error.is_none()
-            && let Err(e) = self.binder.bind(value)
+            && let Err(e) = self.binder.push(value)
         {
             self.error = Some(e);
         }
@@ -558,17 +682,27 @@ impl<E: Entity> Find<E> {
         self
     }
 
-    fn prepare(mut self) -> Result<(String, PgArguments, Db)> {
+    fn prepare(mut self) -> Result<(String, D::Arguments, Db<D>)> {
         if let Some(e) = self.error {
             return Err(e);
         }
-        let mut sql = format!("{} WHERE ({})", Ops::<E>::select(), self.clause);
+        // `(clause) AND tenant = …` holds only if the clause cannot leave
+        // its parentheses.
+        phurax_core::db::check_clause("find clause", self.clause, D::SYNTAX)?;
+        if let Some(order) = self.order {
+            phurax_core::db::check_clause("order_by", order, D::SYNTAX)?;
+        }
+        let mut sql = format!("{} WHERE ({})", Ops::<E, D>::select(), self.clause);
         if let Some(t) = self.tenant.take() {
             let col = E::TENANT_COLUMN
                 .ok_or_else(|| Error::internal(anyhow::anyhow!("entity has no tenant column")))?;
-            let param = self.binder.args.len() + 1;
-            sql.push_str(&format!(" AND {} = ${param}", quote_ident(col)));
-            self.binder.bind(t)?;
+            let param = self.binder.len() + 1;
+            sql.push_str(&format!(
+                " AND {} = {}",
+                D::quote(col),
+                D::placeholder(param)
+            ));
+            D::bind_string(&mut self.binder.args, t)?;
         }
         if let Some(order) = self.order {
             sql.push_str(" ORDER BY ");
@@ -580,21 +714,20 @@ impl<E: Entity> Find<E> {
     /// All matching rows.
     pub async fn all(self) -> Result<Vec<E>> {
         let (sql, args, db) = self.prepare()?;
-        Ok(
-            sqlx::query_as_with::<Postgres, E, _>(AssertSqlSafe(sql), args)
-                .fetch_all(db.pool())
-                .await?,
-        )
+        D::fetch_all(Exec::Pool(db.pool()), sql, args)
+            .await?
+            .iter()
+            .map(E::from_row)
+            .collect()
     }
 
     /// The first matching row, if any.
     pub async fn optional(self) -> Result<Option<E>> {
         let (sql, args, db) = self.prepare()?;
-        Ok(
-            sqlx::query_as_with::<Postgres, E, _>(AssertSqlSafe(sql), args)
-                .fetch_optional(db.pool())
-                .await?,
-        )
+        D::fetch_optional(Exec::Pool(db.pool()), sql, args)
+            .await?
+            .map(|r| E::from_row(&r))
+            .transpose()
     }
 
     /// The first matching row, `404` if none.
@@ -603,20 +736,26 @@ impl<E: Entity> Find<E> {
     }
 }
 
-/// Starts the pool, runs migrations and registers a health check.
-#[derive(Default)]
-pub struct PostgresExtension;
+/// Starts the pool, runs migrations and registers a health check. One per
+/// dialect: [`postgres::DbExtension`], [`mysql::DbExtension`],
+/// [`sqlite::DbExtension`].
+pub struct DbExtension<D: Dialect>(PhantomData<fn() -> D>);
 
-struct PgHealth(PgPool);
+impl<D: Dialect> Default for DbExtension<D> {
+    fn default() -> Self {
+        Self(PhantomData)
+    }
+}
+
+struct Health<D: Dialect>(Pool<D>);
 
 #[async_trait]
-impl HealthCheck for PgHealth {
+impl<D: Dialect> HealthCheck for Health<D> {
     fn name(&self) -> &str {
-        "postgres"
+        D::KIND
     }
     async fn check(&self) -> std::result::Result<(), String> {
-        sqlx::query("SELECT 1")
-            .execute(&self.0)
+        D::execute(Exec::Pool(&self.0), "SELECT 1".into(), Default::default())
             .await
             .map(|_| ())
             .map_err(|e| e.to_string())
@@ -624,28 +763,16 @@ impl HealthCheck for PgHealth {
 }
 
 #[async_trait]
-impl Extension for PostgresExtension {
+impl<D: Dialect> Extension for DbExtension<D> {
     fn name(&self) -> &'static str {
-        "postgres"
+        D::KIND
     }
 
-    #[allow(unused_variables)]
     async fn configure(&self, config: &mut Config) -> Result<()> {
-        #[cfg(feature = "devservices")]
-        if !config.contains("db.url") && phurax_devservices::enabled(config) {
-            let image = phurax_devservices::image(config, "postgres", "postgres:17-alpine")?;
-            let spec = phurax_devservices::DevService::new("postgres", image, 5432)
-                .env("POSTGRES_USER", "phurax")
-                .env("POSTGRES_PASSWORD", "phurax")
-                .env("POSTGRES_DB", "phurax");
-            let running = phurax_devservices::start(config, &spec).await?;
-            config.set(
-                "db.url",
-                format!(
-                    "postgres://phurax:phurax@{}:{}/phurax",
-                    running.host, running.port
-                ),
-            );
+        if !config.contains("db.url")
+            && let Some(url) = D::dev_url(config).await?
+        {
+            config.set("db.url", url);
         }
         Ok(())
     }
@@ -654,13 +781,14 @@ impl Extension for PostgresExtension {
         let config = container.config();
         let url: String = config.get("db.url")?;
         let password: Option<String> = config.get_opt("db.password")?;
-        let connect = connect_options(&url, password.as_deref())?;
+        let connect = D::connect_options(&url, password.as_deref())?;
         let max: u32 = config.get_or("db.max_connections", 10)?;
-        let options = PgPoolOptions::new()
+        let options = PoolOptions::<D>::new()
             .max_connections(max)
             .acquire_timeout(Duration::from_secs(5));
+        let options = D::pool_options(options);
         let wait = if config.profile().is_dev_or_test() {
-            60
+            90
         } else {
             10
         };
@@ -681,41 +809,26 @@ impl Extension for PostgresExtension {
             let dir: String = config.get_or("db.migrations", "migrations".to_string())?;
             let path = Path::new(&dir);
             if path.is_dir() {
-                let migrator = sqlx::migrate::Migrator::new(path)
+                D::migrate(&pool, path)
                     .await
-                    .map_err(|e| Error::config(format!("cannot read migrations in {dir}: {e}")))?;
-                migrator
-                    .run(&pool)
-                    .await
-                    .map_err(|e| Error::config(format!("migration failed: {e}")))?;
+                    .map_err(|e| Error::config(format!("migration failed ({dir}): {e}")))?;
                 tracing::info!(dir, "database migrations applied");
             }
         }
-        container.add_health_check(Arc::new(PgHealth(pool.clone())));
+        container.add_health_check(Arc::new(Health(pool.clone())));
         if let Some(secrets) = container.try_get::<phurax_core::Secrets>() {
-            rotate_credentials(pool.clone(), (*secrets).clone(), url, password);
+            rotate_credentials::<D>(pool.clone(), (*secrets).clone(), url, password);
         }
+        tracing::info!(database = D::KIND, "database connected");
         container.insert(Db(pool));
         Ok(())
     }
 }
 
-/// Connection options from `db.url`, with `db.password` (if set) replacing
-/// the URL's password.
-fn connect_options(url: &str, password: Option<&str>) -> Result<sqlx::postgres::PgConnectOptions> {
-    let options: sqlx::postgres::PgConnectOptions = url
-        .parse()
-        .map_err(|_| Error::config("db.url is not a valid PostgreSQL URL"))?;
-    Ok(match password {
-        Some(p) => options.password(p),
-        None => options,
-    })
-}
-
 /// Follows rotated `db.url` / `db.password` secrets: new connections use
 /// the new credentials, open ones are kept until the pool retires them.
-fn rotate_credentials(
-    pool: PgPool,
+fn rotate_credentials<D: Dialect>(
+    pool: Pool<D>,
     secrets: phurax_core::Secrets,
     url: String,
     password: Option<String>,
@@ -740,7 +853,7 @@ fn rotate_credentials(
             if next == current {
                 continue;
             }
-            match connect_options(&next.0, next.1.as_deref()) {
+            match D::connect_options(&next.0, next.1.as_deref()) {
                 Ok(options) => {
                     pool.set_connect_options(options);
                     tracing::info!(target: "phurax::audit", "database credentials rotated: new connections use them");
@@ -767,14 +880,107 @@ where
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+/// Defines the items every dialect module exports: the names `phurax::db`
+/// gives applications and the code `#[derive(Entity)]` generates.
+macro_rules! dialect_module {
+    ($backend:ty, $conn:ty) => {
+        /// The SQLx database type.
+        pub type Backend = $backend;
+        /// Which database this is (`postgres`, `mysql`, `sqlite`).
+        pub const KIND: &str = <$backend as $crate::Dialect>::KIND;
+        /// The connection pool, injectable with `#[inject] db: Db`.
+        pub type Db = $crate::Db<Backend>;
+        /// CRUD operations for an entity: `#[inject] users: Repository<User>`.
+        pub type Repository<E> = $crate::Repository<E, Backend>;
+        /// Repository operations for one tenant.
+        pub type Scoped<'a, E> = $crate::Scoped<'a, E, Backend>;
+        /// A query built by `Repository::find`.
+        pub type Find<E> = $crate::Find<E, Backend>;
+        /// Bind parameters for `#[derive(Entity)]`.
+        pub type Binder = $crate::Binder<Backend>;
+        /// A result row.
+        pub type Row = <Backend as $crate::sqlx::Database>::Row;
+        /// What `&mut tx` derefs to: pass it to `Outbox::publish` and
+        /// `Processed::first_time`.
+        pub type Connection = $conn;
+        /// A transaction from `db.begin()`.
+        pub type Transaction = $crate::sqlx::Transaction<'static, Backend>;
+        /// The extension that starts the pool.
+        pub type DbExtension = $crate::DbExtension<Backend>;
+        pub use $crate::{Entity, TenantScoped, Unscoped, sqlx};
 
-    #[test]
-    fn quotes_identifiers() {
-        assert_eq!(quote_ident("users"), "\"users\"");
-        assert_eq!(quote_ident("app.users"), "\"app\".\"users\"");
-        assert_eq!(quote_ident("we\"ird"), "\"we\"\"ird\"");
+        /// Reads a column (used by `#[derive(Entity)]`).
+        pub fn column<T>(row: &Row, name: &str) -> $crate::__Result<T>
+        where
+            T: for<'r> $crate::sqlx::Decode<'r, Backend> + $crate::sqlx::Type<Backend>,
+        {
+            $crate::column::<Backend, T>(row, name)
+        }
+    };
+}
+pub(crate) use dialect_module;
+
+#[doc(hidden)]
+pub type __Result<T> = Result<T>;
+
+/// Implements `sqlx::FromRow` for an entity, so that it also works with
+/// hand-written `sqlx::query_as`. Used by `#[derive(Entity)]`.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __sqlx_entity {
+    ($t:ty) => {
+        impl<'r> ::phurax::db::sqlx::FromRow<'r, ::phurax::db::Row> for $t {
+            fn from_row(
+                row: &'r ::phurax::db::Row,
+            ) -> ::std::result::Result<Self, ::phurax::db::sqlx::Error> {
+                <$t as ::phurax::db::Entity<::phurax::db::Backend>>::from_row(row)
+                    .map_err(|e| ::phurax::db::sqlx::Error::Decode(::std::boxed::Box::new(e)))
+            }
+        }
+    };
+}
+
+/// Quotes each `.`-separated part of `ident` with `q`, doubling `q` inside.
+pub(crate) fn quote_with(ident: &str, q: char) -> String {
+    ident
+        .split('.')
+        .map(|p| format!("{q}{}{q}", p.replace(q, &format!("{q}{q}"))))
+        .collect::<Vec<_>>()
+        .join(".")
+}
+
+/// Runs `CREATE TABLE IF NOT EXISTS …` statements. Two instances creating a
+/// table at once may collide on the catalog; the second attempt then sees
+/// the table.
+pub(crate) async fn create_tables<D: Dialect>(pool: &Pool<D>, statements: &[&str]) -> Result<()> {
+    let mut attempt = 0;
+    loop {
+        let mut result = Ok(0);
+        for s in statements {
+            result = D::execute(Exec::Pool(pool), (*s).to_string(), Default::default()).await;
+            if result.is_err() {
+                break;
+            }
+        }
+        match result {
+            Ok(_) => return Ok(()),
+            Err(_) if attempt < 2 => {
+                attempt += 1;
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            Err(e) => return Err(Error::internal(e)),
+        }
     }
+}
+
+/// A string list as a JSON array, for databases without array columns.
+#[allow(dead_code)]
+pub(crate) fn to_json_list(list: &[String]) -> Result<String> {
+    serde_json::to_string(list).map_err(Error::internal)
+}
+
+/// Reads a list written by [`to_json_list`].
+#[allow(dead_code)]
+pub(crate) fn from_json_list(text: String) -> Result<Vec<String>> {
+    serde_json::from_str(&text).map_err(Error::internal)
 }

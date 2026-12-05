@@ -27,7 +27,7 @@
 //! See the README for the full guide.
 
 mod app;
-#[cfg(feature = "postgres")]
+#[cfg(phurax_has_db)]
 pub mod cluster_lock;
 mod devui;
 pub mod fault;
@@ -62,11 +62,43 @@ pub use axum::{Json, extract::Query};
 pub use phurax_core::validate::{FieldError, Validate};
 pub use phurax_macros::Validate;
 
-#[cfg(feature = "postgres")]
+/// Persistence: `Db`, `Entity`, `Repository<T>` on Cassandra/ScyllaDB.
+#[cfg(phurax_db = "cassandra")]
+pub use phurax_cassandra as db;
+#[cfg(phurax_has_db)]
 pub use phurax_macros::Entity;
-/// Persistence: `Db`, `Entity`, `Repository<T>` (feature `postgres`).
-#[cfg(feature = "postgres")]
-pub use phurax_sqlx as db;
+/// Persistence: `Db`, `Entity`, `Repository<T>` on MongoDB.
+#[cfg(phurax_db = "mongodb")]
+pub use phurax_mongodb as db;
+/// Persistence: `Db`, `Entity`, `Repository<T>` on SQL Server.
+#[cfg(phurax_db = "mssql")]
+pub use phurax_mssql as db;
+/// Persistence: `Db`, `Entity`, `Repository<T>` on Oracle Database.
+#[cfg(phurax_db = "oracle")]
+pub use phurax_oracle as db;
+
+// With several database features (`--all-features`) only the first is
+// `phurax::db`; the others are still built, so that they are checked.
+#[cfg(feature = "cassandra")]
+use phurax_cassandra as _;
+#[cfg(feature = "mongodb")]
+use phurax_mongodb as _;
+#[cfg(feature = "mssql")]
+use phurax_mssql as _;
+#[cfg(feature = "oracle")]
+use phurax_oracle as _;
+
+/// Persistence: `Db`, `Entity`, `Repository<T>` on MySQL/MariaDB.
+#[cfg(phurax_db = "mysql")]
+pub use phurax_sqlx::mysql as db;
+/// Persistence: `Db`, `Entity`, `Repository<T>` on the database whose
+/// feature is enabled (`postgres`, `mysql`, `sqlite`, `mssql`, `oracle`,
+/// `mongodb` or `cassandra`).
+#[cfg(phurax_db = "postgres")]
+pub use phurax_sqlx::postgres as db;
+/// Persistence: `Db`, `Entity`, `Repository<T>` on SQLite.
+#[cfg(phurax_db = "sqlite")]
+pub use phurax_sqlx::sqlite as db;
 
 /// Application metrics (feature `observability`), served under `/q/metrics`
 /// and, with `otel`, exported via OTLP: `phurax::metrics::counter!("…")`.
@@ -81,11 +113,11 @@ pub use phurax_observability::otel;
 #[cfg(feature = "redis")]
 pub use phurax_redis::{Redis, redis};
 
-/// Idempotent consumers (features `postgres` and `nats`/`kafka`).
-#[cfg(all(feature = "postgres", feature = "messaging"))]
+/// Idempotent consumers (a database with transactions and `nats`/`kafka`).
+#[cfg(all(phurax_db_tx, feature = "messaging"))]
 pub mod idempotency;
-/// Transactional outbox (features `postgres` and `nats`/`kafka`).
-#[cfg(all(feature = "postgres", feature = "messaging"))]
+/// Transactional outbox (a database with transactions and `nats`/`kafka`).
+#[cfg(all(phurax_db_tx, feature = "messaging"))]
 pub mod outbox;
 
 #[cfg(feature = "rest-client")]
@@ -175,7 +207,7 @@ pub mod prelude {
     pub use phurax_web::grpc::{ResponseStream, Streaming};
     pub use std::sync::Arc;
 
-    #[cfg(feature = "postgres")]
+    #[cfg(phurax_has_db)]
     pub use crate::Entity;
     #[cfg(feature = "messaging")]
     pub use crate::Messaging;
@@ -183,7 +215,7 @@ pub mod prelude {
     pub use crate::Redis;
     #[cfg(feature = "ai")]
     pub use crate::ai::{Progress, PromptMessage};
-    #[cfg(feature = "postgres")]
+    #[cfg(phurax_has_db)]
     pub use crate::db::{Db, Repository};
     #[cfg(feature = "messaging")]
     pub use crate::messaging::MessageId;
@@ -276,22 +308,48 @@ macro_rules! __messaging_required {
     };
 }
 
-#[cfg(all(feature = "postgres", feature = "messaging"))]
+#[cfg(all(phurax_db_tx, feature = "messaging"))]
 #[doc(hidden)]
 #[macro_export]
 macro_rules! __idempotency_required {
-    () => {};
+    ($($handler:tt)*) => { $($handler)* };
 }
 
-#[cfg(not(all(feature = "postgres", feature = "messaging")))]
+#[cfg(all(not(phurax_has_db), feature = "messaging"))]
 #[doc(hidden)]
 #[macro_export]
 macro_rules! __idempotency_required {
-    () => {
+    ($($handler:tt)*) => {{
         ::core::compile_error!(
-            "#[incoming(…, idempotent)] records handled messages in Postgres: enable the \
-             `postgres` feature of phurax"
+            "#[incoming(…, idempotent)] records handled messages in a database: enable a \
+             database feature of phurax (`postgres`, `mysql`, `sqlite`, `mssql`, `oracle` or \
+             `mongodb`)"
         );
+        ::core::unreachable!()
+    }};
+}
+
+#[cfg(all(phurax_has_db, not(phurax_db_tx), feature = "messaging"))]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __idempotency_required {
+    ($($handler:tt)*) => {{
+        ::core::compile_error!(
+            "#[incoming(…, idempotent)] needs a database with transactions; Cassandra has none, \
+             so a handled message cannot be recorded together with the handler's work. Use \
+             another database for this, or make the handler idempotent itself"
+        );
+        ::core::unreachable!()
+    }};
+}
+
+// Without a broker `#[consumer]` already fails with its own error.
+#[cfg(not(feature = "messaging"))]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __idempotency_required {
+    ($($handler:tt)*) => {
+        ::core::unreachable!()
     };
 }
 

@@ -25,6 +25,11 @@ one only silences the message.
 | `not a duration` | `500ms`, `30s`, `5m`, `1h30m`, `1d`. | — |
 | `unknown validation rule` | Use one of the rules the message lists. | — |
 | A method of `repo` does not exist on an entity with `#[tenant]` | Call it on `repo.tenant(&tenant)`. | Removing `#[tenant]`. |
+| `#[incoming(…, idempotent)] records handled messages in a database` | Enable the project's database feature (`cargo phurax add postgres`, or `mysql`, `sqlite`, `mssql`, `oracle`, `mongodb`). | Dropping `idempotent` when duplicates matter. |
+| `#[incoming(…, idempotent)] needs a database with transactions; Cassandra has none` | Keep Cassandra for the data and make the handler idempotent itself (an upsert keyed by the message id), or move the data that must change exactly once to a database with transactions. | Recording the id in a second statement after the handler: a crash in between handles the message twice. |
+| `find clause … is refused` / `order_by … is refused` (500, in the log) | Write a plain condition with placeholders: no `;`, comments, backslashes, unbalanced parentheses or quotes. Put values in `bind`, LIKE patterns too. | Splitting the clause to get past the check. |
+| `` cannot find `Outbox` in `outbox` `` / `phurax::outbox` missing | The outbox needs a database with transactions and a broker; on Cassandra it does not exist. | Publishing directly after the write (the message is lost or sent for data that was rolled back). |
+| `no function or associated item named find` with a `&str` on MongoDB / mismatched types in `find` | MongoDB filters are BSON documents: `find(doc! { "email": email })`; SQL databases take a literal clause with placeholders (`$1`, `?`, `@P1`, `:1`). | Building the clause with `format!`. |
 
 ## Start errors
 
@@ -41,6 +46,10 @@ A start error is a `configuration error:` line that names the key or environment
 | The identity provider or a partner API is only reachable through a proxy | `[network] proxy = "http://host:port"`; a REST client also needs `proxy = true` and a `base_url`. Setting `HTTP_PROXY` does nothing for REST clients, on purpose. |
 | Users have the right directory groups but get `403` | The token carries group ids, not role names: map them in `[auth.oidc.role_mapping]`. With a mapping only mapped values grant roles. |
 | Dev Service images cannot be pulled | `[devservices] registry = "registry.corp/mirror"`, or one image with `[devservices.<name>] image`. |
+| `db.url is not a valid … URL` | Use the form the message names for the enabled database (`postgres://`, `mysql://`, `sqlite://`, `mssql://`, `oracle://`, `mongodb://`, `cassandra://`). The feature chooses the driver, not the URL. |
+| `cannot load the Oracle Instant Client` (DPI-1047) | Install the Oracle Instant Client on the machine and in the container image, then set `db.oracle.lib_dir` (`PHURAX_DB__ORACLE__LIB_DIR`) or `LD_LIBRARY_PATH`. |
+| Cassandra: the primary key of a table is not supported | Use `PRIMARY KEY (id)` or `PRIMARY KEY ((tenant), id)`, as the message says. |
+| `migration … was previously applied but is missing` / checksum changed | Never edit or delete an applied migration; add a new one. In dev, remove the Dev Service container to start over. |
 
 ## Responses that surprise
 

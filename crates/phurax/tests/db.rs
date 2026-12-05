@@ -1,0 +1,508 @@
+//! Conformance of the enabled database backend: repositories, tenant
+//! scoping, and the tables the framework keeps (cluster locks, handled
+//! messages, API keys, outbox). Only `phurax::db` and the backend contract
+//! in `phurax::core::db` are used, so every backend runs the same checks:
+//!
+//! ```text
+//! cargo test -p phurax --features postgres,devservices,testing --test db
+//! cargo test -p phurax --no-default-features --features sqlite,testing --test db
+//! ```
+//!
+//! The schema comes from `tests/db/<kind>/` (migrations). Server databases
+//! run as Dev Services; without Docker the test is skipped.
+#![cfg(phurax_has_db)]
+
+use std::time::Duration;
+
+#[cfg(phurax_db_tx)]
+use phurax::core::db::ProcessedStore;
+use phurax::core::db::{ApiKeyRecord, ApiKeyStore, LockStore};
+use phurax::prelude::*;
+use phurax::testing::TestApp;
+use serde::Serialize;
+
+#[derive(Entity, Serialize, Clone, Debug, PartialEq)]
+#[entity(table = "conformance_items")]
+struct Item {
+    id: String,
+    name: String,
+    amount: i64,
+    note: Option<String>,
+}
+
+#[derive(Entity, Serialize, Clone, Debug, PartialEq)]
+#[entity(table = "conformance_docs")]
+struct Doc {
+    id: String,
+    #[tenant]
+    tenant: String,
+    title: String,
+}
+
+fn docker_available() -> bool {
+    std::process::Command::new("docker")
+        .args(["info", "--format", "{{.ServerVersion}}"])
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
+fn run_id() -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    format!("{nanos:x}")
+}
+
+#[phurax::test]
+async fn backend_conformance() {
+    if phurax::db::KIND != "sqlite" && !docker_available() {
+        eprintln!("skipped: Docker is not available");
+        return;
+    }
+    #[cfg(phurax_db = "oracle")]
+    if !phurax::db::client_available() {
+        eprintln!("skipped: the Oracle Instant Client is not installed");
+        return;
+    }
+    let app = TestApp::start_with(
+        Phurax::builder()
+            // Own Dev Service containers: other tests migrate other schemas.
+            .set("app.name", "phurax-db-conformance")
+            .set("db.migrations", format!("tests/db/{}", phurax::db::KIND)),
+    )
+    .await;
+    let db = app.container().get::<Db>().await.unwrap();
+    let run = run_id();
+
+    repository(&db, &run).await;
+    tenants(&db, &run).await;
+    locks(&db, &run).await;
+    #[cfg(phurax_db_tx)]
+    processed(&db, &run).await;
+    api_keys(&db, &run).await;
+    #[cfg(phurax_db_tx)]
+    outbox(&db, &run).await;
+}
+
+async fn repository(db: &Db, run: &str) {
+    let items = Repository::<Item>::new((*db).clone());
+    let before = items.count().await.unwrap();
+    let a = Item {
+        id: format!("{run}-a"),
+        name: "apple".into(),
+        amount: 3,
+        note: None,
+    };
+    let b = Item {
+        id: format!("{run}-b"),
+        name: "banana".into(),
+        amount: -7_000_000_000,
+        note: Some("ripe".into()),
+    };
+    assert_eq!(items.persist(&a).await.unwrap(), a);
+    assert_eq!(items.persist(&b).await.unwrap(), b);
+    assert!(
+        matches!(items.persist(&a).await, Err(Error::Conflict(_))),
+        "a duplicate key must be a conflict (409)"
+    );
+    assert_eq!(items.count().await.unwrap(), before + 2);
+    assert_eq!(items.get(&a.id).await.unwrap(), a);
+    assert_eq!(
+        items.find_by_id(&format!("{run}-none")).await.unwrap(),
+        None
+    );
+    assert!(matches!(
+        items.get(&format!("{run}-none")).await,
+        Err(Error::NotFound(_))
+    ));
+
+    let changed = Item {
+        name: "apricot".into(),
+        amount: 4,
+        note: Some("changed".into()),
+        ..a.clone()
+    };
+    assert_eq!(items.update(&changed).await.unwrap(), changed);
+    assert_eq!(items.get(&a.id).await.unwrap(), changed);
+    // Same values again: still found (MySQL counts changed rows only).
+    assert_eq!(items.update(&changed).await.unwrap(), changed);
+    let missing = Item {
+        id: format!("{run}-none"),
+        ..a.clone()
+    };
+    assert!(matches!(
+        items.update(&missing).await,
+        Err(Error::NotFound(_))
+    ));
+
+    let all = items.list_all().await.unwrap();
+    assert!(all.contains(&changed) && all.contains(&b));
+    let ids: Vec<&String> = all.iter().map(|i| &i.id).collect();
+    let mut sorted = ids.clone();
+    sorted.sort();
+    assert_eq!(ids, sorted, "list_all is ordered by primary key");
+    let page0 = items.page(0, 1).await.unwrap();
+    let page1 = items.page(1, 1).await.unwrap();
+    assert_eq!(page0.len(), 1);
+    assert_eq!(page1.len(), 1);
+    assert_ne!(page0[0].id, page1[0].id);
+
+    assert!(items.delete_by_id(&a.id).await.unwrap());
+    assert!(!items.delete_by_id(&a.id).await.unwrap());
+    assert!(items.delete_by_id(&b.id).await.unwrap());
+    assert_eq!(items.count().await.unwrap(), before);
+}
+
+async fn tenants(db: &Db, run: &str) {
+    let docs = Repository::<Doc>::new((*db).clone());
+    let acme = Tenant::new_unchecked(format!("acme-{run}"));
+    let globex = Tenant::new_unchecked(format!("globex-{run}"));
+    let plan = Doc {
+        id: format!("{run}-plan"),
+        tenant: acme.id().to_string(),
+        title: "secret plan".into(),
+    };
+    assert_eq!(docs.tenant(&acme).persist(&plan).await.unwrap(), plan);
+
+    // Writing a row of another tenant is refused.
+    let foreign = Doc {
+        id: format!("{run}-foreign"),
+        tenant: globex.id().to_string(),
+        title: "x".into(),
+    };
+    assert!(matches!(
+        docs.tenant(&acme).persist(&foreign).await,
+        Err(Error::Forbidden(_))
+    ));
+
+    // globex sees nothing of acme's data.
+    let other = docs.tenant(&globex);
+    assert!(other.list_all().await.unwrap().is_empty());
+    assert_eq!(other.count().await.unwrap(), 0);
+    assert!(other.page(0, 10).await.unwrap().is_empty());
+    assert_eq!(other.find_by_id(&plan.id).await.unwrap(), None);
+    assert!(matches!(other.get(&plan.id).await, Err(Error::NotFound(_))));
+    let stolen = Doc {
+        tenant: globex.id().to_string(),
+        title: "stolen".into(),
+        ..plan.clone()
+    };
+    assert!(matches!(
+        other.update(&stolen).await,
+        Err(Error::NotFound(_))
+    ));
+    assert!(!other.delete_by_id(&plan.id).await.unwrap());
+
+    // A `find` clause cannot widen the tenant filter (SQL backends; MongoDB
+    // takes BSON filters and has its own test).
+    #[cfg(not(phurax_db = "mongodb"))]
+    {
+        assert_eq!(
+            mine_find(&docs, &acme).await.unwrap(),
+            vec![plan.clone()],
+            "a plain clause finds the tenant's row"
+        );
+        assert!(mine_find(&docs, &globex).await.unwrap().is_empty());
+        let widened = docs.tenant(&globex).find(WIDEN).bind(plan.title.clone());
+        assert!(
+            matches!(widened.all().await, Err(Error::Internal(_))),
+            "a clause that leaves its parentheses is refused"
+        );
+        let commented = docs.tenant(&globex).find(COMMENT).bind(plan.title.clone());
+        assert!(matches!(commented.all().await, Err(Error::Internal(_))));
+    }
+
+    // acme's row is unchanged; acme can rename and delete it.
+    let mine = docs.tenant(&acme);
+    assert_eq!(mine.list_all().await.unwrap(), vec![plan.clone()]);
+    assert_eq!(mine.count().await.unwrap(), 1);
+    let renamed = Doc {
+        title: "public plan".into(),
+        ..plan.clone()
+    };
+    assert_eq!(mine.update(&renamed).await.unwrap(), renamed);
+    assert!(mine.delete_by_id(&plan.id).await.unwrap());
+    assert!(mine.list_all().await.unwrap().is_empty());
+}
+
+#[cfg(phurax_db = "postgres")]
+const BY_TITLE: &str = "title = $1";
+#[cfg(any(phurax_db = "mysql", phurax_db = "sqlite", phurax_db = "cassandra"))]
+const BY_TITLE: &str = "title = ?";
+#[cfg(phurax_db = "mssql")]
+const BY_TITLE: &str = "title = @P1";
+#[cfg(phurax_db = "oracle")]
+const BY_TITLE: &str = "title = :1";
+
+#[cfg(phurax_db = "postgres")]
+const WIDEN: &str = "title = $1) OR (1=1";
+#[cfg(any(phurax_db = "mysql", phurax_db = "sqlite", phurax_db = "cassandra"))]
+const WIDEN: &str = "title = ?) OR (1=1";
+#[cfg(phurax_db = "mssql")]
+const WIDEN: &str = "title = @P1) OR (1=1";
+#[cfg(phurax_db = "oracle")]
+const WIDEN: &str = "title = :1) OR (1=1";
+
+#[cfg(phurax_db = "postgres")]
+const COMMENT: &str = "title = $1 OR 1=1 --";
+#[cfg(any(phurax_db = "mysql", phurax_db = "sqlite", phurax_db = "cassandra"))]
+const COMMENT: &str = "title = ? OR 1=1 --";
+#[cfg(phurax_db = "mssql")]
+const COMMENT: &str = "title = @P1 OR 1=1 --";
+#[cfg(phurax_db = "oracle")]
+const COMMENT: &str = "title = :1 OR 1=1 --";
+
+#[cfg(not(phurax_db = "mongodb"))]
+async fn mine_find(docs: &Repository<Doc>, tenant: &Tenant) -> phurax::Result<Vec<Doc>> {
+    docs.tenant(tenant)
+        .find(BY_TITLE)
+        .bind("secret plan".to_string())
+        .all()
+        .await
+}
+
+async fn locks(db: &Db, run: &str) {
+    db.create_locks().await.unwrap();
+    db.create_locks().await.unwrap();
+    let job = format!("job-{run}");
+    assert!(db.try_lock(&job, "a", 30.0).await.unwrap());
+    assert!(!db.try_lock(&job, "b", 30.0).await.unwrap(), "held by a");
+    // Released, but held until at_least has passed.
+    db.unlock(&job, "a", 30.0).await.unwrap();
+    assert!(!db.try_lock(&job, "b", 30.0).await.unwrap());
+    // Another owner cannot release it.
+    db.unlock(&job, "b", 0.0).await.unwrap();
+    assert!(!db.try_lock(&job, "b", 30.0).await.unwrap());
+
+    let short = format!("short-{run}");
+    assert!(db.try_lock(&short, "a", 30.0).await.unwrap());
+    db.unlock(&short, "a", 0.0).await.unwrap();
+    assert!(db.try_lock(&short, "b", 30.0).await.unwrap());
+
+    // An expired lock (crashed holder) can be taken.
+    let expiring = format!("expiring-{run}");
+    assert!(db.try_lock(&expiring, "a", 0.2).await.unwrap());
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert!(db.try_lock(&expiring, "b", 30.0).await.unwrap());
+}
+
+#[cfg(phurax_db_tx)]
+async fn processed(db: &Db, run: &str) {
+    db.create_processed().await.unwrap();
+    db.create_processed().await.unwrap();
+    let consumer = format!("billing-{run}");
+    let ran = std::sync::atomic::AtomicUsize::new(0);
+    let count = || ran.load(std::sync::atomic::Ordering::SeqCst);
+    let handler = || {
+        Box::pin(async {
+            ran.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }) as phurax::core::BoxFuture<'_, Result<()>>
+    };
+
+    assert!(db.run_once(&consumer, "m1", handler()).await.unwrap());
+    assert!(!db.run_once(&consumer, "m1", handler()).await.unwrap());
+    assert_eq!(count(), 1, "a handled message runs once");
+    assert!(db.processed_contains(&consumer, "m1").await.unwrap());
+    // Ids are compared exactly.
+    assert!(!db.processed_contains(&consumer, "M1").await.unwrap());
+
+    // A failing handler records nothing: the message can be retried.
+    let failed = db
+        .run_once(
+            &consumer,
+            "m2",
+            Box::pin(async { Err(Error::internal(anyhow_like("boom"))) }),
+        )
+        .await;
+    assert!(failed.is_err());
+    assert!(!db.processed_contains(&consumer, "m2").await.unwrap());
+    assert!(db.run_once(&consumer, "m2", handler()).await.unwrap());
+    assert_eq!(count(), 2);
+
+    // Recorded in the application's transaction: only on commit.
+    let mut tx = db.begin().await.unwrap();
+    assert!(
+        phurax::db::claim_message(&mut tx, &consumer, "m3")
+            .await
+            .unwrap()
+    );
+    assert!(
+        !phurax::db::claim_message(&mut tx, &consumer, "m3")
+            .await
+            .unwrap()
+    );
+    tx.rollback().await.unwrap();
+    assert!(!db.processed_contains(&consumer, "m3").await.unwrap());
+    let mut tx = db.begin().await.unwrap();
+    assert!(
+        phurax::db::claim_message(&mut tx, &consumer, "m3")
+            .await
+            .unwrap()
+    );
+    tx.commit().await.unwrap();
+    assert!(db.processed_contains(&consumer, "m3").await.unwrap());
+
+    // Fresh records are kept.
+    db.purge_processed(1, 1000).await.unwrap();
+    assert!(db.processed_contains(&consumer, "m1").await.unwrap());
+}
+
+#[cfg(phurax_db_tx)]
+fn anyhow_like(msg: &str) -> std::io::Error {
+    std::io::Error::other(msg.to_string())
+}
+
+async fn api_keys(db: &Db, run: &str) {
+    db.create_api_keys().await.unwrap();
+    db.create_api_keys().await.unwrap();
+    let id = format!("{:0>16}", &run[run.len().saturating_sub(16)..]);
+    let key = ApiKeyRecord {
+        id: id.clone(),
+        name: format!("billing-{run}"),
+        secret_hash: "sha256:00ff".into(),
+        subject: "api-key:billing".into(),
+        roles: vec!["service".into(), "admin".into()],
+        permissions: vec!["invoices:write".into()],
+        tenant: Some("acme".into()),
+        expires_at: None,
+        revoked: false,
+    };
+    db.insert_api_key(&key, Some(3600)).await.unwrap();
+    let stored = db.get_api_key(&id).await.unwrap().expect("stored");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let expires = stored.expires_at.expect("expiry");
+    assert!(
+        (expires - (now + 3600)).abs() < 120,
+        "expires_at {expires} is not about now + 1h ({now})"
+    );
+    assert_eq!(
+        ApiKeyRecord {
+            expires_at: None,
+            ..stored.clone()
+        },
+        key
+    );
+    assert!(db.list_api_keys().await.unwrap().iter().any(|k| k.id == id));
+    db.touch_api_key(&id).await.unwrap();
+    assert!(db.revoke_api_key(&id).await.unwrap());
+    assert!(!db.revoke_api_key(&id).await.unwrap(), "revoked once");
+    assert!(db.get_api_key(&id).await.unwrap().unwrap().revoked);
+    assert!(!db.revoke_api_key("ffffffffffffffff").await.unwrap());
+    assert_eq!(db.get_api_key("ffffffffffffffff").await.unwrap(), None);
+
+    let forever = ApiKeyRecord {
+        id: format!("{:0>15}f", &run[run.len().saturating_sub(15)..]),
+        roles: Vec::new(),
+        permissions: Vec::new(),
+        tenant: None,
+        ..key
+    };
+    db.insert_api_key(&forever, None).await.unwrap();
+    let stored = db.get_api_key(&forever.id).await.unwrap().unwrap();
+    assert_eq!(stored.expires_at, None);
+    assert_eq!(stored, forever);
+}
+
+#[cfg(phurax_db_tx)]
+async fn outbox(db: &Db, run: &str) {
+    use phurax::core::db::{OutboxRecord, OutboxStore};
+
+    db.create_outbox().await.unwrap();
+    db.create_outbox().await.unwrap();
+    // Start from an empty outbox (the Dev Service is reused across runs).
+    loop {
+        let batch = db.claim_outbox(1000, i32::MAX).await.unwrap();
+        let ids: Vec<i64> = batch.rows().iter().map(|r| r.id).collect();
+        batch.finish(&ids).await.unwrap();
+        if ids.is_empty() {
+            break;
+        }
+    }
+
+    let record = |topic: &'static str, id: &'static str| OutboxRecord {
+        topic,
+        key: Some(b"k\x00\xff"),
+        trace: r#"[["traceparent","00-abc-def-01"]]"#,
+        payload: b"{\"n\":1}",
+        message_id: id,
+    };
+    let mut tx = db.begin().await.unwrap();
+    phurax::db::write_outbox(&mut tx, record("orders.placed", "o1"))
+        .await
+        .unwrap();
+    phurax::db::write_outbox(
+        &mut tx,
+        OutboxRecord {
+            key: None,
+            ..record("orders.paid", "o2")
+        },
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    let mut tx = db.begin().await.unwrap();
+    phurax::db::write_outbox(&mut tx, record("orders.lost", "o3"))
+        .await
+        .unwrap();
+    tx.rollback().await.unwrap();
+
+    let backlog = db.outbox_backlog(5).await.unwrap();
+    assert_eq!((backlog.pending, backlog.failed), (2, 0));
+    assert!(backlog.oldest_pending_age_secs >= 0.0 && backlog.oldest_pending_age_secs < 120.0);
+
+    let mut batch = db.claim_outbox(10, 5).await.unwrap();
+    let rows = batch.rows().to_vec();
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert!(rows[0].id < rows[1].id, "insertion order");
+    assert_eq!(rows[0].topic, "orders.placed");
+    assert_eq!(rows[0].key.as_deref(), Some(&b"k\x00\xff"[..]));
+    assert_eq!(rows[1].key, None);
+    let trace: serde_json::Value = serde_json::from_str(&rows[0].trace).unwrap();
+    assert_eq!(trace, serde_json::json!([["traceparent", "00-abc-def-01"]]));
+    assert_eq!(rows[0].payload, b"{\"n\":1}");
+    assert_eq!((rows[0].message_id.as_str(), rows[0].attempts), ("o1", 0));
+    if phurax::db::KIND != "sqlite" {
+        // Claimed rows are skipped by other relays, not waited for.
+        let other = tokio::time::timeout(Duration::from_secs(10), db.claim_outbox(10, 5))
+            .await
+            .expect("a second relay must not block")
+            .unwrap();
+        assert!(other.rows().is_empty(), "{:?}", other.rows());
+        other.finish(&[]).await.unwrap();
+    }
+    batch.failed(rows[0].id, 0.0, "broker down").await.unwrap();
+    batch.finish(&[rows[1].id]).await.unwrap();
+
+    let entries = db.outbox_entries(10).await.unwrap();
+    assert_eq!(entries.len(), 1, "{entries:?}");
+    let e = &entries[0];
+    assert_eq!((e.id, e.attempts, e.payload_bytes), (rows[0].id, 1, 7));
+    assert_eq!(e.last_error.as_deref(), Some("broker down"));
+    assert_eq!(e.message_id, "o1");
+    assert!(
+        e.created_at.ends_with('Z') && e.created_at.len() == 20,
+        "{}",
+        e.created_at
+    );
+    let _ = run;
+
+    // With max_attempts = 1 the row is given up.
+    let backlog = db.outbox_backlog(1).await.unwrap();
+    assert_eq!((backlog.pending, backlog.failed), (0, 1));
+    let batch = db.claim_outbox(10, 1).await.unwrap();
+    assert!(batch.rows().is_empty());
+    batch.finish(&[]).await.unwrap();
+
+    // Retried later with its attempts counted.
+    let batch = db.claim_outbox(10, 5).await.unwrap();
+    assert_eq!(batch.rows().len(), 1);
+    assert_eq!(batch.rows()[0].attempts, 1);
+    let id = batch.rows()[0].id;
+    batch.finish(&[id]).await.unwrap();
+    assert_eq!(db.outbox_backlog(5).await.unwrap().pending, 0);
+}

@@ -19,6 +19,7 @@ compile time.
 | All tests              | `cargo test --workspace --all-features`                              |
 | Macro diagnostics      | `cargo test -p phurax --test ui` (default features only)             |
 | Persistence diagnostics| `cargo test -p phurax --features postgres --test ui_postgres`        |
+| One database backend   | `cargo test -p phurax --no-default-features --features mysql,devservices,testing --test db` (any of `postgres`, `mysql`, `sqlite`, `mssql`, `oracle`, `mongodb`, `cassandra`) |
 | Lints (must be clean)   | `cargo clippy --workspace --all-targets --all-features -- -D warnings` |
 | Format                  | `cargo fmt --all`                                                    |
 | Update UI test output   | `TRYBUILD=overwrite cargo test -p phurax --test ui`                  |
@@ -26,6 +27,9 @@ compile time.
 | Run an example          | `cd examples/hello && cargo run` (or `cargo phurax dev`)             |
 
 Tests in `examples/users` start Postgres and Redis containers; they skip themselves without Docker.
+`--all-features` builds the facade against PostgreSQL only (the first database feature wins, see
+`crates/phurax/build.rs`): check a change to persistence with the conformance test (`tests/db.rs`)
+on every backend it touches.
 
 ## Layout
 
@@ -33,7 +37,8 @@ Tests in `examples/users` start Postgres and Redis containers; they skip themsel
 - `crates/phurax-macros` – `#[service]`, `#[config]`, `#[controller]` + verbs/access attributes, `#[consumer]`/`#[incoming]`, `#[derive(Entity)]`, `#[application]`
 - `crates/phurax-web` – controller registry (`inventory`), `RouteInfo`, responses, server, Security Dev UI, gRPC runtime (`grpc.rs`; `#[grpc]`/`#[grpc_message]` in `phurax-macros/src/grpc.rs`)
 - `crates/phurax` – facade, lifecycle (`Phurax`, `PhuraxBuilder`, `App`), `testing`
-- `crates/phurax-{security,sqlx,redis,openapi,observability,devservices,messaging}` – extensions (`messaging`: NATS/Kafka consumers, `#[consumer]` in `phurax-macros/src/consumer.rs`)
+- Databases: `phurax-core/src/db.rs` is the contract every backend implements (names `phurax::db` exports, stores for outbox, handled messages, cluster locks, API keys); `phurax-sqlx` (PostgreSQL, MySQL, SQLite over one generic core and a `Dialect` per database), `phurax-mssql`, `phurax-oracle`, `phurax-mongodb`, `phurax-cassandra`. The facade picks `phurax::db` in `build.rs` (`cfg(phurax_db = "…")`, `phurax_db_tx` when the backend has transactions); `#[derive(Entity)]` emits only `::phurax::db::…` paths
+- `crates/phurax-{security,redis,openapi,observability,devservices,messaging}` – extensions (`messaging`: NATS/Kafka consumers, `#[consumer]` in `phurax-macros/src/consumer.rs`)
 - `crates/cargo-phurax` – CLI (`new`, `add`, `list`, `dev`, `verify`, `skill`, `routes`, `proto`, `sbom`, `audit`, `kube`); templates in `templates/`; the skill for coding agents in `skill/` (recipes compiled by `crates/phurax/tests/skill_recipes*.rs`; `references/reference.md` is a copy of `llms.txt`, kept equal by a test)
 - `examples/` – `hello` (minimal), `users` (Postgres, Redis, OIDC, OpenAPI)
 - `crates/phurax-ai` – MCP server (`mcp.rs`), prompt-injection guards (`guard.rs`); `#[tools]`/`#[tool]` in `phurax-macros/src/tools.rs`

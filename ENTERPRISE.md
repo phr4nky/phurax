@@ -97,7 +97,12 @@ Nothing in a build or a test run has to reach the public internet.
 
 Below the mirror, images keep their upstream repository path without the host: `postgres:17-alpine`
 is pulled as `<registry>/library/postgres:17-alpine`, `quay.io/keycloak/keycloak:26.4` as
-`<registry>/keycloak/keycloak:26.4`.
+`<registry>/keycloak/keycloak:26.4`, `mcr.microsoft.com/mssql/server:2022-latest` as
+`<registry>/mssql/server:2022-latest`.
+
+Oracle Database needs the Oracle Instant Client wherever the application runs (developer machines,
+CI, the container image); its license allows redistribution in images, but check it against your
+policy, and mirror the download like any other artifact.
 
 ## Controls
 

@@ -1,0 +1,322 @@
+//! SQL text for the repository. Only identifiers from `#[derive(Entity)]`
+//! (validated at compile time) and numbered placeholders are put into
+//! statements; values are always bound.
+//!
+//! Oracle binds positional parameters by their order in the statement, not
+//! by the number in their name, so placeholders are numbered in the order
+//! they appear.
+
+/// Quotes an identifier in upper case: unquoted DDL (`CREATE TABLE users`)
+/// creates `USERS`, and quoting keeps reserved words usable. `.` separates
+/// schema and name. Oracle identifiers cannot contain `"`, so it is dropped
+/// rather than escaped.
+pub(crate) fn quote(ident: &str) -> String {
+    ident
+        .split('.')
+        .map(|p| {
+            let clean: String = p
+                .chars()
+                .filter(|c| *c != '"' && *c != '\0')
+                .collect::<String>()
+                .to_uppercase();
+            format!("\"{clean}\"")
+        })
+        .collect::<Vec<_>>()
+        .join(".")
+}
+
+/// `:from, :from+1, …` (`n` placeholders).
+pub(crate) fn placeholders(from: usize, n: usize) -> String {
+    (from..from + n)
+        .map(|i| format!(":{i}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// The statements of one entity type.
+pub(crate) struct Table<'a> {
+    pub table: &'a str,
+    pub id: &'a str,
+    pub columns: &'a [&'a str],
+    /// `Some(column)` when the statement is scoped to a tenant.
+    pub tenant: Option<&'a str>,
+}
+
+impl Table<'_> {
+    fn column_list(&self) -> String {
+        self.columns
+            .iter()
+            .map(|c| quote(c))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    pub fn select(&self) -> String {
+        format!("SELECT {} FROM {}", self.column_list(), quote(self.table))
+    }
+
+    /// ` AND "TENANT" = :n` / ` WHERE "TENANT" = :n`, if scoped.
+    fn tenant_filter(&self, param: usize, first: bool) -> String {
+        match self.tenant {
+            None => String::new(),
+            Some(col) => {
+                let kw = if first { "WHERE" } else { "AND" };
+                format!(" {kw} {} = :{param}", quote(col))
+            }
+        }
+    }
+
+    /// Parameters: id, [tenant].
+    pub fn find_by_id(&self) -> String {
+        format!(
+            "{} WHERE {} = :1{}",
+            self.select(),
+            quote(self.id),
+            self.tenant_filter(2, false)
+        )
+    }
+
+    /// Parameters: [tenant].
+    pub fn list_all(&self) -> String {
+        format!(
+            "{}{} ORDER BY {}",
+            self.select(),
+            self.tenant_filter(1, true),
+            quote(self.id)
+        )
+    }
+
+    /// Parameters: [tenant], offset, size.
+    pub fn page(&self) -> String {
+        let p = 1 + usize::from(self.tenant.is_some());
+        format!(
+            "{}{} ORDER BY {} OFFSET :{p} ROWS FETCH NEXT :{} ROWS ONLY",
+            self.select(),
+            self.tenant_filter(1, true),
+            quote(self.id),
+            p + 1
+        )
+    }
+
+    /// Parameters: [tenant].
+    pub fn count(&self) -> String {
+        format!(
+            "SELECT COUNT(*) FROM {}{}",
+            quote(self.table),
+            self.tenant_filter(1, true)
+        )
+    }
+
+    /// Parameters: all columns in order.
+    pub fn insert(&self) -> String {
+        format!(
+            "INSERT INTO {} ({}) VALUES ({})",
+            quote(self.table),
+            self.column_list(),
+            placeholders(1, self.columns.len())
+        )
+    }
+
+    /// The columns an update sets: all but the key and the tenant column
+    /// (indexes into `columns`).
+    pub fn update_columns(&self, tenant_column: Option<&str>) -> Vec<usize> {
+        self.columns
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| **c != self.id && Some(**c) != tenant_column)
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    /// Parameters: the [`Table::update_columns`] values, id, [tenant].
+    /// `None` if there is nothing to set.
+    pub fn update(&self, tenant_column: Option<&str>) -> Option<String> {
+        let set = self.update_columns(tenant_column);
+        if set.is_empty() {
+            return None;
+        }
+        let sets = set
+            .iter()
+            .enumerate()
+            .map(|(n, i)| format!("{} = :{}", quote(self.columns[*i]), n + 1))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let id_param = set.len() + 1;
+        Some(format!(
+            "UPDATE {} SET {sets} WHERE {} = :{id_param}{}",
+            quote(self.table),
+            quote(self.id),
+            self.tenant_filter(id_param + 1, false)
+        ))
+    }
+
+    /// Parameters: id, [tenant].
+    pub fn delete(&self) -> String {
+        format!(
+            "DELETE FROM {} WHERE {} = :1{}",
+            quote(self.table),
+            quote(self.id),
+            self.tenant_filter(2, false)
+        )
+    }
+
+    /// Parameters: the clause's `bound` values, then [tenant]. The clause is
+    /// parenthesised so that `OR` in it cannot widen the tenant filter.
+    pub fn find(&self, clause: &str, bound: usize, order: Option<&str>) -> String {
+        let mut sql = format!("{} WHERE ({clause})", self.select());
+        sql.push_str(&self.tenant_filter(bound + 1, false));
+        if let Some(order) = order {
+            sql.push_str(" ORDER BY ");
+            sql.push_str(order);
+        }
+        sql
+    }
+}
+
+/// Strips a trailing `;` from a plain SQL statement of a migration (Oracle
+/// refuses it); PL/SQL blocks and stored code keep theirs.
+pub(crate) fn migration_statement(statement: &str) -> &str {
+    let s = statement.trim();
+    let upper: String = s
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("--"))
+        .collect::<Vec<_>>()
+        .join(" ")
+        .split_whitespace()
+        .take(6)
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_uppercase();
+    let plsql = upper.starts_with("BEGIN")
+        || upper.starts_with("DECLARE")
+        || ["FUNCTION", "PROCEDURE", "PACKAGE", "TRIGGER", "TYPE"]
+            .iter()
+            .any(|k| {
+                upper.starts_with(&format!("CREATE {k}"))
+                    || upper.starts_with(&format!("CREATE OR REPLACE {k}"))
+                    || upper.starts_with(&format!("CREATE OR REPLACE EDITIONABLE {k}"))
+                    || upper.starts_with(&format!("CREATE OR REPLACE NONEDITIONABLE {k}"))
+            });
+    if plsql {
+        s
+    } else {
+        s.trim_end_matches(';').trim_end()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const COLS: &[&str] = &["id", "tenant", "title", "order"];
+
+    fn table(tenant: Option<&'static str>) -> Table<'static> {
+        Table {
+            table: "app.docs",
+            id: "id",
+            columns: COLS,
+            tenant,
+        }
+    }
+
+    #[test]
+    fn quotes_in_upper_case() {
+        assert_eq!(quote("users"), "\"USERS\"");
+        assert_eq!(quote("app.users"), "\"APP\".\"USERS\"");
+        assert_eq!(quote("we\"ird"), "\"WEIRD\"");
+        assert_eq!(quote("größe"), "\"GRÖSSE\"");
+    }
+
+    #[test]
+    fn unscoped_statements() {
+        let t = table(None);
+        assert_eq!(
+            t.select(),
+            r#"SELECT "ID", "TENANT", "TITLE", "ORDER" FROM "APP"."DOCS""#
+        );
+        assert!(t.find_by_id().ends_with(r#"WHERE "ID" = :1"#));
+        assert!(t.list_all().ends_with(r#"FROM "APP"."DOCS" ORDER BY "ID""#));
+        assert!(
+            t.page()
+                .ends_with(r#"ORDER BY "ID" OFFSET :1 ROWS FETCH NEXT :2 ROWS ONLY"#)
+        );
+        assert_eq!(t.count(), r#"SELECT COUNT(*) FROM "APP"."DOCS""#);
+        assert_eq!(
+            t.insert(),
+            r#"INSERT INTO "APP"."DOCS" ("ID", "TENANT", "TITLE", "ORDER") VALUES (:1, :2, :3, :4)"#
+        );
+        assert_eq!(
+            t.update(None).unwrap(),
+            r#"UPDATE "APP"."DOCS" SET "TENANT" = :1, "TITLE" = :2, "ORDER" = :3 WHERE "ID" = :4"#
+        );
+        assert_eq!(t.delete(), r#"DELETE FROM "APP"."DOCS" WHERE "ID" = :1"#);
+    }
+
+    #[test]
+    fn tenant_filter_on_every_statement() {
+        let t = table(Some("tenant"));
+        assert!(
+            t.find_by_id()
+                .ends_with(r#"WHERE "ID" = :1 AND "TENANT" = :2"#)
+        );
+        assert!(
+            t.list_all()
+                .ends_with(r#"WHERE "TENANT" = :1 ORDER BY "ID""#)
+        );
+        assert!(t.page().ends_with(
+            r#"WHERE "TENANT" = :1 ORDER BY "ID" OFFSET :2 ROWS FETCH NEXT :3 ROWS ONLY"#
+        ));
+        assert_eq!(
+            t.count(),
+            r#"SELECT COUNT(*) FROM "APP"."DOCS" WHERE "TENANT" = :1"#
+        );
+        // The tenant column keeps its value.
+        assert_eq!(t.update_columns(Some("tenant")), vec![2, 3]);
+        assert_eq!(
+            t.update(Some("tenant")).unwrap(),
+            r#"UPDATE "APP"."DOCS" SET "TITLE" = :1, "ORDER" = :2 WHERE "ID" = :3 AND "TENANT" = :4"#
+        );
+        assert!(t.delete().ends_with(r#"WHERE "ID" = :1 AND "TENANT" = :2"#));
+    }
+
+    #[test]
+    fn find_cannot_widen_the_tenant_filter() {
+        let t = table(Some("tenant"));
+        let sql = t.find("title = :1 OR 1=1", 1, Some("title"));
+        assert!(
+            sql.ends_with(r#"WHERE (title = :1 OR 1=1) AND "TENANT" = :2 ORDER BY title"#),
+            "{sql}"
+        );
+        let sql = table(None).find("title = :1", 1, None);
+        assert!(sql.ends_with("WHERE (title = :1)"), "{sql}");
+    }
+
+    #[test]
+    fn nothing_to_update() {
+        let t = Table {
+            table: "t",
+            id: "id",
+            columns: &["id"],
+            tenant: None,
+        };
+        assert_eq!(t.update(None), None);
+    }
+
+    #[test]
+    fn migration_statements() {
+        assert_eq!(
+            migration_statement("CREATE TABLE t (x NUMBER);"),
+            "CREATE TABLE t (x NUMBER)"
+        );
+        assert_eq!(
+            migration_statement("BEGIN\n  x := 1;\nEND;"),
+            "BEGIN\n  x := 1;\nEND;"
+        );
+        assert_eq!(
+            migration_statement(
+                "-- trigger\ncreate or replace trigger t before insert on x begin null; end;"
+            ),
+            "-- trigger\ncreate or replace trigger t before insert on x begin null; end;"
+        );
+    }
+}

@@ -15,7 +15,7 @@
 //! While running, the sources are read again every `refresh_secs`; changed
 //! values are published through [`Secrets`]: [`Secrets::get`] always gives
 //! the current value and [`Secrets::subscribe`] wakes up on every change.
-//! The Postgres pool, for example, picks up a rotated `db.password` for new
+//! The database pool, for example, picks up a rotated `db.password` for new
 //! connections without a restart.
 //!
 //! Values never appear in logs, `Debug` output or the Dev UI; a change is

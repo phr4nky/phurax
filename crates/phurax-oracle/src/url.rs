@@ -1,0 +1,231 @@
+//! `db.url` → user, password and an Easy Connect string.
+
+use std::fmt;
+
+use phurax_core::{Error, Result};
+
+const EXPECTED: &str = "db.url must look like oracle://user:password@host:1521/service_name \
+     (or oracles://… for TLS; the password may also come from db.password)";
+
+/// What the pool needs to connect.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct ConnectParams {
+    pub user: String,
+    pub password: String,
+    /// Easy Connect: `//host:port/service` or `tcps://host:port/service`.
+    pub connect_string: String,
+}
+
+impl fmt::Debug for ConnectParams {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ConnectParams")
+            .field("user", &self.user)
+            .field("password", &"<redacted>")
+            .field("connect_string", &self.connect_string)
+            .finish()
+    }
+}
+
+fn bad(detail: &str) -> Error {
+    Error::config(format!("{EXPECTED}: {detail}"))
+}
+
+/// Parses `oracle://user:password@host[:port]/service[?params]`. `password`
+/// (from `db.password`) replaces the URL's password. Query parameters are
+/// passed on to Easy Connect Plus (`?connect_timeout=10&wallet_location=…`).
+pub(crate) fn parse(url: &str, password: Option<&str>) -> Result<ConnectParams> {
+    let (scheme, rest) = url
+        .split_once("://")
+        .ok_or_else(|| bad("the scheme oracle:// is missing"))?;
+    let protocol = match scheme.to_ascii_lowercase().as_str() {
+        "oracle" => "//",
+        "oracles" => "tcps://",
+        _ => return Err(bad("the scheme must be oracle:// or oracles://")),
+    };
+    let (userinfo, address) = rest
+        .rsplit_once('@')
+        .ok_or_else(|| bad("the user is missing (user@host)"))?;
+    let (user, url_password) = match userinfo.split_once(':') {
+        Some((u, p)) => (u, Some(p)),
+        None => (userinfo, None),
+    };
+    let user = decode(user)?;
+    if user.is_empty() {
+        return Err(bad("the user is empty"));
+    }
+    let password = match (password, url_password) {
+        (Some(p), _) => p.to_string(),
+        (None, Some(p)) => decode(p)?,
+        (None, None) => {
+            return Err(Error::config(
+                "the database password is missing: put it in db.url (oracle://user:password@…) \
+                 or set db.password (PHURAX_DB__PASSWORD)",
+            ));
+        }
+    };
+    let (address, query) = match address.split_once('?') {
+        Some((a, q)) => (a, Some(q)),
+        None => (address, None),
+    };
+    let (hostport, service) = address
+        .split_once('/')
+        .ok_or_else(|| bad("the service name is missing (host:port/service_name)"))?;
+    if service.is_empty()
+        || !service
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "._-$#".contains(c))
+    {
+        return Err(bad(
+            "the service name is empty or has characters other than letters, digits, `._-$#`",
+        ));
+    }
+    let (host, port) = split_host_port(hostport)?;
+    if let Some(q) = query
+        && !q
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "_=&.-/:~,".contains(c))
+    {
+        return Err(bad(
+            "query parameters may only contain letters, digits and `_=&.-/:~,`",
+        ));
+    }
+    let mut connect_string = format!("{protocol}{host}:{port}/{service}");
+    if let Some(q) = query.filter(|q| !q.is_empty()) {
+        connect_string.push('?');
+        connect_string.push_str(q);
+    }
+    Ok(ConnectParams {
+        user,
+        password,
+        connect_string,
+    })
+}
+
+fn split_host_port(s: &str) -> Result<(String, u16)> {
+    let (host, port) = if let Some(v6) = s.strip_prefix('[') {
+        let (h, rest) = v6
+            .split_once(']')
+            .ok_or_else(|| bad("an IPv6 address must be closed with `]`"))?;
+        let port = match rest.strip_prefix(':') {
+            Some(p) => Some(p),
+            None if rest.is_empty() => None,
+            None => return Err(bad("unexpected text after the IPv6 address")),
+        };
+        (format!("[{h}]"), port)
+    } else {
+        match s.split_once(':') {
+            Some((h, p)) => (h.to_string(), Some(p)),
+            None => (s.to_string(), None),
+        }
+    };
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    if bare.is_empty()
+        || !bare
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || ".-_:".contains(c))
+    {
+        return Err(bad("the host is empty or invalid"));
+    }
+    let port = match port {
+        None => 1521,
+        Some(p) => p
+            .parse::<u16>()
+            .ok()
+            .filter(|p| *p != 0)
+            .ok_or_else(|| bad("the port must be a number from 1 to 65535"))?,
+    };
+    Ok((host, port))
+}
+
+/// Percent-decoding of the user and password (`%40` for `@`).
+fn decode(s: &str) -> Result<String> {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hex = s
+                .get(i + 1..i + 3)
+                .and_then(|h| u8::from_str_radix(h, 16).ok())
+                .ok_or_else(|| bad("invalid percent-encoding in the user or password"))?;
+            out.push(hex);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|_| bad("the user or password is not valid UTF-8"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_easy_connect() {
+        let p = parse("oracle://app:s3cret@db.example:1522/ORCLPDB1", None).unwrap();
+        assert_eq!(p.user, "app");
+        assert_eq!(p.password, "s3cret");
+        assert_eq!(p.connect_string, "//db.example:1522/ORCLPDB1");
+    }
+
+    #[test]
+    fn default_port_tls_ipv6_and_params() {
+        let p = parse("oracle://app:x@localhost/FREEPDB1", None).unwrap();
+        assert_eq!(p.connect_string, "//localhost:1521/FREEPDB1");
+        let p = parse(
+            "oracles://app:x@[::1]:2484/svc?wallet_location=/etc/w&connect_timeout=10",
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            p.connect_string,
+            "tcps://[::1]:2484/svc?wallet_location=/etc/w&connect_timeout=10"
+        );
+    }
+
+    #[test]
+    fn password_override_and_decoding() {
+        let p = parse("oracle://app%40corp:p%3Aw%40d@h/s", None).unwrap();
+        assert_eq!(
+            (p.user.as_str(), p.password.as_str()),
+            ("app@corp", "p:w@d")
+        );
+        let p = parse("oracle://app@h/s", Some("from-secret")).unwrap();
+        assert_eq!(p.password, "from-secret");
+        let p = parse("oracle://app:old@h/s", Some("new")).unwrap();
+        assert_eq!(p.password, "new");
+    }
+
+    #[test]
+    fn bad_urls_say_what_is_expected() {
+        for url in [
+            "postgres://a:b@h/s",
+            "h:1521/s",
+            "oracle://h:1521/s",
+            "oracle://a:b@h:1521",
+            "oracle://a:b@h:1521/",
+            "oracle://a:b@h:port/s",
+            "oracle://a:b@h:0/s",
+            "oracle://a:b@h/s?x=1;drop",
+            "oracle://a:b@h/s)(x",
+            "oracle://a:b@ho st/s",
+            "oracle://a:%zz@h/s",
+        ] {
+            let err = parse(url, None).unwrap_err().to_string();
+            assert!(
+                err.contains("oracle://user:password@host:1521/service_name"),
+                "{url}: {err}"
+            );
+        }
+        let err = parse("oracle://a@h/s", None).unwrap_err().to_string();
+        assert!(err.contains("db.password"), "{err}");
+    }
+
+    #[test]
+    fn debug_hides_the_password() {
+        let p = parse("oracle://app:s3cret@h/s", None).unwrap();
+        assert!(!format!("{p:?}").contains("s3cret"));
+    }
+}

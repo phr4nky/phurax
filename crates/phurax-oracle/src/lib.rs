@@ -1,0 +1,1119 @@
+//! Oracle Database persistence for Phurax (feature `oracle` of `phurax`):
+//! entities, repositories, transactions, and the framework's tables
+//! (transactional outbox, idempotent consumers, cluster locks, API keys).
+//!
+//! Applications use it as `phurax::db`:
+//!
+//! ```ignore
+//! use phurax::prelude::*;
+//!
+//! #[derive(Entity, Serialize)]
+//! #[entity(table = "users")]
+//! struct User { id: String, name: String, email: String }
+//!
+//! #[service]
+//! struct UserService {
+//!     #[inject]
+//!     users: Repository<User>,
+//! }
+//!
+//! // users.find_by_id(&id), users.list_all(), users.page(0, 20),
+//! // users.persist(&user), users.update(&user), users.delete_by_id(&id),
+//! // users.count(), users.find("email = :1").bind(email).one()
+//!
+//! // Transactions (the outbox and idempotent consumers take `&mut tx`):
+//! let mut tx = db.begin().await?;
+//! outbox.publish(&mut tx, "users.created", &user).await?;
+//! tx.commit().await?;
+//! ```
+//!
+//! Configuration:
+//!
+//! ```toml
+//! [db]
+//! url = "oracle://app:secret@db.example:1521/ORCLPDB1"  # omitted in dev/test: a Dev Service
+//! # password = "…"              # overrides the URL's password (PHURAX_DB__PASSWORD)
+//! max_connections = 10          # size of the session pool
+//! migrate_at_start = true       # default: true in dev/test, false in prod
+//! migrations = "migrations"     # <version>_<name>.sql files
+//! # oracle.lib_dir = "/opt/oracle/instantclient_23_9"   # where libclntsh is
+//! ```
+//!
+//! `db.url` is `oracle://user:password@host[:port]/service_name` (Easy
+//! Connect; port 1521 by default). `oracles://` connects with TLS (`tcps`);
+//! query parameters are passed on to Easy Connect Plus, e.g.
+//! `?connect_timeout=10&wallet_location=/etc/oracle/wallet`. Percent-encode
+//! `@`, `:` and `%` in the user and password.
+//!
+//! # The Oracle Instant Client
+//!
+//! The driver (ODPI-C, crate `oracle`) loads the Oracle Client library
+//! (`libclntsh`) at runtime; it is not linked and not shipped. Install the
+//! [Oracle Instant Client](https://www.oracle.com/database/technologies/instant-client.html)
+//! (Basic or Basic Light, 19c or later) and make it findable: put its
+//! directory on `LD_LIBRARY_PATH` (Linux), set `db.oracle.lib_dir`
+//! (`PHURAX_DB__ORACLE__LIB_DIR`, recommended on macOS, where
+//! `DYLD_LIBRARY_PATH` is often stripped), or install it system-wide
+//! (`ldconfig`). Without it the application refuses to start with an error
+//! that says so. Container images need it too, e.g. on Oracle Linux:
+//! `dnf install oracle-instantclient-release-23ai-el9 && dnf install oracle-instantclient-basic`.
+//!
+//! # Mapping
+//!
+//! - Identifiers are quoted in upper case (`"USERS"."EMAIL"`), matching tables
+//!   created unquoted (`CREATE TABLE users (email …)`); reserved words work as
+//!   column names. Columns are read back by name, case-insensitively.
+//! - Field types are those of the `oracle` crate (`ToSql` + `FromSql`):
+//!   `String`, integers, `f32`/`f64`, `Vec<u8>` (`RAW`/`BLOB`), `bool`
+//!   (`BOOLEAN`, 23ai only), chrono dates and times, and `Option` of them.
+//!   `Uuid` is not supported: store ids as `String` (`VARCHAR2(36)`).
+//! - **Empty strings are `NULL` in Oracle**: `Some(String::new())` is read back
+//!   as `None`, and a `NOT NULL` column refuses `""` (a `500`). Validate
+//!   required strings as non-empty.
+//! - Placeholders are `:1`, `:2`, … and are bound **in the order they appear**
+//!   (Oracle binds by position), so write each placeholder once:
+//!   `users.find("email = :1 AND active = :2").bind(email).bind(1)`.
+//!   A tenant-scoped `find` wraps the clause in parentheses and ANDs the
+//!   tenant filter; clauses (and `order_by`) that could leave the
+//!   parentheses, end the statement or start a comment (`) OR (`, `;`, `--`,
+//!   `/*`) are refused with a `500`.
+//! - Paging uses `OFFSET … ROWS FETCH NEXT … ROWS ONLY` (Oracle 12c or later).
+//! - A duplicate key (`ORA-00001`) is `Error::Conflict` (409); a missing row
+//!   `Error::NotFound` (404); other driver errors are `500`s whose details are
+//!   only logged.
+//!
+//! # Migrations
+//!
+//! Files `<version>_<name>.sql` in `db.migrations`, applied in version order
+//! and recorded in `phurax_migrations` (an applied file must not change).
+//! Statements end with `;`. PL/SQL blocks and stored code (`BEGIN … END;`,
+//! `CREATE OR REPLACE TRIGGER …`) contain `;` themselves: in such a file end
+//! **every** statement with a line holding only `/`, as in SQL*Plus. Oracle
+//! commits DDL implicitly, so a migration that fails half-way is not rolled
+//! back: fix it by hand and start again. Run migrations from one instance
+//! (the default in `prod` is not to run them at start).
+//!
+//! # Blocking calls
+//!
+//! The driver is synchronous. Every database call runs on Tokio's blocking
+//! thread pool (`spawn_blocking`), never on the async workers. Hand-written
+//! SQL goes through [`Db::with_connection`] and [`Connection::with`], which
+//! run a closure there.
+//!
+//! # Limitations
+//!
+//! - Oracle Database 12.2 or later (identity columns, `OFFSET`/`FETCH`,
+//!   128-byte names). Framework tables are created with `CREATE TABLE` and
+//!   `ORA-00955` is ignored, so 19c and 21c work as well as 23ai.
+//! - A string bound to a `VARCHAR2` parameter is limited to 32767 bytes; use
+//!   `CLOB` columns with hand-written SQL for longer text.
+//! - Migrations take no lock: two instances migrating at once may fail on
+//!   `phurax_migrations` (the second one stops; restart it).
+
+use std::marker::PhantomData;
+use std::ops::{Deref, DerefMut};
+use std::sync::{Arc, RwLock};
+
+use oracle::sql_type::{FromSql, ToSql};
+use phurax_core::{BoxFuture, Component, Container, Error, Result, Tenant};
+
+pub use oracle;
+
+mod extension;
+mod sql;
+mod stores;
+mod url;
+
+pub use extension::{CLIENT_MISSING, DbExtension, client_available};
+pub use stores::{claim_message, write_outbox};
+
+/// Which database this is.
+pub const KIND: &str = "oracle";
+
+/// Marker type for the [`Entity`] traits (`Entity<Backend>`).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Backend;
+
+/// A result row (what [`Entity::from_row`] reads).
+pub type Row = oracle::Row;
+
+// ------------------------------------------------------------------ errors
+
+/// The driver error as a Phurax error: a duplicate key (`ORA-00001`) is a
+/// `409`, "no rows" a `404`, anything else a `500` whose message is only
+/// logged.
+pub fn db_error(err: oracle::Error) -> Error {
+    if is_code(&err, 1) {
+        return Error::conflict("resource already exists");
+    }
+    if err.kind() == oracle::ErrorKind::NoDataFound {
+        return Error::not_found("resource not found");
+    }
+    Error::internal(err)
+}
+
+/// Whether `err` is `ORA-<code>`.
+pub(crate) fn is_code(err: &oracle::Error, code: i32) -> bool {
+    err.db_error().is_some_and(|d| d.code() == code)
+}
+
+/// Runs `f` on the blocking thread pool.
+pub(crate) async fn blocking<T, F>(f: F) -> Result<T>
+where
+    F: FnOnce() -> Result<T> + Send + 'static,
+    T: Send + 'static,
+{
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|e| Error::internal(anyhow::anyhow!("database call did not finish: {e}")))?
+}
+
+// ------------------------------------------------------------------ params
+
+/// A bind parameter (an owned value, so it can move to the blocking thread
+/// where the statement runs).
+pub struct Param(Box<dyn ToSql + Send + Sync>);
+
+impl Param {
+    /// Any value the `oracle` crate can bind, e.g. a type that has no
+    /// [`IntoParam`] implementation: `.bind(Param::new(value))`.
+    pub fn new<T: ToSql + Send + Sync + 'static>(value: T) -> Self {
+        Self(Box::new(value))
+    }
+
+    pub(crate) fn as_sql(&self) -> &dyn ToSql {
+        &*self.0
+    }
+}
+
+impl std::fmt::Debug for Param {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Values may be secrets: never printed.
+        f.write_str("Param(..)")
+    }
+}
+
+/// Values accepted by [`Find::bind`]: strings (`&str`, `String`), numbers,
+/// `bool`, bytes, chrono dates and times, references to them and `Option`s
+/// of them. Wrap other `ToSql` types in [`Param::new`].
+pub trait IntoParam {
+    /// The value as a parameter.
+    fn into_param(self) -> Param;
+}
+
+impl IntoParam for Param {
+    fn into_param(self) -> Param {
+        self
+    }
+}
+
+macro_rules! into_param {
+    ($($t:ty),* $(,)?) => {$(
+        impl IntoParam for $t {
+            fn into_param(self) -> Param {
+                Param::new(self)
+            }
+        }
+        impl IntoParam for &$t {
+            fn into_param(self) -> Param {
+                Param::new(self.clone())
+            }
+        }
+        impl IntoParam for Option<$t> {
+            fn into_param(self) -> Param {
+                Param::new(self)
+            }
+        }
+        impl IntoParam for &Option<$t> {
+            fn into_param(self) -> Param {
+                Param::new(self.clone())
+            }
+        }
+    )*};
+}
+
+into_param!(
+    String,
+    i8,
+    i16,
+    i32,
+    i64,
+    isize,
+    u8,
+    u16,
+    u32,
+    u64,
+    usize,
+    f32,
+    f64,
+    bool,
+    Vec<u8>,
+    oracle::sql_type::Timestamp,
+    oracle::sql_type::IntervalDS,
+    oracle::sql_type::IntervalYM,
+    chrono::NaiveDate,
+    chrono::NaiveDateTime,
+    chrono::DateTime<chrono::Utc>,
+    chrono::DateTime<chrono::FixedOffset>,
+    chrono::DateTime<chrono::Local>,
+);
+
+impl IntoParam for &str {
+    fn into_param(self) -> Param {
+        Param::new(self.to_string())
+    }
+}
+
+impl IntoParam for Option<&str> {
+    fn into_param(self) -> Param {
+        Param::new(self.map(str::to_string))
+    }
+}
+
+impl IntoParam for &[u8] {
+    fn into_param(self) -> Param {
+        Param::new(self.to_vec())
+    }
+}
+
+/// Collects bind parameters. Used by the code `#[derive(Entity)]` generates.
+#[derive(Debug, Default)]
+pub struct Binder {
+    params: Vec<Param>,
+}
+
+impl Binder {
+    /// Adds a parameter (`column` names it for document databases; SQL
+    /// binds by position).
+    pub fn bind<T>(&mut self, column: &'static str, value: &T) -> Result<()>
+    where
+        T: ToSql + Clone + Send + Sync + 'static,
+    {
+        let _ = column;
+        self.params.push(Param::new(value.clone()));
+        Ok(())
+    }
+
+    fn push(&mut self, p: Param) {
+        self.params.push(p);
+    }
+}
+
+/// The parameters as the driver takes them.
+pub(crate) fn refs(params: &[Param]) -> Vec<&dyn ToSql> {
+    params.iter().map(Param::as_sql).collect()
+}
+
+/// Reads column `name` of `row` (case-insensitive: Oracle reports unquoted
+/// names in upper case). Used by the code `#[derive(Entity)]` generates.
+pub fn column<T: FromSql>(row: &Row, name: &str) -> Result<T> {
+    row.get::<&str, T>(name)
+        .map_err(|e| Error::internal(anyhow::anyhow!("cannot read column `{name}`: {e}")))
+}
+
+// --------------------------------------------------------------------- Db
+
+struct Shared {
+    pool: RwLock<oracle::pool::Pool>,
+}
+
+/// The session pool, injectable with `#[inject] db: Db`.
+#[derive(Clone)]
+pub struct Db {
+    shared: Arc<Shared>,
+}
+
+impl std::fmt::Debug for Db {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Db(oracle)")
+    }
+}
+
+impl Component for Db {
+    fn build(c: &Container) -> BoxFuture<'_, Result<Self>> {
+        Box::pin(async move {
+            c.try_get::<Db>().map(|d| (*d).clone()).ok_or_else(|| {
+                Error::Injection(
+                    "`Db` is provided by the oracle extension, which did not start".into(),
+                )
+            })
+        })
+    }
+}
+
+fn acquire(pool: &oracle::pool::Pool, autocommit: bool) -> Result<oracle::Connection> {
+    let mut conn = pool
+        .get()
+        .map_err(|e| Error::internal(anyhow::anyhow!("no database connection available: {e}")))?;
+    conn.set_autocommit(autocommit);
+    Ok(conn)
+}
+
+impl Db {
+    /// Wraps a pool built with `oracle::pool::PoolBuilder` (useful in tests).
+    pub fn new(pool: oracle::pool::Pool) -> Self {
+        Self {
+            shared: Arc::new(Shared {
+                pool: RwLock::new(pool),
+            }),
+        }
+    }
+
+    /// The current session pool (it is replaced when credentials rotate).
+    /// Its methods block: call them inside `spawn_blocking`.
+    pub fn pool(&self) -> oracle::pool::Pool {
+        self.shared
+            .pool
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub(crate) fn replace_pool(&self, pool: oracle::pool::Pool) -> oracle::pool::Pool {
+        let mut guard = self.shared.pool.write().unwrap_or_else(|e| e.into_inner());
+        std::mem::replace(&mut *guard, pool)
+    }
+
+    /// Runs `f` on a pooled connection in autocommit mode (each statement
+    /// commits), on the blocking thread pool. For hand-written SQL:
+    ///
+    /// ```ignore
+    /// let n: i64 = db
+    ///     .with_connection(|c| c.query_row_as("SELECT COUNT(*) FROM users", &[]))
+    ///     .await?;
+    /// ```
+    pub async fn with_connection<T, F>(&self, f: F) -> Result<T>
+    where
+        F: FnOnce(&oracle::Connection) -> oracle::Result<T> + Send + 'static,
+        T: Send + 'static,
+    {
+        self.run(move |c| f(c).map_err(db_error)).await
+    }
+
+    /// Like [`Db::with_connection`], with Phurax errors.
+    pub(crate) async fn run<T, F>(&self, f: F) -> Result<T>
+    where
+        F: FnOnce(&oracle::Connection) -> Result<T> + Send + 'static,
+        T: Send + 'static,
+    {
+        let pool = self.pool();
+        blocking(move || {
+            let conn = acquire(&pool, true)?;
+            f(&conn)
+        })
+        .await
+    }
+
+    /// Runs `f` in one transaction: committed if it returns `Ok`, rolled
+    /// back otherwise.
+    pub(crate) async fn run_tx<T, F>(&self, f: F) -> Result<T>
+    where
+        F: FnOnce(&oracle::Connection) -> Result<T> + Send + 'static,
+        T: Send + 'static,
+    {
+        let pool = self.pool();
+        blocking(move || {
+            let conn = acquire(&pool, false)?;
+            match f(&conn) {
+                Ok(v) => {
+                    conn.commit().map_err(db_error)?;
+                    Ok(v)
+                }
+                Err(e) => {
+                    let _ = conn.rollback();
+                    Err(e)
+                }
+            }
+        })
+        .await
+    }
+
+    /// Starts a transaction: `let mut tx = db.begin().await?; …;
+    /// tx.commit().await?`. Dropping it without `commit` rolls back.
+    pub async fn begin(&self) -> Result<Transaction> {
+        let pool = self.pool();
+        let conn = blocking(move || acquire(&pool, false)).await?;
+        Ok(Transaction {
+            conn: Some(Connection {
+                conn: Arc::new(conn),
+            }),
+        })
+    }
+}
+
+// ------------------------------------------------------------ transactions
+
+/// A connection inside a [`Transaction`]: what `&mut tx` derefs to, passed
+/// to `Outbox::publish` and `Processed::first_time`.
+pub struct Connection {
+    conn: Arc<oracle::Connection>,
+}
+
+impl std::fmt::Debug for Connection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Connection(oracle)")
+    }
+}
+
+impl Connection {
+    /// Runs `f` on this connection (in its transaction), on the blocking
+    /// thread pool. For hand-written SQL:
+    ///
+    /// ```ignore
+    /// let mut tx = db.begin().await?;
+    /// tx.with(|c| c.execute("UPDATE accounts SET balance = balance - :1 WHERE id = :2", &[&10, &id]).map(|_| ()))
+    ///     .await?;
+    /// tx.commit().await?;
+    /// ```
+    pub async fn with<T, F>(&mut self, f: F) -> Result<T>
+    where
+        F: FnOnce(&oracle::Connection) -> oracle::Result<T> + Send + 'static,
+        T: Send + 'static,
+    {
+        self.run(move |c| f(c).map_err(db_error)).await
+    }
+
+    pub(crate) async fn run<T, F>(&mut self, f: F) -> Result<T>
+    where
+        F: FnOnce(&oracle::Connection) -> Result<T> + Send + 'static,
+        T: Send + 'static,
+    {
+        let conn = self.conn.clone();
+        blocking(move || f(&conn)).await
+    }
+}
+
+/// A transaction from [`Db::begin`]. Dropped without [`commit`](Self::commit),
+/// it rolls back.
+pub struct Transaction {
+    conn: Option<Connection>,
+}
+
+impl std::fmt::Debug for Transaction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Transaction(oracle)")
+    }
+}
+
+impl Transaction {
+    fn take(&mut self) -> Result<Arc<oracle::Connection>> {
+        self.conn
+            .take()
+            .map(|c| c.conn)
+            .ok_or_else(|| Error::internal(anyhow::anyhow!("the transaction has ended")))
+    }
+
+    /// Commits the transaction.
+    pub async fn commit(mut self) -> Result<()> {
+        let conn = self.take()?;
+        blocking(move || {
+            let done = conn.commit().map_err(db_error);
+            if done.is_err() {
+                let _ = conn.rollback();
+            }
+            done
+        })
+        .await
+    }
+
+    /// Rolls the transaction back.
+    pub async fn rollback(mut self) -> Result<()> {
+        let conn = self.take()?;
+        blocking(move || conn.rollback().map_err(db_error)).await
+    }
+}
+
+impl Deref for Transaction {
+    type Target = Connection;
+    fn deref(&self) -> &Connection {
+        // `conn` is only taken by `commit`/`rollback`, which consume `self`.
+        self.conn
+            .as_ref()
+            .unwrap_or_else(|| unreachable!("transaction used after it ended"))
+    }
+}
+
+impl DerefMut for Transaction {
+    fn deref_mut(&mut self) -> &mut Connection {
+        self.conn
+            .as_mut()
+            .unwrap_or_else(|| unreachable!("transaction used after it ended"))
+    }
+}
+
+impl Drop for Transaction {
+    fn drop(&mut self) {
+        if let Some(c) = self.conn.take() {
+            rollback_detached(c.conn);
+        }
+    }
+}
+
+/// Rolls back and releases a connection without blocking the caller.
+pub(crate) fn rollback_detached(conn: Arc<oracle::Connection>) {
+    let work = move || {
+        let _ = conn.rollback();
+        drop(conn);
+    };
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) => {
+            handle.spawn_blocking(work);
+        }
+        Err(_) => work(),
+    }
+}
+
+// ---------------------------------------------------------------- entities
+
+/// A table mapping. Derive it with `#[derive(Entity)]`.
+pub trait Entity<B = Backend>: Sized + Send + Sync + 'static {
+    /// Type of the primary key.
+    type Id: ToSql + Clone + Send + Sync + 'static;
+    /// Table name.
+    const TABLE: &'static str;
+    /// Primary key column.
+    const ID_COLUMN: &'static str;
+    /// All columns, in field order.
+    const COLUMNS: &'static [&'static str];
+    /// The tenant column of a multi-tenant entity (`#[tenant]` field).
+    const TENANT_COLUMN: Option<&'static str> = None;
+    /// The primary key value.
+    fn id(&self) -> &Self::Id;
+    /// The tenant the row belongs to (multi-tenant entities only).
+    fn tenant(&self) -> Option<&str> {
+        None
+    }
+    /// Binds all columns in [`Entity::COLUMNS`] order.
+    fn bind_columns(&self, binder: &mut Binder) -> Result<()>;
+    /// Reads a row with all [`Entity::COLUMNS`].
+    fn from_row(row: &Row) -> Result<Self>;
+}
+
+/// An entity without a tenant column: the [`Repository`] methods work directly.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` is tenant-scoped, so it can only be accessed for one tenant",
+    label = "needs a tenant",
+    note = "use `repo.tenant(&tenant).<method>(..)` and take `tenant: Tenant` as a handler parameter"
+)]
+pub trait Unscoped<B = Backend>: Entity<B> {}
+
+/// An entity with a `#[tenant]` column: access goes through [`Repository::tenant`].
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` has no tenant column",
+    note = "mark the tenant column with #[tenant] in #[derive(Entity)], or use the repository directly"
+)]
+pub trait TenantScoped<B = Backend>: Entity<B> {}
+
+/// Extra items for `#[derive(Entity)]` (none on Oracle).
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __entity {
+    ($t:ty) => {};
+}
+
+fn short_name<E>() -> &'static str {
+    let full = std::any::type_name::<E>();
+    full.rsplit("::").next().unwrap_or(full)
+}
+
+fn not_found<E>() -> Error {
+    Error::not_found(format!("{} not found", short_name::<E>()))
+}
+
+fn query_rows(conn: &oracle::Connection, sql: &str, params: &[Param]) -> Result<Vec<Row>> {
+    conn.query(sql, &refs(params))
+        .map_err(db_error)?
+        .collect::<oracle::Result<Vec<Row>>>()
+        .map_err(db_error)
+}
+
+fn query_entities<E: Entity>(
+    conn: &oracle::Connection,
+    sql: &str,
+    params: &[Param],
+) -> Result<Vec<E>> {
+    query_rows(conn, sql, params)?
+        .iter()
+        .map(E::from_row)
+        .collect()
+}
+
+fn execute(conn: &oracle::Connection, sql: &str, params: &[Param]) -> Result<u64> {
+    conn.execute(sql, &refs(params))
+        .map_err(db_error)?
+        .row_count()
+        .map_err(db_error)
+}
+
+/// CRUD operations for an entity. Inject it: `#[inject] users: Repository<User>`.
+///
+/// For tenant-scoped entities (`#[tenant]` field) every operation goes through
+/// [`Repository::tenant`]; calling the unscoped methods does not compile.
+pub struct Repository<E> {
+    db: Db,
+    _entity: PhantomData<fn() -> E>,
+}
+
+impl<E> Clone for Repository<E> {
+    fn clone(&self) -> Self {
+        Self {
+            db: self.db.clone(),
+            _entity: PhantomData,
+        }
+    }
+}
+
+impl<E: Entity> Component for Repository<E> {
+    fn build(c: &Container) -> BoxFuture<'_, Result<Self>> {
+        Box::pin(async move {
+            let db = c.get::<Db>().await?;
+            Ok(Self {
+                db: (*db).clone(),
+                _entity: PhantomData,
+            })
+        })
+    }
+}
+
+/// The statements behind both the unscoped and the tenant-scoped API.
+struct Ops<'a, E> {
+    db: &'a Db,
+    tenant: Option<&'a str>,
+    _entity: PhantomData<fn() -> E>,
+}
+
+impl<'a, E: Entity> Ops<'a, E> {
+    fn table(&self) -> Result<sql::Table<'static>> {
+        let tenant =
+            match self.tenant {
+                None => None,
+                Some(_) => Some(E::TENANT_COLUMN.ok_or_else(|| {
+                    Error::internal(anyhow::anyhow!("entity has no tenant column"))
+                })?),
+            };
+        Ok(sql::Table {
+            table: E::TABLE,
+            id: E::ID_COLUMN,
+            columns: E::COLUMNS,
+            tenant,
+        })
+    }
+
+    fn tenant_param(&self, params: &mut Vec<Param>) {
+        if let Some(t) = self.tenant {
+            params.push(Param::new(t.to_string()));
+        }
+    }
+
+    fn check_owner(&self, entity: &E) -> Result<()> {
+        match self.tenant {
+            Some(t) if entity.tenant() != Some(t) => {
+                Err(Error::forbidden("the entity belongs to another tenant"))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn by_id(&self, id: &E::Id) -> Result<(String, Vec<Param>)> {
+        let sql = self.table()?.find_by_id();
+        let mut params = vec![Param::new(id.clone())];
+        self.tenant_param(&mut params);
+        Ok((sql, params))
+    }
+
+    async fn find_by_id(&self, id: &E::Id) -> Result<Option<E>> {
+        let (sql, params) = self.by_id(id)?;
+        self.db
+            .run(move |c| Ok(query_entities::<E>(c, &sql, &params)?.into_iter().next()))
+            .await
+    }
+
+    async fn list_all(&self) -> Result<Vec<E>> {
+        let sql = self.table()?.list_all();
+        let mut params = Vec::new();
+        self.tenant_param(&mut params);
+        self.db
+            .run(move |c| query_entities::<E>(c, &sql, &params))
+            .await
+    }
+
+    async fn page(&self, page: u32, size: u32) -> Result<Vec<E>> {
+        let size = i64::from(size.clamp(1, 1000));
+        let sql = self.table()?.page();
+        let mut params = Vec::new();
+        self.tenant_param(&mut params);
+        params.push(Param::new(i64::from(page) * size));
+        params.push(Param::new(size));
+        self.db
+            .run(move |c| query_entities::<E>(c, &sql, &params))
+            .await
+    }
+
+    async fn count(&self) -> Result<i64> {
+        let sql = self.table()?.count();
+        let mut params = Vec::new();
+        self.tenant_param(&mut params);
+        self.db
+            .run(move |c| {
+                let rows = query_rows(c, &sql, &params)?;
+                let row = rows
+                    .first()
+                    .ok_or_else(|| Error::internal(anyhow::anyhow!("COUNT returned no row")))?;
+                row.get::<usize, i64>(0).map_err(db_error)
+            })
+            .await
+    }
+
+    async fn persist(&self, entity: &E) -> Result<E> {
+        self.check_owner(entity)?;
+        let insert = self.table()?.insert();
+        let mut binder = Binder::default();
+        entity.bind_columns(&mut binder)?;
+        let (select, by_id) = self.by_id(entity.id())?;
+        let stored = self
+            .db
+            .run_tx(move |c| {
+                execute(c, &insert, &binder.params)?;
+                Ok(query_entities::<E>(c, &select, &by_id)?.into_iter().next())
+            })
+            .await?;
+        stored.ok_or_else(not_found::<E>)
+    }
+
+    async fn update(&self, entity: &E) -> Result<E> {
+        self.check_owner(entity)?;
+        let table = self.table()?;
+        let mut binder = Binder::default();
+        entity.bind_columns(&mut binder)?;
+        let mut values: Vec<Option<Param>> = binder.params.into_iter().map(Some).collect();
+        let (select, by_id) = self.by_id(entity.id())?;
+        let Some(update) = table.update(E::TENANT_COLUMN) else {
+            // Only the key (and tenant): nothing to change.
+            return self
+                .find_by_id(entity.id())
+                .await?
+                .ok_or_else(not_found::<E>);
+        };
+        let mut params = Vec::new();
+        for i in table.update_columns(E::TENANT_COLUMN) {
+            params.push(values.get_mut(i).and_then(Option::take).ok_or_else(|| {
+                Error::internal(anyhow::anyhow!(
+                    "bind_columns bound fewer values than COLUMNS"
+                ))
+            })?);
+        }
+        params.push(Param::new(entity.id().clone()));
+        self.tenant_param(&mut params);
+        let stored = self
+            .db
+            .run_tx(move |c| {
+                if execute(c, &update, &params)? == 0 {
+                    return Ok(None);
+                }
+                Ok(query_entities::<E>(c, &select, &by_id)?.into_iter().next())
+            })
+            .await?;
+        stored.ok_or_else(not_found::<E>)
+    }
+
+    async fn delete_by_id(&self, id: &E::Id) -> Result<bool> {
+        let sql = self.table()?.delete();
+        let mut params = vec![Param::new(id.clone())];
+        self.tenant_param(&mut params);
+        Ok(self.db.run(move |c| execute(c, &sql, &params)).await? > 0)
+    }
+
+    fn find(&self, where_clause: &'static str) -> Find<E> {
+        Find {
+            clause: where_clause,
+            order: None,
+            tenant: self.tenant.map(String::from),
+            binder: Binder::default(),
+            db: self.db.clone(),
+            _entity: PhantomData,
+        }
+    }
+}
+
+impl<E: Entity> Repository<E> {
+    /// A repository on an explicit pool (useful in tests).
+    pub fn new(db: Db) -> Self {
+        Self {
+            db,
+            _entity: PhantomData,
+        }
+    }
+
+    /// The pool, for hand-written queries.
+    pub fn db(&self) -> &Db {
+        &self.db
+    }
+
+    fn ops(&self) -> Ops<'_, E> {
+        Ops {
+            db: &self.db,
+            tenant: None,
+            _entity: PhantomData,
+        }
+    }
+
+    /// The operations for one tenant. Every query is filtered by the tenant
+    /// column, and writes of rows of other tenants fail with `403`.
+    pub fn tenant<'a>(&'a self, tenant: &'a Tenant) -> Scoped<'a, E>
+    where
+        E: TenantScoped,
+    {
+        Scoped {
+            ops: Ops {
+                db: &self.db,
+                tenant: Some(tenant.id()),
+                _entity: PhantomData,
+            },
+        }
+    }
+
+    /// Loads by primary key.
+    pub async fn find_by_id(&self, id: &E::Id) -> Result<Option<E>>
+    where
+        E: Unscoped,
+    {
+        self.ops().find_by_id(id).await
+    }
+
+    /// Loads by primary key, `404` if it does not exist.
+    pub async fn get(&self, id: &E::Id) -> Result<E>
+    where
+        E: Unscoped,
+    {
+        self.ops().find_by_id(id).await?.ok_or_else(not_found::<E>)
+    }
+
+    /// All rows, ordered by primary key.
+    pub async fn list_all(&self) -> Result<Vec<E>>
+    where
+        E: Unscoped,
+    {
+        self.ops().list_all().await
+    }
+
+    /// One page of rows (pages start at 0, at most 1000 rows), ordered by
+    /// primary key.
+    pub async fn page(&self, page: u32, size: u32) -> Result<Vec<E>>
+    where
+        E: Unscoped,
+    {
+        self.ops().page(page, size).await
+    }
+
+    /// Number of rows.
+    pub async fn count(&self) -> Result<i64>
+    where
+        E: Unscoped,
+    {
+        self.ops().count().await
+    }
+
+    /// Inserts a row and returns it as stored. `409` on a duplicate key.
+    pub async fn persist(&self, entity: &E) -> Result<E>
+    where
+        E: Unscoped,
+    {
+        self.ops().persist(entity).await
+    }
+
+    /// Updates all columns of a row by primary key. `404` if it does not exist.
+    pub async fn update(&self, entity: &E) -> Result<E>
+    where
+        E: Unscoped,
+    {
+        self.ops().update(entity).await
+    }
+
+    /// Deletes by primary key; `true` if a row was deleted.
+    pub async fn delete_by_id(&self, id: &E::Id) -> Result<bool>
+    where
+        E: Unscoped,
+    {
+        self.ops().delete_by_id(id).await
+    }
+
+    /// A query with a `WHERE` clause and bind parameters:
+    /// `users.find("email = :1").bind(email).one().await`.
+    ///
+    /// The clause must be a string literal (`&'static str`). Values go in
+    /// through `bind`, never through string formatting, so this API cannot
+    /// be used for SQL injection by accident. Placeholders are bound in the
+    /// order they appear; write each one once.
+    pub fn find(&self, where_clause: &'static str) -> Find<E>
+    where
+        E: Unscoped,
+    {
+        self.ops().find(where_clause)
+    }
+}
+
+/// The repository operations for one tenant, from [`Repository::tenant`].
+pub struct Scoped<'a, E> {
+    ops: Ops<'a, E>,
+}
+
+impl<E: Entity> Scoped<'_, E> {
+    /// Loads by primary key within the tenant.
+    pub async fn find_by_id(&self, id: &E::Id) -> Result<Option<E>> {
+        self.ops.find_by_id(id).await
+    }
+
+    /// Loads by primary key within the tenant, `404` otherwise (also when the
+    /// row belongs to another tenant, so ids of other tenants are not revealed).
+    pub async fn get(&self, id: &E::Id) -> Result<E> {
+        self.ops.find_by_id(id).await?.ok_or_else(not_found::<E>)
+    }
+
+    /// All rows of the tenant.
+    pub async fn list_all(&self) -> Result<Vec<E>> {
+        self.ops.list_all().await
+    }
+
+    /// One page of the tenant's rows.
+    pub async fn page(&self, page: u32, size: u32) -> Result<Vec<E>> {
+        self.ops.page(page, size).await
+    }
+
+    /// Number of rows of the tenant.
+    pub async fn count(&self) -> Result<i64> {
+        self.ops.count().await
+    }
+
+    /// Inserts a row; `403` if the entity's tenant is not this tenant.
+    pub async fn persist(&self, entity: &E) -> Result<E> {
+        self.ops.persist(entity).await
+    }
+
+    /// Updates a row of the tenant; `403` for a foreign entity, `404` if the
+    /// row does not exist in this tenant.
+    pub async fn update(&self, entity: &E) -> Result<E> {
+        self.ops.update(entity).await
+    }
+
+    /// Deletes a row of the tenant; `false` if there is none.
+    pub async fn delete_by_id(&self, id: &E::Id) -> Result<bool> {
+        self.ops.delete_by_id(id).await
+    }
+
+    /// Like [`Repository::find`]; the clause is wrapped in parentheses and
+    /// combined with the tenant filter, so `OR` in the clause cannot widen it.
+    pub fn find(&self, where_clause: &'static str) -> Find<E> {
+        self.ops.find(where_clause)
+    }
+}
+
+/// A query built by [`Repository::find`] or [`Scoped::find`].
+pub struct Find<E> {
+    clause: &'static str,
+    order: Option<&'static str>,
+    tenant: Option<String>,
+    binder: Binder,
+    db: Db,
+    _entity: PhantomData<fn() -> E>,
+}
+
+impl<E: Entity> Find<E> {
+    /// Binds the next parameter (`:1`, `:2`, … in the order they appear).
+    pub fn bind(mut self, value: impl IntoParam) -> Self {
+        self.binder.push(value.into_param());
+        self
+    }
+
+    /// Sets `ORDER BY` (literal only, like the clause).
+    pub fn order_by(mut self, order: &'static str) -> Self {
+        self.order = Some(order);
+        self
+    }
+
+    fn prepare(mut self) -> Result<(String, Vec<Param>, Db)> {
+        // A clause that could leave its parentheses, end the statement or
+        // comment out the rest (and so the tenant filter) is refused.
+        let syntax = phurax_core::db::SqlSyntax::STANDARD;
+        phurax_core::db::check_clause("find clause", self.clause, syntax)?;
+        if let Some(order) = self.order {
+            phurax_core::db::check_clause("order_by", order, syntax)?;
+        }
+        let tenant = match self.tenant.take() {
+            None => None,
+            Some(t) => Some((
+                E::TENANT_COLUMN.ok_or_else(|| {
+                    Error::internal(anyhow::anyhow!("entity has no tenant column"))
+                })?,
+                t,
+            )),
+        };
+        let table = sql::Table {
+            table: E::TABLE,
+            id: E::ID_COLUMN,
+            columns: E::COLUMNS,
+            tenant: tenant.as_ref().map(|(col, _)| *col),
+        };
+        let sql = table.find(self.clause, self.binder.params.len(), self.order);
+        if let Some((_, t)) = tenant {
+            self.binder.push(Param::new(t));
+        }
+        Ok((sql, self.binder.params, self.db))
+    }
+
+    /// All matching rows.
+    pub async fn all(self) -> Result<Vec<E>> {
+        let (sql, params, db) = self.prepare()?;
+        db.run(move |c| query_entities::<E>(c, &sql, &params)).await
+    }
+
+    /// The first matching row, if any.
+    pub async fn optional(self) -> Result<Option<E>> {
+        Ok(self.all().await?.into_iter().next())
+    }
+
+    /// The first matching row, `404` if none.
+    pub async fn one(self) -> Result<E> {
+        self.optional().await?.ok_or_else(not_found::<E>)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[allow(deprecated)]
+    fn oci(e: oracle::DbError) -> oracle::Error {
+        oracle::Error::OciError(e)
+    }
+
+    #[test]
+    fn duplicate_keys_are_conflicts() {
+        let dup = oci(oracle::DbError::new(
+            1,
+            0,
+            "ORA-00001: unique constraint (APP.PK) violated",
+            "dpiStmt_execute",
+            "execute",
+        ));
+        assert!(matches!(db_error(dup), Error::Conflict(m) if m == "resource already exists"));
+        let other = oci(oracle::DbError::new(
+            942,
+            0,
+            "ORA-00942: table or view does not exist",
+            "dpiStmt_execute",
+            "execute",
+        ));
+        let e = db_error(other);
+        assert!(matches!(e, Error::Internal(_)));
+        assert_eq!(e.status(), 500);
+    }
+
+    #[test]
+    fn params_do_not_print_values() {
+        let p = "s3cret".into_param();
+        assert_eq!(format!("{p:?}"), "Param(..)");
+        let mut b = Binder::default();
+        b.bind("password", &"s3cret".to_string()).unwrap();
+        assert!(!format!("{b:?}").contains("s3cret"));
+    }
+}

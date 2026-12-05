@@ -1,6 +1,6 @@
 //! Dev Services: throwaway Docker containers for development and tests.
 //!
-//! When an extension needs infrastructure (Postgres, Redis, Keycloak) and the
+//! When an extension needs infrastructure (a database, Redis, Keycloak) and the
 //! application runs in the `dev` or `test` profile without a configured URL,
 //! the extension asks this crate for a container. Containers are labelled per
 //! project and service and **reused** across restarts, so `cargo phurax dev`
@@ -36,6 +36,8 @@ pub struct DevService {
     pub mounts: Vec<(PathBuf, String)>,
     /// Fixed host port (default: a random free port).
     pub host_port: Option<u16>,
+    /// Image platform such as `linux/amd64` (default: the host's).
+    pub platform: Option<String>,
 }
 
 impl DevService {
@@ -49,6 +51,7 @@ impl DevService {
             args: Vec::new(),
             mounts: Vec::new(),
             host_port: None,
+            platform: None,
         }
     }
 
@@ -76,10 +79,14 @@ impl DevService {
             feed(&host.display().to_string());
             feed(container);
         }
+        if let Some(p) = &self.platform {
+            feed(p);
+        }
         if self.env.is_empty()
             && self.args.is_empty()
             && self.mounts.is_empty()
             && self.host_port.is_none()
+            && self.platform.is_none()
         {
             // Keep the plain image for simple services, so existing containers are reused.
             return self.image.clone();
@@ -91,6 +98,13 @@ impl DevService {
     /// advertise their own address (Kafka).
     pub fn host_port(mut self, port: u16) -> Self {
         self.host_port = Some(port);
+        self
+    }
+
+    /// Runs the image for `platform` (`linux/amd64`), for images published
+    /// for one architecture only (emulated elsewhere, e.g. on Apple silicon).
+    pub fn platform(mut self, platform: impl Into<String>) -> Self {
+        self.platform = Some(platform.into());
         self
     }
 
@@ -349,6 +363,9 @@ async fn start_locked(config: &Config, spec: &DevService) -> Result<Running> {
             for (host, container) in &spec.mounts {
                 args.push(s("-v"));
                 args.push(format!("{}:{container}:ro", host.display()));
+            }
+            if let Some(platform) = &spec.platform {
+                args.push(format!("--platform={platform}"));
             }
             args.push(spec.image.clone());
             args.extend(spec.args.iter().cloned());

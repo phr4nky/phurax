@@ -196,7 +196,7 @@ impl From<sqlx::Error> for Error {
     fn from(err: sqlx::Error) -> Self {
         match &err {
             sqlx::Error::RowNotFound => Self::NotFound("resource not found".into()),
-            sqlx::Error::Database(db) if db.code().as_deref() == Some("23505") => {
+            sqlx::Error::Database(db) if db.is_unique_violation() => {
                 Self::Conflict("resource already exists".into())
             }
             _ => Self::Internal(err.into()),

@@ -1,6 +1,6 @@
 //! The extension API.
 //!
-//! An extension (Postgres, OIDC, OpenAPI, …) plugs into the application
+//! An extension (a database, OIDC, OpenAPI, …) plugs into the application
 //! lifecycle:
 //!
 //! 1. [`Extension::configure`] – adjust the configuration, start Dev Services

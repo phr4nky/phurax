@@ -2,8 +2,10 @@
 //! configuration, reloaded while running, never shown; a rotated database
 //! password reaches new connections without a restart.
 
+#[cfg(feature = "vault")]
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+#[cfg(feature = "vault")]
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -107,6 +109,7 @@ async fn unreadable_secrets_stop_the_startup() {
 
 /// A Vault KV v2 server with Kubernetes auth.
 #[derive(Default)]
+#[cfg(feature = "vault")]
 struct MockVault {
     data: BTreeMap<String, serde_json::Value>,
     logins: usize,
@@ -114,6 +117,7 @@ struct MockVault {
     valid_token: String,
 }
 
+#[cfg(feature = "vault")]
 async fn mock_vault(state: Arc<Mutex<MockVault>>) -> String {
     use axum::Json;
     use axum::http::{HeaderMap, StatusCode};
