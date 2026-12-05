@@ -1049,25 +1049,27 @@ cargo phurax kube --image ghcr.io/acme/orders:1.4.0 --namespace shop \
 ## Roadmap
 
 Done: permissions and policies, SLSA build provenance, signed container images, messaging (NATS
-with JetStream, Kafka, TLS/SASL) with message ids and idempotent consumers, MCP server with tools,
-resources, prompts and SSE progress, prompt-injection guards, the full Dev UI (including outbox and
-OpenTelemetry pages), HTTP hardening by default, validation (REST and MCP), scheduler with
-cluster-wide jobs, fault tolerance (`#[retry]`, `#[timeout]`, `#[circuit_breaker]`), REST client
-with SSRF protection and trace propagation, OpenTelemetry tracing and metrics with
-semantic-convention names, `#[cached]` in memory or in Redis, WebSockets (with single-use browser
-tickets) and server-sent events under the endpoint access rules, transactional outbox, Kubernetes
-manifests with Ingress, autoscaler and secret references (`cargo phurax kube`).
+with JetStream, Kafka, TLS/SASL) with message ids, idempotent consumers and semantic-convention
+metrics, MCP server with tools, resources, prompts and SSE progress, prompt-injection guards, the
+full Dev UI (including outbox and OpenTelemetry pages), HTTP hardening by default with rate limits
+per IP, principal and tenant (shared through Redis), cookie sessions for browser frontends (OIDC
+code flow with PKCE, encrypted server-side sessions, CSRF protection), validation (REST and MCP),
+scheduler with cluster-wide jobs, fault tolerance (`#[retry]`, `#[timeout]`, `#[circuit_breaker]`),
+REST client with SSRF protection, trace propagation, OAuth2 client credentials and mTLS,
+OpenTelemetry tracing and metrics with semantic-convention names, `#[cached]` in memory or in
+Redis, WebSockets (with single-use browser tickets, limited per principal) and server-sent events
+under the endpoint access rules, transactional outbox with backlog metrics and an optional
+readiness limit, Kubernetes manifests with Ingress, autoscaler and secret references
+(`cargo phurax kube`).
 
 Next:
 
-- REST client authentication: OAuth2 client credentials with token caching, and mTLS client
-  certificates
-- Rate limits per principal and per tenant, shared between instances through Redis
-- Messaging metrics (`messaging.process.duration`, `messaging.client.sent.messages`) and a
-  readiness signal when the outbox backlog grows
-- Per-subject limits for unused WebSocket tickets
-- Cookie sessions for browser frontends (backend-for-frontend): login via OIDC code flow with
-  PKCE, `HttpOnly`/`SameSite` cookies and CSRF protection
+- API keys for machine clients: hashed at rest, scoped to permissions, rotatable without downtime
+- Rate limits per endpoint (`#[rate_limit(per_minute = 10)]`) on top of the global ones
+- OpenTelemetry log export, so audit events and application logs reach the same collector as
+  traces and metrics
+- Secrets from mounted files and HashiCorp Vault, reloaded without a restart
+- gRPC services under the same access rules, validation and observability as REST endpoints
 
 ## License
 
