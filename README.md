@@ -32,7 +32,8 @@ cargo phurax add postgres oidc openapi
 ```
 
 In dev and test, Postgres and Keycloak now start automatically in Docker (Dev Services). No
-setup, no `docker-compose.yml`.
+setup, no `docker-compose.yml`. Prefer another database? `mysql`, `sqlite`, `mssql`, `oracle`,
+`mongodb` and `cassandra` work the same way (see [Databases](#databases)).
 
 ## A tour in one file
 
@@ -376,7 +377,7 @@ hash = "sha256:…"
 permissions = ["invoices:write"]
 ```
 
-With `postgres`, keys can also be managed at runtime. Inject `phurax::api_keys::ApiKeys` and use
+With a database feature, keys can also be managed at runtime. Inject `phurax::api_keys::ApiKeys` and use
 `issue(NewApiKey { name, permissions, roles, tenant, expires_in, .. })`, `revoke(id)` and `list()`.
 They are stored in `phurax_api_keys`.
 
@@ -758,7 +759,8 @@ ca_cert = "/var/run/secrets/tls/ca.crt"        # an internal CA, added to the sy
 - `cargo phurax sbom` writes a CycloneDX SBOM; `cargo phurax audit` runs `cargo deny`/`cargo audit`.
 - Released `cargo-phurax` binaries come with an SBOM and a signed SLSA build provenance
   attestation: `gh attestation verify cargo-phurax-*.tar.gz --repo phr4nky/phurax`.
-- `Repository::find` only accepts SQL clauses as string literals; values always go through `bind`.
+- `Repository::find` only accepts SQL clauses as string literals (BSON filters on MongoDB); values
+  always go through `bind`.
 - Dev Service ports bind to `127.0.0.1`; the server binds to `127.0.0.1` in dev/test.
 
 See [SECURITY.md](SECURITY.md) for reporting vulnerabilities.
@@ -833,6 +835,8 @@ Enable with `cargo phurax add <name>` (or Cargo features of `phurax`):
 | `observability` | (default) logs (pretty in dev, JSON in prod), `/q/health/*`, `/q/metrics` |
 | `otel`          | OpenTelemetry tracing: OTLP/HTTP export, W3C `traceparent`             |
 | `postgres`      | `Db`, `#[derive(Entity)]`, `Repository<T>`, migrations at startup          |
+| `mysql`, `sqlite`, `mssql`, `oracle` | the same on MySQL/MariaDB, SQLite, SQL Server, Oracle (one database per application, see [Databases](#databases)) |
+| `mongodb`, `cassandra` | `#[derive(Entity)]` and `Repository<T>` on MongoDB documents or Cassandra/ScyllaDB tables |
 | `redis`         | injectable `Redis` client                                                 |
 | `rest-client`   | `RestClient`, `#[rest_client("name")]` with SSRF protection                |
 | `vault`         | secrets from HashiCorp Vault (KV v2), reloaded while running               |
@@ -841,10 +845,67 @@ Enable with `cargo phurax add <name>` (or Cargo features of `phurax`):
 | `openapi`       | `/q/openapi`, `/q/swagger-ui`; schemas for types with `#[derive(JsonSchema)]` |
 | `nats`          | messaging on NATS: `#[consumer]`, `#[incoming("topic")]`, `Messaging`      |
 | `kafka`         | messaging on Apache Kafka (consumer groups, at-least-once)                 |
-| `devservices`   | Docker containers for Postgres, Redis, Keycloak, NATS, Kafka in dev and test |
+| `devservices`   | Docker containers for the database, Redis, Keycloak, NATS, Kafka in dev and test |
 | `grpc`          | gRPC services, unary and streaming: `#[grpc("package.Service")]`, `#[rpc]`, `#[grpc_message]` |
 | `websockets`    | `WsUpgrade` endpoints with origin check, limits and browser tickets       |
 | `testing`       | `TestApp`, `TestIdentity`                                                 |
+
+### Databases
+
+An application uses one database. Enable its feature (`cargo phurax add mysql` replaces another
+database feature); `phurax::db` and the prelude's `Db` and `Repository<T>` then belong to it.
+Entities, repositories, tenant scoping, migrations at startup, Dev Services, health checks,
+credential rotation, cluster-wide jobs and runtime API keys work the same on all of them:
+
+| Feature     | Database                           | `find` clause                   | Transactions, outbox, idempotent consumers | Dev Service image |
+|-------------|------------------------------------|---------------------------------|------------------|-------------------|
+| `postgres`  | PostgreSQL 13+                     | `"email = $1"`                  | yes              | `postgres:17-alpine` |
+| `mysql`     | MySQL 8, MariaDB 10.6+             | `"email = ?"`                   | yes              | `mysql:8.4` |
+| `sqlite`    | SQLite (bundled, no server)        | `"email = ?"` or `?1`           | yes (one writer at a time) | none: `target/phurax/dev.sqlite` in dev, a new file per test |
+| `mssql`     | SQL Server 2019+, Azure SQL        | `"email = @P1"`                 | yes              | `mcr.microsoft.com/mssql/server:2022-latest` |
+| `oracle`    | Oracle Database 19c+               | `"email = :1"`                  | yes              | `gvenzl/oracle-free:23-slim-faststart` |
+| `mongodb`   | MongoDB 6+ (replica set)           | a BSON filter: `doc! { "email": email }` (`phurax::db::bson::doc`) | yes (replica set) | `mongo:8.0` as a one-node replica set |
+| `cassandra` | Apache Cassandra 4+, ScyllaDB      | `"email = ?"` (CQL)             | no: outbox and `idempotent` do not compile | `cassandra:5.0` |
+
+```rust
+#[service]
+struct Orders {
+    #[inject] db: Db,
+    #[inject] orders: Repository<Order>,
+}
+
+let mut tx = self.db.begin().await?;   // every database with transactions
+// … hand-written statements with the driver (phurax::db re-exports it) …
+tx.commit().await?;
+```
+
+- `db.url` names the database: `postgres://…`, `mysql://…`, `sqlite://file.db`,
+  `mssql://user:pass@host:1433/db`, `oracle://user:pass@host:1521/service`,
+  `mongodb://…/db`, `cassandra://host:9042/keyspace`. `db.password` overrides the URL's
+  password (and follows rotated secrets).
+- Migrations: `migrations/*.sql` (`*.cql` for Cassandra) are applied at startup in dev and test,
+  and in production with `db.migrate_at_start = true`. MongoDB has none: create indexes in code.
+- The framework's own tables (`phurax_outbox`, `phurax_processed_messages`, `phurax_job_locks`,
+  `phurax_api_keys`) are created on first use with the types of each database and use the
+  database clock.
+- Clauses of `find` are string literals and values go through `bind` on every SQL database; a
+  tenant-scoped `find` adds the tenant filter so that `OR` in the clause cannot widen it.
+- **MongoDB** maps the id field to `_id` (filters name it `_id`); build filters with `doc!` and
+  pass input only as values, never a filter parsed from request JSON (operator injection). The
+  framework's collections use leases instead of row locks.
+- **Oracle** needs the Oracle Instant Client at runtime (`db.oracle.lib_dir`, or
+  `LD_LIBRARY_PATH`); without it the start fails and says so. Placeholders are bound in the order
+  they appear, so write each one once. Empty strings are `NULL`; store ids as `String`. Hand-written
+  SQL runs in `db.with_connection(|c| …)` or `tx.with(|c| …)` (the driver is synchronous; Phurax
+  runs it off the async threads).
+- **SQL Server** encrypts and verifies the certificate by default (`db.url` options `encrypt`,
+  `ca_cert`, `trust_server_certificate` for development only). Migrations cannot use `GO`.
+- **SQLite** suits development, tests and single-instance services.
+- **Cassandra** has no multi-row transactions, so the outbox and idempotent consumers are not
+  available. Tables use `PRIMARY KEY (id)` or, better for tenants, `PRIMARY KEY ((tenant), id)`;
+  `list_all`, `page` and `count` read the whole table (or partition), so query large tables with
+  `find` on the partition key. An unscoped `find` that needs filtering says so with
+  `.allow_filtering()`. Writes are lightweight transactions (`IF NOT EXISTS`, `IF EXISTS`).
 
 ### Scheduled jobs
 
@@ -873,9 +934,9 @@ impl Housekeeping {
 - `/q/dev/jobs` shows runs, failures, last outcome and next run; `cargo phurax routes` lists the jobs.
 - Tests: `scheduler.enabled = false` and `Scheduler::trigger("name").await` run a job on demand.
 - `cluster` (`#[every("5m", cluster)]`, `#[cron("0 3 * * *", cluster)]` or
-  `[scheduler.jobs.<name>] cluster = true`) runs a job on one instance per tick. With the
-  `postgres` feature the lock lives in the table `phurax_job_locks` (created on first use) and
-  uses the database clock; it is held for 90 % of the time to the next run, so instances started
+  `[scheduler.jobs.<name>] cluster = true`) runs a job on one instance per tick. With a database
+  feature the lock lives in the table `phurax_job_locks` (created on first use) and uses the
+  database clock; it is held for 90 % of the time to the next run, so instances started
   at different times still run the job once per period. A crashed instance frees the job after
   `lock_at_most` (default `15m`). Without a lock provider such a job stops the startup.
   Other jobs run on every instance.
@@ -922,7 +983,8 @@ impl Billing {
   `messaging.allow_plaintext = true`; turning off certificate or hostname verification is refused.
 
 **Idempotent consumers.** Brokers deliver at least once: after a crash, a lost acknowledgement or a
-resend from the outbox, a message arrives again. With `postgres`, mark the consumer `idempotent`:
+resend from the outbox, a message arrives again. With a database that has transactions (all but
+Cassandra), mark the consumer `idempotent`:
 
 ```rust
 #[incoming("orders.placed", idempotent)]
@@ -942,8 +1004,8 @@ async fn on_order(&self, order: OrderPlaced) -> Result<()> { … }
 
 ### Transactional outbox
 
-With `postgres` and a broker, `Outbox` publishes messages in the same transaction as the data
-they describe:
+With a database that has transactions (all but Cassandra) and a broker, `Outbox` publishes
+messages in the same transaction as the data they describe:
 
 ```rust
 #[service]
@@ -952,7 +1014,7 @@ struct Orders {
     #[inject] outbox: Outbox, // phurax::outbox::Outbox
 }
 
-let mut tx = self.db.pool().begin().await?;
+let mut tx = self.db.begin().await?;
 sqlx::query("INSERT INTO orders (id) VALUES ($1)").bind(id).execute(&mut *tx).await?;
 self.outbox.publish(&mut tx, "orders.placed", &OrderPlaced { id }).await?;
 tx.commit().await?; // the order and its message, or neither
@@ -960,8 +1022,9 @@ tx.commit().await?; // the order and its message, or neither
 
 - The message is a row in `phurax_outbox`, created at startup. A rollback drops it, so no event is
   ever sent for data that was not committed, and none is lost while the broker is down.
-- A relay on every instance sends committed rows in order and deletes them. Rows are claimed with
-  `FOR UPDATE SKIP LOCKED`, so instances share the work.
+- A relay on every instance sends committed rows in order and deletes them. Rows are claimed so
+  that other relays skip them (`FOR UPDATE SKIP LOCKED`, `READPAST` on SQL Server, a lease on
+  MongoDB), so instances share the work.
 - Delivery is **at least once**: a crash between sending and deleting sends a message again, with
   the same message id, so `idempotent` consumers skip it. `outbox.publish_with_id` records your own
   id.
@@ -1192,7 +1255,7 @@ and test:
 
 | Service  | Image                          | Notes                                             |
 |----------|--------------------------------|---------------------------------------------------|
-| Postgres | `postgres:17-alpine`           | sets `db.url`                                     |
+| Database | see [Databases](#databases)    | sets `db.url` (SQLite needs no container)         |
 | Redis    | `redis:7-alpine`               | sets `redis.url`                                  |
 | Keycloak | `quay.io/keycloak/keycloak:26.4` | realm `phurax`, client `phurax-app`, users `alice/alice` (admin, user) and `bob/bob` (user) |
 
@@ -1367,7 +1430,11 @@ cargo phurax kube --image ghcr.io/acme/orders:1.4.0 --namespace shop \
 | `phurax-macros`       | `#[service]`, `#[controller]`, `#[derive(Entity)]`, …     |
 | `phurax-web`          | router assembly, responses, server, Security Dev UI      |
 | `phurax-security`     | OIDC / JWT                                               |
-| `phurax-sqlx`         | Postgres, entities, repositories                         |
+| `phurax-sqlx`         | PostgreSQL, MySQL/MariaDB, SQLite: entities, repositories |
+| `phurax-mssql`        | SQL Server                                               |
+| `phurax-oracle`       | Oracle Database                                          |
+| `phurax-mongodb`      | MongoDB                                                  |
+| `phurax-cassandra`    | Apache Cassandra, ScyllaDB                               |
 | `phurax-redis`        | Redis                                                    |
 | `phurax-client`       | outgoing HTTP (REST client) with SSRF protection         |
 | `phurax-openapi`      | OpenAPI and Swagger UI                                   |
