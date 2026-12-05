@@ -37,6 +37,14 @@ All notable changes to this project are documented here. The format follows
 - CI: third-party GitHub Actions are pinned to commit SHAs (Dependabot keeps them current).
 
 ### Fixed
+- Callers that stop waiting (a request that times out, a client that disconnects) no longer leave
+  state behind:
+  - A job started with `Scheduler::trigger` was marked as running for ever and never ran again.
+    The run and its bookkeeping now finish without the caller.
+  - A `#[circuit_breaker]` whose trial call was abandoned stayed half-open and failed every call
+    until a restart. It now opens again and allows the next trial after `open_for`.
+  - `#[cached(store = "redis")]` pinned a key to the next loaded value for the life of the
+    process, past its TTL and invalidation, when a load was abandoned.
 - The macro diagnostics test (`cargo test -p phurax --test ui`) expected output from before
   `Secrets` became injectable.
 - Extensions stop in reverse start order: the scheduler and messaging stop before the database,

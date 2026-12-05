@@ -161,6 +161,8 @@ impl CircuitBreaker {
         name: &'static str,
         fut: impl Future<Output = Result<T>>,
     ) -> Result<T> {
+        // Dropped at the end, after the state is decided, or with the call.
+        let mut _trial = None;
         match self.state.load(Ordering::Acquire) {
             OPEN => {
                 let elapsed = now_ms().saturating_sub(self.opened_at_ms.load(Ordering::Acquire));
@@ -175,6 +177,7 @@ impl CircuitBreaker {
                         "`{name}` is unavailable (circuit open)"
                     )));
                 }
+                _trial = Some(Trial(self));
             }
             HALF_OPEN => {
                 return Err(Error::unavailable(format!(
@@ -211,9 +214,54 @@ impl CircuitBreaker {
     }
 }
 
+/// The trial call of a half-open breaker. Dropped without an outcome (the
+/// caller's request timed out, the caller went away), it opens the breaker
+/// again: otherwise it would stay half-open, and fail every call, for the
+/// life of the process.
+struct Trial<'a>(&'a CircuitBreaker);
+
+impl Drop for Trial<'_> {
+    fn drop(&mut self) {
+        let breaker = self.0;
+        // Still half-open: no call recorded an outcome since the trial began.
+        if breaker.state.load(Ordering::Acquire) == HALF_OPEN {
+            breaker.opened_at_ms.store(now_ms(), Ordering::Release);
+            breaker.state.store(OPEN, Ordering::Release);
+            tracing::warn!("circuit trial abandoned, circuit open again");
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A trial call whose caller goes away (request timeout, client
+    /// disconnect) must not leave the breaker half-open for ever.
+    #[tokio::test]
+    async fn an_abandoned_trial_does_not_block_the_breaker() {
+        let breaker = CircuitBreaker::new(1, 20);
+        let failed: Result<()> = breaker
+            .call("dep", async { Err(Error::unavailable("down")) })
+            .await;
+        assert!(failed.is_err());
+        assert_eq!(breaker.state(), CircuitState::Open);
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let trial = breaker.call("dep", async {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            Ok(())
+        });
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), trial)
+                .await
+                .is_err()
+        );
+        // Open again, and the next trial is allowed after `open_for`.
+        assert_eq!(breaker.state(), CircuitState::Open);
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        breaker.call("dep", async { Ok(()) }).await.unwrap();
+        assert_eq!(breaker.state(), CircuitState::Closed);
+    }
     use std::sync::atomic::AtomicU32;
 
     #[tokio::test]

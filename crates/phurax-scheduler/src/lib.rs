@@ -248,7 +248,7 @@ impl Plan {
 impl Job {
     /// A scheduled tick: for `cluster` jobs only if this instance gets the
     /// lock. Manual triggers ([`Scheduler::trigger`]) skip the lock.
-    async fn tick(&self) -> Result<bool> {
+    async fn tick(self: &Arc<Self>) -> Result<bool> {
         if !self.cluster {
             return self.run().await;
         }
@@ -282,7 +282,12 @@ impl Job {
     }
 
     /// Runs the job unless it is already running. `Ok(false)` = skipped.
-    async fn run(&self) -> Result<bool> {
+    ///
+    /// The run and its bookkeeping happen in a task of their own: a caller
+    /// that stops waiting (a request that times out around
+    /// [`Scheduler::trigger`]) neither stops the job nor leaves it marked as
+    /// running.
+    async fn run(self: &Arc<Self>) -> Result<bool> {
         if self.running.swap(true, Ordering::AcqRel) {
             lock(&self.status).skipped += 1;
             tracing::debug!(job = self.reg.name, "previous run still going, skipped");
@@ -294,12 +299,21 @@ impl Job {
                 "the scheduler has not started",
             )));
         };
-        let started = std::time::Instant::now();
         {
             let mut s = lock(&self.status);
             s.running = true;
             s.last_run = Some(now_secs());
         }
+        let job = Arc::clone(self);
+        match tokio::spawn(async move { job.complete(call).await }).await {
+            Ok(outcome) => outcome,
+            Err(e) => Err(Error::internal(e)),
+        }
+    }
+
+    /// One run with its bookkeeping; `running` is set by the caller.
+    async fn complete(&self, call: JobFn) -> Result<bool> {
+        let started = std::time::Instant::now();
         // A panic in the job must not take the scheduler down.
         let outcome = match tokio::spawn((call.0)()).await {
             Ok(r) => r,
@@ -673,21 +687,45 @@ mod tests {
         }
     }
 
+    /// A caller that stops waiting (a request that times out) must not
+    /// leave the job marked as running for ever.
+    #[tokio::test]
+    async fn an_abandoned_trigger_does_not_block_the_job() {
+        let mut job = cluster_job(Some(true), Arc::new(Mutex::new(Vec::new())));
+        job.cluster = false;
+        job.call = Mutex::new(Some(JobFn::new(|| async {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            Ok(())
+        })));
+        let scheduler = Scheduler {
+            jobs: Arc::new(vec![Arc::new(job)]),
+            tasks: Arc::new(Mutex::new(Vec::new())),
+        };
+        let abandoned =
+            tokio::time::timeout(Duration::from_millis(20), scheduler.trigger("j")).await;
+        assert!(abandoned.is_err());
+        // The run goes on without its caller and is accounted for.
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let status = scheduler.jobs().remove(0);
+        assert_eq!((status.running, status.runs), (false, 1), "{status:?}");
+        assert!(scheduler.trigger("j").await.unwrap());
+    }
+
     #[tokio::test]
     async fn cluster_ticks_follow_the_lock() {
         let seen = Arc::new(Mutex::new(Vec::new()));
-        let mine = cluster_job(Some(true), seen.clone());
+        let mine = Arc::new(cluster_job(Some(true), seen.clone()));
         assert!(mine.tick().await.unwrap());
         assert_eq!(lock(&mine.status).runs, 1);
         // The lock is held for 90 % of the period.
         assert_eq!(lock(&seen)[0], Duration::from_secs(9));
 
-        let elsewhere = cluster_job(Some(false), seen.clone());
+        let elsewhere = Arc::new(cluster_job(Some(false), seen.clone()));
         assert!(!elsewhere.tick().await.unwrap());
         let s = lock(&elsewhere.status).clone();
         assert_eq!((s.runs, s.ran_elsewhere), (0, 1));
 
-        let down = cluster_job(None, seen);
+        let down = Arc::new(cluster_job(None, seen));
         assert!(down.tick().await.is_err());
         let s = lock(&down.status).clone();
         assert_eq!(s.runs, 0);
