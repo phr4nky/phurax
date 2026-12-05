@@ -1,0 +1,5 @@
+error: use #[rate_limit(per_second = N)], #[rate_limit(per_minute = N)] or #[rate_limit(per_hour = N)]
+  --> tests/ui/rate_limit_bad_period.rs:10:18
+   |
+10 |     #[rate_limit(per_day = 10)]
+   |                  ^^^^^^^

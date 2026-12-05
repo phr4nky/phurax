@@ -432,6 +432,7 @@ fn print_routes() {
                 "handler": r.handler,
                 "access": r.access,
                 "audited": r.audited,
+                "rate_limit": r.rate_limit.map(|l| l.to_string()),
                 "summary": r.summary,
                 "status": r.status,
             })

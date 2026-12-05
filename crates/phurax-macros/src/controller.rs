@@ -210,6 +210,42 @@ struct Route {
     method: ImplItemFn,
     access: AccessRule,
     audited: bool,
+    rate_limit: Option<(u64, u64)>,
+}
+
+/// `#[rate_limit(per_minute = 10)]` → `(max, period_secs)`.
+fn parse_rate_limit(attrs: &[syn::Attribute]) -> syn::Result<Option<(u64, u64)>> {
+    if attrs.len() > 1 {
+        return Err(syn::Error::new(
+            attrs[1].span(),
+            "only one #[rate_limit] per endpoint",
+        ));
+    }
+    let Some(attr) = attrs.first() else {
+        return Ok(None);
+    };
+    let usage = "use #[rate_limit(per_second = N)], #[rate_limit(per_minute = N)] or #[rate_limit(per_hour = N)]";
+    let mut found = None;
+    attr.parse_nested_meta(|meta| {
+        let period = match meta.path.get_ident().map(|i| i.to_string()).as_deref() {
+            Some("per_second") => 1,
+            Some("per_minute") => 60,
+            Some("per_hour") => 3600,
+            _ => return Err(meta.error(usage)),
+        };
+        let n: syn::LitInt = meta.value()?.parse()?;
+        let max: u64 = n.base10_parse()?;
+        if max == 0 {
+            return Err(syn::Error::new(n.span(), "the limit must be at least 1"));
+        }
+        if found.replace((max, period)).is_some() {
+            return Err(meta.error("give one period: per_second, per_minute or per_hour"));
+        }
+        Ok(())
+    })?;
+    found
+        .map(Some)
+        .ok_or_else(|| syn::Error::new(attr.span(), usage))
 }
 
 pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> {
@@ -234,6 +270,7 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
     let class_attrs = take_attrs(&mut imp.attrs, &ACCESS);
     let class_access = AccessRule::parse(&class_attrs)?.map(|(r, _)| r);
     let class_audited = !take_attrs(&mut imp.attrs, &["audited"]).is_empty();
+    let class_rate_limit = parse_rate_limit(&take_attrs(&mut imp.attrs, &["rate_limit"]))?;
 
     let mut routes = Vec::new();
     for item in imp.items.iter_mut() {
@@ -241,15 +278,21 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
         let verbs = take_attrs(&mut method.attrs, &VERBS);
         let access_attrs = take_attrs(&mut method.attrs, &ACCESS);
         let audited_attrs = take_attrs(&mut method.attrs, &["audited"]);
+        let rate_attrs = take_attrs(&mut method.attrs, &["rate_limit"]);
         if verbs.is_empty() {
-            if let Some(a) = access_attrs.first().or(audited_attrs.first()) {
+            if let Some(a) = access_attrs
+                .first()
+                .or(audited_attrs.first())
+                .or(rate_attrs.first())
+            {
                 return Err(syn::Error::new(
                     a.span(),
-                    "access and audit attributes need an HTTP verb such as #[get(\"/\")] on the same method",
+                    "access, audit and rate-limit attributes need an HTTP verb such as #[get(\"/\")] on the same method",
                 ));
             }
             continue;
         }
+        let rate_limit = parse_rate_limit(&rate_attrs)?.or(class_rate_limit);
         if verbs.len() > 1 {
             return Err(syn::Error::new(
                 verbs[1].span(),
@@ -296,6 +339,7 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
             method: method.clone(),
             access,
             audited: class_audited || !audited_attrs.is_empty(),
+            rate_limit,
         });
     }
 
@@ -529,6 +573,30 @@ fn expand_route(r: &Route, type_name: &str) -> syn::Result<(TokenStream, TokenSt
         quote!({ let #bind = __result; #convert })
     };
 
+    // `#[rate_limit]`: outside the access guard, so refused requests count
+    // too (a brute-force attempt is limited whether it succeeds or not).
+    let rate_layer = match r.rate_limit {
+        Some((max, period)) => quote! {
+            .route_layer(#p::axum::middleware::from_fn(
+                |__req: #p::axum::extract::Request, __next: #p::axum::middleware::Next| {
+                    ::phurax::rate_limit::__endpoint(
+                        #action,
+                        ::phurax::web::EndpointLimit { max: #max, period_secs: #period },
+                        __req,
+                        __next,
+                    )
+                }
+            ))
+        },
+        None => quote!(),
+    };
+    let rate_info = match r.rate_limit {
+        Some((max, period)) => quote! {
+            ::core::option::Option::Some(::phurax::web::EndpointLimit { max: #max, period_secs: #period })
+        },
+        None => quote!(::core::option::Option::None),
+    };
+
     let reg = quote_spanned! {span=>
         {
             let __this = ::std::sync::Arc::clone(&this);
@@ -555,7 +623,7 @@ fn expand_route(r: &Route, type_name: &str) -> syn::Result<(TokenStream, TokenSt
                 |__req: #p::axum::extract::Request, __next: #p::axum::middleware::Next| {
                     ::phurax::web::__guard(__ACCESS, #audit_meta, __req, __next)
                 }
-            )));
+            ))#rate_layer);
         }
     };
 
@@ -609,6 +677,7 @@ fn expand_route(r: &Route, type_name: &str) -> syn::Result<(TokenStream, TokenSt
             body: #body,
             response: #response,
             status: #status,
+            rate_limit: #rate_info,
         }
     };
     Ok((reg, info))

@@ -16,6 +16,20 @@
 //! instances share the counters (keys hold SHA-256 hashes of the ids, never
 //! the ids); while Redis is unreachable each instance counts on its own
 //! instead of letting everything through.
+//!
+//! Single endpoints get their own, tighter limit with `#[rate_limit]`:
+//!
+//! ```ignore
+//! #[post("/login")]
+//! #[permit_all]
+//! #[rate_limit(per_minute = 5)]
+//! async fn login(&self, …) -> Result<…> { … }
+//! ```
+//!
+//! It is counted per endpoint and per principal, for anonymous requests per
+//! client address (`X-Forwarded-For` only behind `trusted_proxies`), in the
+//! same store, on top of the global limits. `per_second`, `per_minute` and
+//! `per_hour` are available.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -32,27 +46,45 @@ use phurax_core::{BoxFuture, Container, Error, Extension, Principal, Result};
 
 const WINDOW_SECS: u64 = 60;
 
-/// Counts requests per key and fixed one-minute window.
+/// Counts requests per key and fixed window.
 pub trait RateStore: Send + Sync + 'static {
-    /// Adds one request for `key` in `window` and returns the new count.
+    /// Adds one request for `key` in the one-minute `window` and returns the
+    /// new count.
     fn hit<'a>(&'a self, key: &'a str, window: u64) -> BoxFuture<'a, Result<u64>>;
+
+    /// Adds one request for `key` in `window` (`unix seconds / period_secs`)
+    /// and returns the new count. A counter must live at least
+    /// `period_secs`. The default implementation calls [`hit`](Self::hit),
+    /// which suits periods up to a minute.
+    fn hit_period<'a>(
+        &'a self,
+        key: &'a str,
+        window: u64,
+        period_secs: u64,
+    ) -> BoxFuture<'a, Result<u64>> {
+        let _ = period_secs;
+        self.hit(key, window)
+    }
 }
 
-/// Counters in this process (bounded: old windows are dropped).
+/// Counters in this process (bounded: expired windows are dropped).
 #[derive(Default)]
 pub struct MemoryRateStore {
-    counts: Mutex<HashMap<String, (u64, u64)>>,
+    counts: Mutex<HashMap<String, (u64, u64, u64)>>,
 }
 
 impl MemoryRateStore {
-    fn hit_now(&self, key: &str, window: u64) -> u64 {
+    fn hit_now(&self, key: &str, window: u64, period: u64) -> u64 {
         let mut counts = self.counts.lock().unwrap_or_else(|e| e.into_inner());
         if counts.len() > 100_000 {
-            counts.retain(|_, (w, _)| *w >= window);
+            let now = unix_now();
+            counts.retain(|_, (w, _, p)| *w >= now / (*p).max(1));
         }
-        let entry = counts.entry(key.to_string()).or_insert((window, 0));
+        let entry = counts
+            .entry(format!("{period}:{key}"))
+            .or_insert((window, 0, period));
         if entry.0 != window {
-            *entry = (window, 0);
+            *entry = (window, 0, period);
         }
         entry.1 += 1;
         entry.1
@@ -61,8 +93,24 @@ impl MemoryRateStore {
 
 impl RateStore for MemoryRateStore {
     fn hit<'a>(&'a self, key: &'a str, window: u64) -> BoxFuture<'a, Result<u64>> {
-        Box::pin(async move { Ok(self.hit_now(key, window)) })
+        Box::pin(async move { Ok(self.hit_now(key, window, WINDOW_SECS)) })
     }
+
+    fn hit_period<'a>(
+        &'a self,
+        key: &'a str,
+        window: u64,
+        period_secs: u64,
+    ) -> BoxFuture<'a, Result<u64>> {
+        Box::pin(async move { Ok(self.hit_now(key, window, period_secs)) })
+    }
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or_default()
 }
 
 /// The configured limits and where they are counted.
@@ -92,7 +140,11 @@ impl RateLimits {
     }
 
     async fn hit(&self, key: &str, window: u64) -> u64 {
-        match self.store.hit(key, window).await {
+        self.hit_period(key, window, WINDOW_SECS).await
+    }
+
+    async fn hit_period(&self, key: &str, window: u64, period: u64) -> u64 {
+        match self.store.hit_period(key, window, period).await {
             Ok(n) => n,
             Err(e) => {
                 let mut last = self.last_warning.lock().unwrap_or_else(|p| p.into_inner());
@@ -101,7 +153,7 @@ impl RateLimits {
                     tracing::warn!(error = %e, "rate limit store unavailable: counting per instance");
                 }
                 drop(last);
-                self.fallback.hit_now(key, window)
+                self.fallback.hit_now(key, window, period)
             }
         }
     }
@@ -136,16 +188,17 @@ async fn limit(limits: RateLimits, req: Request, next: Next) -> Response {
     let Some(principal) = req.extensions().get::<Principal>().cloned() else {
         return next.run(req).await;
     };
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or_default();
+    let now = unix_now();
     let window = now / WINDOW_SECS;
     let Some(scope) = limits.exceeded(&principal, window).await else {
         return next.run(req).await;
     };
     let retry_after = ((window + 1) * WINDOW_SECS).saturating_sub(now).max(1);
     tracing::warn!(target: "phurax::audit", scope, subject = %principal.subject, tenant = principal.tenant.as_deref().unwrap_or(""), path = %req.uri().path(), "rate limit exceeded");
+    too_many(scope, retry_after)
+}
+
+fn too_many(scope: &'static str, retry_after: u64) -> Response {
     metrics::counter!("http_server_rate_limited_total", "scope" => scope).increment(1);
     let mut res = Problem::new(
         StatusCode::TOO_MANY_REQUESTS,
@@ -158,6 +211,55 @@ async fn limit(limits: RateLimits, req: Request, next: Next) -> Response {
         res.headers_mut().insert(header::RETRY_AFTER, v);
     }
     res
+}
+
+/// Counters for applications built without the rate-limit extension.
+fn fallback_limits() -> RateLimits {
+    static LIMITS: std::sync::OnceLock<RateLimits> = std::sync::OnceLock::new();
+    LIMITS
+        .get_or_init(|| RateLimits::new(0, 0, Arc::new(MemoryRateStore::default())))
+        .clone()
+}
+
+/// The `#[rate_limit]` of one endpoint (generated code).
+#[doc(hidden)]
+pub async fn __endpoint(
+    action: &'static str,
+    limit: phurax_web::EndpointLimit,
+    req: Request,
+    next: Next,
+) -> Response {
+    let limits = req
+        .extensions()
+        .get::<RateLimits>()
+        .cloned()
+        .unwrap_or_else(fallback_limits);
+    let who = match (
+        req.extensions().get::<Principal>(),
+        req.extensions().get::<phurax_web::hardening::ClientIp>(),
+    ) {
+        (Some(p), _) => format!("principal:{}", p.subject),
+        (None, Some(ip)) => format!("ip:{}", ip.0),
+        // No address known (e.g. in-process tests): one shared counter.
+        (None, None) => "anonymous".to_string(),
+    };
+    let period = limit.period_secs.max(1);
+    let now = unix_now();
+    let window = now / period;
+    let n = limits
+        .hit_period(&format!("endpoint:{action}:{who}"), window, period)
+        .await;
+    if n <= limit.max {
+        return next.run(req).await;
+    }
+    let retry_after = ((window + 1) * period).saturating_sub(now).max(1);
+    let subject = req
+        .extensions()
+        .get::<Principal>()
+        .map(|p| p.subject.as_str())
+        .unwrap_or("");
+    tracing::warn!(target: "phurax::audit", scope = "endpoint", endpoint = action, subject, limit = %limit, path = %req.uri().path(), "rate limit exceeded");
+    too_many("endpoint", retry_after)
 }
 
 /// Registers [`RateLimits`] and applies them after authentication.
@@ -192,13 +294,16 @@ impl Extension for RateLimitExtension {
         let limits = container
             .try_get::<RateLimits>()
             .ok_or_else(|| Error::Injection("rate limits missing".into()))?;
-        if !limits.enabled() {
-            return Ok(router);
-        }
         let limits = (*limits).clone();
-        Ok(router.layer(axum::middleware::from_fn(
-            move |req: Request, next: Next| limit(limits.clone(), req, next),
-        )))
+        // `#[rate_limit]` endpoints count in the same store.
+        let with_store = |router: Router| router.layer(axum::Extension(limits.clone()));
+        if !limits.enabled() {
+            return Ok(with_store(router));
+        }
+        let global = limits.clone();
+        Ok(with_store(router.layer(axum::middleware::from_fn(
+            move |req: Request, next: Next| limit(global.clone(), req, next),
+        ))))
     }
 }
 
@@ -237,15 +342,28 @@ mod redis_store {
 
     impl RateStore for RedisRateStore {
         fn hit<'a>(&'a self, key: &'a str, window: u64) -> BoxFuture<'a, Result<u64>> {
+            self.hit_period(key, window, WINDOW_SECS)
+        }
+
+        fn hit_period<'a>(
+            &'a self,
+            key: &'a str,
+            window: u64,
+            period_secs: u64,
+        ) -> BoxFuture<'a, Result<u64>> {
             Box::pin(async move {
                 let mut c = self.0.clone();
-                let k = redis_key(key, window);
+                let k = if period_secs == WINDOW_SECS {
+                    redis_key(key, window)
+                } else {
+                    redis_key(&format!("{period_secs}:{key}"), window)
+                };
                 // INCR and EXPIRE in one transaction: a counter never stays
                 // without expiry.
                 let (n,): (u64,) = redis::pipe()
                     .atomic()
                     .incr(&k, 1u64)
-                    .expire(&k, (WINDOW_SECS * 2) as i64)
+                    .expire(&k, (period_secs.max(1) * 2) as i64)
                     .ignore()
                     .query_async(&mut c)
                     .await

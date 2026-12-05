@@ -45,7 +45,7 @@ pub use phurax_macros::cached;
 pub mod cache;
 pub use phurax_macros::{
     application, audited, authenticated, config, controller, delete, get, patch,
-    permissions_allowed, permit_all, post, put, roles_allowed, service, test,
+    permissions_allowed, permit_all, post, put, rate_limit, roles_allowed, service, test,
 };
 /// Fault tolerance: `#[retry]`, `#[timeout]`, `#[circuit_breaker]`.
 pub use phurax_macros::{circuit_breaker, retry, timeout};
@@ -157,7 +157,8 @@ pub mod prelude {
     pub use crate::{
         Created, Error, Json, NoContent, Phurax, Policy, Principal, Query, Result, Tenant,
         application, audited, authenticated, circuit_breaker, config, controller, delete, get,
-        patch, permissions_allowed, permit_all, post, put, retry, roles_allowed, service, timeout,
+        patch, permissions_allowed, permit_all, post, put, rate_limit, retry, roles_allowed,
+        service, timeout,
     };
     pub use crate::{tool, tools};
     pub use std::sync::Arc;

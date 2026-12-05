@@ -278,6 +278,15 @@ pub fn build_document(config: &Config, routes: &[RouteInfo]) -> Result<Value> {
             }
         }
         op.insert("x-phurax-access".into(), json!(r.access.describe()));
+        if let Some(limit) = r.rate_limit {
+            op.insert("x-phurax-rate-limit".into(), json!(limit.to_string()));
+            responses.insert(
+                "429".into(),
+                problem_response(&format!(
+                    "more than {limit}: retry after `Retry-After` seconds"
+                )),
+            );
+        }
         responses.insert("500".into(), problem_response("internal error"));
         op.insert("responses".into(), Value::Object(responses));
         let entry = paths.entry(r.path.to_string()).or_insert_with(|| json!({}));

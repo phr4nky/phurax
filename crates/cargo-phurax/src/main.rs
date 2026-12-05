@@ -681,7 +681,7 @@ fn routes(json: bool) -> Result<()> {
             None => "?".into(),
         };
         println!(
-            "{:<7} {:<40} {:<24} {}{}",
+            "{:<7} {:<40} {:<24} {}{}{}",
             r["method"].as_str().unwrap_or(""),
             r["path"].as_str().unwrap_or(""),
             access,
@@ -690,7 +690,11 @@ fn routes(json: bool) -> Result<()> {
                 "  [audited]"
             } else {
                 ""
-            }
+            },
+            r["rate_limit"]
+                .as_str()
+                .map(|l| format!("  [limit {l}]"))
+                .unwrap_or_default()
         );
     }
     println!("\n{} endpoints, {public} public", routes.len());
