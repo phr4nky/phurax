@@ -350,7 +350,7 @@ impl Broker for NatsBroker {
 
 #[cfg(feature = "devservices")]
 pub(crate) async fn dev_service(config: &phurax_core::Config) -> Result<String> {
-    let image: String = config.get_or("devservices.nats.image", "nats:2.15-alpine".to_string())?;
+    let image = phurax_devservices::image(config, "nats", "nats:2.15-alpine")?;
     // `-js` enables JetStream (used when messaging.nats.jetstream = true).
     let spec = phurax_devservices::DevService::new("nats", image, 4222).args(["-js"]);
     let running = phurax_devservices::start(config, &spec).await?;

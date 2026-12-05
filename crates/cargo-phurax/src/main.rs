@@ -43,8 +43,16 @@ enum Cmd {
         #[arg(short, long, value_delimiter = ',')]
         ext: Vec<String>,
         /// Use a local checkout of Phurax instead of the git repository.
-        #[arg(long)]
+        #[arg(long, conflicts_with_all = ["phurax_git", "phurax_registry"])]
         phurax_path: Option<PathBuf>,
+        /// Take Phurax from this git repository, e.g. an internal mirror
+        /// (default: $PHURAX_GIT, then the public repository).
+        #[arg(long, value_name = "URL", conflicts_with = "phurax_registry")]
+        phurax_git: Option<String>,
+        /// Take Phurax from this Cargo registry, as named in
+        /// .cargo/config.toml (default: $PHURAX_REGISTRY).
+        #[arg(long, value_name = "NAME")]
+        phurax_registry: Option<String>,
     },
     /// Enable extensions in the current project.
     Add {
@@ -275,7 +283,19 @@ fn main() {
             name,
             ext,
             phurax_path,
-        } => new_project(&name, &ext, phurax_path.as_deref()),
+            phurax_git,
+            phurax_registry,
+        } => {
+            let env = |key: &str| std::env::var(key).ok().filter(|v| !v.trim().is_empty());
+            Source::choose(
+                phurax_path,
+                phurax_git,
+                phurax_registry,
+                env("PHURAX_GIT"),
+                env("PHURAX_REGISTRY"),
+            )
+            .and_then(|source| new_project(&name, &ext, &source))
+        }
         Cmd::Add { extensions } => add(Path::new("."), &extensions),
         Cmd::List => {
             for e in EXTENSIONS {
@@ -383,10 +403,74 @@ fn valid_name(name: &str) -> bool {
         && name.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
 }
 
-fn phurax_dependency(path: Option<&Path>, features: &[&str]) -> Result<String> {
+/// Where a new project takes Phurax from.
+#[derive(Debug, PartialEq)]
+enum Source {
+    /// A local checkout.
+    Path(PathBuf),
+    /// A git repository: the public one or a mirror.
+    Git(String),
+    /// A Cargo registry by its name in `.cargo/config.toml`.
+    Registry(String),
+}
+
+impl Source {
+    /// Options win over the environment; a registry wins over a mirror.
+    fn choose(
+        path: Option<PathBuf>,
+        git: Option<String>,
+        registry: Option<String>,
+        env_git: Option<String>,
+        env_registry: Option<String>,
+    ) -> Result<Self> {
+        let source = match (path, git, registry) {
+            (Some(path), _, _) => Source::Path(path),
+            (_, Some(git), _) => Source::Git(git),
+            (_, _, Some(registry)) => Source::Registry(registry),
+            _ => match (env_registry, env_git) {
+                (Some(registry), _) => Source::Registry(registry),
+                (_, Some(git)) => Source::Git(git),
+                _ => Source::Git(GIT_URL.into()),
+            },
+        };
+        match &source {
+            Source::Git(url) if url.trim().is_empty() || url.contains(char::is_whitespace) => {
+                bail!(
+                    "`{url}` is not a git URL: pass --phurax-git https://git.corp.example/mirrors/phurax"
+                )
+            }
+            // Cargo.toml is committed.
+            Source::Git(url)
+                if url.split_once("://").is_some_and(|(_, rest)| {
+                    rest.split('/')
+                        .next()
+                        .is_some_and(|a| a.contains(':') && a.contains('@'))
+                }) =>
+            {
+                bail!(
+                    "the git URL holds a password: leave it out and let git's credential helper answer"
+                )
+            }
+            Source::Registry(name)
+                if name.is_empty()
+                    || !name
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') =>
+            {
+                bail!(
+                    "`{name}` is not a registry name: pass the name from [registries] in .cargo/config.toml, e.g. --phurax-registry corp"
+                )
+            }
+            _ => {}
+        }
+        Ok(source)
+    }
+}
+
+fn phurax_dependency(source: &Source, features: &[&str]) -> Result<String> {
     let mut table = InlineTable::new();
-    match path {
-        Some(p) => {
+    match source {
+        Source::Path(p) => {
             let abs = p
                 .canonicalize()
                 .with_context(|| format!("{} does not exist", p.display()))?;
@@ -397,8 +481,12 @@ fn phurax_dependency(path: Option<&Path>, features: &[&str]) -> Result<String> {
             };
             table.insert("path", Value::from(crate_dir.display().to_string()));
         }
-        None => {
-            table.insert("git", Value::from(GIT_URL));
+        Source::Git(url) => {
+            table.insert("git", Value::from(url.as_str()));
+        }
+        Source::Registry(name) => {
+            table.insert("version", Value::from(env!("CARGO_PKG_VERSION")));
+            table.insert("registry", Value::from(name.as_str()));
         }
     }
     if !features.is_empty() {
@@ -410,7 +498,7 @@ fn phurax_dependency(path: Option<&Path>, features: &[&str]) -> Result<String> {
     Ok(table.to_string())
 }
 
-fn new_project(name: &str, ext: &[String], phurax_path: Option<&Path>) -> Result<()> {
+fn new_project(name: &str, ext: &[String], source: &Source) -> Result<()> {
     if !valid_name(name) {
         bail!(
             "`{name}` is not a valid package name (letters, digits, `-`, `_`; starts with a letter)"
@@ -438,8 +526,8 @@ phurax = {dev_dep}
 reqwest = {{ version = "0.13", default-features = false, features = ["json", "rustls"] }}
 serde_json = "1"
 "#,
-        dep = phurax_dependency(phurax_path, &[])?,
-        dev_dep = phurax_dependency(phurax_path, &["testing"])?,
+        dep = phurax_dependency(source, &[])?,
+        dev_dep = phurax_dependency(source, &["testing"])?,
     );
     fs::write(dir.join("Cargo.toml"), manifest)?;
     fs::write(
@@ -1060,6 +1148,61 @@ fn audit() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn where_a_new_project_takes_phurax_from() {
+        use super::{GIT_URL, Source, phurax_dependency};
+        let s = |v: &str| Some(v.to_string());
+        let mirror = "https://git.corp.example/mirrors/phurax";
+        // Nothing set: the public repository.
+        assert_eq!(
+            Source::choose(None, None, None, None, None).unwrap(),
+            Source::Git(GIT_URL.into())
+        );
+        // The environment is the workstation default; options win.
+        assert_eq!(
+            Source::choose(None, None, None, s(mirror), None).unwrap(),
+            Source::Git(mirror.into())
+        );
+        assert_eq!(
+            Source::choose(None, None, None, s(mirror), s("corp")).unwrap(),
+            Source::Registry("corp".into())
+        );
+        assert_eq!(
+            Source::choose(
+                None,
+                s("ssh://git@git.corp.example/phurax.git"),
+                None,
+                None,
+                s("corp")
+            )
+            .unwrap(),
+            Source::Git("ssh://git@git.corp.example/phurax.git".into())
+        );
+        let dep = phurax_dependency(&Source::Registry("corp".into()), &["testing"]).unwrap();
+        assert_eq!(
+            dep,
+            format!(
+                r#"{{ version = "{}", registry = "corp", features = ["testing"] }}"#,
+                env!("CARGO_PKG_VERSION")
+            )
+        );
+        let dep = phurax_dependency(&Source::Git(mirror.into()), &[]).unwrap();
+        assert_eq!(dep, format!(r#"{{ git = "{mirror}" }}"#));
+        // Cargo.toml is committed: no passwords, and names that cannot
+        // break out of the manifest.
+        for (git, registry) in [
+            (s("https://bot:hunter2@git.corp.example/phurax"), None),
+            (s("two words"), None),
+            (None, s("corp\" , path = \"/tmp")),
+            (None, s("")),
+        ] {
+            assert!(
+                Source::choose(None, git.clone(), registry.clone(), None, None).is_err(),
+                "{git:?} {registry:?}"
+            );
+        }
+    }
+
     #[test]
     fn public_entries_of_a_report() {
         use super::public_entries;

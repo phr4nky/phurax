@@ -238,8 +238,7 @@ impl Broker for KafkaBroker {
 /// with `devservices.kafka.port`).
 #[cfg(feature = "devservices")]
 pub(crate) async fn dev_service(config: &Config) -> Result<String> {
-    let image: String =
-        config.get_or("devservices.kafka.image", "apache/kafka:4.3.2".to_string())?;
+    let image = phurax_devservices::image(config, "kafka", "apache/kafka:4.3.2")?;
     let project = phurax_devservices::project_name(config);
     let default_port = 19092
         + (project

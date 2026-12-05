@@ -633,10 +633,7 @@ impl Extension for PostgresExtension {
     async fn configure(&self, config: &mut Config) -> Result<()> {
         #[cfg(feature = "devservices")]
         if !config.contains("db.url") && phurax_devservices::enabled(config) {
-            let image: String = config.get_or(
-                "devservices.postgres.image",
-                "postgres:17-alpine".to_string(),
-            )?;
+            let image = phurax_devservices::image(config, "postgres", "postgres:17-alpine")?;
             let spec = phurax_devservices::DevService::new("postgres", image, 5432)
                 .env("POSTGRES_USER", "phurax")
                 .env("POSTGRES_PASSWORD", "phurax")
