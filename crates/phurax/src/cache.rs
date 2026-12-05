@@ -317,6 +317,15 @@ mod redis_store {
         out
     }
 
+    /// Runs its closure when dropped.
+    struct OnDrop<F: FnMut()>(F);
+
+    impl<F: FnMut()> Drop for OnDrop<F> {
+        fn drop(&mut self) {
+            (self.0)();
+        }
+    }
+
     /// A cache in Redis, shared by all instances (one per
     /// `#[cached(store = "redis")]` function).
     pub struct RedisCache<K, V> {
@@ -449,17 +458,21 @@ mod redis_store {
                 }
                 return r;
             }
-            let result = cell
-                .get_or_try_init(|| self.load(&key, compute))
+            // Removes the entry when the load ends, also when this call is
+            // dropped in the middle (a request that timed out, a caller
+            // that went away): an entry left behind would pin the key to
+            // the next loaded value for the life of the process.
+            let _done = OnDrop(|| {
+                let mut guard = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(map) = guard.as_mut()
+                    && map.get(&key).is_some_and(|c| Arc::ptr_eq(c, &cell))
+                {
+                    map.remove(&key);
+                }
+            });
+            cell.get_or_try_init(|| self.load(&key, compute))
                 .await
-                .cloned();
-            let mut guard = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(map) = guard.as_mut()
-                && map.get(&key).is_some_and(|c| Arc::ptr_eq(c, &cell))
-            {
-                map.remove(&key);
-            }
-            result
+                .cloned()
         }
 
         async fn load<F>(&self, key: &K, compute: F) -> Result<V>
@@ -611,6 +624,26 @@ mod tests {
         }
         let s = stats().into_iter().find(|s| s.name == "test::b").unwrap();
         assert!(s.entries <= 10, "{s:?}");
+    }
+
+    /// A load whose caller goes away must not pin the key to the next
+    /// loaded value: this cache keeps nothing in the process.
+    #[cfg(feature = "redis")]
+    #[tokio::test]
+    async fn an_abandoned_load_does_not_pin_the_value() {
+        static C: RedisCache<u32, u32> = RedisCache::new("test::r", Duration::from_secs(60));
+        let abandoned = C.get_or_try_insert(1, async {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            Ok(0)
+        });
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), abandoned)
+                .await
+                .is_err()
+        );
+        // Without Redis every call computes.
+        assert_eq!(C.get_or_try_insert(1, async { Ok(1) }).await.unwrap(), 1);
+        assert_eq!(C.get_or_try_insert(1, async { Ok(2) }).await.unwrap(), 2);
     }
 
     async fn futures_join<F, Fut>(n: usize, f: F) -> Vec<Fut::Output>
