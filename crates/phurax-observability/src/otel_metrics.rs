@@ -18,6 +18,10 @@
 //! | `http_server_request_duration_seconds` | `http.server.request.duration` (s)                |
 //! | `http_server_requests_total`           | – (the count of `http.server.request.duration`)   |
 //! | `http_client_request_duration_seconds` | `http.client.request.duration` (s)                |
+//! | `messaging_client_operation_duration_seconds` | `messaging.client.operation.duration` (s)  |
+//! | `messaging_client_sent_messages_total` | `messaging.client.sent.messages`                  |
+//! | `messaging_process_duration_seconds`   | `messaging.process.duration` (s)                  |
+//! | `messaging_client_consumed_messages_total` | `messaging.client.consumed.messages`          |
 //!
 //! Their labels become `http.request.method`, `http.route`,
 //! `http.response.status_code`, `server.address` and `error.type`; the
@@ -105,6 +109,70 @@ static HTTP_CLIENT_DURATION: Convention = Convention {
     attributes: client_attributes,
 };
 
+static MESSAGING_OPERATION_DURATION: Convention = Convention {
+    name: "messaging.client.operation.duration",
+    unit: "s",
+    description: "Duration of messaging operations initiated by a producer or consumer client.",
+    attributes: messaging_attributes,
+};
+
+static MESSAGING_SENT: Convention = Convention {
+    name: "messaging.client.sent.messages",
+    unit: "{message}",
+    description: "Number of messages producer attempted to send to the broker.",
+    attributes: messaging_attributes,
+};
+
+static MESSAGING_PROCESS_DURATION: Convention = Convention {
+    name: "messaging.process.duration",
+    unit: "s",
+    description: "Duration of processing operation.",
+    attributes: messaging_attributes,
+};
+
+static MESSAGING_CONSUMED: Convention = Convention {
+    name: "messaging.client.consumed.messages",
+    unit: "{message}",
+    description: "Number of messages that were delivered to the application.",
+    attributes: messaging_attributes,
+};
+
+/// `system`, `operation`, `destination`, `handler`, `error_type` of
+/// `messaging_*`.
+fn messaging_attributes(key: &Key) -> Vec<KeyValue> {
+    let mut out = Vec::new();
+    for l in key.labels() {
+        match l.key() {
+            "system" => out.push(KeyValue::new("messaging.system", l.value().to_string())),
+            "operation" => {
+                out.push(KeyValue::new(
+                    "messaging.operation.name",
+                    l.value().to_string(),
+                ));
+                out.push(KeyValue::new(
+                    "messaging.operation.type",
+                    l.value().to_string(),
+                ));
+            }
+            "destination" if l.value() != "other" => out.push(KeyValue::new(
+                "messaging.destination.name",
+                l.value().to_string(),
+            )),
+            "destination" => {}
+            "handler" => out.push(KeyValue::new(
+                "phurax.messaging.handler",
+                l.value().to_string(),
+            )),
+            "error_type" if l.value() != "none" => {
+                out.push(KeyValue::new("error.type", l.value().to_string()));
+            }
+            "error_type" => {}
+            other => out.push(KeyValue::new(other.to_string(), l.value().to_string())),
+        }
+    }
+    out
+}
+
 fn target(names: Names, name: &str) -> Target {
     if names == Names::Prometheus {
         return Target::AsRecorded;
@@ -113,6 +181,12 @@ fn target(names: Names, name: &str) -> Target {
         "http_server_request_duration_seconds" => Target::Convention(&HTTP_SERVER_DURATION),
         "http_client_request_duration_seconds" => Target::Convention(&HTTP_CLIENT_DURATION),
         "http_server_requests_total" => Target::Skip,
+        "messaging_client_operation_duration_seconds" => {
+            Target::Convention(&MESSAGING_OPERATION_DURATION)
+        }
+        "messaging_client_sent_messages_total" => Target::Convention(&MESSAGING_SENT),
+        "messaging_process_duration_seconds" => Target::Convention(&MESSAGING_PROCESS_DURATION),
+        "messaging_client_consumed_messages_total" => Target::Convention(&MESSAGING_CONSUMED),
         _ => Target::AsRecorded,
     }
 }
@@ -594,6 +668,54 @@ mod tests {
         ] {
             assert!(prom.contains(expected), "{expected}: {prom}");
         }
+    }
+
+    #[test]
+    fn messaging_metrics_use_semantic_conventions() {
+        let (otel, prom) = export(Names::Semantic, || {
+            let send = [
+                ("system", "kafka".to_string()),
+                ("operation", "send".to_string()),
+                ("destination", "orders.placed".to_string()),
+                ("error_type", "none".to_string()),
+            ];
+            metrics::histogram!("messaging_client_operation_duration_seconds", &send).record(0.01);
+            metrics::counter!("messaging_client_sent_messages_total", &send).increment(1);
+            let process = [
+                ("system", "kafka".to_string()),
+                ("operation", "process".to_string()),
+                ("destination", "other".to_string()),
+                ("handler", "Shipping::on_order".to_string()),
+                ("error_type", "decode".to_string()),
+            ];
+            metrics::histogram!("messaging_process_duration_seconds", &process).record(0.2);
+            metrics::counter!("messaging_client_consumed_messages_total", &process).increment(1);
+        });
+        for expected in [
+            "messaging.client.operation.duration",
+            "messaging.client.sent.messages",
+            "messaging.process.duration",
+            "messaging.client.consumed.messages",
+            "messaging.system",
+            "messaging.operation.name",
+            "messaging.destination.name",
+            "orders.placed",
+            "phurax.messaging.handler",
+            "error.type",
+            "decode",
+        ] {
+            assert!(otel.contains(expected), "{expected} missing: {otel}");
+        }
+        // `other` is not a destination name.
+        assert!(!otel.contains("\"other\""), "{otel}");
+        assert!(
+            !otel.contains("messaging_process_duration_seconds"),
+            "{otel}"
+        );
+        assert!(
+            prom.contains("messaging_process_duration_seconds"),
+            "{prom}"
+        );
     }
 
     #[test]

@@ -677,6 +677,13 @@ tx.commit().await?; // the order and its message, or neither
   transaction is continued when the message is sent.
 - `[outbox]` settings: `poll_interval_ms` (500), `batch_size` (100), `max_backoff_secs`,
   `max_attempts`.
+- **Backlog gauges:** every 10 s the relay records `outbox_pending_messages`,
+  `outbox_failed_messages` and `outbox_oldest_pending_age_seconds`. `Outbox::backlog()` returns the
+  same figures.
+- **Readiness:** with `ready_max_pending` or `ready_max_age_secs`, the readiness check `outbox`
+  goes DOWN while the backlog is over the limit.
+  - All instances share one outbox, so all of them become unready together.
+  - Set the limits well above normal peaks, and alert on the gauges first.
 
 ### Fault tolerance
 
@@ -868,6 +875,19 @@ alerts made for any OpenTelemetry service work unchanged. `/q/metrics` keeps the
 | `http_server_request_duration_seconds` | `http.server.request.duration` (s)                              |
 | `http_server_requests_total`           | not sent: it is the count of `http.server.request.duration`     |
 | `http_client_request_duration_seconds` | `http.client.request.duration` (s), REST client calls           |
+| `messaging_client_operation_duration_seconds` | `messaging.client.operation.duration` (s), publishing    |
+| `messaging_client_sent_messages_total` | `messaging.client.sent.messages`                                |
+| `messaging_process_duration_seconds`   | `messaging.process.duration` (s), consumer handlers             |
+| `messaging_client_consumed_messages_total` | `messaging.client.consumed.messages`                        |
+| `messaging_dead_letters_total`         | as recorded: messages moved to `<topic>.dlq`                    |
+
+**Messaging labels:**
+- `system`, `operation`, `destination`, `handler` and `error_type`. The error types are
+  `publish_failed`, `decode`, `handler` and `too_large`.
+- In OpenTelemetry they become `messaging.system`, `messaging.operation.name`,
+  `messaging.destination.name`, `phurax.messaging.handler` and `error.type`.
+- Topics count as labels up to 200; any further topics are reported as `other`, so topics built
+  from data cannot grow the metrics without bound.
 
 The labels become `http.request.method`, `http.route`, `http.response.status_code`,
 `server.address` and `error.type` (5xx on the server; 4xx, 5xx, `timeout`, `connect`, `refused`
