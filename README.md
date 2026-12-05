@@ -337,7 +337,23 @@ allow_credentials = true        # "*" together with credentials is a startup err
 [http.rate_limit]
 requests_per_minute = 600       # per client IP (0 = off); /q/health is never limited
 trusted_proxies = ["10.0.0.1"]  # X-Forwarded-For is only believed from these
+per_principal = 300             # per authenticated subject and minute (0 = off)
+per_tenant = 3000               # per tenant and minute, all its users together
+store = "redis"                 # share these counters between instances ("memory" by default)
 ```
+
+**Per-user and per-tenant limits.**
+- **What is counted:** `per_principal` and `per_tenant` run after authentication, so they count
+  verified identities, not addresses. Users behind one NAT don't share a budget, and changing
+  addresses doesn't buy one user more.
+- **Over the limit:** the answer is `429` with `Retry-After`. Each refusal is written to the
+  `phurax::audit` log and counted in `http_server_rate_limited_total{scope}`.
+- **Shared counters:** `store = "redis"` shares the counters between instances. Keys hold SHA-256
+  hashes, never subject or tenant ids.
+- **When Redis is down:** each instance keeps counting on its own instead of letting everything
+  through.
+- **Custom extensions:** an extension that authenticates requests returns `true` from
+  `Extension::provides_identity`, so the limits see its principal.
 
 Header values can be changed under `[http.headers]` (`hsts`, `content_security_policy`,
 `frame_options`, `referrer_policy`, `cross_origin_resource_policy`). Swagger UI runs under its own
@@ -789,6 +805,8 @@ with the name of the variable to set.
 | `http.request_timeout_secs` | `30`                                |
 | `http.cors.allowed_origins` | `[]` (no CORS)                      |
 | `http.rate_limit.requests_per_minute` | `0` (off)                 |
+| `http.rate_limit.per_principal`       | `0` (off)                 |
+| `http.rate_limit.per_tenant`          | `0` (off)                 |
 | `otel.endpoint` (feature `otel`) | unset: no export (`OTEL_EXPORTER_OTLP_ENDPOINT` works too) |
 | `otel.sample_ratio`    | `1.0` (parent-based)                    |
 

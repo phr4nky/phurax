@@ -75,6 +75,9 @@ impl PhuraxBuilder {
         // its store may use Redis.
         #[cfg(feature = "websockets")]
         extensions.push(Box::new(crate::ws_tickets::WsTicketsExtension));
+        // Inside authentication and ticket redemption: counts verified
+        // principals.
+        extensions.push(Box::new(crate::rate_limit::RateLimitExtension));
         #[cfg(feature = "ai")]
         extensions.push(Box::new(phurax_ai::McpExtension::default()));
         #[cfg(feature = "openapi")]
@@ -131,7 +134,13 @@ impl PhuraxBuilder {
 
     /// Adds an extension.
     pub fn extension(mut self, extension: impl Extension) -> Self {
-        self.extensions.push(Box::new(extension));
+        if extension.provides_identity() {
+            // First in the list = outermost layer: every other layer sees
+            // the principal.
+            self.extensions.insert(0, Box::new(extension));
+        } else {
+            self.extensions.push(Box::new(extension));
+        }
         self
     }
 

@@ -127,6 +127,10 @@ pub use phurax_web::ws;
 #[cfg(feature = "websockets")]
 mod ws_tickets;
 
+/// Rate limits per principal and per tenant (`[http.rate_limit]
+/// per_principal`, `per_tenant`, `store`).
+pub mod rate_limit;
+
 /// Server-sent events: an endpoint returns
 /// `Sse<impl Stream<Item = Result<Event, Infallible>>>`; its access rule is
 /// checked before the stream starts.

@@ -509,6 +509,10 @@ impl Extension for OidcExtension {
         Ok(())
     }
 
+    fn provides_identity(&self) -> bool {
+        true
+    }
+
     fn wrap(&self, router: Router, container: &Arc<Container>) -> Result<Router> {
         let verifier = container
             .try_get::<Verifier>()

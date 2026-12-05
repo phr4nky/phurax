@@ -2176,6 +2176,7 @@ dependencies = [
  "futures-util",
  "inventory",
  "jsonwebtoken",
+ "metrics",
  "phurax-ai",
  "phurax-client",
  "phurax-core",

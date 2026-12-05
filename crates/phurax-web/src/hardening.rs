@@ -18,6 +18,9 @@
 //! [http.rate_limit]
 //! requests_per_minute = 600         # per client IP, 0 = off (default)
 //! trusted_proxies = ["10.0.0.1"]    # use X-Forwarded-For only behind these
+//! per_principal = 300               # per authenticated subject (phurax)
+//! per_tenant = 3000                 # per tenant (phurax)
+//! store = "redis"                   # share those counters between instances
 //! ```
 
 use std::collections::HashMap;
@@ -128,6 +131,10 @@ impl Default for CorsConfig {
 struct RateLimitConfig {
     requests_per_minute: u32,
     trusted_proxies: Vec<IpAddr>,
+    // Applied after authentication by phurax's rate-limit extension.
+    per_principal: u64,
+    per_tenant: u64,
+    store: Option<String>,
 }
 
 /// Wraps the router with the hardening layers configured under `[http]`.
