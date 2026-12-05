@@ -34,7 +34,12 @@
 //! - Failures map to Phurax errors without leaking upstream bodies:
 //!   timeouts, connection errors, `429` and `5xx` answers are `503`
 //!   (retryable with `#[retry]`), other `4xx` answers are `500`.
+//!
+//! Outgoing authentication (see [`auth`]): `[rest_clients.<name>.oauth2]`
+//! fetches and caches client-credentials tokens, `[rest_clients.<name>.tls]`
+//! presents a client certificate (mTLS) and trusts an internal CA.
 
+pub mod auth;
 pub mod ssrf;
 
 use std::collections::BTreeMap;
@@ -49,6 +54,7 @@ use reqwest::{Method, StatusCode, Url};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
+pub use auth::{OAuth2Config, TlsConfig};
 pub use reqwest;
 pub use ssrf::{AddressPolicy, Network};
 
@@ -81,6 +87,10 @@ pub struct ClientConfig {
     /// `true`, needs the `otel` feature). Turn it off for third parties that
     /// should not see trace ids.
     pub propagate_trace: Option<bool>,
+    /// OAuth2 client credentials (named clients only).
+    pub oauth2: Option<OAuth2Config>,
+    /// Client certificate (mTLS) and extra trusted roots.
+    pub tls: Option<TlsConfig>,
 }
 
 impl ClientConfig {
@@ -108,6 +118,9 @@ impl ClientConfig {
                 .clone()
                 .or_else(|| defaults.user_agent.clone()),
             propagate_trace: self.propagate_trace.or(defaults.propagate_trace),
+            // Credentials belong to one client; never inherited.
+            oauth2: self.oauth2.clone(),
+            tls: self.tls.clone().or_else(|| defaults.tls.clone()),
         }
     }
 }
@@ -230,6 +243,7 @@ struct Inner {
     max_response_bytes: usize,
     #[cfg_attr(not(feature = "otel"), allow(dead_code))]
     propagate_trace: bool,
+    oauth2: Option<auth::TokenSource>,
 }
 
 impl RestClient {
@@ -280,19 +294,37 @@ impl RestClient {
                     .push(h.trim_start_matches('[').trim_end_matches(']').to_string());
             }
         }
+        let connect_timeout = Duration::from_secs(cfg.connect_timeout_secs.unwrap_or(5));
+        let timeout = Duration::from_secs(cfg.timeout_secs.unwrap_or(30));
+        let oauth2 = match &cfg.oauth2 {
+            Some(_) if base.is_none() => {
+                return Err(err(
+                    "oauth2 needs base_url: tokens are only sent to the client's own origin".into(),
+                ));
+            }
+            Some(o) => Some(auth::TokenSource::new(
+                name,
+                o,
+                allow_http,
+                &policy,
+                (connect_timeout, timeout),
+                cfg.tls.as_ref(),
+            )?),
+            None => None,
+        };
         let policy = Arc::new(policy);
         let max_redirects = cfg.max_redirects.unwrap_or(5);
         let redirect_policy = policy.clone();
         let allowed_hosts = cfg.allowed_hosts.clone().unwrap_or_default();
         let redirect_hosts = allowed_hosts.clone();
         let redirect_base = base.clone();
-        let http = reqwest::Client::builder()
+        let builder = reqwest::Client::builder()
             .no_proxy()
             .dns_resolver(Arc::new(GuardedResolver {
                 policy: policy.clone(),
             }))
-            .connect_timeout(Duration::from_secs(cfg.connect_timeout_secs.unwrap_or(5)))
-            .timeout(Duration::from_secs(cfg.timeout_secs.unwrap_or(30)))
+            .connect_timeout(connect_timeout)
+            .timeout(timeout)
             .user_agent(cfg.user_agent.clone().unwrap_or_else(|| "phurax".into()))
             .redirect(reqwest::redirect::Policy::custom(move |attempt| {
                 let refusal = redirect_refusal(
@@ -308,7 +340,8 @@ impl RestClient {
                     Some(why) => attempt.error(why),
                     None => attempt.follow(),
                 }
-            }))
+            }));
+        let http = auth::apply_tls(name, cfg.tls.as_ref(), builder)?
             .build()
             .map_err(|e| err(e.to_string()))?;
         Ok(Self {
@@ -321,6 +354,7 @@ impl RestClient {
                 allow_http,
                 max_response_bytes: cfg.max_response_bytes.unwrap_or(10 << 20),
                 propagate_trace: cfg.propagate_trace.unwrap_or(true),
+                oauth2,
             }),
         })
     }
@@ -520,24 +554,43 @@ impl Request {
         if !self.query.is_empty() {
             url.query_pairs_mut().extend_pairs(self.query.iter());
         }
-        let mut req = inner.http.request(self.method.clone(), url.clone());
-        for (k, v) in &self.headers {
-            req = req.header(k.as_str(), v.as_str());
-        }
-        #[cfg(feature = "otel")]
-        if inner.propagate_trace
-            && !self
-                .headers
-                .iter()
-                .any(|(k, _)| k.eq_ignore_ascii_case("traceparent"))
-        {
-            for (k, v) in phurax_observability::otel::current_trace_headers() {
-                req = req.header(k, v);
+        let body = self.body.transpose()?;
+        let build = |token: Option<&str>| {
+            let mut req = inner.http.request(self.method.clone(), url.clone());
+            for (k, v) in &self.headers {
+                req = req.header(k.as_str(), v.as_str());
             }
-        }
-        if let Some(body) = self.body {
-            req = req.body(body?);
-        }
+            #[cfg(feature = "otel")]
+            if inner.propagate_trace
+                && !self
+                    .headers
+                    .iter()
+                    .any(|(k, _)| k.eq_ignore_ascii_case("traceparent"))
+            {
+                for (k, v) in phurax_observability::otel::current_trace_headers() {
+                    req = req.header(k, v);
+                }
+            }
+            if let Some(token) = token {
+                req = req.bearer_auth(token);
+            }
+            if let Some(body) = &body {
+                req = req.body(body.clone());
+            }
+            req
+        };
+        // The token goes to the client's own origin only, and not when the
+        // caller set Authorization itself.
+        let tokens = inner.oauth2.as_ref().filter(|_| {
+            inner
+                .base
+                .as_ref()
+                .is_some_and(|b| b.origin() == url.origin())
+                && !self
+                    .headers
+                    .iter()
+                    .any(|(k, _)| k.eq_ignore_ascii_case("authorization"))
+        });
         let started = Instant::now();
         let target = format!(
             "{} {}{}",
@@ -565,10 +618,27 @@ impl Request {
             metrics::histogram!("http_client_request_duration_seconds", &labels)
                 .record(started.elapsed().as_secs_f64());
         };
-        let mut res = req.send().await.map_err(|e| {
-            record(None, error_type(&e));
-            transport_error(&inner.name, &target, &e)
-        })?;
+        let mut retried = false;
+        let mut res = loop {
+            let token = match tokens {
+                Some(t) => Some(t.token().await.inspect_err(|_| record(None, "auth"))?),
+                None => None,
+            };
+            let res = build(token.as_deref()).send().await.map_err(|e| {
+                record(None, error_type(&e));
+                transport_error(&inner.name, &target, &e)
+            })?;
+            match (tokens, token) {
+                // Revoked or rotated early: one retry with a fresh token.
+                (Some(t), Some(token)) if res.status() == StatusCode::UNAUTHORIZED && !retried => {
+                    record(Some(401), "none");
+                    t.invalidate(&token).await;
+                    retried = true;
+                    tracing::debug!(client = %inner.name, target = %target, "401 with a cached token, retrying with a new one");
+                }
+                _ => break res,
+            }
+        };
         let status = res.status();
         span.record("http.response.status_code", status.as_u16());
         let mut body = Vec::new();
@@ -772,6 +842,11 @@ pub fn clients_from_config(config: &Config) -> Result<RestClients> {
     if defaults.base_url.is_some() {
         return Err(Error::config(
             "[rest_client] holds defaults; put base_url under [rest_clients.<name>]",
+        ));
+    }
+    if defaults.oauth2.is_some() {
+        return Err(Error::config(
+            "[rest_client] holds defaults; put oauth2 under [rest_clients.<name>] (credentials belong to one client)",
         ));
     }
     let named: BTreeMap<String, ClientConfig> = config.get_section("rest_clients")?;
