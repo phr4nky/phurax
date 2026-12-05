@@ -58,6 +58,50 @@ jobs:
       - run: cargo test -p phurax --test ui
       - run: cargo test -p phurax --features postgres --test ui_postgres
 
+  databases:
+    name: database ${{ matrix.db }}
+    runs-on: ubuntu-latest
+    # `--all-features` builds the facade against PostgreSQL (the first
+    # database feature wins); every other backend is checked here on its own.
+    strategy:
+      fail-fast: false
+      matrix:
+        db: [postgres, mysql, sqlite, mssql, oracle, mongodb, cassandra]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: ${{ matrix.db }}
+      - name: Oracle Instant Client
+        if: matrix.db == 'oracle'
+        run: |
+          sudo apt-get update && sudo apt-get install -y libaio1t64 unzip
+          sudo ln -sf /usr/lib/x86_64-linux-gnu/libaio.so.1t64 /usr/lib/x86_64-linux-gnu/libaio.so.1
+          curl -fsSLo /tmp/ic.zip https://download.oracle.com/otn_software/linux/instantclient/instantclient-basiclite-linuxx64.zip
+          sudo unzip -q /tmp/ic.zip -d /opt/oracle
+          echo "LD_LIBRARY_PATH=$(ls -d /opt/oracle/instantclient_*)" >> "$GITHUB_ENV"
+      - name: Clippy with ${{ matrix.db }}
+        env:
+          DB: ${{ matrix.db }}
+        run: |
+          FEATURES="$DB,devservices,testing,security"
+          if [ "$DB" != cassandra ]; then FEATURES="$FEATURES,nats"; fi
+          cargo clippy -p phurax --no-default-features --features "$FEATURES" --all-targets -- -D warnings
+      - name: Conformance test on ${{ matrix.db }}
+        env:
+          DB: ${{ matrix.db }}
+        run: cargo test -p phurax --no-default-features --features "$DB,devservices,testing" --test db
+      - name: Tests specific to ${{ matrix.db }}
+        if: hashFiles(format('crates/phurax/tests/db_{0}.rs', matrix.db)) != ''
+        env:
+          DB: ${{ matrix.db }}
+        run: cargo test -p phurax --no-default-features --features "$DB,devservices,testing" --test "db_$DB"
+
   msrv:
     name: minimum supported Rust version
     runs-on: ubuntu-latest
