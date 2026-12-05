@@ -1,0 +1,11 @@
+CREATE TABLE IF NOT EXISTS conformance_items (
+    id VARCHAR(64) NOT NULL PRIMARY KEY,
+    name TEXT NOT NULL,
+    amount BIGINT NOT NULL,
+    note TEXT NULL
+);
+CREATE TABLE IF NOT EXISTS conformance_docs (
+    id VARCHAR(64) NOT NULL PRIMARY KEY,
+    tenant VARCHAR(200) NOT NULL,
+    title TEXT NOT NULL
+);

@@ -1,5 +1,5 @@
 //! API keys for machine clients (feature `security`; issuing and revoking
-//! at runtime needs `postgres`).
+//! at runtime needs a database feature).
 //!
 //! A client sends `X-API-Key: phx_<id>_<secret>`. The request then runs as
 //! the key's principal: its subject, roles, permissions and tenant, so the
@@ -19,7 +19,7 @@
 //! permissions = ["invoices:write"]
 //! ```
 //!
-//! With `postgres`, [`ApiKeys::issue`] creates keys at runtime (table
+//! With a database, [`ApiKeys::issue`] creates keys at runtime (table
 //! `phurax_api_keys`), [`ApiKeys::revoke`] withdraws them and
 //! [`ApiKeys::list`] shows them without secrets.
 //!
@@ -37,6 +37,8 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use phurax_core::db::{ApiKeyRecord, ApiKeyStore};
 
 use async_trait::async_trait;
 use axum::Router;
@@ -220,57 +222,41 @@ pub struct ApiKeys {
 
 struct Inner {
     configured: HashMap<String, StoredKey>,
-    #[cfg(feature = "postgres")]
-    pool: Option<phurax_sqlx::sqlx::PgPool>,
+    store: Option<Arc<dyn ApiKeyStore>>,
     cache_ttl: Duration,
     cache: Mutex<HashMap<String, (Instant, Option<StoredKey>)>>,
     touched: Mutex<HashMap<String, Instant>>,
 }
 
-#[cfg(feature = "postgres")]
-mod db {
-    pub(super) const CREATE: &str = "CREATE TABLE IF NOT EXISTS phurax_api_keys (
-    id TEXT PRIMARY KEY,
-    name TEXT NOT NULL,
-    secret_hash TEXT NOT NULL,
-    subject TEXT NOT NULL,
-    roles TEXT[] NOT NULL DEFAULT '{}',
-    permissions TEXT[] NOT NULL DEFAULT '{}',
-    tenant TEXT,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-    expires_at TIMESTAMPTZ,
-    revoked_at TIMESTAMPTZ,
-    last_used_at TIMESTAMPTZ
-)";
-    macro_rules! select {
-        ($tail:literal) => {
-            concat!(
-                "SELECT id, name, secret_hash, subject, roles, permissions, tenant,
-    EXTRACT(EPOCH FROM expires_at)::bigint AS expires_at, revoked_at IS NOT NULL AS revoked
-FROM phurax_api_keys ",
-                $tail
-            )
-        };
+impl From<ApiKeyRecord> for StoredKey {
+    fn from(r: ApiKeyRecord) -> Self {
+        StoredKey {
+            id: r.id,
+            name: r.name,
+            hash: r.secret_hash,
+            subject: r.subject,
+            roles: r.roles,
+            permissions: r.permissions,
+            tenant: r.tenant,
+            expires_at: r.expires_at,
+            revoked: r.revoked,
+        }
     }
-    pub(super) const SELECT_ALL: &str = select!("ORDER BY created_at");
-    pub(super) const SELECT_ONE: &str = select!("WHERE id = $1");
 }
 
 impl ApiKeys {
-    fn database(&self) -> Result<&phurax_sqlx_pool::Pool> {
-        #[cfg(feature = "postgres")]
-        if let Some(pool) = &self.inner.pool {
-            return Ok(pool);
-        }
-        Err(Error::config(
-            "issuing and revoking API keys at runtime needs a database (feature `postgres`); \
-             declare keys under [auth.api_keys.keys.<name>] instead",
-        ))
+    fn database(&self) -> Result<&Arc<dyn ApiKeyStore>> {
+        self.inner.store.as_ref().ok_or_else(|| {
+            Error::config(
+                "issuing and revoking API keys at runtime needs a database (a database feature \
+                 such as `postgres`); declare keys under [auth.api_keys.keys.<name>] instead",
+            )
+        })
     }
 
     /// Issues a key (stored as a hash in `phurax_api_keys`).
     pub async fn issue(&self, new: NewApiKey) -> Result<IssuedApiKey> {
-        let pool = self.database()?;
+        let store = self.database()?;
         if new.name.trim().is_empty() || new.name.len() > 200 {
             return Err(Error::bad_request(
                 "an API key needs a name (at most 200 characters)",
@@ -280,26 +266,20 @@ impl ApiKeys {
         let subject = new
             .subject
             .unwrap_or_else(|| format!("api-key:{}", new.name));
-        #[cfg(feature = "postgres")]
-        {
-            use phurax_sqlx::sqlx;
-            sqlx::query(
-                "INSERT INTO phurax_api_keys (id, name, secret_hash, subject, roles, permissions, tenant, expires_at)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, CASE WHEN $8::bigint IS NULL THEN NULL ELSE now() + make_interval(secs => $8::bigint) END)",
-            )
-            .bind(&id)
-            .bind(&new.name)
-            .bind(&hash)
-            .bind(&subject)
-            .bind(&new.roles)
-            .bind(&new.permissions)
-            .bind(&new.tenant)
-            .bind(new.expires_in.map(|d| d.as_secs() as i64))
-            .execute(pool)
-            .await
-            .map_err(Error::internal)?;
-        }
-        let _ = (pool, &subject, &hash);
+        let record = ApiKeyRecord {
+            id: id.clone(),
+            name: new.name.clone(),
+            secret_hash: hash,
+            subject,
+            roles: new.roles,
+            permissions: new.permissions,
+            tenant: new.tenant,
+            expires_at: None,
+            revoked: false,
+        };
+        store
+            .insert_api_key(&record, new.expires_in.map(|d| d.as_secs() as i64))
+            .await?;
         tracing::info!(target: "phurax::audit", key_id = %id, name = %new.name, "API key issued");
         Ok(IssuedApiKey { id, key })
     }
@@ -307,23 +287,7 @@ impl ApiKeys {
     /// Withdraws a key: it stops working on every instance within
     /// `cache_secs`. `false` if there is no such key in the database.
     pub async fn revoke(&self, id: &str) -> Result<bool> {
-        let pool = self.database()?;
-        #[cfg(not(feature = "postgres"))]
-        let done = false;
-        #[cfg(feature = "postgres")]
-        let done = {
-            use phurax_sqlx::sqlx;
-            sqlx::query(
-                "UPDATE phurax_api_keys SET revoked_at = now() WHERE id = $1 AND revoked_at IS NULL",
-            )
-            .bind(id)
-            .execute(pool)
-            .await
-            .map_err(Error::internal)?
-            .rows_affected()
-                == 1
-        };
-        let _ = pool;
+        let done = self.database()?.revoke_api_key(id).await?;
         self.lock_cache().remove(id);
         if done {
             tracing::info!(target: "phurax::audit", key_id = %id, "API key revoked");
@@ -350,14 +314,14 @@ impl ApiKeys {
             .values()
             .map(|k| info(k, "config"))
             .collect();
-        #[cfg(feature = "postgres")]
-        if let Some(pool) = &self.inner.pool {
-            use phurax_sqlx::sqlx;
-            let rows = sqlx::query(db::SELECT_ALL)
-                .fetch_all(pool)
-                .await
-                .map_err(Error::internal)?;
-            out.extend(rows.iter().map(|r| info(&row_key(r), "database")));
+        if let Some(store) = &self.inner.store {
+            out.extend(
+                store
+                    .list_api_keys()
+                    .await?
+                    .into_iter()
+                    .map(|r| info(&StoredKey::from(r), "database")),
+            );
         }
         out.sort_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));
         Ok(out)
@@ -378,18 +342,10 @@ impl ApiKeys {
         {
             return Ok(k.clone());
         }
-        #[allow(unused_mut)]
-        let mut found = None;
-        #[cfg(feature = "postgres")]
-        if let Some(pool) = &self.inner.pool {
-            use phurax_sqlx::sqlx;
-            found = sqlx::query(db::SELECT_ONE)
-                .bind(id)
-                .fetch_optional(pool)
-                .await
-                .map_err(Error::internal)?
-                .map(|r| row_key(&r));
-        }
+        let found = match &self.inner.store {
+            Some(store) => store.get_api_key(id).await?.map(StoredKey::from),
+            None => None,
+        };
         let mut cache = self.lock_cache();
         if cache.len() > 10_000 {
             let ttl = self.inner.cache_ttl;
@@ -424,56 +380,28 @@ impl ApiKeys {
     }
 
     /// Records the last use (at most once a minute per key and instance).
-    fn touch(&self, _id: &str) {
-        #[cfg(feature = "postgres")]
-        if let Some(pool) = self.inner.pool.clone() {
-            let mut touched = self.inner.touched.lock().unwrap_or_else(|e| e.into_inner());
-            if touched
-                .get(_id)
-                .is_some_and(|t| t.elapsed() < Duration::from_secs(60))
-            {
-                return;
-            }
-            if touched.len() > 10_000 {
-                touched.clear();
-            }
-            touched.insert(_id.to_string(), Instant::now());
-            let id = _id.to_string();
-            tokio::spawn(async move {
-                use phurax_sqlx::sqlx;
-                let _ =
-                    sqlx::query("UPDATE phurax_api_keys SET last_used_at = now() WHERE id = $1")
-                        .bind(id)
-                        .execute(&pool)
-                        .await;
-            });
+    fn touch(&self, id: &str) {
+        let Some(store) = self.inner.store.clone() else {
+            return;
+        };
+        if self.inner.configured.contains_key(id) {
+            return;
         }
-        let _ = &self.inner.touched;
-    }
-}
-
-#[cfg(feature = "postgres")]
-mod phurax_sqlx_pool {
-    pub(super) type Pool = phurax_sqlx::sqlx::PgPool;
-}
-#[cfg(not(feature = "postgres"))]
-mod phurax_sqlx_pool {
-    pub(super) type Pool = ();
-}
-
-#[cfg(feature = "postgres")]
-fn row_key(r: &phurax_sqlx::sqlx::postgres::PgRow) -> StoredKey {
-    use phurax_sqlx::sqlx::Row;
-    StoredKey {
-        id: r.get("id"),
-        name: r.get("name"),
-        hash: r.get("secret_hash"),
-        subject: r.get("subject"),
-        roles: r.get("roles"),
-        permissions: r.get("permissions"),
-        tenant: r.get("tenant"),
-        expires_at: r.get("expires_at"),
-        revoked: r.get("revoked"),
+        let mut touched = self.inner.touched.lock().unwrap_or_else(|e| e.into_inner());
+        if touched
+            .get(id)
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(60))
+        {
+            return;
+        }
+        if touched.len() > 10_000 {
+            touched.clear();
+        }
+        touched.insert(id.to_string(), Instant::now());
+        let id = id.to_string();
+        tokio::spawn(async move {
+            let _ = store.touch_api_key(&id).await;
+        });
     }
 }
 
@@ -573,24 +501,21 @@ impl Extension for ApiKeyExtension {
                 )));
             }
         }
-        #[cfg(feature = "postgres")]
-        let pool = match container.try_get::<phurax_sqlx::Db>() {
+        #[cfg(phurax_has_db)]
+        let store: Option<Arc<dyn ApiKeyStore>> = match container.try_get::<crate::db::Db>() {
             Some(db) => {
-                use phurax_sqlx::sqlx;
-                let pool = db.pool().clone();
-                sqlx::query(db::CREATE)
-                    .execute(&pool)
-                    .await
-                    .map_err(Error::internal)?;
-                Some(pool)
+                let store: Arc<dyn ApiKeyStore> = Arc::new((*db).clone());
+                store.create_api_keys().await?;
+                Some(store)
             }
             None => None,
         };
+        #[cfg(not(phurax_has_db))]
+        let store: Option<Arc<dyn ApiKeyStore>> = None;
         container.insert(ApiKeys {
             inner: Arc::new(Inner {
                 configured,
-                #[cfg(feature = "postgres")]
-                pool,
+                store,
                 cache_ttl: Duration::from_secs(cfg.cache_secs),
                 cache: Mutex::new(HashMap::new()),
                 touched: Mutex::new(HashMap::new()),

@@ -165,16 +165,19 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
             quote!(__this.#name(__msg))
         };
         let handler = if incoming.idempotent {
+            // Expands to the handler only where `phurax::idempotency` exists;
+            // elsewhere to one error that says what is missing.
             quote! {
-                ::phurax::__idempotency_required!();
-                let __processed = __c.get::<::phurax::idempotency::Processed>().await?;
-                ::std::result::Result::Ok(::phurax::messaging::Handler::json_with_id(
-                    move |__msg: #payload_ty, __id: ::phurax::messaging::MessageId| {
-                        let __this = ::std::sync::Arc::clone(&__this);
-                        let __processed = ::std::sync::Arc::clone(&__processed);
-                        async move { __processed.run(#handler_name, &__id, #call).await }
-                    },
-                ))
+                ::phurax::__idempotency_required! {
+                    let __processed = __c.get::<::phurax::idempotency::Processed>().await?;
+                    ::std::result::Result::Ok(::phurax::messaging::Handler::json_with_id(
+                        move |__msg: #payload_ty, __id: ::phurax::messaging::MessageId| {
+                            let __this = ::std::sync::Arc::clone(&__this);
+                            let __processed = ::std::sync::Arc::clone(&__processed);
+                            async move { __processed.run(#handler_name, &__id, #call).await }
+                        },
+                    ))
+                }
             }
         } else {
             quote! {

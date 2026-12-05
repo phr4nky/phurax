@@ -127,9 +127,9 @@ pub fn expand(item: TokenStream) -> syn::Result<TokenStream> {
         None => quote!(),
     };
     let scope_impl = if tenant_field.is_some() {
-        quote!(impl ::phurax::db::TenantScoped for #ident {})
+        quote!(impl ::phurax::db::TenantScoped<::phurax::db::Backend> for #ident {})
     } else {
-        quote!(impl ::phurax::db::Unscoped for #ident {})
+        quote!(impl ::phurax::db::Unscoped<::phurax::db::Backend> for #ident {})
     };
 
     let idents: Vec<_> = fields
@@ -142,8 +142,10 @@ pub fn expand(item: TokenStream) -> syn::Result<TokenStream> {
         .map(|i| i.to_string().trim_start_matches("r#").to_string())
         .collect();
 
+    // Only paths below `::phurax::db`, so the same code works on every
+    // database backend: `phurax::db` is the one the application enabled.
     Ok(quote! {
-        impl ::phurax::db::Entity for #ident {
+        impl ::phurax::db::Entity<::phurax::db::Backend> for #ident {
             type Id = #id_ty;
             const TABLE: &'static str = #table;
             const ID_COLUMN: &'static str = #id_col;
@@ -156,23 +158,20 @@ pub fn expand(item: TokenStream) -> syn::Result<TokenStream> {
             #tenancy
 
             fn bind_columns(&self, binder: &mut ::phurax::db::Binder) -> ::phurax::Result<()> {
-                #(binder.bind(&self.#idents)?;)*
+                #(binder.bind(#cols, &self.#idents)?;)*
                 ::std::result::Result::Ok(())
+            }
+
+            fn from_row(row: &::phurax::db::Row) -> ::phurax::Result<Self> {
+                ::std::result::Result::Ok(Self {
+                    #(#idents: ::phurax::db::column(row, #cols)?,)*
+                })
             }
         }
 
         #scope_impl
 
-        impl<'r> ::phurax::db::sqlx::FromRow<'r, ::phurax::db::sqlx::postgres::PgRow> for #ident {
-            fn from_row(row: &'r ::phurax::db::sqlx::postgres::PgRow)
-                -> ::std::result::Result<Self, ::phurax::db::sqlx::Error>
-            {
-                use ::phurax::db::sqlx::Row as _;
-                ::std::result::Result::Ok(Self {
-                    #(#idents: row.try_get(#cols)?,)*
-                })
-            }
-        }
+        ::phurax::db::__entity!(#ident);
     })
 }
 

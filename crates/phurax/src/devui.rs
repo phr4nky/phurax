@@ -114,9 +114,9 @@ pub(crate) fn router(info: DevInfo) -> Router {
 /// Messages waiting in the transactional outbox (no payloads).
 #[allow(unused_variables)]
 async fn outbox(info: &DevInfo) -> Json {
-    #[cfg(all(feature = "postgres", feature = "messaging"))]
+    #[cfg(all(phurax_db_tx, feature = "messaging"))]
     {
-        let active = info.container.try_get::<phurax_sqlx::Db>().is_some()
+        let active = info.container.try_get::<crate::db::Db>().is_some()
             && phurax_messaging::is_active(info.container.config()).unwrap_or(false);
         if !active {
             return json!({ "available": false, "reason": "the outbox runs when both a database and a message broker are configured" });
@@ -139,8 +139,8 @@ async fn outbox(info: &DevInfo) -> Json {
             }
         }
     }
-    #[cfg(not(all(feature = "postgres", feature = "messaging")))]
-    json!({ "available": false, "reason": "the outbox needs the `postgres` feature and a broker (`nats` or `kafka`)" })
+    #[cfg(not(all(phurax_db_tx, feature = "messaging")))]
+    json!({ "available": false, "reason": "the outbox needs a database with transactions and a broker (`nats` or `kafka`)" })
 }
 
 /// OpenTelemetry export settings as they take effect (no header values).

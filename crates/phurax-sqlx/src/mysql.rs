@@ -1,0 +1,499 @@
+//! MySQL 8 and MariaDB 10.6 or later (feature `mysql` of `phurax`).
+//! Placeholders are `?`, bound in statement order.
+//!
+//! In dev and test without `db.url`, a Dev Service starts `mysql:8.4`.
+//! Framework tables store times in UTC (`UTC_TIMESTAMP`) and compare keys
+//! byte-wise (`utf8mb4_bin`), independent of the server's time zone and
+//! collation.
+
+use async_trait::async_trait;
+use phurax_core::db::{
+    ApiKeyRecord, ApiKeyStore, Backlog, LockStore, OutboxBatch, OutboxEntry, OutboxRecord,
+    OutboxRow, OutboxStore, ProcessedStore,
+};
+use phurax_core::{BoxFuture, Config, Error, Result};
+use sqlx::mysql::{MySqlConnectOptions, MySqlConnection};
+use sqlx::{MySql, Row as _};
+
+use crate::{Dialect, create_tables};
+
+crate::dialect_module!(sqlx::MySql, sqlx::MySqlConnection);
+
+pub use crate::__sqlx_entity as __entity;
+
+impl Dialect for MySql {
+    const KIND: &'static str = "mysql";
+    const NUMBERED: bool = false;
+    const RETURNING: bool = false;
+    const SYNTAX: phurax_core::db::SqlSyntax = phurax_core::db::SqlSyntax::MYSQL;
+
+    fn placeholder(_n: usize) -> String {
+        "?".into()
+    }
+
+    fn quote(ident: &str) -> String {
+        crate::quote_with(ident, '`')
+    }
+
+    fn connect_options(url: &str, password: Option<&str>) -> Result<MySqlConnectOptions> {
+        let options: MySqlConnectOptions = url.parse().map_err(|_| {
+            Error::config("db.url is not a valid MySQL URL (mysql://user:pass@host/db)")
+        })?;
+        Ok(match password {
+            Some(p) => options.password(p),
+            None => options,
+        })
+    }
+
+    #[allow(unused_variables)]
+    fn dev_url(config: &Config) -> BoxFuture<'_, Result<Option<String>>> {
+        Box::pin(async move {
+            #[cfg(feature = "devservices")]
+            {
+                let image = phurax_devservices::image(config, "mysql", "mysql:8.4")?;
+                let spec = phurax_devservices::DevService::new("mysql", image, 3306)
+                    .env("MYSQL_ROOT_PASSWORD", "phurax")
+                    .env("MYSQL_DATABASE", "phurax")
+                    .env("MYSQL_USER", "phurax")
+                    .env("MYSQL_PASSWORD", "phurax");
+                if let Some(r) = crate::dialect::dev_container(config, spec).await? {
+                    return Ok(Some(format!(
+                        "mysql://phurax:phurax@{}:{}/phurax",
+                        r.host, r.port
+                    )));
+                }
+            }
+            Ok(None)
+        })
+    }
+
+    crate::dialect::executor_impls!();
+}
+
+/// `?, ?, …` for `n` values.
+fn marks(n: usize) -> String {
+    vec!["?"; n].join(", ")
+}
+
+fn micros(secs: f64) -> i64 {
+    (secs.max(0.0) * 1_000_000.0) as i64
+}
+
+// ------------------------------------------------------------------ outbox
+
+const OUTBOX_CREATE: &str = "CREATE TABLE IF NOT EXISTS phurax_outbox (
+    id BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+    topic TEXT NOT NULL,
+    msg_key BLOB NULL,
+    trace TEXT NOT NULL,
+    payload LONGBLOB NOT NULL,
+    created_at DATETIME(6) NOT NULL,
+    attempts INT NOT NULL DEFAULT 0,
+    next_attempt_at DATETIME(6) NOT NULL,
+    last_error TEXT NULL,
+    message_id VARCHAR(200) NOT NULL
+)";
+
+const OUTBOX_INSERT: &str = "INSERT INTO phurax_outbox
+    (topic, msg_key, trace, payload, message_id, created_at, next_attempt_at)
+VALUES (?, ?, ?, ?, ?, UTC_TIMESTAMP(6), UTC_TIMESTAMP(6))";
+
+const OUTBOX_CLAIM: &str =
+    "SELECT id, topic, msg_key, trace, payload, attempts, message_id FROM phurax_outbox
+WHERE next_attempt_at <= UTC_TIMESTAMP(6) AND attempts < ?
+ORDER BY id
+LIMIT ?
+FOR UPDATE SKIP LOCKED";
+
+const OUTBOX_FAILED: &str = "UPDATE phurax_outbox
+SET attempts = attempts + 1,
+    next_attempt_at = UTC_TIMESTAMP(6) + INTERVAL ? MICROSECOND,
+    last_error = ?
+WHERE id = ?";
+
+const OUTBOX_BACKLOG: &str = "SELECT
+    CAST(COALESCE(SUM(attempts < ?), 0) AS SIGNED) AS pending,
+    CAST(COALESCE(SUM(attempts >= ?), 0) AS SIGNED) AS failed,
+    CAST(COALESCE(TIMESTAMPDIFF(MICROSECOND,
+        MIN(CASE WHEN attempts < ? THEN created_at END), UTC_TIMESTAMP(6)), 0) AS SIGNED) AS oldest_us
+FROM phurax_outbox";
+
+const OUTBOX_ENTRIES: &str = "SELECT id, topic, message_id, attempts,
+        CAST(LENGTH(payload) AS SIGNED) AS payload_bytes, last_error,
+        DATE_FORMAT(created_at, '%Y-%m-%dT%H:%i:%sZ') AS created_at,
+        DATE_FORMAT(next_attempt_at, '%Y-%m-%dT%H:%i:%sZ') AS next_attempt_at
+ FROM phurax_outbox ORDER BY id LIMIT ?";
+
+/// Records an outbox message in the caller's transaction.
+pub async fn write_outbox(conn: &mut Connection, record: OutboxRecord<'_>) -> Result<()> {
+    sqlx::query(OUTBOX_INSERT)
+        .bind(record.topic)
+        .bind(record.key)
+        .bind(record.trace)
+        .bind(record.payload)
+        .bind(record.message_id)
+        .execute(conn)
+        .await
+        .map_err(Error::internal)?;
+    Ok(())
+}
+
+struct Batch {
+    tx: sqlx::Transaction<'static, MySql>,
+    rows: Vec<OutboxRow>,
+}
+
+#[async_trait]
+impl OutboxBatch for Batch {
+    fn rows(&self) -> &[OutboxRow] {
+        &self.rows
+    }
+
+    async fn failed(&mut self, id: i64, retry_after_secs: f64, error: &str) -> Result<()> {
+        sqlx::query(OUTBOX_FAILED)
+            .bind(micros(retry_after_secs))
+            .bind(error)
+            .bind(id)
+            .execute(&mut *self.tx)
+            .await
+            .map_err(Error::internal)?;
+        Ok(())
+    }
+
+    async fn finish(mut self: Box<Self>, sent: &[i64]) -> Result<()> {
+        if !sent.is_empty() {
+            let sql = format!(
+                "DELETE FROM phurax_outbox WHERE id IN ({})",
+                marks(sent.len())
+            );
+            let mut q = sqlx::query(sqlx::AssertSqlSafe(sql));
+            for id in sent {
+                q = q.bind(id);
+            }
+            q.execute(&mut *self.tx).await.map_err(Error::internal)?;
+        }
+        self.tx.commit().await.map_err(Error::internal)
+    }
+}
+
+#[async_trait]
+impl OutboxStore for Db {
+    async fn create_outbox(&self) -> Result<()> {
+        create_tables(self.pool(), &[OUTBOX_CREATE]).await
+    }
+
+    async fn claim_outbox(&self, limit: i64, max_attempts: i32) -> Result<Box<dyn OutboxBatch>> {
+        let mut tx = self.pool().begin().await.map_err(Error::internal)?;
+        let rows = sqlx::query(OUTBOX_CLAIM)
+            .bind(max_attempts)
+            .bind(limit)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(Error::internal)?;
+        let rows = rows
+            .iter()
+            .map(|r| OutboxRow {
+                id: r.get("id"),
+                topic: r.get("topic"),
+                key: r.get("msg_key"),
+                trace: r.get("trace"),
+                payload: r.get("payload"),
+                attempts: r.get("attempts"),
+                message_id: r.get("message_id"),
+            })
+            .collect();
+        Ok(Box::new(Batch { tx, rows }))
+    }
+
+    async fn outbox_backlog(&self, max_attempts: i32) -> Result<Backlog> {
+        let row = sqlx::query(OUTBOX_BACKLOG)
+            .bind(max_attempts)
+            .bind(max_attempts)
+            .bind(max_attempts)
+            .fetch_one(self.pool())
+            .await
+            .map_err(Error::internal)?;
+        Ok(Backlog {
+            pending: row.get("pending"),
+            failed: row.get("failed"),
+            oldest_pending_age_secs: row.get::<i64, _>("oldest_us") as f64 / 1_000_000.0,
+        })
+    }
+
+    async fn outbox_entries(&self, limit: i64) -> Result<Vec<OutboxEntry>> {
+        let rows = sqlx::query(OUTBOX_ENTRIES)
+            .bind(limit)
+            .fetch_all(self.pool())
+            .await
+            .map_err(Error::internal)?;
+        Ok(rows
+            .iter()
+            .map(|r| OutboxEntry {
+                id: r.get("id"),
+                topic: r.get("topic"),
+                message_id: r.get("message_id"),
+                attempts: r.get("attempts"),
+                given_up: false,
+                payload_bytes: r.get::<i64, _>("payload_bytes") as i32,
+                created_at: r.get("created_at"),
+                next_attempt_at: r.get("next_attempt_at"),
+                last_error: r.get("last_error"),
+            })
+            .collect())
+    }
+}
+
+// ------------------------------------------------------------- idempotency
+
+const PROCESSED_CREATE: &str = "CREATE TABLE IF NOT EXISTS phurax_processed_messages (
+    consumer VARCHAR(200) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
+    message_id VARCHAR(200) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
+    processed_at DATETIME(6) NOT NULL,
+    PRIMARY KEY (consumer, message_id),
+    INDEX phurax_processed_messages_at (processed_at)
+)";
+
+/// Records in the caller's transaction that `consumer` handled `message_id`:
+/// `true` the first time. A concurrent claim of the same message waits on
+/// the key until the other transaction ends.
+pub async fn claim_message(
+    conn: &mut MySqlConnection,
+    consumer: &str,
+    message_id: &str,
+) -> Result<bool> {
+    // Lengths are checked by the caller, so IGNORE only skips the duplicate.
+    let done = sqlx::query(
+        "INSERT IGNORE INTO phurax_processed_messages (consumer, message_id, processed_at)
+         VALUES (?, ?, UTC_TIMESTAMP(6))",
+    )
+    .bind(consumer)
+    .bind(message_id)
+    .execute(conn)
+    .await
+    .map_err(Error::internal)?;
+    Ok(done.rows_affected() == 1)
+}
+
+#[async_trait]
+impl ProcessedStore for Db {
+    async fn create_processed(&self) -> Result<()> {
+        create_tables(self.pool(), &[PROCESSED_CREATE]).await
+    }
+
+    async fn processed_contains(&self, consumer: &str, message_id: &str) -> Result<bool> {
+        let n: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM phurax_processed_messages WHERE consumer = ? AND message_id = ?",
+        )
+        .bind(consumer)
+        .bind(message_id)
+        .fetch_one(self.pool())
+        .await
+        .map_err(Error::internal)?;
+        Ok(n > 0)
+    }
+
+    async fn purge_processed(&self, hours: i64, limit: i64) -> Result<u64> {
+        let done = sqlx::query(
+            "DELETE FROM phurax_processed_messages
+             WHERE processed_at < UTC_TIMESTAMP(6) - INTERVAL ? HOUR LIMIT ?",
+        )
+        .bind(hours)
+        .bind(limit)
+        .execute(self.pool())
+        .await
+        .map_err(Error::internal)?;
+        Ok(done.rows_affected())
+    }
+
+    async fn run_once<'a>(
+        &'a self,
+        consumer: &'a str,
+        message_id: &'a str,
+        handler: BoxFuture<'a, Result<()>>,
+    ) -> Result<bool> {
+        let mut tx = self.pool().begin().await.map_err(Error::internal)?;
+        if !claim_message(&mut tx, consumer, message_id).await? {
+            return Ok(false);
+        }
+        handler.await?;
+        tx.commit().await.map_err(Error::internal)?;
+        Ok(true)
+    }
+}
+
+// ------------------------------------------------------------ cluster lock
+
+const LOCKS_CREATE: &str = "CREATE TABLE IF NOT EXISTS phurax_job_locks (
+    name VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL PRIMARY KEY,
+    locked_until DATETIME(6) NOT NULL,
+    locked_at DATETIME(6) NOT NULL,
+    locked_by VARCHAR(255) NOT NULL
+)";
+
+#[async_trait]
+impl LockStore for Db {
+    async fn create_locks(&self) -> Result<()> {
+        create_tables(self.pool(), &[LOCKS_CREATE]).await
+    }
+
+    async fn try_lock(&self, job: &str, owner: &str, at_most_secs: f64) -> Result<bool> {
+        // The row exists (free) after the first statement; the conditional
+        // update is atomic, so exactly one instance matches a free lock.
+        sqlx::query(
+            "INSERT IGNORE INTO phurax_job_locks (name, locked_until, locked_at, locked_by)
+             VALUES (?, '1970-01-02 00:00:00', '1970-01-02 00:00:00', '')",
+        )
+        .bind(job)
+        .execute(self.pool())
+        .await
+        .map_err(Error::internal)?;
+        let done = sqlx::query(
+            "UPDATE phurax_job_locks
+             SET locked_until = UTC_TIMESTAMP(6) + INTERVAL ? MICROSECOND,
+                 locked_at = UTC_TIMESTAMP(6), locked_by = ?
+             WHERE name = ? AND locked_until <= UTC_TIMESTAMP(6)",
+        )
+        .bind(micros(at_most_secs))
+        .bind(owner)
+        .bind(job)
+        .execute(self.pool())
+        .await
+        .map_err(Error::internal)?;
+        Ok(done.rows_affected() == 1)
+    }
+
+    async fn unlock(&self, job: &str, owner: &str, at_least_secs: f64) -> Result<()> {
+        sqlx::query(
+            "UPDATE phurax_job_locks
+             SET locked_until = GREATEST(locked_at + INTERVAL ? MICROSECOND, UTC_TIMESTAMP(6))
+             WHERE name = ? AND locked_by = ?",
+        )
+        .bind(micros(at_least_secs))
+        .bind(job)
+        .bind(owner)
+        .execute(self.pool())
+        .await
+        .map_err(Error::internal)?;
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------- API keys
+
+const KEYS_CREATE: &str = "CREATE TABLE IF NOT EXISTS phurax_api_keys (
+    id VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL PRIMARY KEY,
+    name VARCHAR(200) NOT NULL,
+    secret_hash VARCHAR(128) NOT NULL,
+    subject TEXT NOT NULL,
+    roles TEXT NOT NULL,
+    permissions TEXT NOT NULL,
+    tenant TEXT NULL,
+    created_at DATETIME(6) NOT NULL,
+    expires_at DATETIME(6) NULL,
+    revoked_at DATETIME(6) NULL,
+    last_used_at DATETIME(6) NULL
+)";
+
+macro_rules! select_keys {
+    ($tail:literal) => {
+        concat!(
+            "SELECT id, name, secret_hash, subject, roles, permissions, tenant,
+    CAST(TIMESTAMPDIFF(SECOND, '1970-01-01 00:00:00', expires_at) AS SIGNED) AS expires_at,
+    CAST(revoked_at IS NOT NULL AS SIGNED) AS revoked
+FROM phurax_api_keys ",
+            $tail
+        )
+    };
+}
+
+fn key_row(r: &sqlx::mysql::MySqlRow) -> Result<ApiKeyRecord> {
+    Ok(ApiKeyRecord {
+        id: r.get("id"),
+        name: r.get("name"),
+        secret_hash: r.get("secret_hash"),
+        subject: r.get("subject"),
+        roles: crate::from_json_list(r.get("roles"))?,
+        permissions: crate::from_json_list(r.get("permissions"))?,
+        tenant: r.get("tenant"),
+        expires_at: r.get("expires_at"),
+        revoked: r.get::<i64, _>("revoked") != 0,
+    })
+}
+
+#[async_trait]
+impl ApiKeyStore for Db {
+    async fn create_api_keys(&self) -> Result<()> {
+        create_tables(self.pool(), &[KEYS_CREATE]).await
+    }
+
+    async fn insert_api_key(&self, k: &ApiKeyRecord, expires_in_secs: Option<i64>) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO phurax_api_keys
+                (id, name, secret_hash, subject, roles, permissions, tenant, created_at, expires_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, UTC_TIMESTAMP(6),
+                     IF(? IS NULL, NULL, UTC_TIMESTAMP(6) + INTERVAL ? SECOND))",
+        )
+        .bind(&k.id)
+        .bind(&k.name)
+        .bind(&k.secret_hash)
+        .bind(&k.subject)
+        .bind(crate::to_json_list(&k.roles)?)
+        .bind(crate::to_json_list(&k.permissions)?)
+        .bind(&k.tenant)
+        .bind(expires_in_secs)
+        .bind(expires_in_secs)
+        .execute(self.pool())
+        .await
+        .map_err(Error::internal)?;
+        Ok(())
+    }
+
+    async fn revoke_api_key(&self, id: &str) -> Result<bool> {
+        let done = sqlx::query(
+            "UPDATE phurax_api_keys SET revoked_at = UTC_TIMESTAMP(6) WHERE id = ? AND revoked_at IS NULL",
+        )
+        .bind(id)
+        .execute(self.pool())
+        .await
+        .map_err(Error::internal)?;
+        Ok(done.rows_affected() == 1)
+    }
+
+    async fn list_api_keys(&self) -> Result<Vec<ApiKeyRecord>> {
+        let rows = sqlx::query(select_keys!("ORDER BY created_at, id"))
+            .fetch_all(self.pool())
+            .await
+            .map_err(Error::internal)?;
+        rows.iter().map(key_row).collect()
+    }
+
+    async fn get_api_key(&self, id: &str) -> Result<Option<ApiKeyRecord>> {
+        let row = sqlx::query(select_keys!("WHERE id = ?"))
+            .bind(id)
+            .fetch_optional(self.pool())
+            .await
+            .map_err(Error::internal)?;
+        row.as_ref().map(key_row).transpose()
+    }
+
+    async fn touch_api_key(&self, id: &str) -> Result<()> {
+        sqlx::query("UPDATE phurax_api_keys SET last_used_at = UTC_TIMESTAMP(6) WHERE id = ?")
+            .bind(id)
+            .execute(self.pool())
+            .await
+            .map_err(Error::internal)?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quotes_identifiers() {
+        assert_eq!(MySql::quote("users"), "`users`");
+        assert_eq!(MySql::quote("app.users"), "`app`.`users`");
+        assert_eq!(MySql::quote("we`ird"), "`we``ird`");
+    }
+}

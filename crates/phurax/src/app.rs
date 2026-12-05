@@ -64,9 +64,9 @@ impl PhuraxBuilder {
         // Before every extension that reads configuration it may hold; after
         // logging, which reads only `log.*`, `metrics.*` and `otel.*`.
         extensions.push(Box::new(crate::secrets::SecretsExtension::default()));
-        #[cfg(feature = "postgres")]
-        extensions.push(Box::new(phurax_sqlx::PostgresExtension));
-        #[cfg(feature = "postgres")]
+        #[cfg(phurax_has_db)]
+        extensions.push(Box::new(crate::db::DbExtension::default()));
+        #[cfg(phurax_has_db)]
         extensions.push(Box::new(crate::cluster_lock::ClusterLockExtension));
         #[cfg(feature = "redis")]
         extensions.push(Box::new(phurax_redis::RedisExtension));
@@ -78,7 +78,7 @@ impl PhuraxBuilder {
         // outside the layers that need the principal.
         #[cfg(feature = "oidc")]
         extensions.push(Box::new(crate::session::SessionExtension));
-        // After `postgres` (its table) and with the other identity layers.
+        // After the database (its table) and with the other identity layers.
         #[cfg(feature = "security")]
         extensions.push(Box::new(crate::api_keys::ApiKeyExtension));
         // After `oidc` and `redis`: its layer runs inside authentication and
@@ -94,9 +94,9 @@ impl PhuraxBuilder {
         extensions.push(Box::new(phurax_openapi::OpenApiExtension));
         #[cfg(feature = "messaging")]
         extensions.push(Box::new(phurax_messaging::MessagingExtension::default()));
-        #[cfg(all(feature = "postgres", feature = "messaging"))]
+        #[cfg(all(phurax_db_tx, feature = "messaging"))]
         extensions.push(Box::new(crate::outbox::OutboxExtension::default()));
-        #[cfg(all(feature = "postgres", feature = "messaging"))]
+        #[cfg(all(phurax_db_tx, feature = "messaging"))]
         extensions.push(Box::new(crate::idempotency::IdempotencyExtension::default()));
         extensions.push(Box::new(phurax_scheduler::SchedulerExtension::default()));
         Self {

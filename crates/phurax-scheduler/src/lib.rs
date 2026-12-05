@@ -96,7 +96,7 @@ pub struct JobRegistration {
 inventory::collect!(JobRegistration);
 
 /// Decides which instance of a cluster runs a `cluster` job. Provided by
-/// the `postgres` feature (table `phurax_job_locks`); register your own
+/// every database feature (table `phurax_job_locks`); register your own
 /// as [`ClusterLocks`] for other stores.
 #[async_trait]
 pub trait ClusterLock: Send + Sync + 'static {
@@ -556,8 +556,9 @@ impl Extension for SchedulerExtension {
             *lock(&job.call) = Some((job.reg.build)(container).await?);
             if job.cluster && job.enabled && enabled && locks.is_none() {
                 return Err(Error::config(format!(
-                    "job `{}` runs once per cluster, which needs a cluster lock: enable the \
-                     `postgres` feature (table phurax_job_locks) or set \
+                    "job `{}` runs once per cluster, which needs a cluster lock: enable a \
+                     database feature of phurax (`postgres`, `mysql`, … – table \
+                     phurax_job_locks) and configure `db.url`, or set \
                      [scheduler.jobs.{}] cluster = false",
                     job.reg.name, job.reg.name
                 )));

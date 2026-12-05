@@ -1,0 +1,32 @@
+[package]
+name = "phurax-mssql"
+description = "Microsoft SQL Server persistence for Phurax (tiberius): connection pool, entities and repositories"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[features]
+devservices = ["dep:phurax-devservices"]
+
+[dependencies]
+phurax-core.workspace = true
+phurax-devservices = { workspace = true, optional = true }
+anyhow.workspace = true
+async-trait.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tiberius = { version = "0.13", default-features = false, features = ["tds73", "rustls", "chrono"] }
+tokio-util = { version = "0.7", features = ["compat"] }
+bb8 = "0.9"
+futures-util.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["full"] }
+
+[lints]
+workspace = true

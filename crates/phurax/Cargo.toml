@@ -8,6 +8,7 @@ license.workspace = true
 repository.workspace = true
 authors.workspace = true
 readme = "../../README.md"
+build = "build.rs"
 keywords = ["framework", "web", "rest", "dependency-injection", "security"]
 categories = ["web-programming::http-server"]
 
@@ -21,8 +22,20 @@ otel = ["observability", "phurax-observability/otel", "phurax-messaging?/otel", 
 security = ["dep:sha2", "dep:uuid"]
 ## OpenID Connect / JWT bearer authentication.
 oidc = ["security", "dep:phurax-security"]
-## PostgreSQL via SQLx, #[derive(Entity)] and Repository<T>.
-postgres = ["dep:phurax-sqlx", "phurax-core/sqlx"]
+## PostgreSQL: Db, #[derive(Entity)], Repository<T>, migrations. Enable one database feature.
+postgres = ["dep:phurax-sqlx", "phurax-sqlx/postgres", "phurax-core/sqlx"]
+## MySQL 8 / MariaDB 10.6+ (same API as `postgres`, placeholders `?`).
+mysql = ["dep:phurax-sqlx", "phurax-sqlx/mysql", "phurax-core/sqlx"]
+## SQLite, bundled (same API as `postgres`, placeholders `?`).
+sqlite = ["dep:phurax-sqlx", "phurax-sqlx/sqlite", "phurax-core/sqlx"]
+## Microsoft SQL Server 2019+ / Azure SQL (pure Rust TDS, placeholders `@P1`).
+mssql = ["dep:phurax-mssql"]
+## Oracle Database 19c+ (needs the Oracle Instant Client at runtime, placeholders `:1`).
+oracle = ["dep:phurax-oracle"]
+## MongoDB 6+ (documents; transactions need a replica set).
+mongodb = ["dep:phurax-mongodb"]
+## Apache Cassandra 4+ / ScyllaDB (no transactions: no outbox or idempotent consumers).
+cassandra = ["dep:phurax-cassandra"]
 ## Redis client.
 redis = ["dep:phurax-redis", "phurax-core/redis", "dep:sha2"]
 ## REST client with SSRF protection: RestClient, #[rest_client("name")].
@@ -40,9 +53,9 @@ nats = ["messaging", "phurax-messaging/nats"]
 ## Messaging on Apache Kafka (consumer groups, at-least-once).
 kafka = ["messaging", "phurax-messaging/kafka"]
 ## Broker-independent messaging API (enabled by `nats` or `kafka`).
-messaging = ["dep:phurax-messaging"]
-## Dev Services: start Postgres, Redis, Keycloak, NATS and Kafka in Docker for dev and test.
-devservices = ["dep:phurax-devservices", "phurax-sqlx?/devservices", "phurax-redis?/devservices", "phurax-security?/devservices", "phurax-messaging?/devservices"]
+messaging = ["dep:phurax-messaging", "dep:uuid"]
+## Dev Services: start databases, Redis, Keycloak, NATS and Kafka in Docker for dev and test.
+devservices = ["dep:phurax-devservices", "phurax-sqlx?/devservices", "phurax-mssql?/devservices", "phurax-oracle?/devservices", "phurax-mongodb?/devservices", "phurax-cassandra?/devservices", "phurax-redis?/devservices", "phurax-security?/devservices", "phurax-messaging?/devservices"]
 ## Helpers for integration tests.
 testing = []
 ## gRPC services: `#[grpc("package.Service")]`, `#[rpc]`, `#[grpc_message]`.
@@ -58,6 +71,10 @@ phurax-web.workspace = true
 phurax-observability = { workspace = true, optional = true }
 phurax-security = { workspace = true, optional = true }
 phurax-sqlx = { workspace = true, optional = true }
+phurax-mssql = { workspace = true, optional = true }
+phurax-oracle = { workspace = true, optional = true }
+phurax-mongodb = { workspace = true, optional = true }
+phurax-cassandra = { workspace = true, optional = true }
 phurax-ai = { workspace = true, optional = true }
 phurax-redis = { workspace = true, optional = true }
 phurax-client = { workspace = true, optional = true }
@@ -206,3 +223,23 @@ required-features = ["security", "testing"]
 [[test]]
 name = "skill_recipes_compile"
 required-features = ["postgres", "nats", "grpc", "security"]
+
+[[test]]
+name = "db"
+required-features = ["testing"]
+
+[[test]]
+name = "db_mongodb"
+required-features = ["mongodb", "devservices", "testing"]
+
+[[test]]
+name = "db_mssql"
+required-features = ["mssql", "testing"]
+
+[[test]]
+name = "db_oracle"
+required-features = ["oracle", "testing"]
+
+[[test]]
+name = "db_cassandra"
+required-features = ["cassandra", "devservices", "testing"]
