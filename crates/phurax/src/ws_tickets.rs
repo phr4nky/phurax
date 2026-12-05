@@ -26,13 +26,16 @@ impl Extension for WsTicketsExtension {
         let config = container.config();
         let ttl: u64 = config.get_or("http.websockets.ticket_ttl_secs", 30u64)?;
         let max: i64 = config.get_or("http.websockets.max_tickets", 10_000i64)?;
+        let per_subject: u64 = config.get_or("http.websockets.max_tickets_per_subject", 20u64)?;
         let store: String = config.get_or("http.websockets.ticket_store", "memory".to_string())?;
         let store: Arc<dyn TicketStore> = match store.as_str() {
             "redis" => redis_store(container)?,
             // Other values are refused by the HTTP hardening with a clear message.
             _ => Arc::new(MemoryTicketStore::new(max.max(1) as usize)),
         };
-        container.insert(WsTickets::new(store, Duration::from_secs(ttl.max(1))));
+        container.insert(
+            WsTickets::new(store, Duration::from_secs(ttl.max(1))).max_per_subject(per_subject),
+        );
         Ok(())
     }
 
@@ -76,11 +79,25 @@ mod redis_store {
     /// a copy of the Redis data contains no usable tickets.
     pub(super) struct RedisTicketStore(pub(super) ConnectionManager);
 
-    fn key(ticket: &str) -> String {
-        let hash = Sha256::digest(ticket.as_bytes());
-        let hex: String = hash.iter().map(|b| format!("{b:02x}")).collect();
-        format!("phurax:ws-ticket:{hex}")
+    fn hex(value: &str) -> String {
+        Sha256::digest(value.as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
     }
+
+    fn key(ticket: &str) -> String {
+        format!("phurax:ws-ticket:{}", hex(ticket))
+    }
+
+    /// The unused-ticket count of a subject (hashed: no ids in Redis).
+    pub(super) fn held_key(subject: &str) -> String {
+        format!("phurax:ws-ticket-held:{}", hex(subject))
+    }
+
+    /// Decrements only an existing count: a DECR on an expired key would
+    /// create one without expiry.
+    const RELEASE: &str = "if redis.call('EXISTS', KEYS[1]) == 1 and tonumber(redis.call('GET', KEYS[1])) > 0 then return redis.call('DECR', KEYS[1]) end return 0";
 
     fn unavailable(e: redis::RedisError) -> Error {
         tracing::warn!(error = %e, "WebSocket ticket store unavailable");
@@ -118,6 +135,34 @@ mod redis_store {
                     .query_async::<Option<Vec<u8>>>(&mut c)
                     .await
                     .map_err(unavailable)
+            })
+        }
+
+        fn hold<'a>(&'a self, subject: &'a str, ttl: Duration) -> BoxFuture<'a, Result<u64>> {
+            Box::pin(async move {
+                let mut c = self.0.clone();
+                let k = held_key(subject);
+                let (n,): (u64,) = redis::pipe()
+                    .atomic()
+                    .incr(&k, 1u64)
+                    .pexpire(&k, ttl.as_millis() as i64)
+                    .ignore()
+                    .query_async(&mut c)
+                    .await
+                    .map_err(unavailable)?;
+                Ok(n)
+            })
+        }
+
+        fn release<'a>(&'a self, subject: &'a str) -> BoxFuture<'a, Result<()>> {
+            Box::pin(async move {
+                let mut c = self.0.clone();
+                redis::Script::new(RELEASE)
+                    .key(held_key(subject))
+                    .invoke_async::<i64>(&mut c)
+                    .await
+                    .map_err(unavailable)?;
+                Ok(())
             })
         }
     }

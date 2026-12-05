@@ -37,6 +37,7 @@
 //! max_connections = 10000
 //! ticket_ttl_secs = 30        # how long an unused ticket stays valid (1..=300)
 //! max_tickets = 10000         # unused tickets held at once (memory store)
+//! max_tickets_per_subject = 20  # unused tickets one principal may hold (429 beyond)
 //! ticket_store = "memory"     # or "redis" (feature `redis`) for several instances
 //! ```
 
@@ -69,6 +70,7 @@ pub(crate) struct WsConfig {
     pub(crate) max_connections: usize,
     pub(crate) ticket_ttl_secs: u64,
     pub(crate) max_tickets: usize,
+    pub(crate) max_tickets_per_subject: u64,
     pub(crate) ticket_store: String,
 }
 
@@ -80,6 +82,7 @@ impl Default for WsConfig {
             max_connections: 10_000,
             ticket_ttl_secs: 30,
             max_tickets: 10_000,
+            max_tickets_per_subject: 20,
             ticket_store: "memory".into(),
         }
     }
@@ -217,9 +220,13 @@ impl<S: Send + Sync> FromRequestParts<S> for WsUpgrade {
 
 impl WsConfig {
     pub(crate) fn validate(&self) -> Result<()> {
-        if self.max_message_bytes == 0 || self.max_connections == 0 || self.max_tickets == 0 {
+        if self.max_message_bytes == 0
+            || self.max_connections == 0
+            || self.max_tickets == 0
+            || self.max_tickets_per_subject == 0
+        {
             return Err(Error::config(
-                "http.websockets: max_message_bytes, max_connections and max_tickets must be at least 1",
+                "http.websockets: max_message_bytes, max_connections, max_tickets and max_tickets_per_subject must be at least 1",
             ));
         }
         if !(1..=300).contains(&self.ticket_ttl_secs) {
@@ -254,6 +261,19 @@ pub trait TicketStore: Send + Sync + 'static {
     ) -> BoxFuture<'a, Result<()>>;
     /// Removes and returns the value, `None` if unknown or expired.
     fn take<'a>(&'a self, ticket: &'a str) -> BoxFuture<'a, Result<Option<Vec<u8>>>>;
+
+    /// Counts one more unused ticket for `subject` and returns how many it
+    /// now holds. The count expires `ttl` after the last ticket was issued
+    /// (by then every one of them has expired). The default counts nothing:
+    /// a store without it has no per-subject limit.
+    fn hold<'a>(&'a self, _subject: &'a str, _ttl: Duration) -> BoxFuture<'a, Result<u64>> {
+        Box::pin(async { Ok(0) })
+    }
+
+    /// One of `subject`'s tickets was redeemed or not issued after all.
+    fn release<'a>(&'a self, _subject: &'a str) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
 }
 
 /// Tickets in the memory of this instance: enough for a single instance or
@@ -261,6 +281,7 @@ pub trait TicketStore: Send + Sync + 'static {
 pub struct MemoryTicketStore {
     max: usize,
     tickets: Mutex<HashMap<String, (Instant, Vec<u8>)>>,
+    held: Mutex<HashMap<String, (Instant, u64)>>,
 }
 
 impl MemoryTicketStore {
@@ -269,6 +290,7 @@ impl MemoryTicketStore {
         Self {
             max,
             tickets: Mutex::new(HashMap::new()),
+            held: Mutex::new(HashMap::new()),
         }
     }
 }
@@ -301,6 +323,33 @@ impl TicketStore for MemoryTicketStore {
                 .remove(ticket)
                 .filter(|(expires, _)| *expires > Instant::now())
                 .map(|(_, v)| v))
+        })
+    }
+
+    fn hold<'a>(&'a self, subject: &'a str, ttl: Duration) -> BoxFuture<'a, Result<u64>> {
+        Box::pin(async move {
+            let now = Instant::now();
+            let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+            if held.len() >= self.max {
+                held.retain(|_, (expires, _)| *expires > now);
+            }
+            let entry = held.entry(subject.to_string()).or_insert((now, 0));
+            if entry.0 <= now {
+                entry.1 = 0;
+            }
+            entry.0 = now + ttl;
+            entry.1 += 1;
+            Ok(entry.1)
+        })
+    }
+
+    fn release<'a>(&'a self, subject: &'a str) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = held.get_mut(subject) {
+                entry.1 = entry.1.saturating_sub(1);
+            }
+            Ok(())
         })
     }
 }
@@ -378,16 +427,49 @@ impl From<Carried> for Principal {
 pub struct WsTickets {
     store: Arc<dyn TicketStore>,
     ttl: Duration,
+    max_per_subject: u64,
 }
 
 impl WsTickets {
-    /// Tickets in `store` that stay valid for `ttl`.
+    /// Tickets in `store` that stay valid for `ttl`, at most 20 unused ones
+    /// per principal.
     pub fn new(store: Arc<dyn TicketStore>, ttl: Duration) -> Self {
-        Self { store, ttl }
+        Self {
+            store,
+            ttl,
+            max_per_subject: 20,
+        }
     }
 
-    /// Issues a ticket for `principal`.
+    /// At most `max` unused tickets per principal (`http.websockets.
+    /// max_tickets_per_subject`): beyond, [`issue`](Self::issue) answers
+    /// `429`. One account cannot fill the store and lock others out.
+    pub fn max_per_subject(mut self, max: u64) -> Self {
+        self.max_per_subject = max.max(1);
+        self
+    }
+
+    /// Issues a ticket for `principal` (`429` when it holds too many unused
+    /// ones).
     pub async fn issue(&self, principal: &Principal) -> Result<WsTicket> {
+        let held = self.store.hold(&principal.subject, self.ttl).await?;
+        if held > self.max_per_subject {
+            self.store.release(&principal.subject).await?;
+            tracing::warn!(target: "phurax::audit", subject = %principal.subject, limit = self.max_per_subject, "WebSocket ticket refused: too many unused tickets");
+            return Err(Error::too_many_requests(
+                "too many unused WebSocket tickets: use or let them expire first",
+            ));
+        }
+        match self.issue_unchecked(principal).await {
+            Ok(t) => Ok(t),
+            Err(e) => {
+                self.store.release(&principal.subject).await?;
+                Err(e)
+            }
+        }
+    }
+
+    async fn issue_unchecked(&self, principal: &Principal) -> Result<WsTicket> {
         let ticket = format!(
             "{}{}",
             uuid::Uuid::new_v4().simple(),
@@ -411,6 +493,11 @@ impl WsTickets {
             return Ok(None);
         };
         let carried: Carried = serde_json::from_slice(&value).map_err(Error::internal)?;
+        // The count is a limit, not a ledger: a lost release only delays
+        // the next ticket until the count expires.
+        if let Err(e) = self.store.release(&carried.subject).await {
+            tracing::warn!(error = %e, "WebSocket ticket count not released");
+        }
         Ok(Some(carried.into()))
     }
 }
@@ -426,6 +513,7 @@ impl Component for WsTickets {
             Ok(Self {
                 store: t.store.clone(),
                 ttl: t.ttl,
+                max_per_subject: t.max_per_subject,
             })
         })
     }

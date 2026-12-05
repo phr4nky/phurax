@@ -430,8 +430,17 @@ only once, and Redis holds only SHA-256 hashes of the tickets.
 [http.websockets]
 ticket_ttl_secs = 30
 max_tickets = 10000      # unused tickets held at once (memory store)
+max_tickets_per_subject = 20  # unused tickets one principal may hold: 429 beyond
 ticket_store = "memory"  # or "redis"
 ```
+
+**Per-principal limit:**
+- A principal can hold at most `max_tickets_per_subject` unused tickets. Beyond that, `issue`
+  answers `429`, so one account cannot fill the store and lock out everyone else.
+- A redeemed ticket frees its place again, and the count expires one TTL after the last ticket.
+- With Redis the count is shared between instances, under a SHA-256 hash of the subject.
+- Custom `TicketStore`s count through `hold`/`release`. The default implementations count
+  nothing.
 
 ### Outgoing calls: REST client with SSRF protection
 

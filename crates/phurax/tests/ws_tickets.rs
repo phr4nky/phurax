@@ -154,6 +154,7 @@ async fn ticket_store_is_validated() {
         ("ticket_ttl_secs = 3600", "ticket_ttl_secs"),
         ("ticket_store = \"disk\"", "ticket_store"),
         ("max_tickets = 0", "max_tickets"),
+        ("max_tickets_per_subject = 0", "max_tickets_per_subject"),
     ] {
         let err = TestApp::try_start_with(
             Phurax::builder()
@@ -181,4 +182,72 @@ async fn redis_tickets_are_shared_between_instances() {
     assert!(greeting.starts_with("hello alice"), "{greeting}");
     assert_eq!(connect(&a, &format!("chat, {ticket}")).await, Err(401));
     assert_eq!(connect(&b, &format!("chat, {ticket}")).await, Err(401));
+}
+
+async fn limited_app(store: &str) -> TestApp {
+    TestApp::start_with(
+        Phurax::builder()
+            .config(
+                Config::from_toml_str(
+                    &format!(
+                        "[http.websockets]\nticket_ttl_secs = 30\nmax_tickets_per_subject = 3\nticket_store = \"{store}\"\n"
+                    ),
+                    Profile::Test,
+                )
+                .unwrap(),
+            )
+            .extension(TestIdentity),
+    )
+    .await
+}
+
+async fn issue_status(app: &TestApp, user: &str) -> (u16, String) {
+    let res = reqwest::Client::new()
+        .post(app.url("/live/ticket"))
+        .header(TEST_USER_HEADER, user)
+        .send()
+        .await
+        .unwrap();
+    let status = res.status().as_u16();
+    let body: serde_json::Value = res.json().await.unwrap();
+    (
+        status,
+        body["protocol"].as_str().unwrap_or_default().to_string(),
+    )
+}
+
+/// One principal cannot hoard tickets (and fill the store for everyone).
+async fn per_subject_limit(one: &TestApp, two: &TestApp) {
+    let user = format!("u{}; trader", uuid::Uuid::new_v4().simple());
+    let mut tickets = Vec::new();
+    for app in [one, two, one] {
+        let (status, ticket) = issue_status(app, &user).await;
+        assert_eq!(status, 200);
+        tickets.push(ticket);
+    }
+    assert_eq!(issue_status(two, &user).await.0, 429);
+    assert_eq!(issue_status(one, &user).await.0, 429);
+    // Others are not affected.
+    assert_eq!(issue_status(one, "bob; trader").await.0, 200);
+    // A redeemed ticket frees its place.
+    let (greeting, _) = connect(two, &format!("chat, {}", tickets[0]))
+        .await
+        .unwrap();
+    assert!(greeting.starts_with("hello u"), "{greeting}");
+    assert_eq!(issue_status(one, &user).await.0, 200);
+    assert_eq!(issue_status(two, &user).await.0, 429);
+}
+
+#[tokio::test]
+async fn unused_tickets_are_limited_per_subject() {
+    let app = limited_app("memory").await;
+    per_subject_limit(&app, &app).await;
+}
+
+/// With Redis the count is shared: the limit holds across instances.
+#[cfg(feature = "redis")]
+#[tokio::test]
+async fn redis_limits_unused_tickets_across_instances() {
+    let (a, b) = (limited_app("redis").await, limited_app("redis").await);
+    per_subject_limit(&a, &b).await;
 }
