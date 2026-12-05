@@ -2,7 +2,7 @@
 
 **Meet Phurax – the cloud-native, security-first enterprise framework for Rust that AI agents love to work with.**
 
-Phurax brings the developer experience of [Quarkus](https://quarkus.io) to Rust: declarative REST
+Phurax gives Rust an integrated developer experience: declarative REST
 endpoints, dependency injection, typed configuration, Dev Services, a hot-restarting dev mode and
 extensions you switch on with one command. It is built on the crates you already trust – Tokio,
 Axum, Tower, Serde, SQLx – and adds what Rust lacks: one integrated, opinionated stack.
@@ -88,29 +88,6 @@ async fn main() {
 
 That is the whole application: routing, JSON, DI, database access, authentication, role checks,
 audit trail, problem-details errors, health checks, metrics and an OpenAPI document.
-
-## Coming from Quarkus
-
-| Quarkus                         | Phurax                                              |
-|---------------------------------|-----------------------------------------------------|
-| CDI / ArC `@ApplicationScoped`  | `#[service]`, `#[inject]` (resolved at startup, checked at compile time) |
-| JAX-RS `@Path`, `@GET`          | `#[controller("/path")]`, `#[get("/{id}")]`         |
-| `@RolesAllowed`, `@Authenticated`, `@PermitAll` | the same names – but mandatory          |
-| MicroProfile Config, `%dev.` profiles | `phurax.toml` with `[dev]`/`[test]`/`[prod]`, `PHURAX_*` env vars |
-| `@ConfigMapping`                | `#[config("prefix")]` struct                        |
-| Hibernate Panache               | `#[derive(Entity)]` + `Repository<T>`               |
-| Dev Services                    | Dev Services (Postgres, Redis, Keycloak)            |
-| SmallRye Fault Tolerance        | `#[retry]`, `#[timeout]`, `#[circuit_breaker]`      |
-| Quarkus Cache `@CacheResult`    | `#[cached(ttl = "5m")]`                             |
-| `quarkus dev`                   | `cargo phurax dev`                                  |
-| `quarkus ext add`               | `cargo phurax add`                                  |
-| REST Client `@RegisterRestClient` | `#[rest_client("name")]` + `[rest_clients.<name>]` (SSRF-safe) |
-| OIDC Client / `quarkus-oidc-client-filter` | `[rest_clients.<name>.oauth2]` (client credentials, cached tokens) |
-| SmallRye Health / Metrics       | `/q/health/live`, `/q/health/ready`, `/q/metrics`   |
-| SmallRye OpenAPI                | `/q/openapi`, `/q/swagger-ui`                       |
-| Quarkus Scheduler `@Scheduled`  | `#[scheduled]` with `#[every("5m")]` / `#[cron("0 3 * * *")]` |
-| Quarkus Kubernetes extension    | `cargo phurax kube` (hardened manifests)            |
-| GraalVM native image            | not needed – it's Rust                              |
 
 ## Security model
 
@@ -547,7 +524,7 @@ ticket_store = "memory"  # or "redis"
 
 ### Outgoing calls: REST client with SSRF protection
 
-Feature `rest-client`. Named clients come from configuration, like Quarkus' REST Client:
+Feature `rest-client`. Named clients come from configuration:
 
 ```toml
 [rest_clients.payments]

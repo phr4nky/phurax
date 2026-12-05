@@ -1,6 +1,6 @@
 # Phurax
 
-> The cloud-native, security-first enterprise framework for Rust that AI agents love to work with. Quarkus-style developer experience (DI, declarative REST, typed config, Dev Services, dev mode) on Tokio/Axum/SQLx, deny-by-default security enforced at compile time.
+> The cloud-native, security-first enterprise framework for Rust that AI agents love to work with. Integrated developer experience (DI, declarative REST, typed config, Dev Services, dev mode) on Tokio/Axum/SQLx, deny-by-default security enforced at compile time.
 
 Key facts for code generation:
 
