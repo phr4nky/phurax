@@ -75,6 +75,9 @@ impl PhuraxBuilder {
         // outside the layers that need the principal.
         #[cfg(feature = "oidc")]
         extensions.push(Box::new(crate::session::SessionExtension));
+        // After `postgres` (its table) and with the other identity layers.
+        #[cfg(feature = "security")]
+        extensions.push(Box::new(crate::api_keys::ApiKeyExtension));
         // After `oidc` and `redis`: its layer runs inside authentication and
         // its store may use Redis.
         #[cfg(feature = "websockets")]

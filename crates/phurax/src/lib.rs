@@ -131,6 +131,10 @@ mod ws_tickets;
 /// per_principal`, `per_tenant`, `store`).
 pub mod rate_limit;
 
+/// API keys for machine clients (`[auth.api_keys]`, feature `security`).
+#[cfg(feature = "security")]
+pub mod api_keys;
+
 /// Cookie sessions for browser frontends (`[auth.session]`, feature `oidc`).
 #[cfg(feature = "oidc")]
 pub mod session;

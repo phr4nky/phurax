@@ -18,7 +18,7 @@ observability = ["dep:phurax-observability"]
 ## OpenTelemetry tracing: OTLP export, W3C trace context (implies `observability`).
 otel = ["observability", "phurax-observability/otel", "phurax-messaging?/otel", "phurax-client?/otel"]
 ## Role-based access control (#[authenticated], #[roles_allowed]). Enabled by `oidc`.
-security = []
+security = ["dep:sha2", "dep:uuid"]
 ## OpenID Connect / JWT bearer authentication.
 oidc = ["security", "dep:phurax-security"]
 ## PostgreSQL via SQLx, #[derive(Entity)] and Repository<T>.
@@ -68,6 +68,7 @@ serde_json.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 sha2 = { version = "0.11", optional = true }
+uuid = { workspace = true, optional = true }
 metrics.workspace = true
 
 [dev-dependencies]
@@ -133,6 +134,10 @@ required-features = ["security", "testing"]
 
 [[test]]
 name = "rate_limit"
+required-features = ["security", "testing"]
+
+[[test]]
+name = "api_keys"
 required-features = ["security", "testing"]
 
 [[test]]

@@ -57,6 +57,14 @@ All notable changes to this project are documented here. The format follows
 - REST client mTLS: `[rest_clients.<name>.tls]`, with a client certificate (also for the token
   endpoint) and an extra trusted CA. The `http_client_request_duration_seconds` label
   `error_type` gains `auth` for token failures.
+- API keys for machine clients (`[auth.api_keys]`, header `X-API-Key: phx_<id>_<secret>`):
+  - **Principal:** each key carries roles, permissions and a tenant, and the request runs under
+    the endpoints' access rules.
+  - **Storage:** only SHA-256 hashes are stored, and hashes are compared in constant time.
+  - **Errors:** refusals all look the same, and the audit log records the key id only.
+  - **Keys from the configuration:** created with the new `cargo phurax api-key <name>`.
+  - **Keys at runtime with `postgres`:** `ApiKeys::issue`, `revoke` and `list` (table
+    `phurax_api_keys`), with expiry, rotation through several keys per client and `last_used_at`.
 - Cookie sessions for browser frontends (`[auth.session]`, backend-for-frontend):
   - **Login:** OIDC authorization code flow with PKCE, bound to the browser by a `state` cookie,
     single use, `return_to` local paths only.

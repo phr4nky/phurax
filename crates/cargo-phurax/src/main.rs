@@ -71,6 +71,18 @@ enum Cmd {
     },
     /// Check dependencies for known vulnerabilities and license issues.
     Audit,
+    /// Create an API key for a machine client: prints the key (once) and the
+    /// configuration entry, which holds only its hash.
+    ApiKey {
+        /// Name of the client (letters, digits, `-`, `_`).
+        name: String,
+        /// Permissions of the key, e.g. `orders:read,orders:write`.
+        #[arg(long, value_delimiter = ',')]
+        permissions: Vec<String>,
+        /// Roles of the key.
+        #[arg(long, value_delimiter = ',')]
+        roles: Vec<String>,
+    },
     /// Write hardened Kubernetes manifests (Deployment, Service, NetworkPolicy, …).
     Kube {
         /// Container image (default `<name>:<version>`).
@@ -179,6 +191,46 @@ const EXTENSIONS: &[Extension] = &[
     },
 ];
 
+/// A new API key and its configuration entry.
+fn api_key(name: &str, permissions: &[String], roles: &[String]) -> anyhow::Result<String> {
+    use sha2::Digest;
+    let valid = |s: &str| {
+        !s.is_empty()
+            && s.len() <= 100
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_.:*".contains(&b))
+    };
+    if !valid(name) || name.contains([':', '*', '.']) {
+        anyhow::bail!("`{name}` is not a key name: use letters, digits, `-` and `_`");
+    }
+    if let Some(bad) = permissions.iter().chain(roles).find(|p| !valid(p)) {
+        anyhow::bail!("`{bad}` is not a permission or role name");
+    }
+    let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let mut id = [0u8; 8];
+    let mut secret = [0u8; 32];
+    getrandom::fill(&mut id).map_err(|e| anyhow::anyhow!("no randomness: {e}"))?;
+    getrandom::fill(&mut secret).map_err(|e| anyhow::anyhow!("no randomness: {e}"))?;
+    let (id, secret) = (hex(&id), hex(&secret));
+    let hash = hex(&sha2::Sha256::digest(secret.as_bytes()));
+    let list = |items: &[String]| {
+        items
+            .iter()
+            .map(|i| format!("\"{i}\""))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    Ok(format!(
+        "API key for `{name}` (hand it to the client now: it is not stored and not shown again):\n\n  \
+         phx_{id}_{secret}\n\nAdd to phurax.toml (it holds only a hash):\n\n\
+         [auth.api_keys]\nenabled = true\n\n\
+         [auth.api_keys.keys.{name}]\nid = \"{id}\"\nhash = \"sha256:{hash}\"\n\
+         permissions = [{}]\nroles = [{}]\n",
+        list(permissions),
+        list(roles)
+    ))
+}
+
 fn main() {
     let CargoCli::Phurax(cli) = CargoCli::parse();
     let result = match cli.command {
@@ -198,6 +250,11 @@ fn main() {
         Cmd::Routes { json } => routes(json),
         Cmd::Sbom { output } => sbom(&output),
         Cmd::Audit => audit(),
+        Cmd::ApiKey {
+            name,
+            permissions,
+            roles,
+        } => api_key(&name, &permissions, &roles).map(|out| print!("{out}")),
         Cmd::Kube {
             image,
             namespace,
@@ -807,6 +864,29 @@ fn audit() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn api_keys_print_the_key_once_and_a_hash() {
+        use sha2::Digest;
+        let out = api_key("billing", &["invoices:write".into()], &[]).unwrap();
+        let key = out
+            .split_whitespace()
+            .find(|w| w.starts_with("phx_"))
+            .unwrap();
+        let (id, secret) = key["phx_".len()..].split_once('_').unwrap();
+        assert_eq!((id.len(), secret.len()), (16, 64));
+        let hash: String = sha2::Sha256::digest(secret.as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert!(out.contains(&format!("id = \"{id}\"")), "{out}");
+        assert!(out.contains(&format!("hash = \"sha256:{hash}\"")), "{out}");
+        assert!(out.contains("permissions = [\"invoices:write\"]"));
+        assert_eq!(out.matches(secret).count(), 1, "the secret only in the key");
+        assert!(api_key("bad name", &[], &[]).is_err());
+        assert!(api_key("x", &["a\"b".into()], &[]).is_err());
+    }
+
     use super::*;
 
     #[test]
