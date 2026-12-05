@@ -41,6 +41,14 @@ All notable changes to this project are documented here. The format follows
   and observability flushes spans and metrics last instead of first.
 
 ### Added
+- Rate limits per principal and per tenant:
+  - Configured with `[http.rate_limit] per_principal` and `per_tenant`, and checked after
+    authentication.
+  - Over the limit, the answer is `429` with `Retry-After`; the refusal goes to the audit log and
+    `http_server_rate_limited_total`.
+  - `store = "redis"` shares the counters between instances, with hashed keys. While Redis is
+    down, each instance counts on its own.
+  - New `Extension::provides_identity`: authenticating extensions are wrapped outermost.
 - REST client authentication: `[rest_clients.<name>.oauth2]`.
   - Client credentials, with tokens cached until shortly before they expire.
   - A single token request for concurrent calls, and one retry with a new token after `401`.

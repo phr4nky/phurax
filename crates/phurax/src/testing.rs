@@ -106,6 +106,10 @@ impl Extension for TestIdentity {
         "test-identity"
     }
 
+    fn provides_identity(&self) -> bool {
+        true
+    }
+
     async fn configure(&self, config: &mut Config) -> Result<()> {
         if config.profile() != Profile::Test {
             return Err(Error::config(

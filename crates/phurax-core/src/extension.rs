@@ -39,6 +39,14 @@ pub trait Extension: Send + Sync + 'static {
         Ok(None)
     }
 
+    /// `true` for extensions that authenticate requests (put a
+    /// [`Principal`](crate::Principal) into them). Added with
+    /// `PhuraxBuilder::extension`, they are wrapped outside the others, so
+    /// layers such as per-principal rate limits see the identity.
+    fn provides_identity(&self) -> bool {
+        false
+    }
+
     /// Wraps the complete router, e.g. with a middleware layer.
     fn wrap(&self, router: Router, _container: &Arc<Container>) -> Result<Router> {
         Ok(router)

@@ -68,6 +68,7 @@ serde_json.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 sha2 = { version = "0.11", optional = true }
+metrics.workspace = true
 
 [dev-dependencies]
 schemars.workspace = true
@@ -125,6 +126,10 @@ required-features = ["ai", "testing"]
 
 [[test]]
 name = "policies"
+required-features = ["security", "testing"]
+
+[[test]]
+name = "rate_limit"
 required-features = ["security", "testing"]
 
 [[test]]
