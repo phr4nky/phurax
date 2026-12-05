@@ -90,6 +90,8 @@ pub struct Config {
     root: Table,
     profile: Profile,
     source: Option<PathBuf>,
+    /// Keys whose values came from a secret source.
+    secret_keys: std::collections::BTreeSet<String>,
 }
 
 impl Config {
@@ -137,6 +139,7 @@ impl Config {
             root: base,
             profile,
             source: None,
+            secret_keys: Default::default(),
         })
     }
 
@@ -146,7 +149,19 @@ impl Config {
             root: Table::new(),
             profile,
             source: None,
+            secret_keys: Default::default(),
         }
+    }
+
+    /// Marks `key` as secret: its value is never shown (Dev UI).
+    pub fn mark_secret(&mut self, key: &str) {
+        self.secret_keys.insert(key.to_string());
+    }
+
+    /// `true` if the value of `key` is secret: by its name
+    /// ([`is_secret_key`]) or because it came from a secret source.
+    pub fn is_secret(&self, key: &str) -> bool {
+        is_secret_key(key) || self.secret_keys.contains(key)
     }
 
     /// The active profile.

@@ -670,6 +670,7 @@ Enable with `cargo phurax add <name>` (or Cargo features of `phurax`):
 | `postgres`      | `Db`, `#[derive(Entity)]`, `Repository<T>`, migrations at startup          |
 | `redis`         | injectable `Redis` client                                                 |
 | `rest-client`   | `RestClient`, `#[rest_client("name")]` with SSRF protection                |
+| `vault`         | secrets from HashiCorp Vault (KV v2), reloaded while running               |
 | `ai`            | MCP tools, resources, prompts with access rules; injection guards          |
 | `oidc`          | bearer-token authentication, `#[authenticated]`, `#[roles_allowed]`, `#[permissions_allowed]` |
 | `openapi`       | `/q/openapi`, `/q/swagger-ui`; schemas for types with `#[derive(JsonSchema)]` |
@@ -930,6 +931,56 @@ with the name of the variable to set.
 | `auth.api_keys.enabled`               | `false`                   |
 | `otel.endpoint` (feature `otel`) | unset: no export (`OTEL_EXPORTER_OTLP_ENDPOINT` works too) |
 | `otel.sample_ratio`    | `1.0` (parent-based)                    |
+| `secrets.refresh_secs` | `30` (`0`: read once at startup)        |
+
+### Secrets from files and Vault
+
+Secrets do not have to be environment variables. Mounted files (Kubernetes secret volumes, Docker
+secrets) and HashiCorp Vault are read at startup and again while the application runs:
+
+```toml
+[secrets]
+dir = "/run/secrets/orders"       # every file is one key: `db__password` → `db.password`
+refresh_secs = 30
+
+[secrets.files]                   # or single files
+"db.password" = "/run/secrets/db/password"
+
+[secrets.vault]                   # feature `vault`: one KV v2 secret, its fields are keys
+address = "https://vault.internal:8200"
+mount = "secret"
+path = "orders"
+auth = "kubernetes"               # or "token": VAULT_TOKEN, never in phurax.toml
+role = "orders"
+```
+
+- **Startup:** the values become configuration (`db.password`, `auth.session.client_secret`, …)
+  and win over `phurax.toml` and the environment; every extension sees them. A source that cannot
+  be read stops the startup with the file or the HTTP status.
+- **Rotation without a restart:** the sources are read again every `refresh_secs`. The database
+  pool uses a rotated `db.password` (or `db.url`) for its new connections. Your own code reads the
+  current value where it needs it:
+
+  ```rust
+  #[service]
+  pub struct Payments {
+      #[inject]
+      secrets: phurax::Secrets,
+  }
+
+  let key = self.secrets.get("app.payment_key");   // Option<Secret>, the current value
+  ```
+
+  `secrets.subscribe()` wakes up on every change. Other startup settings (`#[config]` structs,
+  OIDC and session client secrets) keep the value from startup until the next restart.
+- **Never shown:** `Secret` prints `***` in `Debug` and `Display`; a change is logged to
+  `phurax::audit` with the key name only; in the Dev UI every key from a secret source is masked.
+  If a source fails while running, the last good values stay in use and one warning is logged.
+- **Vault:** `https` is required outside dev/test (`ca_cert` for a private CA), redirects are not
+  followed, and Vault's error texts are not passed on. With `auth = "kubernetes"` the pod's service
+  account token logs in, and again before the Vault token expires or after it was revoked. Only
+  string fields are accepted. `namespace`, `auth_mount` and `jwt_path` are optional.
+- `log.*`, `metrics.*` and `otel.*` are read before the secrets and cannot come from them.
 
 ## Dev Services
 
@@ -1087,7 +1138,7 @@ cargo phurax kube --image ghcr.io/acme/orders:1.4.0 --namespace shop \
   --host orders.example.com --ingress-class nginx --cert-manager-issuer letsencrypt \
   --ingress-namespace ingress-nginx \
   --replicas 2 --max-replicas 10 --cpu-target 70 \
-  --secret-env PHURAX_DB__URL=orders-db/url
+  --secret-env PHURAX_DB__URL=orders-db/url --secret-files orders-secrets
 ```
 
 - `--host` adds an Ingress that serves the host over TLS only, using the Secret `--tls-secret`
@@ -1099,6 +1150,10 @@ cargo phurax kube --image ghcr.io/acme/orders:1.4.0 --namespace shop \
 - `--secret-env NAME=secret/key` (repeatable) maps one key of a Secret to one variable. The
   manifest only holds references, never values; a value passed by mistake is refused without
   being echoed.
+- `--secret-files SECRET` mounts a Secret read-only at `/run/secrets/phurax` and sets
+  `PHURAX_SECRETS__DIR` to it: every key is one file (`db__password`), and a value changed in
+  the Secret reaches the running pods without a rollout (see
+  [Secrets from files and Vault](#secrets-from-files-and-vault)).
 
 ## Repository layout
 
@@ -1135,15 +1190,11 @@ OpenTelemetry tracing and metrics with semantic-convention names, `#[cached]` in
 Redis, WebSockets (with single-use browser tickets, limited per principal) and server-sent events
 under the endpoint access rules, transactional outbox with backlog metrics and an optional
 readiness limit, Kubernetes manifests with Ingress, autoscaler and secret references
-(`cargo phurax kube`).
+(`cargo phurax kube`), API keys for machine clients, rate limits per endpoint, OpenTelemetry log
+export, secrets from mounted files and HashiCorp Vault, reloaded without a restart.
 
 Next:
 
-- API keys for machine clients: hashed at rest, scoped to permissions, rotatable without downtime
-- Rate limits per endpoint (`#[rate_limit(per_minute = 10)]`) on top of the global ones
-- OpenTelemetry log export, so audit events and application logs reach the same collector as
-  traces and metrics
-- Secrets from mounted files and HashiCorp Vault, reloaded without a restart
 - gRPC services under the same access rules, validation and observability as REST endpoints
 
 ## License

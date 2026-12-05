@@ -45,6 +45,16 @@ All notable changes to this project are documented here. The format follows
     `flush` could then wait forever on a finished runtime.
 
 ### Added
+- Secrets from mounted files and HashiCorp Vault (`[secrets]`, feature `vault`):
+  - `[secrets] dir` (every file is one key, `db__password` → `db.password`), `[secrets.files]`
+    and `[secrets.vault]` (KV v2, `auth = "token"` or `"kubernetes"`) are merged into the
+    configuration at startup and read again every `refresh_secs` (default 30).
+  - `phurax::Secrets` (`get`, `subscribe`) gives the current values; the Postgres pool uses a
+    rotated `db.password` or `db.url` for new connections without a restart.
+  - Values are never logged or shown: `Secret` prints `***`, changes are audited by key name, the
+    Dev UI masks every key from a secret source. A failing source keeps the last good values.
+  - Vault: `https` outside dev/test, no redirects, bounded responses, error texts not passed on.
+  - `cargo phurax kube --secret-files SECRET` mounts a Secret as such a directory.
 - OpenTelemetry log export (`[otel] logs`, `logs_level`):
   - Log events and audit events go to the OTLP collector as log records (`/v1/logs`), with the
     trace and span id of their request.
