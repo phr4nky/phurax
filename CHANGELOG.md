@@ -48,7 +48,7 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 - gRPC services (feature `grpc`, `cargo phurax add grpc`):
-  - `#[grpc("package.Service")]` on an impl block makes its `#[rpc]` methods unary gRPC methods,
+  - `#[grpc("package.Service")]` on an impl block makes its `#[rpc]` methods gRPC methods,
     served over HTTP/2 on the application's port. `#[grpc_message]` makes a struct a protobuf
     message (`#[tag(N)]` on every field); no build script, no `protoc`.
   - An RPC without an access rule does not build. The rule runs before the request message is
@@ -60,7 +60,12 @@ All notable changes to this project are documented here. The format follows
     Security Dev UI list gRPC methods.
   - Spans (`grpc.request`) and the metrics `rpc_server_requests_total` and
     `rpc_server_duration_seconds`.
-  - Tests: `app.grpc("package.Service/Method").header(…).call(&request)`.
+  - Streaming in both directions: `Streaming<Message>` as the request, `ResponseStream<Message>`
+    as the response. The access rule runs before the first message is read; every message of a
+    request stream is limited to `http.max_body_bytes` and validated. Response streams apply
+    backpressure, stop when the caller goes away and end at the caller's `grpc-timeout`.
+  - Tests: `app.grpc("package.Service/Method").header(…).call(&request)`, and
+    `.stream(&[requests])` for streaming methods.
 - Secrets from mounted files and HashiCorp Vault (`[secrets]`, feature `vault`):
   - `[secrets] dir` (every file is one key, `db__password` → `db.password`), `[secrets.files]`
     and `[secrets.vault]` (KV v2, `auth = "token"` or `"kubernetes"`) are merged into the

@@ -66,6 +66,7 @@ async-nats = { version = "0.53", default-features = false, features = ["ring", "
 rdkafka = { version = "0.40", default-features = false, features = ["tokio", "libz", "cmake-build", "ssl-vendored"] }
 prost = "0.14"
 http-body-util = "0.1"
+http-body = "1"
 hyper = "1"
 hyper-util = "0.1"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }

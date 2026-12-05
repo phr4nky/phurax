@@ -1,9 +1,10 @@
-//! `#[grpc("package.Service")]`: methods marked `#[rpc]` become unary gRPC
-//! methods, and `#[grpc_message]`: a struct becomes a protobuf message.
+//! `#[grpc("package.Service")]`: methods marked `#[rpc]` become gRPC methods
+//! (unary, or streaming with `Streaming<…>` / `ResponseStream<…>`), and `#[grpc_message]`: a struct becomes a protobuf message.
 //!
 //! Rules (all checked at compile time):
 //! - every RPC declares its access rule (deny by default),
-//! - an RPC takes `&self` and one request message and returns `Result<Message>`,
+//! - an RPC takes `&self` and one request message (or `Streaming<Message>`) and
+//!   returns `Result<Message>` (or `Result<ResponseStream<Message>>`),
 //! - every field of a message has its field number: `#[tag(1)]`.
 
 use std::collections::BTreeSet;
@@ -161,7 +162,8 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
             ));
         }
         let shape = "an RPC method is `async fn name(&self, request: Message) -> Result<Message>` \
-                     (further parameters such as `Principal` or `Tenant` may follow the request)";
+                     (further parameters such as `Principal` or `Tenant` may follow the request; \
+                     `Streaming<Message>` and `Result<ResponseStream<Message>>` make it a streaming method)";
         let mut inputs = method.sig.inputs.iter();
         match inputs.next() {
             Some(FnArg::Receiver(rcv))
@@ -187,6 +189,38 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
         };
         let Some(response_ty) = response_ty else {
             return Err(syn::Error::new(method.sig.output.span(), shape));
+        };
+        // `Streaming<Message>` and `ResponseStream<Message>` make the call a
+        // streaming one.
+        let unwrap = |ty: &Type, wrapper: &str| {
+            (last_ident(ty).as_deref() == Some(wrapper))
+                .then(|| first_generic(ty).cloned())
+                .flatten()
+        };
+        let request_stream = unwrap(&request_ty, "Streaming");
+        let response_stream = unwrap(&response_ty, "ResponseStream");
+        let (client_streaming, server_streaming) =
+            (request_stream.is_some(), response_stream.is_some());
+        let request_msg = request_stream.unwrap_or_else(|| request_ty.clone());
+        let response_msg = response_stream.unwrap_or_else(|| response_ty.clone());
+        let validate = if client_streaming {
+            // Each message of the stream, before the method sees it.
+            quote! {
+                let __message = __message.__validated(|__m: &#request_msg| {
+                    #[allow(unused_imports)]
+                    use ::phurax::core::validate::{ViaNothing as _, ViaValidate as _};
+                    (&&::phurax::core::validate::Probe(__m)).__phurax_validate()
+                });
+            }
+        } else {
+            quote! {
+                {
+                    #[allow(unused_imports)]
+                    use ::phurax::core::validate::{ViaNothing as _, ViaValidate as _};
+                    (&&::phurax::core::validate::Probe(&__message)).__phurax_validate()
+                }
+                .map_err(::phurax::grpc::Status::from)?;
+            }
         };
         let extras: Vec<(syn::Ident, Type)> = typed
             .iter()
@@ -253,17 +287,12 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
                         let __this = ::std::sync::Arc::clone(&__this);
                         async move {
                             #security_gate
-                            ::phurax::grpc::__unary(
+                            ::phurax::grpc::__call(
                                 &__RPC,
                                 __req,
                                 #[allow(unused_mut, unused_variables)]
                                 move |mut __parts: #p::axum::http::request::Parts, __message: #request_ty| async move {
-                                    {
-                                        #[allow(unused_imports)]
-                                        use ::phurax::core::validate::{ViaNothing as _, ViaValidate as _};
-                                        (&&::phurax::core::validate::Probe(&__message)).__phurax_validate()
-                                    }
-                                    .map_err(::phurax::grpc::Status::from)?;
+                                    #validate
                                     #(#extra_lets)*
                                     #[allow(clippy::useless_conversion)]
                                     let __reply: #response_ty = __this
@@ -309,8 +338,10 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
                 handler: #action,
                 doc: #doc_tokens,
                 access: #access_tokens,
-                request: <#request_ty as ::phurax::grpc::ProtoMessage>::proto_schema,
-                response: <#response_ty as ::phurax::grpc::ProtoMessage>::proto_schema,
+                request: <#request_msg as ::phurax::grpc::ProtoMessage>::proto_schema,
+                response: <#response_msg as ::phurax::grpc::ProtoMessage>::proto_schema,
+                client_streaming: #client_streaming,
+                server_streaming: #server_streaming,
             }
         });
     }

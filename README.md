@@ -587,7 +587,7 @@ It is served on the application's port over HTTP/2, next to the REST endpoints.
   `rpc.grpc.status_code`) inside the request span, and counts in `rpc_server_requests_total` and
   `rpc_server_duration_seconds`.
 
-Calls are unary; streaming is on the roadmap. In tests:
+In tests:
 
 ```rust
 let order: Order = app
@@ -595,6 +595,73 @@ let order: Order = app
     .header("x-phurax-test-user", "alice; admin")
     .call(&NewOrder { sku: "sku-1".into(), quantity: 2, note: None })
     .await?;
+```
+
+#### Streaming
+
+`Streaming<Message>` as the request and `ResponseStream<Message>` as the response make a method
+streaming, in one direction or both:
+
+```rust
+#[grpc("shop.v1.Orders")]
+impl OrderService {
+    /// Server streaming: the orders after a cursor.
+    #[rpc]
+    #[permissions_allowed("orders:read")]
+    async fn watch(&self, request: Watch, principal: Principal) -> Result<ResponseStream<Order>> {
+        let orders = self.orders.clone();
+        Ok(ResponseStream::new(move |out| async move {
+            for order in orders.since(&request.cursor, &principal).await? {
+                out.send(order).await?;
+            }
+            Ok(())
+        }))
+    }
+
+    /// Client streaming: many orders, one answer.
+    #[rpc]
+    #[permissions_allowed("orders:write")]
+    async fn import(&self, mut request: Streaming<NewOrder>) -> Result<Imported> {
+        let mut count = 0;
+        while let Some(order) = request.message().await? {
+            self.place(order).await?;
+            count += 1;
+        }
+        Ok(Imported { count })
+    }
+}
+```
+
+A bidirectional method takes `Streaming<…>` and returns `ResponseStream<…>`; move the request
+stream into the closure of `ResponseStream::new`.
+
+- **The access rule comes first:** it runs before the first message of a request stream is read.
+- **Every message is guarded:** each message of a request stream is limited to
+  `http.max_body_bytes` (refused at its header, before it is buffered) and checked against its
+  `#[derive(Validate)]` rules. The first bad message ends the call with its status.
+- **No background work:** the closure of `ResponseStream::new` runs while the caller reads.
+  `out.send` waits for a slow caller, so the server does not buffer, and the closure is dropped
+  when the caller goes away or its `grpc-timeout` passes.
+- **Errors in a stream** end it with their status, with the same rules as unary calls: internal
+  errors show an error id only.
+- **Limits in time:** the request timeout (`http.request_timeout_secs`) covers a call until its
+  response starts, so a client stream must finish within it. A response stream runs until the
+  method ends it, the caller goes away or the caller's `grpc-timeout` passes.
+- **Audit and metrics:** `#[audited]` records who started a stream and whether it was allowed.
+  The span and the metrics of a response stream carry the status it ended with (`CANCELLED` when
+  the caller went away).
+- `ResponseStream::from_messages` answers with messages that are already there,
+  `ResponseStream::from_stream` with any `Stream` of `Result<Message>`.
+
+In tests, `.stream` sends request messages and returns the answers with the final status:
+
+```rust
+let (orders, status) = app
+    .grpc("shop.v1.Orders/Watch")
+    .header("x-phurax-test-user", "alice; user")
+    .stream::<_, Order>(&[Watch { cursor: "".into() }])
+    .await;
+assert_eq!(status.code, Code::Ok);
 ```
 
 ### Outgoing calls: REST client with SSRF protection
@@ -729,7 +796,7 @@ Enable with `cargo phurax add <name>` (or Cargo features of `phurax`):
 | `nats`          | messaging on NATS: `#[consumer]`, `#[incoming("topic")]`, `Messaging`      |
 | `kafka`         | messaging on Apache Kafka (consumer groups, at-least-once)                 |
 | `devservices`   | Docker containers for Postgres, Redis, Keycloak, NATS, Kafka in dev and test |
-| `grpc`          | gRPC services: `#[grpc("package.Service")]`, `#[rpc]`, `#[grpc_message]`   |
+| `grpc`          | gRPC services, unary and streaming: `#[grpc("package.Service")]`, `#[rpc]`, `#[grpc_message]` |
 | `websockets`    | `WsUpgrade` endpoints with origin check, limits and browser tickets       |
 | `testing`       | `TestApp`, `TestIdentity`                                                 |
 
@@ -1245,12 +1312,11 @@ under the endpoint access rules, transactional outbox with backlog metrics and a
 readiness limit, Kubernetes manifests with Ingress, autoscaler and secret references
 (`cargo phurax kube`), API keys for machine clients, rate limits per endpoint, OpenTelemetry log
 export, secrets from mounted files and HashiCorp Vault, reloaded without a restart, gRPC services
-(unary) under the access rules, validation and observability of REST endpoints.
+(unary and streaming) under the access rules, validation and observability of REST endpoints.
 
 Next:
 
-- gRPC: streaming methods, enums and maps in messages, server reflection and the standard health
-  service
+- gRPC: enums and maps in messages, server reflection and the standard health service
 
 ## License
 

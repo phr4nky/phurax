@@ -63,6 +63,43 @@ pub struct Order {
 #[grpc_message]
 pub struct Empty {}
 
+#[grpc_message]
+#[derive(Validate, Clone, PartialEq)]
+pub struct Item {
+    #[tag(1)]
+    #[validate(length(min = 1, max = 8))]
+    pub name: String,
+    #[tag(2)]
+    pub payload: Vec<u8>,
+}
+
+#[grpc_message]
+#[derive(Clone, PartialEq)]
+pub struct Count {
+    #[tag(1)]
+    pub n: u32,
+}
+
+fn item(name: &str) -> Item {
+    Item {
+        name: name.into(),
+        payload: Vec::new(),
+    }
+}
+
+/// Set when the producer of an endless stream is dropped.
+static ENDLESS_STOPPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Messages named `probe` that `Collect` has seen.
+static COLLECTED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+struct Stopped;
+
+impl Drop for Stopped {
+    fn drop(&mut self) {
+        ENDLESS_STOPPED.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 #[service]
 struct Orders;
 
@@ -119,6 +156,72 @@ impl Orders {
     #[rate_limit(per_minute = 2)]
     async fn limited(&self, _request: Empty) -> Result<Empty> {
         Ok(Empty {})
+    }
+
+    /// Counts up to `n`.
+    #[rpc]
+    #[authenticated]
+    async fn count(&self, request: Count, principal: Principal) -> Result<ResponseStream<Item>> {
+        if request.n == 0 {
+            return Err(Error::bad_request("n must be positive"));
+        }
+        Ok(ResponseStream::new(move |out| async move {
+            if request.n >= 1000 {
+                // Never ends on its own. 1001 reports when it is dropped.
+                let _stopped = (request.n == 1001).then(|| Stopped);
+                loop {
+                    out.send(item("tick")).await?;
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }
+            for i in 1..=request.n {
+                if i == 3 && request.n == 99 {
+                    return Err(Error::internal(std::io::Error::other(
+                        "connection to db-internal-7 failed: password s3cr3t",
+                    )));
+                }
+                out.send(item(&format!("{}-{i}", principal.subject)))
+                    .await?;
+            }
+            Ok(())
+        }))
+    }
+
+    #[rpc]
+    #[permit_all]
+    async fn fixed(&self, request: Count) -> Result<ResponseStream<Item>> {
+        if request.n == 0 {
+            return Ok(ResponseStream::from_messages([item("a"), item("b")]));
+        }
+        Ok(ResponseStream::from_stream(futures_util::stream::iter([
+            Ok(item("a")),
+            Err(Error::not_found("no more items")),
+            Ok(item("never sent")),
+        ])))
+    }
+
+    #[rpc]
+    #[roles_allowed("admin")]
+    async fn collect(&self, mut request: Streaming<Item>) -> Result<Count> {
+        let mut n = 0;
+        while let Some(item) = request.message().await? {
+            if item.name == "probe" {
+                COLLECTED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            n += 1;
+        }
+        Ok(Count { n })
+    }
+
+    #[rpc]
+    #[authenticated]
+    async fn echo(&self, mut request: Streaming<Item>) -> Result<ResponseStream<Item>> {
+        Ok(ResponseStream::new(move |out| async move {
+            while let Some(item) = request.message().await? {
+                out.send(item).await?;
+            }
+            Ok(())
+        }))
     }
 }
 
@@ -346,7 +449,7 @@ async fn services_are_listed_and_described() {
         ),
         "{routes:?}"
     );
-    assert_eq!(routes.len(), 5);
+    assert_eq!(routes.len(), 9);
 
     let files = phurax::grpc::proto_files();
     let proto = &files["shop.v1.proto"];
@@ -357,6 +460,9 @@ async fn services_are_listed_and_described() {
         "  // Returns one order.\n",
         "  rpc GetOrder (GetOrder) returns (Order);",
         "  rpc Me (Empty) returns (GetOrder);",
+        "  // Counts up to `n`.\n  // Access: authenticated\n  rpc Count (Count) returns (stream Item);",
+        "  rpc Collect (stream Item) returns (Count);",
+        "  rpc Echo (stream Item) returns (stream Item);",
         "// Looks up one order.\nmessage GetOrder {\n  // The order id.\n  string id = 1;\n}",
         "message Empty {\n}",
         "  uint32 quantity = 2;\n  optional string note = 3;\n  repeated string tags = 4;\n  optional Address address = 5;",
@@ -366,6 +472,258 @@ async fn services_are_listed_and_described() {
         assert!(proto.contains(needle), "missing `{needle}` in:\n{proto}");
     }
     assert_eq!(proto.matches("message Address {").count(), 1);
+}
+
+fn frame(message: &impl phurax::grpc::ProtoMessage) -> Vec<u8> {
+    let bytes = message.encode_to_vec();
+    let mut out = vec![0u8];
+    out.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+    out.extend_from_slice(&bytes);
+    out
+}
+
+#[phurax::test]
+async fn response_streams() {
+    let app = start("").await;
+    let count = async |n: u32| {
+        app.grpc("shop.v1.Orders/Count")
+            .header(TEST_USER_HEADER, "alice; user")
+            .stream::<_, Item>(&[Count { n }])
+            .await
+    };
+    let (items, status) = count(3).await;
+    assert_eq!(status.code, Code::Ok, "{status:?}");
+    assert_eq!(items, [item("alice-1"), item("alice-2"), item("alice-3")]);
+
+    // The access rule: no stream for anonymous callers.
+    let (items, status) = app
+        .grpc("shop.v1.Orders/Count")
+        .stream::<_, Item>(&[Count { n: 3 }])
+        .await;
+    assert_eq!((items.len(), status.code), (0, Code::Unauthenticated));
+
+    // An error before the stream starts.
+    let (items, status) = count(0).await;
+    assert_eq!((items.len(), status.code), (0, Code::InvalidArgument));
+
+    // An error inside the stream ends it; internals stay in the log.
+    let (items, status) = count(99).await;
+    assert_eq!(items, [item("alice-1"), item("alice-2")]);
+    assert_eq!(status.code, Code::Internal);
+    assert!(
+        status.message.starts_with("internal error (error id ")
+            && !status.message.contains("s3cr3t"),
+        "{status:?}"
+    );
+    let (items, status) = app
+        .grpc("shop.v1.Orders/Fixed")
+        .stream::<_, Item>(&[Count { n: 1 }])
+        .await;
+    assert_eq!(items, [item("a")]);
+    assert_eq!(status, Status::new(Code::NotFound, "no more items"));
+    let (items, status) = app
+        .grpc("shop.v1.Orders/Fixed")
+        .stream::<_, Item>(&[Count { n: 0 }])
+        .await;
+    assert_eq!((items.len(), status.code), (2, Code::Ok));
+
+    // The deadline of the caller ends a stream that would never end.
+    let started = std::time::Instant::now();
+    let (items, status) = app
+        .grpc("shop.v1.Orders/Count")
+        .header(TEST_USER_HEADER, "alice; user")
+        .header("grpc-timeout", "300m")
+        .stream::<_, Item>(&[Count { n: 1000 }])
+        .await;
+    assert_eq!(status.code, Code::DeadlineExceeded, "{status:?}");
+    assert!(!items.is_empty() && started.elapsed() < Duration::from_secs(3));
+
+    // A method with one request message takes exactly one.
+    let (_, status) = app
+        .grpc("shop.v1.Orders/Count")
+        .header(TEST_USER_HEADER, "alice; user")
+        .stream::<_, Item>(&[Count { n: 1 }, Count { n: 2 }])
+        .await;
+    assert_eq!(status.code, Code::InvalidArgument, "{status:?}");
+}
+
+#[phurax::test]
+async fn request_streams_are_guarded_message_by_message() {
+    use std::sync::atomic::Ordering;
+    let app = start("[http]\nmax_body_bytes = 2048\n").await;
+    let collect = || app.grpc("shop.v1.Orders/Collect");
+    let admin = || collect().header(TEST_USER_HEADER, "alice; admin");
+    let items = [item("a"), item("b"), item("c")];
+
+    // Nothing of a stream is read for callers who may not call the method.
+    let probes = [item("probe"), item("probe")];
+    let (_, status) = collect().stream::<_, Count>(&probes).await;
+    assert_eq!(status.code, Code::Unauthenticated);
+    let err = collect().send(vec![0xff; 64]).await.unwrap_err();
+    assert_eq!(err.code, Code::Unauthenticated);
+    let (_, status) = collect()
+        .header(TEST_USER_HEADER, "bob; user")
+        .stream::<_, Count>(&probes)
+        .await;
+    assert_eq!(status.code, Code::PermissionDenied);
+    assert_eq!(COLLECTED.load(Ordering::SeqCst), 0);
+    let (reply, _) = admin().stream::<_, Count>(&probes).await;
+    assert_eq!(reply, [Count { n: 2 }]);
+    assert_eq!(COLLECTED.load(Ordering::SeqCst), 2);
+
+    let (reply, status) = admin().stream::<_, Count>(&items).await;
+    assert_eq!((reply, status.code), (vec![Count { n: 3 }], Code::Ok));
+    let (reply, status) = admin().stream::<Item, Count>(&[]).await;
+    assert_eq!((reply, status.code), (vec![Count { n: 0 }], Code::Ok));
+
+    // Every message is validated; the value is not echoed.
+    let (reply, status) = admin()
+        .stream::<_, Count>(&[item("a"), item(&"ä".repeat(30))])
+        .await;
+    assert_eq!((reply.len(), status.code), (0, Code::InvalidArgument));
+    assert!(
+        status.message.contains("name") && !status.message.contains('ä'),
+        "{status:?}"
+    );
+
+    // A message that announces more than `http.max_body_bytes` is refused
+    // at its header, before it is buffered.
+    let mut body = frame(&item("a"));
+    body.extend_from_slice(&[0, 0x7f, 0xff, 0xff, 0xff, 1, 2, 3]);
+    let err = admin().send(body).await.unwrap_err();
+    assert_eq!(err.code, Code::ResourceExhausted, "{err:?}");
+    assert!(err.message.contains("2048"), "{err:?}");
+
+    // Broken streams: undecodable, cut off, compressed.
+    let mut body = frame(&item("a"));
+    body.extend_from_slice(&[0, 0, 0, 0, 14]);
+    body.extend_from_slice(b"\x0a\x7fs3cr3t-value");
+    let err = admin().send(body).await.unwrap_err();
+    assert_eq!(
+        err,
+        Status::new(
+            Code::InvalidArgument,
+            "a message of the request stream could not be decoded"
+        )
+    );
+    let mut body = frame(&item("a"));
+    body.extend_from_slice(&[0, 0, 0, 0, 10, 1, 2]);
+    let err = admin().send(body).await.unwrap_err();
+    assert_eq!(err.code, Code::InvalidArgument, "{err:?}");
+    let mut body = frame(&item("a"));
+    body[0] = 1;
+    let err = admin().send(body).await.unwrap_err();
+    assert_eq!(err.code, Code::InvalidArgument, "{err:?}");
+    let err = admin()
+        .header("grpc-encoding", "gzip")
+        .send(frame(&item("a")))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, Code::Unimplemented, "{err:?}");
+}
+
+/// A stock gRPC client streams in both directions, message by message.
+#[phurax::test]
+async fn a_tonic_client_can_stream() {
+    use axum::http::uri::PathAndQuery;
+    use std::sync::atomic::Ordering;
+    let app = start("[http]\nmax_body_bytes = 2048\n").await;
+    let channel = tonic::transport::Endpoint::from_shared(app.url(""))
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let mut client = tonic::client::Grpc::new(channel);
+    fn as_user<T>(user: &str, request: T) -> tonic::Request<T> {
+        let mut request = tonic::Request::new(request);
+        request
+            .metadata_mut()
+            .insert(TEST_USER_HEADER, user.parse().unwrap());
+        request
+    }
+    let codec = tonic_prost::ProstCodec::<Item, Item>::default;
+
+    // Bidirectional: every message is answered before the next is sent.
+    let (tx, rx) = tokio::sync::mpsc::channel::<Item>(1);
+    let outgoing = futures_util::stream::unfold(rx, |mut rx| async {
+        rx.recv().await.map(|item| (item, rx))
+    });
+    client.ready().await.unwrap();
+    let mut replies = client
+        .streaming(
+            as_user("alice; user", outgoing),
+            PathAndQuery::from_static("/shop.v1.Orders/Echo"),
+            codec(),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+    for name in ["one", "two", "three"] {
+        tx.send(item(name)).await.unwrap();
+        assert_eq!(replies.message().await.unwrap(), Some(item(name)));
+    }
+    // An invalid message ends the call with its status.
+    tx.send(item("far too long a name")).await.unwrap();
+    let err = replies.message().await.unwrap_err();
+    assert_eq!(err.code(), tonic::Code::InvalidArgument, "{err:?}");
+    drop(tx);
+
+    // Client streaming, without a content length: the limit holds for
+    // every message.
+    client.ready().await.unwrap();
+    let count = client
+        .client_streaming::<_, Item, Count, _>(
+            as_user(
+                "alice; admin",
+                futures_util::stream::iter([item("a"), item("b")]),
+            ),
+            PathAndQuery::from_static("/shop.v1.Orders/Collect"),
+            tonic_prost::ProstCodec::default(),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(count, Count { n: 2 });
+    let large = Item {
+        name: "large".into(),
+        payload: vec![7; 4096],
+    };
+    client.ready().await.unwrap();
+    let err = client
+        .client_streaming::<_, Item, Count, _>(
+            as_user(
+                "alice; admin",
+                futures_util::stream::iter([item("a"), large]),
+            ),
+            PathAndQuery::from_static("/shop.v1.Orders/Collect"),
+            tonic_prost::ProstCodec::default(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::ResourceExhausted, "{err:?}");
+
+    // Server streaming; a caller that goes away stops the method.
+    client.ready().await.unwrap();
+    let mut ticks = client
+        .server_streaming::<Count, Item, _>(
+            as_user("alice; user", Count { n: 1001 }),
+            PathAndQuery::from_static("/shop.v1.Orders/Count"),
+            tonic_prost::ProstCodec::default(),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(ticks.message().await.unwrap(), Some(item("tick")));
+    assert!(!ENDLESS_STOPPED.load(Ordering::SeqCst));
+    drop(ticks);
+    let stopped = async {
+        while !ENDLESS_STOPPED.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), stopped)
+        .await
+        .expect("the method keeps running after the caller went away");
 }
 
 /// A stock gRPC client understands the service.

@@ -2461,6 +2461,8 @@ name = "phurax-web"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "futures-util",
+ "http-body",
  "http-body-util",
  "inventory",
  "metrics",
