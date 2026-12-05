@@ -26,6 +26,7 @@ thiserror.workspace = true
 regex.workspace = true
 toml.workspace = true
 tracing.workspace = true
+uuid.workspace = true
 tokio = { workspace = true, features = ["sync", "time", "rt"] }
 sqlx = { workspace = true, optional = true }
 redis = { workspace = true, optional = true }

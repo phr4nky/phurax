@@ -444,6 +444,7 @@ fn print_routes() {
                 "access": r.access,
                 "audited": r.audited,
                 "rate_limit": r.rate_limit.map(|l| l.to_string()),
+                "middleware": r.middleware,
                 "summary": r.summary,
                 "status": r.status,
             })
@@ -451,6 +452,10 @@ fn print_routes() {
         .collect();
     let all = serde_json::json!({
         "routes": routes,
+        "global_middleware": phurax_web::middleware::global_names()
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect::<Vec<_>>(),
         "tools": crate::introspect::tools(),
         "resources": crate::introspect::resources(),
         "prompts": crate::introspect::prompts(),

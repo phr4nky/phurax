@@ -11,6 +11,7 @@ mod cached;
 mod consumer;
 mod controller;
 mod entity;
+mod middleware;
 mod scheduled;
 mod service;
 mod tools;
@@ -136,7 +137,23 @@ marker_attribute!(
     /// Endpoint limit per principal (or client address):
     /// `#[rate_limit(per_minute = 10)]`, also `per_second` and `per_hour`.
     rate_limit,
+    /// Middleware for the endpoints of a controller (after `#[controller]`)
+    /// or one endpoint: `#[with(Timing, Audit)]`, run in that order.
+    with,
 );
+
+/// Makes `impl Middleware for Type` (a `#[service]`) middleware around
+/// endpoints: `async fn handle(&self, req: Request, next: Next) ->
+/// Result<Response>`. `#[middleware(global)]` applies it to every endpoint
+/// (`order = N`: lower runs first); otherwise endpoints name it with
+/// `#[with(Type)]`. It runs after the access rule and cannot change the
+/// caller's principal.
+#[proc_macro_attribute]
+pub fn middleware(attr: TokenStream, item: TokenStream) -> TokenStream {
+    middleware::expand(attr.into(), item.into())
+        .unwrap_or_else(|e| e.to_compile_error())
+        .into()
+}
 
 /// Validation rules for request data: `#[validate(length(min = 1, max = 100))]`,
 /// `range(min, max)`, `email`, `url`, `pattern = "regex"`, `not_blank`,

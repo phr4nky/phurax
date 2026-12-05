@@ -24,6 +24,10 @@ one only silences the message.
 | `#[retry] needs a function returning Result<T>` | Return `Result<T>`; only failures are retried. | — |
 | `not a duration` | `500ms`, `30s`, `5m`, `1h30m`, `1d`. | — |
 | `unknown validation rule` | Use one of the rules the message lists. | — |
+| `` `X` is not a middleware `` | Add `#[middleware] impl Middleware for X { async fn handle(&self, req: Request, next: Next) -> Result<Response> { … } }`; `X` must be a `#[service]`. | — |
+| `` `order` sorts global middleware `` | Add `global`, or drop `order` and list the middleware in the wanted order in `#[with(A, B)]`. | — |
+| `` `handle` must be `async fn handle(&self, req: Request, next: Next) -> Result<Response>` `` | Use exactly that signature; to answer without the endpoint return a response or an `Err` without calling `next.run`. | — |
+| A middleware sets a different `Principal` and the endpoint does not see it | On purpose: the endpoint gets the principal its access rule checked. Put derived data in a request extension of your own type instead. | — |
 | A method of `repo` does not exist on an entity with `#[tenant]` | Call it on `repo.tenant(&tenant)`. | Removing `#[tenant]`. |
 | `#[incoming(…, idempotent)] records handled messages in a database` | Enable the project's database feature (`cargo phurax add postgres`, or `mysql`, `sqlite`, `mssql`, `oracle`, `mongodb`). | Dropping `idempotent` when duplicates matter. |
 | `#[incoming(…, idempotent)] needs a database with transactions; Cassandra has none` | Keep Cassandra for the data and make the handler idempotent itself (an upsert keyed by the message id), or move the data that must change exactly once to a database with transactions. | Recording the id in a second statement after the handler: a crash in between handles the message twice. |

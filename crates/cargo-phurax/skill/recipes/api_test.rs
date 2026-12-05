@@ -161,3 +161,32 @@ async fn invalid_orders_are_refused_with_the_failing_fields() {
         .unwrap();
     assert_eq!(missing.status(), 404);
 }
+
+/// Middleware is tested through HTTP like the endpoints it wraps.
+#[phurax::test]
+async fn read_only_mode_refuses_changes() {
+    let app = TestApp::start_with(
+        Phurax::builder()
+            .config(Config::from_toml_str(CONFIG, Profile::Test).unwrap())
+            .set("shop.read_only", true)
+            .without("oidc")
+            .extension(TestIdentity),
+    )
+    .await;
+    let http = reqwest::Client::new();
+    let create = http
+        .post(app.url("/api/orders"))
+        .header(TEST_USER_HEADER, "carla; clerk")
+        .json(&json!({ "sku": "sku-1", "quantity": 2 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create.status(), 503);
+    let list = http
+        .get(app.url("/api/orders"))
+        .header(TEST_USER_HEADER, "carla; clerk")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(list.status(), 200);
+}

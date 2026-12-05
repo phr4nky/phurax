@@ -27,6 +27,8 @@ pub struct ShopConfig {
     pub currency: String,
     pub max_quantity: u32,
     pub note: Option<String>,
+    /// `true` refuses changes (see `ReadOnly` below); absent means `false`.
+    pub read_only: Option<bool>,
 }
 
 /// Input: validated before the handler runs (422 with the failing fields).
@@ -67,7 +69,29 @@ pub struct Orders {
     orders: Mutex<Vec<Order>>,
 }
 
+/// Middleware: code around endpoints, as a service with injection. It
+/// runs after the endpoint's access rule (refused requests never reach it)
+/// and cannot change who the caller is. `#[middleware(global)]` would apply
+/// it to every endpoint; here the controller names it with `#[with]`.
+#[service]
+pub struct ReadOnly {
+    #[inject]
+    config: ShopConfig,
+}
+
+#[middleware]
+impl Middleware for ReadOnly {
+    async fn handle(&self, req: Request, next: Next) -> Result<Response> {
+        if self.config.read_only == Some(true) && req.method() != "GET" {
+            // An error becomes the usual problem response.
+            return Err(Error::unavailable("orders are read-only right now"));
+        }
+        Ok(next.run(req).await)
+    }
+}
+
 #[controller("/api/orders")]
+#[with(ReadOnly)]
 impl Orders {
     /// Lists the orders.
     #[get("/")]

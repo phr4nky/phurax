@@ -330,6 +330,7 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
                 response: ::core::option::Option::None,
                 status: 200,
                 rate_limit: #rate_info,
+                middleware: ::std::vec::Vec::new(),
             }
         });
         rpc_infos.push(quote! {

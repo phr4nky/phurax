@@ -39,7 +39,7 @@ use axum::http::StatusCode;
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
-use phurax_core::{Config, Container, Extension, HealthStatus, Profile, Result};
+use phurax_core::{Config, Container, Extension, HealthStatus, Profile, RequestId, Result};
 use tower_http::trace::TraceLayer;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
@@ -56,18 +56,41 @@ fn request_span(req: &Request) -> tracing::Span {
         .map(|p| p.as_str())
         .unwrap_or("unmatched");
     let method = method_label(req.method());
+    let request_id = req
+        .extensions()
+        .get::<RequestId>()
+        .map(RequestId::as_str)
+        .unwrap_or_default();
     let span = tracing::info_span!(
         "http.request",
         otel.name = %format_args!("{method} {route}"),
         otel.kind = "server",
         http.request.method = %method,
         http.route = %route,
+        request.id = %request_id,
         http.response.status_code = tracing::field::Empty,
         otel.status_code = tracing::field::Empty,
     );
     #[cfg(feature = "otel")]
     otel::set_parent_from(&span, req.headers());
     span
+}
+
+/// Takes the caller's `X-Request-Id` if it is a plain token, or makes one;
+/// puts it into the request and the response.
+async fn request_id(mut req: Request, next: axum::middleware::Next) -> Response {
+    let id = req
+        .headers()
+        .get(RequestId::HEADER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(RequestId::from_header)
+        .unwrap_or_else(RequestId::random);
+    req.extensions_mut().insert(id.clone());
+    let mut response = next.run(req).await;
+    if let Ok(value) = axum::http::HeaderValue::from_str(id.as_str()) {
+        response.headers_mut().insert(RequestId::HEADER, value);
+    }
+    response
 }
 
 fn record_response(res: &Response, latency: std::time::Duration, span: &tracing::Span) {
@@ -234,11 +257,16 @@ impl Extension for ObservabilityExtension {
         if container.config().get_or("metrics.enabled", true)? && prometheus().is_some() {
             router = router.layer(axum::middleware::from_fn(track_metrics));
         }
-        Ok(router.layer(
-            TraceLayer::new_for_http()
-                .make_span_with(request_span as fn(&Request) -> tracing::Span)
-                .on_response(record_response as fn(&Response, std::time::Duration, &tracing::Span)),
-        ))
+        Ok(router
+            .layer(
+                TraceLayer::new_for_http()
+                    .make_span_with(request_span as fn(&Request) -> tracing::Span)
+                    .on_response(
+                        record_response as fn(&Response, std::time::Duration, &tracing::Span),
+                    ),
+            )
+            // Outside the trace layer, so the span has the id.
+            .layer(axum::middleware::from_fn(request_id)))
     }
 
     async fn on_stop(&self) {

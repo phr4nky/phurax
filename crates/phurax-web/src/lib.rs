@@ -4,6 +4,7 @@
 #[cfg(feature = "grpc")]
 pub mod grpc;
 pub mod hardening;
+pub mod middleware;
 #[cfg(feature = "ws")]
 pub mod ws;
 
@@ -125,6 +126,9 @@ pub struct RouteInfo {
     pub status: u16,
     /// `#[rate_limit(…)]` of the endpoint.
     pub rate_limit: Option<EndpointLimit>,
+    /// Middleware named with `#[with(…)]` (controller, then endpoint); global
+    /// middleware runs before it, see `middleware::global_names`.
+    pub middleware: Vec<&'static str>,
 }
 
 /// The limit of a `#[rate_limit(per_minute = 10)]` endpoint: at most `max`

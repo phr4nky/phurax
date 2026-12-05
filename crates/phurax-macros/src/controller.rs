@@ -211,6 +211,31 @@ struct Route {
     access: AccessRule,
     audited: bool,
     rate_limit: Option<(u64, u64)>,
+    /// `#[with(…)]` of the controller, then of the method.
+    with: Vec<syn::Path>,
+}
+
+/// `#[with(A, B)]` → `[A, B]`.
+fn parse_with(attrs: &[syn::Attribute]) -> syn::Result<Vec<syn::Path>> {
+    let mut out = Vec::new();
+    for a in attrs {
+        let list = a
+            .parse_args_with(Punctuated::<syn::Path, syn::Token![,]>::parse_terminated)
+            .map_err(|_| {
+                syn::Error::new(
+                    a.span(),
+                    "use #[with(MiddlewareType)] or #[with(A, B)]: types with #[middleware]",
+                )
+            })?;
+        if list.is_empty() {
+            return Err(syn::Error::new(
+                a.span(),
+                "#[with] names at least one middleware type",
+            ));
+        }
+        out.extend(list);
+    }
+    Ok(out)
 }
 
 /// `#[rate_limit(per_minute = 10)]` → `(max, period_secs)`.
@@ -271,6 +296,7 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
     let class_access = AccessRule::parse(&class_attrs)?.map(|(r, _)| r);
     let class_audited = !take_attrs(&mut imp.attrs, &["audited"]).is_empty();
     let class_rate_limit = parse_rate_limit(&take_attrs(&mut imp.attrs, &["rate_limit"]))?;
+    let class_with = parse_with(&take_attrs(&mut imp.attrs, &["with"]))?;
 
     let mut routes = Vec::new();
     for item in imp.items.iter_mut() {
@@ -279,15 +305,17 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
         let access_attrs = take_attrs(&mut method.attrs, &ACCESS);
         let audited_attrs = take_attrs(&mut method.attrs, &["audited"]);
         let rate_attrs = take_attrs(&mut method.attrs, &["rate_limit"]);
+        let with_attrs = take_attrs(&mut method.attrs, &["with"]);
         if verbs.is_empty() {
             if let Some(a) = access_attrs
                 .first()
                 .or(audited_attrs.first())
                 .or(rate_attrs.first())
+                .or(with_attrs.first())
             {
                 return Err(syn::Error::new(
                     a.span(),
-                    "access, audit and rate-limit attributes need an HTTP verb such as #[get(\"/\")] on the same method",
+                    "access, audit, rate-limit and #[with] attributes need an HTTP verb such as #[get(\"/\")] on the same method",
                 ));
             }
             continue;
@@ -340,15 +368,53 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
             access,
             audited: class_audited || !audited_attrs.is_empty(),
             rate_limit,
+            with: class_with
+                .iter()
+                .cloned()
+                .chain(parse_with(&with_attrs)?)
+                .collect(),
         });
     }
 
     let self_ty = &imp.self_ty;
     let type_name = last_ident(self_ty).unwrap_or_else(|| "Controller".into());
+    // Every named middleware is resolved once per controller.
+    let mut named: Vec<syn::Path> = Vec::new();
+    for r in &routes {
+        for w in &r.with {
+            if !named
+                .iter()
+                .any(|n| quote!(#n).to_string() == quote!(#w).to_string())
+            {
+                named.push(w.clone());
+            }
+        }
+    }
+    let index_of = |w: &syn::Path| {
+        named
+            .iter()
+            .position(|n| quote!(#n).to_string() == quote!(#w).to_string())
+            .unwrap_or(0)
+    };
+    // Spanned on the type in `#[with(…)]`, so a type that is no middleware
+    // is reported there.
+    let resolve_named: Vec<TokenStream> = named
+        .iter()
+        .map(|n| {
+            quote_spanned! {n.span()=>
+                {
+                    let __m: ::std::sync::Arc<dyn ::phurax::middleware::Middleware> =
+                        c.get::<#n>().await?;
+                    __m
+                }
+            }
+        })
+        .collect();
     let mut route_regs = Vec::new();
     let mut route_infos = Vec::new();
     for r in &routes {
-        let (reg, info) = expand_route(r, &type_name)?;
+        let indexes: Vec<usize> = r.with.iter().map(index_of).collect();
+        let (reg, info) = expand_route(r, &type_name, &indexes)?;
         route_regs.push(reg);
         route_infos.push(info);
     }
@@ -361,7 +427,12 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
 
         impl #self_ty {
             #[doc(hidden)]
-            pub fn #reg_fn(this: ::std::sync::Arc<Self>) -> #p::axum::Router {
+            #[allow(unused_variables)]
+            pub fn #reg_fn(
+                this: ::std::sync::Arc<Self>,
+                __global: &[::std::sync::Arc<dyn ::phurax::middleware::Middleware>],
+                __named: &[::std::sync::Arc<dyn ::phurax::middleware::Middleware>],
+            ) -> #p::axum::Router {
                 #[allow(unused_mut)]
                 let mut router = #p::axum::Router::new();
                 #(#route_regs)*
@@ -379,7 +450,10 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
                 name: #type_name,
                 build: |c| ::std::boxed::Box::pin(async move {
                     let this = c.get::<#self_ty>().await?;
-                    ::std::result::Result::Ok(<#self_ty>::#reg_fn(this))
+                    let __global = ::phurax::middleware::__global(c).await?;
+                    let __named: ::std::vec::Vec<::std::sync::Arc<dyn ::phurax::middleware::Middleware>> =
+                        ::std::vec![#(#resolve_named),*];
+                    ::std::result::Result::Ok(<#self_ty>::#reg_fn(this, &__global, &__named))
                 }),
                 routes: <#self_ty>::#info_fn,
             }
@@ -387,7 +461,11 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
     })
 }
 
-fn expand_route(r: &Route, type_name: &str) -> syn::Result<(TokenStream, TokenStream)> {
+fn expand_route(
+    r: &Route,
+    type_name: &str,
+    with: &[usize],
+) -> syn::Result<(TokenStream, TokenStream)> {
     let p = private();
     let m = &r.method;
     let name = &m.sig.ident;
@@ -619,7 +697,21 @@ fn expand_route(r: &Route, type_name: &str) -> syn::Result<(TokenStream, TokenSt
                         }
                     }
                 }
-            ).route_layer(#p::axum::middleware::from_fn(
+            )
+            // Middleware: inside the access guard, so it only sees requests
+            // the rule allowed, and before the extractors.
+            .route_layer({
+                let __chain: ::std::sync::Arc<[::std::sync::Arc<dyn ::phurax::middleware::Middleware>]> =
+                    __global.iter().cloned()
+                        #(.chain(::std::iter::once(::std::sync::Arc::clone(&__named[#with]))))*
+                        .collect();
+                #p::axum::middleware::from_fn(
+                    move |__req: #p::axum::extract::Request, __next: #p::axum::middleware::Next| {
+                        ::phurax::middleware::__run(::std::sync::Arc::clone(&__chain), __req, __next)
+                    }
+                )
+            })
+            .route_layer(#p::axum::middleware::from_fn(
                 |__req: #p::axum::extract::Request, __next: #p::axum::middleware::Next| {
                     ::phurax::web::__guard(__ACCESS, #audit_meta, __req, __next)
                 }
@@ -662,6 +754,11 @@ fn expand_route(r: &Route, type_name: &str) -> syn::Result<(TokenStream, TokenSt
         .map(schema_of)
         .unwrap_or_else(|| quote!(::core::option::Option::None));
     let audited = r.audited;
+    let with_names: Vec<String> = r
+        .with
+        .iter()
+        .map(|w| quote!(#w).to_string().replace(' ', ""))
+        .collect();
     let info = quote! {
         ::phurax::web::RouteInfo {
             method: #verb_upper,
@@ -678,6 +775,7 @@ fn expand_route(r: &Route, type_name: &str) -> syn::Result<(TokenStream, TokenSt
             response: #response,
             status: #status,
             rate_limit: #rate_info,
+            middleware: ::std::vec![#(#with_names),*],
         }
     };
     Ok((reg, info))
