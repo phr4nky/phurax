@@ -1,6 +1,8 @@
 //! HTTP layer: controller registry, response helpers, router assembly, server
 //! and the Security Dev UI.
 
+#[cfg(feature = "grpc")]
+pub mod grpc;
 pub mod hardening;
 #[cfg(feature = "ws")]
 pub mod ws;

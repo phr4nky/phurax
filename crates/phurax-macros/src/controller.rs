@@ -214,7 +214,7 @@ struct Route {
 }
 
 /// `#[rate_limit(per_minute = 10)]` → `(max, period_secs)`.
-fn parse_rate_limit(attrs: &[syn::Attribute]) -> syn::Result<Option<(u64, u64)>> {
+pub(crate) fn parse_rate_limit(attrs: &[syn::Attribute]) -> syn::Result<Option<(u64, u64)>> {
     if attrs.len() > 1 {
         return Err(syn::Error::new(
             attrs[1].span(),

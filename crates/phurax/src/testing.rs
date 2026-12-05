@@ -82,6 +82,142 @@ impl TestApp {
     }
 }
 
+#[cfg(feature = "grpc")]
+impl TestApp {
+    /// A unary gRPC call to this application:
+    ///
+    /// ```ignore
+    /// let order: Order = app
+    ///     .grpc("shop.v1.Orders/GetOrder")
+    ///     .header("x-phurax-test-user", "alice; admin")
+    ///     .call(&GetOrder { id: "o-1".into() })
+    ///     .await?;
+    /// ```
+    pub fn grpc(&self, method: &str) -> GrpcCall {
+        GrpcCall {
+            addr: self.addr,
+            path: format!("/{}", method.trim_start_matches('/')),
+            headers: Vec::new(),
+        }
+    }
+}
+
+/// A gRPC call in a test, from [`TestApp::grpc`].
+#[cfg(feature = "grpc")]
+pub struct GrpcCall {
+    addr: SocketAddr,
+    path: String,
+    headers: Vec<(String, String)>,
+}
+
+#[cfg(feature = "grpc")]
+impl GrpcCall {
+    /// Adds a request header (`authorization`, `grpc-timeout`, …).
+    pub fn header(mut self, name: &str, value: &str) -> Self {
+        self.headers.push((name.to_string(), value.to_string()));
+        self
+    }
+
+    /// Sends `request` and returns the response message, or the status the
+    /// server answered with.
+    pub async fn call<Req, Res>(
+        self,
+        request: &Req,
+    ) -> std::result::Result<Res, crate::grpc::Status>
+    where
+        Req: crate::grpc::ProtoMessage,
+        Res: crate::grpc::ProtoMessage,
+    {
+        let bytes = self.call_raw(&request.encode_to_vec()).await?;
+        Res::decode(bytes.as_slice()).map_err(|e| {
+            crate::grpc::Status::new(
+                crate::grpc::Code::Internal,
+                format!("the response message could not be decoded: {e}"),
+            )
+        })
+    }
+
+    /// Like [`call`](Self::call) with the encoded messages, e.g. to send a
+    /// broken one.
+    pub async fn call_raw(
+        self,
+        message: &[u8],
+    ) -> std::result::Result<Vec<u8>, crate::grpc::Status> {
+        let mut frame = vec![0u8];
+        frame.extend_from_slice(&(message.len() as u32).to_be_bytes());
+        frame.extend_from_slice(message);
+        self.send(frame).await
+    }
+
+    /// Sends a request body as it is (frame header included) over HTTP/2.
+    pub async fn send(self, body: Vec<u8>) -> std::result::Result<Vec<u8>, crate::grpc::Status> {
+        use crate::grpc::{Code, Status};
+        use http_body_util::BodyExt as _;
+        let transport = |e: &dyn std::fmt::Display| Status::new(Code::Unavailable, e.to_string());
+        let stream = tokio::net::TcpStream::connect(self.addr)
+            .await
+            .map_err(|e| transport(&e))?;
+        let (mut sender, connection) = hyper::client::conn::http2::handshake(
+            hyper_util::rt::TokioExecutor::new(),
+            hyper_util::rt::TokioIo::new(stream),
+        )
+        .await
+        .map_err(|e| transport(&e))?;
+        let connection = tokio::spawn(connection);
+        let mut request = axum::http::Request::post(format!("http://{}{}", self.addr, self.path))
+            .header("te", "trailers");
+        if !self
+            .headers
+            .iter()
+            .any(|(n, _)| n.eq_ignore_ascii_case("content-type"))
+        {
+            request = request.header("content-type", "application/grpc");
+        }
+        for (name, value) in &self.headers {
+            request = request.header(name, value);
+        }
+        let request = request
+            .body(http_body_util::Full::new(axum::body::Bytes::from(body)))
+            .map_err(|e| transport(&e))?;
+        let response = sender
+            .send_request(request)
+            .await
+            .map_err(|e| transport(&e))?;
+        let (parts, body) = response.into_parts();
+        let collected = body.collect().await.map_err(|e| transport(&e))?;
+        connection.abort();
+        let status = collected
+            .trailers()
+            .and_then(crate::grpc::__status_of)
+            .or_else(|| crate::grpc::__status_of(&parts.headers));
+        match status {
+            Some(status) if status.code == Code::Ok => {
+                let bytes = collected.to_bytes();
+                let complete = bytes.len() >= 5
+                    && bytes[0] == 0
+                    && u32::from_be_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]) as usize
+                        == bytes.len() - 5;
+                if !complete {
+                    return Err(Status::new(
+                        Code::Internal,
+                        "the response is not one message",
+                    ));
+                }
+                Ok(bytes[5..].to_vec())
+            }
+            Some(status) => Err(status),
+            // An answer of an HTTP layer in front of the method.
+            None => Err(Status::new(
+                match Code::from_http(parts.status) {
+                    Code::Ok => Code::Unknown,
+                    code => code,
+                },
+                format!("HTTP {}", parts.status.as_u16()),
+            )),
+        }
+    }
+}
+
 impl Drop for TestApp {
     fn drop(&mut self) {
         self.handle.abort();

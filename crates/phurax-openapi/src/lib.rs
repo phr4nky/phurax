@@ -197,6 +197,10 @@ pub fn build_document(config: &Config, routes: &[RouteInfo]) -> Result<Value> {
     let mut paths = Map::new();
     let mut any_secured = false;
     for r in routes {
+        // gRPC methods are described by their `.proto` files.
+        if r.method == "GRPC" {
+            continue;
+        }
         let mut op = Map::new();
         op.insert("operationId".into(), json!(r.handler.replace("::", "_")));
         op.insert("tags".into(), json!([r.tag]));

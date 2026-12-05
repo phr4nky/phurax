@@ -65,6 +65,12 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// Write the .proto files of the #[grpc] services, for clients in any language.
+    Proto {
+        /// Output directory.
+        #[arg(short, long, default_value = "proto")]
+        output: PathBuf,
+    },
     /// Write a CycloneDX SBOM of all dependencies to sbom.cdx.json.
     Sbom {
         /// Output file.
@@ -165,6 +171,12 @@ const EXTENSIONS: &[Extension] = &[
         about: "Secrets from HashiCorp Vault (KV v2) under [secrets.vault], reloaded while running",
     },
     Extension {
+        name: "grpc",
+        features: &["grpc"],
+        deps: &[],
+        about: "gRPC services: #[grpc(\"package.Service\")] with #[rpc] methods and #[grpc_message] structs, under the access rules of REST endpoints",
+    },
+    Extension {
         name: "websockets",
         features: &["websockets"],
         deps: &[],
@@ -259,6 +271,7 @@ fn main() {
         }
         Cmd::Dev { bin } => dev(bin.as_deref()),
         Cmd::Routes { json } => routes(json),
+        Cmd::Proto { output } => proto(&output),
         Cmd::Sbom { output } => sbom(&output),
         Cmd::Audit => audit(),
         Cmd::ApiKey {
@@ -640,6 +653,42 @@ fn dev(bin: Option<&str>) -> Result<()> {
     Ok(())
 }
 
+/// A file name the application may ask for: `shop.v1.proto`.
+fn proto_file_name(name: &str) -> bool {
+    name.ends_with(".proto")
+        && !name.starts_with('.')
+        && !name.contains("..")
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
+}
+
+fn proto(output: &Path) -> Result<()> {
+    let exe = build(None)?.context("build failed")?;
+    let out = Command::new(exe).env("PHURAX_PRINT_ROUTES", "1").output()?;
+    if !out.status.success() {
+        bail!("the application could not list its services");
+    }
+    let all: serde_json::Value = serde_json::from_slice(&out.stdout)?;
+    let files = all["proto"].as_object().cloned().unwrap_or_default();
+    if files.is_empty() {
+        bail!(
+            "the application has no gRPC services: add the extension (`cargo phurax add grpc`) and a \
+             #[grpc(\"package.Service\")] impl block with #[rpc] methods"
+        );
+    }
+    fs::create_dir_all(output)?;
+    for (name, content) in &files {
+        if !proto_file_name(name) {
+            bail!("refusing to write `{name}`: not a .proto file name");
+        }
+        let path = output.join(name);
+        fs::write(&path, content.as_str().unwrap_or_default())?;
+        println!("wrote {}", path.display());
+    }
+    Ok(())
+}
+
 fn routes(json: bool) -> Result<()> {
     let exe = build(None)?.context("build failed")?;
     let out = Command::new(exe).env("PHURAX_PRINT_ROUTES", "1").output()?;
@@ -881,6 +930,21 @@ fn audit() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn proto_file_names() {
+        assert!(proto_file_name("shop.v1.proto") && proto_file_name("services.proto"));
+        for bad in [
+            "../x.proto",
+            "a/b.proto",
+            ".proto",
+            "x.txt",
+            "a\\b.proto",
+            "/etc/x.proto",
+        ] {
+            assert!(!proto_file_name(bad), "{bad}");
+        }
+    }
 
     #[test]
     fn api_keys_print_the_key_once_and_a_hash() {

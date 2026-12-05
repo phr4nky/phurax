@@ -37,6 +37,8 @@ All notable changes to this project are documented here. The format follows
 - CI: third-party GitHub Actions are pinned to commit SHAs (Dependabot keeps them current).
 
 ### Fixed
+- The macro diagnostics test (`cargo test -p phurax --test ui`) expected output from before
+  `Secrets` became injectable.
 - Extensions stop in reverse start order: the scheduler and messaging stop before the database,
   and observability flushes spans and metrics last instead of first.
 - OpenTelemetry: `[otel]` is checked completely before any exporter is created.
@@ -45,6 +47,20 @@ All notable changes to this project are documented here. The format follows
     `flush` could then wait forever on a finished runtime.
 
 ### Added
+- gRPC services (feature `grpc`, `cargo phurax add grpc`):
+  - `#[grpc("package.Service")]` on an impl block makes its `#[rpc]` methods unary gRPC methods,
+    served over HTTP/2 on the application's port. `#[grpc_message]` makes a struct a protobuf
+    message (`#[tag(N)]` on every field); no build script, no `protoc`.
+  - An RPC without an access rule does not build. The rule runs before the request message is
+    read; `#[derive(Validate)]`, `#[audited]`, `#[rate_limit]`, the global limits and
+    `http.max_body_bytes` apply as for REST endpoints, and `grpc-timeout` is honoured.
+  - `Error` maps to gRPC status codes; internal errors answer `INTERNAL` with an error id only.
+    Non-gRPC content types (`415`), HTTP/1.1 (`505`) and compressed messages are refused.
+  - `cargo phurax proto` writes the `.proto` files of the services; `cargo phurax routes` and the
+    Security Dev UI list gRPC methods.
+  - Spans (`grpc.request`) and the metrics `rpc_server_requests_total` and
+    `rpc_server_duration_seconds`.
+  - Tests: `app.grpc("package.Service/Method").header(…).call(&request)`.
 - Secrets from mounted files and HashiCorp Vault (`[secrets]`, feature `vault`):
   - `[secrets] dir` (every file is one key, `db__password` → `db.password`), `[secrets.files]`
     and `[secrets.vault]` (KV v2, `auth = "token"` or `"kubernetes"`) are merged into the

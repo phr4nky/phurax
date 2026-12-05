@@ -35,4 +35,8 @@ fn ui() {
     t.compile_fail("tests/ui/consumer_wildcard_topic.rs");
     t.compile_fail("tests/ui/validate_unknown_rule.rs");
     t.compile_fail("tests/ui/validate_bad_pattern.rs");
+    t.compile_fail("tests/ui/grpc_missing_access_rule.rs");
+    t.compile_fail("tests/ui/grpc_message_without_tag.rs");
+    t.compile_fail("tests/ui/grpc_message_bad_field.rs");
+    t.compile_fail("tests/ui/grpc_without_feature.rs");
 }

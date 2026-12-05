@@ -20,6 +20,9 @@ mod validate;
 // Fault tolerance: #[retry], #[timeout], #[circuit_breaker].
 mod fault;
 
+// gRPC: #[grpc("package.Service")], #[rpc], #[grpc_message].
+mod grpc;
+
 /// Turns `async fn main()` into a Phurax application entry point with a
 /// multi-threaded Tokio runtime.
 #[proc_macro_attribute]
@@ -185,6 +188,40 @@ pub fn tool(_attr: TokenStream, item: TokenStream) -> TokenStream {
     let err = syn::Error::new(
         proc_macro2::Span::call_site(),
         "#[tool] can only be used on methods inside a #[tools] impl block",
+    )
+    .to_compile_error();
+    quote::quote!(#err #item2).into()
+}
+
+/// Exposes the `#[rpc]` methods of a `#[service]` as a gRPC service (feature
+/// `grpc`): `#[grpc("shop.v1.Orders")] impl OrderService { … }`. An RPC is
+/// `async fn name(&self, request: Message) -> Result<Message>` with an access
+/// rule; its name is the method name in PascalCase.
+#[proc_macro_attribute]
+pub fn grpc(attr: TokenStream, item: TokenStream) -> TokenStream {
+    grpc::expand(attr.into(), item.into())
+        .unwrap_or_else(|e| e.to_compile_error())
+        .into()
+}
+
+/// Makes a struct a protobuf message for `#[grpc]` services. Every field
+/// needs its field number: `#[tag(1)] pub id: String`. Field types: `String`,
+/// `bool`, `i32`, `i64`, `u32`, `u64`, `f32`, `f64`, `Vec<u8>`, another
+/// `#[grpc_message]`, or `Option<…>` / `Vec<…>` of these.
+#[proc_macro_attribute]
+pub fn grpc_message(attr: TokenStream, item: TokenStream) -> TokenStream {
+    grpc::expand_message(attr.into(), item.into())
+        .unwrap_or_else(|e| e.to_compile_error())
+        .into()
+}
+
+/// A gRPC method: `#[rpc]` or `#[rpc("MethodName")]`. Only inside `#[grpc]`.
+#[proc_macro_attribute]
+pub fn rpc(_attr: TokenStream, item: TokenStream) -> TokenStream {
+    let item2: proc_macro2::TokenStream = item.into();
+    let err = syn::Error::new(
+        proc_macro2::Span::call_site(),
+        "#[rpc] can only be used on methods inside a #[grpc] impl block",
     )
     .to_compile_error();
     quote::quote!(#err #item2).into()
