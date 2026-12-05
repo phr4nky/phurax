@@ -36,6 +36,9 @@ pub enum Error {
     /// 503 – a dependency is unavailable (timeout, open circuit breaker).
     #[error("{0}")]
     Unavailable(String),
+    /// 429 – the caller sent too many requests (a limit was reached).
+    #[error("{0}")]
+    TooManyRequests(String),
     /// 422 – fields of the request failed validation (`#[derive(Validate)]`).
     #[error("the request is invalid: {}", crate::validate::summary(.0))]
     Validation(Vec<crate::validate::FieldError>),
@@ -84,6 +87,11 @@ impl Error {
         Self::Internal(err.into())
     }
 
+    /// 429 Too Many Requests.
+    pub fn too_many_requests(msg: impl Into<String>) -> Self {
+        Self::TooManyRequests(msg.into())
+    }
+
     /// The HTTP status code this error maps to.
     pub fn status(&self) -> StatusCode {
         match self {
@@ -93,6 +101,7 @@ impl Error {
             Self::NotFound(_) => StatusCode::NOT_FOUND,
             Self::Conflict(_) => StatusCode::CONFLICT,
             Self::Unavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
+            Self::TooManyRequests(_) => StatusCode::TOO_MANY_REQUESTS,
             Self::Validation(_) => StatusCode::UNPROCESSABLE_ENTITY,
             Self::Config(_) | Self::Injection(_) | Self::Internal(_) => {
                 StatusCode::INTERNAL_SERVER_ERROR

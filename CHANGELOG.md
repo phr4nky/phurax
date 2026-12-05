@@ -52,6 +52,9 @@ All notable changes to this project are documented here. The format follows
 - WebSockets: browser authentication with short-lived, single-use tickets (`WsTickets::issue`),
   offered as a `phurax.ticket.<ticket>` subprotocol instead of a token in the URL; in memory or,
   for several instances, in Redis (`[http.websockets] ticket_store = "redis"`).
+- WebSocket tickets: at most `max_tickets_per_subject` (20) unused tickets per principal, shared
+  through Redis with a hashed subject. Beyond that, `WsTickets::issue` answers `429`. New:
+  `Error::too_many_requests` (429) and `TicketStore::hold`/`release`.
 - `cargo phurax kube`: hardened Kubernetes manifests (Deployment with probes and a restricted
   pod security context, Service, ServiceAccount without token, NetworkPolicy, PodDisruptionBudget).
 - `cargo phurax kube`: `--host` adds an Ingress with TLS only (`--tls-secret`, `--ingress-class`,
