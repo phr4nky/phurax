@@ -39,8 +39,17 @@ All notable changes to this project are documented here. The format follows
 ### Fixed
 - Extensions stop in reverse start order: the scheduler and messaging stop before the database,
   and observability flushes spans and metrics last instead of first.
+- OpenTelemetry: `[otel]` is checked completely before any exporter is created.
+  - A second start in the same process (several applications in one test binary) no longer
+    creates exporters that it never attaches. Such exporters replaced the running ones, and
+    `flush` could then wait forever on a finished runtime.
 
 ### Added
+- OpenTelemetry log export (`[otel] logs`, `logs_level`):
+  - Log events and audit events go to the OTLP collector as log records (`/v1/logs`), with the
+    trace and span id of their request.
+  - The exporter's own HTTP stack and the SDK are excluded, and exports run with telemetry
+    suppressed, so there is no feedback loop.
 - Rate limits per principal and per tenant:
   - Configured with `[http.rate_limit] per_principal` and `per_tenant`, and checked after
     authentication.

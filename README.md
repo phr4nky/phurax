@@ -938,6 +938,26 @@ sample_ratio = 0.25       # of new traces; a caller's sampling decision is kept
 - Collector credentials belong in `OTEL_EXPORTER_OTLP_HEADERS`, not in `phurax.toml`.
 - Buffered spans are flushed on shutdown. Invalid settings stop the startup.
 
+**Logs** go the same way, so audit events and application logs reach the collector next to
+traces and metrics:
+
+```toml
+[otel]
+logs = true            # default: on whenever export is on
+logs_level = "info"    # least severe level exported (default: log.level)
+```
+
+- **Correlated:** every `tracing` event becomes an OpenTelemetry log record with its fields as
+  attributes. A record written during a request carries that request's trace and span id, so
+  the collector links it to the trace.
+- **Audit events:** `phurax::audit` events are always exported at `info`, whatever
+  `logs_level` says.
+- **No feedback loop:** events of the exporter's own HTTP stack and of the OpenTelemetry SDK are
+  never exported, and every export runs with telemetry suppressed. Without this, a log line
+  about sending logs would be sent again, at `debug` or `trace` endlessly.
+- **Console unchanged:** the console output is unchanged, and buffered records are flushed on
+  shutdown.
+
 **Metrics** go the same way. Every metric recorded with the `metrics` facade is exported via OTLP
 (every `metrics_interval_secs`, default 60) and is still served under `/q/metrics`. That covers
 Phurax's own metrics such as `http_server_requests_total` and your own, recorded with

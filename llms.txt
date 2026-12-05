@@ -5,7 +5,7 @@
 Key facts for code generation:
 
 - Depend only on `phurax` (plus `serde`; `schemars` for OpenAPI schemas). `use phurax::prelude::*;`
-- Tracing (feature `otel`): `[otel] endpoint = "http://collector:4318"`, `service_name`, `sample_ratio`; `phurax::otel::current_trace_headers()` for outgoing calls, `phurax::otel::continue_trace(&span, headers)` (before entering the span) for incoming messages. Use `tracing::info_span!`/`#[tracing::instrument]` for own spans.
+- Tracing (feature `otel`): `[otel] endpoint = "http://collector:4318"`, `service_name`, `sample_ratio`; `phurax::otel::current_trace_headers()` for outgoing calls, `phurax::otel::continue_trace(&span, headers)` (before entering the span) for incoming messages. Use `tracing::info_span!`/`#[tracing::instrument]` for own spans. Logs: `tracing::info!(…)` events are exported as OTLP log records with trace/span id (`[otel] logs = true` by default, `logs_level = "info"`); `phurax::audit` events always at info.
 - Metrics: `phurax::metrics::counter!("name_total", "label" => "v").increment(1)` (also `gauge!`, `histogram!`) – served at `/q/metrics`; with `otel` also exported via OTLP (`[otel] metrics = true`, `metrics_interval_secs`); Phurax's HTTP metrics appear there under semantic-convention names (`http.server.request.duration`, `http.client.request.duration`, `messaging.client.operation.duration`, `messaging.client.sent.messages`, `messaging.process.duration`, `messaging.client.consumed.messages`; `metric_names = "prometheus"` keeps the Prometheus names).
 - Entry point: `#[application] async fn main() { Phurax::run().await; }`
 - Services: `#[service] struct S { #[inject] dep: Other }` – `dep` becomes `Arc<Other>`; non-injected fields use `Default`.
