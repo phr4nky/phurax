@@ -131,6 +131,10 @@ mod ws_tickets;
 /// per_principal`, `per_tenant`, `store`).
 pub mod rate_limit;
 
+/// Cookie sessions for browser frontends (`[auth.session]`, feature `oidc`).
+#[cfg(feature = "oidc")]
+pub mod session;
+
 /// Server-sent events: an endpoint returns
 /// `Sse<impl Stream<Item = Result<Event, Infallible>>>`; its access rule is
 /// checked before the stream starts.

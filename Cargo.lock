@@ -2173,6 +2173,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "axum",
+ "base64 0.23.1",
  "futures-util",
  "inventory",
  "jsonwebtoken",
@@ -2199,6 +2200,7 @@ dependencies = [
  "tokio-tungstenite 0.30.0",
  "tracing",
  "trybuild",
+ "url",
  "uuid",
 ]
 
@@ -2363,16 +2365,21 @@ name = "phurax-security"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "aws-lc-rs",
  "axum",
+ "base64 0.23.1",
+ "getrandom 0.4.3",
  "jsonwebtoken",
  "phurax-core",
  "phurax-devservices",
  "reqwest",
  "serde",
  "serde_json",
+ "sha2",
  "tokio",
  "tower",
  "tracing",
+ "url",
 ]
 
 [[package]]

@@ -47,6 +47,8 @@ use phurax_core::{Config, Container, Error, Extension, Principal, Result};
 use serde::Deserialize;
 use tokio::sync::RwLock;
 
+pub mod session;
+
 /// Algorithms accepted for signatures.
 const ALLOWED: &[Algorithm] = &[
     Algorithm::RS256,
