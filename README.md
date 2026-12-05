@@ -522,6 +522,81 @@ ticket_store = "memory"  # or "redis"
 - Custom `TicketStore`s count through `hold`/`release`. The default implementations count
   nothing.
 
+### gRPC services
+
+Feature `grpc` (`cargo phurax add grpc`). A gRPC method is a method of a service, with the same
+attributes as a REST endpoint. Messages are Rust structs; there is no build script and no `protoc`:
+
+```rust
+#[grpc_message]
+#[derive(Validate)]
+pub struct NewOrder {
+    #[tag(1)]
+    #[validate(length(min = 1, max = 20))]
+    pub sku: String,
+    #[tag(2)]
+    #[validate(range(min = 1, max = 100))]
+    pub quantity: u32,
+    #[tag(3)]
+    pub note: Option<String>,
+}
+
+#[grpc_message]
+pub struct Order {
+    #[tag(1)]
+    pub id: String,
+    #[tag(2)]
+    pub owner: String,
+}
+
+#[grpc("shop.v1.Orders")]
+impl OrderService {
+    /// Places an order.
+    #[rpc]
+    #[permissions_allowed("orders:write")]
+    #[audited]
+    async fn create_order(&self, request: NewOrder, principal: Principal) -> Result<Order> {
+        self.place(request, &principal).await
+    }
+}
+```
+
+`create_order` is the method `shop.v1.Orders/CreateOrder` (`#[rpc("Name")]` picks another name).
+It is served on the application's port over HTTP/2, next to the REST endpoints.
+
+- **Deny by default:** an `#[rpc]` without an access rule does not build. The rule runs before the
+  request message is read, so callers who may not call a method learn nothing from broken or
+  invalid messages. Bearer tokens and API keys authenticate as for REST (`authorization` and
+  `x-api-key` metadata).
+- **The same guards:** `#[derive(Validate)]` rules, `#[audited]`, `#[rate_limit]`, the global rate
+  limits, `http.max_body_bytes` and the request timeout apply. `grpc-timeout` is honoured.
+- **Errors that do not leak:** `Error::not_found` becomes `NOT_FOUND`, `forbidden`
+  `PERMISSION_DENIED`, validation `INVALID_ARGUMENT`, a limit `RESOURCE_EXHAUSTED`. Internal
+  errors answer `INTERNAL` with an error id; their message stays in the log. A message that
+  cannot be decoded is refused without echoing it.
+- **Only gRPC:** other content types get `415`, HTTP/1.1 gets `505`, compressed messages
+  `UNIMPLEMENTED`.
+- **Messages:** every field needs its number, `#[tag(N)]`: it is the wire contract, so it is
+  never guessed. Field types are `String`, `bool`, `i32`, `i64`, `u32`, `u64`, `f32`, `f64`,
+  `Vec<u8>`, another `#[grpc_message]`, and `Option<…>` or `Vec<…>` of these. Put
+  `#[grpc_message]` above `#[derive(…)]`; it implements `Debug` and `Default` itself.
+- **Clients in any language:** `cargo phurax proto` writes `proto/shop.v1.proto` from the code,
+  with doc comments and the access rule of every method. `cargo phurax routes` and the Security
+  Dev UI list gRPC methods with the REST endpoints.
+- **Observability:** every call runs in a `grpc.request` span (`rpc.service`, `rpc.method`,
+  `rpc.grpc.status_code`) inside the request span, and counts in `rpc_server_requests_total` and
+  `rpc_server_duration_seconds`.
+
+Calls are unary; streaming is on the roadmap. In tests:
+
+```rust
+let order: Order = app
+    .grpc("shop.v1.Orders/CreateOrder")
+    .header("x-phurax-test-user", "alice; admin")
+    .call(&NewOrder { sku: "sku-1".into(), quantity: 2, note: None })
+    .await?;
+```
+
 ### Outgoing calls: REST client with SSRF protection
 
 Feature `rest-client`. Named clients come from configuration:
@@ -654,6 +729,7 @@ Enable with `cargo phurax add <name>` (or Cargo features of `phurax`):
 | `nats`          | messaging on NATS: `#[consumer]`, `#[incoming("topic")]`, `Messaging`      |
 | `kafka`         | messaging on Apache Kafka (consumer groups, at-least-once)                 |
 | `devservices`   | Docker containers for Postgres, Redis, Keycloak, NATS, Kafka in dev and test |
+| `grpc`          | gRPC services: `#[grpc("package.Service")]`, `#[rpc]`, `#[grpc_message]`   |
 | `websockets`    | `WsUpgrade` endpoints with origin check, limits and browser tickets       |
 | `testing`       | `TestApp`, `TestIdentity`                                                 |
 
@@ -1168,11 +1244,13 @@ Redis, WebSockets (with single-use browser tickets, limited per principal) and s
 under the endpoint access rules, transactional outbox with backlog metrics and an optional
 readiness limit, Kubernetes manifests with Ingress, autoscaler and secret references
 (`cargo phurax kube`), API keys for machine clients, rate limits per endpoint, OpenTelemetry log
-export, secrets from mounted files and HashiCorp Vault, reloaded without a restart.
+export, secrets from mounted files and HashiCorp Vault, reloaded without a restart, gRPC services
+(unary) under the access rules, validation and observability of REST endpoints.
 
 Next:
 
-- gRPC services under the same access rules, validation and observability as REST endpoints
+- gRPC: streaming methods, enums and maps in messages, server reflection and the standard health
+  service
 
 ## License
 

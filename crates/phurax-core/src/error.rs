@@ -164,10 +164,12 @@ fn error_id() -> String {
     format!("{millis:x}-{:x}", COUNTER.fetch_add(1, Ordering::Relaxed))
 }
 
-impl IntoResponse for Error {
-    fn into_response(self) -> Response {
+impl Error {
+    /// What a client may see of this error: the problem body. Server errors
+    /// are logged here with an error id, and only that id is kept.
+    pub fn into_problem(self) -> Problem {
         let status = self.status();
-        let problem = if status.is_server_error() {
+        if status.is_server_error() {
             let id = error_id();
             tracing::error!(error_id = %id, error = ?self, "request failed");
             let mut p = Problem::new(status, None);
@@ -179,8 +181,13 @@ impl IntoResponse for Error {
             p
         } else {
             Problem::new(status, Some(self.to_string()))
-        };
-        problem.into_response()
+        }
+    }
+}
+
+impl IntoResponse for Error {
+    fn into_response(self) -> Response {
+        self.into_problem().into_response()
     }
 }
 

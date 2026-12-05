@@ -127,6 +127,12 @@ pub use phurax_web::ws;
 #[cfg(feature = "websockets")]
 mod ws_tickets;
 
+pub use phurax_macros::{grpc, grpc_message, rpc};
+/// gRPC services under the access rules of REST endpoints (feature `grpc`):
+/// `#[grpc("package.Service")]`, `#[rpc]`, `#[grpc_message]`.
+#[cfg(feature = "grpc")]
+pub use phurax_web::grpc;
+
 /// Rate limits per principal and per tenant (`[http.rate_limit]
 /// per_principal`, `per_tenant`, `store`).
 pub mod rate_limit;
@@ -163,6 +169,7 @@ pub mod prelude {
         patch, permissions_allowed, permit_all, post, put, rate_limit, retry, roles_allowed,
         service, timeout,
     };
+    pub use crate::{grpc, grpc_message, rpc};
     pub use crate::{tool, tools};
     pub use std::sync::Arc;
 
@@ -186,6 +193,8 @@ pub mod prelude {
 pub mod __private {
     pub use axum;
     pub use inventory;
+    #[cfg(feature = "grpc")]
+    pub use phurax_web::grpc::__prost as prost;
     pub use serde;
     pub use tokio;
 }
@@ -203,6 +212,27 @@ macro_rules! __ai_required {
 macro_rules! __ai_required {
     () => {
         ::core::compile_error!("#[tools] needs the `ai` feature of phurax (`cargo phurax add ai`)");
+    };
+}
+
+#[cfg(feature = "grpc")]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __grpc_item {
+    ($what:literal; $($item:tt)*) => { $($item)* };
+}
+
+// Without the feature the generated code is left out, so this is the only
+// error.
+#[cfg(not(feature = "grpc"))]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __grpc_item {
+    ($what:literal; $($item:tt)*) => {
+        ::core::compile_error!(::core::concat!(
+            $what,
+            " needs the `grpc` feature of phurax (`cargo phurax add grpc`)"
+        ));
     };
 }
 

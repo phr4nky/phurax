@@ -18,10 +18,15 @@ tokio.workspace = true
 tracing.workspace = true
 tower-http = { workspace = true, features = ["cors"] }
 uuid = { workspace = true, optional = true }
+prost = { workspace = true, optional = true }
+http-body-util = { workspace = true, optional = true }
+metrics = { workspace = true, optional = true }
 
 [features]
 ## WebSockets for controller endpoints (`WsUpgrade`).
 ws = ["axum/ws", "dep:uuid"]
+## gRPC services (`#[grpc]`) on the application's router, over HTTP/2.
+grpc = ["axum/http2", "dep:prost", "dep:http-body-util", "dep:metrics"]
 
 [dev-dependencies]
 tower.workspace = true

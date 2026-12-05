@@ -424,6 +424,14 @@ async fn local_host_only(
     }
 }
 
+/// The `.proto` files of the `#[grpc]` services (`cargo phurax proto`).
+fn proto_files() -> std::collections::BTreeMap<String, String> {
+    #[cfg(feature = "grpc")]
+    return phurax_web::grpc::proto_files();
+    #[cfg(not(feature = "grpc"))]
+    Default::default()
+}
+
 /// Prints all endpoints as JSON and exits (used by `cargo phurax routes`).
 fn print_routes() {
     let routes: Vec<serde_json::Value> = phurax_web::routes()
@@ -448,6 +456,7 @@ fn print_routes() {
         "prompts": crate::introspect::prompts(),
         "consumers": crate::introspect::consumers(None),
         "jobs": crate::introspect::jobs(),
+        "proto": proto_files(),
     });
     println!("{}", serde_json::to_string_pretty(&all).unwrap_or_default());
 }
