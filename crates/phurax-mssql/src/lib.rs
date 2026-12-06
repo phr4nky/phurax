@@ -63,10 +63,23 @@
 //! name separates the schema (`#[entity(table = "sales.orders")]`).
 //! Entity fields map like this: `String` ↔ `NVARCHAR`, `i64` ↔ `BIGINT`,
 //! `i32` ↔ `INT`, `bool` ↔ `BIT`, `f64` ↔ `FLOAT`, `Vec<u8>` ↔ `VARBINARY`,
-//! `Uuid` ↔ `UNIQUEIDENTIFIER`, `chrono::NaiveDateTime`/`DateTime<Utc>` ↔
-//! `DATETIME2`, `DateTime<FixedOffset>` ↔ `DATETIMEOFFSET`,
+//! `Uuid` ↔ `UNIQUEIDENTIFIER`, [`Timestamp`] ↔ `DATETIMEOFFSET`,
 //! `tiberius::numeric::Numeric` ↔ `DECIMAL`; `Option<T>` for `NULL`. Other
-//! field types implement [`tiberius::ToSql`] and [`FromColumn`].
+//! field types implement [`SqlValue`] and [`FromColumn`].
+//!
+//! # Timestamps
+//!
+//! [`Timestamp`] (a `jiff::Timestamp`) is written as `DATETIMEOFFSET` with
+//! offset `+00:00` and 100-nanosecond precision; declare its columns
+//! `DATETIMEOFFSET(7)` (or `DATETIME2(7)`, which then holds the UTC time).
+//! It reads `DATETIMEOFFSET` with any offset as the
+//! instant it stands for, and `DATETIME2`, `DATETIME` and `SMALLDATETIME` as
+//! UTC. A timestamp before the year 1 (which SQL Server cannot store) is
+//! sent as text, and the statement fails with a conversion error.
+//! `Timestamp` and `Option<Timestamp>` bind in entities and `find` (see
+//! [`SqlValue`]); hand-written queries (`&[&dyn ToSql]`) take `&ts` for a
+//! `Timestamp`, but not an `Option<Timestamp>` (tiberius' `ToSql` cannot be
+//! implemented for it outside tiberius).
 //!
 //! # Migrations
 //!
@@ -124,6 +137,7 @@ mod conn;
 mod extension;
 mod migrate;
 mod stores;
+mod timestamp;
 mod url;
 
 pub use conn::{Connection, Manager, PooledConnection, Transaction};
@@ -131,6 +145,7 @@ pub use extension::DbExtension;
 pub use phurax_core::db::OutboxRecord;
 pub use stores::{claim_message, write_outbox};
 pub use tiberius;
+pub use timestamp::Timestamp;
 
 use conn::as_params;
 
@@ -252,6 +267,93 @@ pub(crate) fn owned(data: ColumnData<'_>) -> ColumnData<'static> {
     }
 }
 
+/// A value for a bind parameter (entity fields, keys, `find(..).bind(..)`).
+///
+/// Implemented for `bool`, `u8`, `i16`, `i32`, `i64`, `f32`, `f64`, `str`,
+/// `String`, `Cow<str>`, `[u8]`, `Vec<u8>`, `Cow<[u8]>`, `Uuid`,
+/// `Numeric`, `XmlData` and [`Timestamp`], for references to them and for
+/// `Option<T>` (`NULL` of `T`'s SQL type). Implement it for your own field
+/// types; `Option` of them then works too.
+///
+/// (A trait of its own rather than [`tiberius::ToSql`]: Rust allows no
+/// `ToSql` impl for `Option<Timestamp>` outside tiberius.)
+pub trait SqlValue: Send + Sync {
+    /// The parameter value.
+    fn sql_value(&self) -> ColumnData<'_>;
+    /// `NULL` of this type's SQL type, for `None`.
+    fn sql_null() -> ColumnData<'static>;
+}
+
+macro_rules! sql_value {
+    ($($t:ty => $variant:ident),* $(,)?) => {$(
+        impl SqlValue for $t {
+            fn sql_value(&self) -> ColumnData<'_> {
+                ToSql::to_sql(self)
+            }
+            fn sql_null() -> ColumnData<'static> {
+                ColumnData::$variant(None)
+            }
+        }
+    )*};
+}
+
+sql_value!(
+    bool => Bit,
+    u8 => U8,
+    i16 => I16,
+    i32 => I32,
+    i64 => I64,
+    f32 => F32,
+    f64 => F64,
+    String => String,
+    std::borrow::Cow<'_, str> => String,
+    Vec<u8> => Binary,
+    std::borrow::Cow<'_, [u8]> => Binary,
+    tiberius::Uuid => Guid,
+    tiberius::numeric::Numeric => Numeric,
+    tiberius::xml::XmlData => Xml,
+    Timestamp => DateTimeOffset,
+);
+
+impl SqlValue for str {
+    fn sql_value(&self) -> ColumnData<'_> {
+        ColumnData::String(Some(self.into()))
+    }
+    fn sql_null() -> ColumnData<'static> {
+        ColumnData::String(None)
+    }
+}
+
+impl SqlValue for [u8] {
+    fn sql_value(&self) -> ColumnData<'_> {
+        ColumnData::Binary(Some(self.into()))
+    }
+    fn sql_null() -> ColumnData<'static> {
+        ColumnData::Binary(None)
+    }
+}
+
+impl<T: SqlValue + ?Sized> SqlValue for &T {
+    fn sql_value(&self) -> ColumnData<'_> {
+        (**self).sql_value()
+    }
+    fn sql_null() -> ColumnData<'static> {
+        T::sql_null()
+    }
+}
+
+impl<T: SqlValue> SqlValue for Option<T> {
+    fn sql_value(&self) -> ColumnData<'_> {
+        match self {
+            Some(v) => v.sql_value(),
+            None => T::sql_null(),
+        }
+    }
+    fn sql_null() -> ColumnData<'static> {
+        T::sql_null()
+    }
+}
+
 /// Collects bind parameters. Used by the code `#[derive(Entity)]` generates.
 #[derive(Default)]
 pub struct Binder {
@@ -260,14 +362,14 @@ pub struct Binder {
 
 impl Binder {
     /// Adds a parameter. `column` names it (SQL binds by position).
-    pub fn bind<T: ToSql + ?Sized>(&mut self, column: &'static str, value: &T) -> Result<()> {
+    pub fn bind<T: SqlValue + ?Sized>(&mut self, column: &'static str, value: &T) -> Result<()> {
         let _ = column;
         self.push(value);
         Ok(())
     }
 
-    fn push<T: ToSql + ?Sized>(&mut self, value: &T) {
-        self.params.push(owned(value.to_sql()));
+    fn push<T: SqlValue + ?Sized>(&mut self, value: &T) {
+        self.params.push(owned(value.sql_value()));
     }
 
     fn push_str(&mut self, value: &str) {
@@ -317,11 +419,7 @@ from_column!(
     tiberius::Uuid,
     tiberius::numeric::Numeric,
     tiberius::xml::XmlData,
-    tiberius::time::chrono::NaiveDateTime,
-    tiberius::time::chrono::NaiveDate,
-    tiberius::time::chrono::NaiveTime,
-    tiberius::time::chrono::DateTime<tiberius::time::chrono::Utc>,
-    tiberius::time::chrono::DateTime<tiberius::time::chrono::FixedOffset>,
+    Timestamp,
 );
 
 /// Reads column `name` of `row` (used by the code `#[derive(Entity)]`
@@ -337,7 +435,7 @@ pub fn column<T: FromColumn>(row: &Row, name: &str) -> Result<T> {
 /// A table mapping. Derive it with `#[derive(Entity)]`.
 pub trait Entity<B>: Sized + Send + Sync + Unpin + 'static {
     /// Type of the primary key.
-    type Id: ToSql + Send + Sync;
+    type Id: SqlValue;
     /// Table name (`schema.table` allowed).
     const TABLE: &'static str;
     /// Primary key column.
@@ -853,9 +951,9 @@ pub struct Find<E> {
 
 impl<E: Entity<Backend>> Find<E> {
     /// Binds the next parameter (`@P1`, `@P2`, … in order of the calls).
-    /// Values implement [`tiberius::ToSql`]: `i64`, `String`, `&str`,
-    /// `Uuid`, … (for a `&String`, bind `s.as_str()`).
-    pub fn bind<T: ToSql>(mut self, value: T) -> Self {
+    /// Values implement [`SqlValue`]: `i64`, `String`, `&str`, `Uuid`,
+    /// [`Timestamp`], their `Option`, ….
+    pub fn bind<T: SqlValue>(mut self, value: T) -> Self {
         self.binder.push(&value);
         self
     }
@@ -967,6 +1065,28 @@ mod tests {
         assert_eq!(b.params.len(), 3);
         assert!(matches!(&b.params[0], ColumnData::String(Some(s)) if s == "x"));
         assert!(matches!(b.params[1], ColumnData::String(None)));
+    }
+
+    #[test]
+    fn binds_and_reads_timestamps() {
+        let t: Timestamp = "2026-12-05T11:11:12.3456789+01:00".parse().unwrap();
+        let mut b = Binder::default();
+        b.bind("at", &t).unwrap();
+        b.bind("later", &Some(t)).unwrap();
+        b.bind("never", &Option::<Timestamp>::None).unwrap();
+        assert!(matches!(b.params[0], ColumnData::DateTimeOffset(Some(_))));
+        assert!(matches!(b.params[1], ColumnData::DateTimeOffset(Some(_))));
+        assert!(matches!(b.params[2], ColumnData::DateTimeOffset(None)));
+        assert_eq!(Timestamp::from_column(b.params[0].clone()).unwrap(), t);
+        assert_eq!(
+            <Option<Timestamp>>::from_column(b.params[1].clone()).unwrap(),
+            Some(t)
+        );
+        assert_eq!(
+            <Option<Timestamp>>::from_column(b.params[2].clone()).unwrap(),
+            None
+        );
+        assert!(Timestamp::from_column(b.params[2].clone()).is_err());
     }
 
     #[test]

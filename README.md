@@ -883,6 +883,11 @@ let mut tx = self.db.begin().await?;   // every database with transactions
 tx.commit().await?;
 ```
 
+- **Points in time** are `phurax::db::Timestamp` on every database: a
+  [`jiff::Timestamp`](https://docs.rs/jiff) in the database's timestamp type, in UTC (`TIMESTAMPTZ`,
+  `DATETIME(6)`, fixed-width text on SQLite, `DATETIMEOFFSET`, `TIMESTAMP WITH TIME ZONE`, CQL
+  `timestamp`, BSON date). `Timestamp::now()`, `From` both ways, RFC 3339 in JSON; bind it in
+  `find` to compare times. Cassandra and MongoDB keep milliseconds. Phurax does not use chrono.
 - `db.url` names the database: `postgres://…`, `mysql://…`, `sqlite://file.db`,
   `mssql://user:pass@host:1433/db`, `oracle://user:pass@host:1521/service`,
   `mongodb://…/db`, `cassandra://host:9042/keyspace`. `db.password` overrides the URL's
@@ -896,7 +901,9 @@ tx.commit().await?;
   tenant-scoped `find` adds the tenant filter so that `OR` in the clause cannot widen it.
 - **MongoDB** maps the id field to `_id` (filters name it `_id`); build filters with `doc!` and
   pass input only as values, never a filter parsed from request JSON (operator injection). The
-  framework's collections use leases instead of row locks.
+  framework's collections use leases instead of row locks. A `Timestamp` field is a BSON date
+  (filter with `doc! { "at": { "$gt": ts } }`); inside a `Vec` or a nested struct it stays RFC 3339
+  text.
 - **Oracle** needs the Oracle Instant Client at runtime (`db.oracle.lib_dir`, or
   `LD_LIBRARY_PATH`); without it the start fails and says so. Placeholders are bound in the order
   they appear, so write each one once. Empty strings are `NULL`; store ids as `String`. Hand-written

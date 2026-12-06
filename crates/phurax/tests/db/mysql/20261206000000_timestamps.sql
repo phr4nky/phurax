@@ -1,0 +1,5 @@
+CREATE TABLE IF NOT EXISTS conformance_events (
+    id VARCHAR(64) NOT NULL PRIMARY KEY,
+    at DATETIME(6) NOT NULL,
+    later DATETIME(6) NULL
+);

@@ -444,3 +444,85 @@ mod with_mongodb {
         batch.finish(&ids).await.unwrap();
     }
 }
+
+// ---------------------------------------------------------------- timestamps
+
+fn ts(text: &str) -> Timestamp {
+    text.parse().unwrap()
+}
+
+#[test]
+fn timestamps_are_stored_as_datetime_in_milliseconds() {
+    let mut b = Binder::default();
+    b.bind("at", &ts("2026-12-05T10:11:12.3459Z")).unwrap();
+    b.bind("none", &None::<Timestamp>).unwrap();
+    b.bind("some", &Some(ts("1969-12-31T23:59:59.9995Z")))
+        .unwrap();
+    b.bind("text", &"2026-12-05T10:11:12Z".to_string()).unwrap();
+    let doc = b.into_document();
+    let millis = ts("2026-12-05T10:11:12.345Z").as_millisecond();
+    assert_eq!(
+        doc.get("at"),
+        Some(&Bson::DateTime(bson::DateTime::from_millis(millis))),
+        "sub-millisecond part truncated"
+    );
+    assert_eq!(doc.get("none"), Some(&Bson::Null));
+    // Truncated towards the past also before 1970.
+    assert_eq!(
+        doc.get("some"),
+        Some(&Bson::DateTime(bson::DateTime::from_millis(-1)))
+    );
+    // Strings stay strings, even when they look like a time.
+    assert_eq!(
+        doc.get("text"),
+        Some(&Bson::String("2026-12-05T10:11:12Z".into()))
+    );
+}
+
+#[test]
+fn timestamps_read_datetime_and_rfc3339_text() {
+    let at = ts("2026-12-05T10:11:12.345Z");
+    let row = doc! {
+        "date": bson::DateTime::from_millis(at.as_millisecond()),
+        "text": "2026-12-05T11:11:12.345+01:00",
+        "null": Bson::Null,
+        "number": 5,
+    };
+    assert_eq!(column::<Timestamp>(&row, "date").unwrap(), at);
+    assert_eq!(column::<Timestamp>(&row, "text").unwrap(), at);
+    assert_eq!(column::<Option<Timestamp>>(&row, "date").unwrap(), Some(at));
+    assert_eq!(column::<Option<Timestamp>>(&row, "null").unwrap(), None);
+    assert_eq!(column::<Option<Timestamp>>(&row, "missing").unwrap(), None);
+    assert!(column::<Timestamp>(&row, "null").is_err());
+    assert!(column::<Timestamp>(&row, "number").is_err());
+    let far = doc! { "at": bson::DateTime::MAX };
+    let Err(Error::Internal(err)) = column::<Timestamp>(&far, "at") else {
+        panic!("a DateTime outside jiff's range must not read");
+    };
+    assert!(err.to_string().contains("cannot read field `at`"), "{err}");
+}
+
+#[test]
+fn timestamps_round_trip_and_filter_as_datetime() {
+    let at = ts("2026-12-05T10:11:12.345Z");
+    let mut b = Binder::default();
+    b.bind("at", &at).unwrap();
+    b.bind("later", &Some(at)).unwrap();
+    let row = b.into_document();
+    assert_eq!(column::<Timestamp>(&row, "at").unwrap(), at);
+    assert_eq!(
+        column::<Option<Timestamp>>(&row, "later").unwrap(),
+        Some(at)
+    );
+
+    let filter = doc! { "at": { "$gt": at }, "later": Some(at) };
+    let date = Bson::DateTime(bson::DateTime::from(at));
+    assert_eq!(filter.get_document("at").unwrap().get("$gt"), Some(&date));
+    assert_eq!(filter.get("later"), Some(&date));
+    assert_eq!(Timestamp::try_from(bson::DateTime::from(at)).unwrap(), at);
+    // JSON stays RFC 3339 text.
+    assert_eq!(
+        serde_json::to_value(at).unwrap(),
+        serde_json::json!("2026-12-05T10:11:12.345Z")
+    );
+}

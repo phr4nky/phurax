@@ -17,6 +17,54 @@ crate::dialect_module!(sqlx::Postgres, sqlx::PgConnection);
 
 pub use crate::__sqlx_entity as __entity;
 
+phurax_core::__timestamp_type!("microsecond");
+
+/// Microseconds between the Unix epoch and PostgreSQL's (2000-01-01).
+const PG_EPOCH_MICROS: i64 = 946_684_800_000_000;
+
+impl sqlx::Type<Postgres> for Timestamp {
+    fn type_info() -> sqlx::postgres::PgTypeInfo {
+        sqlx::postgres::PgTypeInfo::with_name("timestamptz")
+    }
+
+    fn compatible(ty: &sqlx::postgres::PgTypeInfo) -> bool {
+        use sqlx::TypeInfo as _;
+        matches!(ty.name(), "TIMESTAMPTZ" | "TIMESTAMP")
+    }
+}
+
+impl sqlx::Encode<'_, Postgres> for Timestamp {
+    fn encode_by_ref(
+        &self,
+        buf: &mut sqlx::postgres::PgArgumentBuffer,
+    ) -> std::result::Result<sqlx::encode::IsNull, sqlx::error::BoxDynError> {
+        let micros = self.0.as_microsecond() - PG_EPOCH_MICROS;
+        <i64 as sqlx::Encode<Postgres>>::encode(micros, buf)
+    }
+
+    fn size_hint(&self) -> usize {
+        std::mem::size_of::<i64>()
+    }
+}
+
+impl<'r> sqlx::Decode<'r, Postgres> for Timestamp {
+    fn decode(
+        value: sqlx::postgres::PgValueRef<'r>,
+    ) -> std::result::Result<Self, sqlx::error::BoxDynError> {
+        match value.format() {
+            sqlx::postgres::PgValueFormat::Binary => {
+                let micros = <i64 as sqlx::Decode<Postgres>>::decode(value)?;
+                Ok(Self(phurax_core::db::__jiff::Timestamp::from_microsecond(
+                    micros + PG_EPOCH_MICROS,
+                )?))
+            }
+            sqlx::postgres::PgValueFormat::Text => {
+                Ok(Self(phurax_core::db::parse_db_timestamp(value.as_str()?)?))
+            }
+        }
+    }
+}
+
 impl Dialect for Postgres {
     const KIND: &'static str = "postgres";
     const NUMBERED: bool = true;

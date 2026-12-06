@@ -103,6 +103,7 @@ uuid.workspace = true
 serde.workspace = true
 jsonwebtoken = { workspace = true, features = ["use_pem"] }
 serde_json.workspace = true
+jiff.workspace = true
 reqwest.workspace = true
 trybuild.workspace = true
 tonic = { version = "0.14", default-features = false, features = ["channel"] }

@@ -11,7 +11,7 @@
 #![cfg(phurax_db = "cassandra")]
 
 use phurax::core::db::{ApiKeyRecord, ApiKeyStore, LockStore};
-use phurax::db::scylla::value::CqlTimestamp;
+use phurax::db::Timestamp;
 use phurax::prelude::*;
 use phurax::testing::TestApp;
 
@@ -51,7 +51,7 @@ struct Typed {
     score: f64,
     tags: Option<Vec<String>>,
     big: Option<i64>,
-    at: CqlTimestamp,
+    at: Timestamp,
 }
 
 #[derive(Entity, Clone, Debug, PartialEq)]
@@ -290,7 +290,7 @@ async fn value_types(db: &Db) {
         score: 0.25,
         tags: Some(vec!["a".into(), "b".into()]),
         big: Some(i64::MIN),
-        at: CqlTimestamp(1_796_000_000_123),
+        at: Timestamp::from(jiff::Timestamp::from_millisecond(1_796_000_000_123).unwrap()),
     };
     assert_eq!(rows.persist(&full).await.unwrap(), full);
     let empty = Typed {
