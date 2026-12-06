@@ -82,12 +82,11 @@
 //!   ZONE` in UTC; declare its columns `TIMESTAMP(6) WITH TIME ZONE` (or
 //!   `TIMESTAMP(9) …` for nanoseconds). It reads `TIMESTAMP WITH TIME ZONE`
 //!   with any offset, and `TIMESTAMP` and `DATE`, which are taken as UTC.
-//!   `TIMESTAMP WITH LOCAL TIME ZONE` is read correctly as long as the
-//!   session keeps the client's time zone (no `ALTER SESSION SET TIME_ZONE`):
-//!   the driver reports the client's offset for it. A plain `TIMESTAMP`
-//!   column holds the UTC time; in a `find` clause compare it with
-//!   `SYS_EXTRACT_UTC(:1)`, since Oracle compares it with a time-zone
-//!   parameter in the session's time zone (the client machine's by default).
+//!   Every session runs in UTC (`ALTER SESSION SET TIME_ZONE = 'UTC'` when it
+//!   is created), whatever the time zone of the machine: `TIMESTAMP WITH
+//!   LOCAL TIME ZONE` reads as UTC, and a plain `TIMESTAMP` column (holding
+//!   the UTC time) compares with a bound `Timestamp` directly. Do not change
+//!   the session time zone in `with_connection`: pooled sessions keep it.
 //! - Paging uses `OFFSET … ROWS FETCH NEXT … ROWS ONLY` (Oracle 12c or later).
 //! - A duplicate key (`ORA-00001`) is `Error::Conflict` (409); a missing row
 //!   `Error::NotFound` (404); other driver errors are `500`s whose details are
@@ -351,10 +350,22 @@ impl Component for Db {
     }
 }
 
+/// The statement every new session runs once: times compare and convert
+/// in UTC, whatever the client machine's time zone.
+pub(crate) const SESSION_SETUP: &str = "ALTER SESSION SET TIME_ZONE = 'UTC'";
+
 fn acquire(pool: &oracle::pool::Pool, autocommit: bool) -> Result<oracle::Connection> {
     let mut conn = pool
         .get()
         .map_err(|e| Error::internal(anyhow::anyhow!("no database connection available: {e}")))?;
+    // Pooled sessions keep the setting; only a new one needs it.
+    if conn.is_new_connection() {
+        conn.execute(SESSION_SETUP, &[]).map_err(|e| {
+            Error::internal(anyhow::anyhow!(
+                "cannot set the session time zone to UTC: {e}"
+            ))
+        })?;
+    }
     conn.set_autocommit(autocommit);
     Ok(conn)
 }

@@ -1,8 +1,9 @@
 //! [`Timestamp`](crate::Timestamp) in the driver: bound as `TIMESTAMP WITH
-//! TIME ZONE` in UTC; read from `TIMESTAMP WITH (LOCAL) TIME ZONE` with the
-//! offset the driver reports (for `LOCAL`, the client's, which is right while
-//! the session keeps the client's time zone), and from `TIMESTAMP` and
-//! `DATE`, which are taken as UTC.
+//! TIME ZONE` in UTC; read from `TIMESTAMP WITH TIME ZONE` with its offset,
+//! and from `TIMESTAMP WITH LOCAL TIME ZONE`, `TIMESTAMP` and `DATE` as UTC.
+//! Phurax sets every session's time zone to UTC (see `crate::acquire`), so
+//! `LOCAL TIME ZONE` values arrive as UTC wall time; the offset the driver
+//! reports for them is the client machine's and is ignored.
 
 use oracle::sql_type::{FromSql, OracleType, ToSql, ToSqlNull};
 use oracle::{Connection, ErrorKind, SqlValue};
@@ -74,7 +75,11 @@ impl ToSqlNull for Timestamp {
 
 impl FromSql for Timestamp {
     fn from_sql(val: &SqlValue) -> oracle::Result<Self> {
-        let ts = oracle::sql_type::Timestamp::from_sql(val)?;
+        let mut ts = oracle::sql_type::Timestamp::from_sql(val)?;
+        if matches!(val.oracle_type()?, OracleType::TimestampLTZ(_)) {
+            // Wall time of the session, which is UTC.
+            ts = ts.and_tz_offset(0)?;
+        }
         from_oracle(&ts).map(Self)
     }
 }

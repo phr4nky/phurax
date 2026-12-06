@@ -20,7 +20,8 @@ All notable changes to this project are documented here. The format follows
   parameters on every database, stored in its timestamp type in UTC.
   On SQL Server, entity fields and `find` parameters implement `phurax::db::SqlValue` (common
   types, their references and `Option`s, `Timestamp`); a custom field type implements it instead
-  of tiberius' `ToSql`.
+  of tiberius' `ToSql`. Oracle sessions run in UTC (set when a session is created), so times
+  read and compare the same whatever the machine's time zone.
 - `Db::begin()` starts a transaction on every database with transactions.
 - `DevService::platform` runs single-architecture images (SQL Server) on other hosts.
 - Enterprise environments ([ENTERPRISE.md](ENTERPRISE.md)):

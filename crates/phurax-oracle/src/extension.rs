@@ -75,6 +75,10 @@ fn build_pool(p: &ConnectParams, max: u32) -> Result<oracle::pool::Pool> {
         .map_err(connect_err)?;
     let pool = builder.build().map_err(connect_err)?;
     let conn = pool.get().map_err(connect_err)?;
+    // A new session: it goes back to the pool, so set it up like
+    // `crate::acquire` does.
+    conn.execute(crate::SESSION_SETUP, &[])
+        .map_err(connect_err)?;
     conn.query_row_as::<i64>("SELECT 1 FROM DUAL", &[])
         .map_err(connect_err)?;
     drop(conn);

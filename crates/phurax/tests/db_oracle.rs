@@ -307,9 +307,27 @@ async fn timestamps(db: &Db) {
         naive_match: i64,
     }
     let bound = t("2026-12-05T10:11:12.123456789Z");
-    // TIMESTAMP WITH LOCAL TIME ZONE: the driver reports the client's
-    // offset, right while the session keeps the client's time zone (check a
-    // client outside UTC with `TZ=Asia/Kolkata`).
+    // Sessions run in UTC whatever the client's time zone (check a client
+    // outside UTC with `TZ=Asia/Kolkata`): LOCAL TIME ZONE reads as UTC, and
+    // a plain TIMESTAMP compares with a bound Timestamp directly.
+    let noon = t("2026-12-05T10:11:12Z");
+    let (zone, naive_default): (String, i64) = db
+        .with_connection(move |c| {
+            Ok::<_, phurax::db::oracle::Error>((
+                c.query_row_as("SELECT SESSIONTIMEZONE FROM DUAL", &[])?,
+                c.query_row_as(
+                    "SELECT COUNT(*) FROM DUAL WHERE TIMESTAMP '2026-12-05 10:11:12' = :1",
+                    &[&noon],
+                )?,
+            ))
+        })
+        .await
+        .unwrap();
+    assert!(
+        matches!(zone.as_str(), "UTC" | "+00:00"),
+        "session time zone {zone}"
+    );
+    assert_eq!(naive_default, 1, "a TIMESTAMP compares in UTC");
     let local: Timestamp = db
         .with_connection(|c| {
             c.query_row_as(
@@ -377,6 +395,6 @@ async fn timestamps(db: &Db) {
     assert_eq!(read.utc_match, 1, "SYS_EXTRACT_UTC(:1) matches a TIMESTAMP");
     assert_eq!(
         read.naive_match, 0,
-        "a TIMESTAMP is compared in the session time zone (see the docs)"
+        "after ALTER SESSION SET TIME_ZONE a TIMESTAMP compares in that zone"
     );
 }

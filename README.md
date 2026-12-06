@@ -906,7 +906,8 @@ tx.commit().await?;
   text.
 - **Oracle** needs the Oracle Instant Client at runtime (`db.oracle.lib_dir`, or
   `LD_LIBRARY_PATH`); without it the start fails and says so. Placeholders are bound in the order
-  they appear, so write each one once. Empty strings are `NULL`; store ids as `String`. Hand-written
+  they appear, so write each one once. Sessions run in UTC, whatever the machine's time zone.
+  Empty strings are `NULL`; store ids as `String`. Hand-written
   SQL runs in `db.with_connection(|c| …)` or `tx.with(|c| …)` (the driver is synchronous; Phurax
   runs it off the async threads).
 - **SQL Server** encrypts and verifies the certificate by default (`db.url` options `encrypt`,
