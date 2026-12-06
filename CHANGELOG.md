@@ -6,6 +6,14 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- LLM gateway (feature `llm`, `cargo phurax add llm`): `Llm` with `chat`, `ask` and `extract`
+  (structured output into a `JsonSchema` type) for Anthropic and OpenAI-compatible models under
+  `[llm.models.<name>]`. Personal data (e-mail, IBAN, card, phone, IPv4 and own patterns) is
+  replaced by placeholders before a request leaves and restored in the answer; tokens are
+  budgeted per tenant and day (`[llm.budget]`, in memory or Redis, `429` when used up);
+  unavailable or refusing models fall back along `fallback`; every call is audited without its
+  text and measured (`llm_*` metrics). API keys are secrets that rotate without a restart;
+  outgoing calls follow the REST client's network rules. `provider = "mock"` for dev and test.
 - Databases: besides PostgreSQL, the features `mysql` (MySQL 8, MariaDB 10.6+), `sqlite`
   (bundled), `mssql` (SQL Server 2019+, Azure SQL), `oracle` (Oracle Database 19c+, needs the
   Oracle Instant Client), `mongodb` and `cassandra` (Apache Cassandra 4+, ScyllaDB). An

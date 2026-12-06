@@ -2919,6 +2919,7 @@ dependencies = [
  "phurax-client",
  "phurax-core",
  "phurax-devservices",
+ "phurax-llm",
  "phurax-macros",
  "phurax-messaging",
  "phurax-mongodb",
@@ -3030,6 +3031,27 @@ version = "0.1.0"
 dependencies = [
  "phurax-core",
  "serde_json",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "phurax-llm"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "axum",
+ "metrics",
+ "phurax-ai",
+ "phurax-client",
+ "phurax-core",
+ "phurax-redis",
+ "regex",
+ "schemars",
+ "serde",
+ "serde_json",
+ "sha2",
  "tokio",
  "tracing",
 ]

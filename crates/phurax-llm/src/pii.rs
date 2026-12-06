@@ -1,0 +1,308 @@
+//! Personal data out of prompts: e-mail addresses, IBANs, card numbers
+//! (Luhn-checked), phone numbers, IPv4 addresses and patterns of your own
+//! are replaced by placeholders such as `[EMAIL_1]` before a request leaves
+//! the application. The same value always gets the same placeholder, so the
+//! model can still refer to it; [`Redaction::restore`] puts the values back
+//! into the answer.
+//!
+//! ```
+//! use phurax_llm::pii::{Redaction, Redactor};
+//!
+//! let redactor = Redactor::standard();
+//! let mut found = Redaction::default();
+//! let text = redactor.redact("Write to ada@example.com or +49 30 1234567.", &mut found);
+//! assert_eq!(text, "Write to [EMAIL_1] or [PHONE_1].");
+//! assert_eq!(found.restore("Done: [EMAIL_1]"), "Done: ada@example.com");
+//! ```
+
+use std::collections::BTreeMap;
+
+use phurax_core::{Error, Result};
+use regex::Regex;
+
+type Check = fn(&str) -> bool;
+
+/// Finds personal data and replaces it with placeholders.
+#[derive(Clone, Debug)]
+pub struct Redactor {
+    kinds: Vec<Kind>,
+}
+
+#[derive(Clone, Debug)]
+struct Kind {
+    label: String,
+    pattern: Regex,
+    check: Option<Check>,
+}
+
+impl Redactor {
+    /// E-mail addresses, IBANs, card numbers, phone numbers and IPv4
+    /// addresses.
+    pub fn standard() -> Self {
+        let kind = |label: &str, pattern: &str, check: Option<Check>| Kind {
+            label: label.into(),
+            pattern: Regex::new(pattern).expect("built-in pattern"),
+            check,
+        };
+        Self {
+            // Most specific first: an IBAN or card number contains digit
+            // runs the phone pattern would also take.
+            kinds: vec![
+                kind(
+                    "EMAIL",
+                    r"(?i)\b[a-z0-9._%+-]+@[a-z0-9-]+(?:\.[a-z0-9-]+)*\.[a-z]{2,}\b",
+                    None,
+                ),
+                kind(
+                    "IBAN",
+                    r"\b[A-Z]{2}\d{2}(?: ?[A-Z0-9]{4}){2,7}(?: ?[A-Z0-9]{1,3})?\b",
+                    Some(iban_valid),
+                ),
+                kind("CARD", r"\b(?:\d[ -]?){12,18}\d\b", Some(luhn_valid)),
+                kind(
+                    "PHONE",
+                    r"(?:(?:\+|\b00)[1-9]\d{0,2}[ /.-]?|\b0)\(?[1-9]\d{0,4}\)?(?:[ /.-]?\d{2,}){1,4}\b",
+                    Some(phone_digits),
+                ),
+                kind(
+                    "IP",
+                    r"\b(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}\b",
+                    None,
+                ),
+            ],
+        }
+    }
+
+    /// The standard kinds and patterns of your own, by label: `employee =
+    /// "E-\\d{6}"` turns `E-123456` into `[EMPLOYEE_1]`.
+    pub fn with_patterns(patterns: &BTreeMap<String, String>) -> Result<Self> {
+        let mut redactor = Self::standard();
+        for (label, pattern) in patterns {
+            let label = label.to_ascii_uppercase();
+            if label.is_empty() || !label.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                return Err(Error::config(format!(
+                    "llm.pii.patterns: `{label}` must be letters, digits and `_` (it names the placeholder)"
+                )));
+            }
+            let pattern = Regex::new(pattern).map_err(|e| {
+                Error::config(format!(
+                    "llm.pii.patterns.{}: not a regular expression: {e}",
+                    label.to_ascii_lowercase()
+                ))
+            })?;
+            // Own patterns first: they are the most specific.
+            redactor.kinds.insert(
+                0,
+                Kind {
+                    label,
+                    pattern,
+                    check: None,
+                },
+            );
+        }
+        Ok(redactor)
+    }
+
+    /// The text with personal data replaced; what was replaced is added to
+    /// `found`.
+    pub fn redact(&self, text: &str, found: &mut Redaction) -> String {
+        let mut text = text.to_string();
+        for kind in &self.kinds {
+            let mut out = String::with_capacity(text.len());
+            let mut last = 0;
+            for m in kind.pattern.find_iter(&text) {
+                if kind.check.is_some_and(|check| !check(m.as_str())) {
+                    continue;
+                }
+                out.push_str(&text[last..m.start()]);
+                out.push_str(&found.placeholder(&kind.label, m.as_str()));
+                last = m.end();
+            }
+            out.push_str(&text[last..]);
+            text = out;
+        }
+        text
+    }
+}
+
+/// The values replaced in one request, to put back into the answer.
+#[derive(Clone, Debug, Default)]
+pub struct Redaction {
+    /// `(placeholder, value)`.
+    values: Vec<(String, String)>,
+    counts: BTreeMap<String, usize>,
+}
+
+impl Redaction {
+    fn placeholder(&mut self, label: &str, value: &str) -> String {
+        if let Some((p, _)) = self.values.iter().find(|(_, v)| v == value) {
+            return p.clone();
+        }
+        let n = self.counts.entry(label.to_string()).or_default();
+        *n += 1;
+        let p = format!("[{label}_{n}]");
+        self.values.push((p.clone(), value.to_string()));
+        p
+    }
+
+    /// How many distinct values were replaced.
+    pub fn len(&self) -> usize {
+        self.values.len()
+    }
+
+    /// `true` if nothing was replaced.
+    pub fn is_empty(&self) -> bool {
+        self.values.is_empty()
+    }
+
+    /// The text with placeholders replaced by the original values.
+    pub fn restore(&self, text: &str) -> String {
+        let mut text = text.to_string();
+        for (p, v) in &self.values {
+            if text.contains(p.as_str()) {
+                text = text.replace(p.as_str(), v);
+            }
+        }
+        text
+    }
+
+    /// Restores every string inside a JSON value.
+    pub fn restore_json(&self, value: &mut serde_json::Value) {
+        match value {
+            serde_json::Value::String(s) => *s = self.restore(s),
+            serde_json::Value::Array(items) => items.iter_mut().for_each(|v| self.restore_json(v)),
+            serde_json::Value::Object(map) => map.values_mut().for_each(|v| self.restore_json(v)),
+            _ => {}
+        }
+    }
+}
+
+fn digits(s: &str) -> Vec<u32> {
+    s.chars().filter_map(|c| c.to_digit(10)).collect()
+}
+
+fn luhn_valid(s: &str) -> bool {
+    let d = digits(s);
+    if !(13..=19).contains(&d.len()) {
+        return false;
+    }
+    let sum: u32 = d
+        .iter()
+        .rev()
+        .enumerate()
+        .map(|(i, &n)| {
+            if i % 2 == 1 {
+                let x = n * 2;
+                if x > 9 { x - 9 } else { x }
+            } else {
+                n
+            }
+        })
+        .sum();
+    sum.is_multiple_of(10)
+}
+
+fn iban_valid(s: &str) -> bool {
+    let compact: String = s.chars().filter(|c| !c.is_whitespace()).collect();
+    if !(15..=34).contains(&compact.len()) {
+        return false;
+    }
+    let (head, tail) = compact.split_at(4);
+    let mut rest: u64 = 0;
+    for c in tail.chars().chain(head.chars()) {
+        let v = match c.to_digit(36) {
+            Some(v) => v as u64,
+            None => return false,
+        };
+        rest = if v < 10 {
+            (rest * 10 + v) % 97
+        } else {
+            (rest * 100 + v) % 97
+        };
+    }
+    rest == 1
+}
+
+fn phone_digits(s: &str) -> bool {
+    (7..=15).contains(&digits(s).len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn redact(text: &str) -> (String, Redaction) {
+        let mut found = Redaction::default();
+        (Redactor::standard().redact(text, &mut found), found)
+    }
+
+    #[test]
+    fn replaces_and_restores() {
+        let (text, found) = redact(
+            "Ada (ada.lovelace@example.co.uk, +49 30 1234567, 0170/1234567) paid with \
+             4111 1111 1111 1111 from DE89 3704 0044 0532 0130 00 at 192.168.10.5; \
+             again ada.lovelace@example.co.uk.",
+        );
+        assert_eq!(
+            text,
+            "Ada ([EMAIL_1], [PHONE_1], [PHONE_2]) paid with [CARD_1] from [IBAN_1] at [IP_1]; \
+             again [EMAIL_1]."
+        );
+        assert_eq!(found.len(), 6);
+        assert_eq!(
+            found.restore("Reply to [EMAIL_1] about [IBAN_1]."),
+            "Reply to ada.lovelace@example.co.uk about DE89 3704 0044 0532 0130 00."
+        );
+    }
+
+    #[test]
+    fn leaves_ordinary_numbers() {
+        for text in [
+            "Order 2026-12-06, 3 items, total 129.90 EUR",
+            "Version 1.2.3 of build 12345",
+            "Card 4111 1111 1111 1112 fails the check digit",
+        ] {
+            let (out, found) = redact(text);
+            assert_eq!(out, text, "{found:?}");
+        }
+        // A wrong check digit is not an IBAN.
+        let (out, _) = redact("IBAN DE00 3704 0044 0532 0130 00");
+        assert!(!out.contains("[IBAN"), "{out}");
+    }
+
+    #[test]
+    fn many_placeholders_restore_exactly() {
+        let mut found = Redaction::default();
+        let r = Redactor::standard();
+        let text: Vec<String> = (0..12).map(|i| format!("u{i}@example.com")).collect();
+        let red = r.redact(&text.join(" "), &mut found);
+        assert!(red.contains("[EMAIL_12]"));
+        assert_eq!(found.restore(&red), text.join(" "));
+    }
+
+    #[test]
+    fn own_patterns() {
+        let patterns = BTreeMap::from([("employee".to_string(), r"\bE-\d{6}\b".to_string())]);
+        let r = Redactor::with_patterns(&patterns).unwrap();
+        let mut found = Redaction::default();
+        assert_eq!(
+            r.redact("Ask E-123456 or bob@example.org", &mut found),
+            "Ask [EMPLOYEE_1] or [EMAIL_1]"
+        );
+        let bad = BTreeMap::from([("x".to_string(), "(".to_string())]);
+        assert!(
+            Redactor::with_patterns(&bad)
+                .unwrap_err()
+                .to_string()
+                .contains("llm.pii.patterns.x")
+        );
+    }
+
+    #[test]
+    fn restores_inside_json() {
+        let (_, found) = redact("mail ada@example.com");
+        let mut v = serde_json::json!({"to": ["[EMAIL_1]"], "n": 1});
+        found.restore_json(&mut v);
+        assert_eq!(v, serde_json::json!({"to": ["ada@example.com"], "n": 1}));
+    }
+}

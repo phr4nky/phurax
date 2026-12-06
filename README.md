@@ -260,6 +260,79 @@ impl Shop {
 For text you pass to a model yourself, `phurax::ai::guard` has `scan`, `sanitize` and
 `wrap_untrusted` (a randomly delimited block the text cannot break out of).
 
+### Calling language models: the LLM gateway
+
+`cargo phurax add llm` gives you `Llm`: one client for Anthropic and every OpenAI-compatible API
+(OpenAI, Azure OpenAI, Ollama, vLLM …), with the controls a company needs before its data reaches
+a model.
+
+```toml
+[llm]
+default = "claude"
+
+[llm.models.claude]
+provider = "anthropic"
+model = "claude-opus-5-5"
+fallback = ["local"]              # tried when claude is unavailable or refuses
+# api_key: the secret llm.models.claude.api_key (rotated without a restart)
+
+[llm.models.local]
+provider = "openai"
+base_url = "http://ollama:11434/v1"
+model = "llama3.3"
+allow_http = true                 # in prod; same pod
+
+[llm.budget]
+tokens_per_day = 200000           # per tenant, input + output
+tenants = { acme = 2000000 }
+store = "redis"                   # shared by all instances (default "memory")
+```
+
+```rust
+#[service]
+struct Support {
+    #[inject]
+    llm: Llm,
+}
+
+let reply = self.llm.chat(
+    Chat::new()
+        .system("You help support agents. Be brief.")
+        .user(question)
+        .on_behalf_of(&principal)          // audit subject, tenant budget
+        .purpose("support-answer"),
+).await?;
+
+// Structured output, decoded and checked:
+#[derive(Deserialize, JsonSchema)]
+struct Triage { category: String, urgent: bool }
+let triage: Triage = self.llm.extract(Chat::new().user(ticket)).await?;
+```
+
+What every call gets:
+
+- **Personal data stays inside.** E-mail addresses, IBANs, card numbers (Luhn-checked), phone
+  numbers, IPv4 addresses and `[llm.pii] patterns` of your own (`employee = "E-\\d{6}"`) are
+  replaced by placeholders such as `[EMAIL_1]` before the request leaves; the answer gets the
+  values back (`restore = false` keeps the placeholders). Invisible and bidirectional control
+  characters are removed from the messages.
+- **Budgets per tenant.** Tokens are counted per tenant and UTC day; over its budget a tenant gets
+  `429`. If the store cannot be reached, calls are refused with `503` rather than run uncounted.
+- **Fallback.** A model that is unavailable (timeout, `429`, `5xx`, overloaded) or refuses hands
+  over to the next model in its `fallback` list; `4xx` errors do not fall back. Anthropic models
+  that support it also fall back on refusals server-side (`server_fallback = false` turns it off).
+- **Audit and metrics.** One `phurax::audit` event per call with subject, tenant, purpose, model,
+  tokens, redactions, duration and outcome, never the text. Metrics: `llm_requests_total`,
+  `llm_tokens_total`, `llm_request_duration_seconds`, `llm_budget_refusals_total`.
+- **The network rules of the REST client**: `[network]` certificate authorities, `proxy = true`
+  for the egress proxy, plain `http` refused in `prod` unless `allow_http = true`, upstream error
+  bodies never returned to callers, no trace ids sent to providers.
+- `provider = "mock"` answers without a network (`mock: <last user message>`, or a fixed `reply`)
+  for development and tests; it refuses to start in `prod`.
+
+Other settings per model: `max_tokens` (cap per request), `timeout_secs` (default 120),
+`effort` (Anthropic: `low` … `max`). `[llm] max_tokens` is the default per request (4096).
+
 ### Validation
 
 ```rust
@@ -883,6 +956,7 @@ Enable with `cargo phurax add <name>` (or Cargo features of `phurax`):
 | `rest-client`   | `RestClient`, `#[rest_client("name")]` with SSRF protection                |
 | `vault`         | secrets from HashiCorp Vault (KV v2), reloaded while running               |
 | `ai`            | MCP tools, resources, prompts with access rules; injection guards          |
+| `llm`           | `Llm`: Anthropic and OpenAI-compatible models with tenant budgets, PII redaction, fallback, audit |
 | `oidc`          | bearer-token authentication, `#[authenticated]`, `#[roles_allowed]`, `#[permissions_allowed]` |
 | `openapi`       | `/q/openapi`, `/q/swagger-ui`; schemas for types with `#[derive(JsonSchema)]` |
 | `nats`          | messaging on NATS: `#[consumer]`, `#[incoming("topic")]`, `Messaging`      |
@@ -1489,6 +1563,7 @@ cargo phurax kube --image ghcr.io/acme/orders:1.4.0 --namespace shop \
 | `phurax-client`       | outgoing HTTP (REST client) with SSRF protection         |
 | `phurax-openapi`      | OpenAPI and Swagger UI                                   |
 | `phurax-ai`           | MCP server, tool-call authorization, prompt-injection guards |
+| `phurax-llm`          | LLM gateway: providers, PII redaction, tenant budgets, fallback |
 | `phurax-observability`| logging, health, metrics                                 |
 | `phurax-devservices`  | Docker-based Dev Services                                |
 | `phurax-messaging`    | NATS and Kafka consumers and publishers                  |

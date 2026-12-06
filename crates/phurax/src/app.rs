@@ -90,6 +90,9 @@ impl PhuraxBuilder {
         extensions.push(Box::new(crate::rate_limit::RateLimitExtension));
         #[cfg(feature = "ai")]
         extensions.push(Box::new(phurax_ai::McpExtension::default()));
+        // After secrets (rotated API keys) and Redis (shared budgets).
+        #[cfg(feature = "llm")]
+        extensions.push(Box::new(phurax_llm::LlmExtension));
         #[cfg(feature = "openapi")]
         extensions.push(Box::new(phurax_openapi::OpenApiExtension));
         #[cfg(feature = "messaging")]

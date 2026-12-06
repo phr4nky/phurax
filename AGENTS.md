@@ -42,6 +42,7 @@ on every backend it touches.
 - `crates/cargo-phurax` – CLI (`new`, `add`, `list`, `dev`, `verify`, `skill`, `routes`, `proto`, `sbom`, `audit`, `kube`); templates in `templates/`; the skill for coding agents in `skill/` (recipes compiled by `crates/phurax/tests/skill_recipes*.rs`; `references/reference.md` is a copy of `llms.txt`, kept equal by a test)
 - `examples/` – `hello` (minimal), `users` (Postgres, Redis, OIDC, OpenAPI)
 - `crates/phurax-ai` – MCP server (`mcp.rs`), prompt-injection guards (`guard.rs`); `#[tools]`/`#[tool]` in `phurax-macros/src/tools.rs`
+- `crates/phurax-llm` – LLM gateway `Llm`: providers (`provider.rs`: Anthropic Messages API, OpenAI-compatible, mock), PII placeholders (`pii.rs`), tenant token budgets (`budget.rs`)
 
 ## Rules
 

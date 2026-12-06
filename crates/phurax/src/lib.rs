@@ -68,6 +68,9 @@ pub use phurax_macros::{middleware, with};
 /// AI security: MCP tools, prompt-injection guards (feature `ai`).
 #[cfg(feature = "ai")]
 pub use phurax_ai as ai;
+/// The LLM gateway (feature `llm`): [`llm::Llm`], [`llm::Chat`].
+#[cfg(feature = "llm")]
+pub use phurax_llm as llm;
 pub use phurax_macros::{tool, tools};
 
 /// Request extractors and response types from axum.
@@ -232,6 +235,8 @@ pub mod prelude {
     pub use crate::ai::{Progress, PromptMessage};
     #[cfg(phurax_has_db)]
     pub use crate::db::{Db, Repository};
+    #[cfg(feature = "llm")]
+    pub use crate::llm::{Chat, Llm};
     #[cfg(feature = "messaging")]
     pub use crate::messaging::MessageId;
     pub use crate::{Scheduler, scheduled};
