@@ -87,8 +87,14 @@
 //!
 //! Values bind with the driver's [`SerializeValue`] and read with its
 //! `DeserializeValue`: `String`, `i64` (`bigint`), `i32` (`int`), `bool`,
-//! `f64` (`double`), `uuid::Uuid` (`uuid`), `chrono::DateTime<Utc>`
-//! (`timestamp`), `Vec<T>` (`list`), `Option<T>` and more.
+//! `f64` (`double`), `uuid::Uuid` (`uuid`), [`Timestamp`] (`timestamp`),
+//! `Vec<T>` (`list`), `Option<T>` and more.
+//!
+//! [`Timestamp`] (a `jiff::Timestamp`) is stored with the millisecond
+//! precision of CQL's `timestamp`: finer digits are dropped when it is
+//! written (truncated toward the Unix epoch, like
+//! `jiff::Timestamp::as_millisecond`). It also reads `date` columns (midnight
+//! UTC).
 //!
 //! Hand-written CQL goes through [`Db::session`], a [`CachingSession`]
 //! (prepared statements are cached).
@@ -108,7 +114,7 @@ use scylla::client::caching_session::CachingSession;
 use scylla::deserialize::row::{ColumnIterator, DeserializeRow};
 use scylla::deserialize::value::DeserializeValue;
 use scylla::deserialize::{DeserializationError, FrameSlice, TypeCheckError};
-use scylla::frame::response::result::{ColumnSpec, ColumnType};
+use scylla::frame::response::result::{ColumnSpec, ColumnType, NativeType};
 use scylla::response::query_result::{IntoRowsResultError, QueryResult};
 use scylla::serialize::row::SerializeRow;
 
@@ -384,6 +390,65 @@ pub(crate) fn quote(ident: &str) -> String {
 }
 
 // ---------------------------------------------------------------- rows, binds
+
+phurax_core::__timestamp_type!("millisecond");
+
+/// Milliseconds since the Unix epoch: CQL's `timestamp`. Sub-millisecond
+/// digits are truncated (toward the epoch).
+fn to_cql(t: Timestamp) -> scylla::value::CqlTimestamp {
+    scylla::value::CqlTimestamp(t.0.as_millisecond())
+}
+
+/// The time of a CQL `timestamp`; an error outside jiff's range
+/// (years -9999 to 9999).
+fn from_cql(
+    ts: scylla::value::CqlTimestamp,
+) -> std::result::Result<Timestamp, phurax_core::db::__jiff::Error> {
+    phurax_core::db::__jiff::Timestamp::from_millisecond(ts.0).map(Timestamp)
+}
+
+/// Midnight UTC of a CQL `date` (days with the epoch at 2^31).
+fn from_cql_date(
+    date: scylla::value::CqlDate,
+) -> std::result::Result<Timestamp, phurax_core::db::__jiff::Error> {
+    let days = i64::from(date.0) - (1 << 31);
+    phurax_core::db::__jiff::Timestamp::from_second(days * 86_400).map(Timestamp)
+}
+
+impl SerializeValue for Timestamp {
+    /// Writes a CQL `timestamp` (milliseconds; finer digits are truncated).
+    fn serialize<'b>(
+        &self,
+        typ: &ColumnType,
+        writer: scylla::serialize::writers::CellWriter<'b>,
+    ) -> std::result::Result<
+        scylla::serialize::writers::WrittenCellProof<'b>,
+        scylla::serialize::SerializationError,
+    > {
+        to_cql(*self).serialize(typ, writer)
+    }
+}
+
+impl<'f, 'm> DeserializeValue<'f, 'm> for Timestamp {
+    fn type_check(typ: &ColumnType) -> std::result::Result<(), TypeCheckError> {
+        <scylla::value::CqlTimestamp as DeserializeValue>::type_check(typ).or_else(|e| {
+            <scylla::value::CqlDate as DeserializeValue>::type_check(typ).map_err(|_| e)
+        })
+    }
+
+    fn deserialize(
+        typ: &'m ColumnType<'m>,
+        v: Option<FrameSlice<'f>>,
+    ) -> std::result::Result<Self, DeserializationError> {
+        let t = match typ {
+            ColumnType::Native(NativeType::Date) => from_cql_date(
+                <scylla::value::CqlDate as DeserializeValue>::deserialize(typ, v)?,
+            ),
+            _ => from_cql(<scylla::value::CqlTimestamp as DeserializeValue>::deserialize(typ, v)?),
+        };
+        t.map_err(DeserializationError::new)
+    }
+}
 
 /// One column of a [`Row`]: name, type and the raw value.
 #[derive(Clone, Debug)]
@@ -1375,6 +1440,97 @@ mod tests {
                 "{bad}"
             );
         }
+    }
+
+    fn cell(typ: NativeType, value: Option<&[u8]>) -> Cell {
+        Cell {
+            name: "at".into(),
+            typ: ColumnType::Native(typ),
+            value: value.map(bytes::Bytes::copy_from_slice),
+        }
+    }
+
+    /// The `[value]` a type writes for a CQL type: length prefix, bytes.
+    fn written<T: SerializeValue>(value: &T, typ: NativeType) -> Vec<u8> {
+        let mut buf = Vec::new();
+        value
+            .serialize(
+                &ColumnType::Native(typ),
+                scylla::serialize::writers::CellWriter::new(&mut buf),
+            )
+            .unwrap();
+        buf
+    }
+
+    #[test]
+    fn timestamps_are_cql_milliseconds() {
+        let t: Timestamp = "2026-12-05T10:11:12.345Z".parse().unwrap();
+        let ms = 1_796_465_472_345_i64;
+        assert_eq!(t.as_millisecond(), ms);
+        // Written like the driver's own `CqlTimestamp`.
+        let bytes = written(&t, NativeType::Timestamp);
+        assert_eq!(
+            bytes,
+            written(&scylla::value::CqlTimestamp(ms), NativeType::Timestamp)
+        );
+        assert_eq!(&bytes[4..], ms.to_be_bytes());
+        // And read back.
+        let read: Timestamp = decode(&cell(NativeType::Timestamp, Some(&bytes[4..]))).unwrap();
+        assert_eq!(read, t);
+
+        // Sub-millisecond digits are truncated when written.
+        let fine: Timestamp = "2026-12-05T10:11:12.345999Z".parse().unwrap();
+        assert_eq!(written(&fine, NativeType::Timestamp), bytes);
+
+        // Before the epoch.
+        let old: Timestamp = "1901-02-03T04:05:06.789Z".parse().unwrap();
+        let b = written(&old, NativeType::Timestamp);
+        assert!(i64::from_be_bytes(b[4..].try_into().unwrap()) < 0);
+        assert_eq!(
+            decode::<Timestamp>(&cell(NativeType::Timestamp, Some(&b[4..]))).unwrap(),
+            old
+        );
+
+        // Nulls read as `None`; a non-null column needs a value.
+        let null = cell(NativeType::Timestamp, None);
+        assert_eq!(decode::<Option<Timestamp>>(&null).unwrap(), None);
+        assert!(decode::<Timestamp>(&null).is_err());
+        assert_eq!(
+            written(&Some(t), NativeType::Timestamp),
+            written(&t, NativeType::Timestamp)
+        );
+
+        // Other column types are refused, for reads and writes.
+        assert!(decode::<Timestamp>(&cell(NativeType::Text, Some(b"x"))).is_err());
+        assert!(decode::<Timestamp>(&cell(NativeType::BigInt, Some(&bytes[4..]))).is_err());
+        let mut buf = Vec::new();
+        assert!(
+            t.serialize(
+                &ColumnType::Native(NativeType::Text),
+                scylla::serialize::writers::CellWriter::new(&mut buf),
+            )
+            .is_err()
+        );
+
+        // Out of jiff's range (years -9999 to 9999): an error, not a panic.
+        let far = i64::MAX.to_be_bytes();
+        assert!(decode::<Timestamp>(&cell(NativeType::Timestamp, Some(&far))).is_err());
+    }
+
+    #[test]
+    fn dates_read_as_midnight_utc() {
+        let date = |days: u32| (days.to_be_bytes(), NativeType::Date);
+        let (b, typ) = date((1 << 31) + 1);
+        let t: Timestamp = decode(&cell(typ, Some(&b))).unwrap();
+        assert_eq!(t.to_string(), "1970-01-02T00:00:00Z");
+        let (b, typ) = date((1 << 31) - 1);
+        let t: Timestamp = decode(&cell(typ, Some(&b))).unwrap();
+        assert_eq!(t.to_string(), "1969-12-31T00:00:00Z");
+        let (b, typ) = date(0);
+        assert!(
+            decode::<Timestamp>(&cell(typ, Some(&b))).is_err(),
+            "out of range"
+        );
     }
 
     #[test]

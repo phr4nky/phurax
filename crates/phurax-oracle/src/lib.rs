@@ -65,7 +65,8 @@
 //!   column names. Columns are read back by name, case-insensitively.
 //! - Field types are those of the `oracle` crate (`ToSql` + `FromSql`):
 //!   `String`, integers, `f32`/`f64`, `Vec<u8>` (`RAW`/`BLOB`), `bool`
-//!   (`BOOLEAN`, 23ai only), chrono dates and times, and `Option` of them.
+//!   (`BOOLEAN`, 23ai only), [`Timestamp`], `oracle::sql_type::Timestamp`,
+//!   and `Option` of them.
 //!   `Uuid` is not supported: store ids as `String` (`VARCHAR2(36)`).
 //! - **Empty strings are `NULL` in Oracle**: `Some(String::new())` is read back
 //!   as `None`, and a `NOT NULL` column refuses `""` (a `500`). Validate
@@ -77,6 +78,15 @@
 //!   tenant filter; clauses (and `order_by`) that could leave the
 //!   parentheses, end the statement or start a comment (`) OR (`, `;`, `--`,
 //!   `/*`) are refused with a `500`.
+//! - [`Timestamp`] (a `jiff::Timestamp`) is bound as `TIMESTAMP WITH TIME
+//!   ZONE` in UTC; declare its columns `TIMESTAMP(6) WITH TIME ZONE` (or
+//!   `TIMESTAMP(9) …` for nanoseconds). It reads `TIMESTAMP WITH TIME ZONE`
+//!   with any offset, and `TIMESTAMP` and `DATE`, which are taken as UTC.
+//!   Every session runs in UTC (`ALTER SESSION SET TIME_ZONE = 'UTC'` when it
+//!   is created), whatever the time zone of the machine: `TIMESTAMP WITH
+//!   LOCAL TIME ZONE` reads as UTC, and a plain `TIMESTAMP` column (holding
+//!   the UTC time) compares with a bound `Timestamp` directly. Do not change
+//!   the session time zone in `with_connection`: pooled sessions keep it.
 //! - Paging uses `OFFSET … ROWS FETCH NEXT … ROWS ONLY` (Oracle 12c or later).
 //! - A duplicate key (`ORA-00001`) is `Error::Conflict` (409); a missing row
 //!   `Error::NotFound` (404); other driver errors are `500`s whose details are
@@ -122,10 +132,13 @@ pub use oracle;
 mod extension;
 mod sql;
 mod stores;
+mod timestamp;
 mod url;
 
 pub use extension::{CLIENT_MISSING, DbExtension, client_available};
 pub use stores::{claim_message, write_outbox};
+
+phurax_core::__timestamp_type!("nanosecond");
 
 /// Which database this is.
 pub const KIND: &str = "oracle";
@@ -194,8 +207,8 @@ impl std::fmt::Debug for Param {
 }
 
 /// Values accepted by [`Find::bind`]: strings (`&str`, `String`), numbers,
-/// `bool`, bytes, chrono dates and times, references to them and `Option`s
-/// of them. Wrap other `ToSql` types in [`Param::new`].
+/// `bool`, bytes, [`Timestamp`], the driver's date and interval types,
+/// references to them and `Option`s of them. Wrap other `ToSql` types in [`Param::new`].
 pub trait IntoParam {
     /// The value as a parameter.
     fn into_param(self) -> Param;
@@ -251,11 +264,7 @@ into_param!(
     oracle::sql_type::Timestamp,
     oracle::sql_type::IntervalDS,
     oracle::sql_type::IntervalYM,
-    chrono::NaiveDate,
-    chrono::NaiveDateTime,
-    chrono::DateTime<chrono::Utc>,
-    chrono::DateTime<chrono::FixedOffset>,
-    chrono::DateTime<chrono::Local>,
+    Timestamp,
 );
 
 impl IntoParam for &str {
@@ -341,10 +350,22 @@ impl Component for Db {
     }
 }
 
+/// The statement every new session runs once: times compare and convert
+/// in UTC, whatever the client machine's time zone.
+pub(crate) const SESSION_SETUP: &str = "ALTER SESSION SET TIME_ZONE = 'UTC'";
+
 fn acquire(pool: &oracle::pool::Pool, autocommit: bool) -> Result<oracle::Connection> {
     let mut conn = pool
         .get()
         .map_err(|e| Error::internal(anyhow::anyhow!("no database connection available: {e}")))?;
+    // Pooled sessions keep the setting; only a new one needs it.
+    if conn.is_new_connection() {
+        conn.execute(SESSION_SETUP, &[]).map_err(|e| {
+            Error::internal(anyhow::anyhow!(
+                "cannot set the session time zone to UTC: {e}"
+            ))
+        })?;
+    }
     conn.set_autocommit(autocommit);
     Ok(conn)
 }

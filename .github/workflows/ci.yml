@@ -101,6 +101,14 @@ jobs:
         env:
           DB: ${{ matrix.db }}
         run: cargo test -p phurax --no-default-features --features "$DB,devservices,testing" --test "db_$DB"
+      # Times must not depend on the machine's time zone (Oracle sessions run
+      # in UTC; the driver reports the client's offset).
+      - name: Time zone independence on ${{ matrix.db }}
+        if: matrix.db == 'oracle'
+        env:
+          DB: ${{ matrix.db }}
+          TZ: Asia/Kolkata
+        run: cargo test -p phurax --no-default-features --features "$DB,devservices,testing" --test db --test "db_$DB"
 
   msrv:
     name: minimum supported Rust version

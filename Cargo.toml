@@ -52,8 +52,9 @@ opentelemetry-appender-tracing = { version = "0.33", default-features = false }
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json", "fmt"] }
 url = "2"
 uuid = { version = "1", features = ["v4", "serde"] }
+jiff = { version = "1", features = ["serde"] }
 schemars = { version = "1", features = ["uuid1"] }
-sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls", "uuid", "chrono", "migrate", "macros", "json"] }
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls", "uuid", "migrate", "macros", "json"] }
 redis = { version = "1.8", features = ["tokio-comp", "connection-manager"] }
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
 jsonwebtoken = { version = "12", features = ["rust_crypto"] }

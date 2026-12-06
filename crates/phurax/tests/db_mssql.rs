@@ -1,7 +1,8 @@
 //! SQL Server specifics of `phurax::db`, beyond the shared conformance test
 //! (`tests/db.rs`): numbered `@Pn` parameters, tenant filters that a `find`
 //! clause cannot widen, transactions that never leak to the next user of a
-//! connection, `claim_message` inside a transaction, and migrations.
+//! connection, `claim_message` inside a transaction, migrations, and
+//! timestamps from every date and time type.
 //!
 //! ```text
 //! cargo test -p phurax --no-default-features --features mssql,devservices,testing --test db_mssql
@@ -144,6 +145,63 @@ async fn find_binds_numbered_parameters() {
 
     items.delete_by_id(&a.id).await.unwrap();
     items.delete_by_id(&b.id).await.unwrap();
+}
+
+#[phurax::test]
+async fn timestamps_read_every_date_time_type() {
+    use phurax::db::{Timestamp, column};
+    let Some((_app, db)) = start(builder()).await else {
+        return;
+    };
+    let ts = |text: &str| text.parse::<Timestamp>().unwrap();
+    // DATETIMEOFFSET with any offset is the instant; the others are UTC.
+    let rows = db
+        .query(
+            "SELECT CAST('2026-12-05T11:11:12.3456789+01:00' AS DATETIMEOFFSET(7)) AS dto,
+                    CAST('2026-12-05T10:11:12.3456789' AS DATETIME2(7)) AS dt2,
+                    CAST('2026-12-05T10:11:12.5' AS DATETIME) AS dt,
+                    CAST('2026-12-05T10:11:00' AS SMALLDATETIME) AS sdt,
+                    CAST(NULL AS DATETIMEOFFSET) AS missing",
+            &[],
+        )
+        .await
+        .unwrap();
+    let row = &rows[0];
+    let want = ts("2026-12-05T10:11:12.3456789Z");
+    assert_eq!(column::<Timestamp>(row, "dto").unwrap(), want);
+    assert_eq!(column::<Timestamp>(row, "dt2").unwrap(), want);
+    assert_eq!(
+        column::<Timestamp>(row, "dt").unwrap(),
+        ts("2026-12-05T10:11:12.5Z")
+    );
+    assert_eq!(
+        column::<Timestamp>(row, "sdt").unwrap(),
+        ts("2026-12-05T10:11:00Z")
+    );
+    assert_eq!(column::<Option<Timestamp>>(row, "missing").unwrap(), None);
+    assert!(column::<Timestamp>(row, "missing").is_err());
+
+    // A parameter is DATETIMEOFFSET with offset 0, kept to 100 ns.
+    let rows = db
+        .query(
+            "SELECT @P1 AS t, DATEPART(TZOFFSET, @P1) AS tz,
+                    CAST(CASE WHEN @P1 = CAST('2026-12-05T10:11:12.3456789Z' AS DATETIMEOFFSET(7))
+                         THEN 1 ELSE 0 END AS INT) AS same",
+            &[&want],
+        )
+        .await
+        .unwrap();
+    assert_eq!(column::<Timestamp>(&rows[0], "t").unwrap(), want);
+    assert_eq!(column::<i32>(&rows[0], "tz").unwrap(), 0);
+    assert_eq!(column::<i32>(&rows[0], "same").unwrap(), 1);
+
+    // Before the year 1 SQL Server has no date: the statement fails.
+    let ancient = ts("-000005-01-01T00:00:00Z");
+    assert!(
+        db.query("SELECT CAST(@P1 AS DATETIMEOFFSET) AS t", &[&ancient])
+            .await
+            .is_err()
+    );
 }
 
 #[phurax::test]

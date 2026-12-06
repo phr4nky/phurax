@@ -20,9 +20,9 @@ serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 tracing.workspace = true
-# The ScyllaDB driver, fully compatible with Apache Cassandra. `chrono-04`:
-# `chrono` timestamps as entity fields; `rustls-023`: `db.tls`.
-scylla = { version = "1", features = ["chrono-04", "rustls-023"] }
+# The ScyllaDB driver, fully compatible with Apache Cassandra. `rustls-023`:
+# `db.tls`. Timestamps are `phurax::db::Timestamp` (jiff), not chrono.
+scylla = { version = "1", features = ["rustls-023"] }
 futures-util.workspace = true
 bytes = "1"
 rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
