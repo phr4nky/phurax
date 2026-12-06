@@ -14,6 +14,12 @@ All notable changes to this project are documented here. The format follows
   unavailable or refusing models fall back along `fallback`; every call is audited without its
   text and measured (`llm_*` metrics). API keys are secrets that rotate without a restart;
   outgoing calls follow the REST client's network rules. `provider = "mock"` for dev and test.
+- AI governance for the LLM gateway: declared uses under `[llm.purposes.<name>]` (description,
+  owner, risk class, allowed models, roles and permissions of callers, `personal_data = "redact" |
+  "block" | "allow"`, token cap and budget per tenant). With any use declared, every call names
+  one. Kill switches for all calls, single models and single uses, in configuration and at
+  runtime (`Llm::set_enabled`, `Llm::set_model_enabled`, audited). `Llm::register()` and the Dev
+  UI page `/q/dev/ai` list models and uses with their controls.
 - Databases: besides PostgreSQL, the features `mysql` (MySQL 8, MariaDB 10.6+), `sqlite`
   (bundled), `mssql` (SQL Server 2019+, Azure SQL), `oracle` (Oracle Database 19c+, needs the
   Oracle Instant Client), `mongodb` and `cassandra` (Apache Cassandra 4+, ScyllaDB). An

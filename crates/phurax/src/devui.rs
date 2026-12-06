@@ -65,6 +65,8 @@ pub(crate) fn router(info: DevInfo) -> Router {
         .route("/q/dev/messaging.json", get(json_of(messaging)))
         .route("/q/dev/tools", get(page(mcp_tools, render_tools)))
         .route("/q/dev/tools.json", get(json_of(mcp_tools)))
+        .route("/q/dev/ai", get(page(ai_register, render_ai)))
+        .route("/q/dev/ai.json", get(json_of(ai_register)))
         .route("/q/dev/jobs", get(page(jobs, render_jobs)))
         .route("/q/dev/jobs.json", get(json_of(jobs)))
         .route("/q/dev/caches", get(page(caches, render_caches)))
@@ -354,6 +356,18 @@ fn mcp_tools(info: &DevInfo) -> Json {
     })
 }
 
+/// The LLM gateway's register: models, declared purposes, controls.
+#[allow(unused_variables)]
+fn ai_register(info: &DevInfo) -> Json {
+    #[cfg(feature = "llm")]
+    if let Some(llm) = info.container.try_get::<crate::llm::Llm>() {
+        let mut v = serde_json::to_value(llm.register()).unwrap_or(Json::Null);
+        v["compiled"] = json!(true);
+        return v;
+    }
+    json!({ "compiled": cfg!(feature = "llm") })
+}
+
 async fn health(info: &DevInfo) -> Json {
     let mut checks = Vec::new();
     for check in info.container.health_checks() {
@@ -393,7 +407,7 @@ fn text(v: &Json) -> String {
 }
 
 fn layout(title: &str, body: &str) -> String {
-    const NAV: [(&str, &str); 12] = [
+    const NAV: [(&str, &str); 13] = [
         ("/q/dev", "Overview"),
         ("/q/dev/config", "Config"),
         ("/q/dev/components", "Components"),
@@ -405,6 +419,7 @@ fn layout(title: &str, body: &str) -> String {
         ("/q/dev/outbox", "Outbox"),
         ("/q/dev/otel", "OpenTelemetry"),
         ("/q/dev/tools", "MCP Tools"),
+        ("/q/dev/ai", "AI Register"),
         ("/q/dev/security", "Security"),
     ];
     let nav: String = NAV
@@ -583,6 +598,97 @@ fn render_messaging(d: &Json) -> (String, String) {
     b.push_str("</table>");
     b.push_str(&json_link("/q/dev/messaging.json"));
     ("Messaging".into(), b)
+}
+
+fn render_ai(d: &Json) -> (String, String) {
+    let mut b = String::new();
+    if d["compiled"] != true {
+        b.push_str("<p>The LLM gateway is not compiled in: <code>cargo phurax add llm</code>.</p>");
+        b.push_str(&json_link("/q/dev/ai.json"));
+        return ("AI Register".into(), b);
+    }
+    let on = |v: &Json| {
+        if v == true {
+            "<span class=up>on</span>"
+        } else {
+            "<span class=down>off</span>"
+        }
+    };
+    let _ = write!(
+        b,
+        "<p>Calls: {}. A declared use is required: {}. Personal data: redacted {}, restored {}; kinds {}. Budget per tenant and day: {} tokens ({} store, {} tenants with their own).</p>",
+        on(&d["enabled"]),
+        on(&d["require_purpose"]),
+        on(&d["personal_data"]["redact"]),
+        on(&d["personal_data"]["restore"]),
+        d["personal_data"]["kinds"]
+            .as_array()
+            .map(|k| k.iter().map(text).collect::<Vec<_>>().join(", "))
+            .unwrap_or_default(),
+        if d["budget"]["tokens_per_day"] == 0 {
+            "unlimited".to_string()
+        } else {
+            text(&d["budget"]["tokens_per_day"])
+        },
+        text(&d["budget"]["store"]),
+        d["budget"]["tenants_with_own_budget"],
+    );
+    let list = |v: &Json| {
+        v.as_array()
+            .map(|k| k.iter().map(text).collect::<Vec<_>>().join(", "))
+            .unwrap_or_default()
+    };
+    b.push_str("<h2>Models</h2><table><tr><th>Name</th><th>Provider</th><th>Model</th><th>Host</th><th>Fallback</th><th>In service</th></tr>");
+    for m in d["models"].as_array().cloned().unwrap_or_default() {
+        let _ = write!(
+            b,
+            "<tr><td><code>{}</code></td><td>{}</td><td><code>{}</code></td><td>{}</td><td>{}</td><td>{}</td></tr>",
+            text(&m["name"]),
+            text(&m["provider"]),
+            text(&m["model"]),
+            text(&m["host"]),
+            list(&m["fallback"]),
+            on(&m["enabled"]),
+        );
+    }
+    b.push_str("</table><h2>Declared uses</h2>");
+    let purposes = d["purposes"].as_array().cloned().unwrap_or_default();
+    if purposes.is_empty() {
+        b.push_str("<p class=muted>None declared: add <code>[llm.purposes.&lt;name&gt;]</code> with a description.</p>");
+    } else {
+        b.push_str("<table><tr><th>Use</th><th>Description</th><th>Owner</th><th>Risk</th><th>Models</th><th>Callers</th><th>Personal data</th><th>Tokens/day</th><th>On</th></tr>");
+        for p in purposes {
+            let callers = [list(&p["roles"]), list(&p["permissions"])]
+                .into_iter()
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join(" + ");
+            let _ = write!(
+                b,
+                "<tr><td><code>{}</code></td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+                text(&p["name"]),
+                text(&p["description"]),
+                text(&p["owner"]),
+                text(&p["risk"]),
+                if p["models"].as_array().is_some_and(|m| !m.is_empty()) {
+                    list(&p["models"])
+                } else {
+                    "any".into()
+                },
+                if callers.is_empty() {
+                    "<span class=masked>anyone</span>".to_string()
+                } else {
+                    callers
+                },
+                text(&p["personal_data"]),
+                text(&p["tokens_per_day"]),
+                on(&p["enabled"]),
+            );
+        }
+        b.push_str("</table>");
+    }
+    b.push_str(&json_link("/q/dev/ai.json"));
+    ("AI Register".into(), b)
 }
 
 fn render_tools(d: &Json) -> (String, String) {

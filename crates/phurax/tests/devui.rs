@@ -56,6 +56,7 @@ async fn dev_ui_pages_and_json() {
         "/health",
         "/messaging",
         "/tools",
+        "/ai",
         "/jobs",
         "/caches",
         "/outbox",

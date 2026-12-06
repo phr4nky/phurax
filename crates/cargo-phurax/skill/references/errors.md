@@ -53,6 +53,8 @@ A start error is a `configuration error:` line that names the key or environment
 | `db.url is not a valid … URL` | Use the form the message names for the enabled database (`postgres://`, `mysql://`, `sqlite://`, `mssql://`, `oracle://`, `mongodb://`, `cassandra://`). The feature chooses the driver, not the URL. |
 | `cannot load the Oracle Instant Client` (DPI-1047) | Install the Oracle Instant Client on the machine and in the container image, then set `db.oracle.lib_dir` (`PHURAX_DB__ORACLE__LIB_DIR`) or `LD_LIBRARY_PATH`. |
 | Cassandra: the primary key of a table is not supported | Use `PRIMARY KEY (id)` or `PRIMARY KEY ((tenant), id)`, as the message says. |
+| `llm.purposes.<name>: description is missing` / `risk = "high" needs an owner` | Write what the model is used for and who answers for it: it is the AI register. Do not pick a lower risk class to skip the owner. |
+| `every LLM request must name its use` / `the AI use … is not declared` (500 at the call) | Add `.purpose("name")` to the `Chat` and declare `[llm.purposes.name]` with a description, the models, roles and `personal_data` it needs. |
 | `migration … was previously applied but is missing` / checksum changed | Never edit or delete an applied migration; add a new one. In dev, remove the Dev Service container to start over. |
 
 ## Responses that surprise
@@ -66,4 +68,8 @@ A start error is a `configuration error:` line that names the key or environment
 | `403` from `principal.authorize(…)` | The `Policy` said no; the audit log has a `policy denied` line with its name. |
 | `500` with only an `error_id` | An internal error. The message is in the server log under that id, on purpose. |
 | `503 the request took too long` | The handler exceeded `http.request_timeout_secs`. |
+| `403 not allowed to use the AI use …` | The caller lacks the purpose's `roles` or `permissions`, or the `Chat` has no `.on_behalf_of(&principal)`. |
+| `400 the text contains personal data …` | The purpose has `personal_data = "block"`. Ask the user to remove it; `allow` only with a processing agreement. |
+| `429` from an LLM call | The tenant's daily token budget (`[llm.budget]`) or the purpose's `tokens_per_day` is used up. |
+| `503 calls to language models are switched off` / `… is out of service` | The kill switch (`Llm::set_enabled`, `[llm] enabled`) or every allowed model is off. |
 | `415` or `505` on a gRPC method | The call was not `application/grpc` over HTTP/2. |
