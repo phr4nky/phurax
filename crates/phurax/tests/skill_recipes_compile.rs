@@ -13,5 +13,10 @@ mod events_jobs;
 #[path = "../../cargo-phurax/skill/recipes/grpc.rs"]
 mod grpc;
 
+#[cfg(feature = "llm")]
+#[allow(dead_code)]
+#[path = "../../cargo-phurax/skill/recipes/llm.rs"]
+mod llm;
+
 #[test]
 fn the_recipes_compile() {}

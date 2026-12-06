@@ -1,0 +1,113 @@
+//! Token budgets per tenant and UTC day.
+
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use phurax_core::{BoxFuture, Result};
+
+/// Where token counts are kept: in memory (per instance) or in Redis
+/// (shared by all instances, feature `redis`).
+pub trait BudgetStore: Send + Sync {
+    /// Tokens used by `key` on `day` (days since 1970-01-01, UTC).
+    fn used<'a>(&'a self, key: &'a str, day: u64) -> BoxFuture<'a, Result<u64>>;
+    /// Adds `tokens` and returns the new total.
+    fn add<'a>(&'a self, key: &'a str, day: u64, tokens: u64) -> BoxFuture<'a, Result<u64>>;
+}
+
+/// The current UTC day.
+pub(crate) fn today() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() / 86_400)
+        .unwrap_or(0)
+}
+
+/// Counts per instance; old days are dropped.
+#[derive(Default)]
+pub struct MemoryBudgetStore {
+    counts: Mutex<HashMap<(String, u64), u64>>,
+}
+
+impl BudgetStore for MemoryBudgetStore {
+    fn used<'a>(&'a self, key: &'a str, day: u64) -> BoxFuture<'a, Result<u64>> {
+        let n = self
+            .counts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&(key.to_string(), day))
+            .copied()
+            .unwrap_or(0);
+        Box::pin(async move { Ok(n) })
+    }
+
+    fn add<'a>(&'a self, key: &'a str, day: u64, tokens: u64) -> BoxFuture<'a, Result<u64>> {
+        let mut counts = self.counts.lock().unwrap_or_else(|e| e.into_inner());
+        counts.retain(|(_, d), _| *d + 1 >= day);
+        let n = counts.entry((key.to_string(), day)).or_default();
+        *n = n.saturating_add(tokens);
+        let n = *n;
+        Box::pin(async move { Ok(n) })
+    }
+}
+
+#[cfg(feature = "redis")]
+pub(crate) mod redis_store {
+    use phurax_core::{BoxFuture, Error, Result};
+    use phurax_redis::redis::{self, AsyncCommands, aio::ConnectionManager};
+    use sha2::{Digest, Sha256};
+
+    use super::BudgetStore;
+
+    /// Counts in Redis, shared by all instances; a key lives two days.
+    pub(crate) struct RedisBudgetStore(pub(crate) ConnectionManager);
+
+    /// `phurax:llm:<sha256(tenant)>:<day>`: no tenant ids in Redis.
+    fn key(tenant: &str, day: u64) -> String {
+        let hash = Sha256::digest(tenant.as_bytes());
+        let hex: String = hash.iter().map(|b| format!("{b:02x}")).collect();
+        format!("phurax:llm:{hex}:{day}")
+    }
+
+    impl BudgetStore for RedisBudgetStore {
+        fn used<'a>(&'a self, tenant: &'a str, day: u64) -> BoxFuture<'a, Result<u64>> {
+            Box::pin(async move {
+                let mut c = self.0.clone();
+                let n: Option<u64> = c.get(key(tenant, day)).await.map_err(Error::internal)?;
+                Ok(n.unwrap_or(0))
+            })
+        }
+
+        fn add<'a>(&'a self, tenant: &'a str, day: u64, tokens: u64) -> BoxFuture<'a, Result<u64>> {
+            Box::pin(async move {
+                let mut c = self.0.clone();
+                let k = key(tenant, day);
+                let (n,): (u64,) = redis::pipe()
+                    .atomic()
+                    .incr(&k, tokens)
+                    .expire(&k, 2 * 86_400)
+                    .ignore()
+                    .query_async(&mut c)
+                    .await
+                    .map_err(Error::internal)?;
+                Ok(n)
+            })
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn counts_per_key_and_day() {
+        let s = MemoryBudgetStore::default();
+        assert_eq!(s.add("acme", 10, 5).await.unwrap(), 5);
+        assert_eq!(s.add("acme", 10, 7).await.unwrap(), 12);
+        assert_eq!(s.used("globex", 10).await.unwrap(), 0);
+        // A new day starts at zero; days before yesterday are dropped.
+        assert_eq!(s.add("acme", 12, 1).await.unwrap(), 1);
+        assert_eq!(s.used("acme", 10).await.unwrap(), 0);
+    }
+}

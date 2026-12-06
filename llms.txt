@@ -49,6 +49,13 @@ Key facts for code generation:
 - Served at `/mcp`; `[mcp]` config: `allowed_origins`, `max_calls_per_minute`, `output_guard` (`sanitize`|`block`|`off`), `require_auth`, `resource`.
 - Untrusted text for prompts: `phurax::ai::guard::{scan, sanitize, wrap_untrusted}`.
 
+## LLM gateway (feature `llm`)
+- Inject `#[inject] llm: Llm`; `self.llm.chat(Chat::new().system("…").user(text).on_behalf_of(&principal).purpose("label")).await?` → `Reply { text, model, provider_model, usage: Usage { input_tokens, output_tokens }, stop: Stop::{End, MaxTokens, Refusal, Other} }`. Also `.assistant(text)`, `.messages(iter)`, `.max_tokens(n)`, `.model("name")`, `.tenant(&tenant)`; `self.llm.ask("…")` → `String`; `self.llm.extract::<T: Deserialize + JsonSchema>(chat)` → `T` (structured output). A request starts with a user message; user or document text goes into user messages, not the system prompt.
+- Config: `[llm] default`, `max_tokens` (4096), `sanitize` (true); `[llm.models.<name>] provider = "anthropic" | "openai" | "mock"`, `model`, `api_key` (secret `llm.models.<name>.api_key`), `base_url`, `fallback = ["other"]`, `max_tokens`, `timeout_secs` (120), `proxy`, `allow_http`, `effort` (anthropic), `server_fallback` (anthropic, true), `reply` (mock). `mock` refuses `prod`.
+- `[llm.pii] redact` (true), `restore` (true), `patterns = { label = "regex" }`: e-mail, IBAN, card, phone, IPv4 → `[EMAIL_1]` placeholders before sending, values restored in the answer.
+- `[llm.budget] tokens_per_day` (per tenant and UTC day, 0 = none), `tenants = { id = n }`, `store = "memory" | "redis"`: over budget → `429`; store down → `503`. `llm.used_today(Some("tenant"))`.
+- Fallback on unavailable (timeout, 429, 5xx) or refusal, in `fallback` order; 4xx do not fall back. Audit event `phurax::audit` action `llm` (no text); metrics `llm_requests_total`, `llm_tokens_total`, `llm_request_duration_seconds`, `llm_budget_refusals_total`.
+
 ## Docs
 
 - [README](https://github.com/phr4nky/phurax/blob/main/README.md): guide and reference

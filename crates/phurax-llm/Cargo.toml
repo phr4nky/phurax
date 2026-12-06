@@ -1,0 +1,36 @@
+[package]
+name = "phurax-llm"
+description = "LLM gateway for Phurax: Anthropic and OpenAI-compatible models with tenant budgets, PII redaction, fallback, audit and metrics"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[features]
+## Token budgets shared by all instances through Redis (`[llm.budget] store = "redis"`).
+redis = ["dep:phurax-redis", "dep:sha2"]
+
+[dependencies]
+phurax-core.workspace = true
+phurax-client.workspace = true
+phurax-ai.workspace = true
+phurax-redis = { workspace = true, optional = true }
+anyhow.workspace = true
+async-trait.workspace = true
+metrics.workspace = true
+regex.workspace = true
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2 = { version = "0.11", optional = true }
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+axum.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
+
+[lints]
+workspace = true

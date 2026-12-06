@@ -38,6 +38,7 @@ cargo phurax verify                         # the gate: format, lints, tests, ac
 | Tables, queries, migrations, data per tenant | `postgres` (or `mysql`, `sqlite`, `mssql`, `oracle`, `mongodb`, `cassandra`: one per project, see "Persistence" in `references/reference.md`) | `recipes/postgres.rs` (on another SQL database only the placeholders differ) |
 | Events between services, scheduled jobs | `nats` or `kafka` | `recipes/events_jobs.rs` |
 | gRPC, unary and streaming | `grpc` | `recipes/grpc.rs` |
+| Calling a language model: answers, structured output | `llm` | `recipes/llm.rs` |
 
 Everything else (caching, retries and circuit breakers, REST clients, WebSockets, MCP tools,
 sessions for browsers, API keys, secrets, tracing, Kubernetes manifests) is in

@@ -37,7 +37,7 @@ mongodb = ["dep:phurax-mongodb"]
 ## Apache Cassandra 4+ / ScyllaDB (no transactions: no outbox or idempotent consumers).
 cassandra = ["dep:phurax-cassandra"]
 ## Redis client.
-redis = ["dep:phurax-redis", "phurax-core/redis", "dep:sha2"]
+redis = ["dep:phurax-redis", "phurax-core/redis", "dep:sha2", "phurax-llm?/redis"]
 ## REST client with SSRF protection: RestClient, #[rest_client("name")].
 rest-client = ["dep:phurax-client"]
 ## Secrets from HashiCorp Vault (KV v2) via `[secrets.vault]`.
@@ -46,6 +46,9 @@ vault = ["dep:reqwest", "dep:url", "phurax-core/http-client"]
 ai = ["dep:phurax-ai"]
 ## Alias of `ai`.
 mcp = ["ai"]
+## LLM gateway: `Llm` for Anthropic and OpenAI-compatible models, with tenant budgets,
+## PII redaction, fallback, audit and metrics.
+llm = ["dep:phurax-llm", "ai", "rest-client"]
 ## OpenAPI document and Swagger UI.
 openapi = ["dep:phurax-openapi"]
 ## Messaging on NATS: #[consumer], #[incoming("topic")], Messaging::publish.
@@ -76,6 +79,7 @@ phurax-oracle = { workspace = true, optional = true }
 phurax-mongodb = { workspace = true, optional = true }
 phurax-cassandra = { workspace = true, optional = true }
 phurax-ai = { workspace = true, optional = true }
+phurax-llm = { workspace = true, optional = true }
 phurax-redis = { workspace = true, optional = true }
 phurax-client = { workspace = true, optional = true }
 phurax-openapi = { workspace = true, optional = true }
@@ -248,3 +252,11 @@ required-features = ["cassandra", "devservices", "testing"]
 [[test]]
 name = "middleware"
 required-features = ["security", "testing"]
+
+[[test]]
+name = "llm"
+required-features = ["llm", "security", "testing"]
+
+[[test]]
+name = "llm_redis"
+required-features = ["llm", "redis", "devservices"]
