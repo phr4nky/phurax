@@ -21,6 +21,99 @@ crate::dialect_module!(sqlx::MySql, sqlx::MySqlConnection);
 
 pub use crate::__sqlx_entity as __entity;
 
+phurax_core::__timestamp_type!("microsecond");
+
+// Sent as UTC text (the server converts it to the column's type); read from
+// the binary DATETIME/TIMESTAMP format. The session time zone is `+00:00`.
+impl sqlx::Type<MySql> for Timestamp {
+    fn type_info() -> sqlx::mysql::MySqlTypeInfo {
+        <str as sqlx::Type<MySql>>::type_info()
+    }
+
+    fn compatible(ty: &sqlx::mysql::MySqlTypeInfo) -> bool {
+        use sqlx::TypeInfo as _;
+        matches!(ty.name(), "DATETIME" | "TIMESTAMP")
+    }
+}
+
+impl sqlx::Encode<'_, MySql> for Timestamp {
+    fn encode_by_ref(
+        &self,
+        buf: &mut Vec<u8>,
+    ) -> std::result::Result<sqlx::encode::IsNull, sqlx::error::BoxDynError> {
+        let text = phurax_core::db::format_db_timestamp(self.0, ' ', "");
+        <&str as sqlx::Encode<MySql>>::encode(text.as_str(), buf)
+    }
+}
+
+impl<'r> sqlx::Decode<'r, MySql> for Timestamp {
+    fn decode(
+        value: sqlx::mysql::MySqlValueRef<'r>,
+    ) -> std::result::Result<Self, sqlx::error::BoxDynError> {
+        let bytes = <&[u8] as sqlx::Decode<MySql>>::decode(value)?;
+        Ok(Self(decode_mysql_datetime(bytes)?))
+    }
+}
+
+/// The binary protocol's DATETIME: a length byte (0, 4, 7 or 11), then
+/// year (u16 LE), month, day, hour, minute, second, microseconds (u32 LE).
+/// Text results (`2026-12-05 10:11:12.5`) start with a digit instead.
+fn decode_mysql_datetime(b: &[u8]) -> Result<phurax_core::db::__jiff::Timestamp> {
+    let binary = matches!(b.first(), Some(0 | 4 | 7 | 11)) && b.len() == b[0] as usize + 1;
+    if !binary {
+        let text = std::str::from_utf8(b)
+            .map_err(|_| Error::internal(anyhow::anyhow!("DATETIME is neither binary nor text")))?;
+        return phurax_core::db::parse_db_timestamp(text);
+    }
+    let len = b[0];
+    if len == 0 {
+        return Err(Error::internal(anyhow::anyhow!(
+            "zero DATETIME (0000-00-00) is not a timestamp"
+        )));
+    }
+    let year = u16::from_le_bytes([b[1], b[2]]) as i16;
+    let (month, day) = (b[3] as i8, b[4] as i8);
+    let (hour, minute, second) = if len >= 7 {
+        (b[5] as i8, b[6] as i8, b[7] as i8)
+    } else {
+        (0, 0, 0)
+    };
+    let micros = if len == 11 {
+        u32::from_le_bytes([b[8], b[9], b[10], b[11]]) as i32
+    } else {
+        0
+    };
+    phurax_core::db::from_utc_parts(year, month, day, hour, minute, second, micros * 1000)
+}
+
+#[cfg(test)]
+mod timestamp_tests {
+    use super::*;
+
+    #[test]
+    fn decodes_binary_and_text_datetimes() {
+        let want: phurax_core::db::__jiff::Timestamp =
+            "2026-12-05T10:11:12.000500Z".parse().unwrap();
+        let mut b = vec![11u8];
+        b.extend(2026u16.to_le_bytes());
+        b.extend([12, 5, 10, 11, 12]);
+        b.extend(500u32.to_le_bytes());
+        assert_eq!(decode_mysql_datetime(&b).unwrap(), want);
+        assert_eq!(
+            decode_mysql_datetime(b"2026-12-05 10:11:12.000500").unwrap(),
+            want
+        );
+        let day = [4u8, 0xEA, 0x07, 12, 5];
+        assert_eq!(
+            decode_mysql_datetime(&day).unwrap(),
+            "2026-12-05T00:00:00Z"
+                .parse::<phurax_core::db::__jiff::Timestamp>()
+                .unwrap()
+        );
+        assert!(decode_mysql_datetime(&[0]).is_err());
+    }
+}
+
 impl Dialect for MySql {
     const KIND: &'static str = "mysql";
     const NUMBERED: bool = false;

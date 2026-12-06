@@ -27,6 +27,48 @@ crate::dialect_module!(sqlx::Sqlite, sqlx::SqliteConnection);
 
 pub use crate::__sqlx_entity as __entity;
 
+phurax_core::__timestamp_type!("microsecond");
+
+// Stored as fixed-width UTC text (`2026-12-05T10:11:12.500000Z`), which
+// sorts and compares like the time. Integers are read as Unix seconds.
+impl sqlx::Type<Sqlite> for Timestamp {
+    fn type_info() -> sqlx::sqlite::SqliteTypeInfo {
+        <str as sqlx::Type<Sqlite>>::type_info()
+    }
+
+    fn compatible(ty: &sqlx::sqlite::SqliteTypeInfo) -> bool {
+        use sqlx::TypeInfo as _;
+        matches!(
+            ty.name(),
+            "TEXT" | "DATETIME" | "TIMESTAMP" | "DATE" | "INTEGER" | "NULL"
+        )
+    }
+}
+
+impl<'q> sqlx::Encode<'q, Sqlite> for Timestamp {
+    fn encode_by_ref(
+        &self,
+        buf: &mut <Sqlite as sqlx::Database>::ArgumentBuffer,
+    ) -> std::result::Result<sqlx::encode::IsNull, sqlx::error::BoxDynError> {
+        let text = phurax_core::db::format_db_timestamp(self.0, 'T', "Z");
+        <String as sqlx::Encode<Sqlite>>::encode(text, buf)
+    }
+}
+
+impl<'r> sqlx::Decode<'r, Sqlite> for Timestamp {
+    fn decode(
+        value: sqlx::sqlite::SqliteValueRef<'r>,
+    ) -> std::result::Result<Self, sqlx::error::BoxDynError> {
+        use sqlx::{TypeInfo as _, ValueRef as _};
+        if value.type_info().name() == "INTEGER" {
+            let secs = <i64 as sqlx::Decode<Sqlite>>::decode(value)?;
+            return Ok(Self(phurax_core::db::__jiff::Timestamp::from_second(secs)?));
+        }
+        let text = <&str as sqlx::Decode<Sqlite>>::decode(value)?;
+        Ok(Self(phurax_core::db::parse_db_timestamp(text)?))
+    }
+}
+
 /// The current time in Unix milliseconds, on the database clock.
 const NOW_MS: &str = "CAST((julianday('now') - 2440587.5) * 86400000.0 AS INTEGER)";
 

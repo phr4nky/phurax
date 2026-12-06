@@ -70,6 +70,28 @@
 //! `{"$and": [filter, {tenant: …}]}`, so `$or` in the filter cannot widen
 //! it to other tenants.
 //!
+//! # Points in time
+//!
+//! [`Timestamp`] (a `jiff::Timestamp`) is stored as a BSON `DateTime`, so
+//! `$gt`/`$lt` and sorts compare times, not text. BSON keeps milliseconds:
+//! a sub-millisecond part is truncated on write (towards the past, e.g.
+//! `…12.3459Z` is stored as `…12.345Z`). Reading also accepts RFC 3339
+//! strings, so documents written as text still load. In JSON responses a
+//! `Timestamp` is RFC 3339 text. Filter with the value itself:
+//!
+//! ```ignore
+//! #[derive(Entity, Serialize)]
+//! #[entity(table = "events")]
+//! struct Event { id: String, at: Timestamp, done: Option<Timestamp> }
+//!
+//! let since = Timestamp::now();
+//! events.find(doc! { "at": { "$gt": since } }).sort(doc! { "at": 1 }).all()
+//! ```
+//!
+//! Only entity fields of type `Timestamp` or `Option<Timestamp>` are stored
+//! as `DateTime`; a `Timestamp` nested in another value (a `Vec`, a struct)
+//! is stored as RFC 3339 text.
+//!
 //! # Limitations
 //!
 //! - No migrations: create indexes in code (`db.collection(..).create_index(..)`).
@@ -81,6 +103,7 @@
 //!   takes longer may see another relay send the same messages (consumers
 //!   are idempotent by message id).
 
+use std::any::TypeId;
 use std::marker::PhantomData;
 use std::ops::{Deref, DerefMut};
 use std::sync::{Arc, RwLock, Weak};
@@ -91,6 +114,7 @@ use futures_util::TryStreamExt;
 use mongodb::bson::{self as bson_crate, Bson, Document, doc};
 use mongodb::options::ClientOptions;
 use mongodb::{Client, ClientSession, Collection, Database};
+use phurax_core::db::__jiff;
 use phurax_core::{
     BoxFuture, Component, Config, Container, Error, Extension, HealthCheck, Result, Tenant,
 };
@@ -409,10 +433,18 @@ pub struct Binder {
 }
 
 impl Binder {
-    /// Adds field `column` with `value` serialized to BSON.
-    pub fn bind<T: Serialize + ?Sized>(&mut self, column: &'static str, value: &T) -> Result<()> {
-        let v = bson_crate::to_bson(value)
+    /// Adds field `column` with `value` serialized to BSON. A
+    /// [`Timestamp`] or `Option<Timestamp>` becomes a BSON `DateTime`.
+    pub fn bind<T: Serialize + ?Sized + 'static>(
+        &mut self,
+        column: &'static str,
+        value: &T,
+    ) -> Result<()> {
+        let mut v = bson_crate::to_bson(value)
             .map_err(|e| Error::internal(anyhow::anyhow!("cannot encode field `{column}`: {e}")))?;
+        if is_timestamp::<T>() {
+            v = timestamp_to_bson(column, v)?;
+        }
         self.doc.insert(column, v);
         Ok(())
     }
@@ -425,11 +457,83 @@ impl Binder {
 
 /// Reads field `name` of `row` (used by the code `#[derive(Entity)]`
 /// generates). A missing field reads as `null`, so `Option` fields may be
-/// absent.
-pub fn column<T: DeserializeOwned>(row: &Row, name: &str) -> Result<T> {
-    let value = row.get(name).cloned().unwrap_or(Bson::Null);
+/// absent. A [`Timestamp`] field reads a BSON `DateTime` or RFC 3339 text.
+pub fn column<T: DeserializeOwned + 'static>(row: &Row, name: &str) -> Result<T> {
+    let mut value = row.get(name).cloned().unwrap_or(Bson::Null);
+    if is_timestamp::<T>() {
+        value = timestamp_from_bson(name, value)?;
+    }
     bson_crate::from_bson(value)
         .map_err(|e| Error::internal(anyhow::anyhow!("cannot read field `{name}`: {e}")))
+}
+
+// -------------------------------------------------------------- timestamps
+
+phurax_core::__timestamp_type!("millisecond");
+
+/// Milliseconds since the Unix epoch, the sub-millisecond part truncated
+/// towards the past (what a BSON `DateTime` keeps).
+fn bson_millis(t: __jiff::Timestamp) -> i64 {
+    // Always in range: jiff's timestamps span less than ±2^63 ms.
+    i64::try_from(t.as_nanosecond().div_euclid(1_000_000)).unwrap_or(i64::MAX)
+}
+
+/// The stored form: a BSON `DateTime`, milliseconds, truncated.
+impl From<Timestamp> for bson_crate::DateTime {
+    fn from(t: Timestamp) -> Self {
+        bson_crate::DateTime::from_millis(bson_millis(t.0))
+    }
+}
+
+/// For filters: `doc! { "at": { "$gt": ts } }` compares as a `DateTime`.
+impl From<Timestamp> for Bson {
+    fn from(t: Timestamp) -> Self {
+        Bson::DateTime(t.into())
+    }
+}
+
+/// Fails for a `DateTime` outside jiff's range (years -9999 to 9999).
+impl TryFrom<bson_crate::DateTime> for Timestamp {
+    type Error = __jiff::Error;
+
+    fn try_from(d: bson_crate::DateTime) -> std::result::Result<Self, Self::Error> {
+        __jiff::Timestamp::from_millisecond(d.timestamp_millis()).map(Self)
+    }
+}
+
+/// Whether a field of type `T` is stored as a BSON `DateTime`.
+fn is_timestamp<T: ?Sized + 'static>() -> bool {
+    let t = TypeId::of::<T>();
+    t == TypeId::of::<Timestamp>() || t == TypeId::of::<Option<Timestamp>>()
+}
+
+/// A serialized `Timestamp` (RFC 3339 text) as the `DateTime` it is stored as.
+fn timestamp_to_bson(column: &str, value: Bson) -> Result<Bson> {
+    match value {
+        Bson::String(text) => {
+            let t: Timestamp = text.parse().map_err(|e| {
+                Error::internal(anyhow::anyhow!("cannot encode field `{column}`: {e}"))
+            })?;
+            Ok(t.into())
+        }
+        other => Ok(other),
+    }
+}
+
+/// A stored `DateTime` as the RFC 3339 text `Timestamp` deserializes from;
+/// text and `null` pass unchanged.
+fn timestamp_from_bson(name: &str, value: Bson) -> Result<Bson> {
+    match value {
+        Bson::DateTime(d) => {
+            let t = Timestamp::try_from(d).map_err(|e| {
+                Error::internal(anyhow::anyhow!(
+                    "cannot read field `{name}`: {d} is not a valid timestamp: {e}"
+                ))
+            })?;
+            Ok(Bson::String(t.to_string()))
+        }
+        other => Ok(other),
+    }
 }
 
 /// A collection mapping. Derive it with `#[derive(Entity)]`; `TABLE` is the

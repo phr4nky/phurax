@@ -270,6 +270,169 @@ pub fn backoff_secs(base: f64, attempts: i32, max: f64) -> f64 {
     (base * 2f64.powi(attempts.clamp(0, 62))).min(max)
 }
 
+#[doc(hidden)]
+pub use jiff as __jiff;
+#[doc(hidden)]
+pub use serde as __serde;
+
+/// Defines `Timestamp` in a backend module: a [`jiff::Timestamp`] that the
+/// backend stores in its timestamp type, in UTC. The backend implements its
+/// driver's traits for it.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __timestamp_type {
+    ($precision:literal) => {
+        #[doc = concat!(
+            "A point in time for entity fields and query parameters: a ",
+            "[`jiff::Timestamp`](", "https://docs.rs/jiff", ") stored in the database's timestamp ",
+            "type, in UTC, with ", $precision, " precision.\n\n",
+            "```ignore\n",
+            "#[derive(Entity, Serialize)]\n",
+            "struct Order { id: Uuid, placed_at: Timestamp }\n",
+            "let order = Order { id, placed_at: Timestamp::now() };\n",
+            "repo.find(\"placed_at > $1\").bind(Timestamp::from(since)).all().await?;\n",
+            "```\n\n",
+            "It dereferences to `jiff::Timestamp`; `From` converts both ways. In JSON it is ",
+            "RFC 3339 text."
+        )]
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+        pub struct Timestamp(pub $crate::db::__jiff::Timestamp);
+
+        impl Timestamp {
+            /// The current time.
+            pub fn now() -> Self {
+                Self($crate::db::__jiff::Timestamp::now())
+            }
+
+            /// The wrapped `jiff::Timestamp`.
+            pub fn get(self) -> $crate::db::__jiff::Timestamp {
+                self.0
+            }
+        }
+
+        impl ::core::convert::From<$crate::db::__jiff::Timestamp> for Timestamp {
+            fn from(t: $crate::db::__jiff::Timestamp) -> Self {
+                Self(t)
+            }
+        }
+
+        impl ::core::convert::From<Timestamp> for $crate::db::__jiff::Timestamp {
+            fn from(t: Timestamp) -> Self {
+                t.0
+            }
+        }
+
+        impl ::core::ops::Deref for Timestamp {
+            type Target = $crate::db::__jiff::Timestamp;
+            fn deref(&self) -> &Self::Target {
+                &self.0
+            }
+        }
+
+        impl ::core::fmt::Display for Timestamp {
+            fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+                ::core::fmt::Display::fmt(&self.0, f)
+            }
+        }
+
+        impl ::core::str::FromStr for Timestamp {
+            type Err = $crate::db::__jiff::Error;
+            fn from_str(s: &str) -> ::core::result::Result<Self, Self::Err> {
+                s.parse().map(Self)
+            }
+        }
+
+        impl $crate::db::__serde::Serialize for Timestamp {
+            fn serialize<S: $crate::db::__serde::Serializer>(
+                &self,
+                s: S,
+            ) -> ::core::result::Result<S::Ok, S::Error> {
+                $crate::db::__serde::Serialize::serialize(&self.0, s)
+            }
+        }
+
+        impl<'de> $crate::db::__serde::Deserialize<'de> for Timestamp {
+            fn deserialize<D: $crate::db::__serde::Deserializer<'de>>(
+                d: D,
+            ) -> ::core::result::Result<Self, D::Error> {
+                <$crate::db::__jiff::Timestamp as $crate::db::__serde::Deserialize>::deserialize(d)
+                    .map(Self)
+            }
+        }
+    };
+}
+
+/// A timestamp as fixed-width UTC text with microseconds,
+/// `2026-12-05 10:11:12.500000` (`sep` between date and time, `zone`
+/// appended): sorts like the time it stands for.
+pub fn format_db_timestamp(t: jiff::Timestamp, sep: char, zone: &str) -> String {
+    let dt = jiff::tz::TimeZone::UTC.to_datetime(t);
+    format!(
+        "{:04}-{:02}-{:02}{sep}{:02}:{:02}:{:02}.{:06}{zone}",
+        dt.year(),
+        dt.month(),
+        dt.day(),
+        dt.hour(),
+        dt.minute(),
+        dt.second(),
+        dt.subsec_nanosecond() / 1000
+    )
+}
+
+/// The UTC parts of a timestamp: year, month, day, hour, minute, second,
+/// nanosecond.
+pub fn utc_parts(t: jiff::Timestamp) -> (i16, i8, i8, i8, i8, i8, i32) {
+    let dt = jiff::tz::TimeZone::UTC.to_datetime(t);
+    (
+        dt.year(),
+        dt.month(),
+        dt.day(),
+        dt.hour(),
+        dt.minute(),
+        dt.second(),
+        dt.subsec_nanosecond(),
+    )
+}
+
+/// The timestamp of UTC parts (see [`utc_parts`]).
+pub fn from_utc_parts(
+    year: i16,
+    month: i8,
+    day: i8,
+    hour: i8,
+    minute: i8,
+    second: i8,
+    nanosecond: i32,
+) -> Result<jiff::Timestamp> {
+    jiff::civil::DateTime::new(year, month, day, hour, minute, second, nanosecond)
+        .and_then(|dt| jiff::tz::TimeZone::UTC.to_timestamp(dt))
+        .map_err(|e| crate::Error::internal(anyhow::anyhow!("not a valid timestamp: {e}")))
+}
+
+/// Parses a timestamp a database returned as text: RFC 3339 with an offset,
+/// or a date and time without one (taken as UTC), `T` or a space between
+/// them.
+pub fn parse_db_timestamp(text: &str) -> Result<jiff::Timestamp> {
+    let text = text.trim();
+    if let Ok(t) = text.parse::<jiff::Timestamp>() {
+        return Ok(t);
+    }
+    // `+00` (PostgreSQL text) is not RFC 3339: complete it.
+    if let Some((head, off)) = text.rsplit_once(['+', '-'])
+        && off.len() == 2
+        && off.bytes().all(|b| b.is_ascii_digit())
+        && head.len() >= 10
+    {
+        let sign = &text[head.len()..=head.len()];
+        if let Ok(t) = format!("{head}{sign}{off}:00").parse::<jiff::Timestamp>() {
+            return Ok(t);
+        }
+    }
+    text.parse::<jiff::civil::DateTime>()
+        .and_then(|dt| jiff::tz::TimeZone::UTC.to_timestamp(dt))
+        .map_err(|e| crate::Error::internal(anyhow::anyhow!("not a timestamp: `{text}`: {e}")))
+}
+
 /// How a database writes quoted text and identifiers, for [`check_clause`].
 #[derive(Debug, Clone, Copy)]
 pub struct SqlSyntax {
@@ -356,6 +519,41 @@ pub fn check_clause(what: &str, sql: &str, syntax: SqlSyntax) -> Result<()> {
         return refuse("unbalanced parentheses");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod timestamp_tests {
+    use super::*;
+
+    #[test]
+    fn parses_database_text() {
+        let want: jiff::Timestamp = "2026-12-05T10:11:12.5Z".parse().unwrap();
+        for text in [
+            "2026-12-05T10:11:12.5Z",
+            "2026-12-05 10:11:12.5+00",
+            "2026-12-05 11:11:12.5+01",
+            "2026-12-05 10:11:12.500000",
+            "2026-12-05T10:11:12.5",
+        ] {
+            assert_eq!(parse_db_timestamp(text).unwrap(), want, "{text}");
+        }
+        assert!(parse_db_timestamp("yesterday").is_err());
+    }
+
+    #[test]
+    fn fixed_text_round_trips_and_sorts() {
+        let a: jiff::Timestamp = "2026-12-05T10:11:12Z".parse().unwrap();
+        let b: jiff::Timestamp = "2026-12-05T10:11:12.5Z".parse().unwrap();
+        let (ta, tb) = (
+            format_db_timestamp(a, 'T', "Z"),
+            format_db_timestamp(b, 'T', "Z"),
+        );
+        assert_eq!(tb, "2026-12-05T10:11:12.500000Z");
+        assert!(ta < tb);
+        assert_eq!(parse_db_timestamp(&tb).unwrap(), b);
+        let (y, mo, d, h, mi, sec, ns) = utc_parts(b);
+        assert_eq!(from_utc_parts(y, mo, d, h, mi, sec, ns).unwrap(), b);
+    }
 }
 
 #[cfg(test)]

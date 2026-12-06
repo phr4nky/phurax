@@ -28,6 +28,13 @@ allow = [
 multiple-versions = "warn"
 wildcards = "deny"
 allow-wildcard-paths = true
+deny = [
+    # Unmaintained (RUSTSEC-2026-0543): Phurax uses jiff
+    # (`phurax::db::Timestamp`). Only the Cassandra driver, which needs it
+    # unconditionally, may still depend on it; remove it from `wrappers`
+    # when scylla drops it.
+    { crate = "chrono", wrappers = ["scylla", "scylla-cql-core"] },
+]
 
 [sources]
 unknown-registry = "deny"

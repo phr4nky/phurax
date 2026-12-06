@@ -1,7 +1,8 @@
 //! What only Oracle needs checking: empty strings are `NULL`, quoted
 //! upper-case identifiers (reserved words as columns), positional binds,
-//! rollback of dropped transactions, concurrent claims of a message, and
-//! `SKIP LOCKED` claims limited by fetching rather than `FETCH FIRST`.
+//! rollback of dropped transactions, concurrent claims of a message,
+//! `SKIP LOCKED` claims limited by fetching rather than `FETCH FIRST`, and
+//! `Timestamp` from every date type in a session that is not in UTC.
 //!
 //! ```text
 //! cargo test -p phurax --no-default-features --features oracle,devservices,testing --test db_oracle
@@ -89,6 +90,7 @@ async fn oracle_specifics() {
     transactions(&db, &run).await;
     concurrent_claims(&db, &run).await;
     outbox_limits(&db).await;
+    timestamps(&db).await;
 }
 
 async fn notes(db: &Db, run: &str) {
@@ -288,4 +290,93 @@ async fn outbox_limits(db: &Db) {
     first.finish(&first_ids).await.unwrap();
     second.finish(&second_ids).await.unwrap();
     assert_eq!(db.outbox_backlog(5).await.unwrap().pending, 0);
+}
+
+async fn timestamps(db: &Db) {
+    use phurax::db::Timestamp;
+    let t = |s: &str| s.parse::<Timestamp>().unwrap();
+    struct Read {
+        offset: Timestamp,
+        plain: Timestamp,
+        date: Timestamp,
+        bound: Timestamp,
+        cast: Timestamp,
+        null: Option<Timestamp>,
+        null_bound: Option<Timestamp>,
+        utc_match: i64,
+        naive_match: i64,
+    }
+    let bound = t("2026-12-05T10:11:12.123456789Z");
+    // TIMESTAMP WITH LOCAL TIME ZONE: the driver reports the client's
+    // offset, right while the session keeps the client's time zone (check a
+    // client outside UTC with `TZ=Asia/Kolkata`).
+    let local: Timestamp = db
+        .with_connection(|c| {
+            c.query_row_as(
+                "SELECT CAST(TIMESTAMP '2026-12-05 10:11:12.345 UTC' \
+                 AS TIMESTAMP WITH LOCAL TIME ZONE) FROM DUAL",
+                &[],
+            )
+        })
+        .await
+        .unwrap();
+    assert_eq!(local, t("2026-12-05T10:11:12.345Z"), "LOCAL TIME ZONE");
+    let read = db
+        .with_connection(move |c| {
+            // A session that is not in UTC: values must not depend on it.
+            let zone: String = c.query_row_as("SELECT SESSIONTIMEZONE FROM DUAL", &[])?;
+            c.execute("ALTER SESSION SET TIME_ZONE = '-07:00'", &[])?;
+            let read = (|| {
+                Ok::<_, phurax::db::oracle::Error>(Read {
+                    offset: c.query_row_as(
+                        "SELECT TIMESTAMP '2026-12-05 15:41:12.345 +05:30' FROM DUAL",
+                        &[],
+                    )?,
+                    plain: c.query_row_as(
+                        "SELECT TIMESTAMP '2026-12-05 10:11:12.345' FROM DUAL",
+                        &[],
+                    )?,
+                    date: c.query_row_as("SELECT DATE '2026-12-05' FROM DUAL", &[])?,
+                    bound: c.query_row_as("SELECT :1 FROM DUAL", &[&bound])?,
+                    // A plain TIMESTAMP column gets the UTC time.
+                    cast: c.query_row_as("SELECT CAST(:1 AS TIMESTAMP(6)) FROM DUAL", &[&bound])?,
+                    null: c.query_row_as(
+                        "SELECT CAST(NULL AS TIMESTAMP WITH TIME ZONE) FROM DUAL",
+                        &[],
+                    )?,
+                    null_bound: c.query_row_as(
+                        "SELECT CAST(:1 AS TIMESTAMP) FROM DUAL",
+                        &[&None::<Timestamp>],
+                    )?,
+                    utc_match: c.query_row_as(
+                        "SELECT COUNT(*) FROM DUAL \
+                         WHERE TIMESTAMP '2026-12-05 10:11:12' = SYS_EXTRACT_UTC(:1)",
+                        &[&t("2026-12-05T10:11:12Z")],
+                    )?,
+                    naive_match: c.query_row_as(
+                        "SELECT COUNT(*) FROM DUAL WHERE TIMESTAMP '2026-12-05 10:11:12' = :1",
+                        &[&t("2026-12-05T10:11:12Z")],
+                    )?,
+                })
+            })();
+            c.execute(&format!("ALTER SESSION SET TIME_ZONE = '{zone}'"), &[])?;
+            read
+        })
+        .await
+        .unwrap();
+    assert_eq!(read.offset, t("2026-12-05T10:11:12.345Z"), "+05:30");
+    assert_eq!(
+        read.plain,
+        t("2026-12-05T10:11:12.345Z"),
+        "TIMESTAMP is UTC"
+    );
+    assert_eq!(read.date, t("2026-12-05T00:00:00Z"), "DATE is UTC");
+    assert_eq!(read.bound, bound, "nanoseconds round-trip");
+    assert_eq!(read.cast, t("2026-12-05T10:11:12.123457Z"), "TIMESTAMP(6)");
+    assert_eq!((read.null, read.null_bound), (None, None));
+    assert_eq!(read.utc_match, 1, "SYS_EXTRACT_UTC(:1) matches a TIMESTAMP");
+    assert_eq!(
+        read.naive_match, 0,
+        "a TIMESTAMP is compared in the session time zone (see the docs)"
+    );
 }

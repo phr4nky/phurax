@@ -30,6 +30,17 @@ struct Item {
     note: Option<String>,
 }
 
+/// Points in time: `phurax::db::Timestamp` on every backend. Columns: a
+/// timestamp with time zone where the database has one (`at`), without
+/// (`later`, nullable), and text on SQLite.
+#[derive(Entity, Serialize, Clone, Debug, PartialEq)]
+#[entity(table = "conformance_events")]
+struct Event {
+    id: String,
+    at: phurax::db::Timestamp,
+    later: Option<phurax::db::Timestamp>,
+}
+
 #[derive(Entity, Serialize, Clone, Debug, PartialEq)]
 #[entity(table = "conformance_docs")]
 struct Doc {
@@ -76,6 +87,7 @@ async fn backend_conformance() {
     let run = run_id();
 
     repository(&db, &run).await;
+    timestamps(&db, &run).await;
     tenants(&db, &run).await;
     locks(&db, &run).await;
     #[cfg(phurax_db_tx)]
@@ -227,6 +239,15 @@ async fn tenants(db: &Db, run: &str) {
 }
 
 #[cfg(phurax_db = "postgres")]
+const AT_AFTER: &str = "at > $1 AND id LIKE $2";
+#[cfg(any(phurax_db = "mysql", phurax_db = "sqlite"))]
+const AT_AFTER: &str = "at > ? AND id LIKE ?";
+#[cfg(phurax_db = "mssql")]
+const AT_AFTER: &str = "at > @P1 AND id LIKE @P2";
+#[cfg(phurax_db = "oracle")]
+const AT_AFTER: &str = "at > :1 AND id LIKE :2";
+
+#[cfg(phurax_db = "postgres")]
 const BY_TITLE: &str = "title = $1";
 #[cfg(any(phurax_db = "mysql", phurax_db = "sqlite", phurax_db = "cassandra"))]
 const BY_TITLE: &str = "title = ?";
@@ -260,6 +281,66 @@ async fn mine_find(docs: &Repository<Doc>, tenant: &Tenant) -> phurax::Result<Ve
         .bind("secret plan".to_string())
         .all()
         .await
+}
+
+async fn timestamps(db: &Db, run: &str) {
+    use phurax::db::Timestamp;
+    let events = Repository::<Event>::new((*db).clone());
+    // Milliseconds: the precision every backend keeps (Cassandra, MongoDB).
+    let at: Timestamp = "2026-12-05T10:11:12.345Z".parse().unwrap();
+    let later: Timestamp = "2027-01-31T23:59:59.999+01:00".parse().unwrap();
+    let first = Event {
+        id: format!("{run}-1"),
+        at,
+        later: None,
+    };
+    let second = Event {
+        id: format!("{run}-2"),
+        at: later,
+        later: Some(later),
+    };
+    assert_eq!(events.persist(&first).await.unwrap(), first);
+    assert_eq!(events.persist(&second).await.unwrap(), second);
+    assert_eq!(events.get(&first.id).await.unwrap(), first);
+    assert_eq!(events.get(&second.id).await.unwrap(), second);
+    let moved = Event {
+        later: Some(at),
+        ..first.clone()
+    };
+    assert_eq!(events.update(&moved).await.unwrap(), moved);
+    assert_eq!(events.get(&first.id).await.unwrap(), moved);
+    assert_eq!(
+        serde_json::to_value(moved.at).unwrap(),
+        "2026-12-05T10:11:12.345Z",
+        "RFC 3339 in JSON"
+    );
+
+    // Compared as times in queries, not as text.
+    #[cfg(not(phurax_db = "mongodb"))]
+    let since = Timestamp::from(at.get() + jiff::SignedDuration::from_secs(1));
+    #[cfg(phurax_db = "cassandra")]
+    {
+        let mut after = events
+            .find("at > ?")
+            .bind(since)
+            .allow_filtering()
+            .all()
+            .await
+            .unwrap();
+        after.retain(|e| e.id.starts_with(run));
+        assert_eq!(after, vec![second.clone()]);
+    }
+    #[cfg(not(any(phurax_db = "mongodb", phurax_db = "cassandra")))]
+    {
+        let after = events
+            .find(AT_AFTER)
+            .bind(since)
+            .bind(format!("{run}-%"))
+            .all()
+            .await
+            .unwrap();
+        assert_eq!(after, vec![second.clone()]);
+    }
 }
 
 async fn locks(db: &Db, run: &str) {

@@ -1,6 +1,6 @@
 //! MongoDB-specific checks with `#[derive(Entity)]`: filter documents in
-//! tenant-scoped finds, sorting, and idempotent consumers under
-//! concurrency. The backend-independent checks are in `db.rs`.
+//! tenant-scoped finds, sorting, timestamps stored as BSON `DateTime`, and
+//! idempotent consumers under concurrency. The backend-independent checks are in `db.rs`.
 //!
 //! ```text
 //! cargo test -p phurax --no-default-features --features mongodb,devservices,testing --test db_mongodb
@@ -12,7 +12,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use phurax::core::db::ProcessedStore;
-use phurax::db::bson::doc;
+use phurax::db::Timestamp;
+use phurax::db::bson::{Bson, doc};
 use phurax::prelude::*;
 use phurax::testing::TestApp;
 use serde::Serialize;
@@ -25,6 +26,15 @@ struct Note {
     tenant: String,
     title: String,
     rank: i64,
+}
+
+#[derive(Entity, Serialize, Clone, Debug, PartialEq)]
+#[entity(table = "mongodb_readings")]
+struct Reading {
+    id: String,
+    run: String,
+    at: Timestamp,
+    seen: Option<Timestamp>,
 }
 
 fn docker_available() -> bool {
@@ -57,6 +67,7 @@ async fn mongodb_specifics() {
     let run = run_id();
     tenant_finds(&db, &run).await;
     sorted_finds(&db, &run).await;
+    timestamp_finds(&db, &run).await;
     concurrent_consumers(&db, &run).await;
 }
 
@@ -140,6 +151,108 @@ async fn sorted_finds(db: &Db, run: &str) {
         .await
         .unwrap();
     assert_eq!(lowest_above.rank, 20);
+}
+
+async fn timestamp_finds(db: &Db, run: &str) {
+    let readings = Repository::<Reading>::new((*db).clone());
+    let at = |text: &str| text.parse::<Timestamp>().unwrap();
+    // "late" is written with an offset: 2026-12-31T23:30:00.001Z, after
+    // "middle" in time. A DateTime filter matches only DateTime fields, so
+    // the finds below also prove the field is not stored as text.
+    let all = [
+        ("early", at("2026-12-05T10:11:12.345Z"), None),
+        (
+            "late",
+            at("2027-01-01T00:30:00.001+01:00"),
+            Some(at("2027-02-01T00:00:00Z")),
+        ),
+        ("middle", at("2026-12-31T23:00:00.500Z"), None),
+    ];
+    for (id, at, seen) in &all {
+        let r = Reading {
+            id: format!("{run}-{id}"),
+            run: run.to_string(),
+            at: *at,
+            seen: *seen,
+        };
+        assert_eq!(readings.persist(&r).await.unwrap(), r);
+    }
+
+    // Stored as BSON DateTime, not as text.
+    let raw = readings
+        .collection()
+        .find_one(doc! { "_id": format!("{run}-late") })
+        .await
+        .unwrap()
+        .unwrap();
+    let late = all[1].1;
+    assert_eq!(
+        raw.get("at"),
+        Some(&Bson::DateTime(late.into())),
+        "a Timestamp is a BSON DateTime: {raw:?}"
+    );
+    assert_eq!(raw.get("at"), Some(&Bson::from(late)));
+    assert!(
+        matches!(raw.get("seen"), Some(Bson::DateTime(_))),
+        "{raw:?}"
+    );
+    let raw_early = readings
+        .collection()
+        .find_one(doc! { "_id": format!("{run}-early") })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(raw_early.get("seen"), Some(&Bson::Null));
+
+    // `$gt` compares times: only the later documents, in time order.
+    let since = all[0].1;
+    let ids = |v: Vec<Reading>| v.into_iter().map(|r| r.id).collect::<Vec<_>>();
+    let after = readings
+        .find(doc! { "run": run, "at": { "$gt": since } })
+        .sort(doc! { "at": 1 })
+        .all()
+        .await
+        .unwrap();
+    assert_eq!(
+        ids(after),
+        vec![format!("{run}-middle"), format!("{run}-late")]
+    );
+    // "late" is 23:30Z, before 23:45Z, although its year is 2027 in text.
+    let before = readings
+        .find(doc! { "run": run, "at": { "$lt": at("2026-12-31T23:45:00Z") } })
+        .sort(doc! { "at": -1 })
+        .all()
+        .await
+        .unwrap();
+    assert_eq!(
+        ids(before),
+        vec![
+            format!("{run}-late"),
+            format!("{run}-middle"),
+            format!("{run}-early")
+        ]
+    );
+    let seen = readings
+        .find(doc! { "run": run, "seen": { "$gte": at("2027-02-01T00:00:00Z") } })
+        .all()
+        .await
+        .unwrap();
+    assert_eq!(ids(seen), vec![format!("{run}-late")]);
+
+    // Documents with RFC 3339 text still read.
+    readings
+        .collection()
+        .insert_one(doc! {
+            "_id": format!("{run}-text"),
+            "run": run,
+            "at": "2026-12-05T10:11:12.345Z",
+            "seen": Bson::Null,
+        })
+        .await
+        .unwrap();
+    let text = readings.get(&format!("{run}-text")).await.unwrap();
+    assert_eq!(text.at, since);
+    assert_eq!(text.seen, None);
 }
 
 async fn concurrent_consumers(db: &Db, run: &str) {

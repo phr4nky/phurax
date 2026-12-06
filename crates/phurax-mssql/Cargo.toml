@@ -20,10 +20,11 @@ serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 tracing.workspace = true
-tiberius = { version = "0.13", default-features = false, features = ["tds73", "rustls", "chrono"] }
+tiberius = { version = "0.13", default-features = false, features = ["tds73", "rustls"] }
 tokio-util = { version = "0.7", features = ["compat"] }
 bb8 = "0.9"
 futures-util.workspace = true
+jiff.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["full"] }
