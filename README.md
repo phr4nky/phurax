@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/phurax-logo.png" alt="Phurax logo: an armoured crab next to #[phurax]" width="540">
+</p>
+
 # Phurax
 
 **Meet Phurax – the cloud-native, security-first enterprise framework for Rust that AI agents love to work with.**
