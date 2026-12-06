@@ -38,7 +38,9 @@ pub mod testing;
 pub use app::{App, Phurax, PhuraxBuilder};
 
 pub use phurax_core as core;
-pub use phurax_core::{Config, Error, Policy, Principal, Profile, Result, Secret, Secrets, Tenant};
+pub use phurax_core::{
+    Config, Error, Policy, Principal, Profile, RequestId, Result, Secret, Secrets, Tenant,
+};
 /// In-memory caching of results: `#[cached(ttl = "5m")]`.
 pub use phurax_macros::cached;
 
@@ -51,6 +53,17 @@ pub use phurax_macros::{
 pub use phurax_macros::{circuit_breaker, retry, timeout};
 pub use phurax_web as web;
 pub use phurax_web::{Created, NoContent};
+
+/// Middleware around endpoints: `#[middleware]` on `impl Middleware for
+/// Type`, `#[with(Type)]` on a controller or endpoint.
+pub mod middleware {
+    pub use axum::response::{IntoResponse, Response};
+    pub use phurax_core::RequestId;
+    #[doc(hidden)]
+    pub use phurax_web::middleware::{__global, __run, MiddlewareRegistration};
+    pub use phurax_web::middleware::{Middleware, Next, Request, global_names, principal};
+}
+pub use phurax_macros::{middleware, with};
 
 /// AI security: MCP tools, prompt-injection guards (feature `ai`).
 #[cfg(feature = "ai")]
@@ -191,6 +204,7 @@ pub mod sse {
 pub mod prelude {
     pub use crate::Validate;
     pub use crate::cached;
+    pub use crate::middleware::{Middleware, Next, Request, Response};
     #[cfg(feature = "rest-client")]
     pub use crate::rest::{RestClient, RestClients};
     #[cfg(feature = "rest-client")]
@@ -202,6 +216,7 @@ pub mod prelude {
         service, timeout,
     };
     pub use crate::{grpc, grpc_message, rpc};
+    pub use crate::{middleware, with};
     pub use crate::{tool, tools};
     #[cfg(feature = "grpc")]
     pub use phurax_web::grpc::{ResponseStream, Streaming};

@@ -1,0 +1,5 @@
+error: `handle` must be `async fn handle(&self, req: Request, next: Next) -> Result<Response>`
+ --> tests/ui/middleware_bad_signature.rs:9:5
+  |
+9 |     fn handle(&self, req: Request, next: Next) -> Result<Response> {
+  |     ^^

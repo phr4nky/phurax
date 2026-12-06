@@ -244,3 +244,7 @@ required-features = ["oracle", "testing"]
 [[test]]
 name = "db_cassandra"
 required-features = ["cassandra", "devservices", "testing"]
+
+[[test]]
+name = "middleware"
+required-features = ["security", "testing"]

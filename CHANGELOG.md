@@ -24,6 +24,13 @@ All notable changes to this project are documented here. The format follows
   read and compare the same whatever the machine's time zone.
 - `Db::begin()` starts a transaction on every database with transactions.
 - `DevService::platform` runs single-architecture images (SQL Server) on other hosts.
+- Middleware: `#[middleware]` on `impl Middleware for Type` (a `#[service]`, with injection) runs
+  code around endpoints. `#[with(Type)]` applies it to a controller or an endpoint,
+  `#[middleware(global, order = N)]` to every endpoint (`[middleware.<Type>] enabled = false`
+  turns one off). It runs after the rate limit and the access rule and cannot change the caller's
+  principal. `cargo phurax routes --json` lists it.
+- Request ids: every request carries `RequestId`, from a plain `X-Request-Id` of the caller or
+  random; it is in the log span (`request.id`) and the `X-Request-Id` response header.
 - Enterprise environments ([ENTERPRISE.md](ENTERPRISE.md)):
   - `[network]`: `ca_certs` are trusted by every outgoing HTTP connection (identity provider,
     Vault, OpenTelemetry collector, REST clients); `proxy` and `no_proxy` route the connections
