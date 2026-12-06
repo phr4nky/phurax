@@ -333,6 +333,43 @@ What every call gets:
 Other settings per model: `max_tokens` (cap per request), `timeout_secs` (default 120),
 `effort` (Anthropic: `low` … `max`). `[llm] max_tokens` is the default per request (4096).
 
+#### AI governance: declared uses, kill switches, a register
+
+Every use of a model can be declared, with who may use it, which models and which data:
+
+```toml
+[llm.purposes.ticket-triage]
+description = "Classifies support tickets for routing"
+owner = "support-platform@example.com"   # required for risk = "high"
+risk = "limited"                          # minimal | limited | high
+models = ["claude", "local"]              # allowed; the first is its default
+roles = ["support"]                       # the caller needs one of them …
+permissions = ["tickets:read"]            # … and all of these
+personal_data = "block"                   # redact (default) | block | allow
+max_tokens = 500
+tokens_per_day = 50000                    # per tenant, for this use
+```
+
+```rust
+self.llm.chat(Chat::new().user(ticket).purpose("ticket-triage").on_behalf_of(&principal)).await?
+```
+
+- As soon as one use is declared, every call must name a declared one (`require_purpose`,
+  configurable): no model call happens that is not in the register.
+- A caller without the roles or permissions gets `403`; a model the use may not use is an error,
+  also for fallbacks (they are skipped).
+- `personal_data = "block"` refuses text with personal data (`400`) before anything is sent;
+  `allow` sends it unchanged, for uses under a processing agreement.
+- Kill switches: `[llm] enabled = false` or `Llm::set_enabled(false)` stops every call (`503`);
+  `[llm.models.<name>] enabled = false` or `Llm::set_model_enabled(name, false)` takes a model out
+  of service (requests go to its fallbacks); `[llm.purposes.<name>] enabled = false` stops one use.
+  Runtime switches are audited; expose them behind an admin endpoint of your own.
+- Refusals are audited with their reason (`caller`, `budget`, `personal_data`, `switched_off` …)
+  and counted in `llm_refusals_total`.
+- `Llm::register()` returns the AI register (models with host and fallbacks, declared uses with
+  owner, risk, callers, data rules and budgets, personal data and budget settings; never keys)
+  for reviews and records. In dev it is at `/q/dev/ai` (JSON: `/q/dev/ai.json`).
+
 ### Validation
 
 ```rust

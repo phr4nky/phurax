@@ -396,3 +396,184 @@ async fn requests_need_a_model_and_a_user_message() {
     let err = llm.chat(Chat::new().assistant("Hi")).await.unwrap_err();
     assert!(format!("{err:#}").contains("start with a user message"));
 }
+
+fn governed(base: &str) -> Llm {
+    Llm::from_config(&config(
+        base,
+        r#"
+[llm.purposes.triage]
+description = "Classifies support tickets"
+owner = "support@example.com"
+risk = "limited"
+models = ["local"]
+roles = ["support"]
+personal_data = "block"
+max_tokens = 50
+tokens_per_day = 15
+
+[llm.purposes.summary]
+description = "Summarises contracts under the processing agreement"
+personal_data = "allow"
+"#,
+    ))
+    .unwrap()
+}
+
+fn support(tenant: &str) -> Principal {
+    let mut p = Principal::new("sam", ["support"]);
+    p.tenant = Some(tenant.into());
+    p
+}
+
+#[tokio::test]
+async fn declared_purposes_are_enforced() {
+    let (fake, base) = fake().await;
+    let llm = governed(&base);
+    let msg = |e: Error| format!("{e:#}");
+
+    // Purposes are declared, so every call names one, and only declared ones.
+    assert!(msg(llm.ask("Hi").await.unwrap_err()).contains("must name its use"));
+    let err = llm
+        .chat(Chat::new().user("Hi").purpose("marketing"))
+        .await
+        .unwrap_err();
+    assert!(msg(err).contains("add [llm.purposes.marketing]"));
+
+    // Only callers with the role.
+    let user = Principal::new("ursula", ["user"]);
+    let err = llm
+        .chat(Chat::new().user("Hi").purpose("triage").on_behalf_of(&user))
+        .await
+        .unwrap_err();
+    assert_eq!(err.status(), 403);
+    let err = llm
+        .chat(Chat::new().user("Hi").purpose("triage"))
+        .await
+        .unwrap_err();
+    assert_eq!(err.status(), 403, "no caller");
+
+    // The purpose's model is its default, its token cap applies.
+    fake.queue(200, openai_text("billing"));
+    let reply = llm
+        .chat(
+            Chat::new()
+                .user("Where is my refund?")
+                .purpose("triage")
+                .on_behalf_of(&support("acme"))
+                .max_tokens(1000),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reply.model, "local");
+    let seen = fake.seen();
+    assert_eq!(seen[0].0, "/o/v1/chat/completions");
+    assert_eq!(seen[0].2["max_tokens"], 50);
+
+    // Other models are not allowed for it.
+    let err = llm
+        .chat(
+            Chat::new()
+                .user("Hi")
+                .purpose("triage")
+                .model("claude")
+                .on_behalf_of(&support("acme")),
+        )
+        .await
+        .unwrap_err();
+    assert!(msg(err).contains("llm.purposes.triage.models"));
+
+    // Personal data is refused before anything is sent.
+    let err = llm
+        .chat(
+            Chat::new()
+                .user("Refund to DE89 3704 0044 0532 0130 00")
+                .purpose("triage")
+                .on_behalf_of(&support("globex")),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.status(), 400);
+    assert!(fake.seen().is_empty());
+
+    // The purpose's own budget: acme used 10 of 15.
+    fake.queue(200, openai_text("x"));
+    llm.chat(
+        Chat::new()
+            .user("Hi")
+            .purpose("triage")
+            .on_behalf_of(&support("acme")),
+    )
+    .await
+    .unwrap();
+    let err = llm
+        .chat(
+            Chat::new()
+                .user("Hi")
+                .purpose("triage")
+                .on_behalf_of(&support("acme")),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.status(), 429);
+    // The tenant may still use other purposes.
+    fake.queue(200, anthropic_text("ok", 1, 1));
+    llm.chat(
+        Chat::new()
+            .user("Hi")
+            .purpose("summary")
+            .on_behalf_of(&support("acme")),
+    )
+    .await
+    .unwrap();
+    fake.seen();
+
+    // `allow` sends personal data unchanged.
+    fake.queue(200, anthropic_text("ok", 1, 1));
+    llm.chat(
+        Chat::new()
+            .user("Contract of ada@example.com")
+            .purpose("summary"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        fake.seen()[0].2["messages"][0]["content"],
+        "Contract of ada@example.com"
+    );
+}
+
+#[tokio::test]
+async fn switches_and_register() {
+    let (fake, base) = fake().await;
+    let llm = Llm::from_config(&config(&base, "")).unwrap();
+
+    llm.set_enabled(false);
+    assert_eq!(llm.ask("Hi").await.unwrap_err().status(), 503);
+    llm.set_enabled(true);
+
+    // A model out of service hands over to its fallback.
+    llm.set_model_enabled("claude", false).unwrap();
+    fake.queue(200, openai_text("local"));
+    let reply = llm.chat(Chat::new().user("Hi")).await.unwrap();
+    assert_eq!(reply.model, "local");
+    assert_eq!(fake.seen().len(), 1);
+    llm.set_model_enabled("local", false).unwrap();
+    assert_eq!(llm.ask("Hi").await.unwrap_err().status(), 503);
+    assert_eq!(
+        llm.set_model_enabled("gpt", true).unwrap_err().status(),
+        404
+    );
+
+    let register = serde_json::to_value(llm.register()).unwrap();
+    assert_eq!(register["models"][0]["name"], "claude");
+    assert_eq!(register["models"][0]["host"], "127.0.0.1");
+    assert_eq!(register["models"][0]["enabled"], false);
+    assert_eq!(register["personal_data"]["kinds"][0], "EMAIL");
+    assert!(!register.to_string().contains("sk-test"), "no keys");
+
+    let governed = serde_json::to_value(governed(&base).register()).unwrap();
+    assert_eq!(governed["require_purpose"], true);
+    assert_eq!(governed["purposes"][1]["name"], "triage");
+    assert_eq!(governed["purposes"][1]["personal_data"], "block");
+    assert_eq!(governed["purposes"][1]["owner"], "support@example.com");
+}
