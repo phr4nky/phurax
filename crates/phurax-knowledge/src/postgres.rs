@@ -68,6 +68,8 @@ const SETUP: [&str; 5] = [
 
 /// Serialises index creation between instances.
 const INDEX_LOCK: i64 = 0x7068_7572_6178_6b6e; // "phuraxkn"
+/// Serialises the setup between instances that start together.
+const SETUP_LOCK: i64 = 0x7068_7572_6178_6b73; // "phuraxks"
 
 /// `''` stands for documents of every tenant (`NULL` cannot be in a primary
 /// key); tenant ids are never empty.
@@ -86,8 +88,17 @@ fn db_error(e: sqlx::Error) -> Error {
 
 impl PgStore {
     pub(crate) async fn new(pool: PgPool, index: Index) -> Result<Self> {
+        // One transaction under the lock: instances that start together
+        // would otherwise race on CREATE EXTENSION / TABLE IF NOT EXISTS,
+        // which are not safe to run concurrently.
+        let mut tx = pool.begin().await.map_err(db_error)?;
+        sqlx::query("SELECT pg_advisory_xact_lock($1)")
+            .bind(SETUP_LOCK)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_error)?;
         for sql in SETUP {
-            sqlx::query(sql).execute(&pool).await.map_err(|e| {
+            sqlx::query(sql).execute(&mut *tx).await.map_err(|e| {
                 let missing = e.to_string().contains("vector");
                 if missing {
                     Error::config(format!(
@@ -99,6 +110,7 @@ impl PgStore {
                 }
             })?;
         }
+        tx.commit().await.map_err(db_error)?;
         let store = Self {
             pool,
             index,
