@@ -59,6 +59,8 @@ A start error is a `configuration error:` line that names the key or environment
 | `every LLM request must name its use` / `the AI use … is not declared` (500 at the call) | Add `.purpose("name")` to the `Chat` and declare `[llm.purposes.name]` with a description, the models, roles and `personal_data` it needs. |
 | `#[agent] X: the tool … does not exist` / `name its use` | The tool name is the `#[tool]` method name (or its `name = "…"`); the use is a key of `[llm.purposes]`. | Removing the purpose, or `require_purpose = false`, to start. |
 | `knowledge needs an embedding model` / `llm.embedding: … is an Anthropic model` | Add an embedding model (`provider = "voyage"` or `"openai"`; `"mock"` in tests) and `[llm] embedding = "<name>"`. | — |
+| `knowledge.index = "hnsw" needs pgvector 0.8 or later` | `ALTER EXTENSION vector UPDATE` on a server with pgvector 0.8+ (dev: `pgvector/pgvector:pg17`). | `index = "exact"` on a large corpus: every search compares every candidate. |
+| `knowledge.index = "hnsw" indexes vectors of up to 2000 dimensions` | `[llm.models.<name>] dimensions = 1024` (or another size the model offers). | `index = "exact"` only because of this, on a large corpus. |
 | `knowledge.store = "postgres" needs the pgvector extension` | Use a PostgreSQL with pgvector; in dev `devservices.postgres.image = "pgvector/pgvector:pg17"`. | `store = "memory"` in production: it is lost on restart. |
 | `migration … was previously applied but is missing` / checksum changed | Never edit or delete an applied migration; add a new one. In dev, remove the Dev Service container to start over. |
 

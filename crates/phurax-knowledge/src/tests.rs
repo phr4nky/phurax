@@ -261,6 +261,28 @@ async fn configuration_is_checked() {
     .unwrap()
     .to_string();
     assert!(err.contains("knowledge.injection"), "{err}");
+
+    let refused = |config: KnowledgeConfig| {
+        Knowledge::new(llm(""), Arc::new(MemoryStore::default()), config)
+            .err()
+            .unwrap()
+            .to_string()
+    };
+    let err = refused(KnowledgeConfig {
+        index: Some("hnsw".into()),
+        ..Default::default()
+    });
+    assert!(err.contains("needs store = \"postgres\""), "{err}");
+    let err = refused(KnowledgeConfig {
+        index: Some("ivfflat".into()),
+        ..Default::default()
+    });
+    assert!(err.contains("use \"hnsw\" or \"exact\""), "{err}");
+    let err = refused(KnowledgeConfig {
+        ef_search: 0,
+        ..Default::default()
+    });
+    assert!(err.contains("knowledge.ef_search = 0"), "{err}");
 }
 
 #[tokio::test]

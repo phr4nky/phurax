@@ -12,6 +12,7 @@
 //!
 //! [knowledge]
 //! store = "postgres"              # or "memory"
+//! index = "hnsw"                 # postgres: the default; or "exact"
 //! purpose = "handbook-answers"    # the declared use for searches and answers
 //! ingest_purpose = "handbook-ingest"
 //! ```
@@ -84,6 +85,12 @@ pub struct KnowledgeConfig {
     pub injection: String,
     /// The answer when nothing relevant is found (no model call).
     pub no_answer: String,
+    /// `store = "postgres"`: `"hnsw"` (default), an approximate index per
+    /// vector size, or `"exact"`, which compares every candidate passage.
+    pub index: Option<String>,
+    /// `index = "hnsw"`: candidates the index visits per search (default
+    /// 100, 1 to 1000); more find more, slower.
+    pub ef_search: u32,
 }
 
 impl Default for KnowledgeConfig {
@@ -99,6 +106,8 @@ impl Default for KnowledgeConfig {
             min_score: 0.2,
             injection: "reject".into(),
             no_answer: "I found nothing about this in the documents I may use.".into(),
+            index: None,
+            ef_search: 100,
         }
     }
 }
@@ -232,15 +241,7 @@ impl Knowledge {
                  \"voyage\", \"openai\" or \"mock\")",
             ));
         }
-        if !["reject", "allow"].contains(&config.injection.as_str()) {
-            return Err(Error::config(format!(
-                "knowledge.injection: `{}` is unknown (use \"reject\" or \"allow\")",
-                config.injection
-            )));
-        }
-        if config.top_k == 0 {
-            return Err(Error::config("knowledge.top_k must be at least 1"));
-        }
+        check(&config)?;
         Ok(Self {
             inner: Arc::new(Inner { llm, store, config }),
         })
@@ -477,6 +478,42 @@ impl Component for Knowledge {
     }
 }
 
+/// The settings of `[knowledge]` that do not depend on the store.
+fn check(config: &KnowledgeConfig) -> Result<()> {
+    if !["reject", "allow"].contains(&config.injection.as_str()) {
+        return Err(Error::config(format!(
+            "knowledge.injection: `{}` is unknown (use \"reject\" or \"allow\")",
+            config.injection
+        )));
+    }
+    if config.top_k == 0 {
+        return Err(Error::config("knowledge.top_k must be at least 1"));
+    }
+    match config.index.as_deref() {
+        None | Some("exact") => {}
+        Some("hnsw") if config.store == "postgres" => {}
+        Some("hnsw") => {
+            return Err(Error::config(format!(
+                "knowledge.index = \"hnsw\" needs store = \"postgres\" (the `{}` store \
+                 compares every passage)",
+                config.store
+            )));
+        }
+        Some(other) => {
+            return Err(Error::config(format!(
+                "knowledge.index: `{other}` is unknown (use \"hnsw\" or \"exact\")"
+            )));
+        }
+    }
+    if !(1..=1000).contains(&config.ef_search) {
+        return Err(Error::config(format!(
+            "knowledge.ef_search = {}: use 1 to 1000",
+            config.ef_search
+        )));
+    }
+    Ok(())
+}
+
 /// Builds the knowledge base from `[knowledge]` at startup.
 #[derive(Default)]
 pub struct KnowledgeExtension;
@@ -497,9 +534,10 @@ impl Extension for KnowledgeExtension {
             tracing::debug!("knowledge: no [llm] embedding model, not started");
             return Ok(());
         }
+        check(&config)?;
         let store: Arc<dyn KnowledgeStore> = match config.store.as_str() {
             "memory" => Arc::new(MemoryStore::default()),
-            "postgres" => postgres_store(container).await?,
+            "postgres" => postgres_store(container, &config).await?,
             other => {
                 return Err(Error::config(format!(
                     "knowledge.store: `{other}` is unknown (use \"memory\" or \"postgres\")"
@@ -514,14 +552,17 @@ impl Extension for KnowledgeExtension {
 }
 
 #[cfg(not(feature = "postgres"))]
-async fn postgres_store(_: &Container) -> Result<Arc<dyn KnowledgeStore>> {
+async fn postgres_store(_: &Container, _: &KnowledgeConfig) -> Result<Arc<dyn KnowledgeStore>> {
     Err(Error::config(
         "knowledge.store = \"postgres\" needs the `postgres` feature of phurax",
     ))
 }
 
 #[cfg(feature = "postgres")]
-async fn postgres_store(container: &Container) -> Result<Arc<dyn KnowledgeStore>> {
+async fn postgres_store(
+    container: &Container,
+    config: &KnowledgeConfig,
+) -> Result<Arc<dyn KnowledgeStore>> {
     let db = container
         .try_get::<phurax_sqlx::Db<phurax_sqlx::sqlx::Postgres>>()
         .ok_or_else(|| {
@@ -529,7 +570,15 @@ async fn postgres_store(container: &Container) -> Result<Arc<dyn KnowledgeStore>
                 "knowledge.store = \"postgres\" needs a PostgreSQL database ([db] url, feature `postgres`)",
             )
         })?;
-    Ok(Arc::new(postgres::PgStore::new(db.pool().clone()).await?))
+    let index = match config.index.as_deref() {
+        Some("exact") => postgres::Index::Exact,
+        _ => postgres::Index::Hnsw {
+            ef_search: config.ef_search,
+        },
+    };
+    Ok(Arc::new(
+        postgres::PgStore::new(db.pool().clone(), index).await?,
+    ))
 }
 
 #[cfg(test)]
