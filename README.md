@@ -537,6 +537,7 @@ async fn order_agent_meets_its_test_set() {
         .await
         .unwrap();
     report.assert_passes();      // panics with the failed cases and why
+    report.assert_no_regressions(); // panics if a case passed in the baseline run and fails now
 }
 ```
 
@@ -550,8 +551,17 @@ async fn order_agent_meets_its_test_set() {
 - **In CI.** Evals with real models cost tokens and need keys: mark them `#[ignore]` and run
   them in their own job, `PHURAX_EVAL_DIR=target/evals cargo test -- --ignored`. Each set then
   writes `target/evals/<name>.json` (score, each case with its failures, the judge's reason,
-  time and tokens) to keep as a build artifact. With mock models, the same sets check the
-  wiring in every build: permissions, tool calls, refusals.
+  time and tokens) to keep as a build artifact, and `<name>.md`, a summary to post on the pull
+  request. With mock models, the same sets check the wiring in every build: permissions, tool
+  calls, refusals.
+- **Compared with the last run.** Restore the reports of an earlier run (e.g. the latest on
+  `develop`) and point `PHURAX_EVAL_BASELINE` at them. Each report then carries a `comparison`:
+  the cases that passed before and fail now, the ones fixed, new and removed cases, the score
+  and the tokens before and after. `assert_no_regressions()` fails the test on a regression even
+  when the score still reaches `min_score`; without a baseline report of the set it passes. The
+  same directory may be both: a report is read before it is overwritten. `Report::load` and
+  `report.compare(&other)` do the same by hand. The Markdown summary escapes the judge's
+  reasons and error texts, so an answer cannot put links, images or HTML into the comment.
 
 ### Validation
 
@@ -1817,11 +1827,10 @@ tenant budgets, personal data kept out of prompts, fallback), AI governance (dec
 switches, an AI register), agents that call `#[tool]` methods with the caller's rights, embeddings,
 knowledge with answers from documents per tenant and role (memory or pgvector with an HNSW
 index), and test sets
-that score answers and agents in `cargo test`.
+that score answers and agents in `cargo test` and compare them with earlier runs.
 
 Next:
 
-- AI: comparing eval reports between runs
 - gRPC: enums and maps in messages, server reflection and the standard health service
 
 ## License

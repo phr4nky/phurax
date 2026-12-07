@@ -39,6 +39,11 @@ All notable changes to this project are documented here. The format follows
   "hnsw"`, the default; `"exact"` compares every candidate), with iterative scans so tenant and
   reader filters cannot leave a search short; `ef_search` sets recall against speed. Needs
   pgvector 0.8. Existing tables get the new `dims` column at startup.
+- Eval reports compared between runs: `PHURAX_EVAL_BASELINE` points at the reports of an
+  earlier run, and each report lists the cases that regressed or were fixed, new and removed
+  cases, and the score and tokens before and after; `Report::assert_no_regressions` fails the
+  test on a regression. `PHURAX_EVAL_DIR` also writes a Markdown summary per set for pull
+  requests, with model text escaped. `Report::load` and `Report::compare` for your own tooling.
 - Evaluation (`phurax::llm::eval`): test sets in TOML (`EvalSet::load`) with checks for words,
   regular expressions, tool calls, cited and withheld documents, error statuses and a rubric
   graded by a judge model; `run` scores an agent, knowledge or any call in `cargo test`, and

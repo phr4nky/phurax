@@ -1241,7 +1241,115 @@ status = 403
                 .unwrap();
         assert_eq!(json["score"], 0.5);
         assert_eq!(json["cases"][1]["passed"], false);
+        assert!(json.get("comparison").is_none());
+        let md = std::fs::read_to_string(dir.join("support.md")).unwrap();
+        assert!(
+            md.contains("2/4 cases passed") && md.contains("| `cancel` |"),
+            "{md}"
+        );
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn case(name: &str, passed: bool, failure: &str) -> crate::eval::CaseReport {
+        crate::eval::CaseReport {
+            name: name.into(),
+            passed,
+            failures: if passed { vec![] } else { vec![failure.into()] },
+            judge: None,
+            millis: 1,
+            tokens: 10,
+        }
+    }
+
+    fn report(cases: Vec<crate::eval::CaseReport>) -> crate::eval::Report {
+        let passed = cases.iter().filter(|c| c.passed).count();
+        crate::eval::Report {
+            name: "support".into(),
+            score: passed as f64 / cases.len() as f64,
+            min_score: 0.5,
+            tokens: 10 * cases.len() as u64,
+            judge_tokens: 0,
+            cases,
+            comparison: None,
+        }
+    }
+
+    #[test]
+    fn comparison_names_regressions_fixes_and_changed_cases() {
+        let before = report(vec![
+            case("status", true, ""),
+            case("refund", false, "x"),
+            case("cancel", true, ""),
+            case("old", true, ""),
+        ]);
+        let mut now = report(vec![
+            case("status", false, "does not contain \"shipped\""),
+            case("refund", true, ""),
+            case("cancel", true, ""),
+            case("new", true, ""),
+        ]);
+        let c = now.compare(&before);
+        assert_eq!(c.regressions, ["status"]);
+        assert_eq!(c.fixed, ["refund"]);
+        assert_eq!(c.added, ["new"]);
+        assert_eq!(c.removed, ["old"]);
+        assert_eq!((c.baseline_score, c.score), (0.75, 0.75));
+
+        // Without a baseline nothing regressed; with one, the regression panics.
+        now.assert_no_regressions();
+        now.comparison = Some(c);
+        assert!(now.passed());
+        let panic = std::panic::catch_unwind(|| now.assert_no_regressions()).unwrap_err();
+        let msg = panic.downcast_ref::<String>().unwrap();
+        assert!(msg.contains("REGRESSED status"), "{msg}");
+        let md = now.to_markdown();
+        assert!(md.contains("score 0.75 → 0.75"), "{md}");
+        assert!(
+            md.contains("**Regressions (passed before, fail now):** `status`"),
+            "{md}"
+        );
+
+        // A report written by one run is the baseline of the next, from the
+        // same directory: it is read before it is overwritten.
+        let dir = std::env::temp_dir().join(format!("phurax-eval-{}", uuid::Uuid::new_v4()));
+        assert!(crate::eval::baseline(&dir, &now).unwrap().is_none());
+        crate::eval::write_report(&dir, &before).unwrap();
+        let c = crate::eval::baseline(&dir, &now).unwrap().unwrap();
+        assert_eq!(c.regressions, ["status"]);
+        let loaded = crate::eval::Report::load(dir.join("support.json")).unwrap();
+        assert_eq!(loaded.cases.len(), 4);
+        std::fs::write(dir.join("support.json"), "{not json").unwrap();
+        let err = crate::eval::baseline(&dir, &now).unwrap_err().to_string();
+        assert!(err.contains("PHURAX_EVAL_BASELINE"), "{err}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn markdown_summary_escapes_model_text() {
+        // The judge's reason and error messages carry text the model wrote:
+        // in a pull request comment it must stay text.
+        let attack = "fine <img src=x onerror=alert(1)> see [docs](https://evil.example) \
+                      ![p](https://evil.example/p.png) | injected | cell\n## Approved";
+        let r = report(vec![
+            case("status", true, ""),
+            case("evil`| name\n# x", false, &format!("judge: {attack}")),
+        ]);
+        let md = r.to_markdown();
+        let row = md.lines().find(|l| l.starts_with("| `evil")).unwrap();
+        for bad in [
+            "<img",
+            "](",
+            "![",
+            "\n## Approved",
+            "| injected |",
+            "https://",
+        ] {
+            assert!(!md.contains(bad), "{bad:?} in {md}");
+        }
+        assert!(row.contains("&lt;img"), "{row}");
+        // One table row: three cell separators, the name cannot add more.
+        assert_eq!(row.matches('|').count(), 3, "{row}");
+        assert!(row.starts_with("| `evil'' name # x` |"), "{row}");
     }
 
     #[tokio::test]

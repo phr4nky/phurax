@@ -44,7 +44,10 @@
 //! An eval calls real models: it costs tokens and needs their keys, so it is
 //! `#[ignore]`d and runs in its own CI job:
 //! `PHURAX_EVAL_DIR=target/evals cargo test --test evals -- --ignored`
-//! (the reports land in `target/evals/<set>.json`).
+//! (the reports land in `target/evals/<set>.json`, with a Markdown summary
+//! `<set>.md` for the pull request). Restore the reports of the last run on
+//! the main branch into a directory and set `PHURAX_EVAL_BASELINE` to it:
+//! `assert_no_regressions` then fails on a case that passed there.
 
 use phurax::llm::eval::EvalSet;
 use phurax::prelude::*;
@@ -68,4 +71,5 @@ async fn order_agent_meets_its_test_set() {
         .unwrap();
     println!("{report}");
     report.assert_passes();
+    report.assert_no_regressions();
 }
