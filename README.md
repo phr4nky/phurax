@@ -370,6 +370,46 @@ self.llm.chat(Chat::new().user(ticket).purpose("ticket-triage").on_behalf_of(&pr
   owner, risk, callers, data rules and budgets, personal data and budget settings; never keys)
   for reviews and records. In dev it is at `/q/dev/ai` (JSON: `/q/dev/ai.json`).
 
+#### Agents: a model that calls your code
+
+An agent is a model that calls `#[tool]` methods (the same ones MCP serves) until it can
+answer. Its doc comment is its instructions:
+
+```rust
+/// You answer customer questions about their orders. Look an order up before
+/// you answer. Cancel an order only when the customer asks for it.
+#[agent(purpose = "order-support", tools = ["order_status", "cancel_order"], max_steps = 6)]
+pub struct OrderAgent;
+
+#[service]
+struct SupportDesk {
+    #[inject]
+    agent: OrderAgent,
+}
+
+// in an endpoint:
+let reply = self.agent.run(&principal, question).await?;   // AgentReply { text, steps, usage, … }
+```
+
+- **The caller's rights, no more.** The model is offered only the tools whose access rule the
+  caller passes, and every call is checked again: a model talked into calling `cancel_order`
+  by a user who lacks `support-lead` gets "unknown tool", and nothing runs. Tools that take a
+  `Principal` receive the caller.
+- **Every gateway rule on every turn**: the declared use and its callers, budgets, personal
+  data (tool results are redacted before they leave; placeholders in tool arguments are put
+  back before the tool runs), kill switches, fallback, audit. Under `personal_data = "block"`
+  a tool result with personal data stops the run with `400`.
+- **Tool output is data.** Results that look like a prompt injection are withheld
+  (`[llm] tool_output_guard = "block"`, the default; `"sanitize"` or `"off"`); server errors
+  reach the model as an error id only; results are capped at 100,000 characters.
+- **Bounded and audited.** At most `max_steps` model turns (default 10), then an error. Every
+  tool call is an audit event (`agent.tool <name>`) and counted in `llm_agent_tool_calls_total`.
+- **Checked at startup**: unknown tools, models or undeclared uses stop the application with
+  the fix. Agents appear in the AI register (`/q/dev/ai`).
+
+`agent.chat(Chat::new()…)` runs it on a whole conversation. In tests, `provider = "mock"`
+calls a tool when the question contains `call:<tool> {json}`.
+
 ### Validation
 
 ```rust

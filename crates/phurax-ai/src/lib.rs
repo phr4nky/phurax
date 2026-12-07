@@ -94,6 +94,12 @@ impl ToolFn {
         ToolFn(Arc::new(move |p, g, v| Box::pin(f(p, g, v))))
     }
 
+    /// Calls it for `principal` with JSON arguments, without progress
+    /// reports. The caller checks the registration's access rule first.
+    pub async fn invoke(&self, principal: Option<Principal>, args: Value) -> Result<Value> {
+        self.call(principal, Progress::default(), args).await
+    }
+
     async fn call(
         &self,
         principal: Option<Principal>,

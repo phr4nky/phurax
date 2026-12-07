@@ -18,5 +18,10 @@ mod grpc;
 #[path = "../../cargo-phurax/skill/recipes/llm.rs"]
 mod llm;
 
+#[cfg(feature = "llm")]
+#[allow(dead_code)]
+#[path = "../../cargo-phurax/skill/recipes/agent.rs"]
+mod agent;
+
 #[test]
 fn the_recipes_compile() {}

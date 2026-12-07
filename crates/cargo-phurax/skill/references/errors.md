@@ -17,6 +17,8 @@ one only silences the message.
 | `… needs the X feature of phurax (cargo phurax add X)` | Run the command it names. | Adding the crate behind the feature as a dependency of your own. |
 | `#[consumer] needs a message broker` | `cargo phurax add nats` (or `kafka`). | — |
 | `invalid topic` | Letters, digits, `.`, `_`, `-`; one topic per `#[incoming]`. No wildcards. | — |
+| `#[agent] needs a doc comment` / `#[agent] goes on a unit struct` | Write the instructions as the doc comment. Inject what the tools need into their `#[tools]` service, not into the agent. | — |
+| `#[agent] needs the llm feature` | `cargo phurax add llm`. | — |
 | `field … has no field number: add #[tag(N)]` | Give every field of a `#[grpc_message]` its number. Never change or reuse a number once clients exist. | — |
 | `protobuf has no such integer` | `i32`, `i64`, `u32` or `u64`. | — |
 | `` `X` is not a gRPC message `` | `#[grpc_message]` on the struct, above `#[derive(…)]`. | — |
@@ -55,6 +57,7 @@ A start error is a `configuration error:` line that names the key or environment
 | Cassandra: the primary key of a table is not supported | Use `PRIMARY KEY (id)` or `PRIMARY KEY ((tenant), id)`, as the message says. |
 | `llm.purposes.<name>: description is missing` / `risk = "high" needs an owner` | Write what the model is used for and who answers for it: it is the AI register. Do not pick a lower risk class to skip the owner. |
 | `every LLM request must name its use` / `the AI use … is not declared` (500 at the call) | Add `.purpose("name")` to the `Chat` and declare `[llm.purposes.name]` with a description, the models, roles and `personal_data` it needs. |
+| `#[agent] X: the tool … does not exist` / `name its use` | The tool name is the `#[tool]` method name (or its `name = "…"`); the use is a key of `[llm.purposes]`. | Removing the purpose, or `require_purpose = false`, to start. |
 | `migration … was previously applied but is missing` / checksum changed | Never edit or delete an applied migration; add a new one. In dev, remove the Dev Service container to start over. |
 
 ## Responses that surprise
@@ -71,5 +74,7 @@ A start error is a `configuration error:` line that names the key or environment
 | `403 not allowed to use the AI use …` | The caller lacks the purpose's `roles` or `permissions`, or the `Chat` has no `.on_behalf_of(&principal)`. |
 | `400 the text contains personal data …` | The purpose has `personal_data = "block"`. Ask the user to remove it; `allow` only with a processing agreement. |
 | `429` from an LLM call | The tenant's daily token budget (`[llm.budget]`) or the purpose's `tokens_per_day` is used up. |
+| An agent answers "unknown tool" or never calls a tool | The caller does not pass the tool's access rule, so it was not offered. Give the caller the role, do not loosen the tool's rule. |
+| `500` from an agent: `found no answer within N steps` | The model kept calling tools. Sharpen the instructions or raise `max_steps`. |
 | `503 calls to language models are switched off` / `… is out of service` | The kill switch (`Llm::set_enabled`, `[llm] enabled`) or every allowed model is off. |
 | `415` or `505` on a gRPC method | The call was not `application/grpc` over HTTP/2. |

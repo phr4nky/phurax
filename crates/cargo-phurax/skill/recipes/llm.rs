@@ -8,6 +8,16 @@
 //!
 //! [llm.budget]
 //! tokens_per_day = 200000          # per tenant
+//!
+//! # Declare every use: once one is declared, every call must name one.
+//! [llm.purposes.support-answer]
+//! description = "Drafts answers to support questions"
+//! roles = ["support"]
+//!
+//! [llm.purposes.ticket-triage]
+//! description = "Classifies support tickets for routing"
+//! roles = ["support"]
+//! personal_data = "redact"         # or "block" to refuse text with personal data
 //! ```
 //!
 //! In tests, use `provider = "mock"`: it answers `mock: <last user message>`

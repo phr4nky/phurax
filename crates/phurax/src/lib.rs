@@ -68,10 +68,11 @@ pub use phurax_macros::{middleware, with};
 /// AI security: MCP tools, prompt-injection guards (feature `ai`).
 #[cfg(feature = "ai")]
 pub use phurax_ai as ai;
-/// The LLM gateway (feature `llm`): [`llm::Llm`], [`llm::Chat`].
+/// The LLM gateway (feature `llm`): [`llm::Llm`], [`llm::Chat`], agents
+/// ([`llm::Agent`], `#[agent]`).
 #[cfg(feature = "llm")]
 pub use phurax_llm as llm;
-pub use phurax_macros::{tool, tools};
+pub use phurax_macros::{agent, tool, tools};
 
 /// Request extractors and response types from axum.
 pub use axum::{Json, extract::Query};
@@ -218,9 +219,9 @@ pub mod prelude {
         patch, permissions_allowed, permit_all, post, put, rate_limit, retry, roles_allowed,
         service, timeout,
     };
+    pub use crate::{agent, tool, tools};
     pub use crate::{grpc, grpc_message, rpc};
     pub use crate::{middleware, with};
-    pub use crate::{tool, tools};
     #[cfg(feature = "grpc")]
     pub use phurax_web::grpc::{ResponseStream, Streaming};
     pub use std::sync::Arc;
@@ -236,7 +237,7 @@ pub mod prelude {
     #[cfg(phurax_has_db)]
     pub use crate::db::{Db, Repository};
     #[cfg(feature = "llm")]
-    pub use crate::llm::{Chat, Llm};
+    pub use crate::llm::{AgentReply, Chat, Llm};
     #[cfg(feature = "messaging")]
     pub use crate::messaging::MessageId;
     pub use crate::{Scheduler, scheduled};
@@ -266,6 +267,24 @@ macro_rules! __ai_required {
 macro_rules! __ai_required {
     () => {
         ::core::compile_error!("#[tools] needs the `ai` feature of phurax (`cargo phurax add ai`)");
+    };
+}
+
+#[cfg(feature = "llm")]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __llm_required {
+    () => {};
+}
+
+#[cfg(not(feature = "llm"))]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __llm_required {
+    () => {
+        ::core::compile_error!(
+            "#[agent] needs the `llm` feature of phurax (`cargo phurax add llm`)"
+        );
     };
 }
 
