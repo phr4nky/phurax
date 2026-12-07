@@ -35,6 +35,10 @@ All notable changes to this project are documented here. The format follows
   cited sources) see only what the caller may read, filtered in the store and checked again.
   Documents with prompt-injection phrases are refused. Stores: `memory` and `postgres`
   (pgvector).
+- Knowledge on PostgreSQL searches through an HNSW index per vector size (`[knowledge] index =
+  "hnsw"`, the default; `"exact"` compares every candidate), with iterative scans so tenant and
+  reader filters cannot leave a search short; `ef_search` sets recall against speed. Needs
+  pgvector 0.8. Existing tables get the new `dims` column at startup.
 - Evaluation (`phurax::llm::eval`): test sets in TOML (`EvalSet::load`) with checks for words,
   regular expressions, tool calls, cited and withheld documents, error statuses and a rubric
   graded by a judge model; `run` scores an agent, knowledge or any call in `cargo test`, and

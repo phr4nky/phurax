@@ -61,7 +61,7 @@ Key facts for code generation:
 
 ## Knowledge (feature `knowledge`)
 - `#[inject] knowledge: Knowledge`; `knowledge.add(Document::new(id, title, text).tenant(&t).roles([..]) | .permissions([..]) | .public() .source(url))` → passages (same id replaces); `knowledge.remove(Some(&t), id)`; `knowledge.search(Some(&p), q, n)` → `Vec<Hit { doc_id, title, source, text, score }>`; `knowledge.answer(&p, q)` → `Answer { text (cites [n]), sources: Vec<Source { number, doc_id, title, source, cited }>, model, usage }`.
-- Needs `[llm] embedding`. `[knowledge] store = "memory" | "postgres"` (pgvector; table `phurax_knowledge`; dev image `pgvector/pgvector:pg17`), `purpose`, `ingest_purpose`, `model`, `chunk_chars` (1200), `overlap_chars` (200), `top_k` (5), `min_score` (0.2), `injection = "reject" | "allow"`, `no_answer`.
+- Needs `[llm] embedding`. `[knowledge] store = "memory" | "postgres"` (pgvector; table `phurax_knowledge`; dev image `pgvector/pgvector:pg17`), `purpose`, `ingest_purpose`, `model`, `chunk_chars` (1200), `overlap_chars` (200), `top_k` (5), `min_score` (0.2), `injection = "reject" | "allow"`, `no_answer`, `index = "hnsw" | "exact"` (postgres; hnsw default: one index per vector size up to 2000 dims, pgvector 0.8+, iterative scans so filters do not starve results), `ef_search` (100, 1–1000).
 - A document without readers is refused; search filters tenant and readers before ranking and re-checks results; documents with prompt-injection phrases are refused (400); passages go to the model wrapped as untrusted. Implement `KnowledgeStore` for other vector databases.
 
 ## Evaluation (feature `llm`, in tests)

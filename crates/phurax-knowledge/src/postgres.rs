@@ -1,9 +1,20 @@
 //! Passages in PostgreSQL with pgvector (`[knowledge] store = "postgres"`).
 //!
 //! One table, `phurax_knowledge`, created at startup with the `vector`
-//! extension. Searches compare exactly (cosine distance), filtered by
-//! model, tenant and readers in the query, so other tenants' passages are
-//! never candidates. Every statement is fixed text with bound parameters.
+//! extension. Searches are filtered by model, tenant and readers in the
+//! query, so other tenants' passages are never candidates.
+//!
+//! `index = "hnsw"` (default) keeps an approximate index (cosine) per vector
+//! size: pgvector indexes only columns of one size, so each index covers
+//! `embedding::vector(n)` of the rows with `dims = n`. Searches scan it
+//! iteratively (pgvector 0.8+) until enough passages pass the filters.
+//! `index = "exact"` compares every candidate.
+//!
+//! Statements are fixed text with bound parameters; the only values
+//! formatted into them are integers (vector sizes, `ef_search`).
+
+use std::collections::BTreeSet;
+use std::sync::Mutex;
 
 use async_trait::async_trait;
 use phurax_core::{Error, Result};
@@ -11,11 +22,29 @@ use phurax_sqlx::sqlx::{self, PgPool, Row};
 
 use crate::store::{Hit, KnowledgeStore, Passage, Query, Readers};
 
-pub(crate) struct PgStore {
-    pool: PgPool,
+/// How searches find the nearest passages.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Index {
+    /// Every candidate is compared.
+    Exact,
+    /// An HNSW index per vector size.
+    Hnsw {
+        /// Candidates visited per search.
+        ef_search: u32,
+    },
 }
 
-const SETUP: [&str; 3] = [
+/// pgvector indexes `vector` columns of at most this many dimensions.
+const HNSW_MAX_DIMS: usize = 2000;
+
+pub(crate) struct PgStore {
+    pool: PgPool,
+    index: Index,
+    /// Vector sizes whose index exists.
+    indexed: Mutex<BTreeSet<usize>>,
+}
+
+const SETUP: [&str; 5] = [
     "CREATE EXTENSION IF NOT EXISTS vector",
     "CREATE TABLE IF NOT EXISTS phurax_knowledge (
         tenant TEXT NOT NULL,
@@ -32,7 +61,13 @@ const SETUP: [&str; 3] = [
         PRIMARY KEY (tenant, doc_id, passage)
     )",
     "CREATE INDEX IF NOT EXISTS phurax_knowledge_model ON phurax_knowledge (model, tenant)",
+    // Tables of earlier versions.
+    "ALTER TABLE phurax_knowledge ADD COLUMN IF NOT EXISTS dims INTEGER",
+    "UPDATE phurax_knowledge SET dims = vector_dims(embedding) WHERE dims IS NULL",
 ];
+
+/// Serialises index creation between instances.
+const INDEX_LOCK: i64 = 0x7068_7572_6178_6b6e; // "phuraxkn"
 
 /// `''` stands for documents of every tenant (`NULL` cannot be in a primary
 /// key); tenant ids are never empty.
@@ -50,7 +85,7 @@ fn db_error(e: sqlx::Error) -> Error {
 }
 
 impl PgStore {
-    pub(crate) async fn new(pool: PgPool) -> Result<Self> {
+    pub(crate) async fn new(pool: PgPool, index: Index) -> Result<Self> {
         for sql in SETUP {
             sqlx::query(sql).execute(&pool).await.map_err(|e| {
                 let missing = e.to_string().contains("vector");
@@ -64,13 +99,111 @@ impl PgStore {
                 }
             })?;
         }
-        Ok(Self { pool })
+        let store = Self {
+            pool,
+            index,
+            indexed: Mutex::new(BTreeSet::new()),
+        };
+        if index != Index::Exact {
+            store.check_version().await?;
+            let sizes: Vec<i32> = sqlx::query_scalar(
+                "SELECT DISTINCT dims FROM phurax_knowledge WHERE dims IS NOT NULL",
+            )
+            .fetch_all(&store.pool)
+            .await
+            .map_err(db_error)?;
+            for n in sizes {
+                store.ensure_index(n as usize).await?;
+            }
+        }
+        Ok(store)
     }
+
+    /// Iterative index scans need pgvector 0.8.
+    async fn check_version(&self) -> Result<()> {
+        let version: String =
+            sqlx::query_scalar("SELECT extversion FROM pg_extension WHERE extname = 'vector'")
+                .fetch_one(&self.pool)
+                .await
+                .map_err(db_error)?;
+        let mut parts = version.split('.').map(|p| p.parse::<u32>().unwrap_or(0));
+        let (major, minor) = (parts.next().unwrap_or(0), parts.next().unwrap_or(0));
+        if (major, minor) < (0, 8) {
+            return Err(Error::config(format!(
+                "knowledge.index = \"hnsw\" needs pgvector 0.8 or later (found {version}): \
+                 update the extension (ALTER EXTENSION vector UPDATE) or set \
+                 knowledge.index = \"exact\""
+            )));
+        }
+        Ok(())
+    }
+
+    /// Creates the index for vectors of `dims` dimensions once.
+    async fn ensure_index(&self, dims: usize) -> Result<()> {
+        if self.index == Index::Exact || self.lock_indexed().contains(&dims) {
+            return Ok(());
+        }
+        if dims == 0 || dims > HNSW_MAX_DIMS {
+            return Err(Error::config(format!(
+                "knowledge.index = \"hnsw\" indexes vectors of up to {HNSW_MAX_DIMS} \
+                 dimensions, the embedding model gives {dims}: set [llm.models.<name>] \
+                 dimensions (if the model offers a choice) or knowledge.index = \"exact\""
+            )));
+        }
+        // `dims` is an integer: nothing but digits reaches the statement.
+        let create = format!(
+            "CREATE INDEX IF NOT EXISTS phurax_knowledge_hnsw_{dims} ON phurax_knowledge \
+             USING hnsw ((embedding::vector({dims})) vector_cosine_ops) WHERE dims = {dims}"
+        );
+        let mut tx = self.pool.begin().await.map_err(db_error)?;
+        sqlx::query("SELECT pg_advisory_xact_lock($1)")
+            .bind(INDEX_LOCK)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_error)?;
+        sqlx::query(sqlx::AssertSqlSafe(create))
+            .execute(&mut *tx)
+            .await
+            .map_err(db_error)?;
+        tx.commit().await.map_err(db_error)?;
+        tracing::info!(dims, "knowledge: hnsw index ready");
+        self.lock_indexed().insert(dims);
+        Ok(())
+    }
+
+    fn lock_indexed(&self) -> std::sync::MutexGuard<'_, BTreeSet<usize>> {
+        self.indexed.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// The search statement: by index for `Some(dims)`, else exact.
+fn search_sql(indexed: Option<usize>) -> String {
+    let (size, distance) = match indexed {
+        Some(n) => (
+            format!("AND dims = {n}"),
+            format!("embedding::vector({n}) <=> $1::vector({n})"),
+        ),
+        None => (String::new(), "embedding <=> $1::vector".to_string()),
+    };
+    format!(
+        "SELECT tenant, doc_id, title, source, body, public, roles, permissions,
+                1 - ({distance}) AS score
+         FROM phurax_knowledge
+         WHERE model = $2 {size}
+           AND (tenant = '' OR tenant = $3)
+           AND (public OR ($4 AND (roles && $5 OR cardinality(permissions) > 0)))
+         ORDER BY {distance}
+         LIMIT $6"
+    )
 }
 
 #[async_trait]
 impl KnowledgeStore for PgStore {
     async fn put(&self, tenant: Option<&str>, doc_id: &str, passages: Vec<Passage>) -> Result<()> {
+        let sizes: BTreeSet<usize> = passages.iter().map(|p| p.vector.len()).collect();
+        for n in sizes {
+            self.ensure_index(n).await?;
+        }
         let mut tx = self.pool.begin().await.map_err(db_error)?;
         sqlx::query("DELETE FROM phurax_knowledge WHERE tenant = $1 AND doc_id = $2")
             .bind(tenant_key(tenant))
@@ -81,8 +214,8 @@ impl KnowledgeStore for PgStore {
         for p in passages {
             sqlx::query(
                 "INSERT INTO phurax_knowledge
-                 (tenant, doc_id, passage, title, source, body, public, roles, permissions, model, embedding)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::vector)",
+                 (tenant, doc_id, passage, title, source, body, public, roles, permissions, model, embedding, dims)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::vector, $12)",
             )
             .bind(tenant_key(tenant))
             .bind(&p.doc_id)
@@ -95,6 +228,7 @@ impl KnowledgeStore for PgStore {
             .bind(&p.readers.permissions)
             .bind(&p.model)
             .bind(vector_text(&p.vector))
+            .bind(p.vector.len() as i32)
             .execute(&mut *tx)
             .await
             .map_err(db_error)?;
@@ -121,25 +255,41 @@ impl KnowledgeStore for PgStore {
         let signed_in = q.principal.is_some();
         // Tenant, public and roles are decided here; permissions (which may
         // be granted by wildcards) in Rust, on a wider candidate set.
-        let rows = sqlx::query(
-            "SELECT tenant, doc_id, title, source, body, public, roles, permissions,
-                    1 - (embedding <=> $1::vector) AS score
-             FROM phurax_knowledge
-             WHERE model = $2
-               AND (tenant = '' OR tenant = $3)
-               AND (public OR ($4 AND (roles && $5 OR cardinality(permissions) > 0)))
-             ORDER BY embedding <=> $1::vector
-             LIMIT $6",
-        )
-        .bind(vector_text(q.vector))
-        .bind(q.model)
-        .bind(tenant.unwrap_or_default())
-        .bind(signed_in)
-        .bind(&roles)
-        .bind((q.limit * 4) as i64)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(db_error)?;
+        let dims = q.vector.len();
+        let indexed = match self.index {
+            Index::Hnsw { .. } if self.lock_indexed().contains(&dims) => Some(dims),
+            _ => None,
+        };
+        let sql = search_sql(indexed);
+        // Built from integers only (search_sql).
+        let query = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(vector_text(q.vector))
+            .bind(q.model)
+            .bind(tenant.unwrap_or_default())
+            .bind(signed_in)
+            .bind(&roles)
+            .bind((q.limit * 4) as i64);
+        let rows = match (indexed, self.index) {
+            (Some(_), Index::Hnsw { ef_search }) => {
+                let mut tx = self.pool.begin().await.map_err(db_error)?;
+                // Integers only; SET takes no parameters.
+                sqlx::query(sqlx::AssertSqlSafe(format!(
+                    "SET LOCAL hnsw.ef_search = {ef_search}"
+                )))
+                .execute(&mut *tx)
+                .await
+                .map_err(db_error)?;
+                // Keep scanning until enough rows pass the filters.
+                sqlx::query("SET LOCAL hnsw.iterative_scan = relaxed_order")
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(db_error)?;
+                let rows = query.fetch_all(&mut *tx).await.map_err(db_error)?;
+                tx.commit().await.map_err(db_error)?;
+                rows
+            }
+            _ => query.fetch_all(&self.pool).await.map_err(db_error)?,
+        };
         let mut hits = Vec::new();
         for row in rows {
             let tenant: String = row.try_get("tenant").map_err(db_error)?;
@@ -163,10 +313,11 @@ impl KnowledgeStore for PgStore {
                 },
                 readers,
             ));
-            if hits.len() == q.limit {
-                break;
-            }
         }
+        // Relaxed order: an iterative scan may return rows slightly out of
+        // order.
+        hits.sort_by(|a, b| b.0.score.total_cmp(&a.0.score));
+        hits.truncate(q.limit);
         Ok(hits)
     }
 
@@ -176,5 +327,30 @@ impl KnowledgeStore for PgStore {
             .await
             .map_err(db_error)?;
         Ok(n as usize)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn searches_by_index_use_its_expression_and_predicate() {
+        // The planner uses the partial expression index only for this
+        // exact expression and a `dims = n` the predicate implies.
+        let sql = search_sql(Some(1024));
+        assert!(sql.contains("WHERE model = $2 AND dims = 1024"), "{sql}");
+        assert_eq!(
+            sql.matches("embedding::vector(1024) <=> $1::vector(1024)")
+                .count(),
+            2,
+            "{sql}"
+        );
+        let exact = search_sql(None);
+        assert!(!exact.contains("dims"), "{exact}");
+        assert!(
+            exact.contains("ORDER BY embedding <=> $1::vector"),
+            "{exact}"
+        );
     }
 }

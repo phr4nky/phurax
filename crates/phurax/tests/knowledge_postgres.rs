@@ -1,5 +1,6 @@
 //! `[knowledge] store = "postgres"`: pgvector, filtered by tenant and
-//! readers in the query. Skipped without Docker.
+//! readers in the query, with an HNSW index or exact. Skipped without
+//! Docker.
 
 use phurax::knowledge::{Document, Knowledge};
 use phurax::prelude::*;
@@ -18,13 +19,8 @@ fn caller(tenant: &str, roles: &[&str]) -> Principal {
     p
 }
 
-#[phurax::test]
-async fn pgvector_store() {
-    if !docker_available() {
-        eprintln!("skipped: Docker is not available");
-        return;
-    }
-    let app = TestApp::start_with(
+async fn start(index: &str) -> TestApp {
+    TestApp::start_with(
         Phurax::builder()
             // Own container: the image differs from the other tests'.
             .set("app.name", "phurax-knowledge-pg")
@@ -36,16 +32,40 @@ async fn pgvector_store() {
             .set("llm.models.vectors.provider", "mock")
             .set("llm.models.vectors.model", "bow")
             .set("knowledge.store", "postgres")
+            .set("knowledge.index", index)
+            // Few candidates per index visit: the filters must not starve
+            // the results (iterative scans).
+            .set("knowledge.ef_search", 10i64)
             .set("knowledge.min_score", 0.0),
     )
-    .await;
-    let k = app.container().get::<Knowledge>().await.unwrap();
-    // Tenants of this run: the container is reused.
+    .await
+}
+
+/// Tenants of this run: the container is reused.
+fn run_id() -> String {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let (a, b) = (format!("a{nanos:x}"), format!("b{nanos:x}"));
+    format!("{nanos:x}")
+}
+
+#[phurax::test]
+async fn pgvector_store() {
+    if !docker_available() {
+        eprintln!("skipped: Docker is not available");
+        return;
+    }
+    for index in ["hnsw", "exact"] {
+        let app = start(index).await;
+        let k = app.container().get::<Knowledge>().await.unwrap();
+        filters_replaces_and_removes(&k).await;
+    }
+}
+
+async fn filters_replaces_and_removes(k: &Knowledge) {
+    let id = run_id();
+    let (a, b) = (format!("a{id}"), format!("b{id}"));
     let ta = Tenant::new_unchecked(a.clone());
     let tb = Tenant::new_unchecked(b.clone());
     k.add(
@@ -110,4 +130,172 @@ async fn pgvector_store() {
     assert!(k.remove(Some(&ta), "refunds").await.unwrap());
     assert!(k.remove(Some(&tb), "refunds").await.unwrap());
     assert!(!k.remove(Some(&tb), "refunds").await.unwrap());
+}
+
+#[phurax::test]
+async fn hnsw_index_serves_filtered_searches() {
+    if !docker_available() {
+        eprintln!("skipped: Docker is not available");
+        return;
+    }
+    let app = start("hnsw").await;
+    let k = app.container().get::<Knowledge>().await.unwrap();
+    let id = run_id();
+    let (mine, other) = (format!("m{id}"), format!("o{id}"));
+    let (tm, to) = (
+        Tenant::new_unchecked(mine.clone()),
+        Tenant::new_unchecked(other.clone()),
+    );
+    // Another tenant's passages are all closer to the question than the
+    // caller's only one. (Distinct texts: the mock ignores short words, and
+    // HNSW handles identical vectors badly.)
+    for i in 0..300 {
+        k.add(
+            Document::new(
+                format!("p{i}"),
+                "Payroll",
+                format!("When is payroll paid out? Batch b{i}x."),
+            )
+            .tenant(&to)
+            .roles(["support"]),
+        )
+        .await
+        .unwrap();
+    }
+    k.add(
+        Document::new("mine", "Mine", "Payroll questions go to the finance desk.")
+            .tenant(&tm)
+            .roles(["support"]),
+    )
+    .await
+    .unwrap();
+
+    let db = app.container().get::<phurax::db::Db>().await.unwrap();
+    let def: String = phurax::db::sqlx::query_scalar(
+        "SELECT indexdef FROM pg_indexes WHERE indexname = 'phurax_knowledge_hnsw_256'",
+    )
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    assert!(
+        def.contains("USING hnsw") && def.contains("WHERE (dims = 256)"),
+        "{def}"
+    );
+
+    // The search's shape can use the index. (With so few rows of one
+    // tenant the planner rightly prefers the (model, tenant) index and an
+    // exact sort; HNSW pays off for tenants with many passages.)
+    let mut tx = db.pool().begin().await.unwrap();
+    // Only in this transaction: without the other paths the planner must
+    // take the HNSW index if the statement can use it.
+    for sql in [
+        "SET LOCAL enable_seqscan = off",
+        "SET LOCAL enable_bitmapscan = off",
+        "DROP INDEX phurax_knowledge_model",
+    ] {
+        phurax::db::sqlx::query(sql)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+    }
+    let plan: Vec<String> = phurax::db::sqlx::query_scalar(
+        "EXPLAIN SELECT doc_id FROM phurax_knowledge
+         WHERE model = $2 AND dims = 256 AND (tenant = '' OR tenant = $3)
+         ORDER BY embedding::vector(256) <=> $1::vector(256) LIMIT 20",
+    )
+    .bind(format!("[{}]", vec!["0.0625"; 256].join(",")))
+    .bind("vectors")
+    .bind(&mine)
+    .fetch_all(&mut *tx)
+    .await
+    .unwrap();
+    tx.rollback().await.unwrap();
+    assert!(
+        plan.iter().any(|l| l.contains("phurax_knowledge_hnsw_256")),
+        "{:#?}",
+        plan.iter()
+            .map(|l| &l[..l.len().min(120)])
+            .collect::<Vec<_>>()
+    );
+
+    // Why searches scan iteratively: the index's 10 nearest are all the
+    // other tenant's, so a plain scan filters them away and finds nothing.
+    let llm = app.container().get::<Llm>().await.unwrap();
+    let vectors = llm
+        .embed(phurax::llm::Embed::query("When is payroll paid out?"))
+        .await
+        .unwrap()
+        .vectors;
+    let question = format!(
+        "[{}]",
+        vectors[0]
+            .iter()
+            .map(|x| x.to_string())
+            .collect::<Vec<_>>()
+            .join(",")
+    );
+    for (iterative, expected) in [("off", 0), ("relaxed_order", 1)] {
+        let mut tx = db.pool().begin().await.unwrap();
+        for set in [
+            "SET LOCAL enable_seqscan = off".to_string(),
+            "SET LOCAL enable_bitmapscan = off".to_string(),
+            "DROP INDEX phurax_knowledge_model".to_string(),
+            "SET LOCAL hnsw.ef_search = 10".to_string(),
+            format!("SET LOCAL hnsw.iterative_scan = {iterative}"),
+        ] {
+            phurax::db::sqlx::query(phurax::db::sqlx::AssertSqlSafe(set))
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+        }
+        let found: Vec<String> = phurax::db::sqlx::query_scalar(
+            "SELECT doc_id FROM phurax_knowledge
+             WHERE model = $2 AND dims = 256 AND (tenant = '' OR tenant = $3)
+             ORDER BY embedding::vector(256) <=> $1::vector(256) LIMIT 3",
+        )
+        .bind(&question)
+        .bind("vectors")
+        .bind(&mine)
+        .fetch_all(&mut *tx)
+        .await
+        .unwrap();
+        tx.rollback().await.unwrap();
+        assert_eq!(
+            found.len(),
+            expected,
+            "iterative_scan = {iterative}: {found:?}"
+        );
+    }
+
+    let mut caller = caller(&mine, &["support"]);
+    let hits = k
+        .search(Some(&caller), "When is payroll paid out?", 3)
+        .await
+        .unwrap();
+    assert_eq!(hits.len(), 1, "{hits:?}");
+    assert_eq!(hits[0].doc_id, "mine");
+    caller.tenant = Some(other.clone());
+    let hits = k
+        .search(Some(&caller), "When is payroll paid out?", 5)
+        .await
+        .unwrap();
+    assert_eq!(hits.len(), 5);
+    assert!(hits.iter().all(|h| h.doc_id != "mine"), "{hits:?}");
+    assert!(
+        hits.windows(2).all(|w| w[0].score >= w[1].score),
+        "{hits:?}"
+    );
+
+    phurax::db::sqlx::query("DELETE FROM phurax_knowledge WHERE tenant IN ($1, $2)")
+        .bind(&mine)
+        .bind(&other)
+        .execute(db.pool())
+        .await
+        .unwrap();
+    // Deleted rows stay in the HNSW graph until a vacuum; the container is
+    // reused by the next run.
+    phurax::db::sqlx::query("VACUUM phurax_knowledge")
+        .execute(db.pool())
+        .await
+        .unwrap();
 }

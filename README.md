@@ -440,6 +440,8 @@ purpose = "handbook-answers"       # declared use of searches and answers
 ingest_purpose = "handbook-ingest" # declared use of embedding documents
 top_k = 5                          # passages per answer
 min_score = 0.2                    # less similar passages are left out
+index = "hnsw"                     # postgres: approximate index (default) or "exact"
+ef_search = 100                    # hnsw: candidates per search (1 to 1000)
 ```
 
 ```rust
@@ -470,10 +472,16 @@ let hits = self.knowledge.search(Some(&principal), "refunds", 10).await?;   // p
   `roles` of `purpose` decide who may ask at all; budgets, personal data, kill switches, audit
   (`knowledge.add`, `knowledge.remove`).
 - **Stores.** `postgres` keeps passages in the table `phurax_knowledge` (created at startup with
-  the `vector` extension: use a PostgreSQL with pgvector, in dev
-  `devservices.postgres.image = "pgvector/pgvector:pg17"`). Searches are exact (no approximate
-  index yet), which suits up to some hundred thousand passages. `memory` is lost on restart.
-  Other vector databases implement `KnowledgeStore`.
+  the `vector` extension: use a PostgreSQL with pgvector 0.8 or later, in dev
+  `devservices.postgres.image = "pgvector/pgvector:pg17"`). `memory` compares every passage and
+  is lost on restart. Other vector databases implement `KnowledgeStore`.
+- **Index.** With `postgres`, an HNSW index (cosine) is created for each vector size, at startup
+  and when the first passage of a new size is stored (up to 2000 dimensions; above, set
+  `[llm.models.<name>] dimensions` or `index = "exact"`). PostgreSQL picks per search: for a
+  tenant with few passages it filters first and compares exactly; for large ones it walks the
+  index and keeps scanning until enough passages pass the tenant and reader filters, so the
+  filters cannot leave a search short. `ef_search` trades speed for recall. Removed and replaced
+  documents stay in the index until PostgreSQL vacuums the table (autovacuum does).
 
 ### Evaluation: test sets for answers and agents
 
@@ -1807,12 +1815,13 @@ certificate authorities, egress proxy), role mapping and several identity provid
 mirrors, middleware and request ids, an LLM gateway (Anthropic and OpenAI-compatible models,
 tenant budgets, personal data kept out of prompts, fallback), AI governance (declared uses, kill
 switches, an AI register), agents that call `#[tool]` methods with the caller's rights, embeddings,
-knowledge with answers from documents per tenant and role (memory or pgvector), and test sets
+knowledge with answers from documents per tenant and role (memory or pgvector with an HNSW
+index), and test sets
 that score answers and agents in `cargo test`.
 
 Next:
 
-- AI: an approximate vector index for knowledge, comparing eval reports between runs
+- AI: comparing eval reports between runs
 - gRPC: enums and maps in messages, server reflection and the standard health service
 
 ## License
