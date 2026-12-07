@@ -68,6 +68,10 @@ pub use phurax_macros::{middleware, with};
 /// AI security: MCP tools, prompt-injection guards (feature `ai`).
 #[cfg(feature = "ai")]
 pub use phurax_ai as ai;
+/// Knowledge (feature `knowledge`): [`knowledge::Knowledge`],
+/// [`knowledge::Document`].
+#[cfg(feature = "knowledge")]
+pub use phurax_knowledge as knowledge;
 /// The LLM gateway (feature `llm`): [`llm::Llm`], [`llm::Chat`], agents
 /// ([`llm::Agent`], `#[agent]`).
 #[cfg(feature = "llm")]
@@ -236,6 +240,8 @@ pub mod prelude {
     pub use crate::ai::{Progress, PromptMessage};
     #[cfg(phurax_has_db)]
     pub use crate::db::{Db, Repository};
+    #[cfg(feature = "knowledge")]
+    pub use crate::knowledge::{Document, Knowledge};
     #[cfg(feature = "llm")]
     pub use crate::llm::{AgentReply, Chat, Llm};
     #[cfg(feature = "messaging")]

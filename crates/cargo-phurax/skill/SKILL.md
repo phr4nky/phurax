@@ -40,6 +40,7 @@ cargo phurax verify                         # the gate: format, lints, tests, ac
 | gRPC, unary and streaming | `grpc` | `recipes/grpc.rs` |
 | Calling a language model: answers, structured output | `llm` | `recipes/llm.rs` |
 | An agent that calls your code (`#[agent]`, tools with the caller's rights) | `llm` | `recipes/agent.rs` |
+| Answers from your documents with sources (RAG), per tenant and role | `knowledge` | `recipes/knowledge.rs` |
 
 Everything else (caching, retries and circuit breakers, REST clients, WebSockets, MCP tools,
 sessions for browsers, API keys, secrets, tracing, Kubernetes manifests) is in

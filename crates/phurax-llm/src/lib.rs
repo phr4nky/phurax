@@ -266,6 +266,85 @@ impl Chat {
     }
 }
 
+/// What a text is embedded for: some models embed documents and the
+/// questions that look for them differently.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum EmbedKind {
+    /// Text to be found (stored).
+    #[default]
+    Document,
+    /// A question that looks for documents.
+    Query,
+}
+
+/// A request for embedding vectors.
+#[derive(Clone, Debug, Default)]
+pub struct Embed {
+    texts: Vec<String>,
+    kind: EmbedKind,
+    model: Option<String>,
+    principal: Option<Principal>,
+    tenant: Option<String>,
+    purpose: Option<String>,
+}
+
+impl Embed {
+    /// Texts to be stored and found.
+    pub fn documents(texts: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        Self {
+            texts: texts.into_iter().map(Into::into).collect(),
+            ..Self::default()
+        }
+    }
+
+    /// A question to search with.
+    pub fn query(text: impl Into<String>) -> Self {
+        Self {
+            texts: vec![text.into()],
+            kind: EmbedKind::Query,
+            ..Self::default()
+        }
+    }
+
+    /// The model, by its name in `[llm.models]` (default `[llm] embedding`).
+    pub fn model(mut self, name: impl Into<String>) -> Self {
+        self.model = Some(name.into());
+        self
+    }
+
+    /// The caller (audit, budget, the use's callers); see [`Chat::on_behalf_of`].
+    pub fn on_behalf_of(mut self, principal: &Principal) -> Self {
+        self.tenant = principal.tenant.clone();
+        self.principal = Some(principal.clone());
+        self
+    }
+
+    /// The tenant whose budget pays.
+    pub fn tenant(mut self, tenant: &Tenant) -> Self {
+        self.tenant = Some(tenant.id().to_string());
+        self
+    }
+
+    /// The declared use; see [`Chat::purpose`].
+    pub fn purpose(mut self, purpose: impl Into<String>) -> Self {
+        self.purpose = Some(purpose.into());
+        self
+    }
+}
+
+/// Embedding vectors, one per text, in order.
+#[derive(Clone, Debug)]
+pub struct Embeddings {
+    /// The vectors.
+    pub vectors: Vec<Vec<f32>>,
+    /// The `[llm.models]` name that embedded them.
+    pub model: String,
+    /// The provider's model id, as it reported it.
+    pub provider_model: String,
+    /// Tokens (input only).
+    pub usage: Usage,
+}
+
 /// Why the model stopped.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stop {
@@ -319,6 +398,8 @@ pub struct Reply {
 pub struct LlmConfig {
     /// The model used when a request names none (optional with one model).
     pub default: Option<String>,
+    /// The embedding model (`provider = "voyage"`, `"openai"` or `"mock"`).
+    pub embedding: Option<String>,
     /// Output tokens per request unless it sets its own (default 4096).
     pub max_tokens: Option<u32>,
     /// Remove invisible and bidirectional control characters (default true).
@@ -399,6 +480,8 @@ pub struct ModelConfig {
     pub reply: Option<String>,
     /// `false` takes it out of service (requests go to its fallbacks).
     pub enabled: Option<bool>,
+    /// Embedding models: the vector size, if the model offers a choice.
+    pub dimensions: Option<u32>,
 }
 
 impl std::fmt::Debug for ModelConfig {
@@ -420,6 +503,7 @@ struct Route {
     provider: Box<dyn Provider>,
     fallback: Vec<String>,
     max_tokens: Option<u32>,
+    dimensions: Option<u32>,
 }
 
 /// The LLM gateway. Inject it with `#[inject] llm: Llm`; cheap to clone.
@@ -438,6 +522,7 @@ struct Inner {
     pii_kinds: Vec<String>,
     store_kind: String,
     default: Option<String>,
+    embedding: Option<String>,
     routes: BTreeMap<String, Route>,
     max_tokens: u32,
     sanitize: bool,
@@ -497,6 +582,22 @@ impl Llm {
                 ));
             }
         };
+        if let Some(e) = &cfg.embedding {
+            match cfg.models.get(e) {
+                None => {
+                    return Err(Error::config(format!(
+                        "llm.embedding: `{e}` is not in [llm.models] (add [llm.models.{e}])"
+                    )));
+                }
+                Some(m) if m.provider == "anthropic" => {
+                    return Err(Error::config(format!(
+                        "llm.embedding: `{e}` is an Anthropic model, which has no embeddings; use \
+                         provider = \"voyage\" (or \"openai\")"
+                    )));
+                }
+                Some(_) => {}
+            }
+        }
         let mut purposes = BTreeMap::new();
         for (name, p) in &cfg.purposes {
             purposes.insert(
@@ -533,6 +634,7 @@ impl Llm {
                 pii_kinds,
                 store_kind,
                 default,
+                embedding: cfg.embedding.clone(),
                 routes,
                 max_tokens: cfg.max_tokens.unwrap_or(4096),
                 sanitize: cfg.sanitize.unwrap_or(true),
@@ -686,42 +788,169 @@ impl Llm {
         Ok(reply)
     }
 
-    async fn run(&self, chat: Chat) -> Result<(Reply, pii::Redaction)> {
+    /// Embedding vectors for texts, under the same rules as a chat: kill
+    /// switches, the declared use and its callers, budgets, personal data
+    /// (replaced before sending; `block` refuses). There is no fallback:
+    /// vectors of different models cannot be compared.
+    pub async fn embed(&self, req: Embed) -> Result<Embeddings> {
         let inner = &self.inner;
-        let subject = chat
-            .principal
-            .as_ref()
+        let admitted = self
+            .admit(
+                req.purpose.as_deref(),
+                req.principal.as_ref(),
+                req.tenant.as_deref(),
+            )
+            .await?;
+        if req.texts.is_empty() || req.texts.iter().any(|t| t.trim().is_empty()) {
+            return Err(Error::internal(anyhow::anyhow!(
+                "an embedding request needs texts, none of them empty"
+            )));
+        }
+        let name = req
+            .model
+            .clone()
+            .or_else(|| inner.embedding.clone())
+            .ok_or_else(|| {
+                Error::config("no embedding model is configured: set [llm] embedding = \"<model>\"")
+            })?;
+        let route = inner.routes.get(&name).ok_or_else(|| {
+            Error::internal(anyhow::anyhow!(
+                "LLM model `{name}` is not configured: add [llm.models.{name}]"
+            ))
+        })?;
+        if let Some(p) = admitted.purpose
+            && !p.allows(&name)
+        {
+            return Err(Error::internal(anyhow::anyhow!(
+                "the AI use `{}` may not use the model `{name}` (llm.purposes.{}.models)",
+                p.name,
+                p.name
+            )));
+        }
+        let off = inner
+            .disabled_models
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&name);
+        if off {
+            return Err(admitted.refusal.refuse(
+                Error::unavailable(format!("the LLM model `{name}` is out of service")),
+                "model_off",
+            ));
+        }
+        let (personal_data, redactor) = self.redactor_for(admitted.purpose);
+        let mut redaction = pii::Redaction::default();
+        let texts: Vec<String> = req
+            .texts
+            .iter()
+            .map(|t| {
+                let t = if inner.sanitize {
+                    phurax_ai::guard::sanitize(t)
+                } else {
+                    t.clone()
+                };
+                match &redactor {
+                    Some(r) => r.redact(&t, &mut redaction),
+                    None => t,
+                }
+            })
+            .collect();
+        if personal_data == PersonalData::Block && !redaction.is_empty() {
+            return Err(admitted.refusal.refuse(
+                Error::bad_request(
+                    "the text contains personal data, which this use may not send to a language model",
+                ),
+                "personal_data",
+            ));
+        }
+        let started = Instant::now();
+        let result = route
+            .provider
+            .embed(provider::EmbedRequest {
+                model: &route.model,
+                texts: &texts,
+                kind: req.kind,
+                dimensions: route.dimensions,
+            })
+            .await;
+        let kind = route.provider.kind();
+        let label = match &result {
+            Ok(_) => "success",
+            Err(Error::Unavailable(_)) => "unavailable",
+            Err(_) => "error",
+        };
+        let labels = [
+            ("model", route.name.clone()),
+            ("provider", kind.to_string()),
+            ("outcome", label.to_string()),
+        ];
+        metrics::counter!("llm_requests_total", &labels).increment(1);
+        metrics::histogram!("llm_request_duration_seconds", &labels)
+            .record(started.elapsed().as_secs_f64());
+        let tokens = result.as_ref().map(|r| r.tokens).unwrap_or(0);
+        metrics::counter!("llm_tokens_total", "model" => route.name.clone(), "provider" => kind, "kind" => "input")
+            .increment(tokens);
+        self.spend(&admitted, tokens).await;
+        tracing::info!(
+            target: "phurax::audit",
+            action = "llm.embed",
+            purpose = req.purpose.as_deref().unwrap_or(""),
+            subject = %admitted.subject,
+            tenant = %admitted.tenant,
+            model = %name,
+            texts = texts.len(),
+            input_tokens = tokens,
+            redacted = redaction.len(),
+            duration_ms = started.elapsed().as_millis() as u64,
+            outcome = if result.is_ok() { "success" } else { "failure" },
+            "audit"
+        );
+        let reply = result?;
+        Ok(Embeddings {
+            vectors: reply.vectors,
+            model: route.name.clone(),
+            provider_model: if reply.model.is_empty() {
+                route.model.clone()
+            } else {
+                reply.model
+            },
+            usage: Usage {
+                input_tokens: tokens,
+                output_tokens: 0,
+            },
+        })
+    }
+
+    /// The embedding model's name (`[llm] embedding`), if one is configured.
+    pub fn embedding_model(&self) -> Option<&str> {
+        self.inner.embedding.as_deref()
+    }
+
+    /// The checks every call passes before anything is sent: the kill
+    /// switch, the declared use and its callers, the budgets.
+    async fn admit(
+        &self,
+        purpose: Option<&str>,
+        principal: Option<&Principal>,
+        tenant: Option<&str>,
+    ) -> Result<Admitted<'_>> {
+        let inner = &self.inner;
+        let subject = principal
             .map(|p| p.subject.clone())
             .unwrap_or_else(|| "anonymous".into());
-        let tenant = chat.tenant.clone().unwrap_or_else(|| "-".into());
-        let refuse = |error: Error, why: &str| {
-            tracing::warn!(
-                target: "phurax::audit",
-                action = "llm",
-                purpose = chat.purpose.as_deref().unwrap_or(""),
-                subject = %subject,
-                tenant = %tenant,
-                reason = why,
-                outcome = "refused",
-                "audit"
-            );
-            metrics::counter!("llm_refusals_total", "reason" => why.to_string()).increment(1);
-            error
+        let tenant = tenant.unwrap_or("-").to_string();
+        let refusal = Refusal {
+            purpose: purpose.unwrap_or_default().to_string(),
+            subject: subject.clone(),
+            tenant: tenant.clone(),
         };
         if !inner.enabled.load(Ordering::Relaxed) {
-            return Err(refuse(
+            return Err(refusal.refuse(
                 Error::unavailable("calls to language models are switched off"),
                 "switched_off",
             ));
         }
-        if chat.messages.first().map(|t| t.role) != Some(Role::User) {
-            return Err(Error::internal(anyhow::anyhow!(
-                "an LLM request must start with a user message (Chat::user)"
-            )));
-        }
-
-        // The declared use and its rules.
-        let purpose = match &chat.purpose {
+        let purpose = match purpose {
             Some(name) => match inner.purposes.get(name) {
                 Some(p) => Some(p),
                 None if inner.purposes.is_empty() && !inner.require_purpose => None,
@@ -740,14 +969,101 @@ impl Llm {
         };
         if let Some(p) = purpose {
             if !p.enabled {
-                return Err(refuse(
+                return Err(refusal.refuse(
                     Error::unavailable(format!("the AI use `{}` is switched off", p.name)),
                     "purpose_off",
                 ));
             }
-            p.check_caller(chat.principal.as_ref())
-                .map_err(|e| refuse(e, "caller"))?;
+            p.check_caller(principal)
+                .map_err(|e| refusal.refuse(e, "caller"))?;
         }
+        // Budgets: the tenant's, and the tenant's for this use.
+        let day = budget::today();
+        let limit = inner
+            .tenants
+            .get(&tenant)
+            .copied()
+            .unwrap_or(inner.tokens_per_day);
+        let mut budgets = vec![(tenant.clone(), limit)];
+        if let Some(p) = purpose {
+            budgets.push((
+                format!("{tenant}\u{1f}{}", p.name),
+                p.tokens_per_day.unwrap_or(0),
+            ));
+        }
+        for (key, limit) in &budgets {
+            if *limit == 0 {
+                continue;
+            }
+            let used = inner.store.used(key, day).await.map_err(|e| {
+                tracing::warn!(error = %e, "LLM budget store unreachable");
+                Error::unavailable("the LLM token budget cannot be checked")
+            })?;
+            if used >= *limit {
+                metrics::counter!("llm_budget_refusals_total").increment(1);
+                return Err(refusal.refuse(
+                    Error::too_many_requests("the LLM token budget for today is used up"),
+                    "budget",
+                ));
+            }
+        }
+        Ok(Admitted {
+            purpose,
+            subject,
+            tenant,
+            budgets,
+            day,
+            refusal,
+        })
+    }
+
+    /// Counts tokens against every budget of the call.
+    async fn spend(&self, admitted: &Admitted<'_>, tokens: u64) {
+        if tokens == 0 {
+            return;
+        }
+        for (key, _) in &admitted.budgets {
+            if let Err(e) = self.inner.store.add(key, admitted.day, tokens).await {
+                tracing::warn!(error = %e, tenant = %admitted.tenant, "LLM tokens could not be counted");
+            }
+        }
+    }
+
+    /// Who removes personal data, and how, for a use.
+    fn redactor_for(&self, purpose: Option<&Purpose>) -> (PersonalData, Option<pii::Redactor>) {
+        let personal_data = purpose.map_or(PersonalData::Redact, |p| p.personal_data);
+        let redactor = match personal_data {
+            PersonalData::Allow => None,
+            // Blocking needs to find it even where redaction is off.
+            PersonalData::Block => Some(
+                self.inner
+                    .redactor
+                    .clone()
+                    .unwrap_or_else(pii::Redactor::standard),
+            ),
+            PersonalData::Redact => self.inner.redactor.clone(),
+        };
+        (personal_data, redactor)
+    }
+
+    async fn run(&self, chat: Chat) -> Result<(Reply, pii::Redaction)> {
+        let inner = &self.inner;
+        let admitted = self
+            .admit(
+                chat.purpose.as_deref(),
+                chat.principal.as_ref(),
+                chat.tenant.as_deref(),
+            )
+            .await?;
+        if chat.messages.first().map(|t| t.role) != Some(Role::User) {
+            return Err(Error::internal(anyhow::anyhow!(
+                "an LLM request must start with a user message (Chat::user)"
+            )));
+        }
+        let purpose = admitted.purpose;
+        let subject = admitted.subject.clone();
+        let tenant = admitted.tenant.clone();
+        let refuse = |e: Error, why: &str| admitted.refusal.refuse(e, why);
         let name = chat
             .model
             .clone()
@@ -769,48 +1085,8 @@ impl Llm {
             )));
         }
 
-        // Budgets: the tenant's, and the tenant's for this use.
-        let day = budget::today();
-        let limit = inner
-            .tenants
-            .get(&tenant)
-            .copied()
-            .unwrap_or(inner.tokens_per_day);
-        let purpose_key = purpose.map(|p| format!("{tenant}\u{1f}{}", p.name));
-        let mut budgets = vec![(tenant.clone(), limit)];
-        if let (Some(p), Some(key)) = (purpose, &purpose_key) {
-            budgets.push((key.clone(), p.tokens_per_day.unwrap_or(0)));
-        }
-        for (key, limit) in &budgets {
-            if *limit == 0 {
-                continue;
-            }
-            let used = inner.store.used(key, day).await.map_err(|e| {
-                tracing::warn!(error = %e, "LLM budget store unreachable");
-                Error::unavailable("the LLM token budget cannot be checked")
-            })?;
-            if used >= *limit {
-                metrics::counter!("llm_budget_refusals_total").increment(1);
-                return Err(refuse(
-                    Error::too_many_requests("the LLM token budget for today is used up"),
-                    "budget",
-                ));
-            }
-        }
-
         // What leaves the application.
-        let personal_data = purpose.map_or(PersonalData::Redact, |p| p.personal_data);
-        let redactor = match personal_data {
-            PersonalData::Allow => None,
-            // Blocking needs to find it even where redaction is off.
-            PersonalData::Block => Some(
-                inner
-                    .redactor
-                    .clone()
-                    .unwrap_or_else(pii::Redactor::standard),
-            ),
-            PersonalData::Redact => inner.redactor.clone(),
-        };
+        let (personal_data, redactor) = self.redactor_for(purpose);
         let mut redaction = pii::Redaction::default();
         let clean = |text: &str, redaction: &mut pii::Redaction| {
             let text = if inner.sanitize {
@@ -954,13 +1230,7 @@ impl Llm {
             outcome = result.map(|r| (r, route));
             break;
         }
-        if usage.total() > 0 {
-            for (key, _) in &budgets {
-                if let Err(e) = inner.store.add(key, day, usage.total()).await {
-                    tracing::warn!(error = %e, tenant = %tenant, "LLM tokens could not be counted");
-                }
-            }
-        }
+        self.spend(&admitted, usage.total()).await;
         let (status, answered) = match &outcome {
             Ok((r, route)) if r.stop == Stop::Refusal => ("refused", route.name.as_str()),
             Ok((_, route)) => ("success", route.name.as_str()),
@@ -994,6 +1264,40 @@ impl Llm {
             },
             redaction,
         ))
+    }
+}
+
+/// A call that passed [`Llm::admit`].
+struct Admitted<'a> {
+    purpose: Option<&'a Purpose>,
+    subject: String,
+    tenant: String,
+    budgets: Vec<(String, u64)>,
+    day: u64,
+    refusal: Refusal,
+}
+
+/// Audits and counts a refusal.
+struct Refusal {
+    purpose: String,
+    subject: String,
+    tenant: String,
+}
+
+impl Refusal {
+    fn refuse(&self, error: Error, why: &str) -> Error {
+        tracing::warn!(
+            target: "phurax::audit",
+            action = "llm",
+            purpose = %self.purpose,
+            subject = %self.subject,
+            tenant = %self.tenant,
+            reason = why,
+            outcome = "refused",
+            "audit"
+        );
+        metrics::counter!("llm_refusals_total", "reason" => why.to_string()).increment(1);
+        error
     }
 }
 
@@ -1050,6 +1354,11 @@ fn route(
             client: client("https://api.openai.com/v1")?,
             key,
         }),
+        "voyage" => Box::new(provider::Voyage {
+            route: name.to_string(),
+            client: client("https://api.voyageai.com/v1")?,
+            key,
+        }),
         "mock" if profile == Profile::Prod => {
             return Err(err(
                 "provider \"mock\" is for dev and test; configure a real provider for prod".into(),
@@ -1065,7 +1374,7 @@ fn route(
         }
         other => {
             return Err(err(format!(
-                "provider `{other}` is unknown (use \"anthropic\", \"openai\" or \"mock\")"
+                "provider `{other}` is unknown (use \"anthropic\", \"openai\", \"voyage\" or \"mock\")"
             )));
         }
     };
@@ -1076,6 +1385,11 @@ fn route(
                 .unwrap_or("https://api.anthropic.com/v1"),
         ),
         "openai" => Some(m.base_url.as_deref().unwrap_or("https://api.openai.com/v1")),
+        "voyage" => Some(
+            m.base_url
+                .as_deref()
+                .unwrap_or("https://api.voyageai.com/v1"),
+        ),
         _ => None,
     }
     .and_then(|u| phurax_client::reqwest::Url::parse(u).ok())
@@ -1087,6 +1401,7 @@ fn route(
         provider,
         fallback: m.fallback.clone(),
         max_tokens: m.max_tokens,
+        dimensions: m.dimensions,
     })
 }
 

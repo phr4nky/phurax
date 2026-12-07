@@ -58,6 +58,8 @@ A start error is a `configuration error:` line that names the key or environment
 | `llm.purposes.<name>: description is missing` / `risk = "high" needs an owner` | Write what the model is used for and who answers for it: it is the AI register. Do not pick a lower risk class to skip the owner. |
 | `every LLM request must name its use` / `the AI use … is not declared` (500 at the call) | Add `.purpose("name")` to the `Chat` and declare `[llm.purposes.name]` with a description, the models, roles and `personal_data` it needs. |
 | `#[agent] X: the tool … does not exist` / `name its use` | The tool name is the `#[tool]` method name (or its `name = "…"`); the use is a key of `[llm.purposes]`. | Removing the purpose, or `require_purpose = false`, to start. |
+| `knowledge needs an embedding model` / `llm.embedding: … is an Anthropic model` | Add an embedding model (`provider = "voyage"` or `"openai"`; `"mock"` in tests) and `[llm] embedding = "<name>"`. | — |
+| `knowledge.store = "postgres" needs the pgvector extension` | Use a PostgreSQL with pgvector; in dev `devservices.postgres.image = "pgvector/pgvector:pg17"`. | `store = "memory"` in production: it is lost on restart. |
 | `migration … was previously applied but is missing` / checksum changed | Never edit or delete an applied migration; add a new one. In dev, remove the Dev Service container to start over. |
 
 ## Responses that surprise
@@ -76,5 +78,8 @@ A start error is a `configuration error:` line that names the key or environment
 | `429` from an LLM call | The tenant's daily token budget (`[llm.budget]`) or the purpose's `tokens_per_day` is used up. |
 | An agent answers "unknown tool" or never calls a tool | The caller does not pass the tool's access rule, so it was not offered. Give the caller the role, do not loosen the tool's rule. |
 | `500` from an agent: `found no answer within N steps` | The model kept calling tools. Sharpen the instructions or raise `max_steps`. |
+| `document … says nobody may read it` | Say who may: `.roles([..])`, `.permissions([..])` or `.public()`, and `.tenant(&t)` for tenant documents. | `.public()` for internal documents. |
+| `400 document … looks like a prompt injection` | Check the document; it may try to steer answers. `[knowledge] injection = "allow"` only for trusted sources. | — |
+| `Knowledge` answers "I found nothing …" | No passage the caller may read is similar enough: check the document's readers and tenant, or lower `min_score`. | Making documents public. |
 | `503 calls to language models are switched off` / `… is out of service` | The kill switch (`Llm::set_enabled`, `[llm] enabled`) or every allowed model is off. |
 | `415` or `505` on a gRPC method | The call was not `application/grpc` over HTTP/2. |

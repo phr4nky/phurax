@@ -43,6 +43,8 @@ async fn fake() -> (Arc<Fake>, String) {
     let app = Router::new()
         .route("/a/v1/messages", post(answer))
         .route("/o/v1/chat/completions", post(answer))
+        .route("/o/v1/embeddings", post(answer))
+        .route("/v/v1/embeddings", post(answer))
         .with_state(fake.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -576,6 +578,146 @@ async fn switches_and_register() {
     assert_eq!(governed["purposes"][1]["name"], "triage");
     assert_eq!(governed["purposes"][1]["personal_data"], "block");
     assert_eq!(governed["purposes"][1]["owner"], "support@example.com");
+}
+
+// ---- Embeddings ---------------------------------------------------------
+
+/// A gateway with a chat model, a Voyage and a mock embedding model.
+fn embedding_llm(base: &str, embedding: &str, extra: &str) -> Result<Llm> {
+    let text = format!(
+        r#"
+[llm]
+default = "claude"
+embedding = "{embedding}"
+
+[llm.models.claude]
+provider = "anthropic"
+model = "claude-opus-5-5"
+api_key = "sk-test"
+base_url = "{base}/a/v1"
+
+[llm.models.voyage]
+provider = "voyage"
+model = "voyage-4"
+api_key = "pa-test"
+base_url = "{base}/v/v1"
+dimensions = 3
+
+[llm.models.vectors]
+provider = "mock"
+model = "bow"
+{extra}
+"#
+    );
+    Llm::from_config(&Config::from_toml_str(&text, Profile::Test).unwrap())
+}
+
+#[tokio::test]
+async fn embeddings_follow_the_gateway_rules() {
+    let (fake, base) = fake().await;
+    let llm = embedding_llm(&base, "voyage", "").unwrap();
+    assert_eq!(llm.embedding_model(), Some("voyage"));
+    fake.queue(
+        200,
+        json!({"data": [{"index": 1, "embedding": [0.0, 1.0, 0.0]}, {"index": 0, "embedding": [1.0, 0.0, 0.0]}],
+               "model": "voyage-4", "usage": {"total_tokens": 12}}),
+    );
+    let out = llm
+        .embed(
+            Embed::documents(["Refunds take 5 days.", "Write to ada@example.com."])
+                .tenant(&Tenant::new_unchecked("acme")),
+        )
+        .await
+        .unwrap();
+    // In the order of the texts, whatever order the provider answers in.
+    assert_eq!(out.vectors, vec![vec![1.0, 0.0, 0.0], vec![0.0, 1.0, 0.0]]);
+    assert_eq!((out.model.as_str(), out.usage.input_tokens), ("voyage", 12));
+    assert_eq!(llm.used_today(Some("acme")).await.unwrap(), 12);
+    let seen = fake.seen();
+    let (path, headers, body) = &seen[0];
+    assert_eq!(path, "/v/v1/embeddings");
+    assert_eq!(headers["authorization"], "Bearer pa-test");
+    assert_eq!(
+        body,
+        &json!({"model": "voyage-4", "input": ["Refunds take 5 days.", "Write to [EMAIL_1]."],
+                "input_type": "document", "output_dimension": 3})
+    );
+
+    fake.queue(
+        200,
+        json!({"data": [{"index": 0, "embedding": [0.5, 0.5, 0.0]}], "usage": {}}),
+    );
+    llm.embed(Embed::query("refund time")).await.unwrap();
+    assert_eq!(fake.seen()[0].2["input_type"], "query");
+
+    // A provider that answers too few vectors is an error, not a mix-up.
+    fake.queue(200, json!({"data": [], "usage": {}}));
+    assert!(llm.embed(Embed::query("x")).await.is_err());
+
+    // The mock: shared words make close vectors.
+    let mock = llm
+        .embed(
+            Embed::documents(["refund policy", "refund rules", "weather today"]).model("vectors"),
+        )
+        .await
+        .unwrap();
+    let dot = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(x, y)| x * y).sum::<f32>();
+    assert!(dot(&mock.vectors[0], &mock.vectors[1]) > dot(&mock.vectors[0], &mock.vectors[2]));
+
+    // Chat models cannot embed and embedding models cannot chat.
+    let err = llm
+        .embed(Embed::query("x").model("claude"))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("no embeddings API"), "{err}");
+    let err = llm
+        .chat(Chat::new().user("hi").model("voyage"))
+        .await
+        .unwrap_err();
+    assert_eq!(err.status(), 500);
+    assert!(
+        llm.embed(Embed::documents(Vec::<String>::new()))
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn embedding_configuration_and_block() {
+    let (fake, base) = fake().await;
+    let err = embedding_llm(&base, "claude", "")
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(err.contains("provider = \"voyage\""), "{err}");
+    let err = embedding_llm(&base, "nope", "").err().unwrap().to_string();
+    assert!(err.contains("add [llm.models.nope]"), "{err}");
+
+    let llm = embedding_llm(
+        &base,
+        "vectors",
+        "[llm.purposes.search]\ndescription = \"Finds documents\"\npersonal_data = \"block\"",
+    )
+    .unwrap();
+    let err = llm
+        .embed(Embed::query("orders of ada@example.com").purpose("search"))
+        .await
+        .unwrap_err();
+    assert_eq!(err.status(), 400);
+    assert!(
+        llm.embed(Embed::query("refund policy").purpose("search"))
+            .await
+            .is_ok()
+    );
+    // An undeclared use, as for chats.
+    assert!(llm.embed(Embed::query("refund policy")).await.is_err());
+    llm.set_model_enabled("vectors", false).unwrap();
+    let err = llm
+        .embed(Embed::query("refund policy").purpose("search"))
+        .await
+        .unwrap_err();
+    assert_eq!(err.status(), 503);
+    assert!(fake.seen().is_empty());
 }
 
 // ---- Agents -------------------------------------------------------------

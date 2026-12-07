@@ -27,6 +27,14 @@ All notable changes to this project are documented here. The format follows
   (`[llm] tool_output_guard`) and capped; every turn goes through the gateway's rules; tool calls
   are audited. Tool calling in the gateway for Anthropic and OpenAI-compatible models and the
   mock (`call:<tool> {json}`). Agents are checked at startup and listed in the AI register.
+- Embeddings in the LLM gateway: `Llm::embed(Embed::documents(..) | Embed::query(..))` with the
+  model in `[llm] embedding`; providers `voyage`, `openai` and `mock`; the gateway's rules
+  (declared uses, callers, budgets, personal data, kill switches, audit), never a fallback.
+- Knowledge (feature `knowledge`): `Knowledge::add(Document)` splits, embeds and stores documents
+  with their readers (tenant and roles, permissions or public); `search` and `answer` (with
+  cited sources) see only what the caller may read, filtered in the store and checked again.
+  Documents with prompt-injection phrases are refused. Stores: `memory` and `postgres`
+  (pgvector).
 - Databases: besides PostgreSQL, the features `mysql` (MySQL 8, MariaDB 10.6+), `sqlite`
   (bundled), `mssql` (SQL Server 2019+, Azure SQL), `oracle` (Oracle Database 19c+, needs the
   Oracle Instant Client), `mongodb` and `cassandra` (Apache Cassandra 4+, ScyllaDB). An

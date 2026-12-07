@@ -93,6 +93,8 @@ impl PhuraxBuilder {
         // After secrets (rotated API keys) and Redis (shared budgets).
         #[cfg(feature = "llm")]
         extensions.push(Box::new(phurax_llm::LlmExtension));
+        #[cfg(feature = "knowledge")]
+        extensions.push(Box::new(phurax_knowledge::KnowledgeExtension));
         #[cfg(feature = "openapi")]
         extensions.push(Box::new(phurax_openapi::OpenApiExtension));
         #[cfg(feature = "messaging")]
