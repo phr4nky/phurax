@@ -251,7 +251,7 @@ const EXTENSIONS: &[Extension] = &[
         name: "llm",
         features: &["llm"],
         deps: &[("schemars", r#"{ version = "1", features = ["uuid1"] }"#)],
-        about: "LLM gateway: Llm for Anthropic and OpenAI-compatible models under [llm.models]; tenant budgets, PII redaction, fallback, audit, metrics",
+        about: "LLM gateway: Llm for Anthropic and OpenAI-compatible models under [llm.models]; tenant budgets, PII redaction, fallback, declared uses, #[agent]s that call your #[tool]s, audit, metrics",
     },
     Extension {
         name: "oidc",

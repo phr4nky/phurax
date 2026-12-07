@@ -7,15 +7,16 @@ use phurax_core::{BoxFuture, Error, Result, Secret};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::{Message, Role, Stop, Usage};
+use crate::{Part, Role, Stop, ToolCall, ToolSpec, Turn, Usage};
 
 /// What a provider is asked.
 pub(crate) struct ProviderRequest<'a> {
     pub(crate) model: &'a str,
     pub(crate) system: Option<&'a str>,
-    pub(crate) messages: &'a [Message],
+    pub(crate) messages: &'a [Turn],
     pub(crate) max_tokens: u32,
     pub(crate) schema: Option<&'a Value>,
+    pub(crate) tools: &'a [ToolSpec],
 }
 
 /// What a provider answered.
@@ -24,6 +25,7 @@ pub(crate) struct ProviderReply {
     pub(crate) model: String,
     pub(crate) usage: Usage,
     pub(crate) stop: Stop,
+    pub(crate) tool_calls: Vec<ToolCall>,
 }
 
 pub(crate) trait Provider: Send + Sync {
@@ -113,12 +115,41 @@ pub(crate) struct Anthropic {
 pub(crate) const ANTHROPIC_VERSION: &str = "2026-10-21";
 const SERVER_FALLBACK_BETA: &str = "server-side-fallback-2026-07-01";
 
+/// A turn's content: a plain string for a single text, else content blocks.
+fn anthropic_content(turn: &Turn) -> Value {
+    if let [Part::Text(text)] = turn.parts.as_slice() {
+        return json!(text);
+    }
+    let blocks: Vec<Value> = turn
+        .parts
+        .iter()
+        .filter_map(|p| match p {
+            Part::Text(t) if t.is_empty() => None,
+            Part::Text(t) => Some(json!({"type": "text", "text": t})),
+            Part::ToolUse { id, name, input } => {
+                Some(json!({"type": "tool_use", "id": id, "name": name, "input": input}))
+            }
+            Part::ToolResult {
+                id,
+                content,
+                is_error,
+            } => Some(json!({
+                "type": "tool_result",
+                "tool_use_id": id,
+                "content": content,
+                "is_error": is_error,
+            })),
+        })
+        .collect();
+    Value::Array(blocks)
+}
+
 impl Anthropic {
     pub(crate) fn body(&self, req: &ProviderRequest<'_>) -> (Value, bool) {
         let messages: Vec<Value> = req
             .messages
             .iter()
-            .map(|m| json!({"role": role(m.role), "content": m.content}))
+            .map(|t| json!({"role": role(t.role), "content": anthropic_content(t)}))
             .collect();
         let mut body = json!({
             "model": req.model,
@@ -127,6 +158,15 @@ impl Anthropic {
         });
         if let Some(system) = req.system {
             body["system"] = json!(system);
+        }
+        if !req.tools.is_empty() {
+            body["tools"] = req
+                .tools
+                .iter()
+                .map(|t| {
+                    json!({"name": t.name, "description": t.description, "input_schema": t.schema})
+                })
+                .collect();
         }
         let mut output = serde_json::Map::new();
         if let Some(effort) = &self.effort {
@@ -167,6 +207,12 @@ struct AnthropicBlock {
     kind: String,
     #[serde(default)]
     text: String,
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    input: Value,
 }
 
 #[derive(Deserialize, Default)]
@@ -217,10 +263,21 @@ impl Provider for Anthropic {
                 .filter(|b| b.kind == "text")
                 .map(|b| b.text.as_str())
                 .collect();
+            let tool_calls = reply
+                .content
+                .iter()
+                .filter(|b| b.kind == "tool_use")
+                .map(|b| ToolCall {
+                    id: b.id.clone(),
+                    name: b.name.clone(),
+                    input: b.input.clone(),
+                })
+                .collect();
             let stop = match reply.stop_reason.as_deref() {
                 Some("end_turn") | Some("stop_sequence") => Stop::End,
                 Some("max_tokens") => Stop::MaxTokens,
                 Some("refusal") => Stop::Refusal,
+                Some("tool_use") => Stop::ToolUse,
                 None => return Err(bad_answer(&self.route, "no stop_reason")),
                 Some(_) => Stop::Other,
             };
@@ -235,6 +292,7 @@ impl Provider for Anthropic {
                     output_tokens: u.output_tokens,
                 },
                 stop,
+                tool_calls,
             })
         })
     }
@@ -253,16 +311,61 @@ impl OpenAi {
         if let Some(system) = req.system {
             messages.push(json!({"role": "system", "content": system}));
         }
-        messages.extend(
-            req.messages
+        for turn in req.messages {
+            let text: String = turn
+                .parts
                 .iter()
-                .map(|m| json!({"role": role(m.role), "content": m.content})),
-        );
+                .filter_map(|p| match p {
+                    Part::Text(t) => Some(t.as_str()),
+                    _ => None,
+                })
+                .collect();
+            let calls: Vec<Value> = turn
+                .parts
+                .iter()
+                .filter_map(|p| match p {
+                    Part::ToolUse { id, name, input } => Some(json!({
+                        "id": id,
+                        "type": "function",
+                        "function": {"name": name, "arguments": input.to_string()},
+                    })),
+                    _ => None,
+                })
+                .collect();
+            // Tool results are messages of their own, before any text.
+            for p in &turn.parts {
+                if let Part::ToolResult { id, content, .. } = p {
+                    messages.push(json!({"role": "tool", "tool_call_id": id, "content": content}));
+                }
+            }
+            if !calls.is_empty() {
+                let content = if text.is_empty() {
+                    Value::Null
+                } else {
+                    json!(text)
+                };
+                messages
+                    .push(json!({"role": "assistant", "content": content, "tool_calls": calls}));
+            } else if !text.is_empty() || turn.parts.is_empty() {
+                messages.push(json!({"role": role(turn.role), "content": text}));
+            }
+        }
         let mut body = json!({
             "model": req.model,
             "max_tokens": req.max_tokens,
             "messages": messages,
         });
+        if !req.tools.is_empty() {
+            body["tools"] = req
+                .tools
+                .iter()
+                .map(|t| {
+                    json!({"type": "function", "function": {
+                        "name": t.name, "description": t.description, "parameters": t.schema,
+                    }})
+                })
+                .collect();
+        }
         if let Some(schema) = req.schema {
             body["response_format"] = json!({
                 "type": "json_schema",
@@ -296,6 +399,23 @@ struct OpenAiMessage {
     content: Option<String>,
     #[serde(default)]
     refusal: Option<String>,
+    #[serde(default)]
+    tool_calls: Vec<OpenAiToolCall>,
+}
+
+#[derive(Deserialize)]
+struct OpenAiToolCall {
+    #[serde(default)]
+    id: String,
+    function: OpenAiFunction,
+}
+
+#[derive(Deserialize)]
+struct OpenAiFunction {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    arguments: String,
 }
 
 #[derive(Deserialize, Default)]
@@ -334,9 +454,23 @@ impl Provider for OpenAi {
                 Some("stop") => Stop::End,
                 Some("length") => Stop::MaxTokens,
                 Some("content_filter") => Stop::Refusal,
+                Some("tool_calls") => Stop::ToolUse,
                 _ => Stop::Other,
             };
+            let tool_calls = choice
+                .message
+                .tool_calls
+                .into_iter()
+                .map(|c| ToolCall {
+                    id: c.id,
+                    name: c.function.name,
+                    // Arguments that are not JSON reach the tool as null and
+                    // are refused there.
+                    input: serde_json::from_str(&c.function.arguments).unwrap_or(Value::Null),
+                })
+                .collect();
             Ok(ProviderReply {
+                tool_calls,
                 text: choice.message.content.unwrap_or_default(),
                 model: reply.model,
                 usage: Usage {
@@ -351,8 +485,40 @@ impl Provider for OpenAi {
 
 /// Answers without a network: the configured `reply`, or the last user
 /// message prefixed with `mock: `. Tokens are counted as characters / 4.
+///
+/// With tools offered, `call:<tool> {json}` in the last user message makes
+/// it call that tool; after tool results it answers `mock: ` and the results.
 pub(crate) struct Mock {
     pub(crate) reply: Option<String>,
+}
+
+fn texts(turn: &Turn) -> String {
+    turn.parts
+        .iter()
+        .map(|p| match p {
+            Part::Text(t) => t.clone(),
+            Part::ToolUse { input, .. } => input.to_string(),
+            Part::ToolResult { content, .. } => content.clone(),
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// `call:<tool> {json}` in a text, for an offered tool.
+fn mock_call(text: &str, tools: &[ToolSpec]) -> Option<(String, Value)> {
+    let rest = &text[text.find("call:")? + 5..];
+    let name: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+        .collect();
+    tools.iter().find(|t| t.name == name)?;
+    let args = rest[name.len()..].trim_start();
+    let input = serde_json::Deserializer::from_str(args)
+        .into_iter::<Value>()
+        .next()
+        .and_then(|v| v.ok())
+        .unwrap_or_else(|| json!({}));
+    Some((name, input))
 }
 
 impl Provider for Mock {
@@ -362,19 +528,41 @@ impl Provider for Mock {
 
     fn complete<'a>(&'a self, req: ProviderRequest<'a>) -> BoxFuture<'a, Result<ProviderReply>> {
         Box::pin(async move {
-            let last = req
+            let last = req.messages.last();
+            let after_tools =
+                last.is_some_and(|t| t.parts.iter().any(|p| matches!(p, Part::ToolResult { .. })));
+            let last_user = req
                 .messages
                 .iter()
                 .rev()
-                .find(|m| m.role == Role::User)
-                .map(|m| m.content.as_str())
+                .find(|t| t.role == Role::User)
+                .map(texts)
                 .unwrap_or_default();
-            let text = self
-                .reply
-                .clone()
-                .unwrap_or_else(|| format!("mock: {last}"));
+            let call = if after_tools {
+                None
+            } else {
+                mock_call(&last_user, req.tools)
+            };
+            let (text, stop, tool_calls) = match call {
+                Some((name, input)) => (
+                    String::new(),
+                    Stop::ToolUse,
+                    vec![ToolCall {
+                        id: format!("mock_{}", req.messages.len()),
+                        name,
+                        input,
+                    }],
+                ),
+                None => (
+                    self.reply
+                        .clone()
+                        .unwrap_or_else(|| format!("mock: {last_user}")),
+                    Stop::End,
+                    Vec::new(),
+                ),
+            };
             let input: usize = req.system.map_or(0, str::len)
-                + req.messages.iter().map(|m| m.content.len()).sum::<usize>();
+                + req.messages.iter().map(|t| texts(t).len()).sum::<usize>();
             let tokens = |n: usize| (n as u64).div_ceil(4).max(1);
             Ok(ProviderReply {
                 usage: Usage {
@@ -383,7 +571,8 @@ impl Provider for Mock {
                 },
                 text,
                 model: req.model.to_string(),
-                stop: Stop::End,
+                stop,
+                tool_calls,
             })
         })
     }
@@ -393,14 +582,90 @@ impl Provider for Mock {
 mod tests {
     use super::*;
 
-    fn req<'a>(messages: &'a [Message], schema: Option<&'a Value>) -> ProviderRequest<'a> {
+    fn req<'a>(messages: &'a [Turn], schema: Option<&'a Value>) -> ProviderRequest<'a> {
         ProviderRequest {
             model: "claude-opus-5-5",
             system: Some("Be brief."),
             messages,
             max_tokens: 500,
             schema,
+            tools: &[],
         }
+    }
+
+    fn tool_turns() -> (Vec<Turn>, Vec<ToolSpec>) {
+        let turns = vec![
+            Turn::text(Role::User, "Where is order 7?"),
+            Turn {
+                role: Role::Assistant,
+                parts: vec![
+                    Part::Text("Looking it up.".into()),
+                    Part::ToolUse {
+                        id: "t1".into(),
+                        name: "find_order".into(),
+                        input: json!({"id": 7}),
+                    },
+                ],
+            },
+            Turn {
+                role: Role::User,
+                parts: vec![Part::ToolResult {
+                    id: "t1".into(),
+                    content: "{\"status\":\"shipped\"}".into(),
+                    is_error: false,
+                }],
+            },
+        ];
+        let tools = vec![ToolSpec {
+            name: "find_order".into(),
+            description: "Finds an order.".into(),
+            schema: json!({"type": "object"}),
+        }];
+        (turns, tools)
+    }
+
+    #[test]
+    fn anthropic_tool_turns() {
+        let (turns, tools) = tool_turns();
+        let mut r = req(&turns, None);
+        r.tools = &tools;
+        let (body, _) = anthropic(None).body(&r);
+        assert_eq!(
+            body["tools"],
+            json!([{"name": "find_order", "description": "Finds an order.", "input_schema": {"type": "object"}}])
+        );
+        assert_eq!(body["messages"][0]["content"], "Where is order 7?");
+        assert_eq!(
+            body["messages"][1]["content"][1],
+            json!({"type": "tool_use", "id": "t1", "name": "find_order", "input": {"id": 7}})
+        );
+        assert_eq!(
+            body["messages"][2],
+            json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1",
+                "content": "{\"status\":\"shipped\"}", "is_error": false}]})
+        );
+    }
+
+    #[test]
+    fn openai_tool_turns() {
+        let (turns, tools) = tool_turns();
+        let mut r = req(&turns, None);
+        r.tools = &tools;
+        let body = OpenAi::body(&r);
+        assert_eq!(
+            body["tools"][0]["function"]["parameters"],
+            json!({"type": "object"})
+        );
+        assert_eq!(
+            body["messages"][2],
+            json!({"role": "assistant", "content": "Looking it up.", "tool_calls": [
+                {"id": "t1", "type": "function", "function": {"name": "find_order", "arguments": "{\"id\":7}"}}
+            ]})
+        );
+        assert_eq!(
+            body["messages"][3],
+            json!({"role": "tool", "tool_call_id": "t1", "content": "{\"status\":\"shipped\"}"})
+        );
     }
 
     fn anthropic(effort: Option<&str>) -> Anthropic {
@@ -427,7 +692,7 @@ mod tests {
 
     #[test]
     fn anthropic_request_shape() {
-        let msgs = [Message::user("Hi")];
+        let msgs = [Turn::text(Role::User, "Hi")];
         let schema = json!({"type": "object"});
         let (body, fallback) = anthropic(Some("low")).body(&req(&msgs, Some(&schema)));
         assert!(fallback);
@@ -453,9 +718,9 @@ mod tests {
     #[test]
     fn openai_request_shape() {
         let msgs = [
-            Message::user("Hi"),
-            Message::assistant("Hello"),
-            Message::user("?"),
+            Turn::text(Role::User, "Hi"),
+            Turn::text(Role::Assistant, "Hello"),
+            Turn::text(Role::User, "?"),
         ];
         let schema = json!({"type": "object"});
         let body = OpenAi::body(&req(&msgs, Some(&schema)));

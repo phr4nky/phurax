@@ -1,0 +1,126 @@
+//! `#[agent]` in an application: tools called with the caller's rights.
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use phurax::prelude::*;
+use phurax::testing::{TEST_USER_HEADER, TestApp, TestIdentity};
+use serde::{Deserialize, Serialize};
+
+static CANCELLED: AtomicUsize = AtomicUsize::new(0);
+
+#[derive(Deserialize, schemars::JsonSchema)]
+struct OrderId {
+    id: u32,
+}
+
+#[derive(Serialize)]
+struct Order {
+    id: u32,
+    status: &'static str,
+    customer: String,
+}
+
+#[service]
+#[derive(Default)]
+struct Orders;
+
+#[tools]
+impl Orders {
+    /// The status of an order.
+    #[tool(read_only)]
+    #[roles_allowed("support", "admin")]
+    async fn order_status(&self, principal: Principal, args: OrderId) -> Result<Order> {
+        Ok(Order {
+            id: args.id,
+            status: "shipped",
+            customer: format!("asked by {}", principal.subject),
+        })
+    }
+
+    /// Cancels an order.
+    #[tool(destructive)]
+    #[roles_allowed("admin")]
+    async fn cancel_order(&self, args: OrderId) -> Result<String> {
+        CANCELLED.fetch_add(1, Ordering::SeqCst);
+        Ok(format!("order {} cancelled", args.id))
+    }
+}
+
+/// You answer questions about orders. Look an order up before you answer.
+#[agent(purpose = "order-support", tools = ["order_status", "cancel_order"], max_steps = 4)]
+pub struct OrderAgent;
+
+#[service]
+struct Support {
+    #[inject]
+    agent: OrderAgent,
+}
+
+#[controller("/support")]
+impl Support {
+    #[post("/ask")]
+    #[authenticated]
+    async fn ask(&self, principal: Principal, question: String) -> Result<String> {
+        Ok(self.agent.run(&principal, question).await?.text)
+    }
+}
+
+async fn app() -> TestApp {
+    TestApp::start_with(
+        Phurax::builder()
+            .set("llm.models.echo.provider", "mock")
+            .set("llm.models.echo.model", "echo-1")
+            .set(
+                "llm.purposes.order-support.description",
+                "Answers customer questions about their orders",
+            )
+            .set("llm.purposes.order-support.roles", vec!["support", "admin"])
+            .extension(TestIdentity),
+    )
+    .await
+}
+
+async fn ask(app: &TestApp, user: &str, question: &str) -> reqwest::Response {
+    reqwest::Client::new()
+        .post(app.url("/support/ask"))
+        .header(TEST_USER_HEADER, user)
+        .body(question.to_string())
+        .send()
+        .await
+        .unwrap()
+}
+
+#[phurax::test]
+async fn the_agent_calls_tools_as_the_caller() {
+    let app = app().await;
+    let res = ask(&app, "sam@acme; support", r#"call:order_status {"id": 7}"#).await;
+    assert_eq!(res.status(), 200);
+    let text = res.text().await.unwrap();
+    assert!(
+        text.contains("shipped") && text.contains("asked by sam"),
+        "{text}"
+    );
+
+    // A tool the caller may not use is not offered, so it is never called.
+    let res = ask(&app, "sam@acme; support", r#"call:cancel_order {"id": 7}"#).await;
+    assert_eq!(res.status(), 200);
+    assert_eq!(CANCELLED.load(Ordering::SeqCst), 0);
+    let res = ask(&app, "ada@acme; admin", r#"call:cancel_order {"id": 7}"#).await;
+    assert!(res.text().await.unwrap().contains("order 7 cancelled"));
+    assert_eq!(CANCELLED.load(Ordering::SeqCst), 1);
+
+    // The declared use still decides who may run the agent at all.
+    assert_eq!(ask(&app, "bob@acme; user", "hi").await.status(), 403);
+
+    let llm = app.container().get::<Llm>().await.unwrap();
+    let register = llm.register();
+    let agent = &register.agents[0];
+    assert_eq!(agent.name, "OrderAgent");
+    assert_eq!(agent.purpose.as_deref(), Some("order-support"));
+    assert_eq!(agent.tools, ["order_status", "cancel_order"]);
+    assert!(
+        agent
+            .instructions
+            .starts_with("You answer questions about orders.")
+    );
+}

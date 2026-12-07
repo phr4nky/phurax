@@ -62,11 +62,14 @@
 //! - **Governance** (see [`governance`]): declared uses under
 //!   `[llm.purposes]` with allowed callers, models and data rules; kill
 //!   switches; the AI register ([`Llm::register`]).
+//! - **Agents** (see [`agent`]): `#[agent]` lets a model call your
+//!   `#[tool]` methods with the caller's rights.
 //! - **The network rules of the REST client**: `[network]` certificate
 //!   authorities, `proxy = true` for the egress proxy, plain `http` only
 //!   outside `prod` or with `allow_http = true`, upstream bodies never
 //!   returned to callers.
 
+pub mod agent;
 mod budget;
 pub mod governance;
 pub mod pii;
@@ -75,7 +78,7 @@ mod provider;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock, Weak};
 use std::time::Instant;
 
 use async_trait::async_trait;
@@ -87,6 +90,7 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
+pub use agent::{Agent, AgentReply, AgentSpec, AgentStep};
 pub use budget::{BudgetStore, MemoryBudgetStore};
 pub use governance::{PersonalData, Purpose, PurposeConfig, Register};
 use provider::{Key, Provider, ProviderRequest};
@@ -127,11 +131,66 @@ impl Message {
     }
 }
 
+/// Part of a turn: text, a tool call of the model, or a tool's result.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Part {
+    Text(String),
+    ToolUse {
+        id: String,
+        name: String,
+        input: Value,
+    },
+    ToolResult {
+        id: String,
+        content: String,
+        is_error: bool,
+    },
+}
+
+/// A message as it goes to the provider.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Turn {
+    pub(crate) role: Role,
+    pub(crate) parts: Vec<Part>,
+}
+
+impl Turn {
+    pub(crate) fn text(role: Role, text: impl Into<String>) -> Self {
+        Self {
+            role,
+            parts: vec![Part::Text(text.into())],
+        }
+    }
+}
+
+impl From<Message> for Turn {
+    fn from(m: Message) -> Self {
+        Turn::text(m.role, m.content)
+    }
+}
+
+/// A tool offered to the model.
+#[derive(Clone, Debug)]
+pub(crate) struct ToolSpec {
+    pub(crate) name: String,
+    pub(crate) description: String,
+    pub(crate) schema: Value,
+}
+
+/// A tool the model asked to call.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ToolCall {
+    pub(crate) id: String,
+    pub(crate) name: String,
+    pub(crate) input: Value,
+}
+
 /// A request to a model.
 #[derive(Clone, Debug, Default)]
 pub struct Chat {
     system: Option<String>,
-    messages: Vec<Message>,
+    messages: Vec<Turn>,
+    tools: Vec<ToolSpec>,
     max_tokens: Option<u32>,
     model: Option<String>,
     principal: Option<Principal>,
@@ -154,19 +213,19 @@ impl Chat {
 
     /// Adds a user message.
     pub fn user(mut self, text: impl Into<String>) -> Self {
-        self.messages.push(Message::user(text));
+        self.messages.push(Turn::text(Role::User, text));
         self
     }
 
     /// Adds a model message (an earlier answer, for multi-turn chats).
     pub fn assistant(mut self, text: impl Into<String>) -> Self {
-        self.messages.push(Message::assistant(text));
+        self.messages.push(Turn::text(Role::Assistant, text));
         self
     }
 
     /// Adds messages.
     pub fn messages(mut self, messages: impl IntoIterator<Item = Message>) -> Self {
-        self.messages.extend(messages);
+        self.messages.extend(messages.into_iter().map(Turn::from));
         self
     }
 
@@ -216,6 +275,8 @@ pub enum Stop {
     MaxTokens,
     /// It declined (also after every fallback).
     Refusal,
+    /// It asked to call tools (only for [`Agent`]s).
+    ToolUse,
     /// Anything else the provider reported.
     Other,
 }
@@ -249,6 +310,7 @@ pub struct Reply {
     pub usage: Usage,
     /// Why it stopped.
     pub stop: Stop,
+    tool_calls: Vec<ToolCall>,
 }
 
 /// `[llm]`.
@@ -274,6 +336,10 @@ pub struct LlmConfig {
     pub require_purpose: Option<bool>,
     /// `[llm.purposes.<name>]`: declared uses (see [`governance`]).
     pub purposes: BTreeMap<String, PurposeConfig>,
+    /// What an [`Agent`] does with a tool result that looks like a prompt
+    /// injection: `block` (default: the model gets an error instead),
+    /// `sanitize` (invisible characters removed, finding logged) or `off`.
+    pub tool_output_guard: Option<phurax_ai::guard::OutputGuard>,
 }
 
 /// `[llm.pii]`.
@@ -363,6 +429,8 @@ pub struct Llm {
 }
 
 struct Inner {
+    container: OnceLock<Weak<Container>>,
+    tool_output_guard: phurax_ai::guard::OutputGuard,
     enabled: AtomicBool,
     disabled_models: RwLock<BTreeSet<String>>,
     require_purpose: bool,
@@ -454,6 +522,10 @@ impl Llm {
         };
         Ok(Self {
             inner: Arc::new(Inner {
+                container: OnceLock::new(),
+                tool_output_guard: cfg
+                    .tool_output_guard
+                    .unwrap_or(phurax_ai::guard::OutputGuard::Block),
                 enabled: AtomicBool::new(cfg.enabled.unwrap_or(true)),
                 disabled_models: RwLock::new(disabled_models),
                 require_purpose: cfg.require_purpose.unwrap_or(!purposes.is_empty()),
@@ -530,6 +602,18 @@ impl Llm {
                 })
                 .collect(),
             purposes: inner.purposes.values().cloned().collect(),
+            agents: agent::agents()
+                .into_iter()
+                .map(|a| governance::AgentEntry {
+                    name: a.name.to_string(),
+                    instructions: a.instructions.to_string(),
+                    purpose: a.purpose.map(str::to_string),
+                    model: a.model.map(str::to_string),
+                    tools: a.tools.iter().map(|t| t.to_string()).collect(),
+                    max_steps: a.max_steps,
+                })
+                .collect(),
+            tool_output_guard: format!("{:?}", inner.tool_output_guard).to_ascii_lowercase(),
             personal_data: governance::PersonalDataEntry {
                 redact: inner.redactor.is_some(),
                 restore: inner.restore,
@@ -630,7 +714,7 @@ impl Llm {
                 "switched_off",
             ));
         }
-        if chat.messages.first().map(|m| m.role) != Some(Role::User) {
+        if chat.messages.first().map(|t| t.role) != Some(Role::User) {
             return Err(Error::internal(anyhow::anyhow!(
                 "an LLM request must start with a user message (Chat::user)"
             )));
@@ -740,12 +824,44 @@ impl Llm {
             }
         };
         let system = chat.system.as_deref().map(|s| clean(s, &mut redaction));
-        let messages: Vec<Message> = chat
+        fn clean_json(v: &mut Value, clean: &mut dyn FnMut(&str) -> String) {
+            match v {
+                Value::String(s) => *s = clean(s),
+                Value::Array(items) => items.iter_mut().for_each(|v| clean_json(v, clean)),
+                Value::Object(map) => map.values_mut().for_each(|v| clean_json(v, clean)),
+                _ => {}
+            }
+        }
+        let messages: Vec<Turn> = chat
             .messages
             .iter()
-            .map(|m| Message {
-                role: m.role,
-                content: clean(&m.content, &mut redaction),
+            .map(|t| Turn {
+                role: t.role,
+                parts: t
+                    .parts
+                    .iter()
+                    .map(|p| match p {
+                        Part::Text(text) => Part::Text(clean(text, &mut redaction)),
+                        Part::ToolUse { id, name, input } => {
+                            let mut input = input.clone();
+                            clean_json(&mut input, &mut |s| clean(s, &mut redaction));
+                            Part::ToolUse {
+                                id: id.clone(),
+                                name: name.clone(),
+                                input,
+                            }
+                        }
+                        Part::ToolResult {
+                            id,
+                            content,
+                            is_error,
+                        } => Part::ToolResult {
+                            id: id.clone(),
+                            content: clean(content, &mut redaction),
+                            is_error: *is_error,
+                        },
+                    })
+                    .collect(),
             })
             .collect();
         if personal_data == PersonalData::Block && !redaction.is_empty() {
@@ -796,6 +912,7 @@ impl Llm {
                     messages: &messages,
                     max_tokens,
                     schema: chat.schema.as_ref(),
+                    tools: &chat.tools,
                 })
                 .await;
             let kind = route.provider.kind();
@@ -873,6 +990,7 @@ impl Llm {
                 provider_model: r.model,
                 usage,
                 stop: r.stop,
+                tool_calls: r.tool_calls,
             },
             redaction,
         ))
@@ -1062,6 +1180,7 @@ impl Extension for LlmExtension {
         };
         let secrets = container.try_get::<Secrets>().map(|s| (*s).clone());
         let llm = Llm::build(config, secrets, store)?;
+        let _ = llm.inner.container.set(Arc::downgrade(container));
         tracing::info!(models = ?llm.models(), default = ?llm.inner.default, "LLM gateway ready");
         container.insert(llm);
         Ok(())

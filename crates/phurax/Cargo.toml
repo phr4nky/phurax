@@ -258,5 +258,9 @@ name = "llm"
 required-features = ["llm", "security", "testing"]
 
 [[test]]
+name = "agent"
+required-features = ["llm", "security", "testing"]
+
+[[test]]
 name = "llm_redis"
 required-features = ["llm", "redis", "devservices"]

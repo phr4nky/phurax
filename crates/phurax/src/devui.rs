@@ -687,6 +687,31 @@ fn render_ai(d: &Json) -> (String, String) {
         }
         b.push_str("</table>");
     }
+    b.push_str("<h2>Agents</h2>");
+    let agents = d["agents"].as_array().cloned().unwrap_or_default();
+    if agents.is_empty() {
+        b.push_str("<p class=muted>None: <code>#[agent]</code> on a unit struct declares one.</p>");
+    } else {
+        b.push_str("<table><tr><th>Agent</th><th>Instructions</th><th>Use</th><th>Model</th><th>Tools</th><th>Max steps</th></tr>");
+        for a in agents {
+            let _ = write!(
+                b,
+                "<tr><td><code>{}</code></td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+                text(&a["name"]),
+                text(&a["instructions"]),
+                text(&a["purpose"]),
+                text(&a["model"]),
+                list(&a["tools"]),
+                text(&a["max_steps"]),
+            );
+        }
+        b.push_str("</table>");
+    }
+    let _ = write!(
+        b,
+        "<p>Tool results that look like a prompt injection: {}.</p>",
+        text(&d["tool_output_guard"])
+    );
     b.push_str(&json_link("/q/dev/ai.json"));
     ("AI Register".into(), b)
 }

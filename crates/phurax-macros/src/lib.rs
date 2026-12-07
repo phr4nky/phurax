@@ -6,6 +6,7 @@ use proc_macro::TokenStream;
 // REST clients: #[rest_client("name")].
 mod rest_client;
 
+mod agent;
 mod application;
 mod cached;
 mod consumer;
@@ -183,6 +184,19 @@ pub fn derive_entity(item: TokenStream) -> TokenStream {
 #[proc_macro_attribute]
 pub fn tools(attr: TokenStream, item: TokenStream) -> TokenStream {
     tools::expand(attr.into(), item.into())
+        .unwrap_or_else(|e| e.to_compile_error())
+        .into()
+}
+
+/// An agent (feature `llm`): a model that calls the named `#[tool]`s, with
+/// the caller's rights, until it can answer. The doc comment is its
+/// instructions. `#[agent(purpose = "order-support", tools = ["find_order"])]
+/// pub struct OrderAgent;` – then `#[inject] agent: OrderAgent` and
+/// `self.agent.run(&principal, question)`. Options: `model = "…"`,
+/// `max_steps = N` (default 10).
+#[proc_macro_attribute]
+pub fn agent(attr: TokenStream, item: TokenStream) -> TokenStream {
+    agent::expand(attr.into(), item.into())
         .unwrap_or_else(|e| e.to_compile_error())
         .into()
 }

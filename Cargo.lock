@@ -3042,6 +3042,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "axum",
+ "inventory",
  "metrics",
  "phurax-ai",
  "phurax-client",
@@ -3054,6 +3055,7 @@ dependencies = [
  "sha2",
  "tokio",
  "tracing",
+ "uuid",
 ]
 
 [[package]]

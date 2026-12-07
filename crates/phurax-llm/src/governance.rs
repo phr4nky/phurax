@@ -191,10 +191,31 @@ pub struct Register {
     pub models: Vec<ModelEntry>,
     /// The declared purposes.
     pub purposes: Vec<Purpose>,
+    /// The agents (`#[agent]`) with their tools.
+    pub agents: Vec<AgentEntry>,
+    /// What happens to tool results that look like a prompt injection.
+    pub tool_output_guard: String,
     /// Personal data handling.
     pub personal_data: PersonalDataEntry,
     /// Token budgets.
     pub budget: BudgetEntry,
+}
+
+/// An agent in the register.
+#[derive(Clone, Debug, Serialize)]
+pub struct AgentEntry {
+    /// Its type name.
+    pub name: String,
+    /// Its instructions (the system prompt).
+    pub instructions: String,
+    /// The declared use it runs under.
+    pub purpose: Option<String>,
+    /// Its model, if it names one.
+    pub model: Option<String>,
+    /// The tools it may call (each still checked against the caller).
+    pub tools: Vec<String>,
+    /// The most model turns per run.
+    pub max_steps: u32,
 }
 
 /// A model in the register.

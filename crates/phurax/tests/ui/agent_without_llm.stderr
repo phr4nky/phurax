@@ -1,0 +1,7 @@
+error: #[agent] needs the `llm` feature of phurax (`cargo phurax add llm`)
+ --> tests/ui/agent_without_llm.rs:4:1
+  |
+4 | #[agent(purpose = "orders", tools = ["order_status"])]
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  |
+  = note: this error originates in the macro `::phurax::__llm_required` which comes from the expansion of the attribute macro `agent` (in Nightly builds, run with -Z macro-backtrace for more info)

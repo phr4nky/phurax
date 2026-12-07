@@ -20,6 +20,13 @@ All notable changes to this project are documented here. The format follows
   one. Kill switches for all calls, single models and single uses, in configuration and at
   runtime (`Llm::set_enabled`, `Llm::set_model_enabled`, audited). `Llm::register()` and the Dev
   UI page `/q/dev/ai` list models and uses with their controls.
+- Agents: `#[agent(purpose, tools = [...], model, max_steps)]` on a unit struct whose doc comment
+  is the instructions; `agent.run(&principal, text)` lets the model call the named `#[tool]`
+  methods until it answers. The model is offered only the tools the caller may use and every
+  call is checked again; tool results are redacted, checked for prompt injections
+  (`[llm] tool_output_guard`) and capped; every turn goes through the gateway's rules; tool calls
+  are audited. Tool calling in the gateway for Anthropic and OpenAI-compatible models and the
+  mock (`call:<tool> {json}`). Agents are checked at startup and listed in the AI register.
 - Databases: besides PostgreSQL, the features `mysql` (MySQL 8, MariaDB 10.6+), `sqlite`
   (bundled), `mssql` (SQL Server 2019+, Azure SQL), `oracle` (Oracle Database 19c+, needs the
   Oracle Instant Client), `mongodb` and `cassandra` (Apache Cassandra 4+, ScyllaDB). An
