@@ -66,8 +66,8 @@ Key facts for code generation:
 
 ## Evaluation (feature `llm`, in tests)
 - Test set `evals/<name>.toml`: `min_score` (share of cases, default 1.0), `[defaults] subject/roles/permissions/tenant`, `[judge] model/purpose`, `[[case]] name, input` + caller keys + checks: `contains`, `not_contains` (case-insensitive), `matches` (regex, case-sensitive), `tools` (called with success), `not_tools` (never called), `max_tool_calls`, `cites`, `not_cites` (knowledge doc ids), `status` (expected error 4xx/5xx), `judge` (rubric). Unknown keys and cases without checks are errors.
-- `EvalSet::load(path)?.judge(llm).run(async |case| Ok(agent.run(&case.principal(), &case.input).await?.into())).await?` → `Report { score, min_score, cases: Vec<CaseReport { name, passed, failures, judge, millis, tokens }>, tokens, judge_tokens }`; `report.assert_passes()`. `Outcome` from `AgentReply`, `knowledge::Answer`, `Reply`, `String`.
-- Judged answers go to the judge as untrusted blocks; an answer with injection phrases fails ungraded. Real-model evals: `#[ignore]`, `PHURAX_EVAL_DIR=target/evals cargo test -- --ignored` writes `<set>.json` per set.
+- `EvalSet::load(path)?.judge(llm).run(async |case| Ok(agent.run(&case.principal(), &case.input).await?.into())).await?` → `Report { score, min_score, cases: Vec<CaseReport { name, passed, failures, judge, millis, tokens }>, tokens, judge_tokens, comparison }`; `report.assert_passes()`, `report.assert_no_regressions()`. `Outcome` from `AgentReply`, `knowledge::Answer`, `Reply`, `String`.
+- Judged answers go to the judge as untrusted blocks; an answer with injection phrases fails ungraded. Real-model evals: `#[ignore]`, `PHURAX_EVAL_DIR=target/evals cargo test -- --ignored` writes `<set>.json` and a Markdown summary `<set>.md` per set. `PHURAX_EVAL_BASELINE=<dir of an earlier run>` fills `report.comparison` (`regressions`, `fixed`, `added`, `removed`, scores and tokens before/after); `Report::load(path)`, `report.compare(&baseline)`.
 
 ## Docs
 

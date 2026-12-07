@@ -32,7 +32,12 @@
 //!     .run(async |case| Ok(agent.run(&case.principal(), &case.input).await?.into()))
 //!     .await?;
 //! report.assert_passes();
+//! report.assert_no_regressions(); // against PHURAX_EVAL_BASELINE, if set
 //! ```
+//!
+//! With `PHURAX_EVAL_DIR` set, each run writes `<name>.json` and a Markdown
+//! summary `<name>.md` there. With `PHURAX_EVAL_BASELINE` pointing at the
+//! reports of an earlier run, each report also compares itself with that run.
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -251,7 +256,7 @@ impl Case {
 }
 
 /// The result of one case.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CaseReport {
     /// The case's name.
     pub name: String,
@@ -268,7 +273,7 @@ pub struct CaseReport {
 }
 
 /// The result of a test set.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Report {
     /// The set's name.
     pub name: String,
@@ -282,9 +287,26 @@ pub struct Report {
     pub tokens: u64,
     /// Tokens of the judge.
     pub judge_tokens: u64,
+    /// The comparison with the earlier run in `PHURAX_EVAL_BASELINE`, if
+    /// that directory holds a report of this set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comparison: Option<Comparison>,
 }
 
 impl Report {
+    /// Reads a report that `PHURAX_EVAL_DIR` received in an earlier run.
+    pub fn load(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref();
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| Error::config(format!("eval: cannot read {}: {e}", path.display())))?;
+        serde_json::from_str(&text).map_err(|e| {
+            Error::config(format!(
+                "eval: {} is not a report written by PHURAX_EVAL_DIR: {e}",
+                path.display()
+            ))
+        })
+    }
+
     /// Whether the score reaches `min_score`.
     pub fn passed(&self) -> bool {
         self.score + 1e-9 >= self.min_score
@@ -298,10 +320,188 @@ impl Report {
         }
     }
 
+    /// Compares this run with an earlier one of the same set: which cases
+    /// now fail that passed before, which were fixed, the score and the
+    /// tokens.
+    pub fn compare(&self, baseline: &Report) -> Comparison {
+        let before: std::collections::BTreeMap<&str, bool> = baseline
+            .cases
+            .iter()
+            .map(|c| (c.name.as_str(), c.passed))
+            .collect();
+        let now: BTreeSet<&str> = self.cases.iter().map(|c| c.name.as_str()).collect();
+        let (mut regressions, mut fixed, mut added) = (Vec::new(), Vec::new(), Vec::new());
+        for c in &self.cases {
+            match before.get(c.name.as_str()) {
+                Some(true) if !c.passed => regressions.push(c.name.clone()),
+                Some(false) if c.passed => fixed.push(c.name.clone()),
+                None => added.push(c.name.clone()),
+                _ => {}
+            }
+        }
+        Comparison {
+            score: self.score,
+            baseline_score: baseline.score,
+            tokens: self.tokens,
+            baseline_tokens: baseline.tokens,
+            regressions,
+            fixed,
+            added,
+            removed: before
+                .keys()
+                .filter(|n| !now.contains(*n))
+                .map(|n| n.to_string())
+                .collect(),
+        }
+    }
+
+    /// Panics if a case fails that passed in the baseline run (see
+    /// `PHURAX_EVAL_BASELINE`). Without a baseline there is nothing to
+    /// compare, and it passes.
+    #[track_caller]
+    pub fn assert_no_regressions(&self) {
+        if self
+            .comparison
+            .as_ref()
+            .is_some_and(|c| !c.regressions.is_empty())
+        {
+            panic!("{self}");
+        }
+    }
+
     /// The report as JSON (what `PHURAX_EVAL_DIR` receives).
     pub fn to_json(&self) -> Value {
         serde_json::to_value(self).unwrap_or_else(|_| json!({}))
     }
+
+    /// A Markdown summary for a pull request comment or a CI job summary
+    /// (`PHURAX_EVAL_DIR` receives it as `<name>.md`). Text from the model
+    /// (judge reasons, errors) is escaped, so an answer cannot add links,
+    /// images or HTML to the page it is posted on.
+    pub fn to_markdown(&self) -> String {
+        let passed = self.cases.iter().filter(|c| c.passed).count();
+        let mark = if self.passed() { "passed" } else { "FAILED" };
+        let mut out = format!(
+            "### Eval `{}`: {mark}\n\n{passed}/{} cases passed, score {:.2} (required {:.2}), \
+             {} tokens + {} for the judge\n",
+            code(&self.name),
+            self.cases.len(),
+            self.score,
+            self.min_score,
+            self.tokens,
+            self.judge_tokens
+        );
+        if let Some(c) = &self.comparison {
+            out.push_str(&format!(
+                "\nCompared with the baseline: score {:.2} → {:.2}, tokens {} → {}\n",
+                c.baseline_score, c.score, c.baseline_tokens, c.tokens
+            ));
+            for (title, names) in [
+                ("Regressions (passed before, fail now)", &c.regressions),
+                ("Fixed", &c.fixed),
+                ("New cases", &c.added),
+                ("Removed cases", &c.removed),
+            ] {
+                if !names.is_empty() {
+                    out.push_str(&format!("\n**{title}:** "));
+                    let list: Vec<String> =
+                        names.iter().map(|n| format!("`{}`", code(n))).collect();
+                    out.push_str(&list.join(", "));
+                    out.push('\n');
+                }
+            }
+        }
+        let failed: Vec<&CaseReport> = self.cases.iter().filter(|c| !c.passed).collect();
+        if !failed.is_empty() {
+            out.push_str("\n| Failed case | Why |\n|---|---|\n");
+            for c in failed {
+                let why: Vec<String> = c.failures.iter().map(|f| text(f)).collect();
+                out.push_str(&format!("| `{}` | {} |\n", code(&c.name), why.join("<br>")));
+            }
+        }
+        out
+    }
+}
+
+/// How a run compares with an earlier one of the same set.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Comparison {
+    /// The score of this run.
+    pub score: f64,
+    /// The score of the baseline run.
+    pub baseline_score: f64,
+    /// Tokens of this run, without the judge.
+    pub tokens: u64,
+    /// Tokens of the baseline run, without the judge.
+    pub baseline_tokens: u64,
+    /// Cases that passed in the baseline and fail now.
+    pub regressions: Vec<String>,
+    /// Cases that failed in the baseline and pass now.
+    pub fixed: Vec<String>,
+    /// Cases the baseline did not have.
+    pub added: Vec<String>,
+    /// Cases of the baseline this run does not have.
+    pub removed: Vec<String>,
+}
+
+impl fmt::Display for Comparison {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "against the baseline: score {:.2} -> {:.2}, tokens {} -> {}",
+            self.baseline_score, self.score, self.baseline_tokens, self.tokens
+        )?;
+        for (title, names) in [
+            ("REGRESSED", &self.regressions),
+            ("fixed", &self.fixed),
+            ("new", &self.added),
+            ("removed", &self.removed),
+        ] {
+            for n in names {
+                write!(f, "\n  {title} {n}")?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Text for a Markdown table cell: one line, at most 300 characters, and
+/// every character Markdown or HTML would act on escaped.
+fn text(s: &str) -> String {
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i == 300 {
+            out.push('…');
+            break;
+        }
+        match c {
+            '\r' | '\n' | '\t' => out.push(' '),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '&' => out.push_str("&amp;"),
+            '|' => out.push_str("&#124;"),
+            '\\' | '`' | '*' | '_' | '[' | ']' | '(' | ')' | '!' | '#' | '~' | ':' => {
+                out.push('\\');
+                out.push(c);
+            }
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Text inside a Markdown code span: no backticks, no line breaks, no
+/// table separators.
+fn code(s: &str) -> String {
+    s.chars()
+        .map(|c| match c {
+            '`' | '|' => '\'',
+            c if c.is_control() => ' ',
+            c => c,
+        })
+        .take(200)
+        .collect()
 }
 
 impl fmt::Display for Report {
@@ -322,6 +522,9 @@ impl fmt::Display for Report {
             for line in &c.failures {
                 writeln!(f, "    - {line}")?;
             }
+        }
+        if let Some(c) = &self.comparison {
+            writeln!(f, "{c}")?;
         }
         Ok(())
     }
@@ -485,8 +688,9 @@ impl EvalSet {
 
     /// Runs every case, one after the other, and grades the outcomes. An
     /// error from `run` fails the case (unless it expects that `status`);
-    /// the set goes on. With `PHURAX_EVAL_DIR` set, the report is also
-    /// written there as `<name>.json`, for CI.
+    /// the set goes on. With `PHURAX_EVAL_BASELINE` set, the report is
+    /// compared with `<name>.json` there. With `PHURAX_EVAL_DIR` set, the
+    /// report is also written there as `<name>.json` and `<name>.md`, for CI.
     pub async fn run(&self, run: impl AsyncFn(&Case) -> Result<Outcome>) -> Result<Report> {
         if self.llm.is_none()
             && let Some(c) = self.cases.iter().find(|c| c.judge.is_some())
@@ -539,14 +743,20 @@ impl EvalSet {
             });
         }
         let passed = reports.iter().filter(|c| c.passed).count();
-        let report = Report {
+        let mut report = Report {
             name: self.name.clone(),
             score: passed as f64 / reports.len() as f64,
             min_score: self.min_score,
             cases: reports,
             tokens,
             judge_tokens,
+            comparison: None,
         };
+        if let Ok(dir) = std::env::var("PHURAX_EVAL_BASELINE")
+            && !dir.is_empty()
+        {
+            report.comparison = baseline(Path::new(&dir), &report)?;
+        }
         if let Ok(dir) = std::env::var("PHURAX_EVAL_DIR")
             && !dir.is_empty()
         {
@@ -587,10 +797,10 @@ impl EvalSet {
     }
 }
 
-pub(crate) fn write_report(dir: &Path, report: &Report) -> Result<()> {
-    let file: String = report
-        .name
-        .chars()
+/// The file name of a set's report: letters, digits, `-` and `_` only, so
+/// a set name cannot point outside the directory.
+fn file_stem(name: &str) -> String {
+    name.chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
                 c
@@ -598,9 +808,28 @@ pub(crate) fn write_report(dir: &Path, report: &Report) -> Result<()> {
                 '_'
             }
         })
-        .collect();
+        .collect()
+}
+
+/// Compares with `<dir>/<name>.json`; a set the baseline does not have yet
+/// has nothing to compare with.
+pub(crate) fn baseline(dir: &Path, report: &Report) -> Result<Option<Comparison>> {
+    let path = dir.join(format!("{}.json", file_stem(&report.name)));
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let before = Report::load(&path).map_err(|e| match e {
+        Error::Config(m) => Error::config(format!("PHURAX_EVAL_BASELINE: {m}")),
+        e => e,
+    })?;
+    Ok(Some(report.compare(&before)))
+}
+
+pub(crate) fn write_report(dir: &Path, report: &Report) -> Result<()> {
+    let file = file_stem(&report.name);
     let io = |e: std::io::Error| Error::internal(anyhow::anyhow!("PHURAX_EVAL_DIR: {e}"));
     std::fs::create_dir_all(dir).map_err(io)?;
     let text = serde_json::to_string_pretty(&report.to_json()).unwrap_or_default();
-    std::fs::write(dir.join(format!("{file}.json")), text).map_err(io)
+    std::fs::write(dir.join(format!("{file}.json")), text).map_err(io)?;
+    std::fs::write(dir.join(format!("{file}.md")), report.to_markdown()).map_err(io)
 }
