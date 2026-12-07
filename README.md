@@ -1734,10 +1734,14 @@ export, secrets from mounted files and HashiCorp Vault, reloaded without a resta
 (unary and streaming) under the access rules, validation and observability of REST endpoints, a
 skill for coding agents with tested recipes and `cargo phurax verify`, corporate networks (internal
 certificate authorities, egress proxy), role mapping and several identity providers, internal
-mirrors.
+mirrors, middleware and request ids, an LLM gateway (Anthropic and OpenAI-compatible models,
+tenant budgets, personal data kept out of prompts, fallback), AI governance (declared uses, kill
+switches, an AI register), agents that call `#[tool]` methods with the caller's rights, embeddings,
+and knowledge with answers from documents per tenant and role (memory or pgvector).
 
 Next:
 
+- AI: evaluation of answers and agents (test sets, scores in CI), an approximate vector index
 - gRPC: enums and maps in messages, server reflection and the standard health service
 
 ## License
