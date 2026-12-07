@@ -23,7 +23,7 @@ security = ["dep:sha2", "dep:uuid"]
 ## OpenID Connect / JWT bearer authentication.
 oidc = ["security", "dep:phurax-security"]
 ## PostgreSQL: Db, #[derive(Entity)], Repository<T>, migrations. Enable one database feature.
-postgres = ["dep:phurax-sqlx", "phurax-sqlx/postgres", "phurax-core/sqlx"]
+postgres = ["dep:phurax-sqlx", "phurax-sqlx/postgres", "phurax-core/sqlx", "phurax-knowledge?/postgres"]
 ## MySQL 8 / MariaDB 10.6+ (same API as `postgres`, placeholders `?`).
 mysql = ["dep:phurax-sqlx", "phurax-sqlx/mysql", "phurax-core/sqlx"]
 ## SQLite, bundled (same API as `postgres`, placeholders `?`).
@@ -49,6 +49,8 @@ mcp = ["ai"]
 ## LLM gateway: `Llm` for Anthropic and OpenAI-compatible models, with tenant budgets,
 ## PII redaction, fallback, audit and metrics.
 llm = ["dep:phurax-llm", "ai", "rest-client"]
+## Documents searched by meaning and answers with sources (`Knowledge`): `[knowledge]`.
+knowledge = ["dep:phurax-knowledge", "llm"]
 ## OpenAPI document and Swagger UI.
 openapi = ["dep:phurax-openapi"]
 ## Messaging on NATS: #[consumer], #[incoming("topic")], Messaging::publish.
@@ -80,6 +82,7 @@ phurax-mongodb = { workspace = true, optional = true }
 phurax-cassandra = { workspace = true, optional = true }
 phurax-ai = { workspace = true, optional = true }
 phurax-llm = { workspace = true, optional = true }
+phurax-knowledge = { workspace = true, optional = true }
 phurax-redis = { workspace = true, optional = true }
 phurax-client = { workspace = true, optional = true }
 phurax-openapi = { workspace = true, optional = true }
@@ -260,6 +263,14 @@ required-features = ["llm", "security", "testing"]
 [[test]]
 name = "agent"
 required-features = ["llm", "security", "testing"]
+
+[[test]]
+name = "knowledge"
+required-features = ["knowledge", "security", "testing"]
+
+[[test]]
+name = "knowledge_postgres"
+required-features = ["knowledge", "postgres", "devservices", "testing"]
 
 [[test]]
 name = "llm_redis"

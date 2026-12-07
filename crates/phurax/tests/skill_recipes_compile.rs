@@ -23,5 +23,10 @@ mod llm;
 #[path = "../../cargo-phurax/skill/recipes/agent.rs"]
 mod agent;
 
+#[cfg(feature = "knowledge")]
+#[allow(dead_code)]
+#[path = "../../cargo-phurax/skill/recipes/knowledge.rs"]
+mod knowledge;
+
 #[test]
 fn the_recipes_compile() {}

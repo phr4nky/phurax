@@ -44,6 +44,10 @@ pub const FILES: &[(&str, &str)] = &[
         "recipes/agent.rs",
         include_str!("../skill/recipes/agent.rs"),
     ),
+    (
+        "recipes/knowledge.rs",
+        include_str!("../skill/recipes/knowledge.rs"),
+    ),
 ];
 
 /// The directory that holds skills: `--dir`, the user's home with

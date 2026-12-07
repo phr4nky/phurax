@@ -410,6 +410,71 @@ let reply = self.agent.run(&principal, question).await?;   // AgentReply { text,
 `agent.chat(Chat::new()…)` runs it on a whole conversation. In tests, `provider = "mock"`
 calls a tool when the question contains `call:<tool> {json}`.
 
+#### Embeddings
+
+`self.llm.embed(Embed::documents(texts))` and `Embed::query(question)` return one vector per text
+from the model named in `[llm] embedding`: `provider = "voyage"` (Voyage AI, the embeddings
+Anthropic recommends), `"openai"` (any OpenAI-compatible `/embeddings`) or `"mock"` (vectors
+from shared words, for tests). Anthropic models have no embeddings. Embeddings follow the gateway
+rules (declared use, callers, budgets, personal data replaced, kill switches, audit
+`llm.embed`) and never fall back: vectors of different models cannot be compared.
+`[llm.models.<name>] dimensions` asks for a vector size where the model offers a choice.
+
+### Knowledge: answers from your documents
+
+`cargo phurax add knowledge`. Documents are split into passages, embedded and stored; questions
+are answered from the passages the caller may read, with their sources (retrieval-augmented
+generation).
+
+```toml
+[llm]
+embedding = "voyage"
+
+[llm.models.voyage]
+provider = "voyage"
+model = "voyage-4"                 # key: secret llm.models.voyage.api_key
+
+[knowledge]
+store = "postgres"                 # pgvector; or "memory" (dev, tests, small fixed corpora)
+purpose = "handbook-answers"       # declared use of searches and answers
+ingest_purpose = "handbook-ingest" # declared use of embedding documents
+top_k = 5                          # passages per answer
+min_score = 0.2                    # less similar passages are left out
+```
+
+```rust
+#[inject] knowledge: Knowledge,
+
+self.knowledge.add(
+    Document::new("refunds", "Refund policy", text)
+        .tenant(&tenant)                 // without: every tenant may read it
+        .roles(["support"])              // or .permissions([..]) or .public()
+        .source("https://intranet/refunds"),
+).await?;                                // adding the same id again replaces it
+
+let answer = self.knowledge.answer(&principal, "How fast are refunds paid?").await?;
+// answer.text cites [1], [2]; answer.sources: number, doc_id, title, source, cited
+let hits = self.knowledge.search(Some(&principal), "refunds", 10).await?;   // passages only
+```
+
+- **The caller reads only what it may.** Every document says who may read it; a document without
+  `.roles`, `.permissions` or `.public()` is refused. Searches compare only passages of the
+  caller's tenant (and documents without a tenant) that it may read, in the store's query, and
+  every result is checked again. Another tenant's document is never a candidate, not even with
+  the same id and role.
+- **Documents are data.** A document with a passage that looks like a prompt injection is
+  refused (`[knowledge] injection = "reject"`, the default; `"allow"` stores it and logs a
+  warning). Passages go to the model as untrusted text, with instructions to answer only from
+  them and cite them. Nothing relevant found: `[knowledge] no_answer`, without a model call.
+- **Every gateway rule**: embeddings and answers are gateway calls under the declared uses, so
+  `roles` of `purpose` decide who may ask at all; budgets, personal data, kill switches, audit
+  (`knowledge.add`, `knowledge.remove`).
+- **Stores.** `postgres` keeps passages in the table `phurax_knowledge` (created at startup with
+  the `vector` extension: use a PostgreSQL with pgvector, in dev
+  `devservices.postgres.image = "pgvector/pgvector:pg17"`). Searches are exact (no approximate
+  index yet), which suits up to some hundred thousand passages. `memory` is lost on restart.
+  Other vector databases implement `KnowledgeStore`.
+
 ### Validation
 
 ```rust
@@ -1034,6 +1099,7 @@ Enable with `cargo phurax add <name>` (or Cargo features of `phurax`):
 | `vault`         | secrets from HashiCorp Vault (KV v2), reloaded while running               |
 | `ai`            | MCP tools, resources, prompts with access rules; injection guards          |
 | `llm`           | `Llm`: Anthropic and OpenAI-compatible models with tenant budgets, PII redaction, fallback, audit |
+| `knowledge`     | `Knowledge`: documents searched by meaning, answers with sources, per tenant and role (memory, pgvector) |
 | `oidc`          | bearer-token authentication, `#[authenticated]`, `#[roles_allowed]`, `#[permissions_allowed]` |
 | `openapi`       | `/q/openapi`, `/q/swagger-ui`; schemas for types with `#[derive(JsonSchema)]` |
 | `nats`          | messaging on NATS: `#[consumer]`, `#[incoming("topic")]`, `Messaging`      |
@@ -1641,6 +1707,7 @@ cargo phurax kube --image ghcr.io/acme/orders:1.4.0 --namespace shop \
 | `phurax-openapi`      | OpenAPI and Swagger UI                                   |
 | `phurax-ai`           | MCP server, tool-call authorization, prompt-injection guards |
 | `phurax-llm`          | LLM gateway: providers, PII redaction, tenant budgets, fallback |
+| `phurax-knowledge`    | Knowledge: chunking, vector stores (memory, pgvector), answers with sources |
 | `phurax-observability`| logging, health, metrics                                 |
 | `phurax-devservices`  | Docker-based Dev Services                                |
 | `phurax-messaging`    | NATS and Kafka consumers and publishers                  |

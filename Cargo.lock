@@ -2919,6 +2919,7 @@ dependencies = [
  "phurax-client",
  "phurax-core",
  "phurax-devservices",
+ "phurax-knowledge",
  "phurax-llm",
  "phurax-macros",
  "phurax-messaging",
@@ -3030,6 +3031,23 @@ name = "phurax-devservices"
 version = "0.1.0"
 dependencies = [
  "phurax-core",
+ "serde_json",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "phurax-knowledge"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "metrics",
+ "phurax-ai",
+ "phurax-core",
+ "phurax-llm",
+ "phurax-sqlx",
+ "serde",
  "serde_json",
  "tokio",
  "tracing",

@@ -7,7 +7,7 @@ use phurax_core::{BoxFuture, Error, Result, Secret};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::{Part, Role, Stop, ToolCall, ToolSpec, Turn, Usage};
+use crate::{EmbedKind, Part, Role, Stop, ToolCall, ToolSpec, Turn, Usage};
 
 /// What a provider is asked.
 pub(crate) struct ProviderRequest<'a> {
@@ -28,9 +28,143 @@ pub(crate) struct ProviderReply {
     pub(crate) tool_calls: Vec<ToolCall>,
 }
 
+/// Texts to embed.
+pub(crate) struct EmbedRequest<'a> {
+    pub(crate) model: &'a str,
+    pub(crate) texts: &'a [String],
+    pub(crate) kind: EmbedKind,
+    pub(crate) dimensions: Option<u32>,
+}
+
+/// Their vectors.
+pub(crate) struct EmbedReply {
+    pub(crate) vectors: Vec<Vec<f32>>,
+    pub(crate) model: String,
+    pub(crate) tokens: u64,
+}
+
 pub(crate) trait Provider: Send + Sync {
     fn kind(&self) -> &'static str;
     fn complete<'a>(&'a self, req: ProviderRequest<'a>) -> BoxFuture<'a, Result<ProviderReply>>;
+    fn embed<'a>(&'a self, req: EmbedRequest<'a>) -> BoxFuture<'a, Result<EmbedReply>> {
+        let _ = req;
+        let kind = self.kind();
+        Box::pin(async move {
+            Err(Error::internal(anyhow::anyhow!(
+                "provider `{kind}` has no embeddings API: use provider = \"voyage\" or \"openai\" for [llm] embedding"
+            )))
+        })
+    }
+}
+
+/// `{"data": [{"index", "embedding"}], "usage": {…}}`, as OpenAI and Voyage
+/// answer.
+#[derive(Deserialize)]
+struct EmbeddingsReply {
+    #[serde(default)]
+    data: Vec<EmbeddingItem>,
+    #[serde(default)]
+    model: String,
+    #[serde(default)]
+    usage: Value,
+}
+
+#[derive(Deserialize)]
+struct EmbeddingItem {
+    #[serde(default)]
+    index: usize,
+    embedding: Vec<f32>,
+}
+
+async fn post_embeddings(
+    route: &str,
+    client: &RestClient,
+    key: Option<Secret>,
+    body: Value,
+    count: usize,
+) -> Result<EmbedReply> {
+    let mut call = client.post("embeddings").json(&body);
+    if let Some(key) = key {
+        call = call.bearer_auth(key.expose());
+    }
+    let res = call.send_raw().await?;
+    if !res.status.is_success() {
+        return Err(refused(route, &res));
+    }
+    let mut reply: EmbeddingsReply = res.json()?;
+    if reply.data.len() != count {
+        return Err(bad_answer(route, "a vector per text"));
+    }
+    reply.data.sort_by_key(|d| d.index);
+    let tokens = reply
+        .usage
+        .get("total_tokens")
+        .or_else(|| reply.usage.get("prompt_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    Ok(EmbedReply {
+        vectors: reply.data.into_iter().map(|d| d.embedding).collect(),
+        model: reply.model,
+        tokens,
+    })
+}
+
+/// Voyage AI embeddings (the embeddings Anthropic recommends).
+pub(crate) struct Voyage {
+    pub(crate) route: String,
+    pub(crate) client: RestClient,
+    pub(crate) key: Key,
+}
+
+impl Voyage {
+    pub(crate) fn body(req: &EmbedRequest<'_>) -> Value {
+        let mut body = json!({
+            "model": req.model,
+            "input": req.texts,
+            "input_type": match req.kind {
+                EmbedKind::Document => "document",
+                EmbedKind::Query => "query",
+            },
+        });
+        if let Some(d) = req.dimensions {
+            body["output_dimension"] = json!(d);
+        }
+        body
+    }
+}
+
+impl Provider for Voyage {
+    fn kind(&self) -> &'static str {
+        "voyage"
+    }
+
+    fn complete<'a>(&'a self, _: ProviderRequest<'a>) -> BoxFuture<'a, Result<ProviderReply>> {
+        Box::pin(async move {
+            Err(Error::internal(anyhow::anyhow!(
+                "LLM model `{}` is a Voyage embedding model: it cannot chat",
+                self.route
+            )))
+        })
+    }
+
+    fn embed<'a>(&'a self, req: EmbedRequest<'a>) -> BoxFuture<'a, Result<EmbedReply>> {
+        Box::pin(async move {
+            let key = self.key.get().ok_or_else(|| {
+                Error::config(format!(
+                    "LLM model `{0}` needs an API key: set llm.models.{0}.api_key",
+                    self.route
+                ))
+            })?;
+            post_embeddings(
+                &self.route,
+                &self.client,
+                Some(key),
+                Self::body(&req),
+                req.texts.len(),
+            )
+            .await
+        })
+    }
 }
 
 /// The API key of a model: the current value of the secret
@@ -431,6 +565,23 @@ impl Provider for OpenAi {
         "openai"
     }
 
+    fn embed<'a>(&'a self, req: EmbedRequest<'a>) -> BoxFuture<'a, Result<EmbedReply>> {
+        Box::pin(async move {
+            let mut body = json!({"model": req.model, "input": req.texts});
+            if let Some(d) = req.dimensions {
+                body["dimensions"] = json!(d);
+            }
+            post_embeddings(
+                &self.route,
+                &self.client,
+                self.key.get(),
+                body,
+                req.texts.len(),
+            )
+            .await
+        })
+    }
+
     fn complete<'a>(&'a self, req: ProviderRequest<'a>) -> BoxFuture<'a, Result<ProviderReply>> {
         Box::pin(async move {
             let mut call = self.client.post("chat/completions").json(&Self::body(&req));
@@ -521,9 +672,47 @@ fn mock_call(text: &str, tools: &[ToolSpec]) -> Option<(String, Value)> {
     Some((name, input))
 }
 
+/// A deterministic bag-of-words vector: texts sharing words are close.
+pub(crate) fn mock_vector(text: &str, dimensions: usize) -> Vec<f32> {
+    let mut v = vec![0f32; dimensions.max(1)];
+    for word in text
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.len() > 2)
+    {
+        // FNV-1a
+        let mut h: u64 = 0xcbf29ce484222325;
+        for b in word.to_lowercase().bytes() {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        let n = v.len() as u64;
+        v[(h % n) as usize] += 1.0;
+    }
+    let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+    if norm > 0.0 {
+        v.iter_mut().for_each(|x| *x /= norm);
+    }
+    v
+}
+
 impl Provider for Mock {
     fn kind(&self) -> &'static str {
         "mock"
+    }
+
+    fn embed<'a>(&'a self, req: EmbedRequest<'a>) -> BoxFuture<'a, Result<EmbedReply>> {
+        Box::pin(async move {
+            let dims = req.dimensions.unwrap_or(256) as usize;
+            Ok(EmbedReply {
+                vectors: req.texts.iter().map(|t| mock_vector(t, dims)).collect(),
+                model: req.model.to_string(),
+                tokens: req
+                    .texts
+                    .iter()
+                    .map(|t| (t.len() as u64).div_ceil(4).max(1))
+                    .sum(),
+            })
+        })
     }
 
     fn complete<'a>(&'a self, req: ProviderRequest<'a>) -> BoxFuture<'a, Result<ProviderReply>> {
