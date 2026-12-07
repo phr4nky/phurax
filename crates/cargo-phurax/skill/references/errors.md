@@ -79,6 +79,9 @@ A start error is a `configuration error:` line that names the key or environment
 | An agent answers "unknown tool" or never calls a tool | The caller does not pass the tool's access rule, so it was not offered. Give the caller the role, do not loosen the tool's rule. |
 | `500` from an agent: `found no answer within N steps` | The model kept calling tools. Sharpen the instructions or raise `max_steps`. |
 | `document … says nobody may read it` | Say who may: `.roles([..])`, `.permissions([..])` or `.public()`, and `.tenant(&t)` for tenant documents. | `.public()` for internal documents. |
+| `eval: … unknown field` / `eval: case … no checks, so it would always pass` | Use the check names of the test set (`contains`, `not_contains`, `matches`, `tools`, `not_tools`, `max_tool_calls`, `cites`, `not_cites`, `status`, `judge`); give every case at least one. | A check that is always true, such as `not_contains = ["zzz"]`. |
+| `eval …: case … has a judge rubric: pass the gateway with EvalSet::judge(llm)` | `.judge(llm)` on the set, and `[judge] model` and `purpose` (declared under `[llm.purposes]`) in the test set. | Removing the rubric. |
+| `FAILED <case>` … `judge: the answer contains text aimed at a model` | The answer carries prompt-injection phrases: find where they come from (a tool result, a document, the prompt). | Loosening the rubric or `min_score`. |
 | `400 document … looks like a prompt injection` | Check the document; it may try to steer answers. `[knowledge] injection = "allow"` only for trusted sources. | — |
 | `Knowledge` answers "I found nothing …" | No passage the caller may read is similar enough: check the document's readers and tenant, or lower `min_score`. | Making documents public. |
 | `503 calls to language models are switched off` / `… is out of service` | The kill switch (`Llm::set_enabled`, `[llm] enabled`) or every allowed model is off. |

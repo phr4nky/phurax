@@ -269,6 +269,10 @@ name = "knowledge"
 required-features = ["knowledge", "security", "testing"]
 
 [[test]]
+name = "eval"
+required-features = ["knowledge", "security", "testing"]
+
+[[test]]
 name = "knowledge_postgres"
 required-features = ["knowledge", "postgres", "devservices", "testing"]
 

@@ -71,6 +71,7 @@
 
 pub mod agent;
 mod budget;
+pub mod eval;
 pub mod governance;
 pub mod pii;
 mod provider;
@@ -751,8 +752,16 @@ impl Llm {
     /// asked for structured output; the answer is checked by decoding.
     pub async fn extract<T: DeserializeOwned + schemars::JsonSchema>(
         &self,
-        mut chat: Chat,
+        chat: Chat,
     ) -> Result<T> {
+        Ok(self.extract_with_usage(chat).await?.0)
+    }
+
+    /// [`Llm::extract`] and the tokens it used.
+    pub(crate) async fn extract_with_usage<T: DeserializeOwned + schemars::JsonSchema>(
+        &self,
+        mut chat: Chat,
+    ) -> Result<(T, Usage)> {
         chat.schema = Some(strict_schema(schemars::schema_for!(T).to_value()));
         let (reply, redaction) = self.run(chat).await?;
         if reply.stop != Stop::End {
@@ -771,12 +780,13 @@ impl Llm {
         if self.inner.restore {
             redaction.restore_json(&mut value);
         }
-        serde_json::from_value(value).map_err(|e| {
+        let value = serde_json::from_value(value).map_err(|e| {
             Error::internal(anyhow::anyhow!(
                 "LLM model `{}` answered JSON that does not fit: {e}",
                 reply.model
             ))
-        })
+        })?;
+        Ok((value, reply.usage))
     }
 
     /// Sends a request and returns the answer.
