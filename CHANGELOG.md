@@ -35,6 +35,12 @@ All notable changes to this project are documented here. The format follows
   cited sources) see only what the caller may read, filtered in the store and checked again.
   Documents with prompt-injection phrases are refused. Stores: `memory` and `postgres`
   (pgvector).
+- Evaluation (`phurax::llm::eval`): test sets in TOML (`EvalSet::load`) with checks for words,
+  regular expressions, tool calls, cited and withheld documents, error statuses and a rubric
+  graded by a judge model; `run` scores an agent, knowledge or any call in `cargo test`, and
+  `Report::assert_passes` fails the test below `min_score`. Unknown keys and cases without checks
+  are refused. Judged answers reach the judge as untrusted data, and answers with
+  prompt-injection phrases fail ungraded. `PHURAX_EVAL_DIR` writes a JSON report per set for CI.
 - Databases: besides PostgreSQL, the features `mysql` (MySQL 8, MariaDB 10.6+), `sqlite`
   (bundled), `mssql` (SQL Server 2019+, Azure SQL), `oracle` (Oracle Database 19c+, needs the
   Oracle Instant Client), `mongodb` and `cassandra` (Apache Cassandra 4+, ScyllaDB). An

@@ -64,6 +64,11 @@ Key facts for code generation:
 - Needs `[llm] embedding`. `[knowledge] store = "memory" | "postgres"` (pgvector; table `phurax_knowledge`; dev image `pgvector/pgvector:pg17`), `purpose`, `ingest_purpose`, `model`, `chunk_chars` (1200), `overlap_chars` (200), `top_k` (5), `min_score` (0.2), `injection = "reject" | "allow"`, `no_answer`.
 - A document without readers is refused; search filters tenant and readers before ranking and re-checks results; documents with prompt-injection phrases are refused (400); passages go to the model wrapped as untrusted. Implement `KnowledgeStore` for other vector databases.
 
+## Evaluation (feature `llm`, in tests)
+- Test set `evals/<name>.toml`: `min_score` (share of cases, default 1.0), `[defaults] subject/roles/permissions/tenant`, `[judge] model/purpose`, `[[case]] name, input` + caller keys + checks: `contains`, `not_contains` (case-insensitive), `matches` (regex, case-sensitive), `tools` (called with success), `not_tools` (never called), `max_tool_calls`, `cites`, `not_cites` (knowledge doc ids), `status` (expected error 4xx/5xx), `judge` (rubric). Unknown keys and cases without checks are errors.
+- `EvalSet::load(path)?.judge(llm).run(async |case| Ok(agent.run(&case.principal(), &case.input).await?.into())).await?` → `Report { score, min_score, cases: Vec<CaseReport { name, passed, failures, judge, millis, tokens }>, tokens, judge_tokens }`; `report.assert_passes()`. `Outcome` from `AgentReply`, `knowledge::Answer`, `Reply`, `String`.
+- Judged answers go to the judge as untrusted blocks; an answer with injection phrases fails ungraded. Real-model evals: `#[ignore]`, `PHURAX_EVAL_DIR=target/evals cargo test -- --ignored` writes `<set>.json` per set.
+
 ## Docs
 
 - [README](https://github.com/phr4nky/phurax/blob/main/README.md): guide and reference

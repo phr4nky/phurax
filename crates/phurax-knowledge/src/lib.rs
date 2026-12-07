@@ -188,6 +188,24 @@ pub struct Answer {
     pub usage: Usage,
 }
 
+/// For test sets: the sources and the documents the answer cites.
+impl From<Answer> for phurax_llm::eval::Outcome {
+    fn from(a: Answer) -> Self {
+        Self {
+            cited: a
+                .sources
+                .iter()
+                .filter(|s| s.cited)
+                .map(|s| s.doc_id.clone())
+                .collect(),
+            sources: a.sources.into_iter().map(|s| s.doc_id).collect(),
+            text: a.text,
+            usage: a.usage,
+            ..Self::default()
+        }
+    }
+}
+
 /// Documents, searched by meaning. Inject it with `#[inject] knowledge:
 /// Knowledge`; cheap to clone.
 #[derive(Clone)]
