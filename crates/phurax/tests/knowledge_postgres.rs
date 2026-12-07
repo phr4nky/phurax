@@ -2,6 +2,7 @@
 //! readers in the query, with an HNSW index or exact. Skipped without
 //! Docker.
 
+use phurax::PhuraxBuilder;
 use phurax::knowledge::{Document, Knowledge};
 use phurax::prelude::*;
 use phurax::testing::TestApp;
@@ -20,25 +21,26 @@ fn caller(tenant: &str, roles: &[&str]) -> Principal {
 }
 
 async fn start(index: &str) -> TestApp {
-    TestApp::start_with(
-        Phurax::builder()
-            // Own container: the image differs from the other tests'.
-            .set("app.name", "phurax-knowledge-pg")
-            .set("devservices.postgres.image", "pgvector/pgvector:pg17")
-            .set("llm.default", "echo")
-            .set("llm.embedding", "vectors")
-            .set("llm.models.echo.provider", "mock")
-            .set("llm.models.echo.model", "echo-1")
-            .set("llm.models.vectors.provider", "mock")
-            .set("llm.models.vectors.model", "bow")
-            .set("knowledge.store", "postgres")
-            .set("knowledge.index", index)
-            // Few candidates per index visit: the filters must not starve
-            // the results (iterative scans).
-            .set("knowledge.ef_search", 10i64)
-            .set("knowledge.min_score", 0.0),
-    )
-    .await
+    TestApp::start_with(builder(index)).await
+}
+
+fn builder(index: &str) -> PhuraxBuilder {
+    Phurax::builder()
+        // Own container: the image differs from the other tests'.
+        .set("app.name", "phurax-knowledge-pg")
+        .set("devservices.postgres.image", "pgvector/pgvector:pg17")
+        .set("llm.default", "echo")
+        .set("llm.embedding", "vectors")
+        .set("llm.models.echo.provider", "mock")
+        .set("llm.models.echo.model", "echo-1")
+        .set("llm.models.vectors.provider", "mock")
+        .set("llm.models.vectors.model", "bow")
+        .set("knowledge.store", "postgres")
+        .set("knowledge.index", index)
+        // Few candidates per index visit: the filters must not starve
+        // the results (iterative scans).
+        .set("knowledge.ef_search", 10i64)
+        .set("knowledge.min_score", 0.0)
 }
 
 /// Tenants of this run: the container is reused.
@@ -298,4 +300,46 @@ async fn hnsw_index_serves_filtered_searches() {
         .execute(db.pool())
         .await
         .unwrap();
+}
+
+/// Instances that start together on a new database: CREATE EXTENSION and
+/// CREATE TABLE IF NOT EXISTS race unless the setup is serialised.
+#[phurax::test]
+async fn instances_start_together_on_a_new_database() {
+    if !docker_available() {
+        eprintln!("skipped: Docker is not available");
+        return;
+    }
+    let app = start("hnsw").await;
+    let db = app.container().get::<phurax::db::Db>().await.unwrap();
+    let database = format!("phurax_kn_{}", run_id());
+    // A name of letters, digits and `_` (run_id is hex).
+    phurax::db::sqlx::query(phurax::db::sqlx::AssertSqlSafe(format!(
+        "CREATE DATABASE {database}"
+    )))
+    .execute(db.pool())
+    .await
+    .unwrap();
+    let url: String = app.container().config().get("db.url").unwrap();
+    let (base, query) = url
+        .split_once('?')
+        .map_or((url.as_str(), ""), |(b, q)| (b, q));
+    let (server, _) = base.rsplit_once('/').unwrap();
+    let url = if query.is_empty() {
+        format!("{server}/{database}")
+    } else {
+        format!("{server}/{database}?{query}")
+    };
+    let start = || TestApp::try_start_with(builder("hnsw").set("db.url", url.clone()));
+    let (a, b, c, d) = tokio::join!(start(), start(), start(), start());
+    for r in [a, b, c, d] {
+        let app = r.unwrap_or_else(|e| panic!("an instance did not start: {e}"));
+        drop(app);
+    }
+    phurax::db::sqlx::query(phurax::db::sqlx::AssertSqlSafe(format!(
+        "DROP DATABASE {database} WITH (FORCE)"
+    )))
+    .execute(db.pool())
+    .await
+    .unwrap();
 }
