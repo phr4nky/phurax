@@ -578,12 +578,176 @@ fn map_args(ty: &Type) -> Option<(Type, Type)> {
     types.next().is_none().then_some((k, v))
 }
 
+/// How a field holds its element type.
 enum Shape {
-    Single,
+    Single(Type),
     Optional(Type),
     Repeated(Type),
     /// The map's merge function, its key scalar and the value type.
     Map(&'static str, &'static str, Type),
+}
+
+impl Shape {
+    fn of(ty: &Type) -> syn::Result<Self> {
+        let missing = || syn::Error::new(ty.span(), "missing type argument");
+        Ok(match last_ident(ty).as_deref() {
+            Some("Option") => Shape::Optional(first_generic(ty).cloned().ok_or_else(missing)?),
+            Some("Vec") if !is_bytes(ty) => {
+                Shape::Repeated(first_generic(ty).cloned().ok_or_else(missing)?)
+            }
+            Some(m @ ("HashMap" | "BTreeMap")) => {
+                let (k, v) = map_args(ty).ok_or_else(|| {
+                    syn::Error::new(ty.span(), format!("use {m}<K, V> ({SUPPORTED})"))
+                })?;
+                let key = scalar(&k)
+                    .filter(|s| !matches!(*s, "float" | "double"))
+                    .ok_or_else(|| {
+                        syn::Error::new(
+                            k.span(),
+                            "map keys are String, bool, i32, i64, u32 or u64 (protobuf allows no other keys)",
+                        )
+                    })?;
+                let merge = if m == "HashMap" {
+                    "hash_map_merge"
+                } else {
+                    "btree_map_merge"
+                };
+                Shape::Map(merge, key, v)
+            }
+            _ => Shape::Single(ty.clone()),
+        })
+    }
+
+    /// The element type: what the field, `Option`, `Vec` or map value holds.
+    fn element(&self) -> &Type {
+        match self {
+            Shape::Single(t) | Shape::Optional(t) | Shape::Repeated(t) | Shape::Map(_, _, t) => t,
+        }
+    }
+
+    /// The `::phurax::grpc::Label` of the schema.
+    fn label(&self) -> TokenStream {
+        match self {
+            Shape::Single(_) => quote!(Single),
+            Shape::Optional(_) => quote!(Optional),
+            Shape::Repeated(_) => quote!(Repeated),
+            Shape::Map(_, key, _) => quote!(Map(#key)),
+        }
+    }
+
+    /// Encoding, encoded length and merging of field `ident` with `tag`, as
+    /// `prost::Message` needs them.
+    fn wire(&self, ident: &syn::Ident, tag: u32) -> (TokenStream, TokenStream, TokenStream) {
+        let w = quote!(::phurax::grpc::__wire);
+        let value = quote!(#w::Value);
+        let span = self.element().span();
+        match self {
+            Shape::Single(_) => (
+                quote_spanned!(span=> if !#value::is_default(&self.#ident) { #value::encode(&self.#ident, #tag, buf); }),
+                quote_spanned!(span=> if #value::is_default(&self.#ident) { 0 } else { #value::encoded_len(&self.#ident, #tag) }),
+                quote_spanned!(span=> #value::merge(&mut self.#ident, wire_type, buf, ctx)),
+            ),
+            Shape::Optional(_) => (
+                quote_spanned!(span=> if let ::core::option::Option::Some(__v) = &self.#ident { #value::encode(__v, #tag, buf); }),
+                quote_spanned!(span=> self.#ident.as_ref().map_or(0, |__v| #value::encoded_len(__v, #tag))),
+                quote_spanned!(span=> #value::merge(
+                    self.#ident.get_or_insert_with(::core::default::Default::default),
+                    wire_type, buf, ctx,
+                )),
+            ),
+            Shape::Repeated(t) => (
+                quote_spanned!(span=> <#t as #value>::encode_repeated(&self.#ident, #tag, buf);),
+                quote_spanned!(span=> <#t as #value>::encoded_len_repeated(&self.#ident, #tag)),
+                quote_spanned!(span=> <#t as #value>::merge_repeated(&mut self.#ident, wire_type, buf, ctx)),
+            ),
+            Shape::Map(merge_fn, _, _) => {
+                let merge_fn = format_ident!("{}", merge_fn);
+                (
+                    quote_spanned!(span=> #w::map_encode(self.#ident.iter(), #tag, buf);),
+                    quote_spanned!(span=> #w::map_encoded_len(self.#ident.iter(), #tag)),
+                    quote_spanned!(span=> #w::#merge_fn(&mut self.#ident, wire_type, buf, ctx)),
+                )
+            }
+        }
+    }
+}
+
+/// `#[tag(N)]` of a field: present, in protobuf's range and not used twice.
+fn field_tag(field: &mut syn::Field, tags: &mut BTreeSet<u32>) -> syn::Result<u32> {
+    let ident = field.ident.as_ref().expect("named field");
+    let tag_attrs = take_attrs(&mut field.attrs, &["tag"]);
+    let Some(tag_attr) = tag_attrs.first() else {
+        return Err(syn::Error::new(
+            ident.span(),
+            format!(
+                "field `{ident}` has no field number: add #[tag(N)]. Field numbers are the wire \
+                 contract of a message; never change or reuse them"
+            ),
+        ));
+    };
+    let lit: LitInt = tag_attr
+        .parse_args()
+        .map_err(|e| syn::Error::new(e.span(), "use #[tag(N)] with a field number"))?;
+    let tag: u32 = lit.base10_parse()?;
+    if tag == 0 || tag > 536_870_911 || (19_000..=19_999).contains(&tag) {
+        return Err(syn::Error::new(
+            lit.span(),
+            "field numbers are 1 to 536870911, without 19000 to 19999 (reserved by protobuf)",
+        ));
+    }
+    if !tags.insert(tag) {
+        return Err(syn::Error::new(
+            lit.span(),
+            format!("field number {tag} is used twice"),
+        ));
+    }
+    Ok(tag)
+}
+
+/// The generated code of one message field.
+struct FieldCode {
+    encode: TokenStream,
+    len: TokenStream,
+    merge_arm: TokenStream,
+    debug: TokenStream,
+    default: TokenStream,
+    schema: TokenStream,
+}
+
+impl FieldCode {
+    fn new(field: &mut syn::Field, message: &str, tags: &mut BTreeSet<u32>) -> syn::Result<Self> {
+        let ident = field.ident.clone().expect("named field");
+        let tag = field_tag(field, tags)?;
+        let shape = Shape::of(&field.ty)?;
+        let element_ty = shape.element();
+        element(element_ty)?;
+        let name = ident.to_string();
+        let name = name.strip_prefix("r#").unwrap_or(&name).to_string();
+        let (encode, len, merge) = shape.wire(&ident, tag);
+        let label = shape.label();
+        let doc = opt_str(&doc_text(&field.attrs));
+        Ok(Self {
+            encode,
+            len,
+            merge_arm: quote! {
+                #tag => (#merge).map_err(|mut __e| {
+                    __e.push(#message, #name);
+                    __e
+                }),
+            },
+            debug: quote!(.field(#name, &self.#ident)),
+            default: quote!(#ident: ::core::default::Default::default()),
+            schema: quote! {
+                ::phurax::grpc::FieldSchema {
+                    name: #name,
+                    tag: #tag,
+                    kind: <#element_ty as ::phurax::grpc::__wire::Value>::kind(),
+                    label: ::phurax::grpc::Label::#label,
+                    doc: #doc,
+                }
+            },
+        })
+    }
 }
 
 pub fn expand_message(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> {
@@ -609,150 +773,32 @@ pub fn expand_message(attr: TokenStream, item: TokenStream) -> syn::Result<Token
     let name = st.ident.clone();
     let name_str = name.to_string();
     let doc = opt_str(&doc_text(&st.attrs));
-    let w = quote!(::phurax::grpc::__wire);
-    let value = quote!(#w::Value);
-    let mut schema_fields = Vec::new();
-    let (mut encodes, mut lens, mut arms, mut debug, mut defaults) =
-        (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let Fields::Named(named) = &mut st.fields else {
+        let span = if st.fields.is_empty() {
+            name.span()
+        } else {
+            st.fields.span()
+        };
+        return Err(syn::Error::new(
+            span,
+            format!(
+                "#[grpc_message] goes on a struct with named fields; an empty message is `struct {name} {{}}`"
+            ),
+        ));
+    };
     let mut tags = BTreeSet::new();
-    match &mut st.fields {
-        Fields::Named(named) => {
-            for field in named.named.iter_mut() {
-                let ident = field.ident.clone().expect("named field");
-                let tag_attrs = take_attrs(&mut field.attrs, &["tag"]);
-                let Some(tag_attr) = tag_attrs.first() else {
-                    return Err(syn::Error::new(
-                        ident.span(),
-                        format!(
-                            "field `{ident}` has no field number: add #[tag(N)]. Field numbers are the wire \
-                             contract of a message; never change or reuse them"
-                        ),
-                    ));
-                };
-                let lit: LitInt = tag_attr
-                    .parse_args()
-                    .map_err(|e| syn::Error::new(e.span(), "use #[tag(N)] with a field number"))?;
-                let tag: u32 = lit.base10_parse()?;
-                if tag == 0 || tag > 536_870_911 || (19_000..=19_999).contains(&tag) {
-                    return Err(syn::Error::new(
-                        lit.span(),
-                        "field numbers are 1 to 536870911, without 19000 to 19999 (reserved by protobuf)",
-                    ));
-                }
-                if !tags.insert(tag) {
-                    return Err(syn::Error::new(
-                        lit.span(),
-                        format!("field number {tag} is used twice"),
-                    ));
-                }
-                let ty = field.ty.clone();
-                let missing = || syn::Error::new(ty.span(), "missing type argument");
-                let shape = match last_ident(&ty).as_deref() {
-                    Some("Option") => {
-                        Shape::Optional(first_generic(&ty).cloned().ok_or_else(missing)?)
-                    }
-                    Some("Vec") if !is_bytes(&ty) => {
-                        Shape::Repeated(first_generic(&ty).cloned().ok_or_else(missing)?)
-                    }
-                    Some(m @ ("HashMap" | "BTreeMap")) => {
-                        let (k, v) = map_args(&ty).ok_or_else(|| {
-                            syn::Error::new(ty.span(), format!("use {m}<K, V> ({SUPPORTED})"))
-                        })?;
-                        let key = scalar(&k)
-                            .filter(|s| !matches!(*s, "float" | "double"))
-                            .ok_or_else(|| {
-                                syn::Error::new(
-                                    k.span(),
-                                    "map keys are String, bool, i32, i64, u32 or u64 (protobuf allows no other keys)",
-                                )
-                            })?;
-                        let merge = if m == "HashMap" {
-                            "hash_map_merge"
-                        } else {
-                            "btree_map_merge"
-                        };
-                        Shape::Map(merge, key, v)
-                    }
-                    _ => Shape::Single,
-                };
-                let inner = match &shape {
-                    Shape::Single => ty.clone(),
-                    Shape::Optional(t) | Shape::Repeated(t) | Shape::Map(_, _, t) => t.clone(),
-                };
-                element(&inner)?;
-                let field_name = ident.to_string();
-                let field_name = field_name
-                    .strip_prefix("r#")
-                    .unwrap_or(&field_name)
-                    .to_string();
-                let span = inner.span();
-                let (encode, len, merge, label) = match &shape {
-                    Shape::Single => (
-                        quote_spanned!(span=> if !#value::is_default(&self.#ident) { #value::encode(&self.#ident, #tag, buf); }),
-                        quote_spanned!(span=> if #value::is_default(&self.#ident) { 0 } else { #value::encoded_len(&self.#ident, #tag) }),
-                        quote_spanned!(span=> #value::merge(&mut self.#ident, wire_type, buf, ctx)),
-                        quote!(Single),
-                    ),
-                    Shape::Optional(_) => (
-                        quote_spanned!(span=> if let ::core::option::Option::Some(__v) = &self.#ident { #value::encode(__v, #tag, buf); }),
-                        quote_spanned!(span=> self.#ident.as_ref().map_or(0, |__v| #value::encoded_len(__v, #tag))),
-                        quote_spanned!(span=> #value::merge(
-                            self.#ident.get_or_insert_with(::core::default::Default::default),
-                            wire_type, buf, ctx,
-                        )),
-                        quote!(Optional),
-                    ),
-                    Shape::Repeated(t) => (
-                        quote_spanned!(span=> <#t as #value>::encode_repeated(&self.#ident, #tag, buf);),
-                        quote_spanned!(span=> <#t as #value>::encoded_len_repeated(&self.#ident, #tag)),
-                        quote_spanned!(span=> <#t as #value>::merge_repeated(&mut self.#ident, wire_type, buf, ctx)),
-                        quote!(Repeated),
-                    ),
-                    Shape::Map(merge_fn, key, _) => {
-                        let merge_fn = format_ident!("{}", merge_fn);
-                        (
-                            quote_spanned!(span=> #w::map_encode(self.#ident.iter(), #tag, buf);),
-                            quote_spanned!(span=> #w::map_encoded_len(self.#ident.iter(), #tag)),
-                            quote_spanned!(span=> #w::#merge_fn(&mut self.#ident, wire_type, buf, ctx)),
-                            quote!(Map(#key)),
-                        )
-                    }
-                };
-                encodes.push(encode);
-                lens.push(len);
-                arms.push(quote! {
-                    #tag => (#merge).map_err(|mut __e| {
-                        __e.push(#name_str, #field_name);
-                        __e
-                    }),
-                });
-                debug.push(quote!(.field(#field_name, &self.#ident)));
-                defaults.push(quote!(#ident: ::core::default::Default::default()));
-                let field_doc = opt_str(&doc_text(&field.attrs));
-                schema_fields.push(quote! {
-                    ::phurax::grpc::FieldSchema {
-                        name: #field_name,
-                        tag: #tag,
-                        kind: <#inner as #value>::kind(),
-                        label: ::phurax::grpc::Label::#label,
-                        doc: #field_doc,
-                    }
-                });
-            }
-        }
-        other => {
-            return Err(syn::Error::new(
-                if other.is_empty() {
-                    name.span()
-                } else {
-                    other.span()
-                },
-                format!(
-                    "#[grpc_message] goes on a struct with named fields; an empty message is `struct {name} {{}}`"
-                ),
-            ));
-        }
-    }
+    let fields = named
+        .named
+        .iter_mut()
+        .map(|f| FieldCode::new(f, &name_str, &mut tags))
+        .collect::<syn::Result<Vec<_>>>()?;
+    let encodes = fields.iter().map(|f| &f.encode);
+    let lens = fields.iter().map(|f| &f.len);
+    let arms = fields.iter().map(|f| &f.merge_arm);
+    let debug = fields.iter().map(|f| &f.debug);
+    let defaults = fields.iter().map(|f| &f.default);
+    let schema_fields = fields.iter().map(|f| &f.schema);
+    let w = quote!(::phurax::grpc::__wire);
     let prost = quote!(::phurax::__private::prost);
     Ok(quote! {
         ::phurax::__grpc_item! { "#[grpc_message]";
