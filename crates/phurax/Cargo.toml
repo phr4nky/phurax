@@ -116,6 +116,7 @@ trybuild.workspace = true
 tonic = { version = "0.14", default-features = false, features = ["channel"] }
 tonic-prost = "0.14"
 prost.workspace = true
+prost-reflect = "0.16"
 sha2 = "0.11"
 base64 = "0.23"
 url.workspace = true
@@ -183,6 +184,10 @@ required-features = ["security", "testing"]
 
 [[test]]
 name = "grpc"
+required-features = ["grpc", "security", "testing"]
+
+[[test]]
+name = "grpc_std"
 required-features = ["grpc", "security", "testing"]
 
 [[test]]

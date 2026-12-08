@@ -199,6 +199,11 @@ impl PhuraxBuilder {
         container.init_all().await?;
 
         let mut router = phurax_web::controllers_router(&container).await?;
+        // grpc.health.v1 and server reflection, by `[grpc]`.
+        #[cfg(feature = "grpc")]
+        {
+            router = router.merge(crate::grpc_std::router(&container, container.config())?);
+        }
         for ext in &self.extensions {
             if let Some(r) = ext.routes(&container)? {
                 router = router.merge(r);
@@ -216,6 +221,18 @@ impl PhuraxBuilder {
             }
             if cfg!(feature = "openapi") {
                 framework.push(("GET".into(), "/q/openapi".into(), "public".into()));
+            }
+            if cfg!(feature = "grpc") {
+                framework.push((
+                    "GRPC".into(),
+                    "/grpc.health.v1.Health/*".into(),
+                    "public ([grpc] health)".into(),
+                ));
+                framework.push((
+                    "GRPC".into(),
+                    "/grpc.reflection.v1.ServerReflection/*".into(),
+                    "[grpc] reflection (off in prod)".into(),
+                ));
             }
             #[cfg(feature = "ai")]
             for tool in phurax_ai::tools() {

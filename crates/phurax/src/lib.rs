@@ -26,12 +26,17 @@
 //!
 //! See the README for the full guide.
 
+// The standard gRPC services use the crate's own macros, which name `::phurax`.
+extern crate self as phurax;
+
 mod app;
 #[cfg(phurax_has_db)]
 pub mod cluster_lock;
 pub mod crypto;
 mod devui;
 pub mod fault;
+#[cfg(feature = "grpc")]
+pub mod grpc_std;
 mod introspect;
 #[cfg(feature = "testing")]
 pub mod testing;

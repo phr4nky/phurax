@@ -6,6 +6,11 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- gRPC servers offer the standard health service `grpc.health.v1.Health` (`Check`, `Watch`) with
+  the readiness checks of `/q/health/ready`, for Kubernetes gRPC probes; and server reflection
+  (`grpc.reflection.v1` and `v1alpha`) for grpcurl and Postman, public in dev and test and off in
+  prod (`[grpc] reflection = "off" | "public" | "authenticated"`, `[grpc] health = false`).
+  `phurax::grpc::descriptors()` builds the protobuf descriptors of the services.
 - Crypto inventory: `cargo phurax cbom` writes a CycloneDX 1.6 cryptography bill of materials
   (`cbom.cdx.json`) as the built application reports it: TLS key exchange groups and cipher suites
   under `[network] post_quantum`, token signature algorithms, session encryption, API key hashing
