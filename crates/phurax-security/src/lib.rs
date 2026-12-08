@@ -408,15 +408,19 @@ impl Verifier {
     /// With several identity providers the token's `iss` claim only selects
     /// whose keys and rules apply; the signature decides.
     pub async fn verify(&self, token: &str) -> std::result::Result<Principal, Rejected> {
-        if self.additional.is_empty() {
-            return self.verify_own(token).await;
-        }
-        let issuer = unverified_issuer(token)?;
-        let provider = std::iter::once(self)
-            .chain(&self.additional)
-            .find(|v| v.config.issuer == issuer)
-            .ok_or_else(|| Rejected(format!("issuer {issuer:?} is not accepted")))?;
-        Box::pin(provider.verify_own(token)).await
+        let mut principal = if self.additional.is_empty() {
+            self.verify_own(token).await?
+        } else {
+            let issuer = unverified_issuer(token)?;
+            let provider = std::iter::once(self)
+                .chain(&self.additional)
+                .find(|v| v.config.issuer == issuer)
+                .ok_or_else(|| Rejected(format!("issuer {issuer:?} is not accepted")))?;
+            Box::pin(provider.verify_own(token)).await?
+        };
+        // Kept for token exchange (RFC 8693) by REST clients.
+        principal.access_token = Some(phurax_core::AccessToken::new(token));
+        Ok(principal)
     }
 
     async fn verify_own(&self, token: &str) -> std::result::Result<Principal, Rejected> {
@@ -516,6 +520,7 @@ impl Verifier {
             tenant,
             permissions,
             claims,
+            access_token: None,
         }
     }
 }
@@ -1017,6 +1022,11 @@ mod tests {
             }),
         );
         let bob = v.verify(&directory).await.unwrap();
+        // Kept for token exchange, from whichever provider issued it.
+        assert_eq!(
+            bob.access_token.as_ref().map(|t| t.secret()),
+            Some(directory.as_str())
+        );
         // Only mapped values grant roles: neither the unknown group nor a
         // group that happens to be called like a role.
         assert_eq!(

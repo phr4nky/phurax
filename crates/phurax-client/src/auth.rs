@@ -16,6 +16,29 @@
 //! ca_cert = "/var/run/secrets/tls/ca.crt"        # extra trusted root
 //! ```
 //!
+//! Token exchange ([RFC 8693](https://www.rfc-editor.org/rfc/rfc8693)) calls
+//! another service as the user: the caller's access token is exchanged at
+//! the identity provider for a token meant for that service, which names the
+//! user and this application (the acting client).
+//!
+//! ```toml
+//! [rest_clients.inventory.token_exchange]
+//! token_url = "https://sso.example.com/realms/prod/protocol/openid-connect/token"
+//! client_id = "orders"
+//! client_secret = "…"          # PHURAX_REST_CLIENTS__INVENTORY__TOKEN_EXCHANGE__CLIENT_SECRET
+//! audience = "inventory"
+//! actor = true                 # also send this application's own token (actor_token)
+//! ```
+//!
+//! ```ignore
+//! let stock: Stock = self.inventory.get("/stock/42").on_behalf_of(&principal).send_json().await?;
+//! ```
+//!
+//! Exchanged tokens are cached per user (under a hash of the caller's
+//! token) until shortly before they expire; one user never gets another's.
+//! The caller's own token goes only to the token endpoint, never to the
+//! service.
+//!
 //! Tokens are fetched on first use, cached until shortly before they expire
 //! (one fetch at a time, however many requests wait) and sent only to the
 //! client's own origin: never to `allowed_hosts`, and reqwest drops the
@@ -23,6 +46,7 @@
 //! retries the request once with a fresh one. Neither the secret nor tokens
 //! appear in logs, errors or `Debug` output.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -64,6 +88,62 @@ impl fmt::Debug for OAuth2Config {
             .field("audience", &self.audience)
             .field("auth_method", &self.auth_method)
             .finish()
+    }
+}
+
+/// `[rest_clients.<name>.token_exchange]`: calls as the user, with a token
+/// the identity provider issues for this service (RFC 8693).
+#[derive(Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TokenExchangeConfig {
+    /// The token endpoint.
+    pub token_url: String,
+    /// This application's client id.
+    pub client_id: String,
+    /// Its secret (keep it out of `phurax.toml`: use the environment).
+    pub client_secret: String,
+    /// The service the token is for (`audience`).
+    pub audience: Option<String>,
+    /// Its URI, where the identity provider wants `resource`.
+    pub resource: Option<String>,
+    /// Requested scopes, space separated.
+    pub scope: Option<String>,
+    /// `basic` (HTTP Basic, the default) or `post` (credentials in the form).
+    pub auth_method: Option<String>,
+    /// Also send this application's own client-credentials token as
+    /// `actor_token`, so the issued token can name it as the actor (`act`).
+    pub actor: bool,
+    /// Renew this many seconds before the token expires (default 30).
+    pub refresh_margin_secs: Option<u64>,
+}
+
+impl fmt::Debug for TokenExchangeConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TokenExchangeConfig")
+            .field("token_url", &self.token_url)
+            .field("client_id", &self.client_id)
+            .field("client_secret", &"***")
+            .field("audience", &self.audience)
+            .field("resource", &self.resource)
+            .field("scope", &self.scope)
+            .field("actor", &self.actor)
+            .finish()
+    }
+}
+
+impl TokenExchangeConfig {
+    /// The client's own credentials, for authenticating at the endpoint and
+    /// for the actor token.
+    fn client(&self) -> OAuth2Config {
+        OAuth2Config {
+            token_url: self.token_url.clone(),
+            client_id: self.client_id.clone(),
+            client_secret: self.client_secret.clone(),
+            scope: None,
+            audience: None,
+            auth_method: self.auth_method.clone(),
+            refresh_margin_secs: self.refresh_margin_secs,
+        }
     }
 }
 
@@ -243,6 +323,19 @@ impl TokenSource {
     }
 
     async fn fetch(&self) -> Result<(Arc<str>, Duration)> {
+        let mut grant: Vec<(&str, &str)> = vec![("grant_type", "client_credentials")];
+        if let Some(scope) = &self.cfg.scope {
+            grant.push(("scope", scope));
+        }
+        if let Some(audience) = &self.cfg.audience {
+            grant.push(("audience", audience));
+        }
+        self.fetch_with(grant).await
+    }
+
+    /// Posts `grant` to the token endpoint, authenticated as the client;
+    /// returns the access token and its lifetime.
+    async fn fetch_with(&self, mut form: Vec<(&str, &str)>) -> Result<(Arc<str>, Duration)> {
         let unavailable = |why: &str| {
             tracing::warn!(client = %self.client, token_url = %self.url, why, "OAuth2 token request failed");
             Error::unavailable(format!(
@@ -250,13 +343,6 @@ impl TokenSource {
                 self.client
             ))
         };
-        let mut form: Vec<(&str, &str)> = vec![("grant_type", "client_credentials")];
-        if let Some(scope) = &self.cfg.scope {
-            form.push(("scope", scope));
-        }
-        if let Some(audience) = &self.cfg.audience {
-            form.push(("audience", audience));
-        }
         let mut req = self
             .http
             .post(self.url.clone())
@@ -330,6 +416,129 @@ impl TokenSource {
             .min(Duration::from_secs(24 * 3600));
         tracing::debug!(client = %self.client, expires_in = lifetime.as_secs(), "OAuth2 token fetched");
         Ok((token.into(), lifetime))
+    }
+}
+
+const TOKEN_EXCHANGE: &str = "urn:ietf:params:oauth:grant-type:token-exchange";
+const ACCESS_TOKEN_TYPE: &str = "urn:ietf:params:oauth:token-type:access_token";
+/// Users with a cached exchanged token, per client.
+const MAX_CACHED_USERS: usize = 10_000;
+
+/// SHA-256 of the caller's token → exchanged token, valid until.
+type ExchangedTokens = HashMap<[u8; 32], (Arc<str>, Instant)>;
+
+/// Exchanges callers' tokens for tokens meant for one service, and caches
+/// them per caller.
+pub(crate) struct TokenExchange {
+    /// The token endpoint, authenticated as this application; also the
+    /// source of the actor token.
+    endpoint: TokenSource,
+    audience: Option<String>,
+    resource: Option<String>,
+    scope: Option<String>,
+    actor: bool,
+    cached: std::sync::Mutex<ExchangedTokens>,
+}
+
+impl TokenExchange {
+    pub(crate) fn new(
+        client: &str,
+        cfg: &TokenExchangeConfig,
+        allow_http: bool,
+        policy: &AddressPolicy,
+        timeouts: (Duration, Duration),
+        tls: Option<&TlsConfig>,
+        egress: crate::Egress<'_>,
+    ) -> Result<Self> {
+        let endpoint = TokenSource::new(
+            client,
+            &cfg.client(),
+            allow_http,
+            policy,
+            timeouts,
+            tls,
+            egress,
+        )
+        .map_err(|e| match e {
+            Error::Config(m) => Error::config(m.replace("oauth2.", "token_exchange.")),
+            other => other,
+        })?;
+        Ok(Self {
+            endpoint,
+            audience: cfg.audience.clone(),
+            resource: cfg.resource.clone(),
+            scope: cfg.scope.clone(),
+            actor: cfg.actor,
+            cached: std::sync::Mutex::new(HashMap::new()),
+        })
+    }
+
+    fn key(subject: &str) -> [u8; 32] {
+        use sha2::Digest;
+        sha2::Sha256::digest(subject.as_bytes()).into()
+    }
+
+    /// A token for the service, acting for the caller whose token is
+    /// `subject`.
+    pub(crate) async fn token(&self, subject: &str) -> Result<Arc<str>> {
+        let key = Self::key(subject);
+        if let Some((token, valid_until)) = self.lock().get(&key)
+            && Instant::now() < *valid_until
+        {
+            return Ok(token.clone());
+        }
+        let actor = if self.actor {
+            Some(self.endpoint.token().await?)
+        } else {
+            None
+        };
+        let mut form = vec![
+            ("grant_type", TOKEN_EXCHANGE),
+            ("subject_token", subject),
+            ("subject_token_type", ACCESS_TOKEN_TYPE),
+            ("requested_token_type", ACCESS_TOKEN_TYPE),
+        ];
+        if let Some(audience) = &self.audience {
+            form.push(("audience", audience));
+        }
+        if let Some(resource) = &self.resource {
+            form.push(("resource", resource));
+        }
+        if let Some(scope) = &self.scope {
+            form.push(("scope", scope));
+        }
+        if let Some(actor) = &actor {
+            form.push(("actor_token", actor));
+            form.push(("actor_token_type", ACCESS_TOKEN_TYPE));
+        }
+        let (token, lifetime) = self.endpoint.fetch_with(form).await?;
+        let valid_for = lifetime
+            .saturating_sub(self.endpoint.margin)
+            .max(lifetime / 2);
+        let mut cached = self.lock();
+        if cached.len() >= MAX_CACHED_USERS {
+            let now = Instant::now();
+            cached.retain(|_, (_, until)| *until > now);
+            if cached.len() >= MAX_CACHED_USERS {
+                cached.clear();
+            }
+        }
+        cached.insert(key, (token.clone(), Instant::now() + valid_for));
+        Ok(token)
+    }
+
+    /// Drops the caller's exchanged token if it is still `token` (it was
+    /// refused).
+    pub(crate) fn invalidate(&self, subject: &str, token: &str) {
+        let key = Self::key(subject);
+        let mut cached = self.lock();
+        if cached.get(&key).is_some_and(|(t, _)| &**t == token) {
+            cached.remove(&key);
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, ExchangedTokens> {
+        self.cached.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
 
