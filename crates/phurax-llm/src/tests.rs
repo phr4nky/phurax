@@ -5,7 +5,7 @@ use std::sync::Mutex;
 
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
-use axum::routing::post;
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde_json::json;
 
@@ -23,8 +23,9 @@ async fn answer(
     State(fake): State<Arc<Fake>>,
     uri: axum::http::Uri,
     headers: HeaderMap,
-    Json(body): Json<Value>,
+    body: axum::body::Bytes,
 ) -> axum::response::Response {
+    let body = serde_json::from_slice(&body).unwrap_or(Value::Null);
     use axum::response::IntoResponse;
     fake.seen
         .lock()
@@ -66,6 +67,9 @@ async fn fake() -> (Arc<Fake>, String) {
     let fake = Arc::new(Fake::default());
     let app = Router::new()
         .route("/a/v1/messages", post(answer))
+        .route("/a/v1/messages/batches", post(answer))
+        .route("/a/v1/messages/batches/{id}", get(answer))
+        .route("/a/v1/messages/batches/{id}/results", get(answer))
         .route("/o/v1/chat/completions", post(answer))
         .route("/o/v1/embeddings", post(answer))
         .route("/v/v1/embeddings", post(answer))
@@ -2365,5 +2369,171 @@ mod streaming {
             body.contains("event: done\ndata: {\"model\":\"mock\",\"stop\":\"end\""),
             "{body}"
         );
+    }
+}
+
+mod batches {
+    use super::*;
+
+    fn batch_config(base: &str) -> Config {
+        Config::from_toml_str(
+            &format!(
+                r#"
+[llm]
+default = "claude"
+batch_poll_secs = 0
+
+[llm.models.claude]
+provider = "anthropic"
+model = "claude-opus-5-5"
+api_key = "sk-test"
+base_url = "{base}/a/v1"
+fallback = ["local"]
+
+[llm.models.local]
+provider = "openai"
+model = "llama3.3"
+base_url = "{base}/o/v1"
+
+[llm.budget]
+tokens_per_day = 1000
+"#
+            ),
+            Profile::Test,
+        )
+        .unwrap()
+    }
+
+    fn succeeded(id: &str, text: &str, input: u64, output: u64) -> String {
+        json!({"custom_id": id, "result": {"type": "succeeded", "message": {
+            "model": "claude-opus-5-5", "content": [{"type": "text", "text": text}],
+            "stop_reason": "end_turn", "usage": {"input_tokens": input, "output_tokens": output}}}})
+        .to_string()
+    }
+
+    #[tokio::test]
+    async fn chats_go_out_as_one_batch_at_half_the_price() {
+        let (fake, base) = fake().await;
+        let llm = Llm::from_config(&batch_config(&base)).unwrap();
+        let acme = Tenant::new_unchecked("acme");
+        fake.queue(
+            200,
+            json!({"id": "msgbatch_1", "processing_status": "in_progress"}),
+        );
+        fake.queue(503, json!({}));
+        fake.queue(
+            200,
+            json!({"id": "msgbatch_1", "processing_status": "in_progress"}),
+        );
+        fake.queue(
+            200,
+            json!({"id": "msgbatch_1", "processing_status": "ended",
+            "results_url": "https://elsewhere.example/steal"}),
+        );
+        // Results in any order, as JSON lines.
+        let errored = json!({"custom_id": "r1", "result": {"type": "errored",
+            "error": {"type": "error", "error": {"type": "overloaded_error"}}}});
+        fake.queue(
+            200,
+            Value::String(format!(
+                "{}\n{errored}\n{}\n",
+                succeeded("r2", "Third.", 40, 10),
+                succeeded("r0", "Wrote to [EMAIL_1].", 100, 20),
+            )),
+        );
+        let chats = vec![
+            Chat::new().user("Mail ada@example.com.").tenant(&acme),
+            Chat::new().user("Second?").tenant(&acme),
+            Chat::new().system("Be brief.").user("Third?").tenant(&acme),
+        ];
+        let replies = llm.batch(chats).await.unwrap();
+        assert_eq!(replies.len(), 3);
+        let first = replies[0].as_ref().unwrap();
+        assert_eq!(first.text, "Wrote to ada@example.com.");
+        // Half of 120.
+        assert_eq!(first.usage.counted_tokens, 60);
+        assert!(matches!(replies[1], Err(Error::Unavailable(_))));
+        assert_eq!(replies[2].as_ref().unwrap().text, "Third.");
+        assert_eq!(replies[2].as_ref().unwrap().usage.counted_tokens, 25);
+        // 60 + 25 + the reservation of the failed chat (7 characters).
+        assert_eq!(llm.used_today(Some("acme")).await.unwrap(), 60 + 25 + 1);
+
+        let seen = fake.seen();
+        let paths: Vec<&str> = seen.iter().map(|s| s.0.as_str()).collect();
+        assert_eq!(
+            paths,
+            [
+                "/a/v1/messages/batches",
+                "/a/v1/messages/batches/msgbatch_1",
+                "/a/v1/messages/batches/msgbatch_1",
+                "/a/v1/messages/batches/msgbatch_1",
+                "/a/v1/messages/batches/msgbatch_1/results",
+            ],
+            "results come from the model's API, not from results_url"
+        );
+        assert_eq!(seen[1].1["x-api-key"], "sk-test");
+        let created = &seen[0].2["requests"];
+        assert_eq!(created[0]["custom_id"], "r0");
+        assert_eq!(created[2]["params"]["system"][0]["text"], "Be brief.");
+        assert!(created[0]["params"].get("fallbacks").is_none());
+        assert!(!created.to_string().contains("ada@example.com"));
+    }
+
+    #[tokio::test]
+    async fn refused_chats_get_their_error_and_the_rest_go_on() {
+        let (fake, base) = fake().await;
+        let llm = Llm::from_config(&batch_config(&base)).unwrap();
+        let acme = Tenant::new_unchecked("acme");
+        // A batch that is far too big for the budget: the first chat's
+        // reservation uses it up, the second is refused before sending.
+        let big = "word ".repeat(3000);
+        fake.queue(200, json!({"id": "b2", "processing_status": "ended"}));
+        fake.queue(200, Value::String(succeeded("r0", "ok", 2000, 5) + "\n"));
+        let replies = llm
+            .batch(vec![
+                Chat::new().user(big.clone()).tenant(&acme),
+                Chat::new().user(big).tenant(&acme),
+                Chat::new().assistant("not a user first"),
+            ])
+            .await
+            .unwrap();
+        assert!(replies[0].is_ok());
+        assert_eq!(replies[1].as_ref().unwrap_err().status(), 429);
+        assert!(replies[2].is_err());
+        assert_eq!(fake.seen()[0].2["requests"].as_array().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_strange_batch_id_is_not_put_into_a_path() {
+        let (fake, base) = fake().await;
+        let llm = Llm::from_config(&batch_config(&base)).unwrap();
+        fake.queue(
+            200,
+            json!({"id": "../../admin", "processing_status": "in_progress"}),
+        );
+        let replies = llm.batch(vec![Chat::new().user("Hi")]).await.unwrap();
+        assert_eq!(replies[0].as_ref().unwrap_err().status(), 500);
+        assert_eq!(fake.seen().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn models_without_a_batch_api_answer_one_by_one() {
+        let (fake, base) = fake().await;
+        let llm = Llm::from_config(&batch_config(&base)).unwrap();
+        fake.queue(200, openai_text("one"));
+        let replies = llm
+            .batch(vec![Chat::new().user("Hi").model("local")])
+            .await
+            .unwrap();
+        let reply = replies[0].as_ref().unwrap();
+        assert_eq!(reply.text, "one");
+        assert_eq!(reply.usage.counted_tokens, 10, "the normal price");
+        assert_eq!(fake.seen()[0].0, "/o/v1/chat/completions");
+
+        let err = llm
+            .batch(vec![Chat::new().user("x"); 10_001])
+            .await
+            .unwrap_err();
+        assert_eq!(err.status(), 400);
     }
 }
