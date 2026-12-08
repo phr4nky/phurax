@@ -423,10 +423,7 @@ fn reflect(
     })
 }
 
-fn answer(
-    descriptors: &Descriptors,
-    request: ServerReflectionRequest,
-) -> ServerReflectionResponse {
+fn answer(descriptors: &Descriptors, request: ServerReflectionRequest) -> ServerReflectionResponse {
     let mut response = ServerReflectionResponse {
         valid_host: request.host.clone(),
         ..Default::default()

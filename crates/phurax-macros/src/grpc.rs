@@ -71,7 +71,9 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
     }
 
     let p = private();
-    let regs = rpcs.iter().map(|r| r.registration(&service_name, &type_name));
+    let regs = rpcs
+        .iter()
+        .map(|r| r.registration(&service_name, &type_name));
     let route_infos = rpcs.iter().map(|r| r.route_info(&service_name, &type_name));
     let rpc_infos = rpcs.iter().map(|r| r.rpc_info(&type_name));
     Ok(quote! {

@@ -1696,11 +1696,8 @@ mod descriptor {
                     let entry = self.map_entry(f, key);
                     field.set_label(L::Repeated);
                     field.set_type(T::Message);
-                    field.type_name = Some(format!(
-                        "{}.{}",
-                        self.qualified(message.name),
-                        entry.name()
-                    ));
+                    field.type_name =
+                        Some(format!("{}.{}", self.qualified(message.name), entry.name()));
                     msg.nested_type.push(entry);
                 }
             }
