@@ -72,6 +72,7 @@
 pub mod a2a;
 pub mod ag_ui;
 pub mod agent;
+mod batch;
 mod budget;
 pub mod eval;
 pub mod governance;
@@ -492,6 +493,8 @@ pub struct LlmConfig {
     pub models: BTreeMap<String, ModelConfig>,
     /// `false` refuses every call (`503`); see also [`Llm::set_enabled`].
     pub enabled: Option<bool>,
+    /// Seconds between two looks at a running [`Llm::batch`] (default 30).
+    pub batch_poll_secs: Option<u64>,
     /// Every call must name a declared purpose (default: true when
     /// `[llm.purposes]` declares any).
     pub require_purpose: Option<bool>,
@@ -611,6 +614,7 @@ struct Inner {
     embedding: Option<String>,
     routes: BTreeMap<String, Route>,
     max_tokens: u32,
+    batch_poll: std::time::Duration,
     sanitize: bool,
     redactor: Option<pii::Redactor>,
     restore: bool,
@@ -723,6 +727,7 @@ impl Llm {
                 embedding: cfg.embedding.clone(),
                 routes,
                 max_tokens: cfg.max_tokens.unwrap_or(4096),
+                batch_poll: std::time::Duration::from_secs(cfg.batch_poll_secs.unwrap_or(30)),
                 sanitize: cfg.sanitize.unwrap_or(true),
                 redactor,
                 restore: cfg.pii.restore.unwrap_or(true),
@@ -1171,12 +1176,10 @@ impl Llm {
         self.run_inner(chat, None).await
     }
 
-    /// `run`, writing the text to `stream` while it arrives.
-    pub(crate) async fn run_inner(
-        &self,
-        chat: Chat,
-        stream: Option<tokio::sync::mpsc::UnboundedSender<stream::Item>>,
-    ) -> Result<(Reply, pii::Redaction)> {
+    /// Admits a chat and cleans what leaves the application: the use, its
+    /// callers and budgets, sanitizing, personal data, the models it may go
+    /// to.
+    async fn prepare(&self, chat: &Chat) -> Result<Prepared<'_>> {
         let inner = &self.inner;
         let admitted = self
             .admit(
@@ -1191,9 +1194,6 @@ impl Llm {
             )));
         }
         let purpose = admitted.purpose;
-        let subject = admitted.subject.clone();
-        let tenant = admitted.tenant.clone();
-        let refuse = |e: Error, why: &str| admitted.refusal.refuse(e, why);
         let name = chat
             .model
             .clone()
@@ -1271,7 +1271,7 @@ impl Llm {
             })
             .collect();
         if personal_data == PersonalData::Block && !redaction.is_empty() {
-            return Err(refuse(
+            return Err(admitted.refusal.refuse(
                 Error::bad_request(
                     "the text contains personal data, which this use may not send to a language model",
                 ),
@@ -1291,66 +1291,56 @@ impl Llm {
             .filter_map(|n| inner.routes.get(n))
             .collect();
         if candidates.is_empty() {
-            return Err(refuse(
+            return Err(admitted.refusal.refuse(
                 Error::unavailable(format!("the LLM model `{name}` is out of service")),
                 "model_off",
             ));
         }
-        let deltas =
-            stream.map(|tx| stream::Deltas::new(tx, inner.restore.then(|| redaction.clone())));
-        let max_tokens_cap = purpose.and_then(|p| p.max_tokens).unwrap_or(u32::MAX);
+        Ok(Prepared {
+            admitted,
+            name,
+            system,
+            messages,
+            redaction,
+            candidates,
+        })
+    }
+
+    /// Output tokens a chat may ask of a route: its own, else the default,
+    /// within the route's and the use's limits.
+    fn max_tokens_for(&self, chat: &Chat, route: &Route, purpose: Option<&Purpose>) -> u32 {
+        chat.max_tokens
+            .unwrap_or(self.inner.max_tokens)
+            .min(route.max_tokens.unwrap_or(u32::MAX))
+            .min(purpose.and_then(|p| p.max_tokens).unwrap_or(u32::MAX))
+            .max(1)
+    }
+
+    /// `run`, writing the text to `stream` while it arrives.
+    pub(crate) async fn run_inner(
+        &self,
+        chat: Chat,
+        stream: Option<tokio::sync::mpsc::UnboundedSender<stream::Item>>,
+    ) -> Result<(Reply, pii::Redaction)> {
+        let prepared = self.prepare(&chat).await?;
+        let deltas = stream.map(|tx| {
+            stream::Deltas::new(tx, self.inner.restore.then(|| prepared.redaction.clone()))
+        });
         let started = Instant::now();
         let mut usage = Usage::default();
         let mut outcome: Result<(provider::ProviderReply, &Route)> =
             Err(Error::unavailable("no LLM model answered"));
-        let last = candidates.len() - 1;
-        for (i, route) in candidates.into_iter().enumerate() {
-            let max_tokens = chat
-                .max_tokens
-                .unwrap_or(inner.max_tokens)
-                .min(route.max_tokens.unwrap_or(u32::MAX))
-                .min(max_tokens_cap)
-                .max(1);
+        let last = prepared.candidates.len() - 1;
+        for (i, &route) in prepared.candidates.iter().enumerate() {
             let attempt = Instant::now();
-            let request = ProviderRequest {
-                model: &route.model,
-                system: system.as_deref(),
-                messages: &messages,
-                max_tokens,
-                schema: chat.schema.as_ref(),
-                tools: &chat.tools,
-            };
+            let request = prepared.request(&chat, route, self);
             let mut result = match &deltas {
                 Some(deltas) => route.provider.stream(request, deltas).await,
                 None => route.provider.complete(request).await,
             };
-            let kind = route.provider.kind();
-            let label = match &result {
-                Ok(r) if r.stop == Stop::Refusal => "refused",
-                Ok(_) => "success",
-                Err(Error::Unavailable(_)) => "unavailable",
-                Err(_) => "error",
-            };
-            let labels = [
-                ("model", route.name.clone()),
-                ("provider", kind.to_string()),
-                ("outcome", label.to_string()),
-            ];
-            metrics::counter!("llm_requests_total", &labels).increment(1);
-            metrics::histogram!("llm_request_duration_seconds", &labels)
-                .record(attempt.elapsed().as_secs_f64());
-            if let Ok(r) = &mut result {
-                r.usage.counted_tokens = counted(kind, route.cache, &r.usage);
+            let label = record(route, &mut result, attempt, false);
+            if let Ok(r) = &result {
                 usage += r.usage;
-                for (k, n) in [
-                    ("input", r.usage.input_tokens),
-                    ("output", r.usage.output_tokens),
-                    ("cache_read", r.usage.cache_read_tokens),
-                    ("cache_write", r.usage.cache_write_tokens),
-                ] {
-                    metrics::counter!("llm_tokens_total", "model" => route.name.clone(), "provider" => kind, "kind" => k)
-                        .increment(n);
-                }
             }
             let retryable = match &result {
                 Err(Error::Unavailable(_)) => true,
@@ -1366,49 +1356,130 @@ impl Llm {
             outcome = result.map(|r| (r, route));
             break;
         }
-        self.spend(&admitted, usage.counted_tokens).await;
+        self.spend(&prepared.admitted, usage.counted_tokens).await;
         let cancelled = deltas.as_ref().is_some_and(|d| d.closed());
         if let Some(deltas) = &deltas {
             deltas.flush();
         }
+        let how = if deltas.is_some() {
+            "streamed"
+        } else {
+            "direct"
+        };
+        let reply = prepared.finish(&chat, outcome, usage, started, how, cancelled)?;
+        Ok((reply, prepared.redaction))
+    }
+}
+
+/// Metrics of one attempt; sets the tokens it counts against the budgets
+/// (half for a batch). Returns the outcome label.
+fn record(
+    route: &Route,
+    result: &mut Result<provider::ProviderReply>,
+    started: Instant,
+    batch: bool,
+) -> &'static str {
+    let kind = route.provider.kind();
+    let label = match &*result {
+        Ok(r) if r.stop == Stop::Refusal => "refused",
+        Ok(_) => "success",
+        Err(Error::Unavailable(_)) => "unavailable",
+        Err(_) => "error",
+    };
+    let labels = [
+        ("model", route.name.clone()),
+        ("provider", kind.to_string()),
+        ("outcome", label.to_string()),
+    ];
+    metrics::counter!("llm_requests_total", &labels).increment(1);
+    metrics::histogram!("llm_request_duration_seconds", &labels)
+        .record(started.elapsed().as_secs_f64());
+    if let Ok(r) = result {
+        let full = counted(kind, route.cache, &r.usage);
+        r.usage.counted_tokens = if batch { full.div_ceil(2) } else { full };
+        for (k, n) in [
+            ("input", r.usage.input_tokens),
+            ("output", r.usage.output_tokens),
+            ("cache_read", r.usage.cache_read_tokens),
+            ("cache_write", r.usage.cache_write_tokens),
+        ] {
+            metrics::counter!("llm_tokens_total", "model" => route.name.clone(), "provider" => kind, "kind" => k)
+                .increment(n);
+        }
+    }
+    label
+}
+
+/// A chat that passed [`Llm::prepare`].
+struct Prepared<'a> {
+    admitted: Admitted<'a>,
+    /// The model asked for.
+    name: String,
+    system: Option<String>,
+    messages: Vec<Turn>,
+    redaction: pii::Redaction,
+    /// Models in service, allowed for the use, in fallback order (never
+    /// empty).
+    candidates: Vec<&'a Route>,
+}
+
+impl Prepared<'_> {
+    fn request<'r>(&'r self, chat: &'r Chat, route: &'r Route, llm: &Llm) -> ProviderRequest<'r> {
+        ProviderRequest {
+            model: &route.model,
+            system: self.system.as_deref(),
+            messages: &self.messages,
+            max_tokens: llm.max_tokens_for(chat, route, self.admitted.purpose),
+            schema: chat.schema.as_ref(),
+            tools: &chat.tools,
+        }
+    }
+
+    /// Audits the call and builds the reply (personal data still out).
+    fn finish(
+        &self,
+        chat: &Chat,
+        outcome: Result<(provider::ProviderReply, &Route)>,
+        usage: Usage,
+        started: Instant,
+        how: &str,
+        cancelled: bool,
+    ) -> Result<Reply> {
         let (status, answered) = match &outcome {
             Ok((_, route)) if cancelled => ("cancelled", route.name.as_str()),
             Ok((r, route)) if r.stop == Stop::Refusal => ("refused", route.name.as_str()),
             Ok((_, route)) => ("success", route.name.as_str()),
-            Err(_) => ("failure", name.as_str()),
+            Err(_) => ("failure", self.name.as_str()),
         };
         tracing::info!(
             target: "phurax::audit",
             action = "llm",
             purpose = chat.purpose.as_deref().unwrap_or(""),
-            subject = %subject,
-            tenant = %tenant,
-            requested = %name,
+            subject = %self.admitted.subject,
+            tenant = %self.admitted.tenant,
+            requested = %self.name,
             model = answered,
-            fallback = answered != name,
+            fallback = answered != self.name,
             input_tokens = usage.input_tokens,
             output_tokens = usage.output_tokens,
             cache_read_tokens = usage.cache_read_tokens,
             cache_write_tokens = usage.cache_write_tokens,
             counted_tokens = usage.counted_tokens,
-            redacted = redaction.len(),
-            streamed = deltas.is_some(),
+            redacted = self.redaction.len(),
+            mode = how,
             duration_ms = started.elapsed().as_millis() as u64,
             outcome = status,
             "audit"
         );
         let (r, route) = outcome?;
-        Ok((
-            Reply {
-                text: r.text,
-                model: route.name.clone(),
-                provider_model: r.model,
-                usage,
-                stop: r.stop,
-                tool_calls: r.tool_calls,
-            },
-            redaction,
-        ))
+        Ok(Reply {
+            text: r.text,
+            model: route.name.clone(),
+            provider_model: r.model,
+            usage,
+            stop: r.stop,
+            tool_calls: r.tool_calls,
+        })
     }
 }
 

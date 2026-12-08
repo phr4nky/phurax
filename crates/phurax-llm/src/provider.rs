@@ -60,6 +60,20 @@ pub(crate) trait Provider: Send + Sync {
             Ok(reply)
         })
     }
+    /// Whether [`batch`](Self::batch) is offered.
+    fn has_batches(&self) -> bool {
+        false
+    }
+    /// Many requests at once, answered within a day at half the price; an
+    /// answer per request, in order. `None`: the provider has no batch API.
+    fn batch<'a>(
+        &'a self,
+        reqs: Vec<ProviderRequest<'a>>,
+        poll: std::time::Duration,
+    ) -> Option<BoxFuture<'a, Result<Vec<Result<ProviderReply>>>>> {
+        let _ = (reqs, poll);
+        None
+    }
     fn embed<'a>(&'a self, req: EmbedRequest<'a>) -> BoxFuture<'a, Result<EmbedReply>> {
         let _ = req;
         let kind = self.kind();
@@ -409,48 +423,20 @@ impl Provider for Anthropic {
             if !res.status.is_success() {
                 return Err(refused(&self.route, &res));
             }
-            let reply: AnthropicReply = res.json()?;
-            let text: String = reply
-                .content
-                .iter()
-                .filter(|b| b.kind == "text")
-                .map(|b| b.text.as_str())
-                .collect();
-            let tool_calls = reply
-                .content
-                .iter()
-                .filter(|b| b.kind == "tool_use")
-                .map(|b| ToolCall {
-                    id: b.id.clone(),
-                    name: b.name.clone(),
-                    input: b.input.clone(),
-                })
-                .collect();
-            let stop = match reply.stop_reason.as_deref() {
-                Some("end_turn") | Some("stop_sequence") => Stop::End,
-                Some("max_tokens") => Stop::MaxTokens,
-                Some("refusal") => Stop::Refusal,
-                Some("tool_use") => Stop::ToolUse,
-                None => return Err(bad_answer(&self.route, "no stop_reason")),
-                Some(_) => Stop::Other,
-            };
-            let u = reply.usage;
-            Ok(ProviderReply {
-                text,
-                model: reply.model,
-                usage: Usage {
-                    input_tokens: u.input_tokens
-                        + u.cache_creation_input_tokens
-                        + u.cache_read_input_tokens,
-                    output_tokens: u.output_tokens,
-                    cache_read_tokens: u.cache_read_input_tokens,
-                    cache_write_tokens: u.cache_creation_input_tokens,
-                    counted_tokens: 0,
-                },
-                stop,
-                tool_calls,
-            })
+            anthropic_reply(&self.route, res.json()?)
         })
+    }
+
+    fn has_batches(&self) -> bool {
+        true
+    }
+
+    fn batch<'a>(
+        &'a self,
+        reqs: Vec<ProviderRequest<'a>>,
+        poll: std::time::Duration,
+    ) -> Option<BoxFuture<'a, Result<Vec<Result<ProviderReply>>>>> {
+        Some(Box::pin(self.run_batch(reqs, poll)))
     }
 
     fn stream<'a>(
@@ -480,8 +466,53 @@ impl Provider for Anthropic {
     }
 }
 
+/// The text, tool calls, stop reason and usage of an Anthropic message.
+fn anthropic_reply(route: &str, reply: AnthropicReply) -> Result<ProviderReply> {
+    let text: String = reply
+        .content
+        .iter()
+        .filter(|b| b.kind == "text")
+        .map(|b| b.text.as_str())
+        .collect();
+    let tool_calls = reply
+        .content
+        .iter()
+        .filter(|b| b.kind == "tool_use")
+        .map(|b| ToolCall {
+            id: b.id.clone(),
+            name: b.name.clone(),
+            input: b.input.clone(),
+        })
+        .collect();
+    let stop = match reply.stop_reason.as_deref() {
+        Some("end_turn") | Some("stop_sequence") => Stop::End,
+        Some("max_tokens") => Stop::MaxTokens,
+        Some("refusal") => Stop::Refusal,
+        Some("tool_use") => Stop::ToolUse,
+        None => return Err(bad_answer(route, "no stop_reason")),
+        Some(_) => Stop::Other,
+    };
+    let u = reply.usage;
+    Ok(ProviderReply {
+        text,
+        model: reply.model,
+        usage: Usage {
+            input_tokens: u.input_tokens
+                + u.cache_creation_input_tokens
+                + u.cache_read_input_tokens,
+            output_tokens: u.output_tokens,
+            cache_read_tokens: u.cache_read_input_tokens,
+            cache_write_tokens: u.cache_creation_input_tokens,
+            counted_tokens: 0,
+        },
+        stop,
+        tool_calls,
+    })
+}
+
 impl Anthropic {
-    fn call(&self, req: &ProviderRequest<'_>, stream: bool) -> Result<phurax_client::Request> {
+    /// A call to the API with its key and version.
+    fn authed(&self, call: phurax_client::Request) -> Result<phurax_client::Request> {
         let key = self.key.get().ok_or_else(|| {
             Error::config(format!(
                 "LLM model `{0}` needs an API key: set llm.models.{0}.api_key (a secret, or \
@@ -490,20 +521,151 @@ impl Anthropic {
                 self.route.to_ascii_uppercase()
             ))
         })?;
+        Ok(call
+            .header("x-api-key", key.expose())
+            .header("anthropic-version", ANTHROPIC_VERSION))
+    }
+
+    fn call(&self, req: &ProviderRequest<'_>, stream: bool) -> Result<phurax_client::Request> {
         let (mut body, fallback) = self.body(req);
         if stream {
             body["stream"] = json!(true);
         }
-        let mut call = self
-            .client
-            .post("messages")
-            .header("x-api-key", key.expose())
-            .header("anthropic-version", ANTHROPIC_VERSION)
-            .json(&body);
+        let mut call = self.authed(self.client.post("messages"))?.json(&body);
         if fallback {
             call = call.header("anthropic-beta", SERVER_FALLBACK_BETA);
         }
         Ok(call)
+    }
+
+    /// The Message Batches API: creates the batch, polls it until it ended
+    /// and reads its results (from this model's API, never from a URL the
+    /// answer names).
+    async fn run_batch(
+        &self,
+        reqs: Vec<ProviderRequest<'_>>,
+        poll: std::time::Duration,
+    ) -> Result<Vec<Result<ProviderReply>>> {
+        let requests: Vec<Value> = reqs
+            .iter()
+            .enumerate()
+            .map(|(i, r)| {
+                let (mut params, _) = self.body(r);
+                // Batches take no server-side fallback.
+                if let Some(p) = params.as_object_mut() {
+                    p.remove("fallbacks");
+                }
+                json!({"custom_id": format!("r{i}"), "params": params})
+            })
+            .collect();
+        let res = self
+            .authed(self.client.post("messages/batches"))?
+            .json(&json!({"requests": requests}))
+            .send_raw()
+            .await?;
+        if !res.status.is_success() {
+            return Err(refused(&self.route, &res));
+        }
+        let created: Value = res.json()?;
+        let id = created["id"]
+            .as_str()
+            .filter(|id| {
+                !id.is_empty()
+                    && id.len() <= 128
+                    && id
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+            })
+            .ok_or_else(|| bad_answer(&self.route, "a batch id"))?
+            .to_string();
+        tracing::info!(model = %self.route, batch = %id, requests = reqs.len(), "LLM batch created");
+        // Batches end within 24 hours; the provider expires what is left.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(25 * 3600);
+        let mut status = created["processing_status"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        while status != "ended" {
+            if std::time::Instant::now() > deadline {
+                return Err(Error::unavailable(format!(
+                    "LLM model `{}`: batch {id} did not end within a day",
+                    self.route
+                )));
+            }
+            tokio::time::sleep(poll).await;
+            let res = self
+                .authed(self.client.get(&format!("messages/batches/{id}")))?
+                .send_raw()
+                .await;
+            match res {
+                Ok(res) if res.status.is_success() => {
+                    let batch: Value = res.json()?;
+                    status = batch["processing_status"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_string();
+                }
+                // Overloaded or down for a moment: ask again later.
+                Ok(res) if matches!(res.status.as_u16(), 429 | 500..=599) => {}
+                Ok(res) => return Err(refused(&self.route, &res)),
+                Err(e) => {
+                    tracing::warn!(model = %self.route, batch = %id, error = %e, "LLM batch poll failed")
+                }
+            }
+        }
+        let res = self
+            .authed(self.client.get(&format!("messages/batches/{id}/results")))?
+            .send_raw()
+            .await?;
+        if !res.status.is_success() {
+            return Err(refused(&self.route, &res));
+        }
+        let mut out: Vec<Option<Result<ProviderReply>>> = reqs.iter().map(|_| None).collect();
+        for line in res.body.split(|b| *b == b'\n') {
+            let Ok(line) = serde_json::from_slice::<Value>(line) else {
+                continue;
+            };
+            let Some(i) = line["custom_id"]
+                .as_str()
+                .and_then(|c| c.strip_prefix('r'))
+                .and_then(|n| n.parse::<usize>().ok())
+                .filter(|i| *i < out.len())
+            else {
+                continue;
+            };
+            let result = &line["result"];
+            out[i] = Some(match result["type"].as_str() {
+                Some("succeeded") => serde_json::from_value(result["message"].clone())
+                    .map_err(|_| bad_answer(&self.route, "a batch message"))
+                    .and_then(|m| anthropic_reply(&self.route, m)),
+                Some("errored") => {
+                    let kind = result["error"]["error"]["type"]
+                        .as_str()
+                        .or_else(|| result["error"]["type"].as_str())
+                        .unwrap_or("error");
+                    tracing::warn!(model = %self.route, batch = %id, error_type = %kind, "LLM batch request failed");
+                    Err(match kind {
+                        "invalid_request_error" => Error::internal(anyhow::anyhow!(
+                            "LLM model `{}`: the provider refused the request ({kind})",
+                            self.route
+                        )),
+                        _ => Error::unavailable(format!(
+                            "LLM model `{}` is unavailable ({kind})",
+                            self.route
+                        )),
+                    })
+                }
+                other => Err(Error::unavailable(format!(
+                    "LLM model `{}`: the batch request was {}",
+                    self.route,
+                    other.unwrap_or("lost")
+                ))),
+            });
+        }
+        Ok(out
+            .into_iter()
+            .map(|r| r.unwrap_or_else(|| Err(bad_answer(&self.route, "a result per request"))))
+            .collect())
     }
 }
 

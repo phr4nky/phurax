@@ -413,12 +413,39 @@ async fn answer(&self, request: Question) -> Result<ResponseStream<Piece>> {
 - **A reader that leaves still pays.** When the stream is dropped (the client disconnected), the
   model is stopped at the next piece. The tokens used so far are counted against the budgets:
   the provider's numbers, or an estimate when it didn't send them. The audit event says
-  `streamed = true, outcome = "cancelled"`.
+  `mode = "streamed", outcome = "cancelled"`.
 - Anthropic and OpenAI-compatible providers stream natively. The mock streams in pieces of four
   characters.
 
 Other settings per model: `max_tokens` (cap per request), `timeout_secs` (default 120),
 `effort` (Anthropic: `low` … `max`). `[llm] max_tokens` is the default per request (4096).
+
+##### Batches: half the price, answered within a day
+
+For work nobody waits on (classifying a backlog, summaries overnight, evaluations), send many
+chats at once:
+
+```rust
+let chats = tickets.iter().map(|t| Chat::new().user(&t.text).purpose("triage")).collect();
+for (ticket, reply) in tickets.iter().zip(self.llm.batch(chats).await?) {
+    match reply {
+        Ok(reply) => store_category(ticket, &reply.text).await?,
+        Err(e) => tracing::warn!(error = %e, "ask again later"), // refused or failed: this one only
+    }
+}
+```
+
+- **Every rule of `chat` applies to each chat**: the declared use and its callers, budgets,
+  personal data (put back in the answers), audit (`mode = "batch"`). A refused chat gets its error;
+  the others go on.
+- **Budgets count half**, like the price. An estimate of each chat's input is counted when the
+  batch is sent, so a batch cannot outrun a budget; the rest is counted when the answer arrives.
+- **No fallback**: each chat goes to its model; send the ones that failed again.
+- Anthropic models use the Message Batches API (most batches end within an hour, all within a
+  day); the gateway looks every `[llm] batch_poll_secs` (default 30) and reads the results from
+  the model's own API. Models without a batch API (OpenAI-compatible, mock) answer one by one at
+  the normal price. At most 10,000 chats per call.
+- The batch runs on its own: if the caller stops waiting, it still ends and its tokens are counted.
 
 #### AI governance: declared uses, kill switches, a register
 
@@ -2099,8 +2126,6 @@ cargo phurax kube --image ghcr.io/acme/orders:1.4.0 --namespace shop \
 Next:
 
 - **AI**
-  - Batch requests in the LLM gateway (half price, answered within a day), counted in the tenant
-    budgets
   - OpenTelemetry GenAI semantic conventions for LLM, agent and tool spans and metrics
   - Hybrid search for knowledge (full text and vectors) with reranking, and multimodal documents
     (images, PDFs)

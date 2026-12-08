@@ -6,6 +6,12 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- LLM batches: `Llm::batch(Vec<Chat>)` answers many chats within a day at half the price (the
+  Anthropic Message Batches API; one by one for models without one), each under every gateway
+  rule. Budgets count half, with the input reserved when the batch is sent; results are read from
+  the model's own API; the batch ends and is counted even if the caller stops waiting.
+  `[llm] batch_poll_secs` (default 30). The audit event names the mode (`direct`, `streamed`,
+  `batch`) instead of `streamed = true`.
 - Prompt caching in the LLM gateway: Anthropic models cache the system prompt with the tools, and
   conversations up to their last turn (`[llm.models.<name>] cache = "5m" | "1h" | "off"`, default
   `"5m"`). Cache use of OpenAI-compatible providers is read too. Tenant budgets count tokens by
