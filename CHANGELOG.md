@@ -6,6 +6,11 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- Agent2Agent (A2A): `[a2a.agents.<Agent>]` publishes an `#[agent]` with an Agent Card (its
+  configured description, never its instructions) and JSON-RPC `message/send` for logged-in
+  callers, run with their rights. `#[agent(agents = ["billing"])]` and `[a2a_clients.billing]`
+  ask remote agents as the tool `billing__ask`; cards pointing elsewhere or reading like prompt
+  injections are refused.
 - MCP client: `#[agent(mcp = ["tickets"])]` gives an agent the allow-listed tools of another MCP
   server (`[mcp_clients.tickets] client, path, tools, roles, as_user`). Tool definitions that look
   like prompt injections are dropped and the definitions are read once; calls pass the same

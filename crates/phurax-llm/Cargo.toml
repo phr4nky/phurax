@@ -16,6 +16,8 @@ redis = ["dep:phurax-redis", "dep:sha2"]
 phurax-core.workspace = true
 phurax-client.workspace = true
 phurax-ai.workspace = true
+phurax-web.workspace = true
+axum.workspace = true
 phurax-redis = { workspace = true, optional = true }
 anyhow.workspace = true
 async-trait.workspace = true

@@ -69,6 +69,7 @@
 //!   outside `prod` or with `allow_http = true`, upstream bodies never
 //!   returned to callers.
 
+pub mod a2a;
 pub mod agent;
 mod budget;
 pub mod eval;
@@ -92,6 +93,7 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
+pub use a2a::{A2aClient, A2aClientConfig, A2aClients, A2aExtension};
 pub use agent::{Agent, AgentReply, AgentSpec, AgentStep};
 pub use budget::{BudgetStore, MemoryBudgetStore};
 pub use governance::{PersonalData, Purpose, PurposeConfig, Register};
@@ -716,6 +718,7 @@ impl Llm {
                     model: a.model.map(str::to_string),
                     tools: a.tools.iter().map(|t| t.to_string()).collect(),
                     mcp: a.mcp.iter().map(|t| t.to_string()).collect(),
+                    agents: a.agents.iter().map(|t| t.to_string()).collect(),
                     max_steps: a.max_steps,
                 })
                 .collect(),

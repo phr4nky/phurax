@@ -93,6 +93,9 @@ impl PhuraxBuilder {
         // After secrets (rotated API keys) and Redis (shared budgets).
         #[cfg(feature = "llm")]
         extensions.push(Box::new(phurax_llm::LlmExtension));
+        // After the gateway: publishes agents over A2A.
+        #[cfg(feature = "llm")]
+        extensions.push(Box::new(phurax_llm::A2aExtension::default()));
         #[cfg(feature = "knowledge")]
         extensions.push(Box::new(phurax_knowledge::KnowledgeExtension));
         #[cfg(feature = "openapi")]

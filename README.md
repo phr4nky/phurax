@@ -447,6 +447,57 @@ The model sees `tickets__search_tickets`. A server you do not control is treated
 - Streamable HTTP with `Mcp-Session-Id` sessions (a session the server forgot is started
   again), JSON or SSE answers.
 
+##### Agent2Agent (A2A): publishing agents and asking remote ones
+
+Other agents (in other teams, products or companies) reach yours over
+[A2A](https://a2a-protocol.org). Only the agents you list are published:
+
+```toml
+[a2a]
+url = "https://api.example.com"       # public base URL for the cards (required in prod)
+
+[a2a.agents.OrderAgent]
+description = "Answers questions about orders and their delivery."   # required
+examples = ["Where is order 7?"]
+```
+
+- **Agent Card** at `/a2a/OrderAgent/.well-known/agent-card.json` (and at
+  `/.well-known/agent-card.json` when only one agent is published). It shows the configured
+  description, never the agent's instructions, and names the security scheme: your identity
+  provider's OpenID Connect configuration, or bearer tokens.
+- **`POST /a2a/OrderAgent`**, JSON-RPC `message/send`. Only logged-in callers (token or API key)
+  get an answer. The agent runs with the caller's rights, under its declared use and every
+  gateway rule.
+- **Plain text and bounded.** Text parts only (others: `ContentTypeNotSupported`), up to 32 KiB.
+  Answers are messages, not tasks (`tasks/get` gives `TaskNotFound`). There's no streaming yet
+  (`UnsupportedOperation`). Internal errors carry an error id.
+
+Your agents ask remote agents the same way they use tools:
+
+```toml
+[rest_clients.billing]
+base_url = "https://billing.example.com"
+
+[a2a_clients.billing]
+client = "billing"
+card = "/a2a/BillingAgent/.well-known/agent-card.json"   # default: /.well-known/agent-card.json
+roles = ["support"]          # who may use it (default: any logged-in caller)
+as_user = true               # call as the user: needs [rest_clients.billing.token_exchange]
+```
+
+```rust
+#[agent(purpose = "support", tools = ["order_status"], agents = ["billing"])]
+pub struct SupportAgent;
+// or directly: container.get::<A2aClients>().await?.get("billing").unwrap().send(Some(&principal), "…")
+```
+
+The model sees the tool `billing__ask`. The remote card is untrusted:
+
+- Its endpoint must be on the REST client's own origin, so a card can't redirect calls (or the
+  user's exchanged token) elsewhere.
+- A description that looks like a prompt injection makes the agent unusable.
+- Answers pass the output guard like any tool result. A failed task is an error the model sees.
+
 #### Embeddings
 
 `self.llm.embed(Embed::documents(texts))` and `Embed::query(question)` return one vector per text

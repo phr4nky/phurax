@@ -33,7 +33,9 @@
 //!   `llm_agent_tool_calls_total`.
 //! - **Remote tools on a leash.** `mcp = ["tickets"]` adds the allow-listed
 //!   tools of an MCP server (`[mcp_clients.tickets]`, see
-//!   [`mcp_client`](crate::mcp_client)) under the same rules.
+//!   [`mcp_client`](crate::mcp_client)), `agents = ["billing"]` a remote A2A
+//!   agent as the tool `billing__ask` (`[a2a_clients.billing]`, see
+//!   [`a2a`](crate::a2a)), under the same rules.
 
 use std::sync::Arc;
 
@@ -42,6 +44,7 @@ use phurax_ai::{ToolFn, ToolRegistration};
 use phurax_core::{Container, Error, Principal, Result};
 use serde_json::Value;
 
+use crate::a2a::{A2aClient, A2aClients};
 use crate::mcp_client::{McpClient, McpClients};
 
 use crate::{Chat, Llm, Part, Role, Stop, ToolSpec, Turn, Usage};
@@ -62,6 +65,8 @@ pub struct AgentSpec {
     pub tools: &'static [&'static str],
     /// `[mcp_clients]` servers whose allowed tools it may call.
     pub mcp: &'static [&'static str],
+    /// `[a2a_clients]` agents it may ask (as the tool `<name>__ask`).
+    pub agents: &'static [&'static str],
     /// The most model turns per run.
     pub max_steps: u32,
 }
@@ -89,6 +94,7 @@ pub struct Agent {
     llm: Llm,
     tools: Vec<(&'static ToolRegistration, ToolFn)>,
     servers: Vec<Arc<McpClient>>,
+    remote_agents: Vec<Arc<A2aClient>>,
 }
 
 /// A tool the model is offered in one run.
@@ -102,6 +108,7 @@ struct Offered<'a> {
 enum ToolKind<'a> {
     Local(&'static ToolRegistration, &'a ToolFn),
     Remote(&'a McpClient, String),
+    Agent(&'a A2aClient),
 }
 
 /// What a tool call did, in order.
@@ -186,11 +193,24 @@ impl Agent {
                 })?);
             }
         }
+        let mut remote_agents = Vec::new();
+        if !spec.agents.is_empty() {
+            let clients = container.get::<A2aClients>().await?;
+            for name in spec.agents {
+                remote_agents.push(clients.get(name).ok_or_else(|| {
+                    err(format!(
+                        "the A2A agent `{name}` is not configured: add [a2a_clients.{name}] with \
+                         client"
+                    ))
+                })?);
+            }
+        }
         Ok(Self {
             spec,
             llm,
             tools,
             servers,
+            remote_agents,
         })
     }
 
@@ -227,6 +247,31 @@ impl Agent {
                     tracing::warn!(agent = self.spec.name, server = server.name(), error = %e,
                     "MCP server unavailable; its tools are not offered")
                 }
+            }
+        }
+        for remote in self.remote_agents.iter().filter(|a| a.allows(principal)) {
+            match remote.card(principal).await {
+                Ok(card) => offered.push(Offered {
+                    spec: ToolSpec {
+                        name: format!("{}__ask", remote.name()),
+                        description: format!(
+                            "Asks the agent `{}`: {}",
+                            card.name, card.description
+                        ),
+                        schema: serde_json::json!({
+                            "type": "object",
+                            "properties": { "message": {
+                                "type": "string",
+                                "description": "What to ask, in plain language, with everything it needs.",
+                            }},
+                            "required": ["message"],
+                        }),
+                    },
+                    handler: format!("a2a:{}", remote.name()),
+                    kind: ToolKind::Agent(remote),
+                }),
+                Err(e) => tracing::warn!(agent = self.spec.name, remote = remote.name(), error = %e,
+                    "A2A agent unavailable; it is not offered"),
             }
         }
         offered
@@ -376,6 +421,12 @@ impl Agent {
                 }
                 server.call(principal, remote, input).await
             }
+            ToolKind::Agent(remote) => match input["message"].as_str() {
+                Some(message) if !message.trim().is_empty() => {
+                    remote.send(principal, message).await.map(Value::String)
+                }
+                _ => return done(handler, 400, "`message` is missing".into()),
+            },
         };
         match result {
             Ok(mut value) => {
@@ -450,6 +501,14 @@ impl std::fmt::Debug for Agent {
             .field(
                 "mcp",
                 &self.servers.iter().map(|s| s.name()).collect::<Vec<_>>(),
+            )
+            .field(
+                "agents",
+                &self
+                    .remote_agents
+                    .iter()
+                    .map(|a| a.name())
+                    .collect::<Vec<_>>(),
             )
             .finish()
     }
