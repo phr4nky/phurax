@@ -1577,6 +1577,7 @@ controls Phurax covers.
 ca_certs = ["/etc/ssl/corp/root-ca.pem"]   # trusted in addition to the system roots
 proxy = "http://proxy.corp.example:3128"   # identity provider, Vault, OpenTelemetry collector
 no_proxy = ["vault.corp.example", ".svc.cluster.local"]
+post_quantum = "require"                   # default "prefer": X25519MLKEM768 offered first
 
 [auth.oidc]
 issuer = "https://login.microsoftonline.com/<tenant-id>/v2.0"
@@ -1597,6 +1598,13 @@ registry = "registry.corp.example/mirror"  # Dev Service images from the interna
 - **Network:** REST clients trust `ca_certs` too and use the proxy when they ask for it
   (`[rest_clients.<name>] proxy = true`); such a client reaches only its `base_url` and
   `allowed_hosts`, because behind a proxy the address check is the proxy's job.
+- **Post-quantum TLS:** outgoing TLS offers the hybrid key exchange X25519MLKEM768 (X25519 with
+  ML-KEM-768, FIPS 203) first, so traffic recorded today cannot be decrypted later by a quantum
+  computer; servers without it still connect over X25519. `post_quantum = "require"` refuses them
+  on HTTP connections (identity provider, Vault, LLM providers, REST clients, OpenTelemetry) and
+  Cassandra. PostgreSQL, MySQL and NATS offer the hybrid first too, but their drivers may fall back.
+  All of it runs on one TLS backend, aws-lc-rs (MongoDB's driver brings `ring`, without
+  post-quantum key exchange). The policy belongs to the process: one per process.
 - **Identity providers:** with a `role_mapping` only mapped values grant roles. Each provider has
   its own keys, audience and mapping; a token signed by one provider that names another is refused.
 - **Mirrors:** `cargo phurax new shop --phurax-git <mirror>` or `--phurax-registry <name>` (or

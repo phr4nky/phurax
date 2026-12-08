@@ -6,6 +6,11 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- Post-quantum key exchange: TLS connections offer the hybrid X25519MLKEM768 (ML-KEM-768,
+  FIPS 203) first. `[network] post_quantum = "require"` accepts only hybrid post-quantum groups on
+  HTTP connections (identity provider, Vault, LLM providers, REST clients, OpenTelemetry) and
+  Cassandra. PostgreSQL, MySQL and NATS now use the aws-lc-rs TLS backend as well (was `ring`),
+  so they offer the hybrid too. `NetworkConfig::install_tls`, `phurax::core::tls_provider`.
 - LLM gateway (feature `llm`, `cargo phurax add llm`): `Llm` with `chat`, `ask` and `extract`
   (structured output into a `JsonSchema` type) for Anthropic and OpenAI-compatible models under
   `[llm.models.<name>]`. Personal data (e-mail, IBAN, card, phone, IPv4 and own patterns) is

@@ -6,6 +6,7 @@
 //! ca_certs = ["/etc/ssl/corp/root-ca.pem"]   # trusted in addition to the system roots
 //! proxy = "http://proxy.corp.example:3128"   # egress proxy
 //! no_proxy = ["vault.corp.example", ".svc.cluster.local", "10.0.0.0/8"]
+//! post_quantum = "require"                   # default "prefer"
 //! ```
 //!
 //! Applies to every HTTP connection Phurax opens itself: the identity
@@ -18,8 +19,20 @@
 //!   phurax.toml. It is never logged with its credentials.
 //! - Databases and brokers bring their own TLS settings (`sslrootcert` in
 //!   the database URL, `[messaging.nats] root_ca`, `[messaging.kafka]`).
+//!
+//! **Post-quantum key exchange.** TLS connections offer the hybrid
+//! X25519MLKEM768 (X25519 with ML-KEM-768, FIPS 203) first, so traffic
+//! recorded today cannot be decrypted later with a quantum computer.
+//! `post_quantum = "require"` allows only hybrid post-quantum groups on the
+//! connections that take the process's TLS policy: HTTP (identity provider,
+//! Vault, LLM providers, REST clients, OpenTelemetry) and Cassandra. A
+//! server without them is refused. PostgreSQL, MySQL and NATS offer the
+//! hybrid first but their drivers fall back to X25519.
 
 use std::path::PathBuf;
+use std::sync::Arc;
+
+use rustls::crypto::{CryptoProvider, SupportedKxGroup, aws_lc_rs};
 
 use serde::Deserialize;
 
@@ -37,6 +50,49 @@ pub struct NetworkConfig {
     /// Hosts reached without the proxy: names, `.suffix` domains, IP
     /// addresses and CIDR ranges.
     pub no_proxy: Vec<String>,
+    /// Post-quantum key exchange in TLS: `prefer` (default) or `require`.
+    pub post_quantum: PostQuantum,
+}
+
+/// `[network] post_quantum`.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum PostQuantum {
+    /// Offer X25519MLKEM768 first; servers without it use X25519 or
+    /// ECDHE.
+    #[default]
+    Prefer,
+    /// Only hybrid post-quantum groups: X25519MLKEM768 and
+    /// SECP256R1MLKEM768 (TLS 1.3).
+    Require,
+}
+
+impl PostQuantum {
+    /// The key exchange groups, most preferred first.
+    pub fn kx_groups(self) -> Vec<&'static dyn SupportedKxGroup> {
+        use aws_lc_rs::kx_group::*;
+        match self {
+            Self::Prefer => aws_lc_rs::DEFAULT_KX_GROUPS.to_vec(),
+            Self::Require => vec![X25519MLKEM768, SECP256R1MLKEM768],
+        }
+    }
+
+    /// The groups as names, for logs and the crypto inventory.
+    pub fn group_names(self) -> Vec<String> {
+        self.kx_groups()
+            .iter()
+            .map(|g| format!("{:?}", g.name()))
+            .collect()
+    }
+}
+
+/// The TLS crypto provider of the process: the one [`NetworkConfig::install_tls`]
+/// installed, else aws-lc-rs with post-quantum key exchange preferred.
+/// For TLS clients Phurax builds itself.
+pub fn tls_provider() -> Arc<CryptoProvider> {
+    CryptoProvider::get_default()
+        .cloned()
+        .unwrap_or_else(|| Arc::new(aws_lc_rs::default_provider()))
 }
 
 const CERT_MARKER: &str = "-----BEGIN CERTIFICATE-----";
@@ -79,9 +135,42 @@ impl NetworkConfig {
         Ok(net)
     }
 
+    /// Makes `post_quantum` the TLS policy of the process (rustls' default
+    /// crypto provider, which reqwest and Phurax's own TLS clients use).
+    /// The application calls it at startup. A process holds one policy: a
+    /// second application in it with another one is refused.
+    pub fn install_tls(&self) -> Result<()> {
+        let provider = CryptoProvider {
+            kx_groups: self.post_quantum.kx_groups(),
+            ..aws_lc_rs::default_provider()
+        };
+        if provider.clone().install_default().is_ok() {
+            return Ok(());
+        }
+        let installed = CryptoProvider::get_default().map(|p| {
+            p.kx_groups
+                .iter()
+                .map(|g| format!("{:?}", g.name()))
+                .collect::<Vec<_>>()
+        });
+        if installed.as_ref() == Some(&self.post_quantum.group_names()) {
+            return Ok(());
+        }
+        Err(Error::config(format!(
+            "network.post_quantum = \"{}\": this process already uses another TLS policy \
+             (key exchange {:?}), set by another application in it or by \
+             rustls::crypto::CryptoProvider::install_default. Use one policy per process",
+            match self.post_quantum {
+                PostQuantum::Prefer => "prefer",
+                PostQuantum::Require => "require",
+            },
+            installed.unwrap_or_default()
+        )))
+    }
+
     /// `true` if nothing is configured.
     pub fn is_default(&self) -> bool {
-        self.ca_certs.is_empty() && self.proxy.is_none()
+        self.ca_certs.is_empty() && self.proxy.is_none() && self.post_quantum == PostQuantum::Prefer
     }
 
     /// The content of every `ca_certs` file.
@@ -158,6 +247,20 @@ mod tests {
 
     fn load(toml: &str) -> Result<NetworkConfig> {
         NetworkConfig::load(&Config::from_toml_str(toml, Profile::Test).unwrap())
+    }
+
+    #[test]
+    fn post_quantum_policies() {
+        assert_eq!(load("").unwrap().post_quantum, PostQuantum::Prefer);
+        let net = load("[network]\npost_quantum = \"require\"").unwrap();
+        assert_eq!(net.post_quantum, PostQuantum::Require);
+        assert_eq!(
+            net.post_quantum.group_names(),
+            ["X25519MLKEM768", "secp256r1MLKEM768"]
+        );
+        assert_eq!(PostQuantum::Prefer.group_names()[0], "X25519MLKEM768");
+        let err = load("[network]\npost_quantum = \"maybe\"").unwrap_err();
+        assert!(err.to_string().contains("post_quantum"), "{err}");
     }
 
     #[test]
