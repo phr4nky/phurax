@@ -47,313 +47,33 @@ fn opt_str(s: &Option<String>) -> TokenStream {
 }
 
 pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> {
-    let usage = "#[grpc] needs the full service name: #[grpc(\"shop.v1.Orders\")]";
-    if attr.is_empty() {
-        return Err(syn::Error::new(Span::call_site(), usage));
-    }
-    let service: LitStr = syn::parse2(attr).map_err(|e| syn::Error::new(e.span(), usage))?;
+    let service = parse_service_name(attr)?;
     let service_name = service.value();
-    if service_name.is_empty() || !service_name.split('.').all(is_ident) {
-        return Err(syn::Error::new(
-            service.span(),
-            "a gRPC service name is `package.Service`, e.g. \"shop.v1.Orders\" (letters, digits and `_`, separated by dots)",
-        ));
-    }
     let mut imp: ItemImpl = syn::parse2(item)?;
-    if imp.trait_.is_some() {
-        return Err(syn::Error::new(
-            imp.span(),
-            "#[grpc] goes on an inherent impl block, not a trait impl",
-        ));
-    }
-    if !imp.generics.params.is_empty() {
-        return Err(syn::Error::new(
-            imp.generics.span(),
-            "#[grpc] does not support generic impl blocks",
-        ));
-    }
-    let class_access = AccessRule::parse(&take_attrs(&mut imp.attrs, &ACCESS))?.map(|(r, _)| r);
-    let class_audited = !take_attrs(&mut imp.attrs, &["audited"]).is_empty();
-    let class_rate_limit = parse_rate_limit(&take_attrs(&mut imp.attrs, &["rate_limit"]))?;
-
-    let p = private();
+    check_impl(&imp)?;
+    let defaults = ServiceDefaults::take(&mut imp.attrs)?;
     let self_ty = imp.self_ty.clone();
     let type_name = last_ident(&self_ty).unwrap_or_else(|| "Service".into());
-    let mut regs = Vec::new();
-    let mut route_infos = Vec::new();
-    let mut rpc_infos = Vec::new();
-    let mut names = BTreeSet::new();
 
+    let mut rpcs = Vec::new();
+    let mut names = BTreeSet::new();
     for item in imp.items.iter_mut() {
         let ImplItem::Fn(method) = item else { continue };
-        let rpc_attrs = take_attrs(&mut method.attrs, &["rpc"]);
-        let access_attrs = take_attrs(&mut method.attrs, &ACCESS);
-        let audited_attrs = take_attrs(&mut method.attrs, &["audited"]);
-        let rate_attrs = take_attrs(&mut method.attrs, &["rate_limit"]);
-        let Some(rpc_attr) = rpc_attrs.first() else {
-            if let Some(a) = access_attrs
-                .first()
-                .or(audited_attrs.first())
-                .or(rate_attrs.first())
-            {
-                return Err(syn::Error::new(
-                    a.span(),
-                    "access, audit and rate-limit attributes need #[rpc] on the same method",
-                ));
-            }
-            continue;
-        };
-        if rpc_attrs.len() > 1 {
-            return Err(syn::Error::new(
-                rpc_attrs[1].span(),
-                "only one #[rpc] per method",
-            ));
+        if let Some(rpc) = RpcMethod::parse(method, &defaults, &mut names)? {
+            rpcs.push(rpc);
         }
-        let ident = method.sig.ident.clone();
-        let span = ident.span();
-        let rpc_name = match &rpc_attr.meta {
-            Meta::Path(_) => pascal(&ident.to_string()),
-            Meta::List(l) => {
-                let name: LitStr = syn::parse2(l.tokens.clone()).map_err(|e| {
-                    syn::Error::new(e.span(), "use #[rpc] or #[rpc(\"MethodName\")]")
-                })?;
-                name.value()
-            }
-            Meta::NameValue(nv) => {
-                return Err(syn::Error::new(
-                    nv.span(),
-                    "use #[rpc] or #[rpc(\"MethodName\")]",
-                ));
-            }
-        };
-        if !is_ident(&rpc_name) {
-            return Err(syn::Error::new(
-                rpc_attr.span(),
-                format!(
-                    "`{rpc_name}` is not a gRPC method name (letters, digits and `_`): use #[rpc(\"MethodName\")]"
-                ),
-            ));
-        }
-        if !names.insert(rpc_name.clone()) {
-            return Err(syn::Error::new(
-                span,
-                format!("the service already has an RPC named `{rpc_name}`"),
-            ));
-        }
-        let access = match AccessRule::parse(&access_attrs)? {
-            Some((r, _)) => r,
-            None => match &class_access {
-                Some(r) => r.clone(),
-                None => {
-                    return Err(syn::Error::new(
-                        span,
-                        format!(
-                            "RPC `{ident}` declares no access rule. Phurax is deny-by-default: add \
-                             #[permit_all], #[authenticated], #[roles_allowed(\"role\")] or #[permissions_allowed(\"resource:action\")] to the method \
-                             (or after #[grpc] on the impl block)"
-                        ),
-                    ));
-                }
-            },
-        };
-        if method.sig.asyncness.is_none() {
-            return Err(syn::Error::new(
-                method.sig.fn_token.span,
-                "RPC methods must be `async`",
-            ));
-        }
-        let shape = "an RPC method is `async fn name(&self, request: Message) -> Result<Message>` \
-                     (further parameters such as `Principal` or `Tenant` may follow the request; \
-                     `Streaming<Message>` and `Result<ResponseStream<Message>>` make it a streaming method)";
-        let mut inputs = method.sig.inputs.iter();
-        match inputs.next() {
-            Some(FnArg::Receiver(rcv))
-                if matches!(rcv.kind, syn::ReceiverKind::Reference(_, _, None))
-                    && rcv.mutability.is_none() => {}
-            Some(other) => return Err(syn::Error::new(other.span(), "RPC methods take `&self`")),
-            None => return Err(syn::Error::new(span, shape)),
-        }
-        let mut typed = Vec::new();
-        for arg in inputs {
-            if let FnArg::Typed(pt) = arg {
-                typed.push((*pt.ty).clone());
-            }
-        }
-        let Some(request_ty) = typed.first().cloned() else {
-            return Err(syn::Error::new(span, shape));
-        };
-        let response_ty = match &method.sig.output {
-            ReturnType::Type(_, ty) if last_ident(ty).as_deref() == Some("Result") => {
-                first_generic(ty).cloned()
-            }
-            _ => None,
-        };
-        let Some(response_ty) = response_ty else {
-            return Err(syn::Error::new(method.sig.output.span(), shape));
-        };
-        // `Streaming<Message>` and `ResponseStream<Message>` make the call a
-        // streaming one.
-        let unwrap = |ty: &Type, wrapper: &str| {
-            (last_ident(ty).as_deref() == Some(wrapper))
-                .then(|| first_generic(ty).cloned())
-                .flatten()
-        };
-        let request_stream = unwrap(&request_ty, "Streaming");
-        let response_stream = unwrap(&response_ty, "ResponseStream");
-        let (client_streaming, server_streaming) =
-            (request_stream.is_some(), response_stream.is_some());
-        let request_msg = request_stream.unwrap_or_else(|| request_ty.clone());
-        let response_msg = response_stream.unwrap_or_else(|| response_ty.clone());
-        let validate = if client_streaming {
-            // Each message of the stream, before the method sees it.
-            quote! {
-                let __message = __message.__validated(|__m: &#request_msg| {
-                    #[allow(unused_imports)]
-                    use ::phurax::core::validate::{ViaNothing as _, ViaValidate as _};
-                    (&&::phurax::core::validate::Probe(__m)).__phurax_validate()
-                });
-            }
-        } else {
-            quote! {
-                {
-                    #[allow(unused_imports)]
-                    use ::phurax::core::validate::{ViaNothing as _, ViaValidate as _};
-                    (&&::phurax::core::validate::Probe(&__message)).__phurax_validate()
-                }
-                .map_err(::phurax::grpc::Status::from)?;
-            }
-        };
-        let extras: Vec<(syn::Ident, Type)> = typed
-            .iter()
-            .enumerate()
-            .skip(1)
-            .map(|(i, ty)| (format_ident!("__arg{}", i), ty.clone()))
-            .collect();
-        let extra_lets = extras.iter().map(
-            |(id, ty)| quote!(let #id = ::phurax::grpc::__extract::<#ty>(&mut __parts).await?;),
-        );
-        let extra_args = extras.iter().map(|(id, _)| id);
-
-        let path = format!("/{service_name}/{rpc_name}");
-        let action = format!("{type_name}::{ident}");
-        let access_tokens = access.tokens();
-        let audited = class_audited || !audited_attrs.is_empty();
-        let rate_limit = parse_rate_limit(&rate_attrs)?.or(class_rate_limit);
-        let security_gate = if matches!(access, AccessRule::Public) {
-            quote!()
-        } else {
-            quote_spanned!(span=> ::phurax::__security_required!();)
-        };
-        // Outside the access guard, so refused calls count too.
-        let rate_layer = match rate_limit {
-            Some((max, period)) => quote! {
-                .route_layer(#p::axum::middleware::from_fn(
-                    |__req: #p::axum::extract::Request, __next: #p::axum::middleware::Next| {
-                        ::phurax::rate_limit::__endpoint(
-                            #action,
-                            ::phurax::web::EndpointLimit { max: #max, period_secs: #period },
-                            __req,
-                            __next,
-                        )
-                    }
-                ))
-            },
-            None => quote!(),
-        };
-        let rate_info = match rate_limit {
-            Some((max, period)) => quote! {
-                ::core::option::Option::Some(::phurax::web::EndpointLimit { max: #max, period_secs: #period })
-            },
-            None => quote!(::core::option::Option::None),
-        };
-        let doc = doc_text(&method.attrs);
-        let summary = opt_str(
-            &doc.as_ref()
-                .and_then(|d| d.lines().next().map(str::to_string)),
-        );
-        let doc_tokens = opt_str(&doc);
-
-        regs.push(quote_spanned! {span=>
-            {
-                let __this = ::std::sync::Arc::clone(&this);
-                static __RPC: ::phurax::grpc::Rpc = ::phurax::grpc::Rpc {
-                    service: #service_name,
-                    method: #rpc_name,
-                    path: #path,
-                    handler: #action,
-                    access: #access_tokens,
-                };
-                router = router.route(#path, #p::axum::routing::post(
-                    move |__req: #p::axum::extract::Request| {
-                        let __this = ::std::sync::Arc::clone(&__this);
-                        async move {
-                            #security_gate
-                            ::phurax::grpc::__call(
-                                &__RPC,
-                                __req,
-                                #[allow(unused_mut, unused_variables)]
-                                move |mut __parts: #p::axum::http::request::Parts, __message: #request_ty| async move {
-                                    #validate
-                                    #(#extra_lets)*
-                                    #[allow(clippy::useless_conversion)]
-                                    let __reply: #response_ty = __this
-                                        .#ident(__message #(, #extra_args)*)
-                                        .await
-                                        .map_err(|__err| {
-                                            ::phurax::grpc::Status::from(::phurax::Error::from(__err))
-                                        })?;
-                                    ::std::result::Result::<#response_ty, ::phurax::grpc::Status>::Ok(__reply)
-                                },
-                            )
-                            .await
-                        }
-                    }
-                ).route_layer(#p::axum::middleware::from_fn(
-                    |__req: #p::axum::extract::Request, __next: #p::axum::middleware::Next| {
-                        ::phurax::grpc::__guard(&__RPC, #audited, __req, __next)
-                    }
-                ))#rate_layer.route_layer(#p::axum::middleware::from_fn(::phurax::grpc::__gate)));
-            }
-        });
-        route_infos.push(quote! {
-            ::phurax::web::RouteInfo {
-                method: "GRPC",
-                path: #path,
-                handler: #action,
-                tag: #type_name,
-                access: #access_tokens,
-                audited: #audited,
-                summary: #summary,
-                description: ::core::option::Option::None,
-                path_params: ::std::vec::Vec::new(),
-                query: ::core::option::Option::None,
-                body: ::core::option::Option::None,
-                response: ::core::option::Option::None,
-                status: 200,
-                rate_limit: #rate_info,
-                middleware: ::std::vec::Vec::new(),
-            }
-        });
-        rpc_infos.push(quote! {
-            ::phurax::grpc::RpcInfo {
-                name: #rpc_name,
-                handler: #action,
-                doc: #doc_tokens,
-                access: #access_tokens,
-                request: <#request_msg as ::phurax::grpc::ProtoMessage>::proto_schema,
-                response: <#response_msg as ::phurax::grpc::ProtoMessage>::proto_schema,
-                client_streaming: #client_streaming,
-                server_streaming: #server_streaming,
-            }
-        });
     }
-    if regs.is_empty() {
+    if rpcs.is_empty() {
         return Err(syn::Error::new(
             service.span(),
             "this #[grpc] service has no methods: mark them with #[rpc]",
         ));
     }
 
+    let p = private();
+    let regs = rpcs.iter().map(|r| r.registration(&service_name, &type_name));
+    let route_infos = rpcs.iter().map(|r| r.route_info(&service_name, &type_name));
+    let rpc_infos = rpcs.iter().map(|r| r.rpc_info(&type_name));
     Ok(quote! {
         #imp
 
@@ -398,6 +118,400 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
 
         }
     })
+}
+
+/// `#[grpc("shop.v1.Orders")]`: the full service name.
+fn parse_service_name(attr: TokenStream) -> syn::Result<LitStr> {
+    let usage = "#[grpc] needs the full service name: #[grpc(\"shop.v1.Orders\")]";
+    if attr.is_empty() {
+        return Err(syn::Error::new(Span::call_site(), usage));
+    }
+    let service: LitStr = syn::parse2(attr).map_err(|e| syn::Error::new(e.span(), usage))?;
+    let name = service.value();
+    if name.is_empty() || !name.split('.').all(is_ident) {
+        return Err(syn::Error::new(
+            service.span(),
+            "a gRPC service name is `package.Service`, e.g. \"shop.v1.Orders\" (letters, digits and `_`, separated by dots)",
+        ));
+    }
+    Ok(service)
+}
+
+fn check_impl(imp: &ItemImpl) -> syn::Result<()> {
+    if imp.trait_.is_some() {
+        return Err(syn::Error::new(
+            imp.span(),
+            "#[grpc] goes on an inherent impl block, not a trait impl",
+        ));
+    }
+    if !imp.generics.params.is_empty() {
+        return Err(syn::Error::new(
+            imp.generics.span(),
+            "#[grpc] does not support generic impl blocks",
+        ));
+    }
+    Ok(())
+}
+
+/// Attributes on the impl block that apply to every RPC without its own.
+struct ServiceDefaults {
+    access: Option<AccessRule>,
+    audited: bool,
+    rate_limit: Option<(u64, u64)>,
+}
+
+impl ServiceDefaults {
+    fn take(attrs: &mut Vec<syn::Attribute>) -> syn::Result<Self> {
+        Ok(Self {
+            access: AccessRule::parse(&take_attrs(attrs, &ACCESS))?.map(|(r, _)| r),
+            audited: !take_attrs(attrs, &["audited"]).is_empty(),
+            rate_limit: parse_rate_limit(&take_attrs(attrs, &["rate_limit"]))?,
+        })
+    }
+}
+
+/// The parameters and return type of an RPC method.
+struct Signature {
+    /// The request parameter as written: `Message` or `Streaming<Message>`.
+    request_ty: Type,
+    /// The `T` of `Result<T>`: `Message` or `ResponseStream<Message>`.
+    response_ty: Type,
+    /// Further parameters (`Principal`, `Tenant`, …), extracted from the request.
+    extras: Vec<Type>,
+}
+
+impl Signature {
+    const SHAPE: &str = "an RPC method is `async fn name(&self, request: Message) -> Result<Message>` \
+                         (further parameters such as `Principal` or `Tenant` may follow the request; \
+                         `Streaming<Message>` and `Result<ResponseStream<Message>>` make it a streaming method)";
+
+    fn parse(method: &syn::ImplItemFn, span: Span) -> syn::Result<Self> {
+        if method.sig.asyncness.is_none() {
+            return Err(syn::Error::new(
+                method.sig.fn_token.span,
+                "RPC methods must be `async`",
+            ));
+        }
+        let mut inputs = method.sig.inputs.iter();
+        match inputs.next() {
+            Some(FnArg::Receiver(rcv))
+                if matches!(rcv.kind, syn::ReceiverKind::Reference(_, _, None))
+                    && rcv.mutability.is_none() => {}
+            Some(other) => return Err(syn::Error::new(other.span(), "RPC methods take `&self`")),
+            None => return Err(syn::Error::new(span, Self::SHAPE)),
+        }
+        let mut typed = inputs.filter_map(|arg| match arg {
+            FnArg::Typed(pt) => Some((*pt.ty).clone()),
+            FnArg::Receiver(_) => None,
+        });
+        let request_ty = typed
+            .next()
+            .ok_or_else(|| syn::Error::new(span, Self::SHAPE))?;
+        let extras = typed.collect();
+        let response_ty = match &method.sig.output {
+            ReturnType::Type(_, ty) if last_ident(ty).as_deref() == Some("Result") => {
+                first_generic(ty).cloned()
+            }
+            _ => None,
+        }
+        .ok_or_else(|| syn::Error::new(method.sig.output.span(), Self::SHAPE))?;
+        Ok(Self {
+            request_ty,
+            response_ty,
+            extras,
+        })
+    }
+}
+
+/// `T` of `Wrapper<T>`, if `ty` is that wrapper.
+fn unwrap_generic(ty: &Type, wrapper: &str) -> Option<Type> {
+    (last_ident(ty).as_deref() == Some(wrapper))
+        .then(|| first_generic(ty).cloned())
+        .flatten()
+}
+
+/// One `#[rpc]` method, checked.
+struct RpcMethod {
+    ident: syn::Ident,
+    span: Span,
+    /// `GetOrder`.
+    name: String,
+    access: AccessRule,
+    audited: bool,
+    rate_limit: Option<(u64, u64)>,
+    signature: Signature,
+    /// The message types, without `Streaming` / `ResponseStream`.
+    request_msg: Type,
+    response_msg: Type,
+    client_streaming: bool,
+    server_streaming: bool,
+    doc: Option<String>,
+}
+
+impl RpcMethod {
+    /// `None` for a method without `#[rpc]`.
+    fn parse(
+        method: &mut syn::ImplItemFn,
+        defaults: &ServiceDefaults,
+        names: &mut BTreeSet<String>,
+    ) -> syn::Result<Option<Self>> {
+        let rpc_attrs = take_attrs(&mut method.attrs, &["rpc"]);
+        let access_attrs = take_attrs(&mut method.attrs, &ACCESS);
+        let audited_attrs = take_attrs(&mut method.attrs, &["audited"]);
+        let rate_attrs = take_attrs(&mut method.attrs, &["rate_limit"]);
+        let Some(rpc_attr) = rpc_attrs.first() else {
+            if let Some(a) = access_attrs
+                .first()
+                .or(audited_attrs.first())
+                .or(rate_attrs.first())
+            {
+                return Err(syn::Error::new(
+                    a.span(),
+                    "access, audit and rate-limit attributes need #[rpc] on the same method",
+                ));
+            }
+            return Ok(None);
+        };
+        if rpc_attrs.len() > 1 {
+            return Err(syn::Error::new(
+                rpc_attrs[1].span(),
+                "only one #[rpc] per method",
+            ));
+        }
+        let ident = method.sig.ident.clone();
+        let span = ident.span();
+        let name = rpc_name(rpc_attr, &ident)?;
+        if !names.insert(name.clone()) {
+            return Err(syn::Error::new(
+                span,
+                format!("the service already has an RPC named `{name}`"),
+            ));
+        }
+        let access = match AccessRule::parse(&access_attrs)? {
+            Some((rule, _)) => rule,
+            None => defaults.access.clone().ok_or_else(|| {
+                syn::Error::new(
+                    span,
+                    format!(
+                        "RPC `{ident}` declares no access rule. Phurax is deny-by-default: add \
+                         #[permit_all], #[authenticated], #[roles_allowed(\"role\")] or #[permissions_allowed(\"resource:action\")] to the method \
+                         (or after #[grpc] on the impl block)"
+                    ),
+                )
+            })?,
+        };
+        let signature = Signature::parse(method, span)?;
+        let request_stream = unwrap_generic(&signature.request_ty, "Streaming");
+        let response_stream = unwrap_generic(&signature.response_ty, "ResponseStream");
+        Ok(Some(Self {
+            client_streaming: request_stream.is_some(),
+            server_streaming: response_stream.is_some(),
+            request_msg: request_stream.unwrap_or_else(|| signature.request_ty.clone()),
+            response_msg: response_stream.unwrap_or_else(|| signature.response_ty.clone()),
+            audited: defaults.audited || !audited_attrs.is_empty(),
+            rate_limit: parse_rate_limit(&rate_attrs)?.or(defaults.rate_limit),
+            doc: doc_text(&method.attrs),
+            ident,
+            span,
+            name,
+            access,
+            signature,
+        }))
+    }
+
+    fn path(&self, service: &str) -> String {
+        format!("/{service}/{}", self.name)
+    }
+
+    /// `Orders::get_order`: the handler in logs, metrics and the Dev UI.
+    fn action(&self, type_name: &str) -> String {
+        format!("{type_name}::{}", self.ident)
+    }
+
+    /// The route, behind the gRPC gate, the rate limit and the access guard.
+    fn registration(&self, service: &str, type_name: &str) -> TokenStream {
+        let p = private();
+        let span = self.span;
+        let (ident, rpc_name) = (&self.ident, &self.name);
+        let (path, action) = (self.path(service), self.action(type_name));
+        let access = self.access.tokens();
+        let audited = self.audited;
+        let request_ty = &self.signature.request_ty;
+        let response_ty = &self.signature.response_ty;
+        let validate = self.validation();
+        let extra_ids: Vec<_> = (1..=self.signature.extras.len())
+            .map(|i| format_ident!("__arg{}", i))
+            .collect();
+        let extra_tys = &self.signature.extras;
+        let security_gate = if matches!(self.access, AccessRule::Public) {
+            quote!()
+        } else {
+            quote_spanned!(span=> ::phurax::__security_required!();)
+        };
+        // Outside the access guard, so refused calls count too.
+        let rate_layer = match self.rate_limit {
+            Some((max, period)) => quote! {
+                .route_layer(#p::axum::middleware::from_fn(
+                    |__req: #p::axum::extract::Request, __next: #p::axum::middleware::Next| {
+                        ::phurax::rate_limit::__endpoint(
+                            #action,
+                            ::phurax::web::EndpointLimit { max: #max, period_secs: #period },
+                            __req,
+                            __next,
+                        )
+                    }
+                ))
+            },
+            None => quote!(),
+        };
+        quote_spanned! {span=>
+            {
+                let __this = ::std::sync::Arc::clone(&this);
+                static __RPC: ::phurax::grpc::Rpc = ::phurax::grpc::Rpc {
+                    service: #service,
+                    method: #rpc_name,
+                    path: #path,
+                    handler: #action,
+                    access: #access,
+                };
+                router = router.route(#path, #p::axum::routing::post(
+                    move |__req: #p::axum::extract::Request| {
+                        let __this = ::std::sync::Arc::clone(&__this);
+                        async move {
+                            #security_gate
+                            ::phurax::grpc::__call(
+                                &__RPC,
+                                __req,
+                                #[allow(unused_mut, unused_variables)]
+                                move |mut __parts: #p::axum::http::request::Parts, __message: #request_ty| async move {
+                                    #validate
+                                    #(let #extra_ids = ::phurax::grpc::__extract::<#extra_tys>(&mut __parts).await?;)*
+                                    #[allow(clippy::useless_conversion)]
+                                    let __reply: #response_ty = __this
+                                        .#ident(__message #(, #extra_ids)*)
+                                        .await
+                                        .map_err(|__err| {
+                                            ::phurax::grpc::Status::from(::phurax::Error::from(__err))
+                                        })?;
+                                    ::std::result::Result::<#response_ty, ::phurax::grpc::Status>::Ok(__reply)
+                                },
+                            )
+                            .await
+                        }
+                    }
+                ).route_layer(#p::axum::middleware::from_fn(
+                    |__req: #p::axum::extract::Request, __next: #p::axum::middleware::Next| {
+                        ::phurax::grpc::__guard(&__RPC, #audited, __req, __next)
+                    }
+                ))#rate_layer.route_layer(#p::axum::middleware::from_fn(::phurax::grpc::__gate)));
+            }
+        }
+    }
+
+    /// `#[derive(Validate)]` rules: of the request, or of each message of a
+    /// client stream before the method sees it.
+    fn validation(&self) -> TokenStream {
+        let request_msg = &self.request_msg;
+        if self.client_streaming {
+            quote! {
+                let __message = __message.__validated(|__m: &#request_msg| {
+                    #[allow(unused_imports)]
+                    use ::phurax::core::validate::{ViaNothing as _, ViaValidate as _};
+                    (&&::phurax::core::validate::Probe(__m)).__phurax_validate()
+                });
+            }
+        } else {
+            quote! {
+                {
+                    #[allow(unused_imports)]
+                    use ::phurax::core::validate::{ViaNothing as _, ViaValidate as _};
+                    (&&::phurax::core::validate::Probe(&__message)).__phurax_validate()
+                }
+                .map_err(::phurax::grpc::Status::from)?;
+            }
+        }
+    }
+
+    /// The route as the Dev UI and `cargo phurax routes` list it.
+    fn route_info(&self, service: &str, type_name: &str) -> TokenStream {
+        let (path, action) = (self.path(service), self.action(type_name));
+        let access = self.access.tokens();
+        let audited = self.audited;
+        let summary = opt_str(
+            &self
+                .doc
+                .as_ref()
+                .and_then(|d| d.lines().next().map(str::to_string)),
+        );
+        let rate_limit = match self.rate_limit {
+            Some((max, period)) => quote! {
+                ::core::option::Option::Some(::phurax::web::EndpointLimit { max: #max, period_secs: #period })
+            },
+            None => quote!(::core::option::Option::None),
+        };
+        quote! {
+            ::phurax::web::RouteInfo {
+                method: "GRPC",
+                path: #path,
+                handler: #action,
+                tag: #type_name,
+                access: #access,
+                audited: #audited,
+                summary: #summary,
+                description: ::core::option::Option::None,
+                path_params: ::std::vec::Vec::new(),
+                query: ::core::option::Option::None,
+                body: ::core::option::Option::None,
+                response: ::core::option::Option::None,
+                status: 200,
+                rate_limit: #rate_limit,
+                middleware: ::std::vec::Vec::new(),
+            }
+        }
+    }
+
+    /// The method as `.proto` files and server reflection describe it.
+    fn rpc_info(&self, type_name: &str) -> TokenStream {
+        let rpc_name = &self.name;
+        let action = self.action(type_name);
+        let doc = opt_str(&self.doc);
+        let access = self.access.tokens();
+        let (request_msg, response_msg) = (&self.request_msg, &self.response_msg);
+        let (client_streaming, server_streaming) = (self.client_streaming, self.server_streaming);
+        quote! {
+            ::phurax::grpc::RpcInfo {
+                name: #rpc_name,
+                handler: #action,
+                doc: #doc,
+                access: #access,
+                request: <#request_msg as ::phurax::grpc::ProtoMessage>::proto_schema,
+                response: <#response_msg as ::phurax::grpc::ProtoMessage>::proto_schema,
+                client_streaming: #client_streaming,
+                server_streaming: #server_streaming,
+            }
+        }
+    }
+}
+
+/// `#[rpc]` (the method name in PascalCase) or `#[rpc("Name")]`.
+fn rpc_name(attr: &syn::Attribute, ident: &syn::Ident) -> syn::Result<String> {
+    let usage = "use #[rpc] or #[rpc(\"MethodName\")]";
+    let name = match &attr.meta {
+        Meta::Path(_) => pascal(&ident.to_string()),
+        Meta::List(l) => syn::parse2::<LitStr>(l.tokens.clone())
+            .map_err(|e| syn::Error::new(e.span(), usage))?
+            .value(),
+        Meta::NameValue(nv) => return Err(syn::Error::new(nv.span(), usage)),
+    };
+    if !is_ident(&name) {
+        return Err(syn::Error::new(
+            attr.span(),
+            format!(
+                "`{name}` is not a gRPC method name (letters, digits and `_`): use #[rpc(\"MethodName\")]"
+            ),
+        ));
+    }
+    Ok(name)
 }
 
 /// The protobuf scalar of a Rust type.
