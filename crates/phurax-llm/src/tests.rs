@@ -24,7 +24,8 @@ async fn answer(
     uri: axum::http::Uri,
     headers: HeaderMap,
     Json(body): Json<Value>,
-) -> (StatusCode, Json<Value>) {
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
     fake.seen
         .lock()
         .unwrap()
@@ -35,7 +36,30 @@ async fn answer(
         .unwrap()
         .pop_front()
         .expect("an answer is queued");
-    (StatusCode::from_u16(status).unwrap(), Json(body))
+    let status = StatusCode::from_u16(status).unwrap();
+    match body {
+        // Server-sent events, as written.
+        Value::String(sse) => {
+            (status, [("content-type", "text/event-stream")], sse).into_response()
+        }
+        body => (status, Json(body)).into_response(),
+    }
+}
+
+/// An Anthropic stream of `pieces`, ending with `stop`.
+fn anthropic_stream(pieces: &[&str], stop: &str) -> Value {
+    let mut sse = String::from(
+        "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"model\":\"claude-opus-5-5\",\"usage\":{\"input_tokens\":12,\"output_tokens\":1}}}\n\n\
+         event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+    );
+    for p in pieces {
+        let event = json!({"type": "content_block_delta", "index": 0,
+            "delta": {"type": "text_delta", "text": p}});
+        sse.push_str(&format!("event: content_block_delta\ndata: {event}\n\n"));
+    }
+    let end = json!({"type": "message_delta", "delta": {"stop_reason": stop}, "usage": {"output_tokens": 9}});
+    sse.push_str(&format!("event: message_delta\ndata: {end}\n\nevent: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n"));
+    Value::String(sse)
 }
 
 async fn fake() -> (Arc<Fake>, String) {
@@ -999,6 +1023,53 @@ mod agents {
         assert_eq!(reply.steps.len(), 1);
         assert!(reply.text.starts_with("mock: "), "{}", reply.text);
         assert!(reply.text.contains("shipped"), "{}", reply.text);
+    }
+
+    #[tokio::test]
+    async fn streamed_runs_send_pieces_and_stop_when_nobody_reads() {
+        let (fake, base) = fake().await;
+        let c = container(config(&base, "")).await;
+        let agent = Agent::build(&c, ORDERS).await.unwrap();
+        let acme = support("acme");
+
+        fake.queue(
+            200,
+            anthropic_stream(&["Order 7 ", "has shipped."], "end_turn"),
+        );
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let reply = agent
+            .chat_streamed(Chat::new().user("Order 7?").on_behalf_of(&acme), tx)
+            .await
+            .unwrap();
+        assert_eq!(reply.text, "Order 7 has shipped.");
+        let mut events = Vec::new();
+        while let Ok(e) = rx.try_recv() {
+            events.push(e);
+        }
+        assert_eq!(
+            events,
+            [
+                AgentEvent::TextDelta("Order 7 ".into()),
+                AgentEvent::TextDelta("has shipped.".into()),
+                AgentEvent::Text("Order 7 has shipped.".into()),
+            ]
+        );
+        let llm = c.get::<Llm>().await.unwrap();
+        let before = llm.used_today(Some("acme")).await.unwrap();
+
+        // Nobody reads: the run stops, and what the model used is counted.
+        fake.queue(
+            200,
+            anthropic_stream(&["Order 7 ", "has shipped."], "end_turn"),
+        );
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        drop(rx);
+        let err = agent
+            .chat_streamed(Chat::new().user("Order 7?").on_behalf_of(&acme), tx)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("cancelled"), "{err}");
+        assert_eq!(llm.used_today(Some("acme")).await.unwrap(), before + 21);
     }
 
     #[tokio::test]
@@ -2029,5 +2100,181 @@ card = "/{card}/.well-known/agent-card.json"
         let err = routes("[a2a.agents.SupportAgent]\nexamples = []", Profile::Test);
         assert!(err.contains("description is missing"), "{err}");
         assert_eq!(routes("", Profile::Prod), "");
+    }
+}
+
+/// Answers streamed as the model writes them.
+mod streaming {
+    use super::*;
+
+    async fn read_all(stream: &mut ChatStream) -> (Vec<String>, Option<Error>) {
+        let mut out = Vec::new();
+        while let Some(piece) = stream.next().await {
+            match piece {
+                Ok(p) => out.push(p),
+                Err(e) => return (out, Some(e)),
+            }
+        }
+        (out, None)
+    }
+
+    #[tokio::test]
+    async fn text_streams_with_personal_data_put_back() {
+        let (fake, base) = fake().await;
+        let llm = Llm::from_config(&config(&base, "")).unwrap();
+        // The placeholder arrives cut in two.
+        fake.queue(
+            200,
+            anthropic_stream(&["I wrote to [EMA", "IL_1]", " today."], "end_turn"),
+        );
+        let acme = Tenant::new_unchecked("acme");
+        let mut stream = llm
+            .chat_stream(Chat::new().user("Mail ada@example.com").tenant(&acme))
+            .await
+            .unwrap();
+        let (pieces, error) = read_all(&mut stream).await;
+        assert!(error.is_none());
+        assert_eq!(pieces.concat(), "I wrote to ada@example.com today.");
+        assert!(pieces.iter().all(|p| !p.contains("[EMA")), "{pieces:?}");
+        let reply = stream.reply().unwrap();
+        assert_eq!(reply.text, "I wrote to ada@example.com today.");
+        assert_eq!(
+            (reply.usage.input_tokens, reply.usage.output_tokens),
+            (12, 9)
+        );
+        assert_eq!(reply.stop, Stop::End);
+        assert_eq!(llm.used_today(Some("acme")).await.unwrap(), 21);
+        let seen = fake.seen();
+        assert_eq!(seen[0].2["stream"], true);
+        // What left the application had the placeholder, not the address.
+        assert!(!seen[0].2.to_string().contains("ada@example.com"));
+    }
+
+    #[tokio::test]
+    async fn fallback_only_before_the_first_piece() {
+        let (fake, base) = fake().await;
+        let llm = Llm::from_config(&config(&base, "")).unwrap();
+        // Overloaded before any text: the next model streams.
+        fake.queue(
+            529,
+            json!({"type": "error", "error": {"type": "overloaded_error"}}),
+        );
+        let chunk = |delta: Value, finish: Value| {
+            format!(
+                "data: {}\n\n",
+                json!({"model": "llama3.3", "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]})
+            )
+        };
+        let sse = [
+            chunk(json!({"role": "assistant", "content": "Hel"}), Value::Null),
+            chunk(json!({"content": "lo"}), json!("stop")),
+            format!(
+                "data: {}\n\ndata: [DONE]\n\n",
+                json!({"model": "llama3.3", "choices": [], "usage": {"prompt_tokens": 5, "completion_tokens": 2}})
+            ),
+        ]
+        .concat();
+        fake.queue(200, Value::String(sse));
+        let mut stream = llm.chat_stream(Chat::new().user("Hi")).await.unwrap();
+        let (pieces, error) = read_all(&mut stream).await;
+        assert!(error.is_none());
+        assert_eq!(pieces.concat(), "Hello");
+        let reply = stream.reply().unwrap();
+        assert_eq!(reply.model, "local");
+        assert_eq!(reply.usage.output_tokens, 2);
+        let seen = fake.seen();
+        assert_eq!(seen[1].2["stream_options"]["include_usage"], true);
+
+        // Overloaded after text went out: an error, no second model (the
+        // reader would get two answers glued together).
+        let mut sse = match anthropic_stream(&["Half an"], "end_turn") {
+            Value::String(s) => s,
+            _ => unreachable!(),
+        };
+        sse.truncate(sse.find("event: message_delta").unwrap());
+        sse.push_str("event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\"}}\n\n");
+        fake.queue(200, Value::String(sse));
+        let mut stream = llm.chat_stream(Chat::new().user("Hi")).await.unwrap();
+        let (pieces, error) = read_all(&mut stream).await;
+        assert_eq!(pieces.concat(), "Half an");
+        assert_eq!(error.unwrap().status(), 503);
+        assert_eq!(fake.seen().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn refusals_come_before_the_stream() {
+        let (fake, base) = fake().await;
+        let llm = Llm::from_config(&config(&base, "[llm.budget]\ntokens_per_day = 20")).unwrap();
+        let acme = Tenant::new_unchecked("acme");
+        fake.queue(200, anthropic_text("a", 10, 10));
+        llm.chat(Chat::new().user("Hi").tenant(&acme))
+            .await
+            .unwrap();
+        let err = llm
+            .chat_stream(Chat::new().user("Hi").tenant(&acme))
+            .await
+            .unwrap_err();
+        assert_eq!(err.status(), 429);
+        llm.set_enabled(false);
+        let err = llm.chat_stream(Chat::new().user("Hi")).await.unwrap_err();
+        assert_eq!(err.status(), 503);
+        assert_eq!(fake.seen().len(), 1);
+    }
+
+    fn mock() -> Llm {
+        let config = Config::from_toml_str(
+            "[llm.models.mock]\nprovider = \"mock\"\nmodel = \"m\"\nreply = \"one two three four five six seven eight nine ten\"",
+            Profile::Test,
+        )
+        .unwrap();
+        Llm::from_config(&config).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_reader_that_leaves_still_pays() {
+        let llm = mock();
+        let acme = Tenant::new_unchecked("acme");
+        let mut stream = llm
+            .chat_stream(Chat::new().user("Hi").tenant(&acme))
+            .await
+            .unwrap();
+        assert_eq!(stream.next().await.unwrap().unwrap(), "one ");
+        drop(stream);
+        // The run notices, stops, and counts what was used.
+        let mut used = 0;
+        for _ in 0..100 {
+            used = llm.used_today(Some("acme")).await.unwrap();
+            if used > 0 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(used > 0, "tokens of a cancelled stream are counted");
+    }
+
+    #[tokio::test]
+    async fn as_server_sent_events() {
+        let llm = mock();
+        let res = llm
+            .chat_stream(Chat::new().user("Hi"))
+            .await
+            .unwrap()
+            .into_sse();
+        assert_eq!(res.headers()["content-type"], "text/event-stream");
+        let body = axum::body::to_bytes(res.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let body = String::from_utf8(body.to_vec()).unwrap();
+        let text: String = body
+            .lines()
+            .filter_map(|l| l.strip_prefix("data: "))
+            .filter_map(|d| serde_json::from_str::<Value>(d).ok())
+            .filter_map(|v| v["text"].as_str().map(str::to_string))
+            .collect();
+        assert_eq!(text, "one two three four five six seven eight nine ten");
+        assert!(
+            body.contains("event: done\ndata: {\"model\":\"mock\",\"stop\":\"end\""),
+            "{body}"
+        );
     }
 }

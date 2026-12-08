@@ -6,6 +6,14 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- Streamed LLM answers: `Llm::chat_stream` returns a `ChatStream` (pieces of text, then the
+  whole `Reply`; `into_sse()` for endpoints) under every gateway rule. Refusals come before the
+  stream; personal data is put back even when a placeholder is cut in two; fallback only before
+  the first piece; a reader that leaves stops the model and still pays for the tokens used.
+  Anthropic and OpenAI-compatible providers stream natively. Agents stream too
+  (`AgentEvent::TextDelta`), and AG-UI sends the pieces as they arrive.
+- REST client: `Request::send_streamed` hands each chunk of a `2xx` body to a callback, which can
+  stop reading.
 - MCP elicitation and sampling: a tool that takes `ask: Ask` asks the user for a flat form
   (`ask.user::<T>(…)` → `Elicited::{Accepted, Declined, Cancelled}`) or the client's model
   (`ask.model(prompt, max_tokens)` → `Sampled`) over the call's SSE stream. Only the calling user
@@ -181,6 +189,8 @@ All notable changes to this project are documented here. The format follows
 - CI: third-party GitHub Actions are pinned to commit SHAs (Dependabot keeps them current).
 
 ### Fixed
+- AG-UI: a client that disconnects no longer aborts the run before its tokens are counted; the
+  run stops at the next piece and pays for what it used.
 - Tests that start several applications with the `oidc` extension at once failed with
   `File exists (os error 17)`: each start deleted and re-created the realm file of the Keycloak
   Dev Service. The file is now replaced in one step.

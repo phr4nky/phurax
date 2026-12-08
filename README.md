@@ -370,6 +370,46 @@ What every call gets:
 - `provider = "mock"` answers without a network (`mock: <last user message>`, or a fixed `reply`)
   for development and tests; it refuses to start in `prod`.
 
+##### Streamed answers
+
+`chat_stream` gives the text as the model writes it, under every rule above:
+
+```rust
+// An endpoint: Server-Sent Events, `data: {"text": "…"}` per piece, then
+// `event: done` with model, stop and usage (or `event: error`).
+#[post("/ask")]
+#[authenticated]
+async fn ask(&self, principal: Principal, Json(q): Json<Question>) -> Result<Response> {
+    let chat = Chat::new().user(q.text).on_behalf_of(&principal).purpose("support-answer");
+    Ok(self.llm.chat_stream(chat).await?.into_sse())
+}
+
+// Or piece by piece, e.g. into a gRPC server stream:
+async fn answer(&self, request: Question) -> Result<ResponseStream<Piece>> {
+    let mut stream = self.llm.chat_stream(Chat::new().user(request.text)).await?;
+    Ok(ResponseStream::new(move |out| async move {
+        while let Some(text) = stream.next().await {
+            out.send(Piece { text: text? }).await?;
+        }
+        Ok(())
+    }))
+}
+```
+
+- **Refusals come first.** Kill switches, the declared use, its callers and budgets are checked
+  before anything streams, so `chat_stream` returns the error (`403`, `429`, `503`) and the
+  endpoint can still answer with a status.
+- **Personal data is put back in the pieces.** Text that may be the start of a placeholder
+  (`[EMA…`) waits until the placeholder is complete.
+- **Fallback until the first piece.** After text went out, an unavailable model ends the stream
+  with an error: the reader never gets two answers glued together.
+- **A reader that leaves still pays.** When the stream is dropped (the client disconnected), the
+  model is stopped at the next piece. The tokens used so far are counted against the budgets:
+  the provider's numbers, or an estimate when it didn't send them. The audit event says
+  `streamed = true, outcome = "cancelled"`.
+- Anthropic and OpenAI-compatible providers stream natively. The mock streams in pieces of four
+  characters.
+
 Other settings per model: `max_tokens` (cap per request), `timeout_secs` (default 120),
 `effort` (Anthropic: `low` … `max`). `[llm] max_tokens` is the default per request (4096).
 
@@ -565,9 +605,11 @@ tool_calls = true         # also stream tool calls and their results (default)
   disconnects.
 - Tool results are streamed as the model saw them: after the output guard, with error ids for
   server errors. `tool_calls = false` streams text only.
-- Text arrives per model turn, not token by token.
+- Text arrives as the model writes it: one `TEXT_MESSAGE_CONTENT` per piece.
 
-In your own code, `agent.chat_streamed(chat, sender)` sends the same steps as `AgentEvent`s.
+In your own code, `agent.chat_streamed(chat, sender)` sends the same steps as `AgentEvent`s
+(`TextDelta` pieces, the turn's `Text`, `ToolCall`, `ToolResult`). When the receiver is dropped,
+the run stops and the tokens used are still counted.
 
 #### Embeddings
 
@@ -2050,8 +2092,6 @@ cargo phurax kube --image ghcr.io/acme/orders:1.4.0 --namespace shop \
 Next:
 
 - **AI**
-  - Streamed LLM answers (token by token over SSE and gRPC), with budgets, personal-data
-    placeholders and audit applied to the stream
   - Prompt caching and batch requests in the LLM gateway, counted in the tenant budgets
   - OpenTelemetry GenAI semantic conventions for LLM, agent and tool spans and metrics
   - Hybrid search for knowledge (full text and vectors) with reranking, and multimodal documents
