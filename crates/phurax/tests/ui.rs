@@ -44,5 +44,7 @@ fn ui() {
     t.compile_fail("tests/ui/grpc_missing_access_rule.rs");
     t.compile_fail("tests/ui/grpc_message_without_tag.rs");
     t.compile_fail("tests/ui/grpc_message_bad_field.rs");
+    t.compile_fail("tests/ui/grpc_enum_without_zero.rs");
+    t.compile_fail("tests/ui/grpc_map_bad_key.rs");
     t.compile_fail("tests/ui/grpc_without_feature.rs");
 }

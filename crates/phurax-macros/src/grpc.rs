@@ -5,7 +5,8 @@
 //! - every RPC declares its access rule (deny by default),
 //! - an RPC takes `&self` and one request message (or `Streaming<Message>`) and
 //!   returns `Result<Message>` (or `Result<ResponseStream<Message>>`),
-//! - every field of a message has its field number: `#[tag(1)]`.
+//! - every field of a message has its field number: `#[tag(1)]`,
+//! - every variant of a `#[grpc_enum]` has its number, and one is `= 0`.
 
 use std::collections::BTreeSet;
 
@@ -424,37 +425,51 @@ fn is_bytes(ty: &Type) -> bool {
         && first_generic(ty).is_some_and(|t| last_ident(t).as_deref() == Some("u8"))
 }
 
-/// (prost type attribute, schema kind) of an element type.
-fn element(ty: &Type) -> syn::Result<(TokenStream, TokenStream)> {
-    if is_bytes(ty) {
-        return Ok((
-            quote!(bytes = "vec"),
-            quote!(::phurax::grpc::FieldKind::Scalar("bytes")),
-        ));
+const SUPPORTED: &str = "fields of a #[grpc_message] can be String, bool, i32, i64, u32, u64, f32, f64, Vec<u8>, \
+     another #[grpc_message], a #[grpc_enum], Option<…> / Vec<…> of these, or HashMap<K, V> / BTreeMap<K, V> \
+     with String, bool or integer keys";
+
+/// Checks an element type (what a field, `Option`, `Vec` or map value
+/// holds). Messages and enums are checked by the compiler, through the
+/// `Value` trait.
+fn element(ty: &Type) -> syn::Result<()> {
+    if is_bytes(ty) || scalar(ty).is_some() {
+        return Ok(());
     }
-    if let Some(s) = scalar(ty) {
-        let id = format_ident!("{}", s);
-        return Ok((quote!(#id), quote!(::phurax::grpc::FieldKind::Scalar(#s))));
-    }
-    let supported = "fields of a #[grpc_message] can be String, bool, i32, i64, u32, u64, f32, f64, Vec<u8>, \
-                     another #[grpc_message], or Option<…> / Vec<…> of these";
     match last_ident(ty).as_deref() {
         Some("i8" | "i16" | "u8" | "u16" | "isize" | "usize" | "i128" | "u128") => {
             Err(syn::Error::new(
                 ty.span(),
-                format!("protobuf has no such integer: use i32, i64, u32 or u64 ({supported})"),
+                format!("protobuf has no such integer: use i32, i64, u32 or u64 ({SUPPORTED})"),
             ))
         }
         Some("Option" | "Vec" | "Box" | "HashMap" | "BTreeMap") | None => {
-            Err(syn::Error::new(ty.span(), supported))
+            Err(syn::Error::new(ty.span(), SUPPORTED))
         }
-        Some(_) => Ok((
-            quote!(message),
-            quote!(::phurax::grpc::FieldKind::Message(
-                <#ty as ::phurax::grpc::ProtoMessage>::proto_schema
-            )),
-        )),
+        Some(_) => Ok(()),
     }
+}
+
+/// The two type arguments of `HashMap<K, V>` / `BTreeMap<K, V>`.
+fn map_args(ty: &Type) -> Option<(Type, Type)> {
+    let Type::Path(p) = ty else { return None };
+    let syn::PathArguments::AngleBracketed(args) = &p.path.segments.last()?.arguments else {
+        return None;
+    };
+    let mut types = args.args.iter().filter_map(|a| match a {
+        syn::GenericArgument::Type(t) => Some(t.clone()),
+        _ => None,
+    });
+    let (k, v) = (types.next()?, types.next()?);
+    types.next().is_none().then_some((k, v))
+}
+
+enum Shape {
+    Single,
+    Optional(Type),
+    Repeated(Type),
+    /// The map's merge function, its key scalar and the value type.
+    Map(&'static str, &'static str, Type),
 }
 
 pub fn expand_message(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> {
@@ -476,23 +491,15 @@ pub fn expand_message(attr: TokenStream, item: TokenStream) -> syn::Result<Token
             "#[grpc_message] does not support generic structs",
         ));
     }
-    for attr in &st.attrs {
-        if !attr.path().is_ident("derive") {
-            continue;
-        }
-        attr.parse_nested_meta(|meta| {
-            if meta.path.is_ident("Debug") || meta.path.is_ident("Default") {
-                return Err(meta.error(
-                    "#[grpc_message] already implements `Debug` and `Default`: remove them from #[derive]",
-                ));
-            }
-            Ok(())
-        })?;
-    }
+    reject_derives(&st.attrs, "#[grpc_message]")?;
     let name = st.ident.clone();
     let name_str = name.to_string();
     let doc = opt_str(&doc_text(&st.attrs));
+    let w = quote!(::phurax::grpc::__wire);
+    let value = quote!(#w::Value);
     let mut schema_fields = Vec::new();
+    let (mut encodes, mut lens, mut arms, mut debug, mut defaults) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let mut tags = BTreeSet::new();
     match &mut st.fields {
         Fields::Named(named) => {
@@ -525,46 +532,95 @@ pub fn expand_message(attr: TokenStream, item: TokenStream) -> syn::Result<Token
                     ));
                 }
                 let ty = field.ty.clone();
-                let (inner, label, label_schema) = match last_ident(&ty).as_deref() {
-                    Some("Option") => (
-                        first_generic(&ty).cloned(),
-                        quote!(optional),
-                        quote!(Optional),
-                    ),
-                    Some("Vec") if !is_bytes(&ty) => (
-                        first_generic(&ty).cloned(),
-                        quote!(repeated),
-                        quote!(Repeated),
-                    ),
-                    _ => (Some(ty.clone()), quote!(), quote!(Single)),
-                };
-                let inner =
-                    inner.ok_or_else(|| syn::Error::new(ty.span(), "missing type argument"))?;
-                let (kind, schema_kind) = element(&inner)?;
-                let tag_str = tag.to_string();
-                let is_message = kind.to_string() == "message";
-                let prost_attr = if label.is_empty() {
-                    if is_message {
-                        quote!(#[prost(message, required, tag = #tag_str)])
-                    } else {
-                        quote!(#[prost(#kind, tag = #tag_str)])
+                let missing = || syn::Error::new(ty.span(), "missing type argument");
+                let shape = match last_ident(&ty).as_deref() {
+                    Some("Option") => {
+                        Shape::Optional(first_generic(&ty).cloned().ok_or_else(missing)?)
                     }
-                } else {
-                    quote!(#[prost(#kind, #label, tag = #tag_str)])
+                    Some("Vec") if !is_bytes(&ty) => {
+                        Shape::Repeated(first_generic(&ty).cloned().ok_or_else(missing)?)
+                    }
+                    Some(m @ ("HashMap" | "BTreeMap")) => {
+                        let (k, v) = map_args(&ty).ok_or_else(|| {
+                            syn::Error::new(ty.span(), format!("use {m}<K, V> ({SUPPORTED})"))
+                        })?;
+                        let key = scalar(&k)
+                            .filter(|s| !matches!(*s, "float" | "double"))
+                            .ok_or_else(|| {
+                                syn::Error::new(
+                                    k.span(),
+                                    "map keys are String, bool, i32, i64, u32 or u64 (protobuf allows no other keys)",
+                                )
+                            })?;
+                        let merge = if m == "HashMap" {
+                            "hash_map_merge"
+                        } else {
+                            "btree_map_merge"
+                        };
+                        Shape::Map(merge, key, v)
+                    }
+                    _ => Shape::Single,
                 };
-                field.attrs.push(syn::parse_quote!(#prost_attr));
+                let inner = match &shape {
+                    Shape::Single => ty.clone(),
+                    Shape::Optional(t) | Shape::Repeated(t) | Shape::Map(_, _, t) => t.clone(),
+                };
+                element(&inner)?;
                 let field_name = ident.to_string();
                 let field_name = field_name
                     .strip_prefix("r#")
                     .unwrap_or(&field_name)
                     .to_string();
+                let span = inner.span();
+                let (encode, len, merge, label) = match &shape {
+                    Shape::Single => (
+                        quote_spanned!(span=> if !#value::is_default(&self.#ident) { #value::encode(&self.#ident, #tag, buf); }),
+                        quote_spanned!(span=> if #value::is_default(&self.#ident) { 0 } else { #value::encoded_len(&self.#ident, #tag) }),
+                        quote_spanned!(span=> #value::merge(&mut self.#ident, wire_type, buf, ctx)),
+                        quote!(Single),
+                    ),
+                    Shape::Optional(_) => (
+                        quote_spanned!(span=> if let ::core::option::Option::Some(__v) = &self.#ident { #value::encode(__v, #tag, buf); }),
+                        quote_spanned!(span=> self.#ident.as_ref().map_or(0, |__v| #value::encoded_len(__v, #tag))),
+                        quote_spanned!(span=> #value::merge(
+                            self.#ident.get_or_insert_with(::core::default::Default::default),
+                            wire_type, buf, ctx,
+                        )),
+                        quote!(Optional),
+                    ),
+                    Shape::Repeated(t) => (
+                        quote_spanned!(span=> <#t as #value>::encode_repeated(&self.#ident, #tag, buf);),
+                        quote_spanned!(span=> <#t as #value>::encoded_len_repeated(&self.#ident, #tag)),
+                        quote_spanned!(span=> <#t as #value>::merge_repeated(&mut self.#ident, wire_type, buf, ctx)),
+                        quote!(Repeated),
+                    ),
+                    Shape::Map(merge_fn, key, _) => {
+                        let merge_fn = format_ident!("{}", merge_fn);
+                        (
+                            quote_spanned!(span=> #w::map_encode(self.#ident.iter(), #tag, buf);),
+                            quote_spanned!(span=> #w::map_encoded_len(self.#ident.iter(), #tag)),
+                            quote_spanned!(span=> #w::#merge_fn(&mut self.#ident, wire_type, buf, ctx)),
+                            quote!(Map(#key)),
+                        )
+                    }
+                };
+                encodes.push(encode);
+                lens.push(len);
+                arms.push(quote! {
+                    #tag => (#merge).map_err(|mut __e| {
+                        __e.push(#name_str, #field_name);
+                        __e
+                    }),
+                });
+                debug.push(quote!(.field(#field_name, &self.#ident)));
+                defaults.push(quote!(#ident: ::core::default::Default::default()));
                 let field_doc = opt_str(&doc_text(&field.attrs));
                 schema_fields.push(quote! {
                     ::phurax::grpc::FieldSchema {
                         name: #field_name,
                         tag: #tag,
-                        kind: #schema_kind,
-                        label: ::phurax::grpc::Label::#label_schema,
+                        kind: <#inner as #value>::kind(),
+                        label: ::phurax::grpc::Label::#label,
                         doc: #field_doc,
                     }
                 });
@@ -583,14 +639,92 @@ pub fn expand_message(attr: TokenStream, item: TokenStream) -> syn::Result<Token
             ));
         }
     }
-    let p = private();
-    let prost_path = "::phurax::__private::prost";
+    let prost = quote!(::phurax::__private::prost);
     Ok(quote! {
         ::phurax::__grpc_item! { "#[grpc_message]";
 
-        #[derive(#p::prost::Message)]
-        #[prost(prost_path = #prost_path)]
         #st
+
+        impl ::core::default::Default for #name {
+            fn default() -> Self {
+                Self { #(#defaults),* }
+            }
+        }
+
+        impl ::core::fmt::Debug for #name {
+            fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+                f.debug_struct(#name_str)#(#debug)*.finish()
+            }
+        }
+
+        impl #prost::Message for #name {
+            #[allow(unused_variables)]
+            fn encode_raw(&self, buf: &mut impl #prost::bytes::BufMut) {
+                #(#encodes)*
+            }
+
+            #[allow(unused_variables)]
+            fn merge_field(
+                &mut self,
+                tag: u32,
+                wire_type: #prost::encoding::WireType,
+                buf: &mut impl #prost::bytes::Buf,
+                ctx: #prost::encoding::DecodeContext,
+            ) -> ::core::result::Result<(), #prost::DecodeError> {
+                match tag {
+                    #(#arms)*
+                    _ => #prost::encoding::skip_field(wire_type, tag, buf, ctx),
+                }
+            }
+
+            fn encoded_len(&self) -> usize {
+                0 #(+ #lens)*
+            }
+
+            fn clear(&mut self) {
+                *self = ::core::default::Default::default();
+            }
+        }
+
+        impl #w::Value for #name {
+            fn kind() -> ::phurax::grpc::FieldKind {
+                #w::message_kind::<Self>()
+            }
+            fn is_default(&self) -> bool {
+                false
+            }
+            fn skip_in_map(&self) -> bool {
+                #prost::Message::encoded_len(self) == 0
+            }
+            fn encode(&self, tag: u32, buf: &mut impl #prost::bytes::BufMut) {
+                #w::message_encode(self, tag, buf)
+            }
+            fn encoded_len(&self, tag: u32) -> usize {
+                #w::message_encoded_len(self, tag)
+            }
+            fn merge(
+                &mut self,
+                wire_type: #prost::encoding::WireType,
+                buf: &mut impl #prost::bytes::Buf,
+                ctx: #prost::encoding::DecodeContext,
+            ) -> ::core::result::Result<(), #prost::DecodeError> {
+                #w::message_merge(self, wire_type, buf, ctx)
+            }
+            fn encode_repeated(values: &[Self], tag: u32, buf: &mut impl #prost::bytes::BufMut) {
+                #w::message_encode_repeated(values, tag, buf)
+            }
+            fn encoded_len_repeated(values: &[Self], tag: u32) -> usize {
+                #w::message_encoded_len_repeated(values, tag)
+            }
+            fn merge_repeated(
+                values: &mut ::std::vec::Vec<Self>,
+                wire_type: #prost::encoding::WireType,
+                buf: &mut impl #prost::bytes::Buf,
+                ctx: #prost::encoding::DecodeContext,
+            ) -> ::core::result::Result<(), #prost::DecodeError> {
+                #w::message_merge_repeated(values, wire_type, buf, ctx)
+            }
+        }
 
         impl ::phurax::grpc::ProtoMessage for #name {
             fn proto_schema() -> ::phurax::grpc::MessageSchema {
@@ -606,6 +740,229 @@ pub fn expand_message(attr: TokenStream, item: TokenStream) -> syn::Result<Token
     })
 }
 
+/// `Debug` and `Default` come from the macro.
+fn reject_derives(attrs: &[syn::Attribute], what: &str) -> syn::Result<()> {
+    for attr in attrs {
+        if !attr.path().is_ident("derive") {
+            continue;
+        }
+        attr.parse_nested_meta(|meta| {
+            if meta.path.is_ident("Debug") || meta.path.is_ident("Default") {
+                return Err(meta.error(format!(
+                    "{what} already implements `Debug` and `Default`: remove them from #[derive]"
+                )));
+            }
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+/// `OrderState` → `ORDER_STATE`.
+fn screaming(name: &str) -> String {
+    let chars: Vec<char> = name.chars().collect();
+    let mut out = String::new();
+    for (i, &c) in chars.iter().enumerate() {
+        if c.is_uppercase() && i > 0 {
+            let prev = chars[i - 1];
+            let next_lower = chars.get(i + 1).is_some_and(|n| n.is_lowercase());
+            if prev.is_lowercase() || prev.is_ascii_digit() || (prev.is_uppercase() && next_lower) {
+                out.push('_');
+            }
+        }
+        out.extend(c.to_uppercase());
+    }
+    out
+}
+
+pub fn expand_enum(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> {
+    if !attr.is_empty() {
+        return Err(syn::Error::new(
+            attr.span(),
+            "#[grpc_enum] takes no arguments",
+        ));
+    }
+    let en: syn::ItemEnum = syn::parse2(item).map_err(|e| {
+        syn::Error::new(
+            e.span(),
+            "#[grpc_enum] goes on an enum whose variants have numbers: `Pending = 0, Shipped = 1`",
+        )
+    })?;
+    if !en.generics.params.is_empty() {
+        return Err(syn::Error::new(
+            en.generics.span(),
+            "#[grpc_enum] does not support generic enums",
+        ));
+    }
+    reject_derives(&en.attrs, "#[grpc_enum]")?;
+    let name = en.ident.clone();
+    let name_str = name.to_string();
+    let prefix = screaming(&name_str);
+    let doc = opt_str(&doc_text(&en.attrs));
+    let mut zero = None;
+    let mut numbers = BTreeSet::new();
+    let (mut to_number, mut from_number, mut debug, mut values) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for v in &en.variants {
+        let ident = &v.ident;
+        if !matches!(v.fields, Fields::Unit) {
+            return Err(syn::Error::new(
+                v.fields.span(),
+                "variants of a #[grpc_enum] carry no data: use a #[grpc_message] for data",
+            ));
+        }
+        let Some((_, expr)) = &v.discriminant else {
+            return Err(syn::Error::new(
+                ident.span(),
+                format!(
+                    "variant `{ident}` has no number: write `{ident} = N`. Numbers are the wire contract \
+                     of an enum; never change or reuse them"
+                ),
+            ));
+        };
+        let number = enum_number(expr).ok_or_else(|| {
+            syn::Error::new(
+                expr.span(),
+                "the number of a #[grpc_enum] variant is an integer literal from -2147483648 to 2147483647",
+            )
+        })?;
+        if !numbers.insert(number) {
+            return Err(syn::Error::new(
+                expr.span(),
+                format!("number {number} is used twice"),
+            ));
+        }
+        if number == 0 {
+            zero = Some(ident.clone());
+        }
+        let variant = ident.to_string();
+        let proto_name = format!("{prefix}_{}", screaming(&variant));
+        let vdoc = opt_str(&doc_text(&v.attrs));
+        to_number.push(quote!(Self::#ident => #number,));
+        from_number.push(quote!(#number => ::core::option::Option::Some(Self::#ident),));
+        debug.push(quote!(Self::#ident => #variant,));
+        values.push((
+            number,
+            quote! {
+                ::phurax::grpc::EnumValue { name: #proto_name, number: #number, doc: #vdoc }
+            },
+        ));
+    }
+    let Some(zero) = zero else {
+        return Err(syn::Error::new(
+            name.span(),
+            "a #[grpc_enum] needs a variant numbered 0, the value when the field is not set \
+             (protobuf requires it): e.g. `Unspecified = 0`. Unknown numbers from newer clients \
+             decode as it too",
+        ));
+    };
+    // The value numbered 0 first: protobuf requires it.
+    values.sort_by_key(|(n, _)| *n != 0);
+    let values = values.into_iter().map(|(_, v)| v);
+    let w = quote!(::phurax::grpc::__wire);
+    let prost = quote!(::phurax::__private::prost);
+    Ok(quote! {
+        ::phurax::__grpc_item! { "#[grpc_enum]";
+
+        #en
+
+        impl ::core::default::Default for #name {
+            fn default() -> Self {
+                Self::#zero
+            }
+        }
+
+        impl ::core::fmt::Debug for #name {
+            fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+                f.write_str(match self { #(#debug)* })
+            }
+        }
+
+        impl ::phurax::grpc::ProtoEnum for #name {
+            fn number(&self) -> i32 {
+                match self { #(#to_number)* }
+            }
+            fn from_number(number: i32) -> ::core::option::Option<Self> {
+                match number {
+                    #(#from_number)*
+                    _ => ::core::option::Option::None,
+                }
+            }
+            fn enum_schema() -> ::phurax::grpc::EnumSchema {
+                ::phurax::grpc::EnumSchema {
+                    name: #name_str,
+                    doc: #doc,
+                    values: ::std::vec![#(#values),*],
+                }
+            }
+        }
+
+        impl #w::Value for #name {
+            fn kind() -> ::phurax::grpc::FieldKind {
+                #w::enum_kind::<Self>()
+            }
+            fn is_default(&self) -> bool {
+                ::phurax::grpc::ProtoEnum::number(self) == 0
+            }
+            fn encode(&self, tag: u32, buf: &mut impl #prost::bytes::BufMut) {
+                #w::enum_encode(self, tag, buf)
+            }
+            fn encoded_len(&self, tag: u32) -> usize {
+                #w::enum_encoded_len(self, tag)
+            }
+            fn merge(
+                &mut self,
+                wire_type: #prost::encoding::WireType,
+                buf: &mut impl #prost::bytes::Buf,
+                ctx: #prost::encoding::DecodeContext,
+            ) -> ::core::result::Result<(), #prost::DecodeError> {
+                #w::enum_merge(self, wire_type, buf, ctx)
+            }
+            fn encode_repeated(values: &[Self], tag: u32, buf: &mut impl #prost::bytes::BufMut) {
+                #w::enum_encode_repeated(values, tag, buf)
+            }
+            fn encoded_len_repeated(values: &[Self], tag: u32) -> usize {
+                #w::enum_encoded_len_repeated(values, tag)
+            }
+            fn merge_repeated(
+                values: &mut ::std::vec::Vec<Self>,
+                wire_type: #prost::encoding::WireType,
+                buf: &mut impl #prost::bytes::Buf,
+                ctx: #prost::encoding::DecodeContext,
+            ) -> ::core::result::Result<(), #prost::DecodeError> {
+                #w::enum_merge_repeated(values, wire_type, buf, ctx)
+            }
+        }
+
+        }
+    })
+}
+
+/// `3` or `-3` as an `i32`.
+fn enum_number(expr: &syn::Expr) -> Option<i32> {
+    match expr {
+        syn::Expr::Lit(syn::ExprLit {
+            lit: syn::Lit::Int(i),
+            ..
+        }) => i.base10_parse::<i32>().ok(),
+        syn::Expr::Unary(syn::ExprUnary {
+            op: syn::UnOp::Neg(_),
+            expr,
+            ..
+        }) => match &**expr {
+            syn::Expr::Lit(syn::ExprLit {
+                lit: syn::Lit::Int(i),
+                ..
+            }) => i
+                .base10_parse::<i64>()
+                .ok()
+                .and_then(|n| i32::try_from(-n).ok()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -616,5 +973,19 @@ mod tests {
         assert_eq!(pascal("list"), "List");
         assert_eq!(pascal("_x__y"), "XY");
         assert!(is_ident("GetOrder") && is_ident("v1") && !is_ident("1v") && !is_ident("a-b"));
+    }
+
+    #[test]
+    fn enum_value_names() {
+        assert_eq!(screaming("OrderState"), "ORDER_STATE");
+        assert_eq!(screaming("HTTPServer"), "HTTP_SERVER");
+        assert_eq!(screaming("V2Api"), "V2_API");
+        assert_eq!(screaming("Shipped"), "SHIPPED");
+        let n = |s: &str| enum_number(&syn::parse_str(s).unwrap());
+        assert_eq!(
+            (n("0"), n("-3"), n("2147483647"), n("-2147483648")),
+            (Some(0), Some(-3), Some(i32::MAX), Some(i32::MIN))
+        );
+        assert_eq!((n("2147483648"), n("1 + 1"), n("X")), (None, None, None));
     }
 }

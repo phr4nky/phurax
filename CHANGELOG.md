@@ -6,6 +6,11 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- gRPC messages take enums and maps: `#[grpc_enum]` on an enum with numbered variants (one `= 0`,
+  which unknown numbers decode as), and `HashMap<K, V>` / `BTreeMap<K, V>` fields with `String`,
+  `bool` or integer keys. Messages encode exactly as `protoc`-generated code does, and
+  `cargo phurax proto` writes `enum` and `map<…>` declarations. `FieldKind::Enum` and
+  `Label::Map` are new variants in the schema types.
 - LLM gateway (feature `llm`, `cargo phurax add llm`): `Llm` with `chat`, `ask` and `extract`
   (structured output into a `JsonSchema` type) for Anthropic and OpenAI-compatible models under
   `[llm.models.<name>]`. Personal data (e-mail, IBAN, card, phone, IPv4 and own patterns) is

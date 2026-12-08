@@ -942,6 +942,9 @@ pub enum Label {
     Optional,
     /// `Vec<T>` (`repeated string names = 1;`).
     Repeated,
+    /// `HashMap<K, V>` or `BTreeMap<K, V>` with this key scalar
+    /// (`map<string, int64> counts = 1;`); the kind is the value's.
+    Map(&'static str),
 }
 
 /// The type of a field.
@@ -951,6 +954,312 @@ pub enum FieldKind {
     Scalar(&'static str),
     /// Another `#[grpc_message]`.
     Message(fn() -> MessageSchema),
+    /// A `#[grpc_enum]`.
+    Enum(fn() -> EnumSchema),
+}
+
+/// A value of a `#[grpc_enum]`.
+#[derive(Clone, Debug)]
+pub struct EnumValue {
+    /// The name in the `.proto` file: `ORDER_STATE_SHIPPED`.
+    pub name: &'static str,
+    /// Its number.
+    pub number: i32,
+    /// Doc comment.
+    pub doc: Option<&'static str>,
+}
+
+/// A `#[grpc_enum]` as protobuf sees it.
+#[derive(Clone, Debug)]
+pub struct EnumSchema {
+    /// Enum name.
+    pub name: &'static str,
+    /// Doc comment.
+    pub doc: Option<&'static str>,
+    /// Its values, the one numbered 0 first.
+    pub values: Vec<EnumValue>,
+}
+
+/// An enum in a gRPC message. Implemented by `#[grpc_enum]`.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` is not a gRPC enum",
+    note = "add #[grpc_enum] to the enum, with a variant `= 0` for \"not set\""
+)]
+pub trait ProtoEnum: Default + Send + Sync + Sized {
+    /// The number of this value.
+    fn number(&self) -> i32;
+    /// The value with this number. A number the enum does not know (from a
+    /// newer client) decodes as the value numbered 0.
+    fn from_number(number: i32) -> Option<Self>;
+    /// The enum as protobuf sees it.
+    fn enum_schema() -> EnumSchema;
+}
+
+/// The wire format of the field types of `#[grpc_message]`: what the
+/// generated `prost::Message` implementations call. Not public API.
+#[doc(hidden)]
+pub mod __wire {
+    use prost::bytes::{Buf, BufMut};
+    use prost::encoding::{
+        self, DecodeContext, WireType, check_wire_type, encode_key, encode_varint,
+        encoded_len_varint, key_len,
+    };
+    use prost::{DecodeError, Message};
+
+    use super::{FieldKind, ProtoEnum, ProtoMessage};
+
+    /// A type a message field can hold.
+    #[diagnostic::on_unimplemented(
+        message = "`{Self}` cannot be a field of a #[grpc_message]",
+        note = "fields can be String, bool, i32, i64, u32, u64, f32, f64, Vec<u8>, a #[grpc_message], a #[grpc_enum], Option<…> / Vec<…> of these, or HashMap / BTreeMap with String, bool or integer keys"
+    )]
+    pub trait Value: Default + Send + Sync + Sized {
+        fn kind() -> FieldKind;
+        /// proto3 leaves scalars and enums at their default off the wire.
+        fn is_default(&self) -> bool;
+        /// Left out of a map entry: defaults, and messages without content.
+        fn skip_in_map(&self) -> bool {
+            self.is_default()
+        }
+        fn encode(&self, tag: u32, buf: &mut impl BufMut);
+        fn encoded_len(&self, tag: u32) -> usize;
+        fn merge(
+            &mut self,
+            wire_type: WireType,
+            buf: &mut impl Buf,
+            ctx: DecodeContext,
+        ) -> Result<(), DecodeError>;
+        fn encode_repeated(values: &[Self], tag: u32, buf: &mut impl BufMut);
+        fn encoded_len_repeated(values: &[Self], tag: u32) -> usize;
+        fn merge_repeated(
+            values: &mut Vec<Self>,
+            wire_type: WireType,
+            buf: &mut impl Buf,
+            ctx: DecodeContext,
+        ) -> Result<(), DecodeError>;
+    }
+
+    macro_rules! scalar {
+        ($ty:ty, $m:ident, $name:literal, $enc:ident, $len:ident) => {
+            impl Value for $ty {
+                fn kind() -> FieldKind {
+                    FieldKind::Scalar($name)
+                }
+                fn is_default(&self) -> bool {
+                    *self == <$ty>::default()
+                }
+                fn encode(&self, tag: u32, buf: &mut impl BufMut) {
+                    encoding::$m::encode(tag, self, buf)
+                }
+                fn encoded_len(&self, tag: u32) -> usize {
+                    encoding::$m::encoded_len(tag, self)
+                }
+                fn merge(
+                    &mut self,
+                    wire_type: WireType,
+                    buf: &mut impl Buf,
+                    ctx: DecodeContext,
+                ) -> Result<(), DecodeError> {
+                    encoding::$m::merge(wire_type, self, buf, ctx)
+                }
+                fn encode_repeated(values: &[Self], tag: u32, buf: &mut impl BufMut) {
+                    encoding::$m::$enc(tag, values, buf)
+                }
+                fn encoded_len_repeated(values: &[Self], tag: u32) -> usize {
+                    encoding::$m::$len(tag, values)
+                }
+                fn merge_repeated(
+                    values: &mut Vec<Self>,
+                    wire_type: WireType,
+                    buf: &mut impl Buf,
+                    ctx: DecodeContext,
+                ) -> Result<(), DecodeError> {
+                    encoding::$m::merge_repeated(wire_type, values, buf, ctx)
+                }
+            }
+        };
+    }
+
+    // Numbers are packed in proto3; strings and bytes cannot be.
+    scalar!(bool, bool, "bool", encode_packed, encoded_len_packed);
+    scalar!(i32, int32, "int32", encode_packed, encoded_len_packed);
+    scalar!(i64, int64, "int64", encode_packed, encoded_len_packed);
+    scalar!(u32, uint32, "uint32", encode_packed, encoded_len_packed);
+    scalar!(u64, uint64, "uint64", encode_packed, encoded_len_packed);
+    scalar!(f32, float, "float", encode_packed, encoded_len_packed);
+    scalar!(f64, double, "double", encode_packed, encoded_len_packed);
+    scalar!(
+        String,
+        string,
+        "string",
+        encode_repeated,
+        encoded_len_repeated
+    );
+    scalar!(
+        Vec<u8>,
+        bytes,
+        "bytes",
+        encode_repeated,
+        encoded_len_repeated
+    );
+
+    /// `Value` of a `#[grpc_message]`: always on the wire, like prost's
+    /// required message fields.
+    pub fn message_kind<M: ProtoMessage>() -> FieldKind {
+        FieldKind::Message(M::proto_schema)
+    }
+    pub fn message_encode<M: Message>(m: &M, tag: u32, buf: &mut impl BufMut) {
+        encoding::message::encode(tag, m, buf)
+    }
+    pub fn message_encoded_len<M: Message>(m: &M, tag: u32) -> usize {
+        encoding::message::encoded_len(tag, m)
+    }
+    pub fn message_merge<M: Message>(
+        m: &mut M,
+        wire_type: WireType,
+        buf: &mut impl Buf,
+        ctx: DecodeContext,
+    ) -> Result<(), DecodeError> {
+        encoding::message::merge(wire_type, m, buf, ctx)
+    }
+    pub fn message_encode_repeated<M: Message>(values: &[M], tag: u32, buf: &mut impl BufMut) {
+        encoding::message::encode_repeated(tag, values, buf)
+    }
+    pub fn message_encoded_len_repeated<M: Message>(values: &[M], tag: u32) -> usize {
+        encoding::message::encoded_len_repeated(tag, values)
+    }
+    pub fn message_merge_repeated<M: Message + Default>(
+        values: &mut Vec<M>,
+        wire_type: WireType,
+        buf: &mut impl Buf,
+        ctx: DecodeContext,
+    ) -> Result<(), DecodeError> {
+        encoding::message::merge_repeated(wire_type, values, buf, ctx)
+    }
+
+    /// `Value` of a `#[grpc_enum]`: an `int32` on the wire. Unknown numbers
+    /// become the value numbered 0.
+    pub fn enum_kind<E: ProtoEnum>() -> FieldKind {
+        FieldKind::Enum(E::enum_schema)
+    }
+    fn of<E: ProtoEnum>(n: i32) -> E {
+        E::from_number(n).unwrap_or_default()
+    }
+    pub fn enum_encode<E: ProtoEnum>(e: &E, tag: u32, buf: &mut impl BufMut) {
+        encoding::int32::encode(tag, &e.number(), buf)
+    }
+    pub fn enum_encoded_len<E: ProtoEnum>(e: &E, tag: u32) -> usize {
+        encoding::int32::encoded_len(tag, &e.number())
+    }
+    pub fn enum_merge<E: ProtoEnum>(
+        e: &mut E,
+        wire_type: WireType,
+        buf: &mut impl Buf,
+        ctx: DecodeContext,
+    ) -> Result<(), DecodeError> {
+        let mut n = 0;
+        encoding::int32::merge(wire_type, &mut n, buf, ctx)?;
+        *e = of(n);
+        Ok(())
+    }
+    pub fn enum_encode_repeated<E: ProtoEnum>(values: &[E], tag: u32, buf: &mut impl BufMut) {
+        let numbers: Vec<i32> = values.iter().map(E::number).collect();
+        encoding::int32::encode_packed(tag, &numbers, buf)
+    }
+    pub fn enum_encoded_len_repeated<E: ProtoEnum>(values: &[E], tag: u32) -> usize {
+        let numbers: Vec<i32> = values.iter().map(E::number).collect();
+        encoding::int32::encoded_len_packed(tag, &numbers)
+    }
+    pub fn enum_merge_repeated<E: ProtoEnum>(
+        values: &mut Vec<E>,
+        wire_type: WireType,
+        buf: &mut impl Buf,
+        ctx: DecodeContext,
+    ) -> Result<(), DecodeError> {
+        let mut numbers = Vec::new();
+        encoding::int32::merge_repeated(wire_type, &mut numbers, buf, ctx)?;
+        values.extend(numbers.into_iter().map(of::<E>));
+        Ok(())
+    }
+
+    /// A map field: one length-delimited entry (key = 1, value = 2) per pair.
+    /// Defaults are left out of an entry, as protoc does.
+    pub fn map_encode<'a, K: Value + 'a, V: Value + 'a>(
+        entries: impl Iterator<Item = (&'a K, &'a V)>,
+        tag: u32,
+        buf: &mut impl BufMut,
+    ) {
+        for (k, v) in entries {
+            let len = entry_len(k, v);
+            encode_key(tag, WireType::LengthDelimited, buf);
+            encode_varint(len as u64, buf);
+            if !k.skip_in_map() {
+                k.encode(1, buf);
+            }
+            if !v.skip_in_map() {
+                v.encode(2, buf);
+            }
+        }
+    }
+
+    fn entry_len<K: Value, V: Value>(k: &K, v: &V) -> usize {
+        (if k.skip_in_map() { 0 } else { k.encoded_len(1) })
+            + (if v.skip_in_map() { 0 } else { v.encoded_len(2) })
+    }
+
+    pub fn map_encoded_len<'a, K: Value + 'a, V: Value + 'a>(
+        entries: impl Iterator<Item = (&'a K, &'a V)>,
+        tag: u32,
+    ) -> usize {
+        entries
+            .map(|(k, v)| {
+                let len = entry_len(k, v);
+                key_len(tag) + encoded_len_varint(len as u64) + len
+            })
+            .sum()
+    }
+
+    /// Merges one entry into a `HashMap`.
+    pub fn hash_map_merge<K, V>(
+        map: &mut std::collections::HashMap<K, V>,
+        wire_type: WireType,
+        buf: &mut impl Buf,
+        ctx: DecodeContext,
+    ) -> Result<(), DecodeError>
+    where
+        K: Value + Eq + Ord + std::hash::Hash,
+        V: Value,
+    {
+        check_wire_type(WireType::LengthDelimited, wire_type)?;
+        encoding::hash_map::merge(
+            |w, k: &mut K, b, c| k.merge(w, b, c),
+            |w, v: &mut V, b, c| v.merge(w, b, c),
+            map,
+            buf,
+            ctx,
+        )
+    }
+
+    /// Merges one entry into a `BTreeMap`.
+    pub fn btree_map_merge<K, V>(
+        map: &mut std::collections::BTreeMap<K, V>,
+        wire_type: WireType,
+        buf: &mut impl Buf,
+        ctx: DecodeContext,
+    ) -> Result<(), DecodeError>
+    where
+        K: Value + Eq + Ord + std::hash::Hash,
+        V: Value,
+    {
+        check_wire_type(WireType::LengthDelimited, wire_type)?;
+        encoding::btree_map::merge(
+            |w, k: &mut K, b, c| k.merge(w, b, c),
+            |w, v: &mut V, b, c| v.merge(w, b, c),
+            map,
+            buf,
+            ctx,
+        )
+    }
 }
 
 /// A field of a message.
@@ -982,7 +1291,7 @@ pub struct MessageSchema {
 /// A request or response message of an RPC. Implemented by `#[grpc_message]`.
 #[diagnostic::on_unimplemented(
     message = "`{Self}` is not a gRPC message",
-    note = "add #[grpc_message] to the struct. Its fields can be String, bool, i32, i64, u32, u64, f32, f64, Vec<u8>, another #[grpc_message], or Option<…> / Vec<…> of these"
+    note = "add #[grpc_message] to the struct. Its fields can be String, bool, i32, i64, u32, u64, f32, f64, Vec<u8>, another #[grpc_message], a #[grpc_enum], Option<…> / Vec<…> of these, or HashMap / BTreeMap with String, bool or integer keys"
 )]
 pub trait ProtoMessage: prost::Message + Default {
     /// The message as protobuf sees it.
@@ -1033,19 +1342,29 @@ fn comment(out: &mut String, indent: &str, text: Option<&str>) {
     }
 }
 
-fn collect(schema: MessageSchema, seen: &mut BTreeMap<&'static str, MessageSchema>) {
-    if seen.contains_key(schema.name) {
+/// The messages and enums a `.proto` file declares.
+#[derive(Default)]
+struct Types {
+    messages: BTreeMap<&'static str, MessageSchema>,
+    enums: BTreeMap<&'static str, EnumSchema>,
+}
+
+fn collect(schema: MessageSchema, seen: &mut Types) {
+    if seen.messages.contains_key(schema.name) {
         return;
     }
-    let nested: Vec<fn() -> MessageSchema> = schema
-        .fields
-        .iter()
-        .filter_map(|f| match f.kind {
-            FieldKind::Message(m) => Some(m),
-            FieldKind::Scalar(_) => None,
-        })
-        .collect();
-    seen.insert(schema.name, schema);
+    let mut nested = Vec::new();
+    for f in &schema.fields {
+        match f.kind {
+            FieldKind::Message(m) => nested.push(m),
+            FieldKind::Enum(e) => {
+                let e = e();
+                seen.enums.entry(e.name).or_insert(e);
+            }
+            FieldKind::Scalar(_) => {}
+        }
+    }
+    seen.messages.insert(schema.name, schema);
     for m in nested {
         collect(m(), seen);
     }
@@ -1068,7 +1387,7 @@ pub fn proto_files() -> BTreeMap<String, String> {
         if !package.is_empty() {
             let _ = writeln!(out, "\npackage {package};");
         }
-        let mut messages = BTreeMap::new();
+        let mut messages = Types::default();
         for service in services {
             let name = service.name.rsplit('.').next().unwrap_or(service.name);
             let _ = writeln!(out, "\nservice {name} {{");
@@ -1097,7 +1416,17 @@ pub fn proto_files() -> BTreeMap<String, String> {
             }
             out.push_str("}\n");
         }
-        for message in messages.into_values() {
+        for e in messages.enums.into_values() {
+            out.push('\n');
+            comment(&mut out, "", e.doc);
+            let _ = writeln!(out, "enum {} {{", e.name);
+            for v in e.values {
+                comment(&mut out, "  ", v.doc);
+                let _ = writeln!(out, "  {} = {};", v.name, v.number);
+            }
+            out.push_str("}\n");
+        }
+        for message in messages.messages.into_values() {
             out.push('\n');
             comment(&mut out, "", message.doc);
             let _ = writeln!(out, "message {} {{", message.name);
@@ -1108,13 +1437,15 @@ pub fn proto_files() -> BTreeMap<String, String> {
                 let ty = match f.kind {
                     FieldKind::Scalar(s) => s,
                     FieldKind::Message(m) => m().name,
+                    FieldKind::Enum(e) => e().name,
                 };
-                let label = match f.label {
-                    Label::Single => "",
-                    Label::Optional => "optional ",
-                    Label::Repeated => "repeated ",
+                let ty = match f.label {
+                    Label::Single => ty.to_string(),
+                    Label::Optional => format!("optional {ty}"),
+                    Label::Repeated => format!("repeated {ty}"),
+                    Label::Map(key) => format!("map<{key}, {ty}>"),
                 };
-                let _ = writeln!(out, "  {label}{ty} {} = {};", f.name, f.tag);
+                let _ = writeln!(out, "  {ty} {} = {};", f.name, f.tag);
             }
             out.push_str("}\n");
         }
