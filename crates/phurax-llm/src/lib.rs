@@ -70,6 +70,7 @@
 //!   returned to callers.
 
 pub mod a2a;
+pub mod ag_ui;
 pub mod agent;
 mod budget;
 pub mod eval;
@@ -94,7 +95,8 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 pub use a2a::{A2aClient, A2aClientConfig, A2aClients, A2aExtension};
-pub use agent::{Agent, AgentReply, AgentSpec, AgentStep};
+pub use ag_ui::AgUiExtension;
+pub use agent::{Agent, AgentEvent, AgentReply, AgentSpec, AgentStep};
 pub use budget::{BudgetStore, MemoryBudgetStore};
 pub use governance::{PersonalData, Purpose, PurposeConfig, Register};
 pub use mcp_client::{McpClient, McpClientConfig, McpClients};

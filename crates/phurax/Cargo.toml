@@ -279,6 +279,10 @@ name = "a2a"
 required-features = ["llm", "security", "testing"]
 
 [[test]]
+name = "ag_ui"
+required-features = ["llm", "security", "testing"]
+
+[[test]]
 name = "knowledge"
 required-features = ["knowledge", "security", "testing"]
 

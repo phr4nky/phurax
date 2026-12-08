@@ -120,6 +120,34 @@ pub struct AgentStep {
     pub ok: bool,
 }
 
+/// What an agent run does, as it happens (see [`Agent::chat_streamed`]).
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub enum AgentEvent {
+    /// Text the model wrote in a turn (personal data put back as for the
+    /// final answer). The last one is the answer.
+    Text(String),
+    /// The model calls a tool. `input` holds the original values.
+    ToolCall {
+        /// The call's id.
+        id: String,
+        /// The tool, as the model named it.
+        name: String,
+        /// Its arguments.
+        input: Value,
+    },
+    /// What the model was told about a call: the result after the output
+    /// guard, or why it was refused.
+    ToolResult {
+        /// The call's id.
+        id: String,
+        /// What the model sees.
+        content: String,
+        /// `false` if it was refused or failed.
+        ok: bool,
+    },
+}
+
 /// An agent's answer.
 #[derive(Clone, Debug)]
 pub struct AgentReply {
@@ -291,7 +319,31 @@ impl Agent {
     /// Runs the agent on a conversation. Its instructions come first in the
     /// system prompt; the use and model come from `#[agent]` unless `chat`
     /// names them.
-    pub async fn chat(&self, mut chat: Chat) -> Result<AgentReply> {
+    pub async fn chat(&self, chat: Chat) -> Result<AgentReply> {
+        self.chat_inner(chat, None).await
+    }
+
+    /// Like [`chat`](Self::chat), and sends every step to `events` while it
+    /// runs (text of each turn, tool calls and their results), e.g. to stream
+    /// it to a frontend. A closed receiver does not stop the run.
+    pub async fn chat_streamed(
+        &self,
+        chat: Chat,
+        events: tokio::sync::mpsc::UnboundedSender<AgentEvent>,
+    ) -> Result<AgentReply> {
+        self.chat_inner(chat, Some(&events)).await
+    }
+
+    async fn chat_inner(
+        &self,
+        mut chat: Chat,
+        events: Option<&tokio::sync::mpsc::UnboundedSender<AgentEvent>>,
+    ) -> Result<AgentReply> {
+        let emit = |event: AgentEvent| {
+            if let Some(events) = events {
+                let _ = events.send(event);
+            }
+        };
         let spec = &self.spec;
         let mut system = format!("{}\n\n{TOOL_RULE}", spec.instructions.trim());
         if let Some(own) = chat.system.take() {
@@ -315,12 +367,16 @@ impl Agent {
             let (reply, redaction) = self.llm.run(chat.clone()).await?;
             usage.input_tokens += reply.usage.input_tokens;
             usage.output_tokens += reply.usage.output_tokens;
-            if reply.stop != Stop::ToolUse || reply.tool_calls.is_empty() {
-                let text = if self.llm.inner.restore {
-                    redaction.restore(&reply.text)
+            let shown = |text: &str| {
+                if self.llm.inner.restore {
+                    redaction.restore(text)
                 } else {
-                    reply.text
-                };
+                    text.to_string()
+                }
+            };
+            if reply.stop != Stop::ToolUse || reply.tool_calls.is_empty() {
+                let text = shown(&reply.text);
+                emit(AgentEvent::Text(text.clone()));
                 return Ok(AgentReply {
                     text,
                     model: reply.model,
@@ -333,17 +389,28 @@ impl Agent {
             // redacted afresh, with the same placeholders.
             let mut asked = Vec::new();
             if !reply.text.is_empty() {
+                emit(AgentEvent::Text(shown(&reply.text)));
                 asked.push(Part::Text(redaction.restore(&reply.text)));
             }
             let mut results = Vec::new();
             for call in reply.tool_calls {
                 let mut input = call.input;
                 redaction.restore_json(&mut input);
+                emit(AgentEvent::ToolCall {
+                    id: call.id.clone(),
+                    name: call.name.clone(),
+                    input: input.clone(),
+                });
                 let (content, ok) = self
                     .call_tool(&offered, &call.name, input.clone(), principal.as_ref())
                     .await;
                 steps.push(AgentStep {
                     tool: call.name.clone(),
+                    ok,
+                });
+                emit(AgentEvent::ToolResult {
+                    id: call.id.clone(),
+                    content: content.clone(),
                     ok,
                 });
                 asked.push(Part::ToolUse {

@@ -3064,6 +3064,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "axum",
+ "futures-util",
  "inventory",
  "metrics",
  "phurax-ai",
