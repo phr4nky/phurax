@@ -59,10 +59,9 @@ impl Things {
     }
 }
 
-/// A readiness check the test switches.
-static DOWN: AtomicBool = AtomicBool::new(false);
-
-struct Switch;
+/// A readiness check the test switches: one per app, so tests running at
+/// the same time do not see each other's switch.
+struct Switch(Arc<AtomicBool>);
 
 #[async_trait::async_trait]
 impl HealthCheck for Switch {
@@ -70,7 +69,7 @@ impl HealthCheck for Switch {
         "switch"
     }
     async fn check(&self) -> std::result::Result<(), String> {
-        if DOWN.load(Ordering::SeqCst) {
+        if self.0.load(Ordering::SeqCst) {
             Err("db password s3cr3t rejected".into())
         } else {
             Ok(())
@@ -78,7 +77,7 @@ impl HealthCheck for Switch {
     }
 }
 
-struct Checks;
+struct Checks(Arc<AtomicBool>);
 
 #[async_trait::async_trait]
 impl Extension for Checks {
@@ -86,19 +85,25 @@ impl Extension for Checks {
         "checks"
     }
     async fn register(&self, container: &Arc<Container>) -> phurax::Result<()> {
-        container.add_health_check(Arc::new(Switch));
+        container.add_health_check(Arc::new(Switch(self.0.clone())));
         Ok(())
     }
 }
 
 async fn start(toml: &str, profile: Profile) -> TestApp {
+    start_switched(toml, profile).await.0
+}
+
+/// The app and the switch of its readiness check.
+async fn start_switched(toml: &str, profile: Profile) -> (TestApp, Arc<AtomicBool>) {
+    let down = Arc::new(AtomicBool::new(false));
     let mut builder = Phurax::builder()
         .config(Config::from_toml_str(toml, profile).unwrap())
-        .extension(Checks);
+        .extension(Checks(down.clone()));
     if profile == Profile::Test {
         builder = builder.extension(TestIdentity);
     }
-    TestApp::start_with(builder).await
+    (TestApp::start_with(builder).await, down)
 }
 
 fn health(service: &str) -> HealthCheckRequest {
@@ -109,7 +114,7 @@ fn health(service: &str) -> HealthCheckRequest {
 
 #[phurax::test]
 async fn health_reports_the_readiness_checks() {
-    let app = start("", Profile::Test).await;
+    let (app, down) = start_switched("", Profile::Test).await;
     let check = async |service: &str| {
         app.grpc("grpc.health.v1.Health/Check")
             .call::<_, HealthCheckResponse>(&health(service))
@@ -126,10 +131,10 @@ async fn health_reports_the_readiness_checks() {
         Code::NotFound
     );
 
-    DOWN.store(true, Ordering::SeqCst);
-    let down = check("").await.unwrap();
-    DOWN.store(false, Ordering::SeqCst);
-    assert_eq!(down.status, ServingStatus::NotServing);
+    down.store(true, Ordering::SeqCst);
+    let answer = check("").await.unwrap();
+    down.store(false, Ordering::SeqCst);
+    assert_eq!(answer.status, ServingStatus::NotServing);
 
     // A stock client (tonic) watches: the first message is the current status.
     use axum::http::uri::PathAndQuery;
