@@ -103,6 +103,7 @@ impl Llm {
                     .await;
                 let reply = p
                     .finish(
+                        self,
                         &chats[*i],
                         result.map(|r| (r, route)),
                         usage_or(usage, *reserved),

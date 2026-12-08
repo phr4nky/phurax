@@ -6,6 +6,11 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- Guards on LLM answers (`[llm] answer_guard = "redact" | "block" | "off"`, default `redact`):
+  secrets (private keys, tokens of well-known services, JSON web tokens, connection strings with a
+  password, the configured model keys) and personal data the model wrote itself are withheld
+  (`[WITHHELD_<KIND>]`) or the answer refused, also while streaming (text that may still become a
+  leak waits). Logged by kind, `llm_answer_leaks_total`, audit `leaks` and `outcome = "withheld"`.
 - OpenTelemetry GenAI semantic conventions: model calls are client spans `chat <model>` /
   `embeddings <model>` with `gen_ai.*` attributes (provider, models, max tokens, finish reason,
   token and cache counts, `error.type`), agent runs `invoke_agent <Agent>` and tool calls

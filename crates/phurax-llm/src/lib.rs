@@ -76,6 +76,7 @@ mod batch;
 mod budget;
 pub mod eval;
 pub mod governance;
+pub mod leak;
 pub mod mcp_client;
 pub mod pii;
 mod provider;
@@ -102,6 +103,7 @@ pub use ag_ui::AgUiExtension;
 pub use agent::{Agent, AgentEvent, AgentReply, AgentSpec, AgentStep};
 pub use budget::{BudgetStore, MemoryBudgetStore};
 pub use governance::{PersonalData, Purpose, PurposeConfig, Register};
+pub use leak::AnswerGuard;
 pub use mcp_client::{McpClient, McpClientConfig, McpClients};
 use provider::{Key, Provider, ProviderRequest};
 pub use stream::ChatStream;
@@ -505,6 +507,10 @@ pub struct LlmConfig {
     /// injection: `block` (default: the model gets an error instead),
     /// `sanitize` (invisible characters removed, finding logged) or `off`.
     pub tool_output_guard: Option<phurax_ai::guard::OutputGuard>,
+    /// What happens to an answer with secrets or personal data the model
+    /// wrote: `redact` (default: `[WITHHELD_<KIND>]`), `block` (an error)
+    /// or `off` (see [`leak`]).
+    pub answer_guard: Option<AnswerGuard>,
 }
 
 /// `[llm.pii]`.
@@ -618,6 +624,7 @@ struct Inner {
     batch_poll: std::time::Duration,
     sanitize: bool,
     redactor: Option<pii::Redactor>,
+    leaks: Arc<leak::Leaks>,
     restore: bool,
     tokens_per_day: u64,
     tenants: BTreeMap<String, u64>,
@@ -731,6 +738,13 @@ impl Llm {
                 batch_poll: std::time::Duration::from_secs(cfg.batch_poll_secs.unwrap_or(30)),
                 sanitize: cfg.sanitize.unwrap_or(true),
                 redactor,
+                leaks: Arc::new(leak::Leaks::new(
+                    cfg.answer_guard.unwrap_or_default(),
+                    cfg.models
+                        .values()
+                        .filter_map(|m| m.api_key.clone())
+                        .collect(),
+                )),
                 restore: cfg.pii.restore.unwrap_or(true),
                 tokens_per_day: cfg.budget.tokens_per_day.unwrap_or(0),
                 tenants: cfg.budget.tenants,
@@ -1336,7 +1350,16 @@ impl Llm {
     ) -> Result<(Reply, pii::Redaction)> {
         let prepared = self.prepare(&chat).await?;
         let deltas = stream.map(|tx| {
-            stream::Deltas::new(tx, self.inner.restore.then(|| prepared.redaction.clone()))
+            stream::Deltas::new(
+                tx,
+                self.inner.restore.then(|| prepared.redaction.clone()),
+                self.inner.leaks.on().then(|| {
+                    (
+                        self.inner.leaks.clone(),
+                        self.redactor_for(prepared.admitted.purpose).1,
+                    )
+                }),
+            )
         });
         let started = Instant::now();
         let mut usage = Usage::default();
@@ -1383,7 +1406,7 @@ impl Llm {
         } else {
             "direct"
         };
-        let reply = prepared.finish(&chat, outcome, usage, started, how, cancelled)?;
+        let reply = prepared.finish(self, &chat, outcome, usage, started, how, cancelled)?;
         Ok((reply, prepared.redaction))
     }
 }
@@ -1453,8 +1476,12 @@ impl Prepared<'_> {
     }
 
     /// Audits the call and builds the reply (personal data still out).
+    /// Checks the answer for leaks ([`leak`]), audits the call and builds
+    /// the reply (personal data still out).
+    #[allow(clippy::too_many_arguments)]
     fn finish(
         &self,
+        llm: &Llm,
         chat: &Chat,
         outcome: Result<(provider::ProviderReply, &Route)>,
         usage: Usage,
@@ -1462,12 +1489,29 @@ impl Prepared<'_> {
         how: &str,
         cancelled: bool,
     ) -> Result<Reply> {
-        let (status, answered) = match &outcome {
-            Ok((_, route)) if cancelled => ("cancelled", route.name.as_str()),
-            Ok((r, route)) if r.stop == Stop::Refusal => ("refused", route.name.as_str()),
-            Ok((_, route)) => ("success", route.name.as_str()),
-            Err(_) => ("failure", self.name.as_str()),
+        let answered = match &outcome {
+            Ok((_, route)) => route.name.clone(),
+            Err(_) => self.name.clone(),
         };
+        let mut leaks = 0;
+        let outcome = outcome.and_then(|(mut r, route)| {
+            let personal = llm.redactor_for(self.admitted.purpose).1;
+            let (checked, n) = llm
+                .inner
+                .leaks
+                .check(&r.text, personal.as_ref(), &route.name);
+            leaks = n;
+            r.text = checked?;
+            Ok((r, route))
+        });
+        let status = match &outcome {
+            Ok(_) if cancelled => "cancelled",
+            Ok((r, _)) if r.stop == Stop::Refusal => "refused",
+            Ok(_) => "success",
+            Err(_) if leaks > 0 => "withheld",
+            Err(_) => "failure",
+        };
+        let answered = answered.as_str();
         tracing::info!(
             target: "phurax::audit",
             action = "llm",
@@ -1483,6 +1527,7 @@ impl Prepared<'_> {
             cache_write_tokens = usage.cache_write_tokens,
             counted_tokens = usage.counted_tokens,
             redacted = self.redaction.len(),
+            leaks,
             mode = how,
             duration_ms = started.elapsed().as_millis() as u64,
             outcome = status,

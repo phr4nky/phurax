@@ -125,6 +125,30 @@ impl Redactor {
     }
 }
 
+impl Redactor {
+    /// Where personal data is in a text, and its label: the same values
+    /// [`redact`](Self::redact) would replace (more specific kinds first,
+    /// overlaps dropped).
+    pub(crate) fn find(&self, text: &str) -> Vec<(std::ops::Range<usize>, String)> {
+        let mut found: Vec<(std::ops::Range<usize>, String)> = Vec::new();
+        for kind in &self.kinds {
+            for m in kind.pattern.find_iter(text) {
+                if kind.check.is_some_and(|check| !check(m.as_str())) {
+                    continue;
+                }
+                let r = m.range();
+                if found
+                    .iter()
+                    .all(|(o, _)| r.end <= o.start || r.start >= o.end)
+                {
+                    found.push((r, kind.label.clone()));
+                }
+            }
+        }
+        found
+    }
+}
+
 /// The values replaced in one request, to put back into the answer.
 #[derive(Clone, Debug, Default)]
 pub struct Redaction {
