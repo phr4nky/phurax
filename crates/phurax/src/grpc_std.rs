@@ -25,7 +25,8 @@ use axum::middleware::{Next, from_fn};
 use axum::routing::post;
 use phurax_core::{Access, Config, Container, Error, Profile, Result};
 use phurax_web::grpc::{
-    __call, __gate, __guard, Code, GrpcService, ResponseStream, Rpc, RpcInfo, Status, Streaming,
+    __call, __gate, __guard, Code, Descriptors, GrpcService, ResponseStream, Rpc, RpcInfo, Status,
+    Streaming,
 };
 use serde::Deserialize;
 
@@ -193,10 +194,10 @@ crate::__private::inventory::submit! {
     GrpcService { name: HEALTH, rpcs: health_rpcs }
 }
 crate::__private::inventory::submit! {
-    GrpcService { name: "grpc.reflection.v1.ServerReflection", rpcs: reflection_rpcs }
+    GrpcService { name: REFLECTION[0], rpcs: reflection_rpcs }
 }
 crate::__private::inventory::submit! {
-    GrpcService { name: "grpc.reflection.v1alpha.ServerReflection", rpcs: reflection_rpcs }
+    GrpcService { name: REFLECTION[1], rpcs: reflection_rpcs }
 }
 
 // --------------------------------------------------------------- config
@@ -284,93 +285,98 @@ pub(crate) fn router(container: &Arc<Container>, config: &Config) -> Result<Rout
     let cfg: GrpcConfig = config.get_section("grpc")?;
     let mut router = Router::new();
     if cfg.health {
-        let c = Arc::clone(container);
-        let check = Router::new().route(
-            CHECK.path,
-            post(move |req: Request| {
-                let c = Arc::clone(&c);
-                async move {
-                    __call(
-                        &CHECK,
-                        req,
-                        move |_, request: HealthCheckRequest| async move {
-                            if !known(&request.service) {
-                                return Err(Status::new(Code::NotFound, "unknown service"));
-                            }
-                            Ok(HealthCheckResponse {
-                                status: status(&c).await,
-                            })
-                        },
-                    )
-                    .await
-                }
-            }),
-        );
-        let c = Arc::clone(container);
-        let watch = Router::new().route(
-            WATCH.path,
-            post(move |req: Request| {
-                let c = Arc::clone(&c);
-                async move {
-                    __call(
-                        &WATCH,
-                        req,
-                        move |_, request: HealthCheckRequest| async move {
-                            Ok(ResponseStream::new(move |out| async move {
-                                let mut last = None;
-                                loop {
-                                    let now = if known(&request.service) {
-                                        status(&c).await
-                                    } else {
-                                        ServingStatus::ServiceUnknown
-                                    };
-                                    if last != Some(now) {
-                                        out.send(HealthCheckResponse { status: now }).await?;
-                                        last = Some(now);
-                                    }
-                                    tokio::time::sleep(WATCH_INTERVAL).await;
-                                }
-                            }))
-                        },
-                    )
-                    .await
-                }
-            }),
-        );
-        router = router
-            .merge(layered(check, &CHECK))
-            .merge(layered(watch, &WATCH));
+        router = router.merge(health_routes(container));
     }
-    let rpcs = match reflection(&cfg, config.profile()) {
-        Reflection::Off => None,
-        Reflection::Public => Some(&REFLECT_PUBLIC),
-        Reflection::Authenticated => {
-            if !cfg!(feature = "security") {
-                return Err(Error::config(
-                    "grpc.reflection = \"authenticated\" needs authentication: enable the \
-                     `oidc` feature (or `security` with API keys), or use \"off\"",
-                ));
-            }
-            Some(&REFLECT_AUTHENTICATED)
-        }
-    };
-    for rpc in rpcs.into_iter().flatten() {
-        let r = Router::new().route(
-            rpc.path,
-            post(move |req: Request| async move {
-                __call(
-                    rpc,
-                    req,
-                    move |_, requests: Streaming<ServerReflectionRequest>| async move {
-                        Ok(reflect(requests))
-                    },
-                )
-                .await
-            }),
-        );
-        router = router.merge(layered(r, rpc));
+    for rpc in reflection_rpcs_for(reflection(&cfg, config.profile()))? {
+        router = router.merge(reflection_route(rpc));
     }
     Ok(router)
+}
+
+fn health_routes(container: &Arc<Container>) -> Router {
+    let c = Arc::clone(container);
+    let check = Router::new().route(
+        CHECK.path,
+        post(move |req: Request| {
+            let c = Arc::clone(&c);
+            async move { __call(&CHECK, req, move |_, request| check(c, request)).await }
+        }),
+    );
+    let c = Arc::clone(container);
+    let watch = Router::new().route(
+        WATCH.path,
+        post(move |req: Request| {
+            let c = Arc::clone(&c);
+            async move { __call(&WATCH, req, move |_, request| watch(c, request)).await }
+        }),
+    );
+    layered(check, &CHECK).merge(layered(watch, &WATCH))
+}
+
+/// `Health/Check`: the status now, `NOT_FOUND` for a service this server
+/// does not offer.
+async fn check(
+    container: Arc<Container>,
+    request: HealthCheckRequest,
+) -> std::result::Result<HealthCheckResponse, Status> {
+    if !known(&request.service) {
+        return Err(Status::new(Code::NotFound, "unknown service"));
+    }
+    Ok(HealthCheckResponse {
+        status: status(&container).await,
+    })
+}
+
+/// `Health/Watch`: the status now, then every change.
+async fn watch(
+    container: Arc<Container>,
+    request: HealthCheckRequest,
+) -> std::result::Result<ResponseStream<HealthCheckResponse>, Status> {
+    Ok(ResponseStream::new(move |out| async move {
+        let mut last = None;
+        loop {
+            let now = if known(&request.service) {
+                status(&container).await
+            } else {
+                ServingStatus::ServiceUnknown
+            };
+            if last != Some(now) {
+                out.send(HealthCheckResponse { status: now }).await?;
+                last = Some(now);
+            }
+            tokio::time::sleep(WATCH_INTERVAL).await;
+        }
+    }))
+}
+
+/// The reflection routes a mode serves: none when off.
+fn reflection_rpcs_for(mode: Reflection) -> Result<&'static [Rpc]> {
+    match mode {
+        Reflection::Off => Ok(&[]),
+        Reflection::Public => Ok(&REFLECT_PUBLIC),
+        Reflection::Authenticated if cfg!(feature = "security") => Ok(&REFLECT_AUTHENTICATED),
+        Reflection::Authenticated => Err(Error::config(
+            "grpc.reflection = \"authenticated\" needs authentication: enable the \
+             `oidc` feature (or `security` with API keys), or use \"off\"",
+        )),
+    }
+}
+
+fn reflection_route(rpc: &'static Rpc) -> Router {
+    let route = Router::new().route(
+        rpc.path,
+        post(move |req: Request| async move {
+            __call(
+                rpc,
+                req,
+                move |_, requests: Streaming<ServerReflectionRequest>| async move {
+                    Ok(reflect(requests))
+                },
+            )
+            .await
+        }),
+    );
+    layered(route, rpc)
 }
 
 /// The schema tells a caller what to try: off in prod unless configured.
@@ -417,50 +423,67 @@ fn reflect(
     })
 }
 
-fn answer(
-    d: &phurax_web::grpc::Descriptors,
-    request: ServerReflectionRequest,
-) -> ServerReflectionResponse {
-    let error = |code: Code, message: &str| ErrorResponse {
-        error_code: code as i32,
-        error_message: message.into(),
-    };
-    let file = |name: Option<&String>| match name.and_then(|n| d.files.get(n)) {
-        Some(bytes) => Ok(FileDescriptorResponse {
-            file_descriptor_proto: vec![bytes.clone()],
-        }),
-        None => Err(error(Code::NotFound, "not found")),
-    };
+fn answer(descriptors: &Descriptors, request: ServerReflectionRequest) -> ServerReflectionResponse {
     let mut response = ServerReflectionResponse {
         valid_host: request.host.clone(),
         ..Default::default()
     };
-    let result = if request.list_services.is_some() {
-        response.list_services_response = Some(ListServiceResponse {
-            service: d
-                .services
-                .iter()
-                .map(|name| ServiceResponse { name: name.clone() })
-                .collect(),
-        });
-        Ok(())
-    } else if let Some(name) = &request.file_by_filename {
-        file(Some(name)).map(|f| response.file_descriptor_response = Some(f))
-    } else if let Some(symbol) = &request.file_containing_symbol {
-        file(d.symbols.get(symbol.trim_start_matches('.')))
-            .map(|f| response.file_descriptor_response = Some(f))
-    } else if request.file_containing_extension.is_some()
-        || request.all_extension_numbers_of_type.is_some()
-    {
-        Err(error(Code::NotFound, "this server declares no extensions"))
-    } else {
-        Err(error(Code::InvalidArgument, "empty request"))
-    };
-    if let Err(e) = result {
-        response.error_response = Some(e);
+    match lookup(descriptors, &request) {
+        Ok(Found::Services(list)) => response.list_services_response = Some(list),
+        Ok(Found::File(file)) => response.file_descriptor_response = Some(file),
+        Err(error) => response.error_response = Some(error),
     }
     response.original_request = Some(request);
     response
+}
+
+/// What a reflection request asks for, when it is there.
+enum Found {
+    Services(ListServiceResponse),
+    File(FileDescriptorResponse),
+}
+
+fn lookup(
+    d: &Descriptors,
+    request: &ServerReflectionRequest,
+) -> std::result::Result<Found, ErrorResponse> {
+    let file = |name: Option<&String>| {
+        name.and_then(|n| d.files.get(n))
+            .map(|bytes| {
+                Found::File(FileDescriptorResponse {
+                    file_descriptor_proto: vec![bytes.clone()],
+                })
+            })
+            .ok_or_else(|| reflection_error(Code::NotFound, "not found"))
+    };
+    if request.list_services.is_some() {
+        let service = d
+            .services
+            .iter()
+            .map(|name| ServiceResponse { name: name.clone() })
+            .collect();
+        Ok(Found::Services(ListServiceResponse { service }))
+    } else if let Some(name) = &request.file_by_filename {
+        file(Some(name))
+    } else if let Some(symbol) = &request.file_containing_symbol {
+        file(d.symbols.get(symbol.trim_start_matches('.')))
+    } else if request.file_containing_extension.is_some()
+        || request.all_extension_numbers_of_type.is_some()
+    {
+        Err(reflection_error(
+            Code::NotFound,
+            "this server declares no extensions",
+        ))
+    } else {
+        Err(reflection_error(Code::InvalidArgument, "empty request"))
+    }
+}
+
+fn reflection_error(code: Code, message: &str) -> ErrorResponse {
+    ErrorResponse {
+        error_code: code as i32,
+        error_message: message.into(),
+    }
 }
 
 #[cfg(test)]

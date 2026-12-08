@@ -125,63 +125,54 @@ pub fn inventory(config: Option<&Config>) -> Vec<CryptoAsset> {
     let network = config
         .and_then(|c| NetworkConfig::load(c).ok())
         .unwrap_or_default();
-    let has = |section: &str| config.is_some_and(|c| c.contains(section));
-    let mut out = Vec::new();
+    let configured = |section: &str| config.is_some_and(|c| c.contains(section));
+    let mut out = tls(network.post_quantum);
+    out.extend(tokens_and_sessions(configured("auth.session")));
+    out.extend(hashes(configured("auth.api_keys")));
+    out.push(CryptoAsset::new(
+        "OS random generator",
+        "drbg",
+        "session ids, API keys, nonces, WebSocket tickets",
+        "core",
+        5,
+    ));
+    out
+}
 
-    // TLS: every outgoing connection the framework opens.
-    let policy = match network.post_quantum {
-        PostQuantum::Prefer => "post-quantum preferred, classical fallback",
-        PostQuantum::Require => "post-quantum required",
-    };
-    let groups = network.post_quantum.group_names();
-    let provider = phurax_core::tls_provider();
-    let suites: Vec<String> = provider
+const TLS_SOURCE: &str = "network.post_quantum";
+
+/// Every outgoing TLS connection the framework opens: the protocol, its key
+/// exchange groups, record encryption and certificate signatures.
+fn tls(policy: PostQuantum) -> Vec<CryptoAsset> {
+    let groups = policy.group_names();
+    let suites: Vec<String> = phurax_core::tls_provider()
         .cipher_suites
         .iter()
         .map(|s| format!("{:?}", s.suite()))
         .collect();
-    let tls_level = if network.post_quantum == PostQuantum::Require {
-        3
-    } else {
-        0
+    let (description, level) = match policy {
+        PostQuantum::Prefer => ("post-quantum preferred, classical fallback", 0),
+        PostQuantum::Require => ("post-quantum required", 3),
     };
-    out.push(
+    let mut out = vec![
         CryptoAsset::new(
             "TLS",
             "protocol",
             format!(
                 "outgoing connections: identity provider, Vault, REST clients, LLM providers, \
-                 OpenTelemetry, Cassandra; {policy} (PostgreSQL, MySQL and NATS offer the same \
-                 groups first but may fall back)"
+                 OpenTelemetry, Cassandra; {description} (PostgreSQL, MySQL and NATS offer the \
+                 same groups first but may fall back)"
             ),
-            "network.post_quantum",
-            tls_level,
+            TLS_SOURCE,
+            level,
         )
         .detail(format!(
             "key exchange: {}; cipher suites: {}",
             groups.join(", "),
             suites.join(", ")
         )),
-    );
-    for g in &groups {
-        let purpose = if group_level(g) > 0 {
-            "TLS key exchange, hybrid: protects recorded traffic against later decryption"
-        } else {
-            "TLS key exchange with servers that offer no post-quantum group"
-        };
-        let primitive = if group_level(g) > 0 {
-            "kem"
-        } else {
-            "key-agree"
-        };
-        out.push(CryptoAsset::new(
-            g.clone(),
-            primitive,
-            purpose,
-            "network.post_quantum",
-            group_level(g),
-        ));
-    }
+    ];
+    out.extend(groups.iter().map(|g| key_exchange(g)));
     for (name, level) in [
         ("AES-256-GCM", 5),
         ("AES-128-GCM", 1),
@@ -191,7 +182,7 @@ pub fn inventory(config: Option<&Config>) -> Vec<CryptoAsset> {
             name,
             "ae",
             "TLS record encryption",
-            "network.post_quantum",
+            TLS_SOURCE,
             level,
         ));
     }
@@ -205,73 +196,87 @@ pub fn inventory(config: Option<&Config>) -> Vec<CryptoAsset> {
         )
         .detail("depends on the certificates your servers and authorities issue"),
     );
+    out
+}
 
-    if cfg!(feature = "oidc") {
-        out.push(
-            CryptoAsset::new(
-                "RS256, RS384, RS512, PS256, PS384, PS512, ES256, ES384, EdDSA",
-                "signature",
-                "verifying access tokens (JWT); HS* and none are refused",
-                "oidc",
-                0,
-            )
-            .detail(
-                "the identity provider chooses the algorithm; post-quantum JWT signatures \
-                 (ML-DSA) are not standardised yet",
-            ),
-        );
-        if has("auth.session") {
-            out.push(CryptoAsset::new(
-                "AES-256-GCM",
-                "ae",
-                "encrypting the tokens of browser sessions at rest",
-                "auth.session",
-                5,
-            ));
-            out.push(CryptoAsset::new(
-                "SHA-256",
-                "hash",
-                "session store keys, the session encryption key (derived from a 256-bit secret), PKCE S256",
-                "auth.session",
-                2,
-            ));
-        }
+/// A TLS key exchange group: a hybrid KEM, or classical key agreement.
+fn key_exchange(group: &str) -> CryptoAsset {
+    let level = group_level(group);
+    let (primitive, purpose) = if level > 0 {
+        (
+            "kem",
+            "TLS key exchange, hybrid: protects recorded traffic against later decryption",
+        )
+    } else {
+        (
+            "key-agree",
+            "TLS key exchange with servers that offer no post-quantum group",
+        )
+    };
+    CryptoAsset::new(group, primitive, purpose, TLS_SOURCE, level)
+}
+
+/// Access token signatures and, with `[auth.session]`, browser sessions.
+fn tokens_and_sessions(sessions: bool) -> Vec<CryptoAsset> {
+    if !cfg!(feature = "oidc") {
+        return Vec::new();
     }
-    if cfg!(feature = "security") && has("auth.api_keys") {
+    let mut out = vec![
+        CryptoAsset::new(
+            "RS256, RS384, RS512, PS256, PS384, PS512, ES256, ES384, EdDSA",
+            "signature",
+            "verifying access tokens (JWT); HS* and none are refused",
+            "oidc",
+            0,
+        )
+        .detail(
+            "the identity provider chooses the algorithm; post-quantum JWT signatures \
+             (ML-DSA) are not standardised yet",
+        ),
+    ];
+    if sessions {
         out.push(CryptoAsset::new(
-            "SHA-256",
-            "hash",
+            "AES-256-GCM",
+            "ae",
+            "encrypting the tokens of browser sessions at rest",
+            "auth.session",
+            5,
+        ));
+        out.push(sha256(
+            "session store keys, the session encryption key (derived from a 256-bit secret), PKCE S256",
+            "auth.session",
+        ));
+    }
+    out
+}
+
+/// SHA-256 where secrets or personal keys are stored only as hashes.
+fn hashes(api_keys: bool) -> Vec<CryptoAsset> {
+    let mut out = Vec::new();
+    if cfg!(feature = "security") && api_keys {
+        out.push(sha256(
             "storing API keys (244 random bits) only as hashes; compared in constant time",
             "auth.api_keys",
-            2,
         ));
     }
     if cfg!(feature = "websockets") && cfg!(feature = "redis") {
-        out.push(CryptoAsset::new(
-            "SHA-256",
-            "hash",
+        out.push(sha256(
             "WebSocket tickets in Redis are stored under their hash",
             "websockets",
-            2,
         ));
     }
     if cfg!(feature = "redis") {
-        out.push(CryptoAsset::new(
-            "SHA-256",
-            "hash",
+        out.push(sha256(
             "pseudonymous keys for rate limits, caches and token budgets in Redis",
             "redis",
-            2,
         ));
     }
-    out.push(CryptoAsset::new(
-        "OS random generator",
-        "drbg",
-        "session ids, API keys, nonces, WebSocket tickets",
-        "core",
-        5,
-    ));
     out
+}
+
+/// SHA-256: NIST category 2 against a quantum computer (Grover).
+fn sha256(purpose: &str, source: &'static str) -> CryptoAsset {
+    CryptoAsset::new("SHA-256", "hash", purpose, source, 2)
 }
 
 /// The inventory as a CycloneDX 1.6 BOM.
