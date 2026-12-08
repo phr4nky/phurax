@@ -6,6 +6,10 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- Token exchange (RFC 8693): `[rest_clients.<name>.token_exchange]` and
+  `.on_behalf_of(&principal)` call another service as the user, with a token the identity provider
+  issues for it, cached per user; `actor = true` names the application as the actor. The caller's
+  token (`Principal::access_token`, never serialized or printed) is never forwarded.
 - gRPC servers offer the standard health service `grpc.health.v1.Health` (`Check`, `Watch`) with
   the readiness checks of `/q/health/ready`, for Kubernetes gRPC probes; and server reflection
   (`grpc.reflection.v1` and `v1alpha`) for grpcurl and Postman, public in dev and test and off in

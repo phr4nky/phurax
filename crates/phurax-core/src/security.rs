@@ -84,6 +84,35 @@ pub struct Principal {
     /// All token claims.
     #[serde(skip)]
     pub claims: serde_json::Value,
+    /// The access token the caller presented (bearer token or browser
+    /// session); `None` for API keys and test identities. Only a REST client
+    /// with `token_exchange` uses it, to get a token for another service
+    /// ([RFC 8693](https://www.rfc-editor.org/rfc/rfc8693)); it is never
+    /// serialized or printed.
+    #[serde(skip)]
+    pub access_token: Option<AccessToken>,
+}
+
+/// An access token, kept out of logs: `Debug` prints `AccessToken(***)`.
+#[derive(Clone, PartialEq, Eq)]
+pub struct AccessToken(std::sync::Arc<str>);
+
+impl AccessToken {
+    /// Wraps a token.
+    pub fn new(token: impl Into<std::sync::Arc<str>>) -> Self {
+        Self(token.into())
+    }
+
+    /// The token itself, to send it to a token endpoint.
+    pub fn secret(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for AccessToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AccessToken(***)")
+    }
 }
 
 impl Principal {
@@ -99,6 +128,7 @@ impl Principal {
             tenant: None,
             permissions: BTreeSet::new(),
             claims: serde_json::Value::Null,
+            access_token: None,
         }
     }
 

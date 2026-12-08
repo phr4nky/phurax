@@ -1122,6 +1122,44 @@ ca_cert = "/var/run/secrets/tls/ca.crt"        # an internal CA, added to the sy
 - **mTLS:** the client certificate is presented to the API and to the token endpoint
   (certificate-bound tokens, RFC 8705). `tls` set under `[rest_client]` applies to every client.
 
+#### Calling another service as the user: token exchange (RFC 8693)
+
+When a service (or an agent's tool) calls another service on behalf of the logged-in user, the
+other service should see the user, not a technical account. `token_exchange` asks the identity
+provider for a token meant for that service, in exchange for the caller's own token:
+
+```toml
+[rest_clients.inventory]
+base_url = "https://inventory.internal"
+
+[rest_clients.inventory.token_exchange]
+token_url = "https://sso.example.com/realms/prod/protocol/openid-connect/token"
+client_id = "orders"
+audience = "inventory"   # or resource = "https://inventory.internal"; scope = "…"
+actor = true             # also send this application's own token as actor_token
+# client_secret from PHURAX_REST_CLIENTS__INVENTORY__TOKEN_EXCHANGE__CLIENT_SECRET
+```
+
+```rust
+let stock: Stock = self.inventory.get("/stock/42").on_behalf_of(&principal).send_json().await?;
+```
+
+- **The caller's token is never passed on.** It goes only to the token endpoint. A client without
+  `token_exchange` refuses `.on_behalf_of(…)` instead of forwarding it, and the exchanged token
+  is sent only to the client's own `base_url` origin.
+- **One token per user.** Exchanged tokens are cached per caller (under a hash of the caller's
+  token) until shortly before they expire; one user never gets another's. A `401` exchanges once
+  more.
+- **The acting application is named.** The identity provider knows the client that asked
+  (`azp`); with `actor = true` the application's client-credentials token is sent as
+  `actor_token`, so providers that support it add an `act` claim.
+- **Explicit.** A client with only `token_exchange` refuses requests without `.on_behalf_of(…)`;
+  callers without an access token (API keys, test identities) get `403`. A refused exchange is
+  `503` with the OAuth2 error code; the provider's description, which may echo the token, is not
+  passed on.
+- `Principal::access_token` holds the caller's token for this; it is never serialized and
+  `Debug` prints `AccessToken(***)`.
+
 ### Audit, attack surface, supply chain
 
 - `#[audited]` writes one structured event per request (who, what, outcome) to the tracing target

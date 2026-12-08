@@ -40,7 +40,9 @@
 //!   (retryable with `#[retry]`), other `4xx` answers are `500`.
 //!
 //! Outgoing authentication (see [`auth`]): `[rest_clients.<name>.oauth2]`
-//! fetches and caches client-credentials tokens, `[rest_clients.<name>.tls]`
+//! fetches and caches client-credentials tokens,
+//! `[rest_clients.<name>.token_exchange]` calls as the user
+//! (`.on_behalf_of(&principal)`, RFC 8693), `[rest_clients.<name>.tls]`
 //! presents a client certificate (mTLS) and trusts an internal CA.
 
 pub mod auth;
@@ -58,7 +60,7 @@ use reqwest::{Method, StatusCode, Url};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
-pub use auth::{OAuth2Config, TlsConfig};
+pub use auth::{OAuth2Config, TlsConfig, TokenExchangeConfig};
 pub use reqwest;
 pub use ssrf::{AddressPolicy, Network};
 
@@ -93,6 +95,8 @@ pub struct ClientConfig {
     pub propagate_trace: Option<bool>,
     /// OAuth2 client credentials (named clients only).
     pub oauth2: Option<OAuth2Config>,
+    /// Token exchange: calls as the user (named clients only).
+    pub token_exchange: Option<TokenExchangeConfig>,
     /// Client certificate (mTLS) and extra trusted roots.
     pub tls: Option<TlsConfig>,
     /// Send requests through the egress proxy of `[network]` (named clients
@@ -128,6 +132,7 @@ impl ClientConfig {
             propagate_trace: self.propagate_trace.or(defaults.propagate_trace),
             // Credentials belong to one client; never inherited.
             oauth2: self.oauth2.clone(),
+            token_exchange: self.token_exchange.clone(),
             tls: self.tls.clone().or_else(|| defaults.tls.clone()),
             // A decision per destination; never inherited.
             proxy: self.proxy,
@@ -290,6 +295,7 @@ struct Inner {
     #[cfg_attr(not(feature = "otel"), allow(dead_code))]
     propagate_trace: bool,
     oauth2: Option<auth::TokenSource>,
+    exchange: Option<auth::TokenExchange>,
 }
 
 impl RestClient {
@@ -386,6 +392,24 @@ impl RestClient {
             )?),
             None => None,
         };
+        let exchange = match &cfg.token_exchange {
+            Some(_) if base.is_none() => {
+                return Err(err(
+                    "token_exchange needs base_url: tokens are only sent to the client's own origin"
+                        .into(),
+                ));
+            }
+            Some(t) => Some(auth::TokenExchange::new(
+                name,
+                t,
+                allow_http,
+                &policy,
+                (connect_timeout, timeout),
+                cfg.tls.as_ref(),
+                egress,
+            )?),
+            None => None,
+        };
         let policy = Arc::new(policy);
         let max_redirects = cfg.max_redirects.unwrap_or(5);
         let redirect_policy = policy.clone();
@@ -426,6 +450,7 @@ impl RestClient {
                 max_response_bytes: cfg.max_response_bytes.unwrap_or(10 << 20),
                 propagate_trace: cfg.propagate_trace.unwrap_or(true),
                 oauth2,
+                exchange,
             }),
         })
     }
@@ -494,6 +519,7 @@ impl RestClient {
             headers: Vec::new(),
             query: Vec::new(),
             body: None,
+            on_behalf_of: None,
         }
     }
 
@@ -570,6 +596,36 @@ pub struct Request {
     headers: Vec<(String, String)>,
     query: Vec<(String, String)>,
     body: Option<Result<Vec<u8>>>,
+    /// The caller to act for: `Some(None)` when it has no access token.
+    on_behalf_of: Option<Option<phurax_core::AccessToken>>,
+}
+
+/// How a request authenticates.
+enum Auth<'a> {
+    None,
+    /// The client's own token (`oauth2`).
+    Client(&'a auth::TokenSource),
+    /// A token for the caller (`token_exchange`), from the caller's token.
+    Exchange(&'a auth::TokenExchange, &'a str),
+}
+
+impl Auth<'_> {
+    async fn token(&self) -> Result<Option<Arc<str>>> {
+        Ok(match self {
+            Auth::None => None,
+            Auth::Client(source) => Some(source.token().await?),
+            Auth::Exchange(exchange, subject) => Some(exchange.token(subject).await?),
+        })
+    }
+
+    /// The token was refused: the next call fetches a new one.
+    async fn invalidate(&self, token: &str) {
+        match self {
+            Auth::None => {}
+            Auth::Client(source) => source.invalidate(token).await,
+            Auth::Exchange(exchange, subject) => exchange.invalidate(subject, token),
+        }
+    }
 }
 
 impl Request {
@@ -582,6 +638,16 @@ impl Request {
     /// `Authorization: Bearer …`
     pub fn bearer_auth(self, token: &str) -> Self {
         self.header("authorization", format!("Bearer {token}"))
+    }
+
+    /// Calls as `principal`: its access token is exchanged for a token for
+    /// this client's service (`[rest_clients.<name>.token_exchange]`, RFC
+    /// 8693). The request fails if the client has no `token_exchange`, if the
+    /// caller has no access token (API keys, test identities), or if it
+    /// leaves the client's own origin.
+    pub fn on_behalf_of(mut self, principal: &phurax_core::Principal) -> Self {
+        self.on_behalf_of = Some(principal.access_token.clone());
+        self
     }
 
     /// Adds a query parameter (encoded).
@@ -625,6 +691,7 @@ impl Request {
         if !self.query.is_empty() {
             url.query_pairs_mut().extend_pairs(self.query.iter());
         }
+        let auth = auth_for(inner, &self.headers, &self.on_behalf_of, &url)?;
         let body = self.body.transpose()?;
         let build = |token: Option<&str>| {
             let mut req = inner.http.request(self.method.clone(), url.clone());
@@ -650,18 +717,6 @@ impl Request {
             }
             req
         };
-        // The token goes to the client's own origin only, and not when the
-        // caller set Authorization itself.
-        let tokens = inner.oauth2.as_ref().filter(|_| {
-            inner
-                .base
-                .as_ref()
-                .is_some_and(|b| b.origin() == url.origin())
-                && !self
-                    .headers
-                    .iter()
-                    .any(|(k, _)| k.eq_ignore_ascii_case("authorization"))
-        });
         let started = Instant::now();
         let target = format!(
             "{} {}{}",
@@ -691,19 +746,16 @@ impl Request {
         };
         let mut retried = false;
         let mut res = loop {
-            let token = match tokens {
-                Some(t) => Some(t.token().await.inspect_err(|_| record(None, "auth"))?),
-                None => None,
-            };
+            let token = auth.token().await.inspect_err(|_| record(None, "auth"))?;
             let res = build(token.as_deref()).send().await.map_err(|e| {
                 record(None, error_type(&e));
                 transport_error(&inner.name, &target, &e)
             })?;
-            match (tokens, token) {
+            match token {
                 // Revoked or rotated early: one retry with a fresh token.
-                (Some(t), Some(token)) if res.status() == StatusCode::UNAUTHORIZED && !retried => {
+                Some(token) if res.status() == StatusCode::UNAUTHORIZED && !retried => {
                     record(Some(401), "none");
-                    t.invalidate(&token).await;
+                    auth.invalidate(&token).await;
                     retried = true;
                     tracing::debug!(client = %inner.name, target = %target, "401 with a cached token, retrying with a new one");
                 }
@@ -750,6 +802,52 @@ impl Request {
     /// Sends the request and decodes a JSON answer.
     pub async fn send_json<T: DeserializeOwned>(self) -> Result<T> {
         self.send().await?.json()
+    }
+}
+
+/// How a request with `headers`, for `on_behalf_of`, authenticates at `url`.
+fn auth_for<'a>(
+    inner: &'a Inner,
+    headers: &[(String, String)],
+    on_behalf_of: &'a Option<Option<phurax_core::AccessToken>>,
+    url: &Url,
+) -> Result<Auth<'a>> {
+    let own_origin = inner
+        .base
+        .as_ref()
+        .is_some_and(|b| b.origin() == url.origin());
+    let explicit = headers
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case("authorization"));
+    let refuse = |m: &str| Error::config(format!("REST client `{}`: {m}", inner.name));
+    match on_behalf_of {
+        Some(_) if inner.exchange.is_none() => Err(refuse(
+            "on_behalf_of needs [rest_clients.<name>.token_exchange]: the caller's own token \
+             is never passed on",
+        )),
+        Some(_) if !own_origin => Err(refuse(
+            "on_behalf_of: tokens are only sent to the client's own origin (base_url)",
+        )),
+        Some(_) if explicit => Err(refuse("on_behalf_of and an Authorization header: use one")),
+        Some(None) => Err(Error::forbidden(
+            "this caller cannot be represented: it has no access token (API keys and test \
+             identities cannot be exchanged)",
+        )),
+        Some(Some(subject)) => Ok(Auth::Exchange(
+            inner.exchange.as_ref().expect("checked above"),
+            subject.secret(),
+        )),
+        // The token goes to the client's own origin only, and not when
+        // the caller set Authorization itself.
+        None if !own_origin || explicit => Ok(Auth::None),
+        None => match (&inner.oauth2, &inner.exchange) {
+            (Some(source), _) => Ok(Auth::Client(source)),
+            (None, Some(_)) => Err(refuse(
+                "token_exchange calls as a user: add .on_behalf_of(&principal) (or configure \
+                 oauth2 for calls as the application)",
+            )),
+            (None, None) => Ok(Auth::None),
+        },
     }
 }
 
@@ -915,9 +1013,9 @@ pub fn clients_from_config(config: &Config) -> Result<RestClients> {
             "[rest_client] holds defaults; put base_url under [rest_clients.<name>]",
         ));
     }
-    if defaults.oauth2.is_some() {
+    if defaults.oauth2.is_some() || defaults.token_exchange.is_some() {
         return Err(Error::config(
-            "[rest_client] holds defaults; put oauth2 under [rest_clients.<name>] (credentials belong to one client)",
+            "[rest_client] holds defaults; put oauth2 and token_exchange under [rest_clients.<name>] (credentials belong to one client)",
         ));
     }
     let named: BTreeMap<String, ClientConfig> = config.get_section("rest_clients")?;

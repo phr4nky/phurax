@@ -74,6 +74,9 @@ A start error is a `configuration error:` line that names the key or environment
 
 | Response | Reason |
 |---|---|
+| `on_behalf_of needs [rest_clients.<name>.token_exchange]` | The client has no `token_exchange`, and the caller's own token is never forwarded. Configure `token_exchange` (the identity provider must allow token exchange for your client id); don't send the caller's token with `.bearer_auth(…)`: it was issued for your service, not that one. |
+| `token_exchange calls as a user: add .on_behalf_of(&principal)` | A client with only `token_exchange` does not call anonymously. Pass `.on_behalf_of(&principal)`, or add `oauth2` for calls as the application. |
+| `403 … this caller cannot be represented` | The caller logged in with an API key or a test identity and has no token to exchange. Call as the application (`oauth2`) if the target allows it. |
 | `401` on an endpoint you expected to be open | It has an access rule other than `#[permit_all]`; send a token (tests: the `x-phurax-test-user` header). |
 | `403` with a valid login | The role or permission is missing. Permissions come from `[auth.permissions]` (role → permissions) and the token. |
 | `422` with `errors: [{field, code, message}]` | Validation refused the input. The fields name what to change. |
