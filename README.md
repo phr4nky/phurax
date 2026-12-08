@@ -356,6 +356,16 @@ What every call gets:
   replaced by placeholders such as `[EMAIL_1]` before the request leaves; the answer gets the
   values back (`restore = false` keeps the placeholders). Invisible and bidirectional control
   characters are removed from the messages.
+- **Answers are checked before they leave.** Secrets (private keys, AWS, GitHub, Anthropic,
+  OpenAI, Slack, Google and Stripe keys, JSON web tokens, connection strings with a password, the
+  `api_key`s of `[llm.models]`) and personal data the model wrote itself become
+  `[WITHHELD_<KIND>]`. Personal data counts only where requests are redacted: the model only saw
+  placeholders, so a real e-mail address in its answer did not come from the caller (the caller's
+  own values, put back, are not touched). `[llm] answer_guard = "block"` refuses such an answer
+  (`500`, audit `outcome = "withheld"`), `"off"` checks nothing. Every find is logged by kind
+  (never the value), counted in `llm_answer_leaks_total` and in the audit's `leaks`. Streamed
+  answers hold back the last 48 bytes and the word being written, so a secret never goes out in
+  part.
 - **Budgets per tenant.** Tokens are counted per tenant and UTC day; over its budget a tenant gets
   `429`. If the store cannot be reached, calls are refused with `503` rather than run uncounted.
 - **Prompt caching.** Anthropic models cache the system prompt with the tools before it, and a
@@ -2145,7 +2155,6 @@ Next:
 - **AI**
   - Hybrid search for knowledge (full text and vectors) with reranking, and multimodal documents
     (images, PDFs)
-  - Guards on answers: scanning model output for leaked personal data and secrets before it leaves
 - **Protocols**
   - HTTP/3 (QUIC) next to HTTP/2, and WebTransport for low-latency streams
   - gRPC: `oneof` in messages, gzip compression, and gRPC-Web for browsers

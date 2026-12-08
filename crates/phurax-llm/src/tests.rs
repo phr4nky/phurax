@@ -108,11 +108,17 @@ fn openai_text(text: &str) -> Value {
 }
 
 fn config(base: &str, extra: &str) -> Config {
+    config_with(base, "", extra)
+}
+
+/// `config`, with keys of `[llm]`.
+fn config_with(base: &str, llm: &str, extra: &str) -> Config {
     Config::from_toml_str(
         &format!(
             r#"
 [llm]
 default = "claude"
+{llm}
 
 [llm.models.claude]
 provider = "anthropic"
@@ -1124,7 +1130,8 @@ mod agents {
     #[tokio::test]
     async fn streamed_runs_send_pieces_and_stop_when_nobody_reads() {
         let (fake, base) = fake().await;
-        let c = container(config(&base, "")).await;
+        // Pieces as the model sent them: no answer guard holding text back.
+        let c = container(config_with(&base, "answer_guard = \"off\"", "")).await;
         let agent = Agent::build(&c, ORDERS).await.unwrap();
         let acme = support("acme");
 
@@ -2315,8 +2322,12 @@ mod streaming {
     }
 
     fn mock() -> Llm {
+        mock_with("")
+    }
+
+    fn mock_with(llm: &str) -> Llm {
         let config = Config::from_toml_str(
-            "[llm.models.mock]\nprovider = \"mock\"\nmodel = \"m\"\nreply = \"one two three four five six seven eight nine ten\"",
+            &format!("[llm]\n{llm}\n[llm.models.mock]\nprovider = \"mock\"\nmodel = \"m\"\nreply = \"one two three four five six seven eight nine ten\""),
             Profile::Test,
         )
         .unwrap();
@@ -2325,7 +2336,8 @@ mod streaming {
 
     #[tokio::test]
     async fn a_reader_that_leaves_still_pays() {
-        let llm = mock();
+        // Without the answer guard, which holds short answers back whole.
+        let llm = mock_with("answer_guard = \"off\"");
         let acme = Tenant::new_unchecked("acme");
         let mut stream = llm
             .chat_stream(Chat::new().user("Hi").tenant(&acme))
@@ -2545,10 +2557,12 @@ mod telemetry {
     use tracing::span::{Attributes, Id, Record};
     use tracing_subscriber::layer::{Context, Layer, SubscriberExt};
 
-    type Spans = Arc<Mutex<BTreeMap<u64, (String, BTreeMap<String, String>)>>>;
+    /// Every span in order, with its fields.
+    type Spans = Arc<Mutex<Vec<(String, BTreeMap<String, String>)>>>;
 
-    /// Keeps every span with its fields.
-    struct Recorder(Spans);
+    /// Keeps every span; span ids are reused once a span closed, so they
+    /// point to the latest span with that id.
+    struct Recorder(Spans, Mutex<BTreeMap<u64, usize>>);
 
     struct Fields<'a>(&'a mut BTreeMap<String, String>);
 
@@ -2568,13 +2582,17 @@ mod telemetry {
         fn on_new_span(&self, attrs: &Attributes<'_>, id: &Id, _: Context<'_, S>) {
             let mut fields = BTreeMap::new();
             attrs.record(&mut Fields(&mut fields));
-            self.0
+            let mut spans = self.0.lock().unwrap();
+            spans.push((attrs.metadata().name().to_string(), fields));
+            self.1
                 .lock()
                 .unwrap()
-                .insert(id.into_u64(), (attrs.metadata().name().to_string(), fields));
+                .insert(id.into_u64(), spans.len() - 1);
         }
         fn on_record(&self, id: &Id, values: &Record<'_>, _: Context<'_, S>) {
-            if let Some((_, fields)) = self.0.lock().unwrap().get_mut(&id.into_u64()) {
+            if let Some(i) = self.1.lock().unwrap().get(&id.into_u64())
+                && let Some((_, fields)) = self.0.lock().unwrap().get_mut(*i)
+            {
                 values.record(&mut Fields(fields));
             }
         }
@@ -2582,7 +2600,8 @@ mod telemetry {
 
     fn record() -> (Spans, tracing::subscriber::DefaultGuard) {
         let spans = Spans::default();
-        let subscriber = tracing_subscriber::registry().with(Recorder(spans.clone()));
+        let subscriber =
+            tracing_subscriber::registry().with(Recorder(spans.clone(), Mutex::default()));
         (spans, tracing::subscriber::set_default(subscriber))
     }
 
@@ -2590,7 +2609,7 @@ mod telemetry {
         spans
             .lock()
             .unwrap()
-            .values()
+            .iter()
             .filter(|(n, _)| n == name)
             .map(|(_, f)| f.clone())
             .collect()
@@ -2670,5 +2689,118 @@ mod telemetry {
         assert_eq!(calls[0]["gen_ai.response.finish_reasons"], "tool_calls");
         let all = format!("{:?}", spans.lock().unwrap());
         assert!(!all.contains("bo@example.org"), "{all}");
+    }
+}
+
+mod answer_guard {
+    use super::*;
+
+    #[tokio::test]
+    async fn secrets_and_new_personal_data_are_withheld_from_answers() {
+        let (fake, base) = fake().await;
+        let llm = Llm::from_config(&config(&base, "")).unwrap();
+        fake.queue(
+            200,
+            anthropic_text(
+                "Wrote to [EMAIL_1]; also cc bo@example.org. Use key sk-test or AKIAIOSFODNN7EXAMPLE.",
+                10,
+                5,
+            ),
+        );
+        let reply = llm
+            .chat(Chat::new().user("Mail ada@example.com."))
+            .await
+            .unwrap();
+        // The caller's own data comes back; what the model added does not.
+        assert_eq!(
+            reply.text,
+            "Wrote to ada@example.com; also cc [WITHHELD_EMAIL]. Use key sk-test or [WITHHELD_AWS_KEY]."
+        );
+    }
+
+    #[tokio::test]
+    async fn the_model_keys_of_the_application_never_leave() {
+        let (fake, base) = fake().await;
+        let llm = Llm::from_config(&config(&base, "api_key = \"local-key-0123456789\"")).unwrap();
+        fake.queue(200, anthropic_text("It is local-key-0123456789.", 10, 5));
+        let reply = llm.chat(Chat::new().user("Key?")).await.unwrap();
+        assert_eq!(reply.text, "It is [WITHHELD_SECRET].");
+    }
+
+    #[tokio::test]
+    async fn block_refuses_the_answer_and_still_counts_it() {
+        let (fake, base) = fake().await;
+        let llm = Llm::from_config(&config_with(
+            &base,
+            "answer_guard = \"block\"\n[llm.budget]\ntokens_per_day = 1000",
+            "",
+        ))
+        .unwrap();
+        let acme = Tenant::new_unchecked("acme");
+        fake.queue(
+            200,
+            anthropic_text("token ghp_0123456789abcdefghijklmnopqrstuvwxyz", 10, 5),
+        );
+        let err = llm
+            .chat(Chat::new().user("Hi").tenant(&acme))
+            .await
+            .unwrap_err();
+        assert_eq!(err.status(), 500);
+        assert!(!format!("{err:#}").contains("ghp_"));
+        assert!(llm.used_today(Some("acme")).await.unwrap() > 0);
+
+        // Streamed: nothing of the leak goes out, and the stream fails.
+        fake.queue(
+            200,
+            anthropic_stream(&["Here: ", "AKIAIOSF", "ODNN7EXAMPLE", " done"], "end_turn"),
+        );
+        // Short: still held back when the leak shows, so nothing went out
+        // and the call itself fails.
+        let err = llm.chat_stream(Chat::new().user("Hi")).await.err().unwrap();
+        assert_eq!(err.status(), 500);
+
+        // Long: what came before the leak streams, then the stream fails.
+        let words = "Fine words here. ".repeat(8);
+        fake.queue(
+            200,
+            anthropic_stream(
+                &[&words, "Key AKIAIOSF", "ODNN7EXAMPLE", " and more"],
+                "end_turn",
+            ),
+        );
+        let mut stream = llm.chat_stream(Chat::new().user("Hi")).await.unwrap();
+        let mut text = String::new();
+        let mut failed = false;
+        while let Some(piece) = stream.next().await {
+            match piece {
+                Ok(p) => text.push_str(&p),
+                Err(_) => failed = true,
+            }
+        }
+        assert!(failed);
+        assert!(text.starts_with("Fine words here."), "{text}");
+        assert!(!text.contains("AKIA") && !text.contains("more"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn uses_allowed_personal_data_get_it_and_off_checks_nothing() {
+        let (fake, base) = fake().await;
+        let llm = Llm::from_config(&config_with(
+            &base,
+            "[llm.purposes.crm]\ndescription = \"CRM\"\npersonal_data = \"allow\"",
+            "",
+        ))
+        .unwrap();
+        fake.queue(200, anthropic_text("Ask bo@example.org.", 10, 5));
+        let reply = llm
+            .chat(Chat::new().user("Who?").purpose("crm"))
+            .await
+            .unwrap();
+        assert_eq!(reply.text, "Ask bo@example.org.");
+
+        let off = Llm::from_config(&config_with(&base, "answer_guard = \"off\"", "")).unwrap();
+        fake.queue(200, anthropic_text("AKIAIOSFODNN7EXAMPLE", 10, 5));
+        let reply = off.chat(Chat::new().user("Hi")).await.unwrap();
+        assert_eq!(reply.text, "AKIAIOSFODNN7EXAMPLE");
     }
 }

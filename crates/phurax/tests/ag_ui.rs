@@ -49,6 +49,9 @@ async fn app(tool_calls: bool) -> TestApp {
             .set("llm.purposes.order-support.roles", vec!["support"])
             .set("ag_ui.agents", vec!["OrderAgent"])
             .set("ag_ui.tool_calls", tool_calls)
+            // The answers here are short: the answer guard would hold
+            // each back whole, and the tests look at the pieces.
+            .set("llm.answer_guard", "off")
             .extension(TestIdentity),
     )
     .await

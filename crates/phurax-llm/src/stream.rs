@@ -11,6 +11,7 @@ use phurax_core::{Error, Result};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
+use crate::leak::{AnswerGuard, Leaks};
 use crate::{Reply, Stop, pii};
 
 /// What the background run sends to a [`ChatStream`].
@@ -23,24 +24,55 @@ pub(crate) enum Item {
 /// Placeholders are at most this long: `[LABEL_N]`.
 const MAX_PLACEHOLDER: usize = 64;
 
-/// Where a provider writes text while it arrives. Puts personal data back
-/// (holding text back while a placeholder may be cut in two) and tells the
-/// provider when nobody listens any more.
+/// Where a provider writes text while it arrives. Withholds leaks (holding
+/// back text that may still become one), puts personal data back (holding
+/// text back while a placeholder may be cut in two) and tells the provider
+/// when nobody listens any more.
 pub(crate) struct Deltas {
     tx: mpsc::UnboundedSender<Item>,
     restore: Option<pii::Redaction>,
+    /// The answer guard, and the finder of personal data of this call.
+    guard: Option<(std::sync::Arc<Leaks>, Option<pii::Redactor>)>,
     held: Mutex<String>,
     sent: AtomicBool,
+    /// A leak under `answer_guard = "block"`: nothing more goes out.
+    blocked: AtomicBool,
 }
 
 impl Deltas {
-    pub(crate) fn new(tx: mpsc::UnboundedSender<Item>, restore: Option<pii::Redaction>) -> Self {
+    pub(crate) fn new(
+        tx: mpsc::UnboundedSender<Item>,
+        restore: Option<pii::Redaction>,
+        guard: Option<(std::sync::Arc<Leaks>, Option<pii::Redactor>)>,
+    ) -> Self {
         Self {
             tx,
             restore,
+            guard,
             held: Mutex::new(String::new()),
             sent: AtomicBool::new(false),
+            blocked: AtomicBool::new(false),
         }
+    }
+
+    /// `held[..cut]` as it may go out: leaks withheld, personal data put
+    /// back. `None` when a leak blocks the answer.
+    fn release(&self, held: &str, cut: usize) -> Option<String> {
+        let mut out = held[..cut].to_string();
+        if let Some((leaks, personal)) = &self.guard {
+            let found = leaks.find(held, personal.as_ref());
+            if found.iter().any(|(r, _)| r.start < cut) {
+                if leaks.mode == AnswerGuard::Block {
+                    self.blocked.store(true, Ordering::Relaxed);
+                    return None;
+                }
+                out = leaks.redact(&out, personal.as_ref()).0;
+            }
+        }
+        Some(match &self.restore {
+            Some(r) => r.restore(&out),
+            None => out,
+        })
     }
 
     /// A piece of the answer, as the provider sent it.
@@ -49,36 +81,56 @@ impl Deltas {
             return;
         }
         self.sent.store(true, Ordering::Relaxed);
-        let Some(redaction) = &self.restore else {
+        if self.blocked.load(Ordering::Relaxed) {
+            return;
+        }
+        if self.restore.is_none() && self.guard.is_none() {
             let _ = self.tx.send(Item::Text(delta.to_string()));
             return;
-        };
+        }
         let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
         held.push_str(delta);
-        // A `[` without its `]` may be the start of a placeholder: wait.
-        let cut = match held.rfind('[') {
-            Some(i) if !held[i..].contains(']') && held.len() - i < MAX_PLACEHOLDER => i,
-            _ => held.len(),
-        };
+        let mut cut = held.len();
+        if let Some((leaks, personal)) = &self.guard {
+            cut = leaks.safe_cut(&held);
+            // Never cut through a leak.
+            for (r, _) in leaks.find(&held, personal.as_ref()) {
+                if r.start < cut && cut < r.end {
+                    cut = r.start;
+                }
+            }
+        }
+        if self.restore.is_some() {
+            // A `[` without its `]` may be the start of a placeholder: wait.
+            if let Some(i) = held[..cut].rfind('[')
+                && !held[i..cut].contains(']')
+                && cut - i < MAX_PLACEHOLDER
+            {
+                cut = i;
+            }
+        }
         if cut == 0 {
             return;
         }
-        let out: String = held.drain(..cut).collect();
-        let _ = self.tx.send(Item::Text(redaction.restore(&out)));
+        match self.release(&held, cut) {
+            Some(out) => {
+                held.drain(..cut);
+                let _ = self.tx.send(Item::Text(out));
+            }
+            None => held.clear(),
+        }
     }
 
     /// Sends what is held back (at the end of the answer).
     pub(crate) fn flush(&self) {
         let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
-        if held.is_empty() {
+        if held.is_empty() || self.blocked.load(Ordering::Relaxed) {
             return;
         }
-        let out = std::mem::take(&mut *held);
-        let out = match &self.restore {
-            Some(r) => r.restore(&out),
-            None => out,
-        };
-        let _ = self.tx.send(Item::Text(out));
+        let all = std::mem::take(&mut *held);
+        if let Some(out) = self.release(&all, all.len()) {
+            let _ = self.tx.send(Item::Text(out));
+        }
     }
 
     /// `true` once text went out: no fallback to another model after that.
@@ -89,7 +141,7 @@ impl Deltas {
     /// `true` when nobody reads the stream any more: stop, and pay for what
     /// was used.
     pub(crate) fn closed(&self) -> bool {
-        self.tx.is_closed()
+        self.tx.is_closed() || self.blocked.load(Ordering::Relaxed)
     }
 }
 
@@ -275,7 +327,7 @@ mod tests {
         let redacted = redactor.redact("Write to ann@example.com", &mut redaction);
         let placeholder = redacted.trim_start_matches("Write to ");
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let deltas = Deltas::new(tx, Some(redaction));
+        let deltas = Deltas::new(tx, Some(redaction), None);
         let answer = format!("Mail {placeholder} [soon] or {placeholder}.");
         // Every split point, one character at a time.
         for c in answer.chars() {
@@ -291,10 +343,71 @@ mod tests {
         assert!(deltas.sent());
     }
 
+    fn guarded(mode: AnswerGuard) -> Option<(std::sync::Arc<Leaks>, Option<pii::Redactor>)> {
+        Some((
+            std::sync::Arc::new(Leaks::new(mode, vec![])),
+            Some(pii::Redactor::standard()),
+        ))
+    }
+
+    #[test]
+    fn leaks_cut_in_pieces_never_go_out() {
+        let redactor = pii::Redactor::standard();
+        let mut redaction = pii::Redaction::default();
+        let placeholder = redactor.redact("ann@example.com", &mut redaction);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let deltas = Deltas::new(tx, Some(redaction), guarded(AnswerGuard::Redact));
+        let answer = format!(
+            "{} Mail {placeholder}, not bo@example.org; key sk-ant-api03-abcdefghijklmnopqrstuvwx \
+             and AKIAIOSFODNN7EXAMPLE. {}",
+            "Some words first. ".repeat(10),
+            "More words after. ".repeat(10)
+        );
+        for c in answer.chars() {
+            deltas.push(&c.to_string());
+        }
+        let before_flush = collect(&mut rx);
+        assert!(!before_flush.is_empty(), "text streams before the end");
+        deltas.flush();
+        let pieces = [before_flush, collect(&mut rx)].concat();
+        let all = pieces.concat();
+        assert!(
+            all.contains("Mail ann@example.com, not [WITHHELD_EMAIL]"),
+            "{all}"
+        );
+        assert!(
+            all.contains("key [WITHHELD_ANTHROPIC_KEY] and [WITHHELD_AWS_KEY]."),
+            "{all}"
+        );
+        for p in &pieces {
+            for part in ["sk-", "AKIA", "bo@"] {
+                assert!(!p.contains(part), "{part} in {p:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_blocked_leak_stops_the_stream() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let deltas = Deltas::new(tx, None, guarded(AnswerGuard::Block));
+        let text = format!(
+            "{}AKIAIOSFODNN7EXAMPLE {}",
+            "fine ".repeat(40),
+            "rest ".repeat(40)
+        );
+        for c in text.chars() {
+            deltas.push(&c.to_string());
+        }
+        deltas.flush();
+        let all = collect(&mut rx).concat();
+        assert!(!all.contains("AKIA") && !all.contains("rest"), "{all}");
+        assert!(deltas.closed(), "the provider is told to stop");
+    }
+
     #[test]
     fn a_lone_bracket_is_not_held_forever() {
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let deltas = Deltas::new(tx, Some(pii::Redaction::default()));
+        let deltas = Deltas::new(tx, Some(pii::Redaction::default()), None);
         deltas.push("a [");
         deltas.push(&"x".repeat(80));
         let pieces = collect(&mut rx);
