@@ -31,6 +31,13 @@ impl Account {
         Ok("ok")
     }
 
+    #[post("/guarded")]
+    #[authenticated]
+    #[rate_limit(per_minute = 1)]
+    async fn guarded(&self) -> Result<&'static str> {
+        Ok("ok")
+    }
+
     #[get("/free")]
     #[authenticated]
     async fn free(&self) -> Result<&'static str> {
@@ -130,8 +137,10 @@ async fn refused_requests_count_too() {
     let app = app("memory").await;
     // Unauthenticated attempts at a limited endpoint use up the address's
     // budget (brute force is limited whether it succeeds or not).
-    assert_eq!(post(&app, "/account/ping", None).await.status(), 401);
-    assert_eq!(post(&app, "/account/ping", None).await.status(), 429);
+    // A one-minute window: both attempts fall into it however slow the
+    // machine is.
+    assert_eq!(post(&app, "/account/guarded", None).await.status(), 401);
+    assert_eq!(post(&app, "/account/guarded", None).await.status(), 429);
 }
 
 #[phurax::test]
