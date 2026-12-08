@@ -923,7 +923,7 @@ mod agents {
     tool!("t_inject", Access::Authenticated, inject);
     tool!("t_broken", Access::Authenticated, broken);
 
-    const ORDERS: AgentSpec = AgentSpec {
+    pub(super) const ORDERS: AgentSpec = AgentSpec {
         name: "OrderAgent",
         instructions: "You answer questions about orders.",
         purpose: None,
@@ -934,7 +934,7 @@ mod agents {
         max_steps: 4,
     };
 
-    async fn container(config: Config) -> Arc<Container> {
+    pub(super) async fn container(config: Config) -> Arc<Container> {
         let c = Arc::new(Container::new(config));
         LlmExtension.register(&c).await.unwrap();
         c
@@ -2535,5 +2535,140 @@ tokens_per_day = 1000
             .await
             .unwrap_err();
         assert_eq!(err.status(), 400);
+    }
+}
+
+mod telemetry {
+    use super::*;
+    use std::collections::BTreeMap;
+    use tracing::field::{Field, Visit};
+    use tracing::span::{Attributes, Id, Record};
+    use tracing_subscriber::layer::{Context, Layer, SubscriberExt};
+
+    type Spans = Arc<Mutex<BTreeMap<u64, (String, BTreeMap<String, String>)>>>;
+
+    /// Keeps every span with its fields.
+    struct Recorder(Spans);
+
+    struct Fields<'a>(&'a mut BTreeMap<String, String>);
+
+    impl Visit for Fields<'_> {
+        fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+            self.0.insert(
+                field.name().to_string(),
+                format!("{value:?}").replace('"', ""),
+            );
+        }
+        fn record_str(&mut self, field: &Field, value: &str) {
+            self.0.insert(field.name().to_string(), value.to_string());
+        }
+    }
+
+    impl<S: tracing::Subscriber> Layer<S> for Recorder {
+        fn on_new_span(&self, attrs: &Attributes<'_>, id: &Id, _: Context<'_, S>) {
+            let mut fields = BTreeMap::new();
+            attrs.record(&mut Fields(&mut fields));
+            self.0
+                .lock()
+                .unwrap()
+                .insert(id.into_u64(), (attrs.metadata().name().to_string(), fields));
+        }
+        fn on_record(&self, id: &Id, values: &Record<'_>, _: Context<'_, S>) {
+            if let Some((_, fields)) = self.0.lock().unwrap().get_mut(&id.into_u64()) {
+                values.record(&mut Fields(fields));
+            }
+        }
+    }
+
+    fn record() -> (Spans, tracing::subscriber::DefaultGuard) {
+        let spans = Spans::default();
+        let subscriber = tracing_subscriber::registry().with(Recorder(spans.clone()));
+        (spans, tracing::subscriber::set_default(subscriber))
+    }
+
+    fn named(spans: &Spans, name: &str) -> Vec<BTreeMap<String, String>> {
+        spans
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|(n, _)| n == name)
+            .map(|(_, f)| f.clone())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn model_calls_follow_the_gen_ai_conventions_without_content() {
+        let (fake, base) = fake().await;
+        let llm = Llm::from_config(&config(&base, "")).unwrap();
+        let (spans, _guard) = record();
+        fake.queue(503, json!({}));
+        fake.queue(200, openai_text("from local"));
+        llm.chat(Chat::new().user("Mail ada@example.com, secret plan."))
+            .await
+            .unwrap();
+        let calls = named(&spans, "gen_ai.client");
+        assert_eq!(calls.len(), 2, "a span per attempt");
+        let first = &calls[0];
+        assert_eq!(first["otel.name"], "chat claude-opus-5-5");
+        assert_eq!(first["otel.kind"], "client");
+        assert_eq!(first["gen_ai.operation.name"], "chat");
+        assert_eq!(first["gen_ai.provider.name"], "anthropic");
+        assert_eq!(first["gen_ai.request.model"], "claude-opus-5-5");
+        assert_eq!(first["gen_ai.request.max_tokens"], "4096");
+        assert_eq!(first["server.address"], "127.0.0.1");
+        assert_eq!(first["error.type"], "unavailable");
+        let second = &calls[1];
+        assert_eq!(second["gen_ai.provider.name"], "openai");
+        assert_eq!(second["gen_ai.response.model"], "llama3.3");
+        assert_eq!(second["gen_ai.response.finish_reasons"], "stop");
+        assert_eq!(second["gen_ai.usage.input_tokens"], "7");
+        assert_eq!(second["gen_ai.usage.output_tokens"], "3");
+        assert!(!second.contains_key("error.type"));
+        // The HTTP call of the provider is inside the model call's span.
+        assert_eq!(named(&spans, "rest.client").len(), 2);
+        let all = format!("{:?}", spans.lock().unwrap());
+        for content in ["ada@example.com", "secret plan", "from local"] {
+            assert!(!all.contains(content), "{content} in a span: {all}");
+        }
+    }
+
+    #[tokio::test]
+    async fn agents_and_their_tools_have_spans() {
+        let (_fake, base) = fake().await;
+        let c = agents::container(config(
+            &base,
+            "[llm.models.echo]\nprovider = \"mock\"\nmodel = \"echo\"",
+        ))
+        .await;
+        let agent = Agent::build(&c, agents::ORDERS).await.unwrap();
+        let (spans, _guard) = record();
+        agent
+            .chat(
+                Chat::new()
+                    .user(r#"call:t_find_order {"email": "bo@example.org"}"#)
+                    .model("echo")
+                    .on_behalf_of(&support("acme")),
+            )
+            .await
+            .unwrap();
+        let runs = named(&spans, "gen_ai.agent");
+        assert_eq!(runs.len(), 1);
+        assert_eq!(
+            runs[0]["otel.name"],
+            format!("invoke_agent {}", agents::ORDERS.name)
+        );
+        assert_eq!(runs[0]["gen_ai.request.model"], "echo");
+        assert!(runs[0]["gen_ai.usage.input_tokens"].parse::<u64>().unwrap() > 0);
+        let tools = named(&spans, "gen_ai.tool");
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0]["otel.name"], "execute_tool t_find_order");
+        assert_eq!(tools[0]["gen_ai.tool.type"], "function");
+        assert!(!tools[0].contains_key("error.type"));
+        let calls = named(&spans, "gen_ai.client");
+        assert_eq!(calls.len(), 2, "one model call per step");
+        assert_eq!(calls[0]["gen_ai.provider.name"], "phurax.mock");
+        assert_eq!(calls[0]["gen_ai.response.finish_reasons"], "tool_calls");
+        let all = format!("{:?}", spans.lock().unwrap());
+        assert!(!all.contains("bo@example.org"), "{all}");
     }
 }

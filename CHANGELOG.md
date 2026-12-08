@@ -6,6 +6,13 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- OpenTelemetry GenAI semantic conventions: model calls are client spans `chat <model>` /
+  `embeddings <model>` with `gen_ai.*` attributes (provider, models, max tokens, finish reason,
+  token and cache counts, `error.type`), agent runs `invoke_agent <Agent>` and tool calls
+  `execute_tool <tool>` spans; no prompts, answers or tool arguments in spans. New metrics
+  `gen_ai_client_operation_duration_seconds` and `gen_ai_client_token_usage`, exported to
+  OpenTelemetry as `gen_ai.client.operation.duration` and `gen_ai.client.token.usage` with the
+  convention's buckets.
 - LLM batches: `Llm::batch(Vec<Chat>)` answers many chats within a day at half the price (the
   Anthropic Message Batches API; one by one for models without one), each under every gateway
   rule. Budgets count half, with the input reserved when the batch is sent; results are read from

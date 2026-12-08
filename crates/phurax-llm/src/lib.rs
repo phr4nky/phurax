@@ -80,6 +80,7 @@ pub mod mcp_client;
 pub mod pii;
 mod provider;
 pub mod stream;
+mod telemetry;
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
@@ -993,15 +994,26 @@ impl Llm {
             ));
         }
         let started = Instant::now();
-        let result = route
-            .provider
-            .embed(provider::EmbedRequest {
+        let span = telemetry::inference("embeddings", route, None);
+        let result = tracing::Instrument::instrument(
+            route.provider.embed(provider::EmbedRequest {
                 model: &route.model,
                 texts: &texts,
                 kind: req.kind,
                 dimensions: route.dimensions,
-            })
-            .await;
+            }),
+            span.clone(),
+        )
+        .await;
+        telemetry::embed_done(
+            &span,
+            route,
+            result
+                .as_ref()
+                .map(|r| r.tokens)
+                .map_err(telemetry::error_type),
+            started,
+        );
         let kind = route.provider.kind();
         let label = match &result {
             Ok(_) => "success",
@@ -1334,10 +1346,15 @@ impl Llm {
         for (i, &route) in prepared.candidates.iter().enumerate() {
             let attempt = Instant::now();
             let request = prepared.request(&chat, route, self);
-            let mut result = match &deltas {
-                Some(deltas) => route.provider.stream(request, deltas).await,
-                None => route.provider.complete(request).await,
+            let span = telemetry::inference("chat", route, Some(request.max_tokens));
+            let call = async {
+                match &deltas {
+                    Some(deltas) => route.provider.stream(request, deltas).await,
+                    None => route.provider.complete(request).await,
+                }
             };
+            let mut result = tracing::Instrument::instrument(call, span.clone()).await;
+            telemetry::chat_done(&span, route, "chat", &result, attempt);
             let label = record(route, &mut result, attempt, false);
             if let Ok(r) = &result {
                 usage += r.usage;

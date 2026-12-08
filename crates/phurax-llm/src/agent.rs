@@ -340,6 +340,25 @@ impl Agent {
 
     async fn chat_inner(
         &self,
+        chat: Chat,
+        events: Option<&tokio::sync::mpsc::UnboundedSender<AgentEvent>>,
+    ) -> Result<AgentReply> {
+        let span =
+            crate::telemetry::agent(self.spec.name, chat.model.as_deref().or(self.spec.model));
+        let result =
+            tracing::Instrument::instrument(self.run_steps(chat, events), span.clone()).await;
+        match &result {
+            Ok(reply) => {
+                span.record("gen_ai.usage.input_tokens", reply.usage.input_tokens);
+                span.record("gen_ai.usage.output_tokens", reply.usage.output_tokens);
+            }
+            Err(e) => crate::telemetry::failed(&span, crate::telemetry::error_type(e)),
+        }
+        result
+    }
+
+    async fn run_steps(
+        &self,
         mut chat: Chat,
         events: Option<&tokio::sync::mpsc::UnboundedSender<AgentEvent>>,
     ) -> Result<AgentReply> {
@@ -430,9 +449,22 @@ impl Agent {
                     name: call.name.clone(),
                     input: input.clone(),
                 });
-                let (content, ok) = self
-                    .call_tool(&offered, &call.name, input.clone(), principal.as_ref())
-                    .await;
+                let kind = match offered.iter().find(|t| t.spec.name == call.name) {
+                    Some(Offered {
+                        kind: ToolKind::Local(..),
+                        ..
+                    }) => "function",
+                    _ => "extension",
+                };
+                let span = crate::telemetry::tool(&call.name, &call.id, kind);
+                let (content, ok) = tracing::Instrument::instrument(
+                    self.call_tool(&offered, &call.name, input.clone(), principal.as_ref()),
+                    span.clone(),
+                )
+                .await;
+                if !ok {
+                    crate::telemetry::failed(&span, "tool_error");
+                }
                 steps.push(AgentStep {
                     tool: call.name.clone(),
                     ok,
