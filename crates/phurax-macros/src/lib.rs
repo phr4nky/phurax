@@ -22,7 +22,7 @@ mod validate;
 // Fault tolerance: #[retry], #[timeout], #[circuit_breaker].
 mod fault;
 
-// gRPC: #[grpc("package.Service")], #[rpc], #[grpc_message].
+// gRPC: #[grpc("package.Service")], #[rpc], #[grpc_message], #[grpc_enum].
 mod grpc;
 
 /// Turns `async fn main()` into a Phurax application entry point with a
@@ -238,10 +238,21 @@ pub fn grpc(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// Makes a struct a protobuf message for `#[grpc]` services. Every field
 /// needs its field number: `#[tag(1)] pub id: String`. Field types: `String`,
 /// `bool`, `i32`, `i64`, `u32`, `u64`, `f32`, `f64`, `Vec<u8>`, another
-/// `#[grpc_message]`, or `Option<…>` / `Vec<…>` of these.
+/// `#[grpc_message]`, a `#[grpc_enum]`, `Option<…>` / `Vec<…>` of these, and
+/// `HashMap<K, V>` / `BTreeMap<K, V>` with `String`, `bool` or integer keys.
 #[proc_macro_attribute]
 pub fn grpc_message(attr: TokenStream, item: TokenStream) -> TokenStream {
     grpc::expand_message(attr.into(), item.into())
+        .unwrap_or_else(|e| e.to_compile_error())
+        .into()
+}
+
+/// Makes an enum a protobuf enum for `#[grpc_message]` fields. Every variant
+/// has its number, and one is `= 0`: the value of a field that is not set,
+/// and of numbers this version does not know.
+#[proc_macro_attribute]
+pub fn grpc_enum(attr: TokenStream, item: TokenStream) -> TokenStream {
+    grpc::expand_enum(attr.into(), item.into())
         .unwrap_or_else(|e| e.to_compile_error())
         .into()
 }

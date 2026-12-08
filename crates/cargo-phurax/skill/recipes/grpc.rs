@@ -22,6 +22,17 @@ pub struct NewOrder {
     pub note: Option<String>,
 }
 
+/// An enum: every variant has its number, and one is `= 0` (the value of a
+/// field that is not set, and of numbers a newer client sends). In the
+/// `.proto` file: `ORDER_STATE_PLACED = 1`.
+#[grpc_enum]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum OrderState {
+    Unspecified = 0,
+    Placed = 1,
+    Shipped = 2,
+}
+
 #[grpc_message]
 #[derive(Clone)]
 pub struct Order {
@@ -31,6 +42,12 @@ pub struct Order {
     pub owner: String,
     #[tag(3)]
     pub request: NewOrder,
+    #[tag(4)]
+    pub state: OrderState,
+    /// A map: `map<string, string> labels = 5;`. Keys are String, bool or
+    /// integers; `BTreeMap` keeps them sorted.
+    #[tag(5)]
+    pub labels: std::collections::BTreeMap<String, String>,
 }
 
 #[grpc_message]
@@ -59,6 +76,8 @@ impl OrderService {
             id: "o-1".into(),
             owner: principal.subject,
             request,
+            state: OrderState::Placed,
+            labels: [("channel".to_string(), "grpc".to_string())].into(),
         })
     }
 
@@ -73,6 +92,7 @@ impl OrderService {
                     id: format!("{}-{n}", request.after_id),
                     owner: principal.subject.clone(),
                     request: NewOrder::default(),
+                    ..Default::default()
                 })
                 .await?;
             }

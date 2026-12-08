@@ -2933,6 +2933,7 @@ dependencies = [
  "phurax-security",
  "phurax-sqlx",
  "phurax-web",
+ "prost",
  "reqwest",
  "schemars",
  "serde",

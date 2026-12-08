@@ -924,8 +924,26 @@ It is served on the application's port over HTTP/2, next to the REST endpoints.
   `UNIMPLEMENTED`.
 - **Messages:** every field needs its number, `#[tag(N)]`: it is the wire contract, so it is
   never guessed. Field types are `String`, `bool`, `i32`, `i64`, `u32`, `u64`, `f32`, `f64`,
-  `Vec<u8>`, another `#[grpc_message]`, and `Option<…>` or `Vec<…>` of these. Put
+  `Vec<u8>`, another `#[grpc_message]`, a `#[grpc_enum]`, `Option<…>` or `Vec<…>` of these, and
+  maps: `HashMap<K, V>` or `BTreeMap<K, V>` with `String`, `bool` or integer keys. Put
   `#[grpc_message]` above `#[derive(…)]`; it implements `Debug` and `Default` itself.
+- **Enums:** `#[grpc_enum]` on an enum whose variants have numbers. One must be `= 0`: it is the
+  value of a field that is not set, and of numbers a newer client sends that this version does
+  not know. In the `.proto` file the values get the enum's name as prefix
+  (`ORDER_STATE_SHIPPED = 2`), as protobuf's style guide asks.
+
+  ```rust
+  #[grpc_enum]
+  #[derive(Clone, Copy, PartialEq, Eq)]
+  pub enum OrderState {
+      Unspecified = 0,
+      Placed = 1,
+      Shipped = 2,
+  }
+  ```
+
+  The bytes on the wire are the same as those of code that `protoc` generates, so clients in any
+  language read and write them.
 - **Clients in any language:** `cargo phurax proto` writes `proto/shop.v1.proto` from the code,
   with doc comments and the access rule of every method. `cargo phurax routes` and the Security
   Dev UI list gRPC methods with the REST endpoints.
@@ -1198,7 +1216,7 @@ Enable with `cargo phurax add <name>` (or Cargo features of `phurax`):
 | `nats`          | messaging on NATS: `#[consumer]`, `#[incoming("topic")]`, `Messaging`      |
 | `kafka`         | messaging on Apache Kafka (consumer groups, at-least-once)                 |
 | `devservices`   | Docker containers for the database, Redis, Keycloak, NATS, Kafka in dev and test |
-| `grpc`          | gRPC services, unary and streaming: `#[grpc("package.Service")]`, `#[rpc]`, `#[grpc_message]` |
+| `grpc`          | gRPC services, unary and streaming: `#[grpc("package.Service")]`, `#[rpc]`, `#[grpc_message]`, `#[grpc_enum]` |
 | `websockets`    | `WsUpgrade` endpoints with origin check, limits and browser tickets       |
 | `testing`       | `TestApp`, `TestIdentity`                                                 |
 
@@ -1844,7 +1862,7 @@ that score answers and agents in `cargo test` and compare them with earlier runs
 
 Next:
 
-- gRPC: enums and maps in messages, server reflection and the standard health service
+- gRPC: server reflection and the standard health service
 
 ## License
 
