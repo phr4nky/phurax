@@ -323,7 +323,7 @@ model = "llama3.3"
 allow_http = true                 # in prod; same pod
 
 [llm.budget]
-tokens_per_day = 200000           # per tenant, input + output
+tokens_per_day = 200000           # per tenant, weighted by price (see below)
 tenants = { acme = 2000000 }
 store = "redis"                   # shared by all instances (default "memory")
 ```
@@ -358,6 +358,13 @@ What every call gets:
   characters are removed from the messages.
 - **Budgets per tenant.** Tokens are counted per tenant and UTC day; over its budget a tenant gets
   `429`. If the store cannot be reached, calls are refused with `503` rather than run uncounted.
+- **Prompt caching.** Anthropic models cache the system prompt with the tools before it, and a
+  conversation of more than one message up to its last turn, so the next call reads them back at a
+  tenth of the price (`cache = "1h"` keeps them an hour instead of five minutes, `cache = "off"`
+  turns it off). OpenAI-compatible providers cache on their own. Budgets count what tokens cost:
+  a cache read counts a tenth (Anthropic) or half (others), a cache write a quarter more (double
+  for `"1h"`). `reply.usage` has `cache_read_tokens`, `cache_write_tokens` and `counted_tokens`.
+  Keep the system prompt the same for every call (no dates, names or ids in it) so it caches.
 - **Fallback.** A model that is unavailable (timeout, `429`, `5xx`, overloaded) or refuses hands
   over to the next model in its `fallback` list; `4xx` errors do not fall back. Anthropic models
   that support it also fall back on refusals server-side (`server_fallback = false` turns it off).
@@ -2092,7 +2099,8 @@ cargo phurax kube --image ghcr.io/acme/orders:1.4.0 --namespace shop \
 Next:
 
 - **AI**
-  - Prompt caching and batch requests in the LLM gateway, counted in the tenant budgets
+  - Batch requests in the LLM gateway (half price, answered within a day), counted in the tenant
+    budgets
   - OpenTelemetry GenAI semantic conventions for LLM, agent and tool spans and metrics
   - Hybrid search for knowledge (full text and vectors) with reranking, and multimodal documents
     (images, PDFs)

@@ -6,6 +6,12 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- Prompt caching in the LLM gateway: Anthropic models cache the system prompt with the tools, and
+  conversations up to their last turn (`[llm.models.<name>] cache = "5m" | "1h" | "off"`, default
+  `"5m"`). Cache use of OpenAI-compatible providers is read too. Tenant budgets count tokens by
+  price (cache reads a tenth or half, cache writes a quarter more or double); `Usage` has
+  `cache_read_tokens`, `cache_write_tokens` and `counted_tokens`, the audit event and
+  `llm_tokens_total` (`kind = "cache_read" | "cache_write"`) too.
 - Streamed LLM answers: `Llm::chat_stream` returns a `ChatStream` (pieces of text, then the
   whole `Reply`; `into_sse()` for endpoints) under every gateway rule. Refusals come before the
   stream; personal data is put back even when a placeholder is cut in two; fallback only before
@@ -139,6 +145,8 @@ All notable changes to this project are documented here. The format follows
     / `PHURAX_REGISTRY`) take Phurax from an internal mirror or Cargo registry.
 
 ### Changed
+- `phurax::llm::Usage` is `#[non_exhaustive]`: build one with `Usage::new(input, output)`.
+  Tenant budgets now count `counted_tokens` (weighted by price) instead of input plus output.
 - `phurax-sqlx` is generic over the SQL dialect: `phurax::db` is `phurax_sqlx::postgres` (or
   `mysql`, `sqlite`); `Entity`, `Unscoped` and `TenantScoped` take the backend as a type
   parameter. Code using `phurax::db::*` and `#[derive(Entity)]` is unchanged; code naming

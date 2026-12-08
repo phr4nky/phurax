@@ -8,7 +8,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::stream::{Deltas, SseParser};
-use crate::{EmbedKind, Part, Role, Stop, ToolCall, ToolSpec, Turn, Usage};
+use crate::{CacheTtl, EmbedKind, Part, Role, Stop, ToolCall, ToolSpec, Turn, Usage};
 
 /// What a provider is asked.
 pub(crate) struct ProviderRequest<'a> {
@@ -258,6 +258,7 @@ pub(crate) struct Anthropic {
     pub(crate) key: Key,
     pub(crate) effort: Option<String>,
     pub(crate) server_fallback: bool,
+    pub(crate) cache: CacheTtl,
 }
 
 pub(crate) const ANTHROPIC_VERSION: &str = "2026-10-21";
@@ -304,17 +305,39 @@ impl Anthropic {
             "max_tokens": req.max_tokens,
             "messages": messages,
         });
-        if let Some(system) = req.system {
-            body["system"] = json!(system);
-        }
+        let cache = match self.cache {
+            CacheTtl::Off => None,
+            CacheTtl::FiveMinutes => Some(json!({"type": "ephemeral"})),
+            CacheTtl::OneHour => Some(json!({"type": "ephemeral", "ttl": "1h"})),
+        };
         if !req.tools.is_empty() {
-            body["tools"] = req
+            let mut tools: Vec<Value> = req
                 .tools
                 .iter()
                 .map(|t| {
                     json!({"name": t.name, "description": t.description, "input_schema": t.schema})
                 })
                 .collect();
+            // Tools come first in the prompt: without a system prompt, the
+            // last tool ends the part every request shares.
+            if let (Some(cache), None, Some(last)) = (&cache, req.system, tools.last_mut()) {
+                last["cache_control"] = cache.clone();
+            }
+            body["tools"] = Value::Array(tools);
+        }
+        if let Some(system) = req.system {
+            body["system"] = match &cache {
+                // Cached with the tools before it.
+                Some(cache) => json!([{"type": "text", "text": system, "cache_control": cache}]),
+                None => json!(system),
+            };
+        }
+        // A conversation is sent again with its next turn: cache it up to
+        // its last block (automatic caching moves the breakpoint along).
+        if let Some(cache) = &cache
+            && req.messages.len() > 1
+        {
+            body["cache_control"] = cache.clone();
         }
         let mut output = serde_json::Map::new();
         if let Some(effort) = &self.effort {
@@ -420,6 +443,9 @@ impl Provider for Anthropic {
                         + u.cache_creation_input_tokens
                         + u.cache_read_input_tokens,
                     output_tokens: u.output_tokens,
+                    cache_read_tokens: u.cache_read_input_tokens,
+                    cache_write_tokens: u.cache_creation_input_tokens,
+                    counted_tokens: 0,
                 },
                 stop,
                 tool_calls,
@@ -487,6 +513,8 @@ struct AnthropicStream {
     model: String,
     input: u64,
     output: u64,
+    cache_read: u64,
+    cache_write: u64,
     stop: Option<String>,
     text: String,
     /// Tool use blocks by index: (id, name, JSON arguments so far).
@@ -501,14 +529,10 @@ impl AnthropicStream {
                 let m = &event["message"];
                 self.model = m["model"].as_str().unwrap_or_default().to_string();
                 let u = &m["usage"];
-                self.input = [
-                    "input_tokens",
-                    "cache_creation_input_tokens",
-                    "cache_read_input_tokens",
-                ]
-                .iter()
-                .filter_map(|k| u[*k].as_u64())
-                .sum();
+                self.cache_read = u["cache_read_input_tokens"].as_u64().unwrap_or(0);
+                self.cache_write = u["cache_creation_input_tokens"].as_u64().unwrap_or(0);
+                self.input =
+                    u["input_tokens"].as_u64().unwrap_or(0) + self.cache_read + self.cache_write;
                 self.output = u["output_tokens"].as_u64().unwrap_or(0);
             }
             "content_block_start" if event["content_block"]["type"] == "tool_use" => {
@@ -587,6 +611,9 @@ impl AnthropicStream {
                 input_tokens: self.input,
                 // Cut off: at least what arrived.
                 output_tokens: self.output.max((written as u64).div_ceil(4)),
+                cache_read_tokens: self.cache_read,
+                cache_write_tokens: self.cache_write,
+                counted_tokens: 0,
             },
             tool_calls: self
                 .tools
@@ -734,6 +761,20 @@ struct OpenAiUsage {
     prompt_tokens: u64,
     #[serde(default)]
     completion_tokens: u64,
+    #[serde(default)]
+    prompt_tokens_details: Value,
+}
+
+/// OpenAI-compatible usage; cached prompt tokens are in
+/// `prompt_tokens_details.cached_tokens`.
+fn openai_usage(prompt: u64, completion: u64, details: &Value) -> Usage {
+    Usage {
+        input_tokens: prompt,
+        output_tokens: completion,
+        cache_read_tokens: details["cached_tokens"].as_u64().unwrap_or(0).min(prompt),
+        cache_write_tokens: 0,
+        counted_tokens: 0,
+    }
 }
 
 impl Provider for OpenAi {
@@ -825,10 +866,11 @@ impl Provider for OpenAi {
                 tool_calls,
                 text: choice.message.content.unwrap_or_default(),
                 model: reply.model,
-                usage: Usage {
-                    input_tokens: reply.usage.prompt_tokens,
-                    output_tokens: reply.usage.completion_tokens,
-                },
+                usage: openai_usage(
+                    reply.usage.prompt_tokens,
+                    reply.usage.completion_tokens,
+                    &reply.usage.prompt_tokens_details,
+                ),
                 stop,
             })
         })
@@ -850,7 +892,7 @@ impl OpenAi {
 #[derive(Default)]
 struct OpenAiStream {
     model: String,
-    usage: Option<(u64, u64)>,
+    usage: Option<Usage>,
     finish: Option<String>,
     refused: bool,
     text: String,
@@ -864,9 +906,10 @@ impl OpenAiStream {
             self.model = model.to_string();
         }
         if let Some(u) = event.get("usage").filter(|u| u.is_object()) {
-            self.usage = Some((
+            self.usage = Some(openai_usage(
                 u["prompt_tokens"].as_u64().unwrap_or(0),
                 u["completion_tokens"].as_u64().unwrap_or(0),
+                &u["prompt_tokens_details"],
             ));
         }
         let Some(choice) = event["choices"].get(0) else {
@@ -914,14 +957,11 @@ impl OpenAiStream {
         let written: usize =
             self.text.len() + self.tools.values().map(|t| t.2.len()).sum::<usize>();
         // Usage comes last; a stream cut short is estimated.
-        let (input, output) = self
+        let usage = self
             .usage
-            .unwrap_or(((sent as u64).div_ceil(4), (written as u64).div_ceil(4)));
+            .unwrap_or_else(|| Usage::new((sent as u64).div_ceil(4), (written as u64).div_ceil(4)));
         Ok(ProviderReply {
-            usage: Usage {
-                input_tokens: input,
-                output_tokens: output,
-            },
+            usage,
             tool_calls: self
                 .tools
                 .into_values()
@@ -1082,10 +1122,7 @@ impl Provider for Mock {
                 + req.messages.iter().map(|t| texts(t).len()).sum::<usize>();
             let tokens = |n: usize| (n as u64).div_ceil(4).max(1);
             Ok(ProviderReply {
-                usage: Usage {
-                    input_tokens: tokens(input),
-                    output_tokens: tokens(text.len()),
-                },
+                usage: Usage::new(tokens(input), tokens(text.len())),
                 text,
                 model: req.model.to_string(),
                 stop,
@@ -1204,7 +1241,44 @@ mod tests {
             },
             effort: effort.map(String::from),
             server_fallback: true,
+            cache: CacheTtl::Off,
         }
+    }
+
+    #[test]
+    fn anthropic_cache_breakpoints() {
+        let mut claude = anthropic(None);
+        claude.cache = CacheTtl::FiveMinutes;
+        // One question: the system prompt (and the tools before it) is the
+        // shared part.
+        let one = [Turn::text(Role::User, "Hi")];
+        let (body, _) = claude.body(&req(&one, None));
+        assert_eq!(
+            body["system"],
+            json!([{"type": "text", "text": "Be brief.", "cache_control": {"type": "ephemeral"}}])
+        );
+        assert!(body.get("cache_control").is_none());
+        // A conversation: also cached up to its last turn.
+        let (turns, tools) = tool_turns();
+        let mut r = req(&turns, None);
+        r.tools = &tools;
+        claude.cache = CacheTtl::OneHour;
+        let (body, _) = claude.body(&r);
+        let hour = json!({"type": "ephemeral", "ttl": "1h"});
+        assert_eq!(body["cache_control"], hour);
+        assert_eq!(body["system"][0]["cache_control"], hour);
+        assert!(body["tools"][0].get("cache_control").is_none());
+        // Without a system prompt the last tool closes the shared part.
+        r.system = None;
+        let (body, _) = claude.body(&r);
+        assert_eq!(
+            body["tools"].as_array().unwrap().last().unwrap()["cache_control"],
+            hour
+        );
+        // Off: plain strings, no markers.
+        claude.cache = CacheTtl::Off;
+        let (body, _) = claude.body(&r);
+        assert!(!body.to_string().contains("cache_control"));
     }
 
     #[test]

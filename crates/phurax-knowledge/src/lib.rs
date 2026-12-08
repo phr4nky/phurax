@@ -462,8 +462,7 @@ impl Knowledge {
         for s in &mut sources {
             s.cited = reply.text.contains(&format!("[{}]", s.number));
         }
-        usage.input_tokens += reply.usage.input_tokens;
-        usage.output_tokens += reply.usage.output_tokens;
+        usage += reply.usage;
         Ok(Answer {
             text: reply.text,
             sources,
