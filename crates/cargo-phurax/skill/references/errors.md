@@ -91,4 +91,6 @@ A start error is a `configuration error:` line that names the key or environment
 | `400 document … looks like a prompt injection` | Check the document; it may try to steer answers. `[knowledge] injection = "allow"` only for trusted sources. | — |
 | `Knowledge` answers "I found nothing …" | No passage the caller may read is similar enough: check the document's readers and tenant, or lower `min_score`. | Making documents public. |
 | `503 calls to language models are switched off` / `… is out of service` | The kill switch (`Llm::set_enabled`, `[llm] enabled`) or every allowed model is off. |
+| `grpc.reflection = "authenticated" needs authentication` | Enable `oidc` (or `security` with API keys), or set `reflection = "off"`. | `reflection = "public"` in prod. |
+| grpcurl: `server does not support the reflection API` | Reflection is off in prod by default: `[grpc] reflection = "authenticated"` (send a token with `-H "authorization: Bearer …"`), or use the `.proto` files from `cargo phurax proto`. | `reflection = "public"` in prod. |
 | `415` or `505` on a gRPC method | The call was not `application/grpc` over HTTP/2. |

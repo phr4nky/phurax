@@ -6,6 +6,11 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- gRPC servers offer the standard health service `grpc.health.v1.Health` (`Check`, `Watch`) with
+  the readiness checks of `/q/health/ready`, for Kubernetes gRPC probes; and server reflection
+  (`grpc.reflection.v1` and `v1alpha`) for grpcurl and Postman, public in dev and test and off in
+  prod (`[grpc] reflection = "off" | "public" | "authenticated"`, `[grpc] health = false`).
+  `phurax::grpc::descriptors()` builds the protobuf descriptors of the services.
 - gRPC messages take enums and maps: `#[grpc_enum]` on an enum with numbered variants (one `= 0`,
   which unknown numbers decode as), and `HashMap<K, V>` / `BTreeMap<K, V>` fields with `String`,
   `bool` or integer keys. Messages encode exactly as `protoc`-generated code does, and

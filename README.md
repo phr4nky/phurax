@@ -922,6 +922,20 @@ It is served on the application's port over HTTP/2, next to the REST endpoints.
   cannot be decoded is refused without echoing it.
 - **Only gRPC:** other content types get `415`, HTTP/1.1 gets `505`, compressed messages
   `UNIMPLEMENTED`.
+- **Health:** `grpc.health.v1.Health` (`Check`, `Watch`) reports the readiness checks of
+  `/q/health/ready`, for Kubernetes `grpc` probes, load balancers and meshes. It is public like
+  `/q/health` and never returns a check's error text. An unknown service name is `NOT_FOUND`
+  (`SERVICE_UNKNOWN` in `Watch`). `[grpc] health = false` turns it off.
+- **Reflection:** `grpc.reflection.v1.ServerReflection` (and `v1alpha`) lets grpcurl, Postman and
+  other tools discover the services and messages without `.proto` files (`grpcurl -plaintext
+  localhost:8080 list`). Because the schema tells a caller what to try, it is `public` in dev and
+  test and `off` in prod. `[grpc] reflection = "authenticated"` serves it to logged-in callers.
+
+  ```toml
+  [grpc]
+  health = true                 # default
+  reflection = "authenticated"  # "off" | "public" | "authenticated"
+  ```
 - **Messages:** every field needs its number, `#[tag(N)]`: it is the wire contract, so it is
   never guessed. Field types are `String`, `bool`, `i32`, `i64`, `u32`, `u64`, `f32`, `f64`,
   `Vec<u8>`, another `#[grpc_message]`, a `#[grpc_enum]`, `Option<…>` or `Vec<…>` of these, and
@@ -1837,7 +1851,8 @@ under the endpoint access rules, transactional outbox with backlog metrics and a
 readiness limit, Kubernetes manifests with Ingress, autoscaler and secret references
 (`cargo phurax kube`), API keys for machine clients, rate limits per endpoint, OpenTelemetry log
 export, secrets from mounted files and HashiCorp Vault, reloaded without a restart, gRPC services
-(unary and streaming) under the access rules, validation and observability of REST endpoints, a
+(unary and streaming, with enums, maps, the standard health service and server reflection) under
+the access rules, validation and observability of REST endpoints, a
 skill for coding agents with tested recipes and `cargo phurax verify`, corporate networks (internal
 certificate authorities, egress proxy), role mapping and several identity providers, internal
 mirrors, middleware and request ids, an LLM gateway (Anthropic and OpenAI-compatible models,
@@ -1849,7 +1864,7 @@ that score answers and agents in `cargo test` and compare them with earlier runs
 
 Next:
 
-- gRPC: server reflection and the standard health service
+- Security: post-quantum signatures (ML-DSA) for access tokens, once JOSE standardises them
 
 ## License
 
