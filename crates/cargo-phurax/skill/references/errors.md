@@ -22,6 +22,9 @@ one only silences the message.
 | `field … has no field number: add #[tag(N)]` | Give every field of a `#[grpc_message]` its number. Never change or reuse a number once clients exist. | — |
 | `protobuf has no such integer` | `i32`, `i64`, `u32` or `u64`. | — |
 | `` `X` is not a gRPC message `` | `#[grpc_message]` on the struct, above `#[derive(…)]`. | — |
+| `` `X` cannot be a field of a #[grpc_message] `` / `` `X` is not a gRPC enum `` | `#[grpc_message]` on a struct or `#[grpc_enum]` on an enum used as a field; other types need converting into one of the supported field types. | Wrapping the value in `Vec<u8>` with your own encoding. |
+| `a #[grpc_enum] needs a variant numbered 0` / `variant … has no number` | Number every variant (`Placed = 1`) and add `Unspecified = 0`. Never change or reuse a number once clients exist. | Renumbering variants. |
+| `map keys are String, bool, i32, i64, u32 or u64` | Use one of these key types (e.g. a price in cents as `i64`, not `f64`). | — |
 | `#[cached] does not key by Principal` | Pass what the result depends on: the subject as `String`, a `Tenant`. | — |
 | `#[retry] needs a function returning Result<T>` | Return `Result<T>`; only failures are retried. | — |
 | `not a duration` | `500ms`, `30s`, `5m`, `1h30m`, `1d`. | — |
