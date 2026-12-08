@@ -17,6 +17,7 @@ phurax-core.workspace = true
 phurax-client.workspace = true
 phurax-ai.workspace = true
 phurax-web.workspace = true
+futures-util.workspace = true
 axum.workspace = true
 phurax-redis = { workspace = true, optional = true }
 anyhow.workspace = true

@@ -96,6 +96,8 @@ impl PhuraxBuilder {
         // After the gateway: publishes agents over A2A.
         #[cfg(feature = "llm")]
         extensions.push(Box::new(phurax_llm::A2aExtension::default()));
+        #[cfg(feature = "llm")]
+        extensions.push(Box::new(phurax_llm::AgUiExtension::default()));
         #[cfg(feature = "knowledge")]
         extensions.push(Box::new(phurax_knowledge::KnowledgeExtension));
         #[cfg(feature = "openapi")]

@@ -498,6 +498,37 @@ The model sees the tool `billing__ask`. The remote card is untrusted:
 - A description that looks like a prompt injection makes the agent unusable.
 - Answers pass the output guard like any tool result. A failed task is an error the model sees.
 
+##### AG-UI: streaming agent runs to a web frontend
+
+[AG-UI](https://docs.ag-ui.com) frontends (CopilotKit and others) watch an agent work:
+
+```toml
+[ag_ui]
+agents = ["OrderAgent"]   # the agents frontends may run
+tool_calls = true         # also stream tool calls and their results (default)
+```
+
+`POST /ag-ui/OrderAgent` takes a `RunAgentInput` and answers with Server-Sent Events:
+`RUN_STARTED`, a `TEXT_MESSAGE_*` group per model turn, `TOOL_CALL_START` / `_ARGS` / `_END` /
+`TOOL_CALL_RESULT` per tool call, then `RUN_FINISHED` or `RUN_ERROR`.
+
+- **Logged-in callers only**, with their rights. Browsers send the session cookie with the
+  CSRF token, or a bearer token.
+- **The browser writes only the conversation.** Only user and assistant text is used. These are
+  ignored, so a page (or an extension in it) cannot rewrite the agent's instructions, invent tool
+  results or add tools:
+  - `system`, `developer` and `tool` messages;
+  - assistant tool calls;
+  - frontend tools;
+  - `state` and `context`.
+- **Bounded.** At most 100 messages and 64 KiB of text. The run stops when the browser
+  disconnects.
+- Tool results are streamed as the model saw them: after the output guard, with error ids for
+  server errors. `tool_calls = false` streams text only.
+- Text arrives per model turn, not token by token.
+
+In your own code, `agent.chat_streamed(chat, sender)` sends the same steps as `AgentEvent`s.
+
 #### Embeddings
 
 `self.llm.embed(Embed::documents(texts))` and `Embed::query(question)` return one vector per text

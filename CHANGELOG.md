@@ -6,6 +6,10 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- AG-UI: `[ag_ui] agents = ["OrderAgent"]` streams agent runs to web frontends at
+  `POST /ag-ui/<Agent>` as Server-Sent Events (text per turn, tool calls and results, run
+  finished or error), for logged-in callers with their rights. Only user and assistant text from
+  the client is used. `Agent::chat_streamed` sends the same steps as `AgentEvent`s.
 - Agent2Agent (A2A): `[a2a.agents.<Agent>]` publishes an `#[agent]` with an Agent Card (its
   configured description, never its instructions) and JSON-RPC `message/send` for logged-in
   callers, run with their rights. `#[agent(agents = ["billing"])]` and `[a2a_clients.billing]`
