@@ -25,6 +25,7 @@ fn ui() {
     t.compile_fail("tests/ui/agent_without_llm.rs");
     t.compile_fail("tests/ui/agent_without_doc.rs");
     t.compile_fail("tests/ui/agent_with_fields.rs");
+    t.compile_fail("tests/ui/agent_bad_mcp.rs");
     t.compile_fail("tests/ui/unknown_path_param.rs");
     t.compile_fail("tests/ui/rate_limit_bad_period.rs");
     t.compile_fail("tests/ui/cached_principal.rs");

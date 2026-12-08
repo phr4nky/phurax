@@ -9,7 +9,7 @@ use syn::{Fields, ItemStruct, LitInt, LitStr};
 use crate::controller::doc_text;
 use crate::util::private;
 
-const USAGE: &str = "use #[agent(purpose = \"order-support\", tools = [\"find_order\"], model = \"claude\", max_steps = 10)]";
+const USAGE: &str = "use #[agent(purpose = \"order-support\", tools = [\"find_order\"], mcp = [\"tickets\"], model = \"claude\", max_steps = 10)]";
 
 fn valid_name(s: &str) -> bool {
     !s.is_empty()
@@ -22,6 +22,7 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
     let mut purpose: Option<LitStr> = None;
     let mut model: Option<LitStr> = None;
     let mut tools: Vec<LitStr> = Vec::new();
+    let mut mcp: Vec<LitStr> = Vec::new();
     let mut max_steps: u32 = 10;
     let parser = syn::meta::parser(|meta| {
         if meta.path.is_ident("purpose") {
@@ -59,6 +60,33 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
                     return Err(syn::Error::new(t.span(), "this tool is listed twice"));
                 }
                 tools.push(t);
+            }
+        } else if meta.path.is_ident("mcp") {
+            let value = meta.value()?;
+            let content;
+            syn::bracketed!(content in value);
+            let list =
+                content.parse_terminated(<LitStr as syn::parse::Parse>::parse, syn::Token![,])?;
+            for server in list {
+                let name = server.value();
+                if name.is_empty()
+                    || name.contains("__")
+                    || !name
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+                {
+                    return Err(syn::Error::new(
+                        server.span(),
+                        "an MCP server is a key of [mcp_clients]: letters, digits, `_` and `-`",
+                    ));
+                }
+                if mcp.iter().any(|x| x.value() == name) {
+                    return Err(syn::Error::new(
+                        server.span(),
+                        "this MCP server is listed twice",
+                    ));
+                }
+                mcp.push(server);
             }
         } else if meta.path.is_ident("max_steps") {
             let v: LitInt = meta.value()?.parse()?;
@@ -110,6 +138,7 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
                 purpose: #purpose,
                 model: #model,
                 tools: &[#(#tools),*],
+                mcp: &[#(#mcp),*],
                 max_steps: #max_steps,
             };
         }

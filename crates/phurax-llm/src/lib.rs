@@ -73,6 +73,7 @@ pub mod agent;
 mod budget;
 pub mod eval;
 pub mod governance;
+pub mod mcp_client;
 pub mod pii;
 mod provider;
 
@@ -94,6 +95,7 @@ use serde_json::Value;
 pub use agent::{Agent, AgentReply, AgentSpec, AgentStep};
 pub use budget::{BudgetStore, MemoryBudgetStore};
 pub use governance::{PersonalData, Purpose, PurposeConfig, Register};
+pub use mcp_client::{McpClient, McpClientConfig, McpClients};
 use provider::{Key, Provider, ProviderRequest};
 
 /// Who wrote a message.
@@ -713,6 +715,7 @@ impl Llm {
                     purpose: a.purpose.map(str::to_string),
                     model: a.model.map(str::to_string),
                     tools: a.tools.iter().map(|t| t.to_string()).collect(),
+                    mcp: a.mcp.iter().map(|t| t.to_string()).collect(),
                     max_steps: a.max_steps,
                 })
                 .collect(),

@@ -31,11 +31,18 @@
 //! - **Bounded.** At most `max_steps` model turns (default 10); every tool
 //!   call is audited (`action = "agent.tool"`) and counted in
 //!   `llm_agent_tool_calls_total`.
+//! - **Remote tools on a leash.** `mcp = ["tickets"]` adds the allow-listed
+//!   tools of an MCP server (`[mcp_clients.tickets]`, see
+//!   [`mcp_client`](crate::mcp_client)) under the same rules.
+
+use std::sync::Arc;
 
 use phurax_ai::guard::{self, OutputGuard};
 use phurax_ai::{ToolFn, ToolRegistration};
 use phurax_core::{Container, Error, Principal, Result};
 use serde_json::Value;
+
+use crate::mcp_client::{McpClient, McpClients};
 
 use crate::{Chat, Llm, Part, Role, Stop, ToolSpec, Turn, Usage};
 
@@ -53,6 +60,8 @@ pub struct AgentSpec {
     pub model: Option<&'static str>,
     /// Names of the `#[tool]`s it may call.
     pub tools: &'static [&'static str],
+    /// `[mcp_clients]` servers whose allowed tools it may call.
+    pub mcp: &'static [&'static str],
     /// The most model turns per run.
     pub max_steps: u32,
 }
@@ -79,6 +88,20 @@ pub struct Agent {
     spec: AgentSpec,
     llm: Llm,
     tools: Vec<(&'static ToolRegistration, ToolFn)>,
+    servers: Vec<Arc<McpClient>>,
+}
+
+/// A tool the model is offered in one run.
+struct Offered<'a> {
+    spec: ToolSpec,
+    /// The handler in the audit log.
+    handler: String,
+    kind: ToolKind<'a>,
+}
+
+enum ToolKind<'a> {
+    Local(&'static ToolRegistration, &'a ToolFn),
+    Remote(&'a McpClient, String),
 }
 
 /// What a tool call did, in order.
@@ -151,7 +174,62 @@ impl Agent {
             })?;
             tools.push((*reg, (reg.build)(&container).await?));
         }
-        Ok(Self { spec, llm, tools })
+        let mut servers = Vec::new();
+        if !spec.mcp.is_empty() {
+            let clients = container.get::<McpClients>().await?;
+            for name in spec.mcp {
+                servers.push(clients.get(name).ok_or_else(|| {
+                    err(format!(
+                        "the MCP server `{name}` is not configured: add [mcp_clients.{name}] with \
+                         client and tools"
+                    ))
+                })?);
+            }
+        }
+        Ok(Self {
+            spec,
+            llm,
+            tools,
+            servers,
+        })
+    }
+
+    /// The tools `principal` may use in this run: its local tools, then the
+    /// allowed tools of its MCP servers. A server that cannot be reached
+    /// leaves its tools out.
+    async fn offered(&self, principal: Option<&Principal>) -> Vec<Offered<'_>> {
+        let mut offered: Vec<Offered<'_>> = self
+            .tools
+            .iter()
+            .filter(|(reg, _)| reg.access.check(principal).is_ok())
+            .map(|(reg, tool)| Offered {
+                spec: ToolSpec {
+                    name: reg.name.to_string(),
+                    description: reg.description.unwrap_or_default().trim().to_string(),
+                    schema: tool_schema((reg.input_schema)()),
+                },
+                handler: reg.handler.to_string(),
+                kind: ToolKind::Local(reg, tool),
+            })
+            .collect();
+        for server in self.servers.iter().filter(|s| s.allows(principal)) {
+            match server.tools(principal).await {
+                Ok(tools) => offered.extend(tools.iter().map(|t| Offered {
+                    spec: ToolSpec {
+                        name: t.name.clone(),
+                        description: t.description.trim().to_string(),
+                        schema: tool_schema(t.schema.clone()),
+                    },
+                    handler: format!("mcp:{}", server.name()),
+                    kind: ToolKind::Remote(server, t.remote_name.clone()),
+                })),
+                Err(e) => {
+                    tracing::warn!(agent = self.spec.name, server = server.name(), error = %e,
+                    "MCP server unavailable; its tools are not offered")
+                }
+            }
+        }
+        offered
     }
 
     /// What `#[agent]` declared.
@@ -183,19 +261,8 @@ impl Agent {
         }
         let principal = chat.principal.clone();
         // Only what the caller may use is offered.
-        let offered: Vec<&(&'static ToolRegistration, ToolFn)> = self
-            .tools
-            .iter()
-            .filter(|(reg, _)| reg.access.check(principal.as_ref()).is_ok())
-            .collect();
-        chat.tools = offered
-            .iter()
-            .map(|(reg, _)| ToolSpec {
-                name: reg.name.to_string(),
-                description: reg.description.unwrap_or_default().trim().to_string(),
-                schema: tool_schema((reg.input_schema)()),
-            })
-            .collect();
+        let offered = self.offered(principal.as_ref()).await;
+        chat.tools = offered.iter().map(|t| t.spec.clone()).collect();
 
         let mut usage = Usage::default();
         let mut steps = Vec::new();
@@ -270,7 +337,7 @@ impl Agent {
     /// succeeded.
     async fn call_tool(
         &self,
-        offered: &[&(&'static ToolRegistration, ToolFn)],
+        offered: &[Offered<'_>],
         name: &str,
         input: Value,
         principal: Option<&Principal>,
@@ -285,38 +352,42 @@ impl Agent {
             (text, status < 300)
         };
         // Not offered (unknown, or not allowed for the caller): never run.
-        let Some((reg, tool)) = offered
-            .iter()
-            .map(|t| (t.0, &t.1))
-            .find(|(r, _)| r.name == name)
-        else {
+        let Some(tool) = offered.iter().find(|t| t.spec.name == name) else {
             return done(agent, 403, format!("unknown tool `{name}`"));
         };
-        if let Err(e) = reg.access.check(principal) {
-            return done(
-                reg.handler,
-                e.status().as_u16(),
-                format!("unknown tool `{name}`"),
-            );
-        }
-        if !input.is_object() {
-            return done(
-                reg.handler,
-                400,
-                "the arguments must be a JSON object".into(),
-            );
-        }
-        match tool.invoke(principal.cloned(), input).await {
+        let handler = tool.handler.as_str();
+        let result = match &tool.kind {
+            ToolKind::Local(reg, run) => {
+                if let Err(e) = reg.access.check(principal) {
+                    return done(
+                        handler,
+                        e.status().as_u16(),
+                        format!("unknown tool `{name}`"),
+                    );
+                }
+                if !input.is_object() {
+                    return done(handler, 400, "the arguments must be a JSON object".into());
+                }
+                run.invoke(principal.cloned(), input).await
+            }
+            ToolKind::Remote(server, remote) => {
+                if !input.is_object() {
+                    return done(handler, 400, "the arguments must be a JSON object".into());
+                }
+                server.call(principal, remote, input).await
+            }
+        };
+        match result {
             Ok(mut value) => {
                 let guard = self.llm.inner.tool_output_guard;
                 if guard != OutputGuard::Off {
                     let scan = guard::sanitize_json(&mut value);
                     if !scan.is_clean() {
-                        tracing::warn!(agent, handler = reg.handler, findings = ?scan.findings, ?guard,
+                        tracing::warn!(agent, handler, findings = ?scan.findings, ?guard,
                             "possible prompt injection in a tool result");
                         if guard == OutputGuard::Block {
                             return done(
-                                reg.handler,
+                                handler,
                                 422,
                                 "output withheld: it looks like a prompt injection".into(),
                             );
@@ -337,23 +408,23 @@ impl Agent {
                     text.truncate(cut);
                     text.push_str(" … (cut off)");
                 }
-                done(reg.handler, 200, text)
+                done(handler, 200, text)
             }
             Err(Error::Validation(errors)) => done(
-                reg.handler,
+                handler,
                 422,
                 serde_json::json!({ "errors": errors }).to_string(),
             ),
             Err(e) if e.status().is_server_error() => {
                 let error_id = uuid::Uuid::new_v4().simple().to_string();
-                tracing::error!(%error_id, agent, handler = reg.handler, error = ?e, "agent tool failed");
+                tracing::error!(%error_id, agent, handler, error = ?e, "agent tool failed");
                 done(
-                    reg.handler,
+                    handler,
                     e.status().as_u16(),
                     format!("internal error (error id {error_id})"),
                 )
             }
-            Err(e) => done(reg.handler, e.status().as_u16(), e.to_string()),
+            Err(e) => done(handler, e.status().as_u16(), e.to_string()),
         }
     }
 }
@@ -375,6 +446,10 @@ impl std::fmt::Debug for Agent {
             .field(
                 "tools",
                 &self.tools.iter().map(|(r, _)| r.name).collect::<Vec<_>>(),
+            )
+            .field(
+                "mcp",
+                &self.servers.iter().map(|s| s.name()).collect::<Vec<_>>(),
             )
             .finish()
     }

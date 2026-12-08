@@ -763,6 +763,7 @@ impl Request {
             }
         };
         let status = res.status();
+        let headers = res.headers().clone();
         span.record("http.response.status_code", status.as_u16());
         let mut body = Vec::new();
         loop {
@@ -790,6 +791,7 @@ impl Request {
             client: inner.name.clone(),
             target,
             status,
+            headers,
             body,
         })
     }
@@ -917,6 +919,8 @@ pub struct Response {
     target: String,
     /// The status code.
     pub status: StatusCode,
+    /// The response headers.
+    pub headers: reqwest::header::HeaderMap,
     /// The body.
     pub body: Vec<u8>,
 }
@@ -950,6 +954,11 @@ impl Response {
                 self.client, self.target
             )))
         })
+    }
+
+    /// A response header as text, if present and printable.
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers.get(name).and_then(|v| v.to_str().ok())
     }
 
     /// The body as text.

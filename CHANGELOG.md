@@ -6,6 +6,11 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- MCP client: `#[agent(mcp = ["tickets"])]` gives an agent the allow-listed tools of another MCP
+  server (`[mcp_clients.tickets] client, path, tools, roles, as_user`). Tool definitions that look
+  like prompt injections are dropped and the definitions are read once; calls pass the same
+  roles, output guard and audit as local tools; `as_user = true` calls as the user through token
+  exchange, with an MCP session per user.
 - Token exchange (RFC 8693): `[rest_clients.<name>.token_exchange]` and
   `.on_behalf_of(&principal)` call another service as the user, with a token the identity provider
   issues for it, cached per user; `actor = true` names the application as the actor. The caller's

@@ -49,6 +49,8 @@ A start error is a `configuration error:` line that names the key or environment
 
 | Situation | Fix |
 |---|---|
+| `mcp_clients.<name>: tools is empty` | List exactly the tools the agents need (`tools = ["search_tickets"]`). Don't list every tool the server has: each one is something a manipulated model can call. |
+| `#[agent] …: the MCP server \`x\` is not configured` | Add `[mcp_clients.x]` with `client` (a `[rest_clients]` entry) and `tools`. |
 | A key is missing | Add it to `phurax.toml`, or set `PHURAX_SECTION__KEY`. Secrets only by environment or `[secrets]`. |
 | `prod` refuses to start (issuer not https, no audience, plaintext broker, …) | Set the value it asks for. These checks exist so that an unsafe configuration cannot reach production; do not switch profiles to avoid them. |
 | No Docker in `dev` or `test` | Dev Services need Docker. Start it, or set the URL of an existing database (`PHURAX_DB__URL`, …). Tests of services with `oidc` need no Keycloak: `Phurax::builder().without("oidc").extension(TestIdentity)`. |
