@@ -1850,42 +1850,39 @@ cargo phurax kube --image ghcr.io/acme/orders:1.4.0 --namespace shop \
 
 ## Roadmap
 
-Done:
-
-- **Security:** permissions and policies; cookie sessions for browser frontends (OIDC code flow
-  with PKCE, encrypted server-side sessions, CSRF protection); API keys for machine clients; role
-  mapping and several identity providers; HTTP hardening by default; rate limits per IP,
-  principal, tenant (shared through Redis) and endpoint; validation (REST and MCP)
-- **Post-quantum:** hybrid X25519MLKEM768 key exchange for outgoing TLS, preferred or required;
-  crypto inventory as a CycloneDX CBOM (`cargo phurax cbom`)
-- **Messaging:** NATS with JetStream and Kafka (TLS/SASL), message ids, idempotent consumers,
-  semantic-convention metrics; transactional outbox with backlog metrics and an optional readiness
-  limit
-- **gRPC:** unary and streaming services with enums and maps, under the access rules, validation
-  and observability of REST endpoints; the standard health service and server reflection
-- **Web:** WebSockets (with single-use browser tickets, limited per principal) and server-sent
-  events under the endpoint access rules; middleware and request ids
-- **Resilience:** scheduler with cluster-wide jobs; fault tolerance (`#[retry]`, `#[timeout]`,
-  `#[circuit_breaker]`); `#[cached]` in memory or in Redis
-- **Outgoing calls:** REST client with SSRF protection, trace propagation, OAuth2 client
-  credentials and mTLS; corporate networks (internal certificate authorities, egress proxy)
-- **Observability:** OpenTelemetry tracing, metrics and log export with semantic-convention names;
-  the full Dev UI (including outbox and OpenTelemetry pages)
-- **Secrets:** from mounted files and HashiCorp Vault, reloaded without a restart
-- **Deployment and supply chain:** Kubernetes manifests with Ingress, autoscaler and secret
-  references (`cargo phurax kube`); SLSA build provenance; signed container images; internal
-  mirrors
-- **AI:** MCP server with tools, resources, prompts and SSE progress; prompt-injection guards; an
-  LLM gateway (Anthropic and OpenAI-compatible models, tenant budgets, personal data kept out of
-  prompts, fallback); AI governance (declared uses, kill switches, an AI register); agents that
-  call `#[tool]` methods with the caller's rights; embeddings; knowledge with answers from
-  documents per tenant and role (memory or pgvector with an HNSW index); test sets that score
-  answers and agents in `cargo test` and compare them with earlier runs
-- **For coding agents:** a skill with tested recipes and `cargo phurax verify`
-
 Next:
 
-- **Security:** post-quantum signatures (ML-DSA) for access tokens, once JOSE standardises them
+- **AI agents and protocols**
+  - Agent2Agent (A2A): publish `#[agent]`s with an Agent Card and call remote agents, under the
+    access rules and with the caller's rights
+  - MCP client: agents use tools of other MCP servers, with allow-lists and the same audit
+  - MCP elicitation and sampling: tools ask the user for missing input and the client's model for
+    completions
+  - AG-UI: stream agent runs (text, tool calls, state) to web frontends
+  - Delegation for agents: OAuth token exchange (RFC 8693), so downstream services see the user
+    and the agent acting for them
+- **AI**
+  - Streamed LLM answers (token by token over SSE and gRPC), with budgets, personal-data
+    placeholders and audit applied to the stream
+  - Prompt caching and batch requests in the LLM gateway, counted in the tenant budgets
+  - OpenTelemetry GenAI semantic conventions for LLM, agent and tool spans and metrics
+  - Hybrid search for knowledge (full text and vectors) with reranking, and multimodal documents
+    (images, PDFs)
+  - Guards on answers: scanning model output for leaked personal data and secrets before it leaves
+- **Protocols**
+  - HTTP/3 (QUIC) next to HTTP/2, and WebTransport for low-latency streams
+  - gRPC: `oneof` in messages, gzip compression, and gRPC-Web for browsers
+  - CloudEvents for messages, and AsyncAPI documents for consumers and producers, next to OpenAPI
+  - Webhooks: signed outgoing deliveries with retries through the outbox, and verified incoming
+    ones (Standard Webhooks)
+- **Security**
+  - Passkeys (WebAuthn) for browser sessions
+  - DPoP (RFC 9449): access tokens bound to the client's key
+  - Post-quantum key exchange for Redis (TLS), MongoDB and Kafka connections
+  - Post-quantum signatures (ML-DSA) for access tokens, once JOSE standardises them
+- **Platform**
+  - File uploads (multipart) with size limits and content-type checks, streamed to storage
+  - Feature flags from configuration, per tenant and role, changed without a restart
 
 ## License
 
