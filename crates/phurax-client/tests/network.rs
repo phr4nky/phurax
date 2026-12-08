@@ -1,6 +1,8 @@
 //! REST clients in a corporate network: an egress proxy and an internal
 //! certificate authority from `[network]`.
 
+mod support;
+
 use std::sync::{Arc, Mutex};
 
 use phurax_client::{ClientConfig, RestClient, clients_from_config};
@@ -222,4 +224,30 @@ async fn the_internal_authority_is_trusted_only_when_configured() {
     };
     let trusted = RestClient::with_network("erp", &cfg, Profile::Prod, &net).unwrap();
     assert_eq!(trusted.get("/").send().await.unwrap().text(), "internal");
+}
+
+/// By default connections offer the hybrid post-quantum key exchange first
+/// and still reach servers without it.
+#[tokio::test]
+async fn post_quantum_key_exchange_is_preferred() {
+    use tokio_rustls::rustls::crypto::aws_lc_rs::kx_group;
+    let get = async |server: &support::TlsServer| {
+        let cfg = ClientConfig {
+            base_url: Some(format!("https://localhost:{}/", server.port)),
+            ..Default::default()
+        };
+        let net = NetworkConfig {
+            ca_certs: vec![server.ca.clone()],
+            ..Default::default()
+        };
+        let client = RestClient::with_network("partner", &cfg, Profile::Prod, &net).unwrap();
+        client.get("/").send().await.unwrap().text()
+    };
+    let hybrid = support::tls_server(vec![kx_group::X25519, kx_group::X25519MLKEM768]).await;
+    assert_eq!(get(&hybrid).await, "ok");
+    assert_eq!(*hybrid.groups.lock().unwrap(), ["X25519MLKEM768"]);
+
+    let classical = support::tls_server(vec![kx_group::X25519]).await;
+    assert_eq!(get(&classical).await, "ok");
+    assert_eq!(*classical.groups.lock().unwrap(), ["X25519"]);
 }

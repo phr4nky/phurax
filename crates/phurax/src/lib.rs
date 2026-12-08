@@ -32,6 +32,7 @@ extern crate self as phurax;
 mod app;
 #[cfg(phurax_has_db)]
 pub mod cluster_lock;
+pub mod crypto;
 mod devui;
 pub mod fault;
 #[cfg(feature = "grpc")]

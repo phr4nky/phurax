@@ -100,6 +100,17 @@ enum Cmd {
         #[arg(short, long, default_value = "sbom.cdx.json")]
         output: PathBuf,
     },
+    /// Write the crypto inventory (CycloneDX 1.6 CBOM): every algorithm and
+    /// protocol the framework uses in this application, what for, and
+    /// whether it withstands a quantum computer.
+    Cbom {
+        /// Output file.
+        #[arg(short, long, default_value = "cbom.cdx.json")]
+        output: PathBuf,
+        /// The profile whose configuration counts.
+        #[arg(long, default_value = "prod")]
+        profile: String,
+    },
     /// Check dependencies for known vulnerabilities and license issues.
     Audit,
     /// Create an API key for a machine client: prints the key (once) and the
@@ -367,6 +378,7 @@ Agents that read skills from                      this directory now know how to
             }),
         Cmd::Proto { output } => proto(&output),
         Cmd::Sbom { output } => sbom(&output),
+        Cmd::Cbom { output, profile } => cbom(&output, &profile),
         Cmd::Audit => audit(),
         Cmd::ApiKey {
             name,
@@ -887,6 +899,96 @@ fn proto(output: &Path) -> Result<()> {
     Ok(())
 }
 
+fn cbom(output: &Path, profile: &str) -> Result<()> {
+    if !matches!(profile, "dev" | "test" | "prod") {
+        bail!("--profile is dev, test or prod");
+    }
+    let (name, version, _) = kube::project(Path::new("."))?;
+    let exe = build(None)?.context("build failed")?;
+    let out = Command::new(exe)
+        .env("PHURAX_PRINT_ROUTES", "1")
+        .env("PHURAX_PROFILE", profile)
+        .output()?;
+    if !out.status.success() {
+        bail!("the application could not report its cryptography");
+    }
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout)?;
+    let Some(components) = report["crypto"].as_array().cloned() else {
+        bail!("this version of phurax reports no crypto inventory: update the phurax dependency");
+    };
+    let text = cbom_text(&name, &version, components)?;
+    fs::write(output, &text.0)?;
+    print!("{}", text.1);
+    println!("wrote {}", output.display());
+    Ok(())
+}
+
+/// The CBOM file and a summary for the terminal.
+fn cbom_text(
+    name: &str,
+    version: &str,
+    components: Vec<serde_json::Value>,
+) -> Result<(String, String)> {
+    let prop = |c: &serde_json::Value, key: &str| -> String {
+        c["properties"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|p| p["name"] == key)
+            .and_then(|p| p["value"].as_str())
+            .unwrap_or_default()
+            .to_string()
+    };
+    let mut table = String::new();
+    let mut broken = 0;
+    for c in &components {
+        let safe = prop(c, "phurax:quantum-safe") == "true";
+        if !safe {
+            broken += 1;
+        }
+        table.push_str(&format!(
+            "  {} {} — {}\n",
+            if safe { "ok  " } else { "WEAK" },
+            c["name"].as_str().unwrap_or_default(),
+            prop(c, "phurax:purpose")
+        ));
+    }
+    table.push_str(&format!(
+        "{} assets, {broken} not quantum-safe (WEAK: broken by a quantum computer; see \
+         `[network] post_quantum` and your identity provider's signature algorithm)\n",
+        components.len()
+    ));
+    let bom = serde_json::json!({
+        "bomFormat": "CycloneDX",
+        "specVersion": "1.6",
+        "serialNumber": format!("urn:uuid:{}", uuid_v4()?),
+        "version": 1,
+        "metadata": {
+            "component": { "type": "application", "name": name, "version": version },
+            "tools": { "components": [{ "type": "application", "name": "cargo-phurax", "version": env!("CARGO_PKG_VERSION") }] },
+        },
+        "components": components,
+    });
+    Ok((serde_json::to_string_pretty(&bom)?, table))
+}
+
+/// A random UUID (version 4) for the BOM's serial number.
+fn uuid_v4() -> Result<String> {
+    let mut b = [0u8; 16];
+    getrandom::fill(&mut b).map_err(|e| anyhow::anyhow!("no random numbers: {e}"))?;
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    let h: String = b.iter().map(|x| format!("{x:02x}")).collect();
+    Ok(format!(
+        "{}-{}-{}-{}-{}",
+        &h[0..8],
+        &h[8..12],
+        &h[12..16],
+        &h[16..20],
+        &h[20..]
+    ))
+}
+
 /// What the application exposes, as it reports it itself (JSON).
 fn route_report() -> Result<String> {
     let exe = build(None)?.context("build failed")?;
@@ -1306,6 +1408,42 @@ mod tests {
             { "method": "GET", "path": "/a", "handler": "A::a", "access": { "kind": "public" } }
         ]);
         assert_eq!(public_entries(&old), ["GET /a (A::a)"]);
+    }
+
+    #[test]
+    fn cbom_counts_what_is_not_quantum_safe() {
+        let asset = |name: &str, safe: bool| {
+            serde_json::json!({
+                "type": "cryptographic-asset",
+                "name": name,
+                "properties": [
+                    { "name": "phurax:purpose", "value": "tls" },
+                    { "name": "phurax:quantum-safe", "value": safe.to_string() },
+                ],
+            })
+        };
+        let (file, summary) = cbom_text(
+            "orders",
+            "1.2.0",
+            vec![asset("X25519MLKEM768", true), asset("X25519", false)],
+        )
+        .unwrap();
+        let bom: serde_json::Value = serde_json::from_str(&file).unwrap();
+        assert_eq!(bom["specVersion"], "1.6");
+        assert_eq!(bom["metadata"]["component"]["name"], "orders");
+        assert_eq!(bom["components"].as_array().unwrap().len(), 2);
+        assert!(
+            bom["serialNumber"]
+                .as_str()
+                .unwrap()
+                .starts_with("urn:uuid:")
+        );
+        assert!(summary.contains("  ok   X25519MLKEM768 — tls"), "{summary}");
+        assert!(summary.contains("  WEAK X25519 — tls"), "{summary}");
+        assert!(
+            summary.contains("2 assets, 1 not quantum-safe"),
+            "{summary}"
+        );
     }
 
     #[test]

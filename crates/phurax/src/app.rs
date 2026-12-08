@@ -181,6 +181,14 @@ impl PhuraxBuilder {
         for ext in &self.extensions {
             ext.configure(&mut config).await?;
         }
+        // Before any extension opens a connection: the TLS policy of the
+        // process (post-quantum key exchange).
+        let network = phurax_core::NetworkConfig::load(&config)?;
+        network.install_tls()?;
+        tracing::debug!(
+            key_exchange = ?network.post_quantum.group_names(),
+            "TLS key exchange groups"
+        );
         let profile = config.profile();
         let container = Arc::new(Container::new(config));
         for ext in &self.extensions {
@@ -484,6 +492,17 @@ fn print_routes() {
         "consumers": crate::introspect::consumers(None),
         "jobs": crate::introspect::jobs(),
         "proto": proto_files(),
+        // The configuration of the profile in PHURAX_PROFILE (default prod);
+        // without a readable one the defaults apply.
+        "crypto": crate::crypto::inventory(
+            phurax_core::Profile::from_env()
+                .and_then(Config::load)
+                .ok()
+                .as_ref()
+        )
+        .iter()
+        .map(crate::crypto::CryptoAsset::to_cyclonedx)
+        .collect::<Vec<_>>(),
     });
     println!("{}", serde_json::to_string_pretty(&all).unwrap_or_default());
 }

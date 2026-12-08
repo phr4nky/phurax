@@ -21,6 +21,9 @@ one only silences the message.
 | `#[agent] needs the llm feature` | `cargo phurax add llm`. | — |
 | `field … has no field number: add #[tag(N)]` | Give every field of a `#[grpc_message]` its number. Never change or reuse a number once clients exist. | — |
 | `protobuf has no such integer` | `i32`, `i64`, `u32` or `u64`. | — |
+| `this version of phurax reports no crypto inventory` (`cargo phurax cbom`) | Update the `phurax` dependency of the application to the version of `cargo-phurax`. | — |
+| `network.post_quantum = "…": this process already uses another TLS policy` | Use the same `[network] post_quantum` for every application started in one process (tests included), or start them in separate processes. | Calling `rustls::crypto::CryptoProvider::install_default` yourself. |
+| A TLS handshake fails with `post_quantum = "require"` | The server offers no hybrid post-quantum group (X25519MLKEM768, SECP256R1MLKEM768): upgrade it (OpenSSL 3.5+, BoringSSL, rustls, Go 1.24+) or use `"prefer"` for now. | Turning off certificate checks. |
 | `` `X` is not a gRPC message `` | `#[grpc_message]` on the struct, above `#[derive(…)]`. | — |
 | `` `X` cannot be a field of a #[grpc_message] `` / `` `X` is not a gRPC enum `` | `#[grpc_message]` on a struct or `#[grpc_enum]` on an enum used as a field; other types need converting into one of the supported field types. | Wrapping the value in `Vec<u8>` with your own encoding. |
 | `a #[grpc_enum] needs a variant numbered 0` / `variant … has no number` | Number every variant (`Placed = 1`) and add `Unspecified = 0`. Never change or reuse a number once clients exist. | Renumbering variants. |
