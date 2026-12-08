@@ -173,6 +173,7 @@ version = "0.53.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "486635b3139935dcea5b88d219c5998aefa3c5b99e9a204312b93ac3aa10b30f"
 dependencies = [
+ "aws-lc-rs",
  "base64 0.22.1",
  "bytes",
  "futures-util",
@@ -182,7 +183,6 @@ dependencies = [
  "portable-atomic",
  "rand 0.10.4",
  "regex",
- "ring",
  "rustls-native-certs",
  "rustls-pki-types",
  "rustls-webpki",
@@ -3017,6 +3017,7 @@ dependencies = [
  "redis",
  "regex",
  "reqwest",
+ "rustls",
  "serde",
  "serde_json",
  "sqlx",

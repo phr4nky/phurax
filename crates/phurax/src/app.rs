@@ -181,6 +181,14 @@ impl PhuraxBuilder {
         for ext in &self.extensions {
             ext.configure(&mut config).await?;
         }
+        // Before any extension opens a connection: the TLS policy of the
+        // process (post-quantum key exchange).
+        let network = phurax_core::NetworkConfig::load(&config)?;
+        network.install_tls()?;
+        tracing::debug!(
+            key_exchange = ?network.post_quantum.group_names(),
+            "TLS key exchange groups"
+        );
         let profile = config.profile();
         let container = Arc::new(Container::new(config));
         for ext in &self.extensions {

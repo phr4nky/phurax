@@ -241,7 +241,8 @@ fn tls_config(config: &Config, ca: Option<&str>) -> Result<Arc<rustls::ClientCon
              file of the cluster's certificate authority",
         ));
     }
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    // The process's TLS policy (`[network] post_quantum`).
+    let provider = phurax_core::tls_provider();
     let tls = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|e| Error::config(format!("db.tls: {e}")))?

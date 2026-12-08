@@ -14,6 +14,7 @@ provider (discovery, signing keys, session tokens), to Vault and to the OpenTele
 ca_certs = ["/etc/ssl/corp/root-ca.pem"]   # trusted in addition to the system roots
 proxy = "http://proxy.corp.example:3128"   # egress proxy
 no_proxy = ["vault.corp.example", ".svc.cluster.local", "10.0.0.0/8"]
+post_quantum = "require"                   # default "prefer"
 ```
 
 - A wrong path, a file without a certificate or a malformed proxy stops the start with the key to
@@ -34,6 +35,21 @@ no_proxy = ["vault.corp.example", ".svc.cluster.local", "10.0.0.0/8"]
   Environment proxies (`HTTP_PROXY` …) stay ignored by REST clients.
 - Databases and brokers bring their own TLS settings: `sslrootcert` in the database URL,
   `[messaging.nats] root_ca`, `[messaging.kafka]`.
+- **Post-quantum key exchange.** Every TLS connection Phurax opens offers the hybrid
+  X25519MLKEM768 (X25519 combined with ML-KEM-768, FIPS 203) first. This protects against
+  "harvest now, decrypt later": traffic recorded today stays secret even when a quantum computer
+  can break X25519. Servers without it still connect over X25519 or ECDHE.
+
+  | Connection | `prefer` (default) | `require` |
+  |---|---|---|
+  | Identity provider, Vault, LLM providers, REST clients, OpenTelemetry (HTTP) | hybrid first | hybrid only; other servers are refused |
+  | Cassandra / ScyllaDB | hybrid first | hybrid only |
+  | PostgreSQL, MySQL, NATS | hybrid first | hybrid first (the drivers choose their own groups) |
+  | Kafka (librdkafka/OpenSSL), SQL Server, Oracle, MongoDB | the driver's defaults | the driver's defaults |
+
+  `require` means TLS 1.3 with X25519MLKEM768 or SECP256R1MLKEM768. The policy is the TLS policy
+  of the process, set at startup; a second application in the same process with another policy
+  does not start.
 - Phurax serves plain HTTP; TLS towards clients ends at the ingress or the service mesh
   (`cargo phurax kube` writes the Ingress).
 
@@ -114,7 +130,7 @@ What the framework enforces, and what stays with the application team.
 | Authentication | OIDC bearer tokens (asymmetric algorithms only, issuer, audience, expiry, token type), API keys for machines, cookie sessions with PKCE and CSRF protection. | The identity provider, MFA, user lifecycle. |
 | Tenant separation | A `#[tenant]` column makes every repository access name a tenant; the type system refuses the rest. | Marking the column. |
 | Audit trail | `#[audited]` records who called what with which outcome, including refused and aborted requests, on the tracing target `phurax::audit`; logs can be exported over OTLP. | Marking the endpoints; storing, protecting and retaining the log. |
-| Encryption in transit | Outside dev/test the identity provider and Vault must be `https`; REST clients refuse plain `http` unless allowed; mTLS and internal authorities are configuration. | TLS at the ingress or mesh; database and broker TLS settings. |
+| Encryption in transit | Outside dev/test the identity provider and Vault must be `https`; REST clients refuse plain `http` unless allowed; mTLS and internal authorities are configuration. Post-quantum key exchange (X25519MLKEM768) is offered first, and can be required. | TLS at the ingress or mesh; database and broker TLS settings. |
 | Secrets | From the environment, mounted files or Vault, reloaded without a restart, masked in logs, `Debug` output and the Dev UI. | The secret store and rotation. |
 | Input handling | Validation on REST, gRPC and MCP; SQL only through bound parameters; body, header and time limits by default. | Validation rules for your types. |
 | Error handling | Problem-details responses without internal messages; details go to the log. | — |

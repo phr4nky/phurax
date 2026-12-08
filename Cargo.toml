@@ -56,9 +56,11 @@ url = "2"
 uuid = { version = "1", features = ["v4", "serde"] }
 jiff = { version = "1", features = ["serde"] }
 schemars = { version = "1", features = ["uuid1"] }
-sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls", "uuid", "migrate", "macros", "json"] }
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls-aws-lc-rs", "uuid", "migrate", "macros", "json"] }
 redis = { version = "1.8", features = ["tokio-comp", "connection-manager"] }
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
+# One TLS backend, aws-lc-rs: it has the post-quantum key exchange (X25519MLKEM768).
+rustls = { version = "0.23.27", default-features = false, features = ["aws-lc-rs", "std", "tls12", "prefer-post-quantum"] }
 jsonwebtoken = { version = "12", features = ["rust_crypto"] }
 metrics = "0.25"
 metrics-exporter-prometheus = { version = "0.19", default-features = false }
@@ -69,7 +71,7 @@ clap = { version = "4", features = ["derive"] }
 notify = "9"
 toml_edit = "0.25"
 trybuild = "1"
-async-nats = { version = "0.53", default-features = false, features = ["ring", "nuid", "jetstream"] }
+async-nats = { version = "0.53", default-features = false, features = ["aws-lc-rs", "nuid", "jetstream"] }
 rdkafka = { version = "0.40", default-features = false, features = ["tokio", "libz", "cmake-build", "ssl-vendored"] }
 prost = "0.14"
 http-body-util = "0.1"

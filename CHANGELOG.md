@@ -6,6 +6,11 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- Post-quantum key exchange: TLS connections offer the hybrid X25519MLKEM768 (ML-KEM-768,
+  FIPS 203) first. `[network] post_quantum = "require"` accepts only hybrid post-quantum groups on
+  HTTP connections (identity provider, Vault, LLM providers, REST clients, OpenTelemetry) and
+  Cassandra. PostgreSQL, MySQL and NATS now use the aws-lc-rs TLS backend as well (was `ring`),
+  so they offer the hybrid too. `NetworkConfig::install_tls`, `phurax::core::tls_provider`.
 - gRPC messages take enums and maps: `#[grpc_enum]` on an enum with numbered variants (one `= 0`,
   which unknown numbers decode as), and `HashMap<K, V>` / `BTreeMap<K, V>` fields with `String`,
   `bool` or integer keys. Messages encode exactly as `protoc`-generated code does, and
