@@ -395,8 +395,7 @@ impl Agent {
                 }
                 None => self.llm.run(chat.clone()).await?,
             };
-            usage.input_tokens += reply.usage.input_tokens;
-            usage.output_tokens += reply.usage.output_tokens;
+            usage += reply.usage;
             let shown = |text: &str| {
                 if self.llm.inner.restore {
                     redaction.restore(text)

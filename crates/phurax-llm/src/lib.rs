@@ -371,11 +371,21 @@ pub enum Stop {
 
 /// Tokens of one call (all attempts).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Usage {
     /// Prompt tokens, including cached ones.
     pub input_tokens: u64,
     /// Generated tokens.
     pub output_tokens: u64,
+    /// Prompt tokens read from the provider's prompt cache (part of
+    /// `input_tokens`).
+    pub cache_read_tokens: u64,
+    /// Prompt tokens written to the provider's prompt cache (part of
+    /// `input_tokens`).
+    pub cache_write_tokens: u64,
+    /// What the call counted against the token budgets: tokens weighted by
+    /// what they cost (cache reads less, cache writes more).
+    pub counted_tokens: u64,
 }
 
 impl Usage {
@@ -383,6 +393,67 @@ impl Usage {
     pub fn total(&self) -> u64 {
         self.input_tokens + self.output_tokens
     }
+
+    /// Input and output tokens (no cache use).
+    pub fn new(input_tokens: u64, output_tokens: u64) -> Self {
+        Self {
+            input_tokens,
+            output_tokens,
+            counted_tokens: input_tokens + output_tokens,
+            ..Self::default()
+        }
+    }
+}
+
+impl std::ops::AddAssign for Usage {
+    fn add_assign(&mut self, other: Self) {
+        self.input_tokens += other.input_tokens;
+        self.output_tokens += other.output_tokens;
+        self.cache_read_tokens += other.cache_read_tokens;
+        self.cache_write_tokens += other.cache_write_tokens;
+        self.counted_tokens += other.counted_tokens;
+    }
+}
+
+/// How long a model's provider keeps a prompt in its cache
+/// (`llm.models.<name>.cache`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CacheTtl {
+    Off,
+    FiveMinutes,
+    OneHour,
+}
+
+impl CacheTtl {
+    fn parse(model: &str, value: Option<&str>) -> Result<Self> {
+        match value {
+            None | Some("5m") => Ok(Self::FiveMinutes),
+            Some("1h") => Ok(Self::OneHour),
+            Some("off") => Ok(Self::Off),
+            Some(other) => Err(Error::config(format!(
+                "llm.models.{model}.cache: `{other}` is not one of \"5m\", \"1h\", \"off\""
+            ))),
+        }
+    }
+}
+
+/// The tokens an answer counts against the budgets, weighted by price:
+/// a cache read counts a tenth (Anthropic) or half (others, whose
+/// discounts differ by model), a cache write a quarter more (5 minutes) or
+/// double (1 hour). Rounded up.
+pub(crate) fn counted(kind: &str, ttl: CacheTtl, u: &Usage) -> u64 {
+    let cached = u.cache_read_tokens + u.cache_write_tokens;
+    let plain = u.input_tokens.saturating_sub(cached) + u.output_tokens;
+    let read = if kind == "anthropic" {
+        u.cache_read_tokens.div_ceil(10)
+    } else {
+        u.cache_read_tokens.div_ceil(2)
+    };
+    let write = match ttl {
+        CacheTtl::OneHour => u.cache_write_tokens * 2,
+        _ => (u.cache_write_tokens * 5).div_ceil(4),
+    };
+    plain + read + write
 }
 
 /// A model's answer.
@@ -485,6 +556,11 @@ pub struct ModelConfig {
     pub effort: Option<String>,
     /// Anthropic: server-side fallback on refusals (default true).
     pub server_fallback: Option<bool>,
+    /// Anthropic: prompt caching, `"5m"` (default), `"1h"` or `"off"`. The
+    /// system prompt and tools are cached, and conversations of more than
+    /// one message up to their last turn. OpenAI-compatible providers cache
+    /// on their own.
+    pub cache: Option<String>,
     /// Mock: the fixed answer (default: echo of the last user message).
     pub reply: Option<String>,
     /// `false` takes it out of service (requests go to its fallbacks).
@@ -513,6 +589,7 @@ struct Route {
     fallback: Vec<String>,
     max_tokens: Option<u32>,
     dimensions: Option<u32>,
+    cache: CacheTtl,
 }
 
 /// The LLM gateway. Inject it with `#[inject] llm: Llm`; cheap to clone.
@@ -961,10 +1038,7 @@ impl Llm {
             } else {
                 reply.model
             },
-            usage: Usage {
-                input_tokens: tokens,
-                output_tokens: 0,
-            },
+            usage: Usage::new(tokens, 0),
         })
     }
 
@@ -1246,7 +1320,7 @@ impl Llm {
                 schema: chat.schema.as_ref(),
                 tools: &chat.tools,
             };
-            let result = match &deltas {
+            let mut result = match &deltas {
                 Some(deltas) => route.provider.stream(request, deltas).await,
                 None => route.provider.complete(request).await,
             };
@@ -1265,12 +1339,14 @@ impl Llm {
             metrics::counter!("llm_requests_total", &labels).increment(1);
             metrics::histogram!("llm_request_duration_seconds", &labels)
                 .record(attempt.elapsed().as_secs_f64());
-            if let Ok(r) = &result {
-                usage.input_tokens += r.usage.input_tokens;
-                usage.output_tokens += r.usage.output_tokens;
+            if let Ok(r) = &mut result {
+                r.usage.counted_tokens = counted(kind, route.cache, &r.usage);
+                usage += r.usage;
                 for (k, n) in [
                     ("input", r.usage.input_tokens),
                     ("output", r.usage.output_tokens),
+                    ("cache_read", r.usage.cache_read_tokens),
+                    ("cache_write", r.usage.cache_write_tokens),
                 ] {
                     metrics::counter!("llm_tokens_total", "model" => route.name.clone(), "provider" => kind, "kind" => k)
                         .increment(n);
@@ -1290,7 +1366,7 @@ impl Llm {
             outcome = result.map(|r| (r, route));
             break;
         }
-        self.spend(&admitted, usage.total()).await;
+        self.spend(&admitted, usage.counted_tokens).await;
         let cancelled = deltas.as_ref().is_some_and(|d| d.closed());
         if let Some(deltas) = &deltas {
             deltas.flush();
@@ -1312,6 +1388,9 @@ impl Llm {
             fallback = answered != name,
             input_tokens = usage.input_tokens,
             output_tokens = usage.output_tokens,
+            cache_read_tokens = usage.cache_read_tokens,
+            cache_write_tokens = usage.cache_write_tokens,
+            counted_tokens = usage.counted_tokens,
             redacted = redaction.len(),
             streamed = deltas.is_some(),
             duration_ms = started.elapsed().as_millis() as u64,
@@ -1407,8 +1486,15 @@ fn route(
             EFFORTS.join(", ")
         )));
     }
+    if m.cache.is_some() && m.provider != "anthropic" {
+        return Err(err(
+            "cache is an Anthropic setting (OpenAI-compatible providers cache on their own)".into(),
+        ));
+    }
+    let cache = CacheTtl::parse(name, m.cache.as_deref())?;
     let provider: Box<dyn Provider> = match m.provider.as_str() {
         "anthropic" => Box::new(provider::Anthropic {
+            cache,
             route: name.to_string(),
             client: client("https://api.anthropic.com/v1")?,
             key,
@@ -1468,6 +1554,7 @@ fn route(
         fallback: m.fallback.clone(),
         max_tokens: m.max_tokens,
         dimensions: m.dimensions,
+        cache,
     })
 }
 
