@@ -979,9 +979,9 @@ pub fn expand_enum(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStr
              decode as it too",
         ));
     };
-    let to_number = variants.iter().map(EnumVariant::to_number);
-    let from_number = variants.iter().map(EnumVariant::from_number);
-    let debug = variants.iter().map(EnumVariant::debug);
+    let to_number = variants.iter().map(EnumVariant::number_arm);
+    let from_number = variants.iter().map(EnumVariant::variant_arm);
+    let debug = variants.iter().map(EnumVariant::name_arm);
     // The schema lists the value numbered 0 first: protobuf requires it.
     let mut ordered: Vec<&EnumVariant> = variants.iter().collect();
     ordered.sort_by_key(|v| v.number != 0);
@@ -1113,17 +1113,20 @@ impl EnumVariant {
         })
     }
 
-    fn to_number(&self) -> TokenStream {
+    /// `Self::Shipped => 2,` for `ProtoEnum::number`.
+    fn number_arm(&self) -> TokenStream {
         let (ident, number) = (&self.ident, self.number);
         quote!(Self::#ident => #number,)
     }
 
-    fn from_number(&self) -> TokenStream {
+    /// `2 => Some(Self::Shipped),` for `ProtoEnum::from_number`.
+    fn variant_arm(&self) -> TokenStream {
         let (ident, number) = (&self.ident, self.number);
         quote!(#number => ::core::option::Option::Some(Self::#ident),)
     }
 
-    fn debug(&self) -> TokenStream {
+    /// `Self::Shipped => "Shipped",` for `Debug`.
+    fn name_arm(&self) -> TokenStream {
         let ident = &self.ident;
         let name = ident.to_string();
         quote!(Self::#ident => #name,)
