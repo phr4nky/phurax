@@ -1852,6 +1852,15 @@ cargo phurax kube --image ghcr.io/acme/orders:1.4.0 --namespace shop \
 
 Next:
 
+- **AI:** streamed LLM answers (token by token over SSE and gRPC), with budgets, personal-data
+  placeholders and audit applied to the stream
+- **AI:** hybrid search for knowledge (full text and vectors) with reranking
+- **gRPC:** `oneof` in messages, gzip compression, and gRPC-Web for browsers
+- **Web:** file uploads (multipart) with size limits and content-type checks, streamed to storage
+- **Integration:** webhooks: signed outgoing deliveries with retries through the outbox, and
+  verified incoming ones
+- **Operations:** feature flags from configuration, per tenant and role, changed without a restart
+- **Post-quantum:** post-quantum key exchange for Redis (TLS), MongoDB and Kafka connections
 - **Security:** post-quantum signatures (ML-DSA) for access tokens, once JOSE standardises them
 
 ## License
