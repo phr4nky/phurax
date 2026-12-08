@@ -410,6 +410,43 @@ let reply = self.agent.run(&principal, question).await?;   // AgentReply { text,
 `agent.chat(Chat::new()…)` runs it on a whole conversation. In tests, `provider = "mock"`
 calls a tool when the question contains `call:<tool> {json}`.
 
+##### Tools of other MCP servers
+
+`mcp = ["tickets"]` gives an agent the tools of another MCP server, over a REST client (its
+address checks, TLS, OAuth2 or token exchange):
+
+```toml
+[rest_clients.tickets]
+base_url = "https://tickets.example.com"
+
+[mcp_clients.tickets]
+client = "tickets"
+path = "/mcp"                             # default
+tools = ["search_tickets", "get_ticket"]  # the only tools agents see; required
+roles = ["support"]                       # who may use them (default: any logged-in caller)
+as_user = true                            # call as the user: needs [rest_clients.tickets.token_exchange]
+```
+
+```rust
+#[agent(purpose = "support", tools = ["order_status"], mcp = ["tickets"])]
+pub struct SupportAgent;
+```
+
+The model sees `tickets__search_tickets`. A server you do not control is treated as untrusted:
+
+- **Allow-list.** Only the listed tools are offered and called. A model talked into calling
+  anything else gets "unknown tool", and the call never leaves the process.
+- **Tool poisoning.** A description or schema that looks like a prompt injection drops the tool,
+  with a warning. The definitions are read once (on first use) and kept, so a server cannot
+  swap them later.
+- **The same rules as local tools**: `roles`, the output guard on results, error ids for server
+  errors, the audit log (`agent.tool tickets__search_tickets`) and the metrics. A server that is
+  down leaves its tools out of the run instead of failing it.
+- **As the user**, with `as_user = true`: each user gets their own MCP session and a token
+  exchanged for that server (RFC 8693); the user's own token never reaches it.
+- Streamable HTTP with `Mcp-Session-Id` sessions (a session the server forgot is started
+  again), JSON or SSE answers.
+
 #### Embeddings
 
 `self.llm.embed(Embed::documents(texts))` and `Embed::query(question)` return one vector per text

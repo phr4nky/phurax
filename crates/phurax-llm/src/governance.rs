@@ -214,6 +214,8 @@ pub struct AgentEntry {
     pub model: Option<String>,
     /// The tools it may call (each still checked against the caller).
     pub tools: Vec<String>,
+    /// The `[mcp_clients]` servers whose allowed tools it may call.
+    pub mcp: Vec<String>,
     /// The most model turns per run.
     pub max_steps: u32,
 }

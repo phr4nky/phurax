@@ -1,0 +1,5 @@
+error: an MCP server is a key of [mcp_clients]: letters, digits, `_` and `-`
+ --> tests/ui/agent_bad_mcp.rs:4:16
+  |
+4 | #[agent(mcp = ["tickets.v1"])]
+  |                ^^^^^^^^^^^^
