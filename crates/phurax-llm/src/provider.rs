@@ -7,6 +7,7 @@ use phurax_core::{BoxFuture, Error, Result, Secret};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::stream::{Deltas, SseParser};
 use crate::{EmbedKind, Part, Role, Stop, ToolCall, ToolSpec, Turn, Usage};
 
 /// What a provider is asked.
@@ -46,6 +47,19 @@ pub(crate) struct EmbedReply {
 pub(crate) trait Provider: Send + Sync {
     fn kind(&self) -> &'static str;
     fn complete<'a>(&'a self, req: ProviderRequest<'a>) -> BoxFuture<'a, Result<ProviderReply>>;
+    /// Like `complete`, writing text to `deltas` as it arrives. Stops early
+    /// (with the usage so far) when `deltas` is closed.
+    fn stream<'a>(
+        &'a self,
+        req: ProviderRequest<'a>,
+        deltas: &'a Deltas,
+    ) -> BoxFuture<'a, Result<ProviderReply>> {
+        Box::pin(async move {
+            let reply = self.complete(req).await?;
+            deltas.push(&reply.text);
+            Ok(reply)
+        })
+    }
     fn embed<'a>(&'a self, req: EmbedRequest<'a>) -> BoxFuture<'a, Result<EmbedReply>> {
         let _ = req;
         let kind = self.kind();
@@ -368,25 +382,7 @@ impl Provider for Anthropic {
 
     fn complete<'a>(&'a self, req: ProviderRequest<'a>) -> BoxFuture<'a, Result<ProviderReply>> {
         Box::pin(async move {
-            let key = self.key.get().ok_or_else(|| {
-                Error::config(format!(
-                    "LLM model `{0}` needs an API key: set llm.models.{0}.api_key (a secret, or \
-                     PHURAX_LLM__MODELS__{1}__API_KEY)",
-                    self.route,
-                    self.route.to_ascii_uppercase()
-                ))
-            })?;
-            let (body, fallback) = self.body(&req);
-            let mut call = self
-                .client
-                .post("messages")
-                .header("x-api-key", key.expose())
-                .header("anthropic-version", ANTHROPIC_VERSION)
-                .json(&body);
-            if fallback {
-                call = call.header("anthropic-beta", SERVER_FALLBACK_BETA);
-            }
-            let res = call.send_raw().await?;
+            let res = self.call(&req, false)?.send_raw().await?;
             if !res.status.is_success() {
                 return Err(refused(&self.route, &res));
             }
@@ -428,6 +424,186 @@ impl Provider for Anthropic {
                 stop,
                 tool_calls,
             })
+        })
+    }
+
+    fn stream<'a>(
+        &'a self,
+        req: ProviderRequest<'a>,
+        deltas: &'a Deltas,
+    ) -> BoxFuture<'a, Result<ProviderReply>> {
+        Box::pin(async move {
+            let mut sse = SseParser::default();
+            let mut answer = AnthropicStream::default();
+            let res = self
+                .call(&req, true)?
+                .send_streamed(&mut |chunk| {
+                    for data in sse.push(chunk) {
+                        if let Ok(event) = serde_json::from_str::<Value>(&data) {
+                            answer.event(&event, deltas);
+                        }
+                    }
+                    !deltas.closed()
+                })
+                .await?;
+            if !res.status.is_success() {
+                return Err(refused(&self.route, &res));
+            }
+            answer.finish(&self.route, deltas.closed())
+        })
+    }
+}
+
+impl Anthropic {
+    fn call(&self, req: &ProviderRequest<'_>, stream: bool) -> Result<phurax_client::Request> {
+        let key = self.key.get().ok_or_else(|| {
+            Error::config(format!(
+                "LLM model `{0}` needs an API key: set llm.models.{0}.api_key (a secret, or \
+                 PHURAX_LLM__MODELS__{1}__API_KEY)",
+                self.route,
+                self.route.to_ascii_uppercase()
+            ))
+        })?;
+        let (mut body, fallback) = self.body(req);
+        if stream {
+            body["stream"] = json!(true);
+        }
+        let mut call = self
+            .client
+            .post("messages")
+            .header("x-api-key", key.expose())
+            .header("anthropic-version", ANTHROPIC_VERSION)
+            .json(&body);
+        if fallback {
+            call = call.header("anthropic-beta", SERVER_FALLBACK_BETA);
+        }
+        Ok(call)
+    }
+}
+
+/// An Anthropic answer, put together from its stream events.
+#[derive(Default)]
+struct AnthropicStream {
+    model: String,
+    input: u64,
+    output: u64,
+    stop: Option<String>,
+    text: String,
+    /// Tool use blocks by index: (id, name, JSON arguments so far).
+    tools: std::collections::BTreeMap<u64, (String, String, String)>,
+    error: Option<String>,
+}
+
+impl AnthropicStream {
+    fn event(&mut self, event: &Value, deltas: &Deltas) {
+        match event["type"].as_str().unwrap_or_default() {
+            "message_start" => {
+                let m = &event["message"];
+                self.model = m["model"].as_str().unwrap_or_default().to_string();
+                let u = &m["usage"];
+                self.input = [
+                    "input_tokens",
+                    "cache_creation_input_tokens",
+                    "cache_read_input_tokens",
+                ]
+                .iter()
+                .filter_map(|k| u[*k].as_u64())
+                .sum();
+                self.output = u["output_tokens"].as_u64().unwrap_or(0);
+            }
+            "content_block_start" if event["content_block"]["type"] == "tool_use" => {
+                let b = &event["content_block"];
+                self.tools.insert(
+                    event["index"].as_u64().unwrap_or(0),
+                    (
+                        b["id"].as_str().unwrap_or_default().to_string(),
+                        b["name"].as_str().unwrap_or_default().to_string(),
+                        String::new(),
+                    ),
+                );
+            }
+            "content_block_delta" => {
+                let d = &event["delta"];
+                match d["type"].as_str() {
+                    Some("text_delta") => {
+                        let text = d["text"].as_str().unwrap_or_default();
+                        self.text.push_str(text);
+                        deltas.push(text);
+                    }
+                    Some("input_json_delta") => {
+                        if let Some(tool) =
+                            self.tools.get_mut(&event["index"].as_u64().unwrap_or(0))
+                        {
+                            tool.2
+                                .push_str(d["partial_json"].as_str().unwrap_or_default());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            "message_delta" => {
+                if let Some(stop) = event["delta"]["stop_reason"].as_str() {
+                    self.stop = Some(stop.to_string());
+                }
+                if let Some(n) = event["usage"]["output_tokens"].as_u64() {
+                    self.output = self.output.max(n);
+                }
+            }
+            "error" => {
+                self.error = Some(
+                    event["error"]["type"]
+                        .as_str()
+                        .unwrap_or("error")
+                        .to_string(),
+                );
+            }
+            _ => {}
+        }
+    }
+
+    fn finish(self, route: &str, cancelled: bool) -> Result<ProviderReply> {
+        if let Some(kind) = &self.error {
+            tracing::warn!(model = route, error_type = %kind, "LLM stream ended with an error");
+            return Err(match kind.as_str() {
+                "overloaded_error" | "rate_limit_error" | "api_error" => {
+                    Error::unavailable(format!("LLM model `{route}` is unavailable ({kind})"))
+                }
+                _ => bad_answer(route, kind),
+            });
+        }
+        let stop = match self.stop.as_deref() {
+            Some("end_turn") | Some("stop_sequence") => Stop::End,
+            Some("max_tokens") => Stop::MaxTokens,
+            Some("refusal") => Stop::Refusal,
+            Some("tool_use") => Stop::ToolUse,
+            Some(_) => Stop::Other,
+            None if cancelled => Stop::Other,
+            None => return Err(bad_answer(route, "the stream ended early")),
+        };
+        let written: usize =
+            self.text.len() + self.tools.values().map(|t| t.2.len()).sum::<usize>();
+        Ok(ProviderReply {
+            usage: Usage {
+                input_tokens: self.input,
+                // Cut off: at least what arrived.
+                output_tokens: self.output.max((written as u64).div_ceil(4)),
+            },
+            tool_calls: self
+                .tools
+                .into_values()
+                .map(|(id, name, args)| ToolCall {
+                    id,
+                    name,
+                    input: if args.is_empty() {
+                        json!({})
+                    } else {
+                        serde_json::from_str(&args).unwrap_or(Value::Null)
+                    },
+                })
+                .collect(),
+            text: self.text,
+            model: self.model,
+            stop,
         })
     }
 }
@@ -582,14 +758,39 @@ impl Provider for OpenAi {
         })
     }
 
+    fn stream<'a>(
+        &'a self,
+        req: ProviderRequest<'a>,
+        deltas: &'a Deltas,
+    ) -> BoxFuture<'a, Result<ProviderReply>> {
+        Box::pin(async move {
+            let mut body = Self::body(&req);
+            body["stream"] = json!(true);
+            body["stream_options"] = json!({"include_usage": true});
+            let sent = body.to_string().len();
+            let mut sse = SseParser::default();
+            let mut answer = OpenAiStream::default();
+            let res = self
+                .call(&body)
+                .send_streamed(&mut |chunk| {
+                    for data in sse.push(chunk) {
+                        if let Ok(event) = serde_json::from_str::<Value>(&data) {
+                            answer.event(&event, deltas);
+                        }
+                    }
+                    !deltas.closed()
+                })
+                .await?;
+            if !res.status.is_success() {
+                return Err(refused(&self.route, &res));
+            }
+            answer.finish(&self.route, deltas.closed(), sent)
+        })
+    }
+
     fn complete<'a>(&'a self, req: ProviderRequest<'a>) -> BoxFuture<'a, Result<ProviderReply>> {
         Box::pin(async move {
-            let mut call = self.client.post("chat/completions").json(&Self::body(&req));
-            // Local servers (Ollama, vLLM) usually need no key.
-            if let Some(key) = self.key.get() {
-                call = call.bearer_auth(key.expose());
-            }
-            let res = call.send_raw().await?;
+            let res = self.call(&Self::body(&req)).send_raw().await?;
             if !res.status.is_success() {
                 return Err(refused(&self.route, &res));
             }
@@ -630,6 +831,109 @@ impl Provider for OpenAi {
                 },
                 stop,
             })
+        })
+    }
+}
+
+impl OpenAi {
+    fn call(&self, body: &Value) -> phurax_client::Request {
+        let mut call = self.client.post("chat/completions").json(body);
+        // Local servers (Ollama, vLLM) usually need no key.
+        if let Some(key) = self.key.get() {
+            call = call.bearer_auth(key.expose());
+        }
+        call
+    }
+}
+
+/// An OpenAI-compatible answer, put together from its chunks.
+#[derive(Default)]
+struct OpenAiStream {
+    model: String,
+    usage: Option<(u64, u64)>,
+    finish: Option<String>,
+    refused: bool,
+    text: String,
+    /// Tool calls by index: (id, name, JSON arguments so far).
+    tools: std::collections::BTreeMap<u64, (String, String, String)>,
+}
+
+impl OpenAiStream {
+    fn event(&mut self, event: &Value, deltas: &Deltas) {
+        if let Some(model) = event["model"].as_str() {
+            self.model = model.to_string();
+        }
+        if let Some(u) = event.get("usage").filter(|u| u.is_object()) {
+            self.usage = Some((
+                u["prompt_tokens"].as_u64().unwrap_or(0),
+                u["completion_tokens"].as_u64().unwrap_or(0),
+            ));
+        }
+        let Some(choice) = event["choices"].get(0) else {
+            return;
+        };
+        let d = &choice["delta"];
+        if let Some(text) = d["content"].as_str() {
+            self.text.push_str(text);
+            deltas.push(text);
+        }
+        if d["refusal"].as_str().is_some_and(|r| !r.is_empty()) {
+            self.refused = true;
+        }
+        for call in d["tool_calls"].as_array().into_iter().flatten() {
+            let tool = self
+                .tools
+                .entry(call["index"].as_u64().unwrap_or(0))
+                .or_default();
+            if let Some(id) = call["id"].as_str() {
+                tool.0 = id.to_string();
+            }
+            if let Some(name) = call["function"]["name"].as_str() {
+                tool.1.push_str(name);
+            }
+            if let Some(args) = call["function"]["arguments"].as_str() {
+                tool.2.push_str(args);
+            }
+        }
+        if let Some(finish) = choice["finish_reason"].as_str() {
+            self.finish = Some(finish.to_string());
+        }
+    }
+
+    fn finish(self, route: &str, cancelled: bool, sent: usize) -> Result<ProviderReply> {
+        let stop = match self.finish.as_deref() {
+            _ if self.refused => Stop::Refusal,
+            Some("stop") => Stop::End,
+            Some("length") => Stop::MaxTokens,
+            Some("content_filter") => Stop::Refusal,
+            Some("tool_calls") => Stop::ToolUse,
+            Some(_) => Stop::Other,
+            None if cancelled => Stop::Other,
+            None => return Err(bad_answer(route, "the stream ended early")),
+        };
+        let written: usize =
+            self.text.len() + self.tools.values().map(|t| t.2.len()).sum::<usize>();
+        // Usage comes last; a stream cut short is estimated.
+        let (input, output) = self
+            .usage
+            .unwrap_or(((sent as u64).div_ceil(4), (written as u64).div_ceil(4)));
+        Ok(ProviderReply {
+            usage: Usage {
+                input_tokens: input,
+                output_tokens: output,
+            },
+            tool_calls: self
+                .tools
+                .into_values()
+                .map(|(id, name, args)| ToolCall {
+                    id,
+                    name,
+                    input: serde_json::from_str(&args).unwrap_or(Value::Null),
+                })
+                .collect(),
+            text: self.text,
+            model: self.model,
+            stop,
         })
     }
 }
@@ -698,6 +1002,30 @@ pub(crate) fn mock_vector(text: &str, dimensions: usize) -> Vec<f32> {
 impl Provider for Mock {
     fn kind(&self) -> &'static str {
         "mock"
+    }
+
+    /// Streams the answer in pieces of four characters.
+    fn stream<'a>(
+        &'a self,
+        req: ProviderRequest<'a>,
+        deltas: &'a Deltas,
+    ) -> BoxFuture<'a, Result<ProviderReply>> {
+        Box::pin(async move {
+            let mut reply = self.complete(req).await?;
+            let chars: Vec<char> = reply.text.chars().collect();
+            for (i, piece) in chars.chunks(4).enumerate() {
+                if deltas.closed() {
+                    let kept: String = chars[..i * 4].iter().collect();
+                    reply.usage.output_tokens = (kept.len() as u64).div_ceil(4);
+                    reply.text = kept;
+                    reply.stop = Stop::Other;
+                    break;
+                }
+                deltas.push(&piece.iter().collect::<String>());
+                tokio::task::yield_now().await;
+            }
+            Ok(reply)
+        })
     }
 
     fn embed<'a>(&'a self, req: EmbedRequest<'a>) -> BoxFuture<'a, Result<EmbedReply>> {

@@ -84,8 +84,20 @@ async fn run(app: &TestApp, user: Option<&str>, body: &Value) -> (u16, String, V
     (status, kind, events)
 }
 
+/// The event types, with the pieces of one text message as one.
 fn types(events: &[Value]) -> Vec<&str> {
-    events.iter().map(|e| e["type"].as_str().unwrap()).collect()
+    let mut out: Vec<&str> = events.iter().map(|e| e["type"].as_str().unwrap()).collect();
+    out.dedup_by(|a, b| *a == "TEXT_MESSAGE_CONTENT" && a == b);
+    out
+}
+
+/// The streamed text.
+fn text(events: &[Value]) -> String {
+    events
+        .iter()
+        .filter(|e| e["type"] == "TEXT_MESSAGE_CONTENT")
+        .map(|e| e["delta"].as_str().unwrap())
+        .collect()
 }
 
 #[phurax::test]
@@ -120,7 +132,13 @@ async fn a_run_streams_text_and_tool_calls() {
     assert_eq!(args, json!({"id": 7}));
     assert!(events[4]["content"].as_str().unwrap().contains("shipped"));
     assert_eq!(events[4]["toolCallId"], events[1]["toolCallId"]);
-    assert!(events[6]["delta"].as_str().unwrap().contains("shipped"));
+    // The answer arrives in pieces, as the model writes it.
+    let pieces = events
+        .iter()
+        .filter(|e| e["type"] == "TEXT_MESSAGE_CONTENT")
+        .count();
+    assert!(pieces > 1, "{events:?}");
+    assert!(text(&events).contains("shipped"), "{events:?}");
 }
 
 #[phurax::test]

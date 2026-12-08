@@ -127,6 +127,9 @@ pub enum AgentEvent {
     /// Text the model wrote in a turn (personal data put back as for the
     /// final answer). The last one is the answer.
     Text(String),
+    /// A piece of the text of the current turn, as the model writes it.
+    /// The turn's [`Text`](Self::Text) follows with all of it.
+    TextDelta(String),
     /// The model calls a tool. `input` holds the original values.
     ToolCall {
         /// The call's id.
@@ -324,8 +327,9 @@ impl Agent {
     }
 
     /// Like [`chat`](Self::chat), and sends every step to `events` while it
-    /// runs (text of each turn, tool calls and their results), e.g. to stream
-    /// it to a frontend. A closed receiver does not stop the run.
+    /// runs (text as the model writes it, tool calls and their results), e.g.
+    /// to stream it to a frontend. When the receiver is dropped the run stops
+    /// at the next piece of text or turn, and the tokens used are counted.
     pub async fn chat_streamed(
         &self,
         chat: Chat,
@@ -364,7 +368,33 @@ impl Agent {
         let mut usage = Usage::default();
         let mut steps = Vec::new();
         for _ in 0..spec.max_steps {
-            let (reply, redaction) = self.llm.run(chat.clone()).await?;
+            let (reply, redaction) = match events {
+                Some(events) => {
+                    // Pieces of text as they arrive. A reader that left
+                    // closes the model's stream too: it stops, and what it
+                    // used is counted.
+                    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+                    let forward = async move {
+                        while let Some(item) = rx.recv().await {
+                            if let crate::stream::Item::Text(text) = item
+                                && events.send(AgentEvent::TextDelta(text)).is_err()
+                            {
+                                break;
+                            }
+                        }
+                    };
+                    let (result, ()) =
+                        tokio::join!(self.llm.run_inner(chat.clone(), Some(tx)), forward);
+                    if events.is_closed() {
+                        return Err(Error::bad_request(format!(
+                            "#[agent] {}: the run was cancelled (nobody reads it any more)",
+                            spec.name
+                        )));
+                    }
+                    result?
+                }
+                None => self.llm.run(chat.clone()).await?,
+            };
             usage.input_tokens += reply.usage.input_tokens;
             usage.output_tokens += reply.usage.output_tokens;
             let shown = |text: &str| {

@@ -78,6 +78,7 @@ pub mod governance;
 pub mod mcp_client;
 pub mod pii;
 mod provider;
+pub mod stream;
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
@@ -101,6 +102,7 @@ pub use budget::{BudgetStore, MemoryBudgetStore};
 pub use governance::{PersonalData, Purpose, PurposeConfig, Register};
 pub use mcp_client::{McpClient, McpClientConfig, McpClients};
 use provider::{Key, Provider, ProviderRequest};
+pub use stream::ChatStream;
 
 /// Who wrote a message.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -806,6 +808,33 @@ impl Llm {
         Ok(reply)
     }
 
+    /// Like [`chat`](Self::chat), with the text as the model writes it:
+    /// every rule of `chat` applies (kill switches, the declared use and its
+    /// callers, budgets, personal data, fallback until the first piece,
+    /// audit). Refusals (budget, use, caller) are errors here, before
+    /// anything streams. See [`ChatStream`].
+    pub async fn chat_stream(&self, chat: Chat) -> Result<ChatStream> {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let llm = self.clone();
+        tokio::spawn(async move {
+            let item = match llm.run_inner(chat, Some(tx.clone())).await {
+                Ok((mut reply, redaction)) => {
+                    if llm.inner.restore {
+                        reply.text = redaction.restore(&reply.text);
+                    }
+                    stream::Item::Done(reply)
+                }
+                Err(e) => stream::Item::Failed(e),
+            };
+            let _ = tx.send(item);
+        });
+        match rx.recv().await {
+            Some(stream::Item::Failed(e)) => Err(e),
+            Some(first) => Ok(ChatStream::new(rx, first)),
+            None => Err(Error::unavailable("the LLM stream ended before it began")),
+        }
+    }
+
     /// Embedding vectors for texts, under the same rules as a chat: kill
     /// switches, the declared use and its callers, budgets, personal data
     /// (replaced before sending; `block` refuses). There is no fallback:
@@ -1065,6 +1094,15 @@ impl Llm {
     }
 
     async fn run(&self, chat: Chat) -> Result<(Reply, pii::Redaction)> {
+        self.run_inner(chat, None).await
+    }
+
+    /// `run`, writing the text to `stream` while it arrives.
+    pub(crate) async fn run_inner(
+        &self,
+        chat: Chat,
+        stream: Option<tokio::sync::mpsc::UnboundedSender<stream::Item>>,
+    ) -> Result<(Reply, pii::Redaction)> {
         let inner = &self.inner;
         let admitted = self
             .admit(
@@ -1184,6 +1222,8 @@ impl Llm {
                 "model_off",
             ));
         }
+        let deltas =
+            stream.map(|tx| stream::Deltas::new(tx, inner.restore.then(|| redaction.clone())));
         let max_tokens_cap = purpose.and_then(|p| p.max_tokens).unwrap_or(u32::MAX);
         let started = Instant::now();
         let mut usage = Usage::default();
@@ -1198,17 +1238,18 @@ impl Llm {
                 .min(max_tokens_cap)
                 .max(1);
             let attempt = Instant::now();
-            let result = route
-                .provider
-                .complete(ProviderRequest {
-                    model: &route.model,
-                    system: system.as_deref(),
-                    messages: &messages,
-                    max_tokens,
-                    schema: chat.schema.as_ref(),
-                    tools: &chat.tools,
-                })
-                .await;
+            let request = ProviderRequest {
+                model: &route.model,
+                system: system.as_deref(),
+                messages: &messages,
+                max_tokens,
+                schema: chat.schema.as_ref(),
+                tools: &chat.tools,
+            };
+            let result = match &deltas {
+                Some(deltas) => route.provider.stream(request, deltas).await,
+                None => route.provider.complete(request).await,
+            };
             let kind = route.provider.kind();
             let label = match &result {
                 Ok(r) if r.stop == Stop::Refusal => "refused",
@@ -1240,7 +1281,8 @@ impl Llm {
                 Ok(r) => r.stop == Stop::Refusal,
                 Err(_) => false,
             };
-            let try_next = i < last && retryable;
+            // Once text went out, another model cannot take over.
+            let try_next = i < last && retryable && !deltas.as_ref().is_some_and(|d| d.sent());
             if try_next {
                 tracing::info!(model = %route.name, outcome = label, "LLM falling back to the next model");
                 continue;
@@ -1249,7 +1291,12 @@ impl Llm {
             break;
         }
         self.spend(&admitted, usage.total()).await;
+        let cancelled = deltas.as_ref().is_some_and(|d| d.closed());
+        if let Some(deltas) = &deltas {
+            deltas.flush();
+        }
         let (status, answered) = match &outcome {
+            Ok((_, route)) if cancelled => ("cancelled", route.name.as_str()),
             Ok((r, route)) if r.stop == Stop::Refusal => ("refused", route.name.as_str()),
             Ok((_, route)) => ("success", route.name.as_str()),
             Err(_) => ("failure", name.as_str()),
@@ -1266,6 +1313,7 @@ impl Llm {
             input_tokens = usage.input_tokens,
             output_tokens = usage.output_tokens,
             redacted = redaction.len(),
+            streamed = deltas.is_some(),
             duration_ms = started.elapsed().as_millis() as u64,
             outcome = status,
             "audit"

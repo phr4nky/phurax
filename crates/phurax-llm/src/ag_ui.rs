@@ -20,7 +20,7 @@
 //!   change the agent's instructions or invent tool results.
 //! - **Bounded**: at most 100 messages and 64 KiB of text. A run stops when
 //!   the client disconnects.
-//! - Text arrives per model turn, not token by token.
+//! - Text arrives as the model writes it (`TEXT_MESSAGE_CONTENT` per piece).
 
 use std::sync::{Arc, OnceLock};
 
@@ -216,7 +216,7 @@ async fn handle(state: Arc<State>, name: String, req: Request) -> Response {
     let run = id(&input["runId"]);
 
     let (tx, rx) = mpsc::unbounded_channel::<Value>();
-    let task = tokio::spawn(async move {
+    tokio::spawn(async move {
         let Some(agent) = state.agent(&name).and_then(|s| s.agent.get()) else {
             let _ = tx.send(json!({"type": "RUN_ERROR", "message": "not ready"}));
             return;
@@ -224,9 +224,14 @@ async fn handle(state: Arc<State>, name: String, req: Request) -> Response {
         let _ = tx.send(json!({"type": "RUN_STARTED", "threadId": thread, "runId": run}));
         let (events, mut steps) = mpsc::unbounded_channel();
         let forward = async {
+            let mut frames = Frames::new(state.tool_calls);
             while let Some(event) = steps.recv().await {
-                for frame in frames(event, state.tool_calls) {
-                    let _ = tx.send(frame);
+                for frame in frames.of(event) {
+                    if tx.send(frame).is_err() {
+                        // The client left: closing `steps` stops the run
+                        // (the tokens used so far are still counted).
+                        return;
+                    }
                 }
             }
         };
@@ -246,12 +251,11 @@ async fn handle(state: Arc<State>, name: String, req: Request) -> Response {
         };
         let _ = tx.send(last);
     });
-    // Dropping the body (the client left) stops the run.
-    let guard = AbortOnDrop(task);
-    let stream = futures_util::stream::unfold((rx, guard), |(mut rx, guard)| async move {
+    // Dropping the body (the client left) closes `rx`, which stops the run.
+    let stream = futures_util::stream::unfold(rx, |mut rx| async move {
         let frame = rx.recv().await?;
         let line = format!("data: {frame}\n\n");
-        Some((Ok::<_, std::convert::Infallible>(line), (rx, guard)))
+        Some((Ok::<_, std::convert::Infallible>(line), rx))
     });
     (
         [
@@ -264,25 +268,61 @@ async fn handle(state: Arc<State>, name: String, req: Request) -> Response {
         .into_response()
 }
 
-struct AbortOnDrop(tokio::task::JoinHandle<()>);
+/// AG-UI events from agent events: a text message is open while its
+/// pieces arrive.
+struct Frames {
+    tool_calls: bool,
+    open: Option<String>,
+}
 
-impl Drop for AbortOnDrop {
-    fn drop(&mut self) {
-        self.0.abort();
+impl Frames {
+    fn new(tool_calls: bool) -> Self {
+        Self {
+            tool_calls,
+            open: None,
+        }
+    }
+
+    /// The AG-UI events of one agent event.
+    fn of(&mut self, event: AgentEvent) -> Vec<Value> {
+        let start =
+            |id: &str| json!({"type": "TEXT_MESSAGE_START", "messageId": id, "role": "assistant"});
+        match event {
+            AgentEvent::TextDelta(text) if !text.is_empty() => {
+                let mut out = Vec::new();
+                let id = match &self.open {
+                    Some(id) => id.clone(),
+                    None => {
+                        let id = uuid::Uuid::new_v4().to_string();
+                        out.push(start(&id));
+                        self.open = Some(id.clone());
+                        id
+                    }
+                };
+                out.push(json!({"type": "TEXT_MESSAGE_CONTENT", "messageId": id, "delta": text}));
+                out
+            }
+            // The turn's whole text: closes the message its pieces opened.
+            AgentEvent::Text(text) => match self.open.take() {
+                Some(id) => vec![json!({"type": "TEXT_MESSAGE_END", "messageId": id})],
+                None if text.is_empty() => Vec::new(),
+                None => {
+                    let id = uuid::Uuid::new_v4().to_string();
+                    vec![
+                        start(&id),
+                        json!({"type": "TEXT_MESSAGE_CONTENT", "messageId": id, "delta": text}),
+                        json!({"type": "TEXT_MESSAGE_END", "messageId": id}),
+                    ]
+                }
+            },
+            other => frames(other, self.tool_calls),
+        }
     }
 }
 
-/// The AG-UI events of one agent event.
+/// The AG-UI events of a tool event.
 fn frames(event: AgentEvent, tool_calls: bool) -> Vec<Value> {
     match event {
-        AgentEvent::Text(text) if !text.is_empty() => {
-            let id = uuid::Uuid::new_v4().to_string();
-            vec![
-                json!({"type": "TEXT_MESSAGE_START", "messageId": id, "role": "assistant"}),
-                json!({"type": "TEXT_MESSAGE_CONTENT", "messageId": id, "delta": text}),
-                json!({"type": "TEXT_MESSAGE_END", "messageId": id}),
-            ]
-        }
         AgentEvent::ToolCall { id, name, input } if tool_calls => vec![
             json!({"type": "TOOL_CALL_START", "toolCallId": id, "toolCallName": name}),
             json!({"type": "TOOL_CALL_ARGS", "toolCallId": id, "delta": input.to_string()}),
@@ -371,8 +411,31 @@ mod tests {
             name: "order_status".into(),
             input: json!({"id": 7}),
         };
-        assert_eq!(frames(call.clone(), true).len(), 3);
-        assert!(frames(call, false).is_empty());
-        assert!(frames(AgentEvent::Text(String::new()), true).is_empty());
+        assert_eq!(Frames::new(true).of(call.clone()).len(), 3);
+        assert!(Frames::new(false).of(call).is_empty());
+        assert!(
+            Frames::new(true)
+                .of(AgentEvent::Text(String::new()))
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn pieces_make_one_message() {
+        let mut frames = Frames::new(true);
+        let mut out = frames.of(AgentEvent::TextDelta("Hel".into()));
+        out.extend(frames.of(AgentEvent::TextDelta("lo".into())));
+        out.extend(frames.of(AgentEvent::Text("Hello".into())));
+        let kinds: Vec<_> = out.iter().map(|f| f["type"].as_str().unwrap()).collect();
+        assert_eq!(
+            kinds,
+            [
+                "TEXT_MESSAGE_START",
+                "TEXT_MESSAGE_CONTENT",
+                "TEXT_MESSAGE_CONTENT",
+                "TEXT_MESSAGE_END"
+            ]
+        );
+        assert!(out.iter().all(|f| f["messageId"] == out[0]["messageId"]));
     }
 }

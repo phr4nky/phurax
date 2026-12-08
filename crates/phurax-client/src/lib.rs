@@ -666,6 +666,18 @@ impl Request {
 
     /// Sends the request; any status is returned (see [`Response::ok`]).
     pub async fn send_raw(self) -> Result<Response> {
+        self.send_observed(None).await
+    }
+
+    /// Like [`send_raw`](Self::send_raw), and hands every chunk of a `2xx`
+    /// body to `each` as it arrives (server-sent events, NDJSON). `each`
+    /// returns `false` to stop reading: the response then holds the body
+    /// read so far. The body is still bounded by `max_response_bytes`.
+    pub async fn send_streamed(self, each: &mut OnChunk<'_>) -> Result<Response> {
+        self.send_observed(Some(each)).await
+    }
+
+    async fn send_observed(self, each: Option<&mut OnChunk<'_>>) -> Result<Response> {
         // One span per call (OpenTelemetry HTTP client conventions). Spans
         // leave the process, so they carry the host but not the path or
         // query: paths often hold personal data (`/users/alice@…`) and
@@ -682,10 +694,14 @@ impl Request {
             ),
             Err(_) => tracing::Span::none(),
         };
-        tracing::Instrument::instrument(self.send_in_span(span.clone()), span).await
+        tracing::Instrument::instrument(self.send_in_span(span.clone(), each), span).await
     }
 
-    async fn send_in_span(self, span: tracing::Span) -> Result<Response> {
+    async fn send_in_span(
+        self,
+        span: tracing::Span,
+        mut each: Option<&mut OnChunk<'_>>,
+    ) -> Result<Response> {
         let inner = &self.client.inner;
         let mut url = self.url?;
         if !self.query.is_empty() {
@@ -784,6 +800,12 @@ impl Request {
                 ))));
             }
             body.extend_from_slice(&chunk);
+            if status.is_success()
+                && let Some(each) = each.as_mut()
+                && !each(&chunk)
+            {
+                break;
+            }
         }
         record(Some(status.as_u16()), "none");
         tracing::debug!(client = %inner.name, target = %target, status = status.as_u16(), elapsed_ms = started.elapsed().as_millis() as u64, "rest call");
@@ -806,6 +828,9 @@ impl Request {
         self.send().await?.json()
     }
 }
+
+/// What [`Request::send_streamed`] calls with each chunk: `false` stops reading.
+pub type OnChunk<'a> = dyn FnMut(&[u8]) -> bool + Send + 'a;
 
 /// How a request with `headers`, for `on_behalf_of`, authenticates at `url`.
 fn auth_for<'a>(
