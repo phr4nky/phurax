@@ -961,56 +961,17 @@ pub fn expand_enum(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStr
     let name_str = name.to_string();
     let prefix = screaming(&name_str);
     let doc = opt_str(&doc_text(&en.attrs));
-    let mut zero = None;
     let mut numbers = BTreeSet::new();
-    let (mut to_number, mut from_number, mut debug, mut values) =
-        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-    for v in &en.variants {
-        let ident = &v.ident;
-        if !matches!(v.fields, Fields::Unit) {
-            return Err(syn::Error::new(
-                v.fields.span(),
-                "variants of a #[grpc_enum] carry no data: use a #[grpc_message] for data",
-            ));
-        }
-        let Some((_, expr)) = &v.discriminant else {
-            return Err(syn::Error::new(
-                ident.span(),
-                format!(
-                    "variant `{ident}` has no number: write `{ident} = N`. Numbers are the wire contract \
-                     of an enum; never change or reuse them"
-                ),
-            ));
-        };
-        let number = enum_number(expr).ok_or_else(|| {
-            syn::Error::new(
-                expr.span(),
-                "the number of a #[grpc_enum] variant is an integer literal from -2147483648 to 2147483647",
-            )
-        })?;
-        if !numbers.insert(number) {
-            return Err(syn::Error::new(
-                expr.span(),
-                format!("number {number} is used twice"),
-            ));
-        }
-        if number == 0 {
-            zero = Some(ident.clone());
-        }
-        let variant = ident.to_string();
-        let proto_name = format!("{prefix}_{}", screaming(&variant));
-        let vdoc = opt_str(&doc_text(&v.attrs));
-        to_number.push(quote!(Self::#ident => #number,));
-        from_number.push(quote!(#number => ::core::option::Option::Some(Self::#ident),));
-        debug.push(quote!(Self::#ident => #variant,));
-        values.push((
-            number,
-            quote! {
-                ::phurax::grpc::EnumValue { name: #proto_name, number: #number, doc: #vdoc }
-            },
-        ));
-    }
-    let Some(zero) = zero else {
+    let variants = en
+        .variants
+        .iter()
+        .map(|v| EnumVariant::parse(v, &prefix, &mut numbers))
+        .collect::<syn::Result<Vec<_>>>()?;
+    let Some(zero) = variants
+        .iter()
+        .find(|v| v.number == 0)
+        .map(|v| v.ident.clone())
+    else {
         return Err(syn::Error::new(
             name.span(),
             "a #[grpc_enum] needs a variant numbered 0, the value when the field is not set \
@@ -1018,9 +979,13 @@ pub fn expand_enum(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStr
              decode as it too",
         ));
     };
-    // The value numbered 0 first: protobuf requires it.
-    values.sort_by_key(|(n, _)| *n != 0);
-    let values = values.into_iter().map(|(_, v)| v);
+    let to_number = variants.iter().map(EnumVariant::to_number);
+    let from_number = variants.iter().map(EnumVariant::from_number);
+    let debug = variants.iter().map(EnumVariant::debug);
+    // The schema lists the value numbered 0 first: protobuf requires it.
+    let mut ordered: Vec<&EnumVariant> = variants.iter().collect();
+    ordered.sort_by_key(|v| v.number != 0);
+    let values = ordered.into_iter().map(EnumVariant::schema);
     let w = quote!(::phurax::grpc::__wire);
     let prost = quote!(::phurax::__private::prost);
     Ok(quote! {
@@ -1098,6 +1063,79 @@ pub fn expand_enum(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStr
 
         }
     })
+}
+
+/// One variant of a `#[grpc_enum]`, checked.
+struct EnumVariant {
+    ident: syn::Ident,
+    number: i32,
+    /// `ORDER_STATE_SHIPPED`.
+    proto_name: String,
+    doc: Option<String>,
+}
+
+impl EnumVariant {
+    /// A unit variant with its own integer literal; `numbers` collects them.
+    fn parse(v: &syn::Variant, prefix: &str, numbers: &mut BTreeSet<i32>) -> syn::Result<Self> {
+        let ident = &v.ident;
+        if !matches!(v.fields, Fields::Unit) {
+            return Err(syn::Error::new(
+                v.fields.span(),
+                "variants of a #[grpc_enum] carry no data: use a #[grpc_message] for data",
+            ));
+        }
+        let Some((_, expr)) = &v.discriminant else {
+            return Err(syn::Error::new(
+                ident.span(),
+                format!(
+                    "variant `{ident}` has no number: write `{ident} = N`. Numbers are the wire contract \
+                     of an enum; never change or reuse them"
+                ),
+            ));
+        };
+        let number = enum_number(expr).ok_or_else(|| {
+            syn::Error::new(
+                expr.span(),
+                "the number of a #[grpc_enum] variant is an integer literal from -2147483648 to 2147483647",
+            )
+        })?;
+        if !numbers.insert(number) {
+            return Err(syn::Error::new(
+                expr.span(),
+                format!("number {number} is used twice"),
+            ));
+        }
+        Ok(Self {
+            ident: ident.clone(),
+            number,
+            proto_name: format!("{prefix}_{}", screaming(&ident.to_string())),
+            doc: doc_text(&v.attrs),
+        })
+    }
+
+    fn to_number(&self) -> TokenStream {
+        let (ident, number) = (&self.ident, self.number);
+        quote!(Self::#ident => #number,)
+    }
+
+    fn from_number(&self) -> TokenStream {
+        let (ident, number) = (&self.ident, self.number);
+        quote!(#number => ::core::option::Option::Some(Self::#ident),)
+    }
+
+    fn debug(&self) -> TokenStream {
+        let ident = &self.ident;
+        let name = ident.to_string();
+        quote!(Self::#ident => #name,)
+    }
+
+    fn schema(&self) -> TokenStream {
+        let (name, number) = (&self.proto_name, self.number);
+        let doc = opt_str(&self.doc);
+        quote! {
+            ::phurax::grpc::EnumValue { name: #name, number: #number, doc: #doc }
+        }
+    }
 }
 
 /// `3` or `-3` as an `i32`.
