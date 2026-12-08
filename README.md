@@ -371,6 +371,17 @@ What every call gets:
 - **Audit and metrics.** One `phurax::audit` event per call with subject, tenant, purpose, model,
   tokens, redactions, duration and outcome, never the text. Metrics: `llm_requests_total`,
   `llm_tokens_total`, `llm_request_duration_seconds`, `llm_budget_refusals_total`.
+- **OpenTelemetry GenAI conventions.** Every model call is a client span `chat <model>` (or
+  `embeddings <model>`, one per attempt, around the provider's HTTP span). It carries
+  `gen_ai.operation.name`, `gen_ai.provider.name`, `gen_ai.request.model`,
+  `gen_ai.request.max_tokens`, `gen_ai.response.model`, `gen_ai.response.finish_reasons`,
+  `gen_ai.usage.input_tokens`, `gen_ai.usage.output_tokens`, the cache counts,
+  `server.address` and `error.type`. Agent runs are `invoke_agent <Agent>` spans and their tool
+  calls `execute_tool <tool>` spans (`gen_ai.tool.type` `function` for your tools, `extension` for
+  MCP tools and other agents). Prompts, answers and tool arguments are never put in spans: they
+  hold personal data. Metrics `gen_ai.client.operation.duration` and `gen_ai.client.token.usage`
+  (see the table under OpenTelemetry). A batch is a `batch <model>` span; its chats count under
+  the operation `batch`.
 - **The network rules of the REST client**: `[network]` certificate authorities, `proxy = true`
   for the egress proxy, plain `http` refused in `prod` unless `allow_http = true`, upstream error
   bodies never returned to callers, no trace ids sent to providers.
@@ -2022,6 +2033,12 @@ alerts made for any OpenTelemetry service work unchanged. `/q/metrics` keeps the
 | `messaging_process_duration_seconds`   | `messaging.process.duration` (s), consumer handlers             |
 | `messaging_client_consumed_messages_total` | `messaging.client.consumed.messages`                        |
 | `messaging_dead_letters_total`         | as recorded: messages moved to `<topic>.dlq`                    |
+| `gen_ai_client_operation_duration_seconds` | `gen_ai.client.operation.duration` (s), language model calls |
+| `gen_ai_client_token_usage`            | `gen_ai.client.token.usage` ({token}), input and output         |
+
+**GenAI labels:** `operation`, `provider`, `model`, `token_type` and `error_type` become
+`gen_ai.operation.name`, `gen_ai.provider.name`, `gen_ai.request.model`, `gen_ai.token.type` and
+`error.type`.
 
 **Messaging labels:**
 - `system`, `operation`, `destination`, `handler` and `error_type`. The error types are
@@ -2126,7 +2143,6 @@ cargo phurax kube --image ghcr.io/acme/orders:1.4.0 --namespace shop \
 Next:
 
 - **AI**
-  - OpenTelemetry GenAI semantic conventions for LLM, agent and tool spans and metrics
   - Hybrid search for knowledge (full text and vectors) with reranking, and multimodal documents
     (images, PDFs)
   - Guards on answers: scanning model output for leaked personal data and secrets before it leaves

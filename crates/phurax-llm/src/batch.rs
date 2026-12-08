@@ -76,10 +76,16 @@ impl Llm {
                     p.request(&chats[*i], route, self)
                 })
                 .collect();
+            let span = crate::telemetry::inference("batch", route, None);
+            let sent = Instant::now();
             let results = match route.provider.batch(requests, self.inner.batch_poll) {
-                Some(answers) => match answers.await {
+                Some(answers) => match tracing::Instrument::instrument(answers, span.clone()).await
+                {
                     Ok(results) => results,
-                    Err(e) => members.iter().map(|_| Err(copy(&e))).collect(),
+                    Err(e) => {
+                        crate::telemetry::failed(&span, crate::telemetry::error_type(&e));
+                        members.iter().map(|_| Err(copy(&e))).collect()
+                    }
                 },
                 None => members
                     .iter()
@@ -88,6 +94,9 @@ impl Llm {
             };
             for (&k, mut result) in members.iter().zip(results) {
                 let (i, p, reserved) = &batched[k];
+                // Per chat in the metrics; the batch's span has no single
+                // answer to describe.
+                crate::telemetry::chat_done(&tracing::Span::none(), route, "batch", &result, sent);
                 record(route, &mut result, started, true);
                 let usage = result.as_ref().map(|r| r.usage).unwrap_or_default();
                 self.spend(&p.admitted, usage.counted_tokens.saturating_sub(*reserved))

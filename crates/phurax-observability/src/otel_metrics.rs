@@ -22,10 +22,13 @@
 //! | `messaging_client_sent_messages_total` | `messaging.client.sent.messages`                  |
 //! | `messaging_process_duration_seconds`   | `messaging.process.duration` (s)                  |
 //! | `messaging_client_consumed_messages_total` | `messaging.client.consumed.messages`          |
+//! | `gen_ai_client_operation_duration_seconds` | `gen_ai.client.operation.duration` (s)        |
+//! | `gen_ai_client_token_usage`            | `gen_ai.client.token.usage` ({token})             |
 //!
 //! Their labels become `http.request.method`, `http.route`,
-//! `http.response.status_code`, `server.address` and `error.type`; the
-//! histograms use the convention's bucket boundaries. All other metrics
+//! `http.response.status_code`, `server.address`, `gen_ai.operation.name`,
+//! `gen_ai.provider.name`, `gen_ai.request.model`, `gen_ai.token.type` and
+//! `error.type`; the histograms use the convention's bucket boundaries. All other metrics
 //! (yours included) keep their names, and labels become attributes. With
 //! `metric_names = "prometheus"` nothing is renamed. Counters, gauges and
 //! histograms are supported; `absolute` counter values are not forwarded to
@@ -83,6 +86,8 @@ struct Convention {
     unit: &'static str,
     description: &'static str,
     attributes: fn(&Key) -> Vec<KeyValue>,
+    /// Histogram bucket boundaries.
+    buckets: &'static [f64],
 }
 
 /// How a metric goes to OpenTelemetry.
@@ -100,6 +105,7 @@ static HTTP_SERVER_DURATION: Convention = Convention {
     unit: "s",
     description: "Duration of HTTP server requests.",
     attributes: server_attributes,
+    buckets: HTTP_DURATION_BUCKETS,
 };
 
 static HTTP_CLIENT_DURATION: Convention = Convention {
@@ -107,6 +113,7 @@ static HTTP_CLIENT_DURATION: Convention = Convention {
     unit: "s",
     description: "Duration of HTTP client requests.",
     attributes: client_attributes,
+    buckets: HTTP_DURATION_BUCKETS,
 };
 
 static MESSAGING_OPERATION_DURATION: Convention = Convention {
@@ -114,6 +121,7 @@ static MESSAGING_OPERATION_DURATION: Convention = Convention {
     unit: "s",
     description: "Duration of messaging operations initiated by a producer or consumer client.",
     attributes: messaging_attributes,
+    buckets: HTTP_DURATION_BUCKETS,
 };
 
 static MESSAGING_SENT: Convention = Convention {
@@ -121,6 +129,7 @@ static MESSAGING_SENT: Convention = Convention {
     unit: "{message}",
     description: "Number of messages producer attempted to send to the broker.",
     attributes: messaging_attributes,
+    buckets: HTTP_DURATION_BUCKETS,
 };
 
 static MESSAGING_PROCESS_DURATION: Convention = Convention {
@@ -128,6 +137,7 @@ static MESSAGING_PROCESS_DURATION: Convention = Convention {
     unit: "s",
     description: "Duration of processing operation.",
     attributes: messaging_attributes,
+    buckets: HTTP_DURATION_BUCKETS,
 };
 
 static MESSAGING_CONSUMED: Convention = Convention {
@@ -135,7 +145,57 @@ static MESSAGING_CONSUMED: Convention = Convention {
     unit: "{message}",
     description: "Number of messages that were delivered to the application.",
     attributes: messaging_attributes,
+    buckets: HTTP_DURATION_BUCKETS,
 };
+
+/// Bucket boundaries of `gen_ai.client.operation.duration`.
+const GEN_AI_DURATION_BUCKETS: &[f64] = &[
+    0.01, 0.02, 0.04, 0.08, 0.16, 0.32, 0.64, 1.28, 2.56, 5.12, 10.24, 20.48, 40.96, 81.92,
+];
+
+/// Bucket boundaries of `gen_ai.client.token.usage`.
+const GEN_AI_TOKEN_BUCKETS: &[f64] = &[
+    1.0, 4.0, 16.0, 64.0, 256.0, 1024.0, 4096.0, 16384.0, 65536.0, 262144.0, 1048576.0, 4194304.0,
+    16777216.0, 67108864.0,
+];
+
+static GEN_AI_DURATION: Convention = Convention {
+    name: "gen_ai.client.operation.duration",
+    unit: "s",
+    description: "GenAI operation duration.",
+    attributes: gen_ai_attributes,
+    buckets: GEN_AI_DURATION_BUCKETS,
+};
+
+static GEN_AI_TOKENS: Convention = Convention {
+    name: "gen_ai.client.token.usage",
+    unit: "{token}",
+    description: "Number of input and output tokens used.",
+    attributes: gen_ai_attributes,
+    buckets: GEN_AI_TOKEN_BUCKETS,
+};
+
+/// `operation`, `provider`, `model`, `token_type`, `error_type` of
+/// `gen_ai_client_*`.
+fn gen_ai_attributes(key: &Key) -> Vec<KeyValue> {
+    let mut out = Vec::new();
+    for l in key.labels() {
+        let name = match l.key() {
+            "operation" => "gen_ai.operation.name",
+            "provider" => "gen_ai.provider.name",
+            "model" => "gen_ai.request.model",
+            "token_type" => "gen_ai.token.type",
+            "error_type" if l.value() == "none" => continue,
+            "error_type" => "error.type",
+            other => {
+                out.push(KeyValue::new(other.to_string(), l.value().to_string()));
+                continue;
+            }
+        };
+        out.push(KeyValue::new(name, l.value().to_string()));
+    }
+    out
+}
 
 /// `system`, `operation`, `destination`, `handler`, `error_type` of
 /// `messaging_*`.
@@ -187,6 +247,8 @@ fn target(names: Names, name: &str) -> Target {
         "messaging_client_sent_messages_total" => Target::Convention(&MESSAGING_SENT),
         "messaging_process_duration_seconds" => Target::Convention(&MESSAGING_PROCESS_DURATION),
         "messaging_client_consumed_messages_total" => Target::Convention(&MESSAGING_CONSUMED),
+        "gen_ai_client_operation_duration_seconds" => Target::Convention(&GEN_AI_DURATION),
+        "gen_ai_client_token_usage" => Target::Convention(&GEN_AI_TOKENS),
         _ => Target::AsRecorded,
     }
 }
@@ -347,7 +409,13 @@ impl Fanout {
     fn otel_target(
         &self,
         key: &Key,
-    ) -> Option<(String, String, Option<String>, Arc<[KeyValue]>, bool)> {
+    ) -> Option<(
+        String,
+        String,
+        Option<String>,
+        Arc<[KeyValue]>,
+        Option<&'static [f64]>,
+    )> {
         match target(self.names, key.name()) {
             Target::Skip => None,
             Target::AsRecorded => {
@@ -357,7 +425,7 @@ impl Fanout {
                     description,
                     unit,
                     attributes(key),
-                    false,
+                    None,
                 ))
             }
             Target::Convention(c) => Some((
@@ -365,7 +433,7 @@ impl Fanout {
                 c.description.to_string(),
                 Some(c.unit.to_string()),
                 (c.attributes)(key).into(),
-                true,
+                Some(c.buckets),
             )),
         }
     }
@@ -534,7 +602,7 @@ impl Recorder for Fanout {
         let target = self.otel_target(key);
         let otel = target
             .as_ref()
-            .map(|(name, description, unit, _, convention)| {
+            .map(|(name, description, unit, _, buckets)| {
                 lock(&self.histograms)
                     .entry(name.clone())
                     .or_insert_with(|| {
@@ -545,8 +613,8 @@ impl Recorder for Fanout {
                         if let Some(u) = unit {
                             b = b.with_unit(u.clone());
                         }
-                        if *convention {
-                            b = b.with_boundaries(HTTP_DURATION_BUCKETS.to_vec());
+                        if let Some(buckets) = buckets {
+                            b = b.with_boundaries(buckets.to_vec());
                         }
                         b.build()
                     })
@@ -671,6 +739,52 @@ mod tests {
         ] {
             assert!(prom.contains(expected), "{expected}: {prom}");
         }
+    }
+
+    #[test]
+    fn gen_ai_metrics_use_semantic_conventions() {
+        let (otel, prom) = export(Names::Semantic, || {
+            let ok = [
+                ("operation", "chat".to_string()),
+                ("provider", "anthropic".to_string()),
+                ("model", "claude-opus-5-5".to_string()),
+                ("error_type", "none".to_string()),
+            ];
+            metrics::histogram!("gen_ai_client_operation_duration_seconds", &ok).record(3.0);
+            let failed = [
+                ("operation", "chat".to_string()),
+                ("provider", "openai".to_string()),
+                ("model", "llama3.3".to_string()),
+                ("error_type", "unavailable".to_string()),
+            ];
+            metrics::histogram!("gen_ai_client_operation_duration_seconds", &failed).record(0.1);
+            let tokens = [
+                ("operation", "chat".to_string()),
+                ("provider", "anthropic".to_string()),
+                ("model", "claude-opus-5-5".to_string()),
+                ("token_type", "input".to_string()),
+            ];
+            metrics::histogram!("gen_ai_client_token_usage", &tokens).record(1200.0);
+        });
+        for expected in [
+            "gen_ai.client.operation.duration",
+            "gen_ai.client.token.usage",
+            "gen_ai.operation.name",
+            "gen_ai.provider.name",
+            "gen_ai.request.model",
+            "claude-opus-5-5",
+            "gen_ai.token.type",
+            "error.type",
+            "unavailable",
+            // Convention bucket boundaries.
+            "81.92",
+            "67108864",
+        ] {
+            assert!(otel.contains(expected), "{expected} missing: {otel}");
+        }
+        assert!(!otel.contains("\"none\""), "{otel}");
+        assert!(!otel.contains("gen_ai_client_token_usage"), "{otel}");
+        assert!(prom.contains("gen_ai_client_token_usage"), "{prom}");
     }
 
     #[test]
