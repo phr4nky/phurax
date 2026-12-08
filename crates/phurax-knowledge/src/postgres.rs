@@ -186,6 +186,31 @@ impl PgStore {
     fn lock_indexed(&self) -> std::sync::MutexGuard<'_, BTreeSet<usize>> {
         self.indexed.lock().unwrap_or_else(|e| e.into_inner())
     }
+
+    /// Runs the search with the HNSW settings, which apply only inside a
+    /// transaction.
+    async fn fetch_hnsw(
+        &self,
+        query: sqlx::query::Query<'_, sqlx::Postgres, sqlx::postgres::PgArguments>,
+        ef_search: u32,
+    ) -> Result<Vec<sqlx::postgres::PgRow>> {
+        let mut tx = self.pool.begin().await.map_err(db_error)?;
+        // Integers only; SET takes no parameters.
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SET LOCAL hnsw.ef_search = {ef_search}"
+        )))
+        .execute(&mut *tx)
+        .await
+        .map_err(db_error)?;
+        // Keep scanning until enough rows pass the filters.
+        sqlx::query("SET LOCAL hnsw.iterative_scan = relaxed_order")
+            .execute(&mut *tx)
+            .await
+            .map_err(db_error)?;
+        let rows = query.fetch_all(&mut *tx).await.map_err(db_error)?;
+        tx.commit().await.map_err(db_error)?;
+        Ok(rows)
+    }
 }
 
 /// The search statement: by index for `Some(dims)`, else exact.
@@ -282,49 +307,15 @@ impl KnowledgeStore for PgStore {
             .bind(&roles)
             .bind((q.limit * 4) as i64);
         let rows = match (indexed, self.index) {
-            (Some(_), Index::Hnsw { ef_search }) => {
-                let mut tx = self.pool.begin().await.map_err(db_error)?;
-                // Integers only; SET takes no parameters.
-                sqlx::query(sqlx::AssertSqlSafe(format!(
-                    "SET LOCAL hnsw.ef_search = {ef_search}"
-                )))
-                .execute(&mut *tx)
-                .await
-                .map_err(db_error)?;
-                // Keep scanning until enough rows pass the filters.
-                sqlx::query("SET LOCAL hnsw.iterative_scan = relaxed_order")
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(db_error)?;
-                let rows = query.fetch_all(&mut *tx).await.map_err(db_error)?;
-                tx.commit().await.map_err(db_error)?;
-                rows
-            }
+            (Some(_), Index::Hnsw { ef_search }) => self.fetch_hnsw(query, ef_search).await?,
             _ => query.fetch_all(&self.pool).await.map_err(db_error)?,
         };
         let mut hits = Vec::new();
         for row in rows {
-            let tenant: String = row.try_get("tenant").map_err(db_error)?;
-            let readers = Readers {
-                tenant: (!tenant.is_empty()).then_some(tenant),
-                public: row.try_get("public").map_err(db_error)?,
-                roles: row.try_get("roles").map_err(db_error)?,
-                permissions: row.try_get("permissions").map_err(db_error)?,
-            };
-            if !readers.allow(q.principal) {
-                continue;
+            let (hit, readers) = hit_from_row(&row)?;
+            if readers.allow(q.principal) {
+                hits.push((hit, readers));
             }
-            let score: f64 = row.try_get("score").map_err(db_error)?;
-            hits.push((
-                Hit {
-                    doc_id: row.try_get("doc_id").map_err(db_error)?,
-                    title: row.try_get("title").map_err(db_error)?,
-                    source: row.try_get("source").map_err(db_error)?,
-                    text: row.try_get("body").map_err(db_error)?,
-                    score: score as f32,
-                },
-                readers,
-            ));
         }
         // Relaxed order: an iterative scan may return rows slightly out of
         // order.
@@ -340,6 +331,26 @@ impl KnowledgeStore for PgStore {
             .map_err(db_error)?;
         Ok(n as usize)
     }
+}
+
+/// A passage row as a hit and who may read it.
+fn hit_from_row(row: &sqlx::postgres::PgRow) -> Result<(Hit, Readers)> {
+    let tenant: String = row.try_get("tenant").map_err(db_error)?;
+    let readers = Readers {
+        tenant: (!tenant.is_empty()).then_some(tenant),
+        public: row.try_get("public").map_err(db_error)?,
+        roles: row.try_get("roles").map_err(db_error)?,
+        permissions: row.try_get("permissions").map_err(db_error)?,
+    };
+    let score: f64 = row.try_get("score").map_err(db_error)?;
+    let hit = Hit {
+        doc_id: row.try_get("doc_id").map_err(db_error)?,
+        title: row.try_get("title").map_err(db_error)?,
+        source: row.try_get("source").map_err(db_error)?,
+        text: row.try_get("body").map_err(db_error)?,
+        score: score as f32,
+    };
+    Ok((hit, readers))
 }
 
 #[cfg(test)]
