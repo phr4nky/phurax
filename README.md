@@ -260,6 +260,46 @@ impl Shop {
 For text you pass to a model yourself, `phurax::ai::guard` has `scan`, `sanitize` and
 `wrap_untrusted` (a randomly delimited block the text cannot break out of).
 
+##### Asking the client: elicitation and sampling
+
+A tool that takes `ask: Ask` can ask the user for input (MCP elicitation) or ask the client's
+model (MCP sampling) while it runs:
+
+```rust
+#[derive(Deserialize, JsonSchema)]
+struct Confirm {
+    /// Book it?
+    confirm: bool,
+    seats: Option<u32>,
+}
+
+/// Books a flight after the user confirms.
+#[tool(destructive)]
+#[roles_allowed("agent")]
+async fn book(&self, args: Flight, ask: Ask) -> Result<String> {
+    match ask.user::<Confirm>(&format!("Book {}?", args.flight)).await? {
+        Elicited::Accepted(c) if c.confirm => { /* … */ }
+        _ => return Ok("not booked".into()),            // declined, cancelled, or "no"
+    }
+    let summary = ask.model("Summarize the booking terms: …", 300).await?;   // Sampled { text, model }
+    …
+}
+```
+
+- The call is answered as an SSE stream. The requests go over that stream, and the client posts
+  its answers back to `/mcp`.
+- **Only the caller can answer.** Request ids are random. An answer from another user, or for an
+  unknown id, is ignored.
+- **Flat forms, no secrets.** `T` is a struct of strings, numbers, booleans and enums. A field
+  named like `password`, `token`, `secret` or `api_key` makes the call fail before the client
+  sees anything (the MCP spec forbids asking for secrets). Answers are checked by deserializing
+  them into `T`.
+- **Sampled text is data.** Invisible characters are removed, and the client sends no context of
+  its own (`includeContext: "none"`).
+- **Bounded.** The user has 10 minutes, the model 2. At most 8 open requests per caller.
+- A client that doesn't accept `text/event-stream`, or doesn't support the request, makes the
+  tool fail with a message the agent can read.
+
 ### Calling language models: the LLM gateway
 
 `cargo phurax add llm` gives you `Llm`: one client for Anthropic and every OpenAI-compatible API
@@ -2009,15 +2049,6 @@ cargo phurax kube --image ghcr.io/acme/orders:1.4.0 --namespace shop \
 
 Next:
 
-- **AI agents and protocols**
-  - Agent2Agent (A2A): publish `#[agent]`s with an Agent Card and call remote agents, under the
-    access rules and with the caller's rights
-  - MCP client: agents use tools of other MCP servers, with allow-lists and the same audit
-  - MCP elicitation and sampling: tools ask the user for missing input and the client's model for
-    completions
-  - AG-UI: stream agent runs (text, tool calls, state) to web frontends
-  - Delegation for agents: OAuth token exchange (RFC 8693), so downstream services see the user
-    and the agent acting for them
 - **AI**
   - Streamed LLM answers (token by token over SSE and gRPC), with budgets, personal-data
     placeholders and audit applied to the stream

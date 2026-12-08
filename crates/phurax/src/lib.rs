@@ -243,7 +243,7 @@ pub mod prelude {
     #[cfg(feature = "redis")]
     pub use crate::Redis;
     #[cfg(feature = "ai")]
-    pub use crate::ai::{Progress, PromptMessage};
+    pub use crate::ai::{Ask, Elicited, Progress, PromptMessage};
     #[cfg(phurax_has_db)]
     pub use crate::db::{Db, Repository};
     #[cfg(feature = "knowledge")]

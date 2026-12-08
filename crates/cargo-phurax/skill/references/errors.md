@@ -7,6 +7,7 @@ one only silences the message.
 
 | Message (start) | Right fix | Wrong fix |
 |---|---|---|
+| `only tools ask the client (\`Ask\`)` | Take `ask: Ask` in a `#[tool]`; prompts and resources answer right away. | Calling a tool from the prompt to get at `Ask`. |
 | `endpoint … declares no access rule` (also `RPC …`, `tool …`) | Add the rule the feature needs: `#[permissions_allowed("res:action")]`, `#[roles_allowed("role")]` or `#[authenticated]`. Ask the user if it is unclear. | `#[permit_all]` to get past the compiler. |
 | `only one of #[permit_all], #[authenticated], …` | Keep one rule. Two conditions: use a permission that both roles are granted, or check the resource with a `Policy`. | — |
 | `#[authenticated], #[roles_allowed] and #[permissions_allowed] need an authentication mechanism` | `cargo phurax add oidc`, once per project. Tests then leave it out with `.without("oidc")` and use `TestIdentity` (recipe `api_test.rs`). | Changing the rule to `#[permit_all]`. |
@@ -79,6 +80,8 @@ A start error is a `configuration error:` line that names the key or environment
 
 | Response | Reason |
 |---|---|
+| Tool result `this tool asks the client (elicitation/create): call it with Accept: …text/event-stream` | The client must accept `text/event-stream` for tools that take `Ask`. |
+| `Ask::user: \`password\` looks like a secret` (in the log, error id to the agent) | Don't ask for credentials through elicitation. Use OAuth (token exchange) or the client's own settings. |
 | `on_behalf_of needs [rest_clients.<name>.token_exchange]` | The client has no `token_exchange`, and the caller's own token is never forwarded. Configure `token_exchange` (the identity provider must allow token exchange for your client id); don't send the caller's token with `.bearer_auth(…)`: it was issued for your service, not that one. |
 | `token_exchange calls as a user: add .on_behalf_of(&principal)` | A client with only `token_exchange` does not call anonymously. Pass `.on_behalf_of(&principal)`, or add `oauth2` for calls as the application. |
 | `403 … this caller cannot be represented` | The caller logged in with an API key or a test identity and has no token to exchange. Call as the application (`oauth2`) if the target allows it. |

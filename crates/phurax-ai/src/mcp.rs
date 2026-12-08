@@ -1,5 +1,6 @@
 //! MCP server (Streamable HTTP transport: JSON responses, or an SSE stream
-//! with progress notifications for tool calls that ask for it).
+//! with progress notifications and requests to the client (elicitation,
+//! sampling) for tool calls that need it).
 //!
 //! ```toml
 //! [mcp]
@@ -79,6 +80,8 @@ struct State {
     resources: OnceLock<Vec<(&'static ResourceRegistration, ToolFn)>>,
     prompts: OnceLock<Vec<(&'static PromptRegistration, ToolFn)>>,
     calls: Mutex<HashMap<String, (Instant, u32)>>,
+    /// Requests to clients (elicitation, sampling) awaiting an answer.
+    pending: Arc<crate::ask::Pending>,
 }
 
 /// Serves the `#[tools]` of the application over MCP.
@@ -141,6 +144,7 @@ impl Extension for McpExtension {
             resources: OnceLock::new(),
             prompts: OnceLock::new(),
             calls: Mutex::new(HashMap::new()),
+            pending: Arc::default(),
         });
         let _ = self.state.set(state.clone());
         let post_state = state.clone();
@@ -327,7 +331,13 @@ async fn handle(state: Arc<State>, req: Request) -> Response {
         );
     };
     let Some(method) = obj.get("method").and_then(Value::as_str) else {
-        // A response from the client: nothing to do.
+        // A response from the client: to an elicitation or sampling request
+        // of one of this caller's tool calls, or nothing to do.
+        if obj.contains_key("result") || obj.contains_key("error") {
+            state
+                .pending
+                .answer(&caller(principal.as_ref()), msg.clone());
+        }
         return StatusCode::ACCEPTED.into_response();
     };
     let Some(id) = obj.get("id").cloned() else {
@@ -377,8 +387,12 @@ async fn handle(state: Arc<State>, req: Request) -> Response {
                 .get(header::ACCEPT)
                 .and_then(|a| a.to_str().ok())
                 .is_some_and(|a| a.contains("text/event-stream"));
+            // Tools that ask the client need the stream for their requests.
+            let asks = tools()
+                .iter()
+                .any(|t| t.asks && params["name"].as_str() == Some(t.name));
             match token {
-                Some(token) if wants_stream => {
+                token if wants_stream && (token.is_some() || asks) => {
                     stream_call(state.clone(), id, params, principal, token)
                 }
                 _ => json_response(
@@ -417,10 +431,15 @@ fn stream_call(
     id: Value,
     params: Value,
     principal: Option<Principal>,
-    token: Value,
+    token: Option<Value>,
 ) -> Response {
     let (tx, rx) = tokio::sync::mpsc::channel::<Value>(64);
-    let progress = Progress::streaming(token, tx.clone());
+    let progress = Progress::streaming(
+        token,
+        tx.clone(),
+        caller(principal.as_ref()),
+        state.pending.clone(),
+    );
     tokio::spawn(async move {
         let response = call(&state, &id, params, principal, progress).await;
         // Waits for room: the final response must not be dropped.

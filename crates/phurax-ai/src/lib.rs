@@ -56,6 +56,7 @@
 //! accepts `text/event-stream` and sends a `progressToken`. See [`guard`] for
 //! prompt-injection helpers.
 
+mod ask;
 pub mod guard;
 mod mcp;
 
@@ -68,6 +69,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
+pub use ask::{Ask, Elicited, Sampled};
 pub use mcp::{McpExtension, PROTOCOL_VERSIONS};
 
 #[doc(hidden)]
@@ -119,30 +121,50 @@ impl ToolFn {
 #[derive(Clone, Default)]
 pub struct Progress(Option<Arc<ProgressSink>>);
 
-struct ProgressSink {
-    token: Value,
+/// The SSE stream of one tool call: progress reports and requests to the
+/// client.
+pub(crate) struct ProgressSink {
+    token: Option<Value>,
     tx: tokio::sync::mpsc::Sender<Value>,
     last: Mutex<Option<f64>>,
+    /// Who made the call: only they may answer its requests.
+    caller: String,
+    pending: Arc<ask::Pending>,
 }
 
 impl Progress {
-    pub(crate) fn streaming(token: Value, tx: tokio::sync::mpsc::Sender<Value>) -> Self {
+    pub(crate) fn streaming(
+        token: Option<Value>,
+        tx: tokio::sync::mpsc::Sender<Value>,
+        caller: String,
+        pending: Arc<ask::Pending>,
+    ) -> Self {
         Progress(Some(Arc::new(ProgressSink {
             token,
             tx,
             last: Mutex::new(None),
+            caller,
+            pending,
         })))
     }
 
     /// `true` if the client receives progress reports.
     pub fn is_streaming(&self) -> bool {
-        self.0.as_ref().is_some_and(|s| !s.tx.is_closed())
+        self.0
+            .as_ref()
+            .is_some_and(|s| s.token.is_some() && !s.tx.is_closed())
+    }
+
+    #[doc(hidden)]
+    pub fn ask(&self) -> Ask {
+        Ask(self.0.clone())
     }
 
     /// Reports `progress` (of `total`, if known) with an optional message.
     /// Messages are sanitized like tool output (invisible characters removed).
     pub fn report(&self, progress: f64, total: Option<f64>, message: Option<&str>) {
         let Some(sink) = &self.0 else { return };
+        let Some(token) = &sink.token else { return };
         if !progress.is_finite() {
             return;
         }
@@ -153,7 +175,7 @@ impl Progress {
             }
             *last = Some(progress);
         }
-        let mut params = serde_json::json!({ "progressToken": sink.token, "progress": progress });
+        let mut params = serde_json::json!({ "progressToken": token, "progress": progress });
         if let Some(t) = total.filter(|t| t.is_finite()) {
             params["total"] = t.into();
         }
@@ -185,6 +207,9 @@ pub struct ToolRegistration {
     pub input_schema: fn() -> Value,
     /// `Type::method`, for audit records.
     pub handler: &'static str,
+    /// The tool takes [`Ask`]: its calls are streamed so it can ask the
+    /// client.
+    pub asks: bool,
     /// Resolves the service and returns the callable tool.
     pub build: fn(&Arc<Container>) -> BoxFuture<'_, Result<ToolFn>>,
 }
@@ -527,7 +552,12 @@ mod tests {
     #[tokio::test]
     async fn progress_is_monotonic_and_sanitized() {
         let (tx, mut rx) = tokio::sync::mpsc::channel(8);
-        let p = Progress::streaming(serde_json::json!("t1"), tx);
+        let p = Progress::streaming(
+            Some(serde_json::json!("t1")),
+            tx,
+            "alice".into(),
+            Default::default(),
+        );
         p.report(1.0, Some(3.0), Some("a\u{200B}b"));
         p.report(1.0, Some(3.0), None);
         p.report(0.5, None, None);
