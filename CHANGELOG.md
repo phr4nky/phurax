@@ -6,6 +6,10 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- MCP elicitation and sampling: a tool that takes `ask: Ask` asks the user for a flat form
+  (`ask.user::<T>(…)` → `Elicited::{Accepted, Declined, Cancelled}`) or the client's model
+  (`ask.model(prompt, max_tokens)` → `Sampled`) over the call's SSE stream. Only the calling user
+  can answer; forms never ask for secrets; sampled text is sanitized; requests time out.
 - AG-UI: `[ag_ui] agents = ["OrderAgent"]` streams agent runs to web frontends at
   `POST /ag-ui/<Agent>` as Server-Sent Events (text per turn, tool calls and results, run
   finished or error), for logged-in callers with their rights. Only user and assistant text from

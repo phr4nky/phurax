@@ -792,6 +792,7 @@ mod agents {
                     destructive: false,
                     input_schema: object_schema,
                     handler: concat!("Tests::", $name),
+                    asks: false,
                     build: $build,
                 }
             }

@@ -200,12 +200,14 @@ enum Param {
     Principal,
     OptPrincipal,
     Progress,
+    Ask,
 }
 
 fn classify(ty: &Type) -> Param {
     match last_ident(ty).as_deref() {
         Some("Principal") => Param::Principal,
         Some("Progress") => Param::Progress,
+        Some("Ask") => Param::Ask,
         Some("Option")
             if first_generic(ty).and_then(last_ident).as_deref() == Some("Principal") =>
         {
@@ -326,6 +328,7 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
         let mut bound_vars = Vec::new();
         let mut args_ty: Option<Type> = None;
         let mut call_args = Vec::new();
+        let mut asks = false;
         for input in inputs {
             let FnArg::Typed(pt) = input else { continue };
             match classify(&pt.ty) {
@@ -341,6 +344,17 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
                         ));
                     }
                     call_args.push(quote!(__progress.clone()));
+                }
+                Param::Ask => {
+                    if !matches!(kind, Kind::Tool(_)) {
+                        return Err(syn::Error::new(
+                            pt.ty.span(),
+                            "only tools ask the client (`Ask`): resources and prompts answer \
+                             right away",
+                        ));
+                    }
+                    asks = true;
+                    call_args.push(quote!(__progress.ask()));
                 }
                 Param::Args(ty) => {
                     if let Kind::Resource(o) = &kind {
@@ -458,6 +472,7 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
                             destructive: #destructive,
                             input_schema: #schema_fn,
                             handler: #handler,
+                            asks: #asks,
                             build: #build_fn,
                         }
                     }
@@ -543,6 +558,33 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
 #[cfg(test)]
 mod tests {
     use super::template_vars;
+
+    #[test]
+    fn only_tools_ask_the_client() {
+        let item = quote::quote! {
+            impl Help {
+                /// Greets.
+                #[prompt]
+                #[permit_all]
+                async fn greet(&self, ask: Ask) -> Result<String> { Ok(String::new()) }
+            }
+        };
+        let err = super::expand(Default::default(), item).unwrap_err();
+        assert!(
+            err.to_string().starts_with("only tools ask the client"),
+            "{err}"
+        );
+        let tool = quote::quote! {
+            impl Help {
+                /// Books.
+                #[tool]
+                #[permit_all]
+                async fn book(&self, ask: Ask) -> Result<String> { Ok(String::new()) }
+            }
+        };
+        let out = super::expand(Default::default(), tool).unwrap().to_string();
+        assert!(out.contains("asks : true"), "{out}");
+    }
 
     #[test]
     fn templates() {
