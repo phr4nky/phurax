@@ -166,6 +166,84 @@ struct CaseConfig {
     judge: Option<String>,
 }
 
+impl CaseConfig {
+    /// Whether the case checks anything; without checks it always passes.
+    fn has_checks(&self) -> bool {
+        !self.contains.is_empty()
+            || !self.not_contains.is_empty()
+            || !self.matches.is_empty()
+            || !self.tools.is_empty()
+            || !self.not_tools.is_empty()
+            || self.max_tool_calls.is_some()
+            || !self.cites.is_empty()
+            || !self.not_cites.is_empty()
+            || self.status.is_some()
+            || self.judge.is_some()
+    }
+
+    /// The checked case; the caller falls back to `[defaults]`.
+    fn into_case(self, name: String, defaults: &Caller) -> Result<Case> {
+        let err = |m: String| Error::config(format!("eval: case `{name}`: {m}"));
+        if self.input.trim().is_empty() {
+            return Err(err("`input` is empty".into()));
+        }
+        let matches = self
+            .matches
+            .iter()
+            .map(|p| Regex::new(p).map_err(|e| err(format!("`matches` {p:?}: {e}"))))
+            .collect::<Result<Vec<_>>>()?;
+        if !self.has_checks() {
+            return Err(err(
+                "no checks, so it would always pass: add `contains`, `not_contains`, \
+                 `matches`, `tools`, `not_tools`, `max_tool_calls`, `cites`, `not_cites`, \
+                 `status` or `judge`"
+                    .into(),
+            ));
+        }
+        if let Some(s) = self.status
+            && !(400..=599).contains(&s)
+        {
+            return Err(err(format!(
+                "`status = {s}`: expect an error status (400 to 599)"
+            )));
+        }
+        if self.judge.as_deref().is_some_and(|j| j.trim().is_empty()) {
+            return Err(err("`judge` is empty: write the rubric".into()));
+        }
+        let caller = self.caller.or(defaults);
+        Ok(Case {
+            input: self.input,
+            subject: caller.subject.unwrap_or_else(|| "eval".into()),
+            roles: caller.roles.unwrap_or_default(),
+            permissions: caller.permissions.unwrap_or_default(),
+            tenant: caller.tenant,
+            contains: self.contains,
+            not_contains: self.not_contains,
+            matches,
+            tools: self.tools,
+            not_tools: self.not_tools,
+            max_tool_calls: self.max_tool_calls,
+            cites: self.cites,
+            not_cites: self.not_cites,
+            status: self.status,
+            judge: self.judge,
+            name,
+        })
+    }
+}
+
+impl Caller {
+    /// Each field of `self`, or else of `defaults`.
+    fn or(self, defaults: &Caller) -> Caller {
+        Caller {
+            subject: self.subject.or_else(|| defaults.subject.clone()),
+            roles: self.roles.or_else(|| defaults.roles.clone()),
+            permissions: self.permissions.or_else(|| defaults.permissions.clone()),
+            tenant: self.tenant.or_else(|| defaults.tenant.clone()),
+        }
+    }
+}
+
 /// One case of a test set: the input, the caller and the checks.
 #[derive(Clone, Debug)]
 pub struct Case {
@@ -592,79 +670,21 @@ impl EvalSet {
                 "eval: the test set has no cases: add [[case]] tables with `input` and checks",
             ));
         }
-        let d = file.defaults;
         let mut names = BTreeSet::new();
-        let mut cases = Vec::new();
-        for (i, c) in file.cases.into_iter().enumerate() {
-            let name = c.name.unwrap_or_else(|| format!("case {}", i + 1));
-            if !names.insert(name.clone()) {
-                return Err(Error::config(format!(
-                    "eval: two cases are named `{name}`: give each a unique `name`"
-                )));
-            }
-            let err = |m: String| Error::config(format!("eval: case `{name}`: {m}"));
-            if c.input.trim().is_empty() {
-                return Err(err("`input` is empty".into()));
-            }
-            let matches = c
-                .matches
-                .iter()
-                .map(|p| Regex::new(p).map_err(|e| err(format!("`matches` {p:?}: {e}"))))
-                .collect::<Result<Vec<_>>>()?;
-            let checks = !c.contains.is_empty()
-                || !c.not_contains.is_empty()
-                || !matches.is_empty()
-                || !c.tools.is_empty()
-                || !c.not_tools.is_empty()
-                || c.max_tool_calls.is_some()
-                || !c.cites.is_empty()
-                || !c.not_cites.is_empty()
-                || c.status.is_some()
-                || c.judge.is_some();
-            if !checks {
-                return Err(err(
-                    "no checks, so it would always pass: add `contains`, `not_contains`, \
-                     `matches`, `tools`, `not_tools`, `max_tool_calls`, `cites`, `not_cites`, \
-                     `status` or `judge`"
-                        .into(),
-                ));
-            }
-            if let Some(s) = c.status
-                && !(400..=599).contains(&s)
-            {
-                return Err(err(format!(
-                    "`status = {s}`: expect an error status (400 to 599)"
-                )));
-            }
-            if c.judge.as_deref().is_some_and(|j| j.trim().is_empty()) {
-                return Err(err("`judge` is empty: write the rubric".into()));
-            }
-            let caller = c.caller;
-            cases.push(Case {
-                input: c.input,
-                subject: caller
-                    .subject
-                    .or_else(|| d.subject.clone())
-                    .unwrap_or_else(|| "eval".into()),
-                roles: caller.roles.or_else(|| d.roles.clone()).unwrap_or_default(),
-                permissions: caller
-                    .permissions
-                    .or_else(|| d.permissions.clone())
-                    .unwrap_or_default(),
-                tenant: caller.tenant.or_else(|| d.tenant.clone()),
-                contains: c.contains,
-                not_contains: c.not_contains,
-                matches,
-                tools: c.tools,
-                not_tools: c.not_tools,
-                max_tool_calls: c.max_tool_calls,
-                cites: c.cites,
-                not_cites: c.not_cites,
-                status: c.status,
-                judge: c.judge,
-                name,
-            });
-        }
+        let cases = file
+            .cases
+            .into_iter()
+            .enumerate()
+            .map(|(i, c)| {
+                let name = c.name.clone().unwrap_or_else(|| format!("case {}", i + 1));
+                if !names.insert(name.clone()) {
+                    return Err(Error::config(format!(
+                        "eval: two cases are named `{name}`: give each a unique `name`"
+                    )));
+                }
+                c.into_case(name, &file.defaults)
+            })
+            .collect::<Result<Vec<_>>>()?;
         Ok(Self {
             name: file.name.unwrap_or_else(|| default_name.to_string()),
             min_score,
@@ -702,67 +722,74 @@ impl EvalSet {
             )));
         }
         let mut reports = Vec::new();
-        let (mut tokens, mut judge_tokens) = (0, 0);
+        let mut judge_tokens = 0;
         for case in &self.cases {
-            let started = Instant::now();
-            let mut failures = Vec::new();
-            let mut verdict = None;
-            let mut case_tokens = 0;
-            match run(case).await {
-                Ok(outcome) => {
-                    case_tokens = outcome.usage.total();
-                    failures = case.failures(&outcome);
-                    if let Some(rubric) = &case.judge {
-                        match self.grade(case, rubric, &outcome.text).await {
-                            Ok((pass, reason, used)) => {
-                                judge_tokens += used;
-                                if !pass {
-                                    failures.push(format!("judge: {reason}"));
-                                }
-                                verdict = Some(reason);
-                            }
-                            Err(e) => failures.push(format!("judge: {e}")),
-                        }
-                    }
-                }
-                Err(e) => {
-                    let got = e.status().as_u16();
-                    if case.status != Some(got) {
-                        failures.push(format!("failed with status {got}: {e}"));
-                    }
-                }
-            }
-            tokens += case_tokens;
-            reports.push(CaseReport {
-                name: case.name.clone(),
-                passed: failures.is_empty(),
-                failures,
-                judge: verdict,
-                millis: started.elapsed().as_millis() as u64,
-                tokens: case_tokens,
-            });
+            let (report, judged) = self.run_case(case, &run).await;
+            judge_tokens += judged;
+            reports.push(report);
         }
         let passed = reports.iter().filter(|c| c.passed).count();
         let mut report = Report {
             name: self.name.clone(),
             score: passed as f64 / reports.len() as f64,
             min_score: self.min_score,
+            tokens: reports.iter().map(|c| c.tokens).sum(),
             cases: reports,
-            tokens,
             judge_tokens,
             comparison: None,
         };
-        if let Ok(dir) = std::env::var("PHURAX_EVAL_BASELINE")
-            && !dir.is_empty()
-        {
-            report.comparison = baseline(Path::new(&dir), &report)?;
+        if let Some(dir) = env_dir("PHURAX_EVAL_BASELINE") {
+            report.comparison = baseline(&dir, &report)?;
         }
-        if let Ok(dir) = std::env::var("PHURAX_EVAL_DIR")
-            && !dir.is_empty()
-        {
-            write_report(Path::new(&dir), &report)?;
+        if let Some(dir) = env_dir("PHURAX_EVAL_DIR") {
+            write_report(&dir, &report)?;
         }
         Ok(report)
+    }
+
+    /// Runs and grades one case; also returns the tokens the judge used.
+    async fn run_case(
+        &self,
+        case: &Case,
+        run: &impl AsyncFn(&Case) -> Result<Outcome>,
+    ) -> (CaseReport, u64) {
+        let started = Instant::now();
+        let mut failures = Vec::new();
+        let mut verdict = None;
+        let (mut tokens, mut judge_tokens) = (0, 0);
+        match run(case).await {
+            Ok(outcome) => {
+                tokens = outcome.usage.total();
+                failures = case.failures(&outcome);
+                if let Some(rubric) = &case.judge {
+                    match self.grade(case, rubric, &outcome.text).await {
+                        Ok((pass, reason, used)) => {
+                            judge_tokens = used;
+                            if !pass {
+                                failures.push(format!("judge: {reason}"));
+                            }
+                            verdict = Some(reason);
+                        }
+                        Err(e) => failures.push(format!("judge: {e}")),
+                    }
+                }
+            }
+            Err(e) => {
+                let got = e.status().as_u16();
+                if case.status != Some(got) {
+                    failures.push(format!("failed with status {got}: {e}"));
+                }
+            }
+        }
+        let report = CaseReport {
+            name: case.name.clone(),
+            passed: failures.is_empty(),
+            failures,
+            judge: verdict,
+            millis: started.elapsed().as_millis() as u64,
+            tokens,
+        };
+        (report, judge_tokens)
     }
 
     /// Asks the judge. The answer is data: one that talks to the grader
@@ -809,6 +836,13 @@ fn file_stem(name: &str) -> String {
             }
         })
         .collect()
+}
+
+/// A directory from an environment variable, when it is set and not empty.
+fn env_dir(var: &str) -> Option<std::path::PathBuf> {
+    std::env::var_os(var)
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
 }
 
 /// Compares with `<dir>/<name>.json`; a set the baseline does not have yet
