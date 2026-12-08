@@ -50,6 +50,15 @@ post_quantum = "require"                   # default "prefer"
   `require` means TLS 1.3 with X25519MLKEM768 or SECP256R1MLKEM768. The policy is the TLS policy
   of the process, set at startup; a second application in the same process with another policy
   does not start.
+- **Crypto inventory.** `cargo phurax cbom` writes `cbom.cdx.json`, a CycloneDX 1.6 cryptography
+  bill of materials. The built application reports it, so it lists what is really in use: the TLS
+  key exchange groups and cipher suites under the configured policy, the token signature
+  algorithms, session encryption, API key hashing, the random generator. Each entry has its
+  purpose and NIST quantum security level (0 = broken by a quantum computer). The terminal summary
+  marks those `WEAK`. Keep the file with each release for the post-quantum migration plan your
+  regulator asks for (BSI TR-02102, NIST IR 8547). `--profile` picks the configuration (default
+  `prod`). Cryptography in your own code and in drivers with their own TLS (Kafka, SQL Server,
+  Oracle, MongoDB) is not part of it.
 - Phurax serves plain HTTP; TLS towards clients ends at the ingress or the service mesh
   (`cargo phurax kube` writes the Ingress).
 
@@ -135,7 +144,7 @@ What the framework enforces, and what stays with the application team.
 | Input handling | Validation on REST, gRPC and MCP; SQL only through bound parameters; body, header and time limits by default. | Validation rules for your types. |
 | Error handling | Problem-details responses without internal messages; details go to the log. | — |
 | Availability | Rate limits per IP, principal, tenant and endpoint; timeouts, retries, circuit breakers; health and readiness endpoints. | Limits that fit your load. |
-| Supply chain | `cargo deny` policy for licenses, advisories and sources; `cargo phurax sbom` (CycloneDX); `cargo phurax audit`; signed provenance for released binaries and images. | Running them in your pipeline; your own dependencies. |
+| Supply chain | `cargo deny` policy for licenses, advisories and sources; `cargo phurax sbom` (CycloneDX); `cargo phurax cbom` (crypto inventory with quantum security levels); `cargo phurax audit`; signed provenance for released binaries and images. | Running them in your pipeline; your own dependencies. |
 | Development tools | Dev Services, the Dev UI and test identities exist in the `dev` and `test` profiles only and bind to `127.0.0.1`. | Running `prod` in production. |
 | Outgoing calls | REST clients refuse internal addresses, foreign hosts and downgrade redirects by default. | Naming the destinations a service may reach. |
 

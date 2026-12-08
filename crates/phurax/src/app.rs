@@ -475,6 +475,17 @@ fn print_routes() {
         "consumers": crate::introspect::consumers(None),
         "jobs": crate::introspect::jobs(),
         "proto": proto_files(),
+        // The configuration of the profile in PHURAX_PROFILE (default prod);
+        // without a readable one the defaults apply.
+        "crypto": crate::crypto::inventory(
+            phurax_core::Profile::from_env()
+                .and_then(Config::load)
+                .ok()
+                .as_ref()
+        )
+        .iter()
+        .map(crate::crypto::CryptoAsset::to_cyclonedx)
+        .collect::<Vec<_>>(),
     });
     println!("{}", serde_json::to_string_pretty(&all).unwrap_or_default());
 }

@@ -1120,6 +1120,11 @@ ca_cert = "/var/run/secrets/tls/ca.crt"        # an internal CA, added to the sy
   error; sizes, never payloads) and the effective OpenTelemetry export (endpoint with the password
   masked, sampling, metric names, the current page's `traceparent`).
 - `cargo phurax sbom` writes a CycloneDX SBOM; `cargo phurax audit` runs `cargo deny`/`cargo audit`.
+- `cargo phurax cbom` writes the crypto inventory (CycloneDX 1.6 CBOM, `cbom.cdx.json`): every
+  algorithm and protocol the framework uses in the application (TLS groups and suites, token
+  signatures, session encryption, hashes, randomness), what for, and its NIST quantum security
+  level; the summary marks what a quantum computer breaks. `phurax::crypto::inventory(config)`
+  returns the same list.
 - Released `cargo-phurax` binaries come with an SBOM and a signed SLSA build provenance
   attestation: `gh attestation verify cargo-phurax-*.tar.gz --repo phr4nky/phurax`.
 - `Repository::find` only accepts SQL clauses as string literals (BSON filters on MongoDB); values
