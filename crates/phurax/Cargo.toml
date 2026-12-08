@@ -275,6 +275,10 @@ name = "agent"
 required-features = ["llm", "security", "testing"]
 
 [[test]]
+name = "a2a"
+required-features = ["llm", "security", "testing"]
+
+[[test]]
 name = "knowledge"
 required-features = ["knowledge", "security", "testing"]
 

@@ -3070,6 +3070,7 @@ dependencies = [
  "phurax-client",
  "phurax-core",
  "phurax-redis",
+ "phurax-web",
  "regex",
  "schemars",
  "serde",

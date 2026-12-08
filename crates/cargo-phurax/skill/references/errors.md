@@ -49,6 +49,8 @@ A start error is a `configuration error:` line that names the key or environment
 
 | Situation | Fix |
 |---|---|
+| `a2a: url is missing` | Set `[a2a] url` to the public base URL of the application (behind the ingress), so the cards name the right endpoints. |
+| `a2a: agents.<Agent>.description is missing` | Write what the agent does for other agents. Don't paste its instructions: they are the system prompt and stay private. |
 | `mcp_clients.<name>: tools is empty` | List exactly the tools the agents need (`tools = ["search_tickets"]`). Don't list every tool the server has: each one is something a manipulated model can call. |
 | `#[agent] …: the MCP server \`x\` is not configured` | Add `[mcp_clients.x]` with `client` (a `[rest_clients]` entry) and `tools`. |
 | A key is missing | Add it to `phurax.toml`, or set `PHURAX_SECTION__KEY`. Secrets only by environment or `[secrets]`. |

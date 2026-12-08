@@ -9,7 +9,7 @@ use syn::{Fields, ItemStruct, LitInt, LitStr};
 use crate::controller::doc_text;
 use crate::util::private;
 
-const USAGE: &str = "use #[agent(purpose = \"order-support\", tools = [\"find_order\"], mcp = [\"tickets\"], model = \"claude\", max_steps = 10)]";
+const USAGE: &str = "use #[agent(purpose = \"order-support\", tools = [\"find_order\"], mcp = [\"tickets\"], agents = [\"billing\"], model = \"claude\", max_steps = 10)]";
 
 fn valid_name(s: &str) -> bool {
     !s.is_empty()
@@ -23,6 +23,7 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
     let mut model: Option<LitStr> = None;
     let mut tools: Vec<LitStr> = Vec::new();
     let mut mcp: Vec<LitStr> = Vec::new();
+    let mut remote_agents: Vec<LitStr> = Vec::new();
     let mut max_steps: u32 = 10;
     let parser = syn::meta::parser(|meta| {
         if meta.path.is_ident("purpose") {
@@ -61,7 +62,15 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
                 }
                 tools.push(t);
             }
-        } else if meta.path.is_ident("mcp") {
+        } else if meta.path.is_ident("mcp") || meta.path.is_ident("agents") {
+            let (list_of, what) = if meta.path.is_ident("mcp") {
+                (&mut mcp, "an MCP server is a key of [mcp_clients]")
+            } else {
+                (
+                    &mut remote_agents,
+                    "a remote agent is a key of [a2a_clients]",
+                )
+            };
             let value = meta.value()?;
             let content;
             syn::bracketed!(content in value);
@@ -77,16 +86,13 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
                 {
                     return Err(syn::Error::new(
                         server.span(),
-                        "an MCP server is a key of [mcp_clients]: letters, digits, `_` and `-`",
+                        format!("{what}: letters, digits, `_` and `-`"),
                     ));
                 }
-                if mcp.iter().any(|x| x.value() == name) {
-                    return Err(syn::Error::new(
-                        server.span(),
-                        "this MCP server is listed twice",
-                    ));
+                if list_of.iter().any(|x| x.value() == name) {
+                    return Err(syn::Error::new(server.span(), "this name is listed twice"));
                 }
-                mcp.push(server);
+                list_of.push(server);
             }
         } else if meta.path.is_ident("max_steps") {
             let v: LitInt = meta.value()?.parse()?;
@@ -139,6 +145,7 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
                 model: #model,
                 tools: &[#(#tools),*],
                 mcp: &[#(#mcp),*],
+                agents: &[#(#remote_agents),*],
                 max_steps: #max_steps,
             };
         }
