@@ -6,6 +6,11 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- Crypto inventory: `cargo phurax cbom` writes a CycloneDX 1.6 cryptography bill of materials
+  (`cbom.cdx.json`) as the built application reports it: TLS key exchange groups and cipher suites
+  under `[network] post_quantum`, token signature algorithms, session encryption, API key hashing
+  and randomness, each with its purpose and NIST quantum security level. The summary marks what a
+  quantum computer breaks. `phurax::crypto::inventory` for your own reports.
 - Post-quantum key exchange: TLS connections offer the hybrid X25519MLKEM768 (ML-KEM-768,
   FIPS 203) first. `[network] post_quantum = "require"` accepts only hybrid post-quantum groups on
   HTTP connections (identity provider, Vault, LLM providers, REST clients, OpenTelemetry) and
