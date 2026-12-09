@@ -559,6 +559,7 @@ fn print_routes() {
             })
         })
         .collect();
+    let profile_config = phurax_core::Profile::from_env().and_then(Config::load).ok();
     #[allow(unused_mut)]
     let mut all = serde_json::json!({
         "routes": routes,
@@ -575,15 +576,11 @@ fn print_routes() {
         "proto": proto_files(),
         // The configuration of the profile in PHURAX_PROFILE (default prod);
         // without a readable one the defaults apply.
-        "crypto": crate::crypto::inventory(
-            phurax_core::Profile::from_env()
-                .and_then(Config::load)
-                .ok()
-                .as_ref()
-        )
+        "crypto": crate::crypto::inventory(profile_config.as_ref())
         .iter()
         .map(crate::crypto::CryptoAsset::to_cyclonedx)
         .collect::<Vec<_>>(),
+        "third_parties": crate::third_parties::report(profile_config.as_ref()),
     });
     #[cfg(feature = "llm")]
     {

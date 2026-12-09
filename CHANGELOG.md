@@ -7,6 +7,13 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- `cargo phurax third-parties [--profile prod] [--check]`: the register of third-party providers
+  (CycloneDX 1.6 services) from the configuration: REST clients and token endpoints, LLM providers,
+  database, Redis, broker, identity provider, Vault, SMTP, OTLP collector, webhook targets; host
+  and port only, never credentials. `[third_parties."host"]` records provider, criticality,
+  contract, exit plan, location and data; `--check` fails on undescribed hosts, critical providers
+  without contract or exit plan, and plaintext connections. `phurax::third_parties`.
+
 - `[llm] regulations = ["eu-ai-act"]`: opt-in references to the EU AI Act in `cargo phurax aibom`
   findings. Without it, findings and docs name practices only, not one jurisdiction's articles.
 

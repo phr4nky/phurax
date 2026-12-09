@@ -40,6 +40,7 @@ pub mod grpc_std;
 mod introspect;
 #[cfg(feature = "testing")]
 pub mod testing;
+pub mod third_parties;
 
 pub use app::{App, Phurax, PhuraxBuilder};
 
