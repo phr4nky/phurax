@@ -16,6 +16,8 @@ fn ui() {
     let t = trybuild::TestCases::new();
     t.pass("tests/ui/pass_*.rs");
     t.compile_fail("tests/ui/missing_access_rule.rs");
+    t.compile_fail("tests/ui/grpc_oneof_field_with_tag.rs");
+    t.compile_fail("tests/ui/grpc_oneof_bad_variant.rs");
     t.compile_fail("tests/ui/with_not_a_middleware.rs");
     t.compile_fail("tests/ui/middleware_order_without_global.rs");
     t.compile_fail("tests/ui/middleware_bad_signature.rs");

@@ -27,6 +27,9 @@ one only silences the message.
 | A TLS handshake fails with `post_quantum = "require"` | The server offers no hybrid post-quantum group (X25519MLKEM768, SECP256R1MLKEM768): upgrade it (OpenSSL 3.5+, BoringSSL, rustls, Go 1.24+) or use `"prefer"` for now. | Turning off certificate checks. |
 | `` `X` is not a gRPC message `` | `#[grpc_message]` on the struct, above `#[derive(…)]`. | — |
 | `` `X` cannot be a field of a #[grpc_message] `` / `` `X` is not a gRPC enum `` | `#[grpc_message]` on a struct or `#[grpc_enum]` on an enum used as a field; other types need converting into one of the supported field types. | Wrapping the value in `Vec<u8>` with your own encoding. |
+| `the #[oneof] field … takes no #[tag]` / `a #[oneof] field is Option<YourOneof>` | Put the numbers on the variants of the `#[grpc_oneof]` enum and declare the field as `#[oneof] name: Option<YourOneof>`. | Giving the field a number of its own. |
+| `a oneof variant holds one value: no Option, Vec … or map` | Wrap repeated or optional data in a `#[grpc_message]` and use that as the variant's value. | — |
+| `a #[grpc_oneof] in … reuses a field number of the message` / `two #[grpc_oneof] fields … share a field number` | Give the variant or the field a number that is not used elsewhere in the message. | Renumbering fields clients already use. |
 | `a #[grpc_enum] needs a variant numbered 0` / `variant … has no number` | Number every variant (`Placed = 1`) and add `Unspecified = 0`. Never change or reuse a number once clients exist. | Renumbering variants. |
 | `map keys are String, bool, i32, i64, u32 or u64` | Use one of these key types (e.g. a price in cents as `i64`, not `f64`). | — |
 | `#[cached] does not key by Principal` | Pass what the result depends on: the subject as `String`, a `Tenant`. | — |

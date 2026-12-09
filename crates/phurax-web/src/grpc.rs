@@ -1131,7 +1131,47 @@ pub mod __wire {
     };
     use prost::{DecodeError, Message};
 
-    use super::{FieldKind, ProtoEnum, ProtoMessage};
+    use super::{FieldKind, FieldSchema, ProtoEnum, ProtoMessage};
+
+    /// A `#[grpc_oneof]` enum: one of several fields. Generated.
+    #[diagnostic::on_unimplemented(
+        message = "`{Self}` is not a gRPC oneof",
+        note = "add #[grpc_oneof] to the enum; each variant holds one value and has #[tag(N)]"
+    )]
+    pub trait Oneof: Sized {
+        /// The field numbers of the variants.
+        const TAGS: &'static [u32];
+        /// Encodes the set variant (always, even with a default value).
+        fn encode(&self, buf: &mut impl BufMut);
+        /// Its encoded length.
+        fn encoded_len(&self) -> usize;
+        /// Merges field `tag` into `field`; a different variant replaces it.
+        fn merge(
+            field: &mut Option<Self>,
+            tag: u32,
+            wire_type: WireType,
+            buf: &mut impl Buf,
+            ctx: DecodeContext,
+        ) -> Result<(), DecodeError>;
+        /// The fields of the group `name`.
+        fn fields(name: &'static str) -> Vec<FieldSchema>;
+    }
+
+    /// `true` if no number is in both lists (checked at compile time).
+    pub const fn disjoint(a: &[u32], b: &[u32]) -> bool {
+        let mut i = 0;
+        while i < a.len() {
+            let mut j = 0;
+            while j < b.len() {
+                if a[i] == b[j] {
+                    return false;
+                }
+                j += 1;
+            }
+            i += 1;
+        }
+        true
+    }
 
     /// A type a message field can hold.
     #[diagnostic::on_unimplemented(
@@ -1400,6 +1440,8 @@ pub struct FieldSchema {
     pub label: Label,
     /// Doc comment.
     pub doc: Option<&'static str>,
+    /// The `oneof` group the field belongs to (`#[grpc_oneof]`).
+    pub oneof: Option<&'static str>,
 }
 
 /// A `#[grpc_message]` as protobuf sees it.
@@ -1560,9 +1602,27 @@ fn write_message(out: &mut String, message: &MessageSchema) {
     out.push('\n');
     comment(out, "", message.doc);
     let _ = writeln!(out, "message {} {{", message.name);
+    let mut written = std::collections::BTreeSet::new();
     for f in sorted_fields(message) {
-        comment(out, "  ", f.doc);
-        let _ = writeln!(out, "  {} {} = {};", proto_type(f), f.name, f.tag);
+        match f.oneof {
+            None => {
+                comment(out, "  ", f.doc);
+                let _ = writeln!(out, "  {} {} = {};", proto_type(f), f.name, f.tag);
+            }
+            // The whole group where its first field would be.
+            Some(group) if written.insert(group) => {
+                let _ = writeln!(out, "  oneof {group} {{");
+                for g in sorted_fields(message)
+                    .into_iter()
+                    .filter(|g| g.oneof == Some(group))
+                {
+                    comment(out, "    ", g.doc);
+                    let _ = writeln!(out, "    {} {} = {};", proto_type(g), g.name, g.tag);
+                }
+                out.push_str("  }\n");
+            }
+            Some(_) => {}
+        }
     }
     out.push_str("}\n");
 }
@@ -1783,8 +1843,24 @@ mod descriptor {
                 name: Some(message.name.into()),
                 ..Default::default()
             };
+            // Real oneofs come before the synthetic ones of `optional`.
+            let mut groups: Vec<&'static str> = Vec::new();
             for f in sorted_fields(message) {
-                let field = self.field(message, f, &mut msg);
+                if let Some(g) = f.oneof
+                    && !groups.contains(&g)
+                {
+                    groups.push(g);
+                    msg.oneof_decl.push(OneofDescriptorProto {
+                        name: Some(g.into()),
+                        ..Default::default()
+                    });
+                }
+            }
+            for f in sorted_fields(message) {
+                let mut field = self.field(message, f, &mut msg);
+                if let Some(g) = f.oneof {
+                    field.oneof_index = groups.iter().position(|x| *x == g).map(|i| i as i32);
+                }
                 msg.field.push(field);
             }
             self.file.message_type.push(msg);
@@ -2006,6 +2082,13 @@ mod tests {
         let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
         e.write_all(data).unwrap();
         e.finish().unwrap()
+    }
+
+    #[test]
+    fn oneof_numbers_are_checked() {
+        const { assert!(__wire::disjoint(&[1, 2], &[3, 4])) };
+        assert!(!__wire::disjoint(&[1, 2], &[4, 2]));
+        assert!(__wire::disjoint(&[], &[1]));
     }
 
     #[test]

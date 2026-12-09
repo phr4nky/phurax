@@ -199,9 +199,10 @@ pub use phurax_web::upload;
 #[cfg(feature = "websockets")]
 mod ws_tickets;
 
-pub use phurax_macros::{grpc, grpc_enum, grpc_message, rpc};
+pub use phurax_macros::{grpc, grpc_enum, grpc_message, grpc_oneof, rpc};
 /// gRPC services under the access rules of REST endpoints (feature `grpc`):
-/// `#[grpc("package.Service")]`, `#[rpc]`, `#[grpc_message]`, `#[grpc_enum]`.
+/// `#[grpc("package.Service")]`, `#[rpc]`, `#[grpc_message]`, `#[grpc_enum]`,
+/// `#[grpc_oneof]`.
 #[cfg(feature = "grpc")]
 pub use phurax_web::grpc;
 
@@ -247,7 +248,7 @@ pub mod prelude {
         service, timeout,
     };
     pub use crate::{agent, tool, tools};
-    pub use crate::{grpc, grpc_enum, grpc_message, rpc};
+    pub use crate::{grpc, grpc_enum, grpc_message, grpc_oneof, rpc};
     pub use crate::{middleware, with};
     #[cfg(feature = "grpc")]
     pub use phurax_web::grpc::{ResponseStream, Streaming};

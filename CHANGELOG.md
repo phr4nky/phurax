@@ -6,6 +6,9 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- gRPC `oneof`: `#[grpc_oneof]` enums used as `#[oneof] field: Option<…>` in `#[grpc_message]`,
+  wire-compatible with protoc-generated code, declared in `.proto` files and reflection; colliding
+  field numbers fail to compile.
 - gRPC: gzip-compressed requests (`grpc-encoding: gzip`, every message limited to
   `http.max_body_bytes` after decompression), and gRPC-Web (`application/grpc-web`) for
   browsers over any HTTP version, with the status as the last frame.

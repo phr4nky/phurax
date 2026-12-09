@@ -22,7 +22,7 @@ mod validate;
 // Fault tolerance: #[retry], #[timeout], #[circuit_breaker].
 mod fault;
 
-// gRPC: #[grpc("package.Service")], #[rpc], #[grpc_message], #[grpc_enum].
+// gRPC: #[grpc("package.Service")], #[rpc], #[grpc_message], #[grpc_enum], #[grpc_oneof].
 mod grpc;
 
 /// Turns `async fn main()` into a Phurax application entry point with a
@@ -253,6 +253,16 @@ pub fn grpc_message(attr: TokenStream, item: TokenStream) -> TokenStream {
 #[proc_macro_attribute]
 pub fn grpc_enum(attr: TokenStream, item: TokenStream) -> TokenStream {
     grpc::expand_enum(attr.into(), item.into())
+        .unwrap_or_else(|e| e.to_compile_error())
+        .into()
+}
+
+/// Makes an enum a protobuf `oneof`: at most one of several fields is set.
+/// Every variant holds one value and has its field number, `#[tag(N)]`. Use
+/// it in a `#[grpc_message]` as `#[oneof] payment: Option<Payment>`.
+#[proc_macro_attribute]
+pub fn grpc_oneof(attr: TokenStream, item: TokenStream) -> TokenStream {
+    grpc::expand_oneof(attr.into(), item.into())
         .unwrap_or_else(|e| e.to_compile_error())
         .into()
 }

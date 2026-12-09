@@ -1275,6 +1275,30 @@ impl OrderService {
 `create_order` is the method `shop.v1.Orders/CreateOrder` (`#[rpc("Name")]` picks another name).
 It is served on the application's port over HTTP/2, next to the REST endpoints.
 
+At most one of several fields is a `oneof`: an enum whose variants hold one value each, with their
+field numbers. The `.proto` file declares `oneof payment { Card card = 3; string iban = 4; }`:
+
+```rust
+#[grpc_oneof]
+pub enum Payment {
+    #[tag(3)]
+    Card(Card),
+    #[tag(4)]
+    Iban(String),
+}
+
+#[grpc_message]
+pub struct Checkout {
+    #[tag(1)]
+    pub id: String,
+    #[oneof]
+    pub payment: Option<Payment>, // None: no variant set
+}
+```
+
+A set variant survives with its default value (`Iban(String::new())`), the last variant on the wire
+wins, and a number used by both the message and its oneof does not compile.
+
 - **Deny by default:** an `#[rpc]` without an access rule does not build. The rule runs before the
   request message is read, so callers who may not call a method learn nothing from broken or
   invalid messages. Bearer tokens and API keys authenticate as for REST (`authorization` and
@@ -2371,7 +2395,6 @@ Next:
 
 - **Protocols**
   - HTTP/3 (QUIC) next to HTTP/2, and WebTransport for low-latency streams
-  - gRPC: `oneof` in messages
   - CloudEvents for messages, and AsyncAPI documents for consumers and producers, next to OpenAPI
 - **Security**
   - Passkeys (WebAuthn) for browser sessions
