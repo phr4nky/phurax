@@ -186,6 +186,11 @@ pub use phurax_openapi as openapi;
 /// [`ws::WsTickets`].
 #[cfg(feature = "websockets")]
 pub use phurax_web::ws;
+
+/// File uploads (feature `uploads`): take an [`upload::Uploads`] parameter
+/// and read the files with `uploads.next()`.
+#[cfg(feature = "uploads")]
+pub use phurax_web::upload;
 #[cfg(feature = "websockets")]
 mod ws_tickets;
 
@@ -226,6 +231,8 @@ pub mod prelude {
     pub use crate::rest::{RestClient, RestClients};
     #[cfg(feature = "rest-client")]
     pub use crate::rest_client;
+    #[cfg(feature = "uploads")]
+    pub use crate::upload::{Saved, Upload, Uploads};
     pub use crate::{
         Created, Error, Json, NoContent, Phurax, Policy, Principal, Query, Result, Tenant,
         application, audited, authenticated, circuit_breaker, config, controller, delete, get,

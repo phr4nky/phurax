@@ -1087,6 +1087,46 @@ if present, wins over the cookie.
 - **Errors:** the identity provider's error descriptions never reach the browser. Logins,
   logouts and CSRF refusals go to the `phurax::audit` log.
 
+### File uploads
+
+`cargo phurax add uploads`, then take `Uploads` as a parameter:
+
+```rust
+#[post("/documents")]
+#[authenticated]
+async fn upload(&self, mut uploads: Uploads) -> Result<Vec<Saved>> {
+    let mut saved = Vec::new();
+    while let Some(part) = uploads.next().await? {
+        if part.is_file() {
+            saved.push(part.save("/var/lib/app/uploads").await?);   // streamed to disk
+        }
+    }
+    Ok(saved)   // id, file_name, content_type, bytes, sha256
+}
+```
+
+```toml
+[http.uploads]
+max_file_bytes = 10485760        # per file (default 10 MiB)
+max_request_bytes = 52428800     # the whole request (default 50 MiB)
+max_files = 10
+allowed_types = ["image/png", "image/jpeg", "application/pdf"]   # default: images, PDF, text, CSV
+```
+
+- **Types by their bytes.** A file is what its first bytes are (PNG, JPEG, GIF, WebP, PDF,
+  ZIP-based office documents, text), not what the client says; the client's type must agree and
+  the type must be allowed (`uploads.accept([..])` narrows it per endpoint), else `415`. HTML,
+  SVG and XML, which browsers run, are refused unless allowed by name, also when they claim to
+  be an image or plain text.
+- **Limits as the bytes arrive.** Each file, the whole request, the number of files and fields
+  are counted while reading (`413`), so an upload never fills memory or disk. Only
+  `multipart/form-data` requests may exceed `http.max_body_bytes`; JSON and other bodies keep it.
+- **No client paths.** `part.file_name()` is the last segment of the client's name without
+  control or bidirectional characters (show it, never write to it). `part.save(dir)` stores the
+  file under a random name, returns its size and SHA-256, removes a partial file when anything
+  fails, and logs an audit event `upload.save`. For other storage (S3 …) read
+  `part.chunk().await?` piece by piece; `part.bytes()` and `part.text()` read small parts whole.
+
 ### WebSockets and server-sent events
 
 Both are ordinary endpoints, so the same access rules apply, and they are checked before the
@@ -2246,8 +2286,6 @@ Next:
   - DPoP (RFC 9449): access tokens bound to the client's key
   - Post-quantum key exchange for Redis (TLS), MongoDB and Kafka connections
   - Post-quantum signatures (ML-DSA) for access tokens, once JOSE standardises them
-- **Platform**
-  - File uploads (multipart) with size limits and content-type checks, streamed to storage
 
 ## License
 

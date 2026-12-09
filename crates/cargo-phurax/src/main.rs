@@ -253,6 +253,12 @@ const EXTENSIONS: &[Extension] = &[
         about: "WebSocket endpoints (WsUpgrade) with access rules, origin check, limits and browser tickets under [http.websockets]",
     },
     Extension {
+        name: "uploads",
+        features: &["uploads"],
+        deps: &[],
+        about: "File uploads (Uploads): multipart/form-data streamed to storage, size limits and content types checked by their bytes under [http.uploads]",
+    },
+    Extension {
         name: "ai",
         features: &["ai"],
         deps: &[("schemars", r#"{ version = "1", features = ["uuid1"] }"#)],

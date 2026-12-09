@@ -24,10 +24,15 @@ http-body-util = { workspace = true, optional = true }
 http-body = { workspace = true, optional = true }
 futures-util = { workspace = true, optional = true }
 metrics = { workspace = true, optional = true }
+multer = { version = "3", optional = true }
+sha2 = { version = "0.11", optional = true }
 
 [features]
 ## WebSockets for controller endpoints (`WsUpgrade`).
 ws = ["axum/ws", "dep:uuid"]
+## File uploads (`Uploads`): `multipart/form-data`, streamed, with limits
+## and content types checked by their bytes.
+uploads = ["dep:multer", "dep:sha2", "dep:uuid", "tokio/fs", "tokio/io-util"]
 ## gRPC services (`#[grpc]`) on the application's router, over HTTP/2.
 grpc = ["axum/http2", "dep:prost", "dep:prost-types", "dep:http-body-util", "dep:http-body", "dep:futures-util", "dep:metrics"]
 

@@ -67,6 +67,8 @@ testing = []
 grpc = ["phurax-web/grpc", "dep:hyper", "dep:hyper-util", "dep:http-body-util"]
 ## WebSocket endpoints (`WsUpgrade`) with origin checks and limits.
 websockets = ["phurax-web/ws", "dep:sha2"]
+## File uploads (`Uploads`): multipart, streamed, limited, types checked by their bytes.
+uploads = ["phurax-web/uploads"]
 
 [dependencies]
 phurax-scheduler.workspace = true
@@ -198,6 +200,10 @@ required-features = ["grpc", "security", "testing"]
 [[test]]
 name = "grpc_types"
 required-features = ["grpc", "testing"]
+
+[[test]]
+name = "uploads"
+required-features = ["uploads", "testing"]
 
 [[test]]
 name = "flags"

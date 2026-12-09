@@ -6,6 +6,11 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- File uploads (feature `uploads`): an `Uploads` parameter reads `multipart/form-data` as a
+  stream; `[http.uploads]` limits files, the request and the number of parts while reading
+  (413); types are checked by the bytes against `allowed_types` (415; HTML, SVG and XML only by
+  name); `Upload::save` stores under a random name with size and SHA-256 and removes partial
+  files. `Error::too_large` (413) and `Error::unsupported_media_type` (415).
 - Feature flags: `[flags.<name>]` with `enabled`, `tenants`, `roles`, `permissions` and a stable
   `percent` rollout; `Flags::on` / `Flags::require` (404 when off); `[flags] file` is read again
   when it changes (a broken file keeps the flags as they were). Unknown flags are off.

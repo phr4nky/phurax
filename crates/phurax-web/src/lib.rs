@@ -5,8 +5,13 @@
 pub mod grpc;
 pub mod hardening;
 pub mod middleware;
+#[cfg(feature = "uploads")]
+pub mod upload;
 #[cfg(feature = "ws")]
 pub mod ws;
+
+#[cfg(feature = "uploads")]
+pub use upload::{Saved, Upload, Uploads};
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
