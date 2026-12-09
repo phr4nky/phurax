@@ -69,6 +69,9 @@ pub use phurax_core::db::{Backlog, OutboxEntry};
 #[derive(Clone, Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct OutboxConfig {
+    /// `false`: this instance records rows but leaves sending them to the
+    /// instances that relay (API-only instances, tests).
+    relay: bool,
     poll_interval_ms: u64,
     batch_size: i64,
     max_backoff_secs: u64,
@@ -80,6 +83,7 @@ struct OutboxConfig {
 impl Default for OutboxConfig {
     fn default() -> Self {
         Self {
+            relay: true,
             poll_interval_ms: 500,
             batch_size: 100,
             max_backoff_secs: 300,
@@ -480,10 +484,10 @@ impl Extension for OutboxExtension {
         {
             active |= senders.tasks.is_some();
         }
-        if !active {
+        let cfg: OutboxConfig = container.config().get_section("outbox")?;
+        if !active || !cfg.relay {
             return Ok(());
         }
-        let cfg: OutboxConfig = container.config().get_section("outbox")?;
         if cfg.batch_size < 1 || cfg.poll_interval_ms == 0 || cfg.max_attempts < 1 {
             return Err(Error::config(
                 "outbox: batch_size, poll_interval_ms and max_attempts must be at least 1",

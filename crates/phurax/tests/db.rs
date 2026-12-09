@@ -80,6 +80,8 @@ async fn backend_conformance() {
         Phurax::builder()
             // Own Dev Service containers: other tests migrate other schemas.
             .set("app.name", "phurax-db-conformance")
+            // The test claims outbox rows itself.
+            .set("outbox.relay", false)
             .set("db.migrations", format!("tests/db/{}", phurax::db::KIND)),
     )
     .await;
