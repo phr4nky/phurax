@@ -103,6 +103,7 @@ tracing.workspace = true
 sha2 = { version = "0.11", optional = true }
 uuid = { workspace = true, optional = true }
 metrics.workspace = true
+toml.workspace = true
 
 [dev-dependencies]
 schemars.workspace = true
@@ -197,6 +198,10 @@ required-features = ["grpc", "security", "testing"]
 [[test]]
 name = "grpc_types"
 required-features = ["grpc", "testing"]
+
+[[test]]
+name = "flags"
+required-features = ["testing"]
 
 [[test]]
 name = "secrets"

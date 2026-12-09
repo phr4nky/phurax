@@ -88,6 +88,7 @@ impl PhuraxBuilder {
         // Inside authentication and ticket redemption: counts verified
         // principals.
         extensions.push(Box::new(crate::rate_limit::RateLimitExtension));
+        extensions.push(Box::new(crate::flags::FlagsExtension));
         #[cfg(feature = "ai")]
         extensions.push(Box::new(phurax_ai::McpExtension::default()));
         // After secrets (rotated API keys) and Redis (shared budgets).

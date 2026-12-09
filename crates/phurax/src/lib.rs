@@ -141,6 +141,9 @@ pub use phurax_observability::otel;
 pub use phurax_redis::{Redis, redis};
 
 /// Idempotent consumers (a database with transactions and `nats`/`kafka`).
+/// Feature flags from configuration (`[flags.<name>]`), changed without
+/// a restart.
+pub mod flags;
 #[cfg(all(phurax_db_tx, feature = "messaging"))]
 pub mod idempotency;
 /// Transactional outbox (a database with transactions and `nats`/`kafka`).

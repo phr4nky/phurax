@@ -6,6 +6,9 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- Feature flags: `[flags.<name>]` with `enabled`, `tenants`, `roles`, `permissions` and a stable
+  `percent` rollout; `Flags::on` / `Flags::require` (404 when off); `[flags] file` is read again
+  when it changes (a broken file keeps the flags as they were). Unknown flags are off.
 - Images in chats: `Chat::user_image(text, Image::new(bytes)?)` for models that see (PNG, JPEG,
   GIF, WebP recognised by their bytes, at most 5 MiB). Uses with `personal_data = "block"`
   refuse images, which cannot be checked for personal data.
