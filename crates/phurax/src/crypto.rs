@@ -17,6 +17,39 @@ use serde_json::{Value, json};
 /// NIST's post-quantum categories (1 ≈ AES-128, 3 ≈ AES-192, 5 ≈ AES-256).
 pub type QuantumLevel = u8;
 
+/// What it takes to replace an algorithm a quantum computer breaks.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Migration {
+    /// Withstands a quantum computer.
+    None,
+    /// This application can change it now: how.
+    Fix(String),
+    /// No post-quantum replacement is standardised or available yet: which.
+    Waiting(String),
+    /// Others decide (servers, senders, certificate authorities): who.
+    External(String),
+}
+
+impl Migration {
+    /// `none`, `fix`, `waiting` or `external`.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Fix(_) => "fix",
+            Self::Waiting(_) => "waiting",
+            Self::External(_) => "external",
+        }
+    }
+
+    /// The how, which or who.
+    pub fn note(&self) -> Option<&str> {
+        match self {
+            Self::None => None,
+            Self::Fix(n) | Self::Waiting(n) | Self::External(n) => Some(n),
+        }
+    }
+}
+
 /// One algorithm or protocol in use.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CryptoAsset {
@@ -33,6 +66,10 @@ pub struct CryptoAsset {
     pub quantum_level: QuantumLevel,
     /// Parameters worth knowing (key size, groups, suites).
     pub detail: Option<String>,
+    /// What replacing it takes, when a quantum computer breaks it.
+    pub migration: Migration,
+    /// Why the application keeps it for now (`[crypto.accept]`, by source).
+    pub accepted: Option<String>,
 }
 
 impl CryptoAsset {
@@ -50,7 +87,30 @@ impl CryptoAsset {
             source,
             quantum_level,
             detail: None,
+            migration: Migration::None,
+            accepted: None,
         }
+    }
+
+    fn fix(mut self, how: impl Into<String>) -> Self {
+        self.migration = Migration::Fix(how.into());
+        self
+    }
+
+    fn waiting(mut self, which: impl Into<String>) -> Self {
+        self.migration = Migration::Waiting(which.into());
+        self
+    }
+
+    fn external(mut self, who: impl Into<String>) -> Self {
+        self.migration = Migration::External(who.into());
+        self
+    }
+
+    /// Whether `cargo phurax verify --quantum` fails on it: this application
+    /// could replace it now and has not accepted keeping it.
+    pub fn blocks_migration(&self) -> bool {
+        matches!(self.migration, Migration::Fix(_)) && self.accepted.is_none()
     }
 
     fn detail(mut self, detail: impl Into<String>) -> Self {
@@ -77,6 +137,15 @@ impl CryptoAsset {
         ];
         if let Some(d) = &self.detail {
             properties.push(json!({ "name": "phurax:detail", "value": d }));
+        }
+        if !self.quantum_safe() {
+            properties.push(json!({ "name": "phurax:migration", "value": self.migration.kind() }));
+            if let Some(n) = self.migration.note() {
+                properties.push(json!({ "name": "phurax:migration-note", "value": n }));
+            }
+            if let Some(a) = &self.accepted {
+                properties.push(json!({ "name": "phurax:accepted", "value": a }));
+            }
         }
         let crypto = if self.primitive == "protocol" {
             // Only hybrid groups mean TLS 1.3; otherwise 1.2 is allowed too.
@@ -128,6 +197,8 @@ pub fn inventory(config: Option<&Config>) -> Vec<CryptoAsset> {
     let configured = |section: &str| config.is_some_and(|c| c.contains(section));
     let mut out = tls(network.post_quantum);
     out.extend(tokens_and_sessions(configured("auth.session")));
+    out.extend(proofs(configured("auth.passkeys"), configured("auth.dpop")));
+    out.extend(webhook_signatures(config));
     out.extend(hashes(configured("auth.api_keys")));
     #[cfg(feature = "encryption")]
     out.extend(field_encryption(config));
@@ -138,6 +209,120 @@ pub fn inventory(config: Option<&Config>) -> Vec<CryptoAsset> {
         "core",
         5,
     ));
+    let accepted: std::collections::BTreeMap<String, String> = config
+        .and_then(|c| c.get_section("crypto.accept").ok())
+        .unwrap_or_default();
+    for asset in &mut out {
+        if !asset.quantum_safe() {
+            asset.accepted = accepted
+                .get(asset.source)
+                .filter(|reason| !reason.trim().is_empty())
+                .cloned();
+        }
+    }
+    out
+}
+
+/// Passkeys and DPoP: signatures made by the users' devices and clients.
+fn proofs(passkeys: bool, dpop: bool) -> Vec<CryptoAsset> {
+    let mut out = Vec::new();
+    if cfg!(feature = "oidc") && passkeys {
+        out.push(
+            CryptoAsset::new(
+                "ES256, EdDSA, RS256 (passkeys)",
+                "signature",
+                "verifying passkey (WebAuthn) logins",
+                "auth.passkeys",
+                0,
+            )
+            .waiting(
+                "authenticators and browsers offer no post-quantum passkeys yet (COSE ML-DSA is \
+                 a draft)",
+            ),
+        );
+    }
+    if cfg!(feature = "oidc") && dpop {
+        out.push(
+            CryptoAsset::new(
+                "ES256, EdDSA, RS*, PS* (DPoP proofs)",
+                "signature",
+                "verifying DPoP proofs that bind access tokens to the client's key",
+                "auth.dpop",
+                0,
+            )
+            .waiting("no post-quantum JOSE algorithm (ML-DSA) is standardised yet"),
+        );
+    }
+    out
+}
+
+/// Webhook signatures: HMAC withstands a quantum computer, Ed25519 does not.
+fn webhook_signatures(config: Option<&Config>) -> Vec<CryptoAsset> {
+    if !cfg!(feature = "webhooks") {
+        return Vec::new();
+    }
+    let Some(config) = config else {
+        return Vec::new();
+    };
+    let values = |key: &str| -> Vec<String> {
+        let mut found = Vec::new();
+        if let Ok(table) = config.get_section::<std::collections::BTreeMap<String, Value>>(key) {
+            for entry in table.values() {
+                let mut text = Vec::new();
+                for field in ["secret", "secrets"] {
+                    match &entry[field] {
+                        Value::String(s) => text.push(s.clone()),
+                        Value::Array(a) => {
+                            text.extend(a.iter().filter_map(|v| v.as_str().map(String::from)));
+                        }
+                        _ => {}
+                    }
+                }
+                found.extend(text);
+            }
+        }
+        found
+    };
+    let outgoing = values("webhooks.endpoints");
+    let incoming = values("webhooks.incoming");
+    let all = || outgoing.iter().chain(&incoming);
+    let mut out = Vec::new();
+    if all().any(|s| s.starts_with("whsec_")) {
+        out.push(CryptoAsset::new(
+            "HMAC-SHA256",
+            "mac",
+            "webhook signatures with shared secrets (`whsec_`, v1)",
+            "webhooks",
+            5,
+        ));
+    }
+    if outgoing.iter().any(|s| s.starts_with("whsk_")) {
+        out.push(
+            CryptoAsset::new(
+                "Ed25519 (webhooks sent)",
+                "signature",
+                "signing webhooks with `whsk_` keys (v1a)",
+                "webhooks.endpoints",
+                0,
+            )
+            .fix(
+                "sign with a `whsec_` secret (HMAC-SHA256, v1) where the receiver accepts it; \
+                 Standard Webhooks has no post-quantum signature yet",
+            ),
+        );
+    }
+    if incoming.iter().any(|s| s.starts_with("whpk_")) {
+        out.push(
+            CryptoAsset::new(
+                "Ed25519 (webhooks received)",
+                "signature",
+                "verifying webhooks signed with `whpk_` keys (v1a)",
+                "webhooks.incoming",
+                0,
+            )
+            .external("the sender signs with Ed25519; ask it for `whsec_` (HMAC) signatures"),
+        );
+    }
     out
 }
 
@@ -152,6 +337,8 @@ fn tls(policy: PostQuantum) -> Vec<CryptoAsset> {
         .iter()
         .map(|s| format!("{:?}", s.suite()))
         .collect();
+    let fix = "set [network] post_quantum = \"require\" once every server the application \
+               calls offers X25519MLKEM768 (or accept it in [crypto.accept] with the reason)";
     let (description, level) = match policy {
         PostQuantum::Prefer => ("post-quantum preferred, classical fallback", 0),
         PostQuantum::Require => ("post-quantum required", 3),
@@ -175,6 +362,11 @@ fn tls(policy: PostQuantum) -> Vec<CryptoAsset> {
         )),
     ];
     out.extend(groups.iter().map(|g| key_exchange(g)));
+    for asset in &mut out {
+        if !asset.quantum_safe() {
+            asset.migration = Migration::Fix(fix.to_string());
+        }
+    }
     for (name, level) in [
         ("AES-256-GCM", 5),
         ("AES-128-GCM", 1),
@@ -196,7 +388,11 @@ fn tls(policy: PostQuantum) -> Vec<CryptoAsset> {
             "network.ca_certs",
             0,
         )
-        .detail("depends on the certificates your servers and authorities issue"),
+        .detail("depends on the certificates your servers and authorities issue")
+        .external(
+            "certificate authorities issue no post-quantum (ML-DSA) certificates for public use \
+             yet",
+        ),
     );
     out
 }
@@ -234,7 +430,8 @@ fn tokens_and_sessions(sessions: bool) -> Vec<CryptoAsset> {
         .detail(
             "the identity provider chooses the algorithm; post-quantum JWT signatures \
              (ML-DSA) are not standardised yet",
-        ),
+        )
+        .waiting("ML-DSA for JOSE is not standardised yet; the identity provider signs"),
     ];
     if sessions {
         out.push(CryptoAsset::new(
@@ -380,6 +577,63 @@ mod tests {
         assert!(require[0].quantum_safe());
         assert!(!require.iter().any(|a| a.name == "X25519"));
         assert!(require.iter().any(|a| a.name == "secp256r1MLKEM768"));
+    }
+
+    #[test]
+    fn every_weak_asset_says_what_replacing_it_takes() {
+        let all = inventory(Some(&config(
+            "[auth.passkeys]\nenabled = true\n[auth.dpop]\nmode = \"require\"\n",
+        )));
+        for asset in &all {
+            assert_eq!(
+                asset.quantum_safe(),
+                asset.migration == Migration::None,
+                "{asset:?}"
+            );
+        }
+        // Prefer: the TLS policy is the one thing this application can fix.
+        let blocking: Vec<_> = all.iter().filter(|a| a.blocks_migration()).collect();
+        assert!(!blocking.is_empty());
+        assert!(blocking.iter().all(|a| a.source == "network.post_quantum"));
+        let require = inventory(Some(&config("[network]\npost_quantum = \"require\"")));
+        assert!(require.iter().all(|a| !a.blocks_migration()));
+    }
+
+    #[cfg(feature = "webhooks")]
+    #[test]
+    fn webhook_signatures() {
+        let all = inventory(Some(&config(
+            "[webhooks.endpoints.billing]\nurl = \"https://b.example/hook\"\nsecret = \"whsk_x\"\n\
+             [webhooks.endpoints.shop]\nurl = \"https://s.example/hook\"\nsecret = \"whsec_x\"\n\
+             [webhooks.incoming.psp]\nsecrets = [\"whpk_y\"]\n",
+        )));
+        let find = |name: &str| all.iter().find(|a| a.name == name).unwrap();
+        assert!(find("HMAC-SHA256").quantum_safe());
+        assert!(find("Ed25519 (webhooks sent)").blocks_migration());
+        let received = find("Ed25519 (webhooks received)");
+        assert_eq!(received.migration.kind(), "external");
+        assert!(!received.blocks_migration());
+    }
+
+    #[test]
+    fn accepted_with_a_reason() {
+        let accepted = inventory(Some(&config(
+            "[crypto.accept]\n\"network.post_quantum\" = \"the payment provider has no ML-KEM before Q3\"\n",
+        )));
+        assert!(accepted.iter().all(|a| !a.blocks_migration()));
+        let tls = &accepted[0];
+        assert!(tls.accepted.as_deref().unwrap().contains("Q3"));
+        let bom = tls.to_cyclonedx();
+        let props = bom["properties"].to_string();
+        assert!(
+            props.contains("phurax:accepted") && props.contains("\"fix\""),
+            "{props}"
+        );
+        // An empty reason accepts nothing.
+        let empty = inventory(Some(&config(
+            "[crypto.accept]\n\"network.post_quantum\" = \" \"\n",
+        )));
+        assert!(empty.iter().any(CryptoAsset::blocks_migration));
     }
 
     #[test]

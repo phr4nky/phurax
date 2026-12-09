@@ -17,6 +17,7 @@ cargo phurax new shop --ext postgres,oidc   # once: project, test, AGENTS.md, th
 cargo phurax add nats                       # later: more extensions (cargo phurax list)
 cargo phurax dev                            # run with hot restart; databases start in Docker
 cargo phurax verify                         # the gate: format, lints, tests, access rules
+cargo phurax verify --quantum               # also: no replaceable quantum-vulnerable crypto
 ```
 
 1. **Find the pattern.** Open the recipe that matches the task (table below). Recipes are complete

@@ -77,7 +77,12 @@ enum Cmd {
     },
     /// Check the project the way a reviewer would: format, lints, tests, and
     /// the access rule of every endpoint. Run it before calling work done.
-    Verify,
+    Verify {
+        /// Also fail on cryptography a quantum computer breaks that this
+        /// application could replace now (prod configuration).
+        #[arg(long)]
+        quantum: bool,
+    },
     /// Install the Phurax skill for coding agents (guide, reference, tested
     /// recipes) into .claude/skills of this project.
     Skill {
@@ -110,6 +115,10 @@ enum Cmd {
         /// The profile whose configuration counts.
         #[arg(long, default_value = "prod")]
         profile: String,
+        /// Fail when the application could replace cryptography a quantum
+        /// computer breaks and has not accepted keeping it (`[crypto.accept]`).
+        #[arg(long)]
+        check: bool,
     },
     /// Check dependencies for known vulnerabilities and license issues.
     Audit,
@@ -483,20 +492,25 @@ fn main() {
         }
         Cmd::Dev { bin } => dev(bin.as_deref()),
         Cmd::Routes { json } => routes(json),
-        Cmd::Verify => verify(),
+        Cmd::Verify { quantum } => verify(quantum),
         Cmd::Skill { global, dir } => skill::skills_dir(global, dir.as_deref())
             .and_then(|skills| skill::install(&skills))
             .map(|target| {
                 println!(
-                    "Installed the Phurax skill in {} ({} files).
-Agents that read skills from                      this directory now know how to build with Phurax; run the command again                      after updating cargo-phurax.",
+                    "Installed the Phurax skill in {} ({} files).\nAgents that read skills from \
+                     this directory now know how to build with Phurax; run the command again \
+                     after updating cargo-phurax.",
                     target.display(),
                     skill::FILES.len()
                 )
             }),
         Cmd::Proto { output } => proto(&output),
         Cmd::Sbom { output } => sbom(&output),
-        Cmd::Cbom { output, profile } => cbom(&output, &profile),
+        Cmd::Cbom {
+            output,
+            profile,
+            check,
+        } => cbom(&output, &profile, check),
         Cmd::Audit => audit(),
         Cmd::EncryptionKey { id, hybrid, index } => {
             encryption_key(id.as_deref(), hybrid, index).map(|out| print!("{out}"))
@@ -1020,11 +1034,24 @@ fn proto(output: &Path) -> Result<()> {
     Ok(())
 }
 
-fn cbom(output: &Path, profile: &str) -> Result<()> {
+fn cbom(output: &Path, profile: &str, check: bool) -> Result<()> {
     if !matches!(profile, "dev" | "test" | "prod") {
         bail!("--profile is dev, test or prod");
     }
     let (name, version, _) = kube::project(Path::new("."))?;
+    let components = crypto_components(profile)?;
+    let text = cbom_text(&name, &version, components.clone())?;
+    fs::write(output, &text.0)?;
+    print!("{}", text.1);
+    println!("wrote {}", output.display());
+    if check {
+        quantum_gate(&components)?;
+    }
+    Ok(())
+}
+
+/// The crypto inventory the application reports for a profile.
+fn crypto_components(profile: &str) -> Result<Vec<serde_json::Value>> {
     let exe = build(None)?.context("build failed")?;
     let out = Command::new(exe)
         .env("PHURAX_PRINT_ROUTES", "1")
@@ -1037,11 +1064,91 @@ fn cbom(output: &Path, profile: &str) -> Result<()> {
     let Some(components) = report["crypto"].as_array().cloned() else {
         bail!("this version of phurax reports no crypto inventory: update the phurax dependency");
     };
-    let text = cbom_text(&name, &version, components)?;
-    fs::write(output, &text.0)?;
-    print!("{}", text.1);
-    println!("wrote {}", output.display());
+    Ok(components)
+}
+
+fn property(c: &serde_json::Value, key: &str) -> String {
+    c["properties"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|p| p["name"] == key)
+        .and_then(|p| p["value"].as_str())
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// How an asset stands: `ok`, `FIX` (this application can replace it),
+/// `WAIT` (no replacement yet), `EXT` (others decide), `ACCEPTED`, or `WEAK`
+/// (an older phurax that does not say).
+fn quantum_status(c: &serde_json::Value) -> &'static str {
+    if property(c, "phurax:quantum-safe") == "true" {
+        return "ok";
+    }
+    if !property(c, "phurax:accepted").is_empty() {
+        return "ACCEPTED";
+    }
+    match property(c, "phurax:migration").as_str() {
+        "fix" => "FIX",
+        "waiting" => "WAIT",
+        "external" => "EXT",
+        _ => "WEAK",
+    }
+}
+
+/// The quantum-readiness gate: fails on what this application could
+/// replace now and has not accepted keeping.
+fn quantum_gate(components: &[serde_json::Value]) -> Result<()> {
+    let (report, blocking) = quantum_report(components);
+    print!("{report}");
+    if blocking > 0 {
+        bail!(
+            "{blocking} quantum-vulnerable asset(s) this application can replace: do what FIX \
+             says, or accept one with a reason under [crypto.accept] (key: its source)"
+        );
+    }
     Ok(())
+}
+
+fn quantum_report(components: &[serde_json::Value]) -> (String, usize) {
+    // One line per status, source and note: the TLS policy covers several
+    // key exchange groups.
+    let mut lines: Vec<(&str, String, String, Vec<String>)> = Vec::new();
+    let mut blocking = 0;
+    for c in components {
+        let status = quantum_status(c);
+        let name = c["name"].as_str().unwrap_or_default().to_string();
+        let source = property(c, "phurax:source");
+        let note = match status {
+            "ok" => continue,
+            "ACCEPTED" => format!("accepted: {}", property(c, "phurax:accepted")),
+            "WEAK" => "no migration data: update the phurax dependency".to_string(),
+            _ => property(c, "phurax:migration-note"),
+        };
+        if matches!(status, "FIX" | "WEAK") {
+            blocking += 1;
+        }
+        match lines
+            .iter_mut()
+            .find(|(st, so, n, _)| *st == status && *so == source && *n == note)
+        {
+            Some(line) => line.3.push(name),
+            None => lines.push((status, source, note, vec![name])),
+        }
+    }
+    let mut out = String::new();
+    for (status, source, note, names) in &lines {
+        out.push_str(&format!(
+            "  {status:<8} {} [{source}] — {note}\n",
+            names.join(", ")
+        ));
+    }
+    if out.is_empty() {
+        out.push_str("Every algorithm withstands a quantum computer.\n");
+    } else {
+        out.insert_str(0, "Quantum readiness:\n");
+    }
+    (out, blocking)
 }
 
 /// The CBOM file and a summary for the terminal.
@@ -1050,33 +1157,23 @@ fn cbom_text(
     version: &str,
     components: Vec<serde_json::Value>,
 ) -> Result<(String, String)> {
-    let prop = |c: &serde_json::Value, key: &str| -> String {
-        c["properties"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .find(|p| p["name"] == key)
-            .and_then(|p| p["value"].as_str())
-            .unwrap_or_default()
-            .to_string()
-    };
     let mut table = String::new();
     let mut broken = 0;
     for c in &components {
-        let safe = prop(c, "phurax:quantum-safe") == "true";
-        if !safe {
+        let status = quantum_status(c);
+        if status != "ok" {
             broken += 1;
         }
         table.push_str(&format!(
-            "  {} {} — {}\n",
-            if safe { "ok  " } else { "WEAK" },
+            "  {status:<8} {} — {}\n",
             c["name"].as_str().unwrap_or_default(),
-            prop(c, "phurax:purpose")
+            property(c, "phurax:purpose")
         ));
     }
     table.push_str(&format!(
-        "{} assets, {broken} not quantum-safe (WEAK: broken by a quantum computer; see \
-         `[network] post_quantum` and your identity provider's signature algorithm)\n",
+        "{} assets, {broken} not quantum-safe (FIX: this application can replace it; WAIT: no \
+         post-quantum replacement yet; EXT: others decide). `cargo phurax verify --quantum` \
+         fails on FIX.\n",
         components.len()
     ));
     let bom = serde_json::json!({
@@ -1158,7 +1255,7 @@ fn public_entries(report: &serde_json::Value) -> Vec<String> {
 }
 
 /// One gate for "is this done?": format, lints, tests, access rules.
-fn verify() -> Result<()> {
+fn verify(quantum: bool) -> Result<()> {
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
     let steps: [(&str, &[&str], &str); 3] = [
         (
@@ -1169,7 +1266,8 @@ fn verify() -> Result<()> {
         (
             "lints",
             &["clippy", "--all-targets", "--", "-D", "warnings"],
-            "fix the warnings above; do not silence them with #[allow] unless the code is right              (missing clippy: `rustup component add clippy`)",
+            "fix the warnings above; do not silence them with #[allow] unless the code is right \
+             (missing clippy: `rustup component add clippy`)",
         ),
         (
             "tests",
@@ -1211,6 +1309,10 @@ fn verify() -> Result<()> {
         for entry in &public {
             println!("  PUBLIC {entry}");
         }
+    }
+    if quantum {
+        println!("==> quantum readiness (prod configuration)");
+        quantum_gate(&crypto_components("prod")?)?;
     }
     println!("\nverify passed");
     Ok(())
@@ -1554,6 +1656,8 @@ mod tests {
                 "properties": [
                     { "name": "phurax:purpose", "value": "tls" },
                     { "name": "phurax:quantum-safe", "value": safe.to_string() },
+                    { "name": "phurax:migration", "value": "fix" },
+                    { "name": "phurax:migration-note", "value": "set require" },
                 ],
             })
         };
@@ -1573,12 +1677,67 @@ mod tests {
                 .unwrap()
                 .starts_with("urn:uuid:")
         );
-        assert!(summary.contains("  ok   X25519MLKEM768 — tls"), "{summary}");
-        assert!(summary.contains("  WEAK X25519 — tls"), "{summary}");
+        assert!(
+            summary.contains("  ok       X25519MLKEM768 — tls"),
+            "{summary}"
+        );
+        assert!(summary.contains("  FIX      X25519 — tls"), "{summary}");
         assert!(
             summary.contains("2 assets, 1 not quantum-safe"),
             "{summary}"
         );
+    }
+
+    #[test]
+    fn the_quantum_gate_fails_only_on_what_the_application_can_fix() {
+        let asset = |name: &str, props: &[(&str, &str)]| {
+            let mut p =
+                vec![serde_json::json!({ "name": "phurax:quantum-safe", "value": "false" })];
+            p.extend(
+                props
+                    .iter()
+                    .map(|(k, v)| serde_json::json!({ "name": k, "value": v })),
+            );
+            serde_json::json!({ "name": name, "properties": p })
+        };
+        let tls = asset(
+            "TLS",
+            &[
+                ("phurax:migration", "fix"),
+                ("phurax:migration-note", "set post_quantum = require"),
+                ("phurax:source", "network.post_quantum"),
+            ],
+        );
+        let tokens = asset(
+            "RS256",
+            &[
+                ("phurax:migration", "waiting"),
+                ("phurax:migration-note", "ML-DSA for JOSE"),
+            ],
+        );
+        let (report, blocking) = quantum_report(&[tls.clone(), tokens.clone()]);
+        assert_eq!(blocking, 1, "{report}");
+        assert!(report.contains("FIX      TLS [network.post_quantum] — set post_quantum"));
+        assert!(report.contains("WAIT     RS256"));
+        assert!(quantum_gate(&[tls, tokens.clone()]).is_err());
+        assert!(quantum_gate(std::slice::from_ref(&tokens)).is_ok());
+        let accepted = asset(
+            "TLS",
+            &[
+                ("phurax:migration", "fix"),
+                ("phurax:accepted", "partner Q3"),
+            ],
+        );
+        assert!(quantum_gate(&[accepted]).is_ok());
+        // An older phurax that reports no migration data does not pass.
+        assert!(quantum_gate(&[asset("X25519", &[])]).is_err());
+        let safe = serde_json::json!({
+            "name": "AES-256-GCM",
+            "properties": [{ "name": "phurax:quantum-safe", "value": "true" }],
+        });
+        let (report, blocking) = quantum_report(&[safe]);
+        assert_eq!(blocking, 0);
+        assert!(report.contains("Every algorithm"));
     }
 
     #[test]
