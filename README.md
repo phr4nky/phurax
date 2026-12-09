@@ -1329,6 +1329,55 @@ ticket_store = "memory"  # or "redis"
 - Custom `TicketStore`s count through `hold`/`release`. The default implementations count
   nothing.
 
+### TLS and mTLS between services
+
+`cargo phurax add tls`. The application terminates TLS itself, for traffic that must stay
+encrypted inside the cluster (no sidecar, no plaintext hop after the ingress), and verified client
+certificates become principals, so services pass the same access rules as users:
+
+```sh
+cargo phurax pki ca                              # pki/ca.crt, pki/ca.key: ML-DSA-65 root
+cargo phurax pki issue billing.shop.internal     # pki/billing.shop.internal.{crt,key}
+```
+
+```toml
+[server.tls]
+cert_file = "/run/tls/tls.crt"         # PEM chain: ML-DSA, ECDSA, Ed25519 or RSA
+key_file = "/run/tls/tls.key"
+client_ca_file = "/run/tls/ca.crt"     # roots for client certificates
+client_auth = "require"                # "none" (default), "optional" or "require"
+
+[auth.mtls.clients.billing]
+name = "billing.shop.internal"         # a DNS name (SAN) the client certificate must carry
+roles = ["service"]
+permissions = ["invoices:read"]
+```
+
+```rust
+#[get("/invoices")]
+#[roles_allowed("service")]
+async fn list(&self, principal: Principal) -> Result<Vec<Invoice>> { … }   // subject "mtls:billing"
+```
+
+- **Post-quantum end to end:** certificates from `cargo phurax pki` are signed with ML-DSA-65
+  (FIPS 204), and key exchange follows `[network] post_quantum` (X25519MLKEM768), so neither the
+  handshake signatures nor the session keys fall to a quantum computer. `--classic` creates an
+  ECDSA P-256 CA for clients that cannot verify ML-DSA yet (browsers); keep those behind an
+  ingress.
+- **Calling another service:** the certificate goes into `[rest_clients.<name>.tls]`
+  (`client_cert`, `client_key`, `ca_cert`); `pki issue` prints both sides of the configuration.
+- **Deny by default:** without a certificate from `client_ca_file` the handshake fails
+  (`require`). A valid certificate that names no `[auth.mtls.clients]` entry stays anonymous and is
+  logged on `phurax::audit`. A bearer token or API key in the request wins over the certificate,
+  so a service calling on behalf of a user acts as that user.
+- **Rotation:** the certificate and key are read again when their files change (every
+  `reload_secs`, 60), so cert-manager or a rotated Kubernetes secret take effect without a restart;
+  a broken pair keeps the old one and logs a warning.
+- **Handlers and middleware** can read the verified certificate as the request extension
+  `phurax::tls::PeerCertificate` (`der()`, `is_valid_for(name)`); only the TLS server sets it.
+- The handshake must finish within `handshake_timeout_secs` (10); on shutdown open connections
+  get 30 seconds to finish.
+
 ### HTTP/3
 
 `cargo phurax add http3`. The same router is also served over QUIC on a UDP port:
@@ -1750,7 +1799,9 @@ let stock: Stock = self.inventory.get("/stock/42").on_behalf_of(&principal).send
 - **Quantum readiness.** Every algorithm a quantum computer breaks says what replacing it takes:
   `FIX` (this application can, and how: `[network] post_quantum = "require"`, `whsec_` instead of
   `whsk_` webhook keys), `WAIT` (no post-quantum replacement yet: JWT and DPoP signatures, passkeys)
-  or `EXT` (others decide: server certificates, Ed25519 webhooks from a sender).
+  or `EXT` (others decide: certificates of the servers it calls, Ed25519 webhooks from a sender).
+  Its own `[server.tls]` certificates count by their algorithm: ML-DSA from `cargo phurax pki` is
+  quantum-safe, classical ones are `FIX`.
   `cargo phurax verify --quantum` (or `cargo phurax cbom --check` alone, for CI) fails on `FIX`
   with the prod configuration. Keeping one for now takes a written reason, recorded in the CBOM:
 
@@ -1857,6 +1908,7 @@ Enable with `cargo phurax add <name>` (or Cargo features of `phurax`):
 | `websockets`    | `WsUpgrade` endpoints with origin check, limits and browser tickets       |
 | `tasks`         | `#[tasks]`/`#[task]`, `Tasks::enqueue`: durable background tasks run after the commit, retried, delayed |
 | `graphql`       | `#[graphql]` with `#[query]`/`#[mutation]`: a schema from the Rust types, access rules per field, depth and complexity limits |
+| `tls`           | TLS in the application (`[server.tls]`), ML-DSA certificates from `cargo phurax pki`, client certificates as principals (`[auth.mtls]`) |
 | `audit-trail`   | `phurax::audit` events as a hash chain with ML-DSA-65 signed checkpoints; `cargo phurax audit-trail verify` |
 | `encryption`    | `Encryption`: field encryption, AES-256-GCM or hybrid ML-KEM-768 + X25519 keys, context-bound, rotation, blind indexes |
 | `mailer`        | `Mailer`: SMTP with TLS, mails sent after the commit, kept in memory in dev and test |

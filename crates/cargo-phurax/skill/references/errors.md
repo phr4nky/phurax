@@ -127,3 +127,8 @@ A start error is a `configuration error:` line that names the key or environment
 | `grpc.reflection = "authenticated" needs authentication` | Enable `oidc` (or `security` with API keys), or set `reflection = "off"`. | `reflection = "public"` in prod. |
 | grpcurl: `server does not support the reflection API` | Reflection is off in prod by default: `[grpc] reflection = "authenticated"` (send a token with `-H "authorization: Bearer …"`), or use the `.proto` files from `cargo phurax proto`. | `reflection = "public"` in prod. |
 | `415` or `505` on a gRPC method | The call was not `application/grpc` over HTTP/2. |
+| `server.tls needs cert_file and key_file (PEM)` | Point both at the PEM files (a Kubernetes TLS secret, or `cargo phurax pki issue <name>`). | — |
+| `server.tls.client_auth needs client_ca_file` / `auth.mtls needs [server.tls] with client_ca_file and client_auth` | Add the CA that issues client certificates (`pki/ca.crt` from `cargo phurax pki ca`) and `client_auth = "require"`. | `client_auth = "none"` with `[auth.mtls]`. |
+| `auth.mtls.clients.<key>.name: a DNS name or IP address …` | Use the DNS name in the client certificate's subject alternative names, no wildcard. | — |
+| `401` for a service calling with a client certificate | The certificate names no `[auth.mtls.clients]` entry (see the `phurax::audit` warning), or the request also carries a token or API key, which wins. Add the client with its roles. | `#[permit_all]` on the endpoint. |
+| TLS handshake fails: `certificate unknown` / `UnknownIssuer` | The client certificate is not from `client_ca_file`, or the client does not trust the server's CA (`[rest_clients.<name>.tls] ca_cert`). | Turning off certificate verification. |

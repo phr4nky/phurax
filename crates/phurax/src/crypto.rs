@@ -200,6 +200,8 @@ pub fn inventory(config: Option<&Config>) -> Vec<CryptoAsset> {
     out.extend(proofs(configured("auth.passkeys"), configured("auth.dpop")));
     out.extend(webhook_signatures(config));
     out.extend(hashes(configured("auth.api_keys")));
+    #[cfg(feature = "tls")]
+    out.extend(server_tls(config, network.post_quantum));
     #[cfg(feature = "encryption")]
     out.extend(field_encryption(config));
     if cfg!(feature = "audit-trail") {
@@ -410,6 +412,71 @@ fn tls(policy: PostQuantum) -> Vec<CryptoAsset> {
              yet",
         ),
     );
+    out
+}
+
+/// `[server.tls]`: incoming TLS, the server certificate and, with mTLS,
+/// the client certificates. Their algorithms are read from the PEM files when
+/// they are present.
+#[cfg(feature = "tls")]
+fn server_tls(config: Option<&Config>, policy: PostQuantum) -> Vec<CryptoAsset> {
+    use phurax_web::tls::{ClientAuth, TlsConfig, ml_dsa_variant};
+    let Some(cfg) = config.and_then(|c| TlsConfig::load(c).ok().flatten()) else {
+        return Vec::new();
+    };
+    let level = |variant: &str| match variant {
+        "ML-DSA-44" => 2,
+        "ML-DSA-65" => 3,
+        _ => 5,
+    };
+    let (description, tls_level) = match policy {
+        PostQuantum::Prefer => ("X25519MLKEM768 preferred, classical fallback", 0),
+        PostQuantum::Require => ("X25519MLKEM768 required", 3),
+    };
+    let mut tls = CryptoAsset::new(
+        "TLS (server)",
+        "protocol",
+        format!("incoming HTTP/1.1 and HTTP/2 connections; {description}"),
+        "server.tls",
+        tls_level,
+    );
+    if tls_level == 0 {
+        tls = tls.fix(
+            "set [network] post_quantum = \"require\" once every client offers X25519MLKEM768",
+        );
+    }
+    let mut out = vec![tls];
+    let certificate = |path: Option<&str>, purpose: &str, source: &'static str| match path
+        .and_then(ml_dsa_variant)
+    {
+        Some(variant) => CryptoAsset::new(variant, "signature", purpose, source, level(variant))
+            .detail("FIPS 204"),
+        None => CryptoAsset::new(
+            "RSA, ECDSA, Ed25519 (certificates)",
+            "signature",
+            purpose,
+            source,
+            0,
+        )
+        .detail("read from the PEM file; classical, or not readable here")
+        .fix(
+            "issue ML-DSA-65 certificates from an internal CA (`cargo phurax pki ca`, \
+                 `cargo phurax pki issue`); for clients that cannot verify them yet (browsers) \
+                 accept it in [crypto.accept] with the reason",
+        ),
+    };
+    out.push(certificate(
+        cfg.cert_file.as_deref(),
+        "the server's TLS certificate",
+        "server.tls.cert_file",
+    ));
+    if cfg.client_auth != ClientAuth::None {
+        out.push(certificate(
+            cfg.client_ca_file.as_deref(),
+            "verifying client certificates (mTLS)",
+            "server.tls.client_ca_file",
+        ));
+    }
     out
 }
 
@@ -650,6 +717,40 @@ mod tests {
             "[crypto.accept]\n\"network.post_quantum\" = \" \"\n",
         )));
         assert!(empty.iter().any(CryptoAsset::blocks_migration));
+    }
+
+    #[cfg(feature = "tls")]
+    #[test]
+    fn server_certificates_count_by_their_algorithm() {
+        let dir = std::env::temp_dir().join(format!("phurax-cbom-tls-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let write = |file: &str, alg: &'static rcgen::SignatureAlgorithm| {
+            let key = rcgen::KeyPair::generate_for(alg).unwrap();
+            let cert = rcgen::CertificateParams::new(vec!["localhost".into()])
+                .unwrap()
+                .self_signed(&key)
+                .unwrap();
+            let path = dir.join(file);
+            std::fs::write(&path, cert.pem()).unwrap();
+            path.to_str().unwrap().replace('\\', "/")
+        };
+        let pq = write("pq.crt", &rcgen::PKCS_ML_DSA_65);
+        let classic = write("classic.crt", &rcgen::PKCS_ECDSA_P256_SHA256);
+        let assets = inventory(Some(&config(&format!(
+            "[server.tls]\ncert_file = \"{pq}\"\nkey_file = \"k\"\nclient_ca_file = \"{classic}\"\n\
+             client_auth = \"require\"\n"
+        ))));
+        let find = |source: &str| assets.iter().find(|a| a.source == source).unwrap();
+        let server = find("server.tls.cert_file");
+        assert_eq!(
+            (server.name.as_str(), server.quantum_level),
+            ("ML-DSA-65", 3)
+        );
+        let clients = find("server.tls.client_ca_file");
+        assert_eq!(clients.quantum_level, 0);
+        assert!(clients.blocks_migration(), "{clients:?}");
+        assert!(find("server.tls").blocks_migration(), "classical fallback");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

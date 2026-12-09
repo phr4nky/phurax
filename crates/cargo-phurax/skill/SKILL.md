@@ -83,6 +83,10 @@ memory; do not read it top to bottom.
   `PHURAX_SECTION__KEY` environment variables or `[secrets]`.
 - Calls to other systems get `#[timeout("2s")]`, and `#[retry]` / `#[circuit_breaker]` where a
   failure should not spread.
+- Service-to-service calls inside the cluster: `cargo phurax add tls`, an internal CA with
+  `cargo phurax pki ca` / `pki issue <dns-name>` (ML-DSA-65), `[server.tls] client_auth =
+  "require"` and `[auth.mtls.clients.<name>]` with roles; guard the endpoints with
+  `#[roles_allowed("service")]` as for users.
 - Audit logs that must hold up in an audit: `cargo phurax add audit-trail` (events from
   `#[audited]` and `tracing::info!(target: "phurax::audit", …)` are chained and signed);
   `cargo phurax audit-trail verify` checks exported logs.

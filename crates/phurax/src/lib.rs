@@ -177,6 +177,9 @@ pub mod encryption;
 #[cfg(feature = "audit-trail")]
 pub mod audit_trail;
 
+#[cfg(feature = "tls")]
+mod mtls;
+
 /// GraphQL: queries and mutations from `#[graphql]` impl blocks, with
 /// access rules on every root field.
 #[cfg(feature = "graphql")]
@@ -225,6 +228,11 @@ pub use phurax_openapi as openapi;
 /// [`ws::WsTickets`].
 #[cfg(feature = "websockets")]
 pub use phurax_web::ws;
+
+/// TLS in the application (`[server.tls]`) and the verified client
+/// certificate of a request ([`tls::PeerCertificate`]).
+#[cfg(feature = "tls")]
+pub use phurax_web::tls;
 
 /// WebTransport sessions over HTTP/3 (`[server.http3.webtransport]`).
 #[cfg(feature = "webtransport")]

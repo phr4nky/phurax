@@ -6,6 +6,17 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+
+- `tls` feature: the application terminates TLS itself (`[server.tls]`, HTTP/1.1 and HTTP/2) with
+  post-quantum key exchange, optional or required client certificates and certificate reload on
+  rotation. `[auth.mtls.clients]` maps verified client certificates (by DNS name) to principals, so
+  access rules apply to services; a token or API key in the request wins. The verified certificate
+  is available as `phurax::tls::PeerCertificate`.
+- `cargo phurax pki ca` and `cargo phurax pki issue <name>`: an internal CA with ML-DSA-65
+  certificates (or ECDSA P-256 with `--classic`) for TLS and mTLS between services; keys are
+  written owner-only and never overwritten.
+- The crypto inventory lists incoming TLS and the server and client CA certificates by their
+  algorithm; ML-DSA certificates count as quantum-safe, classical ones as `FIX`.
 - Audit trail (feature `audit-trail`): every `phurax::audit` event is also logged as a
   hash-chained record; the start, checkpoints (every `checkpoint_secs` / `checkpoint_every`) and
   the stop are signed with ML-DSA-65 (FIPS 204). `cargo phurax audit-trail key <id>` creates the
