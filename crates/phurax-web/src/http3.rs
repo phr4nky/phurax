@@ -65,6 +65,9 @@ pub struct Http3Config {
     pub max_header_bytes: u64,
     /// Idle connections close after this.
     pub idle_timeout_secs: u64,
+    /// `[server.http3.webtransport]`.
+    #[cfg(feature = "webtransport")]
+    pub webtransport: crate::webtransport::WebTransportConfig,
 }
 
 impl Default for Http3Config {
@@ -80,6 +83,8 @@ impl Default for Http3Config {
             max_streams: 100,
             max_header_bytes: 64 * 1024,
             idle_timeout_secs: 30,
+            #[cfg(feature = "webtransport")]
+            webtransport: Default::default(),
         }
     }
 }
@@ -107,7 +112,19 @@ impl Http3Config {
                 "server.http3.idle_timeout_secs must be 1 to 600",
             ));
         }
+        #[cfg(feature = "webtransport")]
+        cfg.webtransport.validate()?;
         Ok(Some(cfg))
+    }
+
+    #[cfg(feature = "webtransport")]
+    fn webtransport(&self) -> bool {
+        self.webtransport.enabled
+    }
+
+    #[cfg(not(feature = "webtransport"))]
+    fn webtransport(&self) -> bool {
+        false
     }
 
     /// The `Alt-Svc` value for UDP port `port`, if announced.
@@ -156,8 +173,13 @@ impl Http3Config {
         let mut transport = quinn::TransportConfig::default();
         transport
             .max_concurrent_bidi_streams(self.max_streams.into())
-            // Clients open control and QPACK streams: three are enough.
-            .max_concurrent_uni_streams(3u32.into())
+            // Clients open control and QPACK streams: three are enough,
+            // plus WebTransport's own.
+            .max_concurrent_uni_streams(if self.webtransport() {
+                (3 + self.max_streams).into()
+            } else {
+                3u32.into()
+            })
             .max_idle_timeout(Some(
                 Duration::from_secs(self.idle_timeout_secs)
                     .try_into()
@@ -225,10 +247,20 @@ async fn connection(
     remote: SocketAddr,
     cfg: &Http3Config,
 ) -> std::result::Result<(), h3::error::ConnectionError> {
-    let mut h3 = h3::server::builder()
-        .max_field_section_size(cfg.max_header_bytes)
-        .build(h3_quinn::Connection::new(conn))
-        .await?;
+    let mut builder = h3::server::builder();
+    builder.max_field_section_size(cfg.max_header_bytes);
+    if cfg.webtransport() {
+        builder
+            .enable_webtransport(true)
+            .enable_extended_connect(true)
+            .enable_datagram(true)
+            .max_webtransport_sessions(1);
+    }
+    let mut h3 = builder.build(h3_quinn::Connection::new(conn)).await?;
+    #[cfg(feature = "webtransport")]
+    if cfg.webtransport() {
+        return crate::webtransport::connection(router, h3, remote, cfg).await;
+    }
     while let Some(resolver) = h3.accept().await? {
         let router = router.clone();
         tokio::spawn(async move {
@@ -245,15 +277,12 @@ async fn connection(
     Ok(())
 }
 
-async fn request(
-    router: Router,
-    req: Request<()>,
-    stream: h3::server::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
-    remote: SocketAddr,
-) -> std::result::Result<(), h3::error::StreamError> {
-    let (mut send, recv) = stream.split();
-    let (mut parts, ()) = req.into_parts();
-    // HTTP/3 names the host in `:authority`; endpoints read `Host`.
+pub(crate) type Stream = h3::server::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>;
+pub(crate) type SendHalf = h3::server::RequestStream<h3_quinn::SendStream<Bytes>, Bytes>;
+
+/// What every request over HTTP/3 gets: `Host` from `:authority` (endpoints
+/// read `Host`) and the client address.
+pub(crate) fn prepare(parts: &mut axum::http::request::Parts, remote: SocketAddr) {
     if !parts.headers.contains_key(header::HOST)
         && let Some(authority) = parts.uri.authority()
         && let Ok(v) = HeaderValue::from_str(authority.as_str())
@@ -261,6 +290,17 @@ async fn request(
         parts.headers.insert(header::HOST, v);
     }
     parts.extensions.insert(ConnectInfo(remote));
+}
+
+pub(crate) async fn request(
+    router: Router,
+    req: Request<()>,
+    stream: Stream,
+    remote: SocketAddr,
+) -> std::result::Result<(), h3::error::StreamError> {
+    let (mut send, recv) = stream.split();
+    let (mut parts, ()) = req.into_parts();
+    prepare(&mut parts, remote);
     let body = futures_util::stream::unfold(recv, |mut recv| async move {
         match recv.recv_data().await {
             Ok(Some(mut chunk)) => {
@@ -276,6 +316,14 @@ async fn request(
         Ok(res) => res,
         Err(never) => match never {},
     };
+    respond(&mut send, res).await
+}
+
+/// Sends `res` (head, body, trailers) on `send`.
+pub(crate) async fn respond(
+    send: &mut SendHalf,
+    res: axum::response::Response,
+) -> std::result::Result<(), h3::error::StreamError> {
     let (parts, mut body) = res.into_parts();
     send.send_response(axum::http::Response::from_parts(parts, ()))
         .await?;

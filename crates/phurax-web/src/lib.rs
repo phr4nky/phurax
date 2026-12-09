@@ -9,6 +9,8 @@ pub mod http3;
 pub mod middleware;
 #[cfg(feature = "uploads")]
 pub mod upload;
+#[cfg(feature = "webtransport")]
+pub mod webtransport;
 #[cfg(feature = "ws")]
 pub mod ws;
 

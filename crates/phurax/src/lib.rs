@@ -192,6 +192,10 @@ pub use phurax_openapi as openapi;
 #[cfg(feature = "websockets")]
 pub use phurax_web::ws;
 
+/// WebTransport sessions over HTTP/3 (`[server.http3.webtransport]`).
+#[cfg(feature = "webtransport")]
+pub use phurax_web::webtransport;
+
 /// File uploads (feature `uploads`): take an [`upload::Uploads`] parameter
 /// and read the files with `uploads.next()`.
 #[cfg(feature = "uploads")]

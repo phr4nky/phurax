@@ -1309,6 +1309,49 @@ trailers are forwarded.
 - **Deployment:** open the UDP port in the Service and the load balancer. Many L7 ingresses only
   speak HTTP/3 to clients themselves; in that case leave this off and let them do it.
 
+#### WebTransport
+
+`cargo phurax add webtransport` (includes `http3`). Browsers open a session with
+`new WebTransport("https://app.example.com/live")`:
+
+```toml
+[server.http3.webtransport]
+enabled = true
+allowed_origins = ["https://app.example.com"]   # besides the server's own origin
+```
+
+```rust
+use phurax::webtransport::WebTransport;
+
+#[get("/live")]
+#[authenticated]
+async fn live(&self, wt: WebTransport, principal: Principal) -> Result<axum::response::Response> {
+    Ok(wt.on_session(move |session| async move {
+        loop {
+            tokio::select! {
+                Some(stream) = session.accept_bi() => { /* AsyncRead + AsyncWrite */ }
+                Some(datagram) = session.read_datagram() => { let _ = session.send_datagram(datagram); }
+                else => break,
+            }
+        }
+    }))
+}
+```
+
+`Session` has `accept_bi`, `accept_uni`, `open_bi`, `open_uni`, `read_datagram` and
+`send_datagram`, all on `&self`. The session ends when the closure returns.
+
+- **Access rules:** the session request reaches the router as a `GET` of its path, so the
+  endpoint's access rule, middleware and rate limits decide before a session exists.
+  `WebTransport` is only available on HTTP/3 session requests. Anything else, over TCP
+  included, gets `400`, and a plain endpoint cannot be turned into a session.
+- **Origins:** a request with an `Origin` from another site gets `403`, unless the origin is in
+  `allowed_origins`.
+- **Limits:**
+  - One session per connection; other HTTP/3 requests on the connection are served as usual.
+  - At most `max_pending_streams` (32) streams wait for the endpoint; further ones are reset.
+  - Stream counts, the idle timeout and connection limits come from `[server.http3]`.
+
 ### gRPC services
 
 Feature `grpc` (`cargo phurax add grpc`). A gRPC method is a method of a service, with the same
@@ -2493,8 +2536,6 @@ cargo phurax kube --image ghcr.io/acme/orders:1.4.0 --namespace shop \
 
 Next:
 
-- **Protocols**
-  - WebTransport over HTTP/3 for low-latency streams and datagrams
 - **Security**
   - Post-quantum signatures (ML-DSA) for access tokens, once JOSE standardises them
 

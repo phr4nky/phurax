@@ -71,6 +71,8 @@ websockets = ["phurax-web/ws", "dep:sha2"]
 uploads = ["phurax-web/uploads"]
 ## HTTP/3 (QUIC) next to HTTP/1.1 and HTTP/2 (`[server.http3]`), announced with Alt-Svc.
 http3 = ["phurax-web/http3"]
+## WebTransport over HTTP/3: streams and datagrams with browsers (`WebTransport` extractor).
+webtransport = ["http3", "phurax-web/webtransport"]
 ## Webhooks (Standard Webhooks): signed deliveries through the outbox, verified incoming ones.
 webhooks = ["dep:uuid", "dep:reqwest", "phurax-core/http-client", "dep:aws-lc-rs", "dep:base64"]
 
@@ -259,6 +261,10 @@ required-features = ["oidc", "testing"]
 [[test]]
 name = "http3"
 required-features = ["http3", "testing"]
+
+[[test]]
+name = "webtransport"
+required-features = ["webtransport", "testing"]
 
 [[test]]
 name = "passkeys"

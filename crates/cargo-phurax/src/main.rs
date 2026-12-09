@@ -265,6 +265,12 @@ const EXTENSIONS: &[Extension] = &[
         about: "HTTP/3 (QUIC) next to HTTP/1.1 and HTTP/2 with TLS 1.3 and post-quantum key exchange, announced with Alt-Svc, under [server.http3]",
     },
     Extension {
+        name: "webtransport",
+        features: &["webtransport"],
+        deps: &[],
+        about: "WebTransport over HTTP/3: streams and datagrams with browsers (WebTransport extractor), access rules and origin checks under [server.http3.webtransport]",
+    },
+    Extension {
         name: "webhooks",
         features: &["webhooks"],
         deps: &[],

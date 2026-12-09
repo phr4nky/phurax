@@ -6,6 +6,9 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- WebTransport over HTTP/3 (feature `webtransport`, `[server.http3.webtransport]`): a
+  `WebTransport` extractor whose sessions carry streams and datagrams; endpoint access rules and
+  an origin check decide before a session exists.
 - HTTP/3 (QUIC), feature `http3`, `[server.http3]`: the same router over QUIC with TLS 1.3 and
   post-quantum key exchange, announced with `Alt-Svc`; bounded connections, streams and headers;
   address validation under load; no 0-RTT.
