@@ -2057,7 +2057,8 @@ tx.commit().await?; // the order and its message, or neither
 - Topic and size are checked when the message is recorded. The trace context of the
   transaction is continued when the message is sent.
 - `[outbox]` settings: `poll_interval_ms` (500), `batch_size` (100), `max_backoff_secs`,
-  `max_attempts`.
+  `max_attempts`, `relay` (`true`; `false` on instances that only record rows and leave sending
+  them to the others).
 - **Backlog gauges:** every 10 s the relay records `outbox_pending_messages`,
   `outbox_failed_messages` and `outbox_oldest_pending_age_seconds`. `Outbox::backlog()` returns the
   same figures.
