@@ -676,6 +676,15 @@ rules (declared use, callers, budgets, personal data replaced, kill switches, au
 `llm.embed`) and never fall back: vectors of different models cannot be compared.
 `[llm.models.<name>] dimensions` asks for a vector size where the model offers a choice.
 
+#### Images
+
+`Chat::new().user_image("What does the chart show?", Image::new(bytes)?)` sends an image to a model
+that sees (Claude, GPT-4o-class and other vision models; OpenAI-compatible providers get a data
+URL). `Image::new` accepts PNG, JPEG, GIF and WebP up to 5 MiB, recognised by their bytes (an SVG
+or HTML file is refused whatever its name). Text in the message still has its personal data
+replaced; the image itself cannot be checked, so a use with `personal_data = "block"` refuses
+images.
+
 #### Reranking
 
 `self.llm.rerank(Rerank::new(question, passages).top_k(5))` orders texts by how well they answer
@@ -724,6 +733,9 @@ self.knowledge.add(
         .source("https://intranet/refunds"),
 ).await?;                                // adding the same id again replaces it
 
+self.knowledge.add(Document::pdf("travel", "Travel policy", pdf_bytes).public()).await?;
+self.knowledge.add(Document::image("board", "Q3 planning", Image::new(png_bytes)?).roles(["staff"])).await?;
+
 let answer = self.knowledge.answer(&principal, "How fast are refunds paid?").await?;
 // answer.text cites [1], [2]; answer.sources: number, doc_id, title, source, cited
 let hits = self.knowledge.search(Some(&principal), "refunds", 10).await?;   // passages only
@@ -752,6 +764,15 @@ let hits = self.knowledge.search(Some(&principal), "refunds", 10).await?;   // p
 - **Reranking.** With `[llm] rerank` set, the fused candidates are ordered by the rerank model
   before the best `top_k` are taken, and `hit.score` is its score. Reranking is a gateway call
   under the knowledge `purpose`, billed to the caller's tenant.
+- **PDFs and images.** `Document::pdf` extracts the text when it is added (at most
+  `max_pdf_bytes`, default 20 MiB; parsed on a blocking thread, two at a time, within 30 s, so a
+  hostile file cannot crash or stall the application). A PDF without text (a scan) is refused:
+  add its pages as images. `Document::image` (PNG, JPEG, GIF, WebP up to 5 MiB, recognised by
+  their bytes) is read by a model that sees (`[knowledge] vision_model`, default `model`): it
+  writes out the image's text and describes charts, tables and diagrams, and that text is found
+  and cited. Both are checked for prompt injections like any document, so instructions written
+  into an image are refused too. Images cannot be checked for personal data: a use with
+  `personal_data = "block"` refuses them.
 - **Stores.** `postgres` keeps passages in the table `phurax_knowledge` (created at startup with
   the `vector` extension: use a PostgreSQL with pgvector 0.8 or later, in dev
   `devservices.postgres.image = "pgvector/pgvector:pg17"`). `memory` compares every passage and
@@ -2177,8 +2198,6 @@ cargo phurax kube --image ghcr.io/acme/orders:1.4.0 --namespace shop \
 
 Next:
 
-- **AI**
-  - Multimodal documents for knowledge (images, PDFs)
 - **Protocols**
   - HTTP/3 (QUIC) next to HTTP/2, and WebTransport for low-latency streams
   - gRPC: `oneof` in messages, gzip compression, and gRPC-Web for browsers

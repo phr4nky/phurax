@@ -848,6 +848,70 @@ async fn embedding_configuration_and_block() {
     assert!(fake.seen().is_empty());
 }
 
+// ---- Images -------------------------------------------------------------
+
+const PNG: &[u8] = b"\x89PNG\r\n\x1a\n-pixels-";
+
+#[tokio::test]
+async fn images_go_to_models_that_see() {
+    let (fake, base) = fake().await;
+    let llm = Llm::from_config(&config(&base, "")).unwrap();
+    fake.queue(200, anthropic_text("A cat.", 1600, 3));
+    let reply = llm
+        .chat(Chat::new().user_image(
+            "What is in it? Mail ada@example.com.",
+            Image::new(PNG).unwrap(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(reply.text, "A cat.");
+    let body = &fake.seen()[0].2;
+    let content = &body["messages"][0]["content"];
+    assert_eq!(content[0]["type"], "image");
+    assert_eq!(content[0]["source"]["media_type"], "image/png");
+    assert_eq!(content[0]["source"]["data"], "iVBORw0KGgotcGl4ZWxzLQ==");
+    // The text still has its personal data replaced.
+    assert_eq!(content[1]["text"], "What is in it? Mail [EMAIL_1].");
+
+    // OpenAI-compatible: content parts with a data URL (after a fallback).
+    fake.queue(503, json!({}));
+    fake.queue(200, openai_text("A cat."));
+    llm.chat(Chat::new().user_image("", Image::new(PNG).unwrap()))
+        .await
+        .unwrap();
+    let seen = fake.seen();
+    let content = &seen[1].2["messages"][0]["content"];
+    assert_eq!(content.as_array().unwrap().len(), 1);
+    assert_eq!(
+        content[0]["image_url"]["url"],
+        "data:image/png;base64,iVBORw0KGgotcGl4ZWxzLQ=="
+    );
+}
+
+#[tokio::test]
+async fn uses_that_block_personal_data_refuse_images() {
+    let (fake, base) = fake().await;
+    let llm = Llm::from_config(&config(
+        &base,
+        "[llm.purposes.triage]\ndescription = \"Sorts tickets\"\npersonal_data = \"block\"",
+    ))
+    .unwrap();
+    let err = llm
+        .chat(
+            Chat::new()
+                .user_image("What is in it?", Image::new(PNG).unwrap())
+                .purpose("triage"),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.status(), 400);
+    assert!(
+        err.to_string().contains("images cannot be checked"),
+        "{err}"
+    );
+    assert!(fake.seen().is_empty());
+}
+
 // ---- Reranking ----------------------------------------------------------
 
 /// A gateway with a Voyage, a self-hosted (`POST /rerank`) and a mock

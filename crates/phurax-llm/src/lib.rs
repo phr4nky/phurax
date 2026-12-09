@@ -76,6 +76,7 @@ mod batch;
 mod budget;
 pub mod eval;
 pub mod governance;
+mod image;
 pub mod leak;
 pub mod mcp_client;
 pub mod pii;
@@ -104,6 +105,7 @@ pub use ag_ui::AgUiExtension;
 pub use agent::{Agent, AgentEvent, AgentReply, AgentSpec, AgentStep};
 pub use budget::{BudgetStore, MemoryBudgetStore};
 pub use governance::{PersonalData, Purpose, PurposeConfig, Register};
+pub use image::Image;
 pub use leak::AnswerGuard;
 pub use mcp_client::{McpClient, McpClientConfig, McpClients};
 use provider::{Key, Provider, ProviderRequest};
@@ -146,10 +148,12 @@ impl Message {
     }
 }
 
-/// Part of a turn: text, a tool call of the model, or a tool's result.
+/// Part of a turn: text, an image, a tool call of the model, or a tool's
+/// result.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Part {
     Text(String),
+    Image(Image),
     ToolUse {
         id: String,
         name: String,
@@ -229,6 +233,23 @@ impl Chat {
     /// Adds a user message.
     pub fn user(mut self, text: impl Into<String>) -> Self {
         self.messages.push(Turn::text(Role::User, text));
+        self
+    }
+
+    /// Adds a user message with an image (for models that see: Claude, GPT
+    /// and other vision models). The image is sent as it is: personal data
+    /// in it cannot be replaced, so a use with `personal_data = "block"`
+    /// refuses it.
+    pub fn user_image(mut self, text: impl Into<String>, image: Image) -> Self {
+        let text = text.into();
+        let mut parts = vec![Part::Image(image)];
+        if !text.is_empty() {
+            parts.push(Part::Text(text));
+        }
+        self.messages.push(Turn {
+            role: Role::User,
+            parts,
+        });
         self
     }
 
@@ -1291,6 +1312,7 @@ impl Llm {
                     .iter()
                     .map(|p| match p {
                         Part::Text(text) => Part::Text(clean(text, &mut redaction)),
+                        Part::Image(image) => Part::Image(image.clone()),
                         Part::ToolUse { id, name, input } => {
                             let mut input = input.clone();
                             clean_json(&mut input, &mut |s| clean(s, &mut redaction));
@@ -1317,6 +1339,20 @@ impl Llm {
             return Err(admitted.refusal.refuse(
                 Error::bad_request(
                     "the text contains personal data, which this use may not send to a language model",
+                ),
+                "personal_data",
+            ));
+        }
+        let images = messages
+            .iter()
+            .flat_map(|t| &t.parts)
+            .any(|p| matches!(p, Part::Image(_)));
+        if personal_data == PersonalData::Block && images {
+            // Nothing can look for personal data in an image.
+            return Err(admitted.refusal.refuse(
+                Error::bad_request(
+                    "this use may not send personal data to a language model, and images cannot \
+                     be checked for it: declare another use for images",
                 ),
                 "personal_data",
             ));

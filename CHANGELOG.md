@@ -6,6 +6,13 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- Images in chats: `Chat::user_image(text, Image::new(bytes)?)` for models that see (PNG, JPEG,
+  GIF, WebP recognised by their bytes, at most 5 MiB). Uses with `personal_data = "block"`
+  refuse images, which cannot be checked for personal data.
+- PDF and image documents for knowledge: `Document::pdf` extracts the text (`[knowledge]
+  max_pdf_bytes`, parsed apart so a hostile file cannot crash or stall the application);
+  `Document::image` is read by a model that sees (`[knowledge] vision_model`), and its text and
+  description are indexed, checked for prompt injections like any document.
 - Hybrid search for knowledge (`[knowledge] search = "hybrid"`, the default): passages are found
   by meaning and by their words (PostgreSQL full text with a GIN index, `text_search` for
   stemming; BM25 in the memory store), merged by reciprocal rank fusion, under the same tenant

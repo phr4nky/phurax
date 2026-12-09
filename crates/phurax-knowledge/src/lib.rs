@@ -44,6 +44,7 @@
 //!   switches, audit.
 
 mod chunk;
+mod media;
 #[cfg(feature = "postgres")]
 mod postgres;
 mod store;
@@ -52,7 +53,9 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use phurax_core::{BoxFuture, Component, Container, Error, Extension, Principal, Result, Tenant};
-use phurax_llm::{Chat, Embed, Llm, Rerank, Usage};
+use phurax_llm::{Chat, Embed, Image, Llm, Rerank, Usage};
+
+use media::Content;
 use serde::Deserialize;
 
 pub use chunk::chunks;
@@ -105,6 +108,11 @@ pub struct KnowledgeConfig {
     /// words and stems them (default `"simple"`: no stemming, any
     /// language; e.g. `"english"`, `"german"`). One value for all instances.
     pub text_search: String,
+    /// The most bytes of a PDF document (default 20 MiB).
+    pub max_pdf_bytes: usize,
+    /// The model that reads image documents (default `model`, else the
+    /// gateway's); it must see images.
+    pub vision_model: Option<String>,
 }
 
 impl Default for KnowledgeConfig {
@@ -126,6 +134,8 @@ impl Default for KnowledgeConfig {
             rerank: None,
             candidates: 30,
             text_search: "simple".into(),
+            max_pdf_bytes: 20 * 1024 * 1024,
+            vision_model: None,
         }
     }
 }
@@ -135,7 +145,7 @@ impl Default for KnowledgeConfig {
 pub struct Document {
     id: String,
     title: String,
-    text: String,
+    content: Content,
     source: Option<String>,
     readers: Readers,
 }
@@ -144,10 +154,29 @@ impl Document {
     /// A document: its id (unique per tenant; adding it again replaces it),
     /// title and text. Say who may read it before adding it.
     pub fn new(id: impl Into<String>, title: impl Into<String>, text: impl Into<String>) -> Self {
+        Self::of(id, title, Content::Text(text.into()))
+    }
+
+    /// A PDF: its text is extracted when it is added (at most
+    /// `[knowledge] max_pdf_bytes`). A PDF without text (a scan) is
+    /// refused: add its pages as images.
+    pub fn pdf(id: impl Into<String>, title: impl Into<String>, bytes: impl Into<Vec<u8>>) -> Self {
+        Self::of(id, title, Content::Pdf(bytes.into().into()))
+    }
+
+    /// An image (a photo of a whiteboard, a chart, a scanned page): when it
+    /// is added, a model that sees (`[knowledge] vision_model`) writes out
+    /// its text and describes it, and that is what is found and cited. The
+    /// description is checked for prompt injections like any text.
+    pub fn image(id: impl Into<String>, title: impl Into<String>, image: Image) -> Self {
+        Self::of(id, title, Content::Image(image))
+    }
+
+    fn of(id: impl Into<String>, title: impl Into<String>, content: Content) -> Self {
         Self {
             id: id.into(),
             title: title.into(),
-            text: text.into(),
+            content,
             source: None,
             readers: Readers::default(),
         }
@@ -296,8 +325,9 @@ impl Knowledge {
     /// Adds (or replaces) a document; returns the number of passages.
     pub async fn add(&self, doc: Document) -> Result<usize> {
         check_document(&doc)?;
-        let texts = self.passage_texts(&doc)?;
         let tenant = doc.readers.tenant.clone();
+        let text = self.text_of(&doc, tenant.as_deref()).await?;
+        let texts = self.passage_texts(&doc.id, &text)?;
         if texts.is_empty() {
             self.inner.store.remove(tenant.as_deref(), &doc.id).await?;
             return Ok(0);
@@ -326,15 +356,49 @@ impl Knowledge {
             .await?;
         metrics::counter!("knowledge_passages_added_total").increment(n as u64);
         tracing::info!(target: "phurax::audit", action = "knowledge.add", doc = %doc.id,
-            tenant = tenant.as_deref().unwrap_or(""), passages = n, "audit");
+            kind = doc.content.kind(), tenant = tenant.as_deref().unwrap_or(""), passages = n,
+            "audit");
         Ok(n)
+    }
+
+    /// The text of a document: as given, extracted from a PDF, or written
+    /// by a model that sees.
+    async fn text_of(&self, doc: &Document, tenant: Option<&str>) -> Result<String> {
+        let cfg = &self.inner.config;
+        match &doc.content {
+            Content::Text(text) => Ok(text.clone()),
+            Content::Pdf(bytes) => media::pdf_text(&doc.id, bytes.clone(), cfg.max_pdf_bytes).await,
+            Content::Image(image) => {
+                let mut chat = Chat::new()
+                    .system(media::DESCRIBE)
+                    .user_image(format!("Its title: {}", doc.title), image.clone())
+                    .max_tokens(2048);
+                if let Some(t) = tenant {
+                    chat = chat.tenant(&Tenant::new_unchecked(t.to_string()));
+                }
+                if let Some(p) = cfg.ingest_purpose.as_ref().or(cfg.purpose.as_ref()) {
+                    chat = chat.purpose(p.clone());
+                }
+                if let Some(m) = cfg.vision_model.as_ref().or(cfg.model.as_ref()) {
+                    chat = chat.model(m.clone());
+                }
+                let reply = self.inner.llm.chat(chat).await?;
+                if reply.text.trim().is_empty() {
+                    return Err(Error::unavailable(format!(
+                        "document `{}`: the model wrote nothing about the image",
+                        doc.id
+                    )));
+                }
+                Ok(reply.text)
+            }
+        }
     }
 
     /// The document's passages, checked for prompt injections and without
     /// invisible characters.
-    fn passage_texts(&self, doc: &Document) -> Result<Vec<String>> {
+    fn passage_texts(&self, id: &str, text: &str) -> Result<Vec<String>> {
         let cfg = &self.inner.config;
-        let mut texts = chunks(&doc.text, cfg.chunk_chars, cfg.overlap_chars);
+        let mut texts = chunks(text, cfg.chunk_chars, cfg.overlap_chars);
         for (i, text) in texts.iter_mut().enumerate() {
             let scan = phurax_ai::guard::scan(text);
             // Invisible characters alone are removed below.
@@ -343,13 +407,13 @@ impl Knowledge {
                 .iter()
                 .any(|f| !matches!(f, phurax_ai::guard::Finding::InvisibleCharacters { .. }));
             if suspicious {
-                tracing::warn!(doc = %doc.id, passage = i, findings = ?scan.findings,
+                tracing::warn!(doc = %id, passage = i, findings = ?scan.findings,
                     "possible prompt injection in a document");
                 if cfg.injection == "reject" {
                     return Err(Error::bad_request(format!(
                         "document `{}` contains text that looks like a prompt injection \
                          (passage {}); it was not added",
-                        doc.id,
+                        id,
                         i + 1
                     )));
                 }
@@ -645,6 +709,9 @@ fn check(config: &KnowledgeConfig) -> Result<()> {
             "knowledge.search: `{}` is unknown (use \"hybrid\" or \"vector\")",
             config.search
         )));
+    }
+    if config.max_pdf_bytes == 0 {
+        return Err(Error::config("knowledge.max_pdf_bytes must be at least 1"));
     }
     if !(1..=200).contains(&config.candidates) {
         return Err(Error::config(format!(

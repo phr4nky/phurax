@@ -394,6 +394,10 @@ fn anthropic_content(turn: &Turn) -> Value {
         .filter_map(|p| match p {
             Part::Text(t) if t.is_empty() => None,
             Part::Text(t) => Some(json!({"type": "text", "text": t})),
+            Part::Image(image) => Some(json!({
+                "type": "image",
+                "source": {"type": "base64", "media_type": image.media_type(), "data": image.base64()},
+            })),
             Part::ToolUse { id, name, input } => {
                 Some(json!({"type": "tool_use", "id": id, "name": name, "input": input}))
             }
@@ -950,6 +954,25 @@ impl OpenAi {
                 };
                 messages
                     .push(json!({"role": "assistant", "content": content, "tool_calls": calls}));
+            } else if turn.parts.iter().any(|p| matches!(p, Part::Image(_))) {
+                // Content parts: images first, then the text.
+                let mut content: Vec<Value> = turn
+                    .parts
+                    .iter()
+                    .filter_map(|p| match p {
+                        Part::Image(image) => Some(json!({
+                            "type": "image_url",
+                            "image_url": {
+                                "url": format!("data:{};base64,{}", image.media_type(), image.base64()),
+                            },
+                        })),
+                        _ => None,
+                    })
+                    .collect();
+                if !text.is_empty() {
+                    content.push(json!({"type": "text", "text": text}));
+                }
+                messages.push(json!({"role": role(turn.role), "content": content}));
             } else if !text.is_empty() || turn.parts.is_empty() {
                 messages.push(json!({"role": role(turn.role), "content": text}));
             }
@@ -1280,6 +1303,7 @@ fn texts(turn: &Turn) -> String {
         .iter()
         .map(|p| match p {
             Part::Text(t) => t.clone(),
+            Part::Image(image) => format!("[{image:?}]"),
             Part::ToolUse { input, .. } => input.to_string(),
             Part::ToolResult { content, .. } => content.clone(),
         })
