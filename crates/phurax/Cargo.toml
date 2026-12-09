@@ -77,6 +77,8 @@ webtransport = ["http3", "phurax-web/webtransport"]
 webhooks = ["dep:uuid", "dep:reqwest", "phurax-core/http-client", "dep:aws-lc-rs", "dep:base64"]
 ## Mailer (`Mailer`): mails over SMTP with TLS, sent after the commit through the outbox; kept in memory in dev and test.
 mailer = ["dep:lettre", "dep:uuid", "dep:base64"]
+## Field encryption (`Encryption`): AES-256-GCM or hybrid ML-KEM-768 + X25519, context-bound, key rotation, blind indexes.
+encryption = ["dep:aws-lc-rs", "dep:base64"]
 ## Durable background tasks (`#[tasks]`, `#[task]`, `Tasks`): recorded in a transaction, run after the commit, retried.
 tasks = ["dep:uuid"]
 ## GraphQL (`#[graphql]`, `#[query]`, `#[mutation]`): a schema from the Rust types, access rules per field.
@@ -170,6 +172,10 @@ required-features = ["sqlite", "tasks", "testing"]
 [[test]]
 name = "graphql"
 required-features = ["graphql", "security", "testing"]
+
+[[test]]
+name = "encryption"
+required-features = ["encryption", "testing"]
 
 [[test]]
 name = "mailer"

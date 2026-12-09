@@ -167,6 +167,11 @@ pub mod webhooks;
 #[cfg(feature = "mailer")]
 pub mod mail;
 
+/// Field encryption: values sealed before they reach the database, with
+/// AES-256 or hybrid post-quantum keys (ML-KEM-768 + X25519).
+#[cfg(feature = "encryption")]
+pub mod encryption;
+
 /// GraphQL: queries and mutations from `#[graphql]` impl blocks, with
 /// access rules on every root field.
 #[cfg(feature = "graphql")]
@@ -260,6 +265,8 @@ pub mod sse {
 pub mod prelude {
     pub use crate::Validate;
     pub use crate::cached;
+    #[cfg(feature = "encryption")]
+    pub use crate::encryption::Encryption;
     pub use crate::graphql;
     #[cfg(feature = "mailer")]
     pub use crate::mail::{Mail, Mailer};

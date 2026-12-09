@@ -129,6 +129,8 @@ pub fn inventory(config: Option<&Config>) -> Vec<CryptoAsset> {
     let mut out = tls(network.post_quantum);
     out.extend(tokens_and_sessions(configured("auth.session")));
     out.extend(hashes(configured("auth.api_keys")));
+    #[cfg(feature = "encryption")]
+    out.extend(field_encryption(config));
     out.push(CryptoAsset::new(
         "OS random generator",
         "drbg",
@@ -269,6 +271,52 @@ fn hashes(api_keys: bool) -> Vec<CryptoAsset> {
         out.push(sha256(
             "pseudonymous keys for rate limits, caches and token budgets in Redis",
             "redis",
+        ));
+    }
+    out
+}
+
+/// Field encryption (`[encryption]`): the kinds of keys configured.
+#[cfg(feature = "encryption")]
+fn field_encryption(config: Option<&Config>) -> Vec<CryptoAsset> {
+    let (symmetric, hybrid, index) = config
+        .map(crate::encryption::Encryption::kinds)
+        .unwrap_or((true, false, false));
+    let mut out = vec![CryptoAsset::new(
+        "AES-256-GCM",
+        "ae",
+        "field encryption: values sealed before they are stored, one key per value",
+        "encryption",
+        5,
+    )];
+    if symmetric {
+        out.push(CryptoAsset::new(
+            "HKDF-SHA256",
+            "kdf",
+            "field encryption: a key per value from the AES-256 key",
+            "encryption.keys",
+            5,
+        ));
+    }
+    if hybrid {
+        out.push(
+            CryptoAsset::new(
+                "ML-KEM-768 + X25519",
+                "kem",
+                "field encryption: hybrid key pairs; instances with only the public key seal",
+                "encryption.keys",
+                3,
+            )
+            .detail("ML-KEM-768 (FIPS 203) and X25519 combined with HKDF-SHA256"),
+        );
+    }
+    if index {
+        out.push(CryptoAsset::new(
+            "HMAC-SHA256",
+            "mac",
+            "blind indexes for equality lookups on sealed columns",
+            "encryption.index_key",
+            5,
         ));
     }
     out

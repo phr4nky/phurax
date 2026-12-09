@@ -163,7 +163,17 @@ mod tests {
     fn the_guide_names_real_commands() {
         let skill = file("SKILL.md");
         for command in [
-            "new", "add", "list", "dev", "verify", "routes", "kube", "sbom", "audit", "proto",
+            "new",
+            "add",
+            "list",
+            "dev",
+            "verify",
+            "routes",
+            "kube",
+            "sbom",
+            "audit",
+            "proto",
+            "encryption-key",
         ] {
             assert!(
                 skill.contains(&format!("cargo phurax {command}")),

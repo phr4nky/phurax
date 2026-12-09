@@ -82,6 +82,9 @@ memory; do not read it top to bottom.
   `PHURAX_SECTION__KEY` environment variables or `[secrets]`.
 - Calls to other systems get `#[timeout("2s")]`, and `#[retry]` / `#[circuit_breaker]` where a
   failure should not spread.
+- Personal or sensitive data that must not be readable in the database or its backups: `cargo phurax
+  add encryption`, keys from `cargo phurax encryption-key k1` into the environment, and
+  `encryption.seal(context, &value)` / `open` with a context naming table, column and row.
 - Publish events in the same transaction as the data change (the outbox, see the reference),
   not after it.
 - `cargo phurax routes --json` is the ground truth of what the service exposes: every endpoint,
