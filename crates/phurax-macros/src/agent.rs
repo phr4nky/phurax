@@ -147,16 +147,10 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
             ));
         }
     }
-    if !approve.is_empty() && approvers.is_empty() {
-        return Err(syn::Error::new_spanned(
-            &attr,
-            "approve needs approvers: the roles of the people who decide, e.g. approvers = [\"support-lead\"]",
-        ));
-    }
     if approve.is_empty() && !approvers.is_empty() {
         return Err(syn::Error::new_spanned(
             &attr,
-            "approvers without approve: list the tools whose calls wait for a decision, e.g. approve = [\"cancel_order\"]",
+            "approvers without approve: list the tools whose calls are reviewed, e.g. approve = [\"cancel_order\"]",
         ));
     }
 
