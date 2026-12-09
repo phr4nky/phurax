@@ -1,7 +1,10 @@
 //! The AI bill of materials: the [`Register`] as CycloneDX 1.6 (models as
 //! `machine-learning-model` components, declared uses and agents as
-//! applications that depend on them), and the findings an EU AI Act review
-//! asks about first (`cargo phurax aibom --check`).
+//! applications that depend on them), and the findings an AI governance
+//! review asks about first (`cargo phurax aibom --check`). The findings are
+//! practices common to AI rules and standards (risk classes, tamper-evident
+//! records, access, oversight, transparency); which rules apply depends on
+//! where the system is used.
 
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -37,6 +40,9 @@ impl Finding {
     }
 }
 
+/// Regulations `[llm] regulations` can opt into.
+pub const REGULATIONS: &[&str] = &["eu-ai-act"];
+
 /// What the application has besides the gateway.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Controls {
@@ -53,7 +59,17 @@ fn list(values: &[String]) -> String {
 }
 
 impl Register {
-    /// The findings for this register.
+    /// `reference` when `[llm] regulations` opts into the EU AI Act.
+    fn eu(&self, reference: &'static str) -> &'static str {
+        if self.regulations.iter().any(|r| r == "eu-ai-act") {
+            reference
+        } else {
+            ""
+        }
+    }
+
+    /// The findings for this register. They name practices; with
+    /// `[llm] regulations = ["eu-ai-act"]` also the EU AI Act's articles.
     pub fn findings(&self, controls: Controls) -> Vec<Finding> {
         let mut out = Vec::new();
         if self.models.is_empty() {
@@ -73,17 +89,22 @@ impl Register {
                     &subject,
                     format!(
                         "no risk class: set [llm.purposes.{}] risk = \"minimal\", \"limited\" or \
-                         \"high\" (EU AI Act Annex III lists the high-risk areas)",
-                        p.name
+                         \"high\" (high: decisions about people, such as credit, hiring, \
+                         education, essential services){}",
+                        p.name,
+                        self.eu(" (EU AI Act: the high-risk areas are listed in Annex III)")
                     ),
                 )),
                 Some("high") => {
                     if !controls.audit_trail {
                         out.push(Finding::error(
                             &subject,
-                            "a high-risk use needs records that cannot be altered unnoticed (Art. \
-                             12): `cargo phurax add audit-trail`, and keep the logs at least six \
-                             months (Art. 26)",
+                            format!(
+                                "a high-risk use needs records that cannot be altered unnoticed: \
+                                 `cargo phurax add audit-trail`, and keep them as long as the \
+                                 rules that apply to you require{}",
+                                self.eu(" (EU AI Act Art. 12; deployers keep logs at least six months, Art. 26)")
+                            ),
                         ));
                     }
                     if p.roles.is_empty() && p.permissions.is_empty() {
@@ -100,14 +121,17 @@ impl Register {
                         out.push(Finding::note(
                             &subject,
                             "personal data is sent unchanged: keep the processing agreement and \
-                             the data protection impact assessment with the record",
+                             the impact assessment with the record",
                         ));
                     }
                 }
                 Some("limited") => out.push(Finding::note(
                     &subject,
-                    "people must be told they deal with an AI and generated content marked as \
-                     such where it is published (Art. 50)",
+                    format!(
+                        "tell people they deal with an AI, and mark generated content as such \
+                         where it is published{}",
+                        self.eu(" (EU AI Act Art. 50)")
+                    ),
                 )),
                 Some(_) => {}
             }
@@ -128,9 +152,12 @@ impl Register {
             if high && !a.tools.is_empty() && a.approve.is_empty() {
                 out.push(Finding::note(
                     format!("agent:{}", a.name),
-                    "a high-risk use whose agent calls tools unreviewed: review consequential \
-                     calls (Art. 14), #[agent(approve = [\"…\"])], and name approvers for \
-                     the calls the reviewer leaves to a person",
+                    format!(
+                        "a high-risk use whose agent calls tools unreviewed: review consequential \
+                         calls (human oversight{}), #[agent(approve = [\"…\"])], and name \
+                         approvers for the calls the reviewer leaves to a person",
+                        self.eu(", EU AI Act Art. 14")
+                    ),
                 ));
             }
         }
@@ -290,10 +317,43 @@ mod tests {
         assert!(errors.iter().any(|f| f.message.contains("every caller")));
         assert!(
             f.iter()
-                .any(|f| f.level == "note" && f.message.contains("Art. 50"))
+                .any(|f| f.level == "note" && f.message.contains("deal with an AI"))
         );
         let with_trail = r.findings(Controls { audit_trail: true });
         assert!(!with_trail.iter().any(|f| f.message.contains("audit-trail")));
+    }
+
+    /// Regulation references only for those who opt in.
+    #[test]
+    fn eu_references_are_opt_in() {
+        let purposes = format!(
+            "{MODELS}[llm.purposes.chat]\ndescription = \"Answers\"\nrisk = \"limited\"\n\
+             [llm.purposes.credit]\ndescription = \"Scores\"\nrisk = \"high\"\nowner = \"r@x\"\nroles = [\"x\"]\n"
+        );
+        let text = |r: Register| {
+            r.findings(Controls::default())
+                .iter()
+                .map(|f| f.message.clone())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let plain = text(register(&format!(
+            "[llm]\ndefault = \"claude\"\n{purposes}"
+        )));
+        assert!(!plain.contains("EU") && !plain.contains("Art."), "{plain}");
+        let eu = text(register(&format!(
+            "[llm]\ndefault = \"claude\"\nregulations = [\"eu-ai-act\"]\n{purposes}"
+        )));
+        assert!(
+            eu.contains("EU AI Act Art. 50") && eu.contains("Art. 26"),
+            "{eu}"
+        );
+        let Err(err) = Llm::from_config(
+            &Config::from_toml_str("[llm]\nregulations = [\"gdpr\"]\n", Profile::Test).unwrap(),
+        ) else {
+            panic!("unknown regulation accepted")
+        };
+        assert!(err.to_string().contains("llm.regulations"), "{err}");
     }
 
     #[test]
@@ -318,7 +378,7 @@ mod tests {
         let alone = |r: &Register| {
             r.findings(Controls { audit_trail: true })
                 .iter()
-                .any(|f| f.subject == "agent:LoanAgent" && f.message.contains("Art. 14"))
+                .any(|f| f.subject == "agent:LoanAgent" && f.message.contains("oversight"))
         };
         assert!(alone(&r));
         r.agents = vec![crate::governance::AgentEntry {

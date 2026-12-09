@@ -7,7 +7,10 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
-- Reviewed agent tool calls (EU AI Act Art. 14): `#[agent(approve = ["cancel_order"],
+- `[llm] regulations = ["eu-ai-act"]`: opt-in references to the EU AI Act in `cargo phurax aibom`
+  findings. Without it, findings and docs name practices only, not one jurisdiction's articles.
+
+- Reviewed agent tool calls (human oversight): `#[agent(approve = ["cancel_order"],
   approvers = ["support-lead"])]`. In `[llm.approvals] mode = "auto"` (default) a reviewer model
   (`reviewer`, `policies.<Agent>`) allows or refuses each call at once, from the user's request and
   the call, never tool results; only when it is unsure, and approvers are named, does the run
@@ -18,14 +21,14 @@ All notable changes to this project are documented here. The format follows
   and an `aibom` note for high-risk agents that act without approval.
 - `cargo phurax aibom [--profile prod] [--check]`: the AI register as an AI bill of materials
   (CycloneDX 1.6: models as `machine-learning-model` components, declared uses with risk class and
-  owner, agents with their tools, dependencies) plus EU AI Act review findings; `--check` fails on
+  owner, agents with their tools, dependencies) plus AI governance review findings; `--check` fails on
   unclassified uses, undeclared calls, high-risk uses without the signed audit trail or caller
   rules, and agents with tools outside a declared use. `Register::to_cyclonedx` and
   `Register::findings` in `phurax_llm::aibom`.
 - `Erasure` (feature `encryption`): personal data sealed per data subject under its own key,
   wrapped by the `[encryption]` primary key and stored in `phurax_subject_keys`; `erase(subject)`
   deletes the key, so every copy (replicas, exports, backups) becomes unreadable (crypto-shredding,
-  GDPR Art. 17). Erasures are logged on `phurax::audit`. The database contract gains
+  right to erasure). Erasures are logged on `phurax::audit`. The database contract gains
   `SubjectKeyStore`, implemented on all seven backends.
 - `tls` feature: the application terminates TLS itself (`[server.tls]`, HTTP/1.1 and HTTP/2) with
   post-quantum key exchange, optional or required client certificates and certificate reload on

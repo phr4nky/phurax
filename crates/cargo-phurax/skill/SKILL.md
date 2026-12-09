@@ -95,7 +95,7 @@ memory; do not read it top to bottom.
   `encryption.seal(context, &value)` / `open` with a context naming table, column and row.
 - Every use of a language model is declared in `[llm.purposes]` with a risk class; run
   `cargo phurax aibom --check` before calling AI work done.
-- Personal data that must be deletable on request (GDPR): `Erasure::seal(&subject_id, context,
+- Personal data that must be deletable on request (privacy laws): `Erasure::seal(&subject_id, context,
   &value)` per customer, `erase(&subject_id)` deletes it everywhere, backups included.
 - Publish events in the same transaction as the data change (the outbox, see the reference),
   not after it.

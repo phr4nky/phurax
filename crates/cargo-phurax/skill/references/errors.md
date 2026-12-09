@@ -143,7 +143,7 @@ A start error is a `configuration error:` line that names the key or environment
 | `erasure: the [encryption] primary key cannot open values on this instance` | Give this instance the `private_key` (or use an AES `key`): subject keys are opened to seal. | — |
 | `erasure: the subject id has 1 to 200 bytes …` | Use an opaque id (customer number, UUID). | E-mail addresses as subject ids. |
 | `Erasure::open` returns `None` | The subject was erased; show the data as deleted. | Recreating the old data. |
-| `aibom`: `no risk class: set [llm.purposes.<name>] risk = …` | Classify the use: `minimal`, `limited` (people talk to it or see its output) or `high` (EU AI Act Annex III areas: credit, hiring, education, essential services …); ask the owner when unsure. | Setting `minimal` to pass the check. |
+| `aibom`: `no risk class: set [llm.purposes.<name>] risk = …` | Classify the use: `minimal`, `limited` (people talk to it or see its output) or `high` (decisions about people: credit, hiring, education, essential services …); ask the owner when unsure. | Setting `minimal` to pass the check. |
 | `aibom`: `a high-risk use needs records that cannot be altered unnoticed` | `cargo phurax add audit-trail` and keep the logs at least six months. | Lowering the risk class. |
 | `aibom`: `calls may name no declared use` | Declare every use in `[llm.purposes]` and pass `.purpose("…")` on each call. | `require_purpose = false`. |
 | `aibom`: `an agent with tools runs under no declared use` | `#[agent(purpose = "…", …)]`. | — |

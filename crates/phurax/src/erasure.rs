@@ -2,8 +2,8 @@
 //! key of its own per data subject (a customer, a patient). [`Erasure::erase`]
 //! deletes that key, and every value sealed for the subject becomes
 //! unreadable at once: in every table, in replicas, caches, exports and in
-//! backups taken before, without finding and rewriting each copy (GDPR
-//! Art. 17).
+//! backups taken before, without finding and rewriting each copy (the right
+//! to erasure or deletion of privacy laws).
 //!
 //! ```ignore
 //! #[inject] erasure: Erasure,
@@ -20,7 +20,7 @@
 //!   effect at once on the instance that runs it and within that time on the
 //!   others. Do not reuse the id of an erased subject.
 //! - Backups of `phurax_subject_keys` itself still hold erased keys: keep
-//!   them shorter than your erasure deadline (one month under the GDPR) or
+//!   them shorter than your erasure deadline or
 //!   exclude the table.
 
 use std::collections::HashMap;

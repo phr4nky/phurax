@@ -530,20 +530,24 @@ self.llm.chat(Chat::new().user(ticket).purpose("ticket-triage").on_behalf_of(&pr
 - `cargo phurax aibom` writes it as an AI bill of materials (`aibom.cdx.json`, CycloneDX 1.6):
   models as `machine-learning-model` components with provider and host, each declared use with
   risk class, owner, callers and data rules, agents with their tools, and which depends on what.
-  It lists what an EU AI Act review asks first; `--check` fails on the errors:
+  It lists what an AI governance review asks first; `--check` fails on the errors:
 
   ```text
     model    claude                   claude-opus-5-5 (anthropic)
     purpose  credit                   risk high
     ERROR    purpose:chat: no risk class: set [llm.purposes.chat] risk = "minimal", "limited" or "high" …
-    ERROR    purpose:credit: a high-risk use needs records that cannot be altered unnoticed (Art. 12): `cargo phurax add audit-trail` …
+    ERROR    purpose:credit: a high-risk use needs records that cannot be altered unnoticed: `cargo phurax add audit-trail` …
   ```
 
   Errors: calls that may name no declared use, a use without risk class, a high-risk use without
   the signed audit trail or open to every caller, an agent with tools outside a declared use.
-  Notes: `limited` uses must tell people they deal with an AI (Art. 50); `high` uses that send
-  personal data unchanged keep the processing agreement and impact assessment with the record.
-  The obligations stay with whoever runs the system; the BOM is the evidence.
+  Notes: `limited` uses tell people they deal with an AI; `high` uses that send personal data
+  unchanged keep the processing agreement and impact assessment with the record.
+  The checks are practices that AI rules and standards share (for example the EU AI Act,
+  ISO/IEC 42001, the NIST AI RMF, US state laws on high-risk AI); which apply depends on where
+  the system is used. The obligations stay with whoever runs it; the BOM is the evidence.
+  Findings name no regulation unless you opt in: `[llm] regulations = ["eu-ai-act"]` adds the
+  EU AI Act's articles and its log retention (at least six months).
 
 #### Agents: a model that calls your code
 
@@ -587,8 +591,8 @@ calls a tool when the question contains `call:<tool> {json}`.
 
 ##### Reviewed tool calls
 
-Consequential calls are reviewed before they run (human oversight, EU AI Act Art. 14), without
-making the agent wait for people all the time:
+Consequential calls are reviewed before they run (human oversight), without making the agent
+wait for people all the time:
 
 ```rust
 #[agent(purpose = "order-support", tools = ["order_status", "cancel_order"],
@@ -2377,7 +2381,7 @@ cargo phurax encryption-key --index          # key for blind indexes
 Deleting a customer's data means finding every copy: tables, replicas, search indexes, exports,
 and backups nobody may alter. `Erasure` seals personal data under a key of its own per data
 subject; erasing the subject deletes that key, and every copy becomes unreadable at once, backups
-included (GDPR Art. 17):
+included (the right to erasure or deletion under privacy laws such as the GDPR, CCPA or LGPD):
 
 ```rust
 #[inject]
@@ -2398,7 +2402,7 @@ self.erasure.erase(&customer.id).await?;   // `open` returns None from now on
 - Use an opaque subject id (a customer number, a UUID), not an e-mail address: the id is stored in
   clear.
 - Backups of `phurax_subject_keys` still hold erased keys: keep their retention below your erasure
-  deadline (one month under the GDPR), or back the table up separately.
+  deadline, or back the table up separately.
 - Dev and test without a database keep subject keys in memory; prod needs a database.
 
 ### Audit trail
@@ -2958,11 +2962,11 @@ Next:
 - **Security**
   - Post-quantum signatures (ML-DSA) for access tokens, once JOSE standardises them
 - **Compliance**
-  - DORA: register of ICT third-party providers (`cargo phurax third-parties`) from the REST
-    clients, LLM providers, brokers and databases an application uses
-  - NIS2: security events (failed logins, refused access, rate limits, approvals) as a stream for
-    SIEMs, in a standard format
-  - EU AI Act Art. 50: disclosure helper that marks AI-generated content in responses
+  - Register of third-party providers (`cargo phurax third-parties`) from the REST clients, LLM
+    providers, brokers and databases an application uses, for outsourcing and supply-chain reviews
+  - Security events (failed logins, refused access, rate limits, approvals) as a stream for
+    SIEMs, in a standard format, for incident detection and reporting
+  - Disclosure helper that marks AI-generated content in responses
 
 ## License
 
