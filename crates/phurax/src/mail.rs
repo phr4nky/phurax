@@ -391,7 +391,11 @@ struct Inner {
     max_bytes: usize,
     kept: Mutex<VecDeque<SentMail>>,
     #[cfg(phurax_db_tx)]
-    has_db: bool,
+    db: Option<Arc<crate::db::Db>>,
+    /// The outbox table, created with the first mail: an application that
+    /// never sends one needs no table (nor the right to create it).
+    #[cfg(phurax_db_tx)]
+    table: tokio::sync::OnceCell<()>,
 }
 
 enum Transport {
@@ -408,9 +412,8 @@ impl Component for Mailer {
             let mut mailer = Self::from_config(c.config())?;
             #[cfg(phurax_db_tx)]
             {
-                Arc::get_mut(&mut mailer.inner)
-                    .expect("not shared yet")
-                    .has_db = c.try_get::<crate::db::Db>().is_some();
+                Arc::get_mut(&mut mailer.inner).expect("not shared yet").db =
+                    c.try_get::<crate::db::Db>();
             }
             #[cfg(not(phurax_db_tx))]
             let _ = &mut mailer;
@@ -461,7 +464,9 @@ impl Mailer {
                 max_bytes: cfg.max_message_bytes,
                 kept: Mutex::new(VecDeque::new()),
                 #[cfg(phurax_db_tx)]
-                has_db: false,
+                db: None,
+                #[cfg(phurax_db_tx)]
+                table: tokio::sync::OnceCell::new(),
             }),
         })
     }
@@ -527,12 +532,21 @@ impl Mailer {
     /// retries); returns its `Message-ID`.
     #[cfg(phurax_db_tx)]
     pub async fn send(&self, tx: &mut crate::db::Connection, mail: Mail) -> Result<String> {
-        if !self.inner.has_db {
+        let Some(db) = &self.inner.db else {
             return Err(Error::config(
                 "Mailer::send records mails in the outbox and needs a database: configure \
                  [database], or use send_now",
             ));
-        }
+        };
+        // On its own connection: DDL would commit the caller's transaction
+        // in MySQL.
+        self.inner
+            .table
+            .get_or_try_init(|| async {
+                use phurax_core::db::OutboxStore;
+                db.create_outbox().await
+            })
+            .await?;
         let message_id = self.new_message_id();
         self.check(&mail, &message_id)?;
         let stored = Stored {
