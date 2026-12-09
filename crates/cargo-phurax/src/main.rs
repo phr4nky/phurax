@@ -271,6 +271,12 @@ const EXTENSIONS: &[Extension] = &[
         about: "WebTransport over HTTP/3: streams and datagrams with browsers (WebTransport extractor), access rules and origin checks under [server.http3.webtransport]",
     },
     Extension {
+        name: "graphql",
+        features: &["graphql"],
+        deps: &[("schemars", "1")],
+        about: "GraphQL: #[graphql] with #[query]/#[mutation], a schema from the Rust types, access rules per field, depth and complexity limits",
+    },
+    Extension {
         name: "mailer",
         features: &["mailer"],
         deps: &[],
@@ -1051,6 +1057,7 @@ fn public_entries(report: &serde_json::Value) -> Vec<String> {
         })
         .collect();
     for (key, label, name) in [
+        ("graphql", "GRAPHQL", "name"),
         ("tools", "TOOL", "name"),
         ("resources", "RESOURCE", "uri"),
         ("prompts", "PROMPT", "name"),
@@ -1215,6 +1222,19 @@ fn routes(json: bool) -> Result<()> {
             );
         }
         println!("\n{} tools, {public_tools} public", tools.len());
+    }
+    let graphql = list("graphql");
+    if !graphql.is_empty() {
+        println!("\nGraphQL fields");
+        for f in &graphql {
+            println!(
+                "{:<7} {:<40} {:<24} {}",
+                f["operation"].as_str().unwrap_or("").to_uppercase(),
+                f["name"].as_str().unwrap_or(""),
+                access_of(f),
+                f["handler"].as_str().unwrap_or("")
+            );
+        }
     }
     if !resources.is_empty() || !prompts.is_empty() {
         println!("\nMCP resources and prompts");

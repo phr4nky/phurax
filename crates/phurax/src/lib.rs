@@ -162,6 +162,12 @@ pub mod webhooks;
 #[cfg(feature = "mailer")]
 pub mod mail;
 
+/// GraphQL: queries and mutations from `#[graphql]` impl blocks, with
+/// access rules on every root field.
+#[cfg(feature = "graphql")]
+pub mod graphql;
+pub use phurax_macros::graphql;
+
 #[cfg(feature = "rest-client")]
 pub use phurax_client as rest;
 #[cfg(feature = "rest-client")]
@@ -243,6 +249,7 @@ pub mod sse {
 pub mod prelude {
     pub use crate::Validate;
     pub use crate::cached;
+    pub use crate::graphql;
     #[cfg(feature = "mailer")]
     pub use crate::mail::{Mail, Mailer};
     pub use crate::middleware::{Middleware, Next, Request, Response};
@@ -310,6 +317,24 @@ macro_rules! __ai_required {
 macro_rules! __ai_required {
     () => {
         ::core::compile_error!("#[tools] needs the `ai` feature of phurax (`cargo phurax add ai`)");
+    };
+}
+
+#[cfg(feature = "graphql")]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __graphql_required {
+    () => {};
+}
+
+#[cfg(not(feature = "graphql"))]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __graphql_required {
+    () => {
+        ::core::compile_error!(
+            "#[graphql] needs the `graphql` feature of phurax (`cargo phurax add graphql`)"
+        );
     };
 }
 

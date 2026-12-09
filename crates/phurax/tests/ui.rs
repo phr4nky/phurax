@@ -24,6 +24,8 @@ fn ui() {
     t.compile_fail("tests/ui/tool_without_access_rule.rs");
     t.compile_fail("tests/ui/resource_template_mismatch.rs");
     t.compile_fail("tests/ui/tools_without_ai.rs");
+    t.compile_fail("tests/ui/graphql_without_access_rule.rs");
+    t.compile_fail("tests/ui/graphql_without_feature.rs");
     t.compile_fail("tests/ui/agent_without_llm.rs");
     t.compile_fail("tests/ui/agent_without_doc.rs");
     t.compile_fail("tests/ui/agent_with_fields.rs");

@@ -77,6 +77,8 @@ webtransport = ["http3", "phurax-web/webtransport"]
 webhooks = ["dep:uuid", "dep:reqwest", "phurax-core/http-client", "dep:aws-lc-rs", "dep:base64"]
 ## Mailer (`Mailer`): mails over SMTP with TLS, sent after the commit through the outbox; kept in memory in dev and test.
 mailer = ["dep:lettre", "dep:uuid", "dep:base64"]
+## GraphQL (`#[graphql]`, `#[query]`, `#[mutation]`): a schema from the Rust types, access rules per field.
+graphql = ["dep:async-graphql", "dep:schemars"]
 
 [dependencies]
 phurax-scheduler.workspace = true
@@ -116,6 +118,8 @@ metrics.workspace = true
 toml.workspace = true
 aws-lc-rs = { version = "1", optional = true }
 base64 = { version = "0.23", optional = true }
+async-graphql = { version = "7.2", optional = true, default-features = false, features = ["dynamic-schema"] }
+schemars = { workspace = true, optional = true }
 lettre = { version = "0.11.25", optional = true, default-features = false, features = ["builder", "smtp-transport", "pool", "tokio1", "tokio1-rustls", "aws-lc-rs", "rustls-native-certs"] }
 
 [dev-dependencies]
@@ -156,6 +160,10 @@ required-features = ["oidc", "testing"]
 [[test]]
 name = "dpop"
 required-features = ["oidc", "testing"]
+
+[[test]]
+name = "graphql"
+required-features = ["graphql", "security", "testing"]
 
 [[test]]
 name = "mailer"

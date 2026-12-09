@@ -73,6 +73,8 @@ pub(crate) fn router(info: DevInfo) -> Router {
         .route("/q/dev/caches.json", get(json_of(caches)))
         .route("/q/dev/otel", get(page(otel, render_otel)))
         .route("/q/dev/otel.json", get(json_of(otel)))
+        .route("/q/dev/graphql", get(page(graphql, render_graphql)))
+        .route("/q/dev/graphql.json", get(json_of(graphql)))
         .route("/q/dev/mail", get(page(mail, render_mail)))
         .route("/q/dev/mail.json", get(json_of(mail)))
         .route(
@@ -145,6 +147,16 @@ async fn outbox(info: &DevInfo) -> Json {
     }
     #[cfg(not(all(phurax_db_tx, feature = "messaging")))]
     json!({ "available": false, "reason": "the outbox needs a database with transactions and a broker (`nats` or `kafka`)" })
+}
+
+/// GraphQL root fields with their access rules, and the schema.
+#[allow(unused_variables)]
+fn graphql(info: &DevInfo) -> Json {
+    #[cfg(feature = "graphql")]
+    let sdl = crate::graphql::sdl(&info.container);
+    #[cfg(not(feature = "graphql"))]
+    let sdl: Option<String> = None;
+    json!({ "fields": crate::introspect::graphql(), "sdl": sdl })
 }
 
 /// Mails kept in memory by the mailer (dev without `mailer.host`).
@@ -249,6 +261,7 @@ fn overview(info: &DevInfo) -> Json {
             "tools": "/q/dev/tools.json",
             "jobs": "/q/dev/jobs.json",
             "mail": "/q/dev/mail.json",
+            "graphql": "/q/dev/graphql.json",
             "security": "/q/dev/security.json",
         },
     })
@@ -420,7 +433,7 @@ fn text(v: &Json) -> String {
 }
 
 fn layout(title: &str, body: &str) -> String {
-    const NAV: [(&str, &str); 14] = [
+    const NAV: [(&str, &str); 15] = [
         ("/q/dev", "Overview"),
         ("/q/dev/config", "Config"),
         ("/q/dev/components", "Components"),
@@ -431,6 +444,7 @@ fn layout(title: &str, body: &str) -> String {
         ("/q/dev/caches", "Caches"),
         ("/q/dev/outbox", "Outbox"),
         ("/q/dev/mail", "Mail"),
+        ("/q/dev/graphql", "GraphQL"),
         ("/q/dev/otel", "OpenTelemetry"),
         ("/q/dev/tools", "MCP Tools"),
         ("/q/dev/ai", "AI Register"),
@@ -1036,6 +1050,34 @@ fn render_caches(d: &Json) -> (String, String) {
     }
     b.push_str(&json_link("/q/dev/caches.json"));
     ("Caches".into(), b)
+}
+
+fn render_graphql(d: &Json) -> (String, String) {
+    let mut b = String::new();
+    let fields = d["fields"].as_array().cloned().unwrap_or_default();
+    if fields.is_empty() {
+        b.push_str("<p>No GraphQL fields. Mark an impl block with <code>#[graphql]</code> and its methods with <code>#[query]</code> or <code>#[mutation]</code> (feature <code>graphql</code>).</p>");
+    } else {
+        b.push_str(
+            "<table><tr><th>Field</th><th>Operation</th><th>Access</th><th>Handler</th></tr>",
+        );
+        for f in &fields {
+            let _ = write!(
+                b,
+                "<tr><td><code>{}</code></td><td>{}</td><td>{}</td><td><code>{}</code></td></tr>",
+                text(&f["name"]),
+                text(&f["operation"]),
+                text(&f["access_text"]),
+                text(&f["handler"]),
+            );
+        }
+        b.push_str("</table>");
+    }
+    if !d["sdl"].is_null() {
+        let _ = write!(b, "<h2>Schema</h2><pre>{}</pre>", text(&d["sdl"]));
+    }
+    b.push_str(&json_link("/q/dev/graphql.json"));
+    ("GraphQL".into(), b)
 }
 
 fn render_mail(d: &Json) -> (String, String) {

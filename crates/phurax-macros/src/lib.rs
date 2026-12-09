@@ -12,6 +12,7 @@ mod cached;
 mod consumer;
 mod controller;
 mod entity;
+mod graphql;
 mod middleware;
 mod scheduled;
 mod service;
@@ -184,6 +185,17 @@ pub fn derive_entity(item: TokenStream) -> TokenStream {
 #[proc_macro_attribute]
 pub fn tools(attr: TokenStream, item: TokenStream) -> TokenStream {
     tools::expand(attr.into(), item.into())
+        .unwrap_or_else(|e| e.to_compile_error())
+        .into()
+}
+
+/// Marks an impl block whose `#[query]` and `#[mutation]` methods are
+/// GraphQL root fields (feature `graphql`). Each needs an access rule;
+/// parameters become arguments, `Result<T>` the field type
+/// (`T: Serialize + JsonSchema`).
+#[proc_macro_attribute]
+pub fn graphql(attr: TokenStream, item: TokenStream) -> TokenStream {
+    graphql::expand(attr.into(), item.into())
         .unwrap_or_else(|e| e.to_compile_error())
         .into()
 }

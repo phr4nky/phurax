@@ -107,6 +107,8 @@ impl PhuraxBuilder {
         extensions.push(Box::new(phurax_messaging::MessagingExtension::default()));
         #[cfg(feature = "mailer")]
         extensions.push(Box::new(crate::mail::MailerExtension));
+        #[cfg(feature = "graphql")]
+        extensions.push(Box::new(crate::graphql::GraphqlExtension::default()));
         #[cfg(all(
             phurax_db_tx,
             any(feature = "messaging", feature = "webhooks", feature = "mailer")
@@ -535,6 +537,7 @@ fn print_routes() {
             .map(|(name, _)| name)
             .collect::<Vec<_>>(),
         "tools": crate::introspect::tools(),
+        "graphql": crate::introspect::graphql(),
         "resources": crate::introspect::resources(),
         "prompts": crate::introspect::prompts(),
         "consumers": crate::introspect::consumers(None),

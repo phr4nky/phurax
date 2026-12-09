@@ -1,0 +1,951 @@
+//! GraphQL (feature `graphql`): queries and mutations from `#[graphql]`
+//! impl blocks, with the same deny-by-default access rules as endpoints.
+//!
+//! ```ignore
+//! #[derive(Serialize, Deserialize, JsonSchema)]
+//! struct Book { id: i64, title: String, author: Option<String> }
+//!
+//! #[graphql]
+//! impl Library {
+//!     /// All books.
+//!     #[query]
+//!     #[permit_all]
+//!     async fn books(&self, first: Option<i32>) -> Result<Vec<Book>> { … }
+//!
+//!     #[mutation]
+//!     #[roles_allowed("librarian")]
+//!     async fn add_book(&self, title: String, user: Principal) -> Result<Book> { … }
+//! }
+//! ```
+//!
+//! The schema follows the Rust types: objects and input objects from
+//! structs (`#[derive(JsonSchema)]`), enums from unit enums, `Int` for
+//! integers up to 32 bits, the scalar `Long` for wider ones, and the scalar
+//! `JSON` for what GraphQL cannot express (maps, data-carrying enums).
+//! Names are the JSON names (use `#[serde(rename_all = "camelCase")]` for the
+//! GraphQL convention). Each root field's access rule is checked on every
+//! call; a refused field is `null` with an `UNAUTHENTICATED` or `FORBIDDEN`
+//! error.
+//!
+//! ```toml
+//! [graphql]
+//! path = "/graphql"
+//! introspection = false   # default: on in dev/test, off in prod
+//! max_depth = 12
+//! max_complexity = 1000
+//! max_query_bytes = 32768
+//! ```
+
+use std::collections::{BTreeMap, HashMap};
+use std::future::Future;
+use std::sync::{Arc, OnceLock};
+
+use async_graphql::dynamic::{
+    Enum, Field, FieldFuture, FieldValue, InputObject, InputValue, Object, ResolverContext, Scalar,
+    Schema, TypeRef,
+};
+use async_graphql::{ErrorExtensions, Name, Value as GqlValue};
+use async_trait::async_trait;
+use axum::Router;
+use axum::body::Bytes;
+use axum::extract::Request;
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use phurax_core::{Access, BoxFuture, Container, Error, Extension, Principal, Result};
+use serde::Deserialize;
+use serde_json::{Map, Value};
+
+/// A root field: a query or a mutation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Operation {
+    /// `#[query]`: reads.
+    Query,
+    /// `#[mutation]`: changes; run one after the other within a request.
+    Mutation,
+}
+
+/// The resolver of a root field, built from the component at start.
+#[derive(Clone)]
+pub struct Resolver(
+    #[allow(clippy::type_complexity)]
+    Arc<
+        dyn Fn(Option<Principal>, __private::Args) -> BoxFuture<'static, Result<Value>>
+            + Send
+            + Sync,
+    >,
+);
+
+impl Resolver {
+    #[doc(hidden)]
+    pub fn new<F, Fut>(f: F) -> Self
+    where
+        F: Fn(Option<Principal>, __private::Args) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<Value>> + Send + 'static,
+    {
+        Self(Arc::new(move |p, a| Box::pin(f(p, a))))
+    }
+}
+
+/// A root field registered by `#[graphql]`.
+pub struct FieldRegistration {
+    /// Field name (the method name, or `name = "…"`).
+    pub name: &'static str,
+    /// Query or mutation.
+    pub operation: Operation,
+    /// Doc comment.
+    pub description: Option<&'static str>,
+    /// Access rule, checked on every call.
+    pub access: Access,
+    /// Argument names and their JSON schemas, in order.
+    pub args: fn() -> Vec<(&'static str, Value)>,
+    /// JSON schema of the result.
+    pub output: fn() -> Value,
+    /// `Type::method`, for logs.
+    pub handler: &'static str,
+    /// Builds the resolver from the container.
+    pub build: for<'a> fn(&'a Arc<Container>) -> BoxFuture<'a, Result<Resolver>>,
+}
+
+inventory::collect!(FieldRegistration);
+
+/// All registered root fields, by name.
+pub fn fields() -> Vec<&'static FieldRegistration> {
+    let mut all: Vec<_> = inventory::iter::<FieldRegistration>.into_iter().collect();
+    all.sort_by_key(|f| (f.operation == Operation::Mutation, f.name));
+    all
+}
+
+#[doc(hidden)]
+pub mod __private {
+    use phurax_core::{Error, Result};
+    use serde::Serialize;
+    use serde::de::DeserializeOwned;
+    pub use serde_json::Value;
+
+    /// The JSON schema of `T`.
+    pub fn schema_for<T: schemars::JsonSchema>() -> Value {
+        let mut schema = serde_json::to_value(schemars::schema_for!(T)).unwrap_or_default();
+        if let Some(o) = schema.as_object_mut() {
+            o.remove("$schema");
+        }
+        schema
+    }
+
+    /// The arguments of one call.
+    pub struct Args(pub(crate) serde_json::Map<String, Value>);
+
+    impl Args {
+        /// Takes argument `name` as `T` (missing ones are `null`).
+        pub fn take<T: DeserializeOwned>(&mut self, name: &str) -> Result<T> {
+            let value = self.0.remove(name).unwrap_or(Value::Null);
+            serde_json::from_value(value)
+                .map_err(|e| Error::bad_request(format!("invalid argument `{name}`: {e}")))
+        }
+    }
+
+    /// The result as JSON.
+    pub fn encode<T: Serialize + ?Sized>(value: &T) -> Result<Value> {
+        serde_json::to_value(value).map_err(Error::internal)
+    }
+}
+
+// ----------------------------------------------------------------- config
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct GraphqlConfig {
+    path: String,
+    introspection: Option<bool>,
+    max_depth: usize,
+    max_complexity: usize,
+    max_query_bytes: usize,
+}
+
+impl Default for GraphqlConfig {
+    fn default() -> Self {
+        Self {
+            path: "/graphql".into(),
+            introspection: None,
+            max_depth: 12,
+            max_complexity: 1000,
+            max_query_bytes: 32 * 1024,
+        }
+    }
+}
+
+// ------------------------------------------------------------------ types
+
+/// A GraphQL type for a JSON schema.
+#[derive(Clone, Debug, PartialEq)]
+enum Ty {
+    Named {
+        name: String,
+        kind: Kind,
+        nullable: bool,
+    },
+    List {
+        item: Box<Ty>,
+        nullable: bool,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Kind {
+    Scalar,
+    Enum,
+    Object,
+}
+
+impl Ty {
+    fn leaf(name: &str, nullable: bool) -> Self {
+        Ty::Named {
+            name: name.into(),
+            kind: Kind::Scalar,
+            nullable,
+        }
+    }
+
+    fn json() -> Self {
+        Self::leaf("JSON", true)
+    }
+
+    fn nullable(mut self) -> Self {
+        match &mut self {
+            Ty::Named { nullable, .. } | Ty::List { nullable, .. } => *nullable = true,
+        }
+        self
+    }
+
+    fn type_ref(&self) -> TypeRef {
+        let (inner, nullable) = match self {
+            Ty::Named { name, nullable, .. } => (TypeRef::Named(name.clone().into()), *nullable),
+            Ty::List { item, nullable } => (TypeRef::List(Box::new(item.type_ref())), *nullable),
+        };
+        if nullable {
+            inner
+        } else {
+            TypeRef::NonNull(Box::new(inner))
+        }
+    }
+}
+
+/// `true` for a GraphQL name that is not reserved.
+fn valid_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && !name.starts_with("__")
+}
+
+const BUILT_IN: [&str; 9] = [
+    "String", "Int", "Float", "Boolean", "ID", "Long", "JSON", "Query", "Mutation",
+];
+
+/// Turns JSON schemas into GraphQL types.
+#[derive(Default)]
+struct Types {
+    /// Name → (schema it came from, input?), for conflicts.
+    seen: HashMap<String, (Value, bool)>,
+    objects: BTreeMap<String, Object>,
+    inputs: BTreeMap<String, InputObject>,
+    enums: BTreeMap<String, Enum>,
+}
+
+/// One schema with the `$defs` of the document it came from.
+struct Doc<'a> {
+    root: &'a Value,
+    defs: Option<&'a Map<String, Value>>,
+}
+
+impl<'a> Doc<'a> {
+    fn new(root: &'a Value) -> Self {
+        Self {
+            root,
+            defs: root.get("$defs").and_then(Value::as_object),
+        }
+    }
+
+    /// The schema a `$ref` points to, with its name.
+    fn resolve(&self, reference: &str) -> Option<(&'a Value, Option<String>)> {
+        if reference == "#" {
+            let name = self.root.get("title").and_then(Value::as_str);
+            return Some((self.root, name.map(str::to_string)));
+        }
+        let name = reference.strip_prefix("#/$defs/")?;
+        Some((self.defs?.get(name)?, Some(name.to_string())))
+    }
+}
+
+fn is_null_schema(s: &Value) -> bool {
+    s.get("type").and_then(Value::as_str) == Some("null")
+}
+
+impl Types {
+    /// The type of `schema`; `name` names it when it becomes an object,
+    /// input object or enum.
+    fn ty(&mut self, doc: &Doc, schema: &Value, input: bool, name: Option<&str>) -> Result<Ty> {
+        let Some(obj) = schema.as_object() else {
+            return Ok(Ty::json());
+        };
+        // Nullable forms: `"type": ["x", "null"]`, `anyOf: [X, {"type": "null"}]`.
+        for key in ["anyOf", "oneOf"] {
+            if let Some(alts) = obj.get(key).and_then(Value::as_array)
+                && alts.len() == 2
+                && let Some(i) = alts.iter().position(is_null_schema)
+            {
+                return Ok(self.ty(doc, &alts[1 - i], input, name)?.nullable());
+            }
+        }
+        if let Some(reference) = obj.get("$ref").and_then(Value::as_str) {
+            let Some((target, target_name)) = doc.resolve(reference) else {
+                return Ok(Ty::json());
+            };
+            return self.ty(doc, target, input, target_name.as_deref().or(name));
+        }
+        let (kind, nullable) = match obj.get("type") {
+            Some(Value::String(t)) => (t.as_str(), false),
+            Some(Value::Array(ts)) => {
+                let others: Vec<_> = ts
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .filter(|t| *t != "null")
+                    .collect();
+                match others.as_slice() {
+                    [one] => (*one, others.len() < ts.len()),
+                    _ => return Ok(Ty::json()),
+                }
+            }
+            _ => return Ok(Ty::json()),
+        };
+        let title = obj.get("title").and_then(Value::as_str);
+        let name = name.or(title);
+        let ty = match kind {
+            "string" => match (obj.get("enum").and_then(Value::as_array), name) {
+                (Some(values), Some(name)) if valid_name(name) => {
+                    self.enumeration(name, schema, values)?
+                }
+                _ => Ty::leaf("String", false),
+            },
+            "integer" => {
+                let small = matches!(
+                    obj.get("format").and_then(Value::as_str),
+                    Some("int8" | "int16" | "int32" | "uint8" | "uint16")
+                );
+                Ty::leaf(if small { "Int" } else { "Long" }, false)
+            }
+            "number" => Ty::leaf("Float", false),
+            "boolean" => Ty::leaf("Boolean", false),
+            "array" => match obj.get("items") {
+                Some(items) if items.is_object() => Ty::List {
+                    item: Box::new(self.ty(doc, items, input, None)?),
+                    nullable: false,
+                },
+                _ => Ty::json(),
+            },
+            "object" => match (obj.get("properties").and_then(Value::as_object), name) {
+                (Some(props), Some(name)) if !props.is_empty() => {
+                    self.object(doc, name, schema, props, input)?
+                }
+                _ => Ty::json(),
+            },
+            _ => Ty::json(),
+        };
+        Ok(if nullable { ty.nullable() } else { ty })
+    }
+
+    /// Records `name` for `schema`; `false` when it is known already.
+    fn claim(&mut self, name: &str, schema: &Value, input: bool) -> Result<bool> {
+        // A type is the same whether it is a document's root or one of its
+        // `$defs`: compare without the document parts.
+        let mut schema = schema.clone();
+        if let Some(o) = schema.as_object_mut() {
+            o.remove("title");
+            o.remove("$defs");
+        }
+        let schema = &schema;
+        if !valid_name(name) || BUILT_IN.contains(&name) {
+            return Err(Error::config(format!(
+                "graphql: the type name `{name}` is not allowed (letters, digits and `_`; not a \
+                 built-in name): rename the Rust type or use #[schemars(rename = \"…\")]"
+            )));
+        }
+        match self.seen.get(name) {
+            Some((known, was_input)) if known == schema && *was_input == input => Ok(false),
+            Some(_) => Err(Error::config(format!(
+                "graphql: two different types are named `{name}`: rename one with \
+                 #[schemars(rename = \"…\")]"
+            ))),
+            None => {
+                self.seen.insert(name.to_string(), (schema.clone(), input));
+                Ok(true)
+            }
+        }
+    }
+
+    fn enumeration(&mut self, name: &str, schema: &Value, values: &[Value]) -> Result<Ty> {
+        let items: Option<Vec<&str>> = values
+            .iter()
+            .map(|v| v.as_str().filter(|s| valid_name(s)))
+            .collect();
+        let Some(items) = items else {
+            return Ok(Ty::leaf("String", false));
+        };
+        // Enums serve as input and output: one name for both.
+        if self.claim(name, schema, false)? {
+            let mut e = Enum::new(name).items(items);
+            if let Some(d) = schema.get("description").and_then(Value::as_str) {
+                e = e.description(d);
+            }
+            self.enums.insert(name.to_string(), e);
+        }
+        Ok(Ty::Named {
+            name: name.to_string(),
+            kind: Kind::Enum,
+            nullable: false,
+        })
+    }
+
+    fn object(
+        &mut self,
+        doc: &Doc,
+        name: &str,
+        schema: &Value,
+        props: &Map<String, Value>,
+        input: bool,
+    ) -> Result<Ty> {
+        let type_name = if input {
+            format!("{name}Input")
+        } else {
+            name.to_string()
+        };
+        let ty = Ty::Named {
+            name: type_name.clone(),
+            kind: Kind::Object,
+            nullable: false,
+        };
+        if !self.claim(&type_name, schema, input)? {
+            return Ok(ty);
+        }
+        let required: Vec<&str> = schema
+            .get("required")
+            .and_then(Value::as_array)
+            .map(|r| r.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        let description = schema.get("description").and_then(Value::as_str);
+        let mut fields = Vec::new();
+        for (field, field_schema) in props {
+            if !valid_name(field) {
+                return Err(Error::config(format!(
+                    "graphql: field `{field}` of `{name}` is not a GraphQL name: rename it with \
+                     #[serde(rename = \"…\")]"
+                )));
+            }
+            let mut fty = self.ty(doc, field_schema, input, None)?;
+            if !required.contains(&field.as_str()) {
+                fty = fty.nullable();
+            }
+            let fdesc = field_schema.get("description").and_then(Value::as_str);
+            fields.push((field.clone(), fty, fdesc.map(str::to_string)));
+        }
+        if input {
+            let mut o = InputObject::new(&type_name);
+            if let Some(d) = description {
+                o = o.description(d);
+            }
+            for (field, fty, fdesc) in fields {
+                let mut v = InputValue::new(field, fty.type_ref());
+                if let Some(d) = fdesc {
+                    v = v.description(d);
+                }
+                o = o.field(v);
+            }
+            self.inputs.insert(type_name, o);
+        } else {
+            let mut o = Object::new(&type_name);
+            if let Some(d) = description {
+                o = o.description(d);
+            }
+            for (field, fty, fdesc) in fields {
+                let key = field.clone();
+                let resolved = fty.clone();
+                let mut f = Field::new(field, fty.type_ref(), move |ctx: ResolverContext| {
+                    let key = key.clone();
+                    let ty = resolved.clone();
+                    FieldFuture::new(async move {
+                        let parent = ctx.parent_value.try_downcast_ref::<Value>()?;
+                        let value = parent.get(&key).cloned().unwrap_or(Value::Null);
+                        output(value, &ty)
+                    })
+                });
+                if let Some(d) = fdesc {
+                    f = f.description(d);
+                }
+                o = o.field(f);
+            }
+            self.objects.insert(type_name, o);
+        }
+        Ok(ty)
+    }
+}
+
+/// The field value for `value` of type `ty`.
+fn output(value: Value, ty: &Ty) -> async_graphql::Result<Option<FieldValue<'static>>> {
+    if value.is_null() {
+        return Ok(None);
+    }
+    Ok(Some(match ty {
+        Ty::Named {
+            kind: Kind::Object, ..
+        } => FieldValue::owned_any(value),
+        Ty::Named {
+            kind: Kind::Enum, ..
+        } => match value {
+            Value::String(s) => FieldValue::value(GqlValue::Enum(Name::new(s))),
+            _ => return Err("invalid enum value".into()),
+        },
+        Ty::Named { .. } => FieldValue::value(GqlValue::from_json(value)?),
+        Ty::List { item, .. } => {
+            let Value::Array(items) = value else {
+                return Err("a list was expected".into());
+            };
+            let mut list = Vec::with_capacity(items.len());
+            for v in items {
+                list.push(output(v, item)?.unwrap_or(FieldValue::NULL));
+            }
+            FieldValue::list(list)
+        }
+    }))
+}
+
+/// A Phurax error as a GraphQL error: server errors are logged and only
+/// their id is sent.
+fn to_graphql_error(e: Error, field: &str) -> async_graphql::Error {
+    let code = match e.status().as_u16() {
+        400 => "BAD_REQUEST",
+        401 => "UNAUTHENTICATED",
+        403 => "FORBIDDEN",
+        404 => "NOT_FOUND",
+        409 => "CONFLICT",
+        413 => "PAYLOAD_TOO_LARGE",
+        422 => "VALIDATION_FAILED",
+        429 => "TOO_MANY_REQUESTS",
+        503 => "UNAVAILABLE",
+        _ => "INTERNAL_SERVER_ERROR",
+    };
+    if matches!(code, "UNAUTHENTICATED" | "FORBIDDEN") {
+        tracing::warn!(target: "phurax::audit", field, code, "graphql field refused");
+    }
+    let problem = e.into_problem();
+    let message = problem.detail.clone().unwrap_or(problem.title.clone());
+    async_graphql::Error::new(message).extend_with(|_, ext| {
+        ext.set("code", code);
+        if let Some(id) = &problem.error_id {
+            ext.set("errorId", id.as_str());
+        }
+        if !problem.errors.is_empty()
+            && let Ok(errors) = serde_json::to_value(&problem.errors)
+            && let Ok(errors) = GqlValue::from_json(errors)
+        {
+            ext.set("errors", errors);
+        }
+    })
+}
+
+// ----------------------------------------------------------------- schema
+
+struct State {
+    schema: OnceLock<Schema>,
+    resolvers: OnceLock<Vec<Resolver>>,
+    max_query_bytes: usize,
+}
+
+fn build_schema(cfg: &GraphqlConfig, prod: bool, state: &Arc<State>) -> Result<Schema> {
+    let all = fields();
+    let mut types = Types::default();
+    let mut query = Object::new("Query");
+    let mut mutation = Object::new("Mutation");
+    let (mut queries, mut mutations) = (0, 0);
+    let mut names = HashMap::new();
+    for (index, reg) in all.iter().enumerate() {
+        if !valid_name(reg.name) {
+            return Err(Error::config(format!(
+                "graphql: `{}` ({}) is not a GraphQL field name",
+                reg.name, reg.handler
+            )));
+        }
+        if let Some(other) = names.insert((reg.operation, reg.name), reg.handler) {
+            return Err(Error::config(format!(
+                "graphql: {} and {} both define `{}`: rename one with name = \"…\"",
+                other, reg.handler, reg.name
+            )));
+        }
+        let output_schema = (reg.output)();
+        let out = types.ty(&Doc::new(&output_schema), &output_schema, false, None)?;
+        let arg_names: Vec<&'static str> = (reg.args)().iter().map(|(n, _)| *n).collect();
+        let state = state.clone();
+        let access = reg.access;
+        let name = reg.name;
+        let resolved = out.clone();
+        let mut field = Field::new(name, out.type_ref(), move |ctx: ResolverContext| {
+            let state = state.clone();
+            let ty = resolved.clone();
+            let arg_names = arg_names.clone();
+            FieldFuture::new(async move {
+                let principal = ctx.data_opt::<Principal>().cloned();
+                if let Err(e) = access.check(principal.as_ref()) {
+                    return Err(to_graphql_error(e, name));
+                }
+                let mut args = Map::new();
+                for arg in &arg_names {
+                    if let Some(v) = ctx.args.get(arg) {
+                        args.insert((*arg).to_string(), v.as_value().clone().into_json()?);
+                    }
+                }
+                let resolver = state
+                    .resolvers
+                    .get()
+                    .and_then(|r| r.get(index))
+                    .ok_or_else(|| async_graphql::Error::new("the application is starting"))?;
+                let value = (resolver.0)(principal, __private::Args(args))
+                    .await
+                    .map_err(|e| to_graphql_error(e, name))?;
+                output(value, &ty)
+            })
+        });
+        for (arg, schema) in (reg.args)() {
+            if !valid_name(arg) {
+                return Err(Error::config(format!(
+                    "graphql: argument `{arg}` of {} is not a GraphQL name",
+                    reg.handler
+                )));
+            }
+            let ty = types.ty(&Doc::new(&schema), &schema, true, None)?;
+            field = field.argument(InputValue::new(arg, ty.type_ref()));
+        }
+        if let Some(d) = reg.description {
+            field = field.description(d);
+        }
+        match reg.operation {
+            Operation::Query => {
+                query = query.field(field);
+                queries += 1;
+            }
+            Operation::Mutation => {
+                mutation = mutation.field(field);
+                mutations += 1;
+            }
+        }
+    }
+    if queries == 0 {
+        return Err(Error::config(
+            "graphql: a schema needs at least one #[query] (mutations alone are not a schema)",
+        ));
+    }
+    let mut builder = Schema::build("Query", (mutations > 0).then_some("Mutation"), None)
+        .register(query)
+        .register(
+            Scalar::new("Long")
+                .description("A 64-bit integer.")
+                .validator(|v| matches!(v, GqlValue::Number(n) if n.is_i64() || n.is_u64())),
+        )
+        .register(Scalar::new("JSON").description("Any JSON value."))
+        .limit_depth(cfg.max_depth)
+        .limit_complexity(cfg.max_complexity)
+        .limit_recursive_depth(32)
+        .limit_directives(16);
+    if mutations > 0 {
+        builder = builder.register(mutation);
+    }
+    for (_, o) in std::mem::take(&mut types.objects) {
+        builder = builder.register(o);
+    }
+    for (_, o) in std::mem::take(&mut types.inputs) {
+        builder = builder.register(o);
+    }
+    for (_, e) in std::mem::take(&mut types.enums) {
+        builder = builder.register(e);
+    }
+    if !cfg.introspection.unwrap_or(!prod) {
+        builder = builder.disable_introspection().disable_suggestions();
+    }
+    builder
+        .finish()
+        .map_err(|e| Error::config(format!("graphql: {e}")))
+}
+
+/// The schema in SDL, for `cargo phurax` and the Dev UI.
+pub fn sdl(container: &Container) -> Option<String> {
+    container.try_get::<GraphqlSdl>().map(|s| s.0.clone())
+}
+
+/// The schema in SDL, kept for the Dev UI.
+#[derive(Clone)]
+pub struct GraphqlSdl(pub String);
+
+// ---------------------------------------------------------------- request
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GraphqlRequest {
+    query: String,
+    #[serde(default)]
+    variables: Option<Value>,
+    #[serde(default)]
+    operation_name: Option<String>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    extensions: Option<Value>,
+}
+
+fn bad(status: StatusCode, message: &str) -> Response {
+    let body = serde_json::json!({ "errors": [{ "message": message }] });
+    (
+        status,
+        [(header::CONTENT_TYPE, "application/json")],
+        body.to_string(),
+    )
+        .into_response()
+}
+
+fn is_json(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(';').next())
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("application/json"))
+}
+
+async fn handle(state: Arc<State>, req: Request) -> Response {
+    // Only JSON: a cross-site form or `text/plain` post cannot reach a
+    // mutation with the user's cookies (it would need a CORS preflight).
+    if !is_json(req.headers()) {
+        return bad(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "send the request as application/json",
+        );
+    }
+    let principal = req.extensions().get::<Principal>().cloned();
+    let body = match axum::body::to_bytes(req.into_body(), usize::MAX).await {
+        Ok(b) => b,
+        Err(_) => return bad(StatusCode::PAYLOAD_TOO_LARGE, "the request is too large"),
+    };
+    execute(&state, principal, &body).await
+}
+
+async fn execute(state: &State, principal: Option<Principal>, body: &Bytes) -> Response {
+    if body.first() == Some(&b'[') {
+        return bad(
+            StatusCode::BAD_REQUEST,
+            "batched requests are not supported",
+        );
+    }
+    let request: GraphqlRequest = match serde_json::from_slice(body) {
+        Ok(r) => r,
+        Err(_) => {
+            return bad(
+                StatusCode::BAD_REQUEST,
+                "expected {\"query\": …, \"variables\": …, \"operationName\": …}",
+            );
+        }
+    };
+    if request.query.len() > state.max_query_bytes {
+        return bad(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "the query exceeds graphql.max_query_bytes",
+        );
+    }
+    let Some(schema) = state.schema.get() else {
+        return bad(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the application is starting",
+        );
+    };
+    let mut gql = async_graphql::Request::new(request.query);
+    if let Some(vars) = request.variables.filter(|v| !v.is_null()) {
+        gql = gql.variables(async_graphql::Variables::from_json(vars));
+    }
+    if let Some(op) = request.operation_name {
+        gql = gql.operation_name(op);
+    }
+    if let Some(p) = principal {
+        gql = gql.data(p);
+    }
+    let response = schema.execute(gql).await;
+    let body = serde_json::to_vec(&response).unwrap_or_default();
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "application/json"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        body,
+    )
+        .into_response()
+}
+
+// -------------------------------------------------------------- extension
+
+/// Serves the GraphQL endpoint when `#[graphql]` fields exist.
+#[derive(Default)]
+pub(crate) struct GraphqlExtension {
+    state: OnceLock<Arc<State>>,
+}
+
+#[async_trait]
+impl Extension for GraphqlExtension {
+    fn name(&self) -> &'static str {
+        "graphql"
+    }
+
+    fn routes(&self, container: &Arc<Container>) -> Result<Option<Router>> {
+        if fields().is_empty() {
+            return Ok(None);
+        }
+        let cfg: GraphqlConfig = container.config().get_section("graphql")?;
+        if !cfg.path.starts_with('/') || cfg.path.starts_with("/q/") {
+            return Err(Error::config(
+                "graphql.path must start with `/` and not be under /q/",
+            ));
+        }
+        if cfg.max_depth == 0 || cfg.max_complexity == 0 || cfg.max_query_bytes == 0 {
+            return Err(Error::config(
+                "graphql.max_depth, max_complexity and max_query_bytes must be at least 1",
+            ));
+        }
+        let state = Arc::new(State {
+            schema: OnceLock::new(),
+            resolvers: OnceLock::new(),
+            max_query_bytes: cfg.max_query_bytes,
+        });
+        let prod = !container.config().profile().is_dev_or_test();
+        let schema = build_schema(&cfg, prod, &state)?;
+        container.insert(GraphqlSdl(schema.sdl()));
+        let _ = state.schema.set(schema);
+        let _ = self.state.set(state.clone());
+        let route = axum::routing::post(move |req: Request| handle(state.clone(), req));
+        Ok(Some(Router::new().route(&cfg.path, route)))
+    }
+
+    async fn on_start(&self, container: &Arc<Container>) -> Result<()> {
+        let Some(state) = self.state.get() else {
+            return Ok(());
+        };
+        let mut resolvers = Vec::new();
+        for reg in fields() {
+            resolvers.push((reg.build)(container).await?);
+        }
+        let _ = state.resolvers.set(resolvers);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn ty(schema: Value, input: bool) -> (Ty, Types) {
+        let mut types = Types::default();
+        let t = types.ty(&Doc::new(&schema), &schema, input, None).unwrap();
+        (t, types)
+    }
+
+    #[test]
+    fn json_schemas_become_graphql_types() {
+        let schema = json!({
+            "title": "Book",
+            "type": "object",
+            "properties": {
+                "id": { "type": "integer", "format": "int64" },
+                "pages": { "type": "integer", "format": "int32" },
+                "title": { "type": "string" },
+                "author": { "anyOf": [{ "$ref": "#/$defs/Author" }, { "type": "null" }] },
+                "tags": { "type": "array", "items": { "type": "string" } },
+                "status": { "$ref": "#/$defs/Status" },
+                "extra": { "type": "object", "additionalProperties": true },
+                "rating": { "type": ["number", "null"] }
+            },
+            "required": ["id", "pages", "title", "tags", "status", "extra"],
+            "$defs": {
+                "Author": { "type": "object", "properties": { "name": { "type": "string" } }, "required": ["name"] },
+                "Status": { "type": "string", "enum": ["draft", "published"] }
+            }
+        });
+        let (t, types) = ty(schema.clone(), false);
+        assert_eq!(t.type_ref().to_string(), "Book!");
+        assert!(types.objects.contains_key("Book") && types.objects.contains_key("Author"));
+        assert!(types.enums.contains_key("Status"));
+        let (t, types) = ty(schema, true);
+        assert_eq!(t.type_ref().to_string(), "BookInput!");
+        assert!(types.inputs.contains_key("AuthorInput"));
+        let (t, _) = ty(
+            json!({ "type": ["integer", "null"], "format": "uint64" }),
+            true,
+        );
+        assert_eq!(t.type_ref().to_string(), "Long");
+        let (t, _) = ty(
+            json!({ "type": "array", "items": { "type": "boolean" } }),
+            false,
+        );
+        assert_eq!(t.type_ref().to_string(), "[Boolean!]!");
+        let (t, _) = ty(json!(true), false);
+        assert_eq!(t.type_ref().to_string(), "JSON");
+    }
+
+    #[test]
+    fn names_are_checked() {
+        let mut types = Types::default();
+        let bad_field = json!({ "title": "X", "type": "object", "properties": { "a-b": { "type": "string" } } });
+        assert!(
+            types
+                .ty(&Doc::new(&bad_field), &bad_field, false, None)
+                .is_err()
+        );
+        let a = json!({ "title": "Same", "type": "object", "properties": { "a": { "type": "string" } } });
+        let b = json!({ "title": "Same", "type": "object", "properties": { "b": { "type": "string" } } });
+        let mut types = Types::default();
+        types.ty(&Doc::new(&a), &a, false, None).unwrap();
+        let err = types.ty(&Doc::new(&b), &b, false, None).unwrap_err();
+        assert!(err.to_string().contains("two different types"), "{err}");
+        let reserved = json!({ "title": "Query", "type": "object", "properties": { "a": { "type": "string" } } });
+        let mut types = Types::default();
+        assert!(
+            types
+                .ty(&Doc::new(&reserved), &reserved, false, None)
+                .is_err()
+        );
+        assert!(valid_name("bookCount") && valid_name("_x"));
+        assert!(!valid_name("__schema") && !valid_name("1a") && !valid_name("ä"));
+    }
+
+    #[test]
+    fn values_follow_their_types() {
+        let list = Ty::List {
+            item: Box::new(Ty::Named {
+                name: "Status".into(),
+                kind: Kind::Enum,
+                nullable: false,
+            }),
+            nullable: false,
+        };
+        let v = output(json!(["draft"]), &list).unwrap().unwrap();
+        assert!(v.as_list().is_some());
+        assert!(output(json!("x"), &list).is_err());
+        assert!(output(Value::Null, &list).unwrap().is_none());
+    }
+
+    #[test]
+    fn only_json_requests() {
+        let mut h = HeaderMap::new();
+        assert!(!is_json(&h));
+        h.insert(header::CONTENT_TYPE, "text/plain".parse().unwrap());
+        assert!(!is_json(&h));
+        h.insert(
+            header::CONTENT_TYPE,
+            "application/json; charset=utf-8".parse().unwrap(),
+        );
+        assert!(is_json(&h));
+    }
+}

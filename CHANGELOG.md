@@ -6,6 +6,11 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- GraphQL (feature `graphql`): `#[graphql]` impl blocks with `#[query]` and `#[mutation]`
+  methods, each with an access rule (checked on every call, `UNAUTHENTICATED`/`FORBIDDEN` error
+  codes). The schema follows the Rust types (`JsonSchema`): objects, input objects, enums, `Long`
+  and `JSON` scalars. Depth, complexity and size limits; introspection off in prod; JSON `POST`
+  only. Fields appear in `cargo phurax routes`/`verify` and the Dev UI (`/q/dev/graphql`).
 - Mailer (feature `mailer`): `Mailer::send(&mut tx, Mail)` records a mail in the outbox, sent
   over SMTP after the commit with retries and a stable `Message-ID`; `send_now` sends at once.
   TLS (implicit or STARTTLS, never downgraded) is required outside dev/test; header injection,
