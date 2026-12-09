@@ -242,6 +242,24 @@ pub trait ApiKeyStore: Send + Sync + 'static {
     async fn touch_api_key(&self, id: &str) -> Result<()>;
 }
 
+// ---------------------------------------------------------------- subject keys
+
+/// The table `phurax_subject_keys`: one data key per data subject (a
+/// customer, a patient), wrapped by the `[encryption]` key. Deleting the row
+/// makes every value sealed for that subject unreadable (crypto-shredding).
+#[async_trait]
+pub trait SubjectKeyStore: Send + Sync + 'static {
+    /// Creates `phurax_subject_keys` if it does not exist.
+    async fn create_subject_keys(&self) -> Result<()>;
+    /// The wrapped key of a subject.
+    async fn get_subject_key(&self, subject: &str) -> Result<Option<String>>;
+    /// Stores a wrapped key unless the subject has one: `false` when another
+    /// instance was first (read it with `get_subject_key`).
+    async fn insert_subject_key(&self, subject: &str, wrapped: &str) -> Result<bool>;
+    /// Deletes a subject's key: `false` if it had none.
+    async fn delete_subject_key(&self, subject: &str) -> Result<bool>;
+}
+
 /// Formats Unix milliseconds as `YYYY-MM-DDTHH:MM:SSZ` (UTC), for backends
 /// that store times as numbers.
 pub fn format_utc_millis(ms: i64) -> String {

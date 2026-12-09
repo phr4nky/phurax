@@ -1,8 +1,8 @@
-//! The tables the framework keeps: cluster locks and API keys. (No outbox
+//! The tables the framework keeps: cluster locks, API keys and subject keys. (No outbox
 //! and no handled-messages table: both need transactions.)
 
 use async_trait::async_trait;
-use phurax_core::db::{ApiKeyRecord, ApiKeyStore, LockStore};
+use phurax_core::db::{ApiKeyRecord, ApiKeyStore, LockStore, SubjectKeyStore};
 use phurax_core::{Error, Result};
 use scylla::value::CqlTimestamp;
 
@@ -261,6 +261,61 @@ impl ApiKeyStore for Db {
     async fn touch_api_key(&self, id: &str) -> Result<()> {
         self.run(KEYS_TOUCH, (id,)).await?;
         Ok(())
+    }
+}
+
+// ------------------------------------------------------------ subject keys
+//
+// Conditional writes (Paxos): of two instances creating a key for the same
+// subject, exactly one succeeds; a delete is seen by every later read.
+
+const SUBJECT_KEYS_CREATE: &str = "CREATE TABLE IF NOT EXISTS phurax_subject_keys (
+    subject text PRIMARY KEY,
+    wrapped_key text,
+    created_at timestamp
+)";
+
+#[async_trait]
+impl SubjectKeyStore for Db {
+    async fn create_subject_keys(&self) -> Result<()> {
+        self.ddl(SUBJECT_KEYS_CREATE).await
+    }
+
+    async fn get_subject_key(&self, subject: &str) -> Result<Option<String>> {
+        // The delete is a conditional write: a read at the default consistency
+        // (LOCAL_QUORUM) after it no longer sees the key.
+        match self
+            .first(
+                "SELECT wrapped_key FROM phurax_subject_keys WHERE subject = ?",
+                (subject,),
+            )
+            .await?
+        {
+            Some(row) => row.get::<Option<String>>("wrapped_key"),
+            None => Ok(None),
+        }
+    }
+
+    async fn insert_subject_key(&self, subject: &str, wrapped: &str) -> Result<bool> {
+        let now = self.server_now().await?;
+        Ok(self
+            .lwt(
+                "INSERT INTO phurax_subject_keys (subject, wrapped_key, created_at) \
+                 VALUES (?, ?, ?) IF NOT EXISTS",
+                (subject, wrapped, CqlTimestamp(now)),
+            )
+            .await?
+            .0)
+    }
+
+    async fn delete_subject_key(&self, subject: &str) -> Result<bool> {
+        Ok(self
+            .lwt(
+                "DELETE FROM phurax_subject_keys WHERE subject = ? IF EXISTS",
+                (subject,),
+            )
+            .await?
+            .0)
     }
 }
 

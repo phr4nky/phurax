@@ -172,6 +172,11 @@ pub mod mail;
 #[cfg(feature = "encryption")]
 pub mod encryption;
 
+/// Erasure by deleting a key (crypto-shredding): personal data sealed per
+/// data subject, unreadable everywhere once the subject's key is deleted.
+#[cfg(feature = "encryption")]
+pub mod erasure;
+
 /// The audit trail: `phurax::audit` events as hash-chained records with
 /// post-quantum (ML-DSA-65) signed checkpoints.
 #[cfg(feature = "audit-trail")]
@@ -280,6 +285,8 @@ pub mod prelude {
     pub use crate::cached;
     #[cfg(feature = "encryption")]
     pub use crate::encryption::Encryption;
+    #[cfg(feature = "encryption")]
+    pub use crate::erasure::Erasure;
     pub use crate::graphql;
     #[cfg(feature = "mailer")]
     pub use crate::mail::{Mail, Mailer};

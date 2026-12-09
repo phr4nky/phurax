@@ -9,7 +9,7 @@
 use async_trait::async_trait;
 use phurax_core::db::{
     ApiKeyRecord, ApiKeyStore, Backlog, LockStore, OutboxBatch, OutboxEntry, OutboxRecord,
-    OutboxRow, OutboxStore, ProcessedStore,
+    OutboxRow, OutboxStore, ProcessedStore, SubjectKeyStore,
 };
 use phurax_core::{BoxFuture, Config, Error, Result};
 use sqlx::mysql::{MySqlConnectOptions, MySqlConnection};
@@ -84,6 +84,46 @@ fn decode_mysql_datetime(b: &[u8]) -> Result<phurax_core::db::__jiff::Timestamp>
         0
     };
     phurax_core::db::from_utc_parts(year, month, day, hour, minute, second, micros * 1000)
+}
+
+const SUBJECT_KEYS_CREATE: &str = "CREATE TABLE IF NOT EXISTS phurax_subject_keys (subject VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL PRIMARY KEY, wrapped_key TEXT NOT NULL, created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6))";
+
+#[async_trait]
+impl SubjectKeyStore for Db {
+    async fn create_subject_keys(&self) -> Result<()> {
+        create_tables(self.pool(), &[SUBJECT_KEYS_CREATE]).await
+    }
+
+    async fn get_subject_key(&self, subject: &str) -> Result<Option<String>> {
+        let row = sqlx::query("SELECT wrapped_key FROM phurax_subject_keys WHERE subject = ?")
+            .bind(subject)
+            .fetch_optional(self.pool())
+            .await
+            .map_err(Error::internal)?;
+        row.map(|r| r.try_get::<String, _>(0).map_err(Error::internal))
+            .transpose()
+    }
+
+    async fn insert_subject_key(&self, subject: &str, wrapped: &str) -> Result<bool> {
+        let done = sqlx::query(
+            "INSERT IGNORE INTO phurax_subject_keys (subject, wrapped_key) VALUES (?, ?)",
+        )
+        .bind(subject)
+        .bind(wrapped)
+        .execute(self.pool())
+        .await
+        .map_err(Error::internal)?;
+        Ok(done.rows_affected() == 1)
+    }
+
+    async fn delete_subject_key(&self, subject: &str) -> Result<bool> {
+        let done = sqlx::query("DELETE FROM phurax_subject_keys WHERE subject = ?")
+            .bind(subject)
+            .execute(self.pool())
+            .await
+            .map_err(Error::internal)?;
+        Ok(done.rows_affected() == 1)
+    }
 }
 
 #[cfg(test)]

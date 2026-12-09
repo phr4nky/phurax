@@ -1,5 +1,5 @@
 //! The framework tables on SQL Server: outbox, handled messages, cluster
-//! locks and API keys. Times come from the database clock in UTC
+//! locks, API keys and subject keys. Times come from the database clock in UTC
 //! (`SYSUTCDATETIME()`); keys compare byte-wise (`Latin1_General_100_BIN2`).
 
 use std::time::Duration;
@@ -7,7 +7,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use phurax_core::db::{
     ApiKeyRecord, ApiKeyStore, Backlog, LockStore, OutboxBatch, OutboxEntry, OutboxRecord,
-    OutboxRow, OutboxStore, ProcessedStore, format_utc_millis,
+    OutboxRow, OutboxStore, ProcessedStore, SubjectKeyStore, format_utc_millis,
 };
 use phurax_core::{BoxFuture, Error, Result};
 use tiberius::ToSql;
@@ -469,6 +469,53 @@ impl ApiKeyStore for Db {
         )
         .await?;
         Ok(())
+    }
+}
+
+const SUBJECT_KEYS_CREATE: &str = "IF OBJECT_ID(N'phurax_subject_keys', N'U') IS NULL
+CREATE TABLE phurax_subject_keys (
+    subject NVARCHAR(255) COLLATE Latin1_General_100_BIN2 NOT NULL PRIMARY KEY,
+    wrapped_key NVARCHAR(MAX) NOT NULL,
+    created_at DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME()
+)";
+
+#[async_trait]
+impl SubjectKeyStore for Db {
+    async fn create_subject_keys(&self) -> Result<()> {
+        create_tables(self, &[SUBJECT_KEYS_CREATE]).await
+    }
+
+    async fn get_subject_key(&self, subject: &str) -> Result<Option<String>> {
+        let rows = self
+            .query(
+                "SELECT wrapped_key FROM phurax_subject_keys WHERE subject = @P1",
+                &[&subject],
+            )
+            .await?;
+        rows.first().map(|r| column(r, "wrapped_key")).transpose()
+    }
+
+    async fn insert_subject_key(&self, subject: &str, wrapped: &str) -> Result<bool> {
+        // The lock hints make the existence check and the insert one step.
+        let n = self
+            .execute(
+                "INSERT INTO phurax_subject_keys (subject, wrapped_key)
+                 SELECT @P1, @P2 WHERE NOT EXISTS (
+                     SELECT 1 FROM phurax_subject_keys WITH (UPDLOCK, HOLDLOCK) WHERE subject = @P1)",
+                &[&subject, &wrapped],
+            )
+            .await?;
+        Ok(n == 1)
+    }
+
+    async fn delete_subject_key(&self, subject: &str) -> Result<bool> {
+        let n = self
+            .execute(
+                "DELETE FROM phurax_subject_keys WHERE subject = @P1",
+                &[&subject],
+            )
+            .await?;
+        Ok(n == 1)
     }
 }
 

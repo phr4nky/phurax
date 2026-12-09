@@ -1810,7 +1810,8 @@ let stock: Stock = self.inventory.get("/stock/42").on_behalf_of(&principal).send
   "network.post_quantum" = "the payment provider offers ML-KEM from Q3"
   ```
 - Field encryption (`cargo phurax add encryption`) seals personal data before it is stored, with
-  AES-256 or hybrid post-quantum keys; see [Field encryption](#field-encryption).
+  AES-256 or hybrid post-quantum keys; see [Field encryption](#field-encryption). `Erasure` deletes
+  a data subject's data everywhere, backups included, by deleting its key.
 - Released `cargo-phurax` binaries come with an SBOM and a signed SLSA build provenance
   attestation: `gh attestation verify cargo-phurax-*.tar.gz --repo phr4nky/phurax`.
 - `Repository::find` only accepts SQL clauses as string literals (BSON filters on MongoDB); values
@@ -1910,7 +1911,7 @@ Enable with `cargo phurax add <name>` (or Cargo features of `phurax`):
 | `graphql`       | `#[graphql]` with `#[query]`/`#[mutation]`: a schema from the Rust types, access rules per field, depth and complexity limits |
 | `tls`           | TLS in the application (`[server.tls]`), ML-DSA certificates from `cargo phurax pki`, client certificates as principals (`[auth.mtls]`) |
 | `audit-trail`   | `phurax::audit` events as a hash chain with ML-DSA-65 signed checkpoints; `cargo phurax audit-trail verify` |
-| `encryption`    | `Encryption`: field encryption, AES-256-GCM or hybrid ML-KEM-768 + X25519 keys, context-bound, rotation, blind indexes |
+| `encryption`    | `Encryption`: field encryption, AES-256-GCM or hybrid ML-KEM-768 + X25519 keys, context-bound, rotation, blind indexes; `Erasure`: crypto-shredding per data subject |
 | `mailer`        | `Mailer`: SMTP with TLS, mails sent after the commit, kept in memory in dev and test |
 | `testing`       | `TestApp`, `TestIdentity`                                                 |
 
@@ -2296,6 +2297,35 @@ cargo phurax encryption-key --index          # key for blind indexes
 - Dev and test work without keys: a key for this run only (values do not survive a restart).
   Prod refuses to start without `[encryption.keys]`. `cargo phurax cbom` lists the algorithms of the
   configured keys.
+
+#### Erasure (crypto-shredding)
+
+Deleting a customer's data means finding every copy: tables, replicas, search indexes, exports,
+and backups nobody may alter. `Erasure` seals personal data under a key of its own per data
+subject; erasing the subject deletes that key, and every copy becomes unreadable at once, backups
+included (GDPR Art. 17):
+
+```rust
+#[inject]
+erasure: Erasure,
+
+let email = self.erasure.seal(&customer.id, "customers.email", &input.email).await?;
+let email: Option<String> = self.erasure.open(&customer.id, "customers.email", &row.email).await?;
+self.erasure.erase(&customer.id).await?;   // `open` returns None from now on
+```
+
+- Subject keys are random AES-256 keys in `phurax_subject_keys` (created with the first use, on
+  every supported database), each wrapped by the `[encryption]` primary key: the table alone opens
+  nothing. A value is bound to its subject and context like any sealed value.
+- Erasing is logged on `phurax::audit` (with the audit trail: signed proof of when it happened).
+- Instances cache opened subject keys for `[erasure] cache_secs` (60, at most 3600): an erasure
+  takes effect at once where it runs and within that time everywhere else. Do not reuse the id of
+  an erased subject.
+- Use an opaque subject id (a customer number, a UUID), not an e-mail address: the id is stored in
+  clear.
+- Backups of `phurax_subject_keys` still hold erased keys: keep their retention below your erasure
+  deadline (one month under the GDPR), or back the table up separately.
+- Dev and test without a database keep subject keys in memory; prod needs a database.
 
 ### Audit trail
 

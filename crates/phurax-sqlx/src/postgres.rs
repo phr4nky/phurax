@@ -5,7 +5,7 @@
 use async_trait::async_trait;
 use phurax_core::db::{
     ApiKeyRecord, ApiKeyStore, Backlog, LockStore, OutboxBatch, OutboxEntry, OutboxRecord,
-    OutboxRow, OutboxStore, ProcessedStore,
+    OutboxRow, OutboxStore, ProcessedStore, SubjectKeyStore,
 };
 use phurax_core::{BoxFuture, Config, Error, Result};
 use sqlx::postgres::{PgConnectOptions, PgConnection};
@@ -504,6 +504,44 @@ impl ApiKeyStore for Db {
             .await
             .map_err(Error::internal)?;
         Ok(())
+    }
+}
+
+const SUBJECT_KEYS_CREATE: &str = "CREATE TABLE IF NOT EXISTS phurax_subject_keys (subject VARCHAR(255) PRIMARY KEY, wrapped_key TEXT NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT now())";
+
+#[async_trait]
+impl SubjectKeyStore for Db {
+    async fn create_subject_keys(&self) -> Result<()> {
+        create_tables(self.pool(), &[SUBJECT_KEYS_CREATE]).await
+    }
+
+    async fn get_subject_key(&self, subject: &str) -> Result<Option<String>> {
+        let row = sqlx::query("SELECT wrapped_key FROM phurax_subject_keys WHERE subject = $1")
+            .bind(subject)
+            .fetch_optional(self.pool())
+            .await
+            .map_err(Error::internal)?;
+        row.map(|r| r.try_get::<String, _>(0).map_err(Error::internal))
+            .transpose()
+    }
+
+    async fn insert_subject_key(&self, subject: &str, wrapped: &str) -> Result<bool> {
+        let done = sqlx::query("INSERT INTO phurax_subject_keys (subject, wrapped_key) VALUES ($1, $2) ON CONFLICT (subject) DO NOTHING")
+            .bind(subject)
+            .bind(wrapped)
+            .execute(self.pool())
+            .await
+            .map_err(Error::internal)?;
+        Ok(done.rows_affected() == 1)
+    }
+
+    async fn delete_subject_key(&self, subject: &str) -> Result<bool> {
+        let done = sqlx::query("DELETE FROM phurax_subject_keys WHERE subject = $1")
+            .bind(subject)
+            .execute(self.pool())
+            .await
+            .map_err(Error::internal)?;
+        Ok(done.rows_affected() == 1)
     }
 }
 
