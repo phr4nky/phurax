@@ -236,12 +236,15 @@ async fn no_introspection_in_prod_unless_enabled() {
         json!({ "query": "{ __type(name: \"Book\") { fields { name type { kind ofType { name } } } } }" }),
     )
     .await;
-    let fields: Vec<&str> = r["data"]["__type"]["fields"]
+    let mut fields: Vec<&str> = r["data"]["__type"]["fields"]
         .as_array()
         .unwrap()
         .iter()
         .map(|f| f["name"].as_str().unwrap())
         .collect();
+    // The order follows serde_json's map (declaration order with
+    // `preserve_order`, as under --all-features).
+    fields.sort_unstable();
     assert_eq!(
         fields,
         ["author", "id", "pageCount", "status", "title"],
