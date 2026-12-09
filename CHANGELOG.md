@@ -6,6 +6,10 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- DPoP (RFC 9449): access tokens bound to the client's key (`cnf.jkt`) are accepted only with a
+  valid proof (`Authorization: DPoP`, one `DPoP` header: signature by the bound key, method, URL
+  against `[auth.dpop] public_url`, age, replay, token hash); a bound token sent as a bearer
+  token is refused. `[auth.dpop] mode = "require"` refuses unbound tokens.
 - File uploads (feature `uploads`): an `Uploads` parameter reads `multipart/form-data` as a
   stream; `[http.uploads]` limits files, the request and the number of parts while reading
   (413); types are checked by the bytes against `allowed_types` (415; HTML, SVG and XML only by

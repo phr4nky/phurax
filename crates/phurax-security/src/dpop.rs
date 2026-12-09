@@ -1,0 +1,554 @@
+//! DPoP (RFC 9449): access tokens bound to the client's key.
+//!
+//! A token with a `cnf.jkt` claim was issued to the holder of one key: it
+//! is accepted only as `Authorization: DPoP <token>` with a `DPoP` header,
+//! a proof signed by that key for this request. A stolen token is useless
+//! without the key.
+//!
+//! ```toml
+//! [auth.dpop]
+//! mode = "allow"                          # default: bound tokens need proofs; "require": every token
+//! public_url = "https://api.example.com"  # how clients reach this API (required outside dev/test)
+//! max_age_secs = 60                       # how old a proof may be
+//! ```
+//!
+//! The proof is checked as RFC 9449 §4.3 says: one `DPoP` header, a JWT of
+//! type `dpop+jwt`, signed with an asymmetric algorithm by the public key
+//! in its header (never a private or symmetric key), for this method and
+//! URL (`htm`, `htu`), recent (`iat`), not seen before (`jti`), for this
+//! token (`ath`), by the key the token is bound to (`cnf.jkt`, the key's
+//! RFC 7638 thumbprint).
+//!
+//! Seen `jti` values are kept in memory per instance: a proof replayed to
+//! another instance within `max_age_secs` is not detected there. Keep
+//! `max_age_secs` short.
+
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use base64::Engine;
+use jsonwebtoken::{DecodingKey, Validation};
+use phurax_core::{Error, Result};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+use crate::{ALLOWED, Rejected};
+
+/// Whether tokens must be bound to a key.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum DpopMode {
+    /// Bound tokens need a proof; tokens without binding are accepted as
+    /// bearer tokens.
+    #[default]
+    Allow,
+    /// Every token must be bound and come with a proof.
+    Require,
+}
+
+/// `[auth.dpop]`.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DpopConfig {
+    /// `allow` (default) or `require`.
+    pub mode: DpopMode,
+    /// The origin (and path prefix) clients call, e.g.
+    /// `https://api.example.com`: proofs name it in `htu`.
+    pub public_url: Option<String>,
+    /// How old a proof may be, in seconds (default 60, at most 300).
+    pub max_age_secs: u64,
+}
+
+impl Default for DpopConfig {
+    fn default() -> Self {
+        Self {
+            mode: DpopMode::Allow,
+            public_url: None,
+            max_age_secs: 60,
+        }
+    }
+}
+
+/// The most proofs remembered against replays.
+const MAX_SEEN: usize = 100_000;
+/// A proof's most bytes.
+const MAX_PROOF: usize = 8 * 1024;
+/// How far in the future `iat` may be (clock skew).
+const FUTURE_SKEW: u64 = 5;
+
+/// Checks DPoP proofs.
+pub struct Dpop {
+    config: DpopConfig,
+    /// The public URL, normalised; in dev/test the request's `Host` is used
+    /// without one.
+    base: Option<url::Url>,
+    dev: bool,
+    /// `jkt:jti` → when it may be forgotten.
+    seen: Mutex<HashMap<String, u64>>,
+}
+
+/// One request's proof, method and URL.
+pub(crate) struct Proof<'a> {
+    pub(crate) proof: &'a str,
+    pub(crate) method: &'a str,
+    /// Path of the request (no query).
+    pub(crate) path: &'a str,
+    /// The `Host` header (dev/test without `public_url`).
+    pub(crate) host: Option<&'a str>,
+    pub(crate) token: &'a str,
+    pub(crate) jkt: &'a str,
+}
+
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn b64(bytes: &[u8]) -> String {
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+}
+
+/// The RFC 7638 thumbprint (SHA-256, base64url) of a public JWK; `None`
+/// for a key type that cannot sign here or a key with missing members.
+pub fn thumbprint(jwk: &Value) -> Option<String> {
+    let s = |k: &str| jwk.get(k).and_then(Value::as_str);
+    // Members in lexicographic order, no whitespace (serde_json's map is
+    // ordered).
+    let canonical = match s("kty")? {
+        "EC" => json!({"crv": s("crv")?, "kty": "EC", "x": s("x")?, "y": s("y")?}),
+        "RSA" => json!({"e": s("e")?, "kty": "RSA", "n": s("n")?}),
+        "OKP" => json!({"crv": s("crv")?, "kty": "OKP", "x": s("x")?}),
+        _ => return None,
+    };
+    Some(b64(&Sha256::digest(canonical.to_string().as_bytes())))
+}
+
+/// Members only private or symmetric keys have.
+const PRIVATE: &[&str] = &["d", "p", "q", "dp", "dq", "qi", "oth", "k"];
+
+fn reject(why: impl Into<String>) -> Rejected {
+    Rejected(format!("DPoP proof: {}", why.into()))
+}
+
+impl Dpop {
+    /// From `[auth.dpop]`; `dev` for dev/test (no `public_url` needed).
+    pub fn new(config: DpopConfig, dev: bool) -> Result<Self> {
+        if !(1..=300).contains(&config.max_age_secs) {
+            return Err(Error::config("auth.dpop.max_age_secs: use 1 to 300"));
+        }
+        let base = match &config.public_url {
+            Some(u) => {
+                let url = url::Url::parse(u).map_err(|e| {
+                    Error::config(format!("auth.dpop.public_url `{u}` is not a URL: {e}"))
+                })?;
+                if !dev && url.scheme() != "https" {
+                    return Err(Error::config(format!(
+                        "auth.dpop.public_url must be https outside dev/test (got {u})"
+                    )));
+                }
+                if url.query().is_some() || url.fragment().is_some() {
+                    return Err(Error::config(
+                        "auth.dpop.public_url: no query or fragment, only scheme, host and path",
+                    ));
+                }
+                Some(url)
+            }
+            None if !dev && config.mode == DpopMode::Require => {
+                return Err(Error::config(
+                    "auth.dpop.mode = \"require\" needs auth.dpop.public_url outside dev/test \
+                     (how clients reach this API, e.g. \"https://api.example.com\"): proofs \
+                     are checked against it",
+                ));
+            }
+            None => None,
+        };
+        Ok(Self {
+            config,
+            base,
+            dev,
+            seen: Mutex::new(HashMap::new()),
+        })
+    }
+
+    /// The mode.
+    pub fn mode(&self) -> DpopMode {
+        self.config.mode
+    }
+
+    /// The URL a proof for this request must name.
+    fn expected_url(
+        &self,
+        path: &str,
+        host: Option<&str>,
+    ) -> std::result::Result<String, Rejected> {
+        let base = match (&self.base, host) {
+            (Some(b), _) => b.clone(),
+            (None, Some(h)) if self.dev => url::Url::parse(&format!("http://{h}"))
+                .map_err(|_| reject("the Host header is not a host"))?,
+            _ => {
+                return Err(reject(
+                    "auth.dpop.public_url is not set, so no proof can be checked",
+                ));
+            }
+        };
+        let prefix = base.path().trim_end_matches('/');
+        let mut url = base.clone();
+        url.set_path(&format!("{prefix}{path}"));
+        Ok(url.to_string())
+    }
+
+    /// Checks a proof (RFC 9449 §4.3).
+    pub(crate) fn check(&self, p: Proof<'_>) -> std::result::Result<(), Rejected> {
+        if p.proof.len() > MAX_PROOF {
+            return Err(reject("too large"));
+        }
+        // The header, also its raw JSON: jsonwebtoken drops private members.
+        let raw_header: Value = p
+            .proof
+            .split('.')
+            .next()
+            .and_then(|h| {
+                base64::engine::general_purpose::URL_SAFE_NO_PAD
+                    .decode(h)
+                    .ok()
+            })
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .ok_or_else(|| reject("malformed"))?;
+        if raw_header.get("typ").and_then(Value::as_str) != Some("dpop+jwt") {
+            return Err(reject("typ is not dpop+jwt"));
+        }
+        let jwk_raw = raw_header
+            .get("jwk")
+            .filter(|j| j.is_object())
+            .ok_or_else(|| reject("no jwk in the header"))?;
+        if PRIVATE.iter().any(|m| jwk_raw.get(m).is_some()) {
+            return Err(reject("the jwk is a private or symmetric key"));
+        }
+        let header =
+            jsonwebtoken::decode_header(p.proof).map_err(|e| reject(format!("malformed: {e}")))?;
+        if !ALLOWED.contains(&header.alg) {
+            return Err(reject(format!(
+                "algorithm {:?} is not accepted",
+                header.alg
+            )));
+        }
+        let jwk = header
+            .jwk
+            .as_ref()
+            .ok_or_else(|| reject("no jwk in the header"))?;
+        let key = DecodingKey::from_jwk(jwk).map_err(|e| reject(format!("unusable jwk: {e}")))?;
+        let mut validation = Validation::new(header.alg);
+        validation.set_required_spec_claims::<&str>(&[]);
+        validation.validate_exp = false;
+        validation.validate_nbf = false;
+        validation.validate_aud = false;
+        let claims = jsonwebtoken::decode::<Value>(p.proof, &key, &validation)
+            .map_err(|e| reject(format!("signature: {e}")))?
+            .claims;
+        // The key the token is bound to.
+        let thumb = thumbprint(jwk_raw).ok_or_else(|| reject("unusable jwk"))?;
+        if thumb != p.jkt {
+            return Err(reject("signed by another key than the token is bound to"));
+        }
+        let text = |k: &str| claims.get(k).and_then(Value::as_str);
+        if text("htm") != Some(p.method) {
+            return Err(reject("htm is not this request's method"));
+        }
+        let htu = text("htu").ok_or_else(|| reject("no htu"))?;
+        let htu = url::Url::parse(htu).map_err(|_| reject("htu is not a URL"))?;
+        let mut htu_plain = htu.clone();
+        htu_plain.set_query(None);
+        htu_plain.set_fragment(None);
+        if htu_plain.to_string() != self.expected_url(p.path, p.host)? {
+            return Err(reject("htu is not this request's URL"));
+        }
+        let ath = b64(&Sha256::digest(p.token.as_bytes()));
+        if text("ath") != Some(ath.as_str()) {
+            return Err(reject("ath does not match the access token"));
+        }
+        let iat = claims
+            .get("iat")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| reject("no iat"))?;
+        let now = now();
+        if iat > now + FUTURE_SKEW || iat + self.config.max_age_secs < now {
+            return Err(reject("iat is not recent"));
+        }
+        let jti = text("jti")
+            .filter(|j| !j.is_empty() && j.len() <= 256)
+            .ok_or_else(|| reject("no jti"))?;
+        self.first_use(
+            &format!("{thumb}:{jti}"),
+            iat + self.config.max_age_secs + FUTURE_SKEW,
+        )
+    }
+
+    /// Remembers a proof until it is too old anyway; refuses one seen before.
+    fn first_use(&self, key: &str, until: u64) -> std::result::Result<(), Rejected> {
+        let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+        if seen.len() >= MAX_SEEN {
+            let now = now();
+            seen.retain(|_, t| *t >= now);
+            if seen.len() >= MAX_SEEN {
+                // Fail closed: a flood of proofs must not open a replay window.
+                tracing::warn!("DPoP: too many recent proofs to remember; proof refused");
+                return Err(reject("too many recent proofs"));
+            }
+        }
+        if seen.insert(key.to_string(), until).is_some() {
+            return Err(reject("replayed (jti seen before)"));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use aws_lc_rs::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair};
+    use jsonwebtoken::{Algorithm, EncodingKey, Header};
+
+    /// A client key: its signing key and public JWK.
+    pub(crate) struct ClientKey {
+        pub(crate) encoding: EncodingKey,
+        pub(crate) jwk: Value,
+    }
+
+    impl ClientKey {
+        pub(crate) fn new() -> Self {
+            let pair = EcdsaKeyPair::generate(&ECDSA_P256_SHA256_FIXED_SIGNING).unwrap();
+            let pkcs8 = pair.to_pkcs8v1().unwrap();
+            let public = pair.public_key().as_ref();
+            Self {
+                encoding: EncodingKey::from_ec_der(pkcs8.as_ref()),
+                jwk: json!({"kty": "EC", "crv": "P-256", "x": b64(&public[1..33]), "y": b64(&public[33..65])}),
+            }
+        }
+
+        pub(crate) fn jkt(&self) -> String {
+            thumbprint(&self.jwk).unwrap()
+        }
+
+        /// A proof with these claims and header changes.
+        pub(crate) fn proof_with(&self, claims: Value, header: impl FnOnce(&mut Value)) -> String {
+            let mut h = json!({"typ": "dpop+jwt", "alg": "ES256", "jwk": self.jwk});
+            header(&mut h);
+            let header: Header = serde_json::from_value(h.clone()).unwrap();
+            let mut token = jsonwebtoken::encode(&header, &claims, &self.encoding).unwrap();
+            // jsonwebtoken drops unknown header members: put the raw header in
+            // and sign again by hand where a test needs it.
+            if h["jwk"].get("d").is_some() {
+                let raw = b64(h.to_string().as_bytes());
+                let rest = token.split_once('.').unwrap().1.to_string();
+                token = format!("{raw}.{rest}");
+            }
+            token
+        }
+
+        pub(crate) fn proof(&self, method: &str, url: &str, token: &str) -> String {
+            self.proof_with(
+                json!({
+                    "htm": method,
+                    "htu": url,
+                    "iat": now(),
+                    "jti": uuid(),
+                    "ath": b64(&Sha256::digest(token.as_bytes())),
+                }),
+                |_| {},
+            )
+        }
+    }
+
+    fn uuid() -> String {
+        let mut b = [0u8; 16];
+        getrandom::fill(&mut b).unwrap();
+        b64(&b)
+    }
+
+    fn dpop() -> Dpop {
+        Dpop::new(
+            DpopConfig {
+                public_url: Some("https://api.example.com/v1".into()),
+                ..DpopConfig::default()
+            },
+            false,
+        )
+        .unwrap()
+    }
+
+    fn check(d: &Dpop, proof: &str, jkt: &str) -> std::result::Result<(), Rejected> {
+        d.check(Proof {
+            proof,
+            method: "POST",
+            path: "/orders",
+            host: Some("evil.example"),
+            token: "the-token",
+            jkt,
+        })
+    }
+
+    #[test]
+    fn thumbprints_follow_rfc_7638() {
+        // RFC 7638 §3.1.
+        let jwk = json!({
+            "kty": "RSA",
+            "n": "0vx7agoebGcQSuuPiLJXZptN9nndrQmbXEps2aiAFbWhM78LhWx4cbbfAAtVT86zwu1RK7aPFFxuhDR1L6tSoc_BJECPebWKRXjBZCiFV4n3oknjhMstn64tZ_2W-5JsGY4Hc5n9yBXArwl93lqt7_RN5w6Cf0h4QyQ5v-65YGjQR0_FDW2QvzqY368QQMicAtaSqzs8KJZgnYb9c7d0zgdAZHzu6qMQvRL5hajrn1n91CbOpbISD08qNLyrdkt-bFTWhAI4vMQFh6WeZu0fM4lFd2NcRwr3XPksINHaQ-G_xBniIqbw0Ls1jF44-csFCur-kEgU8awapJzKnqDKgw",
+            "e": "AQAB",
+            "alg": "RS256",
+            "kid": "2011-04-29"
+        });
+        assert_eq!(
+            thumbprint(&jwk).unwrap(),
+            "NzbLsXh8uDCcd-6MNwXF4W_7noWXFZAfHkxZsRGC9Xs"
+        );
+        assert!(thumbprint(&json!({"kty": "oct", "k": "c2VjcmV0"})).is_none());
+    }
+
+    #[test]
+    fn a_valid_proof_passes_once() {
+        let key = ClientKey::new();
+        let d = dpop();
+        let proof = key.proof("POST", "https://api.example.com/v1/orders?x=1", "the-token");
+        assert!(check(&d, &proof, &key.jkt()).is_ok());
+        // Replayed: refused.
+        let err = check(&d, &proof, &key.jkt()).unwrap_err();
+        assert!(err.0.contains("replayed"), "{}", err.0);
+    }
+
+    #[test]
+    fn attacks_on_proofs_fail() {
+        let key = ClientKey::new();
+        let other = ClientKey::new();
+        let d = dpop();
+        let url = "https://api.example.com/v1/orders";
+        let claims = |m: &str, u: &str, ath: &str, iat: u64| json!({"htm": m, "htu": u, "iat": iat, "jti": uuid(), "ath": ath});
+        let ath = b64(&Sha256::digest(b"the-token"));
+        let cases: Vec<(&str, String, String)> = vec![
+            // A proof of another key than the token is bound to.
+            (
+                "another key",
+                other.proof("POST", url, "the-token"),
+                key.jkt(),
+            ),
+            (
+                "another method",
+                key.proof("GET", url, "the-token"),
+                key.jkt(),
+            ),
+            (
+                "another URL",
+                key.proof("POST", "https://api.example.com/v1/admin", "the-token"),
+                key.jkt(),
+            ),
+            (
+                "another host",
+                key.proof("POST", "https://evil.example/v1/orders", "the-token"),
+                key.jkt(),
+            ),
+            (
+                "another token",
+                key.proof("POST", url, "stolen-elsewhere"),
+                key.jkt(),
+            ),
+            (
+                "old",
+                key.proof_with(claims("POST", url, &ath, now() - 600), |_| {}),
+                key.jkt(),
+            ),
+            (
+                "future",
+                key.proof_with(claims("POST", url, &ath, now() + 600), |_| {}),
+                key.jkt(),
+            ),
+            (
+                "no jti",
+                key.proof_with(
+                    json!({"htm": "POST", "htu": url, "iat": now(), "ath": ath}),
+                    |_| {},
+                ),
+                key.jkt(),
+            ),
+            (
+                "wrong typ",
+                key.proof_with(claims("POST", url, &ath, now()), |h| {
+                    h["typ"] = json!("JWT")
+                }),
+                key.jkt(),
+            ),
+            (
+                "no jwk",
+                key.proof_with(claims("POST", url, &ath, now()), |h| {
+                    h.as_object_mut().unwrap().remove("jwk");
+                }),
+                key.jkt(),
+            ),
+            // The header's key replaced by another one: the signature fails.
+            (
+                "swapped jwk",
+                key.proof_with(claims("POST", url, &ath, now()), |h| {
+                    h["jwk"] = other.jwk.clone()
+                }),
+                other.jkt(),
+            ),
+            (
+                "private jwk",
+                key.proof_with(claims("POST", url, &ath, now()), |h| {
+                    h["jwk"]["d"] = json!("AAAA")
+                }),
+                key.jkt(),
+            ),
+            ("not a jwt", "x.y.z".into(), key.jkt()),
+            ("too large", "a".repeat(9000), key.jkt()),
+        ];
+        for (what, proof, jkt) in cases {
+            assert!(check(&d, &proof, &jkt).is_err(), "{what} was accepted");
+        }
+        // A symmetric (HS256) proof is refused whatever its key.
+        let hs = jsonwebtoken::encode(
+            &serde_json::from_value::<Header>(
+                json!({"typ": "dpop+jwt", "alg": "HS256", "jwk": {"kty": "oct", "k": "c2VjcmV0"}}),
+            )
+            .unwrap(),
+            &claims("POST", url, &ath, now()),
+            &EncodingKey::from_secret(b"secret").unwrap(),
+        )
+        .unwrap();
+        assert!(check(&d, &hs, &key.jkt()).is_err());
+        let _ = Algorithm::ES256;
+    }
+
+    #[test]
+    fn settings_are_checked() {
+        let require = DpopConfig {
+            mode: DpopMode::Require,
+            ..DpopConfig::default()
+        };
+        assert!(
+            Dpop::new(require.clone(), false)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("public_url")
+        );
+        assert!(Dpop::new(require, true).is_ok());
+        let http = DpopConfig {
+            public_url: Some("http://api.example.com".into()),
+            ..DpopConfig::default()
+        };
+        assert!(Dpop::new(http, false).is_err());
+        let old = DpopConfig {
+            max_age_secs: 3600,
+            ..DpopConfig::default()
+        };
+        assert!(Dpop::new(old, true).is_err());
+        // Without public_url outside dev, no bound token gets through.
+        let d = Dpop::new(DpopConfig::default(), false).unwrap();
+        let key = ClientKey::new();
+        let proof = key.proof("POST", "https://evil.example/orders", "the-token");
+        assert!(check(&d, &proof, &key.jkt()).is_err());
+    }
+}

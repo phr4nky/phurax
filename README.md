@@ -129,6 +129,29 @@ The `oidc` extension verifies bearer tokens against your identity provider's JWK
 
 The handler receives the caller as a typed `Principal` parameter.
 
+#### Tokens bound to the client's key (DPoP)
+
+A bearer token works for whoever holds it. With DPoP (RFC 9449) the identity provider binds the
+token to the client's key (`cnf.jkt`), and the client signs a short proof for every request:
+
+```toml
+[auth.dpop]
+mode = "allow"                          # default; "require": only bound tokens are accepted
+public_url = "https://api.example.com"  # how clients reach this API (required outside dev/test)
+max_age_secs = 60
+```
+
+- A bound token is accepted only as `Authorization: DPoP <token>` with exactly one `DPoP` proof:
+  type `dpop+jwt`, an asymmetric signature by the public key in its header (private and symmetric
+  keys refused), for this method and URL (`htm`, `htu` against `public_url`, never the request's
+  `Host` outside dev/test), at most `max_age_secs` old, never seen before (`jti`), for this token
+  (`ath`), by the key the token is bound to. A bound token sent as `Bearer` is refused, so a
+  stolen one is useless without the key.
+- `mode = "require"` refuses every token that is not bound. Failures answer `401` with
+  `WWW-Authenticate: DPoP error="invalid_dpop_proof"`.
+- Seen proofs are remembered per instance (up to 100,000; beyond that new proofs are refused
+  rather than unchecked): keep `max_age_secs` short with several instances.
+
 ### Permissions and policies
 
 Roles say who someone is; permissions say what they may do. Map roles to permissions in
@@ -2283,7 +2306,6 @@ Next:
     ones (Standard Webhooks)
 - **Security**
   - Passkeys (WebAuthn) for browser sessions
-  - DPoP (RFC 9449): access tokens bound to the client's key
   - Post-quantum key exchange for Redis (TLS), MongoDB and Kafka connections
   - Post-quantum signatures (ML-DSA) for access tokens, once JOSE standardises them
 

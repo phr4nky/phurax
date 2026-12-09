@@ -134,6 +134,10 @@ name = "security"
 required-features = ["oidc", "testing"]
 
 [[test]]
+name = "dpop"
+required-features = ["oidc", "testing"]
+
+[[test]]
 name = "rest_client_tracing"
 required-features = ["rest-client", "otel"]
 
