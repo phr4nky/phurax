@@ -335,6 +335,14 @@ fn frames(event: AgentEvent, tool_calls: bool) -> Vec<Value> {
             "content": content,
             "role": "tool",
         })],
+        // The run waits for a person: the frontend shows it, never decides.
+        AgentEvent::Approval(p) => {
+            let mut value = json!({"id": p.id, "tool": p.tool, "expiresAt": p.expires_at});
+            if tool_calls {
+                value["input"] = p.input;
+            }
+            vec![json!({"type": "CUSTOM", "name": "phurax.approval_required", "value": value})]
+        }
         _ => Vec::new(),
     }
 }

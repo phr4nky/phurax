@@ -585,6 +585,40 @@ let reply = self.agent.run(&principal, question).await?;   // AgentReply { text,
 `agent.chat(Chat::new()…)` runs it on a whole conversation. In tests, `provider = "mock"`
 calls a tool when the question contains `call:<tool> {json}`.
 
+##### Human approval of tool calls
+
+Consequential calls can wait for a person (human oversight, EU AI Act Art. 14):
+
+```rust
+#[agent(purpose = "order-support", tools = ["order_status", "cancel_order"],
+        approve = ["cancel_order"], approvers = ["support-lead"])]
+pub struct OrderAgent;
+
+let reply = self.agent.run(&principal, question).await?;
+if let Some(pending) = &reply.pending {
+    // pending.id, pending.tool, pending.input: show them to a support lead
+}
+
+// later, possibly on another instance:
+let reply = self.agent.approve(&lead, &id).await?;          // the tool runs, the run goes on
+let reply = self.agent.reject(&lead, &id, "already shipped").await?; // the model is told why
+```
+
+- When the model calls `cancel_order`, the run pauses: the calls before it in the same turn have
+  run, `reply.text` holds what the model wrote, `reply.pending` says what waits.
+- **Four eyes.** Only a principal with one of the `approvers` roles decides, never the caller
+  itself, and only in the caller's tenant (`403` otherwise). `pending_approval(&lead, id)` shows
+  the call to such a person.
+- **Once.** A paused run is handed out a single time: a second decision, an expired or unknown id
+  get `404`, so a replayed approval never runs a tool twice. The approved tool runs as the
+  original caller, with its access rule checked again.
+- Paused runs wait in `[llm.approvals] store = "memory"` (one instance) or `"redis"` (shared,
+  feature `redis`) for `ttl_secs` (default 86400). The caller's access token is not kept.
+- Audit events `agent.approval_requested <tool>`, `agent.approval <tool>` (200 approved, 403
+  rejected), metric `llm_agent_approvals_total`; AG-UI streams emit a `CUSTOM` event
+  `phurax.approval_required`. The AI-BOM lists `phurax:approval-required`, and `cargo phurax aibom`
+  notes high-risk uses whose agents act without approval.
+
 ##### Tools of other MCP servers
 
 `mcp = ["tickets"]` gives an agent the tools of another MCP server, over a REST client (its
@@ -2900,6 +2934,12 @@ Next:
 
 - **Security**
   - Post-quantum signatures (ML-DSA) for access tokens, once JOSE standardises them
+- **Compliance**
+  - DORA: register of ICT third-party providers (`cargo phurax third-parties`) from the REST
+    clients, LLM providers, brokers and databases an application uses
+  - NIS2: security events (failed logins, refused access, rate limits, approvals) as a stream for
+    SIEMs, in a standard format
+  - EU AI Act Art. 50: disclosure helper that marks AI-generated content in responses
 
 ## License
 

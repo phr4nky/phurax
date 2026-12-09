@@ -120,6 +120,18 @@ impl Register {
                      #[agent]",
                 ));
             }
+            let high = a.purpose.as_deref().is_some_and(|p| {
+                self.purposes
+                    .iter()
+                    .any(|d| d.name == p && d.risk.as_deref() == Some("high"))
+            });
+            if high && !a.tools.is_empty() && a.approve.is_empty() {
+                out.push(Finding::note(
+                    format!("agent:{}", a.name),
+                    "a high-risk use whose agent acts without a person: let consequential tool \
+                     calls wait for one (Art. 14), #[agent(approve = [\"…\"], approvers = [\"…\"])]",
+                ));
+            }
         }
         out
     }
@@ -212,6 +224,10 @@ impl Register {
             if !a.agents.is_empty() {
                 properties.push(property("phurax:a2a-agents", list(&a.agents)));
             }
+            if !a.approve.is_empty() {
+                properties.push(property("phurax:approval-required", list(&a.approve)));
+                properties.push(property("phurax:approvers", list(&a.approvers)));
+            }
             components.push(json!({
                 "type": "application",
                 "bom-ref": format!("agent:{}", a.name),
@@ -277,6 +293,46 @@ mod tests {
         );
         let with_trail = r.findings(Controls { audit_trail: true });
         assert!(!with_trail.iter().any(|f| f.message.contains("audit-trail")));
+    }
+
+    #[test]
+    fn high_risk_agents_acting_alone_are_noted() {
+        let mut r = register(&format!(
+            "[llm]\ndefault = \"claude\"\n{MODELS}\
+             [llm.purposes.credit]\ndescription = \"Scores loans\"\nrisk = \"high\"\nowner = \"risk@x\"\nroles = [\"x\"]\n"
+        ));
+        let agent = crate::governance::AgentEntry {
+            name: "LoanAgent".into(),
+            instructions: String::new(),
+            purpose: Some("credit".into()),
+            model: None,
+            tools: vec!["decline".into()],
+            mcp: Vec::new(),
+            agents: Vec::new(),
+            max_steps: 5,
+            approve: Vec::new(),
+            approvers: Vec::new(),
+        };
+        r.agents = vec![agent.clone()];
+        let alone = |r: &Register| {
+            r.findings(Controls { audit_trail: true })
+                .iter()
+                .any(|f| f.subject == "agent:LoanAgent" && f.message.contains("Art. 14"))
+        };
+        assert!(alone(&r));
+        r.agents = vec![crate::governance::AgentEntry {
+            approve: vec!["decline".into()],
+            approvers: vec!["officer".into()],
+            ..agent
+        }];
+        assert!(!alone(&r));
+        let (components, _) = r.to_cyclonedx();
+        assert!(
+            components
+                .to_vec()
+                .iter()
+                .any(|c| c.to_string().contains("phurax:approval-required"))
+        );
     }
 
     #[test]

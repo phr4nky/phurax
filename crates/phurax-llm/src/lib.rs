@@ -73,6 +73,7 @@ pub mod a2a;
 pub mod ag_ui;
 pub mod agent;
 pub mod aibom;
+pub mod approval;
 mod batch;
 mod budget;
 pub mod eval;
@@ -104,6 +105,7 @@ use serde_json::Value;
 pub use a2a::{A2aClient, A2aClientConfig, A2aClients, A2aExtension};
 pub use ag_ui::AgUiExtension;
 pub use agent::{Agent, AgentEvent, AgentReply, AgentSpec, AgentStep};
+pub use approval::{ApprovalStore, MemoryApprovalStore, PendingApproval};
 pub use budget::{BudgetStore, MemoryBudgetStore};
 pub use governance::{PersonalData, Purpose, PurposeConfig, Register};
 pub use image::Image;
@@ -638,6 +640,8 @@ pub struct Llm {
 
 struct Inner {
     container: OnceLock<Weak<Container>>,
+    approvals: Arc<dyn ApprovalStore>,
+    approval_ttl: std::time::Duration,
     tool_output_guard: phurax_ai::guard::OutputGuard,
     enabled: AtomicBool,
     disabled_models: RwLock<BTreeSet<String>>,
@@ -666,14 +670,26 @@ impl Llm {
     /// Builds the gateway from `[llm]` with an in-memory budget store
     /// (normally done by the extension).
     pub fn from_config(config: &Config) -> Result<Self> {
-        Self::build(config, None, Arc::new(MemoryBudgetStore::default()))
+        Self::build(
+            config,
+            None,
+            Arc::new(MemoryBudgetStore::default()),
+            Arc::new(MemoryApprovalStore::default()),
+        )
     }
 
     fn build(
         config: &Config,
         secrets: Option<Secrets>,
         store: Arc<dyn BudgetStore>,
+        approvals: Arc<dyn ApprovalStore>,
     ) -> Result<Self> {
+        let approval_ttl: u64 = config.get_or("llm.approvals.ttl_secs", 86_400)?;
+        if !(60..=30 * 86_400).contains(&approval_ttl) {
+            return Err(Error::config(
+                "llm.approvals.ttl_secs: 60 to 2592000 (how long a tool call waits for a decision)",
+            ));
+        }
         let store_kind: String = config.get_or("llm.budget.store", "memory".to_string())?;
         let cfg: LlmConfig = config.get_section("llm")?;
         let network = phurax_core::NetworkConfig::load(config)?;
@@ -755,6 +771,8 @@ impl Llm {
         Ok(Self {
             inner: Arc::new(Inner {
                 container: OnceLock::new(),
+                approvals,
+                approval_ttl: std::time::Duration::from_secs(approval_ttl),
                 tool_output_guard: cfg
                     .tool_output_guard
                     .unwrap_or(phurax_ai::guard::OutputGuard::Block),
@@ -855,6 +873,8 @@ impl Llm {
                     mcp: a.mcp.iter().map(|t| t.to_string()).collect(),
                     agents: a.agents.iter().map(|t| t.to_string()).collect(),
                     max_steps: a.max_steps,
+                    approve: a.approve.iter().map(|t| t.to_string()).collect(),
+                    approvers: a.approvers.iter().map(|t| t.to_string()).collect(),
                 })
                 .collect(),
             tool_output_guard: format!("{:?}", inner.tool_output_guard).to_ascii_lowercase(),
@@ -1853,13 +1873,40 @@ impl Extension for LlmExtension {
                 )));
             }
         };
+        let approvals: String = config.get_or("llm.approvals.store", "memory".to_string())?;
+        let approvals: Arc<dyn ApprovalStore> = match approvals.as_str() {
+            "memory" => Arc::new(MemoryApprovalStore::default()),
+            "redis" => redis_approvals(container)?,
+            other => {
+                return Err(Error::config(format!(
+                    "llm.approvals.store: `{other}` is unknown (use \"memory\" or \"redis\")"
+                )));
+            }
+        };
         let secrets = container.try_get::<Secrets>().map(|s| (*s).clone());
-        let llm = Llm::build(config, secrets, store)?;
+        let llm = Llm::build(config, secrets, store, approvals)?;
         let _ = llm.inner.container.set(Arc::downgrade(container));
         tracing::info!(models = ?llm.models(), default = ?llm.inner.default, "LLM gateway ready");
         container.insert(llm);
         Ok(())
     }
+}
+
+#[cfg(not(feature = "redis"))]
+fn redis_approvals(_: &Container) -> Result<Arc<dyn ApprovalStore>> {
+    Err(Error::config(
+        "llm.approvals.store = \"redis\" needs the `redis` feature of phurax (`cargo phurax add redis`)",
+    ))
+}
+
+#[cfg(feature = "redis")]
+fn redis_approvals(container: &Container) -> Result<Arc<dyn ApprovalStore>> {
+    let redis = container.try_get::<phurax_redis::Redis>().ok_or_else(|| {
+        Error::config("llm.approvals.store = \"redis\" needs the redis extension (`[redis] url`)")
+    })?;
+    Ok(Arc::new(approval::redis_store::RedisApprovalStore(
+        redis.connection(),
+    )))
 }
 
 #[cfg(not(feature = "redis"))]

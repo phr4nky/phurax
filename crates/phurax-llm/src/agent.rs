@@ -47,6 +47,7 @@ use serde_json::Value;
 use crate::a2a::{A2aClient, A2aClients};
 use crate::mcp_client::{McpClient, McpClients};
 
+use crate::approval::{Call, Decision, Paused, PendingApproval, check_approver};
 use crate::{Chat, Llm, Part, Role, Stop, ToolSpec, Turn, Usage};
 
 /// What `#[agent]` declares. Rarely used directly.
@@ -69,6 +70,10 @@ pub struct AgentSpec {
     pub agents: &'static [&'static str],
     /// The most model turns per run.
     pub max_steps: u32,
+    /// Tools whose calls wait for a person's approval.
+    pub approve: &'static [&'static str],
+    /// Roles of which the approver needs one.
+    pub approvers: &'static [&'static str],
 }
 
 inventory::collect!(AgentSpec);
@@ -111,6 +116,14 @@ enum ToolKind<'a> {
     Agent(&'a A2aClient),
 }
 
+/// A run in progress.
+struct Run {
+    chat: Chat,
+    usage: Usage,
+    steps: Vec<AgentStep>,
+    turns_left: u32,
+}
+
 /// What a tool call did, in order.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AgentStep {
@@ -149,6 +162,8 @@ pub enum AgentEvent {
         /// `false` if it was refused or failed.
         ok: bool,
     },
+    /// A tool call waits for a person's decision; the run pauses.
+    Approval(PendingApproval),
 }
 
 /// An agent's answer.
@@ -164,6 +179,10 @@ pub struct AgentReply {
     pub stop: Stop,
     /// The tool calls, in order.
     pub steps: Vec<AgentStep>,
+    /// A tool call that waits for a person's decision: the run is paused
+    /// and `text` holds what the model wrote so far. Continue it with
+    /// [`Agent::approve`] or [`Agent::reject`].
+    pub pending: Option<PendingApproval>,
 }
 
 impl Agent {
@@ -180,6 +199,18 @@ impl Agent {
             .ok_or_else(|| err("needs the llm extension (feature `llm`)".into()))?;
         if spec.max_steps == 0 {
             return Err(err("max_steps must be at least 1".into()));
+        }
+        for t in spec.approve {
+            if !spec.tools.contains(t) {
+                return Err(err(format!(
+                    "approve lists `{t}`, which is not in tools: only its own tools can wait for approval"
+                )));
+            }
+        }
+        if !spec.approve.is_empty() && spec.approvers.is_empty() {
+            return Err(err(
+                "approve needs approvers: the roles of the people who decide (approvers = [\"support-lead\"])".into(),
+            ));
         }
         match spec.purpose {
             Some(p) if !llm.inner.purposes.is_empty() && !llm.inner.purposes.contains_key(p) => {
@@ -362,11 +393,6 @@ impl Agent {
         mut chat: Chat,
         events: Option<&tokio::sync::mpsc::UnboundedSender<AgentEvent>>,
     ) -> Result<AgentReply> {
-        let emit = |event: AgentEvent| {
-            if let Some(events) = events {
-                let _ = events.send(event);
-            }
-        };
         let spec = &self.spec;
         let mut system = format!("{}\n\n{TOOL_RULE}", spec.instructions.trim());
         if let Some(own) = chat.system.take() {
@@ -379,14 +405,112 @@ impl Agent {
         if chat.model.is_none() {
             chat.model = spec.model.map(str::to_string);
         }
-        let principal = chat.principal.clone();
+        self.drive(
+            Run {
+                chat,
+                usage: Usage::default(),
+                steps: Vec::new(),
+                turns_left: spec.max_steps,
+            },
+            None,
+            events,
+        )
+        .await
+    }
+
+    /// Model turns and tool calls until an answer, a pause for approval, or
+    /// `max_steps`. With `resume`, a paused turn is finished first.
+    async fn drive(
+        &self,
+        mut run: Run,
+        resume: Option<(Paused, Decision, Principal)>,
+        events: Option<&tokio::sync::mpsc::UnboundedSender<AgentEvent>>,
+    ) -> Result<AgentReply> {
+        let emit = |event: AgentEvent| {
+            if let Some(events) = events {
+                let _ = events.send(event);
+            }
+        };
+        let spec = &self.spec;
+        let principal = run.chat.principal.clone();
         // Only what the caller may use is offered.
         let offered = self.offered(principal.as_ref()).await;
-        chat.tools = offered.iter().map(|t| t.spec.clone()).collect();
+        run.chat.tools = offered.iter().map(|t| t.spec.clone()).collect();
 
-        let mut usage = Usage::default();
-        let mut steps = Vec::new();
-        for _ in 0..spec.max_steps {
+        if let Some((paused, decision, approver)) = resume {
+            let mut asked = paused
+                .asked
+                .iter()
+                .map(crate::approval::part_from_json)
+                .collect::<Result<Vec<_>>>()?;
+            let mut results = paused
+                .results
+                .iter()
+                .map(crate::approval::part_from_json)
+                .collect::<Result<Vec<_>>>()?;
+            let call = paused.call;
+            let action = format!("agent.approval {}", call.name);
+            let (content, ok) = match decision {
+                Decision::Approve => {
+                    phurax_core::audit::record(spec.name, "agent", &action, Some(&approver), 200);
+                    self.call_tool(&offered, &call.name, call.input.clone(), principal.as_ref())
+                        .await
+                }
+                Decision::Reject(reason) => {
+                    phurax_core::audit::record(spec.name, "agent", &action, Some(&approver), 403);
+                    let reason: String = reason.chars().take(500).collect();
+                    (
+                        format!("a person rejected this call: {}", reason.trim()),
+                        false,
+                    )
+                }
+            };
+            run.steps.push(AgentStep {
+                tool: call.name.clone(),
+                ok,
+            });
+            emit(AgentEvent::ToolResult {
+                id: call.id.clone(),
+                content: content.clone(),
+                ok,
+            });
+            asked.push(Part::ToolUse {
+                id: call.id.clone(),
+                name: call.name,
+                input: call.input,
+            });
+            results.push(Part::ToolResult {
+                id: call.id,
+                content,
+                is_error: !ok,
+            });
+            if let Some(reply) = self
+                .calls(
+                    &mut run,
+                    &offered,
+                    paused.remaining,
+                    &mut asked,
+                    &mut results,
+                    &paused.model,
+                    String::new(),
+                    &emit,
+                )
+                .await?
+            {
+                return Ok(reply);
+            }
+            run.chat.messages.push(Turn {
+                role: Role::Assistant,
+                parts: asked,
+            });
+            run.chat.messages.push(Turn {
+                role: Role::User,
+                parts: results,
+            });
+        }
+
+        while run.turns_left > 0 {
+            run.turns_left -= 1;
             let (reply, redaction) = match events {
                 Some(events) => {
                     // Pieces of text as they arrive. A reader that left
@@ -403,7 +527,7 @@ impl Agent {
                         }
                     };
                     let (result, ()) =
-                        tokio::join!(self.llm.run_inner(chat.clone(), Some(tx)), forward);
+                        tokio::join!(self.llm.run_inner(run.chat.clone(), Some(tx)), forward);
                     if events.is_closed() {
                         return Err(Error::bad_request(format!(
                             "#[agent] {}: the run was cancelled (nobody reads it any more)",
@@ -412,9 +536,9 @@ impl Agent {
                     }
                     result?
                 }
-                None => self.llm.run(chat.clone()).await?,
+                None => self.llm.run(run.chat.clone()).await?,
             };
-            usage += reply.usage;
+            run.usage += reply.usage;
             let shown = |text: &str| {
                 if self.llm.inner.restore {
                     redaction.restore(text)
@@ -428,68 +552,54 @@ impl Agent {
                 return Ok(AgentReply {
                     text,
                     model: reply.model,
-                    usage,
+                    usage: run.usage,
                     stop: reply.stop,
-                    steps,
+                    steps: std::mem::take(&mut run.steps),
+                    pending: None,
                 });
             }
             // The conversation keeps the original values: every turn is
             // redacted afresh, with the same placeholders.
             let mut asked = Vec::new();
+            let shown_text = shown(&reply.text);
             if !reply.text.is_empty() {
-                emit(AgentEvent::Text(shown(&reply.text)));
+                emit(AgentEvent::Text(shown_text.clone()));
                 asked.push(Part::Text(redaction.restore(&reply.text)));
             }
+            let calls = reply
+                .tool_calls
+                .into_iter()
+                .map(|c| {
+                    let mut input = c.input;
+                    redaction.restore_json(&mut input);
+                    Call {
+                        id: c.id,
+                        name: c.name,
+                        input,
+                    }
+                })
+                .collect();
             let mut results = Vec::new();
-            for call in reply.tool_calls {
-                let mut input = call.input;
-                redaction.restore_json(&mut input);
-                emit(AgentEvent::ToolCall {
-                    id: call.id.clone(),
-                    name: call.name.clone(),
-                    input: input.clone(),
-                });
-                let kind = match offered.iter().find(|t| t.spec.name == call.name) {
-                    Some(Offered {
-                        kind: ToolKind::Local(..),
-                        ..
-                    }) => "function",
-                    _ => "extension",
-                };
-                let span = crate::telemetry::tool(&call.name, &call.id, kind);
-                let (content, ok) = tracing::Instrument::instrument(
-                    self.call_tool(&offered, &call.name, input.clone(), principal.as_ref()),
-                    span.clone(),
+            if let Some(reply) = self
+                .calls(
+                    &mut run,
+                    &offered,
+                    calls,
+                    &mut asked,
+                    &mut results,
+                    &reply.model,
+                    shown_text,
+                    &emit,
                 )
-                .await;
-                if !ok {
-                    crate::telemetry::failed(&span, "tool_error");
-                }
-                steps.push(AgentStep {
-                    tool: call.name.clone(),
-                    ok,
-                });
-                emit(AgentEvent::ToolResult {
-                    id: call.id.clone(),
-                    content: content.clone(),
-                    ok,
-                });
-                asked.push(Part::ToolUse {
-                    id: call.id.clone(),
-                    name: call.name,
-                    input,
-                });
-                results.push(Part::ToolResult {
-                    id: call.id,
-                    content,
-                    is_error: !ok,
-                });
+                .await?
+            {
+                return Ok(reply);
             }
-            chat.messages.push(Turn {
+            run.chat.messages.push(Turn {
                 role: Role::Assistant,
                 parts: asked,
             });
-            chat.messages.push(Turn {
+            run.chat.messages.push(Turn {
                 role: Role::User,
                 parts: results,
             });
@@ -504,6 +614,223 @@ impl Agent {
             spec.name,
             spec.max_steps
         )))
+    }
+
+    /// Runs the calls of one model turn in order. A call that needs a
+    /// person's approval pauses the run: the reply that says so is returned.
+    #[allow(clippy::too_many_arguments)]
+    async fn calls(
+        &self,
+        run: &mut Run,
+        offered: &[Offered<'_>],
+        calls: Vec<Call>,
+        asked: &mut Vec<Part>,
+        results: &mut Vec<Part>,
+        model: &str,
+        text: String,
+        emit: &(dyn Fn(AgentEvent) + Sync),
+    ) -> Result<Option<AgentReply>> {
+        let principal = run.chat.principal.clone();
+        let mut calls = std::collections::VecDeque::from(calls);
+        while let Some(call) = calls.pop_front() {
+            emit(AgentEvent::ToolCall {
+                id: call.id.clone(),
+                name: call.name.clone(),
+                input: call.input.clone(),
+            });
+            let is_offered = offered.iter().any(|t| t.spec.name == call.name);
+            if is_offered && self.spec.approve.contains(&call.name.as_str()) {
+                let pending = self
+                    .pause(
+                        run,
+                        model,
+                        asked,
+                        results,
+                        call,
+                        calls.into_iter().collect(),
+                    )
+                    .await?;
+                emit(AgentEvent::Approval(pending.clone()));
+                return Ok(Some(AgentReply {
+                    text,
+                    model: model.to_string(),
+                    usage: run.usage,
+                    stop: Stop::ToolUse,
+                    steps: std::mem::take(&mut run.steps),
+                    pending: Some(pending),
+                }));
+            }
+            let kind = match offered.iter().find(|t| t.spec.name == call.name) {
+                Some(Offered {
+                    kind: ToolKind::Local(..),
+                    ..
+                }) => "function",
+                _ => "extension",
+            };
+            let span = crate::telemetry::tool(&call.name, &call.id, kind);
+            let (content, ok) = tracing::Instrument::instrument(
+                self.call_tool(offered, &call.name, call.input.clone(), principal.as_ref()),
+                span.clone(),
+            )
+            .await;
+            if !ok {
+                crate::telemetry::failed(&span, "tool_error");
+            }
+            run.steps.push(AgentStep {
+                tool: call.name.clone(),
+                ok,
+            });
+            emit(AgentEvent::ToolResult {
+                id: call.id.clone(),
+                content: content.clone(),
+                ok,
+            });
+            asked.push(Part::ToolUse {
+                id: call.id.clone(),
+                name: call.name,
+                input: call.input,
+            });
+            results.push(Part::ToolResult {
+                id: call.id,
+                content,
+                is_error: !ok,
+            });
+        }
+        Ok(None)
+    }
+
+    /// Keeps the run in the approval store and says what waits.
+    async fn pause(
+        &self,
+        run: &mut Run,
+        model: &str,
+        asked: &[Part],
+        results: &[Part],
+        call: Call,
+        remaining: Vec<Call>,
+    ) -> Result<PendingApproval> {
+        let principal = run.chat.principal.as_ref();
+        let ttl = self.llm.inner.approval_ttl;
+        let pending = PendingApproval {
+            id: crate::approval::new_id(),
+            agent: self.spec.name.to_string(),
+            tool: call.name.clone(),
+            input: call.input.clone(),
+            requested_by: principal.map(|p| p.subject.clone()).unwrap_or_default(),
+            tenant: principal
+                .and_then(|p| p.tenant.clone())
+                .or_else(|| run.chat.tenant.clone()),
+            approvers: self.spec.approvers.iter().map(|r| r.to_string()).collect(),
+            expires_at: crate::approval::now_secs() + ttl.as_secs(),
+        };
+        let paused = Paused::new(
+            pending.clone(),
+            &run.chat,
+            run.usage,
+            run.steps.iter().map(|s| (s.tool.clone(), s.ok)).collect(),
+            run.turns_left,
+            model.to_string(),
+            asked,
+            results,
+            call,
+            remaining,
+        );
+        let value = serde_json::to_string(&paused).map_err(Error::internal)?;
+        self.llm
+            .inner
+            .approvals
+            .put(&pending.id, value, ttl)
+            .await?;
+        let action = format!("agent.approval_requested {}", pending.tool);
+        phurax_core::audit::record(self.spec.name, "agent", &action, principal, 202);
+        metrics::counter!("llm_agent_approvals_total", "agent" => self.spec.name, "outcome" => "requested")
+            .increment(1);
+        Ok(pending)
+    }
+
+    /// The tool call waiting under `id`, for the person who decides on it
+    /// (one of the agent's `approvers` roles, the caller's tenant, not the
+    /// caller itself). `404` if it is unknown, decided or expired.
+    pub async fn pending_approval(
+        &self,
+        approver: &Principal,
+        id: &str,
+    ) -> Result<PendingApproval> {
+        let paused = self.load(id).await?;
+        check_approver(&paused.pending, approver)?;
+        Ok(paused.pending)
+    }
+
+    /// Approves the tool call waiting under `id`: the tool runs (as the
+    /// caller the agent works for) and the run continues. Returns how it goes
+    /// on: an answer, or the next call that waits. A run is continued once;
+    /// a second decision gets `404`.
+    pub async fn approve(&self, approver: &Principal, id: &str) -> Result<AgentReply> {
+        self.decide(approver, id, Decision::Approve).await
+    }
+
+    /// Rejects the tool call waiting under `id`: the tool does not run, the
+    /// model is told why, and the run continues.
+    pub async fn reject(&self, approver: &Principal, id: &str, reason: &str) -> Result<AgentReply> {
+        self.decide(approver, id, Decision::Reject(reason.to_string()))
+            .await
+    }
+
+    async fn load(&self, id: &str) -> Result<Paused> {
+        let value = self
+            .llm
+            .inner
+            .approvals
+            .get(id)
+            .await?
+            .ok_or_else(|| Error::not_found("no tool call waits for approval under this id"))?;
+        let paused: Paused = serde_json::from_str(&value).map_err(Error::internal)?;
+        if paused.pending.agent != self.spec.name {
+            return Err(Error::not_found(
+                "no tool call waits for approval under this id",
+            ));
+        }
+        Ok(paused)
+    }
+
+    async fn decide(
+        &self,
+        approver: &Principal,
+        id: &str,
+        decision: Decision,
+    ) -> Result<AgentReply> {
+        let peek = self.load(id).await?;
+        check_approver(&peek.pending, approver)?;
+        // Taken once: of two concurrent decisions only one continues.
+        let value = self
+            .llm
+            .inner
+            .approvals
+            .take(id)
+            .await?
+            .ok_or_else(|| Error::not_found("no tool call waits for approval under this id"))?;
+        let paused: Paused = serde_json::from_str(&value).map_err(Error::internal)?;
+        let outcome = match decision {
+            Decision::Approve => "approved",
+            Decision::Reject(_) => "rejected",
+        };
+        metrics::counter!("llm_agent_approvals_total", "agent" => self.spec.name, "outcome" => outcome)
+            .increment(1);
+        let run = Run {
+            chat: paused.chat()?,
+            usage: crate::approval::usage_from(paused.usage),
+            steps: paused
+                .steps
+                .iter()
+                .map(|(tool, ok)| AgentStep {
+                    tool: tool.clone(),
+                    ok: *ok,
+                })
+                .collect(),
+            turns_left: paused.turns_left,
+        };
+        self.drive(run, Some((paused, decision, approver.clone())), None)
+            .await
     }
 
     /// Runs one tool call; returns what the model is told and whether it
