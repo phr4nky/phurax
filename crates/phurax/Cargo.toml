@@ -120,7 +120,8 @@ serde_json.workspace = true
 jiff.workspace = true
 reqwest.workspace = true
 trybuild.workspace = true
-tonic = { version = "0.14", default-features = false, features = ["channel"] }
+tonic = { version = "0.14", default-features = false, features = ["channel", "gzip"] }
+flate2 = "1"
 tonic-prost = "0.14"
 prost.workspace = true
 prost-reflect = "0.16"

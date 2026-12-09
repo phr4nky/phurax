@@ -9,6 +9,7 @@ repository.workspace = true
 authors.workspace = true
 
 [dependencies]
+flate2 = { version = "1", optional = true }
 phurax-core.workspace = true
 axum.workspace = true
 inventory.workspace = true
@@ -34,7 +35,7 @@ ws = ["axum/ws", "dep:uuid"]
 ## and content types checked by their bytes.
 uploads = ["dep:multer", "dep:sha2", "dep:uuid", "tokio/fs", "tokio/io-util"]
 ## gRPC services (`#[grpc]`) on the application's router, over HTTP/2.
-grpc = ["axum/http2", "dep:prost", "dep:prost-types", "dep:http-body-util", "dep:http-body", "dep:futures-util", "dep:metrics"]
+grpc = ["axum/http2", "dep:flate2", "dep:prost", "dep:prost-types", "dep:http-body-util", "dep:http-body", "dep:futures-util", "dep:metrics"]
 
 [dev-dependencies]
 tower.workspace = true

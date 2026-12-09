@@ -6,6 +6,9 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- gRPC: gzip-compressed requests (`grpc-encoding: gzip`, every message limited to
+  `http.max_body_bytes` after decompression), and gRPC-Web (`application/grpc-web`) for
+  browsers over any HTTP version, with the status as the last frame.
 - Post-quantum key exchange for Redis, MongoDB and Kafka: `rediss://` URLs work (TLS) under the
   process TLS policy and trust `[network] ca_certs`; MongoDB's driver runs on aws-lc-rs instead of
   ring and offers X25519MLKEM768 first; Kafka allows only hybrid groups under

@@ -3105,6 +3105,7 @@ dependencies = [
  "aws-lc-rs",
  "axum",
  "base64 0.23.1",
+ "flate2",
  "futures-util",
  "http-body-util",
  "hyper",
@@ -3477,6 +3478,7 @@ name = "phurax-web"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "flate2",
  "futures-util",
  "http-body",
  "http-body-util",
@@ -5418,6 +5420,7 @@ checksum = "e2cdfc673aabd30fe8fee92e65837b644c37c5d47f0f97ae6d5e0f1237d15e1b"
 dependencies = [
  "base64 0.22.1",
  "bytes",
+ "flate2",
  "h2",
  "http",
  "http-body",

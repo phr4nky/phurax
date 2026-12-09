@@ -358,7 +358,11 @@ async fn only_grpc_over_http2_is_served() {
     let url = app.url("/shop.v1.Orders/GetOrder");
     let http = reqwest::Client::new();
     // A browser form or JSON client does not reach the method.
-    for content_type in ["application/json", "text/plain", "application/grpc-web"] {
+    for content_type in [
+        "application/json",
+        "text/plain",
+        "application/grpc-web-text",
+    ] {
         let res = http
             .post(&url)
             .header("content-type", content_type)
@@ -380,11 +384,12 @@ async fn only_grpc_over_http2_is_served() {
     assert_eq!(http.get(&url).send().await.unwrap().status(), 405);
 
     let call = || app.grpc("shop.v1.Orders/GetOrder");
-    // Compressed messages, a second message, a missing frame.
+    // A compressed frame without grpc-encoding, an unknown encoding, a
+    // second message, a missing frame.
     let err = call().send(vec![1, 0, 0, 0, 0]).await.unwrap_err();
-    assert_eq!(err.code, Code::Unimplemented);
+    assert_eq!(err.code, Code::Internal);
     let err = call()
-        .header("grpc-encoding", "gzip")
+        .header("grpc-encoding", "br")
         .call_raw(&[])
         .await
         .unwrap_err();
@@ -615,11 +620,20 @@ async fn request_streams_are_guarded_message_by_message() {
     let err = admin().send(body).await.unwrap_err();
     assert_eq!(err.code, Code::InvalidArgument, "{err:?}");
     let err = admin()
-        .header("grpc-encoding", "gzip")
+        .header("grpc-encoding", "br")
         .send(frame(&item("a")))
         .await
         .unwrap_err();
     assert_eq!(err.code, Code::Unimplemented, "{err:?}");
+    // Compressed stream messages are limited after decompression too.
+    let mut bomb = vec![0x0a, 0x80, 0x80, 0x40];
+    bomb.extend(std::iter::repeat_n(b'a', 1 << 20));
+    let err = admin()
+        .header("grpc-encoding", "gzip")
+        .send(raw_frame(1, &gzip(&bomb)))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, Code::ResourceExhausted, "{err:?}");
 }
 
 /// A stock gRPC client streams in both directions, message by message.
@@ -776,4 +790,131 @@ async fn a_tonic_client_can_call_the_service() {
         err.message().contains("sku") && !err.message().contains('ä'),
         "{err:?}"
     );
+}
+
+fn gzip(data: &[u8]) -> Vec<u8> {
+    use std::io::Write as _;
+    let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    e.write_all(data).unwrap();
+    e.finish().unwrap()
+}
+
+fn raw_frame(flag: u8, message: &[u8]) -> Vec<u8> {
+    let mut f = vec![flag];
+    f.extend_from_slice(&(message.len() as u32).to_be_bytes());
+    f.extend_from_slice(message);
+    f
+}
+
+#[phurax::test]
+async fn gzip_requests_are_limited_after_decompression() {
+    let app = start("[http]\nmax_body_bytes = 4096\n").await;
+    let message = prost::Message::encode_to_vec(&GetOrder { id: "o-gz".into() });
+    let reply = app
+        .grpc("shop.v1.Orders/GetOrder")
+        .header("grpc-encoding", "gzip")
+        .send(raw_frame(1, &gzip(&message)))
+        .await
+        .unwrap();
+    let order: Order = prost::Message::decode(reply.as_slice()).unwrap();
+    assert_eq!(order.id, "o-gz");
+    // A bomb: a few hundred compressed bytes that expand to 1 MB.
+    let mut bomb = vec![0x0a, 0x80, 0x80, 0x40];
+    bomb.extend(std::iter::repeat_n(b'a', 1 << 20));
+    let packed = gzip(&bomb);
+    assert!(packed.len() < 4096);
+    let err = app
+        .grpc("shop.v1.Orders/GetOrder")
+        .header("grpc-encoding", "gzip")
+        .send(raw_frame(1, &packed))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, Code::ResourceExhausted, "{err:?}");
+
+    // tonic with gzip.
+    let channel = tonic::transport::Endpoint::from_shared(app.url(""))
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let mut client =
+        tonic::client::Grpc::new(channel).send_compressed(tonic::codec::CompressionEncoding::Gzip);
+    client.ready().await.unwrap();
+    let order: Order = client
+        .unary::<GetOrder, Order, _>(
+            tonic::Request::new(GetOrder {
+                id: "o-tonic".into(),
+            }),
+            axum::http::uri::PathAndQuery::from_static("/shop.v1.Orders/GetOrder"),
+            tonic_prost::ProstCodec::default(),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(order.id, "o-tonic");
+}
+
+/// Splits a gRPC-Web body into its frames: `(flag, bytes)`.
+fn web_frames(mut body: &[u8]) -> Vec<(u8, Vec<u8>)> {
+    let mut out = Vec::new();
+    while body.len() >= 5 {
+        let len = u32::from_be_bytes([body[1], body[2], body[3], body[4]]) as usize;
+        out.push((body[0], body[5..5 + len].to_vec()));
+        body = &body[5 + len..];
+    }
+    assert!(body.is_empty());
+    out
+}
+
+#[phurax::test]
+async fn grpc_web_from_browsers() {
+    let app = start("").await;
+    let http = reqwest::Client::new();
+    let post = |path: &str, body: Vec<u8>, user: Option<&str>| {
+        let mut req = http
+            .post(app.url(path))
+            .header("content-type", "application/grpc-web+proto")
+            .header("x-grpc-web", "1")
+            .body(body);
+        if let Some(u) = user {
+            req = req.header(TEST_USER_HEADER, u);
+        }
+        req.send()
+    };
+    // HTTP/1.1, as browsers send it.
+    let message = prost::Message::encode_to_vec(&GetOrder { id: "o-web".into() });
+    let res = post("/shop.v1.Orders/GetOrder", raw_frame(0, &message), None)
+        .await
+        .unwrap();
+    assert_eq!(res.version(), reqwest::Version::HTTP_11);
+    assert_eq!(res.status(), 200);
+    assert_eq!(res.headers()["content-type"], "application/grpc-web+proto");
+    let frames = web_frames(&res.bytes().await.unwrap());
+    assert_eq!(frames.len(), 2, "{frames:?}");
+    let order: Order = prost::Message::decode(frames[0].1.as_slice()).unwrap();
+    assert_eq!(order.id, "o-web");
+    assert_eq!(frames[1].0, 0x80);
+    let trailers = String::from_utf8(frames[1].1.clone()).unwrap();
+    assert!(trailers.contains("grpc-status: 0\r\n"), "{trailers}");
+
+    // Errors and access rules as for gRPC: the status in the headers.
+    let missing = prost::Message::encode_to_vec(&GetOrder {
+        id: "missing".into(),
+    });
+    let res = post("/shop.v1.Orders/GetOrder", raw_frame(0, &missing), None)
+        .await
+        .unwrap();
+    assert_eq!(res.headers()["grpc-status"], "5");
+    let res = post("/shop.v1.Orders/CreateOrder", raw_frame(0, &[]), None)
+        .await
+        .unwrap();
+    assert_eq!(res.headers()["grpc-status"], "16");
+    let internal = prost::Message::encode_to_vec(&GetOrder { id: "boom".into() });
+    let res = post("/shop.v1.Orders/GetOrder", raw_frame(0, &internal), None)
+        .await
+        .unwrap();
+    assert_eq!(res.headers()["grpc-status"], "13");
+    let text =
+        format!("{:?}", res.headers()) + &String::from_utf8_lossy(&res.bytes().await.unwrap());
+    assert!(!text.contains("s3cr3t"), "{text}");
 }

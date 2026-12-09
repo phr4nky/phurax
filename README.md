@@ -1285,8 +1285,18 @@ It is served on the application's port over HTTP/2, next to the REST endpoints.
   `PERMISSION_DENIED`, validation `INVALID_ARGUMENT`, a limit `RESOURCE_EXHAUSTED`. Internal
   errors answer `INTERNAL` with an error id; their message stays in the log. A message that
   cannot be decoded is refused without echoing it.
-- **Only gRPC:** other content types get `415`, HTTP/1.1 gets `505`, compressed messages
-  `UNIMPLEMENTED`.
+- **Only gRPC:** other content types get `415`, `application/grpc` over HTTP/1.1 gets `505`.
+- **Compression:** requests may be gzip-compressed (`grpc-encoding: gzip`; other encodings are
+  `UNIMPLEMENTED`). Every message is limited to `http.max_body_bytes` *after* decompression, so a
+  small compressed message cannot expand without bound (`RESOURCE_EXHAUSTED`). Responses are not
+  compressed: compressing secrets together with what a caller sent can reveal them through the
+  size (as in BREACH).
+- **gRPC-Web:** browsers call the same methods with `application/grpc-web` (binary, any HTTP
+  version; `grpc-web-text` is refused) through `@grpc/grpc-web` or Connect clients; the status
+  travels as the last frame. Same access rules, limits and errors. For another origin allow it in
+  `[http.cors]` with `allowed_headers = ["content-type", "x-grpc-web", "x-user-agent",
+  "grpc-timeout"]` and `exposed_headers = ["grpc-status", "grpc-message"]`; with cookie sessions
+  send the `X-CSRF-Token` header as for other changing requests.
 - **Health:** `grpc.health.v1.Health` (`Check`, `Watch`) reports the readiness checks of
   `/q/health/ready`, for Kubernetes `grpc` probes, load balancers and meshes. It is public like
   `/q/health` and never returns a check's error text. An unknown service name is `NOT_FOUND`
@@ -2361,7 +2371,7 @@ Next:
 
 - **Protocols**
   - HTTP/3 (QUIC) next to HTTP/2, and WebTransport for low-latency streams
-  - gRPC: `oneof` in messages, gzip compression, and gRPC-Web for browsers
+  - gRPC: `oneof` in messages
   - CloudEvents for messages, and AsyncAPI documents for consumers and producers, next to OpenAPI
 - **Security**
   - Passkeys (WebAuthn) for browser sessions
