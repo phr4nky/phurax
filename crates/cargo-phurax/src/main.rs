@@ -32,6 +32,27 @@ struct Cli {
 }
 
 #[derive(Subcommand)]
+enum TrailCmd {
+    /// Create a signing key: prints the secret (once) for the environment
+    /// and the public key for whoever verifies the trail.
+    Key {
+        /// Key id (lowercase letters, digits, `_`), e.g. `a2026`.
+        id: String,
+    },
+    /// Check exported logs (JSON lines, any format with the `audit_trail`
+    /// field; stdin without files): no record altered, removed, inserted or
+    /// reordered, and every checkpoint signed by a trusted key.
+    Verify {
+        /// Log files to check.
+        files: Vec<PathBuf>,
+        /// A trusted public key, `ID=BASE64` or `ID=@FILE`; repeat for
+        /// rotated keys.
+        #[arg(long = "public-key", value_name = "ID=KEY")]
+        public_keys: Vec<String>,
+    },
+}
+
+#[derive(Subcommand)]
 // Parsed once per run: the size of the largest variant does not matter.
 #[allow(clippy::large_enum_variant)]
 enum Cmd {
@@ -133,6 +154,11 @@ enum Cmd {
         /// Roles of the key.
         #[arg(long, value_delimiter = ',')]
         roles: Vec<String>,
+    },
+    /// The signed audit trail: create its signing key, verify exported logs.
+    AuditTrail {
+        #[command(subcommand)]
+        action: TrailCmd,
     },
     /// Create a field encryption key: prints it (once) as environment
     /// variables for your secret store, and the `[encryption]` entry.
@@ -293,6 +319,12 @@ const EXTENSIONS: &[Extension] = &[
         about: "WebTransport over HTTP/3: streams and datagrams with browsers (WebTransport extractor), access rules and origin checks under [server.http3.webtransport]",
     },
     Extension {
+        name: "audit-trail",
+        features: &["audit-trail"],
+        deps: &[],
+        about: "Tamper-evident audit log: phurax::audit events hash-chained, checkpoints signed with ML-DSA-65 (cargo phurax audit-trail verify)",
+    },
+    Extension {
         name: "encryption",
         features: &["encryption"],
         deps: &[],
@@ -406,6 +438,80 @@ fn api_key(name: &str, permissions: &[String], roles: &[String]) -> anyhow::Resu
     ))
 }
 
+/// A signing key for the audit trail: the seed (secret) and the public key.
+fn trail_key(id: &str) -> anyhow::Result<String> {
+    use base64::Engine;
+    let seed = phurax_trail::generate_seed().map_err(anyhow::Error::msg)?;
+    let key = phurax_trail::SigningKey::from_seed(id, &seed).map_err(anyhow::Error::msg)?;
+    Ok(format!(
+        "Audit trail signing key `{id}` (ML-DSA-65). Put the secret in your secret store now: it \
+         is not shown again.\n\n  PHURAX_AUDIT_TRAIL__SIGNING_KEY={}\n\nAdd to phurax.toml:\n\n\
+         [audit_trail]\nkey_id = \"{id}\"\n\nPublic key, for whoever verifies the trail (keep it \
+         where the application cannot change it):\n\n  {id}={}\n",
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(seed),
+        key.public_key()
+    ))
+}
+
+/// Trusted keys from `ID=BASE64` or `ID=@FILE`.
+fn trusted_keys(specs: &[String]) -> Result<std::collections::BTreeMap<String, String>> {
+    let mut keys = std::collections::BTreeMap::new();
+    for spec in specs {
+        let Some((id, value)) = spec.split_once('=') else {
+            bail!("--public-key takes ID=KEY or ID=@FILE, e.g. a2026=MIIB…");
+        };
+        let value = match value.strip_prefix('@') {
+            Some(path) => fs::read_to_string(path)
+                .with_context(|| format!("cannot read {path}"))?
+                .trim()
+                .to_string(),
+            None => value.trim().to_string(),
+        };
+        keys.insert(id.to_string(), value);
+    }
+    Ok(keys)
+}
+
+fn trail_verify(files: &[PathBuf], public_keys: &[String]) -> Result<()> {
+    let trusted = trusted_keys(public_keys)?;
+    let mut text = String::new();
+    if files.is_empty() {
+        std::io::Read::read_to_string(&mut std::io::stdin(), &mut text)?;
+    } else {
+        for f in files {
+            text.push_str(
+                &fs::read_to_string(f).with_context(|| format!("cannot read {}", f.display()))?,
+            );
+            text.push('\n');
+        }
+    }
+    let report = phurax_trail::verify(text.lines(), &trusted);
+    print!("{}", trail_summary(&report));
+    if !report.ok() {
+        bail!("the audit trail does not verify");
+    }
+    Ok(())
+}
+
+fn trail_summary(report: &phurax_trail::Report) -> String {
+    let mut out = format!("{} records\n", report.records);
+    for (chain, first, last, signed) in &report.chains {
+        out.push_str(&format!(
+            "  chain {chain}: records {first}..={last}, {signed} signed\n"
+        ));
+    }
+    for w in &report.warnings {
+        out.push_str(&format!("  warning: {w}\n"));
+    }
+    for e in &report.errors {
+        out.push_str(&format!("  ERROR: {e}\n"));
+    }
+    if report.ok() {
+        out.push_str("verified: complete and unaltered up to the last signed record\n");
+    }
+    out
+}
+
 /// A field encryption key in the format `phurax::encryption` reads: 32
 /// random bytes, or ML-KEM-768 (decapsulation key ‖ encapsulation key) with
 /// X25519, all base64url.
@@ -512,6 +618,12 @@ fn main() {
             check,
         } => cbom(&output, &profile, check),
         Cmd::Audit => audit(),
+        Cmd::AuditTrail {
+            action: TrailCmd::Key { id },
+        } => trail_key(&id).map(|out| print!("{out}")),
+        Cmd::AuditTrail {
+            action: TrailCmd::Verify { files, public_keys },
+        } => trail_verify(&files, &public_keys),
         Cmd::EncryptionKey { id, hybrid, index } => {
             encryption_key(id.as_deref(), hybrid, index).map(|out| print!("{out}"))
         }
@@ -1753,6 +1865,45 @@ mod tests {
         ] {
             assert!(!proto_file_name(bad), "{bad}");
         }
+    }
+
+    #[test]
+    fn audit_trail_keys_and_verification() {
+        let out = trail_key("a1").unwrap();
+        let seed = out
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("PHURAX_AUDIT_TRAIL__SIGNING_KEY="))
+            .unwrap();
+        let public = out
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("a1="))
+            .unwrap()
+            .to_string();
+        use base64::Engine;
+        let seed = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(seed)
+            .unwrap();
+        let key = phurax_trail::SigningKey::from_seed("a1", &seed).unwrap();
+        assert_eq!(key.public_key(), public);
+        assert!(trail_key("A-1").is_err());
+
+        let mut writer = phurax_trail::Writer::new("shop/1", key);
+        let lines = [
+            writer.start("t0", serde_json::Map::new()).unwrap(),
+            writer
+                .event("t1", serde_json::json!({"action": "x"}))
+                .unwrap(),
+            writer.stop("t2").unwrap(),
+        ];
+        let trusted = trusted_keys(&[format!("a1={public}")]).unwrap();
+        let report = phurax_trail::verify(lines.iter().map(String::as_str), &trusted);
+        let summary = trail_summary(&report);
+        assert!(report.ok() && summary.contains("verified"), "{summary}");
+        assert!(
+            summary.contains("chain shop/1: records 0..=2, 2 signed"),
+            "{summary}"
+        );
+        assert!(trusted_keys(&["nokey".into()]).is_err());
     }
 
     #[test]

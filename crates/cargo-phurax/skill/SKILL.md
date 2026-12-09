@@ -83,6 +83,9 @@ memory; do not read it top to bottom.
   `PHURAX_SECTION__KEY` environment variables or `[secrets]`.
 - Calls to other systems get `#[timeout("2s")]`, and `#[retry]` / `#[circuit_breaker]` where a
   failure should not spread.
+- Audit logs that must hold up in an audit: `cargo phurax add audit-trail` (events from
+  `#[audited]` and `tracing::info!(target: "phurax::audit", …)` are chained and signed);
+  `cargo phurax audit-trail verify` checks exported logs.
 - Personal or sensitive data that must not be readable in the database or its backups: `cargo phurax
   add encryption`, keys from `cargo phurax encryption-key k1` into the environment, and
   `encryption.seal(context, &value)` / `open` with a context naming table, column and row.

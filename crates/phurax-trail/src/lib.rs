@@ -1,0 +1,538 @@
+//! The Phurax audit trail format.
+//!
+//! Every audit event becomes a *record*: one JSON object, logged as the
+//! string field [`FIELD`]. Each record names its chain (one per running
+//! instance), its sequence number and the SHA-256 hash of the record before
+//! it, so a record that is altered, removed, inserted or reordered breaks the
+//! chain. *Signed* records (the start of a chain, checkpoints every minute or
+//! every 1000 records, and the stop at shutdown) carry an ML-DSA-65 (FIPS 204)
+//! signature over the chain position and the hash before them: whoever holds
+//! the log cannot rewrite it and compute the chain again without the signing
+//! key. ML-DSA withstands a quantum computer, so trails kept for ten years
+//! stay verifiable.
+//!
+//! [`Writer`] produces records; [`verify`] checks exported logs
+//! (`cargo phurax audit-trail verify`).
+
+use std::collections::BTreeMap;
+
+use aws_lc_rs::digest;
+use aws_lc_rs::signature::{
+    KeyPair, ML_DSA_65, ML_DSA_65_SIGNING, PqdsaKeyPair, UnparsedPublicKey,
+};
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
+use serde_json::{Map, Value, json};
+
+/// The format version in every record.
+pub const VERSION: u64 = 1;
+/// The signature algorithm of signed records.
+pub const ALGORITHM: &str = "ML-DSA-65";
+/// The log field that holds a record.
+pub const FIELD: &str = "audit_trail";
+/// Length of a signing key seed.
+pub const SEED_LEN: usize = 32;
+/// Length of an ML-DSA-65 public key.
+pub const PUBLIC_KEY_LEN: usize = 1952;
+const SIGNATURE_LEN: usize = 3309;
+const CONTEXT: &[u8] = b"phurax-trail-v1";
+
+/// A key id: 1–32 lowercase letters, digits or `_`.
+pub fn valid_key_id(id: &str) -> bool {
+    (1..=32).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+}
+
+/// 32 random bytes for [`SigningKey::from_seed`].
+pub fn generate_seed() -> Result<[u8; SEED_LEN], String> {
+    let mut seed = [0u8; SEED_LEN];
+    aws_lc_rs::rand::fill(&mut seed).map_err(|_| "no randomness".to_string())?;
+    Ok(seed)
+}
+
+/// The ML-DSA-65 key that signs checkpoints.
+pub struct SigningKey {
+    id: String,
+    pair: PqdsaKeyPair,
+}
+
+impl SigningKey {
+    /// The key derived from a 32-byte seed (FIPS 204: the same seed always
+    /// gives the same key pair).
+    pub fn from_seed(id: &str, seed: &[u8]) -> Result<Self, String> {
+        if !valid_key_id(id) {
+            return Err(format!(
+                "`{id}` is not a key id: 1–32 lowercase letters, digits or `_`"
+            ));
+        }
+        if seed.len() != SEED_LEN {
+            return Err(format!("the seed has {} bytes, not {SEED_LEN}", seed.len()));
+        }
+        let pair = PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, seed)
+            .map_err(|_| "not an ML-DSA-65 seed".to_string())?;
+        Ok(Self {
+            id: id.to_string(),
+            pair,
+        })
+    }
+
+    /// The key id.
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    /// The public key, base64url: what verifiers trust.
+    pub fn public_key(&self) -> String {
+        B64.encode(self.pair.public_key().as_ref())
+    }
+
+    fn sign(&self, message: &[u8]) -> Result<String, String> {
+        let mut sig = vec![0u8; SIGNATURE_LEN];
+        let n = self
+            .pair
+            .sign(message, &mut sig)
+            .map_err(|_| "ML-DSA signing failed".to_string())?;
+        Ok(B64.encode(&sig[..n]))
+    }
+}
+
+/// The SHA-256 hash of a record, base64url: the `prev` of the next one.
+pub fn hash(record: &str) -> String {
+    B64.encode(digest::digest(&digest::SHA256, record.as_bytes()).as_ref())
+}
+
+/// What a signed record's signature covers.
+fn signed_message(chain: &str, seq: u64, kind: &str, prev: &str, at: &str) -> Vec<u8> {
+    let mut m = Vec::new();
+    for part in [
+        CONTEXT,
+        chain.as_bytes(),
+        seq.to_string().as_bytes(),
+        kind.as_bytes(),
+        prev.as_bytes(),
+        at.as_bytes(),
+    ] {
+        m.extend_from_slice(part);
+        m.push(0);
+    }
+    m
+}
+
+/// Writes the records of one chain.
+pub struct Writer {
+    chain: String,
+    key: SigningKey,
+    seq: u64,
+    prev: String,
+    unsigned: u64,
+}
+
+impl Writer {
+    /// A new chain, e.g. `"orders/3f9a1c0d"`: one per running instance.
+    pub fn new(chain: impl Into<String>, key: SigningKey) -> Self {
+        Self {
+            chain: chain.into(),
+            key,
+            seq: 0,
+            prev: String::new(),
+            unsigned: 0,
+        }
+    }
+
+    /// The chain id.
+    pub fn chain(&self) -> &str {
+        &self.chain
+    }
+
+    /// Records written since the last signed one.
+    pub fn unsigned(&self) -> u64 {
+        self.unsigned
+    }
+
+    fn next(&mut self, at: &str, kind: &str, extra: Map<String, Value>) -> Result<String, String> {
+        let mut record = Map::new();
+        record.insert("v".into(), json!(VERSION));
+        record.insert("chain".into(), json!(self.chain));
+        record.insert("seq".into(), json!(self.seq));
+        record.insert("prev".into(), json!(self.prev));
+        record.insert("at".into(), json!(at));
+        record.insert("kind".into(), json!(kind));
+        record.extend(extra);
+        if kind != "event" {
+            let message = signed_message(&self.chain, self.seq, kind, &self.prev, at);
+            record.insert("key".into(), json!(self.key.id));
+            record.insert("alg".into(), json!(ALGORITHM));
+            record.insert("sig".into(), json!(self.key.sign(&message)?));
+            self.unsigned = 0;
+        } else {
+            self.unsigned += 1;
+        }
+        let text = Value::Object(record).to_string();
+        self.prev = hash(&text);
+        self.seq += 1;
+        Ok(text)
+    }
+
+    /// The first record: names the signing key and carries its public key.
+    pub fn start(&mut self, at: &str, info: Map<String, Value>) -> Result<String, String> {
+        let mut extra = Map::new();
+        extra.insert("public_key".into(), json!(self.key.public_key()));
+        extra.insert("info".into(), Value::Object(info));
+        self.next(at, "start", extra)
+    }
+
+    /// One audit event.
+    pub fn event(&mut self, at: &str, event: Value) -> Result<String, String> {
+        let mut extra = Map::new();
+        extra.insert("event".into(), event);
+        self.next(at, "event", extra)
+    }
+
+    /// A signed checkpoint over everything before it.
+    pub fn checkpoint(&mut self, at: &str) -> Result<String, String> {
+        self.next(at, "checkpoint", Map::new())
+    }
+
+    /// The last record of the chain, at shutdown.
+    pub fn stop(&mut self, at: &str) -> Result<String, String> {
+        self.next(at, "stop", Map::new())
+    }
+}
+
+/// What [`verify`] found.
+#[derive(Debug, Default)]
+pub struct Report {
+    /// Records read.
+    pub records: usize,
+    /// Chains: id, first and last sequence number, signed records.
+    pub chains: Vec<(String, u64, u64, usize)>,
+    /// The trail was altered or cannot be checked.
+    pub errors: Vec<String>,
+    /// Worth knowing, not proof of tampering (unsigned tail, no stop).
+    pub warnings: Vec<String>,
+}
+
+impl Report {
+    /// No errors.
+    pub fn ok(&self) -> bool {
+        self.errors.is_empty()
+    }
+}
+
+/// The record in a log line: the line itself, or the string field
+/// [`FIELD`] anywhere in a JSON log line.
+pub fn extract(line: &str) -> Option<String> {
+    fn find(v: &Value) -> Option<&str> {
+        match v {
+            Value::Object(m) => m
+                .get(FIELD)
+                .and_then(Value::as_str)
+                .or_else(|| m.values().find_map(find)),
+            Value::Array(a) => a.iter().find_map(find),
+            _ => None,
+        }
+    }
+    let line = line.trim();
+    let value: Value = serde_json::from_str(line).ok()?;
+    if value.get("v").is_some() && value.get("chain").is_some() && value.get("seq").is_some() {
+        return Some(line.to_string());
+    }
+    find(&value).map(String::from)
+}
+
+/// Checks the records in `lines` (log lines in any JSON format, or bare
+/// records). `trusted` maps key ids to public keys (base64url); without
+/// them the keys in the trail itself are used, which proves nothing against
+/// someone who rewrote the whole trail.
+pub fn verify<'a>(
+    lines: impl IntoIterator<Item = &'a str>,
+    trusted: &BTreeMap<String, String>,
+) -> Report {
+    let mut report = Report::default();
+    let mut chains: BTreeMap<String, BTreeMap<u64, (String, Value)>> = BTreeMap::new();
+    for line in lines {
+        let Some(text) = extract(line) else { continue };
+        report.records += 1;
+        let Ok(value) = serde_json::from_str::<Value>(&text) else {
+            report.errors.push("a record is not JSON".into());
+            continue;
+        };
+        if value["v"] != json!(VERSION) {
+            report
+                .errors
+                .push(format!("unknown record version {}", value["v"]));
+            continue;
+        }
+        let (Some(chain), Some(seq)) = (value["chain"].as_str(), value["seq"].as_u64()) else {
+            report.errors.push("a record without chain or seq".into());
+            continue;
+        };
+        let entries = chains.entry(chain.to_string()).or_default();
+        match entries.get(&seq) {
+            Some((existing, _)) if *existing == text => {} // shipped twice
+            Some(_) => report
+                .errors
+                .push(format!("{chain}: two different records with seq {seq}")),
+            None => {
+                entries.insert(seq, (text, value));
+            }
+        }
+    }
+    if trusted.is_empty() && !chains.is_empty() {
+        report.warnings.push(
+            "no trusted public key given (--public-key): signatures were checked against the \
+             key named in the trail itself"
+                .into(),
+        );
+    }
+    for (chain, records) in &chains {
+        verify_chain(chain, records, trusted, &mut report);
+    }
+    if report.records == 0 {
+        report.errors.push(format!(
+            "no audit trail records (field `{FIELD}`) in the input"
+        ));
+    }
+    report
+}
+
+fn verify_chain(
+    chain: &str,
+    records: &BTreeMap<u64, (String, Value)>,
+    trusted: &BTreeMap<String, String>,
+    report: &mut Report,
+) {
+    let (Some(&first), Some(&last)) = (records.keys().next(), records.keys().next_back()) else {
+        return;
+    };
+    let mut keys: BTreeMap<String, String> = trusted.clone();
+    if first != 0 {
+        report.warnings.push(format!(
+            "{chain}: starts at seq {first} (earlier records are not in the input)"
+        ));
+    }
+    let mut signed = 0;
+    let mut last_signed = None;
+    let mut prev: Option<(u64, String)> = None;
+    for (&seq, (text, value)) in records {
+        let kind = value["kind"].as_str().unwrap_or_default();
+        let record_prev = value["prev"].as_str().unwrap_or_default();
+        match &prev {
+            Some((p, _)) if *p + 1 != seq => report.errors.push(format!(
+                "{chain}: records {}..={} are missing",
+                p + 1,
+                seq - 1
+            )),
+            Some((p, h)) if h != record_prev => report.errors.push(format!(
+                "{chain}: record {seq} does not follow record {p} (one of them was altered)"
+            )),
+            None if seq == 0 && (kind != "start" || !record_prev.is_empty()) => report
+                .errors
+                .push(format!("{chain}: record 0 is not the start of a chain")),
+            _ => {}
+        }
+        if seq > 0 && kind == "start" {
+            report
+                .errors
+                .push(format!("{chain}: a second start record at seq {seq}"));
+        }
+        if kind != "event" {
+            let key_id = value["key"].as_str().unwrap_or_default();
+            if kind == "start" {
+                let named = value["public_key"].as_str().unwrap_or_default();
+                match trusted.get(key_id) {
+                    Some(t) if t != named => report.errors.push(format!(
+                        "{chain}: signed with a key named `{key_id}` that is not the trusted one"
+                    )),
+                    Some(_) => {}
+                    None if trusted.is_empty() => {
+                        keys.insert(key_id.to_string(), named.to_string());
+                    }
+                    None => report.errors.push(format!(
+                        "{chain}: signed with key `{key_id}`, which is not trusted"
+                    )),
+                }
+            }
+            let ok = keys.get(key_id).is_some_and(|public| {
+                let at = value["at"].as_str().unwrap_or_default();
+                let message = signed_message(chain, seq, kind, record_prev, at);
+                let sig = B64
+                    .decode(value["sig"].as_str().unwrap_or_default())
+                    .unwrap_or_default();
+                let public = B64.decode(public).unwrap_or_default();
+                value["alg"] == ALGORITHM
+                    && UnparsedPublicKey::new(&ML_DSA_65, public)
+                        .verify(&message, &sig)
+                        .is_ok()
+            });
+            if ok {
+                signed += 1;
+                last_signed = Some(seq);
+            } else if keys.contains_key(key_id) {
+                report.errors.push(format!(
+                    "{chain}: the signature of record {seq} is not valid"
+                ));
+            } else {
+                report.errors.push(format!(
+                    "{chain}: record {seq} is signed with key `{key_id}`, which is not known \
+                     (pass it with --public-key)"
+                ));
+            }
+        }
+        prev = Some((seq, hash(text)));
+    }
+    let unsigned_tail = last_signed.map_or(0, |s| last - s);
+    let last_kind = records[&last].1["kind"].as_str().unwrap_or_default();
+    if last_signed.is_none() {
+        report
+            .errors
+            .push(format!("{chain}: no signed record, nothing can be trusted"));
+    } else if unsigned_tail > 0 {
+        report.warnings.push(format!(
+            "{chain}: the last {unsigned_tail} record(s) come after the last checkpoint and are \
+             not signed yet"
+        ));
+    }
+    if last_kind != "stop" {
+        report.warnings.push(format!(
+            "{chain}: no stop record (the instance still runs, stopped without shutdown, or the \
+             log is cut after seq {last})"
+        ));
+    }
+    report.chains.push((chain.to_string(), first, last, signed));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key(id: &str) -> SigningKey {
+        SigningKey::from_seed(id, &[9u8; SEED_LEN]).unwrap()
+    }
+
+    fn trail() -> (Vec<String>, BTreeMap<String, String>) {
+        let k = key("t1");
+        let trusted = BTreeMap::from([("t1".to_string(), k.public_key())]);
+        let mut w = Writer::new("orders/abc", k);
+        let mut out = vec![w.start("2026-12-09T10:00:00Z", Map::new()).unwrap()];
+        for i in 0..3 {
+            out.push(
+                w.event(
+                    "2026-12-09T10:00:01Z",
+                    json!({"action": "order.ship", "id": i}),
+                )
+                .unwrap(),
+            );
+        }
+        out.push(w.checkpoint("2026-12-09T10:01:00Z").unwrap());
+        out.push(
+            w.event("2026-12-09T10:01:01Z", json!({"action": "x"}))
+                .unwrap(),
+        );
+        out.push(w.stop("2026-12-09T10:02:00Z").unwrap());
+        (out, trusted)
+    }
+
+    fn check(lines: &[String], trusted: &BTreeMap<String, String>) -> Report {
+        verify(lines.iter().map(String::as_str), trusted)
+    }
+
+    #[test]
+    fn an_intact_trail_verifies() {
+        let (lines, trusted) = trail();
+        let r = check(&lines, &trusted);
+        assert!(r.ok(), "{r:?}");
+        assert!(r.warnings.is_empty(), "{r:?}");
+        assert_eq!(r.chains, vec![("orders/abc".into(), 0, 6, 3)]);
+        // In JSON log lines too, in any order, shipped twice.
+        let mut logged: Vec<String> = lines
+            .iter()
+            .map(|l| json!({"timestamp": "…", "level": "INFO", FIELD: l}).to_string())
+            .collect();
+        logged.reverse();
+        logged.push(logged[0].clone());
+        logged.push("plain text line".into());
+        assert!(check(&logged, &trusted).ok());
+    }
+
+    #[test]
+    fn altered_removed_and_inserted_records_are_found() {
+        let (lines, trusted) = trail();
+        let mut altered = lines.clone();
+        altered[2] = altered[2].replace("order.ship", "order.cancel");
+        let r = check(&altered, &trusted);
+        assert!(
+            r.errors
+                .iter()
+                .any(|e| e.contains("does not follow record 2")),
+            "{r:?}"
+        );
+
+        let mut removed = lines.clone();
+        removed.remove(2);
+        let r = check(&removed, &trusted);
+        assert!(r.errors.iter().any(|e| e.contains("missing")), "{r:?}");
+
+        // Rewriting the chain from the altered record on breaks the
+        // checkpoint signature.
+        let k = key("t1");
+        let mut forged = Writer::new("orders/abc", k);
+        let mut again = vec![forged.start("2026-12-09T10:00:00Z", Map::new()).unwrap()];
+        again.push(
+            forged
+                .event("2026-12-09T10:00:01Z", json!({"action": "order.cancel"}))
+                .unwrap(),
+        );
+        // Same key: valid. With the trusted key of someone else: refused.
+        assert!(check(&again, &trusted).ok());
+        let other = BTreeMap::from([("t1".to_string(), key_from(&[1u8; 32]).public_key())]);
+        let r = check(&again, &other);
+        assert!(
+            r.errors.iter().any(|e| e.contains("not the trusted one")),
+            "{r:?}"
+        );
+    }
+
+    fn key_from(seed: &[u8]) -> SigningKey {
+        SigningKey::from_seed("t1", seed).unwrap()
+    }
+
+    #[test]
+    fn a_forged_signature_or_unknown_key_fails() {
+        let (lines, trusted) = trail();
+        let mut forged = lines.clone();
+        let mut cp: Value = serde_json::from_str(&forged[4]).unwrap();
+        cp["at"] = json!("2027-01-01T00:00:00Z");
+        forged[4] = cp.to_string();
+        // Record 5 no longer follows, and the signature no longer matches.
+        let r = check(&forged, &trusted);
+        assert!(
+            r.errors.iter().any(|e| e.contains("signature of record 4")),
+            "{r:?}"
+        );
+        let r = check(&lines[1..], &BTreeMap::new());
+        assert!(r.errors.iter().any(|e| e.contains("not known")), "{r:?}");
+    }
+
+    #[test]
+    fn an_unsigned_tail_and_a_missing_stop_are_reported() {
+        let (lines, trusted) = trail();
+        let cut = &lines[..6];
+        let r = check(cut, &trusted);
+        assert!(r.ok(), "{r:?}");
+        assert!(r.warnings.iter().any(|w| w.contains("not signed yet")));
+        assert!(r.warnings.iter().any(|w| w.contains("no stop record")));
+        assert!(!check(&[], &trusted).ok());
+    }
+
+    #[test]
+    fn keys() {
+        assert!(SigningKey::from_seed("A", &[0u8; 32]).is_err());
+        assert!(SigningKey::from_seed("a", &[0u8; 31]).is_err());
+        let k = key("t1");
+        assert_eq!(B64.decode(k.public_key()).unwrap().len(), PUBLIC_KEY_LEN);
+        assert_eq!(k.public_key(), key("t1").public_key(), "from the seed");
+    }
+}

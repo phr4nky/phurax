@@ -31,6 +31,7 @@ phurax-observability = { path = "crates/phurax-observability", version = "0.1.0"
 phurax-devservices = { path = "crates/phurax-devservices", version = "0.1.0" }
 phurax-messaging = { path = "crates/phurax-messaging", version = "0.1.0" }
 phurax-scheduler = { path = "crates/phurax-scheduler", version = "0.1.0" }
+phurax-trail = { path = "crates/phurax-trail", version = "0.1.0" }
 
 anyhow = "1"
 async-trait = "0.1"

@@ -48,3 +48,42 @@ pub fn record(action: &str, method: &str, route: &str, principal: Option<&Princi
         "audit"
     );
 }
+
+/// Receives every `phurax::audit` event (its level and fields), e.g. to
+/// append it to a signed audit trail. Called from inside the tracing
+/// subscriber: it must not log, block or panic, only hand the event on.
+pub type AuditSink =
+    std::sync::Arc<dyn Fn(&str, serde_json::Map<String, serde_json::Value>) + Send + Sync>;
+
+static SINK: std::sync::RwLock<Option<AuditSink>> = std::sync::RwLock::new(None);
+
+/// Installs the sink for `phurax::audit` events (the audit trail does at
+/// start); replaces an earlier one.
+pub fn set_sink(sink: AuditSink) {
+    *SINK.write().unwrap_or_else(|e| e.into_inner()) = Some(sink);
+}
+
+/// Removes the sink, if it is still `sink`.
+pub fn clear_sink(sink: &AuditSink) {
+    let mut current = SINK.write().unwrap_or_else(|e| e.into_inner());
+    if current
+        .as_ref()
+        .is_some_and(|c| std::sync::Arc::ptr_eq(c, sink))
+    {
+        *current = None;
+    }
+}
+
+/// Whether a sink is installed (the subscriber skips collecting fields
+/// otherwise).
+pub fn has_sink() -> bool {
+    SINK.read().unwrap_or_else(|e| e.into_inner()).is_some()
+}
+
+/// Hands an event to the sink (the logging layer calls it).
+pub fn forward(level: &str, fields: serde_json::Map<String, serde_json::Value>) {
+    let sink = SINK.read().unwrap_or_else(|e| e.into_inner()).clone();
+    if let Some(sink) = sink {
+        sink(level, fields);
+    }
+}

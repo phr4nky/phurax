@@ -43,6 +43,7 @@ on every backend it touches.
 - `examples/` – `hello` (minimal), `users` (Postgres, Redis, OIDC, OpenAPI)
 - `crates/phurax-ai` – MCP server (`mcp.rs`), prompt-injection guards (`guard.rs`); `#[tools]`/`#[tool]` in `phurax-macros/src/tools.rs`
 - `crates/phurax-llm` – LLM gateway `Llm`: providers (`provider.rs`: Anthropic Messages API, OpenAI-compatible, mock), PII placeholders (`pii.rs`), tenant token budgets (`budget.rs`), governance (`governance.rs`), agents and their tool loop (`agent.rs`; `#[agent]` in `phurax-macros/src/agent.rs`), embeddings (`Llm::embed`), test sets and the judge (`eval.rs`)
+- `crates/phurax-trail` – audit trail format (records, chain, ML-DSA-65 checkpoints, verifier), shared by `phurax/src/audit_trail.rs` (writer, fed by a tracing layer in `phurax-observability`) and `cargo phurax audit-trail`
 - `crates/phurax-knowledge` – `Knowledge`: chunking (`chunk.rs`), `KnowledgeStore` with readers and the memory store (`store.rs`), pgvector store (`postgres.rs`)
 
 ## Rules

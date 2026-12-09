@@ -174,6 +174,7 @@ mod tests {
             "audit",
             "proto",
             "encryption-key",
+            "audit-trail",
         ] {
             assert!(
                 skill.contains(&format!("cargo phurax {command}")),
