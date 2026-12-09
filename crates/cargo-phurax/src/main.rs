@@ -1,6 +1,7 @@
 //! `cargo phurax` – the Phurax command line.
 
 mod kube;
+mod pki;
 mod skill;
 
 use std::collections::BTreeSet;
@@ -49,6 +50,43 @@ enum TrailCmd {
         /// rotated keys.
         #[arg(long = "public-key", value_name = "ID=KEY")]
         public_keys: Vec<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum PkiCmd {
+    /// Create the root: ca.crt (trust it) and ca.key (keep it secret).
+    Ca {
+        /// Directory of the CA.
+        #[arg(long, default_value = "pki")]
+        dir: PathBuf,
+        /// The CA's common name.
+        #[arg(long, default_value = "Phurax internal CA")]
+        name: String,
+        /// Validity in days.
+        #[arg(long, default_value_t = 3650)]
+        days: u32,
+        /// ECDSA P-256 instead of ML-DSA-65, for clients that cannot verify
+        /// ML-DSA yet (browsers, older TLS stacks).
+        #[arg(long)]
+        classic: bool,
+    },
+    /// Issue a certificate for a service: <name>.crt and <name>.key.
+    Issue {
+        /// The DNS name (or IP address) clients use, e.g. billing.shop.internal.
+        name: String,
+        /// More names for the same certificate.
+        #[arg(long = "san", value_name = "NAME")]
+        extra: Vec<String>,
+        /// What the certificate is for.
+        #[arg(long, value_enum, default_value = "both")]
+        usage: pki::Usage,
+        /// Directory of the CA.
+        #[arg(long, default_value = "pki")]
+        dir: PathBuf,
+        /// Validity in days; short-lived certificates limit a stolen key.
+        #[arg(long, default_value_t = 90)]
+        days: u32,
     },
 }
 
@@ -172,6 +210,12 @@ enum Cmd {
         /// The key for blind indexes (`[encryption] index_key`) instead.
         #[arg(long, conflicts_with_all = ["id", "hybrid"])]
         index: bool,
+    },
+    /// An internal CA with post-quantum (ML-DSA-65) certificates for TLS
+    /// and mTLS between services.
+    Pki {
+        #[command(subcommand)]
+        action: PkiCmd,
     },
     /// Write hardened Kubernetes manifests (Deployment, Service, NetworkPolicy, …).
     Kube {
@@ -311,6 +355,12 @@ const EXTENSIONS: &[Extension] = &[
         features: &["http3"],
         deps: &[],
         about: "HTTP/3 (QUIC) next to HTTP/1.1 and HTTP/2 with TLS 1.3 and post-quantum key exchange, announced with Alt-Svc, under [server.http3]",
+    },
+    Extension {
+        name: "tls",
+        features: &["tls"],
+        deps: &[],
+        about: "TLS in the application under [server.tls]: ML-DSA certificates, client certificates (mTLS) as principals under [auth.mtls], reload on rotation",
     },
     Extension {
         name: "webtransport",
@@ -627,6 +677,25 @@ fn main() {
         Cmd::EncryptionKey { id, hybrid, index } => {
             encryption_key(id.as_deref(), hybrid, index).map(|out| print!("{out}"))
         }
+        Cmd::Pki {
+            action:
+                PkiCmd::Ca {
+                    dir,
+                    name,
+                    days,
+                    classic,
+                },
+        } => pki::ca(&dir, &name, days, classic).map(|out| print!("{out}")),
+        Cmd::Pki {
+            action:
+                PkiCmd::Issue {
+                    name,
+                    extra,
+                    usage,
+                    dir,
+                    days,
+                },
+        } => pki::issue(&dir, &name, &extra, usage, days).map(|out| print!("{out}")),
         Cmd::ApiKey {
             name,
             permissions,

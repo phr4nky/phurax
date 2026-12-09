@@ -81,6 +81,8 @@ impl PhuraxBuilder {
         // After the database (its table) and with the other identity layers.
         #[cfg(feature = "security")]
         extensions.push(Box::new(crate::api_keys::ApiKeyExtension));
+        #[cfg(feature = "tls")]
+        extensions.push(Box::new(crate::mtls::MtlsExtension));
         // After `oidc` and `redis`: its layer runs inside authentication and
         // its store may use Redis.
         #[cfg(feature = "websockets")]
@@ -415,19 +417,37 @@ impl App {
     pub async fn serve_on(self, listener: tokio::net::TcpListener) -> Result<()> {
         let addr = listener.local_addr().map_err(Error::internal)?;
         let profile = self.container.config().profile();
+        #[cfg(feature = "tls")]
+        let tls = phurax_web::tls::TlsConfig::load(self.container.config())?;
+        #[cfg(feature = "tls")]
+        let scheme = if tls.is_some() { "https" } else { "http" };
+        #[cfg(not(feature = "tls"))]
+        let scheme = "http";
         tracing::info!(
-            "phurax {} started in {:?}, listening on http://{addr}",
+            "phurax {} started in {:?}, listening on {scheme}://{addr}",
             env!("CARGO_PKG_VERSION"),
             self.started.elapsed()
         );
+        #[cfg(feature = "tls")]
+        let serve_tcp = |router: axum::Router, listener: tokio::net::TcpListener| {
+            let tls = tls.clone();
+            async move {
+                match tls {
+                    Some(cfg) => phurax_web::tls::serve(router, listener, cfg).await,
+                    None => phurax_web::serve(router, listener).await,
+                }
+            }
+        };
+        #[cfg(not(feature = "tls"))]
+        let serve_tcp = phurax_web::serve;
         if profile == Profile::Dev {
-            tracing::info!("security overview: http://{addr}/q/dev/security");
+            tracing::info!("security overview: {scheme}://{addr}/q/dev/security");
         }
         #[cfg(feature = "http3")]
         let result = {
             let config = self.container.config();
             match phurax_web::http3::Http3Config::load(config)? {
-                None => phurax_web::serve(self.router, listener).await,
+                None => serve_tcp(self.router, listener).await,
                 Some(cfg) => {
                     let endpoint = cfg.bind(addr)?;
                     let udp = endpoint.local_addr().map_err(Error::internal)?;
@@ -447,7 +467,7 @@ impl App {
                         ));
                     }
                     let (tcp, quic) = tokio::join!(
-                        phurax_web::serve(tcp, listener),
+                        serve_tcp(tcp, listener),
                         phurax_web::http3::serve(
                             self.router,
                             endpoint,
@@ -460,7 +480,7 @@ impl App {
             }
         };
         #[cfg(not(feature = "http3"))]
-        let result = phurax_web::serve(self.router, listener).await;
+        let result = serve_tcp(self.router, listener).await;
         // Reverse start order: what started last (and may depend on the
         // others, e.g. the scheduler on the database) stops first, and
         // observability flushes its spans and metrics at the very end.

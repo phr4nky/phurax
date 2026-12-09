@@ -1,0 +1,211 @@
+//! TLS and mTLS end to end with ML-DSA-65 certificates: an internal CA,
+//! a server certificate, client certificates that map to principals, and the
+//! attacks that must fail (no certificate, a certificate from another CA, an
+//! unknown client, a client certificate presented next to a bearer token).
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use phurax::prelude::*;
+use phurax::testing::TestApp;
+use rustls::pki_types::pem::PemObject;
+
+#[service]
+struct Invoices;
+
+#[controller("/invoices")]
+impl Invoices {
+    #[get("/")]
+    #[roles_allowed("service")]
+    async fn list(&self, principal: Principal) -> Result<String> {
+        Ok(principal.subject)
+    }
+
+    #[get("/health")]
+    #[permit_all]
+    async fn health(&self) -> Result<String> {
+        Ok("ok".into())
+    }
+}
+
+struct Ca {
+    issuer: rcgen::Issuer<'static, rcgen::KeyPair>,
+    pem: String,
+}
+
+fn ca(name: &str) -> Ca {
+    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ML_DSA_65).unwrap();
+    let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+    params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, name);
+    params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    params.key_usages = vec![
+        rcgen::KeyUsagePurpose::KeyCertSign,
+        rcgen::KeyUsagePurpose::CrlSign,
+    ];
+    let cert = params.self_signed(&key).unwrap();
+    let pem = cert.pem();
+    let issuer = rcgen::Issuer::new(params, key);
+    Ca { issuer, pem }
+}
+
+/// A leaf certificate and its key (PEM) for `name`.
+fn leaf(ca: &Ca, name: &str, client: bool) -> (String, String) {
+    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ML_DSA_65).unwrap();
+    let mut params = rcgen::CertificateParams::new(vec![name.to_string()]).unwrap();
+    params.extended_key_usages = vec![if client {
+        rcgen::ExtendedKeyUsagePurpose::ClientAuth
+    } else {
+        rcgen::ExtendedKeyUsagePurpose::ServerAuth
+    }];
+    let cert = params.signed_by(&key, &ca.issuer).unwrap();
+    (cert.pem(), key.serialize_pem())
+}
+
+fn dir() -> PathBuf {
+    static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("phurax-mtls-{}-{n}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+struct Setup {
+    app: TestApp,
+    ca: Ca,
+}
+
+async fn start(client_auth: &str) -> Setup {
+    let ca = ca("phurax test CA");
+    let (cert, key) = leaf(&ca, "localhost", false);
+    let dir = dir();
+    let path = |f: &str| dir.join(f).to_str().unwrap().to_string();
+    std::fs::write(dir.join("tls.crt"), &cert).unwrap();
+    std::fs::write(dir.join("tls.key"), &key).unwrap();
+    std::fs::write(dir.join("ca.crt"), &ca.pem).unwrap();
+    let b = Phurax::builder()
+        .set("server.tls.cert_file", path("tls.crt"))
+        .set("server.tls.key_file", path("tls.key"))
+        .set("server.tls.client_ca_file", path("ca.crt"))
+        .set("server.tls.client_auth", client_auth)
+        .set("auth.mtls.clients.billing.name", "billing.shop.internal")
+        .set("auth.mtls.clients.billing.roles", vec!["service"]);
+    Setup {
+        app: TestApp::start_with(b).await,
+        ca,
+    }
+}
+
+fn client(setup: &Setup, identity: Option<(String, String)>) -> reqwest::Client {
+    let mut roots = rustls::RootCertStore::empty();
+    for c in rustls::pki_types::CertificateDer::pem_slice_iter(setup.ca.pem.as_bytes()) {
+        roots.add(c.unwrap()).unwrap();
+    }
+    let builder = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_protocol_versions(&[&rustls::version::TLS13])
+    .unwrap()
+    .with_root_certificates(roots);
+    let config = match identity {
+        None => builder.with_no_client_auth(),
+        Some((cert, key)) => {
+            let chain = rustls::pki_types::CertificateDer::pem_slice_iter(cert.as_bytes())
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .unwrap();
+            let key = rustls::pki_types::PrivateKeyDer::from_pem_slice(key.as_bytes()).unwrap();
+            builder.with_client_auth_cert(chain, key).unwrap()
+        }
+    };
+    reqwest::Client::builder()
+        .tls_backend_preconfigured(config)
+        .build()
+        .unwrap()
+}
+
+fn url(setup: &Setup, path: &str) -> String {
+    format!("https://localhost:{}{path}", setup.app.addr().port())
+}
+
+#[tokio::test]
+async fn ml_dsa_client_certificates_become_principals() {
+    let s = start("require").await;
+    let billing = client(&s, Some(leaf(&s.ca, "billing.shop.internal", true)));
+    let res = billing.get(url(&s, "/invoices")).send().await.unwrap();
+    assert_eq!(res.status(), 200);
+    assert_eq!(res.text().await.unwrap(), "mtls:billing");
+
+    // A valid certificate for a name that is not configured: anonymous, so
+    // the access rule refuses it.
+    let stranger = client(&s, Some(leaf(&s.ca, "reports.shop.internal", true)));
+    let res = stranger.get(url(&s, "/invoices")).send().await.unwrap();
+    assert_eq!(res.status(), 401);
+    let res = stranger
+        .get(url(&s, "/invoices/health"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200);
+
+    // A bearer token next to the certificate: the certificate grants
+    // nothing; the (invalid) token is judged on its own.
+    let res = billing
+        .get(url(&s, "/invoices"))
+        .bearer_auth("not-a-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 401);
+}
+
+#[tokio::test]
+async fn the_handshake_refuses_missing_and_foreign_certificates() {
+    let s = start("require").await;
+    assert!(
+        client(&s, None)
+            .get(url(&s, "/invoices/health"))
+            .send()
+            .await
+            .is_err()
+    );
+
+    // Same name, issued by another CA.
+    let other = ca("attacker CA");
+    let forged = client(&s, Some(leaf(&other, "billing.shop.internal", true)));
+    assert!(forged.get(url(&s, "/invoices")).send().await.is_err());
+
+    // Plain HTTP to the TLS port gets no response.
+    assert!(reqwest::get(s.app.url("/invoices/health")).await.is_err());
+}
+
+#[tokio::test]
+async fn optional_client_auth_lets_anonymous_callers_in() {
+    let s = start("optional").await;
+    let anonymous = client(&s, None);
+    let res = anonymous
+        .get(url(&s, "/invoices/health"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200);
+    let res = anonymous.get(url(&s, "/invoices")).send().await.unwrap();
+    assert_eq!(res.status(), 401);
+    let billing = client(&s, Some(leaf(&s.ca, "billing.shop.internal", true)));
+    let res = billing.get(url(&s, "/invoices")).send().await.unwrap();
+    assert_eq!(res.status(), 200);
+}
+
+/// The path `[rest_clients.<name>.tls]` takes: reqwest's own PEM identity.
+#[tokio::test]
+async fn rest_client_identities_work_with_ml_dsa_keys() {
+    let s = start("require").await;
+    let (cert, key) = leaf(&s.ca, "billing.shop.internal", true);
+    let client = reqwest::Client::builder()
+        .tls_certs_only([reqwest::Certificate::from_pem(s.ca.pem.as_bytes()).unwrap()])
+        .identity(reqwest::Identity::from_pem(format!("{cert}{key}").as_bytes()).unwrap())
+        .build()
+        .unwrap();
+    let res = client.get(url(&s, "/invoices")).send().await.unwrap();
+    assert_eq!(res.text().await.unwrap(), "mtls:billing");
+}
