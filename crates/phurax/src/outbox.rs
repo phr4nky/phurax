@@ -494,8 +494,15 @@ impl Extension for OutboxExtension {
             ));
         }
         let store: Arc<dyn OutboxStore> = Arc::new((*db).clone());
-        // Mail creates the table with its first row.
-        if eager {
+        // Mail creates the table with its first row; an application with
+        // #[task] handlers records tasks from the start.
+        #[allow(unused_mut)]
+        let mut create = eager;
+        #[cfg(feature = "tasks")]
+        {
+            create |= senders.tasks.is_some();
+        }
+        if create {
             store.create_outbox().await?;
         }
         let last = Arc::new(Mutex::new(None));
