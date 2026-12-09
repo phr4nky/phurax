@@ -128,8 +128,9 @@ impl Register {
             if high && !a.tools.is_empty() && a.approve.is_empty() {
                 out.push(Finding::note(
                     format!("agent:{}", a.name),
-                    "a high-risk use whose agent acts without a person: let consequential tool \
-                     calls wait for one (Art. 14), #[agent(approve = [\"…\"], approvers = [\"…\"])]",
+                    "a high-risk use whose agent calls tools unreviewed: review consequential \
+                     calls (Art. 14), #[agent(approve = [\"…\"])], and name approvers for \
+                     the calls the reviewer leaves to a person",
                 ));
             }
         }

@@ -21,7 +21,8 @@ one only silences the message.
 | `#[agent] needs a doc comment` / `#[agent] goes on a unit struct` | Write the instructions as the doc comment. Inject what the tools need into their `#[tools]` service, not into the agent. | — |
 | `#[agent] needs the llm feature` | `cargo phurax add llm`. | — |
 | `approve lists \`x\`, which is not in tools` | Add the tool to `tools = [...]`: only an agent's own tools can wait for approval. | — |
-| `approve needs approvers` / `approvers without approve` | Name the roles of the people who decide (`approvers = ["support-lead"]`) together with the tools that wait (`approve = ["cancel_order"]`). | Giving the caller's own role as approver: the caller can never approve its own call. |
+| `approvers without approve` | List the tools whose calls are reviewed (`approve = ["cancel_order"]`); approvers only decide what the reviewer leaves to a person. | — |
+| `mode = "human" needs approvers` / `reviewer = "x" is not a key of [llm.models]` | Name approver roles, or use `[llm.approvals] mode = "auto"`; set `reviewer` to a configured model. | Giving the caller's own role as approver: the caller can never approve its own call. |
 | `field … has no field number: add #[tag(N)]` | Give every field of a `#[grpc_message]` its number. Never change or reuse a number once clients exist. | — |
 | `protobuf has no such integer` | `i32`, `i64`, `u32` or `u64`. | — |
 | `this version of phurax reports no crypto inventory` (`cargo phurax cbom`) | Update the `phurax` dependency of the application to the version of `cargo-phurax`. | — |
@@ -120,6 +121,7 @@ A start error is a `configuration error:` line that names the key or environment
 | `500` from an agent: `found no answer within N steps` | The model kept calling tools. Sharpen the instructions or raise `max_steps`. |
 | `403` from `approve`: `cannot be approved by the caller` / `needs one of the roles` | Another person with an `approvers` role, in the caller's tenant, decides; don't give the caller the approver role. |
 | `404` from `approve`/`reject`: `no tool call waits for approval` | It was decided already, expired (`[llm.approvals] ttl_secs`), or another agent's; with several instances use `[llm.approvals] store = "redis"`. |
+| Agent says `an automatic review refused this call` | The reviewer found the call does not follow from the request or breaks the policy. Sharpen `[llm.approvals.policies]`, or name `approvers` so unclear cases go to a person; check the audit event `agent.auto_approval`. |
 | `llm.approvals.store = "redis" needs …` | `cargo phurax add redis` and `[redis] url`, or `store = "memory"` on a single instance. |
 | `document … says nobody may read it` | Say who may: `.roles([..])`, `.permissions([..])` or `.public()`, and `.tenant(&t)` for tenant documents. | `.public()` for internal documents. |
 | `eval: … unknown field` / `eval: case … no checks, so it would always pass` | Use the check names of the test set (`contains`, `not_contains`, `matches`, `tools`, `not_tools`, `max_tool_calls`, `cites`, `not_cites`, `status`, `judge`); give every case at least one. | A check that is always true, such as `not_contains = ["zzz"]`. |

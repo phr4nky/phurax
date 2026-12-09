@@ -1,0 +1,5 @@
+error: approvers without approve: list the tools whose calls are reviewed, e.g. approve = ["cancel_order"]
+ --> tests/ui/agent_approvers_without_approve.rs:4:9
+  |
+4 | #[agent(tools = ["cancel_order"], approvers = ["support-lead"])]
+  |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

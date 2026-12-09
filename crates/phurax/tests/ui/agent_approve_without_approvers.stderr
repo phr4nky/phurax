@@ -1,5 +1,0 @@
-error: approve needs approvers: the roles of the people who decide, e.g. approvers = ["support-lead"]
- --> tests/ui/agent_approve_without_approvers.rs:4:9
-  |
-4 | #[agent(tools = ["cancel_order"], approve = ["cancel_order"])]
-  |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

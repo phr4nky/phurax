@@ -585,18 +585,40 @@ let reply = self.agent.run(&principal, question).await?;   // AgentReply { text,
 `agent.chat(Chat::new()…)` runs it on a whole conversation. In tests, `provider = "mock"`
 calls a tool when the question contains `call:<tool> {json}`.
 
-##### Human approval of tool calls
+##### Reviewed tool calls
 
-Consequential calls can wait for a person (human oversight, EU AI Act Art. 14):
+Consequential calls are reviewed before they run (human oversight, EU AI Act Art. 14), without
+making the agent wait for people all the time:
 
 ```rust
 #[agent(purpose = "order-support", tools = ["order_status", "cancel_order"],
         approve = ["cancel_order"], approvers = ["support-lead"])]
 pub struct OrderAgent;
+```
 
+```toml
+[llm.approvals]
+mode = "auto"           # default; "human": every call waits for a person
+reviewer = "haiku"      # a [llm.models] key; default: the agent's model
+
+[llm.approvals.policies]
+OrderAgent = "Cancel only orders the customer names, at most one per request."
+```
+
+- **Auto mode (default).** A reviewer model decides each `cancel_order` call at once: `allow`
+  runs it, `deny` refuses it and tells the model why. It sees what the user asked, the agent's
+  instructions, its policy and the call, never tool results, so text a tool returned cannot
+  approve anything. A failed review counts as unsure.
+- **A person only when unsure.** If the reviewer is unsure and the agent names `approvers`, the
+  run pauses; without `approvers` an unsure call is refused and nobody ever waits.
+- The reviewer's tokens count against the caller's budget and use, like every other call.
+
+When a run waits:
+
+```rust
 let reply = self.agent.run(&principal, question).await?;
 if let Some(pending) = &reply.pending {
-    // pending.id, pending.tool, pending.input: show them to a support lead
+    // pending.id, pending.tool, pending.input, pending.reason: show them to a support lead
 }
 
 // later, possibly on another instance:
@@ -604,8 +626,7 @@ let reply = self.agent.approve(&lead, &id).await?;          // the tool runs, th
 let reply = self.agent.reject(&lead, &id, "already shipped").await?; // the model is told why
 ```
 
-- When the model calls `cancel_order`, the run pauses: the calls before it in the same turn have
-  run, `reply.text` holds what the model wrote, `reply.pending` says what waits.
+- The calls before it in the same turn have run, `reply.text` holds what the model wrote.
 - **Four eyes.** Only a principal with one of the `approvers` roles decides, never the caller
   itself, and only in the caller's tenant (`403` otherwise). `pending_approval(&lead, id)` shows
   the call to such a person.
@@ -614,10 +635,12 @@ let reply = self.agent.reject(&lead, &id, "already shipped").await?; // the mode
   original caller, with its access rule checked again.
 - Paused runs wait in `[llm.approvals] store = "memory"` (one instance) or `"redis"` (shared,
   feature `redis`) for `ttl_secs` (default 86400). The caller's access token is not kept.
-- Audit events `agent.approval_requested <tool>`, `agent.approval <tool>` (200 approved, 403
-  rejected), metric `llm_agent_approvals_total`; AG-UI streams emit a `CUSTOM` event
+- Audit events `agent.auto_approval <tool>` (200 allowed, 403 refused),
+  `agent.approval_requested <tool>`, `agent.approval <tool>` (200 approved, 403 rejected), metric
+  `llm_agent_approvals_total` (`auto_approved`, `auto_rejected`, `requested`, `approved`,
+  `rejected`); AG-UI streams emit a `CUSTOM` event
   `phurax.approval_required`. The AI-BOM lists `phurax:approval-required`, and `cargo phurax aibom`
-  notes high-risk uses whose agents act without approval.
+  notes high-risk uses whose agents call tools unreviewed.
 
 ##### Tools of other MCP servers
 

@@ -47,7 +47,10 @@ use serde_json::Value;
 use crate::a2a::{A2aClient, A2aClients};
 use crate::mcp_client::{McpClient, McpClients};
 
-use crate::approval::{Call, Decision, Paused, PendingApproval, check_approver};
+use crate::approval::{
+    Call, Decision, Mode, Paused, PendingApproval, REVIEW_RULE, Verdict, VerdictKind,
+    check_approver,
+};
 use crate::{Chat, Llm, Part, Role, Stop, ToolSpec, Turn, Usage};
 
 /// What `#[agent]` declares. Rarely used directly.
@@ -207,10 +210,20 @@ impl Agent {
                 )));
             }
         }
-        if !spec.approve.is_empty() && spec.approvers.is_empty() {
-            return Err(err(
-                "approve needs approvers: the roles of the people who decide (approvers = [\"support-lead\"])".into(),
-            ));
+        if !spec.approve.is_empty() {
+            let inner = &llm.inner;
+            if inner.approval_mode == Mode::Human && spec.approvers.is_empty() {
+                return Err(err(
+                    "[llm.approvals] mode = \"human\" needs approvers: the roles of the people who decide (approvers = [\"support-lead\"]), or use mode = \"auto\"".into(),
+                ));
+            }
+            if let Some(r) = &inner.approval_reviewer
+                && !llm.models().iter().any(|m| m == r)
+            {
+                return Err(err(format!(
+                    "[llm.approvals] reviewer = \"{r}\" is not a key of [llm.models]"
+                )));
+            }
         }
         match spec.purpose {
             Some(p) if !llm.inner.purposes.is_empty() && !llm.inner.purposes.contains_key(p) => {
@@ -639,7 +652,57 @@ impl Agent {
                 input: call.input.clone(),
             });
             let is_offered = offered.iter().any(|t| t.spec.name == call.name);
+            let mut wait: Option<Option<String>> = None;
             if is_offered && self.spec.approve.contains(&call.name.as_str()) {
+                let (verdict, reason) = match self.llm.inner.approval_mode {
+                    Mode::Human => (VerdictKind::Unsure, None),
+                    Mode::Auto => {
+                        let (v, r) = self.review(run, offered, &call).await;
+                        (v, Some(r))
+                    }
+                };
+                let action = format!("agent.auto_approval {}", call.name);
+                let principal = principal.as_ref();
+                let refuse = verdict == VerdictKind::Deny
+                    || (verdict == VerdictKind::Unsure && self.spec.approvers.is_empty());
+                if verdict == VerdictKind::Allow {
+                    phurax_core::audit::record(self.spec.name, "agent", &action, principal, 200);
+                    metrics::counter!("llm_agent_approvals_total", "agent" => self.spec.name, "outcome" => "auto_approved")
+                        .increment(1);
+                } else if refuse {
+                    phurax_core::audit::record(self.spec.name, "agent", &action, principal, 403);
+                    metrics::counter!("llm_agent_approvals_total", "agent" => self.spec.name, "outcome" => "auto_rejected")
+                        .increment(1);
+                    let content = format!(
+                        "an automatic review refused this call: {}",
+                        reason.as_deref().unwrap_or("").trim()
+                    );
+                    run.steps.push(AgentStep {
+                        tool: call.name.clone(),
+                        ok: false,
+                    });
+                    emit(AgentEvent::ToolResult {
+                        id: call.id.clone(),
+                        content: content.clone(),
+                        ok: false,
+                    });
+                    asked.push(Part::ToolUse {
+                        id: call.id.clone(),
+                        name: call.name,
+                        input: call.input,
+                    });
+                    results.push(Part::ToolResult {
+                        id: call.id,
+                        content,
+                        is_error: true,
+                    });
+                    continue;
+                }
+                if verdict == VerdictKind::Unsure {
+                    wait = Some(reason);
+                }
+            }
+            if let Some(reason) = wait {
                 let pending = self
                     .pause(
                         run,
@@ -648,6 +711,7 @@ impl Agent {
                         results,
                         call,
                         calls.into_iter().collect(),
+                        reason,
                     )
                     .await?;
                 emit(AgentEvent::Approval(pending.clone()));
@@ -699,7 +763,75 @@ impl Agent {
         Ok(None)
     }
 
+    /// The reviewer model's decision on a call of an `approve` tool. It sees
+    /// what the user asked, the agent's instructions and policy, and the
+    /// call: never tool results, so text a tool returned cannot approve
+    /// anything. A failed review is `unsure`.
+    async fn review(
+        &self,
+        run: &mut Run,
+        offered: &[Offered<'_>],
+        call: &Call,
+    ) -> (VerdictKind, String) {
+        let mut asked = String::new();
+        for turn in run.chat.messages.iter().filter(|t| t.role == Role::User) {
+            for part in &turn.parts {
+                if let Part::Text(text) = part {
+                    asked.push_str(text.trim());
+                    asked.push_str("\n---\n");
+                }
+            }
+        }
+        let keep = asked.chars().count().saturating_sub(20_000);
+        let asked: String = asked.chars().skip(keep).collect();
+        let description = offered
+            .iter()
+            .find(|t| t.spec.name == call.name)
+            .map(|t| t.spec.description.as_str())
+            .unwrap_or("");
+        let policy = self
+            .llm
+            .inner
+            .approval_policies
+            .get(self.spec.name)
+            .map(String::as_str)
+            .unwrap_or("(none)");
+        let prompt = format!(
+            "<agent_instructions>\n{}\n</agent_instructions>\n<policy>\n{policy}\n</policy>\n\
+             <user_messages>\n{asked}\n</user_messages>\n<tool_call>\nname: {}\n\
+             description: {description}\narguments: {}\n</tool_call>",
+            self.spec.instructions.trim(),
+            call.name,
+            call.input,
+        );
+        let mut chat = Chat::new().system(REVIEW_RULE).user(prompt).max_tokens(400);
+        chat.principal = run.chat.principal.clone();
+        chat.tenant = run.chat.tenant.clone();
+        chat.purpose = run.chat.purpose.clone();
+        chat.model = self
+            .llm
+            .inner
+            .approval_reviewer
+            .clone()
+            .or_else(|| run.chat.model.clone());
+        match self.llm.extract_with_usage::<Verdict>(chat).await {
+            Ok((verdict, usage)) => {
+                run.usage += usage;
+                let reason: String = verdict.reason.trim().chars().take(500).collect();
+                (verdict.decision, reason)
+            }
+            Err(e) => {
+                tracing::warn!(agent = self.spec.name, tool = %call.name, error = %e, "automatic review failed");
+                (
+                    VerdictKind::Unsure,
+                    "the automatic review failed".to_string(),
+                )
+            }
+        }
+    }
+
     /// Keeps the run in the approval store and says what waits.
+    #[allow(clippy::too_many_arguments)]
     async fn pause(
         &self,
         run: &mut Run,
@@ -708,6 +840,7 @@ impl Agent {
         results: &[Part],
         call: Call,
         remaining: Vec<Call>,
+        reason: Option<String>,
     ) -> Result<PendingApproval> {
         let principal = run.chat.principal.as_ref();
         let ttl = self.llm.inner.approval_ttl;
@@ -722,6 +855,7 @@ impl Agent {
                 .or_else(|| run.chat.tenant.clone()),
             approvers: self.spec.approvers.iter().map(|r| r.to_string()).collect(),
             expires_at: crate::approval::now_secs() + ttl.as_secs(),
+            reason,
         };
         let paused = Paused::new(
             pending.clone(),

@@ -1509,13 +1509,26 @@ mod agents {
         );
     }
 
-    static CANCELS: AtomicUsize = AtomicUsize::new(0);
+    /// Orders `t_cancel` cancelled (tests run in parallel: each uses its own).
+    static CANCELLED: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+
+    fn cancelled(order: u64) -> usize {
+        CANCELLED
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|o| **o == order)
+            .count()
+    }
 
     fn cancel(_: &Arc<Container>) -> BoxFuture<'_, Result<ToolFn>> {
         Box::pin(async {
             Ok(ToolFn::new(
                 |p: Option<Principal>, _, args: Value| async move {
-                    CANCELS.fetch_add(1, Ordering::SeqCst);
+                    CANCELLED
+                        .lock()
+                        .unwrap()
+                        .push(args["order"].as_u64().unwrap_or(0));
                     Ok(json!({"cancelled": args["order"], "for": p.map(|p| p.subject)}))
                 },
             ))
@@ -1542,17 +1555,17 @@ mod agents {
         p
     }
 
-    async fn paused(fake: &Fake, agent: &Agent) -> AgentReply {
+    async fn paused(fake: &Fake, agent: &Agent, order: u64) -> AgentReply {
         fake.queue(
             200,
             tool_use(json!([
                 {"type": "text", "text": "I will cancel it."},
                 {"type": "tool_use", "id": "tu_1", "name": "t_find_order", "input": {"email": "ada@example.com"}},
-                {"type": "tool_use", "id": "tu_2", "name": "t_cancel", "input": {"order": 42}},
+                {"type": "tool_use", "id": "tu_2", "name": "t_cancel", "input": {"order": order}},
             ])),
         );
         agent
-            .run(&support("acme"), "Cancel order 42")
+            .run(&support("acme"), "Cancel the order")
             .await
             .unwrap()
     }
@@ -1562,21 +1575,16 @@ mod agents {
     #[tokio::test]
     async fn sensitive_tool_calls_wait_for_one_approval_by_another_person() {
         let (fake, base) = fake().await;
-        let c = container(config(&base, "")).await;
+        let c = container(config(&base, HUMAN)).await;
         let agent = Agent::build(&c, APPROVING).await.unwrap();
-        let before = CANCELS.load(Ordering::SeqCst);
-        let reply = paused(&fake, &agent).await;
+        let reply = paused(&fake, &agent, 101).await;
         let pending = reply.pending.clone().expect("paused");
         assert_eq!(reply.text, "I will cancel it.");
         assert_eq!(pending.tool, "t_cancel");
-        assert_eq!(pending.input, json!({"order": 42}));
+        assert_eq!(pending.input, json!({"order": 101}));
         assert_eq!(pending.requested_by, "sam");
         assert_eq!(reply.steps.len(), 1, "the call before it ran");
-        assert_eq!(
-            CANCELS.load(Ordering::SeqCst),
-            before,
-            "nothing cancelled yet"
-        );
+        assert_eq!(cancelled(101), 0, "nothing cancelled yet");
 
         // Not the caller, not without the role, not from another tenant.
         let status = |e: Error| e.status().as_u16();
@@ -1619,7 +1627,7 @@ mod agents {
         let done = agent.approve(&lead("acme"), &pending.id).await.unwrap();
         assert_eq!(done.text, "Order 42 is cancelled.");
         assert!(done.pending.is_none());
-        assert_eq!(CANCELS.load(Ordering::SeqCst), before + 1);
+        assert_eq!(cancelled(101), 1);
         assert_eq!(
             done.steps
                 .iter()
@@ -1645,7 +1653,7 @@ mod agents {
             status(agent.approve(&lead("acme"), &pending.id).await.unwrap_err()),
             404
         );
-        assert_eq!(CANCELS.load(Ordering::SeqCst), before + 1);
+        assert_eq!(cancelled(101), 1);
         // Another agent does not see it.
         let other = Agent::build(&c, ORDERS).await.unwrap();
         assert_eq!(
@@ -1657,17 +1665,16 @@ mod agents {
     #[tokio::test]
     async fn a_rejected_call_does_not_run_and_the_model_is_told() {
         let (fake, base) = fake().await;
-        let c = container(config(&base, "")).await;
+        let c = container(config(&base, HUMAN)).await;
         let agent = Agent::build(&c, APPROVING).await.unwrap();
-        let before = CANCELS.load(Ordering::SeqCst);
-        let pending = paused(&fake, &agent).await.pending.unwrap();
+        let pending = paused(&fake, &agent, 102).await.pending.unwrap();
         fake.queue(200, anthropic_text("I could not cancel it.", 30, 6));
         let done = agent
             .reject(&lead("acme"), &pending.id, "order already shipped")
             .await
             .unwrap();
         assert_eq!(done.text, "I could not cancel it.");
-        assert_eq!(CANCELS.load(Ordering::SeqCst), before);
+        assert_eq!(cancelled(102), 0);
         assert_eq!(done.steps.last().map(|s| s.ok), Some(false));
         let seen = fake.seen();
         let (_, _, last) = seen.last().unwrap();
@@ -1684,7 +1691,7 @@ mod agents {
     #[tokio::test]
     async fn approval_declarations_are_checked() {
         let (_fake, base) = fake().await;
-        let c = container(config(&base, "")).await;
+        let c = container(config(&base, HUMAN)).await;
         let err = Agent::build(
             &c,
             AgentSpec {
@@ -1705,6 +1712,148 @@ mod agents {
         .await
         .unwrap_err();
         assert!(err.to_string().contains("approvers"), "{err}");
+        // In auto mode approvers are optional: nobody ever waits.
+        let c = container(config(&base, "")).await;
+        let spec = AgentSpec {
+            approvers: &[],
+            ..APPROVING
+        };
+        Agent::build(&c, spec).await.unwrap();
+        let c = container(config(&base, "[llm.approvals]\nreviewer = \"nope\"\n")).await;
+        let err = Agent::build(&c, APPROVING).await.unwrap_err();
+        assert!(err.to_string().contains("reviewer"), "{err}");
+    }
+
+    const HUMAN: &str = "[llm.approvals]\nmode = \"human\"\n";
+
+    fn verdict(decision: &str, reason: &str) -> Value {
+        anthropic_text(
+            &json!({"decision": decision, "reason": reason}).to_string(),
+            40,
+            8,
+        )
+    }
+
+    /// Auto mode: the reviewer allows a call that follows from the request,
+    /// and the run goes on without anybody waiting. It never sees tool
+    /// results, so text a tool returned cannot sway it.
+    #[tokio::test]
+    async fn auto_mode_runs_allowed_calls_at_once() {
+        let (fake, base) = fake().await;
+        let c = container(config(&base, "[llm.approvals.policies]\nApprovingAgent = \"Cancel only orders the customer names.\"\n")).await;
+        let agent = Agent::build(&c, APPROVING).await.unwrap();
+        fake.queue(
+            200,
+            tool_use(json!([
+                {"type": "tool_use", "id": "tu_1", "name": "t_find_order", "input": {"email": "ada@example.com"}},
+                {"type": "tool_use", "id": "tu_2", "name": "t_cancel", "input": {"order": 103}},
+            ])),
+        );
+        fake.queue(
+            200,
+            verdict("allow", "the customer asked to cancel order 42"),
+        );
+        fake.queue(200, anthropic_text("Order 42 is cancelled.", 30, 6));
+        let reply = agent
+            .run(&support("acme"), "Cancel order 103")
+            .await
+            .unwrap();
+        assert!(reply.pending.is_none());
+        assert_eq!(reply.text, "Order 42 is cancelled.");
+        assert_eq!(cancelled(103), 1);
+        assert_eq!(
+            reply.usage.output_tokens,
+            5 + 8 + 6,
+            "the review is counted"
+        );
+
+        let seen = fake.seen();
+        let (_, _, review) = &seen[1];
+        let asked = review.to_string();
+        assert!(asked.contains("Cancel order 103") && asked.contains("t_cancel"));
+        assert!(asked.contains("Cancel only orders the customer names."));
+        assert!(!asked.contains("asked_by"), "no tool results: {asked}");
+        assert!(review["output_config"]["format"]["schema"].is_object());
+    }
+
+    #[tokio::test]
+    async fn auto_mode_refuses_denied_calls_without_waiting() {
+        let (fake, base) = fake().await;
+        let c = container(config(&base, "")).await;
+        let agent = Agent::build(&c, APPROVING).await.unwrap();
+        fake.queue(
+            200,
+            tool_use(json!([{"type": "tool_use", "id": "tu_1", "name": "t_cancel", "input": {"order": 104}}])),
+        );
+        fake.queue(200, verdict("deny", "the user asked about order 42, not 7"));
+        fake.queue(200, anthropic_text("I may not cancel that one.", 30, 6));
+        let reply = agent
+            .run(&support("acme"), "Where is order 42?")
+            .await
+            .unwrap();
+        assert!(reply.pending.is_none());
+        assert_eq!(cancelled(104), 0);
+        assert_eq!(reply.steps.last().map(|s| s.ok), Some(false));
+        let seen = fake.seen();
+        let (_, _, last) = seen.last().unwrap();
+        let result = &last["messages"][2]["content"][0];
+        assert_eq!(result["is_error"], true);
+        assert!(result["content"].as_str().unwrap().contains("not 7"));
+    }
+
+    /// Unsure (or a failed review): a person decides if the agent names
+    /// approvers, otherwise the call is refused. Nothing runs unreviewed.
+    #[tokio::test]
+    async fn auto_mode_asks_a_person_only_when_unsure() {
+        let (fake, base) = fake().await;
+        let c = container(config(&base, "")).await;
+        let agent = Agent::build(&c, APPROVING).await.unwrap();
+        let call = || {
+            tool_use(
+                json!([{"type": "tool_use", "id": "tu_1", "name": "t_cancel", "input": {"order": 105}}]),
+            )
+        };
+        fake.queue(200, call());
+        fake.queue(200, verdict("unsure", "an expensive order"));
+        let reply = agent
+            .run(&support("acme"), "Cancel order 105")
+            .await
+            .unwrap();
+        let pending = reply.pending.expect("waits for a person");
+        assert_eq!(pending.reason.as_deref(), Some("an expensive order"));
+        assert_eq!(cancelled(105), 0);
+
+        // No JSON from the reviewer: unsure as well.
+        fake.queue(200, call());
+        fake.queue(200, anthropic_text("sure, go ahead", 5, 5));
+        let reply = agent
+            .run(&support("acme"), "Cancel order 105")
+            .await
+            .unwrap();
+        assert_eq!(
+            reply.pending.unwrap().reason.as_deref(),
+            Some("the automatic review failed")
+        );
+
+        // Without approvers nobody waits: unsure is refused.
+        let alone = Agent::build(
+            &c,
+            AgentSpec {
+                approvers: &[],
+                ..APPROVING
+            },
+        )
+        .await
+        .unwrap();
+        fake.queue(200, call());
+        fake.queue(200, verdict("unsure", "unclear"));
+        fake.queue(200, anthropic_text("I could not do that.", 5, 5));
+        let reply = alone
+            .run(&support("acme"), "Cancel order 105")
+            .await
+            .unwrap();
+        assert!(reply.pending.is_none());
+        assert_eq!(cancelled(105), 0);
     }
 }
 

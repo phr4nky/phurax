@@ -541,6 +541,28 @@ pub struct LlmConfig {
     /// wrote: `redact` (default: `[WITHHELD_<KIND>]`), `block` (an error)
     /// or `off` (see [`leak`]).
     pub answer_guard: Option<AnswerGuard>,
+    /// `[llm.approvals]`: who decides on calls of `#[agent(approve = …)]`
+    /// tools (see [`approval`]).
+    pub approvals: ApprovalsConfig,
+}
+
+/// `[llm.approvals]`.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ApprovalsConfig {
+    /// `"auto"` (default: a reviewer model decides, a person only when it
+    /// is unsure and the agent names approvers) or `"human"` (always a
+    /// person).
+    pub mode: Option<String>,
+    /// The `[llm.models]` key of the reviewer (default: the agent's model).
+    pub reviewer: Option<String>,
+    /// Rules for the reviewer, by agent type name:
+    /// `OrderAgent = "Cancel only orders the customer names."`.
+    pub policies: BTreeMap<String, String>,
+    /// Where waiting runs are kept: `"memory"` (default) or `"redis"`.
+    pub store: Option<String>,
+    /// How long a run waits for a person (default 86400, 60 to 2592000).
+    pub ttl_secs: Option<u64>,
 }
 
 /// `[llm.pii]`.
@@ -642,6 +664,9 @@ struct Inner {
     container: OnceLock<Weak<Container>>,
     approvals: Arc<dyn ApprovalStore>,
     approval_ttl: std::time::Duration,
+    approval_mode: approval::Mode,
+    approval_reviewer: Option<String>,
+    approval_policies: BTreeMap<String, String>,
     tool_output_guard: phurax_ai::guard::OutputGuard,
     enabled: AtomicBool,
     disabled_models: RwLock<BTreeSet<String>>,
@@ -690,6 +715,22 @@ impl Llm {
                 "llm.approvals.ttl_secs: 60 to 2592000 (how long a tool call waits for a decision)",
             ));
         }
+        let approval_mode = match config
+            .get_or("llm.approvals.mode", "auto".to_string())?
+            .as_str()
+        {
+            "auto" => approval::Mode::Auto,
+            "human" => approval::Mode::Human,
+            other => {
+                return Err(Error::config(format!(
+                    "llm.approvals.mode: `{other}` is unknown (use \"auto\": a reviewer model \
+                     decides, a person only when it is unsure; or \"human\")"
+                )));
+            }
+        };
+        let approval_reviewer: Option<String> = config.get_opt("llm.approvals.reviewer")?;
+        let approval_policies: BTreeMap<String, String> =
+            config.get_or("llm.approvals.policies", BTreeMap::new())?;
         let store_kind: String = config.get_or("llm.budget.store", "memory".to_string())?;
         let cfg: LlmConfig = config.get_section("llm")?;
         let network = phurax_core::NetworkConfig::load(config)?;
@@ -773,6 +814,9 @@ impl Llm {
                 container: OnceLock::new(),
                 approvals,
                 approval_ttl: std::time::Duration::from_secs(approval_ttl),
+                approval_mode,
+                approval_reviewer,
+                approval_policies,
                 tool_output_guard: cfg
                     .tool_output_guard
                     .unwrap_or(phurax_ai::guard::OutputGuard::Block),

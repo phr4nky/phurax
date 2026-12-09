@@ -7,9 +7,11 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
-- Human approval of agent tool calls (EU AI Act Art. 14): `#[agent(approve = ["cancel_order"],
-  approvers = ["support-lead"])]` pauses a run when the model calls a listed tool;
-  `AgentReply::pending` says what waits. `Agent::approve` / `Agent::reject` continue it once, by
+- Reviewed agent tool calls (EU AI Act Art. 14): `#[agent(approve = ["cancel_order"],
+  approvers = ["support-lead"])]`. In `[llm.approvals] mode = "auto"` (default) a reviewer model
+  (`reviewer`, `policies.<Agent>`) allows or refuses each call at once, from the user's request and
+  the call, never tool results; only when it is unsure, and approvers are named, does the run
+  pause for a person (`mode = "human"`: always). `AgentReply::pending` says what waits. `Agent::approve` / `Agent::reject` continue it once, by
   someone with an approver role in the caller's tenant who is not the caller; replayed decisions
   get `404`. Paused runs wait in `[llm.approvals] store = "memory" | "redis"`, `ttl_secs`. Audit
   events, metric `llm_agent_approvals_total`, AG-UI `CUSTOM` event `phurax.approval_required`,

@@ -32,7 +32,7 @@ fn ui() {
     t.compile_fail("tests/ui/agent_with_fields.rs");
     t.compile_fail("tests/ui/agent_bad_mcp.rs");
     t.compile_fail("tests/ui/agent_approve_not_in_tools.rs");
-    t.compile_fail("tests/ui/agent_approve_without_approvers.rs");
+    t.compile_fail("tests/ui/agent_approvers_without_approve.rs");
     t.compile_fail("tests/ui/unknown_path_param.rs");
     t.compile_fail("tests/ui/rate_limit_bad_period.rs");
     t.compile_fail("tests/ui/cached_principal.rs");
