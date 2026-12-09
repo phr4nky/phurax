@@ -114,13 +114,19 @@ impl MessageId {
         !self.0.contains(':')
     }
 
+    /// `phurax-message-id`, else a CloudEvents id (`ce_id` / `ce-id`) of
+    /// another producer.
     fn from_header(headers: &[(String, String)]) -> Option<Self> {
-        headers
+        [MESSAGE_ID_HEADER, "ce_id", "ce-id"]
             .iter()
-            .find(|(k, _)| k == MESSAGE_ID_HEADER)
-            .map(|(_, v)| v.as_str())
-            .filter(|v| valid_message_id(v))
-            .map(|v| Self(v.to_string()))
+            .find_map(|name| {
+                headers
+                    .iter()
+                    .find(|(k, _)| k == name)
+                    .map(|(_, v)| v.as_str())
+                    .filter(|v| valid_message_id(v))
+                    .map(|v| Self(v.to_string()))
+            })
     }
 }
 
@@ -224,6 +230,8 @@ pub struct ConsumerRegistration {
     pub group: Option<&'static str>,
     /// `Type::method`, for logs and the Dev UI.
     pub handler: &'static str,
+    /// The message type as written in the method, for the AsyncAPI document.
+    pub payload: &'static str,
     /// Resolves the service and returns its handler.
     pub build: fn(&Arc<Container>) -> BoxFuture<'_, Result<Handler>>,
 }
@@ -263,7 +271,16 @@ pub fn consumers() -> Vec<(&'static str, &'static str)> {
 /// (`traceparent`, `tracestate`), never application data.
 type TraceHeaders = Vec<(String, String)>;
 
-const TRACE_HEADERS: [&str; 3] = ["traceparent", "tracestate", MESSAGE_ID_HEADER];
+const TRACE_HEADERS: [&str; 6] = [
+    "traceparent",
+    "tracestate",
+    MESSAGE_ID_HEADER,
+    // CloudEvents: the event id (Kafka `ce_`, NATS and HTTP `ce-`) and the
+    // content mode.
+    "ce_id",
+    "ce-id",
+    "content-type",
+];
 
 /// Keeps the W3C trace context headers and the message id of a message,
 /// bounded in size.
@@ -272,7 +289,7 @@ fn trace_context<'a>(headers: impl IntoIterator<Item = (&'a str, &'a str)>) -> T
         .into_iter()
         .filter(|(k, v)| TRACE_HEADERS.iter().any(|t| t.eq_ignore_ascii_case(k)) && v.len() <= 512)
         .map(|(k, v)| (k.to_ascii_lowercase(), v.to_string()))
-        .take(3)
+        .take(TRACE_HEADERS.len())
         .collect()
 }
 
@@ -319,6 +336,8 @@ pub struct Messaging {
     broker: Arc<dyn Broker>,
     kind: &'static str,
     max_payload: usize,
+    /// `[messaging.cloudevents]`: the `source` of published events.
+    cloudevents: Option<Arc<str>>,
 }
 
 impl Messaging {
@@ -443,6 +462,9 @@ impl Messaging {
                 _ => outgoing_trace_context(),
             };
             headers.retain(|(k, _)| k != MESSAGE_ID_HEADER);
+            if let Some(source) = &self.cloudevents {
+                headers.extend(cloudevent_headers(self.kind, source, topic, &id));
+            }
             headers.push((MESSAGE_ID_HEADER.to_string(), id));
             self.broker.publish(topic, key, &headers, payload).await
         }
@@ -524,6 +546,177 @@ fn record_publish(system: &'static str, topic: &str, started: Instant, error_typ
     metrics::counter!("messaging_client_sent_messages_total", &labels).increment(1);
 }
 
+/// A name usable as an AsyncAPI id: letters, digits and `_`.
+fn asyncapi_id(s: &str) -> String {
+    s.chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect()
+}
+
+/// The AsyncAPI 3.0 document of this application: a channel per topic it
+/// consumes (`#[incoming]`, with its handler and group) or sends to
+/// (`[messaging.asyncapi] sends = ["orders.placed"]`). Message payloads are
+/// named by their Rust type; no broker address or credentials appear.
+pub fn asyncapi_document(config: &Config) -> Result<serde_json::Value> {
+    use serde_json::{Map, Value, json};
+    let sends: Vec<String> = config.get_or("messaging.asyncapi.sends", Vec::new())?;
+    for topic in &sends {
+        check_topic(topic)?;
+    }
+    let default_group = default_group(config).unwrap_or_else(|_| "default".into());
+    let cloudevents = cloudevents_source(config)?;
+    let headers = cloudevents.as_ref().map(|source| {
+        json!({
+            "type": "object",
+            "description": format!("CloudEvents 1.0 binary content mode (source {source})"),
+            "properties": {
+                "ce_specversion": { "const": "1.0" },
+                "ce_id": { "type": "string" },
+                "ce_source": { "const": source.as_ref() },
+                "ce_type": { "type": "string" },
+                "ce_time": { "type": "string", "format": "date-time" },
+            },
+        })
+    });
+    let mut channels = Map::new();
+    let mut operations = Map::new();
+    let mut channel = |topic: &str, payload: &str| -> String {
+        let id = asyncapi_id(topic);
+        let entry = channels
+            .entry(id.clone())
+            .or_insert_with(|| json!({ "address": topic, "messages": {} }));
+        let name = asyncapi_id(payload);
+        let mut message = json!({
+            "name": name,
+            "contentType": "application/json",
+            "payload": { "title": payload },
+        });
+        if let Some(h) = &headers {
+            message["headers"] = h.clone();
+        }
+        entry["messages"][name.as_str()] = message;
+        id
+    };
+    let mut regs: Vec<&ConsumerRegistration> = registrations();
+    regs.sort_by_key(|r| (r.topic, r.handler));
+    for r in regs {
+        let id = channel(r.topic, r.payload);
+        operations.insert(
+            asyncapi_id(r.handler),
+            json!({
+                "action": "receive",
+                "channel": { "$ref": format!("#/channels/{id}") },
+                "summary": format!("Handled by {}", r.handler),
+                "x-consumer-group": r.group.unwrap_or(&default_group),
+            }),
+        );
+    }
+    for topic in &sends {
+        let id = channel(topic, "Message");
+        operations.insert(
+            format!("send_{id}"),
+            json!({ "action": "send", "channel": { "$ref": format!("#/channels/{id}") } }),
+        );
+    }
+    let title: String = config.get_or("app.name", "phurax".to_string())?;
+    let version: String = config.get_or("app.version", "1.0.0".to_string())?;
+    Ok(json!({
+        "asyncapi": "3.0.0",
+        "info": { "title": title, "version": version },
+        "defaultContentType": "application/json",
+        "channels": Value::Object(channels),
+        "operations": Value::Object(operations),
+    }))
+}
+
+/// `[messaging.cloudevents]`: `Some(source)` when enabled.
+fn cloudevents_source(config: &Config) -> Result<Option<Arc<str>>> {
+    if !config.get_or("messaging.cloudevents.enabled", false)? {
+        return Ok(None);
+    }
+    let source: String = match config.get_opt("messaging.cloudevents.source")? {
+        Some(s) => s,
+        None => format!("/{}", config.get_or("app.name", "phurax".to_string())?),
+    };
+    if source.is_empty() || source.len() > 512 || source.chars().any(char::is_control) {
+        return Err(Error::config(
+            "messaging.cloudevents.source must be a URI reference such as /orders or \
+             urn:example:orders (at most 512 characters)",
+        ));
+    }
+    Ok(Some(source.into()))
+}
+
+/// CloudEvents 1.0 binary content mode: the attributes as headers (`ce_`
+/// on Kafka, `ce-` on NATS); the payload stays as it is.
+fn cloudevent_headers(kind: &str, source: &str, topic: &str, id: &str) -> Vec<(String, String)> {
+    let prefix = if kind == "kafka" { "ce_" } else { "ce-" };
+    let time = phurax_core::db::format_utc_millis(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or_default(),
+    );
+    [
+        ("specversion", "1.0"),
+        ("id", id),
+        ("source", source),
+        ("type", topic),
+        ("time", time.as_str()),
+    ]
+    .into_iter()
+    .map(|(k, v)| (format!("{prefix}{k}"), v.to_string()))
+    .chain(std::iter::once((
+        "content-type".to_string(),
+        "application/json".to_string(),
+    )))
+    .collect()
+}
+
+/// A CloudEvent in structured mode (`content-type:
+/// application/cloudevents+json`) from another producer: its `data` (or
+/// `data_base64`) and `id`. `(None, None)` for every other message.
+#[allow(clippy::type_complexity)]
+fn structured_cloudevent(
+    headers: &[(String, String)],
+    payload: &[u8],
+) -> std::result::Result<(Option<Vec<u8>>, Option<MessageId>), String> {
+    let structured = headers.iter().any(|(k, v)| {
+        k == "content-type"
+            && v.trim()
+                .to_ascii_lowercase()
+                .starts_with("application/cloudevents+json")
+    });
+    if !structured {
+        return Ok((None, None));
+    }
+    let event: serde_json::Value =
+        serde_json::from_slice(payload).map_err(|_| "invalid CloudEvent (not JSON)".to_string())?;
+    if event.get("specversion").and_then(|v| v.as_str()) != Some("1.0") {
+        return Err("invalid CloudEvent: specversion must be 1.0".into());
+    }
+    let id = event
+        .get("id")
+        .and_then(|v| v.as_str())
+        .filter(|v| valid_message_id(v))
+        .map(|v| MessageId(v.to_string()));
+    let data = match (event.get("data"), event.get("data_base64")) {
+        (Some(data), None) => serde_json::to_vec(data).map_err(|e| e.to_string())?,
+        (None, Some(b64)) => {
+            use base64::Engine;
+            let text = b64.as_str().ok_or("invalid CloudEvent: data_base64")?;
+            base64::engine::general_purpose::STANDARD
+                .decode(text)
+                .map_err(|_| "invalid CloudEvent: data_base64".to_string())?
+        }
+        (None, None) => b"null".to_vec(),
+        (Some(_), Some(_)) => {
+            return Err("invalid CloudEvent: both data and data_base64".into());
+        }
+    };
+    Ok((Some(data), id))
+}
+
 /// Runs one consumer's handler for a message: size limit, decoding, dead
 /// letters, logging. Never fails, so the broker loop always acknowledges.
 struct Dispatch {
@@ -584,7 +777,14 @@ impl Dispatch {
                 ),
             ))
         } else {
-            match self.handler.call(payload.clone(), id).await {
+            let result = match structured_cloudevent(&headers, &payload) {
+                Err(e) => Err(HandleError::Decode(e)),
+                Ok((data, event_id)) => {
+                    let data = data.unwrap_or_else(|| payload.clone());
+                    self.handler.call(data, event_id.unwrap_or(id)).await
+                }
+            };
+            match result {
                 Ok(()) => None,
                 Err(HandleError::Decode(e)) => Some(("decode", e)),
                 Err(HandleError::Handler(e)) => Some(("handler", e.to_string())),
@@ -706,6 +906,27 @@ impl Extension for MessagingExtension {
         "messaging"
     }
 
+    /// `/q/asyncapi`: on by default in dev/test; in prod only with
+    /// `messaging.asyncapi.enabled = true` (it shows the topology).
+    fn routes(&self, container: &Arc<Container>) -> Result<Option<axum::Router>> {
+        let config = container.config();
+        if !active(config)? {
+            return Ok(None);
+        }
+        let default = config.profile() != phurax_core::Profile::Prod;
+        if !config.get_or("messaging.asyncapi.enabled", default)? {
+            return Ok(None);
+        }
+        let doc = Arc::new(asyncapi_document(config)?);
+        Ok(Some(axum::Router::new().route(
+            "/q/asyncapi",
+            axum::routing::get(move || {
+                let doc = doc.clone();
+                async move { axum::Json((*doc).clone()) }
+            }),
+        )))
+    }
+
     #[allow(unused_variables)]
     async fn configure(&self, config: &mut Config) -> Result<()> {
         if !active(config)? {
@@ -745,6 +966,7 @@ impl Extension for MessagingExtension {
             broker,
             kind,
             max_payload,
+            cloudevents: cloudevents_source(config)?,
         };
         container.add_health_check(Arc::new(MessagingHealth(messaging.clone())));
         container.insert(messaging);
@@ -800,6 +1022,63 @@ impl Extension for MessagingExtension {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cloudevents_binary_mode_headers() {
+        let h = cloudevent_headers("kafka", "/orders", "orders.placed", "m-1");
+        let get = |k: &str| h.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+        assert_eq!(get("ce_specversion"), Some("1.0"));
+        assert_eq!(get("ce_id"), Some("m-1"));
+        assert_eq!(get("ce_source"), Some("/orders"));
+        assert_eq!(get("ce_type"), Some("orders.placed"));
+        assert!(get("ce_time").unwrap().ends_with('Z'));
+        assert_eq!(get("content-type"), Some("application/json"));
+        let nats = cloudevent_headers("nats", "/orders", "t", "m-1");
+        assert!(nats.iter().any(|(k, _)| k == "ce-id"));
+        // The event id of another producer is the message id.
+        let id = MessageId::from_header(&[("ce_id".into(), "evt-7".into())]).unwrap();
+        assert_eq!(id.as_str(), "evt-7");
+        let ours = MessageId::from_header(&[
+            ("ce-id".into(), "evt-7".into()),
+            (MESSAGE_ID_HEADER.into(), "m-2".into()),
+        ])
+        .unwrap();
+        assert_eq!(ours.as_str(), "m-2");
+        assert!(MessageId::from_header(&[("ce_id".into(), "bad id!".into())]).is_none());
+    }
+
+    #[test]
+    fn structured_cloudevents_are_unwrapped() {
+        let ct = |v: &str| vec![("content-type".to_string(), v.to_string())];
+        let structured = ct("application/cloudevents+json; charset=utf-8");
+        let (data, id) = structured_cloudevent(
+            &structured,
+            br#"{"specversion":"1.0","id":"e1","source":"/x","type":"t","data":{"n":1}}"#,
+        )
+        .unwrap();
+        assert_eq!(data.unwrap(), br#"{"n":1}"#);
+        assert_eq!(id.unwrap().as_str(), "e1");
+        let (data, _) = structured_cloudevent(
+            &structured,
+            br#"{"specversion":"1.0","id":"e2","source":"/x","type":"t","data_base64":"aGk="}"#,
+        )
+        .unwrap();
+        assert_eq!(data.unwrap(), b"hi");
+        // Other messages pass unchanged.
+        assert_eq!(
+            structured_cloudevent(&ct("application/json"), b"{}").unwrap(),
+            (None, None)
+        );
+        assert_eq!(structured_cloudevent(&[], b"x").unwrap(), (None, None));
+        for bad in [
+            &b"not json"[..],
+            br#"{"specversion":"0.3","data":{}}"#,
+            br#"{"specversion":"1.0","data":{},"data_base64":"aGk="}"#,
+            br#"{"specversion":"1.0","data_base64":"!!"}"#,
+        ] {
+            assert!(structured_cloudevent(&structured, bad).is_err());
+        }
+    }
 
     #[test]
     fn topic_names() {
@@ -922,6 +1201,7 @@ mod trace_tests {
                     broker: memory.clone(),
                     kind: "memory",
                     max_payload: 1024,
+                    cloudevents: None,
                 };
                 let root = tracing::info_span!("root");
                 let root_id = {

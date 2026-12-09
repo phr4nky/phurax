@@ -219,6 +219,10 @@ name = "grpc_oneof"
 required-features = ["grpc", "testing"]
 
 [[test]]
+name = "asyncapi"
+required-features = ["nats"]
+
+[[test]]
 name = "uploads"
 required-features = ["uploads", "testing"]
 

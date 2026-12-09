@@ -6,6 +6,9 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- CloudEvents for messages (`[messaging.cloudevents]`): binary-mode attributes on published
+  messages; consumers take `ce_id` as message id and unwrap structured events. AsyncAPI 3.0
+  document at `/q/asyncapi` from `#[incoming]` consumers and `[messaging.asyncapi] sends`.
 - gRPC `oneof`: `#[grpc_oneof]` enums used as `#[oneof] field: Option<…>` in `#[grpc_message]`,
   wire-compatible with protoc-generated code, declared in `.proto` files and reflection; colliding
   field numbers fail to compile.

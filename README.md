@@ -1831,6 +1831,30 @@ async fn on_order(&self, order: OrderPlaced) -> Result<()> { … }
   your own transaction.
 - Records are kept for `[idempotency] retention_hours` (168) and then purged.
 
+#### CloudEvents and AsyncAPI
+
+```toml
+[messaging.cloudevents]
+enabled = true
+source = "/orders"          # default: "/<app.name>"
+
+[messaging.asyncapi]
+sends = ["orders.placed"]   # topics this application publishes to
+enabled = true              # default: on in dev/test, off in prod
+```
+
+- With CloudEvents on, every published message carries the CloudEvents 1.0 attributes in binary
+  content mode (`ce_specversion`, `ce_id`, `ce_source`, `ce_type` = topic, `ce_time`; `ce-` on
+  NATS): the payload stays as it is, and `ce_id` is the message id, so idempotent consumers and
+  other CloudEvents consumers see the same id.
+- Consumers accept CloudEvents from other producers in either mode: a `ce_id` becomes the
+  `MessageId`, and a structured event (`application/cloudevents+json`) is unwrapped to its `data`
+  (or `data_base64`) before decoding. A malformed event goes to the dead-letter topic.
+- `/q/asyncapi` serves an AsyncAPI 3.0 document: a `receive` operation per `#[incoming]` (handler,
+  group, payload type) and a `send` operation per topic in `sends`, with the CloudEvents headers
+  when on. No broker address or credentials appear in it. It is off in prod unless
+  `messaging.asyncapi.enabled = true`, because it shows the topology.
+
 ### Transactional outbox
 
 With a database that has transactions (all but Cassandra) and a broker, `Outbox` publishes
@@ -2395,7 +2419,6 @@ Next:
 
 - **Protocols**
   - HTTP/3 (QUIC) next to HTTP/2, and WebTransport for low-latency streams
-  - CloudEvents for messages, and AsyncAPI documents for consumers and producers, next to OpenAPI
 - **Security**
   - Passkeys (WebAuthn) for browser sessions
   - Post-quantum signatures (ML-DSA) for access tokens, once JOSE standardises them
