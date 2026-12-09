@@ -1,6 +1,10 @@
-//! The mailer end to end on SQLite: mails leave with the transaction, are
-//! kept in memory in test, and reach a real SMTP server with the right
-//! envelope (blind copies only in the envelope), retried when it is down.
+//! The mailer end to end: mails leave with the transaction and reach a real
+//! SMTP server with the right envelope (blind copies only in the envelope),
+//! retried when it is down; in test they are kept in memory.
+//!
+//! One test, in phases: every application runs an outbox relay, and on a
+//! shared database (CI runs `--all-features` against one PostgreSQL) a
+//! second application would send the first one's mails.
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -35,34 +39,6 @@ impl Orders {
         }
         Ok(id)
     }
-}
-
-#[phurax::test]
-async fn mails_leave_with_the_commit() {
-    let app = TestApp::start_with(Phurax::builder().set("outbox.poll_interval_ms", 50)).await;
-    let orders = app.container().get::<Orders>().await.unwrap();
-    orders
-        .place("rolled-back@example.com", false)
-        .await
-        .unwrap();
-    let id = orders.place("alice@example.com", true).await.unwrap();
-    let mails = app.wait_for_mails(1).await;
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    let mails_after = app.mails().await;
-    assert_eq!(mails_after.len(), 1, "the rolled-back mail never left");
-    assert_eq!(mails[0].message_id, id);
-    assert_eq!(mails[0].to, ["alice@example.com"]);
-    assert_eq!(mails[0].bcc, ["audit@shop.example"]);
-    assert_eq!(mails[0].attachments[0].content, b"order 1");
-
-    // Refused before anything is recorded.
-    let err = orders
-        .place("x@example.com\r\nBcc: victim@example.com", true)
-        .await
-        .unwrap_err();
-    assert_eq!(err.status().as_u16(), 400);
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    assert_eq!(app.mails().await.len(), 1);
 }
 
 #[derive(Default)]
@@ -144,7 +120,13 @@ async fn smtp_server(down: u32) -> (u16, Arc<Smtp>) {
 }
 
 #[phurax::test]
-async fn mails_reach_the_smtp_server_with_retries() {
+async fn mailer_end_to_end() {
+    through_the_outbox_to_smtp().await;
+    kept_in_memory_in_test().await;
+    no_plain_text_when_starttls_is_missing().await;
+}
+
+async fn through_the_outbox_to_smtp() {
     let (port, smtp) = smtp_server(2).await;
     let app = TestApp::start_with(
         Phurax::builder()
@@ -157,6 +139,10 @@ async fn mails_reach_the_smtp_server_with_retries() {
     )
     .await;
     let orders = app.container().get::<Orders>().await.unwrap();
+    orders
+        .place("rolled-back@example.com", false)
+        .await
+        .unwrap();
     let id = orders.place("alice@example.com", true).await.unwrap();
     for _ in 0..200 {
         if !smtp.accepted.lock().unwrap().is_empty() {
@@ -182,9 +168,41 @@ async fn mails_reach_the_smtp_server_with_retries() {
     assert!(data.contains("That dot was alone"), "{data}");
     // Nothing is kept in memory when a server is configured.
     assert!(app.mails().await.is_empty());
+
+    // Refused before anything is recorded.
+    let err = orders
+        .place("x@example.com\r\nBcc: victim@example.com", true)
+        .await
+        .unwrap_err();
+    assert_eq!(err.status().as_u16(), 400);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let accepted = smtp.accepted.lock().unwrap();
+    assert_eq!(accepted.len(), 1, "the rolled-back mail never left");
+    assert!(!accepted[0].0.iter().any(|r| r.contains("rolled-back")));
 }
 
-#[phurax::test]
+async fn kept_in_memory_in_test() {
+    let app = TestApp::start().await;
+    let mailer = app.container().get::<Mailer>().await.unwrap();
+    assert!(mailer.is_mock());
+    let id = mailer
+        .send_now(
+            Mail::new()
+                .to("alice@example.com")
+                .bcc("audit@shop.example")
+                .subject("Your order")
+                .text("Order confirmed.")
+                .attach("order.txt", "text/plain", b"order 1".to_vec()),
+        )
+        .await
+        .unwrap();
+    let mails = app.wait_for_mails(1).await;
+    assert_eq!(mails[0].message_id, id);
+    assert_eq!(mails[0].to, ["alice@example.com"]);
+    assert_eq!(mails[0].bcc, ["audit@shop.example"]);
+    assert_eq!(mails[0].attachments[0].content, b"order 1");
+}
+
 async fn no_plain_text_when_starttls_is_missing() {
     // The server does not offer STARTTLS (an attacker stripped it): the mail
     // is not sent in clear text.
