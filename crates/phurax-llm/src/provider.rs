@@ -2,6 +2,8 @@
 //! completions (OpenAI, Azure OpenAI with `/openai/v1`, Ollama, vLLM, LM
 //! Studio …) and a mock for development and tests.
 
+use std::collections::BTreeSet;
+
 use phurax_client::RestClient;
 use phurax_core::{BoxFuture, Error, Result, Secret};
 use serde::Deserialize;
@@ -44,6 +46,19 @@ pub(crate) struct EmbedReply {
     pub(crate) tokens: u64,
 }
 
+/// Documents to order by relevance to a query.
+pub(crate) struct RerankRequest<'a> {
+    pub(crate) model: &'a str,
+    pub(crate) query: &'a str,
+    pub(crate) documents: &'a [String],
+}
+
+/// A relevance score per document, in the documents' order.
+pub(crate) struct RerankReply {
+    pub(crate) scores: Vec<f32>,
+    pub(crate) tokens: u64,
+}
+
 pub(crate) trait Provider: Send + Sync {
     fn kind(&self) -> &'static str;
     fn complete<'a>(&'a self, req: ProviderRequest<'a>) -> BoxFuture<'a, Result<ProviderReply>>;
@@ -83,6 +98,71 @@ pub(crate) trait Provider: Send + Sync {
             )))
         })
     }
+    fn rerank<'a>(&'a self, req: RerankRequest<'a>) -> BoxFuture<'a, Result<RerankReply>> {
+        let _ = req;
+        let kind = self.kind();
+        Box::pin(async move {
+            Err(Error::internal(anyhow::anyhow!(
+                "provider `{kind}` has no rerank API: use provider = \"voyage\" or \"openai\" for [llm] rerank"
+            )))
+        })
+    }
+}
+
+/// `{"data" | "results": [{"index", "relevance_score"}], "usage": {…}}`, as
+/// Voyage, Cohere, Jina, vLLM and Text Embeddings Inference answer.
+#[derive(Deserialize)]
+struct RerankAnswer {
+    #[serde(default, alias = "results")]
+    data: Vec<RerankItem>,
+    #[serde(default)]
+    usage: Value,
+}
+
+#[derive(Deserialize)]
+struct RerankItem {
+    index: usize,
+    #[serde(alias = "score")]
+    relevance_score: f32,
+}
+
+async fn post_rerank(
+    route: &str,
+    client: &RestClient,
+    key: Option<Secret>,
+    body: Value,
+    count: usize,
+) -> Result<RerankReply> {
+    let mut call = client.post("rerank").json(&body);
+    if let Some(key) = key {
+        call = call.bearer_auth(key.expose());
+    }
+    let res = call.send_raw().await?;
+    if !res.status.is_success() {
+        return Err(refused(route, &res));
+    }
+    let reply: RerankAnswer = res.json()?;
+    // A score for every document, each once.
+    let mut scores: Vec<Option<f32>> = vec![None; count];
+    for item in reply.data {
+        match scores.get_mut(item.index) {
+            Some(slot @ None) if item.relevance_score.is_finite() => {
+                *slot = Some(item.relevance_score);
+            }
+            _ => return Err(bad_answer(route, "one finite score per document")),
+        }
+    }
+    let scores = scores
+        .into_iter()
+        .collect::<Option<Vec<f32>>>()
+        .ok_or_else(|| bad_answer(route, "a score per document"))?;
+    let tokens = reply
+        .usage
+        .get("total_tokens")
+        .or_else(|| reply.usage.get("prompt_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    Ok(RerankReply { scores, tokens })
 }
 
 /// `{"data": [{"index", "embedding"}], "usage": {…}}`, as OpenAI and Voyage
@@ -189,6 +269,31 @@ impl Provider for Voyage {
                 Some(key),
                 Self::body(&req),
                 req.texts.len(),
+            )
+            .await
+        })
+    }
+
+    fn rerank<'a>(&'a self, req: RerankRequest<'a>) -> BoxFuture<'a, Result<RerankReply>> {
+        Box::pin(async move {
+            let key = self.key.get().ok_or_else(|| {
+                Error::config(format!(
+                    "LLM model `{0}` needs an API key: set llm.models.{0}.api_key",
+                    self.route
+                ))
+            })?;
+            let body = json!({
+                "model": req.model,
+                "query": req.query,
+                "documents": req.documents,
+                "truncation": true,
+            });
+            post_rerank(
+                &self.route,
+                &self.client,
+                Some(key),
+                body,
+                req.documents.len(),
             )
             .await
         })
@@ -944,6 +1049,27 @@ impl Provider for OpenAi {
         "openai"
     }
 
+    /// `POST rerank` as vLLM, Text Embeddings Inference, Jina and Cohere
+    /// offer it (OpenAI itself has none).
+    fn rerank<'a>(&'a self, req: RerankRequest<'a>) -> BoxFuture<'a, Result<RerankReply>> {
+        Box::pin(async move {
+            let body = json!({
+                "model": req.model,
+                "query": req.query,
+                "documents": req.documents,
+                "top_n": req.documents.len(),
+            });
+            post_rerank(
+                &self.route,
+                &self.client,
+                self.key.get(),
+                body,
+                req.documents.len(),
+            )
+            .await
+        })
+    }
+
     fn embed<'a>(&'a self, req: EmbedRequest<'a>) -> BoxFuture<'a, Result<EmbedReply>> {
         Box::pin(async move {
             let mut body = json!({"model": req.model, "input": req.texts});
@@ -1227,6 +1353,34 @@ impl Provider for Mock {
                 tokio::task::yield_now().await;
             }
             Ok(reply)
+        })
+    }
+
+    /// The share of the query's words in the document.
+    fn rerank<'a>(&'a self, req: RerankRequest<'a>) -> BoxFuture<'a, Result<RerankReply>> {
+        Box::pin(async move {
+            let words = |t: &str| -> BTreeSet<String> {
+                t.split(|c: char| !c.is_alphanumeric())
+                    .filter(|w| !w.is_empty())
+                    .map(str::to_lowercase)
+                    .collect()
+            };
+            let query = words(req.query);
+            let scores = req
+                .documents
+                .iter()
+                .map(|d| {
+                    let doc = words(d);
+                    query.iter().filter(|w| doc.contains(*w)).count() as f32
+                        / query.len().max(1) as f32
+                })
+                .collect();
+            let chars = req.query.len() * req.documents.len()
+                + req.documents.iter().map(String::len).sum::<usize>();
+            Ok(RerankReply {
+                scores,
+                tokens: (chars as u64).div_ceil(4).max(1),
+            })
         })
     }
 

@@ -52,11 +52,11 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use phurax_core::{BoxFuture, Component, Container, Error, Extension, Principal, Result, Tenant};
-use phurax_llm::{Chat, Embed, Llm, Usage};
+use phurax_llm::{Chat, Embed, Llm, Rerank, Usage};
 use serde::Deserialize;
 
 pub use chunk::chunks;
-pub use store::{Hit, KnowledgeStore, MemoryStore, Passage, Query, Readers};
+pub use store::{Hit, KnowledgeStore, MemoryStore, Passage, Query, Readers, words};
 
 /// `[knowledge]`.
 #[derive(Clone, Debug, Deserialize)]
@@ -91,6 +91,20 @@ pub struct KnowledgeConfig {
     /// `index = "hnsw"`: candidates the index visits per search (default
     /// 100, 1 to 1000); more find more, slower.
     pub ef_search: u32,
+    /// `"hybrid"` (default): passages found by meaning and by their words
+    /// (full text), merged by reciprocal rank fusion; finds names, codes
+    /// and rare terms that vectors miss. `"vector"`: by meaning only.
+    pub search: String,
+    /// Order the candidates with the rerank model (`[llm] rerank`) before
+    /// the best are taken (default: when one is configured).
+    pub rerank: Option<bool>,
+    /// Passages each search method finds before fusion and reranking
+    /// (default 30, 1 to 200; at least `top_k` are taken).
+    pub candidates: usize,
+    /// `store = "postgres"`: the text search configuration that splits
+    /// words and stems them (default `"simple"`: no stemming, any
+    /// language; e.g. `"english"`, `"german"`). One value for all instances.
+    pub text_search: String,
 }
 
 impl Default for KnowledgeConfig {
@@ -108,6 +122,10 @@ impl Default for KnowledgeConfig {
             no_answer: "I found nothing about this in the documents I may use.".into(),
             index: None,
             ef_search: 100,
+            search: "hybrid".into(),
+            rerank: None,
+            candidates: 30,
+            text_search: "simple".into(),
         }
     }
 }
@@ -260,6 +278,12 @@ impl Knowledge {
             ));
         }
         check(&config)?;
+        if config.rerank == Some(true) && llm.rerank_model().is_none() {
+            return Err(Error::config(
+                "knowledge.rerank = true needs a rerank model: set [llm] rerank = \"<model>\" \
+                 (provider \"voyage\", \"openai\" for a self-hosted /rerank server, or \"mock\")",
+            ));
+        }
         Ok(Self {
             inner: Arc::new(Inner { llm, store, config }),
         })
@@ -366,8 +390,10 @@ impl Knowledge {
         Ok(removed)
     }
 
-    /// The passages most similar to `question` that the caller may read,
-    /// best first (`limit` at most 50).
+    /// The passages most relevant to `question` that the caller may read,
+    /// best first (`limit` at most 50): found by meaning and, with
+    /// `search = "hybrid"`, by their words, then ordered by the rerank model
+    /// if there is one.
     pub async fn search(
         &self,
         principal: Option<&Principal>,
@@ -377,6 +403,13 @@ impl Knowledge {
         Ok(self.find(principal, question, limit).await?.0)
     }
 
+    fn reranks(&self) -> bool {
+        self.inner
+            .config
+            .rerank
+            .unwrap_or_else(|| self.inner.llm.rerank_model().is_some())
+    }
+
     async fn find(
         &self,
         principal: Option<&Principal>,
@@ -384,6 +417,7 @@ impl Knowledge {
         limit: usize,
     ) -> Result<(Vec<Hit>, Usage)> {
         let cfg = &self.inner.config;
+        let limit = limit.clamp(1, 50);
         let mut req = Embed::query(question);
         if let Some(p) = principal {
             req = req.on_behalf_of(p);
@@ -392,24 +426,75 @@ impl Knowledge {
             req = req.purpose(p.clone());
         }
         let embedded = self.inner.llm.embed(req).await?;
+        let mut usage = embedded.usage;
         let vector = normalize(embedded.vectors.into_iter().next().unwrap_or_default());
-        let found = self
+        let hybrid = cfg.search == "hybrid";
+        let rerank = self.reranks();
+        let words = if hybrid {
+            store::words(question)
+        } else {
+            Vec::new()
+        };
+        let wanted = if hybrid || rerank {
+            cfg.candidates.max(limit)
+        } else {
+            limit
+        };
+        let query = || Query {
+            vector: &vector,
+            words: &words,
+            model: self.model(),
+            principal,
+            limit: wanted,
+        };
+        // Checked again, whatever the store did.
+        let by_meaning: Vec<Hit> = self
             .inner
             .store
-            .search(Query {
-                vector: &vector,
-                model: self.model(),
-                principal,
-                limit: limit.clamp(1, 50),
-            })
-            .await?;
-        // Checked again, whatever the store did.
-        let hits = found
+            .search(query())
+            .await?
             .into_iter()
             .filter(|(hit, readers)| readers.allow(principal) && hit.score >= cfg.min_score)
             .map(|(hit, _)| hit)
             .collect();
-        Ok((hits, embedded.usage))
+        let by_words: Option<Vec<Hit>> = if words.is_empty() {
+            None
+        } else {
+            self.inner.store.search_words(query()).await?.map(|found| {
+                found
+                    .into_iter()
+                    .filter(|(_, readers)| readers.allow(principal))
+                    .map(|(hit, _)| hit)
+                    .collect()
+            })
+        };
+        let mut hits = match by_words {
+            Some(by_words) => fuse(by_meaning, by_words),
+            None => by_meaning,
+        };
+        if rerank && hits.len() > 1 {
+            let mut req = Rerank::new(question, hits.iter().map(|h| h.text.clone()));
+            if let Some(p) = principal {
+                req = req.on_behalf_of(p);
+            }
+            if let Some(p) = &cfg.purpose {
+                req = req.purpose(p.clone());
+            }
+            let ranking = self.inner.llm.rerank(req).await?;
+            usage += ranking.usage;
+            let mut slots: Vec<Option<Hit>> = hits.into_iter().map(Some).collect();
+            hits = ranking
+                .ranked
+                .into_iter()
+                .filter_map(|r| {
+                    let mut hit = slots.get_mut(r.index)?.take()?;
+                    hit.score = r.score;
+                    Some(hit)
+                })
+                .collect();
+        }
+        hits.truncate(limit);
+        Ok((hits, usage))
     }
 
     /// Answers `question` from the documents the caller may read, citing
@@ -482,6 +567,29 @@ impl Knowledge {
     }
 }
 
+/// Reciprocal rank fusion: each passage scores `1 / (60 + rank)` in each
+/// list it is in; best first. Scores of different methods need no common
+/// scale. A hit keeps its cosine similarity as `score`.
+fn fuse(by_meaning: Vec<Hit>, by_words: Vec<Hit>) -> Vec<Hit> {
+    const K: f32 = 60.0;
+    let mut fused: Vec<(f32, Hit)> = Vec::new();
+    for list in [by_meaning, by_words] {
+        for (rank, hit) in list.into_iter().enumerate() {
+            let points = 1.0 / (K + rank as f32 + 1.0);
+            match fused
+                .iter_mut()
+                .find(|(_, h)| h.doc_id == hit.doc_id && h.text == hit.text)
+            {
+                Some((total, _)) => *total += points,
+                None => fused.push((points, hit)),
+            }
+        }
+    }
+    // Stable: ties keep the order by meaning.
+    fused.sort_by(|a, b| b.0.total_cmp(&a.0));
+    fused.into_iter().map(|(_, h)| h).collect()
+}
+
 fn normalize(mut v: Vec<f32>) -> Vec<f32> {
     let n = v.iter().map(|x| x * x).sum::<f32>().sqrt();
     if n > 0.0 {
@@ -531,6 +639,30 @@ fn check(config: &KnowledgeConfig) -> Result<()> {
                 "knowledge.index: `{other}` is unknown (use \"hnsw\" or \"exact\")"
             )));
         }
+    }
+    if !["hybrid", "vector"].contains(&config.search.as_str()) {
+        return Err(Error::config(format!(
+            "knowledge.search: `{}` is unknown (use \"hybrid\" or \"vector\")",
+            config.search
+        )));
+    }
+    if !(1..=200).contains(&config.candidates) {
+        return Err(Error::config(format!(
+            "knowledge.candidates = {}: use 1 to 200",
+            config.candidates
+        )));
+    }
+    let ts = &config.text_search;
+    if ts.is_empty()
+        || ts.len() > 63
+        || !ts
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '.')
+    {
+        return Err(Error::config(format!(
+            "knowledge.text_search: `{ts}` is not a text search configuration name (e.g. \
+             \"simple\", \"english\", \"german\")"
+        )));
     }
     if !(1..=1000).contains(&config.ef_search) {
         return Err(Error::config(format!(
@@ -604,7 +736,7 @@ async fn postgres_store(
         },
     };
     Ok(Arc::new(
-        postgres::PgStore::new(db.pool().clone(), index).await?,
+        postgres::PgStore::new(db.pool().clone(), index, &config.text_search).await?,
     ))
 }
 

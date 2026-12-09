@@ -56,6 +56,23 @@ pub struct Passage {
     pub vector: Vec<f32>,
 }
 
+/// The words of a question, for full-text search: lowercase, letters and
+/// digits only (safe in every query syntax), at least two characters, each
+/// once, at most 32.
+pub fn words(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for w in text.split(|c: char| !c.is_alphanumeric()) {
+        let w = w.to_lowercase();
+        if w.chars().count() >= 2 && !out.contains(&w) {
+            out.push(w);
+            if out.len() == 32 {
+                break;
+            }
+        }
+    }
+    out
+}
+
 /// A passage found for a question.
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct Hit {
@@ -67,15 +84,19 @@ pub struct Hit {
     pub source: Option<String>,
     /// The passage.
     pub text: String,
-    /// Cosine similarity to the question, -1 to 1.
+    /// How relevant it is, higher is better: from stores the cosine
+    /// similarity to the question (-1 to 1); after reranking the rerank
+    /// model's score.
     pub score: f32,
 }
 
-/// A search: the question's vector, the model it was made with, and the
-/// caller.
+/// A search: the question's vector and words, the model it was made with,
+/// and the caller.
 pub struct Query<'a> {
     /// The question's vector.
     pub vector: &'a [f32],
+    /// The question's words (see [`words`]), for full-text search.
+    pub words: &'a [String],
     /// Only passages embedded with this model are compared.
     pub model: &'a str,
     /// The caller: only passages it may read are returned.
@@ -94,6 +115,13 @@ pub trait KnowledgeStore: Send + Sync {
     async fn remove(&self, tenant: Option<&str>, doc_id: &str) -> Result<bool>;
     /// The most similar passages the caller may read, best first.
     async fn search(&self, query: Query<'_>) -> Result<Vec<(Hit, Readers)>>;
+    /// Full-text search: the passages the caller may read that contain the
+    /// question's words, best match first, each with its cosine similarity
+    /// as `score`. `None`: the store has none (searches use vectors only).
+    async fn search_words(&self, query: Query<'_>) -> Result<Option<Vec<(Hit, Readers)>>> {
+        let _ = query;
+        Ok(None)
+    }
     /// The number of passages.
     async fn len(&self) -> Result<usize>;
     /// `true` if no passage is stored.
@@ -107,6 +135,14 @@ pub trait KnowledgeStore: Send + Sync {
 #[derive(Default)]
 pub struct MemoryStore {
     passages: RwLock<Vec<Passage>>,
+}
+
+/// Every word of a text, lowercase, in order (with repeats).
+fn words_all(text: &str) -> Vec<String> {
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_lowercase)
+        .collect()
 }
 
 pub(crate) fn cosine(a: &[f32], b: &[f32]) -> f32 {
@@ -125,6 +161,65 @@ pub(crate) fn cosine(a: &[f32], b: &[f32]) -> f32 {
 
 #[async_trait]
 impl KnowledgeStore for MemoryStore {
+    /// BM25 over the passages the caller may read.
+    async fn search_words(&self, q: Query<'_>) -> Result<Option<Vec<(Hit, Readers)>>> {
+        const K1: f32 = 1.2;
+        const B: f32 = 0.75;
+        if q.words.is_empty() {
+            return Ok(Some(Vec::new()));
+        }
+        let all = self.passages.read().unwrap_or_else(|e| e.into_inner());
+        let docs: Vec<(&Passage, Vec<String>)> = all
+            .iter()
+            .filter(|p| p.model == q.model && p.readers.allow(q.principal))
+            .map(|p| (p, words_all(&format!("{} {}", p.title, p.text))))
+            .collect();
+        if docs.is_empty() {
+            return Ok(Some(Vec::new()));
+        }
+        let n = docs.len() as f32;
+        let avg = docs.iter().map(|(_, w)| w.len()).sum::<usize>() as f32 / n;
+        let idf: Vec<f32> = q
+            .words
+            .iter()
+            .map(|w| {
+                let df = docs.iter().filter(|(_, ws)| ws.contains(w)).count() as f32;
+                ((n - df + 0.5) / (df + 0.5) + 1.0).ln()
+            })
+            .collect();
+        let mut hits: Vec<(f32, Hit, Readers)> = docs
+            .iter()
+            .filter_map(|(p, ws)| {
+                let len = ws.len() as f32;
+                let rank: f32 = q
+                    .words
+                    .iter()
+                    .zip(&idf)
+                    .map(|(w, idf)| {
+                        let tf = ws.iter().filter(|x| *x == w).count() as f32;
+                        idf * tf * (K1 + 1.0) / (tf + K1 * (1.0 - B + B * len / avg.max(1.0)))
+                    })
+                    .sum();
+                (rank > 0.0).then(|| {
+                    (
+                        rank,
+                        Hit {
+                            doc_id: p.doc_id.clone(),
+                            title: p.title.clone(),
+                            source: p.source.clone(),
+                            text: p.text.clone(),
+                            score: cosine(q.vector, &p.vector),
+                        },
+                        p.readers.clone(),
+                    )
+                })
+            })
+            .collect();
+        hits.sort_by(|a, b| b.0.total_cmp(&a.0));
+        hits.truncate(q.limit);
+        Ok(Some(hits.into_iter().map(|(_, h, r)| (h, r)).collect()))
+    }
+
     async fn put(&self, tenant: Option<&str>, doc_id: &str, passages: Vec<Passage>) -> Result<()> {
         let mut all = self.passages.write().unwrap_or_else(|e| e.into_inner());
         all.retain(|p| !(p.doc_id == doc_id && p.readers.tenant.as_deref() == tenant));

@@ -10,6 +10,10 @@
 //! iteratively (pgvector 0.8+) until enough passages pass the filters.
 //! `index = "exact"` compares every candidate.
 //!
+//! Full-text search uses the column `tsv` (title and passage, split and
+//! stemmed by `text_search`) with a GIN index; when `text_search` changes,
+//! the rows are split again at startup.
+//!
 //! Statements are fixed text with bound parameters; the only values
 //! formatted into them are integers (vector sizes, `ef_search`).
 
@@ -40,11 +44,13 @@ const HNSW_MAX_DIMS: usize = 2000;
 pub(crate) struct PgStore {
     pool: PgPool,
     index: Index,
+    /// The text search configuration (`regconfig`), always bound.
+    text_search: String,
     /// Vector sizes whose index exists.
     indexed: Mutex<BTreeSet<usize>>,
 }
 
-const SETUP: [&str; 5] = [
+const SETUP: [&str; 8] = [
     "CREATE EXTENSION IF NOT EXISTS vector",
     "CREATE TABLE IF NOT EXISTS phurax_knowledge (
         tenant TEXT NOT NULL,
@@ -64,6 +70,9 @@ const SETUP: [&str; 5] = [
     // Tables of earlier versions.
     "ALTER TABLE phurax_knowledge ADD COLUMN IF NOT EXISTS dims INTEGER",
     "UPDATE phurax_knowledge SET dims = vector_dims(embedding) WHERE dims IS NULL",
+    "ALTER TABLE phurax_knowledge ADD COLUMN IF NOT EXISTS tsv tsvector",
+    "ALTER TABLE phurax_knowledge ADD COLUMN IF NOT EXISTS ts_config TEXT",
+    "CREATE INDEX IF NOT EXISTS phurax_knowledge_tsv ON phurax_knowledge USING gin (tsv)",
 ];
 
 /// Serialises index creation between instances.
@@ -87,7 +96,7 @@ fn db_error(e: sqlx::Error) -> Error {
 }
 
 impl PgStore {
-    pub(crate) async fn new(pool: PgPool, index: Index) -> Result<Self> {
+    pub(crate) async fn new(pool: PgPool, index: Index, text_search: &str) -> Result<Self> {
         // One transaction under the lock: instances that start together
         // would otherwise race on CREATE EXTENSION / TABLE IF NOT EXISTS,
         // which are not safe to run concurrently.
@@ -110,10 +119,38 @@ impl PgStore {
                 }
             })?;
         }
+        // A name PostgreSQL knows, or a clear error now.
+        sqlx::query("SELECT $1::regconfig")
+            .bind(text_search)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| {
+                Error::config(format!(
+                    "knowledge.text_search: PostgreSQL has no text search configuration \
+                     `{text_search}` ({e}); see SELECT cfgname FROM pg_ts_config"
+                ))
+            })?;
+        let split = sqlx::query(
+            "UPDATE phurax_knowledge
+             SET tsv = to_tsvector($1::regconfig, title || ' ' || body), ts_config = $1
+             WHERE ts_config IS DISTINCT FROM $1",
+        )
+        .bind(text_search)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_error)?;
+        if split.rows_affected() > 0 {
+            tracing::info!(
+                passages = split.rows_affected(),
+                text_search,
+                "knowledge: passages split for full-text search"
+            );
+        }
         tx.commit().await.map_err(db_error)?;
         let store = Self {
             pool,
             index,
+            text_search: text_search.to_string(),
             indexed: Mutex::new(BTreeSet::new()),
         };
         if index != Index::Exact {
@@ -251,8 +288,10 @@ impl KnowledgeStore for PgStore {
         for p in passages {
             sqlx::query(
                 "INSERT INTO phurax_knowledge
-                 (tenant, doc_id, passage, title, source, body, public, roles, permissions, model, embedding, dims)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::vector, $12)",
+                 (tenant, doc_id, passage, title, source, body, public, roles, permissions, model,
+                  embedding, dims, tsv, ts_config)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::vector, $12,
+                         to_tsvector($13::regconfig, $4 || ' ' || $6), $13)",
             )
             .bind(tenant_key(tenant))
             .bind(&p.doc_id)
@@ -266,6 +305,7 @@ impl KnowledgeStore for PgStore {
             .bind(&p.model)
             .bind(vector_text(&p.vector))
             .bind(p.vector.len() as i32)
+            .bind(&self.text_search)
             .execute(&mut *tx)
             .await
             .map_err(db_error)?;
@@ -324,6 +364,42 @@ impl KnowledgeStore for PgStore {
         Ok(hits)
     }
 
+    async fn search_words(&self, q: Query<'_>) -> Result<Option<Vec<(Hit, Readers)>>> {
+        if q.words.is_empty() {
+            return Ok(Some(Vec::new()));
+        }
+        let tenant = q.principal.and_then(|p| p.tenant.clone());
+        let roles: Vec<String> = q
+            .principal
+            .map(|p| p.roles.iter().cloned().collect())
+            .unwrap_or_default();
+        // Any of the words; they are letters and digits only (store::words),
+        // so nothing in them is tsquery syntax. Bound in any case.
+        let terms = q.words.join(" | ");
+        let rows = sqlx::query(WORDS_SQL)
+            .bind(vector_text(q.vector))
+            .bind(q.model)
+            .bind(tenant.unwrap_or_default())
+            .bind(q.principal.is_some())
+            .bind(&roles)
+            .bind((q.limit * 4) as i64)
+            .bind(&self.text_search)
+            .bind(terms)
+            .bind(q.vector.len() as i32)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(db_error)?;
+        let mut hits = Vec::new();
+        for row in rows {
+            let (hit, readers) = hit_from_row(&row)?;
+            if readers.allow(q.principal) {
+                hits.push((hit, readers));
+            }
+        }
+        hits.truncate(q.limit);
+        Ok(Some(hits))
+    }
+
     async fn len(&self) -> Result<usize> {
         let n: i64 = sqlx::query_scalar("SELECT count(*) FROM phurax_knowledge")
             .fetch_one(&self.pool)
@@ -332,6 +408,17 @@ impl KnowledgeStore for PgStore {
         Ok(n as usize)
     }
 }
+
+/// Full-text search: passages with any of the words, by how well they
+/// match (`ts_rank_cd`), with their cosine similarity as score.
+const WORDS_SQL: &str = "SELECT tenant, doc_id, title, source, body, public, roles, permissions,
+        1 - (embedding <=> $1::vector) AS score
+ FROM phurax_knowledge, to_tsquery($7::regconfig, $8) AS q
+ WHERE model = $2 AND dims = $9 AND tsv @@ q
+   AND (tenant = '' OR tenant = $3)
+   AND (public OR ($4 AND (roles && $5 OR cardinality(permissions) > 0)))
+ ORDER BY ts_rank_cd(tsv, q) DESC
+ LIMIT $6";
 
 /// A passage row as a hit and who may read it.
 fn hit_from_row(row: &sqlx::postgres::PgRow) -> Result<(Hit, Readers)> {

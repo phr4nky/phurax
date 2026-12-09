@@ -73,6 +73,8 @@ async fn fake() -> (Arc<Fake>, String) {
         .route("/o/v1/chat/completions", post(answer))
         .route("/o/v1/embeddings", post(answer))
         .route("/v/v1/embeddings", post(answer))
+        .route("/v/v1/rerank", post(answer))
+        .route("/o/v1/rerank", post(answer))
         .with_state(fake.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -840,6 +842,203 @@ async fn embedding_configuration_and_block() {
     llm.set_model_enabled("vectors", false).unwrap();
     let err = llm
         .embed(Embed::query("refund policy").purpose("search"))
+        .await
+        .unwrap_err();
+    assert_eq!(err.status(), 503);
+    assert!(fake.seen().is_empty());
+}
+
+// ---- Reranking ----------------------------------------------------------
+
+/// A gateway with a Voyage, a self-hosted (`POST /rerank`) and a mock
+/// rerank model.
+fn rerank_llm(base: &str, rerank: &str, extra: &str) -> Result<Llm> {
+    let text = format!(
+        r#"
+[llm]
+default = "claude"
+rerank = "{rerank}"
+{extra}
+
+[llm.models.claude]
+provider = "anthropic"
+model = "claude-opus-5-5"
+api_key = "sk-test"
+base_url = "{base}/a/v1"
+
+[llm.models.voyage]
+provider = "voyage"
+model = "rerank-2.5"
+api_key = "pa-test"
+base_url = "{base}/v/v1"
+
+[llm.models.local]
+provider = "openai"
+model = "bge-reranker-v2-m3"
+base_url = "{base}/o/v1"
+
+[llm.models.words]
+provider = "mock"
+model = "overlap"
+"#
+    );
+    Llm::from_config(&Config::from_toml_str(&text, Profile::Test).unwrap())
+}
+
+#[tokio::test]
+async fn reranking_follows_the_gateway_rules() {
+    let (fake, base) = fake().await;
+    let llm = rerank_llm(&base, "voyage", "").unwrap();
+    assert_eq!(llm.rerank_model(), Some("voyage"));
+    fake.queue(
+        200,
+        json!({"data": [{"index": 1, "relevance_score": 0.9}, {"index": 0, "relevance_score": 0.2},
+                        {"index": 2, "relevance_score": 0.5}],
+               "model": "rerank-2.5", "usage": {"total_tokens": 30}}),
+    );
+    let ranking = llm
+        .rerank(
+            Rerank::new(
+                "refunds for ada@example.com",
+                [
+                    "Shipping takes 3 days.",
+                    "Refunds take 5 days; ask ada@example.com.",
+                    "Returns are free.",
+                ],
+            )
+            .top_k(2)
+            .tenant(&Tenant::new_unchecked("acme")),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        ranking.ranked,
+        vec![
+            Ranked {
+                index: 1,
+                score: 0.9
+            },
+            Ranked {
+                index: 2,
+                score: 0.5
+            }
+        ]
+    );
+    assert_eq!(
+        (ranking.model.as_str(), ranking.usage.input_tokens),
+        ("voyage", 30)
+    );
+    assert_eq!(llm.used_today(Some("acme")).await.unwrap(), 30);
+    let seen = fake.seen();
+    let (path, headers, body) = &seen[0];
+    assert_eq!(path, "/v/v1/rerank");
+    assert_eq!(headers["authorization"], "Bearer pa-test");
+    // The same placeholder in the query and the document: they still match.
+    assert_eq!(
+        body,
+        &json!({"model": "rerank-2.5", "query": "refunds for [EMAIL_1]",
+                "documents": ["Shipping takes 3 days.", "Refunds take 5 days; ask [EMAIL_1].",
+                              "Returns are free."],
+                "truncation": true})
+    );
+
+    // A score missing, given twice or not a number is an error, not a mix-up.
+    for data in [
+        json!([{"index": 0, "relevance_score": 0.3}]),
+        json!([{"index": 0, "relevance_score": 0.3}, {"index": 0, "relevance_score": 0.4}]),
+        json!([{"index": 0, "relevance_score": 0.3}, {"index": 7, "relevance_score": 0.4}]),
+    ] {
+        fake.queue(200, json!({"data": data, "usage": {}}));
+        let err = llm.rerank(Rerank::new("q", ["a", "b"])).await.unwrap_err();
+        assert_eq!(err.status(), 500, "{err}");
+    }
+    fake.seen();
+
+    // Self-hosted servers (vLLM, Text Embeddings Inference …) answer `results`.
+    fake.queue(
+        200,
+        json!({"results": [{"index": 0, "relevance_score": 0.1}, {"index": 1, "relevance_score": 0.8}],
+               "usage": {"prompt_tokens": 9}}),
+    );
+    let local = llm
+        .rerank(Rerank::new("refunds", ["weather", "refund rules"]).model("local"))
+        .await
+        .unwrap();
+    assert_eq!(local.ranked[0].index, 1);
+    let seen = fake.seen();
+    assert_eq!(seen[0].0, "/o/v1/rerank");
+    assert_eq!(seen[0].2["top_n"], 2);
+
+    // The mock: the share of the query's words in a document.
+    let mock = llm
+        .rerank(
+            Rerank::new(
+                "refund policy",
+                ["weather today", "the refund policy", "refund"],
+            )
+            .model("words"),
+        )
+        .await
+        .unwrap();
+    let order: Vec<usize> = mock.ranked.iter().map(|r| r.index).collect();
+    assert_eq!(order, [1, 2, 0]);
+
+    // Chat models cannot rerank; empty texts and too many documents are refused.
+    let err = llm
+        .rerank(Rerank::new("q", ["a"]).model("claude"))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("no rerank API"), "{err}");
+    assert!(llm.rerank(Rerank::new(" ", ["a"])).await.is_err());
+    assert!(llm.rerank(Rerank::new("q", ["a", ""])).await.is_err());
+    let many = vec!["a"; 1001];
+    assert_eq!(
+        llm.rerank(Rerank::new("q", many))
+            .await
+            .unwrap_err()
+            .status(),
+        400
+    );
+    assert!(fake.seen().is_empty());
+}
+
+#[tokio::test]
+async fn rerank_configuration_and_block() {
+    let (fake, base) = fake().await;
+    let err = rerank_llm(&base, "claude", "").err().unwrap().to_string();
+    assert!(
+        err.contains("llm.rerank") && err.contains("no rerank API"),
+        "{err}"
+    );
+    let err = rerank_llm(&base, "nope", "").err().unwrap().to_string();
+    assert!(err.contains("add [llm.models.nope]"), "{err}");
+
+    let llm = rerank_llm(
+        &base,
+        "words",
+        "[llm.purposes.search]\ndescription = \"Finds documents\"\npersonal_data = \"block\"",
+    )
+    .unwrap();
+    // Personal data in a document is refused like in the query.
+    let err = llm
+        .rerank(Rerank::new("refunds", ["write to ada@example.com"]).purpose("search"))
+        .await
+        .unwrap_err();
+    assert_eq!(err.status(), 400);
+    assert!(
+        llm.rerank(Rerank::new("refunds", ["refund rules"]).purpose("search"))
+            .await
+            .is_ok()
+    );
+    // An undeclared use, as for chats.
+    assert!(
+        llm.rerank(Rerank::new("refunds", ["refund rules"]))
+            .await
+            .is_err()
+    );
+    llm.set_model_enabled("words", false).unwrap();
+    let err = llm
+        .rerank(Rerank::new("refunds", ["refund rules"]).purpose("search"))
         .await
         .unwrap_err();
     assert_eq!(err.status(), 503);
@@ -2578,8 +2777,8 @@ mod telemetry {
         }
     }
 
-    impl<S: tracing::Subscriber> Layer<S> for Recorder {
-        fn on_new_span(&self, attrs: &Attributes<'_>, id: &Id, _: Context<'_, S>) {
+    impl Recorder {
+        fn new_span(&self, attrs: &Attributes<'_>, id: &Id) {
             let mut fields = BTreeMap::new();
             attrs.record(&mut Fields(&mut fields));
             let mut spans = self.0.lock().unwrap();
@@ -2589,7 +2788,7 @@ mod telemetry {
                 .unwrap()
                 .insert(id.into_u64(), spans.len() - 1);
         }
-        fn on_record(&self, id: &Id, values: &Record<'_>, _: Context<'_, S>) {
+        fn record(&self, id: &Id, values: &Record<'_>) {
             if let Some(i) = self.1.lock().unwrap().get(&id.into_u64())
                 && let Some((_, fields)) = self.0.lock().unwrap().get_mut(*i)
             {
@@ -2598,11 +2797,56 @@ mod telemetry {
         }
     }
 
-    fn record() -> (Spans, tracing::subscriber::DefaultGuard) {
+    thread_local! {
+        /// The recorder of the test running on this thread (`#[tokio::test]`
+        /// runs a test and its tasks on one thread).
+        static CURRENT: std::cell::RefCell<Option<Arc<Recorder>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// One subscriber for the whole test binary, handing spans to the
+    /// recorder of the thread: a subscriber per test (`set_default`) races
+    /// with tests on other threads over the callsites' cached interest, and
+    /// spans went missing.
+    struct Router;
+
+    impl<S: tracing::Subscriber> Layer<S> for Router {
+        fn on_new_span(&self, attrs: &Attributes<'_>, id: &Id, _: Context<'_, S>) {
+            CURRENT.with(|c| {
+                if let Some(r) = &*c.borrow() {
+                    r.new_span(attrs, id);
+                }
+            });
+        }
+        fn on_record(&self, id: &Id, values: &Record<'_>, _: Context<'_, S>) {
+            CURRENT.with(|c| {
+                if let Some(r) = &*c.borrow() {
+                    r.record(id, values);
+                }
+            });
+        }
+    }
+
+    /// Stops recording on drop.
+    struct Recording;
+
+    impl Drop for Recording {
+        fn drop(&mut self) {
+            CURRENT.with(|c| c.borrow_mut().take());
+        }
+    }
+
+    fn record() -> (Spans, Recording) {
+        static GLOBAL: std::sync::Once = std::sync::Once::new();
+        GLOBAL.call_once(|| {
+            let _ = tracing::subscriber::set_global_default(
+                tracing_subscriber::registry().with(Router),
+            );
+        });
         let spans = Spans::default();
-        let subscriber =
-            tracing_subscriber::registry().with(Recorder(spans.clone(), Mutex::default()));
-        (spans, tracing::subscriber::set_default(subscriber))
+        let recorder = Arc::new(Recorder(spans.clone(), Mutex::default()));
+        CURRENT.with(|c| *c.borrow_mut() = Some(recorder));
+        (spans, Recording)
     }
 
     fn named(spans: &Spans, name: &str) -> Vec<BTreeMap<String, String>> {

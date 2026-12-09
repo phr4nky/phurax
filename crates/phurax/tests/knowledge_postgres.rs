@@ -140,7 +140,8 @@ async fn hnsw_index_serves_filtered_searches() {
         eprintln!("skipped: Docker is not available");
         return;
     }
-    let app = start("hnsw").await;
+    // By meaning only: this is about the vector index.
+    let app = TestApp::start_with(builder("hnsw").set("knowledge.search", "vector")).await;
     let k = app.container().get::<Knowledge>().await.unwrap();
     let id = run_id();
     let (mine, other) = (format!("m{id}"), format!("o{id}"));
@@ -302,15 +303,8 @@ async fn hnsw_index_serves_filtered_searches() {
         .unwrap();
 }
 
-/// Instances that start together on a new database: CREATE EXTENSION and
-/// CREATE TABLE IF NOT EXISTS race unless the setup is serialised.
-#[phurax::test]
-async fn instances_start_together_on_a_new_database() {
-    if !docker_available() {
-        eprintln!("skipped: Docker is not available");
-        return;
-    }
-    let app = start("hnsw").await;
+/// A new, empty database on the test server: its name and URL.
+async fn new_database(app: &TestApp) -> (String, String) {
     let db = app.container().get::<phurax::db::Db>().await.unwrap();
     let database = format!("phurax_kn_{}", run_id());
     // A name of letters, digits and `_` (run_id is hex).
@@ -330,16 +324,124 @@ async fn instances_start_together_on_a_new_database() {
     } else {
         format!("{server}/{database}?{query}")
     };
-    let start = || TestApp::try_start_with(builder("hnsw").set("db.url", url.clone()));
-    let (a, b, c, d) = tokio::join!(start(), start(), start(), start());
-    for r in [a, b, c, d] {
-        let app = r.unwrap_or_else(|e| panic!("an instance did not start: {e}"));
-        drop(app);
-    }
+    (database, url)
+}
+
+async fn drop_database(app: &TestApp, database: &str) {
+    let db = app.container().get::<phurax::db::Db>().await.unwrap();
     phurax::db::sqlx::query(phurax::db::sqlx::AssertSqlSafe(format!(
         "DROP DATABASE {database} WITH (FORCE)"
     )))
     .execute(db.pool())
     .await
     .unwrap();
+}
+
+/// Instances that start together on a new database: CREATE EXTENSION and
+/// CREATE TABLE IF NOT EXISTS race unless the setup is serialised.
+#[phurax::test]
+async fn instances_start_together_on_a_new_database() {
+    if !docker_available() {
+        eprintln!("skipped: Docker is not available");
+        return;
+    }
+    let app = start("hnsw").await;
+    let (database, url) = new_database(&app).await;
+    let start = || TestApp::try_start_with(builder("hnsw").set("db.url", url.clone()));
+    let (a, b, c, d) = tokio::join!(start(), start(), start(), start());
+    for r in [a, b, c, d] {
+        let app = r.unwrap_or_else(|e| panic!("an instance did not start: {e}"));
+        drop(app);
+    }
+    drop_database(&app, &database).await;
+}
+
+/// Full-text search in PostgreSQL: stemmed by `text_search`, filtered like
+/// vector searches, and split again when the setting changes.
+#[phurax::test]
+async fn full_text_search_in_postgres() {
+    if !docker_available() {
+        eprintln!("skipped: Docker is not available");
+        return;
+    }
+    // Its own database: other tests' instances would split the rows with
+    // their own `text_search`.
+    let server = start("exact").await;
+    let (database, url) = new_database(&server).await;
+    let id = run_id();
+    let (mine, other) = (format!("m{id}"), format!("o{id}"));
+    // So strict that only full text finds anything.
+    let strict = |b: PhuraxBuilder| {
+        b.set("knowledge.min_score", 0.99)
+            .set("db.url", url.clone())
+    };
+    {
+        let app = TestApp::start_with(strict(builder("exact"))).await;
+        let k = app.container().get::<Knowledge>().await.unwrap();
+        k.add(
+            Document::new(
+                "pay",
+                "Payroll",
+                "Salaries are transferred on the last banking day.",
+            )
+            .tenant(&Tenant::new_unchecked(mine.clone()))
+            .roles(["support"]),
+        )
+        .await
+        .unwrap();
+        k.add(
+            Document::new(
+                "pay",
+                "Payroll",
+                "Salaries are transferred on the first day.",
+            )
+            .tenant(&Tenant::new_unchecked(other.clone()))
+            .roles(["support"]),
+        )
+        .await
+        .unwrap();
+        let me = caller(&mine, &["support"]);
+        let hits = k.search(Some(&me), "salaries", 5).await.unwrap();
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert!(hits[0].text.contains("last banking day"));
+        // `simple` does not stem: "transfer" is not "transferred".
+        assert!(k.search(Some(&me), "transfer", 5).await.unwrap().is_empty());
+        // Words that look like query syntax are only words.
+        for q in [
+            "salaries' | '' & !",
+            "salaries:* <-> (x",
+            "'; DROP TABLE phurax_knowledge; --",
+        ] {
+            k.search(Some(&me), q, 5).await.unwrap();
+        }
+        // Another role, nothing.
+        assert!(
+            k.search(Some(&caller(&mine, &["user"])), "salaries", 5)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+    // English stems: the rows are split again at startup.
+    let app =
+        TestApp::start_with(strict(builder("exact")).set("knowledge.text_search", "english")).await;
+    let k = app.container().get::<Knowledge>().await.unwrap();
+    let me = caller(&mine, &["support"]);
+    let hits = k.search(Some(&me), "transfer", 5).await.unwrap();
+    assert_eq!(hits.len(), 1, "{hits:?}");
+    assert!(hits[0].text.contains("last banking day"));
+
+    let err =
+        TestApp::try_start_with(strict(builder("exact")).set("knowledge.text_search", "klingon"))
+            .await
+            .err()
+            .unwrap()
+            .to_string();
+    assert!(
+        err.contains("knowledge.text_search") && err.contains("klingon"),
+        "{err}"
+    );
+
+    drop(app);
+    drop_database(&server, &database).await;
 }
