@@ -459,7 +459,8 @@ impl Extension for OutboxExtension {
             tasks: crate::tasks::Runner::build(container).await?,
         };
         // Brokers and webhook endpoints are configured: relay at once.
-        // Mail may never be sent: the relay starts with the first one.
+        // Mails and tasks may never be recorded: the relay starts with the
+        // first one (or with rows left from an earlier run).
         #[allow(unused_mut)]
         let mut active = false;
         #[cfg(feature = "messaging")]

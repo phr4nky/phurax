@@ -219,6 +219,7 @@ impl Tasks {
             },
         )
         .await?;
+        crate::outbox::wake();
         Ok(id)
     }
 }
