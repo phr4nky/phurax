@@ -558,6 +558,7 @@ impl Mailer {
             },
         )
         .await?;
+        crate::outbox::wake();
         Ok(message_id)
     }
 

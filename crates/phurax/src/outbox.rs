@@ -309,8 +309,18 @@ impl Outbox {
     }
 }
 
-/// One relay pass: sends up to `batch` due messages; returns how many were
-/// sent.
+/// Wakes a relay that waits for its first row (see [`wake`]).
+static WAKE: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+/// Tells a waiting relay that a row was recorded. Senders that only some
+/// applications use (mail) start the relay on their first row instead of
+/// polling the database in every application with the feature.
+#[allow(dead_code)]
+pub(crate) fn wake() {
+    WAKE.notify_waiters();
+    WAKE.notify_one();
+}
+
 /// Where the relay sends rows.
 pub(crate) struct Senders {
     #[cfg(feature = "messaging")]
@@ -448,6 +458,8 @@ impl Extension for OutboxExtension {
             #[cfg(feature = "tasks")]
             tasks: crate::tasks::Runner::build(container).await?,
         };
+        // Brokers and webhook endpoints are configured: relay at once.
+        // Mail may never be sent: the relay starts with the first one.
         #[allow(unused_mut)]
         let mut active = false;
         #[cfg(feature = "messaging")]
@@ -458,6 +470,7 @@ impl Extension for OutboxExtension {
         {
             active |= senders.webhooks.is_some();
         }
+        let eager = active;
         #[cfg(feature = "mailer")]
         {
             active |= senders.mail.is_some();
@@ -487,6 +500,19 @@ impl Extension for OutboxExtension {
         }
         let (tx, mut rx) = watch::channel(false);
         let task = tokio::spawn(async move {
+            if !eager {
+                // Rows left from an earlier run start the relay too.
+                let pending = match store.outbox_backlog(cfg.max_attempts).await {
+                    Ok(b) => b.pending,
+                    Err(_) => 1,
+                };
+                if pending == 0 {
+                    tokio::select! {
+                        _ = rx.changed() => return,
+                        _ = WAKE.notified() => {}
+                    }
+                }
+            }
             let idle = Duration::from_millis(cfg.poll_interval_ms);
             let mut measured: Option<std::time::Instant> = None;
             loop {
