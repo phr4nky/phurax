@@ -39,6 +39,12 @@ pub enum Error {
     /// 429 – the caller sent too many requests (a limit was reached).
     #[error("{0}")]
     TooManyRequests(String),
+    /// 413 – the request (an upload, a file in it) is too large.
+    #[error("{0}")]
+    PayloadTooLarge(String),
+    /// 415 – the request's content type, or a file's, is not accepted.
+    #[error("{0}")]
+    UnsupportedMediaType(String),
     /// 422 – fields of the request failed validation (`#[derive(Validate)]`).
     #[error("the request is invalid: {}", crate::validate::summary(.0))]
     Validation(Vec<crate::validate::FieldError>),
@@ -87,6 +93,16 @@ impl Error {
         Self::Internal(err.into())
     }
 
+    /// 413 Payload Too Large.
+    pub fn too_large(msg: impl Into<String>) -> Self {
+        Self::PayloadTooLarge(msg.into())
+    }
+
+    /// 415 Unsupported Media Type.
+    pub fn unsupported_media_type(msg: impl Into<String>) -> Self {
+        Self::UnsupportedMediaType(msg.into())
+    }
+
     /// 429 Too Many Requests.
     pub fn too_many_requests(msg: impl Into<String>) -> Self {
         Self::TooManyRequests(msg.into())
@@ -102,6 +118,8 @@ impl Error {
             Self::Conflict(_) => StatusCode::CONFLICT,
             Self::Unavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
             Self::TooManyRequests(_) => StatusCode::TOO_MANY_REQUESTS,
+            Self::PayloadTooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
+            Self::UnsupportedMediaType(_) => StatusCode::UNSUPPORTED_MEDIA_TYPE,
             Self::Validation(_) => StatusCode::UNPROCESSABLE_ENTITY,
             Self::Config(_) | Self::Injection(_) | Self::Internal(_) => {
                 StatusCode::INTERNAL_SERVER_ERROR

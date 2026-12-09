@@ -16,12 +16,17 @@ fn ui() {
     let t = trybuild::TestCases::new();
     t.pass("tests/ui/pass_*.rs");
     t.compile_fail("tests/ui/missing_access_rule.rs");
+    t.compile_fail("tests/ui/grpc_oneof_field_with_tag.rs");
+    t.compile_fail("tests/ui/grpc_oneof_bad_variant.rs");
     t.compile_fail("tests/ui/with_not_a_middleware.rs");
     t.compile_fail("tests/ui/middleware_order_without_global.rs");
     t.compile_fail("tests/ui/middleware_bad_signature.rs");
     t.compile_fail("tests/ui/tool_without_access_rule.rs");
     t.compile_fail("tests/ui/resource_template_mismatch.rs");
     t.compile_fail("tests/ui/tools_without_ai.rs");
+    t.compile_fail("tests/ui/graphql_without_access_rule.rs");
+    t.compile_fail("tests/ui/graphql_without_feature.rs");
+    t.compile_fail("tests/ui/tasks_without_feature.rs");
     t.compile_fail("tests/ui/agent_without_llm.rs");
     t.compile_fail("tests/ui/agent_without_doc.rs");
     t.compile_fail("tests/ui/agent_with_fields.rs");

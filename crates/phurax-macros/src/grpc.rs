@@ -676,8 +676,17 @@ impl Shape {
 
 /// `#[tag(N)]` of a field: present, in protobuf's range and not used twice.
 fn field_tag(field: &mut syn::Field, tags: &mut BTreeSet<u32>) -> syn::Result<u32> {
-    let ident = field.ident.as_ref().expect("named field");
-    let tag_attrs = take_attrs(&mut field.attrs, &["tag"]);
+    let ident = field.ident.clone().expect("named field");
+    tag_of(&mut field.attrs, &ident, tags)
+}
+
+/// `#[tag(N)]` among `attrs` (removed from them), for field or variant `ident`.
+fn tag_of(
+    attrs: &mut Vec<syn::Attribute>,
+    ident: &syn::Ident,
+    tags: &mut BTreeSet<u32>,
+) -> syn::Result<u32> {
+    let tag_attrs = take_attrs(attrs, &["tag"]);
     let Some(tag_attr) = tag_attrs.first() else {
         return Err(syn::Error::new(
             ident.span(),
@@ -713,11 +722,55 @@ struct FieldCode {
     merge_arm: TokenStream,
     debug: TokenStream,
     default: TokenStream,
+    /// A statement that adds the field's schema to `__fields`.
     schema: TokenStream,
+    /// The `#[grpc_oneof]` type of a `#[oneof]` field.
+    oneof: Option<Type>,
 }
 
 impl FieldCode {
+    /// `#[oneof] payment: Option<Payment>`.
+    fn oneof(field: &mut syn::Field, message: &str) -> syn::Result<Self> {
+        let ident = field.ident.clone().expect("named field");
+        if field.attrs.iter().any(|a| a.path().is_ident("tag")) {
+            return Err(syn::Error::new(
+                ident.span(),
+                format!(
+                    "the #[oneof] field `{ident}` takes no #[tag]: the variants of its \
+                     #[grpc_oneof] enum have the field numbers"
+                ),
+            ));
+        }
+        let Shape::Optional(ty) = Shape::of(&field.ty)? else {
+            return Err(syn::Error::new(
+                field.ty.span(),
+                "a #[oneof] field is `Option<YourOneof>` (None when no variant is set)",
+            ));
+        };
+        let name = ident.to_string();
+        let name = name.strip_prefix("r#").unwrap_or(&name).to_string();
+        let o = quote_spanned!(ty.span()=> <#ty as ::phurax::grpc::__wire::Oneof>);
+        Ok(Self {
+            encode: quote! { if let ::core::option::Option::Some(__v) = &self.#ident { #o::encode(__v, buf); } },
+            len: quote! { self.#ident.as_ref().map_or(0, #o::encoded_len) },
+            merge_arm: quote! {
+                __tag if #o::TAGS.contains(&__tag) => #o::merge(&mut self.#ident, __tag, wire_type, buf, ctx)
+                    .map_err(|mut __e| {
+                        __e.push(#message, #name);
+                        __e
+                    }),
+            },
+            debug: quote!(.field(#name, &self.#ident)),
+            default: quote!(#ident: ::core::option::Option::None),
+            schema: quote! { __fields.extend(#o::fields(#name)); },
+            oneof: Some(ty),
+        })
+    }
+
     fn new(field: &mut syn::Field, message: &str, tags: &mut BTreeSet<u32>) -> syn::Result<Self> {
+        if !take_attrs(&mut field.attrs, &["oneof"]).is_empty() {
+            return Self::oneof(field, message);
+        }
         let ident = field.ident.clone().expect("named field");
         let tag = field_tag(field, tags)?;
         let shape = Shape::of(&field.ty)?;
@@ -740,14 +793,16 @@ impl FieldCode {
             debug: quote!(.field(#name, &self.#ident)),
             default: quote!(#ident: ::core::default::Default::default()),
             schema: quote! {
-                ::phurax::grpc::FieldSchema {
+                __fields.push(::phurax::grpc::FieldSchema {
                     name: #name,
                     tag: #tag,
                     kind: <#element_ty as ::phurax::grpc::__wire::Value>::kind(),
                     label: ::phurax::grpc::Label::#label,
                     doc: #doc,
-                }
+                    oneof: ::core::option::Option::None,
+                });
             },
+            oneof: None,
         })
     }
 }
@@ -802,10 +857,35 @@ pub fn expand_message(attr: TokenStream, item: TokenStream) -> syn::Result<Token
     let schema_fields = fields.iter().map(|f| &f.schema);
     let w = quote!(::phurax::grpc::__wire);
     let prost = quote!(::phurax::__private::prost);
+    // Field numbers of the oneofs must not collide with the message's own
+    // or with each other: checked when the program is compiled.
+    let own: Vec<u32> = tags.iter().copied().collect();
+    let oneofs: Vec<&Type> = fields.iter().filter_map(|f| f.oneof.as_ref()).collect();
+    let mut checks = Vec::new();
+    for (i, a) in oneofs.iter().enumerate() {
+        let msg = format!("a #[grpc_oneof] in `{name_str}` reuses a field number of the message");
+        checks.push(quote_spanned! {a.span()=>
+            const _: () = ::core::assert!(
+                #w::disjoint(&[#(#own),*], <#a as #w::Oneof>::TAGS),
+                #msg
+            );
+        });
+        for b in &oneofs[i + 1..] {
+            let msg = format!("two #[grpc_oneof] fields of `{name_str}` share a field number");
+            checks.push(quote_spanned! {b.span()=>
+                const _: () = ::core::assert!(
+                    #w::disjoint(<#a as #w::Oneof>::TAGS, <#b as #w::Oneof>::TAGS),
+                    #msg
+                );
+            });
+        }
+    }
     Ok(quote! {
         ::phurax::__grpc_item! { "#[grpc_message]";
 
         #st
+
+        #(#checks)*
 
         impl ::core::default::Default for #name {
             fn default() -> Self {
@@ -893,7 +973,11 @@ pub fn expand_message(attr: TokenStream, item: TokenStream) -> syn::Result<Token
                 ::phurax::grpc::MessageSchema {
                     name: #name_str,
                     doc: #doc,
-                    fields: ::std::vec![#(#schema_fields),*],
+                    fields: {
+                        let mut __fields = ::std::vec::Vec::new();
+                        #(#schema_fields)*
+                        __fields
+                    },
                 }
             }
         }
@@ -1164,6 +1248,145 @@ fn enum_number(expr: &syn::Expr) -> Option<i32> {
         },
         _ => None,
     }
+}
+
+/// `#[grpc_oneof]`: an enum whose variants each hold one field value.
+pub fn expand_oneof(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> {
+    if !attr.is_empty() {
+        return Err(syn::Error::new(
+            attr.span(),
+            "#[grpc_oneof] takes no arguments",
+        ));
+    }
+    let mut en: syn::ItemEnum = syn::parse2(item).map_err(|e| {
+        syn::Error::new(
+            e.span(),
+            "#[grpc_oneof] goes on an enum whose variants hold one value: `#[tag(3)] Card(Card)`",
+        )
+    })?;
+    if !en.generics.params.is_empty() {
+        return Err(syn::Error::new(
+            en.generics.span(),
+            "#[grpc_oneof] does not support generic enums",
+        ));
+    }
+    reject_derives(&en.attrs, "#[grpc_oneof]")?;
+    if en.variants.is_empty() {
+        return Err(syn::Error::new(
+            en.ident.span(),
+            "a #[grpc_oneof] needs at least one variant",
+        ));
+    }
+    let name = en.ident.clone();
+    let name_str = name.to_string();
+    let mut tags = BTreeSet::new();
+    let mut numbers = Vec::new();
+    let mut encode = Vec::new();
+    let mut len = Vec::new();
+    let mut merge = Vec::new();
+    let mut debug = Vec::new();
+    let mut schema = Vec::new();
+    let w = quote!(::phurax::grpc::__wire);
+    let prost = quote!(::phurax::__private::prost);
+    for v in en.variants.iter_mut() {
+        let ident = v.ident.clone();
+        let syn::Fields::Unnamed(fields) = &v.fields else {
+            return Err(syn::Error::new(
+                v.span(),
+                format!("variant `{ident}` holds one value: `{ident}(Type)`"),
+            ));
+        };
+        if fields.unnamed.len() != 1 {
+            return Err(syn::Error::new(
+                v.fields.span(),
+                format!("variant `{ident}` holds exactly one value"),
+            ));
+        }
+        let ty = fields.unnamed[0].ty.clone();
+        let tag = tag_of(&mut v.attrs, &ident, &mut tags)?;
+        match Shape::of(&ty)? {
+            Shape::Single(_) => {}
+            _ => {
+                return Err(syn::Error::new(
+                    ty.span(),
+                    "a oneof variant holds one value: no Option, Vec (except Vec<u8>) or map \
+                     (protobuf allows none in a oneof)",
+                ));
+            }
+        }
+        element(&ty)?;
+        let field = screaming(&ident.to_string()).to_lowercase();
+        let doc = opt_str(&doc_text(&v.attrs));
+        numbers.push(tag);
+        let value = quote_spanned!(ty.span()=> <#ty as #w::Value>);
+        encode.push(quote! { Self::#ident(__v) => #value::encode(__v, #tag, buf), });
+        len.push(quote! { Self::#ident(__v) => #value::encoded_len(__v, #tag), });
+        merge.push(quote! {
+            #tag => match field {
+                ::core::option::Option::Some(Self::#ident(__v)) => #value::merge(__v, wire_type, buf, ctx),
+                _ => {
+                    let mut __v: #ty = ::core::default::Default::default();
+                    #value::merge(&mut __v, wire_type, buf, ctx)?;
+                    *field = ::core::option::Option::Some(Self::#ident(__v));
+                    ::core::result::Result::Ok(())
+                }
+            },
+        });
+        debug.push(quote! { Self::#ident(__v) => f.debug_tuple(::core::stringify!(#ident)).field(__v).finish(), });
+        schema.push(quote! {
+            ::phurax::grpc::FieldSchema {
+                name: #field,
+                tag: #tag,
+                kind: #value::kind(),
+                label: ::phurax::grpc::Label::Single,
+                doc: #doc,
+                oneof: ::core::option::Option::Some(group),
+            }
+        });
+    }
+    let _ = name_str;
+    Ok(quote! {
+        ::phurax::__grpc_item! { "#[grpc_oneof]";
+
+        #en
+
+        impl ::core::fmt::Debug for #name {
+            fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+                match self { #(#debug)* }
+            }
+        }
+
+        impl #w::Oneof for #name {
+            const TAGS: &'static [u32] = &[#(#numbers),*];
+
+            fn encode(&self, buf: &mut impl #prost::bytes::BufMut) {
+                match self { #(#encode)* }
+            }
+
+            fn encoded_len(&self) -> usize {
+                match self { #(#len)* }
+            }
+
+            fn merge(
+                field: &mut ::core::option::Option<Self>,
+                tag: u32,
+                wire_type: #prost::encoding::WireType,
+                buf: &mut impl #prost::bytes::Buf,
+                ctx: #prost::encoding::DecodeContext,
+            ) -> ::core::result::Result<(), #prost::DecodeError> {
+                match tag {
+                    #(#merge)*
+                    _ => #prost::encoding::skip_field(wire_type, tag, buf, ctx),
+                }
+            }
+
+            fn fields(group: &'static str) -> ::std::vec::Vec<::phurax::grpc::FieldSchema> {
+                ::std::vec![#(#schema),*]
+            }
+        }
+
+        }
+    })
 }
 
 #[cfg(test)]

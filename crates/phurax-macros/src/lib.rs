@@ -12,9 +12,11 @@ mod cached;
 mod consumer;
 mod controller;
 mod entity;
+mod graphql;
 mod middleware;
 mod scheduled;
 mod service;
+mod tasks;
 mod tools;
 mod util;
 mod validate;
@@ -22,7 +24,7 @@ mod validate;
 // Fault tolerance: #[retry], #[timeout], #[circuit_breaker].
 mod fault;
 
-// gRPC: #[grpc("package.Service")], #[rpc], #[grpc_message], #[grpc_enum].
+// gRPC: #[grpc("package.Service")], #[rpc], #[grpc_message], #[grpc_enum], #[grpc_oneof].
 mod grpc;
 
 /// Turns `async fn main()` into a Phurax application entry point with a
@@ -188,6 +190,28 @@ pub fn tools(attr: TokenStream, item: TokenStream) -> TokenStream {
         .into()
 }
 
+/// Marks an impl block whose `#[task]` methods are durable background tasks
+/// (feature `tasks`): `Tasks::enqueue(&mut tx, &arg)` records one in a
+/// transaction, run after the commit and retried until it succeeds. Each
+/// `#[task]` takes one argument, a struct of this crate, which names it.
+#[proc_macro_attribute]
+pub fn tasks(attr: TokenStream, item: TokenStream) -> TokenStream {
+    tasks::expand(attr.into(), item.into())
+        .unwrap_or_else(|e| e.to_compile_error())
+        .into()
+}
+
+/// Marks an impl block whose `#[query]` and `#[mutation]` methods are
+/// GraphQL root fields (feature `graphql`). Each needs an access rule;
+/// parameters become arguments, `Result<T>` the field type
+/// (`T: Serialize + JsonSchema`).
+#[proc_macro_attribute]
+pub fn graphql(attr: TokenStream, item: TokenStream) -> TokenStream {
+    graphql::expand(attr.into(), item.into())
+        .unwrap_or_else(|e| e.to_compile_error())
+        .into()
+}
+
 /// An agent (feature `llm`): a model that calls the named `#[tool]`s, with
 /// the caller's rights, until it can answer. The doc comment is its
 /// instructions. `#[agent(purpose = "order-support", tools = ["find_order"])]
@@ -253,6 +277,16 @@ pub fn grpc_message(attr: TokenStream, item: TokenStream) -> TokenStream {
 #[proc_macro_attribute]
 pub fn grpc_enum(attr: TokenStream, item: TokenStream) -> TokenStream {
     grpc::expand_enum(attr.into(), item.into())
+        .unwrap_or_else(|e| e.to_compile_error())
+        .into()
+}
+
+/// Makes an enum a protobuf `oneof`: at most one of several fields is set.
+/// Every variant holds one value and has its field number, `#[tag(N)]`. Use
+/// it in a `#[grpc_message]` as `#[oneof] payment: Option<Payment>`.
+#[proc_macro_attribute]
+pub fn grpc_oneof(attr: TokenStream, item: TokenStream) -> TokenStream {
+    grpc::expand_oneof(attr.into(), item.into())
         .unwrap_or_else(|e| e.to_compile_error())
         .into()
 }

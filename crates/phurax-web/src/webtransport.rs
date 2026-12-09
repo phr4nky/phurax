@@ -1,0 +1,536 @@
+//! WebTransport over HTTP/3: bidirectional and unidirectional streams and
+//! unreliable datagrams between a browser and an endpoint, on the
+//! application's QUIC listener.
+//!
+//! ```toml
+//! [server.http3]
+//! enabled = true
+//! cert_file = "…"
+//! key_file = "…"
+//! [server.http3.webtransport]
+//! enabled = true
+//! allowed_origins = ["https://app.example.com"]
+//! ```
+//!
+//! ```ignore
+//! #[get("/live")]
+//! #[authenticated]
+//! async fn live(&self, wt: WebTransport, principal: Principal) -> Result<Response> {
+//!     Ok(wt.on_session(move |session| async move {
+//!         // Echo every stream the client opens.
+//!         while let Some(stream) = session.accept_bi().await {
+//!             let (mut read, mut write) = tokio::io::split(stream);
+//!             tokio::spawn(async move { tokio::io::copy(&mut read, &mut write).await });
+//!         }
+//!     }))
+//! }
+//! ```
+//!
+//! The session request (an extended `CONNECT` with `:protocol =
+//! webtransport`) reaches the router as a `GET` of its path, so the endpoint's
+//! access rule, middleware and rate limits decide before a session exists.
+//!
+//! Protection:
+//! - Deny-by-default access rules as for every endpoint; a `GET` over TCP
+//!   or without the HTTP/3 handshake cannot produce a session (`400`).
+//! - **Cross-site sessions** are refused: a request with an `Origin` must come
+//!   from the same origin as `:authority` or from `allowed_origins` (`403`).
+//! - One session per connection; streams waiting for the endpoint are bounded
+//!   (`max_pending_streams`), further ones are reset. Stream counts, idle
+//!   timeout and connection limits are those of `[server.http3]`.
+
+use std::net::SocketAddr;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
+
+use axum::Router;
+use axum::body::Body;
+use axum::extract::FromRequestParts;
+use axum::http::request::Parts;
+use axum::http::{Method, Request, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use bytes::{Buf, Bytes};
+use h3_datagram::datagram_handler::{DatagramReader, DatagramSender};
+use h3_datagram::quic_traits::DatagramConnectionExt;
+use h3_webtransport::server::{AcceptedBi, WebTransportSession};
+use phurax_core::{BoxFuture, Error, Result};
+use serde::Deserialize;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::sync::mpsc;
+use tower::ServiceExt;
+
+use crate::http3::{Http3Config, Stream};
+
+type Conn = h3_quinn::Connection;
+type Wt = WebTransportSession<Conn, Bytes>;
+type WtBidi = h3_webtransport::stream::BidiStream<h3_quinn::BidiStream<Bytes>, Bytes>;
+type WtRecv = h3_webtransport::stream::RecvStream<h3_quinn::RecvStream, Bytes>;
+type WtSend = h3_webtransport::stream::SendStream<h3_quinn::SendStream<Bytes>, Bytes>;
+type Reader = DatagramReader<<Conn as DatagramConnectionExt<Bytes>>::RecvDatagramHandler>;
+type Sender = DatagramSender<<Conn as DatagramConnectionExt<Bytes>>::SendDatagramHandler, Bytes>;
+
+/// `[server.http3.webtransport]`.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct WebTransportConfig {
+    /// Turns WebTransport on.
+    pub enabled: bool,
+    /// Origins other than the server's own whose pages may open sessions.
+    pub allowed_origins: Vec<String>,
+    /// Incoming streams waiting for the endpoint at most.
+    pub max_pending_streams: usize,
+}
+
+impl Default for WebTransportConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            allowed_origins: Vec::new(),
+            max_pending_streams: 32,
+        }
+    }
+}
+
+impl WebTransportConfig {
+    pub(crate) fn validate(&self) -> Result<()> {
+        if !(1..=1024).contains(&self.max_pending_streams) {
+            return Err(Error::config(
+                "server.http3.webtransport.max_pending_streams must be 1 to 1024",
+            ));
+        }
+        for o in &self.allowed_origins {
+            if !(o.starts_with("https://") || o.starts_with("http://localhost")) || o.ends_with('/')
+            {
+                return Err(Error::config(format!(
+                    "server.http3.webtransport.allowed_origins: `{o}` must be https://host[:port]"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// `None` if a request with these headers may open a session.
+    fn refuse_origin(&self, parts: &Parts) -> Option<&'static str> {
+        let origin = parts.headers.get(header::ORIGIN)?;
+        let Ok(origin) = origin.to_str() else {
+            return Some("unreadable Origin");
+        };
+        let origin = origin.trim_end_matches('/').to_ascii_lowercase();
+        if self
+            .allowed_origins
+            .iter()
+            .any(|o| o.eq_ignore_ascii_case(&origin))
+        {
+            return None;
+        }
+        let Some(authority) = origin.strip_prefix("https://") else {
+            return Some("Origin from another site");
+        };
+        let host = parts
+            .uri
+            .authority()
+            .map(|a| a.as_str().to_ascii_lowercase());
+        if host.as_deref() == Some(authority) {
+            None
+        } else {
+            Some("Origin from another site")
+        }
+    }
+}
+
+type Handler = Box<dyn FnOnce(Session) -> BoxFuture<'static, ()> + Send>;
+
+/// The session slot of a WebTransport request: only the HTTP/3 listener puts
+/// one into a request.
+#[derive(Clone)]
+struct Slot(Arc<Mutex<Option<Handler>>>);
+
+/// An extractor for endpoints that take WebTransport sessions: the request
+/// was a WebTransport `CONNECT` over HTTP/3 and passed the endpoint's access
+/// rule. Answer with [`WebTransport::on_session`].
+pub struct WebTransport {
+    slot: Slot,
+}
+
+impl<S: Send + Sync> FromRequestParts<S> for WebTransport {
+    type Rejection = Response;
+
+    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, Response> {
+        parts
+            .extensions
+            .get::<Slot>()
+            .cloned()
+            .map(|slot| Self { slot })
+            .ok_or_else(|| {
+                Error::bad_request(
+                    "expected a WebTransport session request over HTTP/3 \
+                     ([server.http3.webtransport] enabled = true)",
+                )
+                .into_response()
+            })
+    }
+}
+
+impl WebTransport {
+    /// Accepts the session: `handler` runs with it once the client is told.
+    /// The session ends when `handler` returns.
+    pub fn on_session<F, Fut>(self, handler: F) -> Response
+    where
+        F: FnOnce(Session) -> Fut + Send + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        *self.slot.0.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(Box::new(move |s| Box::pin(handler(s))));
+        StatusCode::OK.into_response()
+    }
+}
+
+/// A WebTransport session: streams and datagrams with one client. All
+/// methods take `&self`: wait for streams and datagrams in one `select!`, or
+/// share the session in an `Arc`.
+pub struct Session {
+    wt: Arc<Wt>,
+    bi: tokio::sync::Mutex<mpsc::Receiver<BiStream>>,
+    uni: tokio::sync::Mutex<mpsc::Receiver<RecvStream>>,
+    datagrams: tokio::sync::Mutex<Reader>,
+    sender: Mutex<Sender>,
+    remote: SocketAddr,
+}
+
+impl Session {
+    /// The next stream the client opened in both directions; `None` once the
+    /// session is over.
+    pub async fn accept_bi(&self) -> Option<BiStream> {
+        self.bi.lock().await.recv().await
+    }
+
+    /// The next stream the client opened towards the server.
+    pub async fn accept_uni(&self) -> Option<RecvStream> {
+        self.uni.lock().await.recv().await
+    }
+
+    /// Opens a stream in both directions.
+    pub async fn open_bi(&self) -> Result<BiStream> {
+        let s = self
+            .wt
+            .open_bi(self.wt.session_id())
+            .await
+            .map_err(|e| Error::unavailable(format!("WebTransport stream: {e}")))?;
+        Ok(BiStream(Box::pin(s)))
+    }
+
+    /// Opens a stream towards the client.
+    pub async fn open_uni(&self) -> Result<SendStream> {
+        let s = self
+            .wt
+            .open_uni(self.wt.session_id())
+            .await
+            .map_err(|e| Error::unavailable(format!("WebTransport stream: {e}")))?;
+        Ok(SendStream(Box::pin(s)))
+    }
+
+    /// Sends an unreliable datagram (it may be lost; it must fit in one
+    /// QUIC packet, about 1 200 bytes).
+    pub fn send_datagram(&self, data: impl Into<Bytes>) -> Result<()> {
+        self.sender
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .send_datagram(data.into())
+            .map_err(|e| Error::bad_request(format!("datagram not sent: {e:?}")))
+    }
+
+    /// The next datagram of this session; `None` once the session is over.
+    pub async fn read_datagram(&self) -> Option<Bytes> {
+        let id = self.wt.session_id();
+        let mut reader = self.datagrams.lock().await;
+        loop {
+            let d = reader.read_datagram().await.ok()?;
+            if h3_webtransport::SessionId::from(d.stream_id()) == id {
+                let mut payload = d.into_payload();
+                return Some(payload.copy_to_bytes(payload.remaining()));
+            }
+        }
+    }
+
+    /// The client's address.
+    pub fn remote_addr(&self) -> SocketAddr {
+        self.remote
+    }
+}
+
+/// A stream in both directions ([`AsyncRead`] + [`AsyncWrite`]).
+pub struct BiStream(Pin<Box<WtBidi>>);
+/// A stream from the client ([`AsyncRead`]).
+pub struct RecvStream(Pin<Box<WtRecv>>);
+/// A stream to the client ([`AsyncWrite`]).
+pub struct SendStream(Pin<Box<WtSend>>);
+
+impl AsyncRead for BiStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        self.0.as_mut().poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for BiStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        self.0.as_mut().poll_write(cx, buf)
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        self.0.as_mut().poll_flush(cx)
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        self.0.as_mut().poll_shutdown(cx)
+    }
+}
+
+impl AsyncRead for RecvStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        self.0.as_mut().poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for SendStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        self.0.as_mut().poll_write(cx, buf)
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        self.0.as_mut().poll_flush(cx)
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        self.0.as_mut().poll_shutdown(cx)
+    }
+}
+
+fn is_session_request(req: &Request<()>) -> bool {
+    req.method() == Method::CONNECT
+        && req.extensions().get::<h3::ext::Protocol>() == Some(&h3::ext::Protocol::WEB_TRANSPORT)
+}
+
+/// An HTTP/3 connection with WebTransport on: requests as usual, until a
+/// session request an endpoint accepts takes the connection over.
+pub(crate) async fn connection(
+    router: Router,
+    mut h3: h3::server::Connection<Conn, Bytes>,
+    remote: SocketAddr,
+    cfg: &Http3Config,
+) -> std::result::Result<(), h3::error::ConnectionError> {
+    while let Some(resolver) = h3.accept().await? {
+        // Request headers arrive within the idle timeout or not at all.
+        let resolved = tokio::time::timeout(
+            std::time::Duration::from_secs(cfg.idle_timeout_secs),
+            resolver.resolve_request(),
+        )
+        .await;
+        let (req, stream) = match resolved {
+            Ok(Ok(r)) => r,
+            Ok(Err(e)) => {
+                tracing::debug!(%remote, error = %e, "invalid HTTP/3 request");
+                continue;
+            }
+            Err(_) => continue,
+        };
+        if !is_session_request(&req) {
+            let router = router.clone();
+            tokio::spawn(async move {
+                if let Err(e) = crate::http3::request(router, req, stream, remote).await {
+                    tracing::debug!(%remote, error = %e, "HTTP/3 request failed");
+                }
+            });
+            continue;
+        }
+        match decide(&router, &req, remote, &cfg.webtransport).await {
+            Ok(handler) => {
+                let uri = req.uri().clone();
+                match Wt::accept(req, stream, h3).await {
+                    Ok(wt) => {
+                        tracing::info!(target: "phurax::audit", %remote, path = uri.path(), "WebTransport session");
+                        run(router, Arc::new(wt), handler, remote, &cfg.webtransport).await;
+                    }
+                    Err(e) => tracing::debug!(%remote, error = %e, "WebTransport session failed"),
+                }
+                return Ok(());
+            }
+            Err(res) => {
+                let (mut send, _recv) = stream.split();
+                if let Err(e) = crate::http3::respond(&mut send, res).await {
+                    tracing::debug!(%remote, error = %e, "HTTP/3 response failed");
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Runs the session request through the router as a `GET`: the handler if
+/// an endpoint accepted it, otherwise the response to send.
+async fn decide(
+    router: &Router,
+    req: &Request<()>,
+    remote: SocketAddr,
+    cfg: &WebTransportConfig,
+) -> std::result::Result<Handler, Response> {
+    let mut parts = Request::builder()
+        .method(Method::GET)
+        .uri(req.uri().clone())
+        .body(())
+        .map_err(|_| StatusCode::BAD_REQUEST.into_response())?
+        .into_parts()
+        .0;
+    parts.headers = req.headers().clone();
+    crate::http3::prepare(&mut parts, remote);
+    if let Some(reason) = cfg.refuse_origin(&parts) {
+        tracing::warn!(target: "phurax::audit", %remote, reason, "WebTransport session refused");
+        return Err(Error::forbidden("WebTransport session from another origin").into_response());
+    }
+    let slot = Slot(Arc::new(Mutex::new(None)));
+    parts.extensions.insert(slot.clone());
+    let res = match router
+        .clone()
+        .oneshot(Request::from_parts(parts, Body::empty()))
+        .await
+    {
+        Ok(res) => res,
+        Err(never) => match never {},
+    };
+    let handler = slot.0.lock().unwrap_or_else(|e| e.into_inner()).take();
+    match handler {
+        Some(h) if res.status().is_success() => Ok(h),
+        _ if !res.status().is_success() => Err(res),
+        // A plain endpoint answered: it does not take sessions.
+        _ => {
+            Err(Error::bad_request("this endpoint takes no WebTransport sessions").into_response())
+        }
+    }
+}
+
+/// Feeds the session's streams to the handler and serves the connection's
+/// other requests until the handler returns.
+async fn run(
+    router: Router,
+    wt: Arc<Wt>,
+    handler: Handler,
+    remote: SocketAddr,
+    cfg: &WebTransportConfig,
+) {
+    let id = wt.session_id();
+    let (bi_tx, bi) = mpsc::channel(cfg.max_pending_streams);
+    let (uni_tx, uni) = mpsc::channel(cfg.max_pending_streams);
+    let session = Session {
+        wt: wt.clone(),
+        bi: tokio::sync::Mutex::new(bi),
+        uni: tokio::sync::Mutex::new(uni),
+        datagrams: tokio::sync::Mutex::new(wt.datagram_reader()),
+        sender: Mutex::new(wt.datagram_sender()),
+        remote,
+    };
+    let driver = async {
+        loop {
+            tokio::select! {
+                accepted = wt.accept_bi() => match accepted {
+                    Ok(Some(AcceptedBi::BidiStream(sid, s))) if sid == id => {
+                        // Full: the stream is dropped, which resets it.
+                        let _ = bi_tx.try_send(BiStream(Box::pin(s)));
+                    }
+                    Ok(Some(AcceptedBi::BidiStream(..))) => {}
+                    Ok(Some(AcceptedBi::Request(req, stream))) => {
+                        let router = router.clone();
+                        tokio::spawn(async move {
+                            let _ = other_request(router, req, stream, remote).await;
+                        });
+                    }
+                    Ok(None) | Err(_) => break,
+                },
+                accepted = wt.accept_uni() => match accepted {
+                    Ok(Some((sid, s))) if sid == id => {
+                        let _ = uni_tx.try_send(RecvStream(Box::pin(s)));
+                    }
+                    Ok(Some(_)) => {}
+                    Ok(None) | Err(_) => break,
+                },
+            }
+        }
+    };
+    tokio::select! {
+        () = driver => {}
+        () = handler(session) => {}
+    }
+}
+
+/// A request on a connection that holds a session: served as usual, but a
+/// second session is refused (one per connection).
+async fn other_request(
+    router: Router,
+    req: Request<()>,
+    stream: Stream,
+    remote: SocketAddr,
+) -> std::result::Result<(), h3::error::StreamError> {
+    if is_session_request(&req) {
+        let (mut send, _recv) = stream.split();
+        let res = Error::conflict("one WebTransport session per connection").into_response();
+        return crate::http3::respond(&mut send, res).await;
+    }
+    crate::http3::request(router, req, stream, remote).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parts(origin: Option<&str>) -> Parts {
+        let mut b = Request::builder().uri("https://app.example.com:8443/live");
+        if let Some(o) = origin {
+            b = b.header(header::ORIGIN, o);
+        }
+        b.body(()).unwrap().into_parts().0
+    }
+
+    #[test]
+    fn origins_are_checked() {
+        let cfg = WebTransportConfig {
+            allowed_origins: vec!["https://partner.example".into()],
+            ..Default::default()
+        };
+        assert!(cfg.refuse_origin(&parts(None)).is_none(), "not a browser");
+        assert!(
+            cfg.refuse_origin(&parts(Some("https://app.example.com:8443")))
+                .is_none()
+        );
+        assert!(
+            cfg.refuse_origin(&parts(Some("https://partner.example")))
+                .is_none()
+        );
+        for evil in [
+            "https://evil.example",
+            "http://app.example.com:8443",
+            "https://app.example.com",
+            "null",
+        ] {
+            assert!(cfg.refuse_origin(&parts(Some(evil))).is_some(), "{evil}");
+        }
+        assert!(
+            WebTransportConfig {
+                allowed_origins: vec!["http://evil".into()],
+                ..Default::default()
+            }
+            .validate()
+            .is_err()
+        );
+    }
+}

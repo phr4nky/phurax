@@ -253,6 +253,48 @@ const EXTENSIONS: &[Extension] = &[
         about: "WebSocket endpoints (WsUpgrade) with access rules, origin check, limits and browser tickets under [http.websockets]",
     },
     Extension {
+        name: "uploads",
+        features: &["uploads"],
+        deps: &[],
+        about: "File uploads (Uploads): multipart/form-data streamed to storage, size limits and content types checked by their bytes under [http.uploads]",
+    },
+    Extension {
+        name: "http3",
+        features: &["http3"],
+        deps: &[],
+        about: "HTTP/3 (QUIC) next to HTTP/1.1 and HTTP/2 with TLS 1.3 and post-quantum key exchange, announced with Alt-Svc, under [server.http3]",
+    },
+    Extension {
+        name: "webtransport",
+        features: &["webtransport"],
+        deps: &[],
+        about: "WebTransport over HTTP/3: streams and datagrams with browsers (WebTransport extractor), access rules and origin checks under [server.http3.webtransport]",
+    },
+    Extension {
+        name: "tasks",
+        features: &["tasks"],
+        deps: &[],
+        about: "Background tasks: #[tasks]/#[task], Tasks::enqueue in a transaction, run after the commit with retries and delays (needs a database)",
+    },
+    Extension {
+        name: "graphql",
+        features: &["graphql"],
+        deps: &[("schemars", "1")],
+        about: "GraphQL: #[graphql] with #[query]/#[mutation], a schema from the Rust types, access rules per field, depth and complexity limits",
+    },
+    Extension {
+        name: "mailer",
+        features: &["mailer"],
+        deps: &[],
+        about: "Mailer: SMTP with TLS, mails sent after the commit through the outbox, kept in memory in dev and test under [mailer]",
+    },
+    Extension {
+        name: "webhooks",
+        features: &["webhooks"],
+        deps: &[],
+        about: "Webhooks (Standard Webhooks): signed deliveries with retries through the outbox, verified incoming ones under [webhooks]",
+    },
+    Extension {
         name: "ai",
         features: &["ai"],
         deps: &[("schemars", r#"{ version = "1", features = ["uuid1"] }"#)],
@@ -1021,6 +1063,7 @@ fn public_entries(report: &serde_json::Value) -> Vec<String> {
         })
         .collect();
     for (key, label, name) in [
+        ("graphql", "GRAPHQL", "name"),
         ("tools", "TOOL", "name"),
         ("resources", "RESOURCE", "uri"),
         ("prompts", "PROMPT", "name"),
@@ -1185,6 +1228,19 @@ fn routes(json: bool) -> Result<()> {
             );
         }
         println!("\n{} tools, {public_tools} public", tools.len());
+    }
+    let graphql = list("graphql");
+    if !graphql.is_empty() {
+        println!("\nGraphQL fields");
+        for f in &graphql {
+            println!(
+                "{:<7} {:<40} {:<24} {}",
+                f["operation"].as_str().unwrap_or("").to_uppercase(),
+                f["name"].as_str().unwrap_or(""),
+                access_of(f),
+                f["handler"].as_str().unwrap_or("")
+            );
+        }
     }
     if !resources.is_empty() || !prompts.is_empty() {
         println!("\nMCP resources and prompts");

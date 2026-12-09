@@ -73,7 +73,8 @@ CREATE TABLE phurax_outbox (
 
 const OUTBOX_INSERT: &str = "INSERT INTO phurax_outbox
     (topic, msg_key, trace, payload, message_id, created_at, next_attempt_at)
-VALUES (@P1, @P2, @P3, @P4, @P5, SYSUTCDATETIME(), SYSUTCDATETIME())";
+VALUES (@P1, @P2, @P3, @P4, @P5, SYSUTCDATETIME(),
+    DATEADD(MILLISECOND, @P7, DATEADD(SECOND, @P6, SYSUTCDATETIME())))";
 
 // UPDLOCK holds the rows until the batch ends; READPAST makes other relays
 // skip them instead of waiting.
@@ -104,6 +105,7 @@ FROM phurax_outbox ORDER BY id";
 
 /// Records an outbox message in the caller's transaction (`&mut tx`).
 pub async fn write_outbox(conn: &mut Connection, record: OutboxRecord<'_>) -> Result<()> {
+    let (secs, ms) = split_secs(record.delay_secs);
     conn.run(
         OUTBOX_INSERT,
         &[
@@ -112,6 +114,8 @@ pub async fn write_outbox(conn: &mut Connection, record: OutboxRecord<'_>) -> Re
             &record.trace,
             &record.payload,
             &record.message_id,
+            &secs,
+            &ms,
         ],
     )
     .await?;

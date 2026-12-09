@@ -1,0 +1,202 @@
+//! HTTP/3 end to end: the same endpoints and access rules over QUIC, the
+//! Alt-Svc announcement over HTTP/1.1, request and response bodies, TLS 1.3
+//! with post-quantum key exchange, and limits.
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+use bytes::{Buf, Bytes};
+use phurax::prelude::*;
+use phurax::testing::TestApp;
+
+#[service]
+struct Echo;
+
+#[controller("/echo")]
+impl Echo {
+    #[get("/hello")]
+    #[permit_all]
+    async fn hello(&self) -> Result<String> {
+        Ok("hello over h3".into())
+    }
+
+    #[post("/")]
+    #[permit_all]
+    async fn echo(&self, body: String) -> Result<String> {
+        Ok(format!("{} bytes", body.len()))
+    }
+}
+
+struct Tls {
+    dir: std::path::PathBuf,
+    cert_der: Vec<u8>,
+}
+
+fn tls() -> Tls {
+    let key = rcgen::KeyPair::generate().unwrap();
+    let cert = rcgen::CertificateParams::new(vec!["localhost".into()])
+        .unwrap()
+        .self_signed(&key)
+        .unwrap();
+    static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("phurax-h3-{}-{n}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("tls.crt"), cert.pem()).unwrap();
+    std::fs::write(dir.join("tls.key"), key.serialize_pem()).unwrap();
+    Tls {
+        dir,
+        cert_der: cert.der().to_vec(),
+    }
+}
+
+async fn app(tls: &Tls, extra: &[(&str, toml::Value)]) -> TestApp {
+    let mut b = Phurax::builder_bare()
+        .set("server.http3.enabled", true)
+        .set("server.http3.port", 0)
+        .set(
+            "server.http3.cert_file",
+            tls.dir.join("tls.crt").to_str().unwrap(),
+        )
+        .set(
+            "server.http3.key_file",
+            tls.dir.join("tls.key").to_str().unwrap(),
+        );
+    for (k, v) in extra {
+        b = b.set(k, v.clone());
+    }
+    TestApp::start_with(b).await
+}
+
+/// The UDP port from the Alt-Svc header of an HTTP/1.1 response.
+async fn h3_port(app: &TestApp) -> u16 {
+    let res = reqwest::get(app.url("/echo/hello")).await.unwrap();
+    let alt = res.headers()["alt-svc"].to_str().unwrap().to_string();
+    assert!(
+        alt.starts_with("h3=\":") && alt.ends_with("; ma=86400"),
+        "{alt}"
+    );
+    alt[5..alt.find("\";").unwrap()].parse().unwrap()
+}
+
+type Sender = h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>;
+
+async fn client(tls: &Tls, port: u16, kx_mlkem_only: bool) -> Result<Sender, String> {
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(tls.cert_der.clone().into()).unwrap();
+    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+    if kx_mlkem_only {
+        provider.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768];
+    }
+    let mut crypto = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    crypto.alpn_protocols = vec![b"h3".to_vec()];
+    let quic = quinn::crypto::rustls::QuicClientConfig::try_from(crypto).unwrap();
+    let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(quic)));
+    let addr: SocketAddr = ([127, 0, 0, 1], port).into();
+    let conn = endpoint
+        .connect(addr, "localhost")
+        .unwrap()
+        .await
+        .map_err(|e| e.to_string())?;
+    let (mut driver, send) = h3::client::new(h3_quinn::Connection::new(conn))
+        .await
+        .map_err(|e| e.to_string())?;
+    tokio::spawn(async move {
+        let _ = std::future::poll_fn(|cx| driver.poll_close(cx)).await;
+        drop(endpoint);
+    });
+    Ok(send)
+}
+
+async fn call(
+    send: &mut Sender,
+    method: &str,
+    path: &str,
+    body: &[u8],
+) -> (u16, axum::http::HeaderMap, String) {
+    let req = axum::http::Request::builder()
+        .method(method)
+        .uri(format!("https://localhost{path}"))
+        .body(())
+        .unwrap();
+    let mut stream = send.send_request(req).await.unwrap();
+    if !body.is_empty() {
+        stream
+            .send_data(Bytes::copy_from_slice(body))
+            .await
+            .unwrap();
+    }
+    stream.finish().await.unwrap();
+    let res = stream.recv_response().await.unwrap();
+    let mut out = Vec::new();
+    while let Some(mut chunk) = stream.recv_data().await.unwrap() {
+        out.extend_from_slice(&chunk.copy_to_bytes(chunk.remaining()));
+    }
+    (
+        res.status().as_u16(),
+        res.headers().clone(),
+        String::from_utf8(out).unwrap(),
+    )
+}
+
+#[phurax::test]
+async fn endpoints_over_http3() {
+    let tls = tls();
+    let app = app(&tls, &[]).await;
+    let port = h3_port(&app).await;
+    let mut h3 = client(&tls, port, false).await.unwrap();
+
+    let (status, headers, body) = call(&mut h3, "GET", "/echo/hello", b"").await;
+    assert_eq!((status, body.as_str()), (200, "hello over h3"));
+    // The security headers apply as over TCP.
+    assert_eq!(headers["x-content-type-options"], "nosniff");
+
+    // A request body larger than one QUIC packet.
+    let big = vec![b'x'; 200_000];
+    let (status, _, body) = call(&mut h3, "POST", "/echo", &big).await;
+    assert_eq!((status, body.as_str()), (200, "200000 bytes"));
+
+    let (status, _, _) = call(&mut h3, "GET", "/nowhere", b"").await;
+    assert_eq!(status, 404);
+
+    // Concurrent requests on one connection.
+    let mut tasks = Vec::new();
+    for _ in 0..20 {
+        let mut h3 = h3.clone();
+        tasks.push(tokio::spawn(async move {
+            call(&mut h3, "GET", "/echo/hello", b"").await.0
+        }));
+    }
+    for t in tasks {
+        assert_eq!(t.await.unwrap(), 200);
+    }
+
+    // Post-quantum key exchange: a client that offers only X25519MLKEM768.
+    let mut pq = client(&tls, port, true).await.unwrap();
+    assert_eq!(call(&mut pq, "GET", "/echo/hello", b"").await.0, 200);
+}
+
+#[phurax::test]
+async fn advertising_can_be_turned_off_or_redirected() {
+    let tls = tls();
+    let redirected = app(&tls, &[("server.http3.advertise_port", 443.into())]).await;
+    let res = reqwest::get(redirected.url("/echo/hello")).await.unwrap();
+    assert_eq!(res.headers()["alt-svc"], "h3=\":443\"; ma=86400");
+    let silent = app(&tls, &[("server.http3.advertise", false.into())]).await;
+    let res = reqwest::get(silent.url("/echo/hello")).await.unwrap();
+    assert!(res.headers().get("alt-svc").is_none());
+}
+
+#[test]
+fn startup_errors_name_the_key() {
+    let config =
+        phurax::Config::from_toml_str("[server.http3]\nenabled = true\n", phurax::Profile::Test)
+            .unwrap();
+    let e = phurax::web::http3::Http3Config::load(&config).unwrap_err();
+    assert!(e.to_string().contains("cert_file"), "{e}");
+}

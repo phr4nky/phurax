@@ -1,0 +1,640 @@
+//! File uploads: `multipart/form-data` read as a stream, with limits, and
+//! every file's type checked by its bytes.
+//!
+//! ```toml
+//! [http.uploads]
+//! max_file_bytes = 10485760        # per file (default 10 MiB)
+//! max_request_bytes = 52428800     # the whole request (default 50 MiB)
+//! max_files = 10
+//! allowed_types = ["image/png", "image/jpeg", "application/pdf"]
+//! ```
+//!
+//! ```ignore
+//! #[post("/documents")]
+//! #[authenticated]
+//! async fn upload(&self, mut uploads: Uploads) -> Result<Vec<Saved>> {
+//!     let mut saved = Vec::new();
+//!     while let Some(file) = uploads.next().await? {
+//!         saved.push(file.save("/var/lib/app/uploads").await?);
+//!     }
+//!     Ok(saved)
+//! }
+//! ```
+//!
+//! - **Types by their bytes.** A file's type is what its first bytes are
+//!   (PNG, JPEG, GIF, WebP, PDF, ZIP-based office files, text), not what the
+//!   client claims; the claim must agree, and the type must be in
+//!   `allowed_types` (or the narrower [`Uploads::accept`]). HTML, SVG and
+//!   XML (active content a browser would run) are refused unless allowed
+//!   by name. `415` otherwise.
+//! - **Limits while reading.** Each file, the whole request and the number
+//!   of files are limited as the bytes arrive (`413`), so a large upload
+//!   never fills memory or disk. Only `multipart/form-data` requests may be
+//!   larger than `http.max_body_bytes`.
+//! - **No client paths.** [`Upload::file_name`] is the last path segment
+//!   without control characters; [`Upload::save`] stores under a random
+//!   name and removes a partial file when anything fails.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use axum::body::Bytes;
+use axum::extract::{FromRequest, Request};
+use axum::http::{StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use phurax_core::error::Problem;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use tokio::io::AsyncWriteExt;
+
+/// `[http.uploads]`.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct UploadConfig {
+    /// The most bytes of one file (default 10 MiB).
+    pub max_file_bytes: u64,
+    /// The most bytes of a whole upload request (default 50 MiB).
+    pub max_request_bytes: u64,
+    /// The most files per request (default 10).
+    pub max_files: usize,
+    /// The most bytes of a text field (default 64 KiB).
+    pub max_field_bytes: u64,
+    /// The most fields, files and text together (default 100).
+    pub max_fields: usize,
+    /// Content types accepted (default: PNG, JPEG, GIF, WebP, PDF, plain
+    /// text and CSV).
+    pub allowed_types: Vec<String>,
+}
+
+impl Default for UploadConfig {
+    fn default() -> Self {
+        Self {
+            max_file_bytes: 10 * 1024 * 1024,
+            max_request_bytes: 50 * 1024 * 1024,
+            max_files: 10,
+            max_field_bytes: 64 * 1024,
+            max_fields: 100,
+            allowed_types: [
+                "image/png",
+                "image/jpeg",
+                "image/gif",
+                "image/webp",
+                "application/pdf",
+                "text/plain",
+                "text/csv",
+            ]
+            .map(String::from)
+            .to_vec(),
+        }
+    }
+}
+
+impl UploadConfig {
+    pub(crate) fn check(&self) -> phurax_core::Result<()> {
+        if self.max_file_bytes == 0 || self.max_request_bytes < self.max_file_bytes {
+            return Err(phurax_core::Error::config(
+                "http.uploads: max_file_bytes must be at least 1 and at most max_request_bytes",
+            ));
+        }
+        if self.max_files == 0 || self.max_fields < self.max_files {
+            return Err(phurax_core::Error::config(
+                "http.uploads: max_files must be at least 1 and at most max_fields",
+            ));
+        }
+        for t in &self.allowed_types {
+            if family(t).is_none() {
+                return Err(phurax_core::Error::config(format!(
+                    "http.uploads.allowed_types: `{t}` cannot be recognised by its bytes; \
+                     use one of {}",
+                    KNOWN.join(", ")
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Every type an upload can be recognised as.
+const KNOWN: &[&str] = &[
+    "image/png",
+    "image/jpeg",
+    "image/gif",
+    "image/webp",
+    "application/pdf",
+    "application/zip",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    "application/vnd.oasis.opendocument.text",
+    "application/vnd.oasis.opendocument.spreadsheet",
+    "text/plain",
+    "text/csv",
+    "text/markdown",
+    "application/json",
+    "text/html",
+    "image/svg+xml",
+    "application/xml",
+    "text/xml",
+];
+
+/// What the first bytes say a file is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Family {
+    /// A format with a signature: exactly this type.
+    Exact(&'static str),
+    /// A ZIP archive (also office documents).
+    Zip,
+    /// Text a browser would run (HTML, SVG, XML).
+    Active,
+    /// Other UTF-8 text.
+    Text,
+}
+
+/// The family of a declared type.
+fn family(content_type: &str) -> Option<Family> {
+    Some(match content_type {
+        "image/png" | "image/jpeg" | "image/gif" | "image/webp" | "application/pdf" => {
+            Family::Exact(KNOWN.iter().find(|k| **k == content_type)?)
+        }
+        "application/zip"
+        | "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        | "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        | "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+        | "application/vnd.oasis.opendocument.text"
+        | "application/vnd.oasis.opendocument.spreadsheet" => Family::Zip,
+        "text/html" | "image/svg+xml" | "application/xml" | "text/xml" => Family::Active,
+        "text/plain" | "text/csv" | "text/markdown" | "application/json" => Family::Text,
+        _ => return None,
+    })
+}
+
+/// The family of the first bytes of a file.
+fn sniff(head: &[u8]) -> Option<Family> {
+    let exact = if head.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if head.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some("image/jpeg")
+    } else if head.starts_with(b"GIF87a") || head.starts_with(b"GIF89a") {
+        Some("image/gif")
+    } else if head.len() >= 12 && &head[..4] == b"RIFF" && &head[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else if head.starts_with(b"%PDF-") {
+        Some("application/pdf")
+    } else {
+        None
+    };
+    if let Some(t) = exact {
+        return Some(Family::Exact(t));
+    }
+    if head.starts_with(b"PK\x03\x04") {
+        return Some(Family::Zip);
+    }
+    // Text: UTF-8 (a character may be cut at the end), no NUL.
+    let valid = match std::str::from_utf8(head) {
+        Ok(_) => true,
+        Err(e) => e.error_len().is_none() && head.len() - e.valid_up_to() < 4,
+    };
+    if !valid || head.contains(&0) {
+        return None;
+    }
+    let text = String::from_utf8_lossy(head).to_ascii_lowercase();
+    let start = text.trim_start_matches('\u{feff}').trim_start();
+    let active = start.starts_with('<')
+        && [
+            "<html",
+            "<!doctype",
+            "<svg",
+            "<script",
+            "<?xml",
+            "<body",
+            "<iframe",
+        ]
+        .iter()
+        .any(|tag| text.contains(tag));
+    Some(if active { Family::Active } else { Family::Text })
+}
+
+/// Bytes read before a file's type is decided.
+const SNIFF_BYTES: usize = 512;
+
+fn too_large(what: &str, limit: u64) -> phurax_core::Error {
+    phurax_core::Error::too_large(format!("{what} is larger than {limit} bytes"))
+}
+
+fn too_many(what: &str, limit: usize) -> phurax_core::Error {
+    phurax_core::Error::too_large(format!("an upload may have at most {limit} {what}"))
+}
+
+fn unsupported(detail: impl Into<String>) -> phurax_core::Error {
+    phurax_core::Error::unsupported_media_type(detail)
+}
+
+fn bad(e: multer::Error, cfg: &UploadConfig) -> phurax_core::Error {
+    match e {
+        multer::Error::StreamSizeExceeded { .. } => too_large("the upload", cfg.max_request_bytes),
+        multer::Error::FieldSizeExceeded { .. } => {
+            too_large("a part of the upload", cfg.max_file_bytes)
+        }
+        other => {
+            tracing::debug!(error = %other, "a malformed upload");
+            phurax_core::Error::bad_request("the upload is not valid multipart/form-data")
+        }
+    }
+}
+
+/// The files and fields of a `multipart/form-data` request, in order. Take
+/// it as an endpoint parameter.
+pub struct Uploads {
+    multipart: multer::Multipart<'static>,
+    config: Arc<UploadConfig>,
+    accept: Option<Vec<String>>,
+    files: usize,
+    fields: usize,
+}
+
+impl Uploads {
+    /// Accepts only these types (narrower than `allowed_types`; a type
+    /// outside it stays refused).
+    pub fn accept(mut self, types: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.accept = Some(types.into_iter().map(Into::into).collect());
+        self
+    }
+
+    fn allowed(&self, t: &str) -> bool {
+        self.config.allowed_types.iter().any(|a| a == t)
+            && self
+                .accept
+                .as_ref()
+                .is_none_or(|acc| acc.iter().any(|a| a == t))
+    }
+
+    /// The next file or text field, `None` at the end. A file's type is
+    /// checked here (`415`); limits as it is read (`413`).
+    pub async fn next(&mut self) -> phurax_core::Result<Option<Upload>> {
+        let cfg = self.config.clone();
+        let Some(mut field) = self
+            .multipart
+            .next_field()
+            .await
+            .map_err(|e| bad(e, &cfg))?
+        else {
+            return Ok(None);
+        };
+        self.fields += 1;
+        if self.fields > cfg.max_fields {
+            return Err(too_many("form fields", cfg.max_fields));
+        }
+        let name = field
+            .name()
+            .unwrap_or_default()
+            .chars()
+            .take(200)
+            .collect::<String>();
+        let Some(raw_name) = field.file_name().map(str::to_string) else {
+            return Ok(Some(Upload {
+                name,
+                file_name: None,
+                content_type: "text/plain",
+                head: Bytes::new(),
+                field,
+                read: 0,
+                limit: cfg.max_field_bytes,
+                config: cfg,
+            }));
+        };
+        self.files += 1;
+        if self.files > cfg.max_files {
+            return Err(too_many("files", cfg.max_files));
+        }
+        let declared = field
+            .content_type()
+            .map(|m| m.essence_str().to_ascii_lowercase())
+            .filter(|t| t != "application/octet-stream");
+        // The first bytes, to see what the file is.
+        let mut head = Vec::new();
+        while head.len() < SNIFF_BYTES {
+            match field.chunk().await.map_err(|e| bad(e, &cfg))? {
+                Some(chunk) => head.extend_from_slice(&chunk),
+                None => break,
+            }
+        }
+        if head.len() as u64 > cfg.max_file_bytes {
+            return Err(too_large("a file", cfg.max_file_bytes));
+        }
+        let content_type = self.decide(declared.as_deref(), &head)?;
+        let read = head.len() as u64;
+        Ok(Some(Upload {
+            name,
+            file_name: Some(clean_name(&raw_name)),
+            content_type,
+            head: Bytes::from(head),
+            field,
+            read,
+            limit: cfg.max_file_bytes,
+            config: cfg,
+        }))
+    }
+
+    /// The type of a file from its first bytes and the client's claim.
+    fn decide(&self, declared: Option<&str>, head: &[u8]) -> phurax_core::Result<&'static str> {
+        if head.is_empty() {
+            return Err(phurax_core::Error::bad_request("an uploaded file is empty"));
+        }
+        let Some(found) = sniff(head) else {
+            return Err(unsupported("the file's type is not recognised"));
+        };
+        let claimed = declared.and_then(|d| KNOWN.iter().find(|k| **k == d).copied());
+        if declared.is_some() && claimed.is_none() {
+            return Err(unsupported("the file's declared type is not accepted"));
+        }
+        let content_type = match (found, claimed) {
+            (Family::Exact(t), None) => t,
+            (Family::Exact(t), Some(c)) if c == t => t,
+            (Family::Zip, Some(c)) if family(c) == Some(Family::Zip) => c,
+            (Family::Zip, None) => "application/zip",
+            (Family::Active, Some(c)) if family(c) == Some(Family::Active) => c,
+            (Family::Active, None) => "text/html",
+            (Family::Text, Some(c)) if family(c) == Some(Family::Text) => c,
+            (Family::Text, None) => "text/plain",
+            _ => {
+                return Err(unsupported(
+                    "the file's content does not match its declared type",
+                ));
+            }
+        };
+        if !self.allowed(content_type) {
+            return Err(unsupported(format!(
+                "files of type {content_type} are not accepted here"
+            )));
+        }
+        Ok(content_type)
+    }
+}
+
+/// The last path segment, without control characters and at most 255
+/// characters; `"file"` if nothing is left. Still a name from the client:
+/// never a path to write to.
+fn clean_name(raw: &str) -> String {
+    let last = raw.rsplit(['/', '\\']).next().unwrap_or_default();
+    let name: String = last
+        .chars()
+        .filter(|c| {
+            !c.is_control() && !matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        })
+        .take(255)
+        .collect();
+    let name = name.trim().trim_start_matches('.').to_string();
+    if name.is_empty() { "file".into() } else { name }
+}
+
+/// One file or text field of an upload.
+pub struct Upload {
+    name: String,
+    file_name: Option<String>,
+    content_type: &'static str,
+    head: Bytes,
+    field: multer::Field<'static>,
+    read: u64,
+    limit: u64,
+    config: Arc<UploadConfig>,
+}
+
+/// A file [`Upload::save`] stored.
+#[derive(Clone, Debug, Serialize)]
+pub struct Saved {
+    /// Where it is (a random name in the directory).
+    #[serde(skip)]
+    pub path: PathBuf,
+    /// The random name.
+    pub id: String,
+    /// The client's file name, cleaned (show it, never use it as a path).
+    pub file_name: String,
+    /// The type, checked by its bytes.
+    pub content_type: &'static str,
+    /// Its size.
+    pub bytes: u64,
+    /// SHA-256, hex.
+    pub sha256: String,
+}
+
+impl Upload {
+    /// The form field's name.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// The client's file name, cleaned; `None` for a text field.
+    pub fn file_name(&self) -> Option<&str> {
+        self.file_name.as_deref()
+    }
+
+    /// `true` for a file, `false` for a text field.
+    pub fn is_file(&self) -> bool {
+        self.file_name.is_some()
+    }
+
+    /// The type, checked by the file's bytes (`text/plain` for text fields).
+    pub fn content_type(&self) -> &'static str {
+        self.content_type
+    }
+
+    /// The next piece, `None` at the end; `413` past the limit.
+    pub async fn chunk(&mut self) -> phurax_core::Result<Option<Bytes>> {
+        if !self.head.is_empty() {
+            return Ok(Some(std::mem::take(&mut self.head)));
+        }
+        let chunk = self.field.chunk().await.map_err(|e| bad(e, &self.config))?;
+        if let Some(c) = &chunk {
+            self.read += c.len() as u64;
+            if self.read > self.limit {
+                let what = if self.is_file() {
+                    "a file"
+                } else {
+                    "a form field"
+                };
+                return Err(too_large(what, self.limit));
+            }
+        }
+        Ok(chunk)
+    }
+
+    /// Everything, in memory (within the limits).
+    pub async fn bytes(&mut self) -> phurax_core::Result<Bytes> {
+        let mut all = Vec::new();
+        while let Some(c) = self.chunk().await? {
+            all.extend_from_slice(&c);
+        }
+        Ok(all.into())
+    }
+
+    /// A text field's value (UTF-8).
+    pub async fn text(&mut self) -> phurax_core::Result<String> {
+        String::from_utf8(self.bytes().await?.to_vec())
+            .map_err(|_| phurax_core::Error::bad_request("a form field is not UTF-8 text"))
+    }
+
+    /// Streams the file into `dir` under a random name; removes what was
+    /// written when anything fails.
+    pub async fn save(mut self, dir: impl AsRef<Path>) -> phurax_core::Result<Saved> {
+        let id = uuid::Uuid::new_v4().simple().to_string();
+        let path = dir.as_ref().join(&id);
+        let result = self.write(&path).await;
+        match result {
+            Ok((bytes, sha256)) => {
+                tracing::info!(target: "phurax::audit", action = "upload.save", id = %id,
+                    content_type = self.content_type, bytes, sha256 = %sha256, "audit");
+                Ok(Saved {
+                    path,
+                    id,
+                    file_name: self.file_name.clone().unwrap_or_else(|| self.name.clone()),
+                    content_type: self.content_type,
+                    bytes,
+                    sha256,
+                })
+            }
+            Err(e) => {
+                let _ = tokio::fs::remove_file(&path).await;
+                Err(e)
+            }
+        }
+    }
+
+    async fn write(&mut self, path: &Path) -> phurax_core::Result<(u64, String)> {
+        let io = |e: std::io::Error| {
+            phurax_core::Error::internal(std::io::Error::other(format!("upload: {e}")))
+        };
+        let mut file = tokio::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+            .await
+            .map_err(io)?;
+        let mut hash = Sha256::new();
+        let mut bytes = 0u64;
+        while let Some(c) = self.chunk().await? {
+            hash.update(&c);
+            bytes += c.len() as u64;
+            file.write_all(&c).await.map_err(io)?;
+        }
+        file.flush().await.map_err(io)?;
+        file.sync_all().await.map_err(io)?;
+        let sha256 = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
+        Ok((bytes, sha256))
+    }
+}
+
+/// The upload settings, put into requests by the body limit.
+#[derive(Clone)]
+pub(crate) struct UploadLimits(pub(crate) Arc<UploadConfig>);
+
+/// `true` for `multipart/form-data` requests.
+pub(crate) fn is_multipart(req: &Request) -> bool {
+    req.headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| {
+            v.split(';')
+                .next()
+                .is_some_and(|t| t.trim().eq_ignore_ascii_case("multipart/form-data"))
+        })
+}
+
+impl<S: Send + Sync> FromRequest<S> for Uploads {
+    type Rejection = Response;
+
+    async fn from_request(req: Request, _: &S) -> Result<Self, Response> {
+        let config = req
+            .extensions()
+            .get::<UploadLimits>()
+            .map(|l| l.0.clone())
+            .unwrap_or_default();
+        let boundary = req
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| multer::parse_boundary(v).ok())
+            .filter(|_| is_multipart(&req))
+            .ok_or_else(|| {
+                Problem::new(
+                    StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                    Some("send the files as multipart/form-data".into()),
+                )
+                .into_response()
+            })?;
+        let constraints = multer::Constraints::new().size_limit(
+            multer::SizeLimit::new()
+                .whole_stream(config.max_request_bytes)
+                .per_field(config.max_file_bytes.max(config.max_field_bytes)),
+        );
+        let stream = req.into_body().into_data_stream();
+        Ok(Self {
+            multipart: multer::Multipart::with_constraints(stream, boundary, constraints),
+            config,
+            accept: None,
+            files: 0,
+            fields: 0,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn types_come_from_the_bytes() {
+        assert_eq!(
+            sniff(b"\x89PNG\r\n\x1a\nxx"),
+            Some(Family::Exact("image/png"))
+        );
+        assert_eq!(sniff(b"%PDF-1.7"), Some(Family::Exact("application/pdf")));
+        assert_eq!(sniff(b"PK\x03\x04..."), Some(Family::Zip));
+        assert_eq!(sniff(b"name,amount\nada,3\n"), Some(Family::Text));
+        assert_eq!(sniff("Grüße".as_bytes()), Some(Family::Text));
+        // A multibyte character cut at the end of the head is still text.
+        assert_eq!(sniff(&"ü".as_bytes()[..1]), Some(Family::Text));
+        for active in [
+            &b"<svg xmlns='http://www.w3.org/2000/svg'><script>alert(1)</script></svg>"[..],
+            b"  <!DOCTYPE html><html>",
+            b"\xef\xbb\xbf<html><body onload=x>",
+            b"<?xml version='1.0'?><x/>",
+        ] {
+            assert_eq!(sniff(active), Some(Family::Active), "{active:?}");
+        }
+        assert_eq!(sniff(b"MZ\x90\x00\x03\x00"), None, "an executable");
+        assert_eq!(sniff(&[0xFF, 0xFE, 0x00]), None);
+    }
+
+    #[test]
+    fn client_file_names_are_cleaned() {
+        assert_eq!(clean_name("../../etc/passwd"), "passwd");
+        assert_eq!(clean_name("C:\\Users\\ada\\report.pdf"), "report.pdf");
+        assert_eq!(clean_name("evil\u{202e}gpj.exe"), "evilgpj.exe");
+        assert_eq!(clean_name("a\nb\0c.txt"), "abc.txt");
+        assert_eq!(clean_name(".htaccess"), "htaccess");
+        assert_eq!(clean_name("/"), "file");
+        assert_eq!(clean_name(&"x".repeat(1000)).len(), 255);
+    }
+
+    #[test]
+    fn settings_are_checked() {
+        assert!(UploadConfig::default().check().is_ok());
+        let bad_type = UploadConfig {
+            allowed_types: vec!["application/x-msdownload".into()],
+            ..Default::default()
+        };
+        assert!(
+            bad_type
+                .check()
+                .unwrap_err()
+                .to_string()
+                .contains("cannot be recognised")
+        );
+        let bad_sizes = UploadConfig {
+            max_file_bytes: 10,
+            max_request_bytes: 5,
+            ..Default::default()
+        };
+        assert!(bad_sizes.check().is_err());
+    }
+}

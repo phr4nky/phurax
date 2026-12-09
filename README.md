@@ -129,6 +129,29 @@ The `oidc` extension verifies bearer tokens against your identity provider's JWK
 
 The handler receives the caller as a typed `Principal` parameter.
 
+#### Tokens bound to the client's key (DPoP)
+
+A bearer token works for whoever holds it. With DPoP (RFC 9449) the identity provider binds the
+token to the client's key (`cnf.jkt`), and the client signs a short proof for every request:
+
+```toml
+[auth.dpop]
+mode = "allow"                          # default; "require": only bound tokens are accepted
+public_url = "https://api.example.com"  # how clients reach this API (required outside dev/test)
+max_age_secs = 60
+```
+
+- A bound token is accepted only as `Authorization: DPoP <token>` with exactly one `DPoP` proof:
+  type `dpop+jwt`, an asymmetric signature by the public key in its header (private and symmetric
+  keys refused), for this method and URL (`htm`, `htu` against `public_url`, never the request's
+  `Host` outside dev/test), at most `max_age_secs` old, never seen before (`jti`), for this token
+  (`ath`), by the key the token is bound to. A bound token sent as `Bearer` is refused, so a
+  stolen one is useless without the key.
+- `mode = "require"` refuses every token that is not bound. Failures answer `401` with
+  `WWW-Authenticate: DPoP error="invalid_dpop_proof"`.
+- Seen proofs are remembered per instance (up to 100,000; beyond that new proofs are refused
+  rather than unchecked): keep `max_age_secs` short with several instances.
+
 ### Permissions and policies
 
 Roles say who someone is; permissions say what they may do. Map roles to permissions in
@@ -676,6 +699,15 @@ rules (declared use, callers, budgets, personal data replaced, kill switches, au
 `llm.embed`) and never fall back: vectors of different models cannot be compared.
 `[llm.models.<name>] dimensions` asks for a vector size where the model offers a choice.
 
+#### Images
+
+`Chat::new().user_image("What does the chart show?", Image::new(bytes)?)` sends an image to a model
+that sees (Claude, GPT-4o-class and other vision models; OpenAI-compatible providers get a data
+URL). `Image::new` accepts PNG, JPEG, GIF and WebP up to 5 MiB, recognised by their bytes (an SVG
+or HTML file is refused whatever its name). Text in the message still has its personal data
+replaced; the image itself cannot be checked, so a use with `personal_data = "block"` refuses
+images.
+
 #### Reranking
 
 `self.llm.rerank(Rerank::new(question, passages).top_k(5))` orders texts by how well they answer
@@ -724,6 +756,9 @@ self.knowledge.add(
         .source("https://intranet/refunds"),
 ).await?;                                // adding the same id again replaces it
 
+self.knowledge.add(Document::pdf("travel", "Travel policy", pdf_bytes).public()).await?;
+self.knowledge.add(Document::image("board", "Q3 planning", Image::new(png_bytes)?).roles(["staff"])).await?;
+
 let answer = self.knowledge.answer(&principal, "How fast are refunds paid?").await?;
 // answer.text cites [1], [2]; answer.sources: number, doc_id, title, source, cited
 let hits = self.knowledge.search(Some(&principal), "refunds", 10).await?;   // passages only
@@ -752,6 +787,15 @@ let hits = self.knowledge.search(Some(&principal), "refunds", 10).await?;   // p
 - **Reranking.** With `[llm] rerank` set, the fused candidates are ordered by the rerank model
   before the best `top_k` are taken, and `hit.score` is its score. Reranking is a gateway call
   under the knowledge `purpose`, billed to the caller's tenant.
+- **PDFs and images.** `Document::pdf` extracts the text when it is added (at most
+  `max_pdf_bytes`, default 20 MiB; parsed on a blocking thread, two at a time, within 30 s, so a
+  hostile file cannot crash or stall the application). A PDF without text (a scan) is refused:
+  add its pages as images. `Document::image` (PNG, JPEG, GIF, WebP up to 5 MiB, recognised by
+  their bytes) is read by a model that sees (`[knowledge] vision_model`, default `model`): it
+  writes out the image's text and describes charts, tables and diagrams, and that text is found
+  and cited. Both are checked for prompt injections like any document, so instructions written
+  into an image are refused too. Images cannot be checked for personal data: a use with
+  `personal_data = "block"` refuses them.
 - **Stores.** `postgres` keeps passages in the table `phurax_knowledge` (created at startup with
   the `vector` extension: use a PostgreSQL with pgvector 0.8 or later, in dev
   `devservices.postgres.image = "pgvector/pgvector:pg17"`). `memory` compares every passage and
@@ -843,6 +887,55 @@ async fn order_agent_meets_its_test_set() {
   same directory may be both: a report is read before it is overwritten. `Report::load` and
   `report.compare(&other)` do the same by hand. The Markdown summary escapes the judge's
   reasons and error texts, so an answer cannot put links, images or HTML into the comment.
+
+### GraphQL
+
+`cargo phurax add graphql` serves a GraphQL API at `/graphql`. The schema follows the Rust types,
+and every root field declares its access rule like an endpoint:
+
+```rust
+#[derive(Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+struct Book { id: i64, title: String, page_count: i32, author: Option<Author> }
+
+#[derive(Deserialize, JsonSchema, Validate)]
+#[serde(rename_all = "camelCase")]
+struct NewBook { #[validate(length(min = 1, max = 100))] title: String, page_count: i32 }
+
+#[graphql]
+impl Library {
+    /// All books, newest first.
+    #[query]
+    #[permit_all]
+    async fn books(&self, first: Option<i32>) -> Result<Vec<Book>> { … }
+
+    #[mutation(name = "addBook")]
+    #[roles_allowed("librarian")]
+    async fn add_book(&self, input: NewBook, user: Principal) -> Result<Book> { … }
+}
+```
+
+```graphql
+mutation { addBook(input: { title: "Dune", pageCount: 412 }) { id title author { name } } }
+```
+
+- Parameters become arguments (validated like request bodies; `Principal` is the caller), the
+  result `Result<T>` the field type. Structs become object types (`Book`) and input types
+  (`NewBookInput`), unit enums GraphQL enums, `Option` nullable; integers up to 32 bits are `Int`,
+  wider ones the scalar `Long`, and maps or data-carrying enums the scalar `JSON`. Names are the
+  JSON names: `#[serde(rename_all = "camelCase")]` gives the GraphQL convention.
+- The access rule of a root field is checked on every call. A refused field is `null` with an error
+  whose `extensions.code` is `UNAUTHENTICATED` or `FORBIDDEN` (logged to `phurax::audit`); other
+  fields of the request still answer. Server errors send only an `errorId`.
+- Limits against expensive queries: `max_depth` (12), `max_complexity` (1000), `max_query_bytes`
+  (32 KiB), at most 16 directives, no batches. Introspection and "did you mean" hints are off in
+  prod (`[graphql] introspection = true` turns them on).
+- Only `POST` with `Content-Type: application/json`: a cross-site form cannot reach a mutation
+  with a user's session cookie.
+- `cargo phurax routes` lists the fields with their rules, `cargo phurax verify` counts public
+  ones, and the Dev UI shows the schema at `/q/dev/graphql`.
+- Fields of returned objects come from the serialized value: there are no per-field resolvers, so
+  load what a query may select in the root method. Subscriptions are not supported.
 
 ### Validation
 
@@ -1066,6 +1159,93 @@ if present, wins over the cookie.
 - **Errors:** the identity provider's error descriptions never reach the browser. Logins,
   logouts and CSRF refusals go to the `phurax::audit` log.
 
+#### Passkeys
+
+With `[auth.passkeys]`, users who logged in once at the identity provider register a passkey and
+then log in with it alone: no password, no round trip to the identity provider.
+
+```toml
+[auth.passkeys]
+enabled = true
+rp_id = "example.com"                    # the domain the passkeys belong to
+origins = ["https://app.example.com"]    # pages that run the ceremonies
+rp_name = "Example"
+user_verification = "required"           # or "preferred"
+```
+
+```js
+const post = (path, body, csrf) => fetch(path, { method: "POST", body: JSON.stringify(body),
+  headers: { "content-type": "application/json", ...(csrf && { "x-csrf-token": csrf }) } })
+  .then(r => r.json());
+// Register (in a session from the identity provider):
+const options = PublicKeyCredential.parseCreationOptionsFromJSON(
+  (await post("/auth/passkeys/register/options", {}, csrf)).publicKey);
+await post("/auth/passkeys/register", (await navigator.credentials.create({ publicKey: options })).toJSON(), csrf);
+// Log in:
+const login = PublicKeyCredential.parseRequestOptionsFromJSON(
+  (await post("/auth/passkeys/login/options", {})).publicKey);
+await post("/auth/passkeys/login", (await navigator.credentials.get({ publicKey: login })).toJSON());
+```
+
+`GET /auth/passkeys` lists the user's passkeys, and `DELETE /auth/passkeys/{id}` removes one.
+
+- **The session:** a passkey login starts a normal session with a new id and CSRF token. It
+  runs as the principal of the user's last identity-provider login (roles, tenant,
+  permissions), which is refreshed at every such login. The session's `Principal` has no access
+  token, so `token_exchange` is not available in it.
+- **Checks on every ceremony:** origin, ceremony type, relying party (the hash of `rp_id`), user
+  presence, and user verification by default. Challenges are 256 random bits, usable once,
+  within `timeout_secs`. The login challenge is bound to the browser by
+  `__Host-phurax-passkey`, so a login cannot be pushed into another browser. A signature
+  counter that does not grow (a cloned authenticator) is refused and logged.
+- **Limits:**
+  - Only a session that started at the identity provider can add passkeys, so a stolen passkey
+    session does not become a permanent login.
+  - Attestation is not requested, so any authenticator is accepted.
+  - Supported algorithms are ES256, Ed25519 and RS256 (2048 bits or more).
+- **Storage:** passkeys are kept in the session store. In prod that must be Redis
+  (`auth.session.store = "redis"`), because the memory store would lose them at a restart.
+
+### File uploads
+
+`cargo phurax add uploads`, then take `Uploads` as a parameter:
+
+```rust
+#[post("/documents")]
+#[authenticated]
+async fn upload(&self, mut uploads: Uploads) -> Result<Vec<Saved>> {
+    let mut saved = Vec::new();
+    while let Some(part) = uploads.next().await? {
+        if part.is_file() {
+            saved.push(part.save("/var/lib/app/uploads").await?);   // streamed to disk
+        }
+    }
+    Ok(saved)   // id, file_name, content_type, bytes, sha256
+}
+```
+
+```toml
+[http.uploads]
+max_file_bytes = 10485760        # per file (default 10 MiB)
+max_request_bytes = 52428800     # the whole request (default 50 MiB)
+max_files = 10
+allowed_types = ["image/png", "image/jpeg", "application/pdf"]   # default: images, PDF, text, CSV
+```
+
+- **Types by their bytes.** A file is what its first bytes are (PNG, JPEG, GIF, WebP, PDF,
+  ZIP-based office documents, text), not what the client says; the client's type must agree and
+  the type must be allowed (`uploads.accept([..])` narrows it per endpoint), else `415`. HTML,
+  SVG and XML, which browsers run, are refused unless allowed by name, also when they claim to
+  be an image or plain text.
+- **Limits as the bytes arrive.** Each file, the whole request, the number of files and fields
+  are counted while reading (`413`), so an upload never fills memory or disk. Only
+  `multipart/form-data` requests may exceed `http.max_body_bytes`; JSON and other bodies keep it.
+- **No client paths.** `part.file_name()` is the last segment of the client's name without
+  control or bidirectional characters (show it, never write to it). `part.save(dir)` stores the
+  file under a random name, returns its size and SHA-256, removes a partial file when anything
+  fails, and logs an audit event `upload.save`. For other storage (S3 …) read
+  `part.chunk().await?` piece by piece; `part.bytes()` and `part.text()` read small parts whole.
+
 ### WebSockets and server-sent events
 
 Both are ordinary endpoints, so the same access rules apply, and they are checked before the
@@ -1149,6 +1329,78 @@ ticket_store = "memory"  # or "redis"
 - Custom `TicketStore`s count through `hold`/`release`. The default implementations count
   nothing.
 
+### HTTP/3
+
+`cargo phurax add http3`. The same router is also served over QUIC on a UDP port:
+
+```toml
+[server.http3]
+enabled = true
+port = 8443                      # UDP; default: server.port
+cert_file = "/run/tls/tls.crt"   # PEM chain (a Kubernetes TLS secret, cert-manager)
+key_file = "/run/tls/tls.key"
+advertise_port = 443             # the port clients see, if a load balancer maps it
+```
+
+Responses over HTTP/1.1 and HTTP/2 announce HTTP/3 with `Alt-Svc: h3=":443"; ma=86400`
+(`advertise = false` turns that off). Browsers switch to it on their next request. Endpoints,
+access rules, middleware and security headers are the same on both transports, and response
+trailers are forwarded.
+
+- **TLS:** TLS 1.3 only, as QUIC requires, terminated in the application. Key exchange follows
+  `[network] post_quantum`: X25519MLKEM768 first, or only. 0-RTT is off, so no replayable early
+  data reaches an endpoint.
+- **Limits:**
+  - `max_connections` (10 000), `max_streams` per connection (100), `max_header_bytes` (64 KiB),
+    `idle_timeout_secs` (30).
+  - Once a quarter of the connections are in use, new addresses must prove they can receive
+    (QUIC retry), so spoofed floods cannot fill the server.
+- **Deployment:** open the UDP port in the Service and the load balancer. Many L7 ingresses only
+  speak HTTP/3 to clients themselves; in that case leave this off and let them do it.
+
+#### WebTransport
+
+`cargo phurax add webtransport` (includes `http3`). Browsers open a session with
+`new WebTransport("https://app.example.com/live")`:
+
+```toml
+[server.http3.webtransport]
+enabled = true
+allowed_origins = ["https://app.example.com"]   # besides the server's own origin
+```
+
+```rust
+use phurax::webtransport::WebTransport;
+
+#[get("/live")]
+#[authenticated]
+async fn live(&self, wt: WebTransport, principal: Principal) -> Result<axum::response::Response> {
+    Ok(wt.on_session(move |session| async move {
+        loop {
+            tokio::select! {
+                Some(stream) = session.accept_bi() => { /* AsyncRead + AsyncWrite */ }
+                Some(datagram) = session.read_datagram() => { let _ = session.send_datagram(datagram); }
+                else => break,
+            }
+        }
+    }))
+}
+```
+
+`Session` has `accept_bi`, `accept_uni`, `open_bi`, `open_uni`, `read_datagram` and
+`send_datagram`, all on `&self`. The session ends when the closure returns.
+
+- **Access rules:** the session request reaches the router as a `GET` of its path, so the
+  endpoint's access rule, middleware and rate limits decide before a session exists.
+  `WebTransport` is only available on HTTP/3 session requests. Anything else, over TCP
+  included, gets `400`, and a plain endpoint cannot be turned into a session.
+- **Origins:** a request with an `Origin` from another site gets `403`, unless the origin is in
+  `allowed_origins`.
+- **Limits:**
+  - One session per connection; other HTTP/3 requests on the connection are served as usual.
+  - At most `max_pending_streams` (32) streams wait for the endpoint; further ones are reset.
+  - Stream counts, the idle timeout and connection limits come from `[server.http3]`.
+
 ### gRPC services
 
 Feature `grpc` (`cargo phurax add grpc`). A gRPC method is a method of a service, with the same
@@ -1191,6 +1443,30 @@ impl OrderService {
 `create_order` is the method `shop.v1.Orders/CreateOrder` (`#[rpc("Name")]` picks another name).
 It is served on the application's port over HTTP/2, next to the REST endpoints.
 
+At most one of several fields is a `oneof`: an enum whose variants hold one value each, with their
+field numbers. The `.proto` file declares `oneof payment { Card card = 3; string iban = 4; }`:
+
+```rust
+#[grpc_oneof]
+pub enum Payment {
+    #[tag(3)]
+    Card(Card),
+    #[tag(4)]
+    Iban(String),
+}
+
+#[grpc_message]
+pub struct Checkout {
+    #[tag(1)]
+    pub id: String,
+    #[oneof]
+    pub payment: Option<Payment>, // None: no variant set
+}
+```
+
+A set variant survives with its default value (`Iban(String::new())`), the last variant on the wire
+wins, and a number used by both the message and its oneof does not compile.
+
 - **Deny by default:** an `#[rpc]` without an access rule does not build. The rule runs before the
   request message is read, so callers who may not call a method learn nothing from broken or
   invalid messages. Bearer tokens and API keys authenticate as for REST (`authorization` and
@@ -1201,8 +1477,18 @@ It is served on the application's port over HTTP/2, next to the REST endpoints.
   `PERMISSION_DENIED`, validation `INVALID_ARGUMENT`, a limit `RESOURCE_EXHAUSTED`. Internal
   errors answer `INTERNAL` with an error id; their message stays in the log. A message that
   cannot be decoded is refused without echoing it.
-- **Only gRPC:** other content types get `415`, HTTP/1.1 gets `505`, compressed messages
-  `UNIMPLEMENTED`.
+- **Only gRPC:** other content types get `415`, `application/grpc` over HTTP/1.1 gets `505`.
+- **Compression:** requests may be gzip-compressed (`grpc-encoding: gzip`; other encodings are
+  `UNIMPLEMENTED`). Every message is limited to `http.max_body_bytes` *after* decompression, so a
+  small compressed message cannot expand without bound (`RESOURCE_EXHAUSTED`). Responses are not
+  compressed: compressing secrets together with what a caller sent can reveal them through the
+  size (as in BREACH).
+- **gRPC-Web:** browsers call the same methods with `application/grpc-web` (binary, any HTTP
+  version; `grpc-web-text` is refused) through `@grpc/grpc-web` or Connect clients; the status
+  travels as the last frame. Same access rules, limits and errors. For another origin allow it in
+  `[http.cors]` with `allowed_headers = ["content-type", "x-grpc-web", "x-user-agent",
+  "grpc-timeout"]` and `exposed_headers = ["grpc-status", "grpc-message"]`; with cookie sessions
+  send the `X-CSRF-Token` header as for other changing requests.
 - **Health:** `grpc.health.v1.Health` (`Check`, `Watch`) reports the readiness checks of
   `/q/health/ready`, for Kubernetes `grpc` probes, load balancers and meshes. It is public like
   `/q/health` and never returns a check's error text. An unknown service name is `NOT_FOUND`
@@ -1551,6 +1837,9 @@ Enable with `cargo phurax add <name>` (or Cargo features of `phurax`):
 | `devservices`   | Docker containers for the database, Redis, Keycloak, NATS, Kafka in dev and test |
 | `grpc`          | gRPC services, unary and streaming: `#[grpc("package.Service")]`, `#[rpc]`, `#[grpc_message]`, `#[grpc_enum]` |
 | `websockets`    | `WsUpgrade` endpoints with origin check, limits and browser tickets       |
+| `tasks`         | `#[tasks]`/`#[task]`, `Tasks::enqueue`: durable background tasks run after the commit, retried, delayed |
+| `graphql`       | `#[graphql]` with `#[query]`/`#[mutation]`: a schema from the Rust types, access rules per field, depth and complexity limits |
+| `mailer`        | `Mailer`: SMTP with TLS, mails sent after the commit, kept in memory in dev and test |
 | `testing`       | `TestApp`, `TestIdentity`                                                 |
 
 ### Databases
@@ -1713,6 +2002,30 @@ async fn on_order(&self, order: OrderPlaced) -> Result<()> { … }
   your own transaction.
 - Records are kept for `[idempotency] retention_hours` (168) and then purged.
 
+#### CloudEvents and AsyncAPI
+
+```toml
+[messaging.cloudevents]
+enabled = true
+source = "/orders"          # default: "/<app.name>"
+
+[messaging.asyncapi]
+sends = ["orders.placed"]   # topics this application publishes to
+enabled = true              # default: on in dev/test, off in prod
+```
+
+- With CloudEvents on, every published message carries the CloudEvents 1.0 attributes in binary
+  content mode (`ce_specversion`, `ce_id`, `ce_source`, `ce_type` = topic, `ce_time`; `ce-` on
+  NATS): the payload stays as it is, and `ce_id` is the message id, so idempotent consumers and
+  other CloudEvents consumers see the same id.
+- Consumers accept CloudEvents from other producers in either mode: a `ce_id` becomes the
+  `MessageId`, and a structured event (`application/cloudevents+json`) is unwrapped to its `data`
+  (or `data_base64`) before decoding. A malformed event goes to the dead-letter topic.
+- `/q/asyncapi` serves an AsyncAPI 3.0 document: a `receive` operation per `#[incoming]` (handler,
+  group, payload type) and a `send` operation per topic in `sends`, with the CloudEvents headers
+  when on. No broker address or credentials appear in it. It is off in prod unless
+  `messaging.asyncapi.enabled = true`, because it shows the topology.
+
 ### Transactional outbox
 
 With a database that has transactions (all but Cassandra) and a broker, `Outbox` publishes
@@ -1745,7 +2058,8 @@ tx.commit().await?; // the order and its message, or neither
 - Topic and size are checked when the message is recorded. The trace context of the
   transaction is continued when the message is sent.
 - `[outbox]` settings: `poll_interval_ms` (500), `batch_size` (100), `max_backoff_secs`,
-  `max_attempts`.
+  `max_attempts`, `relay` (`true`; `false` on instances that only record rows and leave sending
+  them to the others).
 - **Backlog gauges:** every 10 s the relay records `outbox_pending_messages`,
   `outbox_failed_messages` and `outbox_oldest_pending_age_seconds`. `Outbox::backlog()` returns the
   same figures.
@@ -1753,6 +2067,163 @@ tx.commit().await?; // the order and its message, or neither
   goes DOWN while the backlog is over the limit.
   - All instances share one outbox, so all of them become unready together.
   - Set the limits well above normal peaks, and alert on the gauges first.
+
+### Background tasks
+
+`cargo phurax add tasks` runs work after the request, durably: a task is recorded in the same
+transaction as the data and runs after the commit, retried until it succeeds. It needs a database
+with transactions, no broker.
+
+```rust
+#[derive(Serialize, Deserialize)]
+struct SendInvoice { invoice_id: i64 }
+
+#[tasks]
+impl Billing {
+    #[task]
+    async fn send_invoice(&self, task: SendInvoice) -> Result<()> {
+        /* render the PDF, mail it … */
+        Ok(())
+    }
+}
+
+// In a service with #[inject] tasks: Tasks
+let mut tx = self.db.pool().begin().await.map_err(Error::internal)?;
+/* … insert the invoice … */
+self.tasks.enqueue(&mut tx, &SendInvoice { invoice_id }).await?;
+self.tasks.enqueue_in(&mut tx, &Remind { invoice_id }, Duration::from_secs(7 * 86_400)).await?;
+tx.commit().await.map_err(Error::internal)?;
+```
+
+- The argument type names the task: `enqueue` accepts only types that a `#[task]` takes, so a
+  typo does not compile. The argument is stored until the task runs: keep it small (ids, not
+  documents; `[tasks] max_payload_bytes`, 256 KiB) and put no secrets or tokens in it.
+- Tasks are rows in the transactional outbox: none for rolled-back data, none lost on a restart,
+  shared by all instances. A task that returns an error, panics or runs longer than
+  `[tasks] timeout_secs` (60) runs again with the outbox backoff (`[outbox] max_backoff_secs`,
+  `max_attempts`); other tasks do not wait for it. The outbox row records only which task failed;
+  the cause is in the log.
+- At least once: after a crash a task can run again. Make it idempotent; the id `enqueue` returns
+  stays the same across attempts.
+- `enqueue_in` delays a task by up to a year, by the database clock. For recurring work use
+  [scheduled jobs](#scheduled-jobs).
+- Pending and given-up tasks show in `/q/dev/outbox`; metrics `tasks_runs_total{task,result}` and
+  `tasks_run_seconds{task}`.
+
+### Webhooks
+
+`cargo phurax add webhooks` sends and receives webhooks after the
+[Standard Webhooks](https://www.standardwebhooks.com) specification, so receivers can use its
+libraries in any language:
+
+```toml
+[webhooks.endpoints.billing]             # outgoing
+url = "https://billing.example.com/hooks"
+secret = "whsec_…"                       # PHURAX_WEBHOOKS__ENDPOINTS__BILLING__SECRET
+timeout_secs = 10
+
+[webhooks.incoming.payments]             # incoming
+secrets = ["whsec_…"]                    # two while a secret is rotated; or whpk_… public keys
+tolerance_secs = 300
+```
+
+```rust
+#[service]
+struct Invoices {
+    #[inject] db: Db,
+    #[inject] webhooks: Webhooks,
+}
+
+impl Invoices {
+    async fn paid(&self, invoice: &Invoice) -> Result<()> {
+        let mut tx = self.db.begin().await?;
+        // … update the invoice …
+        self.webhooks.send(&mut tx, "billing", "invoice.paid", invoice).await?;
+        tx.commit().await?; // the delivery leaves only with the commit
+        Ok(())
+    }
+}
+
+#[controller("/hooks")]
+impl Invoices {
+    #[post("/payments")]
+    #[permit_all] // the signature is the authentication
+    async fn payments(&self, hook: IncomingWebhook) -> Result<()> {
+        let event: PaymentEvent = self.webhooks.verify("payments", &hook)?.json()?;
+        // …
+        Ok(())
+    }
+}
+```
+
+- **Outgoing** deliveries are rows in the transactional outbox (a database with transactions; a
+  broker is not needed): nothing is sent for rolled-back data, nothing is lost while the receiver
+  is down. Retries use the outbox backoff (`[outbox] max_backoff_secs`, `max_attempts`), and a
+  failing receiver does not hold up other deliveries or messages. The body is
+  `{"type", "timestamp", "data"}`; every attempt carries the same `webhook-id` (receivers skip
+  duplicates), a fresh `webhook-timestamp` and `webhook-signature`: HMAC-SHA256 (`v1`) with a
+  `whsec_` secret, Ed25519 (`v1a`) with a `whsk_` key. Endpoints must be `https` outside dev/test,
+  redirects are not followed, and errors stored in the outbox never contain the receiver's answer.
+- **Incoming** webhooks are refused with `401` unless one signature matches one configured secret
+  or public key (constant-time), the timestamp is within `tolerance_secs`, and the `webhook-id` was
+  not seen before by this instance (up to 100,000 ids; beyond that, new ones are refused). Repeated
+  `webhook-*` headers are refused. Keep handlers idempotent across instances.
+
+### Mail
+
+`cargo phurax add mailer` sends mail over SMTP. A mail that belongs to a change in the database
+is recorded in the same transaction and sent after the commit:
+
+```toml
+[mailer]
+from = "Shop <noreply@shop.example>"
+host = "smtp.example.com"
+tls = "implicit"                         # port 465; "starttls" for port 587
+username = "noreply@shop.example"
+password = "…"                           # PHURAX_MAILER__PASSWORD
+```
+
+```rust
+#[service]
+struct Orders {
+    #[inject] db: Db,
+    #[inject] mailer: Mailer,
+}
+
+impl Orders {
+    async fn place(&self, order: &Order) -> Result<()> {
+        let mut tx = self.db.pool().begin().await.map_err(Error::internal)?;
+        /* … insert the order … */
+        let mail = Mail::new()
+            .to(&order.email)
+            .subject("Your order")
+            .text(format!("Order {} is confirmed.", order.id))
+            .html(format!("<p>Order {} is confirmed.</p>", order.id))
+            .attach("invoice.pdf", "application/pdf", order.invoice_pdf());
+        self.mailer.send(&mut tx, mail).await?; // sent after the commit
+        tx.commit().await.map_err(Error::internal)?;
+        Ok(())
+    }
+}
+```
+
+- `send` writes the mail to the transactional outbox: no mail for rolled-back data, none lost
+  while the mail server is down. Retries use the outbox backoff, keep the same `Message-ID`, and a
+  failing mail does not hold up other messages. `send_now(mail)` sends at once, without a
+  transaction.
+- TLS is required outside dev/test (`implicit`, or `starttls`, which refuses servers that do not
+  offer it), with the process's post-quantum policy and `[network] ca_certs`; credentials are never
+  sent without TLS.
+- Addresses, subject and attachment names with control characters (header injection), more than
+  `max_recipients` (50) recipients and mails over `max_message_bytes` (10 MiB) are refused with
+  `400`/`413` before anything is recorded. Blind copies go only into the SMTP envelope.
+- In dev and test without `mailer.host`, mails are kept in memory: the Dev UI shows them at
+  `/q/dev/mail` (HTML as source, never rendered), and tests read them:
+
+```rust
+let mails = app.wait_for_mails(1).await;
+assert_eq!(mails[0].subject, "Your order");
+```
 
 ### Fault tolerance
 
@@ -1873,6 +2344,43 @@ with the name of the variable to set.
 | `otel.sample_ratio`    | `1.0` (parent-based)                    |
 | `secrets.refresh_secs` | `30` (`0`: read once at startup)        |
 
+### Feature flags
+
+Switch features on for some tenants, roles or a share of users, and change that without a restart:
+
+```toml
+[flags.new-checkout]
+enabled = true            # default false
+tenants = ["acme"]        # only these tenants (default: every tenant)
+roles = ["beta"]          # only callers with one of these roles …
+permissions = ["beta:*"]  # … or one of these permissions (default: everyone)
+percent = 20              # a share of users: the same users every time
+
+[flags]
+file = "/etc/app/flags.toml"   # optional; read again when it changes
+refresh_secs = 10
+```
+
+```rust
+#[inject] flags: Flags,
+
+if self.flags.on("new-checkout", Some(&principal)) { … }
+self.flags.require("new-checkout", Some(&principal))?;   // 404 when off
+```
+
+- **Off unless said otherwise.** A flag that is not configured is off (a warning is logged once).
+  An endpoint behind a flag that is off answers `404`, as if it did not exist.
+- **Stable shares.** `percent` picks users by a hash of the flag's name and their subject: the
+  same answer on every instance and after restarts, and raising the percentage only adds users.
+  Callers without login are outside any share below 100.
+- **Without a restart.** `[flags] file` (e.g. a mounted ConfigMap) holds tables like
+  `[new-checkout]` with the same keys. It is read at startup (a missing or broken file stops
+  the start) and again when it changes; its flags replace those of the configuration. A file
+  that does not parse later keeps the flags as they were and logs an error
+  (`flags_reload_errors_total`). `flags.set(name, Flag::on())` changes a flag at runtime (tests,
+  or an admin endpoint you protect yourself; audit `flags.set`).
+- Metrics: `flags_evaluations_total{flag, on}` (unknown names are counted as `unknown`).
+
 ### Secrets from files and Vault
 
 Secrets do not have to be environment variables. Mounted files (Kubernetes secret volumes, Docker
@@ -1957,10 +2465,12 @@ registry = "registry.corp.example/mirror"  # Dev Service images from the interna
 - **Post-quantum TLS:** outgoing TLS offers the hybrid key exchange X25519MLKEM768 (X25519 with
   ML-KEM-768, FIPS 203) first, so traffic recorded today cannot be decrypted later by a quantum
   computer; servers without it still connect over X25519. `post_quantum = "require"` refuses them
-  on HTTP connections (identity provider, Vault, LLM providers, REST clients, OpenTelemetry) and
-  Cassandra. PostgreSQL, MySQL and NATS offer the hybrid first too, but their drivers may fall back.
-  All of it runs on one TLS backend, aws-lc-rs (MongoDB's driver brings `ring`, without
-  post-quantum key exchange). The policy belongs to the process: one per process.
+  on HTTP connections (identity provider, Vault, LLM providers, REST clients, OpenTelemetry),
+  Cassandra, Redis (`rediss://`, which trusts `ca_certs` when set) and Kafka (only the hybrid
+  groups in `ssl.curves.list`, which then cannot be overridden). PostgreSQL, MySQL, MongoDB and
+  NATS offer the hybrid first too, but their drivers may fall back (MongoDB logs a warning under
+  `require`). All of it runs on aws-lc-rs, Kafka on OpenSSL 3.6. The policy belongs to the
+  process: one per process.
 - **Identity providers:** with a `role_mapping` only mapped values grant roles. Each provider has
   its own keys, audience and mapping; a token signed by one provider that names another is refused.
 - **Mirrors:** `cargo phurax new shop --phurax-git <mirror>` or `--phurax-registry <name>` (or
@@ -2177,22 +2687,8 @@ cargo phurax kube --image ghcr.io/acme/orders:1.4.0 --namespace shop \
 
 Next:
 
-- **AI**
-  - Multimodal documents for knowledge (images, PDFs)
-- **Protocols**
-  - HTTP/3 (QUIC) next to HTTP/2, and WebTransport for low-latency streams
-  - gRPC: `oneof` in messages, gzip compression, and gRPC-Web for browsers
-  - CloudEvents for messages, and AsyncAPI documents for consumers and producers, next to OpenAPI
-  - Webhooks: signed outgoing deliveries with retries through the outbox, and verified incoming
-    ones (Standard Webhooks)
 - **Security**
-  - Passkeys (WebAuthn) for browser sessions
-  - DPoP (RFC 9449): access tokens bound to the client's key
-  - Post-quantum key exchange for Redis (TLS), MongoDB and Kafka connections
   - Post-quantum signatures (ML-DSA) for access tokens, once JOSE standardises them
-- **Platform**
-  - File uploads (multipart) with size limits and content-type checks, streamed to storage
-  - Feature flags from configuration, per tenant and role, changed without a restart
 
 ## License
 

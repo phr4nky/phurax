@@ -9,6 +9,7 @@ repository.workspace = true
 authors.workspace = true
 
 [dependencies]
+flate2 = { version = "1", optional = true }
 phurax-core.workspace = true
 axum.workspace = true
 inventory.workspace = true
@@ -24,12 +25,29 @@ http-body-util = { workspace = true, optional = true }
 http-body = { workspace = true, optional = true }
 futures-util = { workspace = true, optional = true }
 metrics = { workspace = true, optional = true }
+multer = { version = "3", optional = true }
+sha2 = { version = "0.11", optional = true }
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"], optional = true }
+h3 = { version = "0.0.8", optional = true }
+h3-quinn = { version = "0.0.10", optional = true }
+h3-webtransport = { version = "0.1.2", optional = true }
+h3-datagram = { version = "0.0.2", optional = true }
+rustls = { workspace = true, optional = true }
+bytes = { version = "1", optional = true }
+tower = { workspace = true, optional = true }
 
 [features]
 ## WebSockets for controller endpoints (`WsUpgrade`).
 ws = ["axum/ws", "dep:uuid"]
+## File uploads (`Uploads`): `multipart/form-data`, streamed, with limits
+## and content types checked by their bytes.
+uploads = ["dep:multer", "dep:sha2", "dep:uuid", "tokio/fs", "tokio/io-util"]
 ## gRPC services (`#[grpc]`) on the application's router, over HTTP/2.
-grpc = ["axum/http2", "dep:prost", "dep:prost-types", "dep:http-body-util", "dep:http-body", "dep:futures-util", "dep:metrics"]
+## HTTP/3 (QUIC) next to HTTP/1.1 and HTTP/2 (`[server.http3]`).
+http3 = ["dep:quinn", "dep:h3", "dep:h3-quinn", "dep:rustls", "dep:bytes", "dep:tower", "dep:http-body-util", "dep:http-body", "dep:futures-util"]
+## WebTransport sessions over HTTP/3 (`WebTransport` extractor).
+webtransport = ["http3", "dep:h3-webtransport", "dep:h3-datagram", "h3-quinn/datagram"]
+grpc = ["axum/http2", "dep:flate2", "dep:prost", "dep:prost-types", "dep:http-body-util", "dep:http-body", "dep:futures-util", "dep:metrics"]
 
 [dev-dependencies]
 tower.workspace = true

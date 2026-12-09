@@ -296,6 +296,14 @@ async fn build_client(
     max_pool_size: u32,
 ) -> Result<(Client, String)> {
     let (options, database) = client_options(url, password, max_pool_size).await?;
+    if matches!(options.tls, Some(mongodb::options::Tls::Enabled(_)))
+        && phurax_core::net::post_quantum_required()
+    {
+        tracing::warn!(
+            "network.post_quantum = \"require\": the MongoDB driver offers the hybrid \
+             X25519MLKEM768 first but cannot refuse servers without it"
+        );
+    }
     let client = Client::with_options(options)
         .map_err(|e| Error::config(format!("db.url: cannot create a MongoDB client: {e}")))?;
     Ok((client, database))

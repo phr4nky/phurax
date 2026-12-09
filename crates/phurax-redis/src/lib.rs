@@ -5,6 +5,11 @@
 //! url = "redis://localhost:6379"   # omitted in dev/test: a Dev Service starts
 //! ```
 //!
+//! TLS: `rediss://host:6380`. The connection follows the process's TLS
+//! policy (`[network] post_quantum`: the hybrid X25519MLKEM768 is offered
+//! first, and with `"require"` a server without it is refused) and trusts
+//! the system roots, or `[network] ca_certs` when set.
+//!
 //! ```ignore
 //! use phurax::redis::AsyncCommands;
 //! let mut conn = self.redis.connection();
@@ -20,6 +25,31 @@ use redis::aio::ConnectionManager;
 
 pub use redis;
 pub use redis::AsyncCommands;
+
+/// A Redis client for `url`. `rediss://` URLs use TLS under the process's
+/// TLS policy (post-quantum key exchange, see `[network]`) and trust
+/// `network.ca_certs` when set, else the system roots. Credentials in the
+/// URL never appear in the error.
+pub fn open_client(url: &str, network: &phurax_core::NetworkConfig) -> Result<redis::Client> {
+    let invalid = |e: redis::RedisError| {
+        Error::config(format!(
+            "invalid redis.url: {:?} (redis://host:6379 or rediss://host:6380)",
+            e.kind()
+        ))
+    };
+    if !url.starts_with("rediss://") || network.ca_certs.is_empty() {
+        return redis::Client::open(url).map_err(invalid);
+    }
+    let root_cert = network.ca_bundles()?.concat();
+    redis::Client::build_with_tls(
+        url,
+        redis::TlsCertificates {
+            client_tls: None,
+            root_cert: Some(root_cert),
+        },
+    )
+    .map_err(invalid)
+}
 
 /// A multiplexed, auto-reconnecting Redis connection. Cheap to clone.
 #[derive(Clone)]
@@ -88,8 +118,8 @@ impl Extension for RedisExtension {
 
     async fn register(&self, container: &Arc<Container>) -> Result<()> {
         let url: String = container.config().get("redis.url")?;
-        let client = redis::Client::open(url.as_str())
-            .map_err(|e| Error::config(format!("invalid redis.url: {e}")))?;
+        let network = phurax_core::NetworkConfig::load(container.config())?;
+        let client = open_client(&url, &network)?;
         let start = std::time::Instant::now();
         let manager = loop {
             match ConnectionManager::new(client.clone()).await {

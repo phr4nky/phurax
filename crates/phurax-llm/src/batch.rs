@@ -137,6 +137,8 @@ fn estimate(p: &Prepared<'_>) -> u64 {
                 crate::Part::Text(t) => t.chars().count(),
                 crate::Part::ToolUse { input, .. } => input.to_string().len(),
                 crate::Part::ToolResult { content, .. } => content.chars().count(),
+                // The fewest tokens an image costs.
+                crate::Part::Image(_) => 85 * 12,
             })
             .sum::<usize>();
     (chars as u64).div_ceil(12)

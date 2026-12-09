@@ -44,10 +44,19 @@ impl Extension for SessionExtension {
             "redis" => redis_store(container)?,
             _ => Arc::new(MemorySessionStore::new(cfg.max_sessions.max(1))),
         };
+        let passkeys: phurax_security::passkeys::PasskeyConfig =
+            config.get_section("auth.passkeys")?;
+        if passkeys.enabled && cfg.store != "redis" && !dev_or_test {
+            return Err(Error::config(
+                "auth.passkeys needs auth.session.store = \"redis\" in prod: the memory store \
+                 loses registered passkeys at every restart",
+            ));
+        }
         let network = phurax_core::NetworkConfig::load(config)?;
         container.insert(
             Sessions::new(cfg, &oidc.issuer, verifier, store, dev_or_test)
-                .with_network(&network)?,
+                .with_network(&network)?
+                .with_passkeys(passkeys)?,
         );
         Ok(())
     }

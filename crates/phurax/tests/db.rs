@@ -80,6 +80,8 @@ async fn backend_conformance() {
         Phurax::builder()
             // Own Dev Service containers: other tests migrate other schemas.
             .set("app.name", "phurax-db-conformance")
+            // The test claims outbox rows itself.
+            .set("outbox.relay", false)
             .set("db.migrations", format!("tests/db/{}", phurax::db::KIND)),
     )
     .await;
@@ -511,6 +513,7 @@ async fn outbox(db: &Db, run: &str) {
         trace: r#"[["traceparent","00-abc-def-01"]]"#,
         payload: b"{\"n\":1}",
         message_id: id,
+        delay_secs: 0.0,
     };
     let mut tx = db.begin().await.unwrap();
     phurax::db::write_outbox(&mut tx, record("orders.placed", "o1"))
@@ -583,6 +586,45 @@ async fn outbox(db: &Db, run: &str) {
     let batch = db.claim_outbox(10, 5).await.unwrap();
     assert_eq!(batch.rows().len(), 1);
     assert_eq!(batch.rows()[0].attempts, 1);
+    let id = batch.rows()[0].id;
+    batch.finish(&[id]).await.unwrap();
+    assert_eq!(db.outbox_backlog(5).await.unwrap().pending, 0);
+
+    // A delayed row waits: pending, but not claimed before it is due.
+    let mut tx = db.begin().await.unwrap();
+    phurax::db::write_outbox(
+        &mut tx,
+        OutboxRecord {
+            delay_secs: 3.0,
+            ..record("tasks.later", "o4")
+        },
+    )
+    .await
+    .unwrap();
+    phurax::db::write_outbox(
+        &mut tx,
+        OutboxRecord {
+            delay_secs: 0.5,
+            ..record("tasks.soon", "o5")
+        },
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(db.outbox_backlog(5).await.unwrap().pending, 2);
+    let batch = db.claim_outbox(10, 5).await.unwrap();
+    assert!(batch.rows().is_empty(), "{:?}", batch.rows());
+    batch.finish(&[]).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let batch = db.claim_outbox(10, 5).await.unwrap();
+    let due: Vec<_> = batch.rows().iter().map(|r| r.message_id.clone()).collect();
+    assert_eq!(due, ["o5"]);
+    let id = batch.rows()[0].id;
+    batch.finish(&[id]).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(2000)).await;
+    let batch = db.claim_outbox(10, 5).await.unwrap();
+    let due: Vec<_> = batch.rows().iter().map(|r| r.message_id.clone()).collect();
+    assert_eq!(due, ["o4"]);
     let id = batch.rows()[0].id;
     batch.finish(&[id]).await.unwrap();
     assert_eq!(db.outbox_backlog(5).await.unwrap().pending, 0);

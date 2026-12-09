@@ -88,6 +88,7 @@ impl PhuraxBuilder {
         // Inside authentication and ticket redemption: counts verified
         // principals.
         extensions.push(Box::new(crate::rate_limit::RateLimitExtension));
+        extensions.push(Box::new(crate::flags::FlagsExtension));
         #[cfg(feature = "ai")]
         extensions.push(Box::new(phurax_ai::McpExtension::default()));
         // After secrets (rotated API keys) and Redis (shared budgets).
@@ -104,7 +105,19 @@ impl PhuraxBuilder {
         extensions.push(Box::new(phurax_openapi::OpenApiExtension));
         #[cfg(feature = "messaging")]
         extensions.push(Box::new(phurax_messaging::MessagingExtension::default()));
-        #[cfg(all(phurax_db_tx, feature = "messaging"))]
+        #[cfg(feature = "mailer")]
+        extensions.push(Box::new(crate::mail::MailerExtension));
+        #[cfg(feature = "graphql")]
+        extensions.push(Box::new(crate::graphql::GraphqlExtension::default()));
+        #[cfg(all(
+            phurax_db_tx,
+            any(
+                feature = "messaging",
+                feature = "webhooks",
+                feature = "mailer",
+                feature = "tasks"
+            )
+        ))]
         extensions.push(Box::new(crate::outbox::OutboxExtension::default()));
         #[cfg(all(phurax_db_tx, feature = "messaging"))]
         extensions.push(Box::new(crate::idempotency::IdempotencyExtension::default()));
@@ -406,6 +419,43 @@ impl App {
         if profile == Profile::Dev {
             tracing::info!("security overview: http://{addr}/q/dev/security");
         }
+        #[cfg(feature = "http3")]
+        let result = {
+            let config = self.container.config();
+            match phurax_web::http3::Http3Config::load(config)? {
+                None => phurax_web::serve(self.router, listener).await,
+                Some(cfg) => {
+                    let endpoint = cfg.bind(addr)?;
+                    let udp = endpoint.local_addr().map_err(Error::internal)?;
+                    tracing::info!("HTTP/3 on udp {udp}");
+                    let mut tcp = self.router.clone();
+                    if let Some(alt_svc) = cfg.alt_svc(udp.port()) {
+                        tcp = tcp.layer(axum::middleware::map_response(
+                            move |mut res: axum::response::Response| {
+                                let alt_svc = alt_svc.clone();
+                                async move {
+                                    res.headers_mut()
+                                        .entry(axum::http::header::ALT_SVC)
+                                        .or_insert(alt_svc);
+                                    res
+                                }
+                            },
+                        ));
+                    }
+                    let (tcp, quic) = tokio::join!(
+                        phurax_web::serve(tcp, listener),
+                        phurax_web::http3::serve(
+                            self.router,
+                            endpoint,
+                            cfg,
+                            phurax_web::shutdown_signal()
+                        ),
+                    );
+                    tcp.and(quic)
+                }
+            }
+        };
+        #[cfg(not(feature = "http3"))]
         let result = phurax_web::serve(self.router, listener).await;
         // Reverse start order: what started last (and may depend on the
         // others, e.g. the scheduler on the database) stops first, and
@@ -492,6 +542,7 @@ fn print_routes() {
             .map(|(name, _)| name)
             .collect::<Vec<_>>(),
         "tools": crate::introspect::tools(),
+        "graphql": crate::introspect::graphql(),
         "resources": crate::introspect::resources(),
         "prompts": crate::introspect::prompts(),
         "consumers": crate::introspect::consumers(None),

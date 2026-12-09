@@ -159,9 +159,23 @@ pub async fn write_outbox(conn: &mut ClientSession, record: OutboxRecord<'_>) ->
             },
         )
         .upsert(true)
-        .session(conn)
+        .session(&mut *conn)
         .await
         .map_err(crate::write_error)?;
+    if record.delay_secs > 0.0 {
+        // Due later, by the database clock (a pipeline update reads `$$NOW`).
+        database
+            .collection::<Document>(OUTBOX)
+            .update_one(
+                doc! { "_id": id },
+                vec![doc! { "$set": {
+                    "next_attempt_at": { "$add": ["$$NOW", millis(record.delay_secs)] },
+                } }],
+            )
+            .session(conn)
+            .await
+            .map_err(crate::write_error)?;
+    }
     Ok(())
 }
 

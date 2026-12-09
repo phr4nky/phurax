@@ -205,6 +205,7 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
                     topic: #topic,
                     group: #group,
                     handler: #handler_name,
+                    payload: ::core::stringify!(#payload_ty),
                     build: #build_fn,
                 }
             }

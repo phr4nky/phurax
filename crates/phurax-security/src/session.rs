@@ -46,6 +46,15 @@
 //!   `state`; the PKCE verifier stays on the server; a login can be finished
 //!   once, within 10 minutes.
 //! - The identity provider's answers never reach the browser.
+//!
+//! With `[auth.passkeys]` (see [`crate::passkeys`]) users log in with a
+//! passkey as well:
+//! - `POST /auth/passkeys/register/options` and `POST /auth/passkeys/register`
+//!   add a passkey for the logged-in user (only in a session from the
+//!   identity provider, with the CSRF token);
+//! - `GET /auth/passkeys` lists them, `DELETE /auth/passkeys/{id}` removes one;
+//! - `POST /auth/passkeys/login/options` and `POST /auth/passkeys/login` log
+//!   in with a passkey and start a session (new id, new CSRF token).
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -57,7 +66,7 @@ use axum::extract::{Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use phurax_core::error::Problem;
@@ -66,6 +75,10 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::Verifier;
+use crate::passkeys::{PasskeyConfig, Passkeys, Snapshot};
+
+/// Binds a passkey login to the browser that asked for its challenge.
+pub const PASSKEY_COOKIE: &str = "__Host-phurax-passkey";
 
 /// Name of the session cookie.
 pub const SESSION_COOKIE: &str = "__Host-phurax-session";
@@ -332,6 +345,9 @@ struct Record {
     created: u64,
     last_seen: u64,
     csrf: String,
+    /// A passkey session: who it runs as (no tokens then).
+    #[serde(default)]
+    passkey: Option<Snapshot>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -366,6 +382,8 @@ pub struct SessionInfo {
     pub csrf_token: String,
     /// Seconds until the session ends at the latest.
     pub expires_in_secs: u64,
+    /// The session started with a passkey, not at the identity provider.
+    pub via_passkey: bool,
 }
 
 /// Cookie sessions: the login endpoints and the middleware.
@@ -379,6 +397,7 @@ pub struct Sessions {
     endpoints: tokio::sync::OnceCell<Endpoints>,
     /// One refresh at a time per session (in this instance).
     refreshing: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    passkeys: Option<Passkeys>,
 }
 
 impl Sessions {
@@ -413,7 +432,16 @@ impl Sessions {
             allow_http,
             endpoints: tokio::sync::OnceCell::new(),
             refreshing: Mutex::new(HashMap::new()),
+            passkeys: None,
         }
+    }
+
+    /// Adds passkey logins (`[auth.passkeys]`), kept in the session store.
+    pub fn with_passkeys(mut self, cfg: PasskeyConfig) -> Result<Self> {
+        if cfg.enabled {
+            self.passkeys = Some(Passkeys::new(cfg, self.store.clone(), self.allow_http)?);
+        }
+        Ok(self)
     }
 
     async fn endpoints(&self) -> Result<&Endpoints> {
@@ -457,12 +485,29 @@ impl Sessions {
     /// The routes under `path`.
     pub fn routes(self: &Arc<Self>) -> Router {
         let p = &self.cfg.path;
-        Router::new()
+        let router = Router::new()
             .route(&format!("{p}/login"), get(login))
             .route(&format!("{p}/callback"), get(callback))
             .route(&format!("{p}/session"), get(session_info))
-            .route(&format!("{p}/logout"), post(logout))
-            .with_state(self.clone())
+            .route(&format!("{p}/logout"), post(logout));
+        let router = if self.passkeys.is_some() {
+            router
+                .route(&format!("{p}/passkeys"), get(passkey_list))
+                .route(&format!("{p}/passkeys/{{id}}"), delete(passkey_remove))
+                .route(
+                    &format!("{p}/passkeys/register/options"),
+                    post(passkey_register_options),
+                )
+                .route(&format!("{p}/passkeys/register"), post(passkey_register))
+                .route(
+                    &format!("{p}/passkeys/login/options"),
+                    post(passkey_login_options),
+                )
+                .route(&format!("{p}/passkeys/login"), post(passkey_login))
+        } else {
+            router
+        };
+        router.with_state(self.clone())
     }
 
     async fn load(&self, id: &str) -> Result<Option<Record>> {
@@ -541,6 +586,19 @@ impl Sessions {
             self.store.delete(&store_key("session", id)).await?;
             return Ok(None);
         }
+        if let Some(snapshot) = &record.passkey {
+            let principal = snapshot.principal();
+            if t >= record.last_seen + TOUCH_INTERVAL {
+                record.last_seen = t;
+                self.save(id, &record).await?;
+            }
+            let info = SessionInfo {
+                csrf_token: record.csrf.clone(),
+                expires_in_secs: (record.created + self.cfg.max_age_secs).saturating_sub(t),
+                via_passkey: true,
+            };
+            return Ok(Some((principal, info)));
+        }
         if t + REFRESH_MARGIN >= record.access_expires {
             let Some(r) = self.refresh(id).await? else {
                 return Ok(None);
@@ -562,6 +620,7 @@ impl Sessions {
         let info = SessionInfo {
             csrf_token: record.csrf.clone(),
             expires_in_secs: (record.created + self.cfg.max_age_secs).saturating_sub(t),
+            via_passkey: false,
         };
         Ok(Some((principal, info)))
     }
@@ -794,8 +853,12 @@ async fn callback(
         created,
         last_seen: created,
         csrf: random(32),
+        passkey: None,
     };
     s.save(&id, &record).await?;
+    if let Some(passkeys) = &s.passkeys {
+        passkeys.refresh(&principal).await?;
+    }
     tracing::info!(target: "phurax::audit", subject = %principal.subject, "session login");
     let mut res = redirect(&pending.return_to, StatusCode::SEE_OTHER);
     set_cookie(&mut res, SESSION_COOKIE, &id, s.cfg.max_age_secs);
@@ -867,6 +930,138 @@ async fn logout(State(s): State<Arc<Sessions>>, headers: HeaderMap) -> Result<Re
     let mut res = axum::Json(serde_json::json!({ "logout_url": logout_url })).into_response();
     clear_cookie(&mut res, SESSION_COOKIE);
     no_store(&mut res);
+    Ok(res)
+}
+
+// ---------------------------------------------------------------- passkeys
+
+fn passkeys(s: &Sessions) -> Result<&Passkeys> {
+    s.passkeys
+        .as_ref()
+        .ok_or_else(|| Error::not_found("passkeys are not enabled"))
+}
+
+type SessionUser = (
+    Option<axum::Extension<Principal>>,
+    Option<axum::Extension<SessionInfo>>,
+);
+
+/// The session's principal; `fresh` also requires a session from the
+/// identity provider (adding passkeys).
+fn session_user((p, i): SessionUser, fresh: bool) -> Result<Principal> {
+    match (p, i) {
+        (Some(p), Some(i)) if !fresh || !i.via_passkey => Ok(p.0),
+        (Some(_), Some(_)) => Err(Error::forbidden(
+            "log in at the identity provider to add a passkey",
+        )),
+        _ => Err(Error::unauthorized("log in first (browser session)")),
+    }
+}
+
+fn json_no_store(body: serde_json::Value) -> Response {
+    let mut res = axum::Json(body).into_response();
+    no_store(&mut res);
+    res
+}
+
+async fn passkey_register_options(
+    State(s): State<Arc<Sessions>>,
+    principal: Option<axum::Extension<Principal>>,
+    info: Option<axum::Extension<SessionInfo>>,
+) -> Result<Response> {
+    let p = session_user((principal, info), true)?;
+    Ok(json_no_store(passkeys(&s)?.registration_options(&p).await?))
+}
+
+async fn passkey_register(
+    State(s): State<Arc<Sessions>>,
+    principal: Option<axum::Extension<Principal>>,
+    info: Option<axum::Extension<SessionInfo>>,
+    axum::Json(body): axum::Json<serde_json::Value>,
+) -> Result<Response> {
+    let p = session_user((principal, info), true)?;
+    let id = passkeys(&s)?.register(&p, &body).await?;
+    Ok(json_no_store(serde_json::json!({ "id": id })))
+}
+
+async fn passkey_list(
+    State(s): State<Arc<Sessions>>,
+    principal: Option<axum::Extension<Principal>>,
+    info: Option<axum::Extension<SessionInfo>>,
+) -> Result<Response> {
+    let p = session_user((principal, info), false)?;
+    let list = passkeys(&s)?.list(&p.subject).await?;
+    Ok(json_no_store(serde_json::json!({ "passkeys": list })))
+}
+
+async fn passkey_remove(
+    State(s): State<Arc<Sessions>>,
+    principal: Option<axum::Extension<Principal>>,
+    info: Option<axum::Extension<SessionInfo>>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> Result<Response> {
+    let p = session_user((principal, info), false)?;
+    if !passkeys(&s)?.remove(&p.subject, &id).await? {
+        return Err(Error::not_found("no such passkey"));
+    }
+    Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+fn refuse_cross_site(headers: &HeaderMap) -> Result<()> {
+    let cross_site = headers
+        .get("sec-fetch-site")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("cross-site"));
+    if cross_site {
+        return Err(Error::forbidden("cross-site passkey login"));
+    }
+    Ok(())
+}
+
+async fn passkey_login_options(
+    State(s): State<Arc<Sessions>>,
+    headers: HeaderMap,
+) -> Result<Response> {
+    refuse_cross_site(&headers)?;
+    let pk = passkeys(&s)?;
+    let (options, binding) = pk.login_options().await?;
+    let mut res = json_no_store(options);
+    set_cookie(&mut res, PASSKEY_COOKIE, &binding, LOGIN_TTL.as_secs());
+    Ok(res)
+}
+
+async fn passkey_login(
+    State(s): State<Arc<Sessions>>,
+    headers: HeaderMap,
+    axum::Json(body): axum::Json<serde_json::Value>,
+) -> Result<Response> {
+    refuse_cross_site(&headers)?;
+    let binding = cookie(&headers, PASSKEY_COOKIE).unwrap_or_default();
+    let principal = passkeys(&s)?.login(&body, binding).await?;
+    if let Some(old) = cookie(&headers, SESSION_COOKIE) {
+        s.store.delete(&store_key("session", old)).await?;
+    }
+    let id = random(32);
+    let created = now();
+    let record = Record {
+        access_token: String::new(),
+        refresh_token: None,
+        id_token: None,
+        access_expires: u64::MAX,
+        created,
+        last_seen: created,
+        csrf: random(32),
+        passkey: Some(Snapshot::of(&principal)),
+    };
+    s.save(&id, &record).await?;
+    tracing::info!(target: "phurax::audit", subject = %principal.subject, "session login with a passkey");
+    let mut res = json_no_store(serde_json::json!({
+        "authenticated": true,
+        "subject": principal.subject,
+        "csrf_token": record.csrf,
+    }));
+    set_cookie(&mut res, SESSION_COOKIE, &id, s.cfg.max_age_secs);
+    clear_cookie(&mut res, PASSKEY_COOKIE);
     Ok(res)
 }
 

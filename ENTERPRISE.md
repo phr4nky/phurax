@@ -43,9 +43,10 @@ post_quantum = "require"                   # default "prefer"
   | Connection | `prefer` (default) | `require` |
   |---|---|---|
   | Identity provider, Vault, LLM providers, REST clients, OpenTelemetry (HTTP) | hybrid first | hybrid only; other servers are refused |
-  | Cassandra / ScyllaDB | hybrid first | hybrid only |
-  | PostgreSQL, MySQL, NATS | hybrid first | hybrid first (the drivers choose their own groups) |
-  | Kafka (librdkafka/OpenSSL), SQL Server, Oracle, MongoDB | the driver's defaults | the driver's defaults |
+  | Cassandra / ScyllaDB, Redis (`rediss://`) | hybrid first | hybrid only |
+  | Kafka (librdkafka, OpenSSL 3.6) | hybrid first | hybrid only (`ssl.curves.list`, not overridable) |
+  | PostgreSQL, MySQL, NATS, MongoDB | hybrid first | hybrid first (the drivers choose their own groups; MongoDB logs a warning) |
+  | SQL Server, Oracle | the driver's defaults | the driver's defaults |
 
   `require` means TLS 1.3 with X25519MLKEM768 or SECP256R1MLKEM768. The policy is the TLS policy
   of the process, set at startup; a second application in the same process with another policy

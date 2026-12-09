@@ -161,7 +161,7 @@ const OUTBOX_CREATE: &str = "CREATE TABLE IF NOT EXISTS phurax_outbox (
 pub async fn write_outbox(conn: &mut Connection, record: OutboxRecord<'_>) -> Result<()> {
     let sql = format!(
         "INSERT INTO phurax_outbox (topic, msg_key, trace, payload, message_id, created_at, next_attempt_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, {NOW_MS}, {NOW_MS})"
+         VALUES (?1, ?2, ?3, ?4, ?5, {NOW_MS}, {NOW_MS} + ?6)"
     );
     sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(record.topic)
@@ -169,6 +169,7 @@ pub async fn write_outbox(conn: &mut Connection, record: OutboxRecord<'_>) -> Re
         .bind(record.trace)
         .bind(record.payload)
         .bind(record.message_id)
+        .bind(millis(record.delay_secs))
         .execute(conn)
         .await
         .map_err(Error::internal)?;

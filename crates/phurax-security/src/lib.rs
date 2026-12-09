@@ -47,7 +47,12 @@ use phurax_core::{Config, Container, Error, Extension, Principal, Result};
 use serde::Deserialize;
 use tokio::sync::RwLock;
 
+pub mod dpop;
+pub mod passkeys;
 pub mod session;
+mod webauthn;
+
+pub use dpop::{Dpop, DpopConfig, DpopMode};
 
 /// Algorithms accepted for signatures.
 const ALLOWED: &[Algorithm] = &[
@@ -579,42 +584,119 @@ fn claim_path<'a>(claims: &'a serde_json::Value, path: &str) -> Option<&'a serde
 }
 
 fn unauthorized() -> Response {
+    challenge("Bearer error=\"invalid_token\"")
+}
+
+/// `401` with a `WWW-Authenticate` challenge.
+fn challenge(value: &'static str) -> Response {
     let mut r = Problem::new(
         StatusCode::UNAUTHORIZED,
         Some("invalid or expired token".into()),
     )
     .into_response();
-    r.headers_mut().insert(
-        header::WWW_AUTHENTICATE,
-        HeaderValue::from_static("Bearer error=\"invalid_token\""),
-    );
+    r.headers_mut()
+        .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static(value));
     r
 }
 
-/// The middleware: verifies the bearer token, if any, and attaches the principal.
-pub async fn authenticate(verifier: Arc<Verifier>, mut req: Request, next: Next) -> Response {
+/// The challenge for a missing or invalid DPoP proof (RFC 9449 §7.1).
+const DPOP_CHALLENGE: &str = "DPoP error=\"invalid_dpop_proof\", algs=\"ES256 ES384 RS256 RS384 RS512 PS256 PS384 PS512 EdDSA\"";
+
+/// The middleware: verifies the bearer token, if any, and attaches the
+/// principal. Tokens bound to a key (`cnf.jkt`) need a DPoP proof; see
+/// [`authenticate_with`].
+pub async fn authenticate(verifier: Arc<Verifier>, req: Request, next: Next) -> Response {
+    static DEFAULT: std::sync::LazyLock<Dpop> = std::sync::LazyLock::new(|| {
+        Dpop::new(DpopConfig::default(), false).expect("the default DPoP settings are valid")
+    });
+    check_request(&verifier, &DEFAULT, req, next).await
+}
+
+/// [`authenticate`] with the DPoP settings of `[auth.dpop]`.
+pub async fn authenticate_with(
+    verifier: Arc<Verifier>,
+    dpop: Arc<Dpop>,
+    req: Request,
+    next: Next,
+) -> Response {
+    check_request(&verifier, &dpop, req, next).await
+}
+
+async fn check_request(verifier: &Verifier, dpop: &Dpop, mut req: Request, next: Next) -> Response {
     let Some(value) = req.headers().get(header::AUTHORIZATION) else {
         return next.run(req).await;
     };
-    let token = match value.to_str().ok().and_then(|v| {
+    let Some((scheme, token)) = value.to_str().ok().and_then(|v| {
         let (scheme, token) = v.split_once(' ')?;
-        scheme
-            .eq_ignore_ascii_case("bearer")
-            .then(|| token.trim().to_string())
-    }) {
-        Some(t) if !t.is_empty() => t,
-        _ => return unauthorized(),
+        let scheme = if scheme.eq_ignore_ascii_case("bearer") {
+            "bearer"
+        } else if scheme.eq_ignore_ascii_case("dpop") {
+            "dpop"
+        } else {
+            return None;
+        };
+        Some((scheme, token.trim().to_string()))
+    }) else {
+        return unauthorized();
     };
-    match verifier.verify(&token).await {
-        Ok(principal) => {
-            req.extensions_mut().insert(principal);
-            next.run(req).await
-        }
+    if token.is_empty() {
+        return unauthorized();
+    }
+    let principal = match verifier.verify(&token).await {
+        Ok(p) => p,
         Err(Rejected(reason)) => {
-            tracing::debug!(%reason, "bearer token rejected");
-            unauthorized()
+            tracing::debug!(%reason, "access token rejected");
+            return unauthorized();
+        }
+    };
+    let jkt = principal
+        .claims
+        .pointer("/cnf/jkt")
+        .and_then(|v| v.as_str())
+        .map(String::from);
+    match (scheme, jkt) {
+        // A bound token without its proof is as good as stolen.
+        ("bearer", Some(_)) => {
+            tracing::debug!("a DPoP-bound token was sent as a bearer token");
+            return challenge(DPOP_CHALLENGE);
+        }
+        ("bearer", None) if dpop.mode() == DpopMode::Require => {
+            tracing::debug!("auth.dpop.mode = require: a token without key binding");
+            return challenge(DPOP_CHALLENGE);
+        }
+        ("bearer", None) => {}
+        (_, None) => {
+            tracing::debug!("the DPoP scheme with a token not bound to a key");
+            return challenge(DPOP_CHALLENGE);
+        }
+        (_, Some(jkt)) => {
+            let mut proofs = req.headers().get_all("dpop").iter();
+            let (Some(proof), None) = (proofs.next(), proofs.next()) else {
+                tracing::debug!("not exactly one DPoP header");
+                return challenge(DPOP_CHALLENGE);
+            };
+            let Ok(proof) = proof.to_str() else {
+                return challenge(DPOP_CHALLENGE);
+            };
+            let checked = dpop.check(dpop::Proof {
+                proof,
+                method: req.method().as_str(),
+                path: req.uri().path(),
+                host: req
+                    .headers()
+                    .get(header::HOST)
+                    .and_then(|h| h.to_str().ok()),
+                token: &token,
+                jkt: &jkt,
+            });
+            if let Err(Rejected(reason)) = checked {
+                tracing::debug!(%reason, "DPoP proof rejected");
+                return challenge(DPOP_CHALLENGE);
+            }
         }
     }
+    req.extensions_mut().insert(principal);
+    next.run(req).await
 }
 
 /// The OIDC extension.
@@ -645,7 +727,10 @@ impl Extension for OidcExtension {
         }
         let oidc: OidcConfig = config.get_section("auth.oidc")?;
         let network = phurax_core::NetworkConfig::load(config)?;
-        if config.profile().is_dev_or_test() {
+        let dev = config.profile().is_dev_or_test();
+        let dpop: DpopConfig = config.get_section("auth.dpop")?;
+        container.insert(Dpop::new(dpop, dev)?);
+        if dev {
             container.insert(Verifier::with_network(oidc, true, &network)?);
             return Ok(());
         }
@@ -684,8 +769,13 @@ impl Extension for OidcExtension {
         let verifier = container
             .try_get::<Verifier>()
             .ok_or_else(|| Error::Injection("OIDC verifier missing".into()))?;
+        let dpop = container
+            .try_get::<Dpop>()
+            .ok_or_else(|| Error::Injection("DPoP settings missing".into()))?;
         Ok(router.layer(axum::middleware::from_fn(
-            move |req: Request, next: Next| authenticate(verifier.clone(), req, next),
+            move |req: Request, next: Next| {
+                authenticate_with(verifier.clone(), dpop.clone(), req, next)
+            },
         )))
     }
 }

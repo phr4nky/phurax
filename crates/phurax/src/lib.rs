@@ -141,11 +141,43 @@ pub use phurax_observability::otel;
 pub use phurax_redis::{Redis, redis};
 
 /// Idempotent consumers (a database with transactions and `nats`/`kafka`).
+/// Feature flags from configuration (`[flags.<name>]`), changed without
+/// a restart.
+pub mod flags;
 #[cfg(all(phurax_db_tx, feature = "messaging"))]
 pub mod idempotency;
 /// Transactional outbox (a database with transactions and `nats`/`kafka`).
-#[cfg(all(phurax_db_tx, feature = "messaging"))]
+#[cfg(all(
+    phurax_db_tx,
+    any(
+        feature = "messaging",
+        feature = "webhooks",
+        feature = "mailer",
+        feature = "tasks"
+    )
+))]
 pub mod outbox;
+
+/// Webhooks (Standard Webhooks): signed outgoing deliveries through the
+/// outbox, verified incoming ones.
+#[cfg(feature = "webhooks")]
+pub mod webhooks;
+
+/// Mail over SMTP with TLS, sent after the commit through the outbox.
+#[cfg(feature = "mailer")]
+pub mod mail;
+
+/// GraphQL: queries and mutations from `#[graphql]` impl blocks, with
+/// access rules on every root field.
+#[cfg(feature = "graphql")]
+pub mod graphql;
+pub use phurax_macros::graphql;
+
+/// Durable background tasks: `#[tasks]`/`#[task]`, recorded in a
+/// transaction and run after the commit (a database with transactions).
+#[cfg(all(feature = "tasks", phurax_db_tx))]
+pub mod tasks;
+pub use phurax_macros::tasks;
 
 #[cfg(feature = "rest-client")]
 pub use phurax_client as rest;
@@ -183,12 +215,22 @@ pub use phurax_openapi as openapi;
 /// [`ws::WsTickets`].
 #[cfg(feature = "websockets")]
 pub use phurax_web::ws;
+
+/// WebTransport sessions over HTTP/3 (`[server.http3.webtransport]`).
+#[cfg(feature = "webtransport")]
+pub use phurax_web::webtransport;
+
+/// File uploads (feature `uploads`): take an [`upload::Uploads`] parameter
+/// and read the files with `uploads.next()`.
+#[cfg(feature = "uploads")]
+pub use phurax_web::upload;
 #[cfg(feature = "websockets")]
 mod ws_tickets;
 
-pub use phurax_macros::{grpc, grpc_enum, grpc_message, rpc};
+pub use phurax_macros::{grpc, grpc_enum, grpc_message, grpc_oneof, rpc};
 /// gRPC services under the access rules of REST endpoints (feature `grpc`):
-/// `#[grpc("package.Service")]`, `#[rpc]`, `#[grpc_message]`, `#[grpc_enum]`.
+/// `#[grpc("package.Service")]`, `#[rpc]`, `#[grpc_message]`, `#[grpc_enum]`,
+/// `#[grpc_oneof]`.
 #[cfg(feature = "grpc")]
 pub use phurax_web::grpc;
 
@@ -218,11 +260,21 @@ pub mod sse {
 pub mod prelude {
     pub use crate::Validate;
     pub use crate::cached;
+    pub use crate::graphql;
+    #[cfg(feature = "mailer")]
+    pub use crate::mail::{Mail, Mailer};
     pub use crate::middleware::{Middleware, Next, Request, Response};
     #[cfg(feature = "rest-client")]
     pub use crate::rest::{RestClient, RestClients};
     #[cfg(feature = "rest-client")]
     pub use crate::rest_client;
+    pub use crate::tasks;
+    #[cfg(all(feature = "tasks", phurax_db_tx))]
+    pub use crate::tasks::Tasks;
+    #[cfg(feature = "uploads")]
+    pub use crate::upload::{Saved, Upload, Uploads};
+    #[cfg(feature = "webhooks")]
+    pub use crate::webhooks::{IncomingWebhook, VerifiedWebhook, Webhooks};
     pub use crate::{
         Created, Error, Json, NoContent, Phurax, Policy, Principal, Query, Result, Tenant,
         application, audited, authenticated, circuit_breaker, config, controller, delete, get,
@@ -230,7 +282,7 @@ pub mod prelude {
         service, timeout,
     };
     pub use crate::{agent, tool, tools};
-    pub use crate::{grpc, grpc_enum, grpc_message, rpc};
+    pub use crate::{grpc, grpc_enum, grpc_message, grpc_oneof, rpc};
     pub use crate::{middleware, with};
     #[cfg(feature = "grpc")]
     pub use phurax_web::grpc::{ResponseStream, Streaming};
@@ -279,6 +331,43 @@ macro_rules! __ai_required {
 macro_rules! __ai_required {
     () => {
         ::core::compile_error!("#[tools] needs the `ai` feature of phurax (`cargo phurax add ai`)");
+    };
+}
+
+#[cfg(all(feature = "tasks", phurax_db_tx))]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __tasks_required {
+    () => {};
+}
+
+#[cfg(not(all(feature = "tasks", phurax_db_tx)))]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __tasks_required {
+    () => {
+        ::core::compile_error!(
+            "#[tasks] needs the `tasks` feature of phurax and a database with transactions \
+             (`cargo phurax add tasks` and postgres, mysql, sqlite, mssql, oracle or mongodb)"
+        );
+    };
+}
+
+#[cfg(feature = "graphql")]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __graphql_required {
+    () => {};
+}
+
+#[cfg(not(feature = "graphql"))]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __graphql_required {
+    () => {
+        ::core::compile_error!(
+            "#[graphql] needs the `graphql` feature of phurax (`cargo phurax add graphql`)"
+        );
     };
 }
 

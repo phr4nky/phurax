@@ -59,6 +59,10 @@ struct HttpConfig {
     websockets: crate::ws::WsConfig,
     #[cfg(not(feature = "ws"))]
     websockets: serde::de::IgnoredAny,
+    #[cfg(feature = "uploads")]
+    uploads: crate::upload::UploadConfig,
+    #[cfg(not(feature = "uploads"))]
+    uploads: serde::de::IgnoredAny,
 }
 
 impl Default for HttpConfig {
@@ -70,6 +74,7 @@ impl Default for HttpConfig {
             cors: CorsConfig::default(),
             rate_limit: RateLimitConfig::default(),
             websockets: Default::default(),
+            uploads: Default::default(),
         }
     }
 }
@@ -151,10 +156,19 @@ pub fn harden(mut router: Router, config: &Config) -> Result<Router> {
         ));
     }
     let max = http.max_body_bytes;
+    #[cfg(feature = "uploads")]
+    let uploads = {
+        http.uploads.check()?;
+        crate::upload::UploadLimits(Arc::new(http.uploads.clone()))
+    };
     router = router
         .layer(DefaultBodyLimit::max(max))
         .layer(axum::middleware::from_fn(
-            move |req: Request, next: Next| body_limit(max, req, next),
+            move |req: Request, next: Next| {
+                #[cfg(feature = "uploads")]
+                let req = with_uploads(&uploads, req);
+                body_limit(max, req, next)
+            },
         ));
     if http.headers.enabled {
         let headers = Arc::new(security_headers(&http.headers, profile)?);
@@ -227,7 +241,23 @@ async fn timeout(limit: Duration, req: Request, next: Next) -> Response {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct MaxBodyBytes(#[cfg_attr(not(feature = "grpc"), allow(dead_code))] pub usize);
 
+/// Uploads (`multipart/form-data`) may be as large as
+/// `http.uploads.max_request_bytes`; the extractor limits them as they are
+/// read. Other extractors keep `http.max_body_bytes` (`DefaultBodyLimit`).
+#[cfg(feature = "uploads")]
+fn with_uploads(limits: &crate::upload::UploadLimits, mut req: Request) -> Request {
+    if crate::upload::is_multipart(&req) {
+        req.extensions_mut().insert(limits.clone());
+    }
+    req
+}
+
 async fn body_limit(max: usize, mut req: Request, next: Next) -> Response {
+    #[cfg(feature = "uploads")]
+    let max = match req.extensions().get::<crate::upload::UploadLimits>() {
+        Some(u) => usize::try_from(u.0.max_request_bytes).unwrap_or(usize::MAX),
+        None => max,
+    };
     let declared = req
         .headers()
         .get(header::CONTENT_LENGTH)

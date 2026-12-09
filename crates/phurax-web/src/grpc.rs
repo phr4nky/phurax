@@ -19,7 +19,7 @@
 //! An RPC is the route `POST /shop.v1.Orders/GetOrder` of the application's
 //! router, so authentication, HTTP hardening and rate limits apply to it as
 //! to every endpoint. This module is the wire format (unary and streaming
-//! calls, protobuf messages, no compression), the mapping of [`Error`] to
+//! calls, protobuf messages, gzip-compressed requests, gRPC-Web), the mapping of [`Error`] to
 //! gRPC status codes, and the `.proto` files of the services
 //! ([`proto_files`]).
 //!
@@ -30,7 +30,15 @@
 //!   of a request stream, is read.
 //! - Every message of a request stream is limited to `http.max_body_bytes`
 //!   and validated.
-//! - Only `application/grpc` requests over HTTP/2 are accepted.
+//! - `application/grpc` requests over HTTP/2, and gRPC-Web
+//!   (`application/grpc-web`, binary) from browsers over any HTTP version:
+//!   its trailers travel as the last message frame. `grpc-web-text` is
+//!   refused.
+//! - Requests may be compressed with gzip (`grpc-encoding: gzip`); every
+//!   message is limited to `http.max_body_bytes` after decompression, so a
+//!   small compressed message cannot expand without bound. Responses are not
+//!   compressed: compressing secrets together with what a caller sent can
+//!   reveal them through the size (as in BREACH).
 //! - Internal errors reach the client as `INTERNAL` with an error id, never
 //!   with their message.
 
@@ -258,8 +266,11 @@ fn finish(mut res: Response, code: Code) -> Response {
     *res.status_mut() = StatusCode::OK;
     let headers = res.headers_mut();
     headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/grpc"));
-    // Messages are never compressed.
-    headers.insert("grpc-accept-encoding", HeaderValue::from_static("identity"));
+    // Requests may be compressed; responses never are.
+    headers.insert(
+        "grpc-accept-encoding",
+        HeaderValue::from_static("gzip, identity"),
+    );
     res.extensions_mut().insert(Outcome(code));
     res
 }
@@ -277,12 +288,125 @@ fn message_response(frame: Bytes) -> Response {
     finish(Response::new(Body::new(body)), Code::Ok)
 }
 
-fn is_grpc(headers: &HeaderMap) -> bool {
-    headers
-        .get(CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .map(|v| v.trim().to_ascii_lowercase())
-        .is_some_and(|v| v == "application/grpc" || v == "application/grpc+proto")
+/// The wire protocol of a request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Wire {
+    /// `application/grpc` over HTTP/2.
+    Grpc,
+    /// `application/grpc-web` (binary), any HTTP version.
+    Web,
+    /// `application/grpc-web-text` (base64): not supported.
+    WebText,
+}
+
+fn wire(headers: &HeaderMap) -> Option<Wire> {
+    let value = headers
+        .get(CONTENT_TYPE)?
+        .to_str()
+        .ok()?
+        .trim()
+        .to_ascii_lowercase();
+    match value.as_str() {
+        "application/grpc" | "application/grpc+proto" => Some(Wire::Grpc),
+        "application/grpc-web" | "application/grpc-web+proto" => Some(Wire::Web),
+        "application/grpc-web-text" | "application/grpc-web-text+proto" => Some(Wire::WebText),
+        _ => None,
+    }
+}
+
+/// gRPC-Web: the trailers become the last frame of the body (flag `0x80`).
+fn to_web(mut res: Response) -> Response {
+    res.headers_mut().insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("application/grpc-web+proto"),
+    );
+    let (parts, body) = res.into_parts();
+    Response::from_parts(parts, Body::new(WebBody { inner: body }))
+}
+
+struct WebBody {
+    inner: Body,
+}
+
+impl http_body::Body for WebBody {
+    type Data = Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<http_body::Frame<Bytes>, Self::Error>>> {
+        match Pin::new(&mut self.inner).poll_frame(cx) {
+            Poll::Ready(Some(Ok(frame))) => match frame.into_trailers() {
+                Ok(trailers) => {
+                    let mut block = String::new();
+                    for (name, value) in &trailers {
+                        if let Ok(v) = value.to_str() {
+                            let _ = write!(block, "{}: {v}\r\n", name.as_str());
+                        }
+                    }
+                    let mut out = Vec::with_capacity(block.len() + 5);
+                    out.push(0x80);
+                    out.extend_from_slice(&(block.len() as u32).to_be_bytes());
+                    out.extend_from_slice(block.as_bytes());
+                    Poll::Ready(Some(Ok(http_body::Frame::data(Bytes::from(out)))))
+                }
+                Err(frame) => Poll::Ready(Some(Ok(frame))),
+            },
+            other => other,
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+}
+
+/// `grpc-encoding` of a request: `true` for gzip.
+fn request_encoding(headers: &HeaderMap) -> Result<bool, Status> {
+    match headers.get("grpc-encoding").map(|v| v.as_bytes()) {
+        None | Some(b"identity") => Ok(false),
+        Some(b"gzip") => Ok(true),
+        Some(_) => Err(Status::new(
+            Code::Unimplemented,
+            "unsupported grpc-encoding (use gzip or identity)",
+        )),
+    }
+}
+
+/// The message bytes of one frame: decompressed if the flag says so, never
+/// larger than `max`.
+fn payload(flag: u8, data: &[u8], gzip: bool, max: usize) -> Result<Vec<u8>, Status> {
+    use std::io::Read as _;
+    match flag {
+        0 => Ok(data.to_vec()),
+        1 if gzip => {
+            let mut out = Vec::new();
+            flate2::read::GzDecoder::new(data)
+                .take(max as u64 + 1)
+                .read_to_end(&mut out)
+                .map_err(|_| Status::new(Code::InvalidArgument, "invalid gzip message"))?;
+            if out.len() > max {
+                return Err(Status::new(
+                    Code::ResourceExhausted,
+                    format!("a decompressed message is larger than {max} bytes"),
+                ));
+            }
+            Ok(out)
+        }
+        1 => Err(Status::new(
+            Code::Internal,
+            "a compressed message without grpc-encoding",
+        )),
+        _ => Err(Status::new(Code::InvalidArgument, "invalid message frame")),
+    }
+}
+
+fn max_message(parts: &Parts) -> usize {
+    parts
+        .extensions
+        .get::<crate::hardening::MaxBodyBytes>()
+        .map_or(DEFAULT_MAX_MESSAGE, |m| m.0)
 }
 
 /// `grpc-timeout`: at most eight digits and a unit.
@@ -331,21 +455,37 @@ pub struct Rpc {
 /// answer of the layers inside (rate limit, access rule) is a gRPC answer.
 #[doc(hidden)]
 pub async fn __gate(req: Request, next: Next) -> Response {
-    if !is_grpc(req.headers()) {
-        return Problem::new(
-            StatusCode::UNSUPPORTED_MEDIA_TYPE,
-            Some("this is a gRPC method (Content-Type: application/grpc)".into()),
-        )
-        .into_response();
-    }
-    if req.version() != Version::HTTP_2 {
+    let web = match wire(req.headers()) {
+        Some(Wire::Grpc) => false,
+        Some(Wire::Web) => true,
+        Some(Wire::WebText) => {
+            return Problem::new(
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                Some("grpc-web-text is not supported: use application/grpc-web".into()),
+            )
+            .into_response();
+        }
+        None => {
+            return Problem::new(
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                Some("this is a gRPC method (Content-Type: application/grpc)".into()),
+            )
+            .into_response();
+        }
+    };
+    if !web && req.version() != Version::HTTP_2 {
         return Problem::new(
             StatusCode::HTTP_VERSION_NOT_SUPPORTED,
-            Some("gRPC needs HTTP/2".into()),
+            Some("gRPC needs HTTP/2 (browsers: gRPC-Web)".into()),
         )
         .into_response();
     }
     let res = next.run(req).await;
+    let res = gate_answer(res);
+    if web { to_web(res) } else { res }
+}
+
+fn gate_answer(res: Response) -> Response {
     if res.extensions().get::<Outcome>().is_some() {
         return res;
     }
@@ -402,19 +542,6 @@ pub async fn __extract<T: FromRequestParts<()>>(parts: &mut Parts) -> Result<T, 
         })
 }
 
-fn refuse_compression(headers: &HeaderMap) -> Result<(), Status> {
-    if headers
-        .get("grpc-encoding")
-        .is_some_and(|v| v.as_bytes() != b"identity")
-    {
-        return Err(Status::new(
-            Code::Unimplemented,
-            "compressed messages are not supported",
-        ));
-    }
-    Ok(())
-}
-
 async fn read_message<Req: prost::Message + Default>(
     parts: &Parts,
     body: Body,
@@ -434,12 +561,6 @@ async fn read_message<Req: prost::Message + Default>(
     if bytes.len() < 5 {
         return Err(Status::new(Code::InvalidArgument, "expected one message"));
     }
-    if bytes[0] != 0 {
-        return Err(Status::new(
-            Code::Unimplemented,
-            "compressed messages are not supported",
-        ));
-    }
     let len = u32::from_be_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]) as usize;
     if bytes.len() - 5 != len {
         return Err(Status::new(
@@ -447,8 +568,10 @@ async fn read_message<Req: prost::Message + Default>(
             "expected exactly one message",
         ));
     }
+    let gzip = request_encoding(&parts.headers)?;
+    let message = payload(bytes[0], &bytes[5..], gzip, max_message(parts))?;
     // Nothing of the message is echoed.
-    Req::decode(bytes.slice(5..)).map_err(|_| {
+    Req::decode(message.as_slice()).map_err(|_| {
         Status::new(
             Code::InvalidArgument,
             "the request message could not be decoded",
@@ -476,6 +599,7 @@ pub struct Streaming<T> {
     body: Body,
     buf: Vec<u8>,
     max: usize,
+    gzip: bool,
     done: bool,
     validate: fn(&T) -> Result<(), Error>,
 }
@@ -509,9 +633,6 @@ impl<T: prost::Message + Default> Streaming<T> {
     async fn read(&mut self) -> Result<Option<T>, Error> {
         loop {
             if self.buf.len() >= 5 {
-                if self.buf[0] != 0 {
-                    return Err(Error::bad_request("compressed messages are not supported"));
-                }
                 let len = u32::from_be_bytes([self.buf[1], self.buf[2], self.buf[3], self.buf[4]])
                     as usize;
                 // Refused before the message is buffered.
@@ -522,8 +643,13 @@ impl<T: prost::Message + Default> Streaming<T> {
                     )));
                 }
                 if self.buf.len() - 5 >= len {
+                    let bytes = payload(self.buf[0], &self.buf[5..5 + len], self.gzip, self.max)
+                        .map_err(|status| match status.code {
+                            Code::ResourceExhausted => Error::too_many_requests(status.message),
+                            _ => Error::bad_request(status.message),
+                        })?;
                     // Nothing of the message is echoed.
-                    let message = T::decode(&self.buf[5..5 + len]).map_err(|_| {
+                    let message = T::decode(bytes.as_slice()).map_err(|_| {
                         Error::bad_request("a message of the request stream could not be decoded")
                     })?;
                     self.buf.drain(..5 + len);
@@ -833,14 +959,13 @@ impl<T: prost::Message + Default> __Incoming for T {
 
 impl<T: prost::Message + Default> __Incoming for Streaming<T> {
     fn read(parts: &Parts, body: Body) -> impl Future<Output = Result<Self, Status>> + Send {
-        let max = parts
-            .extensions
-            .get::<crate::hardening::MaxBodyBytes>()
-            .map_or(DEFAULT_MAX_MESSAGE, |m| m.0);
-        std::future::ready(Ok(Self {
+        let max = max_message(parts);
+        let gzip = request_encoding(&parts.headers);
+        std::future::ready(gzip.map(|gzip| Self {
             body,
             buf: Vec::new(),
             max,
+            gzip,
             done: false,
             validate: |_| Ok(()),
         }))
@@ -910,7 +1035,7 @@ where
             .map_err(Status::from)?;
         let limit =
             deadline(&parts.headers)?.map(|d| tokio::time::Instant::now() + d.min(MAX_DEADLINE));
-        refuse_compression(&parts.headers)?;
+        request_encoding(&parts.headers)?;
         let message = In::read(&parts, body).await?;
         let reply = match limit {
             Some(at) => tokio::time::timeout_at(at, call(parts, message))
@@ -1006,7 +1131,47 @@ pub mod __wire {
     };
     use prost::{DecodeError, Message};
 
-    use super::{FieldKind, ProtoEnum, ProtoMessage};
+    use super::{FieldKind, FieldSchema, ProtoEnum, ProtoMessage};
+
+    /// A `#[grpc_oneof]` enum: one of several fields. Generated.
+    #[diagnostic::on_unimplemented(
+        message = "`{Self}` is not a gRPC oneof",
+        note = "add #[grpc_oneof] to the enum; each variant holds one value and has #[tag(N)]"
+    )]
+    pub trait Oneof: Sized {
+        /// The field numbers of the variants.
+        const TAGS: &'static [u32];
+        /// Encodes the set variant (always, even with a default value).
+        fn encode(&self, buf: &mut impl BufMut);
+        /// Its encoded length.
+        fn encoded_len(&self) -> usize;
+        /// Merges field `tag` into `field`; a different variant replaces it.
+        fn merge(
+            field: &mut Option<Self>,
+            tag: u32,
+            wire_type: WireType,
+            buf: &mut impl Buf,
+            ctx: DecodeContext,
+        ) -> Result<(), DecodeError>;
+        /// The fields of the group `name`.
+        fn fields(name: &'static str) -> Vec<FieldSchema>;
+    }
+
+    /// `true` if no number is in both lists (checked at compile time).
+    pub const fn disjoint(a: &[u32], b: &[u32]) -> bool {
+        let mut i = 0;
+        while i < a.len() {
+            let mut j = 0;
+            while j < b.len() {
+                if a[i] == b[j] {
+                    return false;
+                }
+                j += 1;
+            }
+            i += 1;
+        }
+        true
+    }
 
     /// A type a message field can hold.
     #[diagnostic::on_unimplemented(
@@ -1275,6 +1440,8 @@ pub struct FieldSchema {
     pub label: Label,
     /// Doc comment.
     pub doc: Option<&'static str>,
+    /// The `oneof` group the field belongs to (`#[grpc_oneof]`).
+    pub oneof: Option<&'static str>,
 }
 
 /// A `#[grpc_message]` as protobuf sees it.
@@ -1435,9 +1602,27 @@ fn write_message(out: &mut String, message: &MessageSchema) {
     out.push('\n');
     comment(out, "", message.doc);
     let _ = writeln!(out, "message {} {{", message.name);
+    let mut written = std::collections::BTreeSet::new();
     for f in sorted_fields(message) {
-        comment(out, "  ", f.doc);
-        let _ = writeln!(out, "  {} {} = {};", proto_type(f), f.name, f.tag);
+        match f.oneof {
+            None => {
+                comment(out, "  ", f.doc);
+                let _ = writeln!(out, "  {} {} = {};", proto_type(f), f.name, f.tag);
+            }
+            // The whole group where its first field would be.
+            Some(group) if written.insert(group) => {
+                let _ = writeln!(out, "  oneof {group} {{");
+                for g in sorted_fields(message)
+                    .into_iter()
+                    .filter(|g| g.oneof == Some(group))
+                {
+                    comment(out, "    ", g.doc);
+                    let _ = writeln!(out, "    {} {} = {};", proto_type(g), g.name, g.tag);
+                }
+                out.push_str("  }\n");
+            }
+            Some(_) => {}
+        }
     }
     out.push_str("}\n");
 }
@@ -1658,8 +1843,24 @@ mod descriptor {
                 name: Some(message.name.into()),
                 ..Default::default()
             };
+            // Real oneofs come before the synthetic ones of `optional`.
+            let mut groups: Vec<&'static str> = Vec::new();
             for f in sorted_fields(message) {
-                let field = self.field(message, f, &mut msg);
+                if let Some(g) = f.oneof
+                    && !groups.contains(&g)
+                {
+                    groups.push(g);
+                    msg.oneof_decl.push(OneofDescriptorProto {
+                        name: Some(g.into()),
+                        ..Default::default()
+                    });
+                }
+            }
+            for f in sorted_fields(message) {
+                let mut field = self.field(message, f, &mut msg);
+                if let Some(g) = f.oneof {
+                    field.oneof_index = groups.iter().position(|x| *x == g).map(|i| i as i32);
+                }
                 msg.field.push(field);
             }
             self.file.message_type.push(msg);
@@ -1864,10 +2065,59 @@ mod tests {
         let with = |v: &'static str| {
             let mut h = HeaderMap::new();
             h.insert(CONTENT_TYPE, HeaderValue::from_static(v));
-            is_grpc(&h)
+            wire(&h)
         };
-        assert!(with("application/grpc") && with("application/grpc+proto"));
-        assert!(!with("application/json") && !with("application/grpc-web") && !with("text/plain"));
-        assert!(!is_grpc(&HeaderMap::new()));
+        assert_eq!(with("application/grpc"), Some(Wire::Grpc));
+        assert_eq!(with("application/grpc+proto"), Some(Wire::Grpc));
+        assert_eq!(with("application/grpc-web"), Some(Wire::Web));
+        assert_eq!(with("Application/gRPC-Web+proto"), Some(Wire::Web));
+        assert_eq!(with("application/grpc-web-text"), Some(Wire::WebText));
+        assert_eq!(with("application/json"), None);
+        assert_eq!(with("text/plain"), None);
+        assert_eq!(wire(&HeaderMap::new()), None);
+    }
+
+    fn gz(data: &[u8]) -> Vec<u8> {
+        use std::io::Write as _;
+        let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        e.write_all(data).unwrap();
+        e.finish().unwrap()
+    }
+
+    #[test]
+    fn oneof_numbers_are_checked() {
+        const { assert!(__wire::disjoint(&[1, 2], &[3, 4])) };
+        assert!(!__wire::disjoint(&[1, 2], &[4, 2]));
+        assert!(__wire::disjoint(&[], &[1]));
+    }
+
+    #[test]
+    fn compressed_messages() {
+        assert_eq!(payload(0, b"abc", false, 10).unwrap(), b"abc");
+        assert_eq!(payload(1, &gz(b"abc"), true, 10).unwrap(), b"abc");
+        // A compressed frame needs grpc-encoding: gzip.
+        assert_eq!(
+            payload(1, &gz(b"abc"), false, 10).unwrap_err().code,
+            Code::Internal
+        );
+        assert_eq!(
+            payload(2, b"abc", true, 10).unwrap_err().code,
+            Code::InvalidArgument
+        );
+        assert_eq!(
+            payload(1, b"not gzip", true, 10).unwrap_err().code,
+            Code::InvalidArgument
+        );
+        // A bomb: 10 MB of zeros in a few KB stop at the limit.
+        let bomb = gz(&vec![0u8; 10_000_000]);
+        assert!(bomb.len() < 20_000);
+        let err = payload(1, &bomb, true, 1024 * 1024).unwrap_err();
+        assert_eq!(err.code, Code::ResourceExhausted);
+        let mut h = HeaderMap::new();
+        assert!(!request_encoding(&h).unwrap());
+        h.insert("grpc-encoding", HeaderValue::from_static("gzip"));
+        assert!(request_encoding(&h).unwrap());
+        h.insert("grpc-encoding", HeaderValue::from_static("br"));
+        assert_eq!(request_encoding(&h).unwrap_err().code, Code::Unimplemented);
     }
 }

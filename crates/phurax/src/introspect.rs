@@ -8,6 +8,32 @@ use serde_json::Value;
 #[allow(unused_imports)]
 use serde_json::json;
 
+/// GraphQL root fields with their access rules (empty without the
+/// `graphql` feature).
+pub(crate) fn graphql() -> Vec<Value> {
+    #[cfg(feature = "graphql")]
+    {
+        crate::graphql::fields()
+            .into_iter()
+            .map(|f| {
+                json!({
+                    "name": f.name,
+                    "operation": match f.operation {
+                        crate::graphql::Operation::Query => "query",
+                        crate::graphql::Operation::Mutation => "mutation",
+                    },
+                    "handler": f.handler,
+                    "access": f.access,
+                    "access_text": f.access.describe(),
+                    "description": f.description,
+                })
+            })
+            .collect()
+    }
+    #[cfg(not(feature = "graphql"))]
+    Vec::new()
+}
+
 /// MCP tools with their access rules (empty without the `ai` feature).
 pub(crate) fn tools() -> Vec<Value> {
     #[cfg(feature = "ai")]

@@ -6,6 +6,68 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- Background tasks (feature `tasks`): `#[tasks]` impl blocks with `#[task]` methods;
+  `Tasks::enqueue(&mut tx, &arg)` and `enqueue_in(…, delay)` record a task in the outbox, run
+  after the commit, retried after errors, panics and `[tasks] timeout_secs`, without holding up
+  others. The argument type names the task (checked by the compiler).
+- Outbox rows can be delayed (`OutboxRecord::delay_secs`, every database backend).
+- GraphQL (feature `graphql`): `#[graphql]` impl blocks with `#[query]` and `#[mutation]`
+  methods, each with an access rule (checked on every call, `UNAUTHENTICATED`/`FORBIDDEN` error
+  codes). The schema follows the Rust types (`JsonSchema`): objects, input objects, enums, `Long`
+  and `JSON` scalars. Depth, complexity and size limits; introspection off in prod; JSON `POST`
+  only. Fields appear in `cargo phurax routes`/`verify` and the Dev UI (`/q/dev/graphql`).
+- `[outbox] relay = false`: an instance records outbox rows but leaves sending them to the others.
+- Mailer (feature `mailer`): `Mailer::send(&mut tx, Mail)` records a mail in the outbox, sent
+  over SMTP after the commit with retries and a stable `Message-ID`; `send_now` sends at once.
+  TLS (implicit or STARTTLS, never downgraded) is required outside dev/test; header injection,
+  too many recipients and oversized mails are refused. In dev and test without `mailer.host`,
+  mails are kept in memory (`TestApp::mails`, `wait_for_mails`, Dev UI page `/q/dev/mail`).
+- WebTransport over HTTP/3 (feature `webtransport`, `[server.http3.webtransport]`): a
+  `WebTransport` extractor whose sessions carry streams and datagrams; endpoint access rules and
+  an origin check decide before a session exists.
+- HTTP/3 (QUIC), feature `http3`, `[server.http3]`: the same router over QUIC with TLS 1.3 and
+  post-quantum key exchange, announced with `Alt-Svc`; bounded connections, streams and headers;
+  address validation under load; no 0-RTT.
+- Passkeys (WebAuthn) for browser sessions (`[auth.passkeys]`): register after an identity
+  provider login, then log in with the passkey alone. Origin, relying party, user verification,
+  one-time challenges bound to the browser, and signature counters are checked.
+- CloudEvents for messages (`[messaging.cloudevents]`): binary-mode attributes on published
+  messages; consumers take `ce_id` as message id and unwrap structured events. AsyncAPI 3.0
+  document at `/q/asyncapi` from `#[incoming]` consumers and `[messaging.asyncapi] sends`.
+- gRPC `oneof`: `#[grpc_oneof]` enums used as `#[oneof] field: Option<…>` in `#[grpc_message]`,
+  wire-compatible with protoc-generated code, declared in `.proto` files and reflection; colliding
+  field numbers fail to compile.
+- gRPC: gzip-compressed requests (`grpc-encoding: gzip`, every message limited to
+  `http.max_body_bytes` after decompression), and gRPC-Web (`application/grpc-web`) for
+  browsers over any HTTP version, with the status as the last frame.
+- Post-quantum key exchange for Redis, MongoDB and Kafka: `rediss://` URLs work (TLS) under the
+  process TLS policy and trust `[network] ca_certs`; MongoDB's driver runs on aws-lc-rs instead of
+  ring and offers X25519MLKEM768 first; Kafka allows only hybrid groups under
+  `post_quantum = "require"` (`ssl.curves.list` can then not be set).
+- Webhooks (feature `webhooks`, Standard Webhooks): `Webhooks::send` records a signed delivery
+  (HMAC `v1` or Ed25519 `v1a`) in the outbox, sent after the commit with retries; a failing
+  receiver does not hold up others. `IncomingWebhook` + `Webhooks::verify` check signature,
+  timestamp and replay of incoming ones (`[webhooks.incoming.<name>]`).
+- The outbox runs with webhooks alone (a database with transactions, no broker needed).
+- DPoP (RFC 9449): access tokens bound to the client's key (`cnf.jkt`) are accepted only with a
+  valid proof (`Authorization: DPoP`, one `DPoP` header: signature by the bound key, method, URL
+  against `[auth.dpop] public_url`, age, replay, token hash); a bound token sent as a bearer
+  token is refused. `[auth.dpop] mode = "require"` refuses unbound tokens.
+- File uploads (feature `uploads`): an `Uploads` parameter reads `multipart/form-data` as a
+  stream; `[http.uploads]` limits files, the request and the number of parts while reading
+  (413); types are checked by the bytes against `allowed_types` (415; HTML, SVG and XML only by
+  name); `Upload::save` stores under a random name with size and SHA-256 and removes partial
+  files. `Error::too_large` (413) and `Error::unsupported_media_type` (415).
+- Feature flags: `[flags.<name>]` with `enabled`, `tenants`, `roles`, `permissions` and a stable
+  `percent` rollout; `Flags::on` / `Flags::require` (404 when off); `[flags] file` is read again
+  when it changes (a broken file keeps the flags as they were). Unknown flags are off.
+- Images in chats: `Chat::user_image(text, Image::new(bytes)?)` for models that see (PNG, JPEG,
+  GIF, WebP recognised by their bytes, at most 5 MiB). Uses with `personal_data = "block"`
+  refuse images, which cannot be checked for personal data.
+- PDF and image documents for knowledge: `Document::pdf` extracts the text (`[knowledge]
+  max_pdf_bytes`, parsed apart so a hostile file cannot crash or stall the application);
+  `Document::image` is read by a model that sees (`[knowledge] vision_model`), and its text and
+  description are indexed, checked for prompt injections like any document.
 - Hybrid search for knowledge (`[knowledge] search = "hybrid"`, the default): passages are found
   by meaning and by their words (PostgreSQL full text with a GIN index, `text_search` for
   stemming; BM25 in the memory store), merged by reciprocal rank fusion, under the same tenant

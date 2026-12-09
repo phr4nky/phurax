@@ -77,7 +77,8 @@ const OUTBOX_CREATE: &[&str] = &["CREATE TABLE phurax_outbox (
 
 const OUTBOX_INSERT: &str = "INSERT INTO phurax_outbox
     (topic, msg_key, trace, payload, message_id, created_at, next_attempt_at)
-VALUES (:1, :2, :3, :4, :5, SYS_EXTRACT_UTC(SYSTIMESTAMP), SYS_EXTRACT_UTC(SYSTIMESTAMP))";
+VALUES (:1, :2, :3, :4, :5, SYS_EXTRACT_UTC(SYSTIMESTAMP),
+    SYS_EXTRACT_UTC(SYSTIMESTAMP) + NUMTODSINTERVAL(:6, 'SECOND'))";
 
 // `FOR UPDATE SKIP LOCKED` cannot be combined with `FETCH FIRST` or
 // `ROWNUM`: the cursor is read up to `limit` rows instead. Rows are locked
@@ -118,13 +119,15 @@ pub async fn write_outbox(conn: &mut Connection, record: OutboxRecord<'_>) -> Re
     let trace = record.trace.to_string();
     let payload = record.payload.to_vec();
     let message_id = record.message_id.to_string();
+    let delay = record.delay_secs;
     conn.run(move |c| {
-        let params: [&dyn ToSql; 5] = [
+        let params: [&dyn ToSql; 6] = [
             &topic,
             &(&key, &OracleType::BLOB),
             &(&trace, &OracleType::CLOB),
             &(&payload, &OracleType::BLOB),
             &message_id,
+            &delay,
         ];
         c.execute(OUTBOX_INSERT, &params).map_err(db_error)?;
         Ok(())

@@ -385,6 +385,7 @@ mod with_mongodb {
                     trace: "[]",
                     payload: b"x",
                     message_id: id,
+                    delay_secs: 0.0,
                 },
             )
             .await
@@ -423,6 +424,7 @@ mod with_mongodb {
                 trace: "[]",
                 payload: b"x",
                 message_id: &id,
+                delay_secs: 0.0,
             },
         )
         .await
