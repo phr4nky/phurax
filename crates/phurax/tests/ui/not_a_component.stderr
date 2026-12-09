@@ -19,15 +19,20 @@ help: the following other types implement trait `phurax::phurax_core::Component`
 5 | #[service]
   | ^^^^^^^^^^ `Signup`
   |
+ ::: $WORKSPACE/crates/phurax-scheduler/src/lib.rs
+  |
+  | impl Component for Scheduler {
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `Scheduler`
+  |
  ::: $WORKSPACE/crates/phurax-core/src/secrets.rs
   |
   | impl crate::Component for Secrets {
   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `Secrets`
   |
- ::: $WORKSPACE/crates/phurax-scheduler/src/lib.rs
+ ::: src/flags.rs
   |
-  | impl Component for Scheduler {
-  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `Scheduler`
+  | impl Component for Flags {
+  | ^^^^^^^^^^^^^^^^^^^^^^^^ `Flags`
 note: required by a bound in `Container::get`
  --> $WORKSPACE/crates/phurax-core/src/container.rs
   |
