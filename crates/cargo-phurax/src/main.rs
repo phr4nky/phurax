@@ -271,6 +271,12 @@ const EXTENSIONS: &[Extension] = &[
         about: "WebTransport over HTTP/3: streams and datagrams with browsers (WebTransport extractor), access rules and origin checks under [server.http3.webtransport]",
     },
     Extension {
+        name: "tasks",
+        features: &["tasks"],
+        deps: &[],
+        about: "Background tasks: #[tasks]/#[task], Tasks::enqueue in a transaction, run after the commit with retries and delays (needs a database)",
+    },
+    Extension {
         name: "graphql",
         features: &["graphql"],
         deps: &[("schemars", "1")],

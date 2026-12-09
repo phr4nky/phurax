@@ -132,8 +132,9 @@ const OUTBOX_CREATE: &str = "CREATE TABLE IF NOT EXISTS phurax_outbox (
 const OUTBOX_ADD_MESSAGE_ID: &str = "ALTER TABLE phurax_outbox
 ADD COLUMN IF NOT EXISTS message_id TEXT NOT NULL DEFAULT gen_random_uuid()::text";
 
-const OUTBOX_INSERT: &str = "INSERT INTO phurax_outbox (topic, msg_key, trace, payload, message_id)
-VALUES ($1, $2, $3::jsonb, $4, $5)";
+const OUTBOX_INSERT: &str =
+    "INSERT INTO phurax_outbox (topic, msg_key, trace, payload, message_id, next_attempt_at)
+VALUES ($1, $2, $3::jsonb, $4, $5, now() + make_interval(secs => $6))";
 
 const OUTBOX_CLAIM: &str =
     "SELECT id, topic, msg_key, trace::text AS trace, payload, attempts, message_id FROM phurax_outbox
@@ -169,6 +170,7 @@ pub async fn write_outbox(conn: &mut Connection, record: OutboxRecord<'_>) -> Re
         .bind(record.trace)
         .bind(record.payload)
         .bind(record.message_id)
+        .bind(record.delay_secs)
         .execute(conn)
         .await
         .map_err(Error::internal)?;

@@ -554,6 +554,7 @@ impl Mailer {
                 trace: &trace,
                 payload: &payload,
                 message_id: &outbox_id,
+                delay_secs: 0.0,
             },
         )
         .await?;

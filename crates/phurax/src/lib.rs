@@ -149,7 +149,12 @@ pub mod idempotency;
 /// Transactional outbox (a database with transactions and `nats`/`kafka`).
 #[cfg(all(
     phurax_db_tx,
-    any(feature = "messaging", feature = "webhooks", feature = "mailer")
+    any(
+        feature = "messaging",
+        feature = "webhooks",
+        feature = "mailer",
+        feature = "tasks"
+    )
 ))]
 pub mod outbox;
 
@@ -167,6 +172,12 @@ pub mod mail;
 #[cfg(feature = "graphql")]
 pub mod graphql;
 pub use phurax_macros::graphql;
+
+/// Durable background tasks: `#[tasks]`/`#[task]`, recorded in a
+/// transaction and run after the commit (a database with transactions).
+#[cfg(all(feature = "tasks", phurax_db_tx))]
+pub mod tasks;
+pub use phurax_macros::tasks;
 
 #[cfg(feature = "rest-client")]
 pub use phurax_client as rest;
@@ -257,6 +268,9 @@ pub mod prelude {
     pub use crate::rest::{RestClient, RestClients};
     #[cfg(feature = "rest-client")]
     pub use crate::rest_client;
+    pub use crate::tasks;
+    #[cfg(all(feature = "tasks", phurax_db_tx))]
+    pub use crate::tasks::Tasks;
     #[cfg(feature = "uploads")]
     pub use crate::upload::{Saved, Upload, Uploads};
     #[cfg(feature = "webhooks")]
@@ -317,6 +331,25 @@ macro_rules! __ai_required {
 macro_rules! __ai_required {
     () => {
         ::core::compile_error!("#[tools] needs the `ai` feature of phurax (`cargo phurax add ai`)");
+    };
+}
+
+#[cfg(all(feature = "tasks", phurax_db_tx))]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __tasks_required {
+    () => {};
+}
+
+#[cfg(not(all(feature = "tasks", phurax_db_tx)))]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __tasks_required {
+    () => {
+        ::core::compile_error!(
+            "#[tasks] needs the `tasks` feature of phurax and a database with transactions \
+             (`cargo phurax add tasks` and postgres, mysql, sqlite, mssql, oracle or mongodb)"
+        );
     };
 }
 

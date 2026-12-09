@@ -6,6 +6,11 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- Background tasks (feature `tasks`): `#[tasks]` impl blocks with `#[task]` methods;
+  `Tasks::enqueue(&mut tx, &arg)` and `enqueue_in(…, delay)` record a task in the outbox, run
+  after the commit, retried after errors, panics and `[tasks] timeout_secs`, without holding up
+  others. The argument type names the task (checked by the compiler).
+- Outbox rows can be delayed (`OutboxRecord::delay_secs`, every database backend).
 - GraphQL (feature `graphql`): `#[graphql]` impl blocks with `#[query]` and `#[mutation]`
   methods, each with an access rule (checked on every call, `UNAUTHENTICATED`/`FORBIDDEN` error
   codes). The schema follows the Rust types (`JsonSchema`): objects, input objects, enums, `Long`

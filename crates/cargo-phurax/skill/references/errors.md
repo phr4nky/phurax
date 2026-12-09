@@ -46,6 +46,9 @@ one only silences the message.
 | `find clause … is refused` / `order_by … is refused` (500, in the log) | Write a plain condition with placeholders: no `;`, comments, backslashes, unbalanced parentheses or quotes. Put values in `bind`, LIKE patterns too. | Splitting the clause to get past the check. |
 | `` cannot find `Outbox` in `outbox` `` / `phurax::outbox` missing | The outbox needs a database with transactions and a broker; on Cassandra it does not exist. | Publishing directly after the write (the message is lost or sent for data that was rolled back). |
 | `no function or associated item named find` with a `&str` on MongoDB / mismatched types in `find` | MongoDB filters are BSON documents: `find(doc! { "email": email })`; SQL databases take a literal clause with placeholders (`$1`, `?`, `@P1`, `:1`). | Building the clause with `format!`. |
+| `#[tasks] needs the \`tasks\` feature of phurax and a database with transactions` | `cargo phurax add tasks` and a database feature other than `cassandra`. | `tokio::spawn` after the commit (lost on a restart, never retried). |
+| `a #[task] takes one argument` / `only traits defined in the current crate can be implemented` for a `#[task]` | Wrap the data in a struct of your crate with `#[derive(Serialize, Deserialize)]`; it names the task. | — |
+| `the trait bound \`X: Task\` is not satisfied` on `enqueue` | `X` has no `#[task]` method: add one in a `#[tasks]` block, or enqueue the right type. | — |
 | `#[graphql] needs the \`graphql\` feature` | `cargo phurax add graphql`. | Removing `#[graphql]` and writing a hand-made `/graphql` endpoint. |
 
 ## Start errors
@@ -78,6 +81,7 @@ A start error is a `configuration error:` line that names the key or environment
 | `knowledge.index = "hnsw" needs pgvector 0.8 or later` | `ALTER EXTENSION vector UPDATE` on a server with pgvector 0.8+ (dev: `pgvector/pgvector:pg17`). | `index = "exact"` on a large corpus: every search compares every candidate. |
 | `knowledge.index = "hnsw" indexes vectors of up to 2000 dimensions` | `[llm.models.<name>] dimensions = 1024` (or another size the model offers). | `index = "exact"` only because of this, on a large corpus. |
 | `knowledge.store = "postgres" needs the pgvector extension` | Use a PostgreSQL with pgvector; in dev `devservices.postgres.image = "pgvector/pgvector:pg17"`. | `store = "memory"` in production: it is lost on restart. |
+| `tasks: … are both named \`x\`` | Two `#[task]` methods share a name: `#[task(name = "…")]` on one. Renaming a task strands its pending rows: keep the old name with `name = "…"`. | — |
 | `graphql: two different types are named \`X\`` | Two Rust types share a name across modules: `#[schemars(rename = "OrderLine")]` on one. | Merging the two types into one. |
 | `graphql: field \`a-b\` of \`X\` is not a GraphQL name` / `the type name … is not allowed` | `#[serde(rename = "aB")]` on the field (letters, digits, `_`); rename types called `Query`, `Mutation`, `String`, `Int`, `Long`, `JSON`. | — |
 | `graphql: a schema needs at least one #[query]` | Add a `#[query]` (GraphQL has no schema with mutations only). | A dummy query that returns internal data. |

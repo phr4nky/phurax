@@ -1837,6 +1837,7 @@ Enable with `cargo phurax add <name>` (or Cargo features of `phurax`):
 | `devservices`   | Docker containers for the database, Redis, Keycloak, NATS, Kafka in dev and test |
 | `grpc`          | gRPC services, unary and streaming: `#[grpc("package.Service")]`, `#[rpc]`, `#[grpc_message]`, `#[grpc_enum]` |
 | `websockets`    | `WsUpgrade` endpoints with origin check, limits and browser tickets       |
+| `tasks`         | `#[tasks]`/`#[task]`, `Tasks::enqueue`: durable background tasks run after the commit, retried, delayed |
 | `graphql`       | `#[graphql]` with `#[query]`/`#[mutation]`: a schema from the Rust types, access rules per field, depth and complexity limits |
 | `mailer`        | `Mailer`: SMTP with TLS, mails sent after the commit, kept in memory in dev and test |
 | `testing`       | `TestApp`, `TestIdentity`                                                 |
@@ -2065,6 +2066,48 @@ tx.commit().await?; // the order and its message, or neither
   goes DOWN while the backlog is over the limit.
   - All instances share one outbox, so all of them become unready together.
   - Set the limits well above normal peaks, and alert on the gauges first.
+
+### Background tasks
+
+`cargo phurax add tasks` runs work after the request, durably: a task is recorded in the same
+transaction as the data and runs after the commit, retried until it succeeds. It needs a database
+with transactions, no broker.
+
+```rust
+#[derive(Serialize, Deserialize)]
+struct SendInvoice { invoice_id: i64 }
+
+#[tasks]
+impl Billing {
+    #[task]
+    async fn send_invoice(&self, task: SendInvoice) -> Result<()> {
+        /* render the PDF, mail it … */
+        Ok(())
+    }
+}
+
+// In a service with #[inject] tasks: Tasks
+let mut tx = self.db.pool().begin().await.map_err(Error::internal)?;
+/* … insert the invoice … */
+self.tasks.enqueue(&mut tx, &SendInvoice { invoice_id }).await?;
+self.tasks.enqueue_in(&mut tx, &Remind { invoice_id }, Duration::from_secs(7 * 86_400)).await?;
+tx.commit().await.map_err(Error::internal)?;
+```
+
+- The argument type names the task: `enqueue` accepts only types that a `#[task]` takes, so a
+  typo does not compile. The argument is stored until the task runs: keep it small (ids, not
+  documents; `[tasks] max_payload_bytes`, 256 KiB) and put no secrets or tokens in it.
+- Tasks are rows in the transactional outbox: none for rolled-back data, none lost on a restart,
+  shared by all instances. A task that returns an error, panics or runs longer than
+  `[tasks] timeout_secs` (60) runs again with the outbox backoff (`[outbox] max_backoff_secs`,
+  `max_attempts`); other tasks do not wait for it. The outbox row records only which task failed;
+  the cause is in the log.
+- At least once: after a crash a task can run again. Make it idempotent; the id `enqueue` returns
+  stays the same across attempts.
+- `enqueue_in` delays a task by up to a year, by the database clock. For recurring work use
+  [scheduled jobs](#scheduled-jobs).
+- Pending and given-up tasks show in `/q/dev/outbox`; metrics `tasks_runs_total{task,result}` and
+  `tasks_run_seconds{task}`.
 
 ### Webhooks
 

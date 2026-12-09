@@ -16,6 +16,7 @@ mod graphql;
 mod middleware;
 mod scheduled;
 mod service;
+mod tasks;
 mod tools;
 mod util;
 mod validate;
@@ -185,6 +186,17 @@ pub fn derive_entity(item: TokenStream) -> TokenStream {
 #[proc_macro_attribute]
 pub fn tools(attr: TokenStream, item: TokenStream) -> TokenStream {
     tools::expand(attr.into(), item.into())
+        .unwrap_or_else(|e| e.to_compile_error())
+        .into()
+}
+
+/// Marks an impl block whose `#[task]` methods are durable background tasks
+/// (feature `tasks`): `Tasks::enqueue(&mut tx, &arg)` records one in a
+/// transaction, run after the commit and retried until it succeeds. Each
+/// `#[task]` takes one argument, a struct of this crate, which names it.
+#[proc_macro_attribute]
+pub fn tasks(attr: TokenStream, item: TokenStream) -> TokenStream {
+    tasks::expand(attr.into(), item.into())
         .unwrap_or_else(|e| e.to_compile_error())
         .into()
 }

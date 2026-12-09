@@ -111,7 +111,12 @@ impl PhuraxBuilder {
         extensions.push(Box::new(crate::graphql::GraphqlExtension::default()));
         #[cfg(all(
             phurax_db_tx,
-            any(feature = "messaging", feature = "webhooks", feature = "mailer")
+            any(
+                feature = "messaging",
+                feature = "webhooks",
+                feature = "mailer",
+                feature = "tasks"
+            )
         ))]
         extensions.push(Box::new(crate::outbox::OutboxExtension::default()));
         #[cfg(all(phurax_db_tx, feature = "messaging"))]
