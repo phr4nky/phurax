@@ -316,3 +316,259 @@ async fn declared_uses_apply_to_searches() {
             .is_ok()
     );
 }
+
+// ---- Hybrid search and reranking ----------------------------------------
+
+/// A gateway whose `[llm]` table also has `top` (e.g. `rerank = "words"`).
+fn llm_with(top: &str) -> Llm {
+    let text = format!(
+        r#"
+[llm]
+default = "echo"
+embedding = "vectors"
+{top}
+
+[llm.models.echo]
+provider = "mock"
+model = "echo"
+
+[llm.models.vectors]
+provider = "mock"
+model = "bow"
+
+[llm.models.words]
+provider = "mock"
+model = "overlap"
+"#
+    );
+    Llm::from_config(&Config::from_toml_str(&text, Profile::Test).unwrap()).unwrap()
+}
+
+#[test]
+fn question_words_are_safe_for_every_query_syntax() {
+    assert_eq!(
+        words("Why does ERR-4711 fail? why! a & b | !c's"),
+        ["why", "does", "err", "4711", "fail"]
+    );
+    // Letters of any script; never operators, quotes or spaces.
+    assert_eq!(
+        words("Rückerstattung: wie lange?"),
+        ["rückerstattung", "wie", "lange"]
+    );
+    for w in words("x' OR 1=1 --; <-> :* (a & !b)") {
+        assert!(w.chars().all(char::is_alphanumeric), "{w}");
+    }
+    let many: String = (0..100).map(|i| format!("w{i} ")).collect();
+    assert_eq!(words(&many).len(), 32);
+}
+
+fn hit(doc: &str, text: &str, score: f32) -> Hit {
+    Hit {
+        doc_id: doc.into(),
+        title: doc.into(),
+        source: None,
+        text: text.into(),
+        score,
+    }
+}
+
+#[test]
+fn fusion_prefers_passages_both_methods_find() {
+    let fused = fuse(
+        vec![hit("a", "a", 0.9), hit("b", "b", 0.8), hit("c", "c", 0.7)],
+        vec![hit("c", "c", 0.7), hit("d", "d", 0.1)],
+    );
+    let order: Vec<&str> = fused.iter().map(|h| h.doc_id.as_str()).collect();
+    assert_eq!(order, ["c", "a", "b", "d"]);
+    // The cosine similarity stays the score.
+    assert_eq!(fused[0].score, 0.7);
+}
+
+const CODES: &str = "Error ERR4711 means the payment provider declined the card; retry later.";
+
+async fn codes(config: KnowledgeConfig) -> Knowledge {
+    let k = Knowledge::new(llm_with(""), Arc::new(MemoryStore::default()), config).unwrap();
+    let acme = Tenant::new_unchecked("acme");
+    k.add(
+        Document::new("errors", "Error codes", CODES)
+            .tenant(&acme)
+            .roles(["support"]),
+    )
+    .await
+    .unwrap();
+    k.add(
+        Document::new(
+            "secret",
+            "Globex error codes",
+            "ERR4711 at Globex: margin 40 percent.",
+        )
+        .tenant(&Tenant::new_unchecked("globex"))
+        .roles(["support"]),
+    )
+    .await
+    .unwrap();
+    k
+}
+
+#[tokio::test]
+async fn hybrid_search_finds_rare_words_that_vectors_miss() {
+    // So strict that the question's vector finds nothing.
+    let strict = KnowledgeConfig {
+        min_score: 0.99,
+        ..Default::default()
+    };
+    let support = caller(Some("acme"), &["support"]);
+    let k = codes(strict.clone()).await;
+    let hits = k
+        .search(Some(&support), "what is ERR4711?", 5)
+        .await
+        .unwrap();
+    assert_eq!(hits.len(), 1, "{hits:?}");
+    assert_eq!(hits[0].doc_id, "errors");
+    // Full text obeys the same rules: never another tenant's passage.
+    assert!(!hits.iter().any(|h| h.text.contains("Globex")));
+    let other = caller(Some("acme"), &["user"]);
+    assert!(
+        k.search(Some(&other), "ERR4711", 5)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(k.search(None, "ERR4711", 5).await.unwrap().is_empty());
+
+    let vector = codes(KnowledgeConfig {
+        search: "vector".into(),
+        ..strict
+    })
+    .await;
+    assert!(
+        vector
+            .search(Some(&support), "what is ERR4711?", 5)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+/// A store without full-text search: hybrid searches use vectors only.
+struct VectorsOnly(MemoryStore);
+
+#[async_trait]
+impl KnowledgeStore for VectorsOnly {
+    async fn put(&self, tenant: Option<&str>, doc_id: &str, passages: Vec<Passage>) -> Result<()> {
+        self.0.put(tenant, doc_id, passages).await
+    }
+    async fn remove(&self, tenant: Option<&str>, doc_id: &str) -> Result<bool> {
+        self.0.remove(tenant, doc_id).await
+    }
+    async fn search(&self, query: Query<'_>) -> Result<Vec<(Hit, Readers)>> {
+        self.0.search(query).await
+    }
+    async fn len(&self) -> Result<usize> {
+        self.0.len().await
+    }
+}
+
+#[tokio::test]
+async fn stores_without_full_text_search_still_work() {
+    let k = Knowledge::new(
+        llm_with(""),
+        Arc::new(VectorsOnly(MemoryStore::default())),
+        KnowledgeConfig {
+            min_score: 0.0,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    k.add(Document::new("errors", "Error codes", CODES).public())
+        .await
+        .unwrap();
+    assert_eq!(k.search(None, "ERR4711", 5).await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn the_rerank_model_orders_the_candidates() {
+    let k = Knowledge::new(
+        llm_with("rerank = \"words\""),
+        Arc::new(MemoryStore::default()),
+        KnowledgeConfig {
+            min_score: 0.0,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    for (id, text) in [
+        ("a", "Shipping is free for orders above fifty euros."),
+        (
+            "b",
+            "Refunds take five days; refunds of gift cards are not possible.",
+        ),
+        ("c", "Refunds of gift cards take five days after approval."),
+    ] {
+        k.add(Document::new(id, id, text).public()).await.unwrap();
+    }
+    let hits = k
+        .search(None, "refunds of gift cards after approval", 3)
+        .await
+        .unwrap();
+    let order: Vec<&str> = hits.iter().map(|h| h.doc_id.as_str()).collect();
+    // The mock reranker: the share of the question's words in the passage.
+    assert_eq!(order[0], "c");
+    assert_eq!(hits[0].score, 1.0);
+    assert!(hits.windows(2).all(|w| w[0].score >= w[1].score));
+
+    // Off on request.
+    let off = Knowledge::new(
+        llm_with("rerank = \"words\""),
+        Arc::new(MemoryStore::default()),
+        KnowledgeConfig {
+            rerank: Some(false),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(!off.reranks());
+    // On without a model: an error that says what to set.
+    let err = Knowledge::new(
+        llm_with(""),
+        Arc::new(MemoryStore::default()),
+        KnowledgeConfig {
+            rerank: Some(true),
+            ..Default::default()
+        },
+    )
+    .err()
+    .unwrap()
+    .to_string();
+    assert!(err.contains("[llm] rerank"), "{err}");
+}
+
+#[test]
+fn search_settings_are_checked() {
+    for (config, says) in [
+        (
+            KnowledgeConfig {
+                search: "fuzzy".into(),
+                ..Default::default()
+            },
+            "knowledge.search",
+        ),
+        (
+            KnowledgeConfig {
+                candidates: 0,
+                ..Default::default()
+            },
+            "knowledge.candidates",
+        ),
+        (
+            KnowledgeConfig {
+                text_search: "english'; DROP TABLE x; --".into(),
+                ..Default::default()
+            },
+            "knowledge.text_search",
+        ),
+    ] {
+        let err = check(&config).unwrap_err().to_string();
+        assert!(err.contains(says), "{err}");
+    }
+}

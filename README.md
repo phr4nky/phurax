@@ -676,6 +676,16 @@ rules (declared use, callers, budgets, personal data replaced, kill switches, au
 `llm.embed`) and never fall back: vectors of different models cannot be compared.
 `[llm.models.<name>] dimensions` asks for a vector size where the model offers a choice.
 
+#### Reranking
+
+`self.llm.rerank(Rerank::new(question, passages).top_k(5))` orders texts by how well they answer
+the question, with a model that reads both together (more precise than comparing vectors):
+`ranking.ranked` lists `index` and `score`, best first. The model is `[llm] rerank`:
+`provider = "voyage"` (e.g. `model = "rerank-2.5"`), `"openai"` for a self-hosted `POST /rerank`
+server (vLLM, Text Embeddings Inference, Jina, Cohere-compatible) or `"mock"`. Same rules as
+embeddings: declared use, callers, budgets, personal data replaced in the question and the texts
+alike (so they still match), kill switches, audit `llm.rerank`, spans `rerank <model>`, no fallback.
+
 ### Knowledge: answers from your documents
 
 `cargo phurax add knowledge`. Documents are split into passages, embedded and stored; questions
@@ -698,6 +708,10 @@ top_k = 5                          # passages per answer
 min_score = 0.2                    # less similar passages are left out
 index = "hnsw"                     # postgres: approximate index (default) or "exact"
 ef_search = 100                    # hnsw: candidates per search (1 to 1000)
+search = "hybrid"                  # meaning and words (default), or "vector"
+text_search = "english"            # postgres: how words are split and stemmed (default "simple")
+candidates = 30                    # passages each method finds before fusion and reranking
+# rerank = false                   # default: rerank when [llm] rerank names a model
 ```
 
 ```rust
@@ -727,6 +741,17 @@ let hits = self.knowledge.search(Some(&principal), "refunds", 10).await?;   // p
 - **Every gateway rule**: embeddings and answers are gateway calls under the declared uses, so
   `roles` of `purpose` decide who may ask at all; budgets, personal data, kill switches, audit
   (`knowledge.add`, `knowledge.remove`).
+- **Hybrid search.** Passages are found by meaning (vectors) and by their words (full text), and
+  the two lists are merged by reciprocal rank fusion: a passage both find comes first, and a
+  name, product code or error number the vectors miss is still found. `min_score` applies to the
+  vector side; a passage with the question's words counts regardless. The full text obeys the
+  same tenant and reader filters, in the store's query. `postgres` keeps a `tsvector` per passage
+  with a GIN index, split by `text_search` (any PostgreSQL text search configuration; changing it
+  splits the stored passages again at the next start, so give all instances the same value);
+  `memory` ranks with BM25. Stores that implement only vector search still work (vectors only).
+- **Reranking.** With `[llm] rerank` set, the fused candidates are ordered by the rerank model
+  before the best `top_k` are taken, and `hit.score` is its score. Reranking is a gateway call
+  under the knowledge `purpose`, billed to the caller's tenant.
 - **Stores.** `postgres` keeps passages in the table `phurax_knowledge` (created at startup with
   the `vector` extension: use a PostgreSQL with pgvector 0.8 or later, in dev
   `devservices.postgres.image = "pgvector/pgvector:pg17"`). `memory` compares every passage and
@@ -2139,7 +2164,7 @@ cargo phurax kube --image ghcr.io/acme/orders:1.4.0 --namespace shop \
 | `phurax-client`       | outgoing HTTP (REST client) with SSRF protection         |
 | `phurax-openapi`      | OpenAPI and Swagger UI                                   |
 | `phurax-ai`           | MCP server, tool-call authorization, prompt-injection guards |
-| `phurax-llm`          | LLM gateway: providers, PII redaction, tenant budgets, fallback |
+| `phurax-llm`          | LLM gateway: providers, fallback, PII redaction, answer guards, tenant budgets, prompt caching, batches, agents, OpenTelemetry GenAI spans |
 | `phurax-knowledge`    | Knowledge: chunking, vector stores (memory, pgvector), answers with sources |
 | `phurax-observability`| logging, health, metrics                                 |
 | `phurax-devservices`  | Docker-based Dev Services                                |
@@ -2153,8 +2178,7 @@ cargo phurax kube --image ghcr.io/acme/orders:1.4.0 --namespace shop \
 Next:
 
 - **AI**
-  - Hybrid search for knowledge (full text and vectors) with reranking, and multimodal documents
-    (images, PDFs)
+  - Multimodal documents for knowledge (images, PDFs)
 - **Protocols**
   - HTTP/3 (QUIC) next to HTTP/2, and WebTransport for low-latency streams
   - gRPC: `oneof` in messages, gzip compression, and gRPC-Web for browsers

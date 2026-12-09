@@ -80,6 +80,7 @@ pub mod leak;
 pub mod mcp_client;
 pub mod pii;
 mod provider;
+mod rerank;
 pub mod stream;
 mod telemetry;
 
@@ -106,6 +107,7 @@ pub use governance::{PersonalData, Purpose, PurposeConfig, Register};
 pub use leak::AnswerGuard;
 pub use mcp_client::{McpClient, McpClientConfig, McpClients};
 use provider::{Key, Provider, ProviderRequest};
+pub use rerank::{Ranked, Ranking, Rerank};
 pub use stream::ChatStream;
 
 /// Who wrote a message.
@@ -484,6 +486,10 @@ pub struct LlmConfig {
     pub default: Option<String>,
     /// The embedding model (`provider = "voyage"`, `"openai"` or `"mock"`).
     pub embedding: Option<String>,
+    /// The rerank model for [`Llm::rerank`] (`provider = "voyage"`,
+    /// `"openai"` for vLLM, Text Embeddings Inference and other
+    /// `POST /rerank` servers, or `"mock"`).
+    pub rerank: Option<String>,
     /// Output tokens per request unless it sets its own (default 4096).
     pub max_tokens: Option<u32>,
     /// Remove invisible and bidirectional control characters (default true).
@@ -619,6 +625,7 @@ struct Inner {
     store_kind: String,
     default: Option<String>,
     embedding: Option<String>,
+    rerank: Option<String>,
     routes: BTreeMap<String, Route>,
     max_tokens: u32,
     batch_poll: std::time::Duration,
@@ -680,16 +687,20 @@ impl Llm {
                 ));
             }
         };
-        if let Some(e) = &cfg.embedding {
+        for (key, name, what) in [
+            ("embedding", &cfg.embedding, "embeddings"),
+            ("rerank", &cfg.rerank, "rerank API"),
+        ] {
+            let Some(e) = name else { continue };
             match cfg.models.get(e) {
                 None => {
                     return Err(Error::config(format!(
-                        "llm.embedding: `{e}` is not in [llm.models] (add [llm.models.{e}])"
+                        "llm.{key}: `{e}` is not in [llm.models] (add [llm.models.{e}])"
                     )));
                 }
                 Some(m) if m.provider == "anthropic" => {
                     return Err(Error::config(format!(
-                        "llm.embedding: `{e}` is an Anthropic model, which has no embeddings; use \
+                        "llm.{key}: `{e}` is an Anthropic model, which has no {what}; use \
                          provider = \"voyage\" (or \"openai\")"
                     )));
                 }
@@ -733,6 +744,7 @@ impl Llm {
                 store_kind,
                 default,
                 embedding: cfg.embedding.clone(),
+                rerank: cfg.rerank.clone(),
                 routes,
                 max_tokens: cfg.max_tokens.unwrap_or(4096),
                 batch_poll: std::time::Duration::from_secs(cfg.batch_poll_secs.unwrap_or(30)),
@@ -957,56 +969,8 @@ impl Llm {
             .ok_or_else(|| {
                 Error::config("no embedding model is configured: set [llm] embedding = \"<model>\"")
             })?;
-        let route = inner.routes.get(&name).ok_or_else(|| {
-            Error::internal(anyhow::anyhow!(
-                "LLM model `{name}` is not configured: add [llm.models.{name}]"
-            ))
-        })?;
-        if let Some(p) = admitted.purpose
-            && !p.allows(&name)
-        {
-            return Err(Error::internal(anyhow::anyhow!(
-                "the AI use `{}` may not use the model `{name}` (llm.purposes.{}.models)",
-                p.name,
-                p.name
-            )));
-        }
-        let off = inner
-            .disabled_models
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains(&name);
-        if off {
-            return Err(admitted.refusal.refuse(
-                Error::unavailable(format!("the LLM model `{name}` is out of service")),
-                "model_off",
-            ));
-        }
-        let (personal_data, redactor) = self.redactor_for(admitted.purpose);
-        let mut redaction = pii::Redaction::default();
-        let texts: Vec<String> = req
-            .texts
-            .iter()
-            .map(|t| {
-                let t = if inner.sanitize {
-                    phurax_ai::guard::sanitize(t)
-                } else {
-                    t.clone()
-                };
-                match &redactor {
-                    Some(r) => r.redact(&t, &mut redaction),
-                    None => t,
-                }
-            })
-            .collect();
-        if personal_data == PersonalData::Block && !redaction.is_empty() {
-            return Err(admitted.refusal.refuse(
-                Error::bad_request(
-                    "the text contains personal data, which this use may not send to a language model",
-                ),
-                "personal_data",
-            ));
-        }
+        let route = self.direct_route(&admitted, &name)?;
+        let (texts, redaction) = self.redact_all(&admitted, &req.texts)?;
         let started = Instant::now();
         let span = telemetry::inference("embeddings", route, None);
         let result = tracing::Instrument::instrument(
@@ -1021,6 +985,7 @@ impl Llm {
         .await;
         telemetry::embed_done(
             &span,
+            "embeddings",
             route,
             result
                 .as_ref()
@@ -1028,23 +993,8 @@ impl Llm {
                 .map_err(telemetry::error_type),
             started,
         );
-        let kind = route.provider.kind();
-        let label = match &result {
-            Ok(_) => "success",
-            Err(Error::Unavailable(_)) => "unavailable",
-            Err(_) => "error",
-        };
-        let labels = [
-            ("model", route.name.clone()),
-            ("provider", kind.to_string()),
-            ("outcome", label.to_string()),
-        ];
-        metrics::counter!("llm_requests_total", &labels).increment(1);
-        metrics::histogram!("llm_request_duration_seconds", &labels)
-            .record(started.elapsed().as_secs_f64());
         let tokens = result.as_ref().map(|r| r.tokens).unwrap_or(0);
-        metrics::counter!("llm_tokens_total", "model" => route.name.clone(), "provider" => kind, "kind" => "input")
-            .increment(tokens);
+        record_direct(route, result.as_ref().err(), tokens, started);
         self.spend(&admitted, tokens).await;
         tracing::info!(
             target: "phurax::audit",
@@ -1071,6 +1021,73 @@ impl Llm {
             },
             usage: Usage::new(tokens, 0),
         })
+    }
+
+    /// The model of a call without fallback (embeddings, reranking):
+    /// configured, allowed by the declared use and in service.
+    fn direct_route(&self, admitted: &Admitted<'_>, name: &str) -> Result<&Route> {
+        let route = self.inner.routes.get(name).ok_or_else(|| {
+            Error::internal(anyhow::anyhow!(
+                "LLM model `{name}` is not configured: add [llm.models.{name}]"
+            ))
+        })?;
+        if let Some(p) = admitted.purpose
+            && !p.allows(name)
+        {
+            return Err(Error::internal(anyhow::anyhow!(
+                "the AI use `{}` may not use the model `{name}` (llm.purposes.{}.models)",
+                p.name,
+                p.name
+            )));
+        }
+        let off = self
+            .inner
+            .disabled_models
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(name);
+        if off {
+            return Err(admitted.refusal.refuse(
+                Error::unavailable(format!("the LLM model `{name}` is out of service")),
+                "model_off",
+            ));
+        }
+        Ok(route)
+    }
+
+    /// Texts without invisible characters and with personal data replaced
+    /// by placeholders (one redaction for all, so the same value gets the
+    /// same placeholder); refused if the use blocks personal data.
+    fn redact_all(
+        &self,
+        admitted: &Admitted<'_>,
+        texts: &[String],
+    ) -> Result<(Vec<String>, pii::Redaction)> {
+        let (personal_data, redactor) = self.redactor_for(admitted.purpose);
+        let mut redaction = pii::Redaction::default();
+        let texts: Vec<String> = texts
+            .iter()
+            .map(|t| {
+                let t = if self.inner.sanitize {
+                    phurax_ai::guard::sanitize(t)
+                } else {
+                    t.clone()
+                };
+                match &redactor {
+                    Some(r) => r.redact(&t, &mut redaction),
+                    None => t,
+                }
+            })
+            .collect();
+        if personal_data == PersonalData::Block && !redaction.is_empty() {
+            return Err(admitted.refusal.refuse(
+                Error::bad_request(
+                    "the text contains personal data, which this use may not send to a language model",
+                ),
+                "personal_data",
+            ));
+        }
+        Ok((texts, redaction))
     }
 
     /// The embedding model's name (`[llm] embedding`), if one is configured.
@@ -1413,6 +1430,26 @@ impl Llm {
 
 /// Metrics of one attempt; sets the tokens it counts against the budgets
 /// (half for a batch). Returns the outcome label.
+/// Metrics of a call without fallback (embeddings, reranking).
+fn record_direct(route: &Route, error: Option<&Error>, tokens: u64, started: Instant) {
+    let kind = route.provider.kind();
+    let label = match error {
+        None => "success",
+        Some(Error::Unavailable(_)) => "unavailable",
+        Some(_) => "error",
+    };
+    let labels = [
+        ("model", route.name.clone()),
+        ("provider", kind.to_string()),
+        ("outcome", label.to_string()),
+    ];
+    metrics::counter!("llm_requests_total", &labels).increment(1);
+    metrics::histogram!("llm_request_duration_seconds", &labels)
+        .record(started.elapsed().as_secs_f64());
+    metrics::counter!("llm_tokens_total", "model" => route.name.clone(), "provider" => kind, "kind" => "input")
+        .increment(tokens);
+}
+
 fn record(
     route: &Route,
     result: &mut Result<provider::ProviderReply>,

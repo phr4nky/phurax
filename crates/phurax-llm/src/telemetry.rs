@@ -80,9 +80,10 @@ pub(crate) fn chat_done(
     done(span, route, operation, error, started);
 }
 
-/// Records the answer of an embeddings call.
+/// Records the answer of a call that returns no text (embeddings, rerank).
 pub(crate) fn embed_done(
     span: &Span,
+    operation: &'static str,
     route: &Route,
     result: Result<u64, &'static str>,
     started: Instant,
@@ -90,12 +91,12 @@ pub(crate) fn embed_done(
     let error = match result {
         Ok(input) => {
             span.record("gen_ai.usage.input_tokens", input);
-            tokens(route, "embeddings", "input", input);
+            tokens(route, operation, "input", input);
             None
         }
         Err(e) => Some(e),
     };
-    done(span, route, "embeddings", error, started);
+    done(span, route, operation, error, started);
 }
 
 fn done(

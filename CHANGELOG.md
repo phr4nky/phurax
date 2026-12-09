@@ -6,6 +6,15 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- Hybrid search for knowledge (`[knowledge] search = "hybrid"`, the default): passages are found
+  by meaning and by their words (PostgreSQL full text with a GIN index, `text_search` for
+  stemming; BM25 in the memory store), merged by reciprocal rank fusion, under the same tenant
+  and reader filters. `search = "vector"` keeps vectors only; `candidates` sets how many each
+  method finds. `KnowledgeStore::search_words` (optional for other stores).
+- Reranking: `Llm::rerank(Rerank::new(query, texts))` orders texts with a rerank model (`[llm]
+  rerank`: Voyage, a self-hosted `POST /rerank` server through `provider = "openai"`, or the mock)
+  under every gateway rule; knowledge reranks its candidates when one is configured
+  (`[knowledge] rerank`).
 - Guards on LLM answers (`[llm] answer_guard = "redact" | "block" | "off"`, default `redact`):
   secrets (private keys, tokens of well-known services, JSON web tokens, connection strings with a
   password, the configured model keys) and personal data the model wrote itself are withheld
@@ -163,6 +172,9 @@ All notable changes to this project are documented here. The format follows
     / `PHURAX_REGISTRY`) take Phurax from an internal mirror or Cargo registry.
 
 ### Changed
+- Knowledge searches are hybrid by default (meaning and words); set `[knowledge] search =
+  "vector"` for the earlier behaviour. `knowledge::Query` has a new field `words`. With a rerank
+  model, `Hit::score` is the rerank score instead of the cosine similarity.
 - `phurax::llm::Usage` is `#[non_exhaustive]`: build one with `Usage::new(input, output)`.
   Tenant budgets now count `counted_tokens` (weighted by price) instead of input plus output.
 - `phurax-sqlx` is generic over the SQL dialect: `phurax::db` is `phurax_sqlx::postgres` (or
