@@ -541,6 +541,9 @@ pub struct LlmConfig {
     /// wrote: `redact` (default: `[WITHHELD_<KIND>]`), `block` (an error)
     /// or `off` (see [`leak`]).
     pub answer_guard: Option<AnswerGuard>,
+    /// Regulations whose specific references the AI-BOM findings add, opt-in:
+    /// `["eu-ai-act"]`. Without it the findings name practices only.
+    pub regulations: Vec<String>,
     /// `[llm.approvals]`: who decides on calls of `#[agent(approve = …)]`
     /// tools (see [`approval`]).
     pub approvals: ApprovalsConfig,
@@ -671,6 +674,7 @@ struct Inner {
     enabled: AtomicBool,
     disabled_models: RwLock<BTreeSet<String>>,
     require_purpose: bool,
+    regulations: Vec<String>,
     purposes: BTreeMap<String, Purpose>,
     pii_kinds: Vec<String>,
     store_kind: String,
@@ -733,6 +737,15 @@ impl Llm {
             config.get_or("llm.approvals.policies", BTreeMap::new())?;
         let store_kind: String = config.get_or("llm.budget.store", "memory".to_string())?;
         let cfg: LlmConfig = config.get_section("llm")?;
+        for r in &cfg.regulations {
+            if !aibom::REGULATIONS.contains(&r.as_str()) {
+                return Err(Error::config(format!(
+                    "llm.regulations: `{r}` is unknown (known: {:?}); leave it out unless you \
+                     want its references in `cargo phurax aibom`",
+                    aibom::REGULATIONS
+                )));
+            }
+        }
         let network = phurax_core::NetworkConfig::load(config)?;
         let profile = config.profile();
         let mut routes = BTreeMap::new();
@@ -823,6 +836,7 @@ impl Llm {
                 enabled: AtomicBool::new(cfg.enabled.unwrap_or(true)),
                 disabled_models: RwLock::new(disabled_models),
                 require_purpose: cfg.require_purpose.unwrap_or(!purposes.is_empty()),
+                regulations: cfg.regulations.clone(),
                 purposes,
                 pii_kinds,
                 store_kind,
@@ -892,6 +906,7 @@ impl Llm {
         Register {
             enabled: self.is_enabled(),
             require_purpose: inner.require_purpose,
+            regulations: inner.regulations.clone(),
             default_model: inner.default.clone(),
             models: inner
                 .routes

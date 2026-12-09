@@ -181,7 +181,7 @@ enum Cmd {
     },
     /// Write the AI bill of materials (CycloneDX 1.6 ML-BOM): models,
     /// declared uses with risk class and owner, agents with their tools, and
-    /// what an EU AI Act review asks about first.
+    /// what an AI governance review asks about first.
     Aibom {
         /// Output file.
         #[arg(short, long, default_value = "aibom.cdx.json")]
@@ -2097,7 +2097,7 @@ mod tests {
             "dependencies": [{ "ref": "purpose:credit", "dependsOn": ["model:claude"] }],
             "findings": [
                 { "level": "error", "subject": "purpose:credit", "message": "needs audit-trail" },
-                { "level": "note", "subject": "purpose:chat", "message": "Art. 50" }
+                { "level": "note", "subject": "purpose:chat", "message": "tell people they deal with an AI" }
             ]
         });
         let (bom, text, errors) = aibom_text("shop", "1.0.0", &ai).unwrap();

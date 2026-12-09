@@ -185,6 +185,8 @@ pub struct Register {
     pub enabled: bool,
     /// Whether every call must name a declared purpose.
     pub require_purpose: bool,
+    /// Regulations whose references the findings add (`[llm] regulations`).
+    pub regulations: Vec<String>,
     /// The default model.
     pub default_model: Option<String>,
     /// The models.
