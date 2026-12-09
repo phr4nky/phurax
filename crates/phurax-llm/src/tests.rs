@@ -433,6 +433,7 @@ async fn a_rotated_secret_wins_over_the_configured_key() {
         &config(&base, ""),
         Some(secrets),
         Arc::new(MemoryBudgetStore::default()),
+        Arc::new(crate::MemoryApprovalStore::default()),
     )
     .unwrap();
     fake.queue(200, anthropic_text("a", 1, 1));
@@ -1201,6 +1202,8 @@ mod agents {
         mcp: &[],
         agents: &[],
         max_steps: 4,
+        approve: &[],
+        approvers: &[],
     };
 
     pub(super) async fn container(config: Config) -> Arc<Container> {
@@ -1457,6 +1460,8 @@ mod agents {
         assert!(
             e(AgentSpec {
                 max_steps: 0,
+                approve: &[],
+                approvers: &[],
                 ..ORDERS
             })
             .await
@@ -1502,6 +1507,204 @@ mod agents {
             .await
             .is_ok()
         );
+    }
+
+    static CANCELS: AtomicUsize = AtomicUsize::new(0);
+
+    fn cancel(_: &Arc<Container>) -> BoxFuture<'_, Result<ToolFn>> {
+        Box::pin(async {
+            Ok(ToolFn::new(
+                |p: Option<Principal>, _, args: Value| async move {
+                    CANCELS.fetch_add(1, Ordering::SeqCst);
+                    Ok(json!({"cancelled": args["order"], "for": p.map(|p| p.subject)}))
+                },
+            ))
+        })
+    }
+    tool!("t_cancel", Access::Roles(&["support"]), cancel);
+
+    const APPROVING: AgentSpec = AgentSpec {
+        name: "ApprovingAgent",
+        instructions: "You help with orders.",
+        purpose: None,
+        model: None,
+        tools: &["t_find_order", "t_cancel"],
+        mcp: &[],
+        agents: &[],
+        max_steps: 4,
+        approve: &["t_cancel"],
+        approvers: &["support-lead"],
+    };
+
+    fn lead(tenant: &str) -> Principal {
+        let mut p = Principal::new("lee", ["support-lead"]);
+        p.tenant = Some(tenant.into());
+        p
+    }
+
+    async fn paused(fake: &Fake, agent: &Agent) -> AgentReply {
+        fake.queue(
+            200,
+            tool_use(json!([
+                {"type": "text", "text": "I will cancel it."},
+                {"type": "tool_use", "id": "tu_1", "name": "t_find_order", "input": {"email": "ada@example.com"}},
+                {"type": "tool_use", "id": "tu_2", "name": "t_cancel", "input": {"order": 42}},
+            ])),
+        );
+        agent
+            .run(&support("acme"), "Cancel order 42")
+            .await
+            .unwrap()
+    }
+
+    /// Human oversight: a sensitive call waits for one decision by someone
+    /// else with the approver role, then runs as the caller.
+    #[tokio::test]
+    async fn sensitive_tool_calls_wait_for_one_approval_by_another_person() {
+        let (fake, base) = fake().await;
+        let c = container(config(&base, "")).await;
+        let agent = Agent::build(&c, APPROVING).await.unwrap();
+        let before = CANCELS.load(Ordering::SeqCst);
+        let reply = paused(&fake, &agent).await;
+        let pending = reply.pending.clone().expect("paused");
+        assert_eq!(reply.text, "I will cancel it.");
+        assert_eq!(pending.tool, "t_cancel");
+        assert_eq!(pending.input, json!({"order": 42}));
+        assert_eq!(pending.requested_by, "sam");
+        assert_eq!(reply.steps.len(), 1, "the call before it ran");
+        assert_eq!(
+            CANCELS.load(Ordering::SeqCst),
+            before,
+            "nothing cancelled yet"
+        );
+
+        // Not the caller, not without the role, not from another tenant.
+        let status = |e: Error| e.status().as_u16();
+        assert_eq!(
+            status(
+                agent
+                    .approve(&support("acme"), &pending.id)
+                    .await
+                    .unwrap_err()
+            ),
+            403
+        );
+        assert_eq!(
+            status(
+                agent
+                    .approve(&Principal::new("eve", ["support"]), &pending.id)
+                    .await
+                    .unwrap_err()
+            ),
+            403
+        );
+        assert_eq!(
+            status(
+                agent
+                    .approve(&lead("globex"), &pending.id)
+                    .await
+                    .unwrap_err()
+            ),
+            403
+        );
+        assert_eq!(
+            agent
+                .pending_approval(&lead("acme"), &pending.id)
+                .await
+                .unwrap(),
+            pending
+        );
+
+        fake.queue(200, anthropic_text("Order 42 is cancelled.", 30, 6));
+        let done = agent.approve(&lead("acme"), &pending.id).await.unwrap();
+        assert_eq!(done.text, "Order 42 is cancelled.");
+        assert!(done.pending.is_none());
+        assert_eq!(CANCELS.load(Ordering::SeqCst), before + 1);
+        assert_eq!(
+            done.steps
+                .iter()
+                .map(|s| (s.tool.as_str(), s.ok))
+                .collect::<Vec<_>>(),
+            [("t_find_order", true), ("t_cancel", true)]
+        );
+        // The model got both results; the tool ran as the caller.
+        let seen = fake.seen();
+        let (_, _, last) = seen.last().unwrap();
+        let results = &last["messages"][2]["content"];
+        assert_eq!(results[0]["tool_use_id"], "tu_1");
+        assert_eq!(results[1]["tool_use_id"], "tu_2");
+        assert!(
+            results[1]["content"]
+                .as_str()
+                .unwrap()
+                .contains("\"for\":\"sam\"")
+        );
+
+        // Decided once.
+        assert_eq!(
+            status(agent.approve(&lead("acme"), &pending.id).await.unwrap_err()),
+            404
+        );
+        assert_eq!(CANCELS.load(Ordering::SeqCst), before + 1);
+        // Another agent does not see it.
+        let other = Agent::build(&c, ORDERS).await.unwrap();
+        assert_eq!(
+            status(other.approve(&lead("acme"), "apr_x").await.unwrap_err()),
+            404
+        );
+    }
+
+    #[tokio::test]
+    async fn a_rejected_call_does_not_run_and_the_model_is_told() {
+        let (fake, base) = fake().await;
+        let c = container(config(&base, "")).await;
+        let agent = Agent::build(&c, APPROVING).await.unwrap();
+        let before = CANCELS.load(Ordering::SeqCst);
+        let pending = paused(&fake, &agent).await.pending.unwrap();
+        fake.queue(200, anthropic_text("I could not cancel it.", 30, 6));
+        let done = agent
+            .reject(&lead("acme"), &pending.id, "order already shipped")
+            .await
+            .unwrap();
+        assert_eq!(done.text, "I could not cancel it.");
+        assert_eq!(CANCELS.load(Ordering::SeqCst), before);
+        assert_eq!(done.steps.last().map(|s| s.ok), Some(false));
+        let seen = fake.seen();
+        let (_, _, last) = seen.last().unwrap();
+        let result = &last["messages"][2]["content"][1];
+        assert_eq!(result["is_error"], true);
+        assert!(
+            result["content"]
+                .as_str()
+                .unwrap()
+                .contains("rejected this call: order already shipped")
+        );
+    }
+
+    #[tokio::test]
+    async fn approval_declarations_are_checked() {
+        let (_fake, base) = fake().await;
+        let c = container(config(&base, "")).await;
+        let err = Agent::build(
+            &c,
+            AgentSpec {
+                approve: &["t_refund"],
+                ..APPROVING
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("not in tools"), "{err}");
+        let err = Agent::build(
+            &c,
+            AgentSpec {
+                approvers: &[],
+                ..APPROVING
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("approvers"), "{err}");
     }
 }
 
@@ -2046,6 +2249,8 @@ tools = ["search_tickets", "poisoned", "chatty", "not_offered"]
         mcp: &["tickets"],
         agents: &[],
         max_steps: 4,
+        approve: &[],
+        approvers: &[],
     };
 
     async fn agent(config: Config) -> Agent {
@@ -2355,6 +2560,8 @@ card = "/{card}/.well-known/agent-card.json"
         mcp: &[],
         agents: &["billing"],
         max_steps: 4,
+        approve: &[],
+        approvers: &[],
     };
 
     inventory::submit! { SUPPORT }

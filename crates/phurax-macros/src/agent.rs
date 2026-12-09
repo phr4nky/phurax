@@ -9,7 +9,7 @@ use syn::{Fields, ItemStruct, LitInt, LitStr};
 use crate::controller::doc_text;
 use crate::util::private;
 
-const USAGE: &str = "use #[agent(purpose = \"order-support\", tools = [\"find_order\"], mcp = [\"tickets\"], agents = [\"billing\"], model = \"claude\", max_steps = 10)]";
+const USAGE: &str = "use #[agent(purpose = \"order-support\", tools = [\"find_order\", \"cancel_order\"], approve = [\"cancel_order\"], approvers = [\"support-lead\"], mcp = [\"tickets\"], agents = [\"billing\"], model = \"claude\", max_steps = 10)]";
 
 fn valid_name(s: &str) -> bool {
     !s.is_empty()
@@ -25,6 +25,8 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
     let mut mcp: Vec<LitStr> = Vec::new();
     let mut remote_agents: Vec<LitStr> = Vec::new();
     let mut max_steps: u32 = 10;
+    let mut approve: Vec<LitStr> = Vec::new();
+    let mut approvers: Vec<LitStr> = Vec::new();
     let parser = syn::meta::parser(|meta| {
         if meta.path.is_ident("purpose") {
             let v: LitStr = meta.value()?.parse()?;
@@ -94,6 +96,34 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
                 }
                 list_of.push(server);
             }
+        } else if meta.path.is_ident("approve") || meta.path.is_ident("approvers") {
+            let is_approve = meta.path.is_ident("approve");
+            let value = meta.value()?;
+            let content;
+            syn::bracketed!(content in value);
+            let list =
+                content.parse_terminated(<LitStr as syn::parse::Parse>::parse, syn::Token![,])?;
+            let target = if is_approve {
+                &mut approve
+            } else {
+                &mut approvers
+            };
+            for v in list {
+                if v.value().trim().is_empty() || (is_approve && !valid_name(&v.value())) {
+                    return Err(syn::Error::new(
+                        v.span(),
+                        if is_approve {
+                            "approve lists tool names from tools"
+                        } else {
+                            "approvers lists role names, e.g. \"support-lead\""
+                        },
+                    ));
+                }
+                if target.iter().any(|x| x.value() == v.value()) {
+                    return Err(syn::Error::new(v.span(), "this name is listed twice"));
+                }
+                target.push(v);
+            }
         } else if meta.path.is_ident("max_steps") {
             let v: LitInt = meta.value()?.parse()?;
             max_steps = v.base10_parse()?;
@@ -105,7 +135,30 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
         }
         Ok(())
     });
-    syn::parse::Parser::parse2(parser, attr)?;
+    syn::parse::Parser::parse2(parser, attr.clone())?;
+    for t in &approve {
+        if !tools.iter().any(|x| x.value() == t.value()) {
+            return Err(syn::Error::new(
+                t.span(),
+                format!(
+                    "approve lists `{}`, which is not in tools: add it to tools = [...]",
+                    t.value()
+                ),
+            ));
+        }
+    }
+    if !approve.is_empty() && approvers.is_empty() {
+        return Err(syn::Error::new_spanned(
+            &attr,
+            "approve needs approvers: the roles of the people who decide, e.g. approvers = [\"support-lead\"]",
+        ));
+    }
+    if approve.is_empty() && !approvers.is_empty() {
+        return Err(syn::Error::new_spanned(
+            &attr,
+            "approvers without approve: list the tools whose calls wait for a decision, e.g. approve = [\"cancel_order\"]",
+        ));
+    }
 
     let s: ItemStruct = syn::parse2(item)?;
     if !matches!(s.fields, Fields::Unit) || !s.generics.params.is_empty() {
@@ -147,6 +200,8 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
                 mcp: &[#(#mcp),*],
                 agents: &[#(#remote_agents),*],
                 max_steps: #max_steps,
+                approve: &[#(#approve),*],
+                approvers: &[#(#approvers),*],
             };
         }
 

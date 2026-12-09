@@ -220,6 +220,10 @@ pub struct AgentEntry {
     pub agents: Vec<String>,
     /// The most model turns per run.
     pub max_steps: u32,
+    /// Tools whose calls wait for a person's approval.
+    pub approve: Vec<String>,
+    /// Roles of which the approver needs one.
+    pub approvers: Vec<String>,
 }
 
 /// A model in the register.

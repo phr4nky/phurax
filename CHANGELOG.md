@@ -7,6 +7,13 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- Human approval of agent tool calls (EU AI Act Art. 14): `#[agent(approve = ["cancel_order"],
+  approvers = ["support-lead"])]` pauses a run when the model calls a listed tool;
+  `AgentReply::pending` says what waits. `Agent::approve` / `Agent::reject` continue it once, by
+  someone with an approver role in the caller's tenant who is not the caller; replayed decisions
+  get `404`. Paused runs wait in `[llm.approvals] store = "memory" | "redis"`, `ttl_secs`. Audit
+  events, metric `llm_agent_approvals_total`, AG-UI `CUSTOM` event `phurax.approval_required`,
+  and an `aibom` note for high-risk agents that act without approval.
 - `cargo phurax aibom [--profile prod] [--check]`: the AI register as an AI bill of materials
   (CycloneDX 1.6: models as `machine-learning-model` components, declared uses with risk class and
   owner, agents with their tools, dependencies) plus EU AI Act review findings; `--check` fails on
