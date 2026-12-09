@@ -72,6 +72,7 @@
 pub mod a2a;
 pub mod ag_ui;
 pub mod agent;
+pub mod aibom;
 mod batch;
 mod budget;
 pub mod eval;

@@ -527,6 +527,23 @@ self.llm.chat(Chat::new().user(ticket).purpose("ticket-triage").on_behalf_of(&pr
 - `Llm::register()` returns the AI register (models with host and fallbacks, declared uses with
   owner, risk, callers, data rules and budgets, personal data and budget settings; never keys)
   for reviews and records. In dev it is at `/q/dev/ai` (JSON: `/q/dev/ai.json`).
+- `cargo phurax aibom` writes it as an AI bill of materials (`aibom.cdx.json`, CycloneDX 1.6):
+  models as `machine-learning-model` components with provider and host, each declared use with
+  risk class, owner, callers and data rules, agents with their tools, and which depends on what.
+  It lists what an EU AI Act review asks first; `--check` fails on the errors:
+
+  ```text
+    model    claude                   claude-opus-5-5 (anthropic)
+    purpose  credit                   risk high
+    ERROR    purpose:chat: no risk class: set [llm.purposes.chat] risk = "minimal", "limited" or "high" …
+    ERROR    purpose:credit: a high-risk use needs records that cannot be altered unnoticed (Art. 12): `cargo phurax add audit-trail` …
+  ```
+
+  Errors: calls that may name no declared use, a use without risk class, a high-risk use without
+  the signed audit trail or open to every caller, an agent with tools outside a declared use.
+  Notes: `limited` uses must tell people they deal with an AI (Art. 50); `high` uses that send
+  personal data unchanged keep the processing agreement and impact assessment with the record.
+  The obligations stay with whoever runs the system; the BOM is the evidence.
 
 #### Agents: a model that calls your code
 
