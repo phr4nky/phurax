@@ -6,6 +6,11 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- Mailer (feature `mailer`): `Mailer::send(&mut tx, Mail)` records a mail in the outbox, sent
+  over SMTP after the commit with retries and a stable `Message-ID`; `send_now` sends at once.
+  TLS (implicit or STARTTLS, never downgraded) is required outside dev/test; header injection,
+  too many recipients and oversized mails are refused. In dev and test without `mailer.host`,
+  mails are kept in memory (`TestApp::mails`, `wait_for_mails`, Dev UI page `/q/dev/mail`).
 - WebTransport over HTTP/3 (feature `webtransport`, `[server.http3.webtransport]`): a
   `WebTransport` extractor whose sessions carry streams and datagrams; endpoint access rules and
   an origin check decide before a session exists.

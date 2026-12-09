@@ -75,6 +75,8 @@ http3 = ["phurax-web/http3"]
 webtransport = ["http3", "phurax-web/webtransport"]
 ## Webhooks (Standard Webhooks): signed deliveries through the outbox, verified incoming ones.
 webhooks = ["dep:uuid", "dep:reqwest", "phurax-core/http-client", "dep:aws-lc-rs", "dep:base64"]
+## Mailer (`Mailer`): mails over SMTP with TLS, sent after the commit through the outbox; kept in memory in dev and test.
+mailer = ["dep:lettre", "dep:uuid", "dep:base64"]
 
 [dependencies]
 phurax-scheduler.workspace = true
@@ -114,6 +116,7 @@ metrics.workspace = true
 toml.workspace = true
 aws-lc-rs = { version = "1", optional = true }
 base64 = { version = "0.23", optional = true }
+lettre = { version = "0.11.25", optional = true, default-features = false, features = ["builder", "smtp-transport", "pool", "tokio1", "tokio1-rustls", "aws-lc-rs", "rustls-native-certs"] }
 
 [dev-dependencies]
 schemars.workspace = true
@@ -153,6 +156,10 @@ required-features = ["oidc", "testing"]
 [[test]]
 name = "dpop"
 required-features = ["oidc", "testing"]
+
+[[test]]
+name = "mailer"
+required-features = ["sqlite", "mailer", "testing"]
 
 [[test]]
 name = "webhooks"

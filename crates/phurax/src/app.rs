@@ -105,7 +105,12 @@ impl PhuraxBuilder {
         extensions.push(Box::new(phurax_openapi::OpenApiExtension));
         #[cfg(feature = "messaging")]
         extensions.push(Box::new(phurax_messaging::MessagingExtension::default()));
-        #[cfg(all(phurax_db_tx, any(feature = "messaging", feature = "webhooks")))]
+        #[cfg(feature = "mailer")]
+        extensions.push(Box::new(crate::mail::MailerExtension));
+        #[cfg(all(
+            phurax_db_tx,
+            any(feature = "messaging", feature = "webhooks", feature = "mailer")
+        ))]
         extensions.push(Box::new(crate::outbox::OutboxExtension::default()));
         #[cfg(all(phurax_db_tx, feature = "messaging"))]
         extensions.push(Box::new(crate::idempotency::IdempotencyExtension::default()));

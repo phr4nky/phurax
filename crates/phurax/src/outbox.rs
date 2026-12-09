@@ -236,7 +236,10 @@ impl Outbox {
         id: Option<&str>,
         payload: Vec<u8>,
     ) -> Result<()> {
-        if !phurax_messaging::valid_topic(topic) || topic.starts_with("phurax.webhooks.") {
+        if !phurax_messaging::valid_topic(topic)
+            || topic.starts_with("phurax.webhooks.")
+            || topic == "phurax.mail"
+        {
             return Err(Error::bad_request(format!("invalid topic `{topic}`")));
         }
         let Some(messaging) = &self.messaging else {
@@ -312,10 +315,19 @@ pub(crate) struct Senders {
     pub(crate) messaging: Option<Arc<Messaging>>,
     #[cfg(feature = "webhooks")]
     pub(crate) webhooks: Option<crate::webhooks::Deliverer>,
+    #[cfg(feature = "mailer")]
+    pub(crate) mail: Option<crate::mail::Mailer>,
 }
 
 impl Senders {
     async fn send(&self, row: &phurax_core::db::OutboxRow) -> Result<()> {
+        #[cfg(feature = "mailer")]
+        if row.topic == crate::mail::TOPIC {
+            return match &self.mail {
+                Some(m) => m.deliver(&row.payload).await,
+                None => Err(Error::config("no [mailer] configured")),
+            };
+        }
         #[cfg(feature = "webhooks")]
         if row.topic.starts_with(crate::webhooks::TOPIC_PREFIX) {
             return match &self.webhooks {
@@ -339,10 +351,10 @@ impl Senders {
         Err(Error::config("no message broker configured"))
     }
 
-    /// Webhook deliveries go to independent receivers: one that fails
+    /// Webhook deliveries and mails go to independent receivers: one that fails
     /// must not hold up the others.
     fn independent(row: &phurax_core::db::OutboxRow) -> bool {
-        row.topic.starts_with("phurax.webhooks.")
+        row.topic.starts_with("phurax.webhooks.") || row.topic == "phurax.mail"
     }
 }
 
@@ -416,6 +428,8 @@ impl Extension for OutboxExtension {
             },
             #[cfg(feature = "webhooks")]
             webhooks: crate::webhooks::Deliverer::from_config(container.config())?,
+            #[cfg(feature = "mailer")]
+            mail: Some((*container.get::<crate::mail::Mailer>().await?).clone()),
         };
         #[allow(unused_mut)]
         let mut active = false;
@@ -426,6 +440,10 @@ impl Extension for OutboxExtension {
         #[cfg(feature = "webhooks")]
         {
             active |= senders.webhooks.is_some();
+        }
+        #[cfg(feature = "mailer")]
+        {
+            active |= senders.mail.is_some();
         }
         if !active {
             return Ok(());

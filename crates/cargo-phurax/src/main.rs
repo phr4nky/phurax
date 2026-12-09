@@ -271,6 +271,12 @@ const EXTENSIONS: &[Extension] = &[
         about: "WebTransport over HTTP/3: streams and datagrams with browsers (WebTransport extractor), access rules and origin checks under [server.http3.webtransport]",
     },
     Extension {
+        name: "mailer",
+        features: &["mailer"],
+        deps: &[],
+        about: "Mailer: SMTP with TLS, mails sent after the commit through the outbox, kept in memory in dev and test under [mailer]",
+    },
+    Extension {
         name: "webhooks",
         features: &["webhooks"],
         deps: &[],

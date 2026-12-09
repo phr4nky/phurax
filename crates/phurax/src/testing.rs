@@ -82,6 +82,41 @@ impl TestApp {
     }
 }
 
+#[cfg(feature = "mailer")]
+impl TestApp {
+    /// The mails the application sent, oldest first (in test, mails are
+    /// kept in memory unless `mailer.host` is set). Mails sent through the
+    /// outbox appear once the relay has sent them: see
+    /// [`wait_for_mails`](Self::wait_for_mails).
+    pub async fn mails(&self) -> Vec<crate::mail::SentMail> {
+        match self.container.get::<crate::mail::Mailer>().await {
+            Ok(mailer) => mailer.sent(),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    /// Waits up to 10 seconds until at least `n` mails were sent, then
+    /// returns them.
+    ///
+    /// # Panics
+    /// If fewer than `n` mails arrive in time.
+    pub async fn wait_for_mails(&self, n: usize) -> Vec<crate::mail::SentMail> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let mails = self.mails().await;
+            if mails.len() >= n {
+                return mails;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "expected {n} mails, got {}",
+                mails.len()
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    }
+}
+
 #[cfg(feature = "grpc")]
 impl TestApp {
     /// A gRPC call to this application (`.stream(…)` for streaming methods):

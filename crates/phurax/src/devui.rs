@@ -73,6 +73,8 @@ pub(crate) fn router(info: DevInfo) -> Router {
         .route("/q/dev/caches.json", get(json_of(caches)))
         .route("/q/dev/otel", get(page(otel, render_otel)))
         .route("/q/dev/otel.json", get(json_of(otel)))
+        .route("/q/dev/mail", get(page(mail, render_mail)))
+        .route("/q/dev/mail.json", get(json_of(mail)))
         .route(
             "/q/dev/outbox",
             get(move || {
@@ -143,6 +145,16 @@ async fn outbox(info: &DevInfo) -> Json {
     }
     #[cfg(not(all(phurax_db_tx, feature = "messaging")))]
     json!({ "available": false, "reason": "the outbox needs a database with transactions and a broker (`nats` or `kafka`)" })
+}
+
+/// Mails kept in memory by the mailer (dev without `mailer.host`).
+#[allow(unused_variables)]
+fn mail(info: &DevInfo) -> Json {
+    #[cfg(feature = "mailer")]
+    if let Some(mailer) = info.container.try_get::<crate::mail::Mailer>() {
+        return crate::mail::kept_for_dev(&mailer);
+    }
+    json!({ "mock": false, "mails": [], "reason": "enable the `mailer` feature; without mailer.host, mails in dev are kept and shown here" })
 }
 
 /// OpenTelemetry export settings as they take effect (no header values).
@@ -236,6 +248,7 @@ fn overview(info: &DevInfo) -> Json {
             "messaging": "/q/dev/messaging.json",
             "tools": "/q/dev/tools.json",
             "jobs": "/q/dev/jobs.json",
+            "mail": "/q/dev/mail.json",
             "security": "/q/dev/security.json",
         },
     })
@@ -407,7 +420,7 @@ fn text(v: &Json) -> String {
 }
 
 fn layout(title: &str, body: &str) -> String {
-    const NAV: [(&str, &str); 13] = [
+    const NAV: [(&str, &str); 14] = [
         ("/q/dev", "Overview"),
         ("/q/dev/config", "Config"),
         ("/q/dev/components", "Components"),
@@ -417,6 +430,7 @@ fn layout(title: &str, body: &str) -> String {
         ("/q/dev/jobs", "Jobs"),
         ("/q/dev/caches", "Caches"),
         ("/q/dev/outbox", "Outbox"),
+        ("/q/dev/mail", "Mail"),
         ("/q/dev/otel", "OpenTelemetry"),
         ("/q/dev/tools", "MCP Tools"),
         ("/q/dev/ai", "AI Register"),
@@ -1024,9 +1038,75 @@ fn render_caches(d: &Json) -> (String, String) {
     ("Caches".into(), b)
 }
 
+fn render_mail(d: &Json) -> (String, String) {
+    let mut b = String::new();
+    let mails = d["mails"].as_array().cloned().unwrap_or_default();
+    if d["mock"] != true {
+        b.push_str("<p>Mails go to an SMTP server (or the <code>mailer</code> feature is off). Without <code>mailer.host</code>, mails in dev are kept in memory and shown here.</p>");
+    } else if mails.is_empty() {
+        b.push_str("<p>No mail sent yet. <code>mailer.send_now(Mail::new().to(…).subject(…).text(…))</code> or <code>mailer.send(&amp;mut tx, mail)</code>.</p>");
+    }
+    for m in &mails {
+        let list = |v: &Json| {
+            v.as_array()
+                .map(|a| a.iter().map(text).collect::<Vec<_>>().join(", "))
+                .unwrap_or_default()
+        };
+        let _ = write!(
+            b,
+            "<h2>{}</h2><table><tr><th>To</th><td>{}</td></tr><tr><th>Cc</th><td>{}</td></tr>\
+<tr><th>Bcc</th><td>{}</td></tr><tr><th>From</th><td>{}</td></tr><tr><th>Message-ID</th><td><code>{}</code></td></tr>",
+            text(&m["subject"]),
+            list(&m["to"]),
+            list(&m["cc"]),
+            list(&m["bcc"]),
+            text(&m["from"]),
+            text(&m["message_id"]),
+        );
+        for a in m["attachments"].as_array().into_iter().flatten() {
+            let _ = write!(
+                b,
+                "<tr><th>Attachment</th><td>{} ({}, {} bytes)</td></tr>",
+                text(&a["filename"]),
+                text(&a["content_type"]),
+                a["bytes"].as_u64().unwrap_or_default()
+            );
+        }
+        b.push_str("</table>");
+        // Bodies as source only: HTML from a mail never runs in the Dev UI.
+        if !m["text"].is_null() {
+            let _ = write!(b, "<pre>{}</pre>", text(&m["text"]));
+        }
+        if !m["html"].is_null() {
+            let _ = write!(
+                b,
+                "<details><summary>HTML</summary><pre>{}</pre></details>",
+                text(&m["html"])
+            );
+        }
+    }
+    b.push_str(&json_link("/q/dev/mail.json"));
+    ("Mail".into(), b)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mail_bodies_are_never_rendered() {
+        let data = json!({ "mock": true, "mails": [{
+            "subject": "<img src=x onerror=alert(1)>",
+            "to": ["<b>a@example.com</b>"], "cc": [], "bcc": [],
+            "from": "app@localhost", "message_id": "<m@localhost>",
+            "text": "</pre><script>alert(1)</script>",
+            "html": "<script>alert(2)</script>",
+            "attachments": [{ "filename": "<x>.txt", "content_type": "text/plain", "bytes": 1 }],
+        }]});
+        let (_, body) = render_mail(&data);
+        assert!(!body.contains("<script>") && !body.contains("<img") && !body.contains("<x>"));
+        assert!(body.contains("&lt;script&gt;alert(2)"));
+    }
 
     #[test]
     fn secrets_never_shown() {

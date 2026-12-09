@@ -147,13 +147,20 @@ pub mod flags;
 #[cfg(all(phurax_db_tx, feature = "messaging"))]
 pub mod idempotency;
 /// Transactional outbox (a database with transactions and `nats`/`kafka`).
-#[cfg(all(phurax_db_tx, any(feature = "messaging", feature = "webhooks")))]
+#[cfg(all(
+    phurax_db_tx,
+    any(feature = "messaging", feature = "webhooks", feature = "mailer")
+))]
 pub mod outbox;
 
 /// Webhooks (Standard Webhooks): signed outgoing deliveries through the
 /// outbox, verified incoming ones.
 #[cfg(feature = "webhooks")]
 pub mod webhooks;
+
+/// Mail over SMTP with TLS, sent after the commit through the outbox.
+#[cfg(feature = "mailer")]
+pub mod mail;
 
 #[cfg(feature = "rest-client")]
 pub use phurax_client as rest;
@@ -236,6 +243,8 @@ pub mod sse {
 pub mod prelude {
     pub use crate::Validate;
     pub use crate::cached;
+    #[cfg(feature = "mailer")]
+    pub use crate::mail::{Mail, Mailer};
     pub use crate::middleware::{Middleware, Next, Request, Response};
     #[cfg(feature = "rest-client")]
     pub use crate::rest::{RestClient, RestClients};
