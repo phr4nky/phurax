@@ -494,7 +494,10 @@ impl Extension for OutboxExtension {
             ));
         }
         let store: Arc<dyn OutboxStore> = Arc::new((*db).clone());
-        store.create_outbox().await?;
+        // Mail creates the table with its first row.
+        if eager {
+            store.create_outbox().await?;
+        }
         let last = Arc::new(Mutex::new(None));
         if cfg.ready_max_pending.is_some() || cfg.ready_max_age_secs.is_some() {
             container.add_health_check(Arc::new(BacklogHealth {
@@ -509,7 +512,8 @@ impl Extension for OutboxExtension {
                 // Rows left from an earlier run start the relay too.
                 let pending = match store.outbox_backlog(cfg.max_attempts).await {
                     Ok(b) => b.pending,
-                    Err(_) => 1,
+                    // No table yet: nothing was ever recorded.
+                    Err(_) => 0,
                 };
                 if pending == 0 {
                     tokio::select! {
