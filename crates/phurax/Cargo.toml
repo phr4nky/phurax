@@ -79,6 +79,8 @@ webhooks = ["dep:uuid", "dep:reqwest", "phurax-core/http-client", "dep:aws-lc-rs
 mailer = ["dep:lettre", "dep:uuid", "dep:base64"]
 ## Field encryption (`Encryption`): AES-256-GCM or hybrid ML-KEM-768 + X25519, context-bound, key rotation, blind indexes.
 encryption = ["dep:aws-lc-rs", "dep:base64"]
+## Audit trail: `phurax::audit` events as hash-chained records with ML-DSA-65 signed checkpoints (`cargo phurax audit-trail verify`).
+audit-trail = ["observability", "dep:phurax-trail", "dep:aws-lc-rs", "dep:base64", "dep:jiff"]
 ## Durable background tasks (`#[tasks]`, `#[task]`, `Tasks`): recorded in a transaction, run after the commit, retried.
 tasks = ["dep:uuid"]
 ## GraphQL (`#[graphql]`, `#[query]`, `#[mutation]`): a schema from the Rust types, access rules per field.
@@ -118,6 +120,8 @@ tokio.workspace = true
 tracing.workspace = true
 sha2 = { version = "0.11", optional = true }
 uuid = { workspace = true, optional = true }
+phurax-trail = { workspace = true, optional = true }
+jiff = { workspace = true, optional = true }
 metrics.workspace = true
 toml.workspace = true
 aws-lc-rs = { version = "1", optional = true }
@@ -172,6 +176,10 @@ required-features = ["sqlite", "tasks", "testing"]
 [[test]]
 name = "graphql"
 required-features = ["graphql", "security", "testing"]
+
+[[test]]
+name = "audit_trail"
+required-features = ["audit-trail", "testing"]
 
 [[test]]
 name = "encryption"

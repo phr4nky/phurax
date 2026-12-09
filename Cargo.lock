@@ -622,6 +622,7 @@ dependencies = [
  "clap",
  "getrandom 0.4.3",
  "notify",
+ "phurax-trail",
  "serde_json",
  "sha2 0.11.3",
  "tempfile",
@@ -3443,6 +3444,7 @@ dependencies = [
  "phurax-scheduler",
  "phurax-security",
  "phurax-sqlx",
+ "phurax-trail",
  "phurax-web",
  "prost",
  "prost-reflect",
@@ -3787,6 +3789,15 @@ dependencies = [
  "sqlx",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "phurax-trail"
+version = "0.1.0"
+dependencies = [
+ "aws-lc-rs",
+ "base64 0.23.1",
+ "serde_json",
 ]
 
 [[package]]

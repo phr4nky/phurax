@@ -202,6 +202,22 @@ pub fn inventory(config: Option<&Config>) -> Vec<CryptoAsset> {
     out.extend(hashes(configured("auth.api_keys")));
     #[cfg(feature = "encryption")]
     out.extend(field_encryption(config));
+    if cfg!(feature = "audit-trail") {
+        out.push(
+            CryptoAsset::new(
+                "ML-DSA-65",
+                "signature",
+                "signing the checkpoints of the audit trail",
+                "audit_trail",
+                3,
+            )
+            .detail("FIPS 204, keys from a 32-byte seed (`cargo phurax audit-trail key`)"),
+        );
+        out.push(sha256(
+            "chaining the audit trail records (each names the hash of the one before)",
+            "audit_trail",
+        ));
+    }
     out.push(CryptoAsset::new(
         "OS random generator",
         "drbg",

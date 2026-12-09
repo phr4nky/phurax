@@ -172,6 +172,11 @@ pub mod mail;
 #[cfg(feature = "encryption")]
 pub mod encryption;
 
+/// The audit trail: `phurax::audit` events as hash-chained records with
+/// post-quantum (ML-DSA-65) signed checkpoints.
+#[cfg(feature = "audit-trail")]
+pub mod audit_trail;
+
 /// GraphQL: queries and mutations from `#[graphql]` impl blocks, with
 /// access rules on every root field.
 #[cfg(feature = "graphql")]

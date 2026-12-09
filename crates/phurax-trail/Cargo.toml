@@ -1,0 +1,17 @@
+[package]
+name = "phurax-trail"
+description = "Phurax audit trail format: hash-chained records with ML-DSA-65 signed checkpoints, and their verifier"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+aws-lc-rs = "1"
+base64 = "0.23"
+serde_json.workspace = true
+
+[lints]
+workspace = true

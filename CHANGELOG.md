@@ -6,6 +6,11 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- Audit trail (feature `audit-trail`): every `phurax::audit` event is also logged as a
+  hash-chained record; the start, checkpoints (every `checkpoint_secs` / `checkpoint_every`) and
+  the stop are signed with ML-DSA-65 (FIPS 204). `cargo phurax audit-trail key <id>` creates the
+  key, `cargo phurax audit-trail verify <logs> --public-key id=…` finds altered, removed, inserted
+  or reordered records in exported JSON logs. New crate `phurax-trail` (format and verifier).
 - Quantum-readiness gate: `cargo phurax verify --quantum` and `cargo phurax cbom --check` fail on
   cryptography a quantum computer breaks that the application could replace now. Each weak CBOM
   asset says what replacing it takes (fix, waiting for a standard, decided by others);

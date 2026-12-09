@@ -184,6 +184,15 @@ pub fn init_logging(config: &Config) -> Result<()> {
     };
     #[allow(unused_mut)]
     let mut layers = vec![fmt];
+    // `phurax::audit` events also go to the audit trail, when one runs. Its
+    // own filter keeps every other callsite as cheap as before.
+    layers.push(
+        AuditForward
+            .with_filter(tracing_subscriber::filter::filter_fn(|m| {
+                m.target() == "phurax::audit"
+            }))
+            .boxed(),
+    );
     #[cfg(feature = "otel")]
     if let Some(otel) = otel::layer::<Registry>(config)? {
         layers.push(otel.with_filter(filter()).boxed());
@@ -206,6 +215,48 @@ pub fn init_logging(config: &Config) -> Result<()> {
     // `try_init` fails if a subscriber already exists (e.g. in tests); that is fine.
     let _ = tracing_subscriber::registry().with(layers).try_init();
     Ok(())
+}
+
+/// Hands `phurax::audit` events to [`phurax_core::audit::forward`].
+struct AuditForward;
+
+impl<S: tracing::Subscriber> Layer<S> for AuditForward {
+    fn on_event(
+        &self,
+        event: &tracing::Event<'_>,
+        _ctx: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        if !phurax_core::audit::has_sink() {
+            return;
+        }
+        let mut fields = Fields(serde_json::Map::new());
+        event.record(&mut fields);
+        phurax_core::audit::forward(event.metadata().level().as_str(), fields.0);
+    }
+}
+
+struct Fields(serde_json::Map<String, serde_json::Value>);
+
+impl tracing::field::Visit for Fields {
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        self.0.insert(field.name().into(), value.into());
+    }
+    fn record_i64(&mut self, field: &tracing::field::Field, value: i64) {
+        self.0.insert(field.name().into(), value.into());
+    }
+    fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+        self.0.insert(field.name().into(), value.into());
+    }
+    fn record_bool(&mut self, field: &tracing::field::Field, value: bool) {
+        self.0.insert(field.name().into(), value.into());
+    }
+    fn record_f64(&mut self, field: &tracing::field::Field, value: f64) {
+        self.0.insert(field.name().into(), value.into());
+    }
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        self.0
+            .insert(field.name().into(), format!("{value:?}").into());
+    }
 }
 
 #[async_trait]

@@ -1,0 +1,303 @@
+//! The audit trail: every `phurax::audit` event (`#[audited]` endpoints,
+//! denied policies, MCP tools, LLM switches, your own
+//! `tracing::info!(target: "phurax::audit", …)`) is also logged as a
+//! hash-chained record, and checkpoints are signed with ML-DSA-65.
+//! `cargo phurax audit-trail verify` proves that an exported log is complete
+//! and unaltered; see [`phurax_trail`] for the format.
+//!
+//! ```toml
+//! [audit_trail]
+//! key_id = "a2026"
+//! # signing_key from PHURAX_AUDIT_TRAIL__SIGNING_KEY (`cargo phurax audit-trail key a2026`)
+//! checkpoint_secs = 60
+//! checkpoint_every = 1000
+//! ```
+
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
+use phurax_core::{Config, Container, Error, Result};
+use phurax_trail::{FIELD, SigningKey, Writer};
+
+/// Checks exported trails (what `cargo phurax audit-trail verify` runs).
+pub use phurax_trail::{Report, verify};
+use serde_json::{Map, Value};
+use tokio::sync::{mpsc, oneshot};
+
+#[derive(serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct TrailConfig {
+    key_id: Option<String>,
+    signing_key: Option<String>,
+    checkpoint_secs: u64,
+    checkpoint_every: u64,
+}
+
+impl Default for TrailConfig {
+    fn default() -> Self {
+        Self {
+            key_id: None,
+            signing_key: None,
+            checkpoint_secs: 60,
+            checkpoint_every: 1000,
+        }
+    }
+}
+
+enum Message {
+    Event(String, Map<String, Value>, String),
+    Stop(oneshot::Sender<()>),
+}
+
+fn now() -> String {
+    jiff::Timestamp::now().to_string()
+}
+
+fn config_error(msg: impl std::fmt::Display) -> Error {
+    Error::config(format!("audit_trail: {msg}"))
+}
+
+/// The signing key from `[audit_trail]`; in dev and test without one, a key
+/// for this run only.
+fn signing_key(config: &Config, cfg: &TrailConfig) -> Result<(SigningKey, bool)> {
+    match (&cfg.key_id, &cfg.signing_key) {
+        (Some(id), Some(seed)) => {
+            let seed = B64.decode(seed.trim()).map_err(|_| {
+                config_error(
+                    "signing_key (PHURAX_AUDIT_TRAIL__SIGNING_KEY) is not base64url; create one \
+                     with `cargo phurax audit-trail key <id>`",
+                )
+            })?;
+            let key = SigningKey::from_seed(id, &seed).map_err(|e| {
+                config_error(format!(
+                    "{e}; create the key with `cargo phurax audit-trail key <id>`"
+                ))
+            })?;
+            Ok((key, false))
+        }
+        (None, None) if config.profile().is_dev_or_test() => {
+            let seed = phurax_trail::generate_seed().map_err(config_error)?;
+            Ok((
+                SigningKey::from_seed("dev", &seed).map_err(config_error)?,
+                true,
+            ))
+        }
+        _ => Err(config_error(
+            "set key_id and signing_key (PHURAX_AUDIT_TRAIL__SIGNING_KEY, from the environment or \
+             [secrets]): `cargo phurax audit-trail key a1` prints both",
+        )),
+    }
+}
+
+/// Starts the trail with the application and closes it with a signed stop
+/// record at shutdown.
+#[derive(Default)]
+pub(crate) struct AuditTrailExtension {
+    running: Mutex<
+        Option<(
+            phurax_core::audit::AuditSink,
+            mpsc::UnboundedSender<Message>,
+        )>,
+    >,
+}
+
+/// The public key (base64url) of a signing key seed: what verifiers trust.
+pub fn public_key(key_id: &str, seed: &[u8]) -> Result<String> {
+    SigningKey::from_seed(key_id, seed)
+        .map(|k| k.public_key())
+        .map_err(config_error)
+}
+
+/// The last records, kept in dev and test (Dev UI, tests).
+static RECENT: Mutex<std::collections::VecDeque<String>> =
+    Mutex::new(std::collections::VecDeque::new());
+static KEEP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+const KEPT: usize = 1000;
+
+/// The last 1000 records written in this process, oldest first; only in dev
+/// and test (empty in prod: the log is the trail).
+pub fn recent() -> Vec<String> {
+    RECENT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .cloned()
+        .collect()
+}
+
+fn emit(record: &str) {
+    metrics::counter!("audit_trail_records_total").increment(1);
+    tracing::info!(target: "phurax::audit_trail", audit_trail = record, "audit trail");
+    if KEEP.load(std::sync::atomic::Ordering::Relaxed) {
+        let mut kept = RECENT.lock().unwrap_or_else(|e| e.into_inner());
+        if kept.len() == KEPT {
+            kept.pop_front();
+        }
+        kept.push_back(record.to_string());
+    }
+}
+
+#[async_trait::async_trait]
+impl phurax_core::Extension for AuditTrailExtension {
+    fn name(&self) -> &'static str {
+        "audit-trail"
+    }
+
+    async fn on_start(&self, container: &Arc<Container>) -> Result<()> {
+        debug_assert_eq!(FIELD, "audit_trail");
+        let config = container.config();
+        let cfg: TrailConfig = config.get_section("audit_trail")?;
+        if !(1..=3600).contains(&cfg.checkpoint_secs) {
+            return Err(config_error("checkpoint_secs: use 1 to 3600"));
+        }
+        if !(1..=100_000).contains(&cfg.checkpoint_every) {
+            return Err(config_error("checkpoint_every: use 1 to 100000"));
+        }
+        let (key, ephemeral) = signing_key(config, &cfg)?;
+        KEEP.store(
+            config.profile().is_dev_or_test(),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        let app: String = config.get_or("app.name", "phurax".to_string())?;
+        let mut id = [0u8; 8];
+        aws_lc_rs::rand::fill(&mut id)
+            .map_err(|_| Error::internal(std::io::Error::other("no randomness")))?;
+        let chain = format!(
+            "{app}/{}",
+            id.iter().map(|b| format!("{b:02x}")).collect::<String>()
+        );
+        let fingerprint = phurax_trail::hash(&key.public_key());
+        let key_id = key.id().to_string();
+        let mut writer = Writer::new(chain.clone(), key);
+        let mut info = Map::new();
+        info.insert("app".into(), app.into());
+        info.insert("version".into(), env!("CARGO_PKG_VERSION").into());
+        info.insert(
+            "profile".into(),
+            format!("{:?}", config.profile()).to_lowercase().into(),
+        );
+        emit(&writer.start(&now(), info).map_err(config_error)?);
+        if ephemeral {
+            tracing::warn!(
+                chain,
+                "audit trail: no [audit_trail] signing_key, signed with a key for this run only \
+                 (dev/test)"
+            );
+        } else {
+            tracing::info!(chain, key = key_id, fingerprint, "audit trail started");
+        }
+
+        let (tx, mut rx) = mpsc::unbounded_channel::<Message>();
+        let sender = tx.clone();
+        let sink: phurax_core::audit::AuditSink = Arc::new(move |level, fields| {
+            let _ = sender.send(Message::Event(level.to_string(), fields, now()));
+        });
+        let every = cfg.checkpoint_every;
+        let period = Duration::from_secs(cfg.checkpoint_secs);
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(period);
+            tick.tick().await;
+            let fail = |e: String| tracing::error!(error = e, "audit trail: record failed");
+            loop {
+                tokio::select! {
+                    message = rx.recv() => match message {
+                        Some(Message::Event(level, mut fields, at)) => {
+                            fields.insert("level".into(), level.to_lowercase().into());
+                            match writer.event(&at, Value::Object(fields)) {
+                                Ok(r) => emit(&r),
+                                Err(e) => fail(e),
+                            }
+                            if writer.unsigned() >= every {
+                                match writer.checkpoint(&now()) {
+                                    Ok(r) => emit(&r),
+                                    Err(e) => fail(e),
+                                }
+                            }
+                        }
+                        Some(Message::Stop(done)) => {
+                            match writer.stop(&now()) {
+                                Ok(r) => emit(&r),
+                                Err(e) => fail(e),
+                            }
+                            let _ = done.send(());
+                            return;
+                        }
+                        None => return,
+                    },
+                    _ = tick.tick() => {
+                        if writer.unsigned() > 0 {
+                            match writer.checkpoint(&now()) {
+                                Ok(r) => emit(&r),
+                                Err(e) => fail(e),
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        phurax_core::audit::set_sink(sink.clone());
+        *self.running.lock().unwrap_or_else(|e| e.into_inner()) = Some((sink, tx));
+        Ok(())
+    }
+
+    async fn on_stop(&self) {
+        let running = self
+            .running
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some((sink, tx)) = running {
+            phurax_core::audit::clear_sink(&sink);
+            let (done, wait) = oneshot::channel();
+            if tx.send(Message::Stop(done)).is_ok() {
+                let _ = tokio::time::timeout(Duration::from_secs(5), wait).await;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use phurax_core::Profile;
+
+    fn key(toml: &str, profile: Profile) -> Result<(SigningKey, bool)> {
+        let config = Config::from_toml_str(toml, profile).unwrap();
+        let cfg: TrailConfig = config.get_section("audit_trail").unwrap();
+        signing_key(&config, &cfg)
+    }
+
+    #[test]
+    fn keys() {
+        let err = |toml: &str| match key(toml, Profile::Prod) {
+            Ok(_) => panic!("accepted {toml}"),
+            Err(e) => e.to_string(),
+        };
+        assert!(err("").contains("cargo phurax audit-trail key"));
+        assert!(err("[audit_trail]\nkey_id = \"a1\"\n").contains("signing_key"));
+        assert!(
+            err("[audit_trail]\nkey_id = \"a1\"\nsigning_key = \"%%\"\n").contains("base64url")
+        );
+        assert!(err("[audit_trail]\nkey_id = \"a1\"\nsigning_key = \"AAAA\"\n").contains("32"));
+        assert!(
+            err(&format!(
+                "[audit_trail]\nkey_id = \"A1\"\nsigning_key = \"{}\"\n",
+                B64.encode([1u8; 32])
+            ))
+            .contains("key id")
+        );
+        let (k, ephemeral) = key(
+            &format!(
+                "[audit_trail]\nkey_id = \"a1\"\nsigning_key = \"{}\"\n",
+                B64.encode([1u8; 32])
+            ),
+            Profile::Prod,
+        )
+        .unwrap();
+        assert!(!ephemeral && k.id() == "a1");
+        let (k, ephemeral) = key("", Profile::Test).unwrap();
+        assert!(ephemeral && k.id() == "dev");
+    }
+}

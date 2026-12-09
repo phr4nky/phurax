@@ -1731,6 +1731,9 @@ let stock: Stock = self.inventory.get("/stock/42").on_behalf_of(&principal).send
 
 - `#[audited]` writes one structured event per request (who, what, outcome) to the tracing target
   `phurax::audit`.
+- `cargo phurax add audit-trail` chains those events and signs checkpoints with ML-DSA-65;
+  `cargo phurax audit-trail verify` proves an exported log complete and unaltered (see
+  [Audit trail](#audit-trail)).
 - `/q/dev/security` (dev profile) and `cargo phurax routes [--json]` show every endpoint with its rule,
   every MCP tool with its rule and every message consumer.
 - The Dev UI at `/q/dev` (dev profile, localhost only) shows the effective configuration with
@@ -1854,6 +1857,7 @@ Enable with `cargo phurax add <name>` (or Cargo features of `phurax`):
 | `websockets`    | `WsUpgrade` endpoints with origin check, limits and browser tickets       |
 | `tasks`         | `#[tasks]`/`#[task]`, `Tasks::enqueue`: durable background tasks run after the commit, retried, delayed |
 | `graphql`       | `#[graphql]` with `#[query]`/`#[mutation]`: a schema from the Rust types, access rules per field, depth and complexity limits |
+| `audit-trail`   | `phurax::audit` events as a hash chain with ML-DSA-65 signed checkpoints; `cargo phurax audit-trail verify` |
 | `encryption`    | `Encryption`: field encryption, AES-256-GCM or hybrid ML-KEM-768 + X25519 keys, context-bound, rotation, blind indexes |
 | `mailer`        | `Mailer`: SMTP with TLS, mails sent after the commit, kept in memory in dev and test |
 | `testing`       | `TestApp`, `TestIdentity`                                                 |
@@ -2240,6 +2244,41 @@ cargo phurax encryption-key --index          # key for blind indexes
 - Dev and test work without keys: a key for this run only (values do not survive a restart).
   Prod refuses to start without `[encryption.keys]`. `cargo phurax cbom` lists the algorithms of the
   configured keys.
+
+### Audit trail
+
+`cargo phurax add audit-trail` makes the audit log tamper-evident. Every `phurax::audit` event
+(`#[audited]` endpoints, denied policies, MCP tool calls, LLM switches, and your own
+`tracing::info!(target: "phurax::audit", …)`) is also logged as a record of a hash chain, and
+checkpoints are signed with ML-DSA-65 (FIPS 204, post-quantum).
+
+```bash
+cargo phurax audit-trail key a2026     # the signing key (secret) and its public key
+# … export the logs (JSON lines) from your log store, then:
+cargo phurax audit-trail verify logs/*.json --public-key a2026=@audit-a2026.pub
+```
+
+```text
+1842 records
+  chain shop/3f9a1c0d5e7b2a41: records 0..=1841, 31 signed
+verified: complete and unaltered up to the last signed record
+```
+
+- Each record names its chain (one per running instance), its sequence number and the SHA-256
+  hash of the record before it: an altered, removed, inserted or reordered record breaks the chain.
+  The start of a chain, a checkpoint every `checkpoint_secs` (60) or `checkpoint_every` (1000)
+  records, and the stop at shutdown are signed, so the chain cannot be computed again without the
+  signing key. The verifier finds the `audit_trail` field in any JSON log format.
+- Keep the public key where the application and its operators cannot change it (the auditor, a
+  repository, a ticket): verifying against the key in the trail itself proves nothing, and the
+  verifier says so. Rotate by giving a new `key_id`; pass every trusted key.
+- What it cannot prove: records after the last checkpoint (at most `checkpoint_secs` old, reported
+  as a warning), and a log cut after a checkpoint (no stop record: reported). Ship the log to a
+  store the application cannot delete from.
+- Keys: `[audit_trail] key_id`, signing key from `PHURAX_AUDIT_TRAIL__SIGNING_KEY` (never in
+  `phurax.toml`). Prod refuses to start without them; dev and test sign with a key for the run
+  and keep the last records in memory (`phurax::audit_trail::recent()`). Needs `observability`
+  (on by default); metric `audit_trail_records_total`.
 
 ### Mail
 
@@ -2751,6 +2790,7 @@ cargo phurax kube --image ghcr.io/acme/orders:1.4.0 --namespace shop \
 | `phurax-observability`| logging, health, metrics                                 |
 | `phurax-devservices`  | Docker-based Dev Services                                |
 | `phurax-messaging`    | NATS and Kafka consumers and publishers                  |
+| `phurax-trail`        | audit trail format: chained records, ML-DSA-65 checkpoints, verifier |
 | `cargo-phurax`        | the CLI                                                  |
 | `examples/hello`      | minimal application                                      |
 | `examples/users`      | Postgres, Redis, OIDC, OpenAPI                           |
