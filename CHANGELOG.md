@@ -7,6 +7,12 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- `cargo phurax aibom [--profile prod] [--check]`: the AI register as an AI bill of materials
+  (CycloneDX 1.6: models as `machine-learning-model` components, declared uses with risk class and
+  owner, agents with their tools, dependencies) plus EU AI Act review findings; `--check` fails on
+  unclassified uses, undeclared calls, high-risk uses without the signed audit trail or caller
+  rules, and agents with tools outside a declared use. `Register::to_cyclonedx` and
+  `Register::findings` in `phurax_llm::aibom`.
 - `Erasure` (feature `encryption`): personal data sealed per data subject under its own key,
   wrapped by the `[encryption]` primary key and stored in `phurax_subject_keys`; `erase(subject)`
   deletes the key, so every copy (replicas, exports, backups) becomes unreadable (crypto-shredding,

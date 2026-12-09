@@ -559,7 +559,8 @@ fn print_routes() {
             })
         })
         .collect();
-    let all = serde_json::json!({
+    #[allow(unused_mut)]
+    let mut all = serde_json::json!({
         "routes": routes,
         "global_middleware": phurax_web::middleware::global_names()
             .into_iter()
@@ -584,7 +585,36 @@ fn print_routes() {
         .map(crate::crypto::CryptoAsset::to_cyclonedx)
         .collect::<Vec<_>>(),
     });
+    #[cfg(feature = "llm")]
+    {
+        all["ai"] = ai_report();
+    }
     println!("{}", serde_json::to_string_pretty(&all).unwrap_or_default());
+}
+
+/// The AI register of the profile in PHURAX_PROFILE as CycloneDX components
+/// with the review findings, for `cargo phurax aibom`.
+#[cfg(feature = "llm")]
+fn ai_report() -> serde_json::Value {
+    let config = match phurax_core::Profile::from_env().and_then(Config::load) {
+        Ok(c) => c,
+        Err(e) => return serde_json::json!({ "error": e.to_string() }),
+    };
+    match phurax_llm::Llm::from_config(&config) {
+        Ok(llm) => {
+            let register = llm.register();
+            let (components, dependencies) = register.to_cyclonedx();
+            let findings = register.findings(phurax_llm::aibom::Controls {
+                audit_trail: cfg!(feature = "audit-trail"),
+            });
+            serde_json::json!({
+                "components": components,
+                "dependencies": dependencies,
+                "findings": findings,
+            })
+        }
+        Err(e) => serde_json::json!({ "error": e.to_string() }),
+    }
 }
 
 #[cfg(test)]

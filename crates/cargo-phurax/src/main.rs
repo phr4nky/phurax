@@ -179,6 +179,21 @@ enum Cmd {
         #[arg(long)]
         check: bool,
     },
+    /// Write the AI bill of materials (CycloneDX 1.6 ML-BOM): models,
+    /// declared uses with risk class and owner, agents with their tools, and
+    /// what an EU AI Act review asks about first.
+    Aibom {
+        /// Output file.
+        #[arg(short, long, default_value = "aibom.cdx.json")]
+        output: PathBuf,
+        /// The profile whose configuration counts.
+        #[arg(long, default_value = "prod")]
+        profile: String,
+        /// Fail on findings marked ERROR (no risk class, a high-risk use
+        /// without tamper-evident records or caller rules, …).
+        #[arg(long)]
+        check: bool,
+    },
     /// Check dependencies for known vulnerabilities and license issues.
     Audit,
     /// Create an API key for a machine client: prints the key (once) and the
@@ -667,6 +682,11 @@ fn main() {
             profile,
             check,
         } => cbom(&output, &profile, check),
+        Cmd::Aibom {
+            output,
+            profile,
+            check,
+        } => aibom(&output, &profile, check),
         Cmd::Audit => audit(),
         Cmd::AuditTrail {
             action: TrailCmd::Key { id },
@@ -1231,17 +1251,22 @@ fn cbom(output: &Path, profile: &str, check: bool) -> Result<()> {
     Ok(())
 }
 
-/// The crypto inventory the application reports for a profile.
-fn crypto_components(profile: &str) -> Result<Vec<serde_json::Value>> {
+/// What the application reports about itself for a profile.
+fn app_report(profile: &str) -> Result<serde_json::Value> {
     let exe = build(None)?.context("build failed")?;
     let out = Command::new(exe)
         .env("PHURAX_PRINT_ROUTES", "1")
         .env("PHURAX_PROFILE", profile)
         .output()?;
     if !out.status.success() {
-        bail!("the application could not report its cryptography");
+        bail!("the application could not report on itself");
     }
-    let report: serde_json::Value = serde_json::from_slice(&out.stdout)?;
+    Ok(serde_json::from_slice(&out.stdout)?)
+}
+
+/// The crypto inventory the application reports for a profile.
+fn crypto_components(profile: &str) -> Result<Vec<serde_json::Value>> {
+    let report = app_report(profile)?;
     let Some(components) = report["crypto"].as_array().cloned() else {
         bail!("this version of phurax reports no crypto inventory: update the phurax dependency");
     };
@@ -1369,6 +1394,92 @@ fn cbom_text(
         "components": components,
     });
     Ok((serde_json::to_string_pretty(&bom)?, table))
+}
+
+fn aibom(output: &Path, profile: &str, check: bool) -> Result<()> {
+    if !matches!(profile, "dev" | "test" | "prod") {
+        bail!("--profile is dev, test or prod");
+    }
+    let (name, version, _) = kube::project(Path::new("."))?;
+    let report = app_report(profile)?;
+    let (bom, text, errors) = aibom_text(&name, &version, &report["ai"])?;
+    fs::write(output, bom)?;
+    print!("{text}");
+    println!("wrote {}", output.display());
+    if check && errors > 0 {
+        bail!("{errors} finding(s) to fix before the review (or the release)");
+    }
+    Ok(())
+}
+
+/// The AI-BOM and its summary from the application's `ai` report: (BOM,
+/// text, number of errors).
+fn aibom_text(
+    name: &str,
+    version: &str,
+    ai: &serde_json::Value,
+) -> Result<(String, String, usize)> {
+    if ai.is_null() {
+        bail!("the application reports no AI use: it has no `llm` feature (or an older phurax)");
+    }
+    if let Some(e) = ai["error"].as_str() {
+        bail!("the [llm] configuration does not load: {e}");
+    }
+    let components = ai["components"].as_array().cloned().unwrap_or_default();
+    let mut text = String::new();
+    for c in &components {
+        let kind = match c["type"].as_str() {
+            Some("machine-learning-model") => "model",
+            _ => c["bom-ref"]
+                .as_str()
+                .and_then(|r| r.split(':').next())
+                .unwrap_or("component"),
+        };
+        let detail = match kind {
+            "model" => format!(
+                "{} ({})",
+                c["name"].as_str().unwrap_or_default(),
+                c["group"].as_str().unwrap_or_default()
+            ),
+            "purpose" => format!("risk {}", property(c, "phurax:risk")),
+            _ => String::new(),
+        };
+        let reference = c["bom-ref"].as_str().unwrap_or_default();
+        let label = reference.split_once(':').map_or(reference, |(_, n)| n);
+        text.push_str(&format!("  {kind:<8} {label:<24} {detail}\n"));
+    }
+    let mut errors = 0;
+    for f in ai["findings"].as_array().into_iter().flatten() {
+        let level = if f["level"] == "error" {
+            errors += 1;
+            "ERROR"
+        } else {
+            "note"
+        };
+        text.push_str(&format!(
+            "  {level:<8} {}: {}\n",
+            f["subject"].as_str().unwrap_or_default(),
+            f["message"].as_str().unwrap_or_default()
+        ));
+    }
+    text.push_str(&format!(
+        "{} components, {errors} finding(s) to fix. Every model call is an audit event; with \
+         `audit-trail` the records are signed.\n",
+        components.len()
+    ));
+    let bom = serde_json::json!({
+        "bomFormat": "CycloneDX",
+        "specVersion": "1.6",
+        "serialNumber": format!("urn:uuid:{}", uuid_v4()?),
+        "version": 1,
+        "metadata": {
+            "component": { "type": "application", "name": name, "version": version, "bom-ref": "application" },
+            "tools": { "components": [{ "type": "application", "name": "cargo-phurax", "version": env!("CARGO_PKG_VERSION") }] },
+        },
+        "components": components,
+        "dependencies": ai["dependencies"],
+    });
+    Ok((serde_json::to_string_pretty(&bom)?, text, errors))
 }
 
 /// A random UUID (version 4) for the BOM's serial number.
@@ -1973,6 +2084,35 @@ mod tests {
             "{summary}"
         );
         assert!(trusted_keys(&["nokey".into()]).is_err());
+    }
+
+    #[test]
+    fn aibom_summarizes_and_counts_errors() {
+        let ai = serde_json::json!({
+            "components": [
+                { "type": "machine-learning-model", "bom-ref": "model:claude", "name": "m-1", "group": "anthropic" },
+                { "type": "application", "bom-ref": "purpose:credit", "name": "credit",
+                  "properties": [{ "name": "phurax:risk", "value": "high" }] }
+            ],
+            "dependencies": [{ "ref": "purpose:credit", "dependsOn": ["model:claude"] }],
+            "findings": [
+                { "level": "error", "subject": "purpose:credit", "message": "needs audit-trail" },
+                { "level": "note", "subject": "purpose:chat", "message": "Art. 50" }
+            ]
+        });
+        let (bom, text, errors) = aibom_text("shop", "1.0.0", &ai).unwrap();
+        assert_eq!(errors, 1);
+        assert!(text.contains("model    claude"), "{text}");
+        assert!(text.contains("risk high"), "{text}");
+        assert!(
+            text.contains("ERROR    purpose:credit: needs audit-trail"),
+            "{text}"
+        );
+        let bom: serde_json::Value = serde_json::from_str(&bom).unwrap();
+        assert_eq!(bom["specVersion"], "1.6");
+        assert_eq!(bom["dependencies"][0]["ref"], "purpose:credit");
+        assert!(aibom_text("shop", "1", &serde_json::Value::Null).is_err());
+        assert!(aibom_text("shop", "1", &serde_json::json!({ "error": "bad" })).is_err());
     }
 
     #[test]
