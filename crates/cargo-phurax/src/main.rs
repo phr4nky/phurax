@@ -125,6 +125,19 @@ enum Cmd {
         #[arg(long, value_delimiter = ',')]
         roles: Vec<String>,
     },
+    /// Create a field encryption key: prints it (once) as environment
+    /// variables for your secret store, and the `[encryption]` entry.
+    EncryptionKey {
+        /// Key id (lowercase letters, digits, `_`), e.g. `k2026`.
+        id: Option<String>,
+        /// A hybrid post-quantum key pair (ML-KEM-768 + X25519): instances
+        /// with only the public key seal values but cannot open them.
+        #[arg(long)]
+        hybrid: bool,
+        /// The key for blind indexes (`[encryption] index_key`) instead.
+        #[arg(long, conflicts_with_all = ["id", "hybrid"])]
+        index: bool,
+    },
     /// Write hardened Kubernetes manifests (Deployment, Service, NetworkPolicy, …).
     Kube {
         /// Container image (default `<name>:<version>`).
@@ -271,6 +284,12 @@ const EXTENSIONS: &[Extension] = &[
         about: "WebTransport over HTTP/3: streams and datagrams with browsers (WebTransport extractor), access rules and origin checks under [server.http3.webtransport]",
     },
     Extension {
+        name: "encryption",
+        features: &["encryption"],
+        deps: &[],
+        about: "Field encryption: Encryption::seal/open with AES-256 or hybrid ML-KEM-768 + X25519 keys (cargo phurax encryption-key)",
+    },
+    Extension {
         name: "tasks",
         features: &["tasks"],
         deps: &[],
@@ -378,6 +397,63 @@ fn api_key(name: &str, permissions: &[String], roles: &[String]) -> anyhow::Resu
     ))
 }
 
+/// A field encryption key in the format `phurax::encryption` reads: 32
+/// random bytes, or ML-KEM-768 (decapsulation key ‖ encapsulation key) with
+/// X25519, all base64url.
+fn encryption_key(id: Option<&str>, hybrid: bool, index: bool) -> anyhow::Result<String> {
+    use aws_lc_rs::agreement::{PrivateKey, X25519};
+    use aws_lc_rs::encoding::{AsBigEndian, Curve25519SeedBin};
+    use aws_lc_rs::kem::{DecapsulationKey, ML_KEM_768};
+    use base64::Engine;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
+    let fail = |_| anyhow::anyhow!("key generation failed");
+    let mut key = [0u8; 32];
+    if index {
+        aws_lc_rs::rand::fill(&mut key).map_err(fail)?;
+        return Ok(format!(
+            "Blind index key (keep it for the life of the data: a new one changes every index):\n\n  \
+             PHURAX_ENCRYPTION__INDEX_KEY={}\n",
+            B64.encode(key)
+        ));
+    }
+    let Some(id) = id else {
+        anyhow::bail!("name the key: `cargo phurax encryption-key k1` (or --index)");
+    };
+    let valid = (1..=32).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+    if !valid {
+        anyhow::bail!("`{id}` is not a key id: 1–32 lowercase letters, digits or `_`");
+    }
+    let env = format!("PHURAX_ENCRYPTION__KEYS__{}", id.to_ascii_uppercase());
+    let vars = if hybrid {
+        let dk = DecapsulationKey::generate(&ML_KEM_768).map_err(fail)?;
+        let ek = dk
+            .encapsulation_key()
+            .and_then(|k| k.key_bytes())
+            .map_err(fail)?;
+        let dk = dk.key_bytes().map_err(fail)?;
+        let x = PrivateKey::generate(&X25519).map_err(fail)?;
+        let xp = x.compute_public_key().map_err(fail)?;
+        let xs: Curve25519SeedBin<'_> = x.as_be_bytes().map_err(fail)?;
+        format!(
+            "  {env}__PUBLIC_KEY={}\n\nOnly on the instances that open values:\n\n  \
+             {env}__PRIVATE_KEY={}\n",
+            B64.encode([ek.as_ref(), xp.as_ref()].concat()),
+            B64.encode([dk.as_ref(), xs.as_ref()].concat())
+        )
+    } else {
+        aws_lc_rs::rand::fill(&mut key).map_err(fail)?;
+        format!("  {env}__KEY={}\n", B64.encode(key))
+    };
+    Ok(format!(
+        "Encryption key `{id}` (put it in your secret store now: it is not shown again):\n\n{vars}\n\
+         Add to phurax.toml (it seals new values; keep older keys configured until their values \
+         are resealed):\n\n[encryption]\nprimary = \"{id}\"\n"
+    ))
+}
+
 fn main() {
     let CargoCli::Phurax(cli) = CargoCli::parse();
     let result = match cli.command {
@@ -422,6 +498,9 @@ Agents that read skills from                      this directory now know how to
         Cmd::Sbom { output } => sbom(&output),
         Cmd::Cbom { output, profile } => cbom(&output, &profile),
         Cmd::Audit => audit(),
+        Cmd::EncryptionKey { id, hybrid, index } => {
+            encryption_key(id.as_deref(), hybrid, index).map(|out| print!("{out}"))
+        }
         Cmd::ApiKey {
             name,
             permissions,
@@ -1515,6 +1594,29 @@ mod tests {
         ] {
             assert!(!proto_file_name(bad), "{bad}");
         }
+    }
+
+    #[test]
+    fn encryption_keys_have_the_lengths_phurax_reads() {
+        use base64::Engine;
+        let value = |out: &str, var: &str| {
+            let line = out.lines().find(|l| l.contains(var)).unwrap();
+            let v = line.split_once('=').unwrap().1;
+            base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(v)
+                .unwrap()
+                .len()
+        };
+        let out = encryption_key(Some("k1"), false, false).unwrap();
+        assert_eq!(value(&out, "K1__KEY="), 32);
+        assert!(out.contains("primary = \"k1\""));
+        let out = encryption_key(Some("pq"), true, false).unwrap();
+        assert_eq!(value(&out, "PQ__PUBLIC_KEY="), 1184 + 32);
+        assert_eq!(value(&out, "PQ__PRIVATE_KEY="), 2400 + 32);
+        let out = encryption_key(None, false, true).unwrap();
+        assert_eq!(value(&out, "INDEX_KEY="), 32);
+        assert!(encryption_key(Some("K-1"), false, false).is_err());
+        assert!(encryption_key(None, false, false).is_err());
     }
 
     #[test]

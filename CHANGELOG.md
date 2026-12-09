@@ -6,6 +6,11 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- Field encryption (feature `encryption`): `Encryption::seal(context, &value)` / `open` with
+  AES-256-GCM keys or hybrid post-quantum key pairs (ML-KEM-768 + X25519; instances with only the
+  public key seal but cannot open), values bound to their context, key rotation (`primary`,
+  `reseal`), blind indexes for lookups. `cargo phurax encryption-key [--hybrid | --index]` creates
+  keys; the CBOM lists them.
 - Background tasks (feature `tasks`): `#[tasks]` impl blocks with `#[task]` methods;
   `Tasks::enqueue(&mut tx, &arg)` and `enqueue_in(…, delay)` record a task in the outbox, run
   after the commit, retried after errors, panics and `[tasks] timeout_secs`, without holding up

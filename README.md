@@ -1744,6 +1744,8 @@ let stock: Stock = self.inventory.get("/stock/42").on_behalf_of(&principal).send
   signatures, session encryption, hashes, randomness), what for, and its NIST quantum security
   level; the summary marks what a quantum computer breaks. `phurax::crypto::inventory(config)`
   returns the same list.
+- Field encryption (`cargo phurax add encryption`) seals personal data before it is stored, with
+  AES-256 or hybrid post-quantum keys; see [Field encryption](#field-encryption).
 - Released `cargo-phurax` binaries come with an SBOM and a signed SLSA build provenance
   attestation: `gh attestation verify cargo-phurax-*.tar.gz --repo phr4nky/phurax`.
 - `Repository::find` only accepts SQL clauses as string literals (BSON filters on MongoDB); values
@@ -1839,6 +1841,7 @@ Enable with `cargo phurax add <name>` (or Cargo features of `phurax`):
 | `websockets`    | `WsUpgrade` endpoints with origin check, limits and browser tickets       |
 | `tasks`         | `#[tasks]`/`#[task]`, `Tasks::enqueue`: durable background tasks run after the commit, retried, delayed |
 | `graphql`       | `#[graphql]` with `#[query]`/`#[mutation]`: a schema from the Rust types, access rules per field, depth and complexity limits |
+| `encryption`    | `Encryption`: field encryption, AES-256-GCM or hybrid ML-KEM-768 + X25519 keys, context-bound, rotation, blind indexes |
 | `mailer`        | `Mailer`: SMTP with TLS, mails sent after the commit, kept in memory in dev and test |
 | `testing`       | `TestApp`, `TestIdentity`                                                 |
 
@@ -2168,6 +2171,62 @@ impl Invoices {
   or public key (constant-time), the timestamp is within `tolerance_secs`, and the `webhook-id` was
   not seen before by this instance (up to 100,000 ids; beyond that, new ones are refused). Repeated
   `webhook-*` headers are refused. Keep handlers idempotent across instances.
+
+### Field encryption
+
+`cargo phurax add encryption` seals values in the application before they reach the database, so
+backups, replicas, logs of the database and its administrators see only ciphertext.
+
+```rust
+#[service]
+struct Patients {
+    #[inject]
+    db: Db,
+    #[inject]
+    encryption: Encryption,
+}
+
+impl Patients {
+    async fn record(&self, id: i64, diagnosis: &str) -> Result<()> {
+        let sealed = self.encryption.seal(&format!("patients.diagnosis:{id}"), diagnosis)?;
+        /* store `sealed` (text) in the row */
+        Ok(())
+    }
+
+    fn read(&self, id: i64, sealed: &str) -> Result<String> {
+        self.encryption.open(&format!("patients.diagnosis:{id}"), sealed)
+    }
+}
+```
+
+```bash
+cargo phurax encryption-key k2026            # AES-256 key, printed once
+cargo phurax encryption-key pq1 --hybrid     # ML-KEM-768 + X25519 key pair
+cargo phurax encryption-key --index          # key for blind indexes
+```
+
+- **Keys** come from the environment or `[secrets]`, never from `phurax.toml`:
+  `PHURAX_ENCRYPTION__KEYS__K2026__KEY`. `[encryption] primary = "k2026"` seals new values; older
+  keys stay configured to open old ones. `needs_reseal(&sealed)` and `reseal(context, &sealed)`
+  move values to the primary key.
+- **Two kinds of keys.** An AES-256 `key` already holds against a quantum computer (Grover leaves
+  128 bits). A hybrid key pair (`public_key`, `private_key`; ML-KEM-768 from FIPS 203 with X25519)
+  separates sealing from opening: instances with only the public key (an intake service) seal
+  values they can never read again; only instances with the private key (the back office) open
+  them. Each value gets its own key from both key exchanges and stays sealed as long as either
+  holds.
+- **Bound to its place.** The context (`"table.column"`, best with the row id) is authenticated
+  with the value: a value copied to another row or column, altered, or relabelled with another
+  key id does not open (500; the reason is logged, not returned).
+- **Searching.** `blind_index(context, &value)` is a keyed hash (HMAC-SHA256, `[encryption]
+  index_key`) to store next to the sealed column for `WHERE email_index = ?`. It shows which rows
+  are equal, so use it only for columns that must be searched.
+- Format: `pxe1.<key id>.<base64url>`, AES-256-GCM with a key per value (HKDF-SHA256 from the AES
+  key, or from both shared secrets of the hybrid key exchange). It is Phurax's own versioned
+  format, not HPKE. Values up to 1 MiB.
+- Dev and test work without keys: a key for this run only (values do not survive a restart).
+  Prod refuses to start without `[encryption.keys]`. `cargo phurax cbom` lists the algorithms of the
+  configured keys.
 
 ### Mail
 
@@ -2689,6 +2748,8 @@ Next:
 
 - **Security**
   - Post-quantum signatures (ML-DSA) for access tokens, once JOSE standardises them
+  - Quantum-readiness gate: `cargo phurax verify --quantum` fails on cryptography a quantum
+    computer breaks
 
 ## License
 

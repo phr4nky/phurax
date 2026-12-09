@@ -46,6 +46,11 @@ one only silences the message.
 | `find clause … is refused` / `order_by … is refused` (500, in the log) | Write a plain condition with placeholders: no `;`, comments, backslashes, unbalanced parentheses or quotes. Put values in `bind`, LIKE patterns too. | Splitting the clause to get past the check. |
 | `` cannot find `Outbox` in `outbox` `` / `phurax::outbox` missing | The outbox needs a database with transactions and a broker; on Cassandra it does not exist. | Publishing directly after the write (the message is lost or sent for data that was rolled back). |
 | `no function or associated item named find` with a `&str` on MongoDB / mismatched types in `find` | MongoDB filters are BSON documents: `find(doc! { "email": email })`; SQL databases take a literal clause with placeholders (`$1`, `?`, `@P1`, `:1`). | Building the clause with `format!`. |
+| `encryption: no keys: run \`cargo phurax encryption-key k1\`` | Create a key, put it in the environment (`PHURAX_ENCRYPTION__KEYS__K1__KEY`), set `[encryption] primary`. | A key in `phurax.toml`; turning the feature off in prod. |
+| `encryption: … is not base64url` / `has N bytes, not 32` | The value was cut or is not from `cargo phurax encryption-key`; create it again. | — |
+| `encryption: … private_key does not belong to its public_key` | Both halves come from one `cargo phurax encryption-key <id> --hybrid` run. | — |
+| `encryption: key \`x\` has no private_key on this instance` | This instance only seals (public key only): open on an instance with `…__PRIVATE_KEY`. | Copying the private key to every instance. |
+| `a sealed value does not open` (500, reason in the log) | Open with the same context as `seal`; keep old keys configured until values are resealed. | — |
 | `#[tasks] needs the \`tasks\` feature of phurax and a database with transactions` | `cargo phurax add tasks` and a database feature other than `cassandra`. | `tokio::spawn` after the commit (lost on a restart, never retried). |
 | `a #[task] takes one argument` / `only traits defined in the current crate can be implemented` for a `#[task]` | Wrap the data in a struct of your crate with `#[derive(Serialize, Deserialize)]`; it names the task. | — |
 | `the trait bound \`X: Task\` is not satisfied` on `enqueue` | `X` has no `#[task]` method: add one in a `#[tasks]` block, or enqueue the right type. | — |

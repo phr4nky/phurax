@@ -107,6 +107,8 @@ impl PhuraxBuilder {
         extensions.push(Box::new(phurax_messaging::MessagingExtension::default()));
         #[cfg(feature = "mailer")]
         extensions.push(Box::new(crate::mail::MailerExtension));
+        #[cfg(feature = "encryption")]
+        extensions.push(Box::new(crate::encryption::EncryptionExtension));
         #[cfg(feature = "graphql")]
         extensions.push(Box::new(crate::graphql::GraphqlExtension::default()));
         #[cfg(all(
