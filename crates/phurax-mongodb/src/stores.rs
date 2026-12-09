@@ -12,7 +12,7 @@ use mongodb::options::{IndexOptions, ReturnDocument};
 use mongodb::{ClientSession, Collection, Database, IndexModel};
 use phurax_core::db::{
     ApiKeyRecord, ApiKeyStore, Backlog, LockStore, OutboxBatch, OutboxEntry, OutboxRecord,
-    OutboxRow, OutboxStore, ProcessedStore, format_utc_millis,
+    OutboxRow, OutboxStore, ProcessedStore, SubjectKeyStore, format_utc_millis,
 };
 use phurax_core::{BoxFuture, Error, Result};
 
@@ -23,6 +23,7 @@ const COUNTERS: &str = "phurax_counters";
 const PROCESSED: &str = "phurax_processed_messages";
 const LOCKS: &str = "phurax_job_locks";
 const KEYS: &str = "phurax_api_keys";
+const SUBJECT_KEYS: &str = "phurax_subject_keys";
 
 /// How long the relay holds claimed outbox messages.
 const LEASE_MILLIS: i64 = 60_000;
@@ -724,5 +725,51 @@ impl ApiKeyStore for Db {
             .await
             .map_err(internal)?;
         Ok(())
+    }
+}
+
+#[async_trait]
+impl SubjectKeyStore for Db {
+    async fn create_subject_keys(&self) -> Result<()> {
+        // `_id` is the subject: unique without another index.
+        Ok(())
+    }
+
+    async fn get_subject_key(&self, subject: &str) -> Result<Option<String>> {
+        let found = self
+            .collection::<Document>(SUBJECT_KEYS)
+            .find_one(doc! { "_id": subject })
+            .await
+            .map_err(internal)?;
+        Ok(found.and_then(|d| d.get_str("wrapped_key").ok().map(str::to_string)))
+    }
+
+    async fn insert_subject_key(&self, subject: &str, wrapped: &str) -> Result<bool> {
+        let done = self
+            .collection::<Document>(SUBJECT_KEYS)
+            .update_one(
+                doc! { "_id": subject },
+                vec![doc! { "$set": {
+                    "wrapped_key": { "$ifNull": ["$wrapped_key", { "$literal": wrapped }] },
+                    "created_at": { "$ifNull": ["$created_at", "$$NOW"] },
+                } }],
+            )
+            .upsert(true)
+            .await;
+        match done {
+            Ok(done) => Ok(done.upserted_id.is_some()),
+            // Two upserts of the same new subject: the other one won.
+            Err(e) if crate::is_duplicate(&e) => Ok(false),
+            Err(e) => Err(internal(e)),
+        }
+    }
+
+    async fn delete_subject_key(&self, subject: &str) -> Result<bool> {
+        let done = self
+            .collection::<Document>(SUBJECT_KEYS)
+            .delete_one(doc! { "_id": subject })
+            .await
+            .map_err(internal)?;
+        Ok(done.deleted_count == 1)
     }
 }

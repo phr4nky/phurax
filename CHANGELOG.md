@@ -7,6 +7,11 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- `Erasure` (feature `encryption`): personal data sealed per data subject under its own key,
+  wrapped by the `[encryption]` primary key and stored in `phurax_subject_keys`; `erase(subject)`
+  deletes the key, so every copy (replicas, exports, backups) becomes unreadable (crypto-shredding,
+  GDPR Art. 17). Erasures are logged on `phurax::audit`. The database contract gains
+  `SubjectKeyStore`, implemented on all seven backends.
 - `tls` feature: the application terminates TLS itself (`[server.tls]`, HTTP/1.1 and HTTP/2) with
   post-quantum key exchange, optional or required client certificates and certificate reload on
   rotation. `[auth.mtls.clients]` maps verified client certificates (by DNS name) to principals, so

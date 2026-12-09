@@ -1,5 +1,5 @@
 //! The framework's tables on Oracle: outbox, handled messages, job locks and
-//! API keys. Times are `TIMESTAMP`s in UTC from the database clock
+//! API keys, subject keys. Times are `TIMESTAMP`s in UTC from the database clock
 //! (`SYS_EXTRACT_UTC(SYSTIMESTAMP)`), so instances with different clocks
 //! and time zones agree.
 
@@ -9,7 +9,7 @@ use async_trait::async_trait;
 use oracle::sql_type::{IntervalDS, OracleType, ToSql};
 use phurax_core::db::{
     ApiKeyRecord, ApiKeyStore, Backlog, LockStore, OutboxBatch, OutboxEntry, OutboxRecord,
-    OutboxRow, OutboxStore, ProcessedStore,
+    OutboxRow, OutboxStore, ProcessedStore, SubjectKeyStore,
 };
 use phurax_core::{BoxFuture, Error, Result};
 
@@ -601,6 +601,69 @@ impl ApiKeyStore for Db {
             )
             .map_err(db_error)?;
             Ok(())
+        })
+        .await
+    }
+}
+
+const SUBJECT_KEYS_CREATE: &[&str] = &["CREATE TABLE phurax_subject_keys (
+    subject VARCHAR2(255 CHAR) NOT NULL PRIMARY KEY,
+    wrapped_key VARCHAR2(4000 CHAR) NOT NULL,
+    created_at TIMESTAMP DEFAULT SYS_EXTRACT_UTC(SYSTIMESTAMP) NOT NULL
+)"];
+
+#[async_trait]
+impl SubjectKeyStore for Db {
+    async fn create_subject_keys(&self) -> Result<()> {
+        create(self, SUBJECT_KEYS_CREATE).await
+    }
+
+    async fn get_subject_key(&self, subject: &str) -> Result<Option<String>> {
+        let subject = subject.to_string();
+        self.run(move |c| {
+            let rows = c
+                .query(
+                    "SELECT wrapped_key FROM phurax_subject_keys WHERE subject = :1",
+                    &[&subject],
+                )
+                .map_err(db_error)?;
+            match rows.into_iter().next() {
+                Some(row) => row
+                    .map_err(db_error)?
+                    .get::<_, String>(0)
+                    .map(Some)
+                    .map_err(db_error),
+                None => Ok(None),
+            }
+        })
+        .await
+    }
+
+    async fn insert_subject_key(&self, subject: &str, wrapped: &str) -> Result<bool> {
+        let (subject, wrapped) = (subject.to_string(), wrapped.to_string());
+        self.run(move |c| {
+            match c.execute(
+                "INSERT INTO phurax_subject_keys (subject, wrapped_key) VALUES (:1, :2)",
+                &[&subject, &wrapped],
+            ) {
+                Ok(_) => Ok(true),
+                Err(e) if is_code(&e, DUPLICATE) => Ok(false),
+                Err(e) => Err(db_error(e)),
+            }
+        })
+        .await
+    }
+
+    async fn delete_subject_key(&self, subject: &str) -> Result<bool> {
+        let subject = subject.to_string();
+        self.run(move |c| {
+            let stmt = c
+                .execute(
+                    "DELETE FROM phurax_subject_keys WHERE subject = :1",
+                    &[&subject],
+                )
+                .map_err(db_error)?;
+            Ok(rows_affected(&stmt)? == 1)
         })
         .await
     }

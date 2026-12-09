@@ -93,6 +93,8 @@ memory; do not read it top to bottom.
 - Personal or sensitive data that must not be readable in the database or its backups: `cargo phurax
   add encryption`, keys from `cargo phurax encryption-key k1` into the environment, and
   `encryption.seal(context, &value)` / `open` with a context naming table, column and row.
+- Personal data that must be deletable on request (GDPR): `Erasure::seal(&subject_id, context,
+  &value)` per customer, `erase(&subject_id)` deletes it everywhere, backups included.
 - Publish events in the same transaction as the data change (the outbox, see the reference),
   not after it.
 - `cargo phurax routes --json` is the ground truth of what the service exposes: every endpoint,

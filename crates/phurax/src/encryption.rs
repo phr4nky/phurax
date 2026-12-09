@@ -323,6 +323,31 @@ impl Encryption {
         })
     }
 
+    /// A ring with one symmetric data key (a data subject's key).
+    pub(crate) fn from_data_key(key: &[u8; 32]) -> Self {
+        Self {
+            inner: Arc::new(Inner {
+                primary: "s".into(),
+                keys: HashMap::from([(
+                    "s".to_string(),
+                    Key::Symmetric(hkdf::Prk::new_less_safe(hkdf::HKDF_SHA256, key)),
+                )]),
+                index: None,
+                ephemeral: false,
+            }),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_config_for_tests(config: &Config) -> Self {
+        Self::from_config(config).expect("encryption configuration")
+    }
+
+    /// A fresh random data key.
+    pub(crate) fn random_data_key() -> Result<[u8; 32]> {
+        random::<32>()
+    }
+
     /// Seals a value (serialized as JSON) for storage under `context`, e.g.
     /// `"patients.diagnosis"` or `format!("patients.diagnosis:{id}")`. Open it
     /// with the same context.

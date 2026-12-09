@@ -16,7 +16,7 @@ use std::time::Duration;
 
 #[cfg(phurax_db_tx)]
 use phurax::core::db::ProcessedStore;
-use phurax::core::db::{ApiKeyRecord, ApiKeyStore, LockStore};
+use phurax::core::db::{ApiKeyRecord, ApiKeyStore, LockStore, SubjectKeyStore};
 use phurax::prelude::*;
 use phurax::testing::TestApp;
 use serde::Serialize;
@@ -95,6 +95,7 @@ async fn backend_conformance() {
     #[cfg(phurax_db_tx)]
     processed(&db, &run).await;
     api_keys(&db, &run).await;
+    subject_keys(&db, &run).await;
     #[cfg(phurax_db_tx)]
     outbox(&db, &run).await;
 }
@@ -489,6 +490,36 @@ async fn api_keys(db: &Db, run: &str) {
     let stored = db.get_api_key(&forever.id).await.unwrap().unwrap();
     assert_eq!(stored.expires_at, None);
     assert_eq!(stored, forever);
+}
+
+/// One key per data subject, created once (the first writer wins), and
+/// gone for good after the delete.
+async fn subject_keys(db: &Db, run: &str) {
+    db.create_subject_keys().await.unwrap();
+    db.create_subject_keys().await.unwrap();
+    let subject = format!("subject-{run}-ü");
+    // As long as a hybrid-wrapped key.
+    let wrapped = format!("pxe1.k1.{}", "A".repeat(1600));
+    assert_eq!(db.get_subject_key(&subject).await.unwrap(), None);
+    assert!(db.insert_subject_key(&subject, &wrapped).await.unwrap());
+    assert!(
+        !db.insert_subject_key(&subject, "pxe1.k1.other")
+            .await
+            .unwrap(),
+        "first wins"
+    );
+    assert_eq!(
+        db.get_subject_key(&subject).await.unwrap().as_deref(),
+        Some(wrapped.as_str())
+    );
+    // Subjects compare exactly.
+    assert_eq!(
+        db.get_subject_key(&subject.to_uppercase()).await.unwrap(),
+        None
+    );
+    assert!(db.delete_subject_key(&subject).await.unwrap());
+    assert!(!db.delete_subject_key(&subject).await.unwrap());
+    assert_eq!(db.get_subject_key(&subject).await.unwrap(), None);
 }
 
 #[cfg(phurax_db_tx)]
