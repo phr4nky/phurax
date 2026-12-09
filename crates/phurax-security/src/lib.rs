@@ -48,7 +48,9 @@ use serde::Deserialize;
 use tokio::sync::RwLock;
 
 pub mod dpop;
+pub mod passkeys;
 pub mod session;
+mod webauthn;
 
 pub use dpop::{Dpop, DpopConfig, DpopMode};
 

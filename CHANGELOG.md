@@ -6,6 +6,9 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- Passkeys (WebAuthn) for browser sessions (`[auth.passkeys]`): register after an identity
+  provider login, then log in with the passkey alone. Origin, relying party, user verification,
+  one-time challenges bound to the browser, and signature counters are checked.
 - CloudEvents for messages (`[messaging.cloudevents]`): binary-mode attributes on published
   messages; consumers take `ce_id` as message id and unwrap structured events. AsyncAPI 3.0
   document at `/q/asyncapi` from `#[incoming]` consumers and `[messaging.asyncapi] sends`.

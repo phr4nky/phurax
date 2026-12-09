@@ -127,6 +127,7 @@ prost.workspace = true
 prost-reflect = "0.16"
 sha2 = "0.11"
 base64 = "0.23"
+aws-lc-rs = "1"
 url.workspace = true
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "handshake"] }
 futures-util = { workspace = true, features = ["sink"] }
@@ -244,6 +245,10 @@ required-features = ["security", "testing"]
 
 [[test]]
 name = "session"
+required-features = ["oidc", "testing"]
+
+[[test]]
+name = "passkeys"
 required-features = ["oidc", "testing"]
 
 [[test]]

@@ -1110,6 +1110,53 @@ if present, wins over the cookie.
 - **Errors:** the identity provider's error descriptions never reach the browser. Logins,
   logouts and CSRF refusals go to the `phurax::audit` log.
 
+#### Passkeys
+
+With `[auth.passkeys]`, users who logged in once at the identity provider register a passkey and
+then log in with it alone: no password, no round trip to the identity provider.
+
+```toml
+[auth.passkeys]
+enabled = true
+rp_id = "example.com"                    # the domain the passkeys belong to
+origins = ["https://app.example.com"]    # pages that run the ceremonies
+rp_name = "Example"
+user_verification = "required"           # or "preferred"
+```
+
+```js
+const post = (path, body, csrf) => fetch(path, { method: "POST", body: JSON.stringify(body),
+  headers: { "content-type": "application/json", ...(csrf && { "x-csrf-token": csrf }) } })
+  .then(r => r.json());
+// Register (in a session from the identity provider):
+const options = PublicKeyCredential.parseCreationOptionsFromJSON(
+  (await post("/auth/passkeys/register/options", {}, csrf)).publicKey);
+await post("/auth/passkeys/register", (await navigator.credentials.create({ publicKey: options })).toJSON(), csrf);
+// Log in:
+const login = PublicKeyCredential.parseRequestOptionsFromJSON(
+  (await post("/auth/passkeys/login/options", {})).publicKey);
+await post("/auth/passkeys/login", (await navigator.credentials.get({ publicKey: login })).toJSON());
+```
+
+`GET /auth/passkeys` lists the user's passkeys, and `DELETE /auth/passkeys/{id}` removes one.
+
+- **The session:** a passkey login starts a normal session with a new id and CSRF token. It
+  runs as the principal of the user's last identity-provider login (roles, tenant,
+  permissions), which is refreshed at every such login. The session's `Principal` has no access
+  token, so `token_exchange` is not available in it.
+- **Checks on every ceremony:** origin, ceremony type, relying party (the hash of `rp_id`), user
+  presence, and user verification by default. Challenges are 256 random bits, usable once,
+  within `timeout_secs`. The login challenge is bound to the browser by
+  `__Host-phurax-passkey`, so a login cannot be pushed into another browser. A signature
+  counter that does not grow (a cloned authenticator) is refused and logged.
+- **Limits:**
+  - Only a session that started at the identity provider can add passkeys, so a stolen passkey
+    session does not become a permanent login.
+  - Attestation is not requested, so any authenticator is accepted.
+  - Supported algorithms are ES256, Ed25519 and RS256 (2048 bits or more).
+- **Storage:** passkeys are kept in the session store. In prod that must be Redis
+  (`auth.session.store = "redis"`), because the memory store would lose them at a restart.
+
 ### File uploads
 
 `cargo phurax add uploads`, then take `Uploads` as a parameter:
@@ -2420,7 +2467,6 @@ Next:
 - **Protocols**
   - HTTP/3 (QUIC) next to HTTP/2, and WebTransport for low-latency streams
 - **Security**
-  - Passkeys (WebAuthn) for browser sessions
   - Post-quantum signatures (ML-DSA) for access tokens, once JOSE standardises them
 
 ## License
