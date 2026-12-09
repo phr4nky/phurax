@@ -45,6 +45,8 @@ async fn exporting_logs_does_not_feed_itself() {
     let app = Phurax::builder()
         .config(Config::from_toml_str(&toml, Profile::Test).unwrap())
         .set("server.port", 0i64)
+        // Another test's rows in a shared database must not add log events.
+        .set("outbox.relay", false)
         .build()
         .await
         .unwrap();

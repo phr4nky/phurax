@@ -58,7 +58,9 @@ async fn start() -> Option<TestApp> {
             Phurax::builder()
                 // The conformance test's Dev Service: Oracle is slow to start.
                 .set("app.name", "phurax-db-conformance")
-                .set("db.migrations", "tests/db/oracle"),
+                .set("db.migrations", "tests/db/oracle")
+                // The test claims outbox rows itself.
+                .set("outbox.relay", false),
         )
         .await,
     )
