@@ -1838,6 +1838,65 @@ tx.commit().await?; // the order and its message, or neither
   - All instances share one outbox, so all of them become unready together.
   - Set the limits well above normal peaks, and alert on the gauges first.
 
+### Webhooks
+
+`cargo phurax add webhooks` sends and receives webhooks after the
+[Standard Webhooks](https://www.standardwebhooks.com) specification, so receivers can use its
+libraries in any language:
+
+```toml
+[webhooks.endpoints.billing]             # outgoing
+url = "https://billing.example.com/hooks"
+secret = "whsec_…"                       # PHURAX_WEBHOOKS__ENDPOINTS__BILLING__SECRET
+timeout_secs = 10
+
+[webhooks.incoming.payments]             # incoming
+secrets = ["whsec_…"]                    # two while a secret is rotated; or whpk_… public keys
+tolerance_secs = 300
+```
+
+```rust
+#[service]
+struct Invoices {
+    #[inject] db: Db,
+    #[inject] webhooks: Webhooks,
+}
+
+impl Invoices {
+    async fn paid(&self, invoice: &Invoice) -> Result<()> {
+        let mut tx = self.db.begin().await?;
+        // … update the invoice …
+        self.webhooks.send(&mut tx, "billing", "invoice.paid", invoice).await?;
+        tx.commit().await?; // the delivery leaves only with the commit
+        Ok(())
+    }
+}
+
+#[controller("/hooks")]
+impl Invoices {
+    #[post("/payments")]
+    #[permit_all] // the signature is the authentication
+    async fn payments(&self, hook: IncomingWebhook) -> Result<()> {
+        let event: PaymentEvent = self.webhooks.verify("payments", &hook)?.json()?;
+        // …
+        Ok(())
+    }
+}
+```
+
+- **Outgoing** deliveries are rows in the transactional outbox (a database with transactions; a
+  broker is not needed): nothing is sent for rolled-back data, nothing is lost while the receiver
+  is down. Retries use the outbox backoff (`[outbox] max_backoff_secs`, `max_attempts`), and a
+  failing receiver does not hold up other deliveries or messages. The body is
+  `{"type", "timestamp", "data"}`; every attempt carries the same `webhook-id` (receivers skip
+  duplicates), a fresh `webhook-timestamp` and `webhook-signature`: HMAC-SHA256 (`v1`) with a
+  `whsec_` secret, Ed25519 (`v1a`) with a `whsk_` key. Endpoints must be `https` outside dev/test,
+  redirects are not followed, and errors stored in the outbox never contain the receiver's answer.
+- **Incoming** webhooks are refused with `401` unless one signature matches one configured secret
+  or public key (constant-time), the timestamp is within `tolerance_secs`, and the `webhook-id` was
+  not seen before by this instance (up to 100,000 ids; beyond that, new ones are refused). Repeated
+  `webhook-*` headers are refused. Keep handlers idempotent across instances.
+
 ### Fault tolerance
 
 `#[retry]`, `#[timeout]` and `#[circuit_breaker]` go on any `async fn … -> Result<T>`, typically
@@ -2302,8 +2361,6 @@ Next:
   - HTTP/3 (QUIC) next to HTTP/2, and WebTransport for low-latency streams
   - gRPC: `oneof` in messages, gzip compression, and gRPC-Web for browsers
   - CloudEvents for messages, and AsyncAPI documents for consumers and producers, next to OpenAPI
-  - Webhooks: signed outgoing deliveries with retries through the outbox, and verified incoming
-    ones (Standard Webhooks)
 - **Security**
   - Passkeys (WebAuthn) for browser sessions
   - Post-quantum key exchange for Redis (TLS), MongoDB and Kafka connections

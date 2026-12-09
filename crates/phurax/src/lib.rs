@@ -147,8 +147,13 @@ pub mod flags;
 #[cfg(all(phurax_db_tx, feature = "messaging"))]
 pub mod idempotency;
 /// Transactional outbox (a database with transactions and `nats`/`kafka`).
-#[cfg(all(phurax_db_tx, feature = "messaging"))]
+#[cfg(all(phurax_db_tx, any(feature = "messaging", feature = "webhooks")))]
 pub mod outbox;
+
+/// Webhooks (Standard Webhooks): signed outgoing deliveries through the
+/// outbox, verified incoming ones.
+#[cfg(feature = "webhooks")]
+pub mod webhooks;
 
 #[cfg(feature = "rest-client")]
 pub use phurax_client as rest;
@@ -233,6 +238,8 @@ pub mod prelude {
     pub use crate::rest_client;
     #[cfg(feature = "uploads")]
     pub use crate::upload::{Saved, Upload, Uploads};
+    #[cfg(feature = "webhooks")]
+    pub use crate::webhooks::{IncomingWebhook, VerifiedWebhook, Webhooks};
     pub use crate::{
         Created, Error, Json, NoContent, Phurax, Policy, Principal, Query, Result, Tenant,
         application, audited, authenticated, circuit_breaker, config, controller, delete, get,

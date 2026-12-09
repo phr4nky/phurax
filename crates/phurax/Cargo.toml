@@ -69,6 +69,8 @@ grpc = ["phurax-web/grpc", "dep:hyper", "dep:hyper-util", "dep:http-body-util"]
 websockets = ["phurax-web/ws", "dep:sha2"]
 ## File uploads (`Uploads`): multipart, streamed, limited, types checked by their bytes.
 uploads = ["phurax-web/uploads"]
+## Webhooks (Standard Webhooks): signed deliveries through the outbox, verified incoming ones.
+webhooks = ["dep:uuid", "dep:reqwest", "phurax-core/http-client", "dep:aws-lc-rs", "dep:base64"]
 
 [dependencies]
 phurax-scheduler.workspace = true
@@ -106,6 +108,8 @@ sha2 = { version = "0.11", optional = true }
 uuid = { workspace = true, optional = true }
 metrics.workspace = true
 toml.workspace = true
+aws-lc-rs = { version = "1", optional = true }
+base64 = { version = "0.23", optional = true }
 
 [dev-dependencies]
 schemars.workspace = true
@@ -136,6 +140,10 @@ required-features = ["oidc", "testing"]
 [[test]]
 name = "dpop"
 required-features = ["oidc", "testing"]
+
+[[test]]
+name = "webhooks"
+required-features = ["sqlite", "webhooks", "testing"]
 
 [[test]]
 name = "rest_client_tracing"

@@ -6,6 +6,11 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- Webhooks (feature `webhooks`, Standard Webhooks): `Webhooks::send` records a signed delivery
+  (HMAC `v1` or Ed25519 `v1a`) in the outbox, sent after the commit with retries; a failing
+  receiver does not hold up others. `IncomingWebhook` + `Webhooks::verify` check signature,
+  timestamp and replay of incoming ones (`[webhooks.incoming.<name>]`).
+- The outbox runs with webhooks alone (a database with transactions, no broker needed).
 - DPoP (RFC 9449): access tokens bound to the client's key (`cnf.jkt`) are accepted only with a
   valid proof (`Authorization: DPoP`, one `DPoP` header: signature by the bound key, method, URL
   against `[auth.dpop] public_url`, age, replay, token hash); a bound token sent as a bearer

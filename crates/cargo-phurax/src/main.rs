@@ -259,6 +259,12 @@ const EXTENSIONS: &[Extension] = &[
         about: "File uploads (Uploads): multipart/form-data streamed to storage, size limits and content types checked by their bytes under [http.uploads]",
     },
     Extension {
+        name: "webhooks",
+        features: &["webhooks"],
+        deps: &[],
+        about: "Webhooks (Standard Webhooks): signed deliveries with retries through the outbox, verified incoming ones under [webhooks]",
+    },
+    Extension {
         name: "ai",
         features: &["ai"],
         deps: &[("schemars", r#"{ version = "1", features = ["uuid1"] }"#)],

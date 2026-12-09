@@ -53,10 +53,15 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use phurax_core::db::{OutboxRecord, OutboxStore, backoff_secs};
+#[cfg(feature = "messaging")]
+use phurax_core::db::OutboxRecord;
+use phurax_core::db::{OutboxStore, backoff_secs};
 use phurax_core::{BoxFuture, Component, Container, Error, Extension, Result};
+#[cfg(feature = "messaging")]
 use phurax_messaging::Messaging;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
+#[cfg(feature = "messaging")]
+use serde::Serialize;
 use tokio::sync::watch;
 
 pub use phurax_core::db::{Backlog, OutboxEntry};
@@ -141,7 +146,8 @@ impl phurax_core::HealthCheck for BacklogHealth {
 /// `#[inject] outbox: Outbox`.
 #[derive(Clone)]
 pub struct Outbox {
-    messaging: Arc<Messaging>,
+    #[cfg(feature = "messaging")]
+    messaging: Option<Arc<Messaging>>,
     store: Arc<dyn OutboxStore>,
     max_attempts: i32,
 }
@@ -152,7 +158,8 @@ impl Component for Outbox {
             let db = c.get::<crate::db::Db>().await?;
             let cfg: OutboxConfig = c.config().get_section("outbox")?;
             Ok(Self {
-                messaging: c.get::<Messaging>().await?,
+                #[cfg(feature = "messaging")]
+                messaging: c.try_get::<Messaging>(),
                 store: Arc::new((*db).clone()),
                 max_attempts: cfg.max_attempts,
             })
@@ -161,6 +168,7 @@ impl Component for Outbox {
 }
 
 impl Outbox {
+    #[cfg(feature = "messaging")]
     /// Records `value` as JSON for `topic`; sent after `tx` commits.
     pub async fn publish<T: Serialize + ?Sized>(
         &self,
@@ -172,6 +180,7 @@ impl Outbox {
         self.publish_raw(tx, topic, None, payload).await
     }
 
+    #[cfg(feature = "messaging")]
     /// Like [`publish`](Self::publish), with a key (Kafka partitioning).
     pub async fn publish_keyed<T: Serialize + ?Sized>(
         &self,
@@ -185,6 +194,7 @@ impl Outbox {
             .await
     }
 
+    #[cfg(feature = "messaging")]
     /// Like [`publish`](Self::publish), under an id of the application (an
     /// order number): idempotent consumers handle an id once, however often
     /// it is recorded. See [`phurax_messaging::valid_message_id`].
@@ -204,6 +214,7 @@ impl Outbox {
         self.record(tx, topic, None, Some(id), payload).await
     }
 
+    #[cfg(feature = "messaging")]
     /// Records raw bytes for `topic`; sent after `tx` commits. Invalid
     /// topics and oversized payloads are refused here, not by the relay.
     pub async fn publish_raw(
@@ -216,6 +227,7 @@ impl Outbox {
         self.record(tx, topic, key, None, payload).await
     }
 
+    #[cfg(feature = "messaging")]
     async fn record(
         &self,
         tx: &mut crate::db::Connection,
@@ -224,10 +236,16 @@ impl Outbox {
         id: Option<&str>,
         payload: Vec<u8>,
     ) -> Result<()> {
-        if !phurax_messaging::valid_topic(topic) {
+        if !phurax_messaging::valid_topic(topic) || topic.starts_with("phurax.webhooks.") {
             return Err(Error::bad_request(format!("invalid topic `{topic}`")));
         }
-        let limit = self.messaging.max_payload_bytes();
+        let Some(messaging) = &self.messaging else {
+            return Err(Error::config(
+                "the outbox sends messages through a broker: configure `messaging.url` \
+                 (nats or kafka)",
+            ));
+        };
+        let limit = messaging.max_payload_bytes();
         if payload.len() > limit {
             return Err(Error::bad_request(format!(
                 "message of {} bytes exceeds messaging.max_payload_bytes ({limit})",
@@ -288,26 +306,56 @@ impl Outbox {
 
 /// One relay pass: sends up to `batch` due messages; returns how many were
 /// sent.
+/// Where the relay sends rows.
+pub(crate) struct Senders {
+    #[cfg(feature = "messaging")]
+    pub(crate) messaging: Option<Arc<Messaging>>,
+    #[cfg(feature = "webhooks")]
+    pub(crate) webhooks: Option<crate::webhooks::Deliverer>,
+}
+
+impl Senders {
+    async fn send(&self, row: &phurax_core::db::OutboxRow) -> Result<()> {
+        #[cfg(feature = "webhooks")]
+        if row.topic.starts_with(crate::webhooks::TOPIC_PREFIX) {
+            return match &self.webhooks {
+                Some(w) => w.deliver(&row.topic, &row.message_id, &row.payload).await,
+                None => Err(Error::config("no [webhooks.endpoints] configured")),
+            };
+        }
+        #[cfg(feature = "messaging")]
+        if let Some(messaging) = &self.messaging {
+            let trace: Vec<(String, String)> = serde_json::from_str(&row.trace).unwrap_or_default();
+            return messaging
+                .publish_recorded(
+                    &row.topic,
+                    row.key.as_deref(),
+                    &trace,
+                    &row.message_id,
+                    row.payload.clone(),
+                )
+                .await;
+        }
+        Err(Error::config("no message broker configured"))
+    }
+
+    /// Webhook deliveries go to independent receivers: one that fails
+    /// must not hold up the others.
+    fn independent(row: &phurax_core::db::OutboxRow) -> bool {
+        row.topic.starts_with("phurax.webhooks.")
+    }
+}
+
 async fn relay_once(
     store: &dyn OutboxStore,
-    messaging: &Messaging,
+    senders: &Senders,
     cfg: &OutboxConfig,
 ) -> Result<usize> {
     let mut batch = store.claim_outbox(cfg.batch_size, cfg.max_attempts).await?;
     let mut sent = Vec::new();
-    let mut failure = None;
+    let mut failures = Vec::new();
     for row in batch.rows() {
-        let trace: Vec<(String, String)> = serde_json::from_str(&row.trace).unwrap_or_default();
-        match messaging
-            .publish_recorded(
-                &row.topic,
-                row.key.as_deref(),
-                &trace,
-                &row.message_id,
-                row.payload.clone(),
-            )
-            .await
-        {
+        match senders.send(row).await {
             Ok(()) => sent.push(row.id),
             Err(e) => {
                 let id = row.id;
@@ -323,13 +371,15 @@ async fn relay_once(
                     row.attempts,
                     cfg.max_backoff_secs as f64,
                 );
-                failure = Some((id, delay, msg));
-                // Keep the order: later rows wait for this one.
-                break;
+                failures.push((id, delay, msg));
+                if !Senders::independent(row) {
+                    // Keep the order: later rows wait for this one.
+                    break;
+                }
             }
         }
     }
-    if let Some((id, delay, msg)) = failure {
+    for (id, delay, msg) in failures {
         batch.failed(id, delay, &msg).await?;
     }
     let n = sent.len();
@@ -354,12 +404,32 @@ impl Extension for OutboxExtension {
     }
 
     async fn on_start(&self, container: &Arc<Container>) -> Result<()> {
-        let (Some(db), true) = (
-            container.try_get::<crate::db::Db>(),
-            phurax_messaging::is_active(container.config())?,
-        ) else {
+        let Some(db) = container.try_get::<crate::db::Db>() else {
             return Ok(());
         };
+        let senders = Senders {
+            #[cfg(feature = "messaging")]
+            messaging: if phurax_messaging::is_active(container.config())? {
+                Some(container.get::<Messaging>().await?)
+            } else {
+                None
+            },
+            #[cfg(feature = "webhooks")]
+            webhooks: crate::webhooks::Deliverer::from_config(container.config())?,
+        };
+        #[allow(unused_mut)]
+        let mut active = false;
+        #[cfg(feature = "messaging")]
+        {
+            active |= senders.messaging.is_some();
+        }
+        #[cfg(feature = "webhooks")]
+        {
+            active |= senders.webhooks.is_some();
+        }
+        if !active {
+            return Ok(());
+        }
         let cfg: OutboxConfig = container.config().get_section("outbox")?;
         if cfg.batch_size < 1 || cfg.poll_interval_ms == 0 || cfg.max_attempts < 1 {
             return Err(Error::config(
@@ -368,7 +438,6 @@ impl Extension for OutboxExtension {
         }
         let store: Arc<dyn OutboxStore> = Arc::new((*db).clone());
         store.create_outbox().await?;
-        let messaging = container.get::<Messaging>().await?;
         let last = Arc::new(Mutex::new(None));
         if cfg.ready_max_pending.is_some() || cfg.ready_max_age_secs.is_some() {
             container.add_health_check(Arc::new(BacklogHealth {
@@ -389,7 +458,7 @@ impl Extension for OutboxExtension {
                         Err(e) => tracing::warn!(error = %e, "outbox backlog"),
                     }
                 }
-                let pause = match relay_once(&*store, &messaging, &cfg).await {
+                let pause = match relay_once(&*store, &senders, &cfg).await {
                     // A full batch: more may be waiting.
                     Ok(n) if n as i64 == cfg.batch_size => Duration::ZERO,
                     Ok(_) => idle,
