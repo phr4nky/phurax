@@ -6,6 +6,12 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- Quantum-readiness gate: `cargo phurax verify --quantum` and `cargo phurax cbom --check` fail on
+  cryptography a quantum computer breaks that the application could replace now. Each weak CBOM
+  asset says what replacing it takes (fix, waiting for a standard, decided by others);
+  `[crypto.accept]` keeps one with a recorded reason. The inventory now also lists passkeys, DPoP
+  proofs and webhook signatures.
+
 - Field encryption (feature `encryption`): `Encryption::seal(context, &value)` / `open` with
   AES-256-GCM keys or hybrid post-quantum key pairs (ML-KEM-768 + X25519; instances with only the
   public key seal but cannot open), values bound to their context, key rotation (`primary`,
@@ -294,6 +300,7 @@ All notable changes to this project are documented here. The format follows
 - CI: third-party GitHub Actions are pinned to commit SHAs (Dependabot keeps them current).
 
 ### Fixed
+- Two `cargo phurax` messages (`skill`, `verify` lint hint) printed stray line breaks and spaces.
 - AG-UI: a client that disconnects no longer aborts the run before its tokens are counted; the
   run stops at the next piece and pays for what it used.
 - Tests that start several applications with the `oidc` extension at once failed with

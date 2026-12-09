@@ -1744,6 +1744,17 @@ let stock: Stock = self.inventory.get("/stock/42").on_behalf_of(&principal).send
   signatures, session encryption, hashes, randomness), what for, and its NIST quantum security
   level; the summary marks what a quantum computer breaks. `phurax::crypto::inventory(config)`
   returns the same list.
+- **Quantum readiness.** Every algorithm a quantum computer breaks says what replacing it takes:
+  `FIX` (this application can, and how: `[network] post_quantum = "require"`, `whsec_` instead of
+  `whsk_` webhook keys), `WAIT` (no post-quantum replacement yet: JWT and DPoP signatures, passkeys)
+  or `EXT` (others decide: server certificates, Ed25519 webhooks from a sender).
+  `cargo phurax verify --quantum` (or `cargo phurax cbom --check` alone, for CI) fails on `FIX`
+  with the prod configuration. Keeping one for now takes a written reason, recorded in the CBOM:
+
+  ```toml
+  [crypto.accept]
+  "network.post_quantum" = "the payment provider offers ML-KEM from Q3"
+  ```
 - Field encryption (`cargo phurax add encryption`) seals personal data before it is stored, with
   AES-256 or hybrid post-quantum keys; see [Field encryption](#field-encryption).
 - Released `cargo-phurax` binaries come with an SBOM and a signed SLSA build provenance
@@ -1801,7 +1812,9 @@ cargo phurax verify
 ```
 
 runs the format check, clippy with `-D warnings` and the tests, then asks the application what
-it exposes and prints every endpoint, RPC and tool that is callable without a login:
+it exposes and prints every endpoint, RPC and tool that is callable without a login
+(`--quantum` also fails on cryptography a quantum computer breaks that the application could
+replace, see [quantum readiness](#audit-attack-surface-supply-chain)):
 
 ```text
 ==> access rules
@@ -2748,8 +2761,6 @@ Next:
 
 - **Security**
   - Post-quantum signatures (ML-DSA) for access tokens, once JOSE standardises them
-  - Quantum-readiness gate: `cargo phurax verify --quantum` fails on cryptography a quantum
-    computer breaks
 
 ## License
 
