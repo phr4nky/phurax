@@ -27,6 +27,12 @@ futures-util = { workspace = true, optional = true }
 metrics = { workspace = true, optional = true }
 multer = { version = "3", optional = true }
 sha2 = { version = "0.11", optional = true }
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"], optional = true }
+h3 = { version = "0.0.8", optional = true }
+h3-quinn = { version = "0.0.10", optional = true }
+rustls = { workspace = true, optional = true }
+bytes = { version = "1", optional = true }
+tower = { workspace = true, optional = true }
 
 [features]
 ## WebSockets for controller endpoints (`WsUpgrade`).
@@ -35,6 +41,8 @@ ws = ["axum/ws", "dep:uuid"]
 ## and content types checked by their bytes.
 uploads = ["dep:multer", "dep:sha2", "dep:uuid", "tokio/fs", "tokio/io-util"]
 ## gRPC services (`#[grpc]`) on the application's router, over HTTP/2.
+## HTTP/3 (QUIC) next to HTTP/1.1 and HTTP/2 (`[server.http3]`).
+http3 = ["dep:quinn", "dep:h3", "dep:h3-quinn", "dep:rustls", "dep:bytes", "dep:tower", "dep:http-body-util", "dep:http-body", "dep:futures-util"]
 grpc = ["axum/http2", "dep:flate2", "dep:prost", "dep:prost-types", "dep:http-body-util", "dep:http-body", "dep:futures-util", "dep:metrics"]
 
 [dev-dependencies]

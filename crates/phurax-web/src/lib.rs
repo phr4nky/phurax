@@ -4,6 +4,8 @@
 #[cfg(feature = "grpc")]
 pub mod grpc;
 pub mod hardening;
+#[cfg(feature = "http3")]
+pub mod http3;
 pub mod middleware;
 #[cfg(feature = "uploads")]
 pub mod upload;

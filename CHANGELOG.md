@@ -6,6 +6,9 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- HTTP/3 (QUIC), feature `http3`, `[server.http3]`: the same router over QUIC with TLS 1.3 and
+  post-quantum key exchange, announced with `Alt-Svc`; bounded connections, streams and headers;
+  address validation under load; no 0-RTT.
 - Passkeys (WebAuthn) for browser sessions (`[auth.passkeys]`): register after an identity
   provider login, then log in with the passkey alone. Origin, relying party, user verification,
   one-time challenges bound to the browser, and signature counters are checked.

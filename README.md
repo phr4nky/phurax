@@ -1280,6 +1280,35 @@ ticket_store = "memory"  # or "redis"
 - Custom `TicketStore`s count through `hold`/`release`. The default implementations count
   nothing.
 
+### HTTP/3
+
+`cargo phurax add http3`. The same router is also served over QUIC on a UDP port:
+
+```toml
+[server.http3]
+enabled = true
+port = 8443                      # UDP; default: server.port
+cert_file = "/run/tls/tls.crt"   # PEM chain (a Kubernetes TLS secret, cert-manager)
+key_file = "/run/tls/tls.key"
+advertise_port = 443             # the port clients see, if a load balancer maps it
+```
+
+Responses over HTTP/1.1 and HTTP/2 announce HTTP/3 with `Alt-Svc: h3=":443"; ma=86400`
+(`advertise = false` turns that off). Browsers switch to it on their next request. Endpoints,
+access rules, middleware and security headers are the same on both transports, and response
+trailers are forwarded.
+
+- **TLS:** TLS 1.3 only, as QUIC requires, terminated in the application. Key exchange follows
+  `[network] post_quantum`: X25519MLKEM768 first, or only. 0-RTT is off, so no replayable early
+  data reaches an endpoint.
+- **Limits:**
+  - `max_connections` (10 000), `max_streams` per connection (100), `max_header_bytes` (64 KiB),
+    `idle_timeout_secs` (30).
+  - Once a quarter of the connections are in use, new addresses must prove they can receive
+    (QUIC retry), so spoofed floods cannot fill the server.
+- **Deployment:** open the UDP port in the Service and the load balancer. Many L7 ingresses only
+  speak HTTP/3 to clients themselves; in that case leave this off and let them do it.
+
 ### gRPC services
 
 Feature `grpc` (`cargo phurax add grpc`). A gRPC method is a method of a service, with the same
@@ -2465,7 +2494,7 @@ cargo phurax kube --image ghcr.io/acme/orders:1.4.0 --namespace shop \
 Next:
 
 - **Protocols**
-  - HTTP/3 (QUIC) next to HTTP/2, and WebTransport for low-latency streams
+  - WebTransport over HTTP/3 for low-latency streams and datagrams
 - **Security**
   - Post-quantum signatures (ML-DSA) for access tokens, once JOSE standardises them
 

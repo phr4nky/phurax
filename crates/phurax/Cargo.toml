@@ -69,6 +69,8 @@ grpc = ["phurax-web/grpc", "dep:hyper", "dep:hyper-util", "dep:http-body-util"]
 websockets = ["phurax-web/ws", "dep:sha2"]
 ## File uploads (`Uploads`): multipart, streamed, limited, types checked by their bytes.
 uploads = ["phurax-web/uploads"]
+## HTTP/3 (QUIC) next to HTTP/1.1 and HTTP/2 (`[server.http3]`), announced with Alt-Svc.
+http3 = ["phurax-web/http3"]
 ## Webhooks (Standard Webhooks): signed deliveries through the outbox, verified incoming ones.
 webhooks = ["dep:uuid", "dep:reqwest", "phurax-core/http-client", "dep:aws-lc-rs", "dep:base64"]
 
@@ -128,6 +130,13 @@ prost-reflect = "0.16"
 sha2 = "0.11"
 base64 = "0.23"
 aws-lc-rs = "1"
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
+h3 = "0.0.8"
+h3-quinn = "0.0.10"
+rustls.workspace = true
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
+bytes = "1"
+toml.workspace = true
 url.workspace = true
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "handshake"] }
 futures-util = { workspace = true, features = ["sink"] }
@@ -246,6 +255,10 @@ required-features = ["security", "testing"]
 [[test]]
 name = "session"
 required-features = ["oidc", "testing"]
+
+[[test]]
+name = "http3"
+required-features = ["http3", "testing"]
 
 [[test]]
 name = "passkeys"

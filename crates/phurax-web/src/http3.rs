@@ -1,0 +1,332 @@
+//! HTTP/3 (QUIC) next to HTTP/1.1 and HTTP/2: the same router, on a UDP
+//! port, with TLS 1.3 in the application.
+//!
+//! ```toml
+//! [server.http3]
+//! enabled = true
+//! port = 8443                       # UDP; default: server.port
+//! cert_file = "/run/tls/tls.crt"    # PEM chain
+//! key_file = "/run/tls/tls.key"     # PEM private key
+//! ```
+//!
+//! Every response over HTTP/1.1 and HTTP/2 announces it with
+//! `Alt-Svc: h3=":8443"; ma=86400` (`advertise = false` turns that off,
+//! `advertise_port` names the port clients see behind a load balancer).
+//!
+//! Protection:
+//! - TLS 1.3 only (QUIC requires it), with the process's key exchange
+//!   policy: post-quantum X25519MLKEM768 first, or only (`[network]
+//!   post_quantum = "require"`).
+//! - Bounded: concurrent connections (`max_connections`), streams per
+//!   connection (`max_streams`), header size (`max_header_bytes`), idle
+//!   connections close (`idle_timeout_secs`). New addresses must prove they
+//!   can receive (QUIC retry) once a quarter of the connections are in use,
+//!   so a spoofed flood cannot fill the server.
+//! - 0-RTT is off: no replayable early data reaches the endpoints.
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use axum::Router;
+use axum::body::Body;
+use axum::extract::ConnectInfo;
+use axum::http::{HeaderValue, Request, header};
+use bytes::{Buf, Bytes};
+use http_body_util::BodyExt;
+use phurax_core::{Config, Error, Result};
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use serde::Deserialize;
+use tower::ServiceExt;
+
+/// `[server.http3]`.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Http3Config {
+    /// Turns HTTP/3 on.
+    pub enabled: bool,
+    /// The UDP port; default: the TCP port (`server.port`).
+    pub port: Option<u16>,
+    /// The certificate chain (PEM).
+    pub cert_file: Option<String>,
+    /// The private key (PEM: PKCS#8, PKCS#1 or SEC1).
+    pub key_file: Option<String>,
+    /// Announce HTTP/3 with `Alt-Svc` on HTTP/1.1 and HTTP/2 responses.
+    pub advertise: bool,
+    /// The port in `Alt-Svc`, if clients reach it under another one.
+    pub advertise_port: Option<u16>,
+    /// Concurrent connections at most.
+    pub max_connections: usize,
+    /// Concurrent request streams per connection.
+    pub max_streams: u32,
+    /// Size of a request's headers at most.
+    pub max_header_bytes: u64,
+    /// Idle connections close after this.
+    pub idle_timeout_secs: u64,
+}
+
+impl Default for Http3Config {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            port: None,
+            cert_file: None,
+            key_file: None,
+            advertise: true,
+            advertise_port: None,
+            max_connections: 10_000,
+            max_streams: 100,
+            max_header_bytes: 64 * 1024,
+            idle_timeout_secs: 30,
+        }
+    }
+}
+
+impl Http3Config {
+    /// `[server.http3]`, checked: `None` when off.
+    pub fn load(config: &Config) -> Result<Option<Self>> {
+        let cfg: Self = config.get_section("server.http3")?;
+        if !cfg.enabled {
+            return Ok(None);
+        }
+        if cfg.cert_file.is_none() || cfg.key_file.is_none() {
+            return Err(Error::config(
+                "server.http3 needs cert_file and key_file (PEM): QUIC always uses TLS",
+            ));
+        }
+        if cfg.max_connections == 0 || cfg.max_streams == 0 || cfg.max_header_bytes < 1024 {
+            return Err(Error::config(
+                "server.http3: max_connections and max_streams must be positive, \
+                 max_header_bytes at least 1024",
+            ));
+        }
+        if !(1..=600).contains(&cfg.idle_timeout_secs) {
+            return Err(Error::config(
+                "server.http3.idle_timeout_secs must be 1 to 600",
+            ));
+        }
+        Ok(Some(cfg))
+    }
+
+    /// The `Alt-Svc` value for UDP port `port`, if announced.
+    pub fn alt_svc(&self, port: u16) -> Option<HeaderValue> {
+        if !self.advertise {
+            return None;
+        }
+        let port = self.advertise_port.unwrap_or(port);
+        HeaderValue::from_str(&format!("h3=\":{port}\"; ma=86400")).ok()
+    }
+
+    fn tls(&self) -> Result<rustls::ServerConfig> {
+        let read = |key: &str, path: &str| {
+            std::fs::read(path)
+                .map_err(|e| Error::config(format!("server.http3.{key}: cannot read {path}: {e}")))
+        };
+        let cert_file = self.cert_file.as_deref().unwrap_or_default();
+        let key_file = self.key_file.as_deref().unwrap_or_default();
+        let certs: Vec<CertificateDer<'static>> =
+            CertificateDer::pem_slice_iter(&read("cert_file", cert_file)?)
+                .collect::<std::result::Result<_, _>>()
+                .map_err(|_| {
+                    Error::config("server.http3.cert_file is not a PEM certificate chain")
+                })?;
+        if certs.is_empty() {
+            return Err(Error::config("server.http3.cert_file holds no certificate"));
+        }
+        let key = PrivateKeyDer::from_pem_slice(&read("key_file", key_file)?)
+            .map_err(|_| Error::config("server.http3.key_file is not a PEM private key"))?;
+        let mut tls = rustls::ServerConfig::builder_with_provider(phurax_core::net::tls_provider())
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .map_err(|e| Error::config(format!("server.http3: {e}")))?
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
+            .map_err(|e| Error::config(format!("server.http3: certificate and key: {e}")))?;
+        tls.alpn_protocols = vec![b"h3".to_vec()];
+        tls.max_early_data_size = 0;
+        Ok(tls)
+    }
+
+    /// Binds the UDP socket on `addr` (port replaced by `port` if set).
+    pub fn bind(&self, addr: SocketAddr) -> Result<quinn::Endpoint> {
+        let quic = quinn::crypto::rustls::QuicServerConfig::try_from(self.tls()?)
+            .map_err(|e| Error::config(format!("server.http3: {e}")))?;
+        let mut server = quinn::ServerConfig::with_crypto(Arc::new(quic));
+        let mut transport = quinn::TransportConfig::default();
+        transport
+            .max_concurrent_bidi_streams(self.max_streams.into())
+            // Clients open control and QPACK streams: three are enough.
+            .max_concurrent_uni_streams(3u32.into())
+            .max_idle_timeout(Some(
+                Duration::from_secs(self.idle_timeout_secs)
+                    .try_into()
+                    .map_err(Error::internal)?,
+            ));
+        server.transport_config(Arc::new(transport));
+        let addr = SocketAddr::new(addr.ip(), self.port.unwrap_or(addr.port()));
+        quinn::Endpoint::server(server, addr)
+            .map_err(|e| Error::config(format!("server.http3: cannot listen on udp {addr}: {e}")))
+    }
+}
+
+/// Serves `router` over HTTP/3 on `endpoint` until `shutdown` resolves.
+pub async fn serve(
+    router: Router,
+    endpoint: quinn::Endpoint,
+    cfg: Http3Config,
+    shutdown: impl std::future::Future<Output = ()>,
+) -> Result<()> {
+    let open = Arc::new(AtomicUsize::new(0));
+    let cfg = Arc::new(cfg);
+    tokio::pin!(shutdown);
+    loop {
+        let incoming = tokio::select! {
+            incoming = endpoint.accept() => incoming,
+            () = &mut shutdown => break,
+        };
+        let Some(incoming) = incoming else { break };
+        let n = open.load(Ordering::Relaxed);
+        if n >= cfg.max_connections {
+            incoming.refuse();
+            continue;
+        }
+        if n >= cfg.max_connections / 4 && !incoming.remote_address_validated() {
+            if let Err(e) = incoming.retry() {
+                tracing::debug!(error = %e, "QUIC retry failed");
+            }
+            continue;
+        }
+        let router = router.clone();
+        let cfg = cfg.clone();
+        let open = open.clone();
+        open.fetch_add(1, Ordering::Relaxed);
+        tokio::spawn(async move {
+            let remote = incoming.remote_address();
+            match incoming.await {
+                Ok(conn) => {
+                    if let Err(e) = connection(router, conn, remote, &cfg).await {
+                        tracing::debug!(%remote, error = %e, "HTTP/3 connection ended");
+                    }
+                }
+                Err(e) => tracing::debug!(%remote, error = %e, "QUIC handshake failed"),
+            }
+            open.fetch_sub(1, Ordering::Relaxed);
+        });
+    }
+    endpoint.close(0u32.into(), b"shutting down");
+    endpoint.wait_idle().await;
+    Ok(())
+}
+
+async fn connection(
+    router: Router,
+    conn: quinn::Connection,
+    remote: SocketAddr,
+    cfg: &Http3Config,
+) -> std::result::Result<(), h3::error::ConnectionError> {
+    let mut h3 = h3::server::builder()
+        .max_field_section_size(cfg.max_header_bytes)
+        .build(h3_quinn::Connection::new(conn))
+        .await?;
+    while let Some(resolver) = h3.accept().await? {
+        let router = router.clone();
+        tokio::spawn(async move {
+            match resolver.resolve_request().await {
+                Ok((req, stream)) => {
+                    if let Err(e) = request(router, req, stream, remote).await {
+                        tracing::debug!(%remote, error = %e, "HTTP/3 request failed");
+                    }
+                }
+                Err(e) => tracing::debug!(%remote, error = %e, "invalid HTTP/3 request"),
+            }
+        });
+    }
+    Ok(())
+}
+
+async fn request(
+    router: Router,
+    req: Request<()>,
+    stream: h3::server::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
+    remote: SocketAddr,
+) -> std::result::Result<(), h3::error::StreamError> {
+    let (mut send, recv) = stream.split();
+    let (mut parts, ()) = req.into_parts();
+    // HTTP/3 names the host in `:authority`; endpoints read `Host`.
+    if !parts.headers.contains_key(header::HOST)
+        && let Some(authority) = parts.uri.authority()
+        && let Ok(v) = HeaderValue::from_str(authority.as_str())
+    {
+        parts.headers.insert(header::HOST, v);
+    }
+    parts.extensions.insert(ConnectInfo(remote));
+    let body = futures_util::stream::unfold(recv, |mut recv| async move {
+        match recv.recv_data().await {
+            Ok(Some(mut chunk)) => {
+                let bytes = chunk.copy_to_bytes(chunk.remaining());
+                Some((Ok::<_, h3::error::StreamError>(bytes), recv))
+            }
+            Ok(None) => None,
+            Err(e) => Some((Err(e), recv)),
+        }
+    });
+    let req = Request::from_parts(parts, Body::from_stream(body));
+    let res = match router.oneshot(req).await {
+        Ok(res) => res,
+        Err(never) => match never {},
+    };
+    let (parts, mut body) = res.into_parts();
+    send.send_response(axum::http::Response::from_parts(parts, ()))
+        .await?;
+    while let Some(frame) = body.frame().await {
+        let Ok(frame) = frame else {
+            // The body failed midway: end the stream with an error.
+            send.stop_stream(h3::error::Code::H3_INTERNAL_ERROR);
+            return Ok(());
+        };
+        match frame.into_data() {
+            Ok(data) => send.send_data(data).await?,
+            Err(frame) => {
+                if let Ok(trailers) = frame.into_trailers() {
+                    send.send_trailers(trailers).await?;
+                    return Ok(());
+                }
+            }
+        }
+    }
+    send.finish().await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_are_checked() {
+        let on = |extra: &str| {
+            Config::from_toml_str(
+                &format!("[server.http3]\nenabled = true\n{extra}"),
+                phurax_core::Profile::Test,
+            )
+            .unwrap()
+        };
+        assert!(
+            Http3Config::load(&on("")).is_err(),
+            "needs certificate and key"
+        );
+        assert!(
+            Http3Config::load(&on("cert_file = \"a\"\nkey_file = \"b\"\nmax_streams = 0")).is_err()
+        );
+        let cfg = Http3Config::load(&on("cert_file = \"a\"\nkey_file = \"b\""))
+            .unwrap()
+            .unwrap();
+        assert!(
+            cfg.bind("127.0.0.1:0".parse().unwrap()).is_err(),
+            "missing files"
+        );
+        assert_eq!(cfg.alt_svc(8443).unwrap(), "h3=\":8443\"; ma=86400");
+        let off = Config::from_toml_str("", phurax_core::Profile::Test).unwrap();
+        assert!(Http3Config::load(&off).unwrap().is_none());
+    }
+}

@@ -259,6 +259,12 @@ const EXTENSIONS: &[Extension] = &[
         about: "File uploads (Uploads): multipart/form-data streamed to storage, size limits and content types checked by their bytes under [http.uploads]",
     },
     Extension {
+        name: "http3",
+        features: &["http3"],
+        deps: &[],
+        about: "HTTP/3 (QUIC) next to HTTP/1.1 and HTTP/2 with TLS 1.3 and post-quantum key exchange, announced with Alt-Svc, under [server.http3]",
+    },
+    Extension {
         name: "webhooks",
         features: &["webhooks"],
         deps: &[],
