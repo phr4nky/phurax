@@ -6,6 +6,10 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- Post-quantum key exchange for Redis, MongoDB and Kafka: `rediss://` URLs work (TLS) under the
+  process TLS policy and trust `[network] ca_certs`; MongoDB's driver runs on aws-lc-rs instead of
+  ring and offers X25519MLKEM768 first; Kafka allows only hybrid groups under
+  `post_quantum = "require"` (`ssl.curves.list` can then not be set).
 - Webhooks (feature `webhooks`, Standard Webhooks): `Webhooks::send` records a signed delivery
   (HMAC `v1` or Ed25519 `v1a`) in the outbox, sent after the commit with retries; a failing
   receiver does not hold up others. `IncomingWebhook` + `Webhooks::verify` check signature,

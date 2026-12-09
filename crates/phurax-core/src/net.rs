@@ -25,9 +25,9 @@
 //! recorded today cannot be decrypted later with a quantum computer.
 //! `post_quantum = "require"` allows only hybrid post-quantum groups on the
 //! connections that take the process's TLS policy: HTTP (identity provider,
-//! Vault, LLM providers, REST clients, OpenTelemetry) and Cassandra. A
-//! server without them is refused. PostgreSQL, MySQL and NATS offer the
-//! hybrid first but their drivers fall back to X25519.
+//! Vault, LLM providers, REST clients, OpenTelemetry), Cassandra, Redis and
+//! Kafka. A server without them is refused. PostgreSQL, MySQL, MongoDB and
+//! NATS offer the hybrid first but their drivers fall back to X25519.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -93,6 +93,17 @@ pub fn tls_provider() -> Arc<CryptoProvider> {
     CryptoProvider::get_default()
         .cloned()
         .unwrap_or_else(|| Arc::new(aws_lc_rs::default_provider()))
+}
+
+/// `true` when the process's TLS policy allows only hybrid post-quantum
+/// key exchange (`[network] post_quantum = "require"`).
+pub fn post_quantum_required() -> bool {
+    CryptoProvider::get_default().is_some_and(|p| {
+        !p.kx_groups.is_empty()
+            && p.kx_groups
+                .iter()
+                .all(|g| format!("{:?}", g.name()).contains("MLKEM"))
+    })
 }
 
 const CERT_MARKER: &str = "-----BEGIN CERTIFICATE-----";

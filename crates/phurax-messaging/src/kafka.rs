@@ -18,7 +18,10 @@
 //! - certificate and hostname verification cannot be switched off;
 //! - SASL/PLAIN only over TLS (`SASL_SSL`): the password would travel in clear text;
 //! - in the `prod` profile the connection must use TLS (`SSL` or `SASL_SSL`)
-//!   unless `messaging.allow_plaintext = true` (e.g. inside a service mesh with mTLS).
+//!   unless `messaging.allow_plaintext = true` (e.g. inside a service mesh with mTLS);
+//! - post-quantum key exchange: TLS offers the hybrid X25519MLKEM768 first
+//!   (OpenSSL 3.5+ default); with `[network] post_quantum = "require"` only
+//!   hybrid groups are allowed (`ssl.curves.list`, which then cannot be set).
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -126,6 +129,10 @@ impl KafkaBroker {
             config.profile(),
             config.get_or("messaging.allow_plaintext", false)?,
         )?;
+        let network = phurax_core::NetworkConfig::load(config)?;
+        if let Some((key, value)) = post_quantum_groups(&props, network.post_quantum)? {
+            base.set(key, value);
+        }
         let producer: FutureProducer = base
             .clone()
             .set("enable.idempotence", "true")
@@ -134,6 +141,30 @@ impl KafkaBroker {
             .map_err(|e| Error::config(format!("cannot create the Kafka producer: {e}")))?;
         Ok(Self { producer, base })
     }
+}
+
+/// OpenSSL names of the hybrid post-quantum groups.
+const HYBRID_GROUPS: &str = "X25519MLKEM768:SecP256r1MLKEM768";
+
+/// The property that limits TLS to hybrid post-quantum key exchange under
+/// `post_quantum = "require"`; `prefer` keeps OpenSSL's default, which
+/// offers X25519MLKEM768 first.
+fn post_quantum_groups(
+    props: &BTreeMap<String, String>,
+    policy: phurax_core::PostQuantum,
+) -> Result<Option<(&'static str, &'static str)>> {
+    if policy != phurax_core::PostQuantum::Require {
+        return Ok(None);
+    }
+    for key in ["ssl.curves.list", "ssl.groups.list"] {
+        if props.contains_key(key) {
+            return Err(Error::config(format!(
+                "messaging.kafka.\"{key}\" cannot be set with network.post_quantum = \"require\": \
+                 Phurax allows only the hybrid groups ({HYBRID_GROUPS})"
+            )));
+        }
+    }
+    Ok(Some(("ssl.curves.list", HYBRID_GROUPS)))
 }
 
 fn kafka_trace_context(msg: &rdkafka::message::BorrowedMessage<'_>) -> super::TraceHeaders {
@@ -300,6 +331,124 @@ pub(crate) async fn dev_service(config: &Config) -> Result<String> {
 mod tests {
     use super::*;
     use phurax_core::Profile;
+
+    /// A TLS server offering only `groups`; records each agreed group.
+    async fn tls_server(
+        groups: Vec<&'static dyn tokio_rustls::rustls::crypto::SupportedKxGroup>,
+    ) -> (u16, std::path::PathBuf, Arc<std::sync::Mutex<Vec<String>>>) {
+        use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair};
+        use tokio_rustls::rustls;
+        let ca_key = KeyPair::generate().unwrap();
+        let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        ca_params
+            .distinguished_name
+            .push(DnType::CommonName, "test root ca");
+        let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+        let issuer = Issuer::new(ca_params, ca_key);
+        let key = KeyPair::generate().unwrap();
+        let cert = CertificateParams::new(vec!["localhost".into()])
+            .unwrap()
+            .signed_by(&key, &issuer)
+            .unwrap();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let ca = std::env::temp_dir().join(format!("phurax-kafka-pq-{nanos}.pem"));
+        std::fs::write(&ca, ca_cert.pem()).unwrap();
+        let provider = rustls::crypto::CryptoProvider {
+            kx_groups: groups,
+            ..rustls::crypto::aws_lc_rs::default_provider()
+        };
+        let config = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![cert.der().clone()],
+                rustls::pki_types::PrivateKeyDer::Pkcs8(key.serialize_der().into()),
+            )
+            .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let record = seen.clone();
+        tokio::spawn(async move {
+            loop {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let (acceptor, record) = (acceptor.clone(), record.clone());
+                tokio::spawn(async move {
+                    if let Ok(tls) = acceptor.accept(tcp).await
+                        && let Some(g) = tls.get_ref().1.negotiated_key_exchange_group()
+                    {
+                        record.lock().unwrap().push(format!("{:?}", g.name()));
+                    }
+                });
+            }
+        });
+        (port, ca, seen)
+    }
+
+    /// Lets librdkafka connect over TLS; returns the groups the server saw.
+    async fn handshake(
+        groups: Vec<&'static dyn tokio_rustls::rustls::crypto::SupportedKxGroup>,
+        policy: phurax_core::PostQuantum,
+    ) -> Vec<String> {
+        let (port, ca, seen) = tls_server(groups).await;
+        let mut config = ClientConfig::new();
+        config
+            .set("bootstrap.servers", format!("localhost:{port}"))
+            .set("security.protocol", "SSL")
+            .set("ssl.ca.location", ca.display().to_string())
+            .set("log_level", "0");
+        if let Some((k, v)) = post_quantum_groups(&BTreeMap::new(), policy).unwrap() {
+            config.set(k, v);
+        }
+        let client: rdkafka::producer::BaseProducer = config.create().unwrap();
+        let _ = tokio::task::spawn_blocking(move || {
+            client.client().fetch_metadata(None, Duration::from_secs(2))
+        })
+        .await;
+        let _ = std::fs::remove_file(ca);
+        seen.lock().unwrap().clone()
+    }
+
+    #[tokio::test]
+    async fn tls_offers_and_can_require_post_quantum_key_exchange() {
+        use phurax_core::PostQuantum::{Prefer, Require};
+        use tokio_rustls::rustls::crypto::aws_lc_rs::kx_group::{
+            SECP256R1, X25519, X25519MLKEM768,
+        };
+        // Default: the hybrid group is offered first and chosen.
+        let seen = handshake(vec![X25519, X25519MLKEM768], Prefer).await;
+        assert!(
+            !seen.is_empty() && seen.iter().all(|g| g == "X25519MLKEM768"),
+            "{seen:?}"
+        );
+        // Prefer still talks to a classical broker.
+        let seen = handshake(vec![X25519, SECP256R1], Prefer).await;
+        assert!(!seen.is_empty(), "{seen:?}");
+        // Require refuses it: no handshake completes.
+        let seen = handshake(vec![X25519, SECP256R1], Require).await;
+        assert!(seen.is_empty(), "{seen:?}");
+        let seen = handshake(vec![X25519, X25519MLKEM768], Require).await;
+        assert!(
+            !seen.is_empty() && seen.iter().all(|g| g == "X25519MLKEM768"),
+            "{seen:?}"
+        );
+        // The group list cannot be loosened by configuration.
+        let err = post_quantum_groups(&props(&[("ssl.curves.list", "X25519")]), Require)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("ssl.curves.list"), "{err}");
+        assert!(
+            post_quantum_groups(&props(&[("ssl.curves.list", "X25519")]), Prefer)
+                .unwrap()
+                .is_none()
+        );
+    }
 
     fn props(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
         pairs
