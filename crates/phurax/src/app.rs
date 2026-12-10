@@ -550,6 +550,16 @@ fn proto_files() -> std::collections::BTreeMap<String, String> {
 
 /// Prints all endpoints as JSON and exits (used by `cargo phurax routes`).
 fn print_routes() {
+    let profile_config = phurax_core::Profile::from_env().and_then(Config::load).ok();
+    let all = self_report(profile_config.as_ref());
+    println!("{}", serde_json::to_string_pretty(&all).unwrap_or_default());
+}
+
+/// What the application reports about itself: endpoints with their access
+/// rules, MCP tools, the crypto inventory, … (`cargo phurax routes`, `cbom`,
+/// `api-diff`, …). `config` is the configuration of the profile in
+/// PHURAX_PROFILE (default prod); without a readable one the defaults apply.
+fn self_report(profile_config: Option<&Config>) -> serde_json::Value {
     let routes: Vec<serde_json::Value> = phurax_web::routes()
         .into_iter()
         .map(|r| {
@@ -573,7 +583,6 @@ fn print_routes() {
             })
         })
         .collect();
-    let profile_config = phurax_core::Profile::from_env().and_then(Config::load).ok();
     #[allow(unused_mut)]
     let mut all = serde_json::json!({
         "routes": routes,
@@ -590,20 +599,58 @@ fn print_routes() {
         "proto": proto_files(),
         // The configuration of the profile in PHURAX_PROFILE (default prod);
         // without a readable one the defaults apply.
-        "crypto": crate::crypto::inventory(profile_config.as_ref())
+        "crypto": crate::crypto::inventory(profile_config)
         .iter()
         .map(crate::crypto::CryptoAsset::to_cyclonedx)
         .collect::<Vec<_>>(),
-        "third_parties": crate::third_parties::report(profile_config.as_ref()),
+        "third_parties": crate::third_parties::report(profile_config),
         // What `cargo phurax threat-model` reads besides the entry points.
         "features": crate::introspect::features(),
-        "hardening": crate::introspect::hardening(profile_config.as_ref()),
+        "hardening": crate::introspect::hardening(profile_config),
+        "api_diff": api_diff_report(profile_config),
     });
+    #[cfg(feature = "openapi")]
+    {
+        all["openapi"] = openapi_report(profile_config);
+    }
     #[cfg(feature = "llm")]
     {
         all["ai"] = ai_report();
     }
-    println!("{}", serde_json::to_string_pretty(&all).unwrap_or_default());
+    all
+}
+
+/// The changes `cargo phurax api-diff --check` lets pass: `[api_diff.accept]`
+/// maps a change id to the reason; an empty reason accepts nothing.
+fn api_diff_report(config: Option<&Config>) -> serde_json::Value {
+    let Some(config) = config else {
+        return serde_json::json!({ "accept": {} });
+    };
+    match config.get_section::<std::collections::BTreeMap<String, String>>("api_diff.accept") {
+        Ok(accept) => {
+            let accept: std::collections::BTreeMap<_, _> = accept
+                .into_iter()
+                .filter(|(_, reason)| !reason.trim().is_empty())
+                .collect();
+            serde_json::json!({ "accept": accept })
+        }
+        Err(e) => serde_json::json!({ "error": e.to_string() }),
+    }
+}
+
+/// The OpenAPI document `/q/openapi` serves, built without a server.
+#[cfg(feature = "openapi")]
+fn openapi_report(config: Option<&Config>) -> serde_json::Value {
+    let fallback;
+    let config = match config {
+        Some(c) => c,
+        None => {
+            fallback = Config::empty(phurax_core::Profile::Prod);
+            &fallback
+        }
+    };
+    phurax_openapi::build_document(config, &phurax_web::routes())
+        .unwrap_or_else(|e| serde_json::json!({ "error": e.to_string() }))
 }
 
 /// The AI register of the profile in PHURAX_PROFILE as CycloneDX components
@@ -628,6 +675,40 @@ fn ai_report() -> serde_json::Value {
             })
         }
         Err(e) => serde_json::json!({ "error": e.to_string() }),
+    }
+}
+
+#[cfg(test)]
+mod report_tests {
+    use super::*;
+
+    fn config(text: &str) -> Config {
+        Config::from_toml_str(text, Profile::Prod).unwrap()
+    }
+
+    #[test]
+    fn api_diff_accept_is_reported_without_blank_reasons() {
+        let c = config(
+            "[api_diff.accept]\n\"security:public:GET /api/status\" = \"status page for the \
+             load balancer\"\n\"breaking:removed:GET /old\" = \"  \"\n",
+        );
+        let report = self_report(Some(&c));
+        let accept = report["api_diff"]["accept"].as_object().unwrap();
+        assert_eq!(accept.len(), 1, "{accept:?}");
+        assert!(accept.contains_key("security:public:GET /api/status"));
+        // A value that is not a reason is an error, not an empty list.
+        let bad = config("[api_diff.accept]\n\"x\" = 1\n");
+        assert!(api_diff_report(Some(&bad))["error"].is_string());
+        assert_eq!(api_diff_report(None)["accept"], serde_json::json!({}));
+    }
+
+    #[cfg(feature = "openapi")]
+    #[test]
+    fn openapi_document_is_reported_without_a_server() {
+        let report = self_report(Some(&config("[openapi]\ntitle = \"Shop\"\n")));
+        assert_eq!(report["openapi"]["info"]["title"], "Shop");
+        assert!(report["openapi"]["paths"].is_object());
+        assert!(openapi_report(None)["openapi"].is_string());
     }
 }
 

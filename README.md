@@ -2094,6 +2094,10 @@ let stock: Stock = self.inventory.get("/stock/42").on_behalf_of(&principal).send
 - `cargo phurax threat-model` writes a STRIDE threat model derived from the application itself
   (`threat-model.md`, or `--format json`): what Phurax already mitigates and what is still open,
   with the fix. See [Threat model from the code](#threat-model-from-the-code).
+- `cargo phurax api-diff --base api-baseline.json --check` compares the API with a committed
+  snapshot and fails a merge request that widens access (an endpoint made public, a role added,
+  a rate limit or `#[audited]` dropped) or breaks clients, unless the change is accepted with a
+  reason (see [API changes in review](#api-changes-in-review)).
 - Field encryption (`cargo phurax add encryption`) seals personal data before it is stored, with
   AES-256 or hybrid post-quantum keys; see [Field encryption](#field-encryption). `Erasure` deletes
   a data subject's data everywhere, backups included, by deleting its key.
@@ -2153,6 +2157,57 @@ wrote threat-model.md
 The model covers what Phurax can see. Business rules (who may see whose order) and the
 infrastructure around the application still need their own review. The report it reads is the
 application's own (`PHURAX_PRINT_ROUTES=1`): settings, limits, counts and origins, never secrets.
+### API changes in review
+
+`cargo phurax api-diff` tells a reviewer, before the merge, what a change does to the API contract
+and to its security surface. Save a snapshot once and commit it:
+
+```bash
+cargo phurax api-diff --save api-baseline.json        # [--profile prod]
+```
+
+In CI, compare the application with it:
+
+```bash
+cargo phurax api-diff --base api-baseline.json --check   # [--format json]
+```
+
+```text
+SECURITY: wider access (fails --check)
+  security:public:GET /api/users/stats
+      now public (was roles admin): anyone can call it without credentials
+  security:widened:DELETE /api/users/{id}
+      role(s) support allowed too (was roles admin)
+  security:audit:DELETE /api/users/{id}
+      #[audited] removed: its calls are no longer audit events
+
+BREAKING: existing clients may stop working (fails --check)
+  breaking:required:POST /api/users:body.phone
+      new required property `phone`
+```
+
+- **Security** (listed first): an endpoint, MCP tool, resource, prompt or GraphQL field that became
+  public or is new and public; a rule that lets more callers in (a role or permission added to the
+  allow list — any one of them suffices — or roles replaced by `#[authenticated]`); a rate limit
+  removed or raised; `#[audited]` or a middleware removed; a tool marked destructive.
+- **Breaking**: an endpoint removed or its method changed, a path parameter renamed, the success
+  status changed, a new required query or header parameter; in a request body a new required
+  property, a changed type or a removed enum value; in a response a removed property, a changed
+  type or one that may be missing or `null` now; a content type removed. Schemas come from the
+  OpenAPI document (feature `openapi`), with `$ref`s followed; a change api-diff does not analyse
+  (`oneOf` with data, `allOf`, …) is reported as `breaking:review:…`.
+- **Tightened** (listed, never fails): fewer callers allowed, a lower rate limit. Clients without
+  the new rights get 401/403.
+- **Compatible**: new endpoints, optional parameters and properties, new response properties, new
+  enum values in a response (with a note: strict clients may reject a value they do not know).
+- `--check` fails on security and breaking changes. An intended one is accepted by its id, with a
+  reason, in `phurax.toml`; accepted ids that match no change are noted. Save a new baseline once
+  the change is released.
+
+  ```toml
+  [api_diff.accept]
+  "security:public:GET /api/users/stats" = "the status page shows the counts"
+  ```
 
 ## Built for AI agents (and humans)
 

@@ -1,5 +1,6 @@
 //! `cargo phurax` – the Phurax command line.
 
+mod api_diff;
 mod kube;
 mod pki;
 mod skill;
@@ -228,6 +229,27 @@ enum Cmd {
         /// Fail on OPEN threats rated high.
         #[arg(long)]
         check: bool,
+    },
+    /// Compare the API with a saved snapshot: what a change breaks for
+    /// clients and, first, what it opens up (an endpoint that became public,
+    /// a role added to a rule, a rate limit or `#[audited]` removed).
+    ApiDiff {
+        /// Write a snapshot of the API (commit it, e.g. `api-baseline.json`).
+        #[arg(long, value_name = "FILE", conflicts_with_all = ["base", "check"])]
+        save: Option<PathBuf>,
+        /// The snapshot to compare with.
+        #[arg(long, value_name = "FILE", required_unless_present = "save")]
+        base: Option<PathBuf>,
+        /// The profile whose configuration counts.
+        #[arg(long, default_value = "prod")]
+        profile: String,
+        /// Fail on wider access and breaking changes not accepted under
+        /// `[api_diff.accept]` in phurax.toml.
+        #[arg(long)]
+        check: bool,
+        /// Output format.
+        #[arg(long, value_enum, default_value = "text")]
+        format: DiffFormat,
     },
     /// Check dependencies for known vulnerabilities and license issues.
     Audit,
@@ -739,6 +761,17 @@ fn main() {
             format,
             check,
         } => threat_model(output, &profile, &format, check),
+        Cmd::ApiDiff {
+            save,
+            base,
+            profile,
+            check,
+            format,
+        } => match (save, base) {
+            (Some(file), _) => api_snapshot(&file, &profile),
+            (None, Some(base)) => api_diff(&base, &profile, check, format),
+            (None, None) => Err(anyhow::anyhow!("pass --save FILE or --base FILE")),
+        },
         Cmd::Audit => audit(),
         Cmd::AuditTrail {
             action: TrailCmd::Key { id },
@@ -1642,6 +1675,92 @@ fn threat_model(output: Option<PathBuf>, profile: &str, format: &str, check: boo
     let blocking = threat_model::blocking(&threats);
     if check && blocking > 0 {
         bail!("{blocking} open threat(s) rated high: apply the fix each one names");
+    }
+    Ok(())
+}
+
+/// How `cargo phurax api-diff` prints its report.
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum DiffFormat {
+    /// Grouped by category, for people.
+    Text,
+    /// For tools.
+    Json,
+}
+
+fn check_profile(profile: &str) -> Result<()> {
+    if !matches!(profile, "dev" | "test" | "prod") {
+        bail!("--profile is dev, test or prod");
+    }
+    Ok(())
+}
+
+/// `cargo phurax api-diff --save FILE`.
+fn api_snapshot(file: &Path, profile: &str) -> Result<()> {
+    check_profile(profile)?;
+    let report = app_report(profile)?;
+    let snap = api_diff::snapshot(&report, profile);
+    fs::write(file, serde_json::to_string_pretty(&snap)? + "\n")?;
+    let count = |key: &str| snap[key].as_array().map_or(0, Vec::len);
+    println!(
+        "wrote {}: {} endpoint(s), {} MCP tool(s), {} GraphQL field(s); {}",
+        file.display(),
+        count("routes"),
+        count("tools"),
+        count("graphql"),
+        if snap["openapi"].is_object() {
+            "with the OpenAPI document (request and response schemas are compared)"
+        } else {
+            "without an OpenAPI document (add the `openapi` extension to compare request and \
+             response schemas)"
+        }
+    );
+    Ok(())
+}
+
+/// `cargo phurax api-diff --base FILE`.
+fn api_diff(base: &Path, profile: &str, check: bool, format: DiffFormat) -> Result<()> {
+    check_profile(profile)?;
+    let name = base.display().to_string();
+    let text = fs::read_to_string(base).with_context(|| {
+        format!(
+            "cannot read {name}: write a baseline first with `cargo phurax api-diff --save {name}`"
+        )
+    })?;
+    let old: serde_json::Value =
+        serde_json::from_str(&text).with_context(|| format!("{name} is not JSON"))?;
+    api_diff::check_snapshot(&old, &name)?;
+    let report = app_report(profile)?;
+    let result = api_diff::Report {
+        changes: api_diff::diff(&old, &api_diff::snapshot(&report, profile)),
+        accept: api_diff::accepted(&report["api_diff"])?,
+    };
+    match format {
+        DiffFormat::Text => {
+            if old["profile"].as_str().is_some_and(|p| p != profile) {
+                println!(
+                    "note: {name} was saved with profile {}, compared with {profile}",
+                    old["profile"].as_str().unwrap_or_default()
+                );
+            }
+            print!("{}", result.text(&name));
+        }
+        DiffFormat::Json => println!("{}", serde_json::to_string_pretty(&result.json(&name))?),
+    }
+    let failing = result.failing();
+    if check && failing > 0 {
+        bail!(
+            "{failing} change(s) widen access or break clients: undo them, or accept each with \
+             a reason under [api_diff.accept] in phurax.toml (key: its id), e.g.\n\n  \
+             [api_diff.accept]\n  \"{}\" = \"why it is intended\"\n\nand save a new baseline \
+             once it is released (`cargo phurax api-diff --save {name}`)",
+            result
+                .changes
+                .iter()
+                .find(|c| c.category.fails() && !result.accept.contains_key(&c.id))
+                .map(|c| c.id.as_str())
+                .unwrap_or_default()
+        );
     }
     Ok(())
 }
