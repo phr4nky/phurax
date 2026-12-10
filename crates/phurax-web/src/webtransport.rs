@@ -360,7 +360,7 @@ pub(crate) async fn connection(
                 let uri = req.uri().clone();
                 match Wt::accept(req, stream, h3).await {
                     Ok(wt) => {
-                        tracing::info!(target: "phurax::audit", %remote, path = uri.path(), "WebTransport session");
+                        tracing::info!(target: "phurax::audit", action = "webtransport.session", %remote, path = uri.path(), "WebTransport session");
                         run(router, Arc::new(wt), handler, remote, &cfg.webtransport).await;
                     }
                     Err(e) => tracing::debug!(%remote, error = %e, "WebTransport session failed"),
@@ -396,7 +396,7 @@ async fn decide(
     parts.headers = req.headers().clone();
     crate::http3::prepare(&mut parts, remote);
     if let Some(reason) = cfg.refuse_origin(&parts) {
-        tracing::warn!(target: "phurax::audit", %remote, reason, "WebTransport session refused");
+        tracing::warn!(target: "phurax::audit", action = "webtransport.refused", %remote, reason, "WebTransport session refused");
         return Err(Error::forbidden("WebTransport session from another origin").into_response());
     }
     let slot = Slot(Arc::new(Mutex::new(None)));

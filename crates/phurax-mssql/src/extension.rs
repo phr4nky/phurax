@@ -210,7 +210,7 @@ fn rotate_credentials(
             match url::parse(&next.0, next.1.as_deref()) {
                 Ok(parsed) => {
                     *options.write().unwrap_or_else(|e| e.into_inner()) = parsed;
-                    tracing::info!(target: "phurax::audit", "database credentials rotated: new connections use them");
+                    tracing::info!(target: "phurax::audit", action = "credentials.rotated", "database credentials rotated: new connections use them");
                     current = next;
                 }
                 Err(e) => tracing::warn!(error = %e, "rotated database credentials not applied"),

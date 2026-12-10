@@ -407,6 +407,12 @@ const EXTENSIONS: &[Extension] = &[
         about: "Tamper-evident audit log: phurax::audit events hash-chained, checkpoints signed with ML-DSA-65 (cargo phurax audit-trail verify)",
     },
     Extension {
+        name: "security-events",
+        features: &["security-events"],
+        deps: &[],
+        about: "Security events for SIEMs: logins, refusals, rate limits, approvals as OCSF 1.3, to the log or a collector over HTTPS ([security_events])",
+    },
+    Extension {
         name: "encryption",
         features: &["encryption"],
         deps: &[],

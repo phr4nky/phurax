@@ -7,9 +7,20 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- Security events for SIEMs (feature `security-events`): every `phurax::audit` event as an OCSF
+  1.3 event (Authentication, Account Change, API Activity) with the client address, to the log
+  (`[security_events] sink = "log"`, target `phurax::security_events`) or in batches to a collector
+  over HTTPS (`sink = "http"`, `url`, `token` from `PHURAX_SECURITY_EVENTS__TOKEN`, `exclude`,
+  `batch_size`, `flush_secs`, `queue`), retried with backoff; metrics
+  `security_events_total`, `security_events_dropped_total`, `security_events_failed_total`.
+  `401`, `403` and `429` responses nothing else reported are logged as `http.refused` audit
+  events, once per client and status a minute. Audit events raised in a request carry
+  `client_ip`, and the framework's security events name their `action` (`login`,
+  `login.refused`, `logout`, `passkey.*`, `api_key.*`, `csrf.refused`, `websocket.refused`,
+  `rate_limit`, `policy.denied`, …).
 - `cargo phurax third-parties [--profile prod] [--check]`: the register of third-party providers
   (CycloneDX 1.6 services) from the configuration: REST clients and token endpoints, LLM providers,
-  database, Redis, broker, identity provider, Vault, SMTP, OTLP collector, webhook targets; host
+  database, Redis, broker, identity provider, Vault, SMTP, OTLP collector, SIEM collector, webhook targets; host
   and port only, never credentials. `[third_parties."host"]` records provider, criticality,
   contract, exit plan, location and data; `--check` fails on undescribed hosts, critical providers
   without contract or exit plan, and plaintext connections. `phurax::third_parties`.
@@ -291,6 +302,8 @@ All notable changes to this project are documented here. The format follows
     / `PHURAX_REGISTRY`) take Phurax from an internal mirror or Cargo registry.
 
 ### Changed
+- `phurax_core::audit::set_sink` is now `add_sink`: several sinks (the audit trail and the
+  security event stream) receive every `phurax::audit` event.
 - Knowledge searches are hybrid by default (meaning and words); set `[knowledge] search =
   "vector"` for the earlier behaviour. `knowledge::Query` has a new field `words`. With a rerank
   model, `Hit::score` is the rerank score instead of the cosine similarity.

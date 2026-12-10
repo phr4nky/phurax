@@ -345,7 +345,7 @@ impl Secrets {
         };
         if !changed.is_empty() {
             for key in &changed {
-                tracing::info!(target: "phurax::audit", key = %key, "secret changed");
+                tracing::info!(target: "phurax::audit", action = "secret.changed", key = %key, "secret changed");
             }
             self.inner
                 .changes

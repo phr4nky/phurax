@@ -49,41 +49,135 @@ pub fn record(action: &str, method: &str, route: &str, principal: Option<&Princi
     );
 }
 
+tokio::task_local! {
+    static REQUEST: RequestScope;
+}
+
+struct RequestScope {
+    client_ip: Option<std::net::IpAddr>,
+    audited: std::sync::atomic::AtomicBool,
+}
+
+/// Runs one request: `phurax::audit` events raised while it runs get the
+/// client address (`client_ip`), and the second value says whether any was
+/// raised (the HTTP layer reports refusals nobody else reported).
+pub async fn request_scope<F: std::future::Future>(
+    client_ip: Option<std::net::IpAddr>,
+    f: F,
+) -> (F::Output, bool) {
+    let scope = RequestScope {
+        client_ip,
+        audited: std::sync::atomic::AtomicBool::new(false),
+    };
+    REQUEST
+        .scope(scope, async {
+            let out = f.await;
+            let audited = REQUEST
+                .try_with(|r| r.audited.load(std::sync::atomic::Ordering::Relaxed))
+                .unwrap_or(false);
+            (out, audited)
+        })
+        .await
+}
+
+/// Notes that the current request raised a `phurax::audit` event (the
+/// logging layer calls it for every one).
+pub fn note_event() {
+    let _ = REQUEST.try_with(|r| r.audited.store(true, std::sync::atomic::Ordering::Relaxed));
+}
+
+/// The client address of the request running on this task, if any.
+pub fn client_ip() -> Option<std::net::IpAddr> {
+    REQUEST.try_with(|r| r.client_ip).ok().flatten()
+}
+
 /// Receives every `phurax::audit` event (its level and fields), e.g. to
-/// append it to a signed audit trail. Called from inside the tracing
-/// subscriber: it must not log, block or panic, only hand the event on.
+/// append it to a signed audit trail or to stream it to a SIEM. Called from
+/// inside the tracing subscriber: it must not log, block or panic, only hand
+/// the event on.
 pub type AuditSink =
     std::sync::Arc<dyn Fn(&str, serde_json::Map<String, serde_json::Value>) + Send + Sync>;
 
-static SINK: std::sync::RwLock<Option<AuditSink>> = std::sync::RwLock::new(None);
+static SINKS: std::sync::RwLock<Vec<AuditSink>> = std::sync::RwLock::new(Vec::new());
 
-/// Installs the sink for `phurax::audit` events (the audit trail does at
-/// start); replaces an earlier one.
-pub fn set_sink(sink: AuditSink) {
-    *SINK.write().unwrap_or_else(|e| e.into_inner()) = Some(sink);
+/// Adds a sink for `phurax::audit` events (the audit trail and the security
+/// event stream do at start). Every sink receives every event.
+pub fn add_sink(sink: AuditSink) {
+    SINKS.write().unwrap_or_else(|e| e.into_inner()).push(sink);
 }
 
-/// Removes the sink, if it is still `sink`.
+/// Removes `sink`, if it is still installed.
 pub fn clear_sink(sink: &AuditSink) {
-    let mut current = SINK.write().unwrap_or_else(|e| e.into_inner());
-    if current
-        .as_ref()
-        .is_some_and(|c| std::sync::Arc::ptr_eq(c, sink))
-    {
-        *current = None;
-    }
+    SINKS
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|c| !std::sync::Arc::ptr_eq(c, sink));
 }
 
 /// Whether a sink is installed (the subscriber skips collecting fields
 /// otherwise).
 pub fn has_sink() -> bool {
-    SINK.read().unwrap_or_else(|e| e.into_inner()).is_some()
+    !SINKS.read().unwrap_or_else(|e| e.into_inner()).is_empty()
 }
 
-/// Hands an event to the sink (the logging layer calls it).
-pub fn forward(level: &str, fields: serde_json::Map<String, serde_json::Value>) {
-    let sink = SINK.read().unwrap_or_else(|e| e.into_inner()).clone();
-    if let Some(sink) = sink {
-        sink(level, fields);
+/// Hands an event to every sink (the logging layer calls it), with the
+/// client address of the current request when the event has none.
+pub fn forward(level: &str, mut fields: serde_json::Map<String, serde_json::Value>) {
+    if !fields.contains_key("client_ip")
+        && let Some(ip) = client_ip()
+    {
+        fields.insert("client_ip".into(), ip.to_string().into());
+    }
+    let sinks = SINKS.read().unwrap_or_else(|e| e.into_inner()).clone();
+    if let Some((last, rest)) = sinks.split_last() {
+        for sink in rest {
+            sink(level, fields.clone());
+        }
+        last(level, fields);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn every_sink_receives_every_event() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let sink = |name: &'static str| -> AuditSink {
+            let seen = seen.clone();
+            Arc::new(move |level, fields| {
+                if fields.get("marker").is_some() {
+                    seen.lock().unwrap().push(format!("{name}:{level}"));
+                }
+            })
+        };
+        let (a, b) = (sink("a"), sink("b"));
+        add_sink(a.clone());
+        add_sink(b.clone());
+        let mut fields = serde_json::Map::new();
+        fields.insert("marker".into(), true.into());
+        forward("WARN", fields.clone());
+        clear_sink(&a);
+        forward("INFO", fields);
+        clear_sink(&b);
+        assert_eq!(*seen.lock().unwrap(), ["a:WARN", "b:WARN", "b:INFO"]);
+    }
+
+    #[tokio::test]
+    async fn requests_add_the_client_address_and_note_events() {
+        let ip: std::net::IpAddr = "203.0.113.7".parse().unwrap();
+        let ((), audited) = request_scope(Some(ip), async {}).await;
+        assert!(!audited);
+        let (seen, audited) = request_scope(Some(ip), async {
+            note_event();
+            client_ip()
+        })
+        .await;
+        assert!(audited);
+        assert_eq!(seen, Some(ip));
+        assert_eq!(client_ip(), None);
+        note_event(); // outside a request: nothing to note
     }
 }

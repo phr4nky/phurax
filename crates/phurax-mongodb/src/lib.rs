@@ -1169,7 +1169,7 @@ fn rotate_credentials(
             match build_client(&next.0, next.1.as_deref(), max).await {
                 Ok((client, database)) => {
                     Db { handle }.replace(client, &database);
-                    tracing::info!(target: "phurax::audit", "MongoDB credentials rotated: a new client uses them");
+                    tracing::info!(target: "phurax::audit", action = "credentials.rotated", "MongoDB credentials rotated: a new client uses them");
                     current = next;
                 }
                 Err(e) => tracing::warn!(error = %e, "rotated MongoDB credentials not applied"),

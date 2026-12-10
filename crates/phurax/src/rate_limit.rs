@@ -194,7 +194,7 @@ async fn limit(limits: RateLimits, req: Request, next: Next) -> Response {
         return next.run(req).await;
     };
     let retry_after = ((window + 1) * WINDOW_SECS).saturating_sub(now).max(1);
-    tracing::warn!(target: "phurax::audit", scope, subject = %principal.subject, tenant = principal.tenant.as_deref().unwrap_or(""), path = %req.uri().path(), "rate limit exceeded");
+    tracing::warn!(target: "phurax::audit", action = "rate_limit", scope, subject = %principal.subject, tenant = principal.tenant.as_deref().unwrap_or(""), path = %req.uri().path(), "rate limit exceeded");
     too_many(scope, retry_after)
 }
 
@@ -258,7 +258,7 @@ pub async fn __endpoint(
         .get::<Principal>()
         .map(|p| p.subject.as_str())
         .unwrap_or("");
-    tracing::warn!(target: "phurax::audit", scope = "endpoint", endpoint = action, subject, limit = %limit, path = %req.uri().path(), "rate limit exceeded");
+    tracing::warn!(target: "phurax::audit", action = "rate_limit", scope = "endpoint", endpoint = action, subject, limit = %limit, path = %req.uri().path(), "rate limit exceeded");
     too_many("endpoint", retry_after)
 }
 

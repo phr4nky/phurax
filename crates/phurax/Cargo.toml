@@ -83,6 +83,8 @@ encryption = ["dep:aws-lc-rs", "dep:base64"]
 tls = ["phurax-web/tls"]
 ## Audit trail: `phurax::audit` events as hash-chained records with ML-DSA-65 signed checkpoints (`cargo phurax audit-trail verify`).
 audit-trail = ["observability", "dep:phurax-trail", "dep:aws-lc-rs", "dep:base64", "dep:jiff"]
+## Security events for SIEMs: `phurax::audit` events (logins, refusals, rate limits, approvals) as OCSF 1.3, to the log or a collector over HTTPS.
+security-events = ["observability", "dep:reqwest", "phurax-core/http-client", "dep:jiff", "dep:uuid"]
 ## Durable background tasks (`#[tasks]`, `#[task]`, `Tasks`): recorded in a transaction, run after the commit, retried.
 tasks = ["dep:uuid"]
 ## GraphQL (`#[graphql]`, `#[query]`, `#[mutation]`): a schema from the Rust types, access rules per field.
@@ -182,6 +184,10 @@ required-features = ["graphql", "security", "testing"]
 [[test]]
 name = "audit_trail"
 required-features = ["audit-trail", "testing"]
+
+[[test]]
+name = "security_events"
+required-features = ["security-events", "testing"]
 
 [[test]]
 name = "encryption"

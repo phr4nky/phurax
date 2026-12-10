@@ -856,7 +856,7 @@ fn rotate_credentials<D: Dialect>(
             match D::connect_options(&next.0, next.1.as_deref()) {
                 Ok(options) => {
                     pool.set_connect_options(options);
-                    tracing::info!(target: "phurax::audit", "database credentials rotated: new connections use them");
+                    tracing::info!(target: "phurax::audit", action = "credentials.rotated", "database credentials rotated: new connections use them");
                     current = next;
                 }
                 Err(e) => tracing::warn!(error = %e, "rotated database credentials not applied"),

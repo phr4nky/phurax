@@ -182,6 +182,8 @@ pub mod erasure;
 /// post-quantum (ML-DSA-65) signed checkpoints.
 #[cfg(feature = "audit-trail")]
 pub mod audit_trail;
+#[cfg(feature = "security-events")]
+pub mod security_events;
 
 #[cfg(feature = "tls")]
 mod mtls;

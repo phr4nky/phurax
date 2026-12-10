@@ -663,7 +663,7 @@ impl Sessions {
                 Ok(Some(record))
             }
             Err(e) if e.status() == StatusCode::UNAUTHORIZED => {
-                tracing::info!(target: "phurax::audit", "session ended: refresh refused");
+                tracing::info!(target: "phurax::audit", action = "session.refresh_refused", "session ended: refresh refused");
                 self.store.delete(&store_key("session", id)).await?;
                 Ok(None)
             }
@@ -802,7 +802,7 @@ async fn callback(
     let state = q.state.as_deref().unwrap_or_default();
     let bound = cookie(&headers, LOGIN_COOKIE).unwrap_or_default();
     if state.is_empty() || !constant_time_eq(state.as_bytes(), bound.as_bytes()) {
-        tracing::warn!(target: "phurax::audit", "login refused: state does not match this browser");
+        tracing::warn!(target: "phurax::audit", action = "login.refused", "login refused: state does not match this browser");
         return Err(Error::bad_request(
             "the login was not started in this browser: start it again",
         ));
@@ -820,7 +820,7 @@ async fn callback(
             .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
             .take(64)
             .collect();
-        tracing::info!(target: "phurax::audit", %error, "login refused by the identity provider");
+        tracing::info!(target: "phurax::audit", action = "login.refused", %error, "login refused by the identity provider");
         return Err(Error::unauthorized(format!("login failed: {error}")));
     }
     let code = q
@@ -836,7 +836,7 @@ async fn callback(
         ])
         .await?;
     let principal = s.verifier.verify(&t.access_token).await.map_err(|crate::Rejected(reason)| {
-        tracing::warn!(target: "phurax::audit", %reason, "login refused: the access token is not accepted");
+        tracing::warn!(target: "phurax::audit", action = "login.refused", %reason, "login refused: the access token is not accepted");
         Error::unauthorized("the login could not be completed")
     })?;
     // A new id for every login: a cookie planted before cannot be upgraded.
@@ -859,7 +859,7 @@ async fn callback(
     if let Some(passkeys) = &s.passkeys {
         passkeys.refresh(&principal).await?;
     }
-    tracing::info!(target: "phurax::audit", subject = %principal.subject, "session login");
+    tracing::info!(target: "phurax::audit", action = "login", subject = %principal.subject, "session login");
     let mut res = redirect(&pending.return_to, StatusCode::SEE_OTHER);
     set_cookie(&mut res, SESSION_COOKIE, &id, s.cfg.max_age_secs);
     clear_cookie(&mut res, LOGIN_COOKIE);
@@ -894,7 +894,7 @@ async fn logout(State(s): State<Arc<Sessions>>, headers: HeaderMap) -> Result<Re
             hint = record.id_token;
         }
         s.store.delete(&store_key("session", id)).await?;
-        tracing::info!(target: "phurax::audit", "session logout");
+        tracing::info!(target: "phurax::audit", action = "logout", "session logout");
     }
     let after = s
         .cfg
@@ -1054,7 +1054,7 @@ async fn passkey_login(
         passkey: Some(Snapshot::of(&principal)),
     };
     s.save(&id, &record).await?;
-    tracing::info!(target: "phurax::audit", subject = %principal.subject, "session login with a passkey");
+    tracing::info!(target: "phurax::audit", action = "login", subject = %principal.subject, "session login with a passkey");
     let mut res = json_no_store(serde_json::json!({
         "authenticated": true,
         "subject": principal.subject,
@@ -1110,7 +1110,7 @@ pub async fn authenticate_session(
             .and_then(|v| v.to_str().ok())
             .is_some_and(|t| constant_time_eq(t.as_bytes(), info.csrf_token.as_bytes()));
         if cross_site || !token_ok {
-            tracing::warn!(target: "phurax::audit", subject = %principal.subject, method = %req.method(), path = %req.uri().path(), cross_site, "request refused: missing or invalid CSRF token");
+            tracing::warn!(target: "phurax::audit", action = "csrf.refused", subject = %principal.subject, method = %req.method(), path = %req.uri().path(), cross_site, "request refused: missing or invalid CSRF token");
             return forbidden(
                 "missing or invalid CSRF token (send the X-CSRF-Token header from /auth/session)",
             );

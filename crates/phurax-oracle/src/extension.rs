@@ -351,7 +351,7 @@ fn rotate_credentials(
             .await;
             match swapped {
                 Ok(()) => {
-                    tracing::info!(target: "phurax::audit", "database credentials rotated: new connections use them");
+                    tracing::info!(target: "phurax::audit", action = "credentials.rotated", "database credentials rotated: new connections use them");
                     current = next;
                 }
                 Err(e) => tracing::warn!(error = %e, "rotated database credentials not applied"),

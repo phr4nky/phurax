@@ -535,7 +535,7 @@ fn to_graphql_error(e: Error, field: &str) -> async_graphql::Error {
         _ => "INTERNAL_SERVER_ERROR",
     };
     if matches!(code, "UNAUTHENTICATED" | "FORBIDDEN") {
-        tracing::warn!(target: "phurax::audit", field, code, "graphql field refused");
+        tracing::warn!(target: "phurax::audit", action = "graphql.refused", field, code, "graphql field refused");
     }
     let problem = e.into_problem();
     let message = problem.detail.clone().unwrap_or(problem.title.clone());

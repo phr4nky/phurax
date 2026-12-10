@@ -1355,7 +1355,7 @@ fn rotate_credentials(
             match reconnect.await {
                 Ok(session) => {
                     db.replace_session(session);
-                    tracing::info!(target: "phurax::audit", "database credentials rotated: a new session uses them");
+                    tracing::info!(target: "phurax::audit", action = "credentials.rotated", "database credentials rotated: a new session uses them");
                     current = next;
                 }
                 Err(e) => tracing::warn!(error = %e, "rotated database credentials not applied"),

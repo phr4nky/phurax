@@ -199,7 +199,7 @@ impl<S: Send + Sync> FromRequestParts<S> for WsUpgrade {
             .cloned()
             .unwrap_or_default();
         if let Some(reason) = policy.refuse_origin(parts) {
-            tracing::warn!(target: "phurax::audit", reason, "WebSocket handshake refused");
+            tracing::warn!(target: "phurax::audit", action = "websocket.refused", reason, "WebSocket handshake refused");
             return Err(Error::forbidden("WebSocket handshake from another origin").into_response());
         }
         let inner = WebSocketUpgrade::from_request_parts(parts, state)
@@ -455,7 +455,7 @@ impl WsTickets {
         let held = self.store.hold(&principal.subject, self.ttl).await?;
         if held > self.max_per_subject {
             self.store.release(&principal.subject).await?;
-            tracing::warn!(target: "phurax::audit", subject = %principal.subject, limit = self.max_per_subject, "WebSocket ticket refused: too many unused tickets");
+            tracing::warn!(target: "phurax::audit", action = "websocket.refused", subject = %principal.subject, limit = self.max_per_subject, "WebSocket ticket refused: too many unused tickets");
             return Err(Error::too_many_requests(
                 "too many unused WebSocket tickets: use or let them expire first",
             ));
@@ -574,7 +574,7 @@ pub async fn redeem_tickets(tickets: Arc<WsTickets>, mut req: Request, next: Nex
             next.run(req).await
         }
         Ok(None) => {
-            tracing::warn!(target: "phurax::audit", "WebSocket ticket refused: unknown, expired or used");
+            tracing::warn!(target: "phurax::audit", action = "websocket.refused", "WebSocket ticket refused: unknown, expired or used");
             Problem::new(
                 axum::http::StatusCode::UNAUTHORIZED,
                 Some("invalid or expired WebSocket ticket".into()),

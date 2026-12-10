@@ -183,6 +183,15 @@ pub fn inventory(config: &Config) -> Vec<ThirdParty> {
     if let Some(url) = text(config, "otel.endpoint") {
         add("telemetry", "otlp", &url, "http", "otel.endpoint".into());
     }
+    if let Some(url) = text(config, "security_events.url") {
+        add(
+            "siem",
+            "security-events",
+            &url,
+            "https",
+            "security_events.url".into(),
+        );
+    }
     for (name, v) in table(config, "rest_clients") {
         if let Some(url) = v["base_url"].as_str() {
             add(
@@ -429,6 +438,9 @@ model = "m"
 url = "https://billing.example.com/hooks"
 [otel]
 endpoint = "http://otel-collector.example.com:4318"
+[security_events]
+sink = "http"
+url = "https://siem.example.com:8088/ocsf"
 "#,
         );
         let parties = inventory(&c);
@@ -442,6 +454,7 @@ endpoint = "http://otel-collector.example.com:4318"
                 "broker:kafka-1",
                 "identity:oidc",
                 "telemetry:otlp",
+                "siem:security-events",
                 "api:tickets",
                 "llm:claude",
                 "webhook:billing"
