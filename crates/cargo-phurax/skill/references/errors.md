@@ -121,6 +121,9 @@ A start error is a `configuration error:` line that names the key or environment
 | `500` with only an `error_id` | An internal error. The message is in the server log under that id, on purpose. |
 | `503 the request took too long` | The handler exceeded `http.request_timeout_secs`. |
 | `503 the service is overloaded` (with `Retry-After`) | More requests were in flight than `[http.load_shedding]` allows. Make the handlers faster or raise `max_in_flight`/`max_limit` after measuring; don't switch `mode = "off"` to hide an overload. |
+| `428 this request must be conditional` | The endpoint checks `IfMatch`: GET the resource first and send its `ETag` as `If-Match`. Use `check_if_present` only if blind overwrites are acceptable. |
+| `412 the resource has changed since it was read` | Another client updated it (or `If-Match` was weak or malformed). GET it again, reapply the change, retry with the new ETag. |
+| `304` with an empty body | The client sent `If-None-Match` with the current ETag: reuse its cached copy. `[http.etags] enabled = false` turns this off. |
 | `403 not allowed to use the AI use …` | The caller lacks the purpose's `roles` or `permissions`, or the `Chat` has no `.on_behalf_of(&principal)`. |
 | `400 the text contains personal data …` | The purpose has `personal_data = "block"`. Ask the user to remove it; `allow` only with a processing agreement. |
 | `429` from an LLM call | The tenant's daily token budget (`[llm.budget]`) or the purpose's `tokens_per_day` is used up. |

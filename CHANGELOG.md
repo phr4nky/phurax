@@ -42,6 +42,17 @@ All notable changes to this project are documented here. The format follows
   A2A answers carry the header and `metadata["ai-disclosure"]`, AG-UI runs the header and a
   `CUSTOM` event `phurax.ai_disclosure`. `Reply` and `AgentReply` gain `provider` (and
   `AgentReply` `provider_model`).
+- Conditional requests (RFC 9110): `200` answers to `GET`/`HEAD` with a body up to
+  `[http.etags] max_body_bytes` (1 MiB) get a strong `ETag` (SHA-256 of the body), and a matching
+  `If-None-Match` gets `304 Not Modified` without a body (`[http.etags] enabled`, on by default;
+  responses that set cookies, streams and errors are left alone). The `IfMatch` endpoint
+  parameter guards updates against lost updates: `if_match.check(&etag)?` answers `428
+  Precondition Required` without `If-Match` and `412 Precondition Failed` when it is stale, weak
+  or malformed (`check_if_present` lets requests without it through). `ETag` (`from_version`,
+  `from_bytes`, `of`, `new`) and the `Tagged(etag, value)` response set your own ETags. OpenAPI
+  documents `If-Match`, `412` and `428`. New errors `Error::precondition_failed` (412) and
+  `Error::precondition_required` (428); gRPC maps them to `FAILED_PRECONDITION`, GraphQL to
+  `PRECONDITION_FAILED`.
 - Security events for SIEMs (feature `security-events`): every `phurax::audit` event as an OCSF
   1.3 event (Authentication, Account Change, API Activity) with the client address, to the log
   (`[security_events] sink = "log"`, target `phurax::security_events`) or in batches to a collector

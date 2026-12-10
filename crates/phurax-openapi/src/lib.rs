@@ -252,6 +252,13 @@ pub fn build_document(config: &Config, routes: &[RouteInfo]) -> Result<Value> {
                 "schema": { "type": "string", "minLength": 1, "maxLength": 255 }
             }));
         }
+        if r.if_match {
+            params.push(json!({
+                "name": "If-Match", "in": "header", "required": false,
+                "description": "the ETag of the resource as last read (from `ETag` of a GET)",
+                "schema": { "type": "string" }
+            }));
+        }
         if !params.is_empty() {
             op.insert("parameters".into(), Value::Array(params));
         }
@@ -327,6 +334,13 @@ pub fn build_document(config: &Config, routes: &[RouteInfo]) -> Result<Value> {
                 "422".into(),
                 problem_response("this `Idempotency-Key` was used for a different request"),
             );
+        }
+        if r.if_match {
+            responses.insert(
+                "412".into(),
+                problem_response("the resource changed: `If-Match` does not match its ETag"),
+            );
+            responses.insert("428".into(), problem_response("`If-Match` is missing"));
         }
         responses.insert("500".into(), problem_response("internal error"));
         op.insert("responses".into(), Value::Object(responses));

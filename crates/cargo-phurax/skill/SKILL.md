@@ -34,7 +34,7 @@ cargo phurax verify --quantum               # also: no replaceable quantum-vulne
 
 | Task | Extension | Recipe |
 |---|---|---|
-| REST endpoints, config, validation, errors, access rules, a policy per resource, middleware | `oidc` as soon as an endpoint is protected | `recipes/rest.rs` |
+| REST endpoints, config, validation, errors, access rules, a policy per resource, middleware, lost updates (`If-Match`) | `oidc` as soon as an endpoint is protected | `recipes/rest.rs` |
 | Tests through HTTP with a test identity, without Docker | none | `recipes/api_test.rs` |
 | Tables, queries, migrations, data per tenant | `postgres` (or `mysql`, `sqlite`, `mssql`, `oracle`, `mongodb`, `cassandra`: one per project, see "Persistence" in `references/reference.md`) | `recipes/postgres.rs` (on another SQL database only the placeholders differ) |
 | Events between services, scheduled jobs | `nats` or `kafka` | `recipes/events_jobs.rs` |

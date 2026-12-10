@@ -15,6 +15,10 @@
 //! allowed_origins = ["https://app.example.com"]
 //! allow_credentials = true
 //!
+//! [http.etags]
+//! enabled = true                    # ETags and 304 for GET/HEAD (default)
+//! max_body_bytes = 1048576          # larger bodies get no automatic ETag
+//!
 //! [http.rate_limit]
 //! requests_per_minute = 600         # per client IP, 0 = off (default)
 //! trusted_proxies = ["10.0.0.1"]    # use X-Forwarded-For only behind these
@@ -62,6 +66,7 @@ struct HttpConfig {
     load_shedding: crate::shedding::LoadSheddingConfig,
     // `[http.idempotency]`: read by phurax's idempotency-key extension.
     idempotency: serde::de::IgnoredAny,
+    etags: crate::conditional::EtagsConfig,
     #[cfg(feature = "ws")]
     websockets: crate::ws::WsConfig,
     #[cfg(not(feature = "ws"))]
@@ -82,6 +87,7 @@ impl Default for HttpConfig {
             rate_limit: RateLimitConfig::default(),
             load_shedding: Default::default(),
             idempotency: Default::default(),
+            etags: Default::default(),
             websockets: Default::default(),
             uploads: Default::default(),
         }
@@ -157,8 +163,14 @@ pub fn harden(mut router: Router, config: &Config) -> Result<Router> {
     let http: HttpConfig = config.get_section("http")?;
     let profile = config.profile();
 
-    // Innermost first: timeout, load shedding, body limit, headers, CORS,
-    // rate limit.
+    // Innermost first: ETags, timeout, load shedding, body limit, headers,
+    // CORS, rate limit.
+    if http.etags.enabled {
+        let max = http.etags.max_body_bytes;
+        router = router.layer(axum::middleware::from_fn(
+            move |req: Request, next: Next| crate::conditional::conditional_get(max, req, next),
+        ));
+    }
     if http.request_timeout_secs > 0 {
         let limit = Duration::from_secs(http.request_timeout_secs);
         router = router.layer(axum::middleware::from_fn(

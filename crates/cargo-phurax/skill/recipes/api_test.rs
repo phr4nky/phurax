@@ -190,3 +190,39 @@ async fn read_only_mode_refuses_changes() {
         .unwrap();
     assert_eq!(list.status(), 200);
 }
+
+/// Lost updates: a change needs the ETag of the version it was based on.
+#[phurax::test]
+async fn stale_changes_are_refused() {
+    let app = start().await;
+    let http = reqwest::Client::new();
+    let clerk = "carla; clerk";
+    http.post(app.url("/api/orders"))
+        .header(TEST_USER_HEADER, clerk)
+        .json(&json!({ "sku": "sku-1", "quantity": 2 }))
+        .send()
+        .await
+        .unwrap();
+    let read = http
+        .get(app.url("/api/orders/1"))
+        .header(TEST_USER_HEADER, clerk)
+        .send()
+        .await
+        .unwrap();
+    let etag = read.headers()["etag"].to_str().unwrap().to_string();
+    let change = |if_match: Option<&str>, quantity: u32| {
+        let mut req = http
+            .patch(app.url("/api/orders/1"))
+            .header(TEST_USER_HEADER, clerk)
+            .json(&json!({ "quantity": quantity }));
+        if let Some(tag) = if_match {
+            req = req.header("if-match", tag);
+        }
+        req.send()
+    };
+    // Without If-Match: 428. With the current ETag: 200.
+    assert_eq!(change(None, 3).await.unwrap().status(), 428);
+    assert_eq!(change(Some(&etag), 3).await.unwrap().status(), 200);
+    // The same ETag again is stale now: 412, the first change stays.
+    assert_eq!(change(Some(&etag), 4).await.unwrap().status(), 412);
+}
