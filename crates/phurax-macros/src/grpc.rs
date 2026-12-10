@@ -473,6 +473,7 @@ impl RpcMethod {
                 middleware: ::std::vec::Vec::new(),
                 inputs: ::std::vec::Vec::new(),
                 validated: false,
+                deprecation: ::core::option::Option::None,
             }
         }
     }

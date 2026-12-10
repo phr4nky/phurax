@@ -2,6 +2,7 @@
 //! and the Security Dev UI.
 
 pub mod conditional;
+pub mod deprecation;
 pub mod disclosure;
 #[cfg(feature = "grpc")]
 pub mod grpc;
@@ -20,6 +21,7 @@ pub mod webtransport;
 pub mod ws;
 
 pub use conditional::{ETag, IfMatch, Tagged};
+pub use deprecation::Deprecation;
 pub use disclosure::{AiGenerated, AiMode, Discloses, Disclosure};
 #[cfg(feature = "uploads")]
 pub use upload::{Saved, Upload, Uploads};
@@ -160,6 +162,8 @@ pub struct RouteInfo {
     /// Whether the `Json<T>` body and `Query<T>` types check themselves
     /// (`#[derive(Validate)]`); `false` without either.
     pub validated: bool,
+    /// `#[api_deprecated(…)]` of the endpoint (or its controller).
+    pub deprecation: Option<Deprecation>,
 }
 
 /// The limit of a `#[rate_limit(per_minute = 10)]` endpoint: at most `max`

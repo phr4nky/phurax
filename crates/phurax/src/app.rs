@@ -93,6 +93,7 @@ impl PhuraxBuilder {
         // After Redis (its store); its endpoint layers read the store from
         // the request.
         extensions.push(Box::new(crate::idempotency_key::IdempotencyKeyExtension));
+        extensions.push(Box::new(crate::deprecation::DeprecationExtension));
         extensions.push(Box::new(crate::flags::FlagsExtension));
         #[cfg(feature = "ai")]
         extensions.push(Box::new(phurax_ai::McpExtension::default()));
@@ -575,6 +576,12 @@ fn self_report(profile_config: Option<&Config>) -> serde_json::Value {
                     "ttl_secs": i.ttl_secs,
                 })),
                 "middleware": r.middleware,
+                "deprecation": r.deprecation.map(|d| serde_json::json!({
+                    "since": d.since,
+                    "sunset": d.sunset,
+                    "sunset_unix": d.sunset_unix(),
+                    "link": d.link,
+                })),
                 "summary": r.summary,
                 "status": r.status,
                 "body": r.body.is_some(),

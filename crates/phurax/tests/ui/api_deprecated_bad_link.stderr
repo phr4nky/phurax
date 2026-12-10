@@ -1,0 +1,5 @@
+error: link = "http://api.example.com/migrate" must be an https:// URL or a path starting with `/` (e.g. "https://api.example.com/migrate/v2" or "/docs/migrate-v2"), without spaces, quotes, `<` or `>`
+  --> tests/ui/api_deprecated_bad_link.rs:10:51
+   |
+10 |     #[api_deprecated(since = "2026-12-01", link = "http://api.example.com/migrate")]
+   |                                                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

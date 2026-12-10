@@ -14,6 +14,10 @@ one only silences the message.
 | `a required permission is a concrete name` | Require `documents:read`; grant `documents:*` in `[auth.permissions]`. | — |
 | `` `X` cannot be injected `` | Put `#[service]` (or `#[config("section")]`) on `X`, or remove `#[inject]` so the field uses `Default`. | — |
 | `path … has the placeholder {id}, but … has no parameter named id` | Name the parameter like the placeholder. | — |
+| `since = "…" is not a date` / `sunset = "…" is not a date` (`#[api_deprecated]`) | Write the day as `YYYY-MM-DD`, a day that exists (UTC). | A time of day or a timezone: the attribute takes days only. |
+| `sunset = "…" must be after since = "…"` | Deprecate first, remove later: move `sunset` after `since`, or leave `sunset` out until it is decided. | Setting both to the same day. |
+| `link = "…" must be an https:// URL or a path starting with /` | Point to the migration notes over `https://`, or a path of this API (`/docs/migrate-v2`). | `http://` links or a `//host` link. |
+| `#[api_deprecated] needs since = "YYYY-MM-DD"` | Add the day the endpoint is (or will be) deprecated. | — |
 | `endpoint methods take &self` | Keep state in an injected service behind a lock, or in the database. | — |
 | `… needs the X feature of phurax (cargo phurax add X)` | Run the command it names. | Adding the crate behind the feature as a dependency of your own. |
 | `#[consumer] needs a message broker` | `cargo phurax add nats` (or `kafka`). | — |

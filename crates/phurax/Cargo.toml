@@ -259,6 +259,10 @@ name = "endpoint_rate_limit"
 required-features = ["security", "testing"]
 
 [[test]]
+name = "deprecation"
+required-features = ["security", "testing"]
+
+[[test]]
 name = "grpc"
 required-features = ["grpc", "security", "testing"]
 

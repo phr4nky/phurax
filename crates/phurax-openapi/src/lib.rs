@@ -342,6 +342,25 @@ pub fn build_document(config: &Config, routes: &[RouteInfo]) -> Result<Value> {
             );
             responses.insert("428".into(), problem_response("`If-Match` is missing"));
         }
+        if let Some(dep) = r.deprecation {
+            op.insert("deprecated".into(), json!(true));
+            op.insert("x-deprecated-since".into(), json!(dep.since));
+            if let Some(sunset) = dep.sunset {
+                op.insert("x-sunset".into(), json!(sunset));
+                responses.insert(
+                    "410".into(),
+                    problem_response(&format!(
+                        "gone: retired on {sunset} (with `[http.deprecation] enforce_sunset`)"
+                    )),
+                );
+            }
+            if let Some(link) = dep.link {
+                op.insert(
+                    "externalDocs".into(),
+                    json!({ "description": "migration", "url": link }),
+                );
+            }
+        }
         responses.insert("500".into(), problem_response("internal error"));
         op.insert("responses".into(), Value::Object(responses));
         let entry = paths.entry(r.path.to_string()).or_insert_with(|| json!({}));

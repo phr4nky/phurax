@@ -16,6 +16,7 @@ use syn::{
     Token, Type,
 };
 
+use crate::deprecation::{self, ApiDeprecation};
 use crate::util::{first_generic, is_unit, last_ident, private, take_attrs};
 
 const VERBS: [&str; 5] = ["get", "post", "put", "patch", "delete"];
@@ -213,6 +214,8 @@ struct Route {
     rate_limit: Option<(u64, u64)>,
     /// `#[idempotent]`: `(required, ttl_secs)`.
     idempotent: Option<(bool, u64)>,
+    /// `#[api_deprecated(…)]` of the method, else of the controller.
+    deprecation: Option<ApiDeprecation>,
     /// `#[with(…)]` of the controller, then of the method.
     with: Vec<syn::Path>,
 }
@@ -350,6 +353,7 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
     let class_audited = !take_attrs(&mut imp.attrs, &["audited"]).is_empty();
     let class_rate_limit = parse_rate_limit(&take_attrs(&mut imp.attrs, &["rate_limit"]))?;
     let class_with = parse_with(&take_attrs(&mut imp.attrs, &["with"]))?;
+    let class_deprecation = deprecation::parse(&take_attrs(&mut imp.attrs, &["api_deprecated"]))?;
 
     let mut routes = Vec::new();
     for item in imp.items.iter_mut() {
@@ -360,6 +364,7 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
         let rate_attrs = take_attrs(&mut method.attrs, &["rate_limit"]);
         let with_attrs = take_attrs(&mut method.attrs, &["with"]);
         let idempotent_attrs = take_attrs(&mut method.attrs, &["idempotent"]);
+        let deprecated_attrs = take_attrs(&mut method.attrs, &["api_deprecated"]);
         if verbs.is_empty() {
             if let Some(a) = access_attrs
                 .first()
@@ -367,15 +372,18 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
                 .or(rate_attrs.first())
                 .or(with_attrs.first())
                 .or(idempotent_attrs.first())
+                .or(deprecated_attrs.first())
             {
                 return Err(syn::Error::new(
                     a.span(),
-                    "access, audit, rate-limit, #[idempotent] and #[with] attributes need an HTTP verb such as #[get(\"/\")] on the same method",
+                    "access, audit, rate-limit, #[idempotent], #[with] and #[api_deprecated] attributes need an HTTP verb such as #[get(\"/\")] on the same method",
                 ));
             }
             continue;
         }
         let rate_limit = parse_rate_limit(&rate_attrs)?.or(class_rate_limit);
+        let deprecation =
+            deprecation::parse(&deprecated_attrs)?.or_else(|| class_deprecation.clone());
         if verbs.len() > 1 {
             return Err(syn::Error::new(
                 verbs[1].span(),
@@ -425,6 +433,7 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
             audited: class_audited || !audited_attrs.is_empty(),
             rate_limit,
             idempotent,
+            deprecation,
             with: class_with
                 .iter()
                 .cloned()
@@ -763,6 +772,33 @@ fn expand_route(
         None => quote!(::core::option::Option::None),
     };
 
+    // `#[api_deprecated]`: outside the access guard, so every response of
+    // the endpoint (401 and 403 included) carries the headers; inside the
+    // rate limit.
+    let deprecation_layer = match &r.deprecation {
+        Some(d) => {
+            let d = d.tokens();
+            quote! {
+                .route_layer({
+                    let __dep = ::phurax::deprecation::__prepare(#d, #verb_upper, #path);
+                    #p::axum::middleware::from_fn(
+                        move |__req: #p::axum::extract::Request, __next: #p::axum::middleware::Next| {
+                            ::phurax::deprecation::__endpoint(::std::sync::Arc::clone(&__dep), __req, __next)
+                        }
+                    )
+                })
+            }
+        }
+        None => quote!(),
+    };
+    let deprecation_info = match &r.deprecation {
+        Some(d) => {
+            let d = d.tokens();
+            quote!(::core::option::Option::Some(#d))
+        }
+        None => quote!(::core::option::Option::None),
+    };
+
     let reg = quote_spanned! {span=>
         {
             let __this = ::std::sync::Arc::clone(&this);
@@ -804,7 +840,7 @@ fn expand_route(
                 |__req: #p::axum::extract::Request, __next: #p::axum::middleware::Next| {
                     ::phurax::web::__guard(__ACCESS, #audit_meta, __req, __next)
                 }
-            ))#rate_layer);
+            ))#deprecation_layer #rate_layer);
         }
     };
 
@@ -882,6 +918,7 @@ fn expand_route(
             middleware: ::std::vec![#(#with_names),*],
             inputs: ::std::vec![#(#inputs),*],
             validated: #validated,
+            deprecation: #deprecation_info,
         }
     };
     Ok((reg, info))

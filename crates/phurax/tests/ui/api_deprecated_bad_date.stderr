@@ -1,0 +1,5 @@
+error: since = "2026-13-01" is not a date: write the day as YYYY-MM-DD (UTC), e.g. since = "2027-06-30"
+  --> tests/ui/api_deprecated_bad_date.rs:10:30
+   |
+10 |     #[api_deprecated(since = "2026-13-01")]
+   |                              ^^^^^^^^^^^^

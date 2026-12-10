@@ -37,6 +37,10 @@ fn ui() {
     t.compile_fail("tests/ui/rate_limit_bad_period.rs");
     t.compile_fail("tests/ui/idempotent_on_get.rs");
     t.compile_fail("tests/ui/idempotent_bad_ttl.rs");
+    t.compile_fail("tests/ui/api_deprecated_bad_date.rs");
+    t.compile_fail("tests/ui/api_deprecated_sunset_before_since.rs");
+    t.compile_fail("tests/ui/api_deprecated_bad_link.rs");
+    t.compile_fail("tests/ui/api_deprecated_without_since.rs");
     t.compile_fail("tests/ui/cached_principal.rs");
     t.compile_fail("tests/ui/cached_redis_max.rs");
     t.compile_fail("tests/ui/cached_redis_without_feature.rs");
