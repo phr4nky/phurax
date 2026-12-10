@@ -70,6 +70,16 @@ All notable changes to this project are documented here. The format follows
   and port only, never credentials. `[third_parties."host"]` records provider, criticality,
   contract, exit plan, location and data; `--check` fails on undescribed hosts, critical providers
   without contract or exit plan, and plaintext connections. `phurax::third_parties`.
+- `cargo phurax api-diff --save FILE` / `--base FILE [--check] [--format text|json]`: compares the
+  API with a committed snapshot (endpoints with access rules, rate limits and `#[audited]`, MCP
+  tools, resources, prompts, GraphQL fields, the OpenAPI document). Security changes come first
+  (endpoint made public, roles or permissions added, rate limit or `#[audited]` removed, new
+  public endpoint), then breaking ones (endpoint removed, path parameter renamed, new required
+  parameter or property, type changed, enum value removed from a request, property removed from a
+  response, status or content type changed), tightened and compatible ones. Each has a stable id;
+  `--check` fails on security and breaking changes not accepted under `[api_diff.accept]`. The
+  application's self-report (`PHURAX_PRINT_ROUTES`) now includes the OpenAPI document (feature
+  `openapi`) and the accepted changes.
 
 - `[llm] regulations = ["eu-ai-act"]`: opt-in references to the EU AI Act in `cargo phurax aibom`
   findings. Without it, findings and docs name practices only, not one jurisdiction's articles.

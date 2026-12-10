@@ -108,6 +108,9 @@ memory; do not read it top to bottom.
   RPC, tool, consumer and job with its access rule. Read it instead of guessing from the code.
 - A threat model or security review: `cargo phurax threat-model` (STRIDE, from the code and the
   prod configuration); fix what it marks OPEN, and `--check` fails on OPEN threats rated high.
+- When the project has an `api-baseline.json`, run `cargo phurax api-diff --base
+  api-baseline.json` before calling a change done and mention every `security:` and `breaking:`
+  line to the user; never widen access to make it pass.
 
 ## When the build or the start fails
 
