@@ -283,6 +283,12 @@ enum Cmd {
         #[arg(long, conflicts_with_all = ["id", "hybrid"])]
         index: bool,
     },
+    /// Create a key for signed URLs: prints it (once) as an environment
+    /// variable for your secret store, and the `[signed_urls]` entry.
+    SignedUrlKey {
+        /// Key id (lowercase letters, digits, `_`), e.g. `k1`.
+        id: String,
+    },
     /// An internal CA with post-quantum (ML-DSA-65) certificates for TLS
     /// and mTLS between services.
     Pki {
@@ -457,6 +463,12 @@ const EXTENSIONS: &[Extension] = &[
         features: &["encryption"],
         deps: &[],
         about: "Field encryption: Encryption::seal/open with AES-256 or hybrid ML-KEM-768 + X25519 keys (cargo phurax encryption-key)",
+    },
+    Extension {
+        name: "signed-urls",
+        features: &["signed-urls"],
+        deps: &[],
+        about: "Signed URLs: time-limited links to #[signed_url] GET endpoints without a token, HMAC-SHA256 with key rotation (cargo phurax signed-url-key)",
     },
     Extension {
         name: "tasks",
@@ -697,6 +709,29 @@ fn encryption_key(id: Option<&str>, hybrid: bool, index: bool) -> anyhow::Result
     ))
 }
 
+/// A signed URL key in the format `phurax::signed_urls` reads: 32 random
+/// bytes, base64url.
+fn signed_url_key(id: &str) -> anyhow::Result<String> {
+    use base64::Engine;
+    let valid = (1..=32).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+    if !valid {
+        anyhow::bail!("`{id}` is not a key id: 1–32 lowercase letters, digits or `_`");
+    }
+    let mut key = [0u8; 32];
+    aws_lc_rs::rand::fill(&mut key).map_err(|_| anyhow::anyhow!("key generation failed"))?;
+    Ok(format!(
+        "Signed URL key `{id}` (put it in your secret store now: it is not shown again):\n\n  \
+         PHURAX_SIGNED_URLS__KEYS__{}={}\n\n\
+         Add to phurax.toml (it signs new links; keep the previous key configured until its \
+         links have expired):\n\n[signed_urls]\ncurrent = \"{id}\"\n",
+        id.to_ascii_uppercase(),
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(key)
+    ))
+}
+
 fn main() {
     let CargoCli::Phurax(cli) = CargoCli::parse();
     let result = match cli.command {
@@ -782,6 +817,7 @@ fn main() {
         Cmd::EncryptionKey { id, hybrid, index } => {
             encryption_key(id.as_deref(), hybrid, index).map(|out| print!("{out}"))
         }
+        Cmd::SignedUrlKey { id } => signed_url_key(&id).map(|out| print!("{out}")),
         Cmd::Pki {
             action:
                 PkiCmd::Ca {
@@ -1995,6 +2031,7 @@ fn routes(json: bool) -> Result<()> {
                         .join(", "))
                     .unwrap_or_default()
             ),
+            Some("signed_url") => "signed URL".to_string(),
             Some(other) => other.to_string(),
             None => "?".into(),
         };
@@ -2539,6 +2576,22 @@ mod tests {
         assert_eq!(value(&out, "INDEX_KEY="), 32);
         assert!(encryption_key(Some("K-1"), false, false).is_err());
         assert!(encryption_key(None, false, false).is_err());
+    }
+
+    #[test]
+    fn signed_url_keys_have_the_length_phurax_reads() {
+        use base64::Engine;
+        let out = signed_url_key("k1").unwrap();
+        let line = out
+            .lines()
+            .find(|l| l.contains("PHURAX_SIGNED_URLS__KEYS__K1="))
+            .unwrap();
+        let key = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(line.split_once('=').unwrap().1)
+            .unwrap();
+        assert_eq!(key.len(), 32);
+        assert!(out.contains("current = \"k1\""));
+        assert!(signed_url_key("K-1").is_err());
     }
 
     #[test]

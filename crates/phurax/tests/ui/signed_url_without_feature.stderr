@@ -1,0 +1,7 @@
+error: #[signed_url] needs the `signed-urls` feature of phurax (`cargo phurax add signed-urls`)
+  --> tests/ui/signed_url_without_feature.rs:10:14
+   |
+10 |     async fn download(&self, id: u32) -> Result<String> {
+   |              ^^^^^^^^
+   |
+   = note: this error originates in the macro `::phurax::__signed_urls_required` (in Nightly builds, run with -Z macro-backtrace for more info)

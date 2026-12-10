@@ -20,11 +20,12 @@ use crate::deprecation::{self, ApiDeprecation};
 use crate::util::{first_generic, is_unit, last_ident, private, take_attrs};
 
 const VERBS: [&str; 5] = ["get", "post", "put", "patch", "delete"];
-pub(crate) const ACCESS: [&str; 4] = [
+pub(crate) const ACCESS: [&str; 5] = [
     "permit_all",
     "authenticated",
     "roles_allowed",
     "permissions_allowed",
+    "signed_url",
 ];
 
 #[derive(Clone)]
@@ -33,13 +34,39 @@ pub(crate) enum AccessRule {
     Authenticated,
     Roles(Vec<LitStr>),
     Permissions(Vec<LitStr>),
+    SignedUrl,
 }
 
 impl AccessRule {
+    /// The rule of a tool, GraphQL field or RPC: `#[signed_url]` is refused
+    /// (a link is opened by a browser with `GET`).
     pub(crate) fn parse(attrs: &[Attribute]) -> syn::Result<Option<(AccessRule, Span)>> {
+        let found = Self::parse_http(attrs)?;
+        if let Some((AccessRule::SignedUrl, span)) = found {
+            return Err(syn::Error::new(
+                span,
+                "#[signed_url] is for #[get] endpoints of a #[controller]: a signed link is opened \
+                 with GET. Use #[permit_all], #[authenticated], #[roles_allowed(\"role\")] or \
+                 #[permissions_allowed(\"resource:action\")] here",
+            ));
+        }
+        Ok(found)
+    }
+
+    /// The rule of an HTTP endpoint, `#[signed_url]` included.
+    pub(crate) fn parse_http(attrs: &[Attribute]) -> syn::Result<Option<(AccessRule, Span)>> {
         let mut found: Option<(AccessRule, Span)> = None;
         for a in attrs {
-            let rule = if a.path().is_ident("permit_all") {
+            let rule = if a.path().is_ident("signed_url") {
+                if !matches!(a.meta, Meta::Path(_)) {
+                    return Err(syn::Error::new(
+                        a.span(),
+                        "#[signed_url] takes no arguments: keys and the longest lifetime are set \
+                         under [signed_urls] in phurax.toml",
+                    ));
+                }
+                AccessRule::SignedUrl
+            } else if a.path().is_ident("permit_all") {
                 AccessRule::Public
             } else if a.path().is_ident("authenticated") {
                 AccessRule::Authenticated
@@ -82,7 +109,7 @@ impl AccessRule {
             if found.is_some() {
                 return Err(syn::Error::new(
                     a.span(),
-                    "only one of #[permit_all], #[authenticated], #[roles_allowed] or #[permissions_allowed] per endpoint",
+                    "only one of #[permit_all], #[authenticated], #[roles_allowed], #[permissions_allowed] or #[signed_url] per endpoint",
                 ));
             }
             found = Some((rule, a.span()));
@@ -98,6 +125,7 @@ impl AccessRule {
             AccessRule::Permissions(p) => {
                 quote!(::phurax::core::Access::Permissions(&[#(#p),*]))
             }
+            AccessRule::SignedUrl => quote!(::phurax::core::Access::SignedUrl),
         }
     }
 }
@@ -349,7 +377,7 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
         ));
     }
     let class_attrs = take_attrs(&mut imp.attrs, &ACCESS);
-    let class_access = AccessRule::parse(&class_attrs)?.map(|(r, _)| r);
+    let class_access = AccessRule::parse_http(&class_attrs)?;
     let class_audited = !take_attrs(&mut imp.attrs, &["audited"]).is_empty();
     let class_rate_limit = parse_rate_limit(&take_attrs(&mut imp.attrs, &["rate_limit"]))?;
     let class_with = parse_with(&take_attrs(&mut imp.attrs, &["with"]))?;
@@ -402,10 +430,10 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
             .map(|i| i.to_string())
             .unwrap_or_default();
         let idempotent = parse_idempotent(&idempotent_attrs, &verb)?;
-        let access = match AccessRule::parse(&access_attrs)? {
-            Some((r, _)) => r,
+        let (access, access_span) = match AccessRule::parse_http(&access_attrs)? {
+            Some(found) => found,
             None => match &class_access {
-                Some(r) => r.clone(),
+                Some(found) => found.clone(),
                 None => {
                     return Err(syn::Error::new(
                         method.sig.ident.span(),
@@ -419,6 +447,17 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
                 }
             },
         };
+        if matches!(access, AccessRule::SignedUrl) && verb != "get" {
+            return Err(syn::Error::new(
+                access_span,
+                format!(
+                    "#[signed_url] works on #[get] endpoints only, not on #[{verb}] `{}`: a link \
+                     in a mail or an <img> is opened with GET (and HEAD), and opening a link must \
+                     never change state. Give `{}` another access rule",
+                    method.sig.ident, method.sig.ident
+                ),
+            ));
+        }
         if method.sig.asyncness.is_none() {
             return Err(syn::Error::new(
                 method.sig.fn_token.span,
@@ -658,21 +697,23 @@ fn expand_route(
     };
 
     let access = r.access.tokens();
-    let needs_principal = !matches!(r.access, AccessRule::Public);
-    let principal_param = if needs_principal {
-        quote!(__principal: ::core::option::Option<::phurax::Principal>,)
-    } else {
-        quote!()
-    };
-    let principal_ref = if needs_principal {
-        quote!(__principal.as_ref())
-    } else {
-        quote!(::core::option::Option::None)
-    };
-    let security_gate = if matches!(r.access, AccessRule::Public) {
-        quote!()
-    } else {
-        quote_spanned!(span=> ::phurax::__security_required!();)
+    let (principal_param, access_check, security_gate) = match r.access {
+        AccessRule::Public => (
+            quote!(),
+            quote!(__ACCESS.check(::core::option::Option::None)),
+            quote!(),
+        ),
+        // The guard verified the link and left its grant on the request.
+        AccessRule::SignedUrl => (
+            quote!(__signed: ::core::option::Option<::phurax::core::SignedUrlGrant>,),
+            quote!(__ACCESS.check_request(::core::option::Option::None, __signed.as_ref())),
+            quote_spanned!(span=> ::phurax::__signed_urls_required!();),
+        ),
+        _ => (
+            quote!(__principal: ::core::option::Option<::phurax::Principal>,),
+            quote!(__ACCESS.check(__principal.as_ref())),
+            quote_spanned!(span=> ::phurax::__security_required!();),
+        ),
     };
     let audit_meta = if r.audited {
         quote!(::core::option::Option::Some((#action, #path)))
@@ -811,7 +852,7 @@ fn expand_route(
                         #security_gate
                         // Checked again here (defense in depth); the route
                         // layer below already ran it before any extractor.
-                        match __ACCESS.check(#principal_ref) {
+                        match #access_check {
                             ::std::result::Result::Err(__err) => #p::axum::response::IntoResponse::into_response(__err),
                             ::std::result::Result::Ok(()) => {
                                 #(#prepare)*

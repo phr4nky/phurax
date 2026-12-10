@@ -60,6 +60,15 @@ All notable changes to this project are documented here. The format follows
   caller, endpoint and day (target `phurax::deprecation`); OpenAPI `deprecated: true` with
   `x-sunset`; dates in `cargo phurax routes`, and `cargo phurax verify` warns about sunsets less
   than 30 days away or past. Dates and link are checked at compile time.
+- Signed URLs (feature `signed-urls`): `#[signed_url]`, an access rule for `#[get]` endpoints
+  reachable only through a time-limited link, and `SignedUrls::sign`/`sign_for` to make one
+  (`exp`, `kid`, optional `sub`, `sig`: HMAC-SHA256 over the exact path and the sorted query).
+  Keys under `[signed_urls] keys` with `current` and `max_ttl_secs`, rotation by key id, a random
+  key per run in dev and test, a startup error in prod without one; `cargo phurax signed-url-key`.
+  Refused links get the same `403` for every reason, logged as `signed_url.refused`; a link with
+  a subject becomes the request's principal (`SignedUrlGrant` for the details). `Access::SignedUrl`
+  in the Security Dev UI, `cargo phurax routes` and OpenAPI (`signedUrl` scheme); `#[signed_url]`
+  on other verbs, tools, GraphQL fields or RPCs, or with another rule, is a compile error.
 - Security events for SIEMs (feature `security-events`): every `phurax::audit` event as an OCSF
   1.3 event (Authentication, Account Change, API Activity) with the client address, to the log
   (`[security_events] sink = "log"`, target `phurax::security_events`) or in batches to a collector

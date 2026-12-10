@@ -196,6 +196,7 @@ pub fn build_document(config: &Config, routes: &[RouteInfo]) -> Result<Value> {
     );
     let mut paths = Map::new();
     let mut any_secured = false;
+    let mut any_signed = false;
     for r in routes {
         // gRPC methods are described by their `.proto` files.
         if r.method == "GRPC" {
@@ -309,6 +310,14 @@ pub fn build_document(config: &Config, routes: &[RouteInfo]) -> Result<Value> {
                 responses.insert("401".into(), problem_response("not authenticated"));
                 responses.insert("403".into(), problem_response("missing permission"));
             }
+            Access::SignedUrl => {
+                any_signed = true;
+                op.insert("security".into(), json!([{ "signedUrl": [] }]));
+                responses.insert(
+                    "403".into(),
+                    problem_response("the link is invalid or has expired"),
+                );
+            }
         }
         op.insert("x-phurax-access".into(), json!(r.access.describe()));
         if let Some(limit) = r.rate_limit {
@@ -372,9 +381,28 @@ pub fn build_document(config: &Config, routes: &[RouteInfo]) -> Result<Value> {
         "paths": paths,
         "components": { "schemas": components }
     });
+    let mut schemes = Map::new();
     if any_secured {
-        doc["components"]["securitySchemes"] =
-            json!({ "bearerAuth": { "type": "http", "scheme": "bearer", "bearerFormat": "JWT" } });
+        schemes.insert(
+            "bearerAuth".into(),
+            json!({ "type": "http", "scheme": "bearer", "bearerFormat": "JWT" }),
+        );
+    }
+    if any_signed {
+        schemes.insert(
+            "signedUrl".into(),
+            json!({
+                "type": "apiKey",
+                "in": "query",
+                "name": "sig",
+                "description": "A time-limited link made by the application (SignedUrls::sign): \
+                    the path with `exp`, `kid`, optionally `sub`, and `sig`, an HMAC-SHA256 over \
+                    the path and the other query parameters. Use the link as it is."
+            }),
+        );
+    }
+    if !schemes.is_empty() {
+        doc["components"]["securitySchemes"] = Value::Object(schemes);
     }
     Ok(doc)
 }
@@ -420,5 +448,44 @@ mod tests {
             s["properties"]["inner"]["$ref"],
             "#/components/schemas/Inner"
         );
+    }
+
+    #[test]
+    fn signed_url_endpoints_name_their_scheme() {
+        let route = RouteInfo {
+            method: "GET",
+            path: "/files/{id}",
+            handler: "Files::download",
+            tag: "Files",
+            access: Access::SignedUrl,
+            audited: false,
+            summary: None,
+            description: None,
+            path_params: Vec::new(),
+            query: None,
+            body: None,
+            response: None,
+            status: 200,
+            ai_disclosure: false,
+            rate_limit: None,
+            idempotency: None,
+            if_match: false,
+            middleware: Vec::new(),
+            inputs: Vec::new(),
+            validated: false,
+            deprecation: None,
+        };
+        let config = Config::from_toml_str("", phurax_core::Profile::Test).unwrap();
+        let doc = build_document(&config, &[route]).unwrap();
+        let op = &doc["paths"]["/files/{id}"]["get"];
+        assert_eq!(op["security"], json!([{ "signedUrl": [] }]));
+        assert_eq!(op["x-phurax-access"], "signed URL");
+        assert!(op["responses"]["403"].is_object());
+        let scheme = &doc["components"]["securitySchemes"]["signedUrl"];
+        assert_eq!(
+            (&scheme["type"], &scheme["in"]),
+            (&json!("apiKey"), &json!("query"))
+        );
+        assert!(doc["components"]["securitySchemes"]["bearerAuth"].is_null());
     }
 }

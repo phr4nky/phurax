@@ -106,6 +106,9 @@ error: endpoint `list` declares no access rule. Phurax is deny-by-default: add #
        to the method (or after #[controller] on the impl block)
 ```
 
+Links that must work without a token, such as downloads from a mail, use
+[`#[signed_url]`](#links-without-a-token-signed-urls).
+
 The compiler also rejects path placeholders without a matching parameter, two conflicting access
 rules, role checks without an authentication mechanism, and injection of types that are not
 components – each with a message that says how to fix it.
@@ -1394,6 +1397,64 @@ They are stored in `phurax_api_keys`.
 - **Header only:** keys are only accepted in the header, never in URLs. An API key together with
   a bearer token is refused as ambiguous (`400`).
 
+### Links without a token: signed URLs
+
+A download link in a mail, an `<img src>` in a browser, a file handed to a partner: none of these
+can send a token, and a token in a URL ends up in browser histories and logs. A signed URL is a
+time-limited link to one endpoint, and nothing more. `cargo phurax add signed-urls`:
+
+```rust
+#[service]
+struct Files {
+    #[inject]
+    links: SignedUrls,
+}
+
+#[controller("/files")]
+impl Files {
+    /// Anyone with a valid link, until it expires.
+    #[get("/{id}")]
+    #[signed_url]
+    async fn download(&self, id: u64, principal: Option<Principal>) -> Result<Bytes> { … }
+
+    #[post("/{id}/share")]
+    #[authenticated]
+    async fn share(&self, id: u64, principal: Principal) -> Result<String> {
+        // "/files/42?exp=1767225600&kid=k1&sub=alice&sig=…": put your public URL in front.
+        self.links.sign_for(&principal.subject, &format!("/files/{id}"), Duration::from_secs(3600))
+    }
+}
+```
+
+```toml
+[signed_urls]
+current = "k1"               # signs new links
+max_ttl_secs = 86400         # the longest lifetime of a link (default one day)
+# keys from the environment: PHURAX_SIGNED_URLS__KEYS__K1, made by `cargo phurax signed-url-key k1`
+```
+
+- **An access rule like the others:** `#[signed_url]` takes the place of `#[permit_all]` or
+  `#[roles_allowed]`, so deny-by-default still holds. It works on `#[get]` endpoints only (a
+  compile error elsewhere, and links open with GET or HEAD); it cannot be combined with another
+  rule. The Security Dev UI, `cargo phurax routes` and OpenAPI (`signedUrl` scheme) show it.
+- **Signed exactly:** `sig` is an HMAC-SHA256 over the path as the router sees it, byte for byte,
+  and every other query parameter, sorted. Another path or endpoint, a changed, added, removed or
+  repeated parameter, another spelling (`%37` for `7`, `//`, `..`) breaks the link. Signatures are
+  compared in constant time.
+- **Short-lived:** `exp` is part of the signature; a link with an expiry further out than
+  `max_ttl_secs` is refused even when correctly signed, so lowering it also shortens links already
+  handed out.
+- **Who it was for:** `sign_for(subject, …)` adds `sub`; the endpoint sees it as the `Principal`
+  (no roles), or takes `SignedUrlGrant` for subject, key id and expiry. A link replaces the
+  caller's own login on its endpoint and grants nothing on others.
+- **No oracle:** every refused link gets the same `403`; the reason (`expired`, `signature does not
+  match`, …) goes to the `phurax::audit` log as `signed_url.refused`.
+- **Rotation:** links name their key (`kid`). Add a new key, make it `current`, and keep the old
+  one until its links have expired. Without keys, dev and test use a random key per run; in prod
+  the application does not start.
+- Anyone who has a link can use it until it expires: keep lifetimes short, and use it to read,
+  never to change state. Responses get `Cache-Control: private` unless the endpoint sets its own.
+
 ### Browser frontends: cookie sessions (backend-for-frontend)
 
 A single-page app does not need to handle tokens. With `[auth.session]` the server signs the browser
@@ -2336,6 +2397,7 @@ Enable with `cargo phurax add <name>` (or Cargo features of `phurax`):
 | `tls`           | TLS in the application (`[server.tls]`), ML-DSA certificates from `cargo phurax pki`, client certificates as principals (`[auth.mtls]`) |
 | `audit-trail`   | `phurax::audit` events as a hash chain with ML-DSA-65 signed checkpoints; `cargo phurax audit-trail verify` |
 | `security-events` | `phurax::audit` events (logins, refusals, rate limits, approvals) as OCSF 1.3 for SIEMs, to the log or a collector |
+| `signed-urls`   | `SignedUrls`, `#[signed_url]`: time-limited links to GET endpoints without a token, key rotation |
 | `encryption`    | `Encryption`: field encryption, AES-256-GCM or hybrid ML-KEM-768 + X25519 keys, context-bound, rotation, blind indexes; `Erasure`: crypto-shredding per data subject |
 | `mailer`        | `Mailer`: SMTP with TLS, mails sent after the commit, kept in memory in dev and test |
 | `testing`       | `TestApp`, `TestIdentity`                                                 |
@@ -2796,7 +2858,7 @@ address when it came from a request:
 
 | Event                                                            | OCSF class                      |
 |------------------------------------------------------------------|---------------------------------|
-| logins, logouts, refused logins, passkeys, API keys, client certificates, unreported `401` | Authentication (3002) |
+| logins, logouts, refused logins, passkeys, API keys, refused signed URLs, client certificates, unreported `401` | Authentication (3002) |
 | passkeys registered or removed, API keys issued or revoked       | Account Change (3001)           |
 | `#[audited]` endpoints, rate limits, policy denials, CSRF, agent tool approvals, LLM calls, your own events | API Activity (6003) |
 

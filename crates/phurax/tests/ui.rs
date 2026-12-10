@@ -48,6 +48,10 @@ fn ui() {
     t.compile_fail("tests/ui/not_a_component.rs");
     t.compile_fail("tests/ui/scheduled_bad_period.rs");
     t.compile_fail("tests/ui/two_access_rules.rs");
+    t.compile_fail("tests/ui/signed_url_without_feature.rs");
+    t.compile_fail("tests/ui/signed_url_on_post.rs");
+    t.compile_fail("tests/ui/signed_url_with_permit_all.rs");
+    t.compile_fail("tests/ui/signed_url_on_tool.rs");
     t.compile_fail("tests/ui/mut_self_endpoint.rs");
     t.compile_fail("tests/ui/retry_without_result.rs");
     t.compile_fail("tests/ui/wildcard_permission_required.rs");

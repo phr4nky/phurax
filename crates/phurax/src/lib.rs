@@ -46,7 +46,8 @@ pub use app::{App, Phurax, PhuraxBuilder};
 
 pub use phurax_core as core;
 pub use phurax_core::{
-    Config, Error, Policy, Principal, Profile, RequestId, Result, Secret, Secrets, Tenant,
+    Config, Error, Policy, Principal, Profile, RequestId, Result, Secret, Secrets, SignedUrlGrant,
+    Tenant,
 };
 /// In-memory caching of results: `#[cached(ttl = "5m")]`.
 pub use phurax_macros::cached;
@@ -55,7 +56,7 @@ pub mod cache;
 pub use phurax_macros::{
     api_deprecated, application, audited, authenticated, config, controller, delete, get,
     idempotent, patch, permissions_allowed, permit_all, post, put, rate_limit, roles_allowed,
-    service, test,
+    service, signed_url, test,
 };
 /// Fault tolerance: `#[retry]`, `#[timeout]`, `#[circuit_breaker]`.
 pub use phurax_macros::{circuit_breaker, retry, timeout};
@@ -177,6 +178,11 @@ pub mod mail;
 #[cfg(feature = "encryption")]
 pub mod encryption;
 
+/// Signed URLs: time-limited links to `#[signed_url]` endpoints that need
+/// no token (`[signed_urls]`).
+#[cfg(feature = "signed-urls")]
+pub mod signed_urls;
+
 /// Erasure by deleting a key (crypto-shredding): personal data sealed per
 /// data subject, unreadable everywhere once the subject's key is deleted.
 #[cfg(feature = "encryption")]
@@ -297,6 +303,8 @@ pub mod sse {
 
 /// Everything an application usually needs: `use phurax::prelude::*;`
 pub mod prelude {
+    #[cfg(feature = "signed-urls")]
+    pub use crate::SignedUrlGrant;
     pub use crate::Validate;
     pub use crate::cached;
     #[cfg(feature = "encryption")]
@@ -311,6 +319,8 @@ pub mod prelude {
     pub use crate::rest::{RestClient, RestClients};
     #[cfg(feature = "rest-client")]
     pub use crate::rest_client;
+    #[cfg(feature = "signed-urls")]
+    pub use crate::signed_urls::SignedUrls;
     pub use crate::tasks;
     #[cfg(all(feature = "tasks", phurax_db_tx))]
     pub use crate::tasks::Tasks;
@@ -322,7 +332,7 @@ pub mod prelude {
         AiGenerated, Created, ETag, Error, IfMatch, Json, NoContent, Phurax, Policy, Principal,
         Query, Result, Tagged, Tenant, api_deprecated, application, audited, authenticated,
         circuit_breaker, config, controller, delete, get, idempotent, patch, permissions_allowed,
-        permit_all, post, put, rate_limit, retry, roles_allowed, service, timeout,
+        permit_all, post, put, rate_limit, retry, roles_allowed, service, signed_url, timeout,
     };
     pub use crate::{agent, tool, tools};
     pub use crate::{grpc, grpc_enum, grpc_message, grpc_oneof, rpc};
@@ -468,6 +478,24 @@ macro_rules! __security_required {
         ::core::compile_error!(
             "#[authenticated], #[roles_allowed] and #[permissions_allowed] need an authentication mechanism: \
              enable the `oidc` feature of phurax (`cargo phurax add oidc`)"
+        );
+    };
+}
+
+#[cfg(feature = "signed-urls")]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __signed_urls_required {
+    () => {};
+}
+
+#[cfg(not(feature = "signed-urls"))]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __signed_urls_required {
+    () => {
+        ::core::compile_error!(
+            "#[signed_url] needs the `signed-urls` feature of phurax (`cargo phurax add signed-urls`)"
         );
     };
 }

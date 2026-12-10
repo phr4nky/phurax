@@ -1,0 +1,5 @@
+error: only one of #[permit_all], #[authenticated], #[roles_allowed], #[permissions_allowed] or #[signed_url] per endpoint
+  --> tests/ui/signed_url_with_permit_all.rs:10:5
+   |
+10 |     #[permit_all]
+   |     ^

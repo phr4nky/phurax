@@ -151,6 +151,7 @@ fn classify(action: &str, fields: &Map<String, Value>) -> (u64, u64, &'static st
         | "login.refused"
         | "passkey.refused"
         | "api_key.refused"
+        | "signed_url.refused"
         | "mtls.unknown_client" => (AUTHENTICATION, 1, "Logon"),
         "http.refused" if status == Some(401) => (AUTHENTICATION, 1, "Logon"),
         "logout" => (AUTHENTICATION, 2, "Logoff"),
