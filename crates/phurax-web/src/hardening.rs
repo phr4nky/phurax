@@ -21,6 +21,10 @@
 //! per_principal = 300               # per authenticated subject (phurax)
 //! per_tenant = 3000                 # per tenant (phurax)
 //! store = "redis"                   # share those counters between instances
+//!
+//! [http.load_shedding]
+//! mode = "fixed"                    # "off" (default), "fixed" or "adaptive"
+//! max_in_flight = 100               # more concurrent requests get 503
 //! ```
 
 use std::collections::HashMap;
@@ -55,6 +59,7 @@ struct HttpConfig {
     headers: HeadersConfig,
     cors: CorsConfig,
     rate_limit: RateLimitConfig,
+    load_shedding: crate::shedding::LoadSheddingConfig,
     #[cfg(feature = "ws")]
     websockets: crate::ws::WsConfig,
     #[cfg(not(feature = "ws"))]
@@ -73,6 +78,7 @@ impl Default for HttpConfig {
             headers: HeadersConfig::default(),
             cors: CorsConfig::default(),
             rate_limit: RateLimitConfig::default(),
+            load_shedding: Default::default(),
             websockets: Default::default(),
             uploads: Default::default(),
         }
@@ -148,11 +154,24 @@ pub fn harden(mut router: Router, config: &Config) -> Result<Router> {
     let http: HttpConfig = config.get_section("http")?;
     let profile = config.profile();
 
-    // Innermost first: timeout, body limit, headers, CORS, rate limit.
+    // Innermost first: timeout, load shedding, body limit, headers, CORS,
+    // rate limit.
     if http.request_timeout_secs > 0 {
         let limit = Duration::from_secs(http.request_timeout_secs);
         router = router.layer(axum::middleware::from_fn(
             move |req: Request, next: Next| timeout(limit, req, next),
+        ));
+    }
+    // Outside the timeout (time spent waiting for a slot is not the
+    // handler's), inside the rate limit (refused clients take no slot) and
+    // the headers (a shed 503 carries them). Authentication runs inside it.
+    if let Some(shedder) = crate::shedding::Shedder::from_config(&http.load_shedding)? {
+        let shedder = Arc::new(shedder);
+        router = router.layer(axum::middleware::from_fn(
+            move |req: Request, next: Next| {
+                let shedder = shedder.clone();
+                async move { shedder.handle(req, next).await }
+            },
         ));
     }
     let max = http.max_body_bytes;
@@ -631,6 +650,20 @@ mod tests {
         assert_eq!(r.seen.lock().unwrap().len(), REFUSAL_CLIENTS);
         // Once the window passed, old entries make room.
         assert_eq!(r.admit((Some(late), 401), t + REFUSAL_WINDOW), Some(0));
+    }
+
+    #[test]
+    fn a_shed_503_is_not_a_refusal() {
+        let r = Refusals::default();
+        let ip: IpAddr = "198.51.100.4".parse().unwrap();
+        r.report(
+            Some(ip),
+            &Method::GET,
+            "/",
+            StatusCode::SERVICE_UNAVAILABLE,
+            Instant::now(),
+        );
+        assert!(r.seen.lock().unwrap().is_empty());
     }
 
     #[test]

@@ -24,7 +24,7 @@ prost-types = { version = "0.14", optional = true }
 http-body-util = { workspace = true, optional = true }
 http-body = { workspace = true, optional = true }
 futures-util = { workspace = true, optional = true }
-metrics = { workspace = true, optional = true }
+metrics.workspace = true
 multer = { version = "3", optional = true }
 sha2 = { version = "0.11", optional = true }
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"], optional = true }
@@ -53,9 +53,10 @@ http3 = ["dep:quinn", "dep:h3", "dep:h3-quinn", "dep:rustls", "dep:bytes", "dep:
 tls = ["dep:rustls", "dep:tokio-rustls", "dep:hyper", "dep:hyper-util", "dep:tower", "dep:webpki"]
 ## WebTransport sessions over HTTP/3 (`WebTransport` extractor).
 webtransport = ["http3", "dep:h3-webtransport", "dep:h3-datagram", "h3-quinn/datagram"]
-grpc = ["axum/http2", "dep:flate2", "dep:prost", "dep:prost-types", "dep:http-body-util", "dep:http-body", "dep:futures-util", "dep:metrics"]
+grpc = ["axum/http2", "dep:flate2", "dep:prost", "dep:prost-types", "dep:http-body-util", "dep:http-body", "dep:futures-util"]
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 tower.workspace = true
 
 [lints]

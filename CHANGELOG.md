@@ -7,6 +7,12 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- Load shedding (`[http.load_shedding]`, off by default): `mode = "fixed"` limits requests in flight
+  to `max_in_flight`; `mode = "adaptive"` adapts the limit to latency (Gradient2 style) between
+  `min_limit` and `max_limit`. Requests over the limit wait up to `queue_ms` (50) for a slot and
+  then get `503` with `Retry-After: 1`. Health, metrics, the Dev UI and `exempt` path prefixes are
+  never shed. Metrics `http_server_requests_in_flight`, `http_server_concurrency_limit`,
+  `http_server_requests_shed_total`; a warning at most once a minute while shedding.
 - Security events for SIEMs (feature `security-events`): every `phurax::audit` event as an OCSF
   1.3 event (Authentication, Account Change, API Activity) with the client address, to the log
   (`[security_events] sink = "log"`, target `phurax::security_events`) or in batches to a collector

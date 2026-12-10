@@ -7,6 +7,7 @@ pub mod hardening;
 #[cfg(feature = "http3")]
 pub mod http3;
 pub mod middleware;
+mod shedding;
 #[cfg(feature = "tls")]
 pub mod tls;
 #[cfg(feature = "uploads")]

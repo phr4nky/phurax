@@ -294,6 +294,10 @@ name = "rate_limit"
 required-features = ["security", "testing"]
 
 [[test]]
+name = "load_shedding"
+required-features = ["observability", "testing"]
+
+[[test]]
 name = "api_keys"
 required-features = ["security", "testing"]
 

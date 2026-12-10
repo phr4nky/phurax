@@ -1,0 +1,576 @@
+//! Load shedding (`[http.load_shedding]`): a limit on concurrent requests.
+//! Requests over the limit wait a moment (`queue_ms`) for a free slot and
+//! then get `503` with `Retry-After`, so an overloaded service answers fast
+//! instead of queueing until every request times out.
+//!
+//! ```toml
+//! [http.load_shedding]
+//! mode = "adaptive"        # "off" (default), "fixed" or "adaptive"
+//! max_in_flight = 100      # fixed: the limit; adaptive: where it starts
+//! queue_ms = 50            # how long a request may wait for a slot
+//! min_limit = 10           # adaptive: bounds of the limit
+//! max_limit = 1000
+//! exempt = ["/internal/"]  # never shed (health, metrics, Dev UI never are)
+//! ```
+//!
+//! `adaptive` follows the gradient algorithm of Netflix's concurrency-limits
+//! (Gradient2): it compares the recent latency with a long-term baseline,
+//! raises the limit while latency stays stable and lowers it when latency
+//! grows.
+
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+use axum::extract::Request;
+use axum::http::{HeaderValue, StatusCode, header};
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Response};
+use phurax_core::error::Problem;
+use phurax_core::{Error, Result};
+use serde::Deserialize;
+use tokio::sync::Notify;
+
+/// Paths that are never shed: the platform's probes, the metrics that show
+/// the overload, the Dev UI.
+const ALWAYS_EXEMPT: [&str; 3] = ["/q/health", "/q/metrics", "/q/dev"];
+
+/// How often a warning says that requests are being shed.
+const WARN_EVERY: Duration = Duration::from_secs(60);
+
+/// Longest `queue_ms` accepted: a long queue is what load shedding avoids.
+const MAX_QUEUE_MS: u64 = 10_000;
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Mode {
+    #[default]
+    Off,
+    Fixed,
+    Adaptive,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct LoadSheddingConfig {
+    mode: Mode,
+    max_in_flight: usize,
+    queue_ms: u64,
+    min_limit: usize,
+    max_limit: usize,
+    exempt: Vec<String>,
+}
+
+impl Default for LoadSheddingConfig {
+    fn default() -> Self {
+        Self {
+            mode: Mode::Off,
+            max_in_flight: 100,
+            queue_ms: 50,
+            min_limit: 10,
+            max_limit: 1000,
+            exempt: Vec::new(),
+        }
+    }
+}
+
+impl LoadSheddingConfig {
+    fn check(&self) -> Result<()> {
+        if self.max_in_flight == 0 {
+            return Err(Error::config(
+                "http.load_shedding.max_in_flight must be at least 1 (or set mode = \"off\")",
+            ));
+        }
+        if self.queue_ms > MAX_QUEUE_MS {
+            return Err(Error::config(format!(
+                "http.load_shedding.queue_ms = {}: at most {MAX_QUEUE_MS}; a long queue is what \
+                 load shedding avoids (50 is a good start)",
+                self.queue_ms
+            )));
+        }
+        if self.mode == Mode::Adaptive {
+            if self.min_limit == 0 || self.min_limit > self.max_limit {
+                return Err(Error::config(
+                    "http.load_shedding: set min_limit to at least 1 and at most max_limit",
+                ));
+            }
+            if !(self.min_limit..=self.max_limit).contains(&self.max_in_flight) {
+                return Err(Error::config(format!(
+                    "http.load_shedding.max_in_flight = {} is where the adaptive limit starts: set \
+                     it between min_limit ({}) and max_limit ({})",
+                    self.max_in_flight, self.min_limit, self.max_limit
+                )));
+            }
+        }
+        for p in &self.exempt {
+            if !p.starts_with('/') {
+                return Err(Error::config(format!(
+                    "http.load_shedding.exempt: `{p}` is not a path prefix (it must start with `/`)"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The adaptive limit: Gradient2 from Netflix's concurrency-limits, without
+/// clocks or randomness (latencies come in as samples).
+#[derive(Debug)]
+pub(crate) struct Gradient {
+    limit: f64,
+    min: f64,
+    max: f64,
+    /// Long-term baseline latency in seconds (exponential moving average).
+    long_rtt: Option<f64>,
+    window_sum: f64,
+    window_len: u32,
+    window_in_flight: usize,
+}
+
+/// Samples per window: the limit is updated once per window.
+const WINDOW: u32 = 10;
+/// Weight of a window in the long-term baseline (about 20 windows).
+const LONG_WEIGHT: f64 = 0.05;
+/// Latency may grow this much over the baseline before the limit drops.
+const TOLERANCE: f64 = 1.5;
+/// Weight of a new limit against the current one.
+const SMOOTHING: f64 = 0.2;
+
+impl Gradient {
+    pub(crate) fn new(initial: usize, min: usize, max: usize) -> Self {
+        Self {
+            limit: initial as f64,
+            min: min as f64,
+            max: max as f64,
+            long_rtt: None,
+            window_sum: 0.0,
+            window_len: 0,
+            window_in_flight: 0,
+        }
+    }
+
+    /// The current limit.
+    pub(crate) fn limit(&self) -> usize {
+        self.limit as usize
+    }
+
+    /// Records a completed request: its latency and how many requests were
+    /// in flight when it started. Returns the new limit once a window closes.
+    pub(crate) fn sample(&mut self, rtt: Duration, in_flight: usize) -> Option<usize> {
+        self.window_sum += rtt.as_secs_f64();
+        self.window_len += 1;
+        self.window_in_flight = self.window_in_flight.max(in_flight);
+        if self.window_len < WINDOW {
+            return None;
+        }
+        let short = (self.window_sum / f64::from(self.window_len)).max(1e-6);
+        let in_flight = self.window_in_flight;
+        self.window_sum = 0.0;
+        self.window_len = 0;
+        self.window_in_flight = 0;
+
+        let mut long = match self.long_rtt {
+            None => short,
+            Some(l) => l * (1.0 - LONG_WEIGHT) + short * LONG_WEIGHT,
+        };
+        // After an overload, latency falls well below the baseline: let the
+        // baseline follow faster so the limit can grow again.
+        if long / short > 2.0 {
+            long *= 0.95;
+        }
+        self.long_rtt = Some(long);
+
+        // The application did not use the limit: no evidence to change it.
+        if (in_flight as f64) < self.limit / 2.0 {
+            return Some(self.limit());
+        }
+        let gradient = (TOLERANCE * long / short).clamp(0.5, 1.0);
+        let target = self.limit * gradient + self.limit.sqrt();
+        self.limit =
+            (self.limit * (1.0 - SMOOTHING) + target * SMOOTHING).clamp(self.min, self.max);
+        Some(self.limit())
+    }
+}
+
+/// The load-shedding layer's state.
+pub(crate) struct Shedder {
+    in_flight: AtomicUsize,
+    waiting: AtomicUsize,
+    limit: AtomicUsize,
+    adaptive: Option<Mutex<Gradient>>,
+    queue: Duration,
+    exempt: Vec<String>,
+    freed: Notify,
+    warned: Mutex<Option<Instant>>,
+    shed_since_warning: AtomicU64,
+}
+
+impl Shedder {
+    /// The layer's state for `[http.load_shedding]`, `None` when it is off.
+    pub(crate) fn from_config(cfg: &LoadSheddingConfig) -> Result<Option<Self>> {
+        if cfg.mode == Mode::Off {
+            return Ok(None);
+        }
+        cfg.check()?;
+        let adaptive = (cfg.mode == Mode::Adaptive).then(|| {
+            Mutex::new(Gradient::new(
+                cfg.max_in_flight,
+                cfg.min_limit,
+                cfg.max_limit,
+            ))
+        });
+        metrics::gauge!("http_server_concurrency_limit").set(cfg.max_in_flight as f64);
+        Ok(Some(Self {
+            in_flight: AtomicUsize::new(0),
+            waiting: AtomicUsize::new(0),
+            limit: AtomicUsize::new(cfg.max_in_flight),
+            adaptive,
+            queue: Duration::from_millis(cfg.queue_ms),
+            exempt: ALWAYS_EXEMPT
+                .iter()
+                .map(|p| (*p).to_string())
+                .chain(cfg.exempt.iter().cloned())
+                .collect(),
+            freed: Notify::new(),
+            warned: Mutex::new(None),
+            shed_since_warning: AtomicU64::new(0),
+        }))
+    }
+
+    /// Whether a path is never shed. A prefix matches whole segments:
+    /// `/q/health` covers `/q/health/ready`, not `/q/healthy`.
+    fn is_exempt(&self, path: &str) -> bool {
+        self.exempt.iter().any(|p| {
+            p.ends_with('/') && path.starts_with(p.as_str())
+                || path
+                    .strip_prefix(p.as_str())
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+        })
+    }
+
+    /// Takes a slot if one is free; returns the requests in flight with it.
+    fn try_acquire(&self) -> Option<usize> {
+        let limit = self.limit.load(Ordering::Acquire);
+        let mut n = self.in_flight.load(Ordering::Acquire);
+        loop {
+            if n >= limit {
+                return None;
+            }
+            match self.in_flight.compare_exchange_weak(
+                n,
+                n + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(now) => n = now,
+            }
+        }
+        metrics::gauge!("http_server_requests_in_flight").set((n + 1) as f64);
+        Some(n + 1)
+    }
+
+    /// Takes a slot, waiting up to `queue_ms` for one. At most as many
+    /// requests wait as the limit allows in flight.
+    async fn acquire(&self) -> Option<usize> {
+        if let Some(n) = self.try_acquire() {
+            return Some(n);
+        }
+        if self.queue.is_zero() {
+            return None;
+        }
+        if self.waiting.fetch_add(1, Ordering::AcqRel) >= self.limit.load(Ordering::Acquire) {
+            self.waiting.fetch_sub(1, Ordering::AcqRel);
+            return None;
+        }
+        let _waiting = Waiting(&self.waiting);
+        let deadline = tokio::time::Instant::now() + self.queue;
+        loop {
+            let freed = self.freed.notified();
+            tokio::pin!(freed);
+            freed.as_mut().enable();
+            if let Some(n) = self.try_acquire() {
+                return Some(n);
+            }
+            if tokio::time::timeout_at(deadline, freed).await.is_err() {
+                return self.try_acquire();
+            }
+        }
+    }
+
+    fn release(&self) {
+        let n = self.in_flight.fetch_sub(1, Ordering::AcqRel) - 1;
+        metrics::gauge!("http_server_requests_in_flight").set(n as f64);
+        self.freed.notify_one();
+    }
+
+    fn record(&self, rtt: Duration, in_flight: usize) {
+        let Some(gradient) = &self.adaptive else {
+            return;
+        };
+        let changed = gradient
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .sample(rtt, in_flight);
+        if let Some(limit) = changed
+            && self.limit.swap(limit, Ordering::AcqRel) != limit
+        {
+            metrics::gauge!("http_server_concurrency_limit").set(limit as f64);
+            // A higher limit may admit a waiting request.
+            self.freed.notify_one();
+        }
+    }
+
+    fn shed(&self) -> Response {
+        metrics::counter!("http_server_requests_shed_total").increment(1);
+        self.shed_since_warning.fetch_add(1, Ordering::AcqRel);
+        let now = Instant::now();
+        let warn = {
+            let mut warned = self.warned.lock().unwrap_or_else(|e| e.into_inner());
+            let due = warned.is_none_or(|t| now.duration_since(t) >= WARN_EVERY);
+            if due {
+                *warned = Some(now);
+            }
+            due
+        };
+        if warn {
+            tracing::warn!(
+                limit = self.limit.load(Ordering::Acquire),
+                in_flight = self.in_flight.load(Ordering::Acquire),
+                shed = self.shed_since_warning.swap(0, Ordering::AcqRel),
+                "overloaded: refusing requests with 503 (http.load_shedding); \
+                 next report in a minute at the earliest"
+            );
+        }
+        let mut res = Problem::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            Some("the service is overloaded: try again shortly".into()),
+        )
+        .into_response();
+        res.headers_mut()
+            .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+        res
+    }
+
+    /// The middleware: admits the request, waits for a slot or sheds it.
+    pub(crate) async fn handle(&self, req: Request, next: Next) -> Response {
+        if self.is_exempt(req.uri().path()) {
+            return next.run(req).await;
+        }
+        let Some(in_flight) = self.acquire().await else {
+            return self.shed();
+        };
+        // Released also when the client goes away and the request is dropped.
+        let slot = Slot(self);
+        let started = Instant::now();
+        let res = next.run(req).await;
+        self.record(started.elapsed(), in_flight);
+        drop(slot);
+        res
+    }
+}
+
+struct Slot<'a>(&'a Shedder);
+
+impl Drop for Slot<'_> {
+    fn drop(&mut self) {
+        self.0.release();
+    }
+}
+
+struct Waiting<'a>(&'a AtomicUsize);
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ms(n: u64) -> Duration {
+        Duration::from_millis(n)
+    }
+
+    /// Feeds `windows` windows of samples at a latency and in-flight count;
+    /// returns the limit afterwards.
+    fn run(g: &mut Gradient, windows: u32, rtt: Duration, in_flight: usize) -> usize {
+        for _ in 0..windows * WINDOW {
+            g.sample(rtt, in_flight);
+        }
+        g.limit()
+    }
+
+    #[test]
+    fn grows_while_latency_is_stable_and_the_limit_is_used() {
+        let mut g = Gradient::new(20, 10, 200);
+        let mut last = g.limit();
+        for _ in 0..20 {
+            let l = g.limit();
+            let now = run(&mut g, 1, ms(20), l);
+            assert!(now >= last, "{now} < {last}");
+            last = now;
+        }
+        assert!(last > 30, "{last}");
+        // Bounded by max_limit.
+        for _ in 0..2000 {
+            let l = g.limit();
+            run(&mut g, 1, ms(20), l);
+        }
+        assert_eq!(g.limit(), 200);
+    }
+
+    #[test]
+    fn drops_when_latency_grows_and_stays_bounded() {
+        let mut g = Gradient::new(100, 10, 1000);
+        run(&mut g, 30, ms(20), 100);
+        let before = g.limit();
+        // Latency triples under load: the limit falls.
+        let after = run(&mut g, 5, ms(60), before);
+        assert!(after < before, "{after} >= {before}");
+        // A sustained overload cannot push it below min_limit.
+        let mut rtt = 0.06;
+        for _ in 0..40 {
+            rtt *= 1.5;
+            let l = g.limit();
+            run(&mut g, 1, Duration::from_secs_f64(rtt), l);
+        }
+        assert_eq!(g.limit(), 10);
+    }
+
+    #[test]
+    fn unused_limit_does_not_grow() {
+        let mut g = Gradient::new(100, 10, 1000);
+        assert_eq!(run(&mut g, 50, ms(20), 5), 100);
+        // Slow but idle: no evidence of overload either.
+        assert_eq!(run(&mut g, 50, ms(500), 5), 100);
+    }
+
+    #[test]
+    fn recovers_after_an_overload() {
+        let mut g = Gradient::new(100, 10, 1000);
+        run(&mut g, 20, ms(20), 100);
+        for _ in 0..30 {
+            let l = g.limit();
+            run(&mut g, 1, ms(200), l);
+        }
+        let low = g.limit();
+        for _ in 0..200 {
+            let l = g.limit();
+            run(&mut g, 1, ms(20), l);
+        }
+        assert!(g.limit() > low * 2, "{} <= 2 * {low}", g.limit());
+    }
+
+    #[test]
+    fn same_samples_same_limit() {
+        let series = |g: &mut Gradient| {
+            (0..500u64)
+                .map(|i| {
+                    let l = g.limit();
+                    g.sample(ms(10 + (i * 7) % 40), l);
+                    g.limit()
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            series(&mut Gradient::new(50, 5, 500)),
+            series(&mut Gradient::new(50, 5, 500))
+        );
+    }
+
+    fn shedder(toml: &str) -> Result<Option<Shedder>> {
+        let cfg: LoadSheddingConfig = phurax_core::Config::from_toml_str(
+            &format!("[http.load_shedding]\n{toml}"),
+            phurax_core::Profile::Test,
+        )?
+        .get_section("http.load_shedding")?;
+        Shedder::from_config(&cfg)
+    }
+
+    #[test]
+    fn off_by_default() {
+        assert!(shedder("").unwrap().is_none());
+    }
+
+    #[test]
+    fn configuration_errors_name_the_key() {
+        let err = |t: &str| match shedder(t) {
+            Err(e) => e.to_string(),
+            Ok(_) => panic!("expected an error for {t}"),
+        };
+        assert!(err("mode = \"fast\"").contains("fast"));
+        assert!(err("mode = \"fixed\"\nmax_in_flight = 0").contains("max_in_flight"));
+        assert!(err("mode = \"fixed\"\nqueue_ms = 60000").contains("queue_ms"));
+        assert!(err("mode = \"adaptive\"\nmin_limit = 0").contains("min_limit"));
+        assert!(err("mode = \"adaptive\"\nmax_in_flight = 5").contains("max_in_flight"));
+        assert!(err("mode = \"fixed\"\nexempt = [\"q\"]").contains("exempt"));
+        assert!(err("mode = \"fixed\"\nlimit = 3").contains("limit"));
+    }
+
+    #[test]
+    fn exempt_prefixes_match_whole_segments() {
+        let s = shedder("mode = \"fixed\"\nexempt = [\"/internal\", \"/static/\"]")
+            .unwrap()
+            .unwrap();
+        for p in [
+            "/q/health",
+            "/q/health/ready",
+            "/q/metrics",
+            "/q/dev/security",
+            "/internal",
+            "/internal/x",
+            "/static/app.js",
+        ] {
+            assert!(s.is_exempt(p), "{p}");
+        }
+        // A look-alike prefix is no way around the limit.
+        for p in [
+            "/q/healthy",
+            "/q/metricsx",
+            "/internals",
+            "/static",
+            "/api/q/health",
+        ] {
+            assert!(!s.is_exempt(p), "{p}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn waits_for_a_slot_then_sheds() {
+        let s = shedder("mode = \"fixed\"\nmax_in_flight = 1\nqueue_ms = 50")
+            .unwrap()
+            .unwrap();
+        assert_eq!(s.acquire().await, Some(1));
+        // Full: the second request waits for the queue time, then is shed.
+        assert_eq!(s.acquire().await, None);
+        // A slot freed while waiting is taken.
+        let (got, ()) = tokio::join!(s.acquire(), async {
+            tokio::time::sleep(ms(10)).await;
+            s.release();
+        });
+        assert_eq!(got, Some(1));
+        s.release();
+        assert_eq!(s.in_flight.load(Ordering::Acquire), 0);
+        assert_eq!(s.waiting.load(Ordering::Acquire), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_queue_is_bounded_by_the_limit() {
+        let s = shedder("mode = \"fixed\"\nmax_in_flight = 1\nqueue_ms = 50")
+            .unwrap()
+            .unwrap();
+        assert_eq!(s.acquire().await, Some(1));
+        // One may wait (the limit is 1); a second waiter is shed at once.
+        let (a, b) = tokio::join!(s.acquire(), async {
+            tokio::task::yield_now().await;
+            let t = tokio::time::Instant::now();
+            let r = s.acquire().await;
+            assert_eq!(t.elapsed(), Duration::ZERO);
+            r
+        });
+        assert_eq!((a, b), (None, None));
+    }
+}
