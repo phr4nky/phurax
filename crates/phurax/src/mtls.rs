@@ -105,8 +105,36 @@ impl MtlsExtension {
                 principal,
             });
         }
+        ensure_unique_names(&clients)?;
         Ok(Some(clients))
     }
+}
+
+/// How certificates compare a client name: DNS names without case or a
+/// trailing dot, IP addresses by value.
+fn name_key(name: &str) -> String {
+    match name.parse::<std::net::IpAddr>() {
+        Ok(ip) => ip.to_string(),
+        Err(_) => name.trim_end_matches('.').to_ascii_lowercase(),
+    }
+}
+
+/// Two entries with the same name would make every certificate for it
+/// ambiguous (anonymous at runtime): refuse the start instead.
+fn ensure_unique_names(clients: &[Client]) -> Result<()> {
+    let mut seen: BTreeMap<String, &str> = BTreeMap::new();
+    for c in clients {
+        let key = c.principal.name.as_deref().unwrap_or_default();
+        if let Some(first) = seen.insert(name_key(&c.name), key) {
+            return Err(Error::config(format!(
+                "auth.mtls.clients.{first} and auth.mtls.clients.{key} both use name = \"{}\": \
+                 a certificate for it could not tell them apart. Give each client its own \
+                 certificate name, or merge the two entries into one",
+                c.name
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// A label no client certificate carries: a certificate valid for it
@@ -280,5 +308,27 @@ mod tests {
             "ambiguous [\"admin-svc\", \"billing\"]"
         );
         assert_eq!(who(&clients, &cert(&["reports.shop.internal"])), "unknown");
+    }
+
+    #[test]
+    fn duplicate_client_names_stop_the_start() {
+        let distinct = [
+            client("admin-svc", "admin.shop.internal"),
+            client("billing", "billing.shop.internal"),
+        ];
+        assert!(ensure_unique_names(&distinct).is_ok());
+        for (a, b) in [
+            ("billing.shop.internal", "billing.shop.internal"),
+            ("billing.shop.internal", "Billing.Shop.Internal."),
+            ("::1", "0:0::1"),
+        ] {
+            let clients = [client("billing", a), client("reports", b)];
+            let err = ensure_unique_names(&clients).unwrap_err().to_string();
+            assert!(
+                err.contains("auth.mtls.clients.billing and auth.mtls.clients.reports"),
+                "{err}"
+            );
+            assert!(err.contains("its own certificate name"), "{err}");
+        }
     }
 }

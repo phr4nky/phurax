@@ -647,7 +647,7 @@ let reply = self.agent.reject(&lead, &id, "already shipped").await?; // the mode
   `agent.approval_requested <tool>`, `agent.approval <tool>` (200 approved, 403 rejected), metric
   `llm_agent_approvals_total` (`auto_approved`, `auto_rejected`, `requested`, `approved`,
   `rejected`); AG-UI streams emit a `CUSTOM` event
-  `phurax.approval_required`. The AI-BOM lists `phurax:approval-required`, and `cargo phurax aibom`
+  `phurax.approval_required` (with `requesterRoles` and `requesterExpiresAt`). The AI-BOM lists `phurax:approval-required`, and `cargo phurax aibom`
   notes high-risk uses whose agents call tools unreviewed.
 
 ##### Tools of other MCP servers
@@ -911,7 +911,10 @@ let hits = self.knowledge.search(Some(&principal), "refunds", 10).await?;   // p
   PDF whose streams decompress to more than `max_pdf_decompressed_bytes` (128 MiB), whose Form
   XObjects draw themselves, nest deeper than 32 or are drawn more than 100,000 times, whose page
   tree loops, or that is encrypted with object streams, is refused with `400`; extracted text is
-  cut at `max_pdf_text_bytes` (8 MiB). Titles are checked for injections like passages (at most
+  cut at `max_pdf_text_bytes` (8 MiB). The work the parser will repeat (each XObject draw, fonts
+  per page, colour profiles) is counted first: more than `max_pdf_work_bytes` (1 GiB) or
+  `max_pdf_pages` (2000) is refused with `400`. PDFs are parsed two at a time; a parse past the
+  30 s timeout keeps its slot until its thread ends, so later PDFs wait instead of piling up. Titles are checked for injections like passages (at most
   500 characters) and reach the model inside the untrusted block. A PDF without text (a scan) is refused:
   add its pages as images. `Document::image` (PNG, JPEG, GIF, WebP up to 5 MiB, recognised by
   their bytes) is read by a model that sees (`[knowledge] vision_model`, default `model`): it
@@ -1173,8 +1176,10 @@ impl Orders { /* … */ }
 ```
 
 - `#[middleware(global)]` applies it to every endpoint (controllers, `#[grpc]` RPCs after their
-  access rule, the GraphQL and MCP endpoints; not to framework routes under `/q/`, gRPC health
-  and reflection, A2A and AG-UI); `order = N` sorts global middleware (lower
+  access rule, the GraphQL, MCP, A2A `POST /a2a/<Agent>` and AG-UI `POST /ag-ui/<Agent>`
+  endpoints, where it runs before the per-field, per-tool and login checks; not to framework
+  routes under `/q/`, gRPC health and reflection, A2A Agent Cards and the MCP protected-resource
+  metadata); `order = N` sorts global middleware (lower
   runs first); `[middleware.<Type>] enabled = false` switches one off. Global middleware runs
   first, then the controller's `#[with]`, then the endpoint's, each in the order written.
 - **It cannot weaken the access rules.** Middleware runs after the rate limit and the endpoint's
@@ -1718,7 +1723,9 @@ const socket = new WebSocket("wss://api.example.com/live/prices", [protocol]);
 ```
 
 The handshake then runs as the principal the ticket was issued to, with the endpoint's access rule
-and the origin check as usual. A ticket works once and expires after `ticket_ttl_secs` (default 30);
+and the origin check as usual. Only endpoints that take a `WsUpgrade` accept the ticket: on any
+other endpoint (and on gRPC, GraphQL, MCP, A2A, AG-UI and `/q`) the request is anonymous, and the
+ticket is used up. A ticket works once and expires after `ticket_ttl_secs` (default 30);
 unknown, used or expired tickets get `401`. The ticket is removed from the handshake before the
 endpoint sees it and is never echoed as the selected subprotocol. With several instances, set
 `ticket_store = "redis"` (feature `redis`): a ticket issued by one instance works on any other, still
@@ -1761,7 +1768,8 @@ client_auth = "require"                # "none" (default), "optional" or "requir
 [auth.mtls.clients.billing]
 name = "billing.shop.internal"         # a DNS name (SAN) the client certificate must carry exactly;
                                        # wildcard certificates and certificates naming several
-                                       # clients stay anonymous
+                                       # clients stay anonymous; two clients with one name are a
+                                       # startup error
 roles = ["service"]
 permissions = ["invoices:read"]
 ```

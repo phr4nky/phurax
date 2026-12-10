@@ -432,6 +432,12 @@ All notable changes to this project are documented here. The format follows
 - `BudgetStore` has a new method `release` (default: the reservation stays counted).
 - `cargo phurax third-parties --check` fails on unencrypted `amqp`, `mqtt`, `ldap` and `ftp`
   connections to other hosts.
+- Oracle repositories refuse tenant ids longer than 1000 bytes with `400` (Oracle could not
+  compare longer ones exactly).
+- A WebSocket ticket sent to an endpoint without a `WsUpgrade` is used up and the request runs
+  as anonymous; ticket handshakes count against `#[rate_limit]` of the WebSocket endpoint, not the
+  global per-principal limit. Hand-written `WsUpgrade` routes outside `#[controller]` do not get
+  the ticket's principal.
 
 ### Security
 - `lettre` 0.11.26 (feature `mailer`): fixes RUSTSEC-2026-0665 to -0669 (header and SMTP
@@ -537,6 +543,21 @@ All notable changes to this project are documented here. The format follows
 - `cargo phurax third-parties`, the SBOM and the threat model no longer show part of a database
   password containing `/`, `?` or `#`; unknown or plaintext schemes are no longer reported as
   "TLS with certificate verification".
+- A WebSocket ticket only authenticates the handshake of an endpoint that takes a `WsUpgrade`;
+  before, a full handshake with a ticket sent to a plain `GET` endpoint ran it as the ticket's
+  owner. Every other endpoint and router treats such a request as anonymous.
+- `#[middleware(global)]` also runs on the A2A (`POST /a2a/<Agent>`) and AG-UI
+  (`POST /ag-ui/<Agent>`) endpoints; Agent Cards (discovery metadata) still do not run it.
+- AG-UI's `phurax.approval_required` event carries `requesterRoles` and `requesterExpiresAt`.
+- Tenant-scoped repositories on Oracle compare the tenant byte for byte and drop other tenants'
+  rows in Rust; before, `NLS_COMP=LINGUISTIC` with a case- or accent-insensitive `NLS_SORT` let
+  tenant `ACME` reach rows of `acme`.
+- mTLS: two `[auth.mtls.clients]` entries with the same certificate name are a startup error
+  naming both (before: every certificate for that name silently stayed anonymous).
+- Knowledge: the work the PDF parser will repeat (XObject draws, fonts per page, colour profiles)
+  is counted before it starts; more than `max_pdf_work_bytes` (1 GiB) or `max_pdf_pages` (2000) is
+  refused with `400`. Before, a small file could keep a parse thread busy far beyond the 30 s
+  timeout or take gigabytes of memory (one ICC profile copied by 2,000 `q`).
 
 ### Fixed
 - Two `cargo phurax` messages (`skill`, `verify` lint hint) printed stray line breaks and spaces.

@@ -109,6 +109,8 @@ struct ServerState {
 #[derive(Default)]
 pub struct A2aExtension {
     state: OnceLock<Arc<ServerState>>,
+    /// `#[middleware(global)]`, around every `message/send` request.
+    middleware: phurax_web::middleware::GlobalChain,
 }
 
 #[async_trait]
@@ -162,6 +164,10 @@ impl Extension for A2aExtension {
         });
         let _ = self.state.set(state.clone());
         let (card_state, post_state, root_state) = (state.clone(), state.clone(), state.clone());
+        // `#[middleware(global)]` runs around the JSON-RPC endpoint as around
+        // controller endpoints. The Agent Cards are public discovery
+        // metadata (like the MCP protected-resource metadata) and do not.
+        let chain = self.middleware.clone();
         let mut router = Router::new()
             .route(
                 "/a2a/{agent}/.well-known/agent-card.json",
@@ -175,7 +181,10 @@ impl Extension for A2aExtension {
                 axum::routing::post(move |Path(name): Path<String>, req: Request| {
                     let state = post_state.clone();
                     async move { handle(&state, &name, req).await }
-                }),
+                })
+                .layer(axum::middleware::from_fn(
+                    move |req: Request, next: axum::middleware::Next| chain.clone().run(req, next),
+                )),
             );
         if state.agents.len() == 1 {
             router = router.route(
@@ -197,6 +206,7 @@ impl Extension for A2aExtension {
         let Some(state) = self.state.get() else {
             return Ok(());
         };
+        self.middleware.resolve(container).await?;
         for published in state.agents.values() {
             let agent = Agent::build(container, *published.spec).await?;
             let _ = published.agent.set(agent);
