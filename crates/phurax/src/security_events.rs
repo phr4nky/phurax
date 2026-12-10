@@ -1,0 +1,665 @@
+//! Security events for SIEMs: every `phurax::audit` event (logins and
+//! refused logins, refused requests, rate limits, policy denials, agent tool
+//! approvals, API keys, passkeys, your own
+//! `tracing::warn!(target: "phurax::audit", action = "…", …)`) as an
+//! [OCSF](https://schema.ocsf.io) 1.3 event, written to the log or sent in
+//! batches to a collector over HTTPS.
+//!
+//! ```toml
+//! [security_events]
+//! sink = "http"                          # or "log" (default)
+//! url = "https://collector.internal:8088/ocsf"
+//! # token from PHURAX_SECURITY_EVENTS__TOKEN, sent as `Authorization: Bearer`
+//! exclude = ["llm"]                      # actions (and their `llm.*` children) left out
+//! ```
+//!
+//! Events carry the client address (`src_endpoint.ip`) when they come from a
+//! request. 401, 403 and 429 responses no endpoint or layer reported become
+//! `http.refused` events, one per client and status a minute.
+
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use phurax_core::{Config, Container, Error, Result};
+use serde_json::{Map, Value, json};
+use tokio::sync::{mpsc, oneshot};
+
+/// The OCSF schema version the events follow.
+pub const OCSF_VERSION: &str = "1.3.0";
+
+#[derive(serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct EventsConfig {
+    sink: String,
+    url: Option<String>,
+    token: Option<String>,
+    exclude: Vec<String>,
+    batch_size: usize,
+    flush_secs: u64,
+    queue: usize,
+    timeout_secs: u64,
+}
+
+impl Default for EventsConfig {
+    fn default() -> Self {
+        Self {
+            sink: "log".into(),
+            url: None,
+            token: None,
+            exclude: Vec::new(),
+            batch_size: 100,
+            flush_secs: 5,
+            queue: 10_000,
+            timeout_secs: 10,
+        }
+    }
+}
+
+fn config_error(msg: impl std::fmt::Display) -> Error {
+    Error::config(format!("security_events: {msg}"))
+}
+
+/// Where the events go.
+enum Sink {
+    Log,
+    Http {
+        client: reqwest::Client,
+        url: reqwest::Url,
+        token: Option<String>,
+    },
+}
+
+fn sink(config: &Config, cfg: &EventsConfig) -> Result<Sink> {
+    match cfg.sink.as_str() {
+        "log" => {
+            if cfg.url.is_some() {
+                return Err(config_error(
+                    "url is set but sink = \"log\": add sink = \"http\" to send events to it",
+                ));
+            }
+            Ok(Sink::Log)
+        }
+        "http" => {
+            let raw = cfg.url.as_deref().ok_or_else(|| {
+                config_error("sink = \"http\" needs url, the collector's HTTPS endpoint")
+            })?;
+            let url = reqwest::Url::parse(raw)
+                .map_err(|e| config_error(format!("url `{raw}` is not a URL: {e}")))?;
+            let dev = config.profile().is_dev_or_test();
+            if url.scheme() != "https" && !(dev && url.scheme() == "http") {
+                return Err(config_error(
+                    "url must use https (plain http only in dev and test): security events name \
+                     users and addresses",
+                ));
+            }
+            if !url.username().is_empty() || url.password().is_some() {
+                return Err(config_error(
+                    "url must not carry credentials: set token (PHURAX_SECURITY_EVENTS__TOKEN)",
+                ));
+            }
+            if !(1..=60).contains(&cfg.timeout_secs) {
+                return Err(config_error("timeout_secs: use 1 to 60"));
+            }
+            let network = phurax_core::NetworkConfig::load(config)?;
+            let builder = reqwest::Client::builder()
+                .https_only(!dev)
+                // A redirect would carry the token and the events elsewhere.
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(Duration::from_secs(cfg.timeout_secs))
+                .user_agent("phurax-security-events");
+            let client = network
+                .apply(builder)?
+                .build()
+                .map_err(|e| config_error(format!("HTTP client: {e}")))?;
+            let token = cfg.token.clone().filter(|t| !t.trim().is_empty());
+            if let Some(t) = &token
+                && reqwest::header::HeaderValue::from_str(&format!("Bearer {t}")).is_err()
+            {
+                return Err(config_error("token holds characters a header cannot carry"));
+            }
+            Ok(Sink::Http { client, url, token })
+        }
+        other => Err(config_error(format!(
+            "sink `{other}` is not known: use \"log\" or \"http\""
+        ))),
+    }
+}
+
+/// Whether `action` is left out by `exclude` (the entry itself or a child:
+/// `llm` covers `llm.embed`).
+fn excluded(exclude: &[String], action: &str) -> bool {
+    exclude.iter().any(|e| {
+        action == e
+            || action
+                .strip_prefix(e.as_str())
+                .is_some_and(|rest| rest.starts_with('.') || rest.starts_with(' '))
+    })
+}
+
+// OCSF classes (category 3: identity and access management, 6: application
+// activity).
+const AUTHENTICATION: u64 = 3002;
+const ACCOUNT_CHANGE: u64 = 3001;
+const API_ACTIVITY: u64 = 6003;
+
+/// The class and activity of an action: (class, activity id, activity name).
+fn classify(action: &str, fields: &Map<String, Value>) -> (u64, u64, &'static str) {
+    let status = fields.get("status").and_then(Value::as_u64);
+    match action {
+        "login"
+        | "login.refused"
+        | "passkey.refused"
+        | "api_key.refused"
+        | "mtls.unknown_client" => (AUTHENTICATION, 1, "Logon"),
+        "http.refused" if status == Some(401) => (AUTHENTICATION, 1, "Logon"),
+        "logout" => (AUTHENTICATION, 2, "Logoff"),
+        "session.refresh_refused" => (AUTHENTICATION, 99, "Other"),
+        "passkey.registered" => (ACCOUNT_CHANGE, 10, "MFA Factor Enable"),
+        "passkey.removed" => (ACCOUNT_CHANGE, 11, "MFA Factor Disable"),
+        "api_key.issued" | "api_key.revoked" => (ACCOUNT_CHANGE, 99, "Other"),
+        _ => {
+            let method = fields.get("method").and_then(Value::as_str).unwrap_or("");
+            match method {
+                "POST" => (API_ACTIVITY, 1, "Create"),
+                "GET" | "HEAD" => (API_ACTIVITY, 2, "Read"),
+                "PUT" | "PATCH" => (API_ACTIVITY, 3, "Update"),
+                "DELETE" => (API_ACTIVITY, 4, "Delete"),
+                _ => (API_ACTIVITY, 99, "Other"),
+            }
+        }
+    }
+}
+
+fn failed(action: &str, fields: &Map<String, Value>) -> bool {
+    let outcome = fields.get("outcome").and_then(Value::as_str);
+    matches!(outcome, Some("failure" | "denied" | "anonymous"))
+        || fields
+            .get("status")
+            .and_then(Value::as_u64)
+            .is_some_and(|s| s >= 400)
+        || action.ends_with("refused")
+        || matches!(action, "rate_limit" | "policy.denied" | "passkey.cloned")
+}
+
+/// One `phurax::audit` event as an OCSF event. `time` is in milliseconds
+/// since the epoch; fields the schema has no place for stay under
+/// `unmapped`.
+pub fn to_ocsf(level: &str, mut fields: Map<String, Value>, time: i64, app: &str) -> Value {
+    let action = match fields.remove("action") {
+        Some(Value::String(a)) => a,
+        Some(other) => other.to_string(),
+        None => "audit".into(),
+    };
+    let (class, activity, activity_name) = classify(&action, &fields);
+    let category = class / 1000;
+    let severity = match level.to_ascii_uppercase().as_str() {
+        "ERROR" => (4, "High"),
+        "WARN" => (3, "Medium"),
+        _ => (1, "Informational"),
+    };
+    let failure = failed(&action, &fields);
+    let mut event = json!({
+        "category_uid": category,
+        "class_uid": class,
+        "activity_id": activity,
+        "activity_name": activity_name,
+        "type_uid": class * 100 + activity,
+        "severity_id": severity.0,
+        "severity": severity.1,
+        "status_id": if failure { 2 } else { 1 },
+        "status": if failure { "Failure" } else { "Success" },
+        "time": time,
+        "metadata": {
+            "version": OCSF_VERSION,
+            "uid": uuid::Uuid::new_v4().to_string(),
+            "log_name": "phurax::audit",
+            "product": {
+                "name": app,
+                "vendor_name": "Phurax",
+                "version": env!("CARGO_PKG_VERSION"),
+            },
+        },
+    });
+    let message = fields
+        .remove("message")
+        .and_then(|m| m.as_str().map(String::from));
+    let take = |fields: &mut Map<String, Value>, key: &str| {
+        fields
+            .remove(key)
+            .and_then(|v| v.as_str().map(String::from))
+            .filter(|s| !s.is_empty())
+    };
+    let subject = take(&mut fields, "subject").filter(|s| s != "anonymous");
+    let tenant = take(&mut fields, "tenant");
+    let mut user = Map::new();
+    match &subject {
+        Some(s) => user.insert("uid".into(), s.clone().into()),
+        None => user.insert("name".into(), "anonymous".into()),
+    };
+    if let Some(t) = tenant {
+        user.insert("org".into(), json!({ "uid": t }));
+    }
+    let ip = take(&mut fields, "client_ip").or_else(|| take(&mut fields, "remote"));
+    // `remote` is an address with a port (WebTransport).
+    let src = match ip {
+        Some(ip) => match ip.parse::<std::net::SocketAddr>() {
+            Ok(addr) => json!({ "ip": addr.ip().to_string(), "port": addr.port() }),
+            Err(_) => json!({ "ip": ip }),
+        },
+        None => json!({}),
+    };
+    let method = fields
+        .get("method")
+        .and_then(Value::as_str)
+        .filter(|m| m.chars().all(|c| c.is_ascii_uppercase()))
+        .map(String::from);
+    if method.is_some() {
+        fields.remove("method");
+    }
+    let path = take(&mut fields, "route").or_else(|| take(&mut fields, "path"));
+    let status = fields.get("status").and_then(Value::as_u64);
+    if status.is_some() && method.is_some() {
+        fields.remove("status");
+    }
+    let obj = event.as_object_mut().expect("an object");
+    if let Some(m) = &message {
+        obj.insert("message".into(), m.clone().into());
+    }
+    if failure && let Some(why) = take(&mut fields, "reason").or_else(|| message.clone()) {
+        obj.insert("status_detail".into(), why.into());
+    }
+    if let Some(s) = status.filter(|_| method.is_some()) {
+        obj.insert("status_code".into(), s.to_string().into());
+    }
+    obj.insert("src_endpoint".into(), src);
+    if let Some(m) = &method {
+        let mut req = json!({ "http_method": m });
+        if let Some(p) = &path {
+            req["url"] = json!({ "path": p });
+        }
+        obj.insert("http_request".into(), req);
+    } else if let Some(p) = &path {
+        fields.insert("path".into(), p.clone().into());
+    }
+    match class {
+        API_ACTIVITY => {
+            obj.insert("actor".into(), json!({ "user": user }));
+            obj.insert(
+                "api".into(),
+                json!({ "operation": action, "service": { "name": app } }),
+            );
+        }
+        _ => {
+            obj.insert("user".into(), Value::Object(user));
+            obj.insert("service".into(), json!({ "name": app }));
+            fields.insert("action".into(), action.into());
+        }
+    }
+    if !fields.is_empty() {
+        obj.insert("unmapped".into(), Value::Object(fields));
+    }
+    event
+}
+
+enum Message {
+    Event(Value),
+    Stop(oneshot::Sender<()>),
+}
+
+/// Streams `phurax::audit` events as OCSF events while the application runs.
+#[derive(Default)]
+pub(crate) struct SecurityEventsExtension {
+    running: Mutex<Option<(phurax_core::audit::AuditSink, mpsc::Sender<Message>)>>,
+}
+
+fn emit_log(event: &Value) {
+    tracing::info!(target: "phurax::security_events", ocsf = %event, "security event");
+}
+
+/// Sends one batch; `Err` keeps it for the next attempt.
+async fn send(
+    client: &reqwest::Client,
+    url: &reqwest::Url,
+    token: Option<&str>,
+    batch: &[Value],
+) -> std::result::Result<(), String> {
+    let mut req = client.post(url.clone()).json(batch);
+    if let Some(t) = token {
+        req = req.bearer_auth(t);
+    }
+    match req.send().await {
+        Ok(res) if res.status().is_success() => Ok(()),
+        Ok(res) => Err(format!("the collector answered {}", res.status())),
+        Err(e) if e.is_timeout() => Err("the collector did not answer in time".into()),
+        Err(e) if e.is_connect() => Err("the collector is not reachable".into()),
+        Err(_) => Err("the request to the collector failed".into()),
+    }
+}
+
+#[async_trait::async_trait]
+impl phurax_core::Extension for SecurityEventsExtension {
+    fn name(&self) -> &'static str {
+        "security-events"
+    }
+
+    async fn on_start(&self, container: &Arc<Container>) -> Result<()> {
+        let config = container.config();
+        let cfg: EventsConfig = config.get_section("security_events")?;
+        if !(1..=10_000).contains(&cfg.batch_size) {
+            return Err(config_error("batch_size: use 1 to 10000"));
+        }
+        if !(1..=3600).contains(&cfg.flush_secs) {
+            return Err(config_error("flush_secs: use 1 to 3600"));
+        }
+        if !(cfg.batch_size..=1_000_000).contains(&cfg.queue) {
+            return Err(config_error("queue: use batch_size to 1000000"));
+        }
+        let sink = sink(config, &cfg)?;
+        let app: String = config.get_or("app.name", "phurax".to_string())?;
+        let exclude = cfg.exclude.clone();
+        let (tx, mut rx) = mpsc::channel::<Message>(cfg.queue);
+        let sender = tx.clone();
+        let name = app.clone();
+        let audit: phurax_core::audit::AuditSink = Arc::new(move |level, fields| {
+            let action = fields
+                .get("action")
+                .and_then(Value::as_str)
+                .unwrap_or("audit");
+            if excluded(&exclude, action) {
+                return;
+            }
+            let time = jiff::Timestamp::now().as_millisecond();
+            let event = to_ocsf(level, fields, time, &name);
+            if sender.try_send(Message::Event(event)).is_err() {
+                metrics::counter!("security_events_dropped_total").increment(1);
+            }
+        });
+        let (batch_size, queue) = (cfg.batch_size, cfg.queue);
+        let period = Duration::from_secs(cfg.flush_secs);
+        tokio::spawn(async move {
+            let mut pending: VecDeque<Value> = VecDeque::new();
+            let mut tick = tokio::time::interval(period);
+            tick.tick().await;
+            let mut backoff = Duration::ZERO;
+            let mut retry_at = tokio::time::Instant::now();
+            let mut stop: Option<oneshot::Sender<()>> = None;
+            loop {
+                let flush = tokio::select! {
+                    message = rx.recv(), if stop.is_none() => match message {
+                        Some(Message::Event(event)) => {
+                            metrics::counter!("security_events_total").increment(1);
+                            if let Sink::Log = sink {
+                                emit_log(&event);
+                                continue;
+                            }
+                            if pending.len() == queue {
+                                pending.pop_front();
+                                metrics::counter!("security_events_dropped_total").increment(1);
+                            }
+                            pending.push_back(event);
+                            pending.len() >= batch_size
+                        }
+                        Some(Message::Stop(done)) => {
+                            stop = Some(done);
+                            true
+                        }
+                        None => return,
+                    },
+                    _ = tick.tick() => !pending.is_empty(),
+                };
+                let Sink::Http { client, url, token } = &sink else {
+                    if let Some(done) = stop.take() {
+                        let _ = done.send(());
+                        return;
+                    }
+                    continue;
+                };
+                // At shutdown: one last attempt, even while backing off.
+                if flush && (stop.is_some() || tokio::time::Instant::now() >= retry_at) {
+                    while !pending.is_empty() {
+                        let n = pending.len().min(batch_size);
+                        let batch: Vec<Value> = pending.iter().take(n).cloned().collect();
+                        match send(client, url, token.as_deref(), &batch).await {
+                            Ok(()) => {
+                                pending.drain(..n);
+                                backoff = Duration::ZERO;
+                            }
+                            Err(why) => {
+                                metrics::counter!("security_events_failed_total").increment(1);
+                                backoff = (backoff * 2)
+                                    .clamp(Duration::from_secs(1), Duration::from_secs(60));
+                                retry_at = tokio::time::Instant::now() + backoff;
+                                tracing::warn!(
+                                    error = why,
+                                    pending = pending.len(),
+                                    retry_in = ?backoff,
+                                    "security events: delivery failed, kept for the next attempt"
+                                );
+                                break;
+                            }
+                        }
+                    }
+                }
+                if let Some(done) = stop.take() {
+                    let _ = done.send(());
+                    return;
+                }
+            }
+        });
+        phurax_core::audit::add_sink(audit.clone());
+        *self.running.lock().unwrap_or_else(|e| e.into_inner()) = Some((audit, tx));
+        tracing::info!(
+            sink = cfg.sink,
+            ocsf = OCSF_VERSION,
+            "security event stream started"
+        );
+        Ok(())
+    }
+
+    async fn on_stop(&self) {
+        let running = self
+            .running
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some((sink, tx)) = running {
+            phurax_core::audit::clear_sink(&sink);
+            let (done, wait) = oneshot::channel();
+            if tx.send(Message::Stop(done)).await.is_ok() {
+                let _ = tokio::time::timeout(Duration::from_secs(5), wait).await;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use phurax_core::Profile;
+
+    fn fields(v: Value) -> Map<String, Value> {
+        v.as_object().unwrap().clone()
+    }
+
+    #[test]
+    fn refused_logins_are_failed_authentications() {
+        let e = to_ocsf(
+            "WARN",
+            fields(json!({
+                "action": "login.refused",
+                "reason": "state does not match",
+                "message": "login refused: state does not match this browser",
+                "client_ip": "203.0.113.9",
+            })),
+            1_700_000_000_000,
+            "shop",
+        );
+        assert_eq!(e["class_uid"], 3002);
+        assert_eq!(e["category_uid"], 3);
+        assert_eq!(e["type_uid"], 300201);
+        assert_eq!(e["status_id"], 2);
+        assert_eq!(e["severity_id"], 3);
+        assert_eq!(e["status_detail"], "state does not match");
+        assert_eq!(e["src_endpoint"]["ip"], "203.0.113.9");
+        assert_eq!(e["user"]["name"], "anonymous");
+        assert_eq!(e["metadata"]["version"], OCSF_VERSION);
+        assert_eq!(e["metadata"]["product"]["name"], "shop");
+        assert_eq!(e["time"], 1_700_000_000_000i64);
+    }
+
+    #[test]
+    fn audited_endpoints_are_api_activity() {
+        let e = to_ocsf(
+            "INFO",
+            fields(json!({
+                "action": "OrderController::delete",
+                "method": "DELETE",
+                "route": "/api/orders/{id}",
+                "subject": "alice",
+                "tenant": "acme",
+                "status": 403,
+                "outcome": "failure",
+            })),
+            0,
+            "shop",
+        );
+        assert_eq!(e["class_uid"], 6003);
+        assert_eq!(e["activity_id"], 4);
+        assert_eq!(e["status_id"], 2);
+        assert_eq!(e["status_code"], "403");
+        assert_eq!(e["actor"]["user"]["uid"], "alice");
+        assert_eq!(e["actor"]["user"]["org"]["uid"], "acme");
+        assert_eq!(e["api"]["operation"], "OrderController::delete");
+        assert_eq!(e["http_request"]["http_method"], "DELETE");
+        assert_eq!(e["http_request"]["url"]["path"], "/api/orders/{id}");
+        assert_eq!(e["unmapped"]["outcome"], "failure");
+    }
+
+    #[test]
+    fn unreported_401s_are_authentications_and_429s_api_activity() {
+        let refused = |status: u16| {
+            to_ocsf(
+                "WARN",
+                fields(
+                    json!({ "action": "http.refused", "method": "GET", "path": "/api/x", "status": status, "outcome": "failure" }),
+                ),
+                0,
+                "shop",
+            )
+        };
+        assert_eq!(refused(401)["class_uid"], 3002);
+        let limited = refused(429);
+        assert_eq!(limited["class_uid"], 6003);
+        assert_eq!(limited["status_id"], 2);
+        assert_eq!(limited["api"]["operation"], "http.refused");
+    }
+
+    #[test]
+    fn approvals_and_unknown_events_keep_their_fields() {
+        let e = to_ocsf(
+            "INFO",
+            fields(json!({
+                "action": "support",
+                "method": "agent",
+                "route": "agent.auto_approval refund",
+                "subject": "bob",
+                "status": 200,
+                "outcome": "success",
+            })),
+            0,
+            "shop",
+        );
+        assert_eq!(e["class_uid"], 6003);
+        assert_eq!(e["activity_id"], 99);
+        assert_eq!(e["status_id"], 1);
+        // Not an HTTP method: no http_request, the details stay.
+        assert!(e.get("http_request").is_none());
+        assert_eq!(e["unmapped"]["method"], "agent");
+        assert_eq!(e["unmapped"]["path"], "agent.auto_approval refund");
+        let cloned = to_ocsf(
+            "ERROR",
+            fields(json!({ "action": "passkey.cloned", "subject": "eve" })),
+            0,
+            "a",
+        );
+        assert_eq!(cloned["severity_id"], 4);
+        assert_eq!(cloned["status_id"], 2);
+        let own = to_ocsf("INFO", fields(json!({ "amount": 120 })), 0, "a");
+        assert_eq!(own["api"]["operation"], "audit");
+        assert_eq!(own["unmapped"]["amount"], 120);
+    }
+
+    #[test]
+    fn account_changes() {
+        let e = to_ocsf(
+            "INFO",
+            fields(json!({ "action": "passkey.registered", "subject": "carol" })),
+            0,
+            "a",
+        );
+        assert_eq!(
+            (e["class_uid"].as_u64(), e["activity_id"].as_u64()),
+            (Some(3001), Some(10))
+        );
+        assert_eq!(e["user"]["uid"], "carol");
+        assert_eq!(e["unmapped"]["action"], "passkey.registered");
+    }
+
+    #[test]
+    fn exclusions_cover_children_only() {
+        let ex = vec!["llm".to_string()];
+        assert!(excluded(&ex, "llm"));
+        assert!(excluded(&ex, "llm.embed"));
+        assert!(!excluded(&ex, "llmx"));
+        assert!(!excluded(&ex, "login"));
+    }
+
+    fn start(toml: &str, profile: Profile) -> Result<Sink> {
+        let config = Config::from_toml_str(toml, profile).unwrap();
+        let cfg: EventsConfig = config.get_section("security_events")?;
+        sink(&config, &cfg)
+    }
+
+    #[test]
+    fn sinks_are_checked() {
+        let err = |toml: &str, profile| match start(toml, profile) {
+            Ok(_) => panic!("accepted {toml}"),
+            Err(e) => e.to_string(),
+        };
+        assert!(matches!(start("", Profile::Prod), Ok(Sink::Log)));
+        assert!(err("[security_events]\nsink = \"kafka\"\n", Profile::Prod).contains("\"http\""));
+        assert!(err("[security_events]\nsink = \"http\"\n", Profile::Prod).contains("needs url"));
+        assert!(
+            err(
+                "[security_events]\nurl = \"https://c.example\"\n",
+                Profile::Prod
+            )
+            .contains("add sink")
+        );
+        let plain = "[security_events]\nsink = \"http\"\nurl = \"http://c.example/ingest\"\n";
+        assert!(err(plain, Profile::Prod).contains("https"));
+        assert!(start(plain, Profile::Dev).is_ok());
+        assert!(
+            err(
+                "[security_events]\nsink = \"http\"\nurl = \"https://u:p@c.example/\"\n",
+                Profile::Prod
+            )
+            .contains("credentials")
+        );
+        assert!(
+            err(
+                "[security_events]\nsink = \"http\"\nurl = \"https://c.example/\"\ntoken = \"a\\nb\"\n",
+                Profile::Prod
+            )
+            .contains("header")
+        );
+        assert!(matches!(
+            start(
+                "[security_events]\nsink = \"http\"\nurl = \"https://c.example/\"\ntoken = \"t\"\n",
+                Profile::Prod
+            ),
+            Ok(Sink::Http { .. })
+        ));
+    }
+}

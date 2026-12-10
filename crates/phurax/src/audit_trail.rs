@@ -237,7 +237,7 @@ impl phurax_core::Extension for AuditTrailExtension {
                 }
             }
         });
-        phurax_core::audit::set_sink(sink.clone());
+        phurax_core::audit::add_sink(sink.clone());
         *self.running.lock().unwrap_or_else(|e| e.into_inner()) = Some((sink, tx));
         Ok(())
     }

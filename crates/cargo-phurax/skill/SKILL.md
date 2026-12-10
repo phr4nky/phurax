@@ -90,6 +90,9 @@ memory; do not read it top to bottom.
 - Audit logs that must hold up in an audit: `cargo phurax add audit-trail` (events from
   `#[audited]` and `tracing::info!(target: "phurax::audit", …)` are chained and signed);
   `cargo phurax audit-trail verify` checks exported logs.
+- Security monitoring (SIEM, SOC, incident detection): `cargo phurax add security-events` and
+  `[security_events] sink = "http"`, `url` of the collector, token from
+  `PHURAX_SECURITY_EVENTS__TOKEN`; events go out as OCSF. Give own audit events an `action`.
 - Personal or sensitive data that must not be readable in the database or its backups: `cargo phurax
   add encryption`, keys from `cargo phurax encryption-key k1` into the environment, and
   `encryption.seal(context, &value)` / `open` with a context naming table, column and row.

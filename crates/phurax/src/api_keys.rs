@@ -280,7 +280,7 @@ impl ApiKeys {
         store
             .insert_api_key(&record, new.expires_in.map(|d| d.as_secs() as i64))
             .await?;
-        tracing::info!(target: "phurax::audit", key_id = %id, name = %new.name, "API key issued");
+        tracing::info!(target: "phurax::audit", action = "api_key.issued", key_id = %id, name = %new.name, "API key issued");
         Ok(IssuedApiKey { id, key })
     }
 
@@ -290,7 +290,7 @@ impl ApiKeys {
         let done = self.database()?.revoke_api_key(id).await?;
         self.lock_cache().remove(id);
         if done {
-            tracing::info!(target: "phurax::audit", key_id = %id, "API key revoked");
+            tracing::info!(target: "phurax::audit", action = "api_key.revoked", key_id = %id, "API key revoked");
         }
         Ok(done)
     }
@@ -447,7 +447,7 @@ async fn authenticate(keys: ApiKeys, header: Arc<str>, mut req: Request, next: N
         }
         Ok(None) => {
             let id = parse(&key).map(|(id, _)| id).unwrap_or("malformed");
-            tracing::warn!(target: "phurax::audit", key_id = id, path = %req.uri().path(), "API key refused");
+            tracing::warn!(target: "phurax::audit", action = "api_key.refused", key_id = id, path = %req.uri().path(), "API key refused");
             unauthorized()
         }
         Err(e) => e.into_response(),

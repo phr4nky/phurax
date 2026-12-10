@@ -244,7 +244,7 @@ impl Passkeys {
     }
 
     fn refuse(what: &str, Refused(reason): Refused) -> Error {
-        tracing::warn!(target: "phurax::audit", ceremony = what, reason, "passkey refused");
+        tracing::warn!(target: "phurax::audit", action = "passkey.refused", ceremony = what, reason, "passkey refused");
         Error::unauthorized("the passkey was not accepted")
     }
 
@@ -371,7 +371,7 @@ impl Passkeys {
         user.credentials.push(id.clone());
         user.snapshot = Snapshot::of(p);
         self.put(&user_key, &user, KEEP).await?;
-        tracing::info!(target: "phurax::audit", subject = %p.subject, "passkey registered");
+        tracing::info!(target: "phurax::audit", action = "passkey.registered", subject = %p.subject, "passkey registered");
         Ok(id)
     }
 
@@ -458,14 +458,14 @@ impl Passkeys {
         // A counter that does not grow: a cloned authenticator.
         if (parsed.sign_count != 0 || cred.sign_count != 0) && parsed.sign_count <= cred.sign_count
         {
-            tracing::error!(target: "phurax::audit", subject = %cred.subject, "passkey signature counter went back: possible cloned authenticator");
+            tracing::error!(target: "phurax::audit", action = "passkey.cloned", subject = %cred.subject, "passkey signature counter went back: possible cloned authenticator");
             return Err(refuse(Refused("signature counter did not increase")));
         }
         cred.sign_count = parsed.sign_count;
         cred.last_used = Some(now());
         self.put(&cred_key, &cred, KEEP).await?;
         self.put(&user_key, &user, KEEP).await?;
-        tracing::info!(target: "phurax::audit", subject = %cred.subject, "passkey login");
+        tracing::info!(target: "phurax::audit", action = "login", subject = %cred.subject, "passkey login");
         Ok(user.snapshot.principal())
     }
 
@@ -496,7 +496,7 @@ impl Passkeys {
         }
         self.store.delete(&key("cred", id)).await?;
         self.put(&user_key, &user, KEEP).await?;
-        tracing::info!(target: "phurax::audit", subject, "passkey removed");
+        tracing::info!(target: "phurax::audit", action = "passkey.removed", subject, "passkey removed");
         Ok(true)
     }
 }

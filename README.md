@@ -1861,6 +1861,8 @@ let stock: Stock = self.inventory.get("/stock/42").on_behalf_of(&principal).send
 - `cargo phurax add audit-trail` chains those events and signs checkpoints with ML-DSA-65;
   `cargo phurax audit-trail verify` proves an exported log complete and unaltered (see
   [Audit trail](#audit-trail)).
+- `cargo phurax add security-events` streams them, with refused logins and requests and rate
+  limits, to a SIEM as OCSF events (see [Security events](#security-events)).
 - `/q/dev/security` (dev profile) and `cargo phurax routes [--json]` show every endpoint with its rule,
   every MCP tool with its rule and every message consumer.
 - The Dev UI at `/q/dev` (dev profile, localhost only) shows the effective configuration with
@@ -1891,7 +1893,7 @@ let stock: Stock = self.inventory.get("/stock/42").on_behalf_of(&principal).send
   (`third-parties.cdx.json`, CycloneDX 1.6 services) for outsourcing, vendor and supply-chain
   reviews: every service outside the application that the prod configuration (or `--profile`)
   connects to, from REST clients and their token endpoints, LLM providers, the database, Redis,
-  the broker, the identity provider, Vault, SMTP, the OTLP collector and webhook targets. MCP and
+  the broker, the identity provider, Vault, SMTP, the OTLP and SIEM collectors and webhook targets. MCP and
   A2A clients appear as users of their REST client. Endpoints are reduced to scheme, host and
   port: never credentials, paths or query strings. What the configuration cannot know is
   described per host:
@@ -2020,6 +2022,7 @@ Enable with `cargo phurax add <name>` (or Cargo features of `phurax`):
 | `graphql`       | `#[graphql]` with `#[query]`/`#[mutation]`: a schema from the Rust types, access rules per field, depth and complexity limits |
 | `tls`           | TLS in the application (`[server.tls]`), ML-DSA certificates from `cargo phurax pki`, client certificates as principals (`[auth.mtls]`) |
 | `audit-trail`   | `phurax::audit` events as a hash chain with ML-DSA-65 signed checkpoints; `cargo phurax audit-trail verify` |
+| `security-events` | `phurax::audit` events (logins, refusals, rate limits, approvals) as OCSF 1.3 for SIEMs, to the log or a collector |
 | `encryption`    | `Encryption`: field encryption, AES-256-GCM or hybrid ML-KEM-768 + X25519 keys, context-bound, rotation, blind indexes; `Erasure`: crypto-shredding per data subject |
 | `mailer`        | `Mailer`: SMTP with TLS, mails sent after the commit, kept in memory in dev and test |
 | `testing`       | `TestApp`, `TestIdentity`                                                 |
@@ -2470,6 +2473,48 @@ verified: complete and unaltered up to the last signed record
   `phurax.toml`). Prod refuses to start without them; dev and test sign with a key for the run
   and keep the last records in memory (`phurax::audit_trail::recent()`). Needs `observability`
   (on by default); metric `audit_trail_records_total`.
+
+### Security events
+
+`cargo phurax add security-events` streams security events to a SIEM in
+[OCSF](https://schema.ocsf.io) 1.3, an open schema for security events (AWS Security Lake stores
+it as it is; collectors map it for other SIEMs). Every `phurax::audit` event becomes one OCSF event, with the client
+address when it came from a request:
+
+| Event                                                            | OCSF class                      |
+|------------------------------------------------------------------|---------------------------------|
+| logins, logouts, refused logins, passkeys, API keys, client certificates, unreported `401` | Authentication (3002) |
+| passkeys registered or removed, API keys issued or revoked       | Account Change (3001)           |
+| `#[audited]` endpoints, rate limits, policy denials, CSRF, agent tool approvals, LLM calls, your own events | API Activity (6003) |
+
+```toml
+[security_events]
+sink = "http"                              # "log" (default): one line per event
+url = "https://collector.internal:8088/ocsf"
+# token from PHURAX_SECURITY_EVENTS__TOKEN, sent as `Authorization: Bearer`
+exclude = ["llm"]                          # leave out actions (`llm` covers `llm.embed`)
+```
+
+```json
+{"class_uid":3002,"activity_id":1,"activity_name":"Logon","status":"Failure","severity":"Medium",
+ "status_detail":"state does not match this browser","src_endpoint":{"ip":"203.0.113.9"},
+ "user":{"name":"anonymous"},"metadata":{"version":"1.3.0","product":{"name":"shop", …}}, …}
+```
+
+- `401`, `403` and `429` responses no endpoint or layer reported (a missing token, the global rate
+  limit) become `http.refused` events: one per client address and status a minute, the next one
+  counting what was left out (`left_out`), so a flood cannot flood the SIEM.
+- `sink = "http"` posts batches (JSON arrays, `batch_size` 100, at least every `flush_secs` 5) to a
+  collector such as Vector, Fluent Bit, Logstash or the OpenTelemetry Collector. HTTPS only outside
+  dev and test, no redirects, no credentials in the URL, the egress proxy and CAs of `[network]`.
+  A failed delivery is kept and retried with backoff; past `queue` (10000) events the oldest are
+  dropped and counted (`security_events_dropped_total`).
+- `sink = "log"` writes each event as field `ocsf` on the log target `phurax::security_events`,
+  for log shippers that already read the application's logs.
+- Fields OCSF has no place for stay under `unmapped`. Your own events take part as they are; give
+  them an `action` (`tracing::warn!(target: "phurax::audit", action = "refund.manual", …)`).
+- With the [audit trail](#audit-trail) both run side by side: the SIEM gets the events at once, the
+  trail proves later that none was altered or removed. Audit trail records carry `client_ip` too.
 
 ### Mail
 
@@ -2993,8 +3038,6 @@ Next:
 - **Security**
   - Post-quantum signatures (ML-DSA) for access tokens, once JOSE standardises them
 - **Compliance**
-  - Security events (failed logins, refused access, rate limits, approvals) as a stream for
-    SIEMs, in a standard format, for incident detection and reporting
   - Disclosure helper that marks AI-generated content in responses
 
 ## License

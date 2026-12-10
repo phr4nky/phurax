@@ -169,6 +169,7 @@ impl Principal {
             let name = name.rsplit("::").next().unwrap_or(name);
             tracing::warn!(
                 target: "phurax::audit",
+                action = "policy.denied",
                 policy = name,
                 subject = %self.subject,
                 tenant = self.tenant.as_deref(),

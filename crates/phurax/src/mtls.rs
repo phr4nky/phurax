@@ -122,6 +122,7 @@ async fn identify(
             }
             None => tracing::warn!(
                 target: "phurax::audit",
+                action = "mtls.unknown_client",
                 path = %req.uri().path(),
                 outcome = "anonymous",
                 "client certificate names no [auth.mtls.clients] entry"

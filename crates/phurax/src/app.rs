@@ -113,6 +113,10 @@ impl PhuraxBuilder {
         extensions.push(Box::new(crate::encryption::EncryptionExtension));
         #[cfg(feature = "audit-trail")]
         extensions.push(Box::new(crate::audit_trail::AuditTrailExtension::default()));
+        #[cfg(feature = "security-events")]
+        extensions.push(Box::new(
+            crate::security_events::SecurityEventsExtension::default(),
+        ));
         #[cfg(feature = "graphql")]
         extensions.push(Box::new(crate::graphql::GraphqlExtension::default()));
         #[cfg(all(

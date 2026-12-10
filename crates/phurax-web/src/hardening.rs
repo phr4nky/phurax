@@ -209,16 +209,102 @@ pub fn harden(mut router: Router, config: &Config) -> Result<Router> {
             },
         ));
     }
-    // Outermost: every later layer and endpoint sees the client address.
+    // Outermost: every later layer and endpoint sees the client address,
+    // audit events carry it, and refusals nobody reported are reported here.
+    let refusals = Arc::new(Refusals::default());
     router = router.layer(axum::middleware::from_fn(
         move |mut req: Request, next: Next| {
-            if let Some(ip) = client_ip(&req, &trusted) {
+            let ip = client_ip(&req, &trusted);
+            if let Some(ip) = ip {
                 req.extensions_mut().insert(ClientIp(ip));
             }
-            next.run(req)
+            let refusals = refusals.clone();
+            let method = req.method().clone();
+            let path = req.uri().path().to_string();
+            async move {
+                let (res, audited) = phurax_core::audit::request_scope(ip, next.run(req)).await;
+                if !audited {
+                    refusals.report(ip, &method, &path, res.status(), Instant::now());
+                }
+                res
+            }
         },
     ));
     Ok(router)
+}
+
+/// How long one client's repeated refusals (same status) are reported once.
+const REFUSAL_WINDOW: Duration = Duration::from_secs(60);
+/// Clients tracked at most; past it, refusals of new clients are counted
+/// only (a flood from many addresses must not flood the audit log).
+const REFUSAL_CLIENTS: usize = 10_000;
+
+/// 401, 403 and 429 responses no layer or endpoint reported: one
+/// `phurax::audit` event (`action = "http.refused"`) per client and status a
+/// minute; the next one says how many were left out.
+#[derive(Default)]
+struct Refusals {
+    seen: Mutex<HashMap<RefusalKey, (Instant, u64)>>,
+}
+
+/// A client (when known) and the status it was refused with.
+type RefusalKey = (Option<IpAddr>, u16);
+
+impl Refusals {
+    /// Whether to report this refusal now, and how many were left out since
+    /// the last report.
+    fn admit(&self, key: RefusalKey, now: Instant) -> Option<u64> {
+        let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((since, skipped)) = seen.get_mut(&key) {
+            if now.duration_since(*since) < REFUSAL_WINDOW {
+                *skipped += 1;
+                return None;
+            }
+            let left_out = *skipped;
+            *since = now;
+            *skipped = 0;
+            return Some(left_out);
+        }
+        if seen.len() >= REFUSAL_CLIENTS {
+            seen.retain(|_, (since, _)| now.duration_since(*since) < REFUSAL_WINDOW);
+            if seen.len() >= REFUSAL_CLIENTS {
+                return None;
+            }
+        }
+        seen.insert(key, (now, 0));
+        Some(0)
+    }
+
+    fn report(
+        &self,
+        ip: Option<IpAddr>,
+        method: &Method,
+        path: &str,
+        status: StatusCode,
+        now: Instant,
+    ) {
+        let reason = match status {
+            StatusCode::UNAUTHORIZED => "not authenticated",
+            StatusCode::FORBIDDEN => "access denied",
+            StatusCode::TOO_MANY_REQUESTS => "rate limit exceeded",
+            _ => return,
+        };
+        let Some(left_out) = self.admit((ip, status.as_u16()), now) else {
+            return;
+        };
+        let client_ip = ip.map(|ip| ip.to_string());
+        tracing::warn!(
+            target: "phurax::audit",
+            action = "http.refused",
+            client_ip = client_ip.as_deref(),
+            method = %method,
+            path,
+            status = status.as_u16(),
+            outcome = "failure",
+            left_out,
+            "request refused: {reason}"
+        );
+    }
 }
 
 async fn timeout(limit: Duration, req: Request, next: Next) -> Response {
@@ -516,6 +602,36 @@ impl RateLimiter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeated_refusals_are_reported_once_a_minute() {
+        let r = Refusals::default();
+        let ip: IpAddr = "198.51.100.4".parse().unwrap();
+        let t = Instant::now();
+        assert_eq!(r.admit((Some(ip), 401), t), Some(0));
+        assert_eq!(r.admit((Some(ip), 401), t + Duration::from_secs(1)), None);
+        assert_eq!(r.admit((Some(ip), 401), t + Duration::from_secs(2)), None);
+        // Another status or client is reported on its own.
+        assert_eq!(r.admit((Some(ip), 429), t), Some(0));
+        assert_eq!(r.admit((None, 401), t), Some(0));
+        // After the window: reported again, with the count left out.
+        assert_eq!(r.admit((Some(ip), 401), t + REFUSAL_WINDOW), Some(2));
+    }
+
+    #[test]
+    fn a_flood_from_many_addresses_is_bounded() {
+        let r = Refusals::default();
+        let t = Instant::now();
+        for i in 0..REFUSAL_CLIENTS as u32 {
+            let ip = IpAddr::from(std::net::Ipv4Addr::from(0x0a00_0000 + i));
+            assert!(r.admit((Some(ip), 401), t).is_some());
+        }
+        let late: IpAddr = "192.0.2.1".parse().unwrap();
+        assert_eq!(r.admit((Some(late), 401), t), None);
+        assert_eq!(r.seen.lock().unwrap().len(), REFUSAL_CLIENTS);
+        // Once the window passed, old entries make room.
+        assert_eq!(r.admit((Some(late), 401), t + REFUSAL_WINDOW), Some(0));
+    }
 
     #[test]
     fn origins() {

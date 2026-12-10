@@ -164,7 +164,7 @@ pub fn init_logging(config: &Config) -> Result<()> {
     let filter = || {
         EnvFilter::try_from_default_env().unwrap_or_else(|_| {
             EnvFilter::new(format!(
-                "{level},phurax::audit=info,tower_http=info,sqlx=warn"
+                "{level},phurax::audit=info,phurax::security_events=info,tower_http=info,sqlx=warn"
             ))
         })
     };
@@ -200,7 +200,9 @@ pub fn init_logging(config: &Config) -> Result<()> {
     #[cfg(feature = "otel")]
     if let Some((logs, logs_level)) = otel::log_layer(config)? {
         let mut log_filter = match logs_level {
-            Some(l) => EnvFilter::new(format!("{l},phurax::audit=info")),
+            Some(l) => EnvFilter::new(format!(
+                "{l},phurax::audit=info,phurax::security_events=info"
+            )),
             None => filter(),
         };
         for target in otel::LOG_EXCLUDED {
@@ -226,6 +228,7 @@ impl<S: tracing::Subscriber> Layer<S> for AuditForward {
         event: &tracing::Event<'_>,
         _ctx: tracing_subscriber::layer::Context<'_, S>,
     ) {
+        phurax_core::audit::note_event();
         if !phurax_core::audit::has_sink() {
             return;
         }

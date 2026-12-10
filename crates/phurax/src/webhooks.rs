@@ -395,7 +395,7 @@ impl Webhooks {
             )));
         };
         let refuse = |why: &str| {
-            tracing::warn!(target: "phurax::audit", webhook = name, why, "incoming webhook refused");
+            tracing::warn!(target: "phurax::audit", action = "webhook.refused", webhook = name, why, "incoming webhook refused");
             Error::unauthorized("invalid webhook signature")
         };
         let (Some(id), Some(ts), Some(sig)) = (&hook.id, &hook.timestamp, &hook.signature) else {
