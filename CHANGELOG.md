@@ -7,6 +7,17 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- Keyset pagination (feature `pagination`): a `PageRequest<K>` parameter reads `cursor` and
+  `limit`, `req.page(rows, |r| r.id)` returns `Page<T>`, sent as `{"items": [...], "next": …}`
+  with an RFC 8288 `Link: <…>; rel="next"` header (relative, from the path the client called,
+  other query parameters kept). Cursors are sealed with AES-256-GCM, bound to the endpoint, the
+  caller's subject and tenant and an expiry (`ttl_secs`, 3600); altered, foreign, expired or
+  oversized cursors are a `400` with one generic message. `[pagination] default_limit` (20),
+  `max_limit` (100, larger limits are lowered), keys `PHURAX_PAGINATION__KEYS__<ID>` with
+  `current` for rotation; a random key per run in dev and test, a start error in prod when an
+  endpoint takes a `PageRequest` and no key is set. OpenAPI documents `cursor`, `limit` and the
+  page schema; the crypto inventory lists the cursor encryption; recipe `pagination.rs` in the
+  skill.
 - Load shedding (`[http.load_shedding]`, off by default): `mode = "fixed"` limits requests in flight
   to `max_in_flight`; `mode = "adaptive"` adapts the limit to latency (Gradient2 style) between
   `min_limit` and `max_limit`. Requests over the limit wait up to `queue_ms` (50) for a slot and

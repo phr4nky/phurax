@@ -463,6 +463,7 @@ impl RpcMethod {
                 description: ::core::option::Option::None,
                 path_params: ::std::vec::Vec::new(),
                 query: ::core::option::Option::None,
+                paginated: false,
                 body: ::core::option::Option::None,
                 response: ::core::option::Option::None,
                 status: 200,

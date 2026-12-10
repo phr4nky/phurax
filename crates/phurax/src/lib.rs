@@ -178,10 +178,16 @@ pub mod mail;
 #[cfg(feature = "encryption")]
 pub mod encryption;
 
+/// Keyset pagination: `PageRequest<K>` in, `Page<T>` out, with sealed
+/// cursors and `Link` headers.
+#[cfg(feature = "pagination")]
+pub mod pagination;
 /// Signed URLs: time-limited links to `#[signed_url]` endpoints that need
 /// no token (`[signed_urls]`).
 #[cfg(feature = "signed-urls")]
 pub mod signed_urls;
+#[cfg(feature = "pagination")]
+pub use pagination::{Page, PageRequest};
 
 /// Erasure by deleting a key (crypto-shredding): personal data sealed per
 /// data subject, unreadable everywhere once the subject's key is deleted.
@@ -315,6 +321,8 @@ pub mod prelude {
     #[cfg(feature = "mailer")]
     pub use crate::mail::{Mail, Mailer};
     pub use crate::middleware::{Middleware, Next, Request, Response};
+    #[cfg(feature = "pagination")]
+    pub use crate::pagination::{Page, PageRequest};
     #[cfg(feature = "rest-client")]
     pub use crate::rest::{RestClient, RestClients};
     #[cfg(feature = "rest-client")]
@@ -583,6 +591,33 @@ macro_rules! __schema_of {
 #[doc(hidden)]
 #[macro_export]
 macro_rules! __schema_of {
+    ($t:ty) => {
+        ::core::option::Option::None
+    };
+}
+
+/// The schema of `Page<T>`: `items` with the schema of `T`, and `next`.
+#[cfg(feature = "openapi")]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __page_schema_of {
+    ($t:ty) => {
+        ::core::option::Option::Some(
+            (|| {
+                #[allow(unused_imports)]
+                use $crate::openapi::probe::{NoSchema as _, ViaJsonSchema as _};
+                $crate::openapi::probe::page_schema(
+                    (&$crate::openapi::probe::Probe::<$t>::new()).schema(),
+                )
+            }) as $crate::web::SchemaFn,
+        )
+    };
+}
+
+#[cfg(not(feature = "openapi"))]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __page_schema_of {
     ($t:ty) => {
         ::core::option::Option::None
     };

@@ -7,3 +7,8 @@ mod rest;
 
 #[path = "../../cargo-phurax/skill/recipes/api_test.rs"]
 mod api_test;
+
+#[cfg(feature = "pagination")]
+#[allow(dead_code)]
+#[path = "../../cargo-phurax/skill/recipes/pagination.rs"]
+mod pagination;

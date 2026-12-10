@@ -208,6 +208,9 @@ fn reply_kind(ty: &Type) -> ReplyKind {
     if matches!(ty, Type::ImplTrait(_) | Type::Tuple(_)) {
         return ReplyKind::Raw;
     }
+    if is_page(ty) {
+        return ReplyKind::Raw;
+    }
     match last_ident(ty).as_deref() {
         Some(
             "Response" | "Created" | "NoContent" | "Json" | "Html" | "StatusCode" | "Redirect"
@@ -215,6 +218,12 @@ fn reply_kind(ty: &Type) -> ReplyKind {
         ) => ReplyKind::Raw,
         _ => ReplyKind::Json,
     }
+}
+
+/// `Page<T>` (the generic argument keeps an application's own `Page` type,
+/// say a CMS page, a plain JSON value).
+fn is_page(ty: &Type) -> bool {
+    last_ident(ty).as_deref() == Some("Page") && first_generic(ty).is_some()
 }
 
 /// The schema type and success status shown in OpenAPI.
@@ -590,6 +599,7 @@ fn expand_route(
     let mut query_ty: Option<Type> = None;
     let mut inputs: Vec<String> = Vec::new();
     let mut if_match = false;
+    let mut paginated = false;
     let mut prepare: Vec<TokenStream> = Vec::new();
     for (i, arg) in m.sig.inputs.iter().enumerate() {
         match arg {
@@ -642,6 +652,7 @@ fn expand_route(
                             }
                         }
                         Some("IfMatch") => if_match = true,
+                        Some("PageRequest") => paginated = true,
                         Some("Query") => {
                             query_ty = first_generic(&ty).cloned();
                             prepare.push(quote! {
@@ -916,10 +927,13 @@ fn expand_route(
         .unwrap_or_else(|| quote!(::core::option::Option::None));
     let (resp_ty, status) = response_doc(&value_ty);
     let ai_disclosure = last_ident(&value_ty).as_deref() == Some("AiGenerated");
-    let response = resp_ty
-        .as_ref()
-        .map(schema_of)
-        .unwrap_or_else(|| quote!(::core::option::Option::None));
+    let response = match first_generic(&value_ty).filter(|_| is_page(&value_ty)) {
+        Some(item) => quote!(::phurax::__page_schema_of!(#item)),
+        None => resp_ty
+            .as_ref()
+            .map(schema_of)
+            .unwrap_or_else(|| quote!(::core::option::Option::None)),
+    };
     let audited = r.audited;
     // Whether the body and query types check themselves, for the threat model.
     let checked: Vec<&Type> = body_ty.iter().chain(query_ty.iter()).collect();
@@ -949,6 +963,7 @@ fn expand_route(
             description: #description,
             path_params: ::std::vec![#(#params),*],
             query: #query,
+            paginated: #paginated,
             body: #body,
             response: #response,
             status: #status,

@@ -31,6 +31,10 @@ pub const FILES: &[(&str, &str)] = &[
         include_str!("../skill/recipes/api_test.rs"),
     ),
     (
+        "recipes/pagination.rs",
+        include_str!("../skill/recipes/pagination.rs"),
+    ),
+    (
         "recipes/postgres.rs",
         include_str!("../skill/recipes/postgres.rs"),
     ),

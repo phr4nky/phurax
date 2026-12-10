@@ -471,6 +471,12 @@ const EXTENSIONS: &[Extension] = &[
         about: "Signed URLs: time-limited links to #[signed_url] GET endpoints without a token, HMAC-SHA256 with key rotation (cargo phurax signed-url-key)",
     },
     Extension {
+        name: "pagination",
+        features: &["pagination"],
+        deps: &[],
+        about: "Keyset pagination: PageRequest<K> in, Page<T> out; AES-256-GCM sealed cursors bound to endpoint, caller and expiry, Link headers, under [pagination]",
+    },
+    Extension {
         name: "tasks",
         features: &["tasks"],
         deps: &[],
