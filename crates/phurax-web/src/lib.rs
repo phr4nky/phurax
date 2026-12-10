@@ -1,6 +1,7 @@
 //! HTTP layer: controller registry, response helpers, router assembly, server
 //! and the Security Dev UI.
 
+pub mod conditional;
 pub mod disclosure;
 #[cfg(feature = "grpc")]
 pub mod grpc;
@@ -18,6 +19,7 @@ pub mod webtransport;
 #[cfg(feature = "ws")]
 pub mod ws;
 
+pub use conditional::{ETag, IfMatch, Tagged};
 pub use disclosure::{AiGenerated, AiMode, Discloses, Disclosure};
 #[cfg(feature = "uploads")]
 pub use upload::{Saved, Upload, Uploads};
@@ -145,6 +147,9 @@ pub struct RouteInfo {
     pub rate_limit: Option<EndpointLimit>,
     /// `#[idempotent]` of the endpoint (`Idempotency-Key` header).
     pub idempotency: Option<EndpointIdempotency>,
+    /// Whether the endpoint takes an `IfMatch` parameter (`If-Match`,
+    /// `412`/`428` in OpenAPI).
+    pub if_match: bool,
     /// Middleware named with `#[with(…)]` (controller, then endpoint); global
     /// middleware runs before it, see `middleware::global_names`.
     pub middleware: Vec<&'static str>,

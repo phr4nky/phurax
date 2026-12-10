@@ -62,7 +62,7 @@ pub use phurax_web as web;
 /// Disclosure of AI-generated content: [`AiGenerated`] responses carry the
 /// `AI-Disclosure` header (see [`web::disclosure`]).
 pub use phurax_web::{AiGenerated, AiMode, Disclosure};
-pub use phurax_web::{Created, NoContent};
+pub use phurax_web::{Created, ETag, IfMatch, NoContent, Tagged};
 
 /// Middleware around endpoints: `#[middleware]` on `impl Middleware for
 /// Type`, `#[with(Type)]` on a controller or endpoint.
@@ -314,10 +314,10 @@ pub mod prelude {
     #[cfg(feature = "webhooks")]
     pub use crate::webhooks::{IncomingWebhook, VerifiedWebhook, Webhooks};
     pub use crate::{
-        AiGenerated, Created, Error, Json, NoContent, Phurax, Policy, Principal, Query, Result,
-        Tenant, application, audited, authenticated, circuit_breaker, config, controller, delete,
-        get, idempotent, patch, permissions_allowed, permit_all, post, put, rate_limit, retry,
-        roles_allowed, service, timeout,
+        AiGenerated, Created, ETag, Error, IfMatch, Json, NoContent, Phurax, Policy, Principal,
+        Query, Result, Tagged, Tenant, application, audited, authenticated, circuit_breaker,
+        config, controller, delete, get, idempotent, patch, permissions_allowed, permit_all, post,
+        put, rate_limit, retry, roles_allowed, service, timeout,
     };
     pub use crate::{agent, tool, tools};
     pub use crate::{grpc, grpc_enum, grpc_message, grpc_oneof, rpc};

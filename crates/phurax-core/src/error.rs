@@ -45,6 +45,13 @@ pub enum Error {
     /// 415 – the request's content type, or a file's, is not accepted.
     #[error("{0}")]
     UnsupportedMediaType(String),
+    /// 412 – a precondition of the request (`If-Match`) does not hold: the
+    /// resource changed since the client read it.
+    #[error("{0}")]
+    PreconditionFailed(String),
+    /// 428 – the endpoint requires a conditional request (`If-Match`).
+    #[error("{0}")]
+    PreconditionRequired(String),
     /// 422 – fields of the request failed validation (`#[derive(Validate)]`).
     #[error("the request is invalid: {}", crate::validate::summary(.0))]
     Validation(Vec<crate::validate::FieldError>),
@@ -103,6 +110,16 @@ impl Error {
         Self::UnsupportedMediaType(msg.into())
     }
 
+    /// 412 Precondition Failed.
+    pub fn precondition_failed(msg: impl Into<String>) -> Self {
+        Self::PreconditionFailed(msg.into())
+    }
+
+    /// 428 Precondition Required.
+    pub fn precondition_required(msg: impl Into<String>) -> Self {
+        Self::PreconditionRequired(msg.into())
+    }
+
     /// 429 Too Many Requests.
     pub fn too_many_requests(msg: impl Into<String>) -> Self {
         Self::TooManyRequests(msg.into())
@@ -120,6 +137,8 @@ impl Error {
             Self::TooManyRequests(_) => StatusCode::TOO_MANY_REQUESTS,
             Self::PayloadTooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
             Self::UnsupportedMediaType(_) => StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            Self::PreconditionFailed(_) => StatusCode::PRECONDITION_FAILED,
+            Self::PreconditionRequired(_) => StatusCode::PRECONDITION_REQUIRED,
             Self::Validation(_) => StatusCode::UNPROCESSABLE_ENTITY,
             Self::Config(_) | Self::Injection(_) | Self::Internal(_) => {
                 StatusCode::INTERNAL_SERVER_ERROR

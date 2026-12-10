@@ -92,6 +92,8 @@ pub enum Code {
     PermissionDenied = 7,
     /// A limit was reached (rate limit, message size).
     ResourceExhausted = 8,
+    /// The system is not in the state the call requires (a precondition).
+    FailedPrecondition = 9,
     /// The method or an option of the call is not supported.
     Unimplemented = 12,
     /// A server error; its message is never sent.
@@ -113,6 +115,7 @@ impl Code {
             404 => Self::NotFound,
             409 => Self::AlreadyExists,
             413 | 429 => Self::ResourceExhausted,
+            412 | 428 => Self::FailedPrecondition,
             408 | 504 => Self::DeadlineExceeded,
             499 => Self::Cancelled,
             501 => Self::Unimplemented,
@@ -133,6 +136,7 @@ impl Code {
             6 => Self::AlreadyExists,
             7 => Self::PermissionDenied,
             8 => Self::ResourceExhausted,
+            9 => Self::FailedPrecondition,
             12 => Self::Unimplemented,
             13 => Self::Internal,
             14 => Self::Unavailable,
@@ -152,6 +156,7 @@ impl Code {
             Self::AlreadyExists => 409,
             Self::PermissionDenied => 403,
             Self::ResourceExhausted => 429,
+            Self::FailedPrecondition => 412,
             Self::Unimplemented => 501,
             Self::Unavailable => 503,
             Self::Unauthenticated => 401,

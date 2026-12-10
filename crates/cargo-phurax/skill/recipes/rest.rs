@@ -40,6 +40,13 @@ pub struct NewOrder {
     pub quantity: u32,
 }
 
+/// Input of a change to an existing order.
+#[derive(Deserialize, Validate)]
+pub struct QuantityChange {
+    #[validate(range(min = 1, max = 1000))]
+    pub quantity: u32,
+}
+
 #[derive(Serialize, Clone)]
 pub struct Order {
     pub id: u64,
@@ -111,6 +118,29 @@ impl Orders {
             .find(|o| o.id == id)
             .cloned()
             .ok_or_else(|| Error::not_found("no such order"))
+    }
+
+    /// Changes an order without losing a concurrent change: the client
+    /// sends the `ETag` of its GET as `If-Match` (428 without it, 412 when
+    /// someone changed the order meanwhile). `ETag::of` is the ETag Phurax
+    /// put on the GET of the same JSON; with a version column use
+    /// `ETag::from_version(order.version)` and return `Tagged(etag, order)`.
+    #[patch("/{id}")]
+    #[permissions_allowed("orders:write")]
+    async fn change(
+        &self,
+        id: u64,
+        if_match: IfMatch,
+        Json(change): Json<QuantityChange>,
+    ) -> Result<Order> {
+        let mut orders = self.orders.lock().unwrap();
+        let order = orders
+            .iter_mut()
+            .find(|o| o.id == id)
+            .ok_or_else(|| Error::not_found("no such order"))?;
+        if_match.check(&ETag::of(order)?)?;
+        order.quantity = change.quantity;
+        Ok(order.clone())
     }
 
     /// Places an order. `Principal` is the caller; the JSON body comes last.

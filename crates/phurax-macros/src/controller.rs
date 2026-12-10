@@ -182,7 +182,7 @@ fn reply_kind(ty: &Type) -> ReplyKind {
     match last_ident(ty).as_deref() {
         Some(
             "Response" | "Created" | "NoContent" | "Json" | "Html" | "StatusCode" | "Redirect"
-            | "Sse" | "Bytes" | "String" | "str" | "Body" | "Problem" | "AiGenerated",
+            | "Sse" | "Bytes" | "String" | "str" | "Body" | "Problem" | "AiGenerated" | "Tagged",
         ) => ReplyKind::Raw,
         _ => ReplyKind::Json,
     }
@@ -196,7 +196,7 @@ fn response_doc(ty: &Type) -> (Option<Type>, u16) {
     match last_ident(ty).as_deref() {
         Some("Created") => (first_generic(ty).cloned(), 201),
         Some("NoContent") => (None, 204),
-        Some("Json" | "AiGenerated") => (first_generic(ty).cloned(), 200),
+        Some("Json" | "AiGenerated" | "Tagged") => (first_generic(ty).cloned(), 200),
         _ => match reply_kind(ty) {
             ReplyKind::Json => (Some(ty.clone()), 200),
             _ => (None, 200),
@@ -541,6 +541,7 @@ fn expand_route(
     let mut body_ty: Option<Type> = None;
     let mut query_ty: Option<Type> = None;
     let mut inputs: Vec<String> = Vec::new();
+    let mut if_match = false;
     let mut prepare: Vec<TokenStream> = Vec::new();
     for (i, arg) in m.sig.inputs.iter().enumerate() {
         match arg {
@@ -592,6 +593,7 @@ fn expand_route(
                                 continue;
                             }
                         }
+                        Some("IfMatch") => if_match = true,
                         Some("Query") => {
                             query_ty = first_generic(&ty).cloned();
                             prepare.push(quote! {
@@ -876,6 +878,7 @@ fn expand_route(
             ai_disclosure: #ai_disclosure,
             rate_limit: #rate_info,
             idempotency: #idempotent_info,
+            if_match: #if_match,
             middleware: ::std::vec![#(#with_names),*],
             inputs: ::std::vec![#(#inputs),*],
             validated: #validated,

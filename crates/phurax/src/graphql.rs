@@ -528,6 +528,7 @@ fn to_graphql_error(e: Error, field: &str) -> async_graphql::Error {
         403 => "FORBIDDEN",
         404 => "NOT_FOUND",
         409 => "CONFLICT",
+        412 | 428 => "PRECONDITION_FAILED",
         413 => "PAYLOAD_TOO_LARGE",
         422 => "VALIDATION_FAILED",
         429 => "TOO_MANY_REQUESTS",
