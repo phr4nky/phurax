@@ -50,6 +50,12 @@ struct Search {
     limit: Option<u32>,
 }
 
+#[derive(Deserialize, Validate)]
+struct AmountQuery {
+    #[validate(range(min = 0.01, max = 1000.0))]
+    amount: f64,
+}
+
 #[derive(Deserialize, Serialize)]
 struct Plain {
     n: u32,
@@ -70,6 +76,12 @@ impl Users {
     #[permit_all]
     async fn search(&self, query: Query<Search>) -> Result<String> {
         Ok(query.0.q)
+    }
+
+    #[get("/amount")]
+    #[permit_all]
+    async fn amount(&self, query: Query<AmountQuery>) -> Result<String> {
+        Ok(query.0.amount.to_string())
     }
 
     #[post("/plain")]
@@ -266,4 +278,68 @@ fn rules_appear_in_the_json_schema() {
     assert_eq!(props["displayName"]["maxLength"], 20);
     assert_eq!(props["email"]["format"], "email");
     assert_eq!(props["age"]["minimum"], 13);
+}
+
+#[derive(Deserialize, Validate)]
+struct Amounts {
+    #[validate(range(min = 0.0, max = 100.0))]
+    double: f64,
+    #[validate(range(min = 0.0))]
+    single: Option<f32>,
+    #[validate(range(max = 10))]
+    whole: i32,
+}
+
+fn codes(a: &Amounts) -> Vec<(String, &'static str)> {
+    let mut errors = Vec::new();
+    a.validate_into("", &mut errors);
+    errors.into_iter().map(|e| (e.field, e.code)).collect()
+}
+
+#[test]
+fn nan_fails_range_rules() {
+    let ok = Amounts {
+        double: 50.0,
+        single: Some(0.0),
+        whole: 10,
+    };
+    assert!(codes(&ok).is_empty());
+    let nan = Amounts {
+        double: f64::NAN,
+        single: Some(f32::NAN),
+        whole: -5,
+    };
+    assert_eq!(
+        codes(&nan),
+        [
+            ("double".to_string(), "range"),
+            ("double".to_string(), "range"),
+            ("single".to_string(), "range"),
+        ]
+    );
+    let out = Amounts {
+        double: 100.5,
+        single: None,
+        whole: 11,
+    };
+    assert_eq!(
+        codes(&out),
+        [
+            ("double".to_string(), "range"),
+            ("whole".to_string(), "range")
+        ]
+    );
+}
+
+#[tokio::test]
+async fn nan_query_parameter_is_rejected() {
+    let base = serve().await;
+    let res = reqwest::get(format!("{base}/v/amount?amount=NaN"))
+        .await
+        .unwrap();
+    assert_eq!(res.status().as_u16(), 422);
+    let res = reqwest::get(format!("{base}/v/amount?amount=5.5"))
+        .await
+        .unwrap();
+    assert_eq!(res.status().as_u16(), 200);
 }

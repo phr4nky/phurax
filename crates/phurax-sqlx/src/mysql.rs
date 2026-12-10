@@ -168,6 +168,15 @@ impl Dialect for MySql {
         crate::quote_with(ident, '`')
     }
 
+    const EXACT_EQ_BINDS: usize = 2;
+
+    /// The default collations ignore case and accents (and trailing spaces
+    /// with `PAD SPACE`): the first comparison can use the index, the
+    /// second compares the bytes.
+    fn exact_eq(column: &str, _param: usize) -> String {
+        format!("({column} = ? AND CAST({column} AS BINARY) = CAST(? AS BINARY))")
+    }
+
     fn connect_options(url: &str, password: Option<&str>) -> Result<MySqlConnectOptions> {
         let options: MySqlConnectOptions = url.parse().map_err(|_| {
             Error::config("db.url is not a valid MySQL URL (mysql://user:pass@host/db)")
@@ -629,5 +638,17 @@ mod tests {
         assert_eq!(MySql::quote("users"), "`users`");
         assert_eq!(MySql::quote("app.users"), "`app`.`users`");
         assert_eq!(MySql::quote("we`ird"), "`we``ird`");
+    }
+
+    #[test]
+    fn tenant_filter_compares_bytes() {
+        assert_eq!(
+            MySql::exact_eq("`tenant`", 3),
+            "(`tenant` = ? AND CAST(`tenant` AS BINARY) = CAST(? AS BINARY))"
+        );
+        assert_eq!(
+            MySql::exact_eq("`t`", 1).matches('?').count(),
+            MySql::EXACT_EQ_BINDS
+        );
     }
 }

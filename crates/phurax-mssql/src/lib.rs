@@ -530,7 +530,8 @@ impl<E: Entity<Backend>> Component for Repository<E> {
 }
 
 /// The SQL behind both the unscoped and the tenant-scoped API. `tenant` adds
-/// `AND [tenant_column] = @Pn` to every statement.
+/// `AND [tenant_column] = @Pn` to every statement, compared exactly
+/// ([`tenant_eq`]), and rows read are checked again in Rust.
 struct Ops<'a, E> {
     db: &'a Db,
     tenant: Option<&'a str>,
@@ -559,13 +560,15 @@ impl<'a, E: Entity<Backend>> Ops<'a, E> {
         match self.tenant {
             None => Ok(String::new()),
             Some(_) => {
-                let col = E::TENANT_COLUMN.ok_or_else(|| {
-                    Error::internal(anyhow::anyhow!("entity has no tenant column"))
-                })?;
                 let kw = if first { "WHERE" } else { "AND" };
-                Ok(format!(" {kw} {} = {}", quote(col), placeholder(param)))
+                Ok(format!(" {kw} {}", tenant_eq::<E>(param)?))
             }
         }
+    }
+
+    /// The row, if it belongs to the tenant (see [`owns`]).
+    fn owned(&self, row: Option<E>) -> Option<E> {
+        row.filter(|e| owns(self.tenant, e))
     }
 
     fn bind_tenant(&self, binder: &mut Binder) {
@@ -598,12 +601,14 @@ impl<'a, E: Entity<Backend>> Ops<'a, E> {
         let mut b = Binder::default();
         b.push(id);
         self.bind_tenant(&mut b);
-        self.db
+        let row = self
+            .db
             .fetch(&sql, &b.params)
             .await?
             .first()
             .map(E::from_row)
-            .transpose()
+            .transpose()?;
+        Ok(self.owned(row))
     }
 
     async fn list_all(&self) -> Result<Vec<E>> {
@@ -615,12 +620,14 @@ impl<'a, E: Entity<Backend>> Ops<'a, E> {
         );
         let mut b = Binder::default();
         self.bind_tenant(&mut b);
-        self.db
+        let rows = self
+            .db
             .fetch(&sql, &b.params)
             .await?
             .iter()
             .map(E::from_row)
-            .collect()
+            .collect::<Result<Vec<_>>>()?;
+        Ok(rows.into_iter().filter(|e| owns(self.tenant, e)).collect())
     }
 
     async fn page(&self, page: u32, size: u32) -> Result<Vec<E>> {
@@ -638,12 +645,14 @@ impl<'a, E: Entity<Backend>> Ops<'a, E> {
         self.bind_tenant(&mut b);
         b.push(&(i64::from(page) * size));
         b.push(&size);
-        self.db
+        let rows = self
+            .db
             .fetch(&sql, &b.params)
             .await?
             .iter()
             .map(E::from_row)
-            .collect()
+            .collect::<Result<Vec<_>>>()?;
+        Ok(rows.into_iter().filter(|e| owns(self.tenant, e)).collect())
     }
 
     async fn count(&self) -> Result<i64> {
@@ -690,13 +699,14 @@ impl<'a, E: Entity<Backend>> Ops<'a, E> {
             Self::columns(),
             self.select_by_id(Self::id_param()?, tenant_param)?,
         );
-        self.db
+        let row = self
+            .db
             .fetch(&sql, &b.params)
             .await?
             .first()
             .map(E::from_row)
-            .transpose()?
-            .ok_or_else(not_found::<E>)
+            .transpose()?;
+        self.owned(row).ok_or_else(not_found::<E>)
     }
 
     async fn update(&self, entity: &E) -> Result<E> {
@@ -727,13 +737,14 @@ impl<'a, E: Entity<Backend>> Ops<'a, E> {
             quote(E::TABLE),
             self.select_by_id(id_param, tenant_param)?,
         );
-        self.db
+        let row = self
+            .db
             .fetch(&sql, &b.params)
             .await?
             .first()
             .map(E::from_row)
-            .transpose()?
-            .ok_or_else(not_found::<E>)
+            .transpose()?;
+        self.owned(row).ok_or_else(not_found::<E>)
     }
 
     async fn delete_by_id(&self, id: &E::Id) -> Result<bool> {
@@ -759,6 +770,27 @@ impl<'a, E: Entity<Backend>> Ops<'a, E> {
             _entity: PhantomData,
         }
     }
+}
+
+/// `[tenant] = @Pn`, compared exactly. SQL Server's `=` follows the
+/// column's collation (case- and accent-insensitive by default) and ignores
+/// trailing spaces under every collation: the first comparison can use the
+/// index, the second compares code points with a terminator appended.
+fn tenant_eq<E: Entity<Backend>>(param: usize) -> Result<String> {
+    let col = quote(
+        E::TENANT_COLUMN
+            .ok_or_else(|| Error::internal(anyhow::anyhow!("entity has no tenant column")))?,
+    );
+    let p = placeholder(param);
+    Ok(format!(
+        "({col} = {p} AND ({col} + N'|') COLLATE Latin1_General_100_BIN2 = ({p} + N'|'))"
+    ))
+}
+
+/// Whether a row read in the scope of `tenant` belongs to it, compared
+/// exactly in Rust, whatever the database's `=` let through.
+fn owns<E: Entity<Backend>>(tenant: Option<&str>, entity: &E) -> bool {
+    tenant.is_none_or(|t| entity.tenant() == Some(t))
 }
 
 impl<E: Entity<Backend>> Repository<E> {
@@ -972,16 +1004,10 @@ impl<E: Entity<Backend>> Find<E> {
         // The tenant filter comes first: the clause sits in its own
         // parentheses after it and cannot reach it.
         let mut sql = Ops::<E>::select();
-        if let Some(t) = self.tenant.take() {
-            let col = E::TENANT_COLUMN
-                .ok_or_else(|| Error::internal(anyhow::anyhow!("entity has no tenant column")))?;
+        if let Some(t) = &self.tenant {
             let param = self.binder.len() + 1;
-            sql.push_str(&format!(
-                " WHERE {} = {} AND",
-                quote(col),
-                placeholder(param)
-            ));
-            self.binder.push_str(&t);
+            sql.push_str(&format!(" WHERE {} AND", tenant_eq::<E>(param)?));
+            self.binder.push_str(t);
         } else {
             sql.push_str(" WHERE");
         }
@@ -995,22 +1021,31 @@ impl<E: Entity<Backend>> Find<E> {
 
     /// All matching rows.
     pub async fn all(self) -> Result<Vec<E>> {
+        let tenant = self.tenant.clone();
         let (sql, params, db) = self.prepare()?;
-        db.fetch(&sql, &params)
+        let rows = db
+            .fetch(&sql, &params)
             .await?
             .iter()
             .map(E::from_row)
-            .collect()
+            .collect::<Result<Vec<_>>>()?;
+        Ok(rows
+            .into_iter()
+            .filter(|e| owns(tenant.as_deref(), e))
+            .collect())
     }
 
     /// The first matching row, if any.
     pub async fn optional(self) -> Result<Option<E>> {
+        let tenant = self.tenant.clone();
         let (sql, params, db) = self.prepare()?;
-        db.fetch(&sql, &params)
+        let row = db
+            .fetch(&sql, &params)
             .await?
             .first()
             .map(E::from_row)
-            .transpose()
+            .transpose()?;
+        Ok(row.filter(|e| owns(tenant.as_deref(), e)))
     }
 
     /// The first matching row, `404` if none.
@@ -1022,6 +1057,55 @@ impl<E: Entity<Backend>> Find<E> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct Doc {
+        id: String,
+        tenant: String,
+    }
+
+    impl Entity<Backend> for Doc {
+        type Id = String;
+        const TABLE: &'static str = "docs";
+        const ID_COLUMN: &'static str = "id";
+        const COLUMNS: &'static [&'static str] = &["id", "tenant"];
+        const TENANT_COLUMN: Option<&'static str> = Some("tenant");
+        fn id(&self) -> &String {
+            &self.id
+        }
+        fn tenant(&self) -> Option<&str> {
+            Some(&self.tenant)
+        }
+        fn bind_columns(&self, b: &mut Binder) -> Result<()> {
+            b.bind("id", &self.id)?;
+            b.bind("tenant", &self.tenant)
+        }
+        fn from_row(_: &Row) -> Result<Self> {
+            unreachable!("not read in unit tests")
+        }
+    }
+
+    #[test]
+    fn tenant_filter_compares_exactly() {
+        // Index-friendly `=`, then a binary comparison that also sees
+        // trailing spaces (`=` pads under every collation).
+        assert_eq!(
+            tenant_eq::<Doc>(3).unwrap(),
+            "([tenant] = @P3 AND ([tenant] + N'|') COLLATE Latin1_General_100_BIN2 = (@P3 + N'|'))"
+        );
+    }
+
+    #[test]
+    fn rows_of_other_tenants_are_dropped_in_rust() {
+        let row = Doc {
+            id: "1".into(),
+            tenant: "acme".into(),
+        };
+        assert!(owns(Some("acme"), &row));
+        for other in ["ACME", "acme ", "Acme", "acmé"] {
+            assert!(!owns(Some(other), &row), "{other}");
+        }
+        assert!(owns::<Doc>(None, &row));
+    }
 
     #[test]
     fn quotes_identifiers() {

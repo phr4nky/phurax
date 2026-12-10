@@ -519,9 +519,55 @@ fn output(value: Value, ty: &Ty) -> async_graphql::Result<Option<FieldValue<'sta
     }))
 }
 
+/// Distinct refused fields listed in the one `graphql.refused` audit event of
+/// a request; the count covers all of them.
+const MAX_REFUSED_LISTED: usize = 16;
+
+/// The fields refused during one request. One query can name a protected
+/// field hundreds of times (aliases), so the refusals are collected and
+/// audited once per request, not once per field.
+#[derive(Default)]
+struct Refused(std::sync::Mutex<RefusedFields>);
+
+#[derive(Default)]
+struct RefusedFields {
+    count: usize,
+    fields: std::collections::BTreeSet<(&'static str, &'static str)>,
+}
+
+impl Refused {
+    fn record(&self, field: &'static str, code: &'static str) {
+        let mut r = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        r.count += 1;
+        if r.fields.len() < MAX_REFUSED_LISTED {
+            r.fields.insert((field, code));
+        }
+    }
+
+    /// One audit event for the request, if anything was refused.
+    fn audit(&self) {
+        let r = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if r.count == 0 {
+            return;
+        }
+        let fields = r
+            .fields
+            .iter()
+            .map(|(field, code)| format!("{field} ({code})"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let count = r.count;
+        tracing::warn!(target: "phurax::audit", action = "graphql.refused", fields, count, "graphql fields refused");
+    }
+}
+
 /// A Phurax error as a GraphQL error: server errors are logged and only
-/// their id is sent.
-fn to_graphql_error(e: Error, field: &str) -> async_graphql::Error {
+/// their id is sent; refusals go to the request's [`Refused`].
+fn to_graphql_error(
+    e: Error,
+    field: &'static str,
+    refused: Option<&Arc<Refused>>,
+) -> async_graphql::Error {
     let code = match e.status().as_u16() {
         400 => "BAD_REQUEST",
         401 => "UNAUTHENTICATED",
@@ -536,7 +582,12 @@ fn to_graphql_error(e: Error, field: &str) -> async_graphql::Error {
         _ => "INTERNAL_SERVER_ERROR",
     };
     if matches!(code, "UNAUTHENTICATED" | "FORBIDDEN") {
-        tracing::warn!(target: "phurax::audit", action = "graphql.refused", field, code, "graphql field refused");
+        match refused {
+            Some(refused) => refused.record(field, code),
+            None => {
+                tracing::warn!(target: "phurax::audit", action = "graphql.refused", fields = field, count = 1, "graphql fields refused");
+            }
+        }
     }
     let problem = e.into_problem();
     let message = problem.detail.clone().unwrap_or(problem.title.clone());
@@ -560,6 +611,8 @@ struct State {
     schema: OnceLock<Schema>,
     resolvers: OnceLock<Vec<Resolver>>,
     max_query_bytes: usize,
+    /// `#[middleware(global)]`, around every request to the endpoint.
+    middleware: phurax_web::middleware::GlobalChain,
 }
 
 fn build_schema(cfg: &GraphqlConfig, prod: bool, state: &Arc<State>) -> Result<Schema> {
@@ -596,7 +649,7 @@ fn build_schema(cfg: &GraphqlConfig, prod: bool, state: &Arc<State>) -> Result<S
             FieldFuture::new(async move {
                 let principal = ctx.data_opt::<Principal>().cloned();
                 if let Err(e) = access.check(principal.as_ref()) {
-                    return Err(to_graphql_error(e, name));
+                    return Err(to_graphql_error(e, name, ctx.data_opt::<Arc<Refused>>()));
                 }
                 let mut args = Map::new();
                 for arg in &arg_names {
@@ -611,7 +664,7 @@ fn build_schema(cfg: &GraphqlConfig, prod: bool, state: &Arc<State>) -> Result<S
                     .ok_or_else(|| async_graphql::Error::new("the application is starting"))?;
                 let value = (resolver.0)(principal, __private::Args(args))
                     .await
-                    .map_err(|e| to_graphql_error(e, name))?;
+                    .map_err(|e| to_graphql_error(e, name, ctx.data_opt::<Arc<Refused>>()))?;
                 output(value, &ty)
             })
         });
@@ -718,6 +771,10 @@ fn is_json(headers: &HeaderMap) -> bool {
         .is_some_and(|v| v.trim().eq_ignore_ascii_case("application/json"))
 }
 
+/// The body limit when the hardening layer set none (`http.max_body_bytes`
+/// sets it on every request): its default.
+const DEFAULT_MAX_BODY: usize = 1024 * 1024;
+
 async fn handle(state: Arc<State>, req: Request) -> Response {
     // Only JSON: a cross-site form or `text/plain` post cannot reach a
     // mutation with the user's cookies (it would need a CORS preflight).
@@ -728,9 +785,20 @@ async fn handle(state: Arc<State>, req: Request) -> Response {
         );
     }
     let principal = req.extensions().get::<Principal>().cloned();
-    let body = match axum::body::to_bytes(req.into_body(), usize::MAX).await {
+    // `http.max_body_bytes`, also for chunked bodies without Content-Length
+    // (the hardening layer can only refuse a declared length up front).
+    let max = req
+        .extensions()
+        .get::<phurax_web::hardening::MaxBodyBytes>()
+        .map_or(DEFAULT_MAX_BODY, |m| m.0);
+    let body = match axum::body::to_bytes(req.into_body(), max).await {
         Ok(b) => b,
-        Err(_) => return bad(StatusCode::PAYLOAD_TOO_LARGE, "the request is too large"),
+        Err(_) => {
+            return bad(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                &format!("the request body is larger than {max} bytes (http.max_body_bytes)"),
+            );
+        }
     };
     execute(&state, principal, &body).await
 }
@@ -773,7 +841,10 @@ async fn execute(state: &State, principal: Option<Principal>, body: &Bytes) -> R
     if let Some(p) = principal {
         gql = gql.data(p);
     }
+    let refused = Arc::new(Refused::default());
+    gql = gql.data(refused.clone());
     let response = schema.execute(gql).await;
+    refused.audit();
     let body = serde_json::to_vec(&response).unwrap_or_default();
     (
         StatusCode::OK,
@@ -819,13 +890,19 @@ impl Extension for GraphqlExtension {
             schema: OnceLock::new(),
             resolvers: OnceLock::new(),
             max_query_bytes: cfg.max_query_bytes,
+            middleware: Default::default(),
         });
         let prod = !container.config().profile().is_dev_or_test();
         let schema = build_schema(&cfg, prod, &state)?;
         container.insert(GraphqlSdl(schema.sdl()));
         let _ = state.schema.set(schema);
         let _ = self.state.set(state.clone());
-        let route = axum::routing::post(move |req: Request| handle(state.clone(), req));
+        let chain = state.middleware.clone();
+        let route = axum::routing::post(move |req: Request| handle(state.clone(), req)).layer(
+            axum::middleware::from_fn(move |req: Request, next: axum::middleware::Next| {
+                chain.clone().run(req, next)
+            }),
+        );
         Ok(Some(Router::new().route(&cfg.path, route)))
     }
 
@@ -833,6 +910,7 @@ impl Extension for GraphqlExtension {
         let Some(state) = self.state.get() else {
             return Ok(());
         };
+        state.middleware.resolve(container).await?;
         let mut resolvers = Vec::new();
         for reg in fields() {
             resolvers.push((reg.build)(container).await?);

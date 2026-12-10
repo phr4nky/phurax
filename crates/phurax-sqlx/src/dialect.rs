@@ -34,6 +34,16 @@ pub trait Dialect: sqlx::Database + Sized {
     /// Quotes an identifier; `.` separates schema and name.
     fn quote(ident: &str) -> String;
 
+    /// How often [`Dialect::exact_eq`] binds its value.
+    const EXACT_EQ_BINDS: usize = 1;
+
+    /// `column = <param>`, comparing exactly: no case or accent folding and
+    /// no padding, whatever the column's collation (the tenant filter).
+    /// Binds the value [`Dialect::EXACT_EQ_BINDS`] times.
+    fn exact_eq(column: &str, param: usize) -> String {
+        format!("{column} = {}", Self::placeholder(param))
+    }
+
     /// `LIMIT <p> OFFSET <p>` for parameters `limit` and `offset`.
     fn limit_offset(limit: usize, offset: usize) -> String {
         format!(

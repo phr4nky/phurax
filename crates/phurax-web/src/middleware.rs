@@ -21,9 +21,11 @@
 //! A middleware is a `#[service]` (so it can `#[inject]` what it needs) with
 //! `#[middleware]` on its `impl Middleware`. It applies
 //!
-//! - to every endpoint with `#[middleware(global)]` (`order = N` sorts global
-//!   middleware, lower runs first; `[middleware.<Type>] enabled = false`
-//!   switches one off),
+//! - to every endpoint with `#[middleware(global)]`: `#[controller]`
+//!   endpoints, `#[grpc]` RPCs, the GraphQL endpoint and the MCP endpoint
+//!   (`order = N` sorts global middleware, lower runs first;
+//!   `[middleware.<Type>] enabled = false` switches one off). Framework
+//!   routes (`/q/…`: health, metrics, OpenAPI, Dev UI) do not run it,
 //! - to the endpoints of a controller or one endpoint with `#[with(Type)]`
 //!   after `#[controller]` or on the method.
 //!
@@ -35,9 +37,13 @@
 //! reaches it, and no middleware can let one through. It sees the caller's
 //! [`Principal`] (`principal(&req)`), but cannot change it: the next step
 //! always gets the principal the rule was checked against. An `Err` becomes
-//! the usual problem response, without internal details.
+//! the usual problem response, without internal details. GraphQL and MCP
+//! check their access rules per field, tool, resource and prompt, inside
+//! one request: there global middleware runs around the whole request,
+//! before those rules, which still apply afterwards and see the same
+//! principal.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use axum::response::{IntoResponse, Response};
 use phurax_core::{BoxFuture, Container, Principal, Result};
@@ -161,4 +167,32 @@ pub async fn __run(
     }
     .run(req)
     .await
+}
+
+/// The global middleware for an endpoint `#[controller]` does not build
+/// (GraphQL, MCP): resolved once at startup ([`resolve`](Self::resolve)),
+/// run around every request ([`run`](Self::run)). Until it is resolved,
+/// requests get 503: never a run without the chain.
+#[doc(hidden)]
+#[derive(Clone, Default)]
+pub struct GlobalChain(Arc<OnceLock<Chain>>);
+
+/// A middleware chain, in the order it runs.
+type Chain = Arc<[Arc<dyn Middleware>]>;
+
+impl GlobalChain {
+    /// Resolves the enabled global middleware (see [`__global`]).
+    pub async fn resolve(&self, container: &Container) -> Result<()> {
+        let chain: Chain = __global(container).await?.into();
+        let _ = self.0.set(chain);
+        Ok(())
+    }
+
+    /// Runs the chain around the rest of the request.
+    pub async fn run(self, req: Request, inner: axum::middleware::Next) -> Response {
+        match self.0.get() {
+            Some(chain) => __run(chain.clone(), req, inner).await,
+            None => phurax_core::Error::unavailable("the application is starting").into_response(),
+        }
+    }
 }

@@ -23,8 +23,10 @@
 //!   into IPv6, NAT64, 6to4 and the decimal forms URLs allow) are checked
 //!   before the request.
 //! - A named client's `base_url` host is trusted (an operator wrote it);
-//!   paths cannot leave its origin (`//evil.example` is refused), and
-//!   absolute URLs to other hosts need `allowed_hosts`.
+//!   paths cannot leave its origin and path (`//evil.example` and `.`/`..`
+//!   segments, also percent-encoded, are refused), and absolute URLs and
+//!   redirects to other hosts, or outside the base path, need
+//!   `allowed_hosts`.
 //! - Only `http`/`https`; plain `http` in `prod` needs `allow_http = true`.
 //!   Redirects: at most 5 (configurable), never from `https` to `http`.
 //! - Environment proxies (`HTTP_PROXY` …) are ignored: a proxy would resolve
@@ -268,14 +270,52 @@ fn redirect_refusal(
     if let Err(e) = check_url(url, policy, allow_http) {
         return Some(format!("redirect refused: {e}"));
     }
-    let host = url.host_str().unwrap_or("");
-    let same_origin = base.is_some_and(|b| b.origin() == url.origin());
-    if base.is_some() && !same_origin && !host_allowed(allowed_hosts, host) {
-        return Some(format!(
-            "redirect to `{host}` refused (not in allowed_hosts)"
-        ));
+    if let Err(e) = target_allowed(url, base, allowed_hosts) {
+        return Some(format!("redirect refused: {e}"));
     }
     None
+}
+
+/// Whether an absolute URL (a request target or a redirect) may be
+/// reached: with a base URL, inside its origin and path or on a host of
+/// `allowed_hosts`; without one, on a host of `allowed_hosts` when the list
+/// is set.
+fn target_allowed(url: &Url, base: Option<&Url>, allowed_hosts: &[String]) -> Result<(), String> {
+    let host = url.host_str().unwrap_or("");
+    match base {
+        Some(b) => {
+            let inside = b.origin() == url.origin() && url.path().starts_with(b.path());
+            if !inside && !host_allowed(allowed_hosts, host) {
+                return Err(if b.origin() == url.origin() {
+                    format!(
+                        "`{}` is outside the base URL's path `{}` (add `{host}` to \
+                         allowed_hosts to reach the whole host)",
+                        url.path(),
+                        b.path()
+                    )
+                } else {
+                    format!("`{host}` is not in allowed_hosts")
+                });
+            }
+        }
+        None => {
+            if !allowed_hosts.is_empty() && !host_allowed(allowed_hosts, host) {
+                return Err(format!("`{host}` is not in allowed_hosts"));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Whether a relative path has a `.` or `..` segment, also percent-encoded
+/// (`%2e`): URL parsing removes them, so the request would go elsewhere
+/// than the path says.
+fn has_dot_segment(path: &str) -> bool {
+    let path = path.split(['?', '#']).next().unwrap_or("");
+    path.split('/').any(|seg| {
+        let seg = seg.to_ascii_lowercase().replace("%2e", ".");
+        seg == "." || seg == ".."
+    })
 }
 
 /// An HTTP client with SSRF protection. Cheap to clone.
@@ -473,30 +513,22 @@ impl RestClient {
         };
         let url = match (&self.inner.base, Url::parse(path_or_url)) {
             (_, Ok(abs)) => {
-                let host = abs.host_str().unwrap_or("");
-                let same_origin = self
-                    .inner
-                    .base
-                    .as_ref()
-                    .is_some_and(|b| b.origin() == abs.origin());
-                if self.inner.base.is_some()
-                    && !same_origin
-                    && !host_allowed(&self.inner.allowed_hosts, host)
-                {
-                    return Err(refuse(format!("`{host}` is not in allowed_hosts")));
-                }
-                if self.inner.base.is_none()
-                    && !self.inner.allowed_hosts.is_empty()
-                    && !host_allowed(&self.inner.allowed_hosts, host)
-                {
-                    return Err(refuse(format!("`{host}` is not in allowed_hosts")));
-                }
+                target_allowed(&abs, self.inner.base.as_ref(), &self.inner.allowed_hosts)
+                    .map_err(refuse)?;
                 abs
             }
             (Some(base), Err(_)) => {
                 let rel = path_or_url.trim_start_matches('/');
                 if path_or_url.starts_with("//") || path_or_url.contains('\\') {
                     return Err(refuse("the path would leave the base URL".into()));
+                }
+                if has_dot_segment(rel) {
+                    return Err(refuse(
+                        "the path has a `.` or `..` segment, which would change where it goes \
+                         (a value from a caller belongs in encode_segment, and a segment that \
+                         is only dots cannot be sent)"
+                            .into(),
+                    ));
                 }
                 let joined = base.join(rel).map_err(|e| refuse(e.to_string()))?;
                 if joined.origin() != base.origin() || !joined.path().starts_with(base.path()) {
@@ -576,7 +608,15 @@ impl Component for RestClient {
 
 /// Percent-encodes a value for use as one path segment:
 /// `format!("/users/{}", encode_segment(id))`.
+///
+/// A value that is only `.` or `..` cannot be one segment: URLs remove such
+/// segments, also percent-encoded. It comes out as `%2E` / `%2E%2E`, and
+/// [`RestClient::url`] refuses a path with such a segment (`400`), so the
+/// request never goes to another endpoint.
 pub fn encode_segment(s: &str) -> String {
+    if s == "." || s == ".." {
+        return "%2E".repeat(s.len());
+    }
     let mut out = String::with_capacity(s.len());
     for b in s.bytes() {
         if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
@@ -1163,6 +1203,116 @@ mod tests {
     fn segments_are_encoded() {
         assert_eq!(encode_segment("a b/../c?d"), "a%20b%2F..%2Fc%3Fd");
         assert_eq!(encode_segment("ok-1_2.3~"), "ok-1_2.3~");
+        assert_eq!(encode_segment("..."), "...");
+        assert_eq!(encode_segment(".a"), ".a");
+    }
+
+    /// F-022: an id of `..` or `.` must not move the request to another
+    /// endpoint of the API (`/users/../orders` → `/orders`).
+    #[test]
+    fn dot_segment_ids_are_refused() {
+        let c = client(Some("https://api.example.com/api/"), Profile::Prod);
+        assert_eq!(encode_segment(".."), "%2E%2E");
+        assert_eq!(encode_segment("."), "%2E");
+        for id in ["..", "."] {
+            let path = format!("/users/{}/orders", encode_segment(id));
+            assert!(c.url(&path).is_err(), "{path}");
+        }
+        for bad in [
+            "users/../orders",
+            "users/./orders",
+            "users/%2e%2e/orders",
+            "users/%2E./orders",
+            "users/.%2E",
+            "users/..?x=1",
+            "users/%2e#f",
+        ] {
+            assert!(c.url(bad).is_err(), "{bad}");
+        }
+        assert_eq!(
+            c.url(&format!("/users/{}/orders", encode_segment("a.b..c")))
+                .unwrap()
+                .as_str(),
+            "https://api.example.com/api/users/a.b..c/orders"
+        );
+        assert!(c.url("users/1?next=../x").is_ok());
+        assert!(c.url("users/.../x").is_ok());
+    }
+
+    /// F-022 variant: absolute same-origin URLs stay inside the base path.
+    #[test]
+    fn absolute_urls_stay_inside_the_base_path() {
+        let c = client(Some("https://api.example.com/api/v1"), Profile::Prod);
+        assert!(c.url("https://api.example.com/api/v1/x").is_ok());
+        assert!(c.url("https://api.example.com/admin").is_err());
+        assert!(c.url("https://api.example.com/api/v1/../../admin").is_err());
+        assert!(c.url("https://api.example.com/api/v").is_err());
+        // An operator who lists the host opens the whole host.
+        let open = RestClient::new(
+            "o",
+            &ClientConfig {
+                base_url: Some("https://api.example.com/api/v1".into()),
+                allowed_hosts: Some(vec!["api.example.com".into()]),
+                ..Default::default()
+            },
+            Profile::Prod,
+        )
+        .unwrap();
+        assert!(open.url("https://api.example.com/admin").is_ok());
+    }
+
+    fn policy() -> AddressPolicy {
+        AddressPolicy {
+            allow_private_networks: false,
+            allowed_networks: Vec::new(),
+            trusted_hosts: Vec::new(),
+        }
+    }
+
+    /// F-016: without base_url, redirects obey allowed_hosts like the first
+    /// request.
+    #[test]
+    fn redirects_without_base_obey_allowed_hosts() {
+        let hosts = vec!["*.partner.example".to_string()];
+        let first = Url::parse("https://x.partner.example/r").unwrap();
+        let prev = [first];
+        let refusal = |to: &str, hosts: &[String]| {
+            redirect_refusal(
+                &Url::parse(to).unwrap(),
+                &prev,
+                5,
+                &policy(),
+                false,
+                None,
+                hosts,
+            )
+        };
+        assert!(refusal("https://other.example/marker", &hosts).is_some());
+        assert!(refusal("https://y.partner.example/ok", &hosts).is_none());
+        // No allowed_hosts: any public host, as for the first request.
+        assert!(refusal("https://other.example/marker", &[]).is_none());
+    }
+
+    /// F-022 variant: same-origin redirects stay inside the base path.
+    #[test]
+    fn redirects_stay_inside_the_base_path() {
+        let base = Url::parse("https://api.example.com/api/v1/").unwrap();
+        let prev = [Url::parse("https://api.example.com/api/v1/x").unwrap()];
+        let refusal = |to: &str, hosts: &[String]| {
+            redirect_refusal(
+                &Url::parse(to).unwrap(),
+                &prev,
+                5,
+                &policy(),
+                false,
+                Some(&base),
+                hosts,
+            )
+        };
+        assert!(refusal("https://api.example.com/api/v1/y", &[]).is_none());
+        assert!(refusal("https://api.example.com/admin", &[]).is_some());
+        assert!(refusal("https://evil.example/", &[]).is_some());
+        assert!(refusal("https://api.example.com/admin", &["api.example.com".into()]).is_none());
     }
 
     #[test]

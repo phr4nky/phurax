@@ -61,6 +61,7 @@ use tokio::sync::mpsc;
 use tower::ServiceExt;
 
 use crate::http3::{Http3Config, Stream};
+use crate::tls::PeerCertificate;
 
 type Conn = h3_quinn::Connection;
 type Wt = WebTransportSession<Conn, Bytes>;
@@ -329,6 +330,7 @@ pub(crate) async fn connection(
     router: Router,
     mut h3: h3::server::Connection<Conn, Bytes>,
     remote: SocketAddr,
+    peer: Option<PeerCertificate>,
     cfg: &Http3Config,
 ) -> std::result::Result<(), h3::error::ConnectionError> {
     while let Some(resolver) = h3.accept().await? {
@@ -348,20 +350,29 @@ pub(crate) async fn connection(
         };
         if !is_session_request(&req) {
             let router = router.clone();
+            let peer = peer.clone();
             tokio::spawn(async move {
-                if let Err(e) = crate::http3::request(router, req, stream, remote).await {
+                if let Err(e) = crate::http3::request(router, req, stream, remote, peer).await {
                     tracing::debug!(%remote, error = %e, "HTTP/3 request failed");
                 }
             });
             continue;
         }
-        match decide(&router, &req, remote, &cfg.webtransport).await {
+        match decide(&router, &req, remote, peer.as_ref(), &cfg.webtransport).await {
             Ok(handler) => {
                 let uri = req.uri().clone();
                 match Wt::accept(req, stream, h3).await {
                     Ok(wt) => {
                         tracing::info!(target: "phurax::audit", action = "webtransport.session", %remote, path = uri.path(), "WebTransport session");
-                        run(router, Arc::new(wt), handler, remote, &cfg.webtransport).await;
+                        run(
+                            router,
+                            Arc::new(wt),
+                            handler,
+                            remote,
+                            peer,
+                            &cfg.webtransport,
+                        )
+                        .await;
                     }
                     Err(e) => tracing::debug!(%remote, error = %e, "WebTransport session failed"),
                 }
@@ -384,6 +395,7 @@ async fn decide(
     router: &Router,
     req: &Request<()>,
     remote: SocketAddr,
+    peer: Option<&PeerCertificate>,
     cfg: &WebTransportConfig,
 ) -> std::result::Result<Handler, Response> {
     let mut parts = Request::builder()
@@ -394,7 +406,7 @@ async fn decide(
         .into_parts()
         .0;
     parts.headers = req.headers().clone();
-    crate::http3::prepare(&mut parts, remote);
+    crate::http3::prepare(&mut parts, remote, peer);
     if let Some(reason) = cfg.refuse_origin(&parts) {
         tracing::warn!(target: "phurax::audit", action = "webtransport.refused", %remote, reason, "WebTransport session refused");
         return Err(Error::forbidden("WebTransport session from another origin").into_response());
@@ -427,6 +439,7 @@ async fn run(
     wt: Arc<Wt>,
     handler: Handler,
     remote: SocketAddr,
+    peer: Option<PeerCertificate>,
     cfg: &WebTransportConfig,
 ) {
     let id = wt.session_id();
@@ -451,8 +464,9 @@ async fn run(
                     Ok(Some(AcceptedBi::BidiStream(..))) => {}
                     Ok(Some(AcceptedBi::Request(req, stream))) => {
                         let router = router.clone();
+                        let peer = peer.clone();
                         tokio::spawn(async move {
-                            let _ = other_request(router, req, stream, remote).await;
+                            let _ = other_request(router, req, stream, remote, peer).await;
                         });
                     }
                     Ok(None) | Err(_) => break,
@@ -480,13 +494,14 @@ async fn other_request(
     req: Request<()>,
     stream: Stream,
     remote: SocketAddr,
+    peer: Option<PeerCertificate>,
 ) -> std::result::Result<(), h3::error::StreamError> {
     if is_session_request(&req) {
         let (mut send, _recv) = stream.split();
         let res = Error::conflict("one WebTransport session per connection").into_response();
         return crate::http3::respond(&mut send, res).await;
     }
-    crate::http3::request(router, req, stream, remote).await
+    crate::http3::request(router, req, stream, remote, peer).await
 }
 
 #[cfg(test)]

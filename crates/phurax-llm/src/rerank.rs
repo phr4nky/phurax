@@ -96,7 +96,7 @@ impl Llm {
     /// documents alike before sending; `block` refuses), audit. No fallback:
     /// scores of different models cannot be compared.
     pub async fn rerank(&self, req: Rerank) -> Result<Ranking> {
-        let admitted = self
+        let mut admitted = self
             .admit(
                 req.purpose.as_deref(),
                 req.principal.as_ref(),
@@ -136,6 +136,9 @@ impl Llm {
         texts.extend(req.documents.iter().cloned());
         let (mut texts, redaction) = self.redact_all(&admitted, &texts)?;
         let query = texts.remove(0);
+        let chars = query.chars().count() + texts.iter().map(|t| t.chars().count()).sum::<usize>();
+        self.reserve(&mut admitted, (chars as u64).div_ceil(4))
+            .await?;
         let started = Instant::now();
         let span = telemetry::inference("rerank", route, None);
         let result = tracing::Instrument::instrument(
@@ -159,7 +162,7 @@ impl Llm {
         );
         let tokens = result.as_ref().map(|r| r.tokens).unwrap_or(0);
         record_direct(route, result.as_ref().err(), tokens, started);
-        self.spend(&admitted, tokens).await;
+        self.settle(&admitted, tokens, result.is_err()).await;
         tracing::info!(
             target: "phurax::audit",
             action = "llm.rerank",

@@ -39,6 +39,7 @@ pub mod fault;
 #[cfg(feature = "grpc")]
 pub mod grpc_std;
 mod introspect;
+mod namespace;
 #[cfg(feature = "testing")]
 pub mod testing;
 pub mod third_parties;
@@ -73,7 +74,7 @@ pub mod middleware {
     pub use axum::response::{IntoResponse, Response};
     pub use phurax_core::RequestId;
     #[doc(hidden)]
-    pub use phurax_web::middleware::{__global, __run, MiddlewareRegistration};
+    pub use phurax_web::middleware::{__global, __run, GlobalChain, MiddlewareRegistration};
     pub use phurax_web::middleware::{Middleware, Next, Request, global_names, principal};
 }
 pub use phurax_macros::{middleware, with};

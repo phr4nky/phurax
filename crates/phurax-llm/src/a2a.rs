@@ -309,7 +309,9 @@ async fn handle(state: &ServerState, name: &str, req: Request) -> Response {
             .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
         return res;
     };
-    let body = match axum::body::to_bytes(req.into_body(), MAX_BODY).await {
+    // At most MAX_BODY, and never more than `http.max_body_bytes`.
+    let max = phurax_web::hardening::MaxBodyBytes::limit(req.extensions(), MAX_BODY);
+    let body = match axum::body::to_bytes(req.into_body(), max).await {
         Ok(b) => b,
         Err(_) => {
             return rpc_error(
@@ -543,13 +545,25 @@ impl A2aClient {
             tracing::warn!(agent = %self.name, findings = ?scan.findings, "remote A2A agent card looks like a prompt injection");
             return Err(unusable("its card looks like a prompt injection"));
         }
+        // The name goes into the tool description as well: checked like
+        // it, then kept to a plain name.
+        let raw = card["name"].as_str().unwrap_or(&self.name);
+        let scan = phurax_ai::guard::scan(raw);
+        if !scan.is_clean() {
+            tracing::warn!(agent = %self.name, findings = ?scan.findings, "remote A2A agent name looks like a prompt injection");
+            return Err(unusable("its card looks like a prompt injection"));
+        }
+        let name: String = raw
+            .chars()
+            .filter(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_' | '.'))
+            .take(64)
+            .collect();
+        let name = match name.trim() {
+            "" => self.name.clone(),
+            name => name.to_string(),
+        };
         Ok(RemoteAgent {
-            name: card["name"]
-                .as_str()
-                .unwrap_or(&self.name)
-                .chars()
-                .take(64)
-                .collect(),
+            name,
             description,
             endpoint: url.to_string(),
         })

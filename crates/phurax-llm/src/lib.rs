@@ -50,7 +50,10 @@
 //!   smuggling).
 //! - **Budgets.** Tokens are counted per tenant and UTC day; a tenant over
 //!   its budget gets `429`. `store = "redis"` shares the counts between
-//!   instances. A request already running may go over by its own size.
+//!   instances. Each call counts an estimate (its input and `max_tokens`)
+//!   before it is sent, in one step with the check, and is settled to what
+//!   it used afterwards; a call that fails or reports no usage keeps its
+//!   estimate counted. A request may still go over by its own size.
 //! - **Fallback.** When a model is unavailable (timeout, `429`, `5xx`) or
 //!   refuses, the models in its `fallback` list are tried in order. On
 //!   Anthropic models that support it, refusals also fall back on the
@@ -1065,7 +1068,7 @@ impl Llm {
     /// vectors of different models cannot be compared.
     pub async fn embed(&self, req: Embed) -> Result<Embeddings> {
         let inner = &self.inner;
-        let admitted = self
+        let mut admitted = self
             .admit(
                 req.purpose.as_deref(),
                 req.principal.as_ref(),
@@ -1086,6 +1089,9 @@ impl Llm {
             })?;
         let route = self.direct_route(&admitted, &name)?;
         let (texts, redaction) = self.redact_all(&admitted, &req.texts)?;
+        let chars: usize = texts.iter().map(|t| t.chars().count()).sum();
+        self.reserve(&mut admitted, (chars as u64).div_ceil(4))
+            .await?;
         let started = Instant::now();
         let span = telemetry::inference("embeddings", route, None);
         let result = tracing::Instrument::instrument(
@@ -1110,7 +1116,7 @@ impl Llm {
         );
         let tokens = result.as_ref().map(|r| r.tokens).unwrap_or(0);
         record_direct(route, result.as_ref().err(), tokens, started);
-        self.spend(&admitted, tokens).await;
+        self.settle(&admitted, tokens, result.is_err()).await;
         tracing::info!(
             target: "phurax::audit",
             action = "llm.embed",
@@ -1298,16 +1304,85 @@ impl Llm {
             budgets,
             day,
             refusal,
+            reserved: 0,
         })
     }
 
-    /// Counts tokens against every budget of the call.
-    async fn spend(&self, admitted: &Admitted<'_>, tokens: u64) {
-        if tokens == 0 {
-            return;
+    /// Counts `tokens` against every budget of the call right before it is
+    /// sent, in one atomic step per budget, so concurrent calls cannot all
+    /// pass a check made before any of them is counted. Refused (and given
+    /// back) when a budget was used up before this reservation.
+    async fn reserve(&self, admitted: &mut Admitted<'_>, tokens: u64) -> Result<()> {
+        let tokens = tokens.max(1);
+        let store = &self.inner.store;
+        let mut done = Vec::new();
+        let mut refusal = None;
+        for (key, limit) in &admitted.budgets {
+            match store.add(key, admitted.day, tokens).await {
+                Ok(total) => {
+                    done.push(key.as_str());
+                    if *limit > 0 && total - tokens.min(total) >= *limit {
+                        metrics::counter!("llm_budget_refusals_total").increment(1);
+                        refusal = Some(admitted.refusal.refuse(
+                            Error::too_many_requests("the LLM token budget for today is used up"),
+                            "budget",
+                        ));
+                        break;
+                    }
+                }
+                // A budget without a limit only counts: the call goes on.
+                Err(e) if *limit == 0 => {
+                    tracing::warn!(error = %e, tenant = %admitted.tenant, "LLM tokens could not be counted");
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "LLM budget store unreachable");
+                    refusal = Some(Error::unavailable("the LLM token budget cannot be checked"));
+                    break;
+                }
+            }
         }
+        if let Some(refusal) = refusal {
+            for key in done {
+                if let Err(e) = store.release(key, admitted.day, tokens).await {
+                    tracing::warn!(error = %e, tenant = %admitted.tenant, "LLM token reservation could not be given back");
+                }
+            }
+            return Err(refusal);
+        }
+        admitted.reserved = tokens;
+        Ok(())
+    }
+
+    /// Settles the reservation of a call: it counts what the call `used`.
+    /// A call that failed, or whose answer said nothing about its tokens,
+    /// counts at least its reservation: a stream that broke off still
+    /// delivered text, a timeout still made the model work.
+    async fn settle(&self, admitted: &Admitted<'_>, used: u64, failed: bool) {
+        let reserved = admitted.reserved;
+        let charge = if failed || used == 0 {
+            used.max(reserved)
+        } else {
+            used
+        };
+        self.settle_exactly(admitted, charge).await;
+    }
+
+    /// Settles the reservation of a call to exactly `charge` tokens.
+    async fn settle_exactly(&self, admitted: &Admitted<'_>, charge: u64) {
+        let reserved = admitted.reserved;
+        let store = &self.inner.store;
         for (key, _) in &admitted.budgets {
-            if let Err(e) = self.inner.store.add(key, admitted.day, tokens).await {
+            let result = if charge > reserved {
+                store
+                    .add(key, admitted.day, charge - reserved)
+                    .await
+                    .map(drop)
+            } else if charge < reserved {
+                store.release(key, admitted.day, reserved - charge).await
+            } else {
+                Ok(())
+            };
+            if let Err(e) = result {
                 tracing::warn!(error = %e, tenant = %admitted.tenant, "LLM tokens could not be counted");
             }
         }
@@ -1495,7 +1570,9 @@ impl Llm {
         chat: Chat,
         stream: Option<tokio::sync::mpsc::UnboundedSender<stream::Item>>,
     ) -> Result<(Reply, pii::Redaction)> {
-        let prepared = self.prepare(&chat).await?;
+        let mut prepared = self.prepare(&chat).await?;
+        let estimate = prepared.estimate(&chat, self);
+        self.reserve(&mut prepared.admitted, estimate).await?;
         let deltas = stream.map(|tx| {
             stream::Deltas::new(
                 tx,
@@ -1543,7 +1620,8 @@ impl Llm {
             outcome = result.map(|r| (r, route));
             break;
         }
-        self.spend(&prepared.admitted, usage.counted_tokens).await;
+        self.settle(&prepared.admitted, usage.counted_tokens, outcome.is_err())
+            .await;
         let cancelled = deltas.as_ref().is_some_and(|d| d.closed());
         if let Some(deltas) = &deltas {
             deltas.flush();
@@ -1631,6 +1709,41 @@ struct Prepared<'a> {
 }
 
 impl Prepared<'_> {
+    /// Characters of everything the chat sends; an image as `image` of them.
+    pub(crate) fn input_chars(&self, image: usize) -> u64 {
+        let chars = self.system.as_ref().map_or(0, |s| s.chars().count())
+            + self
+                .messages
+                .iter()
+                .flat_map(|t| &t.parts)
+                .map(|part| match part {
+                    Part::Text(t) => t.chars().count(),
+                    Part::ToolUse { input, .. } => input.to_string().len(),
+                    Part::ToolResult { content, .. } => content.chars().count(),
+                    Part::Image(_) => image,
+                })
+                .sum::<usize>();
+        chars as u64
+    }
+
+    /// What the chat may use at most, roughly: its input (four characters a
+    /// token) and the most output any of its models may write.
+    fn estimate(&self, chat: &Chat, llm: &Llm) -> u64 {
+        let output = self
+            .candidates
+            .iter()
+            .map(|route| u64::from(llm.max_tokens_for(chat, route, self.admitted.purpose)))
+            .max()
+            .unwrap_or(0);
+        let tools: usize = chat
+            .tools
+            .iter()
+            .map(|t| t.name.len() + t.description.len() + t.schema.to_string().len())
+            .sum();
+        // An image costs up to about 1,600 tokens.
+        (self.input_chars(1_600 * 4) + tools as u64).div_ceil(4) + output
+    }
+
     fn request<'r>(&'r self, chat: &'r Chat, route: &'r Route, llm: &Llm) -> ProviderRequest<'r> {
         ProviderRequest {
             model: &route.model,
@@ -1721,6 +1834,8 @@ struct Admitted<'a> {
     budgets: Vec<(String, u64)>,
     day: u64,
     refusal: Refusal,
+    /// Tokens counted ahead of the call ([`Llm::reserve`]).
+    reserved: u64,
 }
 
 /// Audits and counts a refusal.

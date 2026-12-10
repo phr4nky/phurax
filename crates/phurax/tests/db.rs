@@ -209,6 +209,33 @@ async fn tenants(db: &Db, run: &str) {
     ));
     assert!(!other.delete_by_id(&plan.id).await.unwrap());
 
+    // Tenant ids are compared exactly, whatever the column's collation:
+    // case, accents and trailing spaces make another tenant.
+    for twin in [
+        acme.id().to_uppercase(),
+        format!("{} ", acme.id()),
+        acme.id().replacen('a', "á", 1),
+    ] {
+        let twin = Tenant::new_unchecked(twin);
+        let other = docs.tenant(&twin);
+        assert!(other.list_all().await.unwrap().is_empty(), "{twin}");
+        assert_eq!(other.count().await.unwrap(), 0, "{twin}");
+        assert!(other.page(0, 10).await.unwrap().is_empty(), "{twin}");
+        assert_eq!(other.find_by_id(&plan.id).await.unwrap(), None, "{twin}");
+        #[cfg(not(phurax_db = "mongodb"))]
+        assert!(mine_find(&docs, &twin).await.unwrap().is_empty(), "{twin}");
+        let moved = Doc {
+            tenant: twin.id().to_string(),
+            title: "moved".into(),
+            ..plan.clone()
+        };
+        assert!(
+            matches!(other.update(&moved).await, Err(Error::NotFound(_))),
+            "{twin}"
+        );
+        assert!(!other.delete_by_id(&plan.id).await.unwrap(), "{twin}");
+    }
+
     // A `find` clause cannot widen the tenant filter (SQL backends; MongoDB
     // takes BSON filters and has its own test).
     #[cfg(not(phurax_db = "mongodb"))]

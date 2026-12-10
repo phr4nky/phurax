@@ -213,16 +213,24 @@ pub fn expand(item: TokenStream) -> syn::Result<TokenStream> {
             });
         }
         if let Some((min, max)) = &rules.range {
+            // `partial_cmp` is `None` for NaN, so NaN fails both bounds
+            // instead of slipping past `<` / `>` (which are false for NaN).
             if let Some(min) = min {
                 body.push(quote! {
-                    if __v < &(#min) {
+                    if !::core::matches!(
+                        ::core::cmp::PartialOrd::partial_cmp(__v, &(#min)),
+                        ::core::option::Option::Some(::core::cmp::Ordering::Greater | ::core::cmp::Ordering::Equal)
+                    ) {
                         #v::push(__errors, __prefix, #json_name, "range", ::std::format!("must be at least {}", #min));
                     }
                 });
             }
             if let Some(max) = max {
                 body.push(quote! {
-                    if __v > &(#max) {
+                    if !::core::matches!(
+                        ::core::cmp::PartialOrd::partial_cmp(__v, &(#max)),
+                        ::core::option::Option::Some(::core::cmp::Ordering::Less | ::core::cmp::Ordering::Equal)
+                    ) {
                         #v::push(__errors, __prefix, #json_name, "range", ::std::format!("must be at most {}", #max));
                     }
                 });

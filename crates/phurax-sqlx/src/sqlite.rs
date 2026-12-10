@@ -86,6 +86,11 @@ impl Dialect for Sqlite {
         crate::quote_with(ident, '"')
     }
 
+    /// A column declared `COLLATE NOCASE` or `RTRIM` would fold the tenant.
+    fn exact_eq(column: &str, param: usize) -> String {
+        format!("{column} = ?{param} COLLATE BINARY")
+    }
+
     fn connect_options(url: &str, password: Option<&str>) -> Result<SqliteConnectOptions> {
         if password.is_some() {
             return Err(Error::config(

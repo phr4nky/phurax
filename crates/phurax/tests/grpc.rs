@@ -918,3 +918,42 @@ async fn grpc_web_from_browsers() {
         format!("{:?}", res.headers()) + &String::from_utf8_lossy(&res.bytes().await.unwrap());
     assert!(!text.contains("s3cr3t"), "{text}");
 }
+
+/// `#[middleware(global)]` reaches this endpoint kind as it reaches
+/// `#[controller]` endpoints: it records the paths it saw.
+#[derive(Default)]
+#[service]
+struct GlobalProbe;
+
+static GLOBAL_SEEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+#[middleware(global)]
+impl Middleware for GlobalProbe {
+    async fn handle(
+        &self,
+        req: phurax::middleware::Request,
+        next: phurax::middleware::Next,
+    ) -> Result<phurax::middleware::Response> {
+        GLOBAL_SEEN
+            .lock()
+            .unwrap()
+            .push(req.uri().path().to_string());
+        Ok(next.run(req).await)
+    }
+}
+
+fn global_middleware_saw(path: &str) -> bool {
+    GLOBAL_SEEN.lock().unwrap().iter().any(|p| p == path)
+}
+
+#[phurax::test]
+async fn global_middleware_runs_on_rpcs() {
+    let app = start("").await;
+    let order: Order = app
+        .grpc("shop.v1.Orders/GetOrder")
+        .call(&GetOrder { id: "o-8".into() })
+        .await
+        .unwrap();
+    assert_eq!(order.id, "o-8");
+    assert!(global_middleware_saw("/shop.v1.Orders/GetOrder"));
+}

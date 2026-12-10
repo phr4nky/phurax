@@ -537,13 +537,37 @@ fn split_protocols(req: &Request) -> (Option<String>, Vec<String>) {
     (ticket, rest)
 }
 
+/// Whether `req` is a WebSocket opening handshake, the only request a ticket
+/// may authenticate: an HTTP/1.1 `GET` with `Connection: upgrade`,
+/// `Upgrade: websocket`, `Sec-WebSocket-Key` and version 13 (RFC 6455), or
+/// an HTTP/2 extended `CONNECT` with version 13 (RFC 8441). Other methods
+/// (`POST`, `PUT`, `DELETE`, …) never are, whatever headers they carry, so a
+/// ticket cannot run a state-changing endpoint as its owner.
 fn is_handshake(req: &Request) -> bool {
-    req.headers()
-        .get(header::UPGRADE)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.eq_ignore_ascii_case("websocket"))
-        // HTTP/2 (RFC 8441): extended CONNECT.
-        || req.method() == axum::http::Method::CONNECT
+    use axum::http::{Method, Version};
+    let h = req.headers();
+    let has_token = |name: header::HeaderName, token: &str| {
+        h.get_all(name)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .flat_map(|v| v.split(','))
+            .any(|t| t.trim().eq_ignore_ascii_case(token))
+    };
+    let version_13 = h
+        .get(header::SEC_WEBSOCKET_VERSION)
+        .is_some_and(|v| v.as_bytes() == b"13");
+    match *req.method() {
+        Method::GET => {
+            req.version() <= Version::HTTP_11
+                && version_13
+                && has_token(header::CONNECTION, "upgrade")
+                && has_token(header::UPGRADE, "websocket")
+                && h.contains_key(header::SEC_WEBSOCKET_KEY)
+        }
+        // HTTP/2 has no Upgrade header: `:protocol = websocket` on CONNECT.
+        Method::CONNECT => req.version() >= Version::HTTP_2 && version_13,
+        _ => false,
+    }
 }
 
 /// Middleware: redeems a ticket offered on a WebSocket handshake and runs the
@@ -589,6 +613,52 @@ pub async fn redeem_tickets(tickets: Arc<WsTickets>, mut req: Request, next: Nex
 mod tests {
     use super::*;
     use axum::http::Request;
+
+    fn handshake(method: &str, version: axum::http::Version, headers: &[(&str, &str)]) -> bool {
+        let mut b = Request::builder().method(method).version(version).uri("/x");
+        for (n, v) in headers {
+            b = b.header(*n, *v);
+        }
+        is_handshake(&b.body(axum::body::Body::empty()).unwrap())
+    }
+
+    #[test]
+    fn tickets_are_redeemed_on_websocket_handshakes_only() {
+        use axum::http::Version;
+        let ws = [
+            ("connection", "keep-alive, Upgrade"),
+            ("upgrade", "websocket"),
+            ("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ=="),
+            ("sec-websocket-version", "13"),
+        ];
+        assert!(handshake("GET", Version::HTTP_11, &ws));
+        assert!(handshake(
+            "CONNECT",
+            Version::HTTP_2,
+            &[("sec-websocket-version", "13")]
+        ));
+        // State-changing methods with the same headers: never.
+        for m in ["POST", "PUT", "PATCH", "DELETE"] {
+            assert!(!handshake(m, Version::HTTP_11, &ws), "{m}");
+        }
+        // Only an Upgrade header, as in the reported attack.
+        assert!(!handshake(
+            "GET",
+            Version::HTTP_11,
+            &[("upgrade", "websocket")]
+        ));
+        assert!(!handshake(
+            "POST",
+            Version::HTTP_11,
+            &[("upgrade", "websocket")]
+        ));
+        // CONNECT over HTTP/1.1 is a proxy tunnel, not a WebSocket.
+        assert!(!handshake(
+            "CONNECT",
+            Version::HTTP_11,
+            &[("sec-websocket-version", "13")]
+        ));
+    }
 
     fn parts(origin: Option<&str>, host: &str) -> Parts {
         let mut b = Request::builder().uri("/ws").header(header::HOST, host);

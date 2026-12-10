@@ -698,10 +698,18 @@ impl Agent {
                     phurax_core::audit::record(self.spec.name, "agent", &action, principal, 403);
                     metrics::counter!("llm_agent_approvals_total", "agent" => self.spec.name, "outcome" => "auto_rejected")
                         .increment(1);
-                    let content = format!(
-                        "an automatic review refused this call: {}",
-                        reason.as_deref().unwrap_or("").trim()
-                    );
+                    // The reviewer's reason may echo the arguments: it is
+                    // guarded like tool output.
+                    let content = guarded(
+                        self.llm.inner.tool_output_guard,
+                        self.spec.name,
+                        "review",
+                        Value::String(format!(
+                            "an automatic review refused this call: {}",
+                            reason.as_deref().unwrap_or("").trim()
+                        )),
+                    )
+                    .unwrap_or_else(|| "an automatic review refused this call".into());
                     run.steps.push(AgentStep {
                         tool: call.name.clone(),
                         ok: false,
@@ -823,13 +831,21 @@ impl Agent {
             .get(self.spec.name)
             .map(String::as_str)
             .unwrap_or("(none)");
+        // What the user wrote and what the model made of it (the call and
+        // its arguments) is untrusted: each part in a block with a random
+        // boundary it cannot close, as JSON without a literal `<` or `>`, so
+        // it cannot end a block or open a `<policy>` of its own.
+        let call_text = format!(
+            "name: {}\ndescription: {description}\narguments: {}",
+            call.name,
+            json_without_tags(&call.input),
+        );
         let prompt = format!(
             "<agent_instructions>\n{}\n</agent_instructions>\n<policy>\n{policy}\n</policy>\n\
-             <user_messages>\n{asked}\n</user_messages>\n<tool_call>\nname: {}\n\
-             description: {description}\narguments: {}\n</tool_call>",
+             <user_messages>\n{}\n</user_messages>\n<tool_call>\n{}\n</tool_call>",
             self.spec.instructions.trim(),
-            call.name,
-            call.input,
+            guard::wrap_untrusted("user_messages", &json_without_tags(&Value::String(asked))),
+            guard::wrap_untrusted("tool_call", &call_text),
         );
         let mut chat = Chat::new().system(REVIEW_RULE).user(prompt).max_tokens(400);
         chat.principal = run.chat.principal.clone();
@@ -887,6 +903,11 @@ impl Agent {
             tool: call.name.clone(),
             input: call.input.clone(),
             requested_by: principal.map(|p| p.subject.clone()).unwrap_or_default(),
+            requester_roles: principal
+                .map(|p| p.roles.iter().cloned().collect())
+                .unwrap_or_default(),
+            requester_expires_at: principal
+                .and_then(|p| crate::approval::login_expires_at(&p.claims)),
             tenant: principal
                 .and_then(|p| p.tenant.clone())
                 .or_else(|| run.chat.tenant.clone()),
@@ -935,7 +956,9 @@ impl Agent {
     /// Approves the tool call waiting under `id`: the tool runs (as the
     /// caller the agent works for) and the run continues. Returns how it goes
     /// on: an answer, or the next call that waits. A run is continued once;
-    /// a second decision gets `404`.
+    /// a second decision gets `404`. Once the caller's login has ended (the
+    /// `exp` claim of its token, [`PendingApproval::requester_expires_at`])
+    /// the run is discarded instead: `409`, the caller asks again.
     pub async fn approve(&self, approver: &Principal, id: &str) -> Result<AgentReply> {
         self.decide(approver, id, Decision::Approve).await
     }
@@ -972,6 +995,23 @@ impl Agent {
     ) -> Result<AgentReply> {
         let peek = self.load(id).await?;
         check_approver(&peek.pending, approver)?;
+        // The run continues as the saved caller, with the rights it had
+        // then: never after the caller's login has ended.
+        if peek
+            .requester_expires_at()
+            .is_some_and(|exp| exp <= crate::approval::now_secs())
+        {
+            self.llm.inner.approvals.take(id).await?;
+            let action = format!("agent.approval {}", peek.pending.tool);
+            phurax_core::audit::record(self.spec.name, "agent", &action, Some(approver), 409);
+            metrics::counter!("llm_agent_approvals_total", "agent" => self.spec.name, "outcome" => "expired")
+                .increment(1);
+            return Err(Error::conflict(format!(
+                "the login of `{}` has ended since the call of `{}` was requested, so it can no \
+                 longer run as them: the paused run is discarded, they have to ask again",
+                peek.pending.requested_by, peek.pending.tool
+            )));
+        }
         // Taken once: of two concurrent decisions only one continues.
         let value = self
             .llm
@@ -1054,56 +1094,73 @@ impl Agent {
                 _ => return done(handler, 400, "`message` is missing".into()),
             },
         };
-        match result {
-            Ok(mut value) => {
-                let guard = self.llm.inner.tool_output_guard;
-                if guard != OutputGuard::Off {
-                    let scan = guard::sanitize_json(&mut value);
-                    if !scan.is_clean() {
-                        tracing::warn!(agent, handler, findings = ?scan.findings, ?guard,
-                            "possible prompt injection in a tool result");
-                        if guard == OutputGuard::Block {
-                            return done(
-                                handler,
-                                422,
-                                "output withheld: it looks like a prompt injection".into(),
-                            );
-                        }
-                    }
-                }
-                let mut text = match value {
-                    Value::String(s) => s,
-                    other => other.to_string(),
-                };
-                if text.len() > MAX_RESULT_CHARS {
-                    let cut = text
-                        .char_indices()
-                        .map(|(i, _)| i)
-                        .take_while(|i| *i <= MAX_RESULT_CHARS)
-                        .last()
-                        .unwrap_or(0);
-                    text.truncate(cut);
-                    text.push_str(" … (cut off)");
-                }
-                done(handler, 200, text)
-            }
-            Err(Error::Validation(errors)) => done(
-                handler,
-                422,
-                serde_json::json!({ "errors": errors }).to_string(),
-            ),
+        // Errors are tool output too: a remote tool's error text, a remote
+        // agent's error message or a client error of a local tool reaches
+        // the model like a result, so it passes the same guard and cut.
+        let (status, value) = match result {
+            Ok(value) => (200, value),
+            Err(Error::Validation(errors)) => (422, serde_json::json!({ "errors": errors })),
             Err(e) if e.status().is_server_error() => {
                 let error_id = uuid::Uuid::new_v4().simple().to_string();
                 tracing::error!(%error_id, agent, handler, error = ?e, "agent tool failed");
-                done(
+                return done(
                     handler,
                     e.status().as_u16(),
                     format!("internal error (error id {error_id})"),
-                )
+                );
             }
-            Err(e) => done(handler, e.status().as_u16(), e.to_string()),
+            Err(e) => (e.status().as_u16(), Value::String(e.to_string())),
+        };
+        match guarded(self.llm.inner.tool_output_guard, agent, handler, value) {
+            Some(text) => done(handler, status, text),
+            None => done(
+                handler,
+                422,
+                "output withheld: it looks like a prompt injection".into(),
+            ),
         }
     }
+}
+
+/// `value` as JSON in which `<`, `>` and `&` are escaped (`\u003c` …):
+/// the same value to a reader of JSON, but no tag to a reader of the prompt.
+fn json_without_tags(value: &Value) -> String {
+    value
+        .to_string()
+        .replace('<', "\\u003c")
+        .replace('>', "\\u003e")
+        .replace('&', "\\u0026")
+}
+
+/// What the model is told of a tool's output (a result or an error):
+/// invisible characters removed, `None` if the guard withholds it, cut to
+/// [`MAX_RESULT_CHARS`].
+fn guarded(guard: OutputGuard, agent: &str, handler: &str, mut value: Value) -> Option<String> {
+    if guard != OutputGuard::Off {
+        let scan = guard::sanitize_json(&mut value);
+        if !scan.is_clean() {
+            tracing::warn!(agent, handler, findings = ?scan.findings, ?guard,
+                "possible prompt injection in a tool result");
+            if guard == OutputGuard::Block {
+                return None;
+            }
+        }
+    }
+    let mut text = match value {
+        Value::String(s) => s,
+        other => other.to_string(),
+    };
+    if text.len() > MAX_RESULT_CHARS {
+        let cut = text
+            .char_indices()
+            .map(|(i, _)| i)
+            .take_while(|i| *i <= MAX_RESULT_CHARS)
+            .last()
+            .unwrap_or(0);
+        text.truncate(cut);
+        text.push_str(" … (cut off)");
+    }
+    Some(text)
 }
 
 /// The schema as tool definitions want it: an object without `$schema`.

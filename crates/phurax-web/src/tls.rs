@@ -16,7 +16,8 @@
 //!   `reload_secs`, 60), so rotated Kubernetes secrets take effect without a
 //!   restart; a broken pair keeps the old one and is logged.
 //! - The verified client certificate reaches handlers and middleware as the
-//!   request extension [`PeerCertificate`]; only this server sets it.
+//!   request extension [`PeerCertificate`]; only this server and HTTP/3
+//!   (`[server.http3]`, which applies the same `client_auth`) set it.
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -106,6 +107,50 @@ impl TlsConfig {
         Ok(Some(cfg))
     }
 
+    /// The client certificate verifier for `client_auth` and
+    /// `client_ca_file`, or `None` for `client_auth = "none"`. Every listener
+    /// that serves the router (TCP here, QUIC in `http3`) uses it, so a
+    /// certificate requirement holds on all of them.
+    pub(crate) fn client_verifier(
+        &self,
+        provider: Arc<rustls::crypto::CryptoProvider>,
+    ) -> Result<Option<Arc<dyn rustls::server::danger::ClientCertVerifier>>> {
+        let auth = self.client_auth;
+        if auth == ClientAuth::None {
+            return Ok(None);
+        }
+        let path = self.client_ca_file.as_deref().unwrap_or_default();
+        let pem = std::fs::read(path).map_err(|e| {
+            Error::config(format!(
+                "server.tls.client_ca_file: cannot read {path}: {e}"
+            ))
+        })?;
+        let mut roots = rustls::RootCertStore::empty();
+        for cert in CertificateDer::pem_slice_iter(&pem) {
+            let cert = cert.map_err(|_| {
+                Error::config("server.tls.client_ca_file is not a PEM certificate bundle")
+            })?;
+            roots
+                .add(cert)
+                .map_err(|e| Error::config(format!("server.tls.client_ca_file: {e}")))?;
+        }
+        if roots.is_empty() {
+            return Err(Error::config(
+                "server.tls.client_ca_file holds no certificate",
+            ));
+        }
+        let verifier = WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider);
+        let verifier = if auth == ClientAuth::Optional {
+            verifier.allow_unauthenticated()
+        } else {
+            verifier
+        };
+        verifier
+            .build()
+            .map(Some)
+            .map_err(|e| Error::config(format!("server.tls.client_ca_file: {e}")))
+    }
+
     fn rustls(&self) -> Result<(rustls::ServerConfig, Arc<Reloading>)> {
         let provider = phurax_core::tls_provider();
         let resolver = Arc::new(Reloading::new(
@@ -116,42 +161,9 @@ impl TlsConfig {
         let builder = rustls::ServerConfig::builder_with_provider(provider.clone())
             .with_safe_default_protocol_versions()
             .map_err(|e| Error::config(format!("server.tls: {e}")))?;
-        let builder = match self.client_auth {
-            ClientAuth::None => builder.with_no_client_auth(),
-            auth => {
-                let path = self.client_ca_file.as_deref().unwrap_or_default();
-                let pem = std::fs::read(path).map_err(|e| {
-                    Error::config(format!(
-                        "server.tls.client_ca_file: cannot read {path}: {e}"
-                    ))
-                })?;
-                let mut roots = rustls::RootCertStore::empty();
-                for cert in CertificateDer::pem_slice_iter(&pem) {
-                    let cert = cert.map_err(|_| {
-                        Error::config("server.tls.client_ca_file is not a PEM certificate bundle")
-                    })?;
-                    roots
-                        .add(cert)
-                        .map_err(|e| Error::config(format!("server.tls.client_ca_file: {e}")))?;
-                }
-                if roots.is_empty() {
-                    return Err(Error::config(
-                        "server.tls.client_ca_file holds no certificate",
-                    ));
-                }
-                let verifier =
-                    WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider);
-                let verifier = if auth == ClientAuth::Optional {
-                    verifier.allow_unauthenticated()
-                } else {
-                    verifier
-                };
-                builder.with_client_cert_verifier(
-                    verifier
-                        .build()
-                        .map_err(|e| Error::config(format!("server.tls.client_ca_file: {e}")))?,
-                )
-            }
+        let builder = match self.client_verifier(provider)? {
+            None => builder.with_no_client_auth(),
+            Some(verifier) => builder.with_client_cert_verifier(verifier),
         };
         let mut config = builder.with_cert_resolver(resolver.clone());
         config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
@@ -200,6 +212,13 @@ impl PeerCertificate {
     /// Whether `name` is a DNS name or IP address a certificate can carry.
     pub fn is_name(name: &str) -> bool {
         ServerName::try_from(name).is_ok()
+    }
+
+    /// The leaf of a verified peer chain.
+    pub(crate) fn from_chain(chain: &[CertificateDer<'_>]) -> Option<Self> {
+        chain
+            .first()
+            .map(|c| Self(Arc::new(c.clone().into_owned())))
     }
 
     #[doc(hidden)]
@@ -369,8 +388,7 @@ async fn serve_connection(
         .get_ref()
         .1
         .peer_certificates()
-        .and_then(|c| c.first())
-        .map(|c| PeerCertificate(Arc::new(c.clone().into_owned())));
+        .and_then(PeerCertificate::from_chain);
     let service = tower::ServiceExt::map_request(
         router,
         move |mut req: axum::http::Request<hyper::body::Incoming>| {

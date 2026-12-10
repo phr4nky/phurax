@@ -54,6 +54,9 @@ use sha2::{Digest, Sha256};
 /// Prefix of every key.
 pub const KEY_PREFIX: &str = "phx_";
 
+/// Most key ids kept in the lookup cache.
+const MAX_CACHED: usize = 10_000;
+
 /// `[auth.api_keys]`.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -287,6 +290,9 @@ impl ApiKeys {
     /// Withdraws a key: it stops working on every instance within
     /// `cache_secs`. `false` if there is no such key in the database.
     pub async fn revoke(&self, id: &str) -> Result<bool> {
+        // Ids are lower-case hex; `verify` looks them up in that form.
+        let id = id.to_ascii_lowercase();
+        let id = id.as_str();
         let done = self.database()?.revoke_api_key(id).await?;
         self.lock_cache().remove(id);
         if done {
@@ -346,13 +352,23 @@ impl ApiKeys {
             Some(store) => store.get_api_key(id).await?.map(StoredKey::from),
             None => None,
         };
+        self.remember(id, found.clone());
+        Ok(found)
+    }
+
+    /// Caches a lookup. A full cache drops its expired entries and, if
+    /// that frees too little, everything: at most one scan per `MAX_CACHED
+    /// / 2` misses, so unknown ids cannot make every miss a full scan.
+    fn remember(&self, id: &str, found: Option<StoredKey>) {
         let mut cache = self.lock_cache();
-        if cache.len() > 10_000 {
+        if cache.len() >= MAX_CACHED && !cache.contains_key(id) {
             let ttl = self.inner.cache_ttl;
             cache.retain(|_, (at, _)| at.elapsed() < ttl);
+            if cache.len() >= MAX_CACHED / 2 {
+                cache.clear();
+            }
         }
-        cache.insert(id.to_string(), (Instant::now(), found.clone()));
-        Ok(found)
+        cache.insert(id.to_string(), (Instant::now(), found));
     }
 
     /// The principal of a key, `None` if it is unknown, expired, revoked or
@@ -361,7 +377,10 @@ impl ApiKeys {
         let Some((id, secret)) = parse(key) else {
             return Ok(None);
         };
-        let Some(stored) = self.lookup(id).await? else {
+        // One form per id: `ABC…` and `abc…` are the same key, cached and
+        // revoked once.
+        let id = id.to_ascii_lowercase();
+        let Some(stored) = self.lookup(&id).await? else {
             return Ok(None);
         };
         if !constant_time_eq(hash(secret).as_bytes(), stored.hash.as_bytes())
@@ -544,6 +563,76 @@ impl Extension for ApiKeyExtension {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn keys(configured: &[(&str, &str)]) -> ApiKeys {
+        ApiKeys {
+            inner: Arc::new(Inner {
+                configured: configured
+                    .iter()
+                    .map(|(id, h)| {
+                        let k = StoredKey {
+                            id: id.to_string(),
+                            name: "billing".into(),
+                            hash: h.to_string(),
+                            subject: "api-key:billing".into(),
+                            roles: vec![],
+                            permissions: vec![],
+                            tenant: None,
+                            expires_at: None,
+                            revoked: false,
+                        };
+                        (id.to_string(), k)
+                    })
+                    .collect(),
+                store: None,
+                cache_ttl: Duration::from_secs(30),
+                cache: Mutex::new(HashMap::new()),
+                touched: Mutex::new(HashMap::new()),
+            }),
+        }
+    }
+
+    #[tokio::test]
+    async fn unknown_ids_keep_the_cache_bounded_without_a_scan_per_miss() {
+        let keys = keys(&[]);
+        let mut scans = 0;
+        let mut last = 0;
+        for i in 0..(3 * MAX_CACHED) {
+            let key = format!("phx_{i:016x}_{}", "0".repeat(32));
+            assert!(keys.verify(&key).await.unwrap().is_none());
+            let len = keys.lock_cache().len();
+            assert!(len <= MAX_CACHED, "{len}");
+            if len < last {
+                scans += 1;
+            }
+            last = len;
+        }
+        // All entries are fresh (nothing expires): before, every miss past
+        // the limit scanned the whole map and the map grew past it.
+        assert!(scans <= 6, "{scans} scans");
+    }
+
+    #[tokio::test]
+    async fn key_ids_are_case_insensitive() {
+        let (id, key, h) = generate();
+        let keys = keys(&[(&id, &h)]);
+        assert!(keys.verify(&key).await.unwrap().is_some());
+        let upper = format!("{KEY_PREFIX}{}_{}", id.to_ascii_uppercase(), &key[21..]);
+        assert!(parse(&upper).is_some());
+        assert!(keys.verify(&upper).await.unwrap().is_some());
+        // Unknown ids in any case share one cache entry.
+        let other = format!("phx_ABCDEFABCDEFABCD_{}", "0".repeat(32));
+        assert!(keys.verify(&other).await.unwrap().is_none());
+        assert!(
+            keys.verify(&other.to_ascii_lowercase())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let cache = keys.lock_cache();
+        assert_eq!(cache.len(), 1);
+        assert!(cache.contains_key("abcdefabcdefabcd"));
+    }
 
     #[test]
     fn keys_have_a_fixed_form() {

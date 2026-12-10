@@ -152,8 +152,9 @@ max_age_secs = 60
   stolen one is useless without the key.
 - `mode = "require"` refuses every token that is not bound. Failures answer `401` with
   `WWW-Authenticate: DPoP error="invalid_dpop_proof"`.
-- Seen proofs are remembered per instance (up to 100,000; beyond that new proofs are refused
-  rather than unchecked): keep `max_age_secs` short with several instances.
+- Seen proofs are remembered per instance and per key (up to 10,000 recent proofs per key and
+  500,000 in all; beyond that the key's new proofs are refused rather than unchecked, so one
+  client's flood only locks out its own key): keep `max_age_secs` short with several instances.
 
 ### Permissions and policies
 
@@ -906,7 +907,12 @@ let hits = self.knowledge.search(Some(&principal), "refunds", 10).await?;   // p
   under the knowledge `purpose`, billed to the caller's tenant.
 - **PDFs and images.** `Document::pdf` extracts the text when it is added (at most
   `max_pdf_bytes`, default 20 MiB; parsed on a blocking thread, two at a time, within 30 s, so a
-  hostile file cannot crash or stall the application). A PDF without text (a scan) is refused:
+  hostile file cannot crash or stall the application). Streams are measured before parsing: a
+  PDF whose streams decompress to more than `max_pdf_decompressed_bytes` (128 MiB), whose Form
+  XObjects draw themselves, nest deeper than 32 or are drawn more than 100,000 times, whose page
+  tree loops, or that is encrypted with object streams, is refused with `400`; extracted text is
+  cut at `max_pdf_text_bytes` (8 MiB). Titles are checked for injections like passages (at most
+  500 characters) and reach the model inside the untrusted block. A PDF without text (a scan) is refused:
   add its pages as images. `Document::image` (PNG, JPEG, GIF, WebP up to 5 MiB, recognised by
   their bytes) is read by a model that sees (`[knowledge] vision_model`, default `model`): it
   writes out the image's text and describes charts, tables and diagrams, and that text is found
@@ -1166,7 +1172,9 @@ impl Middleware for ReadOnly {
 impl Orders { /* … */ }
 ```
 
-- `#[middleware(global)]` applies it to every endpoint; `order = N` sorts global middleware (lower
+- `#[middleware(global)]` applies it to every endpoint (controllers, `#[grpc]` RPCs after their
+  access rule, the GraphQL and MCP endpoints; not to framework routes under `/q/`, gRPC health
+  and reflection, A2A and AG-UI); `order = N` sorts global middleware (lower
   runs first); `[middleware.<Type>] enabled = false` switches one off. Global middleware runs
   first, then the controller's `#[with]`, then the endpoint's, each in the order written.
 - **It cannot weaken the access rules.** Middleware runs after the rate limit and the endpoint's
@@ -1217,8 +1225,9 @@ max_response_bytes = 1048576     # larger responses are sent, not kept
   control characters and repeated headers get `400`.
 - **Order:** the key is checked after the rate limit, the access rule and middleware. A caller
   who may no longer call the endpoint gets no replay.
-- **Store:** `memory` (per instance, bounded by `max_entries = 10000` and
-  `max_memory_bytes = 67108864`) or `redis` (shared; key names are SHA-256 hashes, the values hold
+- **Store:** `memory` (per instance, bounded by `max_entries = 10000`, `max_memory_bytes =
+  67108864` and `max_entries_per_caller` (a tenth of `max_entries`); a full store evicts the
+  oldest completed keys first, never running ones) or `redis` (shared; key names are SHA-256 hashes, the values hold
   the kept responses). The store fails closed: while it is unreachable or full, requests with a
   key get `503`. A running request holds its key for the request timeout plus 30 seconds (10
   minutes without a timeout).
@@ -1272,8 +1281,9 @@ Internal errors are logged with an error id; the client only gets the id.
 Every response carries `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`,
 `Referrer-Policy: no-referrer`, `Cross-Origin-Opener-Policy`/`-Resource-Policy: same-origin`, a
 Content Security Policy that allows nothing (HTML pages: inline styles, no scripts), and in `prod`
-`Strict-Transport-Security`. Responses to requests with an `Authorization` header get
-`Cache-Control: no-store` unless the handler sets its own.
+`Strict-Transport-Security`. Responses to requests with credentials (an `Authorization` header,
+a cookie, an API key or a client certificate) get `Cache-Control: no-store` unless the handler
+sets its own.
 
 ```toml
 [http]
@@ -1286,7 +1296,9 @@ allow_credentials = true        # "*" together with credentials is a startup err
 
 [http.rate_limit]
 requests_per_minute = 600       # per client IP (0 = off); /q/health is never limited
-trusted_proxies = ["10.0.0.1"]  # X-Forwarded-For is only believed from these
+trusted_proxies = ["10.0.0.1"]  # X-Forwarded-For is only believed from these (entries may carry
+                                # a port; an unparsable one stops at the last trusted proxy)
+ipv6_prefix = 64                # IPv6 clients are counted per /64 network
 per_principal = 300             # per authenticated subject and minute (0 = off)
 per_tenant = 3000               # per tenant and minute, all its users together
 store = "redis"                 # share these counters between instances ("memory" by default)
@@ -1568,6 +1580,8 @@ rp_id = "example.com"                    # the domain the passkeys belong to
 origins = ["https://app.example.com"]    # pages that run the ceremonies
 rp_name = "Example"
 user_verification = "required"           # or "preferred"
+snapshot_max_age_secs = 604800           # refuse passkey logins once the last identity-provider
+                                         # login is older (7 days); passkey logins do not renew it
 ```
 
 ```js
@@ -1742,10 +1756,12 @@ cargo phurax pki issue billing.shop.internal     # pki/billing.shop.internal.{cr
 cert_file = "/run/tls/tls.crt"         # PEM chain: ML-DSA, ECDSA, Ed25519 or RSA
 key_file = "/run/tls/tls.key"
 client_ca_file = "/run/tls/ca.crt"     # roots for client certificates
-client_auth = "require"                # "none" (default), "optional" or "require"
+client_auth = "require"                # "none" (default), "optional" or "require"; also HTTP/3
 
 [auth.mtls.clients.billing]
-name = "billing.shop.internal"         # a DNS name (SAN) the client certificate must carry
+name = "billing.shop.internal"         # a DNS name (SAN) the client certificate must carry exactly;
+                                       # wildcard certificates and certificates naming several
+                                       # clients stay anonymous
 roles = ["service"]
 permissions = ["invoices:read"]
 ```
@@ -2086,8 +2102,10 @@ Server-side request forgery is refused by default:
   also after DNS rebinding. IP literals are checked before the request, including IPv4 mapped
   into IPv6, NAT64, 6to4 and decimal forms like `http://2130706433/`.
 - The `base_url` host of a named client is trusted (an operator wrote it). Paths cannot leave
-  it (`//evil.example`, `../`), and absolute URLs to other hosts need `allowed_hosts`.
-- Redirects: at most 5, each checked like the first request, never from `https` to `http`.
+  it (`//evil.example`, `../`, `.` and `..` segments also as `%2e`; `encode_segment` encodes
+  them), and absolute URLs to other hosts, or outside the base path, need `allowed_hosts`.
+- Redirects: at most 5, each checked like the first request (base path and `allowed_hosts`, also
+  without `base_url`), never from `https` to `http`.
 - Only `http` and `https`, no credentials in URLs; plain `http` in `prod` needs `allow_http`.
 - Environment proxies are ignored (a proxy would resolve names and bypass the check).
 - Internal ranges a client may reach go in `allowed_networks = ["10.20.0.0/16"]`;
@@ -3089,7 +3107,8 @@ impl Catalog {
   parameter does not compile: pass what the result really depends on.
 - Errors are never cached. Concurrent calls with the same key wait for one computation.
 - Entries expire after `ttl` (default 1 min); at most `max` (default 10 000) are kept.
-- `phurax::cache::invalidate("module::fn").await` (or the `name = "…"` you gave) and
+- `phurax::cache::invalidate("module::fn").await` (methods: `"module::Type::method"`; or the
+  `name = "…"` you gave) and
   `phurax::cache::invalidate_all().await` empty caches after writes; `/q/dev/caches` shows hit
   rates.
 
@@ -3110,7 +3129,7 @@ pub async fn product(&self, id: Uuid, tenant: Tenant) -> Result<Product> { … }
 
 ```toml
 [cache.redis]
-prefix = "phurax:cache"     # one prefix per application sharing a Redis
+prefix = "phurax:orders:cache"  # default "phurax:<app.namespace>:cache"
 max_value_bytes = 1048576   # larger values are returned but not stored
 ```
 
@@ -3119,6 +3138,8 @@ max_value_bytes = 1048576   # larger values are returned but not stored
 ```toml
 # phurax.toml
 [app]
+namespace = "orders"     # separates this app's keys in a shared Redis (default `app.name`, else
+                         # the executable's name); staging and prod on one Redis need two values
 greeting = "Hello"
 
 [db]
@@ -3278,7 +3299,9 @@ roles_claim = "groups"
 [auth.oidc.role_mapping]                   # directory group = role(s) in the application
 "7c9e6679-7425-40de-944b-e07fc1f90ae7" = "admin"
 
-[auth.oidc.issuers.partners]               # a second identity provider, with its own rules
+[auth.oidc.issuers.partners]               # a second identity provider, with its own rules;
+                                           # its subjects and tenants become `oidc:partners:…`
+                                           # (`shared_subjects = true` keeps the raw values)
 issuer = "https://partners.example/oauth2/default"
 audience = "api://orders"
 

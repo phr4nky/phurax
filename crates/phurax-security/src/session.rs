@@ -56,7 +56,7 @@
 //! - `POST /auth/passkeys/login/options` and `POST /auth/passkeys/login` log
 //!   in with a passkey and start a session (new id, new CSRF token).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -202,25 +202,51 @@ pub trait SessionStore: Send + Sync + 'static {
     fn take<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<Vec<u8>>>>;
     /// Removes the value.
     fn delete<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<()>>;
+    /// Stores a pending ceremony (a login started but not finished, a
+    /// passkey challenge) that anyone can create without logging in. A
+    /// bounded store must keep these apart from sessions, so a flood of
+    /// them never refuses a session; read back with `get` and `take`.
+    fn put_pending<'a>(
+        &'a self,
+        key: &'a str,
+        value: Vec<u8>,
+        ttl: Duration,
+    ) -> BoxFuture<'a, Result<()>> {
+        self.put(key, value, ttl)
+    }
 }
 
+type Entries = HashMap<String, (Instant, Vec<u8>)>;
+
 /// Sessions in the memory of this instance (one instance or sticky
-/// sessions). Holds at most `max` entries.
+/// sessions). Holds at most `max` sessions, and apart from them at most
+/// `max` pending logins: when those are full the oldest pending login is
+/// dropped, so anonymous login requests can neither block sessions nor
+/// stop new logins.
 pub struct MemorySessionStore {
     max: usize,
-    entries: Mutex<HashMap<String, (Instant, Vec<u8>)>>,
+    entries: Mutex<Store>,
+}
+
+#[derive(Default)]
+struct Store {
+    sessions: Entries,
+    pending: Entries,
+    /// Pending keys in the order they were stored (with their expiry, to
+    /// skip ones replaced or taken since).
+    order: VecDeque<(Instant, String)>,
 }
 
 impl MemorySessionStore {
-    /// A store for at most `max` sessions and pending logins.
+    /// A store for at most `max` sessions and `max` pending logins.
     pub fn new(max: usize) -> Self {
         Self {
-            max,
-            entries: Mutex::new(HashMap::new()),
+            max: max.max(1),
+            entries: Mutex::new(Store::default()),
         }
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, (Instant, Vec<u8>)>> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Store> {
         self.entries.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
@@ -229,11 +255,14 @@ impl SessionStore for MemorySessionStore {
     fn put<'a>(&'a self, key: &'a str, value: Vec<u8>, ttl: Duration) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
             let now = Instant::now();
-            let mut entries = self.lock();
+            let mut store = self.lock();
+            let entries = &mut store.sessions;
             if entries.len() >= self.max && !entries.contains_key(key) {
                 entries.retain(|_, (expires, _)| *expires > now);
                 if entries.len() >= self.max {
-                    return Err(Error::unavailable("too many sessions"));
+                    return Err(Error::unavailable(
+                        "too many sessions: raise auth.session.max_sessions or use store = \"redis\"",
+                    ));
                 }
             }
             entries.insert(key.to_string(), (now + ttl, value));
@@ -241,11 +270,46 @@ impl SessionStore for MemorySessionStore {
         })
     }
 
+    fn put_pending<'a>(
+        &'a self,
+        key: &'a str,
+        value: Vec<u8>,
+        ttl: Duration,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let now = Instant::now();
+            let expires = now + ttl;
+            let mut guard = self.lock();
+            let store = &mut *guard;
+            store.pending.insert(key.to_string(), (expires, value));
+            store.order.push_back((expires, key.to_string()));
+            // Over the limit: drop expired, then the oldest pending logins.
+            while store.pending.len() > self.max {
+                let Some((at, old)) = store.order.pop_front() else {
+                    break;
+                };
+                if store.pending.get(&old).is_some_and(|(e, _)| *e == at) {
+                    store.pending.remove(&old);
+                }
+            }
+            // Keys taken or replaced leave stale entries in `order`.
+            if store.order.len() > 2 * self.max + 16 {
+                let pending = &store.pending;
+                store
+                    .order
+                    .retain(|(at, k)| pending.get(k).is_some_and(|(e, _)| e == at));
+            }
+            Ok(())
+        })
+    }
+
     fn get<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<Vec<u8>>>> {
         Box::pin(async move {
-            Ok(self
-                .lock()
+            let store = self.lock();
+            Ok(store
+                .sessions
                 .get(key)
+                .or_else(|| store.pending.get(key))
                 .filter(|(expires, _)| *expires > Instant::now())
                 .map(|(_, v)| v.clone()))
         })
@@ -253,9 +317,12 @@ impl SessionStore for MemorySessionStore {
 
     fn take<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<Vec<u8>>>> {
         Box::pin(async move {
-            Ok(self
-                .lock()
-                .remove(key)
+            let mut store = self.lock();
+            let found = match store.sessions.remove(key) {
+                Some(v) => Some(v),
+                None => store.pending.remove(key),
+            };
+            Ok(found
                 .filter(|(expires, _)| *expires > Instant::now())
                 .map(|(_, v)| v))
         })
@@ -263,7 +330,9 @@ impl SessionStore for MemorySessionStore {
 
     fn delete<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
-            self.lock().remove(key);
+            let mut store = self.lock();
+            store.sessions.remove(key);
+            store.pending.remove(key);
             Ok(())
         })
     }
@@ -766,7 +835,7 @@ async fn login(
     })
     .map_err(Error::internal)?;
     s.store
-        .put(
+        .put_pending(
             &store_key("login", &state),
             seal(&state, &pending),
             LOGIN_TTL,
@@ -1136,6 +1205,41 @@ mod tests {
             store_key("session", "cookie-b")
         );
         assert!(!store_key("session", "cookie-a").contains("cookie-a"));
+    }
+
+    #[tokio::test]
+    async fn a_flood_of_pending_logins_blocks_no_login_and_no_session() {
+        let store = MemorySessionStore::new(3);
+        let ttl = Duration::from_secs(600);
+        store.put("session:a", b"a".to_vec(), ttl).await.unwrap();
+        // A victim starts a login, then an attacker floods anonymous ones.
+        store
+            .put_pending("login:victim", b"v".to_vec(), ttl)
+            .await
+            .unwrap();
+        for i in 0..1000 {
+            store
+                .put_pending(&format!("login:TEST-{i}"), b"x".to_vec(), ttl)
+                .await
+                .unwrap();
+        }
+        // New logins still start, and the session store is untouched: the
+        // flood only dropped the oldest pending logins.
+        store
+            .put_pending("login:new", b"n".to_vec(), ttl)
+            .await
+            .unwrap();
+        assert_eq!(store.take("login:new").await.unwrap().unwrap(), b"n");
+        assert!(store.get("login:victim").await.unwrap().is_none());
+        assert_eq!(store.get("session:a").await.unwrap().unwrap(), b"a");
+        store.put("session:b", b"b".to_vec(), ttl).await.unwrap();
+        store.put("session:c", b"c".to_vec(), ttl).await.unwrap();
+        assert!(store.lock().pending.len() <= 3);
+        assert!(store.lock().order.len() <= 2 * 3 + 16);
+        // Sessions keep their own limit.
+        assert!(store.put("session:d", b"d".to_vec(), ttl).await.is_err());
+        store.delete("login:TEST-999").await.unwrap();
+        assert!(store.get("login:TEST-999").await.unwrap().is_none());
     }
 
     #[test]

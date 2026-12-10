@@ -16,8 +16,8 @@
 //! and `prompts/list` only show what the caller may use; using anything else
 //! fails exactly like using something that does not exist. Every tool call,
 //! resource read and prompt get is written to the audit log and counts
-//! against the caller's rate limit. Tool output and resource content pass the
-//! output guard.
+//! against the caller's rate limit. Tool output, resource content, prompt
+//! messages and the error texts of all three pass the output guard.
 
 use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
@@ -88,6 +88,8 @@ struct State {
 #[derive(Default)]
 pub struct McpExtension {
     state: OnceLock<Arc<State>>,
+    /// `#[middleware(global)]`, around every request to the MCP endpoint.
+    middleware: phurax_web::middleware::GlobalChain,
 }
 
 fn active(config: &McpConfig) -> bool {
@@ -149,6 +151,10 @@ impl Extension for McpExtension {
         let _ = self.state.set(state.clone());
         let post_state = state.clone();
         let meta_state = state.clone();
+        // `#[middleware(global)]` runs around MCP requests as around
+        // controller endpoints; tool, resource and prompt rules still apply
+        // inside.
+        let chain = self.middleware.clone();
         let mut router = Router::new().route(
             &config.path,
             axum::routing::post(move |req: Request| {
@@ -156,7 +162,10 @@ impl Extension for McpExtension {
                 async move { handle(state, req).await }
             })
             .get(method_not_allowed)
-            .delete(method_not_allowed),
+            .delete(method_not_allowed)
+            .layer(axum::middleware::from_fn(
+                move |req: Request, next: axum::middleware::Next| chain.clone().run(req, next),
+            )),
         );
         if state.issuer.is_some() {
             router = router.route(
@@ -182,6 +191,7 @@ impl Extension for McpExtension {
         let Some(state) = self.state.get() else {
             return Ok(());
         };
+        self.middleware.resolve(container).await?;
         let mut built = Vec::new();
         for reg in tools() {
             built.push((reg, (reg.build)(container).await?));
@@ -307,7 +317,9 @@ async fn handle(state: Arc<State>, req: Request) -> Response {
     if state.require_auth && principal.is_none() {
         return unauthorized(state, &headers);
     }
-    let body = match axum::body::to_bytes(Body::new(req.into_body()), MAX_BODY).await {
+    // At most MAX_BODY, and never more than `http.max_body_bytes`.
+    let max = phurax_web::hardening::MaxBodyBytes::limit(req.extensions(), MAX_BODY);
+    let body = match axum::body::to_bytes(Body::new(req.into_body()), max).await {
         Ok(b) => b,
         Err(_) => {
             return rpc_error(
@@ -477,6 +489,29 @@ fn error_text(handler: &str, e: &phurax_core::Error) -> String {
     }
 }
 
+/// The most characters of an error text sent to the client.
+const MAX_ERROR_CHARS: usize = 4_000;
+
+/// The text of a failed call as the client sees it. It reaches a model like
+/// output does, so it passes the output guard too, and is cut to
+/// [`MAX_ERROR_CHARS`].
+fn guarded_error_text(state: &State, handler: &str, e: &phurax_core::Error) -> String {
+    let mut value = Value::String(error_text(handler, e));
+    if guard_output(state, handler, &mut value).is_err() {
+        return "error withheld: it looks like a prompt injection".into();
+    }
+    let text = match value {
+        Value::String(s) => s,
+        other => other.to_string(),
+    };
+    if text.chars().count() <= MAX_ERROR_CHARS {
+        return text;
+    }
+    let mut cut: String = text.chars().take(MAX_ERROR_CHARS).collect();
+    cut.push_str(" … (cut off)");
+    cut
+}
+
 /// Applies the output guard; `Err` if the content must be withheld.
 fn guard_output(state: &State, handler: &str, value: &mut Value) -> std::result::Result<(), ()> {
     if state.config.output_guard == OutputGuard::Off {
@@ -568,7 +603,7 @@ async fn read(state: &State, id: &Value, params: &Value, principal: Option<Princ
             } else {
                 -32603
             };
-            return error_msg(id, code, &error_text(reg.handler, &e));
+            return error_msg(id, code, &guarded_error_text(state, reg.handler, &e));
         }
     };
     if guard_output(state, reg.handler, &mut value).is_err() {
@@ -641,7 +676,16 @@ async fn get_prompt(
     // Arguments end up in the prompt: strip invisible characters first.
     let _ = guard::sanitize_json(&mut args);
     match f.call(principal.clone(), Progress::default(), args).await {
-        Ok(messages) => {
+        Ok(mut messages) => {
+            // Messages may carry stored data into the client's model.
+            if guard_output(state, reg.handler, &mut messages).is_err() {
+                audit(reg.handler, &action, principal.as_ref(), 422);
+                return error_msg(
+                    id,
+                    -32603,
+                    "content withheld: it looks like a prompt injection",
+                );
+            }
             audit(reg.handler, &action, principal.as_ref(), 200);
             let mut result = json!({ "messages": messages });
             if let Some(d) = reg.description {
@@ -661,7 +705,7 @@ async fn get_prompt(
             } else {
                 -32603
             };
-            error_msg(id, code, &error_text(reg.handler, &e))
+            error_msg(id, code, &guarded_error_text(state, reg.handler, &e))
         }
     }
 }
@@ -754,7 +798,7 @@ async fn call(
         Ok(v) => (200, v, false),
         Err(e) => (
             e.status().as_u16(),
-            Value::String(error_text(reg.handler, &e)),
+            Value::String(guarded_error_text(state, reg.handler, &e)),
             true,
         ),
     };

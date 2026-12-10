@@ -48,10 +48,16 @@ impl Llm {
         let mut direct = Vec::new();
         for (i, chat) in chats.iter().enumerate() {
             match self.prepare(chat).await {
-                Ok(p) if p.candidates[0].provider.has_batches() => {
-                    let reserved = estimate(&p);
-                    self.spend(&p.admitted, reserved).await;
-                    batched.push((i, p, reserved));
+                Ok(mut p) if p.candidates[0].provider.has_batches() => {
+                    // Counted at once, in one step with the budget check.
+                    let estimate = estimate(&p);
+                    match self.reserve(&mut p.admitted, estimate).await {
+                        Ok(()) => {
+                            let reserved = p.admitted.reserved;
+                            batched.push((i, p, reserved));
+                        }
+                        Err(e) => out[i] = Some(Err(e)),
+                    }
                 }
                 // Asked one by one, with fallback, at the normal price.
                 Ok(_) => direct.push(i),
@@ -99,7 +105,7 @@ impl Llm {
                 crate::telemetry::chat_done(&tracing::Span::none(), route, "batch", &result, sent);
                 record(route, &mut result, started, true);
                 let usage = result.as_ref().map(|r| r.usage).unwrap_or_default();
-                self.spend(&p.admitted, usage.counted_tokens.saturating_sub(*reserved))
+                self.settle_exactly(&p.admitted, usage.counted_tokens.max(*reserved))
                     .await;
                 let reply = p
                     .finish(
@@ -129,19 +135,8 @@ impl Llm {
 /// What a chat counts at least: its input at half the price, estimated
 /// low (twelve characters a token), so settling only ever adds.
 fn estimate(p: &Prepared<'_>) -> u64 {
-    let chars = p.system.as_ref().map_or(0, |s| s.chars().count())
-        + p.messages
-            .iter()
-            .flat_map(|t| &t.parts)
-            .map(|part| match part {
-                crate::Part::Text(t) => t.chars().count(),
-                crate::Part::ToolUse { input, .. } => input.to_string().len(),
-                crate::Part::ToolResult { content, .. } => content.chars().count(),
-                // The fewest tokens an image costs.
-                crate::Part::Image(_) => 85 * 12,
-            })
-            .sum::<usize>();
-    (chars as u64).div_ceil(12)
+    // An image as the fewest tokens it costs.
+    p.input_chars(85 * 12).div_ceil(12)
 }
 
 /// The usage of an answer; a failed one still counted its reservation.

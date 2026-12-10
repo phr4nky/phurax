@@ -206,7 +206,9 @@ async fn handle(state: Arc<State>, name: String, req: Request) -> Response {
     let Some(principal) = req.extensions().get::<Principal>().cloned() else {
         return refuse(StatusCode::UNAUTHORIZED, "authentication required");
     };
-    let Ok(body) = axum::body::to_bytes(req.into_body(), MAX_BODY).await else {
+    // At most MAX_BODY, and never more than `http.max_body_bytes`.
+    let max = phurax_web::hardening::MaxBodyBytes::limit(req.extensions(), MAX_BODY);
+    let Ok(body) = axum::body::to_bytes(req.into_body(), max).await else {
         return refuse(StatusCode::PAYLOAD_TOO_LARGE, "request too large");
     };
     let Ok(input) = serde_json::from_slice::<Value>(&body) else {

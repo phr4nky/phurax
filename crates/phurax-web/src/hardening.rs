@@ -158,6 +158,7 @@ struct RateLimitConfig {
     per_principal: u64,
     per_tenant: u64,
     store: Option<String>,
+    ipv6_prefix: Option<u8>,
 }
 
 /// Wraps the router with the hardening layers configured under `[http]`.
@@ -208,7 +209,17 @@ pub fn harden(mut router: Router, config: &Config) -> Result<Router> {
             },
         ));
     if http.headers.enabled {
-        let headers = Arc::new(security_headers(&http.headers, profile)?);
+        let mut headers = security_headers(&http.headers, profile)?;
+        let api_key_header: String = config.get_or("auth.api_keys.header", "x-api-key".into())?;
+        headers.api_key_header = HeaderName::from_bytes(
+            api_key_header.to_ascii_lowercase().as_bytes(),
+        )
+        .map_err(|_| {
+            Error::config(format!(
+                "auth.api_keys.header: `{api_key_header}` is not a header name, e.g. \"x-api-key\""
+            ))
+        })?;
+        let headers = Arc::new(headers);
         router = router.layer(axum::middleware::from_fn(
             move |req: Request, next: Next| {
                 let headers = headers.clone();
@@ -234,9 +245,16 @@ pub fn harden(mut router: Router, config: &Config) -> Result<Router> {
     }
     let trusted: Arc<[IpAddr]> = http.rate_limit.trusted_proxies.clone().into();
     if http.rate_limit.requests_per_minute > 0 {
+        let ipv6_prefix = http.rate_limit.ipv6_prefix.unwrap_or(IPV6_PREFIX);
+        if !(1..=128).contains(&ipv6_prefix) {
+            return Err(Error::config(format!(
+                "http.rate_limit.ipv6_prefix: `{ipv6_prefix}` is not a prefix length (use 1 to 128; default 64)"
+            )));
+        }
         let limiter = Arc::new(RateLimiter {
             limit: http.rate_limit.requests_per_minute,
             trusted: http.rate_limit.trusted_proxies.clone(),
+            ipv6_prefix,
             windows: Mutex::new(HashMap::new()),
         });
         router = router.layer(axum::middleware::from_fn(
@@ -365,6 +383,15 @@ async fn timeout(limit: Duration, req: Request, next: Next) -> Response {
 #[derive(Clone, Copy, Debug)]
 pub struct MaxBodyBytes(pub usize);
 
+impl MaxBodyBytes {
+    /// How many body bytes a handler that reads the body itself may read:
+    /// `http.max_body_bytes` (set on every request by the hardening layer),
+    /// and never more than the handler's own `cap`. Without the layer, `cap`.
+    pub fn limit(extensions: &axum::http::Extensions, cap: usize) -> usize {
+        extensions.get::<Self>().map_or(cap, |m| m.0.min(cap))
+    }
+}
+
 /// Uploads (`multipart/form-data`) may be as large as
 /// `http.uploads.max_request_bytes`; the extractor limits them as they are
 /// read. Other extractors keep `http.max_body_bytes` (`DefaultBodyLimit`).
@@ -401,6 +428,26 @@ async fn body_limit(max: usize, mut req: Request, next: Next) -> Response {
 struct SecurityHeaders {
     fixed: Vec<(HeaderName, HeaderValue)>,
     csp: HeaderValue,
+    /// `auth.api_keys.header`: a credential like `Authorization`.
+    api_key_header: HeaderName,
+}
+
+/// Whether the request carries credentials, so that its response may hold
+/// personal data: `Authorization`, cookies (sessions), the API key header,
+/// or a verified client certificate.
+fn carries_credentials(req: &Request, api_key_header: &HeaderName) -> bool {
+    let h = req.headers();
+    #[cfg(feature = "tls")]
+    if req
+        .extensions()
+        .get::<crate::tls::PeerCertificate>()
+        .is_some()
+    {
+        return true;
+    }
+    h.contains_key(header::AUTHORIZATION)
+        || h.contains_key(header::COOKIE)
+        || h.contains_key(api_key_header)
 }
 
 fn header_value(name: &str, value: &str) -> Result<HeaderValue> {
@@ -450,11 +497,12 @@ fn security_headers(cfg: &HeadersConfig, profile: Profile) -> Result<SecurityHea
     Ok(SecurityHeaders {
         fixed,
         csp: header_value("content_security_policy", &cfg.content_security_policy)?,
+        api_key_header: HeaderName::from_static("x-api-key"),
     })
 }
 
 async fn apply_headers(headers: &SecurityHeaders, req: Request, next: Next) -> Response {
-    let authenticated = req.headers().contains_key(header::AUTHORIZATION);
+    let authenticated = carries_credentials(&req, &headers.api_key_header);
     let mut res = next.run(req).await;
     let h = res.headers_mut();
     for (name, value) in &headers.fixed {
@@ -474,8 +522,9 @@ async fn apply_headers(headers: &SecurityHeaders, req: Request, next: Next) -> R
         };
         h.insert(header::CONTENT_SECURITY_POLICY, csp);
     }
-    // Responses to authenticated requests carry personal data: keep them out
-    // of shared and browser caches unless the handler decided otherwise.
+    // Responses to requests with credentials (any kind, not only
+    // `Authorization`) carry personal data: keep them out of shared and
+    // browser caches unless the handler decided otherwise.
     if authenticated && !h.contains_key(header::CACHE_CONTROL) {
         h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     }
@@ -558,34 +607,80 @@ fn cors_layer(cfg: &CorsConfig, profile: Profile) -> Result<Option<CorsLayer>> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ClientIp(pub IpAddr);
 
+/// The client address in canonical form (an IPv4-mapped IPv6 address as
+/// IPv4), so one client has one address whatever socket it came through.
 fn client_ip(req: &Request, trusted: &[IpAddr]) -> Option<IpAddr> {
     let peer = req
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
-        .map(|c| c.0.ip())?;
-    if !trusted.contains(&peer) {
+        .map(|c| c.0.ip().to_canonical())?;
+    let is_trusted = |ip: &IpAddr| trusted.iter().any(|t| t.to_canonical() == *ip);
+    if !is_trusted(&peer) {
         return Some(peer);
     }
-    let forwarded = req
-        .headers()
-        .get_all("x-forwarded-for")
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-        .flat_map(|v| v.split(','))
-        .filter_map(|ip| ip.trim().parse::<IpAddr>().ok())
-        .collect::<Vec<_>>();
-    Some(
-        forwarded
-            .into_iter()
-            .rev()
-            .find(|ip| !trusted.contains(ip))
-            .unwrap_or(peer),
-    )
+    let mut entries = Vec::new();
+    for value in req.headers().get_all("x-forwarded-for") {
+        // A header that is not text cannot be walked: the peer it is.
+        let Ok(value) = value.to_str() else {
+            return Some(peer);
+        };
+        entries.extend(value.split(','));
+    }
+    // From the right: each entry was added by the hop after it, so the
+    // entries are believable only while that hop is a trusted proxy. An
+    // entry that does not parse stops the walk at the last trusted hop;
+    // skipping it would make an earlier, client-written entry the address.
+    let mut last_trusted = peer;
+    for entry in entries.into_iter().rev() {
+        let Some(ip) = forwarded_ip(entry) else {
+            return Some(last_trusted);
+        };
+        if !is_trusted(&ip) {
+            return Some(ip);
+        }
+        last_trusted = ip;
+    }
+    Some(peer)
+}
+
+/// One `X-Forwarded-For` entry: `ip`, `ip:port`, `[v6]` or `[v6]:port`,
+/// canonical (port stripped, IPv4-mapped IPv6 as IPv4).
+fn forwarded_ip(entry: &str) -> Option<IpAddr> {
+    let entry = entry.trim();
+    let ip = if let Ok(ip) = entry.parse::<IpAddr>() {
+        ip
+    } else if let Ok(addr) = entry.parse::<SocketAddr>() {
+        addr.ip()
+    } else {
+        entry
+            .strip_prefix('[')
+            .and_then(|e| e.strip_suffix(']'))
+            .and_then(|e| e.parse::<std::net::Ipv6Addr>().ok())
+            .map(IpAddr::V6)?
+    };
+    Some(ip.to_canonical())
+}
+
+/// Default network size of an IPv6 client (`http.rate_limit.ipv6_prefix`).
+const IPV6_PREFIX: u8 = 64;
+
+/// The per-IP limiter's key: IPv4 as is, IPv6 as its `/prefix` network, so
+/// a client cannot get a fresh budget from each address of its network.
+fn rate_key(ip: IpAddr, ipv6_prefix: u8) -> IpAddr {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+        IpAddr::V6(v6) => {
+            let bits = u32::from(ipv6_prefix.min(128));
+            let mask = u128::MAX.checked_shl(128 - bits).unwrap_or(0);
+            IpAddr::V6(std::net::Ipv6Addr::from(u128::from(v6) & mask))
+        }
+    }
 }
 
 struct RateLimiter {
     limit: u32,
     trusted: Vec<IpAddr>,
+    ipv6_prefix: u8,
     windows: Mutex<HashMap<IpAddr, (Instant, u32)>>,
 }
 
@@ -611,7 +706,8 @@ impl RateLimiter {
                 windows
                     .retain(|_, (start, _)| now.duration_since(*start) < Duration::from_secs(60));
             }
-            let entry = windows.entry(client).or_insert((now, 0));
+            let key = rate_key(client, self.ipv6_prefix);
+            let entry = windows.entry(key).or_insert((now, 0));
             if now.duration_since(entry.0) >= Duration::from_secs(60) {
                 *entry = (now, 0);
             }
@@ -708,6 +804,151 @@ mod tests {
         assert!(cors_layer(&cfg, Profile::Dev).is_err());
         cfg.allowed_origins = vec!["https://a.example/path".into()];
         assert!(cors_layer(&cfg, Profile::Dev).is_err());
+    }
+
+    fn forwarded(peer: &str, xff: &[&str], trusted: &[&str]) -> Option<IpAddr> {
+        let mut b = Request::builder();
+        for v in xff {
+            b = b.header("x-forwarded-for", *v);
+        }
+        let mut req = b.body(axum::body::Body::empty()).unwrap();
+        req.extensions_mut()
+            .insert(ConnectInfo(SocketAddr::new(peer.parse().unwrap(), 4711)));
+        let trusted: Vec<IpAddr> = trusted.iter().map(|t| t.parse().unwrap()).collect();
+        client_ip(&req, &trusted)
+    }
+
+    #[test]
+    fn forwarded_entries_with_ports_are_not_skipped() {
+        let ip = |s: &str| Some(s.parse::<IpAddr>().unwrap());
+        let proxy = ["10.0.0.1"];
+        // The proxy appended the real client with a port: that one counts,
+        // not the entry the client wrote itself.
+        assert_eq!(
+            forwarded("10.0.0.1", &["198.51.100.77, 203.0.113.5:4711"], &proxy),
+            ip("203.0.113.5")
+        );
+        assert_eq!(
+            forwarded("10.0.0.1", &["198.51.100.77, [2001:db8::1]:443"], &proxy),
+            ip("2001:db8::1")
+        );
+        assert_eq!(
+            forwarded("10.0.0.1", &["198.51.100.77, [2001:db8::2]"], &proxy),
+            ip("2001:db8::2")
+        );
+        assert_eq!(
+            forwarded("10.0.0.1", &["198.51.100.77", "203.0.113.6"], &proxy),
+            ip("203.0.113.6")
+        );
+        // An entry that does not parse ends the walk at the last trusted
+        // hop: here the peer, a second proxy in the chain.
+        assert_eq!(
+            forwarded("10.0.0.1", &["198.51.100.77, unknown"], &proxy),
+            ip("10.0.0.1")
+        );
+        assert_eq!(
+            forwarded(
+                "10.0.0.1",
+                &["198.51.100.77, _hidden, 10.0.0.2"],
+                &["10.0.0.1", "10.0.0.2"]
+            ),
+            ip("10.0.0.2")
+        );
+        // Canonical: IPv4-mapped IPv6 peers and entries are IPv4, also when
+        // matched against the trusted proxies.
+        assert_eq!(
+            forwarded("::ffff:10.0.0.1", &["::ffff:203.0.113.9"], &proxy),
+            ip("203.0.113.9")
+        );
+        assert_eq!(forwarded("::ffff:192.0.2.9", &[], &proxy), ip("192.0.2.9"));
+        // Not behind a trusted proxy: the header is ignored.
+        assert_eq!(
+            forwarded("192.0.2.9", &["198.51.100.77"], &proxy),
+            ip("192.0.2.9")
+        );
+    }
+
+    #[test]
+    fn ipv6_clients_share_their_network_budget() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        assert_eq!(
+            rate_key(ip("2001:db8:1:2:aaaa::1"), 64),
+            rate_key(ip("2001:db8:1:2:bbbb::2"), 64)
+        );
+        assert_ne!(
+            rate_key(ip("2001:db8:1:2::1"), 64),
+            rate_key(ip("2001:db8:1:3::1"), 64)
+        );
+        assert_eq!(rate_key(ip("::ffff:192.0.2.1"), 64), ip("192.0.2.1"));
+        assert_eq!(rate_key(ip("2001:db8::1"), 128), ip("2001:db8::1"));
+    }
+
+    #[test]
+    fn requests_with_any_credentials_are_no_store() {
+        let key = HeaderName::from_static("x-api-key");
+        let with = |name: &str, value: &str| {
+            Request::builder()
+                .header(name, value)
+                .body(axum::body::Body::empty())
+                .unwrap()
+        };
+        assert!(carries_credentials(
+            &with("authorization", "Bearer x"),
+            &key
+        ));
+        assert!(carries_credentials(&with("x-api-key", "phx_a_b"), &key));
+        assert!(carries_credentials(
+            &with("cookie", "__Host-phurax-session=abc"),
+            &key
+        ));
+        assert!(!carries_credentials(&with("accept", "*/*"), &key));
+        #[cfg(feature = "tls")]
+        {
+            let mut req = with("accept", "*/*");
+            req.extensions_mut()
+                .insert(crate::tls::PeerCertificate::for_tests(vec![1, 2, 3]));
+            assert!(carries_credentials(&req, &key));
+        }
+    }
+
+    #[tokio::test]
+    async fn no_store_reaches_the_response() {
+        let config = Config::from_toml_str("", Profile::Test).unwrap();
+        let router = harden(
+            Router::new().route("/me", axum::routing::get(|| async { "personal" })),
+            &config,
+        )
+        .unwrap();
+        for (name, value) in [
+            ("x-api-key", "phx_a_b"),
+            ("cookie", "__Host-phurax-session=abc"),
+        ] {
+            let req = Request::builder()
+                .uri("/me")
+                .header(name, value)
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let res = tower::ServiceExt::oneshot(router.clone(), req)
+                .await
+                .unwrap();
+            assert_eq!(res.headers()[header::CACHE_CONTROL], "no-store", "{name}");
+        }
+        let req = Request::builder()
+            .uri("/me")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let res = tower::ServiceExt::oneshot(router, req).await.unwrap();
+        assert!(res.headers().get(header::CACHE_CONTROL).is_none());
+    }
+
+    #[test]
+    fn the_body_limit_never_grows_past_a_handlers_cap() {
+        let mut ext = axum::http::Extensions::new();
+        assert_eq!(MaxBodyBytes::limit(&ext, 4096), 4096);
+        ext.insert(MaxBodyBytes(1024));
+        assert_eq!(MaxBodyBytes::limit(&ext, 4096), 1024);
+        ext.insert(MaxBodyBytes(1 << 20));
+        assert_eq!(MaxBodyBytes::limit(&ext, 4096), 4096);
     }
 
     #[test]

@@ -63,7 +63,10 @@ fn redis_store(container: &Container) -> Result<Arc<dyn TicketStore>> {
             "http.websockets.ticket_store = \"redis\" needs the redis extension (`[redis] url`)",
         )
     })?;
-    Ok(Arc::new(redis_store::RedisTicketStore(redis.connection())))
+    Ok(Arc::new(redis_store::RedisTicketStore {
+        conn: redis.connection(),
+        namespace: crate::namespace::app_namespace(container.config())?,
+    }))
 }
 
 #[cfg(feature = "redis")]
@@ -75,9 +78,16 @@ mod redis_store {
     use phurax_web::ws::TicketStore;
     use sha2::{Digest, Sha256};
 
+    use crate::namespace::{open, seal};
+
     /// Tickets in Redis, shared by all instances. Keys are SHA-256 hashes, so
-    /// a copy of the Redis data contains no usable tickets.
-    pub(super) struct RedisTicketStore(pub(super) ConnectionManager);
+    /// a copy of the Redis data contains no usable tickets. Keys and values
+    /// carry the application's namespace: another application on the same
+    /// Redis neither finds nor accepts this one's tickets.
+    pub(super) struct RedisTicketStore {
+        pub(super) conn: ConnectionManager,
+        pub(super) namespace: String,
+    }
 
     fn hex(value: &str) -> String {
         Sha256::digest(value.as_bytes())
@@ -86,13 +96,22 @@ mod redis_store {
             .collect()
     }
 
-    fn key(ticket: &str) -> String {
-        format!("phurax:ws-ticket:{}", hex(ticket))
+    pub(super) fn key(namespace: &str, ticket: &str) -> String {
+        format!("phurax:{namespace}:ws-ticket:{}", hex(ticket))
     }
 
     /// The unused-ticket count of a subject (hashed: no ids in Redis).
-    pub(super) fn held_key(subject: &str) -> String {
-        format!("phurax:ws-ticket-held:{}", hex(subject))
+    pub(super) fn held_key(namespace: &str, subject: &str) -> String {
+        format!("phurax:{namespace}:ws-ticket-held:{}", hex(subject))
+    }
+
+    /// A stored ticket's value if it belongs to `namespace`.
+    pub(super) fn unseal(namespace: &str, stored: Option<Vec<u8>>) -> Option<Vec<u8>> {
+        let value = open(namespace, &stored?);
+        if value.is_none() {
+            tracing::warn!(target: "phurax::audit", action = "ws_ticket.foreign", "WebSocket ticket of another application refused");
+        }
+        value
     }
 
     /// Decrements only an existing count: a DECR on an expired key would
@@ -112,10 +131,10 @@ mod redis_store {
             ttl: Duration,
         ) -> BoxFuture<'a, Result<()>> {
             Box::pin(async move {
-                let mut c = self.0.clone();
+                let mut c = self.conn.clone();
                 redis::cmd("SET")
-                    .arg(key(ticket))
-                    .arg(value)
+                    .arg(key(&self.namespace, ticket))
+                    .arg(seal(&self.namespace, &value))
                     .arg("PX")
                     .arg(ttl.as_millis() as u64)
                     .arg("NX")
@@ -127,21 +146,22 @@ mod redis_store {
 
         fn take<'a>(&'a self, ticket: &'a str) -> BoxFuture<'a, Result<Option<Vec<u8>>>> {
             Box::pin(async move {
-                let mut c = self.0.clone();
+                let mut c = self.conn.clone();
                 // GETDEL: read and remove in one step, so a ticket works once
                 // even if two instances redeem it at the same moment.
-                redis::cmd("GETDEL")
-                    .arg(key(ticket))
+                let stored = redis::cmd("GETDEL")
+                    .arg(key(&self.namespace, ticket))
                     .query_async::<Option<Vec<u8>>>(&mut c)
                     .await
-                    .map_err(unavailable)
+                    .map_err(unavailable)?;
+                Ok(unseal(&self.namespace, stored))
             })
         }
 
         fn hold<'a>(&'a self, subject: &'a str, ttl: Duration) -> BoxFuture<'a, Result<u64>> {
             Box::pin(async move {
-                let mut c = self.0.clone();
-                let k = held_key(subject);
+                let mut c = self.conn.clone();
+                let k = held_key(&self.namespace, subject);
                 let (n,): (u64,) = redis::pipe()
                     .atomic()
                     .incr(&k, 1u64)
@@ -156,14 +176,38 @@ mod redis_store {
 
         fn release<'a>(&'a self, subject: &'a str) -> BoxFuture<'a, Result<()>> {
             Box::pin(async move {
-                let mut c = self.0.clone();
+                let mut c = self.conn.clone();
                 redis::Script::new(RELEASE)
-                    .key(held_key(subject))
+                    .key(held_key(&self.namespace, subject))
                     .invoke_async::<i64>(&mut c)
                     .await
                     .map_err(unavailable)?;
                 Ok(())
             })
         }
+    }
+}
+
+#[cfg(all(test, feature = "redis"))]
+mod tests {
+    use super::redis_store::{held_key, key, unseal};
+    use crate::namespace::seal;
+
+    #[test]
+    fn applications_do_not_share_tickets() {
+        // Different keys: app B never finds app A's ticket.
+        assert_ne!(key("shop", "t"), key("admin", "t"));
+        assert!(key("shop", "t").starts_with("phurax:shop:ws-ticket:"));
+        assert!(!key("shop", "t").contains(":t"));
+        assert_ne!(held_key("shop", "alice"), held_key("admin", "alice"));
+        // And a value of app A under app B's key is refused.
+        let stored = seal("shop", b"{\"subject\":\"alice\"}");
+        assert_eq!(unseal("admin", Some(stored.clone())), None);
+        assert_eq!(
+            unseal("shop", Some(stored)).as_deref(),
+            Some(&b"{\"subject\":\"alice\"}"[..])
+        );
+        assert_eq!(unseal("shop", Some(b"{}".to_vec())), None);
+        assert_eq!(unseal("shop", None), None);
     }
 }
