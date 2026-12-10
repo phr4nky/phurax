@@ -14,9 +14,24 @@ Axum, Tower, Serde, SQLx – and adds what Rust lacks: one integrated, opinionat
 What sets it apart is security. Rust's memory safety is the foundation, not the whole promise:
 
 - **Deny by default, checked by the compiler.** An endpoint without an access rule does not build.
-- **Hardened authentication out of the box.** OIDC/JWT with algorithm pinning, issuer and expiry checks.
+- **Hardened authentication out of the box.** OIDC/JWT with algorithm pinning, issuer and expiry
+  checks; DPoP, passkeys, API keys, mTLS, and [signed URLs](#links-without-a-token-signed-urls)
+  for links that must work without a token.
 - **Visible attack surface.** A Security Dev UI and `cargo phurax routes` list every endpoint and who may call it.
-- **Audit logging** with one attribute, **SBOM** generation and **dependency audits** in the CLI.
+- **Security reviews from the code, not a wiki.** `cargo phurax threat-model` writes a STRIDE
+  [threat model](#threat-model-from-the-code), `cargo phurax data-map` a
+  [record of personal data](#data-classification-and-the-data-map), and `cargo phurax api-diff`
+  [fails a merge request](#api-changes-in-review) that opens an endpoint or breaks clients.
+- **Production behaviour built in.** [Idempotency keys](#idempotent-requests) for safe retries,
+  [ETags](#conditional-requests-etags-304-and-lost-updates) against lost updates,
+  [adaptive load shedding](#load-shedding), [keyset pagination](#pagination) with sealed cursors,
+  and [deprecation and sunset headers](#retiring-endpoints) for retiring endpoints.
+- **AI with guard rails.** MCP tools under the same access rules, an LLM gateway with PII
+  redaction and tenant budgets, and the [`AI-Disclosure` header](#disclosing-ai-generated-content)
+  on content a model wrote.
+- **Evidence for audits.** [Audit events](#audit-attack-surface-supply-chain) with one attribute,
+  a signed [audit trail](#audit-trail), [OCSF security events](#security-events) for SIEMs, and
+  SBOM, CBOM and third-party registers from the CLI.
 
 > Status: early (0.1). APIs may still change. Feedback and contributions are welcome.
 
@@ -3506,6 +3521,7 @@ cargo phurax kube --image ghcr.io/acme/orders:1.4.0 --namespace shop \
 | `phurax-observability`| logging, health, metrics                                 |
 | `phurax-devservices`  | Docker-based Dev Services                                |
 | `phurax-messaging`    | NATS and Kafka consumers and publishers                  |
+| `phurax-scheduler`    | scheduled jobs: `#[every]`, `#[cron]`, once per cluster   |
 | `phurax-trail`        | audit trail format: chained records, ML-DSA-65 checkpoints, verifier |
 | `cargo-phurax`        | the CLI                                                  |
 | `examples/hello`      | minimal application                                      |
