@@ -189,15 +189,23 @@ pub struct Party {
 }
 
 impl Party {
-    fn plaintext(&self) -> bool {
-        let scheme = self.endpoint.split("://").next().unwrap_or("");
-        matches!(
-            scheme,
-            "http" | "redis" | "nats" | "smtp" | "ws" | "mongodb"
-        ) && !matches!(
+    /// `Some(true)` for TLS schemes, `Some(false)` for plaintext ones on
+    /// another machine, `None` where only driver options decide (databases,
+    /// Kafka): the endpoint does not show them, so TLS is not assumed.
+    /// Same schemes as `phurax::third_parties::ThirdParty::tls`.
+    fn tls(&self) -> Option<bool> {
+        let local = matches!(
             self.host.as_str(),
             "localhost" | "127.0.0.1" | "::1" | "[::1]"
-        )
+        );
+        match self.endpoint.split("://").next().unwrap_or("") {
+            "https" | "rediss" | "tls" | "smtps" | "wss" | "amqps" | "mqtts" | "ldaps" => {
+                Some(true)
+            }
+            "http" | "redis" | "nats" | "smtp" | "ws" | "mongodb" | "amqp" | "mqtt" | "ldap"
+            | "ftp" => Some(local),
+            _ => None,
+        }
     }
 }
 
@@ -853,25 +861,38 @@ fn uploads(f: &Facts) -> Vec<Finding> {
 fn third_party_transport(f: &Facts) -> Vec<Finding> {
     let mut out = Vec::new();
     for p in &f.parties {
-        if p.plaintext() {
-            out.push(found(
-                format!("{} ({})", p.host, p.source),
+        let subject = format!("{} ({})", p.host, p.source);
+        let threat = "data to or from a third party is read or changed on the way";
+        out.push(match p.tls() {
+            Some(false) => found(
+                subject,
                 Status::Open,
                 Severity::High,
-                "data to or from a third party is read or changed on the way",
+                threat,
                 "",
                 "use the TLS scheme (https, rediss, tls, smtps) in the URL",
-            ));
-        } else {
-            out.push(found(
-                format!("{} ({})", p.host, p.source),
+            ),
+            Some(true) => found(
+                subject,
                 Status::Mitigated,
                 Severity::High,
-                "data to or from a third party is read or changed on the way",
+                threat,
                 "TLS with certificate verification; internal CAs and egress proxy from [network]",
                 "",
-            ));
-        }
+            ),
+            None => found(
+                subject,
+                Status::Partial,
+                Severity::High,
+                threat,
+                "the driver's options decide whether TLS is used; the endpoint does not show them",
+                format!(
+                    "make {} require TLS with certificate verification (sslmode=verify-full, \
+                     encrypt=true, the TLS scheme or the driver's TLS settings)",
+                    p.source
+                ),
+            ),
+        });
     }
     out
 }
@@ -2245,16 +2266,36 @@ mod tests {
             {"bom-ref": "api:pay", "name": "pay.example.com", "group": "api",
              "endpoints": ["https://pay.example.com"],
              "properties": [{"name": "phurax:source", "value": "rest_clients.pay.base_url"}]},
+            {"bom-ref": "database:db", "name": "db.example.com", "group": "database",
+             "endpoints": ["oracle://db.example.com:1521"],
+             "properties": [{"name": "phurax:source", "value": "db.url"}]},
+            {"bom-ref": "broker:rabbitmq", "name": "mq.example.com", "group": "broker",
+             "endpoints": ["amqp://mq.example.com:5672"],
+             "properties": [{"name": "phurax:source", "value": "messaging.url"}]},
         ]);
         let t = model(&r);
         let transit = find(&t, "T-TRANSIT");
         assert!(transit.iter().any(|x| x.status == Status::Open
             && x.severity == Severity::High
-            && x.subjects == ["cache.example.com (redis.url)"]));
+            && x.subjects
+                == [
+                    "cache.example.com (redis.url)",
+                    "mq.example.com (messaging.url)"
+                ]));
         assert!(
             transit
                 .iter()
                 .any(|x| x.status == Status::Mitigated && x.subjects[0].starts_with("pay."))
+        );
+        // A scheme that does not tell is no proof of TLS.
+        assert!(
+            transit
+                .iter()
+                .any(|x| x.status == Status::Partial && x.subjects == ["db.example.com (db.url)"])
+        );
+        assert!(
+            !transit.iter().any(|x| x.status == Status::Mitigated
+                && x.subjects.iter().any(|s| s.starts_with("db.")))
         );
         let f = Facts::from_report(&r).unwrap();
         let e = elements("shop", &f);

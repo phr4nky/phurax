@@ -83,7 +83,12 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
 
         impl #self_ty {
             #[doc(hidden)]
-            pub fn __phurax_grpc_router(this: ::std::sync::Arc<Self>) -> #p::axum::Router {
+            #[allow(unused_variables)]
+            pub fn __phurax_grpc_router(
+                this: ::std::sync::Arc<Self>,
+                __global: &[::std::sync::Arc<dyn ::phurax::middleware::Middleware>],
+            ) -> #p::axum::Router {
+                #[allow(unused_mut)]
                 let mut router = #p::axum::Router::new();
                 #(#regs)*
                 router
@@ -105,7 +110,8 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
                 name: #type_name,
                 build: |c| ::std::boxed::Box::pin(async move {
                     let this = c.get::<#self_ty>().await?;
-                    ::std::result::Result::Ok(<#self_ty>::__phurax_grpc_router(this))
+                    let __global = ::phurax::middleware::__global(c).await?;
+                    ::std::result::Result::Ok(<#self_ty>::__phurax_grpc_router(this, &__global))
                 }),
                 routes: <#self_ty>::__phurax_grpc_routes,
             }
@@ -401,7 +407,19 @@ impl RpcMethod {
                             .await
                         }
                     }
-                ).route_layer(#p::axum::middleware::from_fn(
+                )
+                // Global middleware, as on #[controller] endpoints: inside
+                // the access guard, so it only sees calls the rule allowed.
+                .route_layer({
+                    let __chain: ::std::sync::Arc<[::std::sync::Arc<dyn ::phurax::middleware::Middleware>]> =
+                        __global.iter().cloned().collect();
+                    #p::axum::middleware::from_fn(
+                        move |__req: #p::axum::extract::Request, __next: #p::axum::middleware::Next| {
+                            ::phurax::middleware::__run(::std::sync::Arc::clone(&__chain), __req, __next)
+                        }
+                    )
+                })
+                .route_layer(#p::axum::middleware::from_fn(
                     |__req: #p::axum::extract::Request, __next: #p::axum::middleware::Next| {
                         ::phurax::grpc::__guard(&__RPC, #audited, __req, __next)
                     }

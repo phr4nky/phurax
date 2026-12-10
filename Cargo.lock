@@ -3568,6 +3568,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "flate2",
  "metrics",
  "pdf-extract",
  "phurax-ai",
@@ -3578,6 +3579,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "tracing",
+ "weezl",
 ]
 
 [[package]]

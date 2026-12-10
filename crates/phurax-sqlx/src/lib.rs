@@ -243,7 +243,8 @@ impl<E: Entity<D>, D: Dialect> Component for Repository<E, D> {
 }
 
 /// The SQL behind both the unscoped and the tenant-scoped API. `tenant` adds
-/// `AND tenant_column = <param>` to every statement.
+/// `AND tenant_column = <param>` to every statement, compared exactly
+/// ([`Dialect::exact_eq`]), and rows read are checked again in Rust.
 struct Ops<'a, E, D: Dialect> {
     db: &'a Db<D>,
     tenant: Option<&'a str>,
@@ -276,24 +277,33 @@ impl<'a, E: Entity<D>, D: Dialect> Ops<'a, E, D> {
         match self.tenant {
             None => Ok(String::new()),
             Some(_) => {
-                let col = E::TENANT_COLUMN.ok_or_else(|| {
-                    Error::internal(anyhow::anyhow!("entity has no tenant column"))
-                })?;
                 let kw = if first { "WHERE" } else { "AND" };
-                Ok(format!(
-                    " {kw} {} = {}",
-                    D::quote(col),
-                    D::placeholder(param)
-                ))
+                Ok(format!(" {kw} {}", tenant_eq::<E, D>(param)?))
             }
         }
     }
 
-    fn bind_tenant(&self, binder: &mut Binder<D>) -> Result<()> {
-        match self.tenant {
-            Some(t) => D::bind_string(&mut binder.args, t.to_string()),
-            None => Ok(()),
+    /// The parameters [`Self::tenant_filter`] binds.
+    fn tenant_binds(&self) -> usize {
+        if self.tenant.is_some() {
+            D::EXACT_EQ_BINDS
+        } else {
+            0
         }
+    }
+
+    fn bind_tenant(&self, binder: &mut Binder<D>) -> Result<()> {
+        if let Some(t) = self.tenant {
+            for _ in 0..D::EXACT_EQ_BINDS {
+                D::bind_string(&mut binder.args, t.to_string())?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Rows of the tenant only, whatever the database's `=` let through.
+    fn owned(&self, rows: Vec<E>) -> Vec<E> {
+        rows.into_iter().filter(|e| owns(self.tenant, e)).collect()
     }
 
     fn check_owner(&self, entity: &E) -> Result<()> {
@@ -315,10 +325,11 @@ impl<'a, E: Entity<D>, D: Dialect> Ops<'a, E, D> {
         let mut b = Binder::<D>::default();
         b.push(id)?;
         self.bind_tenant(&mut b)?;
-        D::fetch_optional(ex, sql, b.args)
+        Ok(D::fetch_optional(ex, sql, b.args)
             .await?
             .map(|r| E::from_row(&r))
-            .transpose()
+            .transpose()?
+            .filter(|e| owns(self.tenant, e)))
     }
 
     async fn find_by_id(&self, id: &E::Id) -> Result<Option<E>> {
@@ -334,16 +345,17 @@ impl<'a, E: Entity<D>, D: Dialect> Ops<'a, E, D> {
         );
         let mut b = Binder::<D>::default();
         self.bind_tenant(&mut b)?;
-        D::fetch_all(Exec::Pool(self.db.pool()), sql, b.args)
+        let rows = D::fetch_all(Exec::Pool(self.db.pool()), sql, b.args)
             .await?
             .iter()
             .map(E::from_row)
-            .collect()
+            .collect::<Result<Vec<_>>>()?;
+        Ok(self.owned(rows))
     }
 
     async fn page(&self, page: u32, size: u32) -> Result<Vec<E>> {
         let size = size.clamp(1, 1000) as i64;
-        let scoped = usize::from(self.tenant.is_some());
+        let scoped = self.tenant_binds();
         let sql = format!(
             "{}{} ORDER BY {} {}",
             Self::select(),
@@ -355,11 +367,12 @@ impl<'a, E: Entity<D>, D: Dialect> Ops<'a, E, D> {
         self.bind_tenant(&mut b)?;
         D::bind_i64(&mut b.args, size)?;
         D::bind_i64(&mut b.args, page as i64 * size)?;
-        D::fetch_all(Exec::Pool(self.db.pool()), sql, b.args)
+        let rows = D::fetch_all(Exec::Pool(self.db.pool()), sql, b.args)
             .await?
             .iter()
             .map(E::from_row)
-            .collect()
+            .collect::<Result<Vec<_>>>()?;
+        Ok(self.owned(rows))
     }
 
     async fn count(&self) -> Result<i64> {
@@ -445,6 +458,7 @@ impl<'a, E: Entity<D>, D: Dialect> Ops<'a, E, D> {
                 .await?
                 .map(|r| E::from_row(&r))
                 .transpose()?
+                .filter(|e| owns(self.tenant, e))
                 .ok_or_else(not_found::<E>);
         }
         let mut tx = self.db.begin().await?;
@@ -481,6 +495,20 @@ impl<'a, E: Entity<D>, D: Dialect> Ops<'a, E, D> {
             _entity: PhantomData,
         }
     }
+}
+
+/// `tenant_column = <param>`, compared exactly ([`Dialect::exact_eq`]).
+fn tenant_eq<E: Entity<D>, D: Dialect>(param: usize) -> Result<String> {
+    let col = E::TENANT_COLUMN
+        .ok_or_else(|| Error::internal(anyhow::anyhow!("entity has no tenant column")))?;
+    Ok(D::exact_eq(&D::quote(col), param))
+}
+
+/// Whether a row read in the scope of `tenant` belongs to it, compared
+/// exactly in Rust: the database's `=` may ignore case, accents or trailing
+/// spaces (collations of MySQL and SQL Server).
+fn owns<E: Entity<D>, D: Dialect>(tenant: Option<&str>, entity: &E) -> bool {
+    tenant.is_none_or(|t| entity.tenant() == Some(t))
 }
 
 impl<E: Entity<D>, D: Dialect> Repository<E, D> {
@@ -693,16 +721,13 @@ impl<E: Entity<D>, D: Dialect> Find<E, D> {
             phurax_core::db::check_clause("order_by", order, D::SYNTAX)?;
         }
         let mut sql = format!("{} WHERE ({})", Ops::<E, D>::select(), self.clause);
-        if let Some(t) = self.tenant.take() {
-            let col = E::TENANT_COLUMN
-                .ok_or_else(|| Error::internal(anyhow::anyhow!("entity has no tenant column")))?;
+        if let Some(t) = &self.tenant {
             let param = self.binder.len() + 1;
-            sql.push_str(&format!(
-                " AND {} = {}",
-                D::quote(col),
-                D::placeholder(param)
-            ));
-            D::bind_string(&mut self.binder.args, t)?;
+            sql.push_str(" AND ");
+            sql.push_str(&tenant_eq::<E, D>(param)?);
+            for _ in 0..D::EXACT_EQ_BINDS {
+                D::bind_string(&mut self.binder.args, t.clone())?;
+            }
         }
         if let Some(order) = self.order {
             sql.push_str(" ORDER BY ");
@@ -713,21 +738,28 @@ impl<E: Entity<D>, D: Dialect> Find<E, D> {
 
     /// All matching rows.
     pub async fn all(self) -> Result<Vec<E>> {
+        let tenant = self.tenant.clone();
         let (sql, args, db) = self.prepare()?;
-        D::fetch_all(Exec::Pool(db.pool()), sql, args)
+        let rows = D::fetch_all(Exec::Pool(db.pool()), sql, args)
             .await?
             .iter()
             .map(E::from_row)
-            .collect()
+            .collect::<Result<Vec<_>>>()?;
+        Ok(rows
+            .into_iter()
+            .filter(|e| owns(tenant.as_deref(), e))
+            .collect())
     }
 
     /// The first matching row, if any.
     pub async fn optional(self) -> Result<Option<E>> {
+        let tenant = self.tenant.clone();
         let (sql, args, db) = self.prepare()?;
-        D::fetch_optional(Exec::Pool(db.pool()), sql, args)
+        Ok(D::fetch_optional(Exec::Pool(db.pool()), sql, args)
             .await?
             .map(|r| E::from_row(&r))
-            .transpose()
+            .transpose()?
+            .filter(|e| owns(tenant.as_deref(), e)))
     }
 
     /// The first matching row, `404` if none.
@@ -983,4 +1015,129 @@ pub(crate) fn to_json_list(list: &[String]) -> Result<String> {
 #[allow(dead_code)]
 pub(crate) fn from_json_list(text: String) -> Result<Vec<String>> {
     serde_json::from_str(&text).map_err(Error::internal)
+}
+
+#[cfg(all(test, feature = "sqlite"))]
+mod tenant_tests {
+    use super::*;
+    use sqlx::Sqlite;
+
+    #[derive(Clone, Debug, PartialEq)]
+    struct Doc {
+        id: String,
+        tenant: String,
+        title: String,
+    }
+
+    impl Entity<Sqlite> for Doc {
+        type Id = String;
+        const TABLE: &'static str = "docs";
+        const ID_COLUMN: &'static str = "id";
+        const COLUMNS: &'static [&'static str] = &["id", "tenant", "title"];
+        const TENANT_COLUMN: Option<&'static str> = Some("tenant");
+        fn id(&self) -> &String {
+            &self.id
+        }
+        fn tenant(&self) -> Option<&str> {
+            Some(&self.tenant)
+        }
+        fn bind_columns(&self, b: &mut Binder<Sqlite>) -> Result<()> {
+            b.bind("id", self.id.clone())?;
+            b.bind("tenant", self.tenant.clone())?;
+            b.bind("title", self.title.clone())
+        }
+        fn from_row(row: &sqlx::sqlite::SqliteRow) -> Result<Self> {
+            Ok(Self {
+                id: column::<Sqlite, _>(row, "id")?,
+                tenant: column::<Sqlite, _>(row, "tenant")?,
+                title: column::<Sqlite, _>(row, "title")?,
+            })
+        }
+    }
+    impl TenantScoped<Sqlite> for Doc {}
+
+    fn doc(id: &str, tenant: &str) -> Doc {
+        Doc {
+            id: id.into(),
+            tenant: tenant.into(),
+            title: "plan".into(),
+        }
+    }
+
+    #[test]
+    fn rows_of_other_tenants_are_dropped_in_rust() {
+        assert!(owns::<Doc, Sqlite>(Some("acme"), &doc("1", "acme")));
+        for other in ["ACME", "acme ", "Acme", "acmé"] {
+            assert!(
+                !owns::<Doc, Sqlite>(Some(other), &doc("1", "acme")),
+                "{other}"
+            );
+        }
+        assert!(owns::<Doc, Sqlite>(None, &doc("1", "acme")));
+    }
+
+    #[test]
+    fn tenant_filter_compares_exactly() {
+        assert_eq!(
+            tenant_eq::<Doc, Sqlite>(2).unwrap(),
+            "\"tenant\" = ?2 COLLATE BINARY"
+        );
+    }
+
+    /// A column that folds case (like the default collations of MySQL and
+    /// SQL Server): tenant `ACME` must not see or change rows of `acme`.
+    #[tokio::test]
+    async fn case_insensitive_columns_do_not_join_tenants() {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        sqlx::query(
+            "CREATE TABLE docs (id TEXT PRIMARY KEY, tenant TEXT COLLATE NOCASE NOT NULL, \
+             title TEXT NOT NULL)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let repo = Repository::<Doc, Sqlite>::new(Db::new(pool));
+        let acme = Tenant::new_unchecked("acme");
+        let plan = doc("1", "acme");
+        repo.tenant(&acme).persist(&plan).await.unwrap();
+
+        let upper = Tenant::new_unchecked("ACME");
+        let other = repo.tenant(&upper);
+        assert_eq!(other.find_by_id(&plan.id).await.unwrap(), None);
+        assert!(other.list_all().await.unwrap().is_empty());
+        assert!(other.page(0, 10).await.unwrap().is_empty());
+        assert_eq!(other.count().await.unwrap(), 0);
+        assert!(
+            other
+                .find("title = ?1")
+                .bind("plan".to_string())
+                .all()
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            other
+                .find("title = ?1")
+                .bind("plan".to_string())
+                .optional()
+                .await
+                .unwrap(),
+            None
+        );
+        assert!(matches!(
+            other.update(&doc("1", "ACME")).await,
+            Err(Error::NotFound(_))
+        ));
+        assert!(!other.delete_by_id(&plan.id).await.unwrap());
+
+        // acme's row is untouched and still acme's.
+        let mine = repo.tenant(&acme);
+        assert_eq!(mine.list_all().await.unwrap(), vec![plan.clone()]);
+        assert_eq!(mine.count().await.unwrap(), 1);
+    }
 }

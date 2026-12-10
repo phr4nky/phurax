@@ -91,7 +91,10 @@ fn redis_store(container: &Container) -> Result<Arc<dyn SessionStore>> {
     let redis = container.try_get::<phurax_redis::Redis>().ok_or_else(|| {
         Error::config("auth.session.store = \"redis\" needs the redis extension (`[redis] url`)")
     })?;
-    Ok(Arc::new(redis_store::RedisSessionStore(redis.connection())))
+    Ok(Arc::new(redis_store::RedisSessionStore {
+        conn: redis.connection(),
+        namespace: crate::namespace::app_namespace(container.config())?,
+    }))
 }
 
 #[cfg(feature = "redis")]
@@ -102,12 +105,29 @@ mod redis_store {
     use phurax_redis::redis::{self, aio::ConnectionManager};
     use phurax_security::session::SessionStore;
 
-    /// Sessions in Redis, shared by all instances. Keys are hashes and
-    /// values are encrypted (see `phurax_security::session`).
-    pub(super) struct RedisSessionStore(pub(super) ConnectionManager);
+    use crate::namespace::{open, seal};
 
-    fn key(k: &str) -> String {
-        format!("phurax:{k}")
+    /// Sessions in Redis, shared by all instances. Keys are hashes and
+    /// values are encrypted (see `phurax_security::session`). Keys and
+    /// values carry the application's namespace: another application on
+    /// the same Redis neither finds nor accepts this one's sessions and
+    /// passkeys.
+    pub(super) struct RedisSessionStore {
+        pub(super) conn: ConnectionManager,
+        pub(super) namespace: String,
+    }
+
+    pub(super) fn key(namespace: &str, k: &str) -> String {
+        format!("phurax:{namespace}:{k}")
+    }
+
+    /// A stored value if it belongs to `namespace`.
+    pub(super) fn unseal(namespace: &str, stored: Option<Vec<u8>>) -> Option<Vec<u8>> {
+        let value = open(namespace, &stored?);
+        if value.is_none() {
+            tracing::warn!(target: "phurax::audit", action = "session.foreign", "session record of another application refused");
+        }
+        value
     }
 
     fn unavailable(e: redis::RedisError) -> Error {
@@ -123,10 +143,10 @@ mod redis_store {
             ttl: Duration,
         ) -> BoxFuture<'a, Result<()>> {
             Box::pin(async move {
-                let mut c = self.0.clone();
+                let mut c = self.conn.clone();
                 redis::cmd("SET")
-                    .arg(key(k))
-                    .arg(value)
+                    .arg(key(&self.namespace, k))
+                    .arg(seal(&self.namespace, &value))
                     .arg("PX")
                     .arg(ttl.as_millis() as u64)
                     .query_async::<()>(&mut c)
@@ -137,35 +157,59 @@ mod redis_store {
 
         fn get<'a>(&'a self, k: &'a str) -> BoxFuture<'a, Result<Option<Vec<u8>>>> {
             Box::pin(async move {
-                let mut c = self.0.clone();
-                redis::cmd("GET")
-                    .arg(key(k))
+                let mut c = self.conn.clone();
+                let stored = redis::cmd("GET")
+                    .arg(key(&self.namespace, k))
                     .query_async::<Option<Vec<u8>>>(&mut c)
                     .await
-                    .map_err(unavailable)
+                    .map_err(unavailable)?;
+                Ok(unseal(&self.namespace, stored))
             })
         }
 
         fn take<'a>(&'a self, k: &'a str) -> BoxFuture<'a, Result<Option<Vec<u8>>>> {
             Box::pin(async move {
-                let mut c = self.0.clone();
-                redis::cmd("GETDEL")
-                    .arg(key(k))
+                let mut c = self.conn.clone();
+                let stored = redis::cmd("GETDEL")
+                    .arg(key(&self.namespace, k))
                     .query_async::<Option<Vec<u8>>>(&mut c)
                     .await
-                    .map_err(unavailable)
+                    .map_err(unavailable)?;
+                Ok(unseal(&self.namespace, stored))
             })
         }
 
         fn delete<'a>(&'a self, k: &'a str) -> BoxFuture<'a, Result<()>> {
             Box::pin(async move {
-                let mut c = self.0.clone();
+                let mut c = self.conn.clone();
                 redis::cmd("DEL")
-                    .arg(key(k))
+                    .arg(key(&self.namespace, k))
                     .query_async::<()>(&mut c)
                     .await
                     .map_err(unavailable)
             })
         }
+    }
+}
+
+#[cfg(all(test, feature = "redis"))]
+mod tests {
+    use super::redis_store::{key, unseal};
+    use crate::namespace::seal;
+
+    #[test]
+    fn applications_do_not_share_sessions_or_passkeys() {
+        for k in ["session:abc", "passkey-user:abc", "passkey-cred:abc"] {
+            assert_ne!(key("shop", k), key("admin", k));
+            assert_eq!(key("shop", k), format!("phurax:shop:{k}"));
+        }
+        let record = seal("shop", b"sealed-session");
+        assert_eq!(unseal("admin", Some(record.clone())), None);
+        assert_eq!(
+            unseal("shop", Some(record)).as_deref(),
+            Some(&b"sealed-session"[..])
+        );
+        // A record written before namespaces (no binding) is not honoured.
+        assert_eq!(unseal("shop", Some(b"sealed-session".to_vec())), None);
     }
 }

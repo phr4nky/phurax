@@ -49,7 +49,7 @@ ws = ["axum/ws", "dep:uuid"]
 uploads = ["dep:multer", "dep:uuid", "tokio/fs", "tokio/io-util"]
 ## gRPC services (`#[grpc]`) on the application's router, over HTTP/2.
 ## HTTP/3 (QUIC) next to HTTP/1.1 and HTTP/2 (`[server.http3]`).
-http3 = ["dep:quinn", "dep:h3", "dep:h3-quinn", "dep:rustls", "dep:bytes", "dep:tower", "dep:http-body-util", "dep:http-body", "dep:futures-util"]
+http3 = ["tls", "dep:quinn", "dep:h3", "dep:h3-quinn", "dep:rustls", "dep:bytes", "dep:tower", "dep:http-body-util", "dep:http-body", "dep:futures-util"]
 ## TLS for the HTTP server with optional client certificates (`[server.tls]`).
 tls = ["dep:rustls", "dep:tokio-rustls", "dep:hyper", "dep:hyper-util", "dep:tower", "dep:webpki"]
 ## WebTransport sessions over HTTP/3 (`WebTransport` extractor).

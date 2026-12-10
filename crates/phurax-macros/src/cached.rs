@@ -96,9 +96,11 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
     };
     let mut key_tys = Vec::new();
     let mut key_exprs = Vec::new();
+    let mut method = false;
     for input in &sig.inputs {
         match input {
             FnArg::Receiver(r) => {
+                method = true;
                 if r.mutability.is_some()
                     || !matches!(r.kind, syn::ReceiverKind::Reference(_, _, None))
                 {
@@ -160,6 +162,14 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
         }
     }
     let fn_name = sig.ident.to_string();
+    // The default name of a method includes its type (`module::Type::fn`):
+    // same-named methods of two types in one module must not share a cache
+    // (in Redis they would serve each other's values).
+    let owned_by = if name.is_none() && method {
+        quote!(.__owned_by(::core::any::type_name::<Self>(), #fn_name))
+    } else {
+        quote!()
+    };
     let name = match name {
         Some(n) => quote!(#n),
         None => quote!(::core::concat!(::core::module_path!(), "::", #fn_name)),
@@ -185,7 +195,7 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
         #required
         static __PHURAX_CACHE: #cache_ty = #cache_new;
         let __key = (#(#key_exprs,)*);
-        __PHURAX_CACHE.get_or_try_insert(__key, async move #block).await
+        __PHURAX_CACHE #owned_by .get_or_try_insert(__key, async move #block).await
     });
     Ok(quote!(#f))
 }

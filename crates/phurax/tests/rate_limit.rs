@@ -120,7 +120,7 @@ async fn instances_share_the_counters_in_redis() {
     // Keys hold hashes, never the subject.
     let redis = one.container().get::<phurax::Redis>().await.unwrap();
     let mut c = redis.connection();
-    let keys: Vec<String> = phurax::redis::AsyncCommands::keys(&mut c, "phurax:rl:*")
+    let keys: Vec<String> = phurax::redis::AsyncCommands::keys(&mut c, "phurax:*:rl:*")
         .await
         .unwrap();
     assert!(!keys.is_empty());

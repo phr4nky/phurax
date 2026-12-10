@@ -39,7 +39,7 @@
 //!
 //! ```toml
 //! [cache.redis]
-//! prefix = "phurax:cache"      # several applications on one Redis: one prefix each
+//! prefix = "phurax:orders:cache"  # default "phurax:<app.namespace>:cache": one per application
 //! max_value_bytes = 1048576
 //! ```
 
@@ -47,7 +47,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::hash::Hash;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, Once};
+use std::sync::{Arc, Mutex, Once, OnceLock};
 use std::time::{Duration, Instant};
 
 use phurax_core::{BoxFuture, Result};
@@ -61,6 +61,13 @@ trait Clear: Send + Sync {
 
 static REGISTRY: Mutex<Vec<&'static dyn Clear>> = Mutex::new(Vec::new());
 
+/// `<owner type>::<method>`, the default name of a `#[cached]` method:
+/// same-named methods of two types in one module get two caches (in Redis
+/// they would otherwise share entries).
+fn owned_name(owned: &OnceLock<&'static str>, owner: &str, method: &str) {
+    owned.get_or_init(|| Box::leak(format!("{owner}::{method}").into_boxed_str()));
+}
+
 fn registry() -> std::sync::MutexGuard<'static, Vec<&'static dyn Clear>> {
     REGISTRY.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -68,7 +75,8 @@ fn registry() -> std::sync::MutexGuard<'static, Vec<&'static dyn Clear>> {
 /// Numbers of one cache.
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 pub struct CacheStats {
-    /// `module::method` or the `name = "…"` of the attribute.
+    /// `module::Type::method` (`module::function`) or the `name = "…"` of
+    /// the attribute.
     pub name: &'static str,
     /// `memory` or `redis`.
     pub store: &'static str,
@@ -117,6 +125,7 @@ struct Entry<V> {
 /// One cache (one per `#[cached]` function).
 pub struct Cache<K, V> {
     name: &'static str,
+    owned: OnceLock<&'static str>,
     ttl: Duration,
     max: usize,
     map: Mutex<Option<HashMap<K, Entry<V>>>>,
@@ -130,6 +139,7 @@ impl<K, V> Cache<K, V> {
     pub const fn new(name: &'static str, ttl: Duration, max: usize) -> Self {
         Self {
             name,
+            owned: OnceLock::new(),
             ttl,
             max,
             map: Mutex::new(None),
@@ -137,6 +147,17 @@ impl<K, V> Cache<K, V> {
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
         }
+    }
+
+    /// Names the cache of a method after its type (generated code).
+    #[doc(hidden)]
+    pub fn __owned_by(&'static self, owner: &str, method: &str) -> &'static Self {
+        owned_name(&self.owned, owner, method);
+        self
+    }
+
+    fn name(&self) -> &'static str {
+        self.owned.get().copied().unwrap_or(self.name)
     }
 
     fn map(&self) -> std::sync::MutexGuard<'_, Option<HashMap<K, Entry<V>>>> {
@@ -156,7 +177,7 @@ where
 
     fn stats(&self) -> CacheStats {
         CacheStats {
-            name: self.name,
+            name: self.name(),
             store: "memory",
             entries: self.map().as_ref().map_or(0, HashMap::len),
             hits: self.hits.load(Ordering::Relaxed),
@@ -256,7 +277,7 @@ mod redis_store {
     use std::future::Future;
     use std::hash::Hash;
     use std::sync::atomic::{AtomicU64, Ordering};
-    use std::sync::{Arc, Mutex, Once, RwLock};
+    use std::sync::{Arc, Mutex, Once, OnceLock, RwLock};
     use std::time::{Duration, Instant};
 
     use phurax_core::{BoxFuture, Config, Container, Result};
@@ -286,7 +307,12 @@ mod redis_store {
             return Ok(());
         };
         let config: &Config = container.config();
-        let prefix: String = config.get_or("cache.redis.prefix", "phurax:cache".to_string())?;
+        // Default `phurax:<app namespace>:cache`: applications on one Redis
+        // never read each other's entries.
+        let prefix: String = match config.get_opt::<String>("cache.redis.prefix")? {
+            Some(prefix) => prefix,
+            None => default_prefix(&crate::namespace::app_namespace(config)?),
+        };
         let max: i64 = config.get_or("cache.redis.max_value_bytes", 1_048_576i64)?;
         if prefix.is_empty() || prefix.contains(['*', '?', '[', ']', '\\']) {
             return Err(phurax_core::Error::config(
@@ -304,6 +330,10 @@ mod redis_store {
             max_value_bytes: max as usize,
         }));
         Ok(())
+    }
+
+    pub(crate) fn default_prefix(namespace: &str) -> String {
+        format!("phurax:{namespace}:cache")
     }
 
     fn escape_glob(s: &str) -> String {
@@ -330,6 +360,7 @@ mod redis_store {
     /// `#[cached(store = "redis")]` function).
     pub struct RedisCache<K, V> {
         name: &'static str,
+        owned: OnceLock<&'static str>,
         ttl: Duration,
         inflight: Mutex<Option<HashMap<K, Arc<OnceCell<V>>>>>,
         registered: Once,
@@ -343,6 +374,7 @@ mod redis_store {
         pub const fn new(name: &'static str, ttl: Duration) -> Self {
             Self {
                 name,
+                owned: OnceLock::new(),
                 ttl,
                 inflight: Mutex::new(None),
                 registered: Once::new(),
@@ -352,11 +384,22 @@ mod redis_store {
             }
         }
 
+        /// Names the cache of a method after its type (generated code).
+        #[doc(hidden)]
+        pub fn __owned_by(&'static self, owner: &str, method: &str) -> &'static Self {
+            super::owned_name(&self.owned, owner, method);
+            self
+        }
+
+        fn name(&self) -> &'static str {
+            self.owned.get().copied().unwrap_or(self.name)
+        }
+
         fn warn(&self, what: &str, error: &dyn std::fmt::Display) {
             let mut last = self.last_warning.lock().unwrap_or_else(|e| e.into_inner());
             if last.is_none_or(|t| t.elapsed() > Duration::from_secs(30)) {
                 *last = Some(Instant::now());
-                tracing::warn!(cache = self.name, %error, "Redis cache: {what}; computing without the cache");
+                tracing::warn!(cache = self.name(), %error, "Redis cache: {what}; computing without the cache");
             }
         }
     }
@@ -365,7 +408,7 @@ mod redis_store {
         fn clear(&self) -> BoxFuture<'_, ()> {
             Box::pin(async move {
                 let Some(shared) = shared() else { return };
-                let pattern = format!("{}:{}:*", shared.prefix, escape_glob(self.name));
+                let pattern = format!("{}:{}:*", shared.prefix, escape_glob(self.name()));
                 let mut conn = shared.conn.clone();
                 let mut cursor = 0u64;
                 loop {
@@ -380,7 +423,7 @@ mod redis_store {
                     let (next, keys) = match res {
                         Ok(r) => r,
                         Err(e) => {
-                            tracing::warn!(cache = self.name, error = %e, "Redis cache could not be invalidated");
+                            tracing::warn!(cache = self.name(), error = %e, "Redis cache could not be invalidated");
                             return;
                         }
                     };
@@ -390,7 +433,7 @@ mod redis_store {
                             .query_async::<()>(&mut conn)
                             .await
                     {
-                        tracing::warn!(cache = self.name, error = %e, "Redis cache could not be invalidated");
+                        tracing::warn!(cache = self.name(), error = %e, "Redis cache could not be invalidated");
                         return;
                     }
                     if next == 0 {
@@ -403,7 +446,7 @@ mod redis_store {
 
         fn stats(&self) -> CacheStats {
             CacheStats {
-                name: self.name,
+                name: self.name(),
                 store: "redis",
                 entries: 0,
                 hits: self.hits.load(Ordering::Relaxed),
@@ -421,7 +464,7 @@ mod redis_store {
             let bytes = serde_json::to_vec(key).ok()?;
             let hash = Sha256::digest(&bytes);
             let hex: String = hash.iter().map(|b| format!("{b:02x}")).collect();
-            Some(format!("{}:{}:{hex}", shared.prefix, self.name))
+            Some(format!("{}:{}:{hex}", shared.prefix, self.name()))
         }
 
         /// The cached value for `key`, or the result of `compute` (stored
@@ -496,7 +539,7 @@ mod redis_store {
                         return Ok(v);
                     }
                     Err(e) => {
-                        tracing::debug!(cache = self.name, error = %e, "stale cache entry replaced")
+                        tracing::debug!(cache = self.name(), error = %e, "stale cache entry replaced")
                     }
                 },
                 Ok(None) => {}
@@ -556,6 +599,11 @@ impl<K, V> RedisCache<K, V> {
     #[doc(hidden)]
     pub const fn new(_: &'static str, _: Duration) -> Self {
         Self(std::marker::PhantomData)
+    }
+
+    #[doc(hidden)]
+    pub fn __owned_by(&'static self, _: &str, _: &str) -> &'static Self {
+        self
     }
 
     #[doc(hidden)]
@@ -658,5 +706,13 @@ mod tests {
             out.push(h.await.unwrap());
         }
         out
+    }
+
+    #[cfg(feature = "redis")]
+    #[test]
+    fn redis_prefixes_are_per_application() {
+        let shop = redis_store::default_prefix("shop");
+        assert_eq!(shop, "phurax:shop:cache");
+        assert_ne!(shop, redis_store::default_prefix("admin"));
     }
 }

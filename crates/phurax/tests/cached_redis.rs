@@ -36,7 +36,7 @@ impl Cards {
 
 async fn keys(redis: &Redis) -> Vec<String> {
     let mut c = redis.connection();
-    let mut keys: Vec<String> = c.keys("phurax:cache:test.card:*").await.unwrap();
+    let mut keys: Vec<String> = c.keys("phurax:*:cache:test.card:*").await.unwrap();
     keys.sort();
     keys
 }

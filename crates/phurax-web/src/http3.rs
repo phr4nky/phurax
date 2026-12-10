@@ -23,6 +23,11 @@
 //!   can receive (QUIC retry) once a quarter of the connections are in use,
 //!   so a spoofed flood cannot fill the server.
 //! - 0-RTT is off: no replayable early data reaches the endpoints.
+//! - Client certificates: `[server.tls] client_auth` and `client_ca_file`
+//!   apply here too (and to WebTransport), with the same verifier as over
+//!   TCP, so `client_auth = "require"` cannot be bypassed over QUIC; the
+//!   verified certificate reaches the request as
+//!   [`PeerCertificate`](crate::tls::PeerCertificate), as over TCP.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -40,6 +45,8 @@ use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use serde::Deserialize;
 use tower::ServiceExt;
+
+use crate::tls::PeerCertificate;
 
 /// `[server.http3]`.
 #[derive(Clone, Debug, Deserialize)]
@@ -68,6 +75,9 @@ pub struct Http3Config {
     /// `[server.http3.webtransport]`.
     #[cfg(feature = "webtransport")]
     pub webtransport: crate::webtransport::WebTransportConfig,
+    /// `[server.tls]`, for its client certificate settings.
+    #[serde(skip)]
+    tls: Option<crate::tls::TlsConfig>,
 }
 
 impl Default for Http3Config {
@@ -85,6 +95,7 @@ impl Default for Http3Config {
             idle_timeout_secs: 30,
             #[cfg(feature = "webtransport")]
             webtransport: Default::default(),
+            tls: None,
         }
     }
 }
@@ -92,7 +103,7 @@ impl Default for Http3Config {
 impl Http3Config {
     /// `[server.http3]`, checked: `None` when off.
     pub fn load(config: &Config) -> Result<Option<Self>> {
-        let cfg: Self = config.get_section("server.http3")?;
+        let mut cfg: Self = config.get_section("server.http3")?;
         if !cfg.enabled {
             return Ok(None);
         }
@@ -114,6 +125,9 @@ impl Http3Config {
         }
         #[cfg(feature = "webtransport")]
         cfg.webtransport.validate()?;
+        // The client certificate requirement of `[server.tls]` holds on the
+        // QUIC listener too: one that skipped it would bypass mTLS.
+        cfg.tls = crate::tls::TlsConfig::load(config)?;
         Ok(Some(cfg))
     }
 
@@ -154,10 +168,19 @@ impl Http3Config {
         }
         let key = PrivateKeyDer::from_pem_slice(&read("key_file", key_file)?)
             .map_err(|_| Error::config("server.http3.key_file is not a PEM private key"))?;
-        let mut tls = rustls::ServerConfig::builder_with_provider(phurax_core::net::tls_provider())
+        let provider = phurax_core::net::tls_provider();
+        let builder = rustls::ServerConfig::builder_with_provider(provider.clone())
             .with_protocol_versions(&[&rustls::version::TLS13])
-            .map_err(|e| Error::config(format!("server.http3: {e}")))?
-            .with_no_client_auth()
+            .map_err(|e| Error::config(format!("server.http3: {e}")))?;
+        let verifier = match &self.tls {
+            Some(tls) => tls.client_verifier(provider)?,
+            None => None,
+        };
+        let builder = match verifier {
+            Some(verifier) => builder.with_client_cert_verifier(verifier),
+            None => builder.with_no_client_auth(),
+        };
+        let mut tls = builder
             .with_single_cert(certs, key)
             .map_err(|e| Error::config(format!("server.http3: certificate and key: {e}")))?;
         tls.alpn_protocols = vec![b"h3".to_vec()];
@@ -256,17 +279,19 @@ async fn connection(
             .enable_datagram(true)
             .max_webtransport_sessions(1);
     }
+    let peer = peer_certificate(&conn);
     let mut h3 = builder.build(h3_quinn::Connection::new(conn)).await?;
     #[cfg(feature = "webtransport")]
     if cfg.webtransport() {
-        return crate::webtransport::connection(router, h3, remote, cfg).await;
+        return crate::webtransport::connection(router, h3, remote, peer, cfg).await;
     }
     while let Some(resolver) = h3.accept().await? {
         let router = router.clone();
+        let peer = peer.clone();
         tokio::spawn(async move {
             match resolver.resolve_request().await {
                 Ok((req, stream)) => {
-                    if let Err(e) = request(router, req, stream, remote).await {
+                    if let Err(e) = request(router, req, stream, remote, peer).await {
                         tracing::debug!(%remote, error = %e, "HTTP/3 request failed");
                     }
                 }
@@ -277,12 +302,23 @@ async fn connection(
     Ok(())
 }
 
+/// The verified client certificate of a QUIC connection, if it sent one.
+fn peer_certificate(conn: &quinn::Connection) -> Option<PeerCertificate> {
+    let identity = conn.peer_identity()?;
+    let chain = identity.downcast_ref::<Vec<CertificateDer<'static>>>()?;
+    PeerCertificate::from_chain(chain)
+}
+
 pub(crate) type Stream = h3::server::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>;
 pub(crate) type SendHalf = h3::server::RequestStream<h3_quinn::SendStream<Bytes>, Bytes>;
 
 /// What every request over HTTP/3 gets: `Host` from `:authority` (endpoints
-/// read `Host`) and the client address.
-pub(crate) fn prepare(parts: &mut axum::http::request::Parts, remote: SocketAddr) {
+/// read `Host`), the client address and its verified certificate.
+pub(crate) fn prepare(
+    parts: &mut axum::http::request::Parts,
+    remote: SocketAddr,
+    peer: Option<&PeerCertificate>,
+) {
     if !parts.headers.contains_key(header::HOST)
         && let Some(authority) = parts.uri.authority()
         && let Ok(v) = HeaderValue::from_str(authority.as_str())
@@ -290,6 +326,11 @@ pub(crate) fn prepare(parts: &mut axum::http::request::Parts, remote: SocketAddr
         parts.headers.insert(header::HOST, v);
     }
     parts.extensions.insert(ConnectInfo(remote));
+    // Only the listener sets it: a value from elsewhere never stays.
+    parts.extensions.remove::<PeerCertificate>();
+    if let Some(peer) = peer {
+        parts.extensions.insert(peer.clone());
+    }
 }
 
 pub(crate) async fn request(
@@ -297,10 +338,11 @@ pub(crate) async fn request(
     req: Request<()>,
     stream: Stream,
     remote: SocketAddr,
+    peer: Option<PeerCertificate>,
 ) -> std::result::Result<(), h3::error::StreamError> {
     let (mut send, recv) = stream.split();
     let (mut parts, ()) = req.into_parts();
-    prepare(&mut parts, remote);
+    prepare(&mut parts, remote, peer.as_ref());
     let body = futures_util::stream::unfold(recv, |mut recv| async move {
         match recv.recv_data().await {
             Ok(Some(mut chunk)) => {
@@ -376,5 +418,39 @@ mod tests {
         assert_eq!(cfg.alt_svc(8443).unwrap(), "h3=\":8443\"; ma=86400");
         let off = Config::from_toml_str("", phurax_core::Profile::Test).unwrap();
         assert!(Http3Config::load(&off).unwrap().is_none());
+    }
+
+    /// `[server.tls] client_auth` holds on the QUIC listener too: the client
+    /// CA is part of its TLS setup (a missing one stops the start, where the
+    /// listener used to accept clients without a certificate).
+    #[test]
+    fn client_auth_of_server_tls_applies() {
+        let dir = std::env::temp_dir().join(format!("phurax-h3-unit-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let missing = dir.join("no-such-ca.crt");
+        let toml = format!(
+            "[server.tls]\ncert_file = \"a\"\nkey_file = \"b\"\nclient_auth = \"require\"\n\
+             client_ca_file = \"{}\"\n[server.http3]\nenabled = true\ncert_file = \"a\"\n\
+             key_file = \"b\"\n",
+            missing.display()
+        );
+        let config = Config::from_toml_str(&toml, phurax_core::Profile::Test).unwrap();
+        let cfg = Http3Config::load(&config).unwrap().unwrap();
+        let tls = cfg.tls.as_ref().expect("server.tls is read for HTTP/3");
+        assert_eq!(tls.client_auth, crate::tls::ClientAuth::Require);
+        let e = tls
+            .client_verifier(phurax_core::net::tls_provider())
+            .expect_err("the client CA is loaded for HTTP/3");
+        assert!(e.to_string().contains("client_ca_file"), "{e}");
+
+        // `client_auth` without a CA: refused as for TCP.
+        let config = Config::from_toml_str(
+            "[server.tls]\ncert_file = \"a\"\nkey_file = \"b\"\nclient_auth = \"require\"\n\
+             [server.http3]\nenabled = true\ncert_file = \"a\"\nkey_file = \"b\"\n",
+            phurax_core::Profile::Test,
+        )
+        .unwrap();
+        let e = Http3Config::load(&config).unwrap_err();
+        assert!(e.to_string().contains("client_ca_file"), "{e}");
     }
 }

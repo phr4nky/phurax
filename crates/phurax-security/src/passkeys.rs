@@ -9,6 +9,7 @@
 //! origins = ["https://app.example.com"]       # pages that may use them
 //! rp_name = "Example"
 //! user_verification = "required"              # or "preferred"
+//! snapshot_max_age_secs = 604800              # log in at the IdP at least weekly
 //! ```
 //!
 //! Endpoints under `[auth.session] path` (default `/auth`), see the session
@@ -23,7 +24,11 @@
 //! - Attestation is not requested (`none`): passkeys are accepted from any
 //!   authenticator; the public key is what is trusted.
 //! - The session runs as the principal of the user's last identity-provider
-//!   login (roles, tenant, permissions), refreshed at every such login.
+//!   login (roles, tenant, permissions), refreshed at every such login. A
+//!   passkey login is refused once that login is older than
+//!   `snapshot_max_age_secs` (default 7 days): the user logs in at the
+//!   identity provider again, so a user disabled or demoted there loses the
+//!   old roles. Passkey logins never make the snapshot younger.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -58,6 +63,9 @@ pub struct PasskeyConfig {
     pub timeout_secs: u64,
     /// Passkeys per user at most.
     pub max_per_user: usize,
+    /// How old the user's last identity-provider login may be for a
+    /// passkey login, in seconds (default 7 days).
+    pub snapshot_max_age_secs: u64,
 }
 
 impl Default for PasskeyConfig {
@@ -70,6 +78,7 @@ impl Default for PasskeyConfig {
             user_verification: "required".into(),
             timeout_secs: 300,
             max_per_user: 10,
+            snapshot_max_age_secs: 7 * 24 * 3600,
         }
     }
 }
@@ -119,6 +128,12 @@ impl PasskeyConfig {
         if !(1..=100).contains(&self.max_per_user) {
             return err("max_per_user must be 1 to 100".into());
         }
+        if !(60..=KEEP.as_secs()).contains(&self.snapshot_max_age_secs) {
+            return err(format!(
+                "snapshot_max_age_secs must be 60 to {} (400 days)",
+                KEEP.as_secs()
+            ));
+        }
         Ok(())
     }
 }
@@ -132,6 +147,10 @@ pub(crate) struct Snapshot {
     roles: BTreeSet<String>,
     tenant: Option<String>,
     permissions: BTreeSet<String>,
+    /// When it was taken (Unix seconds); 0 for snapshots stored before this
+    /// was recorded, which counts as too old.
+    #[serde(default)]
+    taken: u64,
 }
 
 impl Snapshot {
@@ -142,6 +161,7 @@ impl Snapshot {
             roles: p.roles.clone(),
             tenant: p.tenant.clone(),
             permissions: p.permissions.clone(),
+            taken: now(),
         }
     }
 
@@ -243,6 +263,14 @@ impl Passkeys {
             .await
     }
 
+    /// A challenge: kept apart from sessions in a bounded store, so a flood
+    /// of anonymous login options cannot fill it.
+    async fn put_pending<T: Serialize>(&self, k: &str, v: &T, ttl: Duration) -> Result<()> {
+        self.store
+            .put_pending(k, serde_json::to_vec(v).map_err(Error::internal)?, ttl)
+            .await
+    }
+
     fn refuse(what: &str, Refused(reason): Refused) -> Error {
         tracing::warn!(target: "phurax::audit", action = "passkey.refused", ceremony = what, reason, "passkey refused");
         Error::unauthorized("the passkey was not accepted")
@@ -273,7 +301,7 @@ impl Passkeys {
             )));
         }
         let challenge = random();
-        self.put(
+        self.put_pending(
             &key("register", &challenge),
             &json!({ "subject": p.subject, "handle": handle }),
             self.ttl(),
@@ -380,7 +408,7 @@ impl Passkeys {
     pub(crate) async fn login_options(&self) -> Result<(Value, String)> {
         let challenge = random();
         let binding = random();
-        self.put(
+        self.put_pending(
             &key("login", &challenge),
             &key("binding", &binding),
             self.ttl(),
@@ -461,6 +489,15 @@ impl Passkeys {
             tracing::error!(target: "phurax::audit", action = "passkey.cloned", subject = %cred.subject, "passkey signature counter went back: possible cloned authenticator");
             return Err(refuse(Refused("signature counter did not increase")));
         }
+        // Roles from an old identity-provider login: the user may have been
+        // disabled or demoted there since.
+        if now().saturating_sub(user.snapshot.taken) > self.cfg.snapshot_max_age_secs {
+            tracing::info!(target: "phurax::audit", action = "passkey.refused", ceremony = "login", subject = %cred.subject, reason = "identity-provider login too old", "passkey refused");
+            return Err(Error::unauthorized(
+                "your last login at the identity provider is too old for a passkey login: \
+                 log in at the identity provider once, then the passkey works again",
+            ));
+        }
         cred.sign_count = parsed.sign_count;
         cred.last_used = Some(now());
         self.put(&cred_key, &cred, KEEP).await?;
@@ -531,6 +568,7 @@ mod tests {
             roles: BTreeSet::from(["admin".to_string()]),
             tenant: Some("t1".into()),
             permissions: BTreeSet::new(),
+            taken: now(),
         }
         .principal()
     }
@@ -609,6 +647,66 @@ mod tests {
                 .is_ok()
         );
         assert_eq!(pk.list("alice").await.unwrap().len(), 1);
+    }
+
+    /// Sets when alice's snapshot was taken.
+    async fn age_snapshot(pk: &Passkeys, taken: u64) {
+        let k = key("user", "alice");
+        let mut user: User = pk.get(&k).await.unwrap().unwrap();
+        user.snapshot.taken = taken;
+        pk.put(&k, &user, KEEP).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_old_identity_provider_login_is_not_renewed_by_passkeys() {
+        let pk = passkeys();
+        let mut a = registered(&pk).await;
+        let max = pk.cfg.snapshot_max_age_secs;
+        // Logged in at the IdP almost too long ago: passkey logins work but
+        // do not make the snapshot younger.
+        let taken = now() - max + 30;
+        age_snapshot(&pk, taken).await;
+        a.count = 2;
+        let (body, binding) = login(&pk, &a, ORIGIN).await;
+        assert!(pk.login(&body, &binding).await.is_ok());
+        let user: User = pk.get(&key("user", "alice")).await.unwrap().unwrap();
+        assert_eq!(user.snapshot.taken, taken);
+        // Too old (e.g. the user was disabled at the IdP since): refused.
+        age_snapshot(&pk, now() - max - 1).await;
+        a.count = 3;
+        let (body, binding) = login(&pk, &a, ORIGIN).await;
+        let err = pk.login(&body, &binding).await.unwrap_err();
+        assert!(err.to_string().contains("identity provider"), "{err}");
+        // Snapshots stored before the time was recorded count as too old.
+        age_snapshot(&pk, 0).await;
+        a.count = 4;
+        let (body, binding) = login(&pk, &a, ORIGIN).await;
+        assert!(pk.login(&body, &binding).await.is_err());
+        // A fresh IdP login (with the IdP's current roles) renews it.
+        let demoted = Principal {
+            roles: BTreeSet::new(),
+            ..alice()
+        };
+        pk.refresh(&demoted).await.unwrap();
+        a.count = 5;
+        let (body, binding) = login(&pk, &a, ORIGIN).await;
+        let p = pk.login(&body, &binding).await.unwrap();
+        assert!(p.roles.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_flood_of_login_options_does_not_block_passkeys() {
+        // The store holds 1000 sessions; anonymous challenges beyond that
+        // only drop the oldest challenges.
+        let pk = passkeys();
+        let mut a = registered(&pk).await;
+        for _ in 0..2500 {
+            pk.login_options().await.unwrap();
+        }
+        a.count = 2;
+        let (body, binding) = login(&pk, &a, ORIGIN).await;
+        assert!(pk.login(&body, &binding).await.is_ok());
+        assert!(pk.registration_options(&alice()).await.is_ok());
     }
 
     async fn login(pk: &Passkeys, a: &Authenticator, origin: &str) -> (Value, String) {
@@ -731,5 +829,12 @@ mod tests {
             .validate(false)
             .is_err()
         );
+        for age in [0, 59, KEEP.as_secs() + 1] {
+            let c = PasskeyConfig {
+                snapshot_max_age_secs: age,
+                ..ok.clone()
+            };
+            assert!(c.validate(false).is_err(), "{age}");
+        }
     }
 }

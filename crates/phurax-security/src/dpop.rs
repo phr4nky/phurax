@@ -21,7 +21,8 @@
 //!
 //! Seen `jti` values are kept in memory per instance: a proof replayed to
 //! another instance within `max_age_secs` is not detected there. Keep
-//! `max_age_secs` short.
+//! `max_age_secs` short. They are kept per key, with a quota per key: a
+//! client that floods proofs signed by its own key only locks out that key.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -71,8 +72,12 @@ impl Default for DpopConfig {
     }
 }
 
-/// The most proofs remembered against replays.
-const MAX_SEEN: usize = 100_000;
+/// The most proofs remembered against replays, over all keys (bounds the
+/// memory; reaching it needs many keys, each over its quota).
+const MAX_SEEN: usize = 500_000;
+/// The most proofs remembered for one key (`cnf.jkt`): a key that sends
+/// more within `max_age_secs` is refused, other keys are not affected.
+const MAX_SEEN_PER_KEY: usize = 10_000;
 /// A proof's most bytes.
 const MAX_PROOF: usize = 8 * 1024;
 /// How far in the future `iat` may be (clock skew).
@@ -85,8 +90,16 @@ pub struct Dpop {
     /// without one.
     base: Option<url::Url>,
     dev: bool,
-    /// `jkt:jti` → when it may be forgotten.
-    seen: Mutex<HashMap<String, u64>>,
+    /// Proofs seen, per key.
+    seen: Mutex<Seen>,
+}
+
+/// Seen proofs: `jkt` → `jti` → when it may be forgotten.
+#[derive(Default)]
+struct Seen {
+    by_key: HashMap<String, HashMap<String, u64>>,
+    /// Entries over all keys.
+    total: usize,
 }
 
 /// One request's proof, method and URL.
@@ -170,7 +183,7 @@ impl Dpop {
             config,
             base,
             dev,
-            seen: Mutex::new(HashMap::new()),
+            seen: Mutex::new(Seen::default()),
         })
     }
 
@@ -281,27 +294,49 @@ impl Dpop {
         let jti = text("jti")
             .filter(|j| !j.is_empty() && j.len() <= 256)
             .ok_or_else(|| reject("no jti"))?;
-        self.first_use(
-            &format!("{thumb}:{jti}"),
-            iat + self.config.max_age_secs + FUTURE_SKEW,
-        )
+        self.first_use(&thumb, jti, iat + self.config.max_age_secs + FUTURE_SKEW)
     }
 
-    /// Remembers a proof until it is too old anyway; refuses one seen before.
-    fn first_use(&self, key: &str, until: u64) -> std::result::Result<(), Rejected> {
-        let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
-        if seen.len() >= MAX_SEEN {
-            let now = now();
-            seen.retain(|_, t| *t >= now);
-            if seen.len() >= MAX_SEEN {
-                // Fail closed: a flood of proofs must not open a replay window.
+    /// Remembers a proof of key `jkt` until it is too old anyway; refuses
+    /// one seen before. Fails closed when the key's quota (or the global
+    /// bound) is full: a flood of proofs must not open a replay window, and
+    /// one key's flood must not lock out the others.
+    fn first_use(&self, jkt: &str, jti: &str, until: u64) -> std::result::Result<(), Rejected> {
+        let mut guard = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+        let seen = &mut *guard;
+        let now = now();
+        if seen.total >= MAX_SEEN {
+            seen.by_key.retain(|_, jtis| {
+                jtis.retain(|_, t| *t >= now);
+                !jtis.is_empty()
+            });
+            seen.total = seen.by_key.values().map(HashMap::len).sum();
+            if seen.total >= MAX_SEEN {
                 tracing::warn!("DPoP: too many recent proofs to remember; proof refused");
                 return Err(reject("too many recent proofs"));
             }
         }
-        if seen.insert(key.to_string(), until).is_some() {
+        let jtis = seen.by_key.entry(jkt.to_string()).or_default();
+        if jtis.contains_key(jti) {
             return Err(reject("replayed (jti seen before)"));
         }
+        if jtis.len() >= MAX_SEEN_PER_KEY {
+            let before = jtis.len();
+            jtis.retain(|_, t| *t >= now);
+            seen.total -= before - jtis.len();
+            if jtis.len() >= MAX_SEEN_PER_KEY {
+                tracing::warn!(
+                    jkt,
+                    "DPoP: too many recent proofs for one key; proof refused"
+                );
+                return Err(reject(
+                    "too many recent proofs for this key (send fewer requests per key \
+                     or lower auth.dpop.max_age_secs)",
+                ));
+            }
+        }
+        jtis.insert(jti.to_string(), until);
+        seen.total += 1;
         Ok(())
     }
 }
@@ -417,6 +452,38 @@ pub(crate) mod tests {
         // Replayed: refused.
         let err = check(&d, &proof, &key.jkt()).unwrap_err();
         assert!(err.0.contains("replayed"), "{}", err.0);
+    }
+
+    #[test]
+    fn one_key_flooding_proofs_does_not_lock_out_other_keys() {
+        let d = dpop();
+        let until = now() + 60;
+        for i in 0..MAX_SEEN_PER_KEY {
+            d.first_use("attacker-jkt", &format!("TEST-{i}"), until)
+                .unwrap();
+        }
+        // The flooding key is refused (fail closed, no replay window) ...
+        let err = d.first_use("attacker-jkt", "TEST-more", until).unwrap_err();
+        assert!(err.0.contains("too many recent proofs"), "{}", err.0);
+        // ... every other key still passes, once.
+        let key = ClientKey::new();
+        let proof = key.proof("POST", "https://api.example.com/v1/orders", "the-token");
+        assert!(check(&d, &proof, &key.jkt()).is_ok());
+        assert!(
+            check(&d, &proof, &key.jkt())
+                .unwrap_err()
+                .0
+                .contains("replayed")
+        );
+        // The same jti under another key is a different proof.
+        assert!(d.first_use("other-jkt", "TEST-0", until).is_ok());
+        // Expired entries free the key's quota again.
+        let d = dpop();
+        for i in 0..MAX_SEEN_PER_KEY {
+            d.first_use("k", &format!("TEST-{i}"), 0).unwrap();
+        }
+        assert!(d.first_use("k", "TEST-new", until).is_ok());
+        assert_eq!(d.seen.lock().unwrap().total, 1);
     }
 
     #[test]

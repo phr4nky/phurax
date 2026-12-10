@@ -14,6 +14,7 @@
 //! store = "redis"                 # "memory" (per instance, default) or "redis" (shared)
 //! max_response_bytes = 1048576    # larger responses are not kept
 //! max_entries = 10000             # memory store: most keys held
+//! max_entries_per_caller = 1000   # memory store: most keys of one caller (default max_entries / 10)
 //! max_memory_bytes = 67108864     # memory store: most bytes held
 //! ```
 //!
@@ -39,9 +40,12 @@
 //!   string is accepted); others get `400`. `#[idempotent(required)]` refuses
 //!   requests without the header with `400`.
 //! - The store is fail-closed: while it is unreachable or full, idempotent
-//!   requests with a key get `503`.
+//!   requests with a key get `503`. A full memory store first drops expired
+//!   keys, then the oldest completed ones; one caller holds at most
+//!   `max_entries_per_caller` keys (its own oldest completed key makes
+//!   room), so one caller cannot lock everyone else out.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::future::poll_fn;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -93,7 +97,22 @@ pub trait IdempotencyStore: Send + Sync + 'static {
         ttl: Duration,
     ) -> BoxFuture<'a, Result<Option<Vec<u8>>>>;
 
-    /// Replaces `current` under `key` with `value` for `ttl`; does nothing
+    /// [`put_new`](Self::put_new) for a key of `caller` (the scope of the
+    /// key's owner), so a bounded store can limit the keys per caller. The
+    /// default ignores the caller.
+    fn put_new_for<'a>(
+        &'a self,
+        caller: &'a str,
+        key: &'a str,
+        value: &'a [u8],
+        ttl: Duration,
+    ) -> BoxFuture<'a, Result<Option<Vec<u8>>>> {
+        let _ = caller;
+        self.put_new(key, value, ttl)
+    }
+
+    /// Replaces `current` under `key` with `value` for `ttl` (the request
+    /// completed); does nothing
     /// if the key holds anything else (or nothing).
     fn replace<'a>(
         &'a self,
@@ -107,61 +126,166 @@ pub trait IdempotencyStore: Send + Sync + 'static {
     fn remove<'a>(&'a self, key: &'a str, current: &'a [u8]) -> BoxFuture<'a, Result<()>>;
 }
 
-/// Keys in this process, bounded by entries and bytes (expired ones are
-/// dropped first; when it is still full, new keys get `503`).
+/// Keys in this process, bounded by entries and bytes, and per caller.
+///
+/// When it is full, expired keys go first, then the oldest completed ones
+/// (their responses are no longer replayed). Keys of running requests are
+/// never evicted (that would run a request twice): when only those are
+/// left, new keys get `503`. One caller holds at most `max_per_caller`
+/// keys; past that its own oldest completed key makes room, so one caller
+/// cannot push everyone else out.
 pub struct MemoryIdempotencyStore {
     entries: Mutex<MemoryEntries>,
     max_entries: usize,
     max_bytes: usize,
+    max_per_caller: usize,
+}
+
+struct Entry {
+    until: Instant,
+    value: Vec<u8>,
+    caller: String,
+    /// Unique per write; orders completed keys oldest first.
+    id: u64,
+    /// Completed (`replace`d), so it may be evicted.
+    done: bool,
+}
+
+#[derive(Default)]
+struct CallerEntries {
+    count: usize,
+    done: BTreeMap<u64, String>,
 }
 
 #[derive(Default)]
 struct MemoryEntries {
-    map: HashMap<String, (Instant, Vec<u8>)>,
+    map: HashMap<String, Entry>,
     bytes: usize,
+    /// All keys by expiry.
+    expiry: BTreeMap<(Instant, u64), String>,
+    /// Completed keys, oldest first.
+    done: BTreeMap<u64, String>,
+    callers: HashMap<String, CallerEntries>,
+    next_id: u64,
 }
 
 impl MemoryEntries {
+    /// Drops expired keys (only those: no scan of the live ones).
     fn purge(&mut self, now: Instant) {
-        let mut freed = 0;
-        self.map.retain(|k, (until, v)| {
-            let keep = *until > now;
-            if !keep {
-                freed += k.len() + v.len();
+        while let Some(((until, _), key)) = self.expiry.first_key_value() {
+            if *until > now {
+                break;
             }
-            keep
-        });
-        self.bytes -= freed;
+            let key = key.clone();
+            self.remove_key(&key);
+        }
     }
 
     fn live(&self, key: &str, now: Instant) -> Option<&Vec<u8>> {
         self.map
             .get(key)
-            .filter(|(until, _)| *until > now)
-            .map(|(_, v)| v)
+            .filter(|e| e.until > now)
+            .map(|e| &e.value)
     }
 
-    fn insert(&mut self, key: &str, value: &[u8], until: Instant) {
-        if let Some((_, old)) = self.map.remove(key) {
-            self.bytes -= key.len() + old.len();
+    fn remove_key(&mut self, key: &str) {
+        let Some(e) = self.map.remove(key) else {
+            return;
+        };
+        self.bytes -= key.len() + e.value.len();
+        self.expiry.remove(&(e.until, e.id));
+        if e.done {
+            self.done.remove(&e.id);
         }
+        if let Some(c) = self.callers.get_mut(&e.caller) {
+            c.count -= 1;
+            if e.done {
+                c.done.remove(&e.id);
+            }
+            if c.count == 0 {
+                self.callers.remove(&e.caller);
+            }
+        }
+    }
+
+    fn insert(&mut self, key: &str, caller: &str, value: &[u8], until: Instant, done: bool) {
+        self.remove_key(key);
+        self.next_id += 1;
+        let id = self.next_id;
         self.bytes += key.len() + value.len();
-        self.map.insert(key.to_string(), (until, value.to_vec()));
+        self.expiry.insert((until, id), key.to_string());
+        let c = self.callers.entry(caller.to_string()).or_default();
+        c.count += 1;
+        if done {
+            c.done.insert(id, key.to_string());
+            self.done.insert(id, key.to_string());
+        }
+        self.map.insert(
+            key.to_string(),
+            Entry {
+                until,
+                value: value.to_vec(),
+                caller: caller.to_string(),
+                id,
+                done,
+            },
+        );
+    }
+
+    /// Evicts the oldest completed key; `false` if there is none.
+    fn evict_oldest_done(&mut self) -> bool {
+        let Some((_, key)) = self.done.first_key_value() else {
+            return false;
+        };
+        let key = key.clone();
+        self.remove_key(&key);
+        true
+    }
+
+    /// Evicts the oldest completed key of `caller`; `false` if it has none.
+    fn evict_oldest_done_of(&mut self, caller: &str) -> bool {
+        let Some(key) = self
+            .callers
+            .get(caller)
+            .and_then(|c| c.done.first_key_value())
+            .map(|(_, k)| k.clone())
+        else {
+            return false;
+        };
+        self.remove_key(&key);
+        true
+    }
+
+    fn count_of(&self, caller: &str) -> usize {
+        self.callers.get(caller).map_or(0, |c| c.count)
     }
 }
 
 impl MemoryIdempotencyStore {
-    /// At most `max_entries` keys and `max_bytes` bytes.
+    /// At most `max_entries` keys and `max_bytes` bytes; one caller holds
+    /// at most a tenth of the keys (see [`max_per_caller`](Self::max_per_caller)).
     pub fn new(max_entries: usize, max_bytes: usize) -> Self {
+        let max_entries = max_entries.max(1);
         Self {
             entries: Mutex::new(MemoryEntries::default()),
-            max_entries: max_entries.max(1),
+            max_entries,
             max_bytes: max_bytes.max(1),
+            max_per_caller: (max_entries / 10).max(1),
         }
+    }
+
+    /// At most `max` keys per caller (at least 1, at most `max_entries`).
+    pub fn max_per_caller(mut self, max: usize) -> Self {
+        self.max_per_caller = max.clamp(1, self.max_entries);
+        self
     }
 
     fn full() -> Error {
         Error::unavailable("the idempotency store is full")
+    }
+
+    fn caller_full() -> Error {
+        Error::unavailable("too many idempotent requests of this caller are still running")
     }
 }
 
@@ -178,20 +302,37 @@ impl IdempotencyStore for MemoryIdempotencyStore {
         value: &'a [u8],
         ttl: Duration,
     ) -> BoxFuture<'a, Result<Option<Vec<u8>>>> {
+        self.put_new_for("", key, value, ttl)
+    }
+
+    fn put_new_for<'a>(
+        &'a self,
+        caller: &'a str,
+        key: &'a str,
+        value: &'a [u8],
+        ttl: Duration,
+    ) -> BoxFuture<'a, Result<Option<Vec<u8>>>> {
         Box::pin(async move {
             let now = Instant::now();
             let mut e = self.entries.lock().unwrap_or_else(|p| p.into_inner());
             if let Some(v) = e.live(key, now) {
                 return Ok(Some(v.clone()));
             }
+            e.purge(now);
+            // The caller's own oldest completed keys make room first (an
+            // empty caller is unscoped: `put_new`).
+            while !caller.is_empty() && e.count_of(caller) >= self.max_per_caller {
+                if !e.evict_oldest_done_of(caller) {
+                    return Err(Self::caller_full());
+                }
+            }
             let size = key.len() + value.len();
-            if e.map.len() >= self.max_entries || e.bytes + size > self.max_bytes {
-                e.purge(now);
-                if e.map.len() >= self.max_entries || e.bytes + size > self.max_bytes {
+            while e.map.len() >= self.max_entries || e.bytes + size > self.max_bytes {
+                if !e.evict_oldest_done() {
                     return Err(Self::full());
                 }
             }
-            e.insert(key, value, now + ttl);
+            e.insert(key, caller, value, now + ttl, false);
             Ok(None)
         })
     }
@@ -212,11 +353,19 @@ impl IdempotencyStore for MemoryIdempotencyStore {
             let grows = value.len().saturating_sub(current.len());
             if e.bytes + grows > self.max_bytes {
                 e.purge(now);
-                if e.bytes + grows > self.max_bytes {
-                    return Err(Self::full());
+                // Older completed keys make room; never this running one.
+                while e.bytes + grows > self.max_bytes {
+                    if !e.evict_oldest_done() {
+                        return Err(Self::full());
+                    }
                 }
             }
-            e.insert(key, value, now + ttl);
+            let caller = e
+                .map
+                .get(key)
+                .map(|en| en.caller.clone())
+                .unwrap_or_default();
+            e.insert(key, &caller, value, now + ttl, true);
             Ok(())
         })
     }
@@ -224,10 +373,11 @@ impl IdempotencyStore for MemoryIdempotencyStore {
     fn remove<'a>(&'a self, key: &'a str, current: &'a [u8]) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
             let mut e = self.entries.lock().unwrap_or_else(|p| p.into_inner());
-            if e.map.get(key).is_some_and(|(_, v)| v.as_slice() == current)
-                && let Some((_, old)) = e.map.remove(key)
+            if e.map
+                .get(key)
+                .is_some_and(|en| en.value.as_slice() == current)
             {
-                e.bytes -= key.len() + old.len();
+                e.remove_key(key);
             }
             Ok(())
         })
@@ -658,7 +808,7 @@ pub async fn __endpoint(
     .encode();
     let held = match keys
         .store
-        .put_new(&store_key, &running, keys.lock_ttl)
+        .put_new_for(&caller, &store_key, &running, keys.lock_ttl)
         .await
     {
         Err(e) => return unavailable(&e),
@@ -771,6 +921,7 @@ struct IdempotencyConfig {
     store: String,
     max_response_bytes: usize,
     max_entries: usize,
+    max_entries_per_caller: Option<usize>,
     max_memory_bytes: usize,
 }
 
@@ -780,6 +931,7 @@ impl Default for IdempotencyConfig {
             store: "memory".into(),
             max_response_bytes: 1024 * 1024,
             max_entries: 10_000,
+            max_entries_per_caller: None,
             max_memory_bytes: 64 * 1024 * 1024,
         }
     }
@@ -809,10 +961,18 @@ impl Extension for IdempotencyKeyExtension {
             ));
         }
         let store: Arc<dyn IdempotencyStore> = match cfg.store.as_str() {
-            "memory" => Arc::new(MemoryIdempotencyStore::new(
-                cfg.max_entries,
-                cfg.max_memory_bytes,
-            )),
+            "memory" => {
+                let mut store = MemoryIdempotencyStore::new(cfg.max_entries, cfg.max_memory_bytes);
+                if let Some(max) = cfg.max_entries_per_caller {
+                    if max == 0 {
+                        return Err(Error::config(
+                            "http.idempotency.max_entries_per_caller must be at least 1 (default: a tenth of max_entries)",
+                        ));
+                    }
+                    store = store.max_per_caller(max);
+                }
+                Arc::new(store)
+            }
             "redis" => redis_store(container)?,
             other => {
                 return Err(Error::config(format!(
@@ -858,9 +1018,10 @@ fn redis_store(container: &Container) -> Result<Arc<dyn IdempotencyStore>> {
             "http.idempotency.store = \"redis\" needs the redis extension (`[redis] url`)",
         )
     })?;
-    Ok(Arc::new(redis_store::RedisIdempotencyStore(
-        redis.connection(),
-    )))
+    Ok(Arc::new(redis_store::RedisIdempotencyStore {
+        conn: redis.connection(),
+        namespace: crate::namespace::app_namespace(container.config())?,
+    }))
 }
 
 #[cfg(feature = "redis")]
@@ -872,12 +1033,17 @@ mod redis_store {
 
     use super::IdempotencyStore;
 
-    /// Keys in Redis, shared by all instances. The key names are SHA-256
-    /// hashes (of caller, endpoint and client key), never the ids.
-    pub(super) struct RedisIdempotencyStore(pub(super) ConnectionManager);
+    /// Keys in Redis, shared by all instances of this application. The key
+    /// names are SHA-256 hashes (of caller, endpoint and client key), never
+    /// the ids, in the application's namespace: another application on the
+    /// same Redis never replays this one's responses.
+    pub(super) struct RedisIdempotencyStore {
+        pub(super) conn: ConnectionManager,
+        pub(super) namespace: String,
+    }
 
-    pub(super) fn redis_key(key: &str) -> String {
-        format!("phurax:idem:{key}")
+    pub(super) fn redis_key(namespace: &str, key: &str) -> String {
+        format!("phurax:{namespace}:idem:{key}")
     }
 
     const PUT_NEW: &str = "local v = redis.call('GET', KEYS[1]) if v then return v end \
@@ -904,9 +1070,9 @@ mod redis_store {
             ttl: Duration,
         ) -> BoxFuture<'a, Result<Option<Vec<u8>>>> {
             Box::pin(async move {
-                let mut c = self.0.clone();
+                let mut c = self.conn.clone();
                 redis::Script::new(PUT_NEW)
-                    .key(redis_key(key))
+                    .key(redis_key(&self.namespace, key))
                     .arg(value)
                     .arg(millis(ttl))
                     .invoke_async::<Option<Vec<u8>>>(&mut c)
@@ -923,9 +1089,9 @@ mod redis_store {
             ttl: Duration,
         ) -> BoxFuture<'a, Result<()>> {
             Box::pin(async move {
-                let mut c = self.0.clone();
+                let mut c = self.conn.clone();
                 redis::Script::new(REPLACE)
-                    .key(redis_key(key))
+                    .key(redis_key(&self.namespace, key))
                     .arg(current)
                     .arg(value)
                     .arg(millis(ttl))
@@ -938,9 +1104,9 @@ mod redis_store {
 
         fn remove<'a>(&'a self, key: &'a str, current: &'a [u8]) -> BoxFuture<'a, Result<()>> {
             Box::pin(async move {
-                let mut c = self.0.clone();
+                let mut c = self.conn.clone();
                 redis::Script::new(REMOVE)
-                    .key(redis_key(key))
+                    .key(redis_key(&self.namespace, key))
                     .arg(current)
                     .invoke_async::<i64>(&mut c)
                     .await
@@ -1062,7 +1228,7 @@ mod tests {
         let long = Duration::from_secs(60);
         assert_eq!(store.put_new("a", b"1", short).await.unwrap(), None);
         assert_eq!(store.put_new("b", b"2", long).await.unwrap(), None);
-        // Full while both live: refused, not evicted (that would run a
+        // Full while both run: refused, not evicted (that would run a
         // request twice).
         assert!(store.put_new("c", b"3", long).await.is_err());
         tokio::time::sleep(Duration::from_millis(40)).await;
@@ -1075,11 +1241,107 @@ mod tests {
         assert!(big.replace("k", &[0; 4], &[1; 32], long).await.is_err());
     }
 
+    #[tokio::test]
+    async fn one_caller_cannot_fill_the_store() {
+        let store = MemoryIdempotencyStore::new(10, 1 << 20).max_per_caller(3);
+        let ttl = Duration::from_secs(60);
+        // The attacker's keys complete (e.g. 404): it keeps at most 3, its
+        // own oldest completed keys make room.
+        for i in 0..50 {
+            let k = format!("attacker-{i}");
+            assert_eq!(
+                store.put_new_for("mallory", &k, b"run", ttl).await.unwrap(),
+                None,
+                "{k}"
+            );
+            store.replace(&k, b"run", b"done", ttl).await.unwrap();
+        }
+        // Everyone else still gets new keys.
+        for who in ["alice", "bob", "carol"] {
+            assert_eq!(
+                store
+                    .put_new_for(who, &format!("{who}-k"), b"run", ttl)
+                    .await
+                    .unwrap(),
+                None,
+                "{who}"
+            );
+        }
+        // The newest completed keys of the attacker are still replayed.
+        assert_eq!(
+            store
+                .put_new_for("mallory", "attacker-49", b"run", ttl)
+                .await
+                .unwrap(),
+            Some(b"done".to_vec())
+        );
+        // Running keys are never evicted: a caller with only running keys
+        // at its quota is refused, others are not.
+        for i in 0..3 {
+            store
+                .put_new_for("slow", &format!("s{i}"), b"run", ttl)
+                .await
+                .unwrap();
+        }
+        assert!(store.put_new_for("slow", "s3", b"run", ttl).await.is_err());
+        assert_eq!(
+            store
+                .put_new_for("slow", "s0", b"other", ttl)
+                .await
+                .unwrap(),
+            Some(b"run".to_vec())
+        );
+    }
+
+    #[tokio::test]
+    async fn a_full_store_evicts_completed_keys_oldest_first() {
+        let store = MemoryIdempotencyStore::new(3, 1 << 20).max_per_caller(3);
+        let ttl = Duration::from_secs(60);
+        for (who, k) in [("a", "1"), ("b", "2"), ("c", "3")] {
+            store.put_new_for(who, k, b"run", ttl).await.unwrap();
+        }
+        store.replace("2", b"run", b"done", ttl).await.unwrap();
+        store.replace("1", b"run", b"done", ttl).await.unwrap();
+        // Full: `2` completed first and goes; `1` and the running `3` stay.
+        assert_eq!(
+            store.put_new_for("d", "4", b"run", ttl).await.unwrap(),
+            None
+        );
+        assert_eq!(
+            store.put_new_for("x", "1", b"x", ttl).await.unwrap(),
+            Some(b"done".to_vec())
+        );
+        assert_eq!(
+            store.put_new_for("x", "3", b"x", ttl).await.unwrap(),
+            Some(b"run".to_vec())
+        );
+        assert_eq!(
+            store.put_new_for("e", "5", b"run", ttl).await.unwrap(),
+            None
+        );
+        // Only running keys left: refused.
+        assert!(store.put_new_for("f", "6", b"run", ttl).await.is_err());
+        let e = store.entries.lock().unwrap();
+        assert_eq!(e.map.len(), 3);
+        assert_eq!(e.expiry.len(), 3);
+        assert!(e.done.is_empty());
+        assert_eq!(
+            e.bytes,
+            e.map
+                .iter()
+                .map(|(k, v)| k.len() + v.value.len())
+                .sum::<usize>()
+        );
+    }
+
     #[cfg(feature = "redis")]
     #[test]
     fn redis_keys_are_prefixed_hashes() {
-        let k = redis_store::redis_key(&hex(&hash_fields(&[b"alice", b"key"])));
-        assert!(k.starts_with("phurax:idem:"));
+        let h = hex(&hash_fields(&[b"alice", b"key"]));
+        let k = redis_store::redis_key("shop", &h);
+        assert!(k.starts_with("phurax:shop:idem:"));
         assert!(!k.contains("alice"));
+        // Another application on the same Redis has its own keys.
+        assert_ne!(k, redis_store::redis_key("admin", &h));
     }
 }

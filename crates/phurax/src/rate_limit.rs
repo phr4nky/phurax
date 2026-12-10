@@ -29,9 +29,12 @@
 //! It is counted per endpoint and per principal, for anonymous requests per
 //! client address (`X-Forwarded-For` only behind `trusted_proxies`), in the
 //! same store, on top of the global limits. `per_second`, `per_minute` and
-//! `per_hour` are available.
+//! `per_hour` are available. IPv6 clients are counted per network
+//! (`ipv6_prefix`, default `/64`: one subscriber or cloud host gets a whole
+//! /64), IPv4-mapped IPv6 addresses (`::ffff:192.0.2.1`) as the IPv4 address.
 
 use std::collections::HashMap;
+use std::net::{IpAddr, Ipv6Addr};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -45,6 +48,24 @@ use phurax_core::error::Problem;
 use phurax_core::{BoxFuture, Container, Error, Extension, Principal, Result};
 
 const WINDOW_SECS: u64 = 60;
+
+/// Default network size of an IPv6 client.
+const IPV6_PREFIX: u8 = 64;
+
+/// The counter key of a client address: IPv4 (also IPv4-mapped IPv6) as
+/// is, IPv6 as its `/prefix` network, so the addresses of one network
+/// share one budget.
+fn address_key(ip: IpAddr, ipv6_prefix: u8) -> String {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => format!("ip:{v4}"),
+        IpAddr::V6(v6) => {
+            let bits = u32::from(ipv6_prefix.min(128));
+            let mask = u128::MAX.checked_shl(128 - bits).unwrap_or(0);
+            let net = Ipv6Addr::from(u128::from(v6) & mask);
+            format!("ip:{net}/{bits}")
+        }
+    }
+}
 
 /// Counts requests per key and fixed window.
 pub trait RateStore: Send + Sync + 'static {
@@ -121,6 +142,7 @@ pub struct RateLimits {
     store: Arc<dyn RateStore>,
     fallback: Arc<MemoryRateStore>,
     last_warning: Arc<Mutex<Option<std::time::Instant>>>,
+    ipv6_prefix: u8,
 }
 
 impl RateLimits {
@@ -132,7 +154,15 @@ impl RateLimits {
             store,
             fallback: Arc::new(MemoryRateStore::default()),
             last_warning: Arc::new(Mutex::new(None)),
+            ipv6_prefix: IPV6_PREFIX,
         }
+    }
+
+    /// Counts anonymous IPv6 clients per `/bits` network (1 to 128,
+    /// default 64).
+    pub fn ipv6_prefix(mut self, bits: u8) -> Self {
+        self.ipv6_prefix = bits.clamp(1, 128);
+        self
     }
 
     fn enabled(&self) -> bool {
@@ -239,7 +269,7 @@ pub async fn __endpoint(
         req.extensions().get::<phurax_web::hardening::ClientIp>(),
     ) {
         (Some(p), _) => format!("principal:{}", p.subject),
-        (None, Some(ip)) => format!("ip:{}", ip.0),
+        (None, Some(ip)) => address_key(ip.0, limits.ipv6_prefix),
         // No address known (e.g. in-process tests): one shared counter.
         (None, None) => "anonymous".to_string(),
     };
@@ -277,6 +307,12 @@ impl Extension for RateLimitExtension {
         let per_principal: u64 = config.get_or("http.rate_limit.per_principal", 0u64)?;
         let per_tenant: u64 = config.get_or("http.rate_limit.per_tenant", 0u64)?;
         let store: String = config.get_or("http.rate_limit.store", "memory".to_string())?;
+        let ipv6_prefix: u8 = config.get_or("http.rate_limit.ipv6_prefix", IPV6_PREFIX)?;
+        if !(1..=128).contains(&ipv6_prefix) {
+            return Err(Error::config(format!(
+                "http.rate_limit.ipv6_prefix: `{ipv6_prefix}` is not a prefix length (use 1 to 128; default 64)"
+            )));
+        }
         let store: Arc<dyn RateStore> = match store.as_str() {
             "memory" => Arc::new(MemoryRateStore::default()),
             "redis" => redis_store(container)?,
@@ -286,7 +322,8 @@ impl Extension for RateLimitExtension {
                 )));
             }
         };
-        container.insert(RateLimits::new(per_principal, per_tenant, store));
+        container
+            .insert(RateLimits::new(per_principal, per_tenant, store).ipv6_prefix(ipv6_prefix));
         Ok(())
     }
 
@@ -319,7 +356,10 @@ fn redis_store(container: &Container) -> Result<Arc<dyn RateStore>> {
     let redis = container.try_get::<phurax_redis::Redis>().ok_or_else(|| {
         Error::config("http.rate_limit.store = \"redis\" needs the redis extension (`[redis] url`)")
     })?;
-    Ok(Arc::new(redis_store::RedisRateStore(redis.connection())))
+    Ok(Arc::new(redis_store::RedisRateStore {
+        conn: redis.connection(),
+        namespace: crate::namespace::app_namespace(container.config())?,
+    }))
 }
 
 #[cfg(feature = "redis")]
@@ -330,14 +370,19 @@ mod redis_store {
 
     use super::{RateStore, WINDOW_SECS};
 
-    /// Counters in Redis, shared by all instances.
-    pub(super) struct RedisRateStore(pub(super) ConnectionManager);
+    /// Counters in Redis, shared by all instances of this application
+    /// (another application on the same Redis counts in its own namespace).
+    pub(super) struct RedisRateStore {
+        pub(super) conn: ConnectionManager,
+        pub(super) namespace: String,
+    }
 
-    /// `phurax:rl:<sha256(key)>:<window>`: no subject or tenant ids in Redis.
-    pub(super) fn redis_key(key: &str, window: u64) -> String {
+    /// `phurax:<namespace>:rl:<sha256(key)>:<window>`: no subject or tenant
+    /// ids in Redis.
+    pub(super) fn redis_key(namespace: &str, key: &str, window: u64) -> String {
         let hash = Sha256::digest(key.as_bytes());
         let hex: String = hash.iter().map(|b| format!("{b:02x}")).collect();
-        format!("phurax:rl:{hex}:{window}")
+        format!("phurax:{namespace}:rl:{hex}:{window}")
     }
 
     impl RateStore for RedisRateStore {
@@ -352,11 +397,11 @@ mod redis_store {
             period_secs: u64,
         ) -> BoxFuture<'a, Result<u64>> {
             Box::pin(async move {
-                let mut c = self.0.clone();
+                let mut c = self.conn.clone();
                 let k = if period_secs == WINDOW_SECS {
-                    redis_key(key, window)
+                    redis_key(&self.namespace, key, window)
                 } else {
-                    redis_key(&format!("{period_secs}:{key}"), window)
+                    redis_key(&self.namespace, &format!("{period_secs}:{key}"), window)
                 };
                 // INCR and EXPIRE in one transaction: a counter never stays
                 // without expiry.
@@ -421,8 +466,37 @@ mod tests {
     #[cfg(feature = "redis")]
     #[test]
     fn redis_keys_hide_ids() {
-        let k = redis_store::redis_key("principal:alice@example.com", 7);
-        assert!(k.starts_with("phurax:rl:") && k.ends_with(":7"));
+        let k = redis_store::redis_key("shop", "principal:alice@example.com", 7);
+        assert!(k.starts_with("phurax:shop:rl:") && k.ends_with(":7"));
         assert!(!k.contains("alice"));
+        // Another application on the same Redis counts on its own.
+        assert_ne!(
+            k,
+            redis_store::redis_key("admin", "principal:alice@example.com", 7)
+        );
+    }
+
+    #[test]
+    fn ipv6_clients_are_counted_per_network() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        // Two addresses of one /64 share a counter; another /64 does not.
+        let a = address_key(ip("2001:db8:1:2:aaaa::1"), 64);
+        assert_eq!(a, address_key(ip("2001:db8:1:2:ffff:1:2:3"), 64));
+        assert_eq!(a, "ip:2001:db8:1:2::/64");
+        assert_ne!(a, address_key(ip("2001:db8:1:3::1"), 64));
+        // A configured /56 groups more.
+        assert_eq!(
+            address_key(ip("2001:db8:1:2::1"), 56),
+            address_key(ip("2001:db8:1:ff::1"), 56)
+        );
+        assert_eq!(address_key(ip("2001:db8::1"), 128), "ip:2001:db8::1/128");
+        // IPv4-mapped IPv6 is the IPv4 address (one counter, not a /64 of
+        // all mapped addresses).
+        assert_eq!(address_key(ip("::ffff:192.0.2.1"), 64), "ip:192.0.2.1");
+        assert_eq!(address_key(ip("192.0.2.1"), 64), "ip:192.0.2.1");
+        assert_ne!(
+            address_key(ip("::ffff:192.0.2.1"), 64),
+            address_key(ip("::ffff:192.0.2.2"), 64)
+        );
     }
 }

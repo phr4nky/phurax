@@ -11,8 +11,16 @@ use phurax_core::{BoxFuture, Result};
 pub trait BudgetStore: Send + Sync {
     /// Tokens used by `key` on `day` (days since 1970-01-01, UTC).
     fn used<'a>(&'a self, key: &'a str, day: u64) -> BoxFuture<'a, Result<u64>>;
-    /// Adds `tokens` and returns the new total.
+    /// Adds `tokens` and returns the new total, in one atomic step: a call
+    /// reserves its estimate this way before it is sent.
     fn add<'a>(&'a self, key: &'a str, day: u64, tokens: u64) -> BoxFuture<'a, Result<u64>>;
+    /// Takes back `tokens` of a reservation the call did not use (never
+    /// below zero). The default keeps them counted, which errs on the side
+    /// of the budget: implement it in stores of your own.
+    fn release<'a>(&'a self, key: &'a str, day: u64, tokens: u64) -> BoxFuture<'a, Result<()>> {
+        let _ = (key, day, tokens);
+        Box::pin(async { Ok(()) })
+    }
 }
 
 /// The current UTC day.
@@ -48,6 +56,14 @@ impl BudgetStore for MemoryBudgetStore {
         *n = n.saturating_add(tokens);
         let n = *n;
         Box::pin(async move { Ok(n) })
+    }
+
+    fn release<'a>(&'a self, key: &'a str, day: u64, tokens: u64) -> BoxFuture<'a, Result<()>> {
+        let mut counts = self.counts.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(n) = counts.get_mut(&(key.to_string(), day)) {
+            *n = n.saturating_sub(tokens);
+        }
+        Box::pin(async { Ok(()) })
     }
 }
 
@@ -93,6 +109,29 @@ pub(crate) mod redis_store {
                 Ok(n)
             })
         }
+
+        fn release<'a>(
+            &'a self,
+            tenant: &'a str,
+            day: u64,
+            tokens: u64,
+        ) -> BoxFuture<'a, Result<()>> {
+            // Never below zero, and never a key without its expiry.
+            const RELEASE: &str = "if redis.call('EXISTS', KEYS[1]) == 0 then return 0 end \
+                local n = redis.call('DECRBY', KEYS[1], ARGV[1]) \
+                if n < 0 then redis.call('SET', KEYS[1], 0, 'KEEPTTL') end \
+                return 0";
+            Box::pin(async move {
+                let mut c = self.0.clone();
+                let _: i64 = redis::Script::new(RELEASE)
+                    .key(key(tenant, day))
+                    .arg(tokens)
+                    .invoke_async(&mut c)
+                    .await
+                    .map_err(Error::internal)?;
+                Ok(())
+            })
+        }
     }
 }
 
@@ -109,5 +148,11 @@ mod tests {
         // A new day starts at zero; days before yesterday are dropped.
         assert_eq!(s.add("acme", 12, 1).await.unwrap(), 1);
         assert_eq!(s.used("acme", 10).await.unwrap(), 0);
+        // A reservation given back, never below zero.
+        s.release("acme", 12, 5).await.unwrap();
+        assert_eq!(s.used("acme", 12).await.unwrap(), 0);
+        assert_eq!(s.add("acme", 12, 9).await.unwrap(), 9);
+        s.release("acme", 12, 4).await.unwrap();
+        assert_eq!(s.used("acme", 12).await.unwrap(), 5);
     }
 }

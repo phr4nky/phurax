@@ -259,3 +259,127 @@ async fn no_introspection_in_prod_unless_enabled() {
     );
     assert!(sdl.contains("enum Status"), "{sdl}");
 }
+
+/// A chunked body (no Content-Length, so the hardening layer cannot refuse
+/// it up front) larger than `http.max_body_bytes` gets 413, instead of being
+/// buffered whole.
+#[phurax::test]
+async fn chunked_bodies_over_the_limit_are_refused() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let app = TestApp::start_with(
+        Phurax::builder()
+            .extension(TestIdentity)
+            .set("http.max_body_bytes", 1024),
+    )
+    .await;
+    let mut tcp = tokio::net::TcpStream::connect(app.addr()).await.unwrap();
+    let head = "POST /graphql HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n\
+                Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+    tcp.write_all(head.as_bytes()).await.unwrap();
+    // {"query":"{ books { id } }","x":"AAAA…"}: valid JSON, 8 KiB.
+    let body = format!(
+        "{{\"query\":\"{{ books {{ id }} }}\",\"x\":\"{}\"}}",
+        "A".repeat(8 * 1024)
+    );
+    for chunk in body.as_bytes().chunks(512) {
+        let mut frame = format!("{:x}\r\n", chunk.len()).into_bytes();
+        frame.extend_from_slice(chunk);
+        frame.extend_from_slice(b"\r\n");
+        if tcp.write_all(&frame).await.is_err() {
+            break;
+        }
+    }
+    let _ = tcp.write_all(b"0\r\n\r\n").await;
+    let mut response = Vec::new();
+    let _ = tcp.read_to_end(&mut response).await;
+    let response = String::from_utf8_lossy(&response);
+    assert!(response.starts_with("HTTP/1.1 413"), "{response}");
+
+    // Below the limit, the same way: served.
+    let (status, r) = post(&app, None, json!({ "query": "{ books { id } }" })).await;
+    assert_eq!((status, &r["data"]), (200, &json!({ "books": [] })), "{r}");
+}
+
+/// Counts `graphql.refused` audit events on this thread.
+struct AuditCounter(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+impl tracing::Subscriber for AuditCounter {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        struct Action(bool);
+        impl tracing::field::Visit for Action {
+            fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+                if field.name() == "action" && value == "graphql.refused" {
+                    self.0 = true;
+                }
+            }
+            fn record_debug(&mut self, _: &tracing::field::Field, _: &dyn std::fmt::Debug) {}
+        }
+        if event.metadata().target() == "phurax::audit" {
+            let mut action = Action(false);
+            event.record(&mut action);
+            if action.0 {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+/// Aliases of one protected field: one audit event for the request, not
+/// one per alias.
+#[phurax::test]
+async fn refusals_are_audited_once_per_request() {
+    let app = TestApp::start_with(Phurax::builder().extension(TestIdentity)).await;
+    let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let _guard = tracing::subscriber::set_default(AuditCounter(count.clone()));
+    let aliases: String = (0..50).map(|i| format!("a{i}: me ")).collect();
+    let (status, r) = post(&app, None, json!({ "query": format!("{{ {aliases} }}") })).await;
+    assert_eq!(status, 200);
+    assert_eq!(r["errors"].as_array().map(Vec::len), Some(50), "{r}");
+    assert_eq!(code(&r), "UNAUTHENTICATED", "{r}");
+    assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+/// `#[middleware(global)]` reaches this endpoint kind as it reaches
+/// `#[controller]` endpoints: it records the paths it saw.
+#[derive(Default)]
+#[service]
+struct GlobalProbe;
+
+static GLOBAL_SEEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+#[middleware(global)]
+impl Middleware for GlobalProbe {
+    async fn handle(
+        &self,
+        req: phurax::middleware::Request,
+        next: phurax::middleware::Next,
+    ) -> Result<phurax::middleware::Response> {
+        GLOBAL_SEEN
+            .lock()
+            .unwrap()
+            .push(req.uri().path().to_string());
+        Ok(next.run(req).await)
+    }
+}
+
+fn global_middleware_saw(path: &str) -> bool {
+    GLOBAL_SEEN.lock().unwrap().iter().any(|p| p == path)
+}
+
+#[phurax::test]
+async fn global_middleware_runs_on_graphql() {
+    let app = TestApp::start_with(Phurax::builder().extension(TestIdentity)).await;
+    let (status, _) = post(&app, None, json!({ "query": "{ books { id } }" })).await;
+    assert_eq!(status, 200);
+    assert!(global_middleware_saw("/graphql"));
+}

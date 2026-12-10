@@ -105,8 +105,19 @@ pub struct OidcConfig {
     pub role_mapping: BTreeMap<String, Roles>,
     /// Further identity providers whose tokens are accepted, by name:
     /// `[auth.oidc.issuers.<name>]` with the same keys as `[auth.oidc]`.
+    /// Their users get the subject `oidc:<name>:<sub>` and the tenant
+    /// `oidc:<name>:<tenant>`, so they never collide with users of another
+    /// provider (a `sub` is unique only within its issuer); the raw `sub`
+    /// and `iss` stay in the claims.
     #[serde(default)]
     pub issuers: BTreeMap<String, OidcConfig>,
+    /// Only under `[auth.oidc.issuers.<name>]`: `true` keeps `sub` and the
+    /// tenant as the provider sends them, for providers that share their
+    /// users with `[auth.oidc]` (the same directory behind two issuers).
+    /// Off by default: a provider's admin could otherwise issue the `sub`
+    /// of a user of another provider and act as them.
+    #[serde(default)]
+    pub shared_subjects: bool,
 }
 
 /// The roles a mapped value grants: one name or a list.
@@ -143,6 +154,22 @@ impl OidcConfig {
 
     /// Mistakes that would only show as refused tokens later.
     fn check(&self) -> Result<()> {
+        if self.shared_subjects {
+            return Err(Error::config(
+                "`auth.oidc.shared_subjects` only applies to [auth.oidc.issuers.<name>]: remove it",
+            ));
+        }
+        if let Some(name) = self.issuers.keys().find(|n| {
+            n.is_empty()
+                || !n
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        }) {
+            return Err(Error::config(format!(
+                "`auth.oidc.issuers.{name}`: use only letters, digits, `-` and `_` in the name \
+                 (it becomes part of the subjects, `oidc:<name>:<sub>`)"
+            )));
+        }
         let mut seen = BTreeSet::new();
         for (key, cfg) in self.providers() {
             if cfg.issuer.trim().is_empty() {
@@ -218,6 +245,9 @@ pub struct Verifier {
     allow_http: bool,
     /// Verifiers for `auth.oidc.issuers`.
     additional: Vec<Verifier>,
+    /// Prefix of subjects and tenants (`oidc:<name>:`) for a provider under
+    /// `auth.oidc.issuers` without `shared_subjects`.
+    namespace: Option<String>,
 }
 
 /// Why a token was rejected (logged at debug level, never sent to clients).
@@ -262,12 +292,19 @@ impl Verifier {
 
     fn with_client(mut config: OidcConfig, allow_http: bool, http: reqwest::Client) -> Self {
         let additional = std::mem::take(&mut config.issuers)
-            .into_values()
-            .map(|cfg| Self::with_client(cfg, allow_http, http.clone()))
+            .into_iter()
+            .map(|(name, cfg)| {
+                let mut v = Self::with_client(cfg, allow_http, http.clone());
+                if !v.config.shared_subjects {
+                    v.namespace = Some(format!("oidc:{name}:"));
+                }
+                v
+            })
             .collect();
         let jwks_url = config.jwks_url.clone();
         Self {
             additional,
+            namespace: None,
             config,
             http,
             jwks_url: RwLock::new(jwks_url),
@@ -509,17 +546,23 @@ impl Verifier {
             .as_deref()
             .and_then(|p| claim_path(&claims, p))
             .and_then(|v| v.as_str().map(String::from));
+        let sub = claims
+            .get("sub")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string();
+        // A `sub` (and a tenant) is unique only within its issuer.
+        let (subject, tenant) = match &self.namespace {
+            Some(ns) => (format!("{ns}{sub}"), tenant.map(|t| format!("{ns}{t}"))),
+            None => (sub, tenant),
+        };
         let name = claims
             .get("preferred_username")
             .or_else(|| claims.get("name"))
             .and_then(|v| v.as_str())
             .map(String::from);
         Principal {
-            subject: claims
-                .get("sub")
-                .and_then(|v| v.as_str())
-                .unwrap_or_default()
-                .to_string(),
+            subject,
             name,
             roles,
             tenant,
@@ -942,6 +985,7 @@ mod tests {
             leeway: 30,
             role_mapping: BTreeMap::new(),
             issuers: BTreeMap::new(),
+            shared_subjects: false,
         };
         let network = phurax_core::NetworkConfig {
             proxy: Some(format!("http://127.0.0.1:{port}")),
@@ -1004,6 +1048,7 @@ mod tests {
             leeway: 0,
             role_mapping: BTreeMap::new(),
             issuers: BTreeMap::new(),
+            shared_subjects: false,
         });
         let p = v.principal(serde_json::json!({
             "sub": "123", "preferred_username": "alice",
@@ -1126,6 +1171,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_same_sub_at_two_providers_is_two_users() {
+        let v = two_providers().await;
+        let staff = sign(
+            Key::Staff,
+            serde_json::json!({ "iss": STAFF, "sub": "alice", "aud": "orders" }),
+        );
+        let directory = sign(
+            Key::Directory,
+            serde_json::json!({ "iss": DIRECTORY, "sub": "alice", "aud": "api://orders" }),
+        );
+        let a = v.verify(&staff).await.unwrap();
+        let b = v.verify(&directory).await.unwrap();
+        // The primary provider keeps its subjects.
+        assert_eq!(a.subject, "alice");
+        assert_eq!(b.subject, "oidc:directory:alice");
+        assert_ne!(a.subject, b.subject);
+        assert_eq!(b.claims["iss"], DIRECTORY);
+        assert_eq!(b.claims["sub"], "alice");
+    }
+
+    #[tokio::test]
+    async fn tenants_are_kept_apart_unless_subjects_are_shared() {
+        let config = |shared: bool| -> OidcConfig {
+            toml::from_str(&format!(
+                "issuer = \"{STAFF}\"\ntenant_claim = \"org\"\n\
+                 [issuers.directory]\nissuer = \"{DIRECTORY}\"\ntenant_claim = \"org\"\n\
+                 shared_subjects = {shared}\n"
+            ))
+            .unwrap()
+        };
+        let claims = serde_json::json!({ "sub": "alice", "org": "acme" });
+        let v = Verifier::with_network(config(false), false, &Default::default()).unwrap();
+        let staff = v.principal(claims.clone());
+        let directory = v.additional[0].principal(claims.clone());
+        assert_eq!(staff.tenant.as_deref(), Some("acme"));
+        assert_eq!(directory.tenant.as_deref(), Some("oidc:directory:acme"));
+        assert_eq!(directory.subject, "oidc:directory:alice");
+        // Opted out by the operator: the providers share their users.
+        let v = Verifier::with_network(config(true), false, &Default::default()).unwrap();
+        let directory = v.additional[0].principal(claims);
+        assert_eq!(directory.subject, "alice");
+        assert_eq!(directory.tenant.as_deref(), Some("acme"));
+    }
+
+    #[tokio::test]
     async fn a_provider_cannot_speak_for_another() {
         let v = two_providers().await;
         let admin = |iss: &str, aud: &str| {
@@ -1189,5 +1279,11 @@ mod tests {
              [issuers.b.issuers.c]\nissuer = \"https://c.example\"",
         );
         assert!(nested.contains("is not supported"), "{nested}");
+        let primary = check("issuer = \"https://a.example\"\nshared_subjects = true");
+        assert!(primary.contains("only applies"), "{primary}");
+        let name = check(
+            "issuer = \"https://a.example\"\n[issuers.\"b:c\"]\nissuer = \"https://b.example\"",
+        );
+        assert!(name.contains("use only letters"), "{name}");
     }
 }

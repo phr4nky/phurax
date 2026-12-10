@@ -42,16 +42,35 @@ pub struct ThirdParty {
 }
 
 impl ThirdParty {
-    /// Whether the connection is not encrypted.
+    /// Whether the connection is not encrypted: its scheme is a plaintext
+    /// one and the host is another machine.
     pub fn plaintext(&self) -> bool {
-        let scheme = self.endpoint.split("://").next().unwrap_or("");
+        self.tls() == Some(false) && !self.local()
+    }
+
+    /// Whether the scheme encrypts: `Some(true)` for TLS schemes (`https`,
+    /// `rediss`, `tls`, …), `Some(false)` for plaintext ones (`http`,
+    /// `redis`, `amqp`, …) and `None` where only driver options decide
+    /// (databases, Kafka): those are not reported as encrypted.
+    pub fn tls(&self) -> Option<bool> {
+        transport(&self.endpoint)
+    }
+
+    fn local(&self) -> bool {
         matches!(
-            scheme,
-            "http" | "redis" | "nats" | "smtp" | "ws" | "mongodb"
-        ) && !matches!(
             self.host.as_str(),
             "localhost" | "127.0.0.1" | "::1" | "[::1]"
         )
+    }
+}
+
+/// See [`ThirdParty::tls`].
+fn transport(endpoint: &str) -> Option<bool> {
+    match endpoint.split("://").next().unwrap_or("") {
+        "https" | "rediss" | "tls" | "smtps" | "wss" | "amqps" | "mqtts" | "ldaps" => Some(true),
+        "http" | "redis" | "nats" | "smtp" | "ws" | "mongodb" | "amqp" | "mqtt" | "ldap"
+        | "ftp" => Some(false),
+        _ => None,
     }
 }
 
@@ -92,8 +111,11 @@ fn endpoint(raw: &str, default_scheme: &str) -> Option<(String, String)> {
         Some((s, r)) => (s.to_ascii_lowercase(), r),
         None => (default_scheme.to_string(), raw),
     };
+    // Credentials go first, up to the last `@`: a password may contain `/`,
+    // `?` or `#`, so cutting at those first would leak its beginning. An `@`
+    // in a path only costs a wrong host, never a leaked secret.
+    let rest = rest.rsplit('@').next().unwrap_or("");
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    let authority = authority.rsplit('@').next().unwrap_or("");
     if authority.is_empty() {
         return None;
     }
@@ -407,6 +429,47 @@ mod tests {
         assert_eq!(e, "https://[::1]:8443");
         assert!(endpoint("", "https").is_none());
         assert!(endpoint("https://", "https").is_none());
+        assert!(endpoint("https://user:pw@", "https").is_none());
+    }
+
+    #[test]
+    fn passwords_with_delimiters_never_leak() {
+        for raw in [
+            "postgres://app:abc/def@db.example.com:5432/orders",
+            "postgres://app:abc?def@db.example.com:5432/orders",
+            "postgres://app:abc#def@db.example.com:5432/orders",
+            "postgres://app:a@b/c?d#e@db.example.com:5432/orders?x=y",
+            "app:abc/def@db.example.com:5432",
+        ] {
+            let (e, h) = endpoint(raw, "postgres").unwrap();
+            assert_eq!(
+                (e.as_str(), h.as_str()),
+                ("postgres://db.example.com:5432", "db.example.com"),
+                "{raw}"
+            );
+            assert!(!e.contains("abc") && !e.contains("app"), "{raw}: {e}");
+        }
+    }
+
+    #[test]
+    fn unknown_schemes_are_not_reported_as_encrypted() {
+        let party = |endpoint: &str| ThirdParty {
+            id: "x:y".into(),
+            kind: "database",
+            host: "db.example.com".into(),
+            endpoint: endpoint.into(),
+            source: "db.url".into(),
+            used_by: Vec::new(),
+        };
+        assert_eq!(party("https://db.example.com").tls(), Some(true));
+        assert_eq!(party("amqp://db.example.com").tls(), Some(false));
+        assert!(party("amqp://db.example.com").plaintext());
+        assert_eq!(party("oracle://db.example.com").tls(), None);
+        assert_eq!(party("kafka://db.example.com:9092").tls(), None);
+        assert!(!party("oracle://db.example.com").plaintext());
+        let mut local = party("http://localhost:8080");
+        local.host = "localhost".into();
+        assert!(!local.plaintext());
     }
 
     #[test]

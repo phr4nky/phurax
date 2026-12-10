@@ -22,6 +22,9 @@
 //!   calling on behalf of a user sends the user's token.
 //! - A valid certificate that names no configured client stays anonymous
 //!   (deny by default) and is logged on `phurax::audit`.
+//! - Names match exactly: a wildcard certificate (`*.shop.internal`) names
+//!   no client, and a certificate that names more than one configured
+//!   client is ambiguous and stays anonymous too.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -106,6 +109,47 @@ impl MtlsExtension {
     }
 }
 
+/// A label no client certificate carries: a certificate valid for it
+/// under a client's parent domain holds a wildcard.
+const WILDCARD_PROBE: &str = "phurax-mtls-wildcard-probe";
+
+/// Whether `cert` carries `name` itself, not through a wildcard.
+fn names_exactly(cert: &PeerCertificate, name: &str) -> bool {
+    if !cert.is_valid_for(name) {
+        return false;
+    }
+    // IP addresses have no wildcards; DNS wildcards cover one label.
+    if name.parse::<std::net::IpAddr>().is_ok() {
+        return true;
+    }
+    match name.trim_end_matches('.').split_once('.') {
+        Some((_, parent)) => !cert.is_valid_for(&format!("{WILDCARD_PROBE}.{parent}")),
+        None => true,
+    }
+}
+
+/// Who a certificate identifies.
+enum Identified<'a> {
+    Client(&'a Client),
+    Unknown,
+    Ambiguous(Vec<&'a str>),
+}
+
+fn identify_client<'a>(clients: &'a [Client], cert: &PeerCertificate) -> Identified<'a> {
+    let mut found = clients.iter().filter(|c| names_exactly(cert, &c.name));
+    match (found.next(), found.next()) {
+        (None, _) => Identified::Unknown,
+        (Some(c), None) => Identified::Client(c),
+        (Some(a), Some(b)) => Identified::Ambiguous(
+            [a, b]
+                .into_iter()
+                .chain(found)
+                .filter_map(|c| c.principal.name.as_deref())
+                .collect(),
+        ),
+    }
+}
+
 async fn identify(
     clients: Arc<Vec<Client>>,
     api_key_header: Arc<str>,
@@ -116,16 +160,24 @@ async fn identify(
         || req.headers().contains_key(&*api_key_header)
         || req.extensions().get::<Principal>().is_some();
     if !other_credentials && let Some(cert) = req.extensions().get::<PeerCertificate>().cloned() {
-        match clients.iter().find(|c| cert.is_valid_for(&c.name)) {
-            Some(client) => {
+        match identify_client(&clients, &cert) {
+            Identified::Client(client) => {
                 req.extensions_mut().insert(client.principal.clone());
             }
-            None => tracing::warn!(
+            Identified::Unknown => tracing::warn!(
                 target: "phurax::audit",
                 action = "mtls.unknown_client",
                 path = %req.uri().path(),
                 outcome = "anonymous",
-                "client certificate names no [auth.mtls.clients] entry"
+                "client certificate names no [auth.mtls.clients] entry (wildcard names do not count)"
+            ),
+            Identified::Ambiguous(names) => tracing::warn!(
+                target: "phurax::audit",
+                action = "mtls.ambiguous_client",
+                path = %req.uri().path(),
+                clients = ?names,
+                outcome = "anonymous",
+                "client certificate names several [auth.mtls.clients] entries: issue one certificate per client"
             ),
         }
     }
@@ -159,5 +211,74 @@ impl phurax_core::Extension for MtlsExtension {
         Ok(router.layer(axum::middleware::from_fn(
             move |req: Request, next: Next| identify(clients.clone(), header.clone(), req, next),
         )))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cert(names: &[&str]) -> PeerCertificate {
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let params =
+            rcgen::CertificateParams::new(names.iter().map(|n| n.to_string()).collect::<Vec<_>>())
+                .unwrap();
+        PeerCertificate::for_tests(params.self_signed(&key).unwrap().der().to_vec())
+    }
+
+    fn client(key: &str, name: &str) -> Client {
+        Client {
+            name: name.into(),
+            principal: Principal {
+                subject: format!("mtls:{key}"),
+                name: Some(key.into()),
+                roles: BTreeSet::new(),
+                tenant: None,
+                permissions: BTreeSet::new(),
+                claims: serde_json::Value::Null,
+                access_token: None,
+            },
+        }
+    }
+
+    fn who(clients: &[Client], cert: &PeerCertificate) -> String {
+        match identify_client(clients, cert) {
+            Identified::Client(c) => c.principal.subject.clone(),
+            Identified::Unknown => "unknown".into(),
+            Identified::Ambiguous(names) => format!("ambiguous {names:?}"),
+        }
+    }
+
+    #[test]
+    fn certificates_name_one_client_exactly() {
+        // In key order `admin-svc` comes first.
+        let clients = [
+            client("admin-svc", "admin.shop.internal"),
+            client("billing", "billing.shop.internal"),
+            client("local", "10.0.0.7"),
+        ];
+        assert_eq!(
+            who(&clients, &cert(&["billing.shop.internal"])),
+            "mtls:billing"
+        );
+        assert_eq!(who(&clients, &cert(&["10.0.0.7"])), "mtls:local");
+        // A wildcard names no client (before: the first, admin-svc).
+        assert_eq!(who(&clients, &cert(&["*.shop.internal"])), "unknown");
+        assert_eq!(
+            who(
+                &clients,
+                &cert(&["billing.shop.internal", "*.shop.internal"])
+            ),
+            "unknown"
+        );
+        // Several clients in one certificate: refused, not the first.
+        assert_eq!(
+            who(
+                &clients,
+                &cert(&["billing.shop.internal", "admin.shop.internal"])
+            ),
+            "ambiguous [\"admin-svc\", \"billing\"]"
+        );
+        assert_eq!(who(&clients, &cert(&["reports.shop.internal"])), "unknown");
     }
 }

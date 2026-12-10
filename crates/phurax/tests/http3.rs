@@ -200,3 +200,187 @@ fn startup_errors_name_the_key() {
     let e = phurax::web::http3::Http3Config::load(&config).unwrap_err();
     assert!(e.to_string().contains("cert_file"), "{e}");
 }
+
+/// `[server.tls] client_auth = "require"` holds over QUIC as over TCP: a
+/// client without a certificate gets no answer, and the verified certificate
+/// reaches `[auth.mtls]` as on TCP.
+#[cfg(all(feature = "tls", feature = "security"))]
+mod client_certificates {
+    use super::*;
+    use rustls::pki_types::pem::PemObject;
+
+    #[service]
+    struct Billing;
+
+    #[controller("/h3-mtls")]
+    impl Billing {
+        #[get("/")]
+        #[roles_allowed("service")]
+        async fn whoami(&self, principal: Principal) -> Result<String> {
+            Ok(principal.subject)
+        }
+
+        #[get("/open")]
+        #[permit_all]
+        async fn open(&self) -> Result<String> {
+            Ok("open".into())
+        }
+    }
+
+    struct Ca {
+        issuer: rcgen::Issuer<'static, rcgen::KeyPair>,
+        pem: String,
+    }
+
+    fn ca(name: &str) -> Ca {
+        let key = rcgen::KeyPair::generate().unwrap();
+        let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, name);
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        params.key_usages = vec![
+            rcgen::KeyUsagePurpose::KeyCertSign,
+            rcgen::KeyUsagePurpose::CrlSign,
+        ];
+        let pem = params.self_signed(&key).unwrap().pem();
+        Ca {
+            issuer: rcgen::Issuer::new(params, key),
+            pem,
+        }
+    }
+
+    fn leaf(ca: &Ca, name: &str, client: bool) -> (String, String) {
+        let key = rcgen::KeyPair::generate().unwrap();
+        let mut params = rcgen::CertificateParams::new(vec![name.to_string()]).unwrap();
+        params.extended_key_usages = vec![if client {
+            rcgen::ExtendedKeyUsagePurpose::ClientAuth
+        } else {
+            rcgen::ExtendedKeyUsagePurpose::ServerAuth
+        }];
+        let cert = params.signed_by(&key, &ca.issuer).unwrap();
+        (cert.pem(), key.serialize_pem())
+    }
+
+    async fn connect(
+        ca: &Ca,
+        port: u16,
+        identity: Option<(String, String)>,
+    ) -> Result<Sender, String> {
+        let mut roots = rustls::RootCertStore::empty();
+        for c in rustls::pki_types::CertificateDer::pem_slice_iter(ca.pem.as_bytes()) {
+            roots.add(c.unwrap()).unwrap();
+        }
+        let builder = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_root_certificates(roots);
+        let mut crypto = match identity {
+            None => builder.with_no_client_auth(),
+            Some((cert, key)) => {
+                let chain = rustls::pki_types::CertificateDer::pem_slice_iter(cert.as_bytes())
+                    .collect::<std::result::Result<Vec<_>, _>>()
+                    .unwrap();
+                let key = rustls::pki_types::PrivateKeyDer::from_pem_slice(key.as_bytes()).unwrap();
+                builder.with_client_auth_cert(chain, key).unwrap()
+            }
+        };
+        crypto.alpn_protocols = vec![b"h3".to_vec()];
+        let quic = quinn::crypto::rustls::QuicClientConfig::try_from(crypto).unwrap();
+        let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+        endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(quic)));
+        let addr: SocketAddr = ([127, 0, 0, 1], port).into();
+        let conn = endpoint
+            .connect(addr, "localhost")
+            .unwrap()
+            .await
+            .map_err(|e| e.to_string())?;
+        let (mut driver, send) = h3::client::new(h3_quinn::Connection::new(conn))
+            .await
+            .map_err(|e| e.to_string())?;
+        tokio::spawn(async move {
+            let _ = std::future::poll_fn(|cx| driver.poll_close(cx)).await;
+            drop(endpoint);
+        });
+        Ok(send)
+    }
+
+    /// A GET whose failures are values, not panics.
+    async fn get(send: &mut Sender, path: &str) -> Result<(u16, String), String> {
+        let req = axum::http::Request::builder()
+            .uri(format!("https://localhost{path}"))
+            .body(())
+            .unwrap();
+        let mut stream = send.send_request(req).await.map_err(|e| e.to_string())?;
+        stream.finish().await.map_err(|e| e.to_string())?;
+        let res = stream.recv_response().await.map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        while let Some(mut chunk) = stream.recv_data().await.map_err(|e| e.to_string())? {
+            out.extend_from_slice(&chunk.copy_to_bytes(chunk.remaining()));
+        }
+        Ok((res.status().as_u16(), String::from_utf8(out).unwrap()))
+    }
+
+    async fn anonymous_get(ca: &Ca, port: u16, path: &str) -> Result<(u16, String), String> {
+        let mut send = connect(ca, port, None).await?;
+        tokio::time::timeout(std::time::Duration::from_secs(5), get(&mut send, path))
+            .await
+            .map_err(|_| "timed out".to_string())?
+    }
+
+    #[phurax::test]
+    async fn client_auth_require_holds_over_http3() {
+        let ca = ca("phurax h3 test CA");
+        let (cert, key) = leaf(&ca, "localhost", false);
+        let dir = super::tls().dir;
+        std::fs::write(dir.join("srv.crt"), &cert).unwrap();
+        std::fs::write(dir.join("srv.key"), &key).unwrap();
+        std::fs::write(dir.join("ca.crt"), &ca.pem).unwrap();
+        let path = |f: &str| dir.join(f).to_str().unwrap().to_string();
+        let port = std::net::UdpSocket::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let b = Phurax::builder()
+            .set("server.tls.cert_file", path("srv.crt"))
+            .set("server.tls.key_file", path("srv.key"))
+            .set("server.tls.client_ca_file", path("ca.crt"))
+            .set("server.tls.client_auth", "require")
+            .set("auth.mtls.clients.billing.name", "billing.shop.internal")
+            .set("auth.mtls.clients.billing.roles", vec!["service"])
+            .set("server.http3.enabled", true)
+            .set("server.http3.port", i64::from(port))
+            .set("server.http3.cert_file", path("srv.crt"))
+            .set("server.http3.key_file", path("srv.key"));
+        let _app = TestApp::start_with(b).await;
+
+        // No certificate: not even a #[permit_all] endpoint answers.
+        assert!(anonymous_get(&ca, port, "/h3-mtls/open").await.is_err());
+
+        // A certificate from another CA: refused as well.
+        let other = self::ca("attacker CA");
+        let forged = leaf(&other, "billing.shop.internal", true);
+        let refused = match connect(&ca, port, Some(forged)).await {
+            Err(_) => true,
+            Ok(mut send) => tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                get(&mut send, "/h3-mtls/open"),
+            )
+            .await
+            .map_or(true, |r| r.is_err()),
+        };
+        assert!(refused, "a foreign client certificate must not pass");
+
+        // A valid client certificate: the mTLS principal, as over TCP.
+        let mut billing = connect(&ca, port, Some(leaf(&ca, "billing.shop.internal", true)))
+            .await
+            .unwrap();
+        assert_eq!(
+            get(&mut billing, "/h3-mtls").await.unwrap(),
+            (200, "mtls:billing".to_string())
+        );
+    }
+}

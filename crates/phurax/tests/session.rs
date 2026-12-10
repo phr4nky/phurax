@@ -459,27 +459,34 @@ async fn redis_sessions_are_shared() {
         return;
     }
     let (issuer, _idp) = mock_idp().await;
-    let start = || async {
-        TestApp::start_with(
-            Phurax::builder()
-                .set("auth.oidc.issuer", issuer.as_str())
-                .set("auth.session.enabled", true)
-                .set("auth.session.client_id", "web")
-                .set("auth.session.client_secret", "s3cret")
-                .set("auth.session.store", "redis"),
-        )
-        .await
+    let start = |namespace: &'static str| {
+        let issuer = issuer.clone();
+        async move {
+            TestApp::start_with(
+                Phurax::builder()
+                    .set("app.namespace", namespace)
+                    .set("auth.oidc.issuer", issuer.as_str())
+                    .set("auth.session.enabled", true)
+                    .set("auth.session.client_id", "web")
+                    .set("auth.session.client_secret", "s3cret")
+                    .set("auth.session.store", "redis"),
+            )
+            .await
+        }
     };
-    let (one, two) = (start().await, start().await);
+    let (one, two) = (start("reports").await, start("reports").await);
     let session = login(&one).await;
     assert_eq!(
         get(&two, "/reports/mine", &session).await,
         (200, "alice".into())
     );
+    // Another application on the same Redis does not know the session.
+    let other = start("billing").await;
+    assert_eq!(get(&other, "/reports/mine", &session).await.0, 401);
     // Redis holds neither the cookie value nor tokens in clear text.
     let redis = one.container().get::<phurax::Redis>().await.unwrap();
     let mut c = redis.connection();
-    let keys: Vec<String> = phurax::redis::AsyncCommands::keys(&mut c, "phurax:session:*")
+    let keys: Vec<String> = phurax::redis::AsyncCommands::keys(&mut c, "phurax:reports:session:*")
         .await
         .unwrap();
     let id = session.split_once('=').unwrap().1;
