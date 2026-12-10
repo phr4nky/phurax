@@ -76,6 +76,7 @@ A start error is a `configuration error:` line that names the key or environment
 | `a2a: agents.<Agent>.description is missing` | Write what the agent does for other agents. Don't paste its instructions: they are the system prompt and stay private. |
 | `mcp_clients.<name>: tools is empty` | List exactly the tools the agents need (`tools = ["search_tickets"]`). Don't list every tool the server has: each one is something a manipulated model can call. |
 | `#[agent] …: the MCP server \`x\` is not configured` | Add `[mcp_clients.x]` with `client` (a `[rest_clients]` entry) and `tools`. |
+| `http.load_shedding.max_in_flight = … is where the adaptive limit starts` / `set min_limit …` / `queue_ms … at most 10000` | Keep `min_limit <= max_in_flight <= max_limit` and a short `queue_ms` (50). A long queue is the overload load shedding avoids. |
 | A key is missing | Add it to `phurax.toml`, or set `PHURAX_SECTION__KEY`. Secrets only by environment or `[secrets]`. |
 | `prod` refuses to start (issuer not https, no audience, plaintext broker, …) | Set the value it asks for. These checks exist so that an unsafe configuration cannot reach production; do not switch profiles to avoid them. |
 | No Docker in `dev` or `test` | Dev Services need Docker. Start it, or set the URL of an existing database (`PHURAX_DB__URL`, …). Tests of services with `oidc` need no Keycloak: `Phurax::builder().without("oidc").extension(TestIdentity)`. |
@@ -117,6 +118,7 @@ A start error is a `configuration error:` line that names the key or environment
 | `403` from `principal.authorize(…)` | The `Policy` said no; the audit log has a `policy denied` line with its name. |
 | `500` with only an `error_id` | An internal error. The message is in the server log under that id, on purpose. |
 | `503 the request took too long` | The handler exceeded `http.request_timeout_secs`. |
+| `503 the service is overloaded` (with `Retry-After`) | More requests were in flight than `[http.load_shedding]` allows. Make the handlers faster or raise `max_in_flight`/`max_limit` after measuring; don't switch `mode = "off"` to hide an overload. |
 | `403 not allowed to use the AI use …` | The caller lacks the purpose's `roles` or `permissions`, or the `Chat` has no `.on_behalf_of(&principal)`. |
 | `400 the text contains personal data …` | The purpose has `personal_data = "block"`. Ask the user to remove it; `allow` only with a processing agreement. |
 | `429` from an LLM call | The tenant's daily token budget (`[llm.budget]`) or the purpose's `tokens_per_day` is used up. |
