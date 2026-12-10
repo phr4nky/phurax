@@ -136,6 +136,10 @@ marker_attribute!(
     roles_allowed,
     /// Endpoint requires one of the permissions (e.g. `"documents:write"`).
     permissions_allowed,
+    /// `GET` endpoint reachable only through a valid signed URL
+    /// (`SignedUrls::sign`, feature `signed-urls`): a time-limited link that
+    /// needs no token.
+    signed_url,
     /// Endpoint emits an audit event per request.
     audited,
     /// Endpoint limit per principal (or client address):

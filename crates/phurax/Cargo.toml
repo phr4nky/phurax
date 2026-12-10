@@ -77,6 +77,8 @@ webtransport = ["http3", "phurax-web/webtransport"]
 webhooks = ["dep:uuid", "dep:reqwest", "phurax-core/http-client", "dep:aws-lc-rs", "dep:base64"]
 ## Mailer (`Mailer`): mails over SMTP with TLS, sent after the commit through the outbox; kept in memory in dev and test.
 mailer = ["dep:lettre", "dep:uuid", "dep:base64"]
+## Signed URLs (`SignedUrls`, `#[signed_url]`): time-limited links to GET endpoints that need no token (HMAC-SHA256, key rotation).
+signed-urls = ["dep:aws-lc-rs", "dep:base64"]
 ## Field encryption (`Encryption`): AES-256-GCM or hybrid ML-KEM-768 + X25519, context-bound, key rotation, blind indexes.
 encryption = ["dep:aws-lc-rs", "dep:base64"]
 ## TLS for the HTTP server with client certificates (`[server.tls]`) and mTLS identities (`[auth.mtls]`); ML-DSA certificates from `cargo phurax pki`.
@@ -189,6 +191,10 @@ required-features = ["audit-trail", "testing"]
 [[test]]
 name = "security_events"
 required-features = ["security-events", "testing"]
+
+[[test]]
+name = "signed_urls"
+required-features = ["signed-urls", "security", "testing"]
 
 [[test]]
 name = "encryption"

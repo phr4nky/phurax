@@ -1,4 +1,4 @@
-error: only one of #[permit_all], #[authenticated], #[roles_allowed] or #[permissions_allowed] per endpoint
+error: only one of #[permit_all], #[authenticated], #[roles_allowed], #[permissions_allowed] or #[signed_url] per endpoint
   --> tests/ui/two_access_rules.rs:10:5
    |
 10 |     #[authenticated]

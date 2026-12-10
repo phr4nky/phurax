@@ -1,0 +1,5 @@
+error: #[signed_url] works on #[get] endpoints only, not on #[post] `delete`: a link in a mail or an <img> is opened with GET (and HEAD), and opening a link must never change state. Give `delete` another access rule
+ --> tests/ui/signed_url_on_post.rs:9:5
+  |
+9 |     #[signed_url]
+  |     ^

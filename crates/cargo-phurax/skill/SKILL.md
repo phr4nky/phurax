@@ -61,6 +61,7 @@ memory; do not read it top to bottom.
   | `#[roles_allowed("admin")]` | callers with the role |
   | `#[authenticated]` | any logged-in caller |
   | `#[permit_all]` | everyone on the network: health-like, login and public catalogue endpoints only |
+  | `#[signed_url]` | whoever holds a time-limited link made by `SignedUrls::sign` (download links in mails, `<img>`); `#[get]` only, feature `signed-urls` |
 
   A rule on the `impl` block applies to all its methods. If you are unsure which rule fits, ask
   the user; do not default to `#[permit_all]`. When the answer depends on the resource ("the

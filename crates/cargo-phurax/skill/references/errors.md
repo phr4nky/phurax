@@ -10,6 +10,8 @@ one only silences the message.
 | `only tools ask the client (\`Ask\`)` | Take `ask: Ask` in a `#[tool]`; prompts and resources answer right away. | Calling a tool from the prompt to get at `Ask`. |
 | `endpoint … declares no access rule` (also `RPC …`, `tool …`, `query …`, `mutation …`) | Add the rule the feature needs: `#[permissions_allowed("res:action")]`, `#[roles_allowed("role")]` or `#[authenticated]`. Ask the user if it is unclear. | `#[permit_all]` to get past the compiler. |
 | `only one of #[permit_all], #[authenticated], …` | Keep one rule. Two conditions: use a permission that both roles are granted, or check the resource with a `Policy`. | — |
+| `#[signed_url] works on #[get] endpoints only` | Let the link open a page or a `GET` that shows what will happen; the change itself is a `POST` with `#[authenticated]` (or a permission). | Making the change on `GET` so a link can trigger it. |
+| `#[signed_url] is for #[get] endpoints of a #[controller]` | Tools, GraphQL fields and RPCs need a caller identity: use `#[authenticated]`, `#[roles_allowed]` or `#[permissions_allowed]`. | — |
 | `#[authenticated], #[roles_allowed] and #[permissions_allowed] need an authentication mechanism` | `cargo phurax add oidc`, once per project. Tests then leave it out with `.without("oidc")` and use `TestIdentity` (recipe `api_test.rs`). | Changing the rule to `#[permit_all]`. |
 | `a required permission is a concrete name` | Require `documents:read`; grant `documents:*` in `[auth.permissions]`. | — |
 | `` `X` cannot be injected `` | Put `#[service]` (or `#[config("section")]`) on `X`, or remove `#[inject]` so the field uses `Default`. | — |
@@ -62,6 +64,8 @@ one only silences the message.
 | `the audit trail does not verify` (`audit-trail verify`) | Read the ERROR lines: missing or altered records, or a key that is not trusted. Pass every rotated key with `--public-key`. | Verifying without `--public-key`. |
 | `N quantum-vulnerable asset(s) this application can replace` (`verify --quantum`, `cbom --check`) | Do what each `FIX` line says (usually `[network] post_quantum = "require"`), or keep it with a reason: `[crypto.accept] "<source>" = "why, until when"`. | An empty reason; turning the check off. |
 | `encryption: no keys: run \`cargo phurax encryption-key k1\`` | Create a key, put it in the environment (`PHURAX_ENCRYPTION__KEYS__K1__KEY`), set `[encryption] primary`. | A key in `phurax.toml`; turning the feature off in prod. |
+| `signed_urls: no keys: run \`cargo phurax signed-url-key k1\`` | Create a key, put it in the environment (`PHURAX_SIGNED_URLS__KEYS__K1`), set `[signed_urls] current`. | A key in `phurax.toml`; turning the feature off in prod. |
+| `signed_urls: … is not at least 32 bytes of base64url` / `several keys: set [signed_urls] current` | The value was cut or is not from `cargo phurax signed-url-key`; with several keys name the one that signs. | — |
 | `encryption: … is not base64url` / `has N bytes, not 32` | The value was cut or is not from `cargo phurax encryption-key`; create it again. | — |
 | `encryption: … private_key does not belong to its public_key` | Both halves come from one `cargo phurax encryption-key <id> --hybrid` run. | — |
 | `encryption: key \`x\` has no private_key on this instance` | This instance only seals (public key only): open on an instance with `…__PRIVATE_KEY`. | Copying the private key to every instance. |
@@ -122,6 +126,7 @@ A start error is a `configuration error:` line that names the key or environment
 | `422` with `errors: [{field, code, message}]` | Validation refused the input. The fields name what to change. |
 | `422 invalid JSON body`, `400 malformed JSON body` | The body has the wrong shape (a missing or mistyped field), or is not JSON. |
 | `403` from `principal.authorize(…)` | The `Policy` said no; the audit log has a `policy denied` line with its name. |
+| `403 the link is invalid or has expired` | A `#[signed_url]` link was changed, expired, made with a key no longer configured, or used on another path; the audit log line `signed_url.refused` has the reason. Make a new link; a proxy that re-encodes the path or query breaks links too. |
 | `500` with only an `error_id` | An internal error. The message is in the server log under that id, on purpose. |
 | `503 the request took too long` | The handler exceeded `http.request_timeout_secs`. |
 | `503 the service is overloaded` (with `Retry-After`) | More requests were in flight than `[http.load_shedding]` allows. Make the handlers faster or raise `max_in_flight`/`max_limit` after measuring; don't switch `mode = "off"` to hide an overload. |

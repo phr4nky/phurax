@@ -1,8 +1,9 @@
 //! The security model.
 //!
 //! Phurax is **deny by default**: every endpoint must declare its access rule
-//! with `#[permit_all]`, `#[authenticated]` or `#[roles_allowed("role")]`,
-//! otherwise the build fails. The rule is stored as an [`Access`] value and
+//! with `#[permit_all]`, `#[authenticated]`, `#[roles_allowed("role")]`,
+//! `#[permissions_allowed("resource:action")]` or `#[signed_url]`, otherwise
+//! the build fails. The rule is stored as an [`Access`] value and
 //! checked against the request's [`Principal`] before the handler runs.
 
 use std::collections::BTreeSet;
@@ -25,13 +26,37 @@ pub enum Access {
     Roles(&'static [&'static str]),
     /// Callers with at least one of the permissions (`#[permissions_allowed(..)]`).
     Permissions(&'static [&'static str]),
+    /// Requests whose URL carries a valid signature (`#[signed_url]`): a
+    /// time-limited link made by `SignedUrls::sign`. No token is needed;
+    /// the link itself is the credential.
+    SignedUrl,
 }
+
+/// The answer to a refused signed URL. The same for every reason (expired,
+/// altered, unknown key, …), so a caller learns nothing about which check
+/// failed; the reason goes to the audit log.
+pub const SIGNED_URL_REFUSED: &str = "the link is invalid or has expired";
 
 impl Access {
     /// Checks the rule. `401` without a principal, `403` without a role.
+    /// [`Access::SignedUrl`] cannot be decided from a principal and is
+    /// refused here; see [`Access::check_request`].
     pub fn check(&self, principal: Option<&Principal>) -> Result<()> {
+        self.check_request(principal, None)
+    }
+
+    /// Checks the rule with everything a request may carry: the principal
+    /// and the grant of a verified signed URL.
+    pub fn check_request(
+        &self,
+        principal: Option<&Principal>,
+        signed: Option<&SignedUrlGrant>,
+    ) -> Result<()> {
         match self {
             Access::Public => Ok(()),
+            Access::SignedUrl => signed
+                .map(|_| ())
+                .ok_or_else(|| Error::forbidden(SIGNED_URL_REFUSED)),
             Access::Authenticated => principal
                 .map(|_| ())
                 .ok_or_else(|| Error::unauthorized("authentication required")),
@@ -61,7 +86,58 @@ impl Access {
             Access::Authenticated => "authenticated".into(),
             Access::Roles(r) => format!("roles: {}", r.join(", ")),
             Access::Permissions(p) => format!("permissions: {}", p.join(", ")),
+            Access::SignedUrl => "signed URL".into(),
         }
+    }
+}
+
+/// What a verified signed URL grants: put it into the parameter list of a
+/// `#[signed_url]` endpoint to see the subject the link was made for and when
+/// it expires. Requests without a verified link are refused with `403`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[non_exhaustive]
+pub struct SignedUrlGrant {
+    /// The subject of `SignedUrls::sign_for`; `None` for `SignedUrls::sign`.
+    pub subject: Option<String>,
+    /// The id of the key that signed the link (`[signed_urls.keys]`).
+    pub key_id: String,
+    /// Expiry in seconds since the Unix epoch.
+    pub expires_at: u64,
+}
+
+impl SignedUrlGrant {
+    /// A grant for a link the framework has verified. Only the access guard
+    /// of `#[signed_url]` endpoints creates it.
+    #[doc(hidden)]
+    pub fn __verified(subject: Option<String>, key_id: String, expires_at: u64) -> Self {
+        Self {
+            subject,
+            key_id,
+            expires_at,
+        }
+    }
+}
+
+impl<S: Send + Sync> FromRequestParts<S> for SignedUrlGrant {
+    type Rejection = Error;
+
+    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self> {
+        parts
+            .extensions
+            .get::<SignedUrlGrant>()
+            .cloned()
+            .ok_or_else(|| Error::forbidden(SIGNED_URL_REFUSED))
+    }
+}
+
+impl<S: Send + Sync> OptionalFromRequestParts<S> for SignedUrlGrant {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        _: &S,
+    ) -> std::result::Result<Option<Self>, Self::Rejection> {
+        Ok(parts.extensions.get::<SignedUrlGrant>().cloned())
     }
 }
 
@@ -344,6 +420,27 @@ mod tests {
         assert!(matches!(rule.check(None), Err(Error::Unauthorized(_))));
         assert!(Access::Authenticated.check(Some(&user)).is_ok());
         assert!(Access::Public.check(None).is_ok());
+    }
+
+    #[test]
+    fn signed_url_needs_a_verified_grant() {
+        // A principal, even an administrator, is no signed link.
+        let admin = Principal::new("alice", ["admin"]);
+        assert!(matches!(
+            Access::SignedUrl.check(Some(&admin)),
+            Err(Error::Forbidden(_))
+        ));
+        assert!(matches!(
+            Access::SignedUrl.check(None),
+            Err(Error::Forbidden(_))
+        ));
+        let grant = SignedUrlGrant::__verified(None, "k1".into(), 1);
+        assert!(Access::SignedUrl.check_request(None, Some(&grant)).is_ok());
+        // A grant opens nothing else.
+        assert!(matches!(
+            Access::Authenticated.check_request(None, Some(&grant)),
+            Err(Error::Unauthorized(_))
+        ));
     }
 
     #[test]

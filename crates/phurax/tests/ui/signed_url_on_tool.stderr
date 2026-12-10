@@ -1,0 +1,5 @@
+error: #[signed_url] is for #[get] endpoints of a #[controller]: a signed link is opened with GET. Use #[permit_all], #[authenticated], #[roles_allowed("role")] or #[permissions_allowed("resource:action")] here
+ --> tests/ui/signed_url_on_tool.rs:9:5
+  |
+9 |     #[signed_url]
+  |     ^
