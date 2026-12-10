@@ -416,6 +416,9 @@ All notable changes to this project are documented here. The format follows
   instead of the database.
 
 ### Security
+- `lettre` 0.11.26 (feature `mailer`): fixes RUSTSEC-2026-0665 to -0669 (header and SMTP
+  command injection through line breaks, quadratic line-ending conversion, path traversal in the
+  file transport). `ecdsa` moved off a yanked release.
 - `find` clauses and `order_by` fragments are checked before they are put into a statement: a
   fragment that could leave its parentheses (`"id = $1) OR (1=1"`), end the statement or comment
   out the rest is refused with a 500. Before, such a clause of the application widened the tenant
