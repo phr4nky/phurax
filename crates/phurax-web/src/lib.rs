@@ -143,6 +143,13 @@ pub struct RouteInfo {
     /// Middleware named with `#[with(…)]` (controller, then endpoint); global
     /// middleware runs before it, see `middleware::global_names`.
     pub middleware: Vec<&'static str>,
+    /// The type names of the handler's other parameters (`Json`, `Query`,
+    /// `Uploads`, `WsUpgrade`, `Principal`, …): what the endpoint accepts,
+    /// for the threat model (`cargo phurax threat-model`).
+    pub inputs: Vec<&'static str>,
+    /// Whether the `Json<T>` body and `Query<T>` types check themselves
+    /// (`#[derive(Validate)]`); `false` without either.
+    pub validated: bool,
 }
 
 /// The limit of a `#[rate_limit(per_minute = 10)]` endpoint: at most `max`

@@ -567,6 +567,9 @@ fn print_routes() {
                 "middleware": r.middleware,
                 "summary": r.summary,
                 "status": r.status,
+                "body": r.body.is_some(),
+                "inputs": r.inputs,
+                "validated": r.validated,
             })
         })
         .collect();
@@ -592,6 +595,9 @@ fn print_routes() {
         .map(crate::crypto::CryptoAsset::to_cyclonedx)
         .collect::<Vec<_>>(),
         "third_parties": crate::third_parties::report(profile_config.as_ref()),
+        // What `cargo phurax threat-model` reads besides the entry points.
+        "features": crate::introspect::features(),
+        "hardening": crate::introspect::hardening(profile_config.as_ref()),
     });
     #[cfg(feature = "llm")]
     {

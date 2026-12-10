@@ -22,6 +22,17 @@ All notable changes to this project are documented here. The format follows
   `#[idempotent(required)]` refuses requests without the header. `[http.idempotency] store =
   "memory"|"redis"`, `max_response_bytes`, `max_entries`, `max_memory_bytes`. OpenAPI documents
   the header; `#[idempotent]` on a `GET` is a compile error. `phurax::idempotency_key`.
+- `cargo phurax threat-model [--profile prod] [--output FILE] [--format md|json] [--check]`: a
+  STRIDE threat model derived from the built application (`threat-model.md` or `.json`):
+  elements (anonymous and authenticated clients, service clients, MCP agents, third parties, LLM
+  providers, the application, data stores), trust boundaries (internet, data stores, third
+  parties, LLM providers, tenants), every entry point with its access rule, rate limit and audit,
+  and per threat MITIGATED (the Phurax control and where it comes from), PARTIAL or OPEN (the
+  attribute or configuration key to add). `--check` fails on OPEN threats rated high. The
+  application's self-report (`PHURAX_PRINT_ROUTES=1`) now carries `features`, `hardening` (the
+  effective `[http]`, `[auth]`, `[server.tls]`, `[mcp]` and `[graphql]` settings: switches,
+  limits, counts and origins, never secrets) and per route `body`, `inputs` and `validated`
+  (`RouteInfo::inputs`, `RouteInfo::validated`).
 - Security events for SIEMs (feature `security-events`): every `phurax::audit` event as an OCSF
   1.3 event (Authentication, Account Change, API Activity) with the client address, to the log
   (`[security_events] sink = "log"`, target `phurax::security_events`) or in batches to a collector

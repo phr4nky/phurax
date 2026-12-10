@@ -3,6 +3,7 @@
 mod kube;
 mod pki;
 mod skill;
+mod threat_model;
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -208,6 +209,23 @@ enum Cmd {
         /// Fail on findings marked ERROR (a provider nobody described, a
         /// critical one without contract or exit plan, a plaintext
         /// connection).
+        #[arg(long)]
+        check: bool,
+    },
+    /// Write the threat model (STRIDE) derived from the application itself:
+    /// elements, trust boundaries, entry points with their access rules, and
+    /// per threat the Phurax control that mitigates it or the fix.
+    ThreatModel {
+        /// Output file (default threat-model.md, or threat-model.json).
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        /// The profile whose configuration counts.
+        #[arg(long, default_value = "prod")]
+        profile: String,
+        /// `md` for people, `json` for tools.
+        #[arg(long, default_value = "md", value_parser = ["md", "json"])]
+        format: String,
+        /// Fail on OPEN threats rated high.
         #[arg(long)]
         check: bool,
     },
@@ -715,6 +733,12 @@ fn main() {
             profile,
             check,
         } => third_parties(&output, &profile, check),
+        Cmd::ThreatModel {
+            output,
+            profile,
+            format,
+            check,
+        } => threat_model(output, &profile, &format, check),
         Cmd::Audit => audit(),
         Cmd::AuditTrail {
             action: TrailCmd::Key { id },
@@ -1592,6 +1616,34 @@ fn third_parties_text(
         }],
     });
     Ok((serde_json::to_string_pretty(&bom)?, text, errors))
+}
+
+fn threat_model(output: Option<PathBuf>, profile: &str, format: &str, check: bool) -> Result<()> {
+    if !matches!(profile, "dev" | "test" | "prod") {
+        bail!("--profile is dev, test or prod");
+    }
+    let (name, version, _) = kube::project(Path::new("."))?;
+    let report = app_report(profile)?;
+    let facts = threat_model::Facts::from_report(&report)?;
+    let threats = threat_model::threats(&facts);
+    let (text, default) = if format == "json" {
+        let json = threat_model::to_json(&name, &version, &facts, &threats);
+        (serde_json::to_string_pretty(&json)?, "threat-model.json")
+    } else {
+        (
+            threat_model::to_markdown(&name, &version, &facts, &threats),
+            "threat-model.md",
+        )
+    };
+    let output = output.unwrap_or_else(|| PathBuf::from(default));
+    fs::write(&output, text)?;
+    print!("{}", threat_model::summary(&threats));
+    println!("wrote {}", output.display());
+    let blocking = threat_model::blocking(&threats);
+    if check && blocking > 0 {
+        bail!("{blocking} open threat(s) rated high: apply the fix each one names");
+    }
+    Ok(())
 }
 
 /// A random UUID (version 4) for the BOM's serial number.
