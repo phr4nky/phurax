@@ -18,7 +18,14 @@
 //!   the table alone opens nothing.
 //! - Opened keys are cached for `[erasure] cache_secs` (60): an erasure takes
 //!   effect at once on the instance that runs it and within that time on the
-//!   others. Do not reuse the id of an erased subject.
+//!   others.
+//! - An erasure first writes a tombstone row (`phurax:erased:<subject>`),
+//!   then deletes the key: a later `seal` for the subject (a retry, an
+//!   in-flight request, another instance) fails with `409` instead of quietly
+//!   creating a new key and storing the data again. If the delete does not
+//!   happen (a crash), the tombstone already blocks the key and calling
+//!   `erase` again finishes. [`Erasure::forget_erasure`] removes the
+//!   tombstone when the id may really be used again.
 //! - Backups of `phurax_subject_keys` itself still hold erased keys: keep
 //!   them shorter than your erasure deadline or
 //!   exclude the table.
@@ -39,6 +46,20 @@ pub const MAX_SUBJECT: usize = 200;
 const MAX_CACHED: usize = 10_000;
 /// Values sealed with a subject key start with this.
 const SUBJECT_PREFIX: &str = "pxe1.s.";
+/// The value of a tombstone row; never a wrapped key (those start with
+/// `pxe1.`).
+const TOMBSTONE: &str = "erased";
+/// Tombstones are rows of their own, under this prefix and the subject id
+/// (subject ids with this prefix are refused). 14 + `MAX_SUBJECT` bytes fit
+/// the 255 characters of the `subject` column.
+const TOMBSTONE_PREFIX: &str = "phurax:erased:";
+
+/// What the store holds for a subject.
+enum Stored {
+    Key(Encryption),
+    Erased,
+    Nothing,
+}
 
 #[derive(serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -75,7 +96,18 @@ fn check_subject(subject: &str) -> Result<()> {
              (use an opaque id, not an e-mail address)"
         )));
     }
+    if subject.starts_with(TOMBSTONE_PREFIX) {
+        return Err(Error::bad_request(format!(
+            "erasure: subject ids starting with `{TOMBSTONE_PREFIX}` are reserved for erasure \
+             tombstones: use another id"
+        )));
+    }
     Ok(())
+}
+
+/// The row that marks `subject` as erased.
+fn tombstone(subject: &str) -> String {
+    format!("{TOMBSTONE_PREFIX}{subject}")
 }
 
 /// The context a subject key is wrapped under.
@@ -150,24 +182,45 @@ impl Erasure {
         Ok(Encryption::from_data_key(&key))
     }
 
-    /// The subject's key, if it has one.
-    async fn existing(&self, subject: &str) -> Result<Option<Encryption>> {
+    /// The subject's key, or its tombstone. A tombstone wins over a key
+    /// left by an erasure that did not finish.
+    async fn existing(&self, subject: &str) -> Result<Stored> {
         if let Some(k) = self.cached(subject) {
-            return Ok(Some(k));
+            return Ok(Stored::Key(k));
         }
         self.table().await?;
+        if self.tombstoned(subject).await? {
+            return Ok(Stored::Erased);
+        }
         let Some(wrapped) = self.inner.store.get_subject_key(subject).await? else {
-            return Ok(None);
+            return Ok(Stored::Nothing);
         };
         let key = self.unwrap_key(subject, &wrapped)?;
         self.remember(subject, &key);
-        Ok(Some(key))
+        Ok(Stored::Key(key))
     }
 
-    /// The subject's key, created on first use.
+    async fn tombstoned(&self, subject: &str) -> Result<bool> {
+        Ok(self
+            .inner
+            .store
+            .get_subject_key(&tombstone(subject))
+            .await?
+            .is_some())
+    }
+
+    /// The subject's key, created on first use; refused once it is erased.
     async fn key(&self, subject: &str) -> Result<Encryption> {
-        if let Some(k) = self.existing(subject).await? {
-            return Ok(k);
+        let erased = || {
+            Error::conflict(
+                "erasure: this subject was erased, nothing is sealed for it again; call \
+                 Erasure::forget_erasure first if the id may really be used again",
+            )
+        };
+        match self.existing(subject).await? {
+            Stored::Key(k) => return Ok(k),
+            Stored::Erased => return Err(erased()),
+            Stored::Nothing => {}
         }
         let raw = Encryption::random_data_key()?;
         let wrapped = self
@@ -180,19 +233,29 @@ impl Erasure {
             .insert_subject_key(subject, &wrapped)
             .await?
         {
+            // An erasure may have written its tombstone (and deleted the
+            // key it saw) between the check above and the insert.
+            if self.tombstoned(subject).await? {
+                self.inner.store.delete_subject_key(subject).await?;
+                return Err(erased());
+            }
             let key = Encryption::from_data_key(&raw);
             self.remember(subject, &key);
             return Ok(key);
         }
         // Another instance created it first: use theirs.
-        self.existing(subject).await?.ok_or_else(|| {
-            Error::conflict("erasure: the subject was erased while its key was created; retry")
-        })
+        match self.existing(subject).await? {
+            Stored::Key(k) => Ok(k),
+            Stored::Erased => Err(erased()),
+            Stored::Nothing => Err(Error::conflict(
+                "erasure: the subject was erased while its key was created; retry",
+            )),
+        }
     }
 
     /// Seals a value (serialized as JSON) for `subject` under `context`
     /// (`"table.column"`, maybe with the row id). The subject gets a key on
-    /// first use.
+    /// first use. Fails with `409` once the subject is erased.
     pub async fn seal<T: Serialize + ?Sized>(
         &self,
         subject: &str,
@@ -218,23 +281,36 @@ impl Erasure {
             ));
         }
         match self.existing(subject).await? {
-            Some(key) => key.open(context, sealed).map(Some),
-            None => Ok(None),
+            Stored::Key(key) => key.open(context, sealed).map(Some),
+            Stored::Erased | Stored::Nothing => Ok(None),
         }
     }
 
-    /// Erases a subject: deletes its key, so nothing sealed for it opens
-    /// again (here at once, on other instances within `cache_secs`).
-    /// `false` if it had no key. Logged on `phurax::audit`.
-    pub async fn erase(&self, subject: &str) -> Result<bool> {
-        check_subject(subject)?;
-        self.table().await?;
-        let erased = self.inner.store.delete_subject_key(subject).await?;
+    fn forget_cached(&self, subject: &str) {
         self.inner
             .cache
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(subject);
+    }
+
+    /// Erases a subject: writes a tombstone, so `seal` for it fails from
+    /// now on, then deletes its key, so nothing sealed for it opens again
+    /// (here at once, on other instances within `cache_secs`). Idempotent:
+    /// after an erasure that stopped half-way (tombstone written, key still
+    /// there) calling it again deletes the key. `false` if it had no key.
+    /// Logged on `phurax::audit`.
+    pub async fn erase(&self, subject: &str) -> Result<bool> {
+        check_subject(subject)?;
+        self.table().await?;
+        let store = &self.inner.store;
+        // Tombstone first: a crash before the delete leaves a key that no
+        // `seal` or `open` uses any more. `false` if it is there already.
+        store
+            .insert_subject_key(&tombstone(subject), TOMBSTONE)
+            .await?;
+        let erased = store.delete_subject_key(subject).await?;
+        self.forget_cached(subject);
         tracing::info!(
             target: "phurax::audit",
             action = "erasure",
@@ -243,6 +319,30 @@ impl Erasure {
             "data subject erased (key deleted)"
         );
         Ok(erased)
+    }
+
+    /// Removes the tombstone of an erased subject, so `seal` may create a new
+    /// key for the id again. Only for ids that are really reused on purpose;
+    /// data sealed before the erasure stays unreadable (a key left by an
+    /// erasure that stopped half-way is deleted first). `false` if the
+    /// subject was not erased. Logged on `phurax::audit`.
+    pub async fn forget_erasure(&self, subject: &str) -> Result<bool> {
+        check_subject(subject)?;
+        self.table().await?;
+        if !self.tombstoned(subject).await? {
+            return Ok(false);
+        }
+        let store = &self.inner.store;
+        store.delete_subject_key(subject).await?;
+        self.forget_cached(subject);
+        let removed = store.delete_subject_key(&tombstone(subject)).await?;
+        tracing::info!(
+            target: "phurax::audit",
+            action = "erasure.forgotten",
+            subject,
+            "erasure tombstone removed: the subject id may get a new key"
+        );
+        Ok(removed)
     }
 }
 
@@ -412,6 +512,130 @@ mod tests {
                 .unwrap(),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn sealing_for_an_erased_subject_fails_until_the_erasure_is_forgotten() {
+        let store: Arc<dyn SubjectKeyStore> = Arc::new(MemoryStore::default());
+        let a = erasure(store.clone(), 60);
+        // Another instance with a cached key, and one without a cache.
+        let b = erasure(store.clone(), 0);
+        let old = a
+            .seal("c-9", "customers.email", "ada@example.com")
+            .await
+            .unwrap();
+        assert!(a.erase("c-9").await.unwrap());
+        assert_eq!(store.get_subject_key("c-9").await.unwrap(), None);
+        assert_eq!(
+            store
+                .get_subject_key("phurax:erased:c-9")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(TOMBSTONE)
+        );
+        // A late write (a retry, an in-flight request) does not store the data again.
+        let err = a
+            .seal("c-9", "customers.email", "ada@example.com")
+            .await
+            .unwrap_err();
+        assert_eq!(err.status(), axum::http::StatusCode::CONFLICT);
+        assert!(b.seal("c-9", "customers.email", "x").await.is_err());
+        assert_eq!(
+            a.open::<String>("c-9", "customers.email", &old)
+                .await
+                .unwrap(),
+            None
+        );
+        // Erasing again keeps the tombstone and reports no key.
+        assert!(!a.erase("c-9").await.unwrap());
+        assert_eq!(
+            store
+                .get_subject_key("phurax:erased:c-9")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(TOMBSTONE)
+        );
+        // The tombstone namespace is not a subject id.
+        assert!(a.seal("phurax:erased:c-9", "t.c", &1).await.is_err());
+        assert!(a.erase("phurax:erased:c-9").await.is_err());
+        // Subjects that were never erased are unaffected.
+        assert!(!a.forget_erasure("c-10").await.unwrap());
+        // Erasing a subject that never had a key still leaves a tombstone.
+        assert!(!a.erase("c-11").await.unwrap());
+        assert!(a.seal("c-11", "t.c", &1).await.is_err());
+        // Explicit opt-in: the id gets a new key; old data stays unreadable.
+        assert!(a.forget_erasure("c-9").await.unwrap());
+        let new = a
+            .seal("c-9", "customers.email", "new@example.com")
+            .await
+            .unwrap();
+        assert_eq!(
+            a.open::<String>("c-9", "customers.email", &old)
+                .await
+                .ok()
+                .flatten(),
+            None
+        );
+        assert_eq!(
+            a.open::<String>("c-9", "customers.email", &new)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("new@example.com")
+        );
+        // A live key is never removed by forget_erasure.
+        assert!(!a.forget_erasure("c-9").await.unwrap());
+    }
+
+    /// An erasure that stopped after the tombstone (a crash before the key
+    /// was deleted) blocks the key at once, and erasing again finishes it.
+    #[tokio::test]
+    async fn an_erasure_interrupted_after_the_tombstone_is_safe_and_finished_by_a_retry() {
+        let store: Arc<dyn SubjectKeyStore> = Arc::new(MemoryStore::default());
+        let a = erasure(store.clone(), 0);
+        let old = a
+            .seal("c-5", "customers.email", "ada@example.com")
+            .await
+            .unwrap();
+        // The first step of `erase` only: the tombstone, the key still there.
+        assert!(
+            store
+                .insert_subject_key(&tombstone("c-5"), TOMBSTONE)
+                .await
+                .unwrap()
+        );
+        assert!(store.get_subject_key("c-5").await.unwrap().is_some());
+        let err = a.seal("c-5", "customers.email", "x").await.unwrap_err();
+        assert_eq!(err.status(), axum::http::StatusCode::CONFLICT);
+        assert_eq!(
+            a.open::<String>("c-5", "customers.email", &old)
+                .await
+                .unwrap(),
+            None
+        );
+        // The retry deletes the key that was left and reports it.
+        assert!(a.erase("c-5").await.unwrap());
+        assert_eq!(store.get_subject_key("c-5").await.unwrap(), None);
+        assert!(
+            store
+                .get_subject_key(&tombstone("c-5"))
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(!a.erase("c-5").await.unwrap());
+        // forget_erasure never brings back a key left by an interrupted erasure.
+        let b = erasure(store.clone(), 0);
+        let old2 = b.seal("c-6", "t.c", &7).await.unwrap();
+        store
+            .insert_subject_key(&tombstone("c-6"), TOMBSTONE)
+            .await
+            .unwrap();
+        assert!(b.forget_erasure("c-6").await.unwrap());
+        assert_eq!(store.get_subject_key("c-6").await.unwrap(), None);
+        assert_eq!(b.open::<i32>("c-6", "t.c", &old2).await.unwrap(), None);
     }
 
     #[tokio::test]

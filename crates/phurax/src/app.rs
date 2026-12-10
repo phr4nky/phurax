@@ -299,12 +299,26 @@ impl PhuraxBuilder {
                     p.access.describe(),
                 ));
             }
-            router = router.merge(phurax_web::security_dev_ui(framework));
-            router = router.merge(crate::devui::router(crate::devui::DevInfo {
-                container: container.clone(),
-                extensions: self.extensions.iter().map(|e| e.name()).collect(),
-                startup: started.elapsed(),
-            }));
+            let dev_ui = phurax_web::security_dev_ui(framework).merge(crate::devui::router(
+                crate::devui::DevInfo {
+                    container: container.clone(),
+                    extensions: self.extensions.iter().map(|e| e.name()).collect(),
+                    startup: started.elapsed(),
+                },
+            ));
+            // The Dev UI shows configuration, mails and the access overview:
+            // it answers only a client on this machine (loopback peer *and*
+            // a localhost Host), whatever `server.host` binds.
+            let allow_remote: bool = container.config().get_or("devui.allow_remote", false)?;
+            if allow_remote {
+                tracing::warn!(
+                    "[devui] allow_remote = true: the Dev UI (/q/dev) answers every client \
+                     that reaches this server, without authentication"
+                );
+                router = router.merge(dev_ui);
+            } else {
+                router = router.merge(dev_ui.layer(axum::middleware::from_fn(local_peer_only)));
+            }
         }
         router = router.fallback(phurax_web::not_found);
         // Role → permission mapping. Added before the extensions' layers, so it
@@ -545,6 +559,44 @@ async fn local_host_only(
     }
 }
 
+/// `true` if the request comes from this machine: a loopback peer address
+/// and a `Host` naming localhost. Without a known peer (no `ConnectInfo`) the
+/// answer is `false`.
+fn is_local_request(req: &axum::extract::Request) -> bool {
+    let peer_is_loopback = req
+        .extensions()
+        .get::<axum::extract::ConnectInfo<SocketAddr>>()
+        .is_some_and(|c| match c.0.ip() {
+            std::net::IpAddr::V6(v6) => v6
+                .to_ipv4_mapped()
+                .map_or(v6.is_loopback(), |v4| v4.is_loopback()),
+            ip => ip.is_loopback(),
+        });
+    let host = req
+        .headers()
+        .get(axum::http::header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .or_else(|| req.uri().authority().map(|a| a.as_str()))
+        .unwrap_or("");
+    peer_is_loopback && is_local_host(host)
+}
+
+/// Guards the Dev UI (`/q/dev/*`) in every profile and on every bind address.
+async fn local_peer_only(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    if is_local_request(&req) {
+        next.run(req).await
+    } else {
+        axum::response::IntoResponse::into_response(Error::forbidden(
+            "the Dev UI only answers clients on this machine (http://localhost:<port>/q/dev); \
+             to reach it from elsewhere, e.g. from outside a dev container, set \
+             [devui] allow_remote = true (dev profile only, no authentication)",
+        ))
+    }
+}
+
 /// The `.proto` files of the `#[grpc]` services (`cargo phurax proto`).
 fn proto_files() -> std::collections::BTreeMap<String, String> {
     #[cfg(feature = "grpc")]
@@ -728,7 +780,50 @@ mod report_tests {
 
 #[cfg(test)]
 mod host_tests {
-    use super::is_local_host;
+    use super::{is_local_host, is_local_request};
+    use axum::extract::ConnectInfo;
+    use std::net::SocketAddr;
+
+    fn request(peer: Option<&str>, host: &str) -> axum::extract::Request {
+        let mut req = axum::http::Request::get("/q/dev/config.json")
+            .header("host", host)
+            .body(axum::body::Body::empty())
+            .unwrap();
+        if let Some(peer) = peer {
+            req.extensions_mut()
+                .insert(ConnectInfo(peer.parse::<SocketAddr>().unwrap()));
+        }
+        req
+    }
+
+    #[test]
+    fn dev_ui_needs_a_loopback_peer_and_a_local_host() {
+        assert!(is_local_request(&request(
+            Some("127.0.0.1:5000"),
+            "localhost:8080"
+        )));
+        assert!(is_local_request(&request(Some("[::1]:5000"), "[::1]:8080")));
+        assert!(is_local_request(&request(
+            Some("[::ffff:127.0.0.1]:5000"),
+            "127.0.0.1:8080"
+        )));
+        // A client on the network, even one that sends `Host: localhost`.
+        assert!(!is_local_request(&request(
+            Some("192.0.2.7:5000"),
+            "localhost:8080"
+        )));
+        assert!(!is_local_request(&request(
+            Some("[2001:db8::1]:5000"),
+            "localhost"
+        )));
+        // DNS rebinding: a local peer, a foreign Host.
+        assert!(!is_local_request(&request(
+            Some("127.0.0.1:5000"),
+            "evil.test:8080"
+        )));
+        // Unknown peer: refused.
+        assert!(!is_local_request(&request(None, "localhost:8080")));
+    }
 
     #[test]
     fn only_local_hosts_pass() {

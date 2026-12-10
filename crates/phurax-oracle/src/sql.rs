@@ -33,6 +33,10 @@ pub(crate) fn placeholders(from: usize, n: usize) -> String {
         .join(", ")
 }
 
+/// How often a scoped statement binds the tenant (Oracle binds every
+/// placeholder of a SQL statement separately, also a repeated one).
+pub(crate) const TENANT_BINDS: usize = 2;
+
 /// The statements of one entity type.
 pub(crate) struct Table<'a> {
     pub table: &'a str,
@@ -55,18 +59,38 @@ impl Table<'_> {
         format!("SELECT {} FROM {}", self.column_list(), quote(self.table))
     }
 
-    /// ` AND "TENANT" = :n` / ` WHERE "TENANT" = :n`, if scoped.
+    /// ` AND <exact match>` / ` WHERE <exact match>`, if scoped; binds the
+    /// tenant [`TENANT_BINDS`] times from `:param` on.
+    ///
+    /// `=` alone is not exact on Oracle: with `NLS_COMP=LINGUISTIC` and a
+    /// `_CI`/`_AI` `NLS_SORT` it ignores case or accents. The first
+    /// comparison keeps an index on the column usable; the second compares
+    /// the bytes (`NLSSORT` with `BINARY` is a `RAW`), whatever the session's
+    /// NLS settings.
     fn tenant_filter(&self, param: usize, first: bool) -> String {
         match self.tenant {
             None => String::new(),
             Some(col) => {
                 let kw = if first { "WHERE" } else { "AND" };
-                format!(" {kw} {} = :{param}", quote(col))
+                let col = quote(col);
+                format!(
+                    " {kw} ({col} = :{param} AND NLSSORT({col}, 'NLS_SORT=BINARY') = \
+                     NLSSORT(:{}, 'NLS_SORT=BINARY'))",
+                    param + 1
+                )
             }
         }
     }
 
-    /// Parameters: id, [tenant].
+    fn tenant_binds(&self) -> usize {
+        if self.tenant.is_some() {
+            TENANT_BINDS
+        } else {
+            0
+        }
+    }
+
+    /// Parameters: id, [tenant, tenant].
     pub fn find_by_id(&self) -> String {
         format!(
             "{} WHERE {} = :1{}",
@@ -76,7 +100,7 @@ impl Table<'_> {
         )
     }
 
-    /// Parameters: [tenant].
+    /// Parameters: [tenant, tenant].
     pub fn list_all(&self) -> String {
         format!(
             "{}{} ORDER BY {}",
@@ -86,9 +110,9 @@ impl Table<'_> {
         )
     }
 
-    /// Parameters: [tenant], offset, size.
+    /// Parameters: [tenant, tenant], offset, size.
     pub fn page(&self) -> String {
-        let p = 1 + usize::from(self.tenant.is_some());
+        let p = 1 + self.tenant_binds();
         format!(
             "{}{} ORDER BY {} OFFSET :{p} ROWS FETCH NEXT :{} ROWS ONLY",
             self.select(),
@@ -98,7 +122,7 @@ impl Table<'_> {
         )
     }
 
-    /// Parameters: [tenant].
+    /// Parameters: [tenant, tenant].
     pub fn count(&self) -> String {
         format!(
             "SELECT COUNT(*) FROM {}{}",
@@ -128,7 +152,7 @@ impl Table<'_> {
             .collect()
     }
 
-    /// Parameters: the [`Table::update_columns`] values, id, [tenant].
+    /// Parameters: the [`Table::update_columns`] values, id, [tenant, tenant].
     /// `None` if there is nothing to set.
     pub fn update(&self, tenant_column: Option<&str>) -> Option<String> {
         let set = self.update_columns(tenant_column);
@@ -150,7 +174,7 @@ impl Table<'_> {
         ))
     }
 
-    /// Parameters: id, [tenant].
+    /// Parameters: id, [tenant, tenant].
     pub fn delete(&self) -> String {
         format!(
             "DELETE FROM {} WHERE {} = :1{}",
@@ -160,7 +184,7 @@ impl Table<'_> {
         )
     }
 
-    /// Parameters: the clause's `bound` values, then [tenant]. The clause is
+    /// Parameters: the clause's `bound` values, then [tenant, tenant]. The clause is
     /// parenthesised so that `OR` in it cannot widen the tenant filter.
     pub fn find(&self, clause: &str, bound: usize, order: Option<&str>) -> String {
         let mut sql = format!("{} WHERE ({clause})", self.select());
@@ -252,31 +276,71 @@ mod tests {
         assert_eq!(t.delete(), r#"DELETE FROM "APP"."DOCS" WHERE "ID" = :1"#);
     }
 
+    /// The exact tenant filter on `:n` and `:n+1`.
+    fn exact(n: usize) -> String {
+        format!(
+            r#"("TENANT" = :{n} AND NLSSORT("TENANT", 'NLS_SORT=BINARY') = NLSSORT(:{}, 'NLS_SORT=BINARY'))"#,
+            n + 1
+        )
+    }
+
     #[test]
     fn tenant_filter_on_every_statement() {
         let t = table(Some("tenant"));
         assert!(
             t.find_by_id()
-                .ends_with(r#"WHERE "ID" = :1 AND "TENANT" = :2"#)
+                .ends_with(&format!(r#"WHERE "ID" = :1 AND {}"#, exact(2)))
         );
         assert!(
             t.list_all()
-                .ends_with(r#"WHERE "TENANT" = :1 ORDER BY "ID""#)
+                .ends_with(&format!(r#"WHERE {} ORDER BY "ID""#, exact(1)))
         );
-        assert!(t.page().ends_with(
-            r#"WHERE "TENANT" = :1 ORDER BY "ID" OFFSET :2 ROWS FETCH NEXT :3 ROWS ONLY"#
-        ));
+        assert!(t.page().ends_with(&format!(
+            r#"WHERE {} ORDER BY "ID" OFFSET :3 ROWS FETCH NEXT :4 ROWS ONLY"#,
+            exact(1)
+        )));
         assert_eq!(
             t.count(),
-            r#"SELECT COUNT(*) FROM "APP"."DOCS" WHERE "TENANT" = :1"#
+            format!(r#"SELECT COUNT(*) FROM "APP"."DOCS" WHERE {}"#, exact(1))
         );
         // The tenant column keeps its value.
         assert_eq!(t.update_columns(Some("tenant")), vec![2, 3]);
         assert_eq!(
             t.update(Some("tenant")).unwrap(),
-            r#"UPDATE "APP"."DOCS" SET "TITLE" = :1, "ORDER" = :2 WHERE "ID" = :3 AND "TENANT" = :4"#
+            format!(
+                r#"UPDATE "APP"."DOCS" SET "TITLE" = :1, "ORDER" = :2 WHERE "ID" = :3 AND {}"#,
+                exact(4)
+            )
         );
-        assert!(t.delete().ends_with(r#"WHERE "ID" = :1 AND "TENANT" = :2"#));
+        assert!(
+            t.delete()
+                .ends_with(&format!(r#"WHERE "ID" = :1 AND {}"#, exact(2)))
+        );
+    }
+
+    #[test]
+    fn tenant_filter_compares_exactly() {
+        // `=` alone follows NLS_COMP/NLS_SORT (LINGUISTIC + _CI ignores
+        // case): every scoped statement also compares the bytes, and binds
+        // the tenant once per placeholder.
+        let t = table(Some("tenant"));
+        for sql in [
+            t.find_by_id(),
+            t.list_all(),
+            t.page(),
+            t.count(),
+            t.update(Some("tenant")).unwrap(),
+            t.delete(),
+            t.find("title = :1", 1, None),
+        ] {
+            assert!(
+                sql.contains(r#"NLSSORT("TENANT", 'NLS_SORT=BINARY') = NLSSORT(:"#),
+                "{sql}"
+            );
+            assert_eq!(sql.matches("NLSSORT(:").count(), 1, "{sql}");
+        }
+        assert_eq!(TENANT_BINDS, 2);
+        assert_eq!(table(None).tenant_binds(), 0);
     }
 
     #[test]
@@ -284,7 +348,10 @@ mod tests {
         let t = table(Some("tenant"));
         let sql = t.find("title = :1 OR 1=1", 1, Some("title"));
         assert!(
-            sql.ends_with(r#"WHERE (title = :1 OR 1=1) AND "TENANT" = :2 ORDER BY title"#),
+            sql.ends_with(&format!(
+                r#"WHERE (title = :1 OR 1=1) AND {} ORDER BY title"#,
+                exact(2)
+            )),
             "{sql}"
         );
         let sql = table(None).find("title = :1", 1, None);

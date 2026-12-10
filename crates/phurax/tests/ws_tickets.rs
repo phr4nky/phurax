@@ -30,6 +30,13 @@ impl Live {
         Ok(principal.subject)
     }
 
+    /// Who am I, for anyone (anonymous callers too).
+    #[get("/whoami")]
+    #[permit_all]
+    async fn whoami(&self, principal: Option<Principal>) -> Result<String> {
+        Ok(principal.map_or_else(|| "anonymous".into(), |p| p.subject))
+    }
+
     /// Greets the caller once and closes.
     #[get("/hello")]
     #[roles_allowed("trader")]
@@ -73,7 +80,15 @@ async fn issue(app: &TestApp, user: &str) -> String {
 }
 
 fn handshake(app: &TestApp, protocols: &str) -> tungstenite::handshake::client::Request {
-    let url = app.url("/live/hello").replacen("http://", "ws://", 1);
+    handshake_to(app, "/live/hello", protocols)
+}
+
+fn handshake_to(
+    app: &TestApp,
+    path: &str,
+    protocols: &str,
+) -> tungstenite::handshake::client::Request {
+    let url = app.url(path).replacen("http://", "ws://", 1);
     let mut req = url.into_client_request().unwrap();
     req.headers_mut().insert(
         "sec-websocket-protocol",
@@ -143,6 +158,46 @@ async fn tickets_only_work_on_handshakes() {
         .unwrap();
     assert_eq!(res.status(), 401);
     // ... and does not use the ticket up.
+    let (greeting, _) = connect(&app, &format!("chat, {ticket}")).await.unwrap();
+    assert!(greeting.starts_with("hello alice"), "{greeting}");
+}
+
+/// A real handshake with a valid ticket sent to an endpoint that is not a
+/// WebSocket does not run as the ticket's owner.
+#[tokio::test]
+async fn tickets_only_authenticate_websocket_endpoints() {
+    let app = app("memory").await;
+    let client = reqwest::Client::new();
+    let full_handshake = |path: &str, ticket: &str| {
+        client
+            .get(app.url(path))
+            .header("connection", "Upgrade")
+            .header("upgrade", "websocket")
+            .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+            .header("sec-websocket-version", "13")
+            .header("sec-websocket-protocol", ticket.to_string())
+            .send()
+    };
+
+    // An authenticated GET endpoint: 401, as without credentials.
+    let ticket = issue(&app, "alice; trader").await;
+    let res = full_handshake("/live/me", &ticket).await.unwrap();
+    assert_eq!(res.status(), 401);
+    // The same through a WebSocket client.
+    let ticket = issue(&app, "alice; trader").await;
+    match tokio_tungstenite::connect_async(handshake_to(&app, "/live/me", &ticket)).await {
+        Err(tungstenite::Error::Http(r)) => assert_eq!(r.status().as_u16(), 401),
+        other => panic!("handshake to a plain endpoint: {other:?}"),
+    }
+
+    // A public endpoint runs, but anonymously.
+    let ticket = issue(&app, "alice; trader").await;
+    let res = full_handshake("/live/whoami", &ticket).await.unwrap();
+    assert_eq!(res.status(), 200);
+    assert_eq!(res.text().await.unwrap(), "anonymous");
+
+    // The WebSocket endpoint still accepts a ticket.
+    let ticket = issue(&app, "alice; trader").await;
     let (greeting, _) = connect(&app, &format!("chat, {ticket}")).await.unwrap();
     assert!(greeting.starts_with("hello alice"), "{greeting}");
 }

@@ -851,6 +851,18 @@ fn expand_route(
         None => quote!(::core::option::Option::None),
     };
 
+    // An endpoint that takes a `WsUpgrade` is the only place where a
+    // WebSocket ticket authenticates the request: outermost, so the rate
+    // limit, the deprecation headers and the access guard see the ticket's
+    // principal. Every other endpoint leaves a ticket anonymous.
+    let websocket_layer = if inputs.iter().any(|i| i == "WsUpgrade") {
+        quote! {
+            .route_layer(#p::axum::middleware::from_fn(::phurax::web::__websocket_route))
+        }
+    } else {
+        quote!()
+    };
+
     let reg = quote_spanned! {span=>
         {
             let __this = ::std::sync::Arc::clone(&this);
@@ -892,7 +904,7 @@ fn expand_route(
                 |__req: #p::axum::extract::Request, __next: #p::axum::middleware::Next| {
                     ::phurax::web::__guard(__ACCESS, #audit_meta, __req, __next)
                 }
-            ))#deprecation_layer #rate_layer);
+            ))#deprecation_layer #rate_layer #websocket_layer);
         }
     };
 

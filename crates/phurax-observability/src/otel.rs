@@ -5,7 +5,8 @@
 //! [otel]
 //! endpoint = "http://otel-collector:4318"   # or OTEL_EXPORTER_OTLP_ENDPOINT
 //! service_name = "orders"                   # or OTEL_SERVICE_NAME; default "phurax"
-//! sample_ratio = 0.25                       # of new traces; callers' decisions are kept
+//! sample_ratio = 0.25                       # of new traces; trusted callers' decisions are kept
+//! trust_incoming_context = "trusted_proxies" # whose traceparent is continued (see below)
 //! logs = true                               # export log events (default: with export)
 //! logs_level = "info"                       # least severe level exported (default: log.level)
 //! ```
@@ -20,6 +21,15 @@
 //! collector credentials go in `OTEL_EXPORTER_OTLP_HEADERS`, never in
 //! `phurax.toml`. Only W3C trace context (`traceparent`, `tracestate`) is
 //! read from requests – no baggage, so callers cannot inject attributes.
+//!
+//! A request continues the caller's trace (trace id and sampling decision)
+//! only if `trust_incoming_context` allows it: `"trusted_proxies"` (default)
+//! for requests whose peer is listed in `http.rate_limit.trusted_proxies`,
+//! `"always"` for every caller (services that only other services of the
+//! same system reach), `"never"` for none. Any other request starts a new
+//! trace, sampled by `sample_ratio`, with a link to the trace it named – so
+//! an anonymous client can neither force its requests to be recorded (or
+//! not recorded) nor attach them to another trace.
 
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
@@ -63,6 +73,55 @@ pub struct OtelConfig {
     pub logs: Option<bool>,
     /// Least severe level exported as logs (default: `log.level`).
     pub logs_level: Option<String>,
+    /// Whose incoming `traceparent` a request continues: `trusted_proxies`
+    /// (default; peers in `http.rate_limit.trusted_proxies`), `always` or
+    /// `never`.
+    pub trust_incoming_context: Option<String>,
+}
+
+/// Whose incoming W3C trace context a request span continues
+/// (`otel.trust_incoming_context`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum IncomingContext {
+    /// Every caller (the behaviour of plain OpenTelemetry).
+    Always,
+    /// Only a peer in `http.rate_limit.trusted_proxies`.
+    TrustedProxies(Vec<std::net::IpAddr>),
+    /// No caller: every request starts a new trace.
+    Never,
+}
+
+impl IncomingContext {
+    pub(crate) fn load(config: &Config) -> Result<Self> {
+        let cfg: OtelConfig = config.get_section("otel")?;
+        match cfg.trust_incoming_context.as_deref() {
+            None | Some("trusted_proxies") => {
+                let trusted: Vec<std::net::IpAddr> =
+                    config.get_or("http.rate_limit.trusted_proxies", Vec::new())?;
+                Ok(Self::TrustedProxies(
+                    trusted.into_iter().map(|ip| ip.to_canonical()).collect(),
+                ))
+            }
+            Some("always") => Ok(Self::Always),
+            Some("never") => Ok(Self::Never),
+            Some(other) => Err(Error::config(format!(
+                "otel.trust_incoming_context: `{other}` is not one of \"trusted_proxies\" (default: \
+                 continue the trace of peers in http.rate_limit.trusted_proxies), \"always\" or \"never\""
+            ))),
+        }
+    }
+
+    /// Whether a request from `peer` (the socket address, not a forwarded
+    /// one: it is the hop that wrote the header) may continue its trace.
+    pub(crate) fn trusts(&self, peer: Option<std::net::IpAddr>) -> bool {
+        match self {
+            Self::Always => true,
+            Self::Never => false,
+            Self::TrustedProxies(trusted) => {
+                peer.is_some_and(|p| trusted.contains(&p.to_canonical()))
+            }
+        }
+    }
 }
 
 /// Targets whose events are never exported as logs: the exporter's HTTP
@@ -111,6 +170,7 @@ fn export_on(cfg: &OtelConfig) -> bool {
 /// Checks `[otel]` without creating anything.
 pub(crate) fn validate(config: &Config) -> Result<()> {
     let cfg: OtelConfig = config.get_section("otel")?;
+    IncomingContext::load(config)?;
     // Set either way: incoming trace ids are kept in logs and passed on.
     opentelemetry::global::set_text_map_propagator(TraceContextPropagator::new());
     if !export_on(&cfg) {
@@ -325,10 +385,28 @@ impl Extractor for HeaderExtractor<'_> {
     }
 }
 
-/// Continues the caller's trace (W3C `traceparent`) in `span`.
-pub(crate) fn set_parent_from(span: &tracing::Span, headers: &HeaderMap) {
+/// Continues the caller's trace (W3C `traceparent`) in `span` if `incoming`
+/// trusts `peer`; otherwise the span starts a new trace and only links to
+/// the one the caller named.
+pub(crate) fn set_parent_from(
+    span: &tracing::Span,
+    headers: &HeaderMap,
+    peer: Option<std::net::IpAddr>,
+    incoming: &IncomingContext,
+) {
+    use opentelemetry::trace::TraceContextExt as _;
+    if !headers.contains_key("traceparent") {
+        return;
+    }
     let parent = TraceContextPropagator::new().extract(&HeaderExtractor(headers));
-    let _ = span.set_parent(parent);
+    if incoming.trusts(peer) {
+        let _ = span.set_parent(parent);
+    } else {
+        let named = parent.span().span_context().clone();
+        if named.is_valid() {
+            span.add_link(named);
+        }
+    }
 }
 
 /// The W3C trace context of the current span, for outgoing calls and
@@ -378,4 +456,48 @@ pub fn continue_trace<'a>(
         .collect());
     let parent = TraceContextPropagator::new().extract(&map);
     let _ = span.set_parent(parent);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config(text: &str) -> Config {
+        Config::from_toml_str(text, phurax_core::Profile::Prod).unwrap()
+    }
+
+    #[test]
+    fn incoming_context_is_trusted_only_from_trusted_proxies_by_default() {
+        let proxy: std::net::IpAddr = "10.0.0.1".parse().unwrap();
+        let client: std::net::IpAddr = "203.0.113.9".parse().unwrap();
+        let default = IncomingContext::load(&config("")).unwrap();
+        assert!(!default.trusts(Some(client)));
+        assert!(!default.trusts(Some(proxy)));
+        assert!(!default.trusts(None));
+        let behind = IncomingContext::load(&config(
+            "[http.rate_limit]\ntrusted_proxies = [\"10.0.0.1\"]\n",
+        ))
+        .unwrap();
+        assert!(behind.trusts(Some(proxy)));
+        // An IPv4-mapped peer is the same proxy.
+        assert!(behind.trusts(Some("::ffff:10.0.0.1".parse().unwrap())));
+        assert!(!behind.trusts(Some(client)));
+        let always =
+            IncomingContext::load(&config("[otel]\ntrust_incoming_context = \"always\"\n"))
+                .unwrap();
+        assert!(always.trusts(Some(client)) && always.trusts(None));
+        let never = IncomingContext::load(&config(
+            "[otel]\ntrust_incoming_context = \"never\"\n[http.rate_limit]\ntrusted_proxies = [\"10.0.0.1\"]\n",
+        ))
+        .unwrap();
+        assert!(!never.trusts(Some(proxy)));
+        let err = IncomingContext::load(&config("[otel]\ntrust_incoming_context = \"yes\"\n"))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("trusted_proxies") && err.contains("always"),
+            "{err}"
+        );
+        assert!(validate(&config("[otel]\ntrust_incoming_context = \"yes\"\n")).is_err());
+    }
 }

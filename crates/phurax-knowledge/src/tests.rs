@@ -581,6 +581,20 @@ fn search_settings_are_checked() {
             },
             "knowledge.max_pdf_text_bytes",
         ),
+        (
+            KnowledgeConfig {
+                max_pdf_pages: 0,
+                ..Default::default()
+            },
+            "knowledge.max_pdf_pages",
+        ),
+        (
+            KnowledgeConfig {
+                max_pdf_work_bytes: 0,
+                ..Default::default()
+            },
+            "knowledge.max_pdf_work_bytes",
+        ),
     ] {
         let err = check(&config).unwrap_err().to_string();
         assert!(err.contains(says), "{err}");
@@ -1156,4 +1170,141 @@ async fn long_pdf_text_is_refused() {
         .unwrap_err();
     assert_eq!(err.status(), 400);
     assert!(err.to_string().contains("max_pdf_text_bytes = 20"), "{err}");
+}
+
+// ---- PDF parser work (H4: CPU time after F-004/F-023) ---------------------
+
+const TEXT: &[u8] = b"BT /F1 12 Tf 72 720 Td (Readable text) Tj ET\n";
+const HELVETICA: &[u8] = b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>";
+
+/// The parser decodes and parses a drawn XObject again at every draw: a
+/// 1 MiB form drawn 2,000 times (far below the draw cap) was 2 GiB of work
+/// on a blocking thread that a timeout cannot stop.
+#[tokio::test]
+async fn repeatedly_drawn_xobjects_are_refused() {
+    let page = |draws: usize| {
+        let mut content = TEXT.to_vec();
+        content.extend(b"/X Do\n".repeat(draws));
+        page_pdf(
+            "<< /Font << /F1 5 0 R >> /XObject << /X 6 0 R >> >>",
+            stream("", &content),
+            vec![
+                HELVETICA.to_vec(),
+                stream(
+                    "/Type /XObject /Subtype /Form /BBox [0 0 1 1] /Filter /FlateDecode",
+                    &zlib(b"", 1 << 20),
+                ),
+            ],
+        )
+    };
+    let k = pdf_knowledge(KnowledgeConfig::default());
+    let started = std::time::Instant::now();
+    let err = add_pdf(&k, page(2000)).await.unwrap_err();
+    assert_eq!(err.status(), 400);
+    assert!(
+        err.to_string().contains("max_pdf_work_bytes = 1073741824"),
+        "{err}"
+    );
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(10),
+        "{:?}",
+        started.elapsed()
+    );
+    // Drawn a few times, it is read.
+    assert_eq!(add_pdf(&k, page(3)).await.unwrap(), 1);
+}
+
+/// Every `q` copies the graphics state, with the decoded ICC profile of
+/// its colour space: 2,000 copies of a 1 MiB profile were 2 GiB of memory.
+#[tokio::test]
+async fn copied_colour_profiles_are_refused() {
+    let page = |saves: usize| {
+        let mut content = b"/CS0 cs\n".to_vec();
+        content.extend(b"q\n".repeat(saves));
+        content.extend(b"Q\n".repeat(saves));
+        content.extend(TEXT);
+        page_pdf(
+            "<< /Font << /F1 5 0 R >> /ColorSpace << /CS0 [/ICCBased 6 0 R] >> >>",
+            stream("", &content),
+            vec![
+                HELVETICA.to_vec(),
+                stream("/N 3 /Filter /FlateDecode", &zlib(b"", 1 << 20)),
+            ],
+        )
+    };
+    let k = pdf_knowledge(KnowledgeConfig::default());
+    let err = add_pdf(&k, page(2000)).await.unwrap_err();
+    assert_eq!(err.status(), 400);
+    assert!(err.to_string().contains("max_pdf_work_bytes"), "{err}");
+    assert_eq!(add_pdf(&k, page(3)).await.unwrap(), 1);
+}
+
+/// The parser loads a font again on every page that selects it.
+#[tokio::test]
+async fn fonts_loaded_on_every_page_are_counted() {
+    let pages = |n: usize| {
+        // Objects 6.. are the pages; the 1 MiB font file follows them.
+        let kids: Vec<String> = (0..n).map(|i| format!("{} 0 R", 6 + i)).collect();
+        let file = 6 + n;
+        let mut objects = vec![
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            format!("<< /Type /Pages /Kids [{}] /Count {n} >>", kids.join(" ")).into_bytes(),
+            stream("", TEXT),
+            b"<< /Type /Font /Subtype /TrueType /BaseFont /Helvetica /FontDescriptor 5 0 R >>"
+                .to_vec(),
+            format!(
+                "<< /Type /FontDescriptor /FontName /Helvetica /Flags 32 /FontFile2 {file} 0 R >>"
+            )
+            .into_bytes(),
+        ];
+        for _ in 0..n {
+            objects.push(
+                b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 3 0 R \
+                  /Resources << /Font << /F1 4 0 R >> >> >>"
+                    .to_vec(),
+            );
+        }
+        objects.push(stream("/Filter /FlateDecode", &zlib(b"", 1 << 20)));
+        pdf_of(&objects)
+    };
+    let k = pdf_knowledge(KnowledgeConfig {
+        max_pdf_work_bytes: 4 << 20,
+        ..Default::default()
+    });
+    let err = add_pdf(&k, pages(5)).await.unwrap_err();
+    assert_eq!(err.status(), 400);
+    assert!(
+        err.to_string().contains("max_pdf_work_bytes = 4194304"),
+        "{err}"
+    );
+    assert_eq!(add_pdf(&k, pages(2)).await.unwrap(), 1);
+}
+
+#[tokio::test]
+async fn pdfs_with_too_many_pages_are_refused() {
+    let pages = |n: usize| {
+        let kids: Vec<String> = (0..n).map(|i| format!("{} 0 R", 5 + i)).collect();
+        let mut objects = vec![
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            format!("<< /Type /Pages /Kids [{}] /Count {n} >>", kids.join(" ")).into_bytes(),
+            stream("", TEXT),
+            HELVETICA.to_vec(),
+        ];
+        for _ in 0..n {
+            objects.push(
+                b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 3 0 R \
+                  /Resources << /Font << /F1 4 0 R >> >> >>"
+                    .to_vec(),
+            );
+        }
+        pdf_of(&objects)
+    };
+    let k = pdf_knowledge(KnowledgeConfig {
+        max_pdf_pages: 3,
+        ..Default::default()
+    });
+    assert_eq!(add_pdf(&k, pages(3)).await.unwrap(), 1);
+    let err = add_pdf(&k, pages(4)).await.unwrap_err();
+    assert_eq!(err.status(), 400);
+    assert!(err.to_string().contains("max_pdf_pages = 3"), "{err}");
 }

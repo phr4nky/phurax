@@ -117,6 +117,13 @@ pub struct KnowledgeConfig {
     pub max_pdf_decompressed_bytes: usize,
     /// The most bytes of text extracted from a PDF (default 8 MiB).
     pub max_pdf_text_bytes: usize,
+    /// The most pages of a PDF (default 2000).
+    pub max_pdf_pages: usize,
+    /// The most bytes the PDF parser may decode or copy while it reads the
+    /// text, a stream drawn again and again counted each time (default
+    /// 1 GiB): bounds the parser's CPU time, which a timeout cannot (its
+    /// thread cannot be stopped).
+    pub max_pdf_work_bytes: usize,
     /// The model that reads image documents (default `model`, else the
     /// gateway's); it must see images.
     pub vision_model: Option<String>,
@@ -144,6 +151,8 @@ impl Default for KnowledgeConfig {
             max_pdf_bytes: 20 * 1024 * 1024,
             max_pdf_decompressed_bytes: 128 * 1024 * 1024,
             max_pdf_text_bytes: 8 * 1024 * 1024,
+            max_pdf_pages: 2000,
+            max_pdf_work_bytes: 1024 * 1024 * 1024,
             vision_model: None,
         }
     }
@@ -385,6 +394,8 @@ impl Knowledge {
                     bytes: cfg.max_pdf_bytes,
                     decompressed_bytes: cfg.max_pdf_decompressed_bytes,
                     text_bytes: cfg.max_pdf_text_bytes,
+                    pages: cfg.max_pdf_pages,
+                    work_bytes: cfg.max_pdf_work_bytes,
                 };
                 media::pdf_text(&doc.id, bytes.clone(), limits).await
             }
@@ -776,6 +787,14 @@ fn check(config: &KnowledgeConfig) -> Result<()> {
     if config.max_pdf_text_bytes == 0 {
         return Err(Error::config(
             "knowledge.max_pdf_text_bytes must be at least 1",
+        ));
+    }
+    if config.max_pdf_pages == 0 {
+        return Err(Error::config("knowledge.max_pdf_pages must be at least 1"));
+    }
+    if config.max_pdf_work_bytes == 0 {
+        return Err(Error::config(
+            "knowledge.max_pdf_work_bytes must be at least 1",
         ));
     }
     if !(1..=200).contains(&config.candidates) {

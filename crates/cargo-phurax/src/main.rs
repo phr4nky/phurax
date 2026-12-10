@@ -46,13 +46,41 @@ enum TrailCmd {
     /// Check exported logs (JSON lines, any format with the `audit_trail`
     /// field; stdin without files): no record altered, removed, inserted or
     /// reordered, and every checkpoint signed by a trusted key.
+    ///
+    /// What the log alone cannot prove: records cut after the last signed
+    /// record (no stop record only gives a warning), and a whole chain (one
+    /// instance's log) left out of the export. Whoever controls every copy
+    /// of the log can do both. Catch them with knowledge from outside the
+    /// log: --complete for instances that have shut down, --expect-until for
+    /// running ones, and --expect-seq with the anchors of an earlier
+    /// verification. Ship the log to a store the application cannot delete
+    /// from.
     Verify {
-        /// Log files to check.
+        /// Log files to check (all of them at once: a chain may span files).
         files: Vec<PathBuf>,
         /// A trusted public key, `ID=BASE64` or `ID=@FILE`; repeat for
-        /// rotated keys.
+        /// rotated keys. Required unless --unpinned.
         #[arg(long = "public-key", value_name = "ID=KEY")]
         public_keys: Vec<String>,
+        /// Without --public-key, check against the key named in the trail:
+        /// a consistency check only, reported UNVERIFIED (proves nothing
+        /// against someone who rewrote the whole trail).
+        #[arg(long, conflicts_with = "public_keys")]
+        unpinned: bool,
+        /// Every chain must run from its start to its stop record (instances
+        /// that have shut down): a missing beginning or end is an error.
+        #[arg(long)]
+        complete: bool,
+        /// RFC 3339 UTC time, e.g. 2026-12-09T10:00:00Z: every chain without
+        /// a stop record needs a signed record at or after it (instances
+        /// sign a checkpoint every `checkpoint_secs`).
+        #[arg(long, value_name = "TIME")]
+        expect_until: Option<String>,
+        /// A chain that must be in the input with signed records up to at
+        /// least SEQ: an `anchor:` line of an earlier verification. Repeat
+        /// for every chain.
+        #[arg(long = "expect-seq", value_name = "CHAIN=SEQ")]
+        expect_seq: Vec<String>,
     },
 }
 
@@ -73,6 +101,10 @@ enum PkiCmd {
         /// ML-DSA yet (browsers, older TLS stacks).
         #[arg(long)]
         classic: bool,
+        /// Write the key even into a git work tree that does not ignore it
+        /// (refused by default: `git add -A` would commit it).
+        #[arg(long)]
+        allow_unignored: bool,
     },
     /// Issue a certificate for a service: <name>.crt and <name>.key.
     Issue {
@@ -90,6 +122,10 @@ enum PkiCmd {
         /// Validity in days; short-lived certificates limit a stolen key.
         #[arg(long, default_value_t = 90)]
         days: u32,
+        /// Write the key even into a git work tree that does not ignore it
+        /// (refused by default: `git add -A` would commit it).
+        #[arg(long)]
+        allow_unignored: bool,
     },
 }
 
@@ -640,7 +676,37 @@ fn trusted_keys(specs: &[String]) -> Result<std::collections::BTreeMap<String, S
     Ok(keys)
 }
 
-fn trail_verify(files: &[PathBuf], public_keys: &[String]) -> Result<()> {
+/// What `audit-trail verify` expects besides an unbroken, signed chain.
+fn trail_expect(
+    unpinned: bool,
+    complete: bool,
+    until: Option<String>,
+    seq: &[String],
+) -> Result<phurax_trail::Expect> {
+    let mut expected = std::collections::BTreeMap::new();
+    for spec in seq {
+        let Some((chain, n)) = spec.rsplit_once('=') else {
+            bail!("--expect-seq takes CHAIN=SEQ, e.g. shop/3f9a1c0d5e7b2a41=1841");
+        };
+        let n: u64 = n
+            .trim()
+            .parse()
+            .with_context(|| format!("--expect-seq {spec}: SEQ is not a number"))?;
+        expected.insert(chain.to_string(), n);
+    }
+    Ok(phurax_trail::Expect {
+        allow_unpinned: unpinned,
+        complete,
+        until,
+        seq: expected,
+    })
+}
+
+fn trail_verify(
+    files: &[PathBuf],
+    public_keys: &[String],
+    expect: &phurax_trail::Expect,
+) -> Result<()> {
     let trusted = trusted_keys(public_keys)?;
     let mut text = String::new();
     if files.is_empty() {
@@ -653,20 +719,27 @@ fn trail_verify(files: &[PathBuf], public_keys: &[String]) -> Result<()> {
             text.push('\n');
         }
     }
-    let report = phurax_trail::verify(text.lines(), &trusted);
-    print!("{}", trail_summary(&report));
+    let report = phurax_trail::verify_with(text.lines(), &trusted, expect);
+    print!("{}", trail_summary(&report, expect));
     if !report.ok() {
         bail!("the audit trail does not verify");
     }
     Ok(())
 }
 
-fn trail_summary(report: &phurax_trail::Report) -> String {
+fn trail_summary(report: &phurax_trail::Report, expect: &phurax_trail::Expect) -> String {
     let mut out = format!("{} records\n", report.records);
     for (chain, first, last, signed) in &report.chains {
         out.push_str(&format!(
             "  chain {chain}: records {first}..={last}, {signed} signed\n"
         ));
+    }
+    if report.pinned {
+        // Keep these outside the log: the next verification proves that
+        // nothing up to here was cut or left out.
+        for (chain, head) in &report.heads {
+            out.push_str(&format!("  anchor: --expect-seq {chain}={head}\n"));
+        }
     }
     for w in &report.warnings {
         out.push_str(&format!("  warning: {w}\n"));
@@ -674,8 +747,20 @@ fn trail_summary(report: &phurax_trail::Report) -> String {
     for e in &report.errors {
         out.push_str(&format!("  ERROR: {e}\n"));
     }
-    if report.ok() {
+    if report.ok() && !report.pinned {
+        out.push_str(
+            "UNVERIFIED: signer not pinned. The trail is consistent with the key named in it, \
+             which proves nothing against someone who rewrote the whole trail; pass the trusted \
+             key with --public-key ID=KEY\n",
+        );
+    } else if report.ok() {
         out.push_str("verified: complete and unaltered up to the last signed record\n");
+        if !expect.complete && expect.until.is_none() && expect.seq.is_empty() {
+            out.push_str(
+                "  note: records cut after the last signed record, or a whole chain left out, \
+                 are only found with --complete, --expect-until or --expect-seq\n",
+            );
+        }
     }
     out
 }
@@ -846,8 +931,17 @@ fn main() {
             action: TrailCmd::Key { id },
         } => trail_key(&id).map(|out| print!("{out}")),
         Cmd::AuditTrail {
-            action: TrailCmd::Verify { files, public_keys },
-        } => trail_verify(&files, &public_keys),
+            action:
+                TrailCmd::Verify {
+                    files,
+                    public_keys,
+                    unpinned,
+                    complete,
+                    expect_until,
+                    expect_seq,
+                },
+        } => trail_expect(unpinned, complete, expect_until, &expect_seq)
+            .and_then(|expect| trail_verify(&files, &public_keys, &expect)),
         Cmd::EncryptionKey { id, hybrid, index } => {
             encryption_key(id.as_deref(), hybrid, index).map(|out| print!("{out}"))
         }
@@ -859,8 +953,9 @@ fn main() {
                     name,
                     days,
                     classic,
+                    allow_unignored,
                 },
-        } => pki::ca(&dir, &name, days, classic).map(|out| print!("{out}")),
+        } => pki::ca(&dir, &name, days, classic, allow_unignored).map(|out| print!("{out}")),
         Cmd::Pki {
             action:
                 PkiCmd::Issue {
@@ -869,8 +964,11 @@ fn main() {
                     usage,
                     dir,
                     days,
+                    allow_unignored,
                 },
-        } => pki::issue(&dir, &name, &extra, usage, days).map(|out| print!("{out}")),
+        } => {
+            pki::issue(&dir, &name, &extra, usage, days, allow_unignored).map(|out| print!("{out}"))
+        }
         Cmd::ApiKey {
             name,
             permissions,
@@ -2548,14 +2646,71 @@ mod tests {
             writer.stop("t2").unwrap(),
         ];
         let trusted = trusted_keys(&[format!("a1={public}")]).unwrap();
-        let report = phurax_trail::verify(lines.iter().map(String::as_str), &trusted);
-        let summary = trail_summary(&report);
+        let none = trail_expect(false, false, None, &[]).unwrap();
+        let report = phurax_trail::verify_with(lines.iter().map(String::as_str), &trusted, &none);
+        let summary = trail_summary(&report, &none);
         assert!(report.ok() && summary.contains("verified"), "{summary}");
         assert!(
             summary.contains("chain shop/1: records 0..=2, 2 signed"),
             "{summary}"
         );
+        assert!(
+            summary.contains("anchor: --expect-seq shop/1=2"),
+            "{summary}"
+        );
         assert!(trusted_keys(&["nokey".into()]).is_err());
+
+        // The anchor of an earlier run catches a log cut back to its start.
+        let anchored = trail_expect(false, false, None, &["shop/1=2".into()]).unwrap();
+        let cut =
+            phurax_trail::verify_with(lines[..1].iter().map(String::as_str), &trusted, &anchored);
+        assert!(!cut.ok(), "{cut:?}");
+        assert!(trail_expect(false, false, None, &["shop/1".into()]).is_err());
+        assert!(trail_expect(false, false, None, &["shop/1=x".into()]).is_err());
+    }
+
+    #[test]
+    fn audit_trail_verify_without_a_pinned_key_never_says_verified() {
+        // A trail rewritten and signed with the attacker's own key.
+        let key = phurax_trail::SigningKey::from_seed("a1", &[5u8; 32]).unwrap();
+        let mut writer = phurax_trail::Writer::new("shop/1", key);
+        let lines = [
+            writer.start("t0", serde_json::Map::new()).unwrap(),
+            writer.stop("t1").unwrap(),
+        ];
+        let dir = std::env::temp_dir().join(format!("phurax-trail-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("trail.jsonl");
+        fs::write(&file, lines.join("\n")).unwrap();
+        let files = [file];
+
+        let none = trail_expect(false, false, None, &[]).unwrap();
+        let err = trail_verify(&files, &[], &none).unwrap_err().to_string();
+        assert!(err.contains("does not verify"), "{err}");
+        let report =
+            phurax_trail::verify_with(lines.iter().map(String::as_str), &Default::default(), &none);
+        let summary = trail_summary(&report, &none);
+        assert!(!summary.contains("verified:"), "{summary}");
+        assert!(summary.contains("--public-key"), "{summary}");
+
+        // --unpinned: a consistency check, reported as UNVERIFIED.
+        let unpinned = trail_expect(true, false, None, &[]).unwrap();
+        trail_verify(&files, &[], &unpinned).unwrap();
+        let report = phurax_trail::verify_with(
+            lines.iter().map(String::as_str),
+            &Default::default(),
+            &unpinned,
+        );
+        let summary = trail_summary(&report, &unpinned);
+        assert!(
+            summary.contains("UNVERIFIED: signer not pinned"),
+            "{summary}"
+        );
+        assert!(
+            !summary.contains("verified:") && !summary.contains("anchor:"),
+            "{summary}"
+        );
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

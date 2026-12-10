@@ -174,7 +174,8 @@ max_age_secs = 60
 ### Permissions and policies
 
 Roles say who someone is; permissions say what they may do. Map roles to permissions in
-`phurax.toml` (or read them from a token claim with `auth.oidc.permissions_claim = "scope"`) and
+`phurax.toml` (or read them from a token claim with `auth.oidc.permissions_claim = "scope"`;
+token values ending in `*` are ignored unless `auth.oidc.permissions_claim_wildcards = true`) and
 require them per endpoint:
 
 ```toml
@@ -594,8 +595,10 @@ let reply = self.agent.run(&principal, question).await?;   // AgentReply { text,
   by a user who lacks `support-lead` gets "unknown tool", and nothing runs. Tools that take a
   `Principal` receive the caller.
 - **Every gateway rule on every turn**: the declared use and its callers, budgets, personal
-  data (tool results are redacted before they leave; placeholders in tool arguments are put
-  back before the tool runs), kill switches, fallback, audit. Under `personal_data = "block"`
+  data (tool results are redacted before they leave; placeholders in the arguments of local
+  tools are put back before the tool runs, not with `[llm.pii] restore = false`; remote MCP tools
+  and A2A agents get the placeholders unless `restore_pii = true`, and their arguments pass
+  `[llm] answer_guard` first: leaks are withheld, or with `block` the call is refused), kill switches, fallback, audit. Under `personal_data = "block"`
   a tool result with personal data stops the run with `400`.
 - **Tool output is data.** Results that look like a prompt injection are withheld
   (`[llm] tool_output_guard = "block"`, the default; `"sanitize"` or `"off"`); server errors
@@ -662,7 +665,7 @@ let reply = self.agent.reject(&lead, &id, "already shipped").await?; // the mode
   `agent.approval_requested <tool>`, `agent.approval <tool>` (200 approved, 403 rejected), metric
   `llm_agent_approvals_total` (`auto_approved`, `auto_rejected`, `requested`, `approved`,
   `rejected`); AG-UI streams emit a `CUSTOM` event
-  `phurax.approval_required`. The AI-BOM lists `phurax:approval-required`, and `cargo phurax aibom`
+  `phurax.approval_required` (with `requesterRoles` and `requesterExpiresAt`). The AI-BOM lists `phurax:approval-required`, and `cargo phurax aibom`
   notes high-risk uses whose agents call tools unreviewed.
 
 ##### Tools of other MCP servers
@@ -680,6 +683,7 @@ path = "/mcp"                             # default
 tools = ["search_tickets", "get_ticket"]  # the only tools agents see; required
 roles = ["support"]                       # who may use them (default: any logged-in caller)
 as_user = true                            # call as the user: needs [rest_clients.tickets.token_exchange]
+restore_pii = false                       # true: send real personal data instead of placeholders
 ```
 
 ```rust
@@ -738,6 +742,7 @@ client = "billing"
 card = "/a2a/BillingAgent/.well-known/agent-card.json"   # default: /.well-known/agent-card.json
 roles = ["support"]          # who may use it (default: any logged-in caller)
 as_user = true               # call as the user: needs [rest_clients.billing.token_exchange]
+restore_pii = false          # true: send real personal data instead of placeholders
 ```
 
 ```rust
@@ -926,7 +931,10 @@ let hits = self.knowledge.search(Some(&principal), "refunds", 10).await?;   // p
   PDF whose streams decompress to more than `max_pdf_decompressed_bytes` (128 MiB), whose Form
   XObjects draw themselves, nest deeper than 32 or are drawn more than 100,000 times, whose page
   tree loops, or that is encrypted with object streams, is refused with `400`; extracted text is
-  cut at `max_pdf_text_bytes` (8 MiB). Titles are checked for injections like passages (at most
+  cut at `max_pdf_text_bytes` (8 MiB). The work the parser will repeat (each XObject draw, fonts
+  per page, colour profiles) is counted first: more than `max_pdf_work_bytes` (1 GiB) or
+  `max_pdf_pages` (2000) is refused with `400`. PDFs are parsed two at a time; a parse past the
+  30 s timeout keeps its slot until its thread ends, so later PDFs wait instead of piling up. Titles are checked for injections like passages (at most
   500 characters) and reach the model inside the untrusted block. A PDF without text (a scan) is refused:
   add its pages as images. `Document::image` (PNG, JPEG, GIF, WebP up to 5 MiB, recognised by
   their bytes) is read by a model that sees (`[knowledge] vision_model`, default `model`): it
@@ -1188,8 +1196,10 @@ impl Orders { /* … */ }
 ```
 
 - `#[middleware(global)]` applies it to every endpoint (controllers, `#[grpc]` RPCs after their
-  access rule, the GraphQL and MCP endpoints; not to framework routes under `/q/`, gRPC health
-  and reflection, A2A and AG-UI); `order = N` sorts global middleware (lower
+  access rule, the GraphQL, MCP, A2A `POST /a2a/<Agent>` and AG-UI `POST /ag-ui/<Agent>`
+  endpoints, where it runs before the per-field, per-tool and login checks; not to framework
+  routes under `/q/`, gRPC health and reflection, A2A Agent Cards and the MCP protected-resource
+  metadata); `order = N` sorts global middleware (lower
   runs first); `[middleware.<Type>] enabled = false` switches one off. Global middleware runs
   first, then the controller's `#[with]`, then the endpoint's, each in the order written.
 - **It cannot weaken the access rules.** Middleware runs after the rate limit and the endpoint's
@@ -1733,7 +1743,9 @@ const socket = new WebSocket("wss://api.example.com/live/prices", [protocol]);
 ```
 
 The handshake then runs as the principal the ticket was issued to, with the endpoint's access rule
-and the origin check as usual. A ticket works once and expires after `ticket_ttl_secs` (default 30);
+and the origin check as usual. Only endpoints that take a `WsUpgrade` accept the ticket: on any
+other endpoint (and on gRPC, GraphQL, MCP, A2A, AG-UI and `/q`) the request is anonymous, and the
+ticket is used up. A ticket works once and expires after `ticket_ttl_secs` (default 30);
 unknown, used or expired tickets get `401`. The ticket is removed from the handshake before the
 endpoint sees it and is never echoed as the selected subprotocol. With several instances, set
 `ticket_store = "redis"` (feature `redis`): a ticket issued by one instance works on any other, still
@@ -1766,6 +1778,9 @@ cargo phurax pki ca                              # pki/ca.crt, pki/ca.key: ML-DS
 cargo phurax pki issue billing.shop.internal     # pki/billing.shop.internal.{crt,key}
 ```
 
+New projects ignore `/pki/` and `*.key`; `pki` refuses to write a key into a git work tree that
+does not ignore it (use `--dir` outside the repository, or `--allow-unignored`).
+
 ```toml
 [server.tls]
 cert_file = "/run/tls/tls.crt"         # PEM chain: ML-DSA, ECDSA, Ed25519 or RSA
@@ -1776,7 +1791,8 @@ client_auth = "require"                # "none" (default), "optional" or "requir
 [auth.mtls.clients.billing]
 name = "billing.shop.internal"         # a DNS name (SAN) the client certificate must carry exactly;
                                        # wildcard certificates and certificates naming several
-                                       # clients stay anonymous
+                                       # clients stay anonymous; two clients with one name are a
+                                       # startup error
 roles = ["service"]
 permissions = ["invoices:read"]
 ```
@@ -2257,14 +2273,17 @@ pub struct Customer {
 - `#[audited]` writes one structured event per request (who, what, outcome) to the tracing target
   `phurax::audit`.
 - `cargo phurax add audit-trail` chains those events and signs checkpoints with ML-DSA-65;
-  `cargo phurax audit-trail verify` proves an exported log complete and unaltered (see
+  `cargo phurax audit-trail verify` proves that no record of an exported log was altered,
+  removed, inserted or reordered up to its last signed record; a log cut after that or a chain
+  left out is only found with `--complete`, `--expect-until` or `--expect-seq` (see
   [Audit trail](#audit-trail)).
 - `cargo phurax add security-events` streams them, with refused logins and requests and rate
   limits, to a SIEM as OCSF events (see [Security events](#security-events)).
 - `/q/dev/security` (dev profile) and `cargo phurax routes [--json]` show every endpoint with its rule,
   every MCP tool with its rule and every message consumer.
-- The Dev UI at `/q/dev` (dev profile, localhost only) shows the effective configuration with
-  secrets masked, the components in the container, running Dev Services and live health checks,
+- The Dev UI at `/q/dev` (dev profile; answers only a loopback client with a localhost `Host`,
+  whatever `server.host` binds; `[devui] allow_remote = true` opens it, e.g. for a dev container)
+  shows the effective configuration with secrets and key rings masked (key rings with a fingerprint), the components in the container, running Dev Services and live health checks,
   plus messaging, jobs, caches, the outbox (messages not sent yet and given-up ones with their last
   error; sizes, never payloads) and the effective OpenTelemetry export (endpoint with the password
   masked, sampling, metric names, the current page's `traceparent`).
@@ -2974,8 +2993,11 @@ verified: complete and unaltered up to the last signed record
   records, and the stop at shutdown are signed, so the chain cannot be computed again without the
   signing key. The verifier finds the `audit_trail` field in any JSON log format.
 - Keep the public key where the application and its operators cannot change it (the auditor, a
-  repository, a ticket): verifying against the key in the trail itself proves nothing, and the
-  verifier says so. Rotate by giving a new `key_id`; pass every trusted key.
+  repository, a ticket): verifying without `--public-key` fails (`--unpinned` checks consistency
+  against the key in the trail and reports `UNVERIFIED: signer not pinned`). Each run prints an
+  `anchor: --expect-seq <chain>=<seq>` line per chain: keep it outside the log and pass it next
+  time, with `--complete` or `--expect-until TIME`, to catch a log cut back to a checkpoint or a
+  chain left out. Rotate by giving a new `key_id`; pass every trusted key.
 - What it cannot prove: records after the last checkpoint (at most `checkpoint_secs` old, reported
   as a warning), and a log cut after a checkpoint (no stop record: reported). Ship the log to a
   store the application cannot delete from.
@@ -3204,7 +3226,8 @@ with the name of the variable to set.
 | `auth.session.enabled`                | `false`                   |
 | `auth.api_keys.enabled`               | `false`                   |
 | `otel.endpoint` (feature `otel`) | unset: no export (`OTEL_EXPORTER_OTLP_ENDPOINT` works too) |
-| `otel.sample_ratio`    | `1.0` (parent-based)                    |
+| `otel.sample_ratio`    | `1.0` (parent-based for trusted callers) |
+| `otel.trust_incoming_context` | `trusted_proxies`                |
 | `secrets.refresh_secs` | `30` (`0`: read once at startup)        |
 
 ### Feature flags
@@ -3393,10 +3416,13 @@ collector (Jaeger, Tempo, Honeycomb, the OpenTelemetry Collector):
 [otel]
 endpoint = "http://otel-collector:4318"
 service_name = "orders"   # or OTEL_SERVICE_NAME
-sample_ratio = 0.25       # of new traces; a caller's sampling decision is kept
+sample_ratio = 0.25       # of new traces; a trusted caller's sampling decision is kept
+trust_incoming_context = "trusted_proxies"   # or "always" / "never"
 ```
 
-- Incoming W3C `traceparent`/`tracestate` continue the caller's trace. Baggage is not read, so
+- Incoming W3C `traceparent`/`tracestate` continue the caller's trace only from peers in
+  `http.rate_limit.trusted_proxies` (`"always"` for services reached only by your own services,
+  `"never"`); other requests start their own trace with a link to the caller's. Baggage is not read, so
   callers cannot add attributes to your spans.
 - Spans never contain the URL with its query string or request bodies, only the route template.
 - Pass the trace on: `phurax::otel::current_trace_headers()` gives the `traceparent` header for

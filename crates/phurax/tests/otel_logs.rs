@@ -46,7 +46,9 @@ async fn log_events_are_exported_with_the_trace() {
     tokio::spawn(async move { axum::serve(listener, collector).await.unwrap() });
 
     let toml = format!(
-        "[log]\nlevel = \"debug\"\n[otel]\nendpoint = \"http://{collector_addr}\"\nservice_name = \"logs-test\"\nlogs_level = \"info\"\n"
+        "[log]\nlevel = \"debug\"\n[otel]\nendpoint = \"http://{collector_addr}\"\nservice_name = \"logs-test\"\nlogs_level = \"info\"\n\
+         # The test client (127.0.0.1) is the trusted proxy whose trace is continued.\n\
+         [http.rate_limit]\ntrusted_proxies = [\"127.0.0.1\"]\n"
     );
     let app = Phurax::builder()
         .config(Config::from_toml_str(&toml, Profile::Test).unwrap())

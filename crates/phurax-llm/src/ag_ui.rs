@@ -83,6 +83,8 @@ impl State {
 #[derive(Default)]
 pub struct AgUiExtension {
     state: OnceLock<Arc<State>>,
+    /// `#[middleware(global)]`, around every run request.
+    middleware: phurax_web::middleware::GlobalChain,
 }
 
 #[async_trait]
@@ -119,19 +121,28 @@ impl Extension for AgUiExtension {
         });
         let _ = self.state.set(state.clone());
         tracing::info!(agents = ?state.agents.iter().map(|(n, _)| n).collect::<Vec<_>>(), "AG-UI agents served");
-        Ok(Some(Router::new().route(
-            "/ag-ui/{agent}",
-            axum::routing::post(move |Path(name): Path<String>, req: Request| {
-                let state = state.clone();
-                async move { handle(state, name, req).await }
-            }),
-        )))
+        // `#[middleware(global)]` runs around runs as around controller
+        // endpoints.
+        let chain = self.middleware.clone();
+        Ok(Some(
+            Router::new().route(
+                "/ag-ui/{agent}",
+                axum::routing::post(move |Path(name): Path<String>, req: Request| {
+                    let state = state.clone();
+                    async move { handle(state, name, req).await }
+                })
+                .layer(axum::middleware::from_fn(
+                    move |req: Request, next: axum::middleware::Next| chain.clone().run(req, next),
+                )),
+            ),
+        ))
     }
 
     async fn on_start(&self, container: &Arc<Container>) -> Result<()> {
         let Some(state) = self.state.get() else {
             return Ok(());
         };
+        self.middleware.resolve(container).await?;
         for (_, served) in &state.agents {
             let agent = Agent::build(container, *served.spec).await?;
             let _ = served.agent.set(agent);
@@ -354,7 +365,15 @@ fn frames(event: AgentEvent, tool_calls: bool) -> Vec<Value> {
         })],
         // The run waits for a person: the frontend shows it, never decides.
         AgentEvent::Approval(p) => {
-            let mut value = json!({"id": p.id, "tool": p.tool, "expiresAt": p.expires_at});
+            // The requester's saved roles and login expiry: what the run
+            // will use once approved, so approvers can judge it.
+            let mut value = json!({
+                "id": p.id,
+                "tool": p.tool,
+                "expiresAt": p.expires_at,
+                "requesterRoles": p.requester_roles,
+                "requesterExpiresAt": p.requester_expires_at,
+            });
             if tool_calls {
                 value["input"] = p.input;
             }
@@ -443,6 +462,40 @@ mod tests {
                 .of(AgentEvent::Text(String::new()))
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn approval_events_show_what_the_run_will_use() {
+        let pending = crate::PendingApproval {
+            id: "p1".into(),
+            agent: "OrderAgent".into(),
+            tool: "cancel_order".into(),
+            input: json!({"id": 7}),
+            requested_by: "sam".into(),
+            requester_roles: vec!["support".into(), "admin".into()],
+            requester_expires_at: Some(1_900_000_000),
+            tenant: None,
+            approvers: vec!["lead".into()],
+            expires_at: 1_800_000_000,
+            reason: None,
+        };
+        for tool_calls in [true, false] {
+            let out = Frames::new(tool_calls).of(AgentEvent::Approval(pending.clone()));
+            assert_eq!(out.len(), 1);
+            assert_eq!(out[0]["name"], "phurax.approval_required");
+            let value = &out[0]["value"];
+            assert_eq!(value["requesterRoles"], json!(["support", "admin"]));
+            assert_eq!(value["requesterExpiresAt"], 1_900_000_000);
+            assert_eq!(value["expiresAt"], 1_800_000_000);
+            assert_eq!(value.get("input").is_some(), tool_calls);
+        }
+        // A principal without `exp` (an API key): null, not missing.
+        let out = Frames::new(true).of(AgentEvent::Approval(crate::PendingApproval {
+            requester_expires_at: None,
+            ..pending
+        }));
+        assert!(out[0]["value"]["requesterExpiresAt"].is_null());
+        assert!(out[0]["value"].get("requesterExpiresAt").is_some());
     }
 
     #[test]

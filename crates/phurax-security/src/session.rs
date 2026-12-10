@@ -116,7 +116,9 @@ pub struct SessionConfig {
     pub idle_timeout_secs: u64,
     /// `memory` or `redis` (read by `phurax`).
     pub store: String,
-    /// Sessions held at once by the memory store.
+    /// Sessions held at once by the memory store; with either store also
+    /// the most pending logins and passkey challenges kept at once (the
+    /// oldest is dropped when a new one would exceed it).
     pub max_sessions: usize,
     /// Prefix of the endpoints.
     pub path: String,

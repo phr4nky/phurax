@@ -2,8 +2,11 @@
 //! denied policies, MCP tools, LLM switches, your own
 //! `tracing::info!(target: "phurax::audit", …)`) is also logged as a
 //! hash-chained record, and checkpoints are signed with ML-DSA-65.
-//! `cargo phurax audit-trail verify` proves that an exported log is complete
-//! and unaltered; see [`phurax_trail`] for the format.
+//! `cargo phurax audit-trail verify` proves that no record of an exported log
+//! was altered, removed, inserted or reordered up to its last signed record;
+//! records cut after that and whole chains left out are only found against
+//! expectations from outside the log ([`Expect`]). See [`phurax_trail`] for
+//! the format.
 //!
 //! ```toml
 //! [audit_trail]
@@ -22,7 +25,7 @@ use phurax_core::{Config, Container, Error, Result};
 use phurax_trail::{FIELD, SigningKey, Writer};
 
 /// Checks exported trails (what `cargo phurax audit-trail verify` runs).
-pub use phurax_trail::{Report, verify};
+pub use phurax_trail::{Expect, Report, verify, verify_with};
 use serde_json::{Map, Value};
 use tokio::sync::{mpsc, oneshot};
 

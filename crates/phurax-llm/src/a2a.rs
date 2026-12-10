@@ -40,6 +40,7 @@
 //! card = "/a2a/BillingAgent/.well-known/agent-card.json"   # default: /.well-known/agent-card.json
 //! roles = ["support"]                         # who may use it (default: any logged-in caller)
 //! as_user = true                              # call as the user (token_exchange on the client)
+//! restore_pii = false                         # send real personal data instead of placeholders (default false)
 //! ```
 //!
 //! `#[agent(agents = ["billing"])]` offers the remote agent as the tool
@@ -47,7 +48,8 @@
 //! calls it directly. The card is untrusted: its endpoint must be on the
 //! REST client's own origin, and a description that looks like a prompt
 //! injection makes the agent unusable. Answers pass the output guard like
-//! any tool result.
+//! any tool result. Messages to it keep personal data as placeholders unless
+//! `restore_pii = true`, and pass `[llm] answer_guard` before they leave.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, OnceLock};
@@ -109,6 +111,8 @@ struct ServerState {
 #[derive(Default)]
 pub struct A2aExtension {
     state: OnceLock<Arc<ServerState>>,
+    /// `#[middleware(global)]`, around every `message/send` request.
+    middleware: phurax_web::middleware::GlobalChain,
 }
 
 #[async_trait]
@@ -162,6 +166,10 @@ impl Extension for A2aExtension {
         });
         let _ = self.state.set(state.clone());
         let (card_state, post_state, root_state) = (state.clone(), state.clone(), state.clone());
+        // `#[middleware(global)]` runs around the JSON-RPC endpoint as around
+        // controller endpoints. The Agent Cards are public discovery
+        // metadata (like the MCP protected-resource metadata) and do not.
+        let chain = self.middleware.clone();
         let mut router = Router::new()
             .route(
                 "/a2a/{agent}/.well-known/agent-card.json",
@@ -175,7 +183,10 @@ impl Extension for A2aExtension {
                 axum::routing::post(move |Path(name): Path<String>, req: Request| {
                     let state = post_state.clone();
                     async move { handle(&state, &name, req).await }
-                }),
+                })
+                .layer(axum::middleware::from_fn(
+                    move |req: Request, next: axum::middleware::Next| chain.clone().run(req, next),
+                )),
             );
         if state.agents.len() == 1 {
             router = router.route(
@@ -197,6 +208,7 @@ impl Extension for A2aExtension {
         let Some(state) = self.state.get() else {
             return Ok(());
         };
+        self.middleware.resolve(container).await?;
         for published in state.agents.values() {
             let agent = Agent::build(container, *published.spec).await?;
             let _ = published.agent.set(agent);
@@ -420,6 +432,10 @@ pub struct A2aClientConfig {
     pub as_user: bool,
     /// Roles that may use it (default: any logged-in caller).
     pub roles: Vec<String>,
+    /// Put personal data back into the messages to this agent (default
+    /// `false`: it gets the placeholders, `[EMAIL_1]` …, as the model wrote
+    /// them). Needs `[llm.pii] restore = true` as well.
+    pub restore_pii: bool,
 }
 
 /// What a remote agent's card says, checked.
@@ -480,6 +496,12 @@ impl A2aClient {
     /// Its name in `[a2a_clients]`.
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    /// Whether personal data is put back into the messages to it
+    /// (`restore_pii`).
+    pub fn restores_pii(&self) -> bool {
+        self.config.restore_pii
     }
 
     /// Whether `principal` may use it.

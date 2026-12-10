@@ -27,6 +27,7 @@
 //! roles_claim = "realm_access.roles"              # default (Keycloak); e.g. "groups"
 //! tenant_claim = "tenant"                         # optional, fills Principal::tenant
 //! permissions_claim = "scope"                     # optional, fills Principal::permissions
+//! permissions_claim_wildcards = false             # default: `x:*` / `*` from tokens are ignored
 //! jwks_url = "…"                                  # optional, default from discovery
 //! ```
 
@@ -92,6 +93,12 @@ pub struct OidcConfig {
     /// e.g. `scope` or `permissions`). Off by default.
     #[serde(default)]
     pub permissions_claim: Option<String>,
+    /// `true` reads values of `permissions_claim` that end in `*` (`documents:*`,
+    /// `*`) as wildcard grants. Off by default: such values are dropped, so
+    /// a scope a client can request at the IdP never grants a whole family
+    /// of permissions; wildcards come only from `[auth.permissions]`.
+    #[serde(default)]
+    pub permissions_claim_wildcards: bool,
     /// JWKS endpoint; discovered from the issuer if omitted.
     #[serde(default)]
     pub jwks_url: Option<String>,
@@ -536,10 +543,24 @@ impl Verifier {
                 .flat_map(|mapped| mapped.names().iter().cloned())
                 .collect();
         }
-        let permissions = match self.config.permissions_claim.as_deref() {
+        let mut permissions = match self.config.permissions_claim.as_deref() {
             Some(path) => string_set(claim_path(&claims, path)),
             None => BTreeSet::new(),
         };
+        if !self.config.permissions_claim_wildcards {
+            // `Principal::has_permission` reads a trailing `*` as a wildcard;
+            // from a token it is taken literally, i.e. it grants nothing.
+            permissions.retain(|p| {
+                let wildcard = p.ends_with('*');
+                if wildcard {
+                    tracing::debug!(
+                        permission = %p,
+                        "wildcard permission in token ignored: set auth.oidc.permissions_claim_wildcards = true to honour it"
+                    );
+                }
+                !wildcard
+            });
+        }
         let tenant = self
             .config
             .tenant_claim
@@ -981,6 +1002,7 @@ mod tests {
             roles_claim: default_roles_claim(),
             tenant_claim: None,
             permissions_claim: None,
+            permissions_claim_wildcards: false,
             jwks_url: Some("http://login.corp.invalid/realms/main/certs".into()),
             leeway: 30,
             role_mapping: BTreeMap::new(),
@@ -1044,6 +1066,7 @@ mod tests {
             roles_claim: "realm_access.roles".into(),
             tenant_claim: Some("org.id".into()),
             permissions_claim: Some("scope".into()),
+            permissions_claim_wildcards: false,
             jwks_url: None,
             leeway: 0,
             role_mapping: BTreeMap::new(),
@@ -1062,6 +1085,30 @@ mod tests {
         assert_eq!(p.tenant.as_deref(), Some("acme"));
         assert!(p.has_permission("documents:read"));
         assert!(!p.has_permission("documents:write"));
+    }
+
+    #[test]
+    fn token_permission_wildcards_need_an_opt_in() {
+        let verifier = |wildcards: bool| {
+            Verifier::new(
+                toml::from_str(&format!(
+                    "issuer = \"x\"\npermissions_claim = \"scope\"\n\
+                     permissions_claim_wildcards = {wildcards}\n"
+                ))
+                .unwrap(),
+            )
+        };
+        let claims = serde_json::json!({ "sub": "1", "scope": "documents:* reports:read *" });
+        // Default: a scope the client asked the IdP for is not a wildcard grant.
+        let p = verifier(false).principal(claims.clone());
+        assert!(!p.has_permission("documents:delete"));
+        assert!(!p.has_permission("admin:all"));
+        assert!(p.has_permission("reports:read"));
+        assert!(!p.permissions.iter().any(|g| g.ends_with('*')));
+        // Opted in by the operator: the old behaviour.
+        let p = verifier(true).principal(claims);
+        assert!(p.has_permission("documents:delete"));
+        assert!(p.has_permission("admin:all"));
     }
 
     // ------------------------------------------- enterprise identity providers

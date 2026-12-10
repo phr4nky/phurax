@@ -705,24 +705,14 @@ struct Ops<'a, E> {
 
 impl<'a, E: Entity> Ops<'a, E> {
     fn table(&self) -> Result<sql::Table<'static>> {
-        let tenant =
-            match self.tenant {
-                None => None,
-                Some(_) => Some(E::TENANT_COLUMN.ok_or_else(|| {
-                    Error::internal(anyhow::anyhow!("entity has no tenant column"))
-                })?),
-            };
-        Ok(sql::Table {
-            table: E::TABLE,
-            id: E::ID_COLUMN,
-            columns: E::COLUMNS,
-            tenant,
-        })
+        scoped_table::<E>(self.tenant)
     }
 
     fn tenant_param(&self, params: &mut Vec<Param>) {
         if let Some(t) = self.tenant {
-            params.push(Param::new(t.to_string()));
+            for _ in 0..sql::TENANT_BINDS {
+                params.push(Param::new(t.to_string()));
+            }
         }
     }
 
@@ -744,18 +734,22 @@ impl<'a, E: Entity> Ops<'a, E> {
 
     async fn find_by_id(&self, id: &E::Id) -> Result<Option<E>> {
         let (sql, params) = self.by_id(id)?;
-        self.db
+        let row = self
+            .db
             .run(move |c| Ok(query_entities::<E>(c, &sql, &params)?.into_iter().next()))
-            .await
+            .await?;
+        Ok(row.filter(|e| owns(self.tenant, e)))
     }
 
     async fn list_all(&self) -> Result<Vec<E>> {
         let sql = self.table()?.list_all();
         let mut params = Vec::new();
         self.tenant_param(&mut params);
-        self.db
+        let rows = self
+            .db
             .run(move |c| query_entities::<E>(c, &sql, &params))
-            .await
+            .await?;
+        Ok(only_owned(self.tenant, rows))
     }
 
     async fn page(&self, page: u32, size: u32) -> Result<Vec<E>> {
@@ -765,9 +759,11 @@ impl<'a, E: Entity> Ops<'a, E> {
         self.tenant_param(&mut params);
         params.push(Param::new(i64::from(page) * size));
         params.push(Param::new(size));
-        self.db
+        let rows = self
+            .db
             .run(move |c| query_entities::<E>(c, &sql, &params))
-            .await
+            .await?;
+        Ok(only_owned(self.tenant, rows))
     }
 
     async fn count(&self) -> Result<i64> {
@@ -798,7 +794,9 @@ impl<'a, E: Entity> Ops<'a, E> {
                 Ok(query_entities::<E>(c, &select, &by_id)?.into_iter().next())
             })
             .await?;
-        stored.ok_or_else(not_found::<E>)
+        stored
+            .filter(|e| owns(self.tenant, e))
+            .ok_or_else(not_found::<E>)
     }
 
     async fn update(&self, entity: &E) -> Result<E> {
@@ -834,7 +832,9 @@ impl<'a, E: Entity> Ops<'a, E> {
                 Ok(query_entities::<E>(c, &select, &by_id)?.into_iter().next())
             })
             .await?;
-        stored.ok_or_else(not_found::<E>)
+        stored
+            .filter(|e| owns(self.tenant, e))
+            .ok_or_else(not_found::<E>)
     }
 
     async fn delete_by_id(&self, id: &E::Id) -> Result<bool> {
@@ -854,6 +854,62 @@ impl<'a, E: Entity> Ops<'a, E> {
             _entity: PhantomData,
         }
     }
+}
+
+/// The longest tenant id (UTF-8 bytes) a scoped statement accepts.
+///
+/// The exact tenant filter compares `NLSSORT(..., 'NLS_SORT=BINARY')`
+/// values, and with `MAX_STRING_SIZE=STANDARD` Oracle truncates them at
+/// 2000 bytes: two longer ids that share a 2000-byte prefix would compare
+/// equal. 1000 UTF-8 bytes take at most 2000 bytes in every database or
+/// national character set (single-byte, AL32UTF8, UTF8, AL16UTF16), so ids
+/// up to this length are always compared in full.
+const MAX_TENANT_BYTES: usize = 1000;
+
+/// Refuses a tenant scope that the database could not compare exactly,
+/// before any statement runs.
+fn check_tenant_len(tenant: &str) -> Result<()> {
+    if tenant.len() > MAX_TENANT_BYTES {
+        return Err(Error::bad_request(format!(
+            "tenant id is {} bytes long; Oracle repositories compare tenant ids exactly only up \
+             to {MAX_TENANT_BYTES} bytes, so use shorter tenant ids",
+            tenant.len()
+        )));
+    }
+    Ok(())
+}
+
+/// The statements of `E`, scoped to `tenant` if given. Every repository
+/// statement (reads, `count`, `update`, `delete`, `find`) is built here, so
+/// a tenant id that cannot be compared exactly is refused before any runs.
+fn scoped_table<E: Entity>(tenant: Option<&str>) -> Result<sql::Table<'static>> {
+    let tenant =
+        match tenant {
+            None => None,
+            Some(t) => {
+                check_tenant_len(t)?;
+                Some(E::TENANT_COLUMN.ok_or_else(|| {
+                    Error::internal(anyhow::anyhow!("entity has no tenant column"))
+                })?)
+            }
+        };
+    Ok(sql::Table {
+        table: E::TABLE,
+        id: E::ID_COLUMN,
+        columns: E::COLUMNS,
+        tenant,
+    })
+}
+
+/// Whether a row read in the scope of `tenant` belongs to it, compared
+/// exactly in Rust, whatever the database's `=` let through.
+fn owns<E: Entity>(tenant: Option<&str>, entity: &E) -> bool {
+    tenant.is_none_or(|t| entity.tenant() == Some(t))
+}
+
+/// The rows of `rows` that belong to `tenant` (all of them if unscoped).
+fn only_owned<E: Entity>(tenant: Option<&str>, rows: Vec<E>) -> Vec<E> {
+    rows.into_iter().filter(|e| owns(tenant, e)).collect()
 }
 
 impl<E: Entity> Repository<E> {
@@ -1051,7 +1107,7 @@ impl<E: Entity> Find<E> {
         self
     }
 
-    fn prepare(mut self) -> Result<(String, Vec<Param>, Db)> {
+    fn prepare(mut self) -> Result<(String, Vec<Param>, Option<String>, Db)> {
         // A clause that could leave its parentheses, end the statement or
         // comment out the rest (and so the tenant filter) is refused.
         let syntax = phurax_core::db::SqlSyntax::STANDARD;
@@ -1059,32 +1115,24 @@ impl<E: Entity> Find<E> {
         if let Some(order) = self.order {
             phurax_core::db::check_clause("order_by", order, syntax)?;
         }
-        let tenant = match self.tenant.take() {
-            None => None,
-            Some(t) => Some((
-                E::TENANT_COLUMN.ok_or_else(|| {
-                    Error::internal(anyhow::anyhow!("entity has no tenant column"))
-                })?,
-                t,
-            )),
-        };
-        let table = sql::Table {
-            table: E::TABLE,
-            id: E::ID_COLUMN,
-            columns: E::COLUMNS,
-            tenant: tenant.as_ref().map(|(col, _)| *col),
-        };
+        let tenant = self.tenant.take();
+        let table = scoped_table::<E>(tenant.as_deref())?;
         let sql = table.find(self.clause, self.binder.params.len(), self.order);
-        if let Some((_, t)) = tenant {
-            self.binder.push(Param::new(t));
+        if let Some(t) = &tenant {
+            for _ in 0..sql::TENANT_BINDS {
+                self.binder.push(Param::new(t.clone()));
+            }
         }
-        Ok((sql, self.binder.params, self.db))
+        Ok((sql, self.binder.params, tenant, self.db))
     }
 
     /// All matching rows.
     pub async fn all(self) -> Result<Vec<E>> {
-        let (sql, params, db) = self.prepare()?;
-        db.run(move |c| query_entities::<E>(c, &sql, &params)).await
+        let (sql, params, tenant, db) = self.prepare()?;
+        let rows = db
+            .run(move |c| query_entities::<E>(c, &sql, &params))
+            .await?;
+        Ok(only_owned(tenant.as_deref(), rows))
     }
 
     /// The first matching row, if any.
@@ -1127,6 +1175,71 @@ mod tests {
         let e = db_error(other);
         assert!(matches!(e, Error::Internal(_)));
         assert_eq!(e.status(), 500);
+    }
+
+    struct Doc {
+        id: String,
+        tenant: String,
+    }
+
+    impl Entity for Doc {
+        type Id = String;
+        const TABLE: &'static str = "docs";
+        const ID_COLUMN: &'static str = "id";
+        const COLUMNS: &'static [&'static str] = &["id", "tenant"];
+        const TENANT_COLUMN: Option<&'static str> = Some("tenant");
+        fn id(&self) -> &String {
+            &self.id
+        }
+        fn tenant(&self) -> Option<&str> {
+            Some(&self.tenant)
+        }
+        fn bind_columns(&self, _: &mut Binder) -> Result<()> {
+            unreachable!("not used by the test")
+        }
+        fn from_row(_: &Row) -> Result<Self> {
+            unreachable!("not used by the test")
+        }
+    }
+
+    #[test]
+    fn rows_of_other_tenants_are_dropped_in_rust() {
+        let doc = |id: &str, tenant: &str| Doc {
+            id: id.into(),
+            tenant: tenant.into(),
+        };
+        assert!(owns(Some("acme"), &doc("1", "acme")));
+        // What a linguistic (_CI/_AI) comparison or CHAR padding lets through.
+        for other in ["ACME", "acme ", "Acme", "acmé"] {
+            assert!(!owns(Some(other), &doc("1", "acme")), "{other}");
+        }
+        assert!(owns::<Doc>(None, &doc("1", "acme")));
+        let rows = vec![doc("1", "acme"), doc("2", "ACME"), doc("3", "acme   ")];
+        let kept: Vec<String> = only_owned(Some("acme"), rows)
+            .into_iter()
+            .map(|d| d.id)
+            .collect();
+        assert_eq!(kept, ["1"]);
+    }
+
+    #[test]
+    fn tenant_ids_too_long_to_compare_exactly_are_refused() {
+        assert!(check_tenant_len("acme").is_ok());
+        assert!(check_tenant_len(&"a".repeat(MAX_TENANT_BYTES)).is_ok());
+        let err = check_tenant_len(&"a".repeat(MAX_TENANT_BYTES + 1)).unwrap_err();
+        assert_eq!(err.status(), 400);
+        assert!(err.to_string().contains("use shorter tenant ids"), "{err}");
+        // Bytes, not characters: 334 three-byte characters are 1002 bytes.
+        assert!(check_tenant_len(&"€".repeat(334)).is_err());
+
+        // Every statement (Ops::table, Find::prepare) is built through
+        // scoped_table, which refuses the scope before any SQL exists.
+        let long = "a".repeat(MAX_TENANT_BYTES + 1);
+        let err = scoped_table::<Doc>(Some(&long)).err().unwrap();
+        assert_eq!(err.status(), 400);
+        let ok = scoped_table::<Doc>(Some("acme")).unwrap();
+        assert_eq!(ok.tenant, Some("tenant"));
+        assert!(scoped_table::<Doc>(None).unwrap().tenant.is_none());
     }
 
     #[test]

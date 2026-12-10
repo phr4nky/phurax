@@ -69,7 +69,9 @@ async fn trace_context_reaches_upstream() {
     let toml = format!(
         "[otel]\nendpoint = \"http://{collector_addr}\"\n\n\
          [rest_clients.internal]\nbase_url = \"http://{up}\"\n\n\
-         [rest_clients.partner]\nbase_url = \"http://{up}\"\npropagate_trace = false\n"
+         [rest_clients.partner]\nbase_url = \"http://{up}\"\npropagate_trace = false\n\
+         # The test client (127.0.0.1) is the trusted proxy whose trace is continued.\n\
+         [http.rate_limit]\ntrusted_proxies = [\"127.0.0.1\"]\n"
     );
     let app = Phurax::builder()
         .config(Config::from_toml_str(&toml, Profile::Test).unwrap())

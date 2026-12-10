@@ -227,3 +227,52 @@ async fn answers_disclose_that_a_model_wrote_them() {
         .unwrap();
     assert!(res.headers().get("ai-disclosure").is_none());
 }
+
+/// `#[middleware(global)]` reaches the A2A endpoint as it reaches
+/// `#[controller]` endpoints: it records the paths it saw.
+#[derive(Default)]
+#[service]
+struct GlobalProbe;
+
+static GLOBAL_SEEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+#[middleware(global)]
+impl Middleware for GlobalProbe {
+    async fn handle(
+        &self,
+        req: phurax::middleware::Request,
+        next: phurax::middleware::Next,
+    ) -> Result<phurax::middleware::Response> {
+        GLOBAL_SEEN
+            .lock()
+            .unwrap()
+            .push(req.uri().path().to_string());
+        Ok(next.run(req).await)
+    }
+}
+
+fn global_middleware_saw(path: &str) -> bool {
+    GLOBAL_SEEN.lock().unwrap().iter().any(|p| p == path)
+}
+
+#[phurax::test]
+async fn global_middleware_runs_on_a2a() {
+    let app = app().await;
+    let (status, _) = post(&app, "/a2a/OrderAgent", Some("sam; support"), &send("hi")).await;
+    assert_eq!(status, 200);
+    assert!(global_middleware_saw("/a2a/OrderAgent"));
+}
+
+#[phurax::test]
+async fn message_send_bodies_stay_bounded() {
+    let app = app().await;
+    // Over the endpoint's 64 KiB, behind the global middleware.
+    let (status, got) = post(
+        &app,
+        "/a2a/OrderAgent",
+        Some("sam; support"),
+        &send(&"x".repeat(70 << 10)),
+    )
+    .await;
+    assert_eq!(status, 413, "{got}");
+}

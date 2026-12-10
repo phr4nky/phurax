@@ -208,6 +208,13 @@ pub struct Report {
     pub records: usize,
     /// Chains: id, first and last sequence number, signed records.
     pub chains: Vec<(String, u64, u64, usize)>,
+    /// Per chain the sequence number of its last valid signed record: the
+    /// anchor to keep outside the log and pass as [`Expect::seq`]
+    /// (`--expect-seq CHAIN=SEQ`) next time.
+    pub heads: Vec<(String, u64)>,
+    /// Signatures were checked against trusted keys, not the keys named in
+    /// the trail.
+    pub pinned: bool,
     /// The trail was altered or cannot be checked.
     pub errors: Vec<String>,
     /// Worth knowing, not proof of tampering (unsigned tail, no stop).
@@ -215,10 +222,53 @@ pub struct Report {
 }
 
 impl Report {
-    /// No errors.
+    /// No errors. Without trusted keys this is only true with
+    /// [`Expect::allow_unpinned`]; check [`Report::pinned`] as well.
     pub fn ok(&self) -> bool {
         self.errors.is_empty()
     }
+}
+
+/// What the verifier must find besides an unbroken, signed chain. A hash
+/// chain with in-band checkpoints cannot show on its own that records after
+/// the last signed one were cut, or that a whole chain (one instance's log)
+/// is missing: only knowledge from outside the log can, and these carry it.
+#[derive(Debug, Default, Clone)]
+pub struct Expect {
+    /// Without trusted keys, check the signatures against the keys named in
+    /// the trail and report success with [`Report::pinned`] `false` instead
+    /// of an error. That proves nothing against someone who rewrote the
+    /// whole trail (`--unpinned`).
+    pub allow_unpinned: bool,
+    /// Every chain must run from its start record (seq 0) to its stop
+    /// record (`--complete`): for instances that have shut down.
+    pub complete: bool,
+    /// RFC 3339 UTC time (`2026-12-09T10:00:00Z`): every chain without a
+    /// stop record must have a signed record at or after it
+    /// (`--expect-until`). Instances sign a checkpoint every
+    /// `checkpoint_secs`, so a running instance's chain reaches the export
+    /// time minus that.
+    pub until: Option<String>,
+    /// Chains that must be in the input, each with its signed records
+    /// reaching at least this sequence number (`--expect-seq CHAIN=SEQ`):
+    /// the [`Report::heads`] of an earlier verification.
+    pub seq: BTreeMap<String, u64>,
+}
+
+/// `YYYY-MM-DDTHH:MM:SS[.fraction]Z` as a string that sorts by time.
+fn sortable_time(t: &str) -> Option<String> {
+    let t = t.strip_suffix('Z').or_else(|| t.strip_suffix('z'))?;
+    let (main, frac) = t.split_once('.').unwrap_or((t, ""));
+    let ok = main.len() == 19
+        && frac.len() <= 9
+        && frac.bytes().all(|b| b.is_ascii_digit())
+        && main.bytes().enumerate().all(|(i, b)| match i {
+            4 | 7 => b == b'-',
+            10 => b == b'T' || b == b't',
+            13 | 16 => b == b':',
+            _ => b.is_ascii_digit(),
+        });
+    ok.then(|| format!("{}T{}.{frac:0<9}", &main[..10], &main[11..]))
 }
 
 /// The record in a log line: the line itself, or the string field
@@ -244,13 +294,36 @@ pub fn extract(line: &str) -> Option<String> {
 
 /// Checks the records in `lines` (log lines in any JSON format, or bare
 /// records). `trusted` maps key ids to public keys (base64url); without
-/// them the keys in the trail itself are used, which proves nothing against
-/// someone who rewrote the whole trail.
+/// them the report has an error (the keys named in the trail prove nothing
+/// against someone who rewrote the whole trail). Records cut after the
+/// last signed one and missing chains are only found with [`verify_with`].
 pub fn verify<'a>(
     lines: impl IntoIterator<Item = &'a str>,
     trusted: &BTreeMap<String, String>,
 ) -> Report {
-    let mut report = Report::default();
+    verify_with(lines, trusted, &Expect::default())
+}
+
+/// [`verify`], and what the trail must contain according to `expect`.
+pub fn verify_with<'a>(
+    lines: impl IntoIterator<Item = &'a str>,
+    trusted: &BTreeMap<String, String>,
+    expect: &Expect,
+) -> Report {
+    let mut report = Report {
+        pinned: !trusted.is_empty(),
+        ..Report::default()
+    };
+    let until = match expect.until.as_deref().map(|u| (u, sortable_time(u))) {
+        Some((u, None)) => {
+            report.errors.push(format!(
+                "`{u}` is not an RFC 3339 UTC time (--expect-until), e.g. 2026-12-09T10:00:00Z"
+            ));
+            None
+        }
+        Some((_, t)) => t,
+        None => None,
+    };
     let mut chains: BTreeMap<String, BTreeMap<u64, (String, Value)>> = BTreeMap::new();
     for line in lines {
         let Some(text) = extract(line) else { continue };
@@ -281,14 +354,47 @@ pub fn verify<'a>(
         }
     }
     if trusted.is_empty() && !chains.is_empty() {
-        report.warnings.push(
-            "no trusted public key given (--public-key): signatures were checked against the \
-             key named in the trail itself"
-                .into(),
-        );
+        if expect.allow_unpinned {
+            report.warnings.push(
+                "no trusted public key given (--public-key): signatures were checked against \
+                 the key named in the trail itself, which proves nothing against someone who \
+                 rewrote the whole trail"
+                    .into(),
+            );
+        } else {
+            report.errors.push(
+                "no trusted public key given: pass the public key printed by `cargo phurax \
+                 audit-trail key`, kept where the application cannot change it, with \
+                 --public-key ID=KEY or ID=@FILE (the key named in the trail proves nothing \
+                 against someone who rewrote the whole trail; --unpinned checks consistency \
+                 only)"
+                    .into(),
+            );
+        }
     }
     for (chain, records) in &chains {
-        verify_chain(chain, records, trusted, &mut report);
+        verify_chain(
+            chain,
+            records,
+            trusted,
+            expect,
+            until.as_deref(),
+            &mut report,
+        );
+    }
+    for (chain, &want) in &expect.seq {
+        match report.heads.iter().find(|(c, _)| c == chain) {
+            None => report.errors.push(format!(
+                "{chain}: expected (--expect-seq) with signed records up to seq {want}, but no \
+                 signed record of it is in the input: the chain was removed or a log file is \
+                 missing"
+            )),
+            Some((_, head)) if *head < want => report.errors.push(format!(
+                "{chain}: signed records end at seq {head}, expected (--expect-seq) at least \
+                 {want}: the newest records were cut"
+            )),
+            Some(_) => {}
+        }
     }
     if report.records == 0 {
         report.errors.push(format!(
@@ -302,6 +408,8 @@ fn verify_chain(
     chain: &str,
     records: &BTreeMap<u64, (String, Value)>,
     trusted: &BTreeMap<String, String>,
+    expect: &Expect,
+    until: Option<&str>,
     report: &mut Report,
 ) {
     let (Some(&first), Some(&last)) = (records.keys().next(), records.keys().next_back()) else {
@@ -309,9 +417,14 @@ fn verify_chain(
     };
     let mut keys: BTreeMap<String, String> = trusted.clone();
     if first != 0 {
-        report.warnings.push(format!(
-            "{chain}: starts at seq {first} (earlier records are not in the input)"
-        ));
+        let text = format!("{chain}: starts at seq {first} (earlier records are not in the input)");
+        if expect.complete {
+            report
+                .errors
+                .push(format!("{text}; --complete needs the whole chain"));
+        } else {
+            report.warnings.push(text);
+        }
     }
     let mut signed = 0;
     let mut last_signed = None;
@@ -396,10 +509,34 @@ fn verify_chain(
         ));
     }
     if last_kind != "stop" {
-        report.warnings.push(format!(
+        let text = format!(
             "{chain}: no stop record (the instance still runs, stopped without shutdown, or the \
              log is cut after seq {last})"
-        ));
+        );
+        if expect.complete {
+            report
+                .errors
+                .push(format!("{text}; --complete needs the whole chain"));
+        } else {
+            report.warnings.push(text);
+        }
+        if let Some(until) = until {
+            let at = last_signed.and_then(|s| records[&s].1["at"].as_str());
+            if at
+                .and_then(sortable_time)
+                .is_none_or(|at| at.as_str() < until)
+            {
+                report.errors.push(format!(
+                    "{chain}: the last signed record ({}) is older than --expect-until and there \
+                     is no stop record: the newest records were cut, or the instance stopped \
+                     without shutdown",
+                    at.unwrap_or("none")
+                ));
+            }
+        }
+    }
+    if let Some(head) = last_signed {
+        report.heads.push((chain.to_string(), head));
     }
     report.chains.push((chain.to_string(), first, last, signed));
 }
@@ -525,6 +662,131 @@ mod tests {
         assert!(r.warnings.iter().any(|w| w.contains("not signed yet")));
         assert!(r.warnings.iter().any(|w| w.contains("no stop record")));
         assert!(!check(&[], &trusted).ok());
+    }
+
+    #[test]
+    fn a_trail_rewritten_with_its_own_key_does_not_verify_without_a_pinned_key() {
+        // Whoever rewrites the log signs it with a fresh key and names that
+        // key in the start record: without --public-key this must not pass.
+        let k = key_from(&[7u8; 32]);
+        let mut w = Writer::new("orders/abc", k);
+        let forged = vec![
+            w.start("2026-12-09T10:00:00Z", Map::new()).unwrap(),
+            w.stop("2026-12-09T10:00:01Z").unwrap(),
+        ];
+        let r = check(&forged, &BTreeMap::new());
+        assert!(!r.ok() && !r.pinned, "{r:?}");
+        assert!(
+            r.errors
+                .iter()
+                .any(|e| e.contains("no trusted public key") && e.contains("--public-key")),
+            "{r:?}"
+        );
+        // Explicitly unpinned: consistent, but never pinned.
+        let unpinned = Expect {
+            allow_unpinned: true,
+            ..Expect::default()
+        };
+        let r = verify_with(
+            forged.iter().map(String::as_str),
+            &BTreeMap::new(),
+            &unpinned,
+        );
+        assert!(r.ok() && !r.pinned, "{r:?}");
+        let (lines, trusted) = trail();
+        assert!(check(&lines, &trusted).pinned);
+    }
+
+    fn check_with(lines: &[String], trusted: &BTreeMap<String, String>, e: &Expect) -> Report {
+        verify_with(lines.iter().map(String::as_str), trusted, e)
+    }
+
+    #[test]
+    fn a_trail_cut_back_to_a_checkpoint_fails_against_expectations() {
+        let (lines, trusted) = trail();
+        // Everything after the checkpoint (seq 4) removed, stop included.
+        let cut = &lines[..5];
+        assert!(
+            check(cut, &trusted).ok(),
+            "undetectable without expectations"
+        );
+
+        let complete = Expect {
+            complete: true,
+            ..Expect::default()
+        };
+        assert!(check_with(&lines, &trusted, &complete).ok());
+        let r = check_with(cut, &trusted, &complete);
+        assert!(
+            r.errors.iter().any(|e| e.contains("no stop record")),
+            "{r:?}"
+        );
+        let r = check_with(&lines[1..], &trusted, &complete);
+        assert!(
+            r.errors.iter().any(|e| e.contains("starts at seq 1")),
+            "{r:?}"
+        );
+
+        let until = |t: &str| Expect {
+            until: Some(t.into()),
+            ..Expect::default()
+        };
+        // The checkpoint was signed at 10:01:00.
+        assert!(check_with(cut, &trusted, &until("2026-12-09T10:00:30Z")).ok());
+        assert!(check_with(cut, &trusted, &until("2026-12-09T10:01:00.000Z")).ok());
+        let r = check_with(cut, &trusted, &until("2026-12-09T10:01:30.5Z"));
+        assert!(
+            r.errors
+                .iter()
+                .any(|e| e.contains("older than --expect-until")),
+            "{r:?}"
+        );
+        // A chain with its stop record ended there: no expectation after it.
+        assert!(check_with(&lines, &trusted, &until("2027-01-01T00:00:00Z")).ok());
+        let r = check_with(&lines, &trusted, &until("yesterday"));
+        assert!(r.errors.iter().any(|e| e.contains("RFC 3339")), "{r:?}");
+
+        // The head of an earlier verification, kept outside the log.
+        let r = check(&lines, &trusted);
+        assert_eq!(r.heads, vec![("orders/abc".to_string(), 6)]);
+        let seq = Expect {
+            seq: BTreeMap::from([("orders/abc".to_string(), 6)]),
+            ..Expect::default()
+        };
+        assert!(check_with(&lines, &trusted, &seq).ok());
+        let r = check_with(cut, &trusted, &seq);
+        assert!(
+            r.errors
+                .iter()
+                .any(|e| e.contains("signed records end at seq 4")),
+            "{r:?}"
+        );
+    }
+
+    #[test]
+    fn a_removed_chain_fails_against_expected_heads() {
+        let (lines, trusted) = trail();
+        let mut w = Writer::new("orders/def", key("t1"));
+        let other = vec![
+            w.start("2026-12-09T10:00:00Z", Map::new()).unwrap(),
+            w.checkpoint("2026-12-09T10:01:00Z").unwrap(),
+        ];
+        let both: Vec<String> = lines.iter().chain(&other).cloned().collect();
+        let heads = check(&both, &trusted).heads;
+        assert_eq!(heads.len(), 2);
+        let seq = Expect {
+            seq: heads.into_iter().collect(),
+            ..Expect::default()
+        };
+        assert!(check_with(&both, &trusted, &seq).ok());
+        // The whole second chain left out of the export.
+        let r = check_with(&lines, &trusted, &seq);
+        assert!(
+            r.errors
+                .iter()
+                .any(|e| e.contains("orders/def") && e.contains("chain was removed")),
+            "{r:?}"
+        );
     }
 
     #[test]

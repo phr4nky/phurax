@@ -23,8 +23,9 @@
 //!   Tools receive the caller as their `Principal`.
 //! - **Every gateway rule, every turn.** Each model turn is a gateway call:
 //!   the declared use and its callers, budgets, personal data (tool results
-//!   are redacted before they go out; placeholders in tool arguments are put
-//!   back before the tool runs), kill switches, fallback, audit.
+//!   are redacted before they go out; placeholders in the arguments of local
+//!   tools are put back before the tool runs, unless `[llm.pii] restore =
+//!   false`), kill switches, fallback, audit.
 //! - **Tool output is data.** Results that look like a prompt injection are
 //!   withheld (`[llm] tool_output_guard`); server errors reach the model only
 //!   as an error id.
@@ -35,7 +36,11 @@
 //!   tools of an MCP server (`[mcp_clients.tickets]`, see
 //!   [`mcp_client`](crate::mcp_client)), `agents = ["billing"]` a remote A2A
 //!   agent as the tool `billing__ask` (`[a2a_clients.billing]`, see
-//!   [`a2a`](crate::a2a)), under the same rules.
+//!   [`a2a`](crate::a2a)), under the same rules. What the model sends them
+//!   leaves the application: personal data stays a placeholder unless the
+//!   server opts in (`restore_pii = true`), and the arguments pass
+//!   `[llm] answer_guard` (secrets and new personal data are withheld, or
+//!   the call is refused with `block`).
 
 use std::sync::Arc;
 
@@ -117,6 +122,19 @@ enum ToolKind<'a> {
     Local(&'static ToolRegistration, &'a ToolFn),
     Remote(&'a McpClient, String),
     Agent(&'a A2aClient),
+}
+
+impl Offered<'_> {
+    /// Whether personal data may go back into its arguments (with
+    /// `[llm.pii] restore`): local tools, and remote ones that opt in with
+    /// `restore_pii`. Other remote tools get the placeholders.
+    fn restores_pii(&self) -> bool {
+        match &self.kind {
+            ToolKind::Local(..) => true,
+            ToolKind::Remote(server, _) => server.restores_pii(),
+            ToolKind::Agent(remote) => remote.restores_pii(),
+        }
+    }
 }
 
 /// The model of a turn, for the reply of a paused run.
@@ -486,8 +504,14 @@ impl Agent {
             let (content, ok) = match decision {
                 Decision::Approve => {
                     phurax_core::audit::record(spec.name, "agent", &action, Some(&approver), 200);
-                    self.call_tool(&offered, &call.name, call.input.clone(), principal.as_ref())
-                        .await
+                    self.call_tool(
+                        &offered,
+                        &call.name,
+                        call.input.clone(),
+                        principal.as_ref(),
+                        run.chat.purpose.as_deref(),
+                    )
+                    .await
                 }
                 Decision::Reject(reason) => {
                     phurax_core::audit::record(spec.name, "agent", &action, Some(&approver), 403);
@@ -605,7 +629,16 @@ impl Agent {
                 .into_iter()
                 .map(|c| {
                     let mut input = c.input;
-                    redaction.restore_json(&mut input);
+                    // Placeholders are put back only for tools that may get
+                    // personal data, and never with `restore = false`.
+                    let restores = self.llm.inner.restore
+                        && offered
+                            .iter()
+                            .find(|t| t.spec.name == c.name)
+                            .is_some_and(|t| t.restores_pii());
+                    if restores {
+                        redaction.restore_json(&mut input);
+                    }
                     Call {
                         id: c.id,
                         name: c.name,
@@ -768,7 +801,13 @@ impl Agent {
             };
             let span = crate::telemetry::tool(&call.name, &call.id, kind);
             let (content, ok) = tracing::Instrument::instrument(
-                self.call_tool(offered, &call.name, call.input.clone(), principal.as_ref()),
+                self.call_tool(
+                    offered,
+                    &call.name,
+                    call.input.clone(),
+                    principal.as_ref(),
+                    run.chat.purpose.as_deref(),
+                ),
                 span.clone(),
             )
             .await;
@@ -1044,14 +1083,47 @@ impl Agent {
             .await
     }
 
+    /// Checks the arguments of a call to a remote tool or agent with
+    /// `[llm] answer_guard`: leaks are withheld in place, or (`block`) the
+    /// call is refused with what the model is told. Personal data counts
+    /// where the use redacts it and the tool gets placeholders; values put
+    /// back for a tool with `restore_pii` came from the caller.
+    fn outbound(
+        &self,
+        tool: &Offered<'_>,
+        purpose: Option<&str>,
+        input: &mut Value,
+    ) -> std::result::Result<(), String> {
+        let leaks = &self.llm.inner.leaks;
+        if !leaks.on() {
+            return Ok(());
+        }
+        let personal = if self.llm.inner.restore && tool.restores_pii() {
+            None
+        } else {
+            self.llm
+                .redactor_for(purpose.and_then(|p| self.llm.inner.purposes.get(p)))
+                .1
+        };
+        leaks
+            .check_args(input, personal.as_ref(), &tool.spec.name)
+            .map_err(|kinds| {
+                format!(
+                    "the call was refused: its arguments contained {} ([llm] answer_guard = \"block\")",
+                    kinds.join(", ")
+                )
+            })
+    }
+
     /// Runs one tool call; returns what the model is told and whether it
     /// succeeded.
     async fn call_tool(
         &self,
         offered: &[Offered<'_>],
         name: &str,
-        input: Value,
+        mut input: Value,
         principal: Option<&Principal>,
+        purpose: Option<&str>,
     ) -> (String, bool) {
         let agent = self.spec.name;
         let action = format!("agent.tool {}", name.chars().take(64).collect::<String>());
@@ -1067,6 +1139,13 @@ impl Agent {
             return done(agent, 403, format!("unknown tool `{name}`"));
         };
         let handler = tool.handler.as_str();
+        // What goes to a remote tool or agent leaves the application: it
+        // passes the answer guard first.
+        if !matches!(tool.kind, ToolKind::Local(..))
+            && let Err(refusal) = self.outbound(tool, purpose, &mut input)
+        {
+            return done(handler, 422, refusal);
+        }
         let result = match &tool.kind {
             ToolKind::Local(reg, run) => {
                 if let Err(e) = reg.access.check(principal) {

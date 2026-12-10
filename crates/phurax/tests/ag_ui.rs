@@ -217,3 +217,51 @@ async fn runs_disclose_that_a_model_wrote_them() {
     assert_eq!(disclosure["value"]["provider"], "mock");
     assert!(disclosure["value"]["date"].is_i64());
 }
+
+/// `#[middleware(global)]` reaches the AG-UI endpoint as it reaches
+/// `#[controller]` endpoints: it records the paths it saw.
+#[derive(Default)]
+#[service]
+struct GlobalProbe;
+
+static GLOBAL_SEEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+#[middleware(global)]
+impl Middleware for GlobalProbe {
+    async fn handle(
+        &self,
+        req: phurax::middleware::Request,
+        next: phurax::middleware::Next,
+    ) -> Result<phurax::middleware::Response> {
+        GLOBAL_SEEN
+            .lock()
+            .unwrap()
+            .push(req.uri().path().to_string());
+        Ok(next.run(req).await)
+    }
+}
+
+fn global_middleware_saw(path: &str) -> bool {
+    GLOBAL_SEEN.lock().unwrap().iter().any(|p| p == path)
+}
+
+#[phurax::test]
+async fn global_middleware_runs_on_ag_ui() {
+    let app = app(true).await;
+    let (status, _, _) = run(&app, Some("sam@acme; support"), &input("hello")).await;
+    assert_eq!(status, 200);
+    assert!(global_middleware_saw("/ag-ui/OrderAgent"));
+}
+
+#[phurax::test]
+async fn run_bodies_stay_bounded() {
+    let app = app(true).await;
+    // Over the endpoint's 512 KiB, behind the global middleware.
+    let (status, _, _) = run(
+        &app,
+        Some("sam@acme; support"),
+        &input(&"x".repeat(600 << 10)),
+    )
+    .await;
+    assert_eq!(status, 413);
+}

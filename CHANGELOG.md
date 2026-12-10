@@ -432,6 +432,30 @@ All notable changes to this project are documented here. The format follows
 - `BudgetStore` has a new method `release` (default: the reservation stays counted).
 - `cargo phurax third-parties --check` fails on unencrypted `amqp`, `mqtt`, `ldap` and `ftp`
   connections to other hosts.
+- Oracle repositories refuse tenant ids longer than 1000 bytes with `400` (Oracle could not
+  compare longer ones exactly).
+- A WebSocket ticket sent to an endpoint without a `WsUpgrade` is used up and the request runs
+  as anonymous; ticket handshakes count against `#[rate_limit]` of the WebSocket endpoint, not the
+  global per-principal limit. Hand-written `WsUpgrade` routes outside `#[controller]` do not get
+  the ticket's principal.
+- Incoming `traceparent` is continued only from peers in `http.rate_limit.trusted_proxies`
+  (`[otel] trust_incoming_context = "always"` restores the old behaviour); services called
+  directly by other services start their own trace unless configured.
+- The Dev UI answers only loopback clients with a localhost `Host` (`[devui] allow_remote = true`
+  in the dev profile opens it).
+- `cargo phurax audit-trail verify` and `phurax::audit_trail::verify` fail without a trusted
+  public key (`--unpinned` / `Expect { allow_unpinned: true, .. }` for a consistency check);
+  `Report` has new fields `heads` and `pinned`.
+- `cargo phurax pki ca` / `pki issue` refuse to write keys into a git work tree that does not
+  ignore them (`--allow-unignored`).
+- Token-claim permissions ending in `*` are ignored (`auth.oidc.permissions_claim_wildcards =
+  true` restores them).
+- With `auth.session.store = "redis"`, at most `max_sessions` pending logins are kept (needs
+  Redis 5 or later; not for Redis Cluster).
+- After `Erasure::erase`, `seal` for the subject fails with `409` until `forget_erasure`; subject
+  ids starting with `phurax:erased:` are refused with `400`.
+- Remote MCP tools and A2A agents get personal-data placeholders unless `restore_pii = true`;
+  `[llm.pii] restore = false` also keeps placeholders for local tools.
 
 ### Security
 - `lettre` 0.11.26 (feature `mailer`): fixes RUSTSEC-2026-0665 to -0669 (header and SMTP
@@ -537,6 +561,42 @@ All notable changes to this project are documented here. The format follows
 - `cargo phurax third-parties`, the SBOM and the threat model no longer show part of a database
   password containing `/`, `?` or `#`; unknown or plaintext schemes are no longer reported as
   "TLS with certificate verification".
+- A WebSocket ticket only authenticates the handshake of an endpoint that takes a `WsUpgrade`;
+  before, a full handshake with a ticket sent to a plain `GET` endpoint ran it as the ticket's
+  owner. Every other endpoint and router treats such a request as anonymous.
+- `#[middleware(global)]` also runs on the A2A (`POST /a2a/<Agent>`) and AG-UI
+  (`POST /ag-ui/<Agent>`) endpoints; Agent Cards (discovery metadata) still do not run it.
+- AG-UI's `phurax.approval_required` event carries `requesterRoles` and `requesterExpiresAt`.
+- Tenant-scoped repositories on Oracle compare the tenant byte for byte and drop other tenants'
+  rows in Rust; before, `NLS_COMP=LINGUISTIC` with a case- or accent-insensitive `NLS_SORT` let
+  tenant `ACME` reach rows of `acme`.
+- mTLS: two `[auth.mtls.clients]` entries with the same certificate name are a startup error
+  naming both (before: every certificate for that name silently stayed anonymous).
+- Knowledge: the work the PDF parser will repeat (XObject draws, fonts per page, colour profiles)
+  is counted before it starts; more than `max_pdf_work_bytes` (1 GiB) or `max_pdf_pages` (2000) is
+  refused with `400`. Before, a small file could keep a parse thread busy far beyond the 30 s
+  timeout or take gigabytes of memory (one ICC profile copied by 2,000 `q`).
+- Dev UI (`/q/dev/*`): only loopback clients with a localhost `Host` are answered, whatever
+  `server.host` binds; key rings (`signed_urls`, `pagination`, `encryption` keys) show as `***`
+  with a SHA-256 fingerprint.
+- A request continues an incoming W3C `traceparent` only from a trusted proxy; other requests
+  start a new trace sampled by `otel.sample_ratio` and link the one they named, so clients can no
+  longer force or suppress sampling or join a known trace.
+- `cargo phurax audit-trail verify` no longer reports a trail verified against the key named in
+  the trail; `--complete`, `--expect-until` and `--expect-seq` (anchors printed by each run)
+  detect logs cut back to a checkpoint and chains left out.
+- New projects ignore `/pki/` and `*.key`, and `pki` refuses to write private keys where git
+  would commit them.
+- Permissions from a token claim are not wildcard-matched (a token value `documents:*` or `*` no
+  longer grants every matching permission).
+- Pending logins and passkey challenges in Redis are capped at `auth.session.max_sessions`, the
+  oldest dropped first, in one atomic script; anonymous `/auth/passkeys/login/options` requests can
+  no longer fill Redis.
+- Crypto-shredding erasure leaves a tombstone written before the key is deleted, so a later
+  `seal` cannot silently create a new key for an erased subject.
+- Agents no longer put personal data back into arguments of remote MCP tools and A2A agents, and
+  `[llm] answer_guard` checks those arguments (metric `llm_tool_argument_leaks_total`).
+- Errors for invalid `#[tool]` arguments no longer echo values from the request.
 
 ### Fixed
 - Two `cargo phurax` messages (`skill`, `verify` lint hint) printed stray line breaks and spaces.

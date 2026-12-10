@@ -42,8 +42,11 @@ async fn spans_are_exported_and_continue_the_trace() {
     let collector_addr = listener.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(listener, collector).await.unwrap() });
 
-    let toml =
-        format!("[otel]\nendpoint = \"http://{collector_addr}\"\nservice_name = \"otel-test\"\n");
+    let toml = format!(
+        "[otel]\nendpoint = \"http://{collector_addr}\"\nservice_name = \"otel-test\"\n\
+         # The test client (127.0.0.1) is the trusted proxy whose trace is continued.\n\
+         [http.rate_limit]\ntrusted_proxies = [\"127.0.0.1\"]\n"
+    );
     let app = Phurax::builder()
         .config(Config::from_toml_str(&toml, Profile::Test).unwrap())
         .set("server.port", 0i64)
@@ -66,6 +69,39 @@ async fn spans_are_exported_and_continue_the_trace() {
         .unwrap();
     // The handler sees the continued trace and can pass it on.
     assert!(body.starts_with(&format!("42 00-{trace_id}-")), "{body}");
+
+    // A client that is not a trusted proxy names a trace and asks for it not
+    // to be sampled: the request starts its own trace, sampled by the server.
+    let untrusted =
+        format!("[otel]\nendpoint = \"http://{collector_addr}\"\nservice_name = \"otel-test\"\n");
+    let app = Phurax::builder()
+        .config(Config::from_toml_str(&untrusted, Profile::Test).unwrap())
+        .set("server.port", 0i64)
+        .build()
+        .await
+        .unwrap();
+    let listener = app.bind().await.unwrap();
+    let edge = listener.local_addr().unwrap();
+    tokio::spawn(async move { app.serve_on(listener).await.unwrap() });
+    let forged = "5bf92f3577b34da6a3ce929d0e0e4737";
+    let body = reqwest::Client::new()
+        .get(format!("http://{edge}/items/7"))
+        .header("traceparent", format!("00-{forged}-00f067aa0ba902b7-00"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(body.starts_with("7 00-"), "a trace of its own: {body}");
+    assert!(
+        !body.contains(forged),
+        "the caller's trace id is not adopted: {body}"
+    );
+    assert!(
+        body.ends_with("-01"),
+        "the caller's sampling flag is not adopted: {body}"
+    );
 
     // Picking up a trace from message headers.
     let span = tracing::info_span!("consume");

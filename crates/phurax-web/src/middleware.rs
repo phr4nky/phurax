@@ -22,10 +22,13 @@
 //! `#[middleware]` on its `impl Middleware`. It applies
 //!
 //! - to every endpoint with `#[middleware(global)]`: `#[controller]`
-//!   endpoints, `#[grpc]` RPCs, the GraphQL endpoint and the MCP endpoint
-//!   (`order = N` sorts global middleware, lower runs first;
+//!   endpoints, `#[grpc]` RPCs, the GraphQL endpoint, the MCP endpoint and
+//!   the A2A (`POST /a2a/<Agent>`) and AG-UI (`POST /ag-ui/<Agent>`)
+//!   endpoints (`order = N` sorts global middleware, lower runs first;
 //!   `[middleware.<Type>] enabled = false` switches one off). Framework
-//!   routes (`/q/…`: health, metrics, OpenAPI, Dev UI) do not run it,
+//!   routes (`/q/…`: health, metrics, OpenAPI, Dev UI) and discovery
+//!   metadata (A2A Agent Cards, MCP protected-resource metadata) do not
+//!   run it,
 //! - to the endpoints of a controller or one endpoint with `#[with(Type)]`
 //!   after `#[controller]` or on the method.
 //!
@@ -41,7 +44,9 @@
 //! check their access rules per field, tool, resource and prompt, inside
 //! one request: there global middleware runs around the whole request,
 //! before those rules, which still apply afterwards and see the same
-//! principal.
+//! principal. A2A and AG-UI require a logged-in caller inside the
+//! handler, so there global middleware also sees anonymous requests that
+//! are then refused.
 
 use std::sync::{Arc, OnceLock};
 
@@ -170,7 +175,7 @@ pub async fn __run(
 }
 
 /// The global middleware for an endpoint `#[controller]` does not build
-/// (GraphQL, MCP): resolved once at startup ([`resolve`](Self::resolve)),
+/// (GraphQL, MCP, A2A, AG-UI): resolved once at startup ([`resolve`](Self::resolve)),
 /// run around every request ([`run`](Self::run)). Until it is resolved,
 /// requests get 503: never a run without the chain.
 #[doc(hidden)]

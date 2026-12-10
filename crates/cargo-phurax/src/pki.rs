@@ -113,6 +113,43 @@ fn create(path: &Path, contents: &str, secret: bool) -> Result<()> {
         .with_context(|| format!("cannot write {}", path.display()))
 }
 
+/// Refuses to write a private key into a git work tree where git does not
+/// ignore it: `git add -A` would commit it, and every reader of the
+/// repository could sign certificates. Without git, or outside a work tree,
+/// there is nothing to check. With `allow`, a warning instead.
+fn not_committable(dir: &Path, key: &Path, allow: bool) -> Result<Option<String>> {
+    let Some(file) = key.file_name() else {
+        return Ok(None);
+    };
+    // 0: ignored, 1: not ignored, 128: not a git work tree (or no git).
+    let status = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["check-ignore", "-q", "--"])
+        .arg(file)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+    if !matches!(status, Ok(s) if s.code() == Some(1)) {
+        return Ok(None);
+    }
+    let problem = format!(
+        "{} would be written into a git work tree and is not ignored: `git add -A` would commit \
+         the private key. Add `/{}/` (or `*.key`) to .gitignore and .dockerignore, or pass --dir \
+         with a directory outside the repository",
+        key.display(),
+        dir.file_name().map_or_else(
+            || dir.display().to_string(),
+            |d| d.to_string_lossy().into_owned()
+        )
+    );
+    if allow {
+        Ok(Some(format!("warning: {problem}.\n\n")))
+    } else {
+        bail!("{problem} (--allow-unignored writes it anyway)")
+    }
+}
+
 fn validity(params: &mut rcgen::CertificateParams, days: u32) -> Result<()> {
     if !(1..=36_500).contains(&days) {
         bail!("--days: use 1 to 36500");
@@ -133,11 +170,18 @@ fn serial(params: &mut rcgen::CertificateParams) -> Result<()> {
 }
 
 /// `cargo phurax pki ca`: a new root in `dir` (ca.crt, ca.key).
-pub fn ca(dir: &Path, name: &str, days: u32, classic: bool) -> Result<String> {
+pub fn ca(
+    dir: &Path,
+    name: &str,
+    days: u32,
+    classic: bool,
+    allow_unignored: bool,
+) -> Result<String> {
     if name.trim().is_empty() {
         bail!("--name: the CA needs a name");
     }
     fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
+    let warning = not_committable(dir, &dir.join("ca.key"), allow_unignored)?;
     let mut params = rcgen::CertificateParams::new(Vec::<String>::new())?;
     params
         .distinguished_name
@@ -162,10 +206,11 @@ pub fn ca(dir: &Path, name: &str, days: u32, classic: bool) -> Result<String> {
     create(&crt, &cert.pem(), false)?;
     let algorithm = if classic { "ECDSA P-256" } else { "ML-DSA-65" };
     Ok(format!(
-        "Internal CA `{name}` ({algorithm}, {days} days):\n\n  {}  trust it: [server.tls] \
+        "{}Internal CA `{name}` ({algorithm}, {days} days):\n\n  {}  trust it: [server.tls] \
          client_ca_file, [rest_clients.<name>.tls] ca_cert\n  {}  keep it offline or in your \
          secret store; it signs every certificate\n\nIssue certificates with `cargo phurax pki \
          issue <dns-name>`.\n",
+        warning.unwrap_or_default(),
         crt.display(),
         key_path.display()
     ))
@@ -173,7 +218,14 @@ pub fn ca(dir: &Path, name: &str, days: u32, classic: bool) -> Result<String> {
 
 /// `cargo phurax pki issue`: a certificate for `name`, signed by the CA in
 /// `dir`.
-pub fn issue(dir: &Path, name: &str, extra: &[String], usage: Usage, days: u32) -> Result<String> {
+pub fn issue(
+    dir: &Path,
+    name: &str,
+    extra: &[String],
+    usage: Usage,
+    days: u32,
+    allow_unignored: bool,
+) -> Result<String> {
     let names: Vec<String> = std::iter::once(name.to_string())
         .chain(extra.iter().cloned())
         .collect();
@@ -240,15 +292,17 @@ pub fn issue(dir: &Path, name: &str, extra: &[String], usage: Usage, days: u32) 
         dir.join(format!("{file}.crt")),
         dir.join(format!("{file}.key")),
     );
+    let warning = not_committable(dir, &key_path, allow_unignored)?;
     create(&key_path, &key.serialize_pem(), true)?;
     create(&crt, &cert.pem(), false)?;
     Ok(format!(
-        "Certificate for {} ({days} days, {}):\n\n  {}\n  {}\n\nAs a server:\n\n[server.tls]\n\
+        "{}Certificate for {} ({days} days, {}):\n\n  {}\n  {}\n\nAs a server:\n\n[server.tls]\n\
          cert_file = \"{}\"\nkey_file = \"{}\"\n\nAs a client of another Phurax service:\n\n\
          [rest_clients.<name>.tls]\nclient_cert = \"{}\"\nclient_key = \"{}\"\nca_cert = \"{}\"\n\n\
          The service it calls maps it to a principal:\n\n[auth.mtls.clients.<name>]\nname = \
          \"{name}\"\nroles = [\"service\"]\n\nIn Kubernetes, mount both files from a secret; the \
          server reloads them when they change.\n",
+        warning.unwrap_or_default(),
         names.join(", "),
         match usage {
             Usage::Server => "server",
@@ -284,9 +338,12 @@ mod tests {
     #[test]
     fn issues_ml_dsa_certificates_that_chain_to_the_ca() {
         let dir = tmp();
-        ca(&dir, "test CA", 30, false).unwrap();
-        assert!(ca(&dir, "test CA", 30, false).is_err(), "never overwrites");
-        issue(&dir, "billing.shop.internal", &[], Usage::Both, 30).unwrap();
+        ca(&dir, "test CA", 30, false, false).unwrap();
+        assert!(
+            ca(&dir, "test CA", 30, false, false).is_err(),
+            "never overwrites"
+        );
+        issue(&dir, "billing.shop.internal", &[], Usage::Both, 30, false).unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -315,21 +372,75 @@ mod tests {
         .unwrap();
         let name = rustls_pki_types::ServerName::try_from("billing.shop.internal").unwrap();
         cert.verify_is_valid_for_subject_name(&name).unwrap();
-        assert!(issue(&dir, "*.shop.internal", &[], Usage::Both, 30).is_err());
-        assert!(issue(&dir, "x", &[], Usage::Both, 0).is_err());
+        assert!(issue(&dir, "*.shop.internal", &[], Usage::Both, 30, false).is_err());
+        assert!(issue(&dir, "x", &[], Usage::Both, 0, false).is_err());
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn refuses_keys_a_git_repository_would_commit() {
+        let repo = tmp();
+        let git = |args: &[&str]| {
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(args)
+                .output()
+                .is_ok_and(|o| o.status.success())
+        };
+        // No git on this machine: nothing the check could do.
+        if !git(&["init", "-q"]) {
+            return;
+        }
+        // Only this repository's rules, not the developer's global excludes.
+        let empty = repo.join(".git/no-excludes");
+        fs::write(&empty, "").unwrap();
+        assert!(git(&[
+            "config",
+            "core.excludesFile",
+            empty.to_str().unwrap()
+        ]));
+        let dir = repo.join("pki");
+
+        let err = ca(&dir, "test CA", 30, false, false)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("not ignored") && err.contains(".gitignore"),
+            "{err}"
+        );
+        assert!(!dir.join("ca.key").exists(), "no key written");
+
+        // The scaffolded .gitignore covers it.
+        fs::write(
+            repo.join(".gitignore"),
+            include_str!("../templates/gitignore"),
+        )
+        .unwrap();
+        let out = ca(&dir, "test CA", 30, false, false).unwrap();
+        assert!(!out.contains("warning"), "{out}");
+        issue(&dir, "billing.shop.internal", &[], Usage::Both, 30, false).unwrap();
+
+        // Explicitly allowed: written, with a warning.
+        let other = repo.join("certs");
+        fs::write(repo.join(".gitignore"), "/target\n").unwrap();
+        let out = ca(&other, "test CA", 30, false, true).unwrap();
+        assert!(out.starts_with("warning:"), "{out}");
+        assert!(issue(&other, "api.internal", &[], Usage::Both, 30, false).is_err());
+        fs::remove_dir_all(repo).unwrap();
     }
 
     #[test]
     fn classic_ca_for_clients_without_ml_dsa() {
         let dir = tmp();
-        ca(&dir, "classic", 30, true).unwrap();
+        ca(&dir, "classic", 30, true, false).unwrap();
         let out = issue(
             &dir,
             "10.0.0.7",
             &["api.internal".into()],
             Usage::Server,
             30,
+            false,
         )
         .unwrap();
         assert!(out.contains("10.0.0.7, api.internal"), "{out}");
