@@ -540,6 +540,7 @@ fn expand_route(
     let mut call_args = Vec::new();
     let mut body_ty: Option<Type> = None;
     let mut query_ty: Option<Type> = None;
+    let mut inputs: Vec<String> = Vec::new();
     let mut prepare: Vec<TokenStream> = Vec::new();
     for (i, arg) in m.sig.inputs.iter().enumerate() {
         match arg {
@@ -564,6 +565,9 @@ fn expand_route(
                 } else {
                     let local = format_ident!("__arg{}", i);
                     call_args.push(quote!(#local));
+                    if let Some(input) = last_ident(&ty) {
+                        inputs.push(input);
+                    }
                     match last_ident(&ty).as_deref() {
                         Some("Json") => {
                             body_ty = first_generic(&ty).cloned();
@@ -837,6 +841,17 @@ fn expand_route(
         .map(schema_of)
         .unwrap_or_else(|| quote!(::core::option::Option::None));
     let audited = r.audited;
+    // Whether the body and query types check themselves, for the threat model.
+    let checked: Vec<&Type> = body_ty.iter().chain(query_ty.iter()).collect();
+    let validated = if checked.is_empty() {
+        quote!(false)
+    } else {
+        quote! {{
+            #[allow(unused_imports)]
+            use ::phurax::core::validate::{TypeViaNothing as _, TypeViaValidate as _};
+            true #(&& (&&::phurax::core::validate::TypeProbe::<#checked>(::core::marker::PhantomData)).__phurax_validated())*
+        }}
+    };
     let with_names: Vec<String> = r
         .with
         .iter()
@@ -860,6 +875,8 @@ fn expand_route(
             rate_limit: #rate_info,
             idempotency: #idempotent_info,
             middleware: ::std::vec![#(#with_names),*],
+            inputs: ::std::vec![#(#inputs),*],
+            validated: #validated,
         }
     };
     Ok((reg, info))

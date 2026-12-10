@@ -469,6 +469,8 @@ impl RpcMethod {
                 rate_limit: #rate_limit,
                 idempotency: ::core::option::Option::None,
                 middleware: ::std::vec::Vec::new(),
+                inputs: ::std::vec::Vec::new(),
+                validated: false,
             }
         }
     }

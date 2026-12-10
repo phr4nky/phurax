@@ -104,6 +104,8 @@ memory; do not read it top to bottom.
   not after it.
 - `cargo phurax routes --json` is the ground truth of what the service exposes: every endpoint,
   RPC, tool, consumer and job with its access rule. Read it instead of guessing from the code.
+- A threat model or security review: `cargo phurax threat-model` (STRIDE, from the code and the
+  prod configuration); fix what it marks OPEN, and `--check` fails on OPEN threats rated high.
 
 ## When the build or the start fails
 

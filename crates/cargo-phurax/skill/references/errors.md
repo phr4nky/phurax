@@ -156,3 +156,5 @@ A start error is a `configuration error:` line that names the key or environment
 | `aibom`: `an agent with tools runs under no declared use` | `#[agent(purpose = "…", …)]`. | — |
 | `third-parties`: `who provides it? add [third_parties."host"]` | Describe the host: `provider`, and `critical = true` with `contract` and `exit_plan` if the application cannot work without it. | Leaving it out of the configuration to pass the check. |
 | `third-parties`: `connects without encryption` | Use the TLS scheme of the URL (`https`, `rediss`, `tls`, `smtps`). | — |
+| `threat-model`: `N open threat(s) rated high` | Apply the fix the threat names (`#[rate_limit(per_minute = …)]` or `[http.rate_limit] requests_per_minute`, an access rule on the tool, `#[agent(approve = ["…"])]`, a TLS scheme, removing active content from `[http.uploads] allowed_types`). | `#[permit_all]` removed by making the endpoint `#[authenticated]` only to pass the check when it must stay public; editing the generated file. |
+| `threat-model`: `this version of phurax reports no hardening settings` | Update the `phurax` dependency to the version of `cargo-phurax`. | — |

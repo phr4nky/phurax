@@ -262,6 +262,33 @@ impl<T> ViaNothing for Probe<'_, T> {
     }
 }
 
+/// Tells whether a type implements [`Validate`], without a value: the
+/// endpoint metadata (`RouteInfo::validated`) that the threat model reads.
+#[doc(hidden)]
+pub struct TypeProbe<T: ?Sized>(pub core::marker::PhantomData<T>);
+
+#[doc(hidden)]
+pub trait TypeViaValidate {
+    fn __phurax_validated(&self) -> bool;
+}
+
+impl<T: Validate + ?Sized> TypeViaValidate for &TypeProbe<T> {
+    fn __phurax_validated(&self) -> bool {
+        true
+    }
+}
+
+#[doc(hidden)]
+pub trait TypeViaNothing {
+    fn __phurax_validated(&self) -> bool;
+}
+
+impl<T: ?Sized> TypeViaNothing for TypeProbe<T> {
+    fn __phurax_validated(&self) -> bool {
+        false
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -319,5 +346,9 @@ mod tests {
             ok
         });
         assert!(err.to_string().contains("x fails"));
+        #[allow(clippy::needless_borrow)]
+        let plain = (&&TypeProbe::<Plain>(core::marker::PhantomData)).__phurax_validated();
+        assert!((&&TypeProbe::<Always>(core::marker::PhantomData)).__phurax_validated());
+        assert!(!plain);
     }
 }
