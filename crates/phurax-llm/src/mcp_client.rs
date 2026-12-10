@@ -10,6 +10,7 @@
 //! tools = ["search_tickets", "get_ticket"]  # the only tools agents are offered (required)
 //! as_user = true                            # call as the user (needs token_exchange on the client)
 //! roles = ["support"]                       # who may use them (default: any logged-in caller)
+//! restore_pii = false                       # send real personal data instead of placeholders (default false)
 //! ```
 //!
 //! ```ignore
@@ -29,6 +30,10 @@
 //! - **The same guards as local tools.** Who may use them (`roles`, default
 //!   any logged-in caller), the output guard on results, the audit log
 //!   (`agent.tool tickets__search_tickets`) and the metrics.
+//! - **Arguments are checked before they leave.** Personal data stays a
+//!   placeholder (`[EMAIL_1]`) unless `restore_pii = true`; secrets and new
+//!   personal data the model wrote into the arguments are withheld, or the
+//!   call is refused, as `[llm] answer_guard` says.
 //! - **The connection is a REST client**, with its address checks, TLS,
 //!   timeouts and size limits; `as_user = true` calls as the user through
 //!   token exchange (RFC 8693), never with the user's own token.
@@ -63,6 +68,10 @@ pub struct McpClientConfig {
     pub as_user: bool,
     /// Roles that may use these tools (default: any logged-in caller).
     pub roles: Vec<String>,
+    /// Put personal data back into the arguments of calls to this server
+    /// (default `false`: it gets the placeholders, `[EMAIL_1]` …, as the
+    /// model wrote them). Needs `[llm.pii] restore = true` as well.
+    pub restore_pii: bool,
 }
 
 /// A tool of a remote MCP server, as an agent offers it.
@@ -142,6 +151,12 @@ impl McpClient {
     /// The server's name in `[mcp_clients]`.
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    /// Whether personal data is put back into the arguments of its calls
+    /// (`restore_pii`).
+    pub fn restores_pii(&self) -> bool {
+        self.config.restore_pii
     }
 
     /// Whether `principal` may use this server's tools.

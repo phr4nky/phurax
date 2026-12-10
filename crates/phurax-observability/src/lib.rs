@@ -47,8 +47,7 @@ use tracing_subscriber::{EnvFilter, Layer, Registry};
 
 type BoxedLayer = Box<dyn Layer<Registry> + Send + Sync>;
 
-/// The span of one HTTP request: method, route template, status. Continues
-/// the caller's W3C trace with the feature `otel`.
+/// The span of one HTTP request: method, route template, status.
 fn request_span(req: &Request) -> tracing::Span {
     let route = req
         .extensions()
@@ -71,8 +70,19 @@ fn request_span(req: &Request) -> tracing::Span {
         http.response.status_code = tracing::field::Empty,
         otel.status_code = tracing::field::Empty,
     );
-    #[cfg(feature = "otel")]
-    otel::set_parent_from(&span, req.headers());
+    span
+}
+
+/// [`request_span`], continuing the caller's W3C trace (feature `otel`) when
+/// `otel.trust_incoming_context` trusts the peer.
+#[cfg(feature = "otel")]
+fn traced_request_span(req: &Request, incoming: &otel::IncomingContext) -> tracing::Span {
+    let span = request_span(req);
+    let peer = req
+        .extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|c| c.0.ip());
+    otel::set_parent_from(&span, req.headers(), peer, incoming);
     span
 }
 
@@ -311,10 +321,17 @@ impl Extension for ObservabilityExtension {
         if container.config().get_or("metrics.enabled", true)? && prometheus().is_some() {
             router = router.layer(axum::middleware::from_fn(track_metrics));
         }
+        #[cfg(feature = "otel")]
+        let make_span = {
+            let incoming = Arc::new(otel::IncomingContext::load(container.config())?);
+            move |req: &Request| traced_request_span(req, &incoming)
+        };
+        #[cfg(not(feature = "otel"))]
+        let make_span = request_span as fn(&Request) -> tracing::Span;
         Ok(router
             .layer(
                 TraceLayer::new_for_http()
-                    .make_span_with(request_span as fn(&Request) -> tracing::Span)
+                    .make_span_with(make_span)
                     .on_response(
                         record_response as fn(&Response, std::time::Duration, &tracing::Span),
                     ),

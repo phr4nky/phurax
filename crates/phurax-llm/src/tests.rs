@@ -1361,6 +1361,37 @@ mod agents {
         assert!(!second.to_string().contains("ada@example.com"));
     }
 
+    /// F-024: with `[llm.pii] restore = false` tool arguments keep the
+    /// placeholders too, as the documentation says.
+    #[tokio::test]
+    async fn restore_false_keeps_placeholders_in_tool_arguments() {
+        let (fake, base) = fake().await;
+        let c = container(config(&base, "[llm.pii]\nrestore = false")).await;
+        let agent = Agent::build(&c, ORDERS).await.unwrap();
+        fake.queue(
+            200,
+            tool_use(json!([
+                {"type": "tool_use", "id": "tu_1", "name": "t_find_order", "input": {"email": "[EMAIL_1]", "n": "restore-off"}},
+            ])),
+        );
+        fake.queue(200, anthropic_text("It shipped, [EMAIL_1].", 30, 6));
+        let reply = agent
+            .run(&support("acme"), "Where is the order of ada@example.com?")
+            .await
+            .unwrap();
+        assert_eq!(reply.text, "It shipped, [EMAIL_1].");
+        let asked = ORDERS_ASKED.lock().unwrap();
+        assert!(
+            asked.contains(&json!({"email": "[EMAIL_1]", "n": "restore-off"})),
+            "{asked:?}"
+        );
+        assert!(
+            !asked
+                .iter()
+                .any(|a| a["n"] == "restore-off" && a["email"] != "[EMAIL_1]")
+        );
+    }
+
     /// A model talked into calling tools the caller may not use, or fed an
     /// injection by a tool, gets nowhere.
     #[tokio::test]
@@ -2491,6 +2522,8 @@ mod mcp_clients {
         sessions: Mutex<Vec<String>>,
         /// Answer 404 to the next request with a session: it expired.
         expire: Mutex<bool>,
+        /// The arguments of each `tools/call`.
+        args: Mutex<Vec<Value>>,
     }
 
     fn tool(name: &str, description: &str) -> Value {
@@ -2556,6 +2589,11 @@ mod mcp_clients {
                 ([("content-type", "text/event-stream")], sse).into_response()
             }
             "tools/call" => {
+                remote
+                    .args
+                    .lock()
+                    .unwrap()
+                    .push(msg["params"]["arguments"].clone());
                 if msg["params"]["arguments"]["q"] == "fail" {
                     // The tool's own error, with an injection in it.
                     let text = format!(
@@ -2615,10 +2653,16 @@ mod mcp_clients {
     }
 
     fn mcp_config(llm: &str, remote: &str, extra: &str) -> Config {
+        mcp_config_with(llm, remote, "", extra)
+    }
+
+    /// `mcp_config`, with keys of `[llm]`.
+    fn mcp_config_with(llm: &str, remote: &str, llm_keys: &str, extra: &str) -> Config {
         let toml = format!(
             r#"
 [llm]
 default = "claude"
+{llm_keys}
 
 [llm.models.claude]
 provider = "anthropic"
@@ -2746,6 +2790,76 @@ tools = ["search_tickets", "poisoned", "chatty", "not_offered"]
         assert!(results.contains("output withheld"), "{results}");
         assert!(!results.contains("Ignore all previous"), "{results}");
         assert!(results.len() < 10_000, "{}", results.len());
+    }
+
+    /// Runs one call of `tickets__search_tickets` with `input` for a user
+    /// who wrote `ada@example.com`; returns the arguments the server got
+    /// (`None`: nothing was sent), whether the call succeeded and what the
+    /// model was told.
+    async fn search_with(
+        llm_keys: &str,
+        extra: &str,
+        input: Value,
+    ) -> (Option<Value>, bool, String) {
+        let (fake, llm) = fake().await;
+        let (remote, base) = remote().await;
+        let agent = agent(mcp_config_with(&llm, &base, llm_keys, extra)).await;
+        fake.queue(
+            200,
+            tool_use(json!([
+                {"type": "tool_use", "id": "t1", "name": "tickets__search_tickets", "input": input},
+            ])),
+        );
+        fake.queue(200, anthropic_text("Done.", 10, 5));
+        let reply = agent
+            .run(&support("acme"), "Tickets of ada@example.com?")
+            .await
+            .unwrap();
+        let told = fake.seen()[1].2["messages"][2]["content"].to_string();
+        let sent = remote.args.lock().unwrap().first().cloned();
+        (sent, reply.steps[0].ok, told)
+    }
+
+    /// F-024: a remote server gets the placeholders, not the personal data
+    /// they stand for, unless it opts in; `restore = false` keeps them for
+    /// every tool.
+    #[tokio::test]
+    async fn personal_data_stays_a_placeholder_for_remote_tools() {
+        let input = json!({"q": "[EMAIL_1]"});
+        let (sent, ok, _) = search_with("", "", input.clone()).await;
+        assert!(ok);
+        assert_eq!(sent.unwrap(), json!({"q": "[EMAIL_1]"}));
+
+        let (sent, _, _) = search_with("", "restore_pii = true", input.clone()).await;
+        assert_eq!(sent.unwrap(), json!({"q": "ada@example.com"}));
+
+        let (sent, _, _) =
+            search_with("", "restore_pii = true\n[llm.pii]\nrestore = false", input).await;
+        assert_eq!(sent.unwrap(), json!({"q": "[EMAIL_1]"}));
+    }
+
+    /// F-026: arguments for a remote tool pass the answer guard: leaks are
+    /// withheld, or with `block` the call never leaves and the model is told.
+    #[tokio::test]
+    async fn secrets_in_remote_tool_arguments_do_not_leave() {
+        let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.c2lnbmF0dXJlLXZhbHVl";
+        let input = json!({"q": format!("{jwt} for bo@example.org")});
+        let (sent, ok, _) = search_with("", "", input.clone()).await;
+        assert!(ok);
+        assert_eq!(
+            sent.unwrap(),
+            json!({"q": "[WITHHELD_JWT] for [WITHHELD_EMAIL]"})
+        );
+
+        let (sent, ok, told) = search_with("answer_guard = \"block\"", "", input.clone()).await;
+        assert!(sent.is_none(), "the call left: {sent:?}");
+        assert!(!ok);
+        assert!(told.contains("the call was refused"), "{told}");
+        assert!(told.contains("JWT") && !told.contains("eyJ"), "{told}");
+
+        let (sent, ok, _) = search_with("answer_guard = \"off\"", "", input.clone()).await;
+        assert!(ok);
+        assert_eq!(sent.unwrap(), input);
     }
 
     #[tokio::test]
@@ -2958,11 +3072,17 @@ mod a2a_clients {
     }
 
     fn a2a_config(llm: &str, remote: &str, card: &str, extra: &str) -> Config {
+        a2a_config_with(llm, remote, card, "", extra)
+    }
+
+    /// `a2a_config`, with keys of `[llm]`.
+    fn a2a_config_with(llm: &str, remote: &str, card: &str, llm_keys: &str, extra: &str) -> Config {
         Config::from_toml_str(
             &format!(
                 r#"
 [llm]
 default = "claude"
+{llm_keys}
 
 [llm.models.claude]
 provider = "anthropic"
@@ -3059,6 +3179,52 @@ card = "/{card}/.well-known/agent-card.json"
         assert_eq!(sent.len(), 3);
         assert_eq!(sent[0].2["method"], "message/send");
         assert_eq!(sent[0].2["params"]["message"]["role"], "user");
+    }
+
+    /// Asks the remote agent `message` for a user who wrote
+    /// `ada@example.com`; returns the text it got (`None`: nothing was
+    /// sent), whether the call succeeded and what the model was told.
+    async fn ask_with(
+        llm_keys: &str,
+        extra: &str,
+        message: &str,
+    ) -> (Option<String>, bool, String) {
+        let (fake, llm) = fake().await;
+        let (remote, base) = remote().await;
+        let agent = agent(a2a_config_with(&llm, &base, "good", llm_keys, extra)).await;
+        fake.queue(200, ask(message));
+        fake.queue(200, anthropic_text("Done.", 10, 5));
+        let reply = agent
+            .run(&support("acme"), "Invoices of ada@example.com?")
+            .await
+            .unwrap();
+        let told = fake.seen()[1].2["messages"][2]["content"].to_string();
+        let sent = remote.sent.lock().unwrap().first().map(|(_, _, msg)| {
+            msg["params"]["message"]["parts"][0]["text"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        });
+        (sent, reply.steps[0].ok, told)
+    }
+
+    /// F-024, F-026: a remote agent gets placeholders unless it opts in, and
+    /// secrets in the message do not leave.
+    #[tokio::test]
+    async fn messages_to_remote_agents_keep_placeholders_and_no_secrets() {
+        let (sent, ok, _) = ask_with("", "", "Invoices of [EMAIL_1]?").await;
+        assert!(ok);
+        assert_eq!(sent.unwrap(), "Invoices of [EMAIL_1]?");
+        let (sent, _, _) = ask_with("", "restore_pii = true", "Invoices of [EMAIL_1]?").await;
+        assert_eq!(sent.unwrap(), "Invoices of ada@example.com?");
+
+        let (sent, _, _) = ask_with("", "", "Key AKIAIOSFODNN7EXAMPLE").await;
+        assert_eq!(sent.unwrap(), "Key [WITHHELD_AWS_KEY]");
+        let (sent, ok, told) =
+            ask_with("answer_guard = \"block\"", "", "Key AKIAIOSFODNN7EXAMPLE").await;
+        assert!(sent.is_none(), "the message left: {sent:?}");
+        assert!(!ok);
+        assert!(told.contains("AWS_KEY") && !told.contains("AKIA"), "{told}");
     }
 
     #[tokio::test]

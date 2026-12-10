@@ -1,5 +1,10 @@
 //! The Dev UI at `/q/dev` (profile `dev` only, answering only on localhost).
 //!
+//! "Localhost" means a loopback peer address and a `Host` naming localhost,
+//! checked on every request whatever `server.host` binds (`app.rs`,
+//! `local_peer_only`). `[devui] allow_remote = true` lifts the check, e.g.
+//! for a dev container reached through a published port; it logs a warning.
+//!
 //! Every page has a JSON twin (`/q/dev/config.json`, …), so a coding agent can
 //! read the same facts a developer sees: configuration (secrets masked),
 //! components, Dev Services, health and the security overview.
@@ -288,6 +293,28 @@ fn display_value_with(value: &Value, secret: bool) -> (String, bool) {
     }
 }
 
+/// For an entry of a key ring (`signed_urls.keys.k1`): a short SHA-256
+/// fingerprint of the key, so a developer can tell rotated keys apart without
+/// the key material being shown. Only for key rings (random keys), never for
+/// passwords, where a hash would help guessing.
+fn key_fingerprint(key: &str, value: &Value) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let Value::String(material) = value else {
+        return None;
+    };
+    if !phurax_core::config::is_key_ring_entry(key) {
+        return None;
+    }
+    let digest = Sha256::digest(material.as_bytes());
+    Some(format!(
+        "sha256:{}",
+        digest[..8]
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    ))
+}
+
 fn config(info: &DevInfo) -> Json {
     let entries: Vec<Json> = info
         .container
@@ -298,7 +325,12 @@ fn config(info: &DevInfo) -> Json {
         .map(|(k, v)| {
             let secret = info.container.config().is_secret(&k);
             let (value, masked) = display_value_with(&v, secret);
-            json!({ "key": k, "value": value, "masked": masked, "env": env_name(&k) })
+            let mut entry =
+                json!({ "key": k, "value": value, "masked": masked, "env": env_name(&k) });
+            if let Some(fp) = key_fingerprint(&k, &v) {
+                entry["fingerprint"] = json!(fp);
+            }
+            entry
         })
         .collect();
     json!({ "profile": info.container.config().profile().name(), "properties": entries })
@@ -528,9 +560,13 @@ fn render_config(d: &Json) -> (String, String) {
         } else {
             ""
         };
+        let fingerprint = match p["fingerprint"].as_str() {
+            Some(_) => format!(" <span class=muted>{}</span>", text(&p["fingerprint"])),
+            None => String::new(),
+        };
         let _ = write!(
             b,
-            "<tr><td><code>{}</code></td><td{class}><code>{}</code></td><td class=muted><code>{}</code></td></tr>",
+            "<tr><td><code>{}</code></td><td{class}><code>{}</code>{fingerprint}</td><td class=muted><code>{}</code></td></tr>",
             text(&p["key"]),
             text(&p["value"]),
             text(&p["env"])
@@ -1158,6 +1194,31 @@ mod tests {
         assert_eq!((v.as_str(), m), ("postgres://u:***@h/db", true));
         let (v, m) = display_value("server.port", &Value::Integer(8080));
         assert_eq!((v.as_str(), m), ("8080", false));
+    }
+
+    #[test]
+    fn key_rings_show_only_id_and_fingerprint() {
+        let material = Value::String("q0ZbQ2x1c3RlcktleU1hdGVyaWFsMzJieXRlcyE=".into());
+        for key in [
+            "signed_urls.keys.k1",
+            "pagination.keys.p1",
+            "encryption.keys.2026",
+        ] {
+            let (v, m) = display_value(key, &material);
+            assert_eq!((v.as_str(), m), ("***", true), "{key}");
+            let fp = key_fingerprint(key, &material).unwrap();
+            assert!(fp.starts_with("sha256:") && fp.len() == 7 + 16, "{fp}");
+            assert!(!fp.contains("q0ZbQ2x1"));
+        }
+        // No fingerprint (a guessing aid) for passwords or plain settings.
+        assert!(key_fingerprint("db.password", &Value::String("pw".into())).is_none());
+        assert!(key_fingerprint("pagination.current", &Value::String("p1".into())).is_none());
+        let (body_title, body) = render_config(&json!({ "profile": "dev", "properties": [
+            { "key": "signed_urls.keys.k1", "value": "***", "masked": true,
+              "env": "PHURAX_SIGNED_URLS__KEYS__K1", "fingerprint": "sha256:0011223344556677" }
+        ]}));
+        assert_eq!(body_title, "Configuration");
+        assert!(body.contains("sha256:0011223344556677") && body.contains("***"));
     }
 
     #[test]

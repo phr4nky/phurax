@@ -418,31 +418,52 @@ pub fn prompt_arguments(schema: &Value) -> Vec<Value> {
         .collect()
 }
 
-/// Decodes tool arguments. Errors name the problem, never the value.
+/// Decodes tool arguments. Errors name the problem, never the value: they
+/// go back to the caller (an MCP client, or the model of an agent), so only
+/// what the schema says is kept. The full message is logged at `debug`.
 pub fn decode_args<T: DeserializeOwned>(args: Value) -> Result<T> {
     serde_json::from_value(args).map_err(|e| {
-        Error::bad_request(format!(
-            "invalid tool arguments: {}",
-            redact(&e.to_string())
-        ))
+        let full = e.to_string();
+        tracing::debug!(error = %full, "invalid tool arguments");
+        Error::bad_request(format!("invalid tool arguments: {}", redact(&full)))
     })
 }
 
-/// `invalid type: string "s3cr3t", expected u32` → `invalid type: string, expected u32`.
-/// Messages about fields (`missing field `n``) are kept: they name the schema, not the data.
+/// What of a serde message may go back to the caller. Only known shapes are
+/// kept, without the value or name the request sent:
+/// `invalid type: string "s3cr3t", expected u32` → `invalid type: string, expected u32`,
+/// `unknown variant `x`, expected `a` or `b`` → `unknown variant, expected `a` or `b``.
+/// `missing field`/`duplicate field` name the schema and are kept. Anything
+/// else (custom messages of `Deserialize`/`FromStr` impls, which may quote
+/// the input) becomes `invalid value`.
 fn redact(msg: &str) -> String {
-    if !msg.starts_with("invalid") {
-        return msg.to_string();
+    let tail = || msg.find(", expected").map_or("", |i| &msg[i..]);
+    for prefix in ["unknown variant", "unknown field"] {
+        if msg.starts_with(prefix) {
+            // The quoted name comes from the request.
+            return format!("{prefix}{}", tail());
+        }
     }
-    let (head, tail) = match msg.find(", expected") {
-        Some(i) => (&msg[..i], &msg[i..]),
-        None => (msg, ""),
-    };
-    let head = match head.find(['"', '`', '\'']) {
-        Some(i) => head[..i].trim_end(),
-        None => head,
-    };
-    format!("{head}{tail}")
+    for prefix in ["missing field `", "duplicate field `"] {
+        if let Some(rest) = msg.strip_prefix(prefix)
+            && let Some(end) = rest.find('`')
+            && end + 1 == rest.len()
+        {
+            return msg.to_string();
+        }
+    }
+    if msg.starts_with("invalid type: ")
+        || msg.starts_with("invalid value: ")
+        || msg.starts_with("invalid length ")
+    {
+        let head = &msg[..msg.len() - tail().len()];
+        let head = match head.find(['"', '`', '\'']) {
+            Some(i) => head[..i].trim_end(),
+            None => head,
+        };
+        return format!("{head}{}", tail());
+    }
+    "invalid value".to_string()
 }
 
 /// Encodes a tool result.
@@ -491,7 +512,42 @@ mod tests {
             "{e}"
         );
         let e = decode_args::<A>(serde_json::json!({})).unwrap_err();
-        assert!(e.to_string().contains("missing field"), "{e}");
+        assert!(e.to_string().contains("missing field `n`"), "{e}");
+    }
+
+    /// S03: unknown variants and fields, and custom messages of
+    /// `Deserialize` impls, do not echo what the caller sent.
+    #[test]
+    fn variants_fields_and_custom_errors_are_not_echoed() {
+        #[derive(serde::Deserialize, Debug)]
+        #[serde(rename_all = "lowercase")]
+        enum Mode {
+            Fast,
+            Slow,
+        }
+        #[derive(serde::Deserialize, Debug)]
+        #[serde(deny_unknown_fields)]
+        #[allow(dead_code)]
+        struct A {
+            mode: Mode,
+            #[serde(default, deserialize_with = "custom")]
+            n: u32,
+        }
+        fn custom<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<u32, D::Error> {
+            let s = <String as serde::Deserialize>::deserialize(d)?;
+            Err(serde::de::Error::custom(format!("cannot parse {s}")))
+        }
+        let msg = |args| decode_args::<A>(args).unwrap_err().to_string();
+        let e = msg(serde_json::json!({ "mode": "MARK123" }));
+        assert!(!e.contains("MARK123"), "{e}");
+        assert!(e.contains("unknown variant, expected"), "{e}");
+        let e = msg(serde_json::json!({ "mode": "fast", "MARK123": 1 }));
+        assert!(!e.contains("MARK123"), "{e}");
+        assert!(e.contains("unknown field, expected"), "{e}");
+        let e = msg(serde_json::json!({ "mode": "fast", "n": "MARK123" }));
+        assert!(!e.contains("MARK123"), "{e}");
+        assert!(e.ends_with("invalid tool arguments: invalid value"), "{e}");
+        assert_eq!(redact("missing field `x` MARK123"), "invalid value");
     }
 
     #[test]

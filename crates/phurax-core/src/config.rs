@@ -306,7 +306,9 @@ impl Config {
 }
 
 /// `true` for keys whose values are secrets (`password`, `secret`, `token`,
-/// `key`, `credential`, …). Such values are never shown in the Dev UI.
+/// `key`, `credential`, …) and for every entry of a key ring such as
+/// `[signed_urls.keys]`, `[pagination.keys]` or `[encryption.keys]` (the entry
+/// name is only the key id). Such values are never shown in the Dev UI.
 pub fn is_secret_key(key: &str) -> bool {
     const MARKERS: [&str; 8] = [
         "password",
@@ -320,7 +322,17 @@ pub fn is_secret_key(key: &str) -> bool {
     ];
     let k = key.to_ascii_lowercase();
     let last = k.rsplit('.').next().unwrap_or(&k);
-    MARKERS.iter().any(|m| k.contains(m)) || last == "key" || last.ends_with("_key")
+    MARKERS.iter().any(|m| k.contains(m))
+        || last == "key"
+        || last.ends_with("_key")
+        || is_key_ring_entry(&k)
+}
+
+/// `true` for an entry below a `keys` / `…_keys` table (`signed_urls.keys.k1`):
+/// its name is a key id, its value the key material.
+pub fn is_key_ring_entry(key: &str) -> bool {
+    let mut parents = key.split('.').rev().skip(1);
+    parents.any(|p| p.eq_ignore_ascii_case("keys") || p.to_ascii_lowercase().ends_with("_keys"))
 }
 
 /// Masks the password of a URL such as `postgres://user:pw@host/db`.
@@ -410,6 +422,12 @@ mod tests {
         assert!(is_secret_key("signing.key"));
         assert!(!is_secret_key("server.port"));
         assert!(!is_secret_key("app.keyboard_layout"));
+        // Key rings: the entry name is only the key id.
+        assert!(is_secret_key("signed_urls.keys.k1"));
+        assert!(is_secret_key("pagination.keys.p1"));
+        assert!(is_secret_key("encryption.keys.2026"));
+        assert!(!is_secret_key("pagination.current"));
+        assert!(!is_secret_key("app.keys"));
         assert_eq!(
             mask_url_password("postgres://app:s3cr3t@localhost:5432/app"),
             "postgres://app:***@localhost:5432/app"

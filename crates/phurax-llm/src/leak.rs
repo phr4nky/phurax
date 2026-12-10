@@ -6,12 +6,17 @@
 //! from the caller (the values put back into placeholders are not checked).
 //! Secrets are private keys, tokens of well-known services, JSON web tokens
 //! and the API keys of `[llm.models]`.
+//!
+//! The same guard checks the arguments of agent tool calls that leave the
+//! application (remote MCP tools, remote A2A agents) before they are sent:
+//! `redact` withholds the leak in the argument, `block` refuses the call.
 
 use std::ops::Range;
 
 use phurax_core::{Error, Result};
 use regex::Regex;
 use serde::Deserialize;
+use serde_json::Value;
 
 use crate::pii::Redactor;
 
@@ -169,6 +174,62 @@ impl Leaks {
         }
     }
 
+    /// Checks the arguments of a tool call that leaves the application
+    /// (`tool`: its model-facing name). Leaks in string values and keys are
+    /// replaced in place; with `block` the call is refused: `Err` with the
+    /// kinds found. Logs and counts the kinds, never the values.
+    pub(crate) fn check_args(
+        &self,
+        args: &mut Value,
+        personal: Option<&Redactor>,
+        tool: &str,
+    ) -> std::result::Result<(), Vec<String>> {
+        if !self.on() {
+            return Ok(());
+        }
+        let mut kinds = Vec::new();
+        self.redact_json(args, personal, &mut kinds);
+        if kinds.is_empty() {
+            return Ok(());
+        }
+        for kind in &kinds {
+            metrics::counter!("llm_tool_argument_leaks_total", "kind" => kind.clone(), "tool" => tool.to_string())
+                .increment(1);
+        }
+        tracing::warn!(tool, ?kinds, mode = ?self.mode,
+            "the arguments of a call to a remote tool contained secrets or personal data");
+        match self.mode {
+            AnswerGuard::Block => Err(kinds),
+            _ => Ok(()),
+        }
+    }
+
+    fn redact_json(&self, value: &mut Value, personal: Option<&Redactor>, kinds: &mut Vec<String>) {
+        match value {
+            Value::String(s) => {
+                let (clean, found) = self.redact(s, personal);
+                if !found.is_empty() {
+                    *s = clean;
+                    kinds.extend(found);
+                }
+            }
+            Value::Array(items) => {
+                for item in items {
+                    self.redact_json(item, personal, kinds);
+                }
+            }
+            Value::Object(map) => {
+                for (key, mut item) in std::mem::take(map) {
+                    self.redact_json(&mut item, personal, kinds);
+                    let (key, found) = self.redact(&key, personal);
+                    kinds.extend(found);
+                    map.insert(key, item);
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// Where text of a stream can go out: before anything that may still
     /// become a leak (the last `MAX_LEAK` bytes, a word still being
     /// written, a private key not yet ended).
@@ -258,6 +319,44 @@ mod tests {
             off.check("AKIAIOSFODNN7EXAMPLE", None, "c").0.unwrap(),
             "AKIAIOSFODNN7EXAMPLE"
         );
+    }
+
+    /// F-026: arguments that leave the application are checked like
+    /// answers, deep inside the JSON and in keys.
+    #[test]
+    fn arguments_of_remote_calls_are_checked() {
+        let l = leaks();
+        let mut args = serde_json::json!({
+            "note": "key AKIAIOSFODNN7EXAMPLE",
+            "to": ["[EMAIL_1]", {"cc": "bo@example.org"}],
+            "k-own-0123456789": 1,
+            "n": 3,
+        });
+        assert!(
+            l.check_args(&mut args, Some(&Redactor::standard()), "t__x")
+                .is_ok()
+        );
+        let text = args.to_string();
+        for leak in ["AKIA", "bo@example.org", "k-own"] {
+            assert!(!text.contains(leak), "{leak}: {text}");
+        }
+        assert_eq!(args["to"][0], "[EMAIL_1]");
+        assert_eq!(args["to"][1]["cc"], "[WITHHELD_EMAIL]");
+        assert_eq!(args["n"], 3);
+
+        let block = Leaks::new(AnswerGuard::Block, vec![]);
+        let mut args = serde_json::json!({"q": "jwt eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.c2lnbmF0dXJlLXZhbHVl"});
+        assert_eq!(
+            block.check_args(&mut args, None, "t__x"),
+            Err(vec!["JWT".to_string()])
+        );
+        let mut clean = serde_json::json!({"q": "printer"});
+        assert!(block.check_args(&mut clean, None, "t__x").is_ok());
+
+        let off = Leaks::new(AnswerGuard::Off, vec![]);
+        let mut args = serde_json::json!({"q": "AKIAIOSFODNN7EXAMPLE"});
+        assert!(off.check_args(&mut args, None, "t__x").is_ok());
+        assert_eq!(args["q"], "AKIAIOSFODNN7EXAMPLE");
     }
 
     #[test]
