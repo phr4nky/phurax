@@ -33,6 +33,15 @@ All notable changes to this project are documented here. The format follows
   effective `[http]`, `[auth]`, `[server.tls]`, `[mcp]` and `[graphql]` settings: switches,
   limits, counts and origins, never secrets) and per route `body`, `inputs` and `validated`
   (`RouteInfo::inputs`, `RouteInfo::validated`).
+- Disclosure of AI-generated content: `AiGenerated<T>` responses carry the `AI-Disclosure` header
+  of the IETF draft draft-abaris-aicdh (an RFC 9651 dictionary with `mode`, `model`, `provider`,
+  `reviewed-by`, `date`). `AiGenerated::from_reply(&reply, body)` takes a gateway `Reply` or an
+  `AgentReply` (`machine-generated`, the answering model and provider); `.reviewed_by(…)` makes
+  it `ai-originated`; `Disclosure::new(AiMode::…)` for content from elsewhere. Values with
+  control characters are left out, so the header cannot be split. OpenAPI documents the header.
+  A2A answers carry the header and `metadata["ai-disclosure"]`, AG-UI runs the header and a
+  `CUSTOM` event `phurax.ai_disclosure`. `Reply` and `AgentReply` gain `provider` (and
+  `AgentReply` `provider_model`).
 - Security events for SIEMs (feature `security-events`): every `phurax::audit` event as an OCSF
   1.3 event (Authentication, Account Change, API Activity) with the client address, to the log
   (`[security_events] sink = "log"`, target `phurax::security_events`) or in batches to a collector

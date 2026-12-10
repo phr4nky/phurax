@@ -119,6 +119,13 @@ enum ToolKind<'a> {
     Agent(&'a A2aClient),
 }
 
+/// The model of a turn, for the reply of a paused run.
+struct Answered {
+    model: String,
+    provider_model: String,
+    provider: String,
+}
+
 /// A run in progress.
 struct Run {
     chat: Chat,
@@ -176,6 +183,10 @@ pub struct AgentReply {
     pub text: String,
     /// The `[llm.models]` name that gave the final answer.
     pub model: String,
+    /// The provider's model id of the final answer, as it reported it.
+    pub provider_model: String,
+    /// Who runs that model (see [`Reply::provider`](crate::Reply::provider)).
+    pub provider: String,
     /// Tokens of all turns.
     pub usage: Usage,
     /// Why the model stopped in the last turn.
@@ -186,6 +197,15 @@ pub struct AgentReply {
     /// and `text` holds what the model wrote so far. Continue it with
     /// [`Agent::approve`] or [`Agent::reject`].
     pub pending: Option<PendingApproval>,
+}
+
+impl phurax_web::Discloses for AgentReply {
+    /// `machine-generated`, with the model and provider of the final answer.
+    fn disclosure(&self) -> phurax_web::Disclosure {
+        phurax_web::Disclosure::new(phurax_web::AiMode::MachineGenerated)
+            .model(&self.provider_model)
+            .provider(&self.provider)
+    }
 }
 
 impl Agent {
@@ -504,7 +524,7 @@ impl Agent {
                     paused.remaining,
                     &mut asked,
                     &mut results,
-                    &paused.model,
+                    &self.answered_by(&paused.model),
                     String::new(),
                     &emit,
                 )
@@ -524,7 +544,7 @@ impl Agent {
 
         while run.turns_left > 0 {
             run.turns_left -= 1;
-            let (reply, redaction) = match events {
+            let (mut reply, redaction) = match events {
                 Some(events) => {
                     // Pieces of text as they arrive. A reader that left
                     // closes the model's stream too: it stops, and what it
@@ -565,6 +585,8 @@ impl Agent {
                 return Ok(AgentReply {
                     text,
                     model: reply.model,
+                    provider_model: reply.provider_model,
+                    provider: reply.provider,
                     usage: run.usage,
                     stop: reply.stop,
                     steps: std::mem::take(&mut run.steps),
@@ -579,8 +601,7 @@ impl Agent {
                 emit(AgentEvent::Text(shown_text.clone()));
                 asked.push(Part::Text(redaction.restore(&reply.text)));
             }
-            let calls = reply
-                .tool_calls
+            let calls = std::mem::take(&mut reply.tool_calls)
                 .into_iter()
                 .map(|c| {
                     let mut input = c.input;
@@ -600,7 +621,11 @@ impl Agent {
                     calls,
                     &mut asked,
                     &mut results,
-                    &reply.model,
+                    &Answered {
+                        model: reply.model.clone(),
+                        provider_model: reply.provider_model.clone(),
+                        provider: reply.provider.clone(),
+                    },
                     shown_text,
                     &emit,
                 )
@@ -639,7 +664,7 @@ impl Agent {
         calls: Vec<Call>,
         asked: &mut Vec<Part>,
         results: &mut Vec<Part>,
-        model: &str,
+        answered: &Answered,
         text: String,
         emit: &(dyn Fn(AgentEvent) + Sync),
     ) -> Result<Option<AgentReply>> {
@@ -706,7 +731,7 @@ impl Agent {
                 let pending = self
                     .pause(
                         run,
-                        model,
+                        &answered.model,
                         asked,
                         results,
                         call,
@@ -717,7 +742,9 @@ impl Agent {
                 emit(AgentEvent::Approval(pending.clone()));
                 return Ok(Some(AgentReply {
                     text,
-                    model: model.to_string(),
+                    model: answered.model.clone(),
+                    provider_model: answered.provider_model.clone(),
+                    provider: answered.provider.clone(),
                     usage: run.usage,
                     stop: Stop::ToolUse,
                     steps: std::mem::take(&mut run.steps),
@@ -827,6 +854,16 @@ impl Agent {
                     "the automatic review failed".to_string(),
                 )
             }
+        }
+    }
+
+    /// The model of a run continued after an approval, as configured.
+    fn answered_by(&self, model: &str) -> Answered {
+        let route = self.llm.inner.routes.get(model);
+        Answered {
+            model: model.to_string(),
+            provider_model: route.map(|r| r.model.clone()).unwrap_or_default(),
+            provider: route.map(|r| r.vendor.clone()).unwrap_or_default(),
         }
     }
 

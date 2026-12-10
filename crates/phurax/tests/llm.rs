@@ -27,6 +27,39 @@ impl Assistant {
             .await?;
         Ok(reply.text)
     }
+
+    /// A summary a model wrote, disclosed as such.
+    #[post("/summary")]
+    #[authenticated]
+    async fn summary(&self, principal: Principal, text: String) -> Result<AiGenerated<Summary>> {
+        let reply = self
+            .llm
+            .chat(Chat::new().user(text).on_behalf_of(&principal))
+            .await?;
+        let summary = Summary {
+            text: reply.text.clone(),
+        };
+        Ok(AiGenerated::from_reply(&reply, summary))
+    }
+
+    /// The same, after an editor looked at it.
+    #[post("/reviewed")]
+    #[authenticated]
+    async fn reviewed(&self, principal: Principal, text: String) -> Result<AiGenerated<Summary>> {
+        let reply = self
+            .llm
+            .chat(Chat::new().user(text).on_behalf_of(&principal))
+            .await?;
+        let summary = Summary {
+            text: reply.text.clone(),
+        };
+        Ok(AiGenerated::from_reply(&reply, summary).reviewed_by("editor \"in chief\""))
+    }
+}
+
+#[derive(serde::Serialize, schemars::JsonSchema)]
+struct Summary {
+    text: String,
 }
 
 async fn app() -> TestApp {
@@ -87,4 +120,63 @@ async fn the_endpoint_still_needs_its_access_rule() {
         .await
         .unwrap();
     assert_eq!(res.status(), 401);
+}
+
+#[phurax::test]
+async fn generated_responses_carry_the_disclosure_header() {
+    let app = app().await;
+    let post = |path: &'static str| {
+        reqwest::Client::new()
+            .post(app.url(path))
+            .header(TEST_USER_HEADER, "alice@acme; user")
+            .body("Summarize this.")
+            .send()
+    };
+    let res = post("/assistant/summary").await.unwrap();
+    assert_eq!(res.status(), 200);
+    assert_eq!(res.headers()["content-type"], "application/json");
+    let header = res.headers()["ai-disclosure"].to_str().unwrap().to_string();
+    assert!(
+        header.starts_with("mode=machine-generated, model=\"echo-1\", provider=\"mock\", date=@"),
+        "{header}"
+    );
+    let body: serde_json::Value = res.json().await.unwrap();
+    assert_eq!(body["text"], "mock: Summarize this.");
+
+    // A reviewer makes it ai-originated; quotes in the name stay inside the string.
+    let res = post("/assistant/reviewed").await.unwrap();
+    let header = res.headers()["ai-disclosure"].to_str().unwrap().to_string();
+    assert!(
+        header.starts_with(
+            r#"mode=ai-originated, model="echo-1", provider="mock", reviewed-by="editor \"in chief\"", date=@"#
+        ),
+        "{header}"
+    );
+
+    // Plain endpoints disclose nothing.
+    let res = ask(&app, "alice@acme; user", "hi").await;
+    assert!(res.headers().get("ai-disclosure").is_none());
+
+    let route = phurax::web::routes()
+        .into_iter()
+        .find(|r| r.path == "/assistant/summary")
+        .unwrap();
+    assert!(route.ai_disclosure);
+    #[cfg(feature = "openapi")]
+    {
+        let doc: serde_json::Value = reqwest::get(app.url("/q/openapi"))
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let ok = &doc["paths"]["/assistant/summary"]["post"]["responses"]["200"];
+        assert!(ok["headers"]["AI-Disclosure"].is_object(), "{ok}");
+        assert!(
+            ok["content"]["application/json"]["schema"].is_object(),
+            "{ok}"
+        );
+        let plain = &doc["paths"]["/assistant/ask"]["post"]["responses"]["200"];
+        assert!(plain["headers"].is_null(), "{plain}");
+    }
 }

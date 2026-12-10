@@ -25,6 +25,9 @@
 //!   declared use and every gateway rule. The card names the security scheme.
 //! - **Plain text, bounded.** Text parts only (others: `ContentTypeNotSupported`),
 //!   at most 32 KiB; internal errors are an error id.
+//! - **Disclosed.** Answers carry the `AI-Disclosure` header and the same
+//!   as `metadata["ai-disclosure"]` of the message (see
+//!   [`phurax_web::disclosure`]).
 //!
 //! ## Calling remote agents
 //!
@@ -370,16 +373,22 @@ async fn handle(state: &ServerState, name: &str, req: Request) -> Response {
         .map(str::to_string)
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     match agent.run(&principal, text).await {
-        Ok(reply) => rpc(
-            StatusCode::OK,
-            json!({ "jsonrpc": "2.0", "id": id, "result": {
-                "kind": "message",
-                "role": "agent",
-                "messageId": uuid::Uuid::new_v4().to_string(),
-                "contextId": context,
-                "parts": [{ "kind": "text", "text": reply.text }],
-            }}),
-        ),
+        Ok(reply) => {
+            let disclosure = phurax_web::Discloses::disclosure(&reply);
+            let mut res = rpc(
+                StatusCode::OK,
+                json!({ "jsonrpc": "2.0", "id": id, "result": {
+                    "kind": "message",
+                    "role": "agent",
+                    "messageId": uuid::Uuid::new_v4().to_string(),
+                    "contextId": context,
+                    "parts": [{ "kind": "text", "text": reply.text }],
+                    "metadata": { "ai-disclosure": disclosure.to_json() },
+                }}),
+            );
+            disclosure.insert_into(res.headers_mut());
+            res
+        }
         Err(e) if e.status().is_server_error() => {
             let error_id = uuid::Uuid::new_v4().simple().to_string();
             tracing::error!(%error_id, agent = name, error = ?e, "A2A request failed");

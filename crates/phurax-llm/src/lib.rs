@@ -495,11 +495,23 @@ pub struct Reply {
     pub model: String,
     /// The provider's model id, as it reported it.
     pub provider_model: String,
+    /// Who runs the model: `Anthropic`, `OpenAI`, the host of `base_url`
+    /// for other OpenAI-compatible servers, or `mock`.
+    pub provider: String,
     /// Tokens of all attempts.
     pub usage: Usage,
     /// Why it stopped.
     pub stop: Stop,
     tool_calls: Vec<ToolCall>,
+}
+
+impl phurax_web::Discloses for Reply {
+    /// `machine-generated`, with the provider's model id and the provider.
+    fn disclosure(&self) -> phurax_web::Disclosure {
+        phurax_web::Disclosure::new(phurax_web::AiMode::MachineGenerated)
+            .model(&self.provider_model)
+            .provider(&self.provider)
+    }
 }
 
 /// `[llm]`.
@@ -650,6 +662,8 @@ struct Route {
     name: String,
     model: String,
     host: Option<String>,
+    /// Who runs the model, for [`Reply::provider`].
+    vendor: String,
     provider: Box<dyn Provider>,
     fallback: Vec<String>,
     max_tokens: Option<u32>,
@@ -1691,6 +1705,7 @@ impl Prepared<'_> {
             text: r.text,
             model: route.name.clone(),
             provider_model: r.model,
+            provider: route.vendor.clone(),
             usage,
             stop: r.stop,
             tool_calls: r.tool_calls,
@@ -1832,10 +1847,18 @@ fn route(
     }
     .and_then(|u| phurax_client::reqwest::Url::parse(u).ok())
     .and_then(|u| u.host_str().map(str::to_string));
+    let vendor = match (m.provider.as_str(), host.as_deref()) {
+        ("anthropic", _) => "Anthropic".to_string(),
+        ("openai", Some("api.openai.com")) => "OpenAI".to_string(),
+        ("voyage", _) => "Voyage AI".to_string(),
+        (_, Some(host)) => host.to_string(),
+        (kind, None) => kind.to_string(),
+    };
     Ok(Route {
         name: name.to_string(),
         model: m.model.clone(),
         host,
+        vendor,
         provider,
         fallback: m.fallback.clone(),
         max_tokens: m.max_tokens,

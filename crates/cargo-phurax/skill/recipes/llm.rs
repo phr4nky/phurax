@@ -26,10 +26,17 @@
 //! Personal data is replaced by placeholders before the request leaves and
 //! put back into the answer; tokens are counted against the caller's tenant;
 //! every call is audited. Text from users or documents goes into user
-//! messages, never into the system prompt.
+//! messages, never into the system prompt. Return what a model wrote as
+//! `AiGenerated<T>`: the response says so in the `AI-Disclosure` header.
 
 use phurax::prelude::*;
 use serde::{Deserialize, Serialize};
+
+/// A drafted answer.
+#[derive(Serialize, schemars::JsonSchema)]
+pub struct Draft {
+    pub text: String,
+}
 
 /// What the model must return: `extract` asks for exactly this JSON.
 #[derive(Deserialize, Serialize, schemars::JsonSchema)]
@@ -49,10 +56,11 @@ pub struct Support {
 
 #[controller("/api/support")]
 impl Support {
-    /// Free text: `chat` returns the answer and its token usage.
+    /// Free text: `chat` returns the answer and its token usage. The
+    /// response discloses that a model wrote it (model and provider).
     #[post("/answer")]
     #[roles_allowed("support")]
-    async fn answer(&self, principal: Principal, question: String) -> Result<String> {
+    async fn answer(&self, principal: Principal, question: String) -> Result<AiGenerated<Draft>> {
         let reply = self
             .llm
             .chat(
@@ -63,7 +71,10 @@ impl Support {
                     .purpose("support-answer"),
             )
             .await?;
-        Ok(reply.text)
+        let draft = Draft {
+            text: reply.text.clone(),
+        };
+        Ok(AiGenerated::from_reply(&reply, draft))
     }
 
     /// Structured output: the answer is decoded into `Triage`.
