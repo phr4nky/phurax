@@ -1,0 +1,5 @@
+error: ttl_secs must be between 1 and 604800 (7 days); the default is 86400 (24 hours)
+  --> tests/ui/idempotent_bad_ttl.rs:10:29
+   |
+10 |     #[idempotent(ttl_secs = 0)]
+   |                             ^

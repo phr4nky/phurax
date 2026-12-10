@@ -36,6 +36,8 @@ one only silences the message.
 | `a #[grpc_enum] needs a variant numbered 0` / `variant … has no number` | Number every variant (`Placed = 1`) and add `Unspecified = 0`. Never change or reuse a number once clients exist. | Renumbering variants. |
 | `map keys are String, bool, i32, i64, u32 or u64` | Use one of these key types (e.g. a price in cents as `i64`, not `f64`). | — |
 | `#[cached] does not key by Principal` | Pass what the result depends on: the subject as `String`, a `Tenant`. | — |
+| `#[idempotent] is for endpoints that change state` | Remove it: a `GET` repeats without side effects already. Put it on the `#[post]`, `#[put]`, `#[patch]` or `#[delete]` that creates or charges something. | Turning the read into a `POST` to keep the attribute. |
+| `ttl_secs must be between 1 and 604800` (`#[idempotent]`) | Keep responses as long as clients retry: the default (`86400`, one day) suits most; at most 7 days. | — |
 | `#[retry] needs a function returning Result<T>` | Return `Result<T>`; only failures are retried. | — |
 | `not a duration` | `500ms`, `30s`, `5m`, `1h30m`, `1d`. | — |
 | `unknown validation rule` | Use one of the rules the message lists. | — |

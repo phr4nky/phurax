@@ -211,6 +211,8 @@ struct Route {
     access: AccessRule,
     audited: bool,
     rate_limit: Option<(u64, u64)>,
+    /// `#[idempotent]`: `(required, ttl_secs)`.
+    idempotent: Option<(bool, u64)>,
     /// `#[with(…)]` of the controller, then of the method.
     with: Vec<syn::Path>,
 }
@@ -273,6 +275,57 @@ pub(crate) fn parse_rate_limit(attrs: &[syn::Attribute]) -> syn::Result<Option<(
         .ok_or_else(|| syn::Error::new(attr.span(), usage))
 }
 
+/// Default `ttl_secs` of `#[idempotent]`: 24 hours.
+const IDEMPOTENT_TTL: u64 = 24 * 3600;
+/// Longest `ttl_secs` of `#[idempotent]`: 7 days.
+const IDEMPOTENT_MAX_TTL: u64 = 7 * 24 * 3600;
+
+/// `#[idempotent]`, `#[idempotent(required)]`, `#[idempotent(ttl_secs = 3600)]`
+/// → `(required, ttl_secs)`; only on endpoints that change state.
+fn parse_idempotent(attrs: &[syn::Attribute], verb: &str) -> syn::Result<Option<(bool, u64)>> {
+    if attrs.len() > 1 {
+        return Err(syn::Error::new(
+            attrs[1].span(),
+            "only one #[idempotent] per endpoint",
+        ));
+    }
+    let Some(attr) = attrs.first() else {
+        return Ok(None);
+    };
+    if !matches!(verb, "post" | "put" | "patch" | "delete") {
+        return Err(syn::Error::new(
+            attr.span(),
+            format!(
+                "#[idempotent] is for endpoints that change state (#[post], #[put], #[patch] or #[delete]); \
+                 a #[{verb}] request is safe to repeat already: remove #[idempotent]"
+            ),
+        ));
+    }
+    let (mut required, mut ttl) = (false, IDEMPOTENT_TTL);
+    if matches!(attr.meta, Meta::List(_)) {
+        let usage = "use #[idempotent], #[idempotent(required)] or #[idempotent(ttl_secs = 3600)]";
+        attr.parse_nested_meta(|meta| {
+            if meta.path.is_ident("required") {
+                required = true;
+                Ok(())
+            } else if meta.path.is_ident("ttl_secs") {
+                let n: syn::LitInt = meta.value()?.parse()?;
+                ttl = n.base10_parse()?;
+                if !(1..=IDEMPOTENT_MAX_TTL).contains(&ttl) {
+                    return Err(syn::Error::new(
+                        n.span(),
+                        "ttl_secs must be between 1 and 604800 (7 days); the default is 86400 (24 hours)",
+                    ));
+                }
+                Ok(())
+            } else {
+                Err(meta.error(usage))
+            }
+        })?;
+    }
+    Ok(Some((required, ttl)))
+}
+
 pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> {
     let base: LitStr = if attr.is_empty() {
         LitStr::new("/", Span::call_site())
@@ -306,16 +359,18 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
         let audited_attrs = take_attrs(&mut method.attrs, &["audited"]);
         let rate_attrs = take_attrs(&mut method.attrs, &["rate_limit"]);
         let with_attrs = take_attrs(&mut method.attrs, &["with"]);
+        let idempotent_attrs = take_attrs(&mut method.attrs, &["idempotent"]);
         if verbs.is_empty() {
             if let Some(a) = access_attrs
                 .first()
                 .or(audited_attrs.first())
                 .or(rate_attrs.first())
                 .or(with_attrs.first())
+                .or(idempotent_attrs.first())
             {
                 return Err(syn::Error::new(
                     a.span(),
-                    "access, audit, rate-limit and #[with] attributes need an HTTP verb such as #[get(\"/\")] on the same method",
+                    "access, audit, rate-limit, #[idempotent] and #[with] attributes need an HTTP verb such as #[get(\"/\")] on the same method",
                 ));
             }
             continue;
@@ -338,6 +393,7 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
             .get_ident()
             .map(|i| i.to_string())
             .unwrap_or_default();
+        let idempotent = parse_idempotent(&idempotent_attrs, &verb)?;
         let access = match AccessRule::parse(&access_attrs)? {
             Some((r, _)) => r,
             None => match &class_access {
@@ -368,6 +424,7 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
             access,
             audited: class_audited || !audited_attrs.is_empty(),
             rate_limit,
+            idempotent,
             with: class_with
                 .iter()
                 .cloned()
@@ -668,6 +725,31 @@ fn expand_route(
         },
         None => quote!(),
     };
+    // `#[idempotent]`: innermost, after the access rule and the middleware,
+    // so a stored response is only replayed to a caller allowed to send the
+    // request now.
+    let idempotent_layer = match r.idempotent {
+        Some((required, ttl)) => quote! {
+            .route_layer(#p::axum::middleware::from_fn(
+                |__req: #p::axum::extract::Request, __next: #p::axum::middleware::Next| {
+                    ::phurax::idempotency_key::__endpoint(
+                        #action,
+                        #path,
+                        ::phurax::web::EndpointIdempotency { required: #required, ttl_secs: #ttl },
+                        __req,
+                        __next,
+                    )
+                }
+            ))
+        },
+        None => quote!(),
+    };
+    let idempotent_info = match r.idempotent {
+        Some((required, ttl)) => quote! {
+            ::core::option::Option::Some(::phurax::web::EndpointIdempotency { required: #required, ttl_secs: #ttl })
+        },
+        None => quote!(::core::option::Option::None),
+    };
     let rate_info = match r.rate_limit {
         Some((max, period)) => quote! {
             ::core::option::Option::Some(::phurax::web::EndpointLimit { max: #max, period_secs: #period })
@@ -698,6 +780,7 @@ fn expand_route(
                     }
                 }
             )
+            #idempotent_layer
             // Middleware: inside the access guard, so it only sees requests
             // the rule allowed, and before the extractors.
             .route_layer({
@@ -775,6 +858,7 @@ fn expand_route(
             response: #response,
             status: #status,
             rate_limit: #rate_info,
+            idempotency: #idempotent_info,
             middleware: ::std::vec![#(#with_names),*],
         }
     };

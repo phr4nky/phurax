@@ -140,6 +140,11 @@ marker_attribute!(
     /// Endpoint limit per principal (or client address):
     /// `#[rate_limit(per_minute = 10)]`, also `per_second` and `per_hour`.
     rate_limit,
+    /// Idempotent `POST`/`PUT`/`PATCH`/`DELETE` endpoint: a retry with the
+    /// same `Idempotency-Key` header gets the stored response instead of
+    /// running again. `#[idempotent(required)]` refuses requests without the
+    /// header; `ttl_secs = N` (default 86400) keeps responses that long.
+    idempotent,
     /// Middleware for the endpoints of a controller (after `#[controller]`)
     /// or one endpoint: `#[with(Timing, Audit)]`, run in that order.
     with,

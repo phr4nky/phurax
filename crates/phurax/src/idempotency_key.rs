@@ -1,0 +1,1085 @@
+//! Idempotent HTTP requests with the `Idempotency-Key` header
+//! (draft-ietf-httpapi-idempotency-key-header): a client retries a payment
+//! or an order safely, the endpoint runs once.
+//!
+//! ```ignore
+//! #[post("/payments")]
+//! #[authenticated]
+//! #[idempotent(required)]
+//! async fn pay(&self, payment: Json<Payment>) -> Result<Created<Receipt>> { … }
+//! ```
+//!
+//! ```toml
+//! [http.idempotency]
+//! store = "redis"                 # "memory" (per instance, default) or "redis" (shared)
+//! max_response_bytes = 1048576    # larger responses are not kept
+//! max_entries = 10000             # memory store: most keys held
+//! max_memory_bytes = 67108864     # memory store: most bytes held
+//! ```
+//!
+//! - The first request with a key runs; its status, body and the headers
+//!   `Content-Type`, `Content-Language`, `Content-Location`, `Location`,
+//!   `ETag` and `Last-Modified` (never `Set-Cookie`) are kept for `ttl_secs`
+//!   (default 24 hours). A retry with the same key and the same request gets
+//!   them back with `Idempotent-Replayed: true`; the handler does not run.
+//! - Keys are scoped to the caller: the principal's subject and tenant, for
+//!   anonymous requests the client address. A key of another caller is a
+//!   new key, never someone else's response. Also part of the scope: the
+//!   endpoint, the method and the route template.
+//! - The same key with a different request (SHA-256 of the path, query and
+//!   body) is refused with `422`; while the first request still runs, a
+//!   second one gets `409`.
+//! - Server errors (`5xx`) and the "try again" statuses `408`, `409`, `425`
+//!   and `429` are not kept: the key is released and a retry runs again (make
+//!   such handlers transactional). So is a request that was cancelled or
+//!   panicked.
+//! - A response larger than `max_response_bytes` is sent, not kept: the key
+//!   stays used, and a retry gets `409` instead of a second run.
+//! - Keys have 1 to 255 visible ASCII characters (a quoted structured-field
+//!   string is accepted); others get `400`. `#[idempotent(required)]` refuses
+//!   requests without the header with `400`.
+//! - The store is fail-closed: while it is unreachable or full, idempotent
+//!   requests with a key get `503`.
+
+use std::collections::HashMap;
+use std::future::poll_fn;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use async_trait::async_trait;
+use axum::Router;
+use axum::body::{Body, Bytes, HttpBody};
+use axum::extract::Request;
+use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Response};
+use phurax_core::error::Problem;
+use phurax_core::{BoxFuture, Container, Error, Extension, Principal, Result};
+use phurax_web::EndpointIdempotency;
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+
+/// The request header with the client's key.
+pub const IDEMPOTENCY_KEY: &str = "idempotency-key";
+/// The response header that marks a replayed response.
+pub const IDEMPOTENT_REPLAYED: &str = "idempotent-replayed";
+/// Longest key accepted.
+pub const MAX_KEY_LEN: usize = 255;
+
+/// Response headers kept with a response; everything else (`Set-Cookie` in
+/// particular) is not replayed.
+const KEPT_HEADERS: [HeaderName; 6] = [
+    header::CONTENT_TYPE,
+    header::CONTENT_LANGUAGE,
+    header::CONTENT_LOCATION,
+    header::LOCATION,
+    header::ETAG,
+    header::LAST_MODIFIED,
+];
+
+/// Where keys and their responses are kept. Values are opaque bytes; a
+/// store only compares and expires them.
+pub trait IdempotencyStore: Send + Sync + 'static {
+    /// Stores `value` under `key` for `ttl` if the key is free and returns
+    /// `None`; otherwise returns what the key holds and changes nothing.
+    /// Must be atomic: of two concurrent calls, one gets `None`.
+    fn put_new<'a>(
+        &'a self,
+        key: &'a str,
+        value: &'a [u8],
+        ttl: Duration,
+    ) -> BoxFuture<'a, Result<Option<Vec<u8>>>>;
+
+    /// Replaces `current` under `key` with `value` for `ttl`; does nothing
+    /// if the key holds anything else (or nothing).
+    fn replace<'a>(
+        &'a self,
+        key: &'a str,
+        current: &'a [u8],
+        value: &'a [u8],
+        ttl: Duration,
+    ) -> BoxFuture<'a, Result<()>>;
+
+    /// Removes `key` if it still holds `current`.
+    fn remove<'a>(&'a self, key: &'a str, current: &'a [u8]) -> BoxFuture<'a, Result<()>>;
+}
+
+/// Keys in this process, bounded by entries and bytes (expired ones are
+/// dropped first; when it is still full, new keys get `503`).
+pub struct MemoryIdempotencyStore {
+    entries: Mutex<MemoryEntries>,
+    max_entries: usize,
+    max_bytes: usize,
+}
+
+#[derive(Default)]
+struct MemoryEntries {
+    map: HashMap<String, (Instant, Vec<u8>)>,
+    bytes: usize,
+}
+
+impl MemoryEntries {
+    fn purge(&mut self, now: Instant) {
+        let mut freed = 0;
+        self.map.retain(|k, (until, v)| {
+            let keep = *until > now;
+            if !keep {
+                freed += k.len() + v.len();
+            }
+            keep
+        });
+        self.bytes -= freed;
+    }
+
+    fn live(&self, key: &str, now: Instant) -> Option<&Vec<u8>> {
+        self.map
+            .get(key)
+            .filter(|(until, _)| *until > now)
+            .map(|(_, v)| v)
+    }
+
+    fn insert(&mut self, key: &str, value: &[u8], until: Instant) {
+        if let Some((_, old)) = self.map.remove(key) {
+            self.bytes -= key.len() + old.len();
+        }
+        self.bytes += key.len() + value.len();
+        self.map.insert(key.to_string(), (until, value.to_vec()));
+    }
+}
+
+impl MemoryIdempotencyStore {
+    /// At most `max_entries` keys and `max_bytes` bytes.
+    pub fn new(max_entries: usize, max_bytes: usize) -> Self {
+        Self {
+            entries: Mutex::new(MemoryEntries::default()),
+            max_entries: max_entries.max(1),
+            max_bytes: max_bytes.max(1),
+        }
+    }
+
+    fn full() -> Error {
+        Error::unavailable("the idempotency store is full")
+    }
+}
+
+impl Default for MemoryIdempotencyStore {
+    fn default() -> Self {
+        Self::new(10_000, 64 * 1024 * 1024)
+    }
+}
+
+impl IdempotencyStore for MemoryIdempotencyStore {
+    fn put_new<'a>(
+        &'a self,
+        key: &'a str,
+        value: &'a [u8],
+        ttl: Duration,
+    ) -> BoxFuture<'a, Result<Option<Vec<u8>>>> {
+        Box::pin(async move {
+            let now = Instant::now();
+            let mut e = self.entries.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(v) = e.live(key, now) {
+                return Ok(Some(v.clone()));
+            }
+            let size = key.len() + value.len();
+            if e.map.len() >= self.max_entries || e.bytes + size > self.max_bytes {
+                e.purge(now);
+                if e.map.len() >= self.max_entries || e.bytes + size > self.max_bytes {
+                    return Err(Self::full());
+                }
+            }
+            e.insert(key, value, now + ttl);
+            Ok(None)
+        })
+    }
+
+    fn replace<'a>(
+        &'a self,
+        key: &'a str,
+        current: &'a [u8],
+        value: &'a [u8],
+        ttl: Duration,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let now = Instant::now();
+            let mut e = self.entries.lock().unwrap_or_else(|p| p.into_inner());
+            if e.live(key, now).is_none_or(|v| v.as_slice() != current) {
+                return Ok(());
+            }
+            let grows = value.len().saturating_sub(current.len());
+            if e.bytes + grows > self.max_bytes {
+                e.purge(now);
+                if e.bytes + grows > self.max_bytes {
+                    return Err(Self::full());
+                }
+            }
+            e.insert(key, value, now + ttl);
+            Ok(())
+        })
+    }
+
+    fn remove<'a>(&'a self, key: &'a str, current: &'a [u8]) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let mut e = self.entries.lock().unwrap_or_else(|p| p.into_inner());
+            if e.map.get(key).is_some_and(|(_, v)| v.as_slice() == current)
+                && let Some((_, old)) = e.map.remove(key)
+            {
+                e.bytes -= key.len() + old.len();
+            }
+            Ok(())
+        })
+    }
+}
+
+/// The store and limits of `[http.idempotency]`, used by every
+/// `#[idempotent]` endpoint.
+#[derive(Clone)]
+pub struct IdempotencyKeys {
+    store: Arc<dyn IdempotencyStore>,
+    max_response_bytes: usize,
+    /// How long a running request holds its key: past the request timeout,
+    /// so a crashed instance does not block the key for good.
+    lock_ttl: Duration,
+}
+
+impl IdempotencyKeys {
+    /// Keys in `store`; responses up to `max_response_bytes` are kept, a
+    /// running request holds its key at most `lock_ttl`.
+    pub fn new(
+        store: Arc<dyn IdempotencyStore>,
+        max_response_bytes: usize,
+        lock_ttl: Duration,
+    ) -> Self {
+        Self {
+            store,
+            max_response_bytes,
+            lock_ttl,
+        }
+    }
+}
+
+/// What a key holds (encoded as bytes for the store).
+#[derive(Debug, PartialEq)]
+enum Record {
+    /// A request runs; `nonce` tells this claim from an older one.
+    Running { fingerprint: [u8; 32], nonce: u64 },
+    /// The request ran; its response was kept.
+    Done {
+        fingerprint: [u8; 32],
+        status: u16,
+        headers: Vec<(String, Vec<u8>)>,
+        body: Vec<u8>,
+    },
+    /// The request ran; its response was too large to keep.
+    Unkept { fingerprint: [u8; 32] },
+}
+
+const VERSION: u8 = 1;
+
+impl Record {
+    fn fingerprint(&self) -> &[u8; 32] {
+        match self {
+            Record::Running { fingerprint, .. }
+            | Record::Done { fingerprint, .. }
+            | Record::Unkept { fingerprint } => fingerprint,
+        }
+    }
+
+    fn encode(&self) -> Vec<u8> {
+        let mut out = vec![VERSION];
+        match self {
+            Record::Running { fingerprint, nonce } => {
+                out.push(0);
+                out.extend_from_slice(fingerprint);
+                out.extend_from_slice(&nonce.to_be_bytes());
+            }
+            Record::Done {
+                fingerprint,
+                status,
+                headers,
+                body,
+            } => {
+                out.push(1);
+                out.extend_from_slice(fingerprint);
+                out.extend_from_slice(&status.to_be_bytes());
+                out.push(headers.len() as u8);
+                for (name, value) in headers {
+                    out.push(name.len() as u8);
+                    out.extend_from_slice(name.as_bytes());
+                    out.extend_from_slice(&(value.len() as u16).to_be_bytes());
+                    out.extend_from_slice(value);
+                }
+                out.extend_from_slice(body);
+            }
+            Record::Unkept { fingerprint } => {
+                out.push(2);
+                out.extend_from_slice(fingerprint);
+            }
+        }
+        out
+    }
+
+    fn decode(bytes: &[u8]) -> Option<Record> {
+        let mut r = Reader(bytes);
+        if r.take(1)?[0] != VERSION {
+            return None;
+        }
+        let kind = r.take(1)?[0];
+        let fingerprint: [u8; 32] = r.take(32)?.try_into().ok()?;
+        let record = match kind {
+            0 => Record::Running {
+                fingerprint,
+                nonce: u64::from_be_bytes(r.take(8)?.try_into().ok()?),
+            },
+            1 => {
+                let status = u16::from_be_bytes(r.take(2)?.try_into().ok()?);
+                let count = r.take(1)?[0];
+                let mut headers = Vec::with_capacity(count as usize);
+                for _ in 0..count {
+                    let n = r.take(1)?[0] as usize;
+                    let name = String::from_utf8(r.take(n)?.to_vec()).ok()?;
+                    let len = u16::from_be_bytes(r.take(2)?.try_into().ok()?) as usize;
+                    headers.push((name, r.take(len)?.to_vec()));
+                }
+                Record::Done {
+                    fingerprint,
+                    status,
+                    headers,
+                    body: r.0.to_vec(),
+                }
+            }
+            2 => Record::Unkept { fingerprint },
+            _ => return None,
+        };
+        Some(record)
+    }
+}
+
+struct Reader<'a>(&'a [u8]);
+
+impl<'a> Reader<'a> {
+    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+        if self.0.len() < n {
+            return None;
+        }
+        let (head, rest) = self.0.split_at(n);
+        self.0 = rest;
+        Some(head)
+    }
+}
+
+/// The key of the header: `Ok(None)` without one, `Err` with the reason it
+/// is refused.
+fn header_key(headers: &HeaderMap) -> std::result::Result<Option<String>, &'static str> {
+    let mut values = headers.get_all(IDEMPOTENCY_KEY).iter();
+    let Some(value) = values.next() else {
+        return Ok(None);
+    };
+    if values.next().is_some() {
+        return Err("send one Idempotency-Key header, not several");
+    }
+    let mut bytes = value.as_bytes();
+    // A structured-field string (`"…"`), as in the draft, or the bare value.
+    if bytes.len() >= 2 && bytes[0] == b'"' && bytes[bytes.len() - 1] == b'"' {
+        bytes = &bytes[1..bytes.len() - 1];
+    }
+    if bytes.is_empty() || bytes.len() > MAX_KEY_LEN {
+        return Err(
+            "the Idempotency-Key must have 1 to 255 characters: use a fresh UUID per operation",
+        );
+    }
+    if bytes
+        .iter()
+        .any(|b| !(0x20..=0x7e).contains(b) || *b == b'"' || *b == b'\\')
+    {
+        return Err(
+            "the Idempotency-Key may only contain visible ASCII characters: use a fresh UUID per operation",
+        );
+    }
+    Ok(Some(String::from_utf8_lossy(bytes).into_owned()))
+}
+
+/// Who the key belongs to: the principal (subject and tenant) or, for
+/// anonymous requests, the client address. `None` when neither is known.
+fn caller(req: &Request) -> Option<String> {
+    if let Some(p) = req.extensions().get::<Principal>() {
+        let tenant = p.tenant.as_deref().unwrap_or("");
+        return Some(format!("principal:{}:{tenant}:{}", tenant.len(), p.subject));
+    }
+    req.extensions()
+        .get::<phurax_web::hardening::ClientIp>()
+        .map(|ip| format!("address:{}", ip.0))
+}
+
+fn hash_fields(fields: &[&[u8]]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    for f in fields {
+        h.update((f.len() as u64).to_be_bytes());
+        h.update(f);
+    }
+    h.finalize().into()
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn nonce() -> u64 {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or_default();
+    nanos ^ COUNTER.fetch_add(1, Ordering::Relaxed).rotate_left(48) ^ u64::from(std::process::id())
+}
+
+/// Statuses that ask the client to try again: never kept.
+fn kept(status: StatusCode) -> bool {
+    !(status.is_server_error()
+        || matches!(status.as_u16(), 408 | 409 | 425 | 429)
+        || status.is_informational())
+}
+
+fn problem(status: StatusCode, detail: &str) -> Response {
+    Problem::new(status, Some(detail.to_string())).into_response()
+}
+
+fn count(outcome: &'static str) {
+    metrics::counter!("http_server_idempotency_total", "outcome" => outcome).increment(1);
+}
+
+fn unavailable(e: &Error) -> Response {
+    tracing::warn!(error = %e, "idempotency store unavailable: request refused");
+    count("unavailable");
+    problem(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "idempotent requests are unavailable at the moment: retry later with the same Idempotency-Key",
+    )
+}
+
+/// A key held by a running request; released when dropped unless the
+/// response was stored (cancelled or panicked requests free their key).
+struct Held {
+    store: Arc<dyn IdempotencyStore>,
+    key: String,
+    value: Vec<u8>,
+    armed: bool,
+}
+
+impl Held {
+    async fn release(mut self) {
+        self.armed = false;
+        if let Err(e) = self.store.remove(&self.key, &self.value).await {
+            tracing::warn!(error = %e, "idempotency: releasing a key failed; it expires on its own");
+        }
+    }
+
+    async fn complete(mut self, record: &Record, ttl: Duration) {
+        self.armed = false;
+        let value = record.encode();
+        if let Err(e) = self
+            .store
+            .replace(&self.key, &self.value, &value, ttl)
+            .await
+        {
+            // Too large for the store: keep the key used, without response.
+            let unkept = Record::Unkept {
+                fingerprint: *record.fingerprint(),
+            }
+            .encode();
+            if let Err(e2) = self
+                .store
+                .replace(&self.key, &self.value, &unkept, ttl)
+                .await
+            {
+                tracing::warn!(error = %e, error2 = %e2, "idempotency: storing a response failed; the key is released when it expires");
+            }
+        }
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            let (store, key, value) = (
+                self.store.clone(),
+                std::mem::take(&mut self.key),
+                std::mem::take(&mut self.value),
+            );
+            rt.spawn(async move {
+                let _ = store.remove(&key, &value).await;
+            });
+        }
+    }
+}
+
+/// A body that sends `head` first, then `rest`.
+struct Prefixed {
+    head: Option<Bytes>,
+    rest: Body,
+}
+
+impl HttpBody for Prefixed {
+    type Data = Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<std::result::Result<http_body::Frame<Bytes>, axum::Error>>> {
+        if let Some(head) = self.head.take() {
+            return Poll::Ready(Some(Ok(http_body::Frame::data(head))));
+        }
+        Pin::new(&mut self.rest).poll_frame(cx)
+    }
+}
+
+enum Buffered {
+    /// The whole body, within the limit.
+    Complete(Bytes),
+    /// Over the limit: the body as it is sent.
+    TooLarge(Body),
+}
+
+async fn buffer(mut body: Body, max: usize) -> std::result::Result<Buffered, axum::Error> {
+    let mut buf: Vec<u8> = Vec::new();
+    while let Some(frame) = poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)).await {
+        if let Ok(data) = frame?.into_data() {
+            buf.extend_from_slice(&data);
+            if buf.len() > max {
+                return Ok(Buffered::TooLarge(Body::new(Prefixed {
+                    head: Some(Bytes::from(buf)),
+                    rest: body,
+                })));
+            }
+        }
+    }
+    Ok(Buffered::Complete(Bytes::from(buf)))
+}
+
+fn replay(status: u16, headers: Vec<(String, Vec<u8>)>, body: Vec<u8>) -> Response {
+    let mut res = Response::new(Body::from(body));
+    *res.status_mut() = StatusCode::from_u16(status).unwrap_or(StatusCode::OK);
+    for (name, value) in headers {
+        if let (Ok(n), Ok(v)) = (
+            HeaderName::from_bytes(name.as_bytes()),
+            HeaderValue::from_bytes(&value),
+        ) {
+            res.headers_mut().append(n, v);
+        }
+    }
+    res.headers_mut().insert(
+        HeaderName::from_static(IDEMPOTENT_REPLAYED),
+        HeaderValue::from_static("true"),
+    );
+    res
+}
+
+fn fallback_keys() -> IdempotencyKeys {
+    static KEYS: std::sync::OnceLock<IdempotencyKeys> = std::sync::OnceLock::new();
+    KEYS.get_or_init(|| {
+        IdempotencyKeys::new(
+            Arc::new(MemoryIdempotencyStore::default()),
+            1024 * 1024,
+            Duration::from_secs(60),
+        )
+    })
+    .clone()
+}
+
+/// The `#[idempotent]` of one endpoint (generated code).
+#[doc(hidden)]
+pub async fn __endpoint(
+    action: &'static str,
+    route: &'static str,
+    rule: EndpointIdempotency,
+    req: Request,
+    next: Next,
+) -> Response {
+    let key = match header_key(req.headers()) {
+        Ok(Some(k)) => k,
+        Ok(None) if rule.required => {
+            return problem(
+                StatusCode::BAD_REQUEST,
+                "this endpoint needs an Idempotency-Key header: a fresh UUID per operation, sent again unchanged on retries",
+            );
+        }
+        Ok(None) => return next.run(req).await,
+        Err(reason) => return problem(StatusCode::BAD_REQUEST, reason),
+    };
+    let Some(caller) = caller(&req) else {
+        // Anonymous, and no client address (a server without one): no scope
+        // to keep a response in that only this caller could read.
+        tracing::debug!(
+            endpoint = action,
+            "idempotency: anonymous caller without address, not kept"
+        );
+        return next.run(req).await;
+    };
+    let keys = req
+        .extensions()
+        .get::<IdempotencyKeys>()
+        .cloned()
+        .unwrap_or_else(fallback_keys);
+    let max_body = req
+        .extensions()
+        .get::<phurax_web::hardening::MaxBodyBytes>()
+        .map_or(1024 * 1024, |m| m.0);
+    let (parts, body) = req.into_parts();
+    let Ok(bytes) = axum::body::to_bytes(body, max_body).await else {
+        return problem(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            &format!("the request body is larger than {max_body} bytes"),
+        );
+    };
+    let target = parts
+        .uri
+        .path_and_query()
+        .map_or(parts.uri.path(), |pq| pq.as_str());
+    let fingerprint = hash_fields(&[target.as_bytes(), &bytes]);
+    let store_key = hex(&hash_fields(&[
+        action.as_bytes(),
+        route.as_bytes(),
+        parts.method.as_str().as_bytes(),
+        caller.as_bytes(),
+        key.as_bytes(),
+    ]));
+
+    let running = Record::Running {
+        fingerprint,
+        nonce: nonce(),
+    }
+    .encode();
+    let held = match keys
+        .store
+        .put_new(&store_key, &running, keys.lock_ttl)
+        .await
+    {
+        Err(e) => return unavailable(&e),
+        Ok(Some(existing)) => {
+            let Some(record) = Record::decode(&existing) else {
+                return unavailable(&Error::unavailable("unreadable idempotency record"));
+            };
+            if record.fingerprint() != &fingerprint {
+                count("mismatch");
+                tracing::debug!(
+                    endpoint = action,
+                    "idempotency: key reused for another request"
+                );
+                return problem(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "this Idempotency-Key was used for a different request: send a new key for a new request",
+                );
+            }
+            return match record {
+                Record::Running { .. } => {
+                    count("conflict");
+                    let mut res = problem(
+                        StatusCode::CONFLICT,
+                        "a request with this Idempotency-Key is still being processed: retry later",
+                    );
+                    res.headers_mut()
+                        .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+                    res
+                }
+                Record::Done {
+                    status,
+                    headers,
+                    body,
+                    ..
+                } => {
+                    count("replayed");
+                    tracing::debug!(endpoint = action, "idempotency: response replayed");
+                    replay(status, headers, body)
+                }
+                Record::Unkept { .. } => {
+                    count("unkept");
+                    problem(
+                        StatusCode::CONFLICT,
+                        "the request with this Idempotency-Key was processed, but its response was too large to keep: it is not sent again",
+                    )
+                }
+            };
+        }
+        Ok(None) => Held {
+            store: keys.store.clone(),
+            key: store_key,
+            value: running,
+            armed: true,
+        },
+    };
+
+    let res = next
+        .run(Request::from_parts(parts, Body::from(bytes)))
+        .await;
+    if !kept(res.status()) {
+        held.release().await;
+        return res;
+    }
+    let ttl = Duration::from_secs(rule.ttl_secs.max(1));
+    let (res_parts, body) = res.into_parts();
+    match buffer(body, keys.max_response_bytes).await {
+        Ok(Buffered::Complete(body)) => {
+            let headers = KEPT_HEADERS
+                .iter()
+                .flat_map(|name| {
+                    res_parts
+                        .headers
+                        .get_all(name)
+                        .iter()
+                        .map(|v| (name.as_str().to_string(), v.as_bytes().to_vec()))
+                })
+                .filter(|(_, v)| v.len() <= u16::MAX as usize)
+                .take(u8::MAX as usize)
+                .collect();
+            let record = Record::Done {
+                fingerprint,
+                status: res_parts.status.as_u16(),
+                headers,
+                body: body.to_vec(),
+            };
+            held.complete(&record, ttl).await;
+            Response::from_parts(res_parts, Body::from(body))
+        }
+        Ok(Buffered::TooLarge(body)) => {
+            tracing::warn!(
+                endpoint = action,
+                max_response_bytes = keys.max_response_bytes,
+                "idempotency: response too large to keep; a retry gets 409 (raise http.idempotency.max_response_bytes or return less)"
+            );
+            held.complete(&Record::Unkept { fingerprint }, ttl).await;
+            Response::from_parts(res_parts, body)
+        }
+        Err(e) => {
+            // The body failed while it was read: nothing reliable to keep.
+            tracing::warn!(endpoint = action, error = %e, "idempotency: response body failed");
+            held.release().await;
+            problem(StatusCode::INTERNAL_SERVER_ERROR, "the response failed")
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct IdempotencyConfig {
+    store: String,
+    max_response_bytes: usize,
+    max_entries: usize,
+    max_memory_bytes: usize,
+}
+
+impl Default for IdempotencyConfig {
+    fn default() -> Self {
+        Self {
+            store: "memory".into(),
+            max_response_bytes: 1024 * 1024,
+            max_entries: 10_000,
+            max_memory_bytes: 64 * 1024 * 1024,
+        }
+    }
+}
+
+/// Registers [`IdempotencyKeys`] from `[http.idempotency]`.
+#[derive(Default)]
+pub(crate) struct IdempotencyKeyExtension;
+
+#[async_trait]
+impl Extension for IdempotencyKeyExtension {
+    fn name(&self) -> &'static str {
+        "idempotency-key"
+    }
+
+    async fn register(&self, container: &Arc<Container>) -> Result<()> {
+        let config = container.config();
+        let cfg: IdempotencyConfig = config.get_section("http.idempotency")?;
+        if cfg.max_response_bytes == 0 {
+            return Err(Error::config(
+                "http.idempotency.max_response_bytes must be at least 1 (default 1048576)",
+            ));
+        }
+        if cfg.max_entries == 0 || cfg.max_memory_bytes == 0 {
+            return Err(Error::config(
+                "http.idempotency.max_entries and max_memory_bytes must be at least 1 (defaults 10000 and 67108864)",
+            ));
+        }
+        let store: Arc<dyn IdempotencyStore> = match cfg.store.as_str() {
+            "memory" => Arc::new(MemoryIdempotencyStore::new(
+                cfg.max_entries,
+                cfg.max_memory_bytes,
+            )),
+            "redis" => redis_store(container)?,
+            other => {
+                return Err(Error::config(format!(
+                    "http.idempotency.store: `{other}` is unknown (use \"memory\" or \"redis\")"
+                )));
+            }
+        };
+        // A running request holds its key past the request timeout (which
+        // cancels it and so releases the key); without a timeout, 10 minutes.
+        let timeout: u64 = config.get_or("http.request_timeout_secs", 30u64)?;
+        let lock_ttl = if timeout > 0 {
+            Duration::from_secs(timeout + 30)
+        } else {
+            Duration::from_secs(600)
+        };
+        container.insert(IdempotencyKeys::new(
+            store,
+            cfg.max_response_bytes,
+            lock_ttl,
+        ));
+        Ok(())
+    }
+
+    fn wrap(&self, router: Router, container: &Arc<Container>) -> Result<Router> {
+        let keys = container
+            .try_get::<IdempotencyKeys>()
+            .ok_or_else(|| Error::Injection("idempotency keys missing".into()))?;
+        Ok(router.layer(axum::Extension((*keys).clone())))
+    }
+}
+
+#[cfg(not(feature = "redis"))]
+fn redis_store(_: &Container) -> Result<Arc<dyn IdempotencyStore>> {
+    Err(Error::config(
+        "http.idempotency.store = \"redis\" needs the `redis` feature of phurax (`cargo phurax add redis`)",
+    ))
+}
+
+#[cfg(feature = "redis")]
+fn redis_store(container: &Container) -> Result<Arc<dyn IdempotencyStore>> {
+    let redis = container.try_get::<phurax_redis::Redis>().ok_or_else(|| {
+        Error::config(
+            "http.idempotency.store = \"redis\" needs the redis extension (`[redis] url`)",
+        )
+    })?;
+    Ok(Arc::new(redis_store::RedisIdempotencyStore(
+        redis.connection(),
+    )))
+}
+
+#[cfg(feature = "redis")]
+mod redis_store {
+    use std::time::Duration;
+
+    use phurax_core::{BoxFuture, Error, Result};
+    use phurax_redis::redis::{self, aio::ConnectionManager};
+
+    use super::IdempotencyStore;
+
+    /// Keys in Redis, shared by all instances. The key names are SHA-256
+    /// hashes (of caller, endpoint and client key), never the ids.
+    pub(super) struct RedisIdempotencyStore(pub(super) ConnectionManager);
+
+    pub(super) fn redis_key(key: &str) -> String {
+        format!("phurax:idem:{key}")
+    }
+
+    const PUT_NEW: &str = "local v = redis.call('GET', KEYS[1]) if v then return v end \
+         redis.call('SET', KEYS[1], ARGV[1], 'PX', ARGV[2]) return false";
+    const REPLACE: &str = "if redis.call('GET', KEYS[1]) == ARGV[1] then \
+         redis.call('SET', KEYS[1], ARGV[2], 'PX', ARGV[3]) return 1 end return 0";
+    const REMOVE: &str = "if redis.call('GET', KEYS[1]) == ARGV[1] then \
+         return redis.call('DEL', KEYS[1]) end return 0";
+
+    fn unavailable(e: redis::RedisError) -> Error {
+        tracing::warn!(error = %e, "idempotency store (Redis) unavailable");
+        Error::unavailable("the idempotency store is unavailable")
+    }
+
+    fn millis(ttl: Duration) -> u64 {
+        (ttl.as_millis() as u64).max(1)
+    }
+
+    impl IdempotencyStore for RedisIdempotencyStore {
+        fn put_new<'a>(
+            &'a self,
+            key: &'a str,
+            value: &'a [u8],
+            ttl: Duration,
+        ) -> BoxFuture<'a, Result<Option<Vec<u8>>>> {
+            Box::pin(async move {
+                let mut c = self.0.clone();
+                redis::Script::new(PUT_NEW)
+                    .key(redis_key(key))
+                    .arg(value)
+                    .arg(millis(ttl))
+                    .invoke_async::<Option<Vec<u8>>>(&mut c)
+                    .await
+                    .map_err(unavailable)
+            })
+        }
+
+        fn replace<'a>(
+            &'a self,
+            key: &'a str,
+            current: &'a [u8],
+            value: &'a [u8],
+            ttl: Duration,
+        ) -> BoxFuture<'a, Result<()>> {
+            Box::pin(async move {
+                let mut c = self.0.clone();
+                redis::Script::new(REPLACE)
+                    .key(redis_key(key))
+                    .arg(current)
+                    .arg(value)
+                    .arg(millis(ttl))
+                    .invoke_async::<i64>(&mut c)
+                    .await
+                    .map_err(unavailable)?;
+                Ok(())
+            })
+        }
+
+        fn remove<'a>(&'a self, key: &'a str, current: &'a [u8]) -> BoxFuture<'a, Result<()>> {
+            Box::pin(async move {
+                let mut c = self.0.clone();
+                redis::Script::new(REMOVE)
+                    .key(redis_key(key))
+                    .arg(current)
+                    .invoke_async::<i64>(&mut c)
+                    .await
+                    .map_err(unavailable)?;
+                Ok(())
+            })
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn headers(values: &[&str]) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        for v in values {
+            h.append(IDEMPOTENCY_KEY, HeaderValue::from_str(v).unwrap());
+        }
+        h
+    }
+
+    #[test]
+    fn keys_are_validated() {
+        assert_eq!(header_key(&headers(&[])), Ok(None));
+        assert_eq!(
+            header_key(&headers(&["8e03978e-40d5-43e8-bc93-6894a57f9324"])),
+            Ok(Some("8e03978e-40d5-43e8-bc93-6894a57f9324".into()))
+        );
+        // A structured-field string as in the draft.
+        assert_eq!(header_key(&headers(&["\"abc\""])), Ok(Some("abc".into())));
+        assert!(header_key(&headers(&[""])).is_err());
+        assert!(header_key(&headers(&["\"\""])).is_err());
+        assert!(header_key(&headers(&[&"a".repeat(256)])).is_err());
+        assert!(header_key(&headers(&[&"a".repeat(255)])).is_ok());
+        assert!(header_key(&headers(&["a\tb"])).is_err());
+        assert!(header_key(&headers(&["a\"b"])).is_err());
+        assert!(header_key(&headers(&["one", "two"])).is_err());
+        let mut h = HeaderMap::new();
+        h.insert(
+            IDEMPOTENCY_KEY,
+            HeaderValue::from_bytes(b"caf\xc3\xa9").unwrap(),
+        );
+        assert!(header_key(&h).is_err());
+    }
+
+    #[test]
+    fn records_round_trip() {
+        let records = [
+            Record::Running {
+                fingerprint: [7; 32],
+                nonce: 42,
+            },
+            Record::Done {
+                fingerprint: [1; 32],
+                status: 201,
+                headers: vec![
+                    ("content-type".into(), b"application/json".to_vec()),
+                    ("location".into(), b"/orders/1".to_vec()),
+                ],
+                body: b"{\"id\":1}".to_vec(),
+            },
+            Record::Unkept {
+                fingerprint: [2; 32],
+            },
+        ];
+        for r in records {
+            assert_eq!(Record::decode(&r.encode()), Some(r));
+        }
+        assert_eq!(Record::decode(b""), None);
+        assert_eq!(Record::decode(&[9, 0]), None);
+        assert_eq!(Record::decode(&[VERSION, 1, 0]), None);
+    }
+
+    #[test]
+    fn fields_are_hashed_without_ambiguity() {
+        assert_ne!(hash_fields(&[b"ab", b"c"]), hash_fields(&[b"a", b"bc"]));
+    }
+
+    #[test]
+    fn transient_statuses_are_not_kept() {
+        for s in [200, 201, 204, 302, 400, 404, 422] {
+            assert!(kept(StatusCode::from_u16(s).unwrap()), "{s}");
+        }
+        for s in [408, 409, 425, 429, 500, 502, 503] {
+            assert!(!kept(StatusCode::from_u16(s).unwrap()), "{s}");
+        }
+    }
+
+    #[tokio::test]
+    async fn memory_store_claims_once_and_compares() {
+        let store = MemoryIdempotencyStore::new(2, 1024);
+        let ttl = Duration::from_secs(60);
+        assert_eq!(store.put_new("k", b"run", ttl).await.unwrap(), None);
+        assert_eq!(
+            store.put_new("k", b"other", ttl).await.unwrap(),
+            Some(b"run".to_vec())
+        );
+        // Replacing or removing someone else's value does nothing.
+        store.replace("k", b"nope", b"x", ttl).await.unwrap();
+        store.remove("k", b"nope").await.unwrap();
+        assert_eq!(
+            store.put_new("k", b"other", ttl).await.unwrap(),
+            Some(b"run".to_vec())
+        );
+        store.replace("k", b"run", b"done", ttl).await.unwrap();
+        assert_eq!(
+            store.put_new("k", b"other", ttl).await.unwrap(),
+            Some(b"done".to_vec())
+        );
+        store.remove("k", b"done").await.unwrap();
+        assert_eq!(store.put_new("k", b"again", ttl).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn memory_store_is_bounded_and_expires() {
+        let store = MemoryIdempotencyStore::new(2, 64);
+        let short = Duration::from_millis(20);
+        let long = Duration::from_secs(60);
+        assert_eq!(store.put_new("a", b"1", short).await.unwrap(), None);
+        assert_eq!(store.put_new("b", b"2", long).await.unwrap(), None);
+        // Full while both live: refused, not evicted (that would run a
+        // request twice).
+        assert!(store.put_new("c", b"3", long).await.is_err());
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        // `a` expired: its place is free again.
+        assert_eq!(store.put_new("c", b"3", long).await.unwrap(), None);
+        // The byte limit holds too.
+        let big = MemoryIdempotencyStore::new(10, 16);
+        assert!(big.put_new("k", &[0; 32], long).await.is_err());
+        assert_eq!(big.put_new("k", &[0; 4], long).await.unwrap(), None);
+        assert!(big.replace("k", &[0; 4], &[1; 32], long).await.is_err());
+    }
+
+    #[cfg(feature = "redis")]
+    #[test]
+    fn redis_keys_are_prefixed_hashes() {
+        let k = redis_store::redis_key(&hex(&hash_fields(&[b"alice", b"key"])));
+        assert!(k.starts_with("phurax:idem:"));
+        assert!(!k.contains("alice"));
+    }
+}

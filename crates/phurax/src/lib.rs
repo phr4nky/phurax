@@ -53,7 +53,7 @@ pub use phurax_macros::cached;
 
 pub mod cache;
 pub use phurax_macros::{
-    application, audited, authenticated, config, controller, delete, get, patch,
+    application, audited, authenticated, config, controller, delete, get, idempotent, patch,
     permissions_allowed, permit_all, post, put, rate_limit, roles_allowed, service, test,
 };
 /// Fault tolerance: `#[retry]`, `#[timeout]`, `#[circuit_breaker]`.
@@ -260,6 +260,11 @@ pub use phurax_macros::{grpc, grpc_enum, grpc_message, grpc_oneof, rpc};
 #[cfg(feature = "grpc")]
 pub use phurax_web::grpc;
 
+/// Idempotent HTTP requests: `#[idempotent]` endpoints replay the stored
+/// response to a retry with the same `Idempotency-Key` header
+/// (`[http.idempotency]`).
+pub mod idempotency_key;
+
 /// Rate limits per principal and per tenant (`[http.rate_limit]
 /// per_principal`, `per_tenant`, `store`).
 pub mod rate_limit;
@@ -308,8 +313,8 @@ pub mod prelude {
     pub use crate::{
         Created, Error, Json, NoContent, Phurax, Policy, Principal, Query, Result, Tenant,
         application, audited, authenticated, circuit_breaker, config, controller, delete, get,
-        patch, permissions_allowed, permit_all, post, put, rate_limit, retry, roles_allowed,
-        service, timeout,
+        idempotent, patch, permissions_allowed, permit_all, post, put, rate_limit, retry,
+        roles_allowed, service, timeout,
     };
     pub use crate::{agent, tool, tools};
     pub use crate::{grpc, grpc_enum, grpc_message, grpc_oneof, rpc};

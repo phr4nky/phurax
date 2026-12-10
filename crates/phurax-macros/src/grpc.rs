@@ -467,6 +467,7 @@ impl RpcMethod {
                 response: ::core::option::Option::None,
                 status: 200,
                 rate_limit: #rate_limit,
+                idempotency: ::core::option::Option::None,
                 middleware: ::std::vec::Vec::new(),
             }
         }
