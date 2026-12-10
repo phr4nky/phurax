@@ -11,6 +11,7 @@ mod application;
 mod cached;
 mod consumer;
 mod controller;
+mod deprecation;
 mod entity;
 mod graphql;
 mod middleware;
@@ -145,6 +146,12 @@ marker_attribute!(
     /// running again. `#[idempotent(required)]` refuses requests without the
     /// header; `ttl_secs = N` (default 86400) keeps responses that long.
     idempotent,
+    /// Endpoint (or, after `#[controller]`, every endpoint of the controller)
+    /// is deprecated: `#[api_deprecated(since = "2026-12-01", sunset =
+    /// "2027-06-30", link = "https://example.com/migrate")]`. Responses carry
+    /// the `Deprecation`, `Sunset` and `Link` headers; OpenAPI marks the
+    /// operation deprecated.
+    api_deprecated,
     /// Middleware for the endpoints of a controller (after `#[controller]`)
     /// or one endpoint: `#[with(Timing, Audit)]`, run in that order.
     with,

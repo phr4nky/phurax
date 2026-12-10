@@ -53,6 +53,13 @@ All notable changes to this project are documented here. The format follows
   documents `If-Match`, `412` and `428`. New errors `Error::precondition_failed` (412) and
   `Error::precondition_required` (428); gRPC maps them to `FAILED_PRECONDITION`, GraphQL to
   `PRECONDITION_FAILED`.
+- `#[api_deprecated(since = "…", sunset = "…", link = "…")]` on endpoints and controllers:
+  responses carry `Deprecation` (RFC 9745), `Sunset` (RFC 8594) and `Link; rel="deprecation"`
+  (appended); `[http.deprecation] enforce_sunset = true` answers `410 Gone` from the sunset day on
+  (default `false`); metric `http_deprecated_requests_total{method, route}` and an `info` log per
+  caller, endpoint and day (target `phurax::deprecation`); OpenAPI `deprecated: true` with
+  `x-sunset`; dates in `cargo phurax routes`, and `cargo phurax verify` warns about sunsets less
+  than 30 days away or past. Dates and link are checked at compile time.
 - Security events for SIEMs (feature `security-events`): every `phurax::audit` event as an OCSF
   1.3 event (Authentication, Account Change, API Activity) with the client address, to the log
   (`[security_events] sink = "log"`, target `phurax::security_events`) or in batches to a collector

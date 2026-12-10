@@ -53,8 +53,9 @@ pub use phurax_macros::cached;
 
 pub mod cache;
 pub use phurax_macros::{
-    application, audited, authenticated, config, controller, delete, get, idempotent, patch,
-    permissions_allowed, permit_all, post, put, rate_limit, roles_allowed, service, test,
+    api_deprecated, application, audited, authenticated, config, controller, delete, get,
+    idempotent, patch, permissions_allowed, permit_all, post, put, rate_limit, roles_allowed,
+    service, test,
 };
 /// Fault tolerance: `#[retry]`, `#[timeout]`, `#[circuit_breaker]`.
 pub use phurax_macros::{circuit_breaker, retry, timeout};
@@ -272,6 +273,10 @@ pub mod idempotency_key;
 /// per_principal`, `per_tenant`, `store`).
 pub mod rate_limit;
 
+/// Deprecated endpoints (`#[api_deprecated]`): `Deprecation`, `Sunset` and
+/// `Link` headers, `[http.deprecation] enforce_sunset`, and who still calls.
+pub mod deprecation;
+
 /// API keys for machine clients (`[auth.api_keys]`, feature `security`).
 #[cfg(feature = "security")]
 pub mod api_keys;
@@ -315,9 +320,9 @@ pub mod prelude {
     pub use crate::webhooks::{IncomingWebhook, VerifiedWebhook, Webhooks};
     pub use crate::{
         AiGenerated, Created, ETag, Error, IfMatch, Json, NoContent, Phurax, Policy, Principal,
-        Query, Result, Tagged, Tenant, application, audited, authenticated, circuit_breaker,
-        config, controller, delete, get, idempotent, patch, permissions_allowed, permit_all, post,
-        put, rate_limit, retry, roles_allowed, service, timeout,
+        Query, Result, Tagged, Tenant, api_deprecated, application, audited, authenticated,
+        circuit_breaker, config, controller, delete, get, idempotent, patch, permissions_allowed,
+        permit_all, post, put, rate_limit, retry, roles_allowed, service, timeout,
     };
     pub use crate::{agent, tool, tools};
     pub use crate::{grpc, grpc_enum, grpc_message, grpc_oneof, rpc};

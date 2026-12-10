@@ -75,6 +75,8 @@ struct HttpConfig {
     uploads: crate::upload::UploadConfig,
     #[cfg(not(feature = "uploads"))]
     uploads: serde::de::IgnoredAny,
+    /// `[http.deprecation]`, checked by the deprecation extension.
+    deprecation: serde::de::IgnoredAny,
 }
 
 impl Default for HttpConfig {
@@ -90,6 +92,7 @@ impl Default for HttpConfig {
             etags: Default::default(),
             websockets: Default::default(),
             uploads: Default::default(),
+            deprecation: Default::default(),
         }
     }
 }

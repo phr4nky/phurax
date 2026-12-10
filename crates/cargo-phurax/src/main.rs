@@ -1792,6 +1792,41 @@ fn route_report() -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
+/// Warnings for deprecated endpoints whose sunset date is past or less than
+/// 30 days after `now` (Unix seconds) while the endpoint still exists.
+fn sunset_warnings(report: &serde_json::Value, now: i64) -> Vec<String> {
+    const SOON: i64 = 30 * 86_400;
+    let Some(routes) = report["routes"].as_array() else {
+        return Vec::new();
+    };
+    routes
+        .iter()
+        .filter_map(|r| {
+            let dep = &r["deprecation"];
+            let sunset_unix = dep["sunset_unix"].as_i64()?;
+            let sunset = dep["sunset"].as_str().unwrap_or("?");
+            let route = format!(
+                "{} {} ({})",
+                r["method"].as_str().unwrap_or("?"),
+                r["path"].as_str().unwrap_or("?"),
+                r["handler"].as_str().unwrap_or("?")
+            );
+            if sunset_unix <= now {
+                Some(format!(
+                    "{route}: sunset {sunset} has passed; remove the endpoint (or move the date if callers still need it)"
+                ))
+            } else if sunset_unix - now <= SOON {
+                let days = (sunset_unix - now + 86_399) / 86_400;
+                Some(format!(
+                    "{route}: sunset {sunset} is in {days} day(s); check who still calls it (log target phurax::deprecation)"
+                ))
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
 /// The public entries of a route report: `METHOD path (handler)`.
 fn public_entries(report: &serde_json::Value) -> Vec<String> {
     let list = |key: &str| report[key].as_array().cloned().unwrap_or_default();
@@ -1885,12 +1920,34 @@ fn verify(quantum: bool) -> Result<()> {
             println!("  PUBLIC {entry}");
         }
     }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or_default();
+    let sunsets = sunset_warnings(&report, now);
+    if !sunsets.is_empty() {
+        println!("==> deprecated endpoints");
+        for w in &sunsets {
+            println!("  warning: {w}");
+        }
+    }
     if quantum {
         println!("==> quantum readiness (prod configuration)");
         quantum_gate(&crypto_components("prod")?)?;
     }
     println!("\nverify passed");
     Ok(())
+}
+
+/// `  [deprecated since …, sunset …]` for `cargo phurax routes`.
+fn deprecation_note(dep: &serde_json::Value) -> String {
+    let Some(since) = dep["since"].as_str() else {
+        return String::new();
+    };
+    match dep["sunset"].as_str() {
+        Some(sunset) => format!("  [deprecated since {since}, sunset {sunset}]"),
+        None => format!("  [deprecated since {since}]"),
+    }
 }
 
 fn routes(json: bool) -> Result<()> {
@@ -1942,7 +1999,7 @@ fn routes(json: bool) -> Result<()> {
             None => "?".into(),
         };
         println!(
-            "{:<7} {:<40} {:<24} {}{}{}",
+            "{:<7} {:<40} {:<24} {}{}{}{}",
             r["method"].as_str().unwrap_or(""),
             r["path"].as_str().unwrap_or(""),
             access,
@@ -1955,7 +2012,8 @@ fn routes(json: bool) -> Result<()> {
             r["rate_limit"]
                 .as_str()
                 .map(|l| format!("  [limit {l}]"))
-                .unwrap_or_default()
+                .unwrap_or_default(),
+            deprecation_note(&r["deprecation"])
         );
     }
     println!("\n{} endpoints, {public} public", routes.len());
@@ -2195,6 +2253,41 @@ mod tests {
                 "{git:?} {registry:?}"
             );
         }
+    }
+
+    #[test]
+    fn sunset_warnings_of_a_report() {
+        use super::{deprecation_note, sunset_warnings};
+        let day = 86_400;
+        let now = 1_800_000_000;
+        let report = serde_json::json!({
+            "routes": [
+                { "method": "GET", "path": "/past", "handler": "A::past",
+                  "deprecation": { "since": "2020-01-01", "sunset": "2021-01-01", "sunset_unix": now - day } },
+                { "method": "GET", "path": "/soon", "handler": "A::soon",
+                  "deprecation": { "since": "2020-01-01", "sunset": "x", "sunset_unix": now + 10 * day } },
+                { "method": "GET", "path": "/later", "handler": "A::later",
+                  "deprecation": { "since": "2020-01-01", "sunset": "y", "sunset_unix": now + 31 * day } },
+                { "method": "GET", "path": "/open", "handler": "A::open",
+                  "deprecation": { "since": "2020-01-01", "sunset": null, "sunset_unix": null } },
+                { "method": "GET", "path": "/fine", "handler": "A::fine", "deprecation": null },
+                { "method": "GET", "path": "/old", "handler": "A::old" }
+            ]
+        });
+        let w = sunset_warnings(&report, now);
+        assert_eq!(w.len(), 2, "{w:?}");
+        assert!(w[0].starts_with("GET /past (A::past): sunset 2021-01-01 has passed"));
+        assert!(w[1].contains("/soon") && w[1].contains("in 10 day(s)"));
+        assert!(sunset_warnings(&serde_json::json!([]), now).is_empty());
+        assert_eq!(
+            deprecation_note(&report["routes"][0]["deprecation"]),
+            "  [deprecated since 2020-01-01, sunset 2021-01-01]"
+        );
+        assert_eq!(
+            deprecation_note(&report["routes"][3]["deprecation"]),
+            "  [deprecated since 2020-01-01]"
+        );
+        assert_eq!(deprecation_note(&report["routes"][4]["deprecation"]), "");
     }
 
     #[test]
