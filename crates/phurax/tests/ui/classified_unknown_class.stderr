@@ -1,0 +1,5 @@
+error: unknown data class or option `private`: use #[data(personal)], #[data(sensitive)] or #[data(secret)], with optional `subject`, `encrypted`, `purpose = "…"` and `retention = "30d"`
+ --> tests/ui/classified_unknown_class.rs:5:12
+  |
+5 |     #[data(private)]
+  |            ^^^^^^^

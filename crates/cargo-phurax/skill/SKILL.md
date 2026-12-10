@@ -102,6 +102,9 @@ memory; do not read it top to bottom.
   `cargo phurax aibom --check` before calling AI work done.
 - Content a model wrote goes out as `AiGenerated<T>` (`AiGenerated::from_reply(&reply, body)`):
   the `AI-Disclosure` header tells clients so.
+- Structs that hold personal, sensitive or secret data: `#[derive(Classified)]` (instead of
+  `Debug`) with `#[data(personal)]` / `#[data(sensitive)]` / `#[data(secret)]` on those fields,
+  `retention = "…"` on stored ones; `cargo phurax data-map --check` before calling it done.
 - Personal data that must be deletable on request (privacy laws): `Erasure::seal(&subject_id, context,
   &value)` per customer, `erase(&subject_id)` deletes it everywhere, backups included.
 - Publish events in the same transaction as the data change (the outbox, see the reference),

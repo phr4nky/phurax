@@ -17,7 +17,7 @@ use syn::{
 };
 
 use crate::deprecation::{self, ApiDeprecation};
-use crate::util::{first_generic, is_unit, last_ident, private, take_attrs};
+use crate::util::{first_generic, is_unit, last_ident, private, take_attrs, written};
 
 const VERBS: [&str; 5] = ["get", "post", "put", "patch", "delete"];
 pub(crate) const ACCESS: [&str; 5] = [
@@ -951,6 +951,8 @@ fn expand_route(
         .iter()
         .map(|w| quote!(#w).to_string().replace(' ', ""))
         .collect();
+    let request_types: Vec<String> = body_ty.iter().chain(query_ty.iter()).map(written).collect();
+    let response_type = opt_str(&resp_ty.as_ref().map(written));
     let info = quote! {
         ::phurax::web::RouteInfo {
             method: #verb_upper,
@@ -975,6 +977,8 @@ fn expand_route(
             inputs: ::std::vec![#(#inputs),*],
             validated: #validated,
             deprecation: #deprecation_info,
+            request_types: ::std::vec![#(#request_types),*],
+            response_type: #response_type,
         }
     };
     Ok((reg, info))

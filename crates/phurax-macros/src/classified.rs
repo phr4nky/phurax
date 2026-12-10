@@ -1,0 +1,260 @@
+//! `#[derive(Classified)]`: fields with personal, sensitive or secret data,
+//! marked `#[data(…)]`. Generates the `Classified` metadata, a `Debug` that
+//! prints `[personal]` (…) instead of their values, and the registration for
+//! OpenAPI and the data map.
+
+use proc_macro2::{Span, TokenStream};
+use quote::quote;
+use syn::spanned::Spanned;
+use syn::{Data, DeriveInput, Fields, LitStr};
+
+use crate::util::private;
+use crate::validate::{rename, serde_str};
+
+const USAGE: &str = "use #[data(personal)], #[data(sensitive)] or #[data(secret)], with optional \
+                     `subject`, `encrypted`, `purpose = \"…\"` and `retention = \"30d\"`";
+
+/// A positive number with `d`, `w`, `m` or `y` (same rule as
+/// `phurax::data::valid_retention`).
+fn valid_retention(s: &str) -> bool {
+    let Some(unit) = s.chars().last() else {
+        return false;
+    };
+    let digits = &s[..s.len() - unit.len_utf8()];
+    matches!(unit, 'd' | 'w' | 'm' | 'y')
+        && !digits.is_empty()
+        && digits.len() <= 5
+        && digits.chars().all(|c| c.is_ascii_digit())
+        && digits.parse::<u32>().is_ok_and(|n| n > 0)
+}
+
+fn retention(lit: LitStr) -> syn::Result<String> {
+    let v = lit.value();
+    if !valid_retention(&v) {
+        return Err(syn::Error::new(
+            lit.span(),
+            format!(
+                "retention `{v}` is not a period: a number with d (days), w (weeks), m (months) \
+                 or y (years), e.g. retention = \"30d\" or retention = \"7y\""
+            ),
+        ));
+    }
+    Ok(v)
+}
+
+fn purpose(lit: LitStr) -> syn::Result<String> {
+    let v = lit.value();
+    if v.trim().is_empty() {
+        return Err(syn::Error::new(
+            lit.span(),
+            "purpose is empty: say why the application keeps it, e.g. purpose = \"billing\"",
+        ));
+    }
+    Ok(v)
+}
+
+#[derive(Default)]
+struct FieldData {
+    class: Option<(&'static str, Span)>,
+    subject: bool,
+    encrypted: bool,
+    purpose: Option<String>,
+    retention: Option<String>,
+}
+
+fn parse_field(attrs: &[syn::Attribute]) -> syn::Result<Option<FieldData>> {
+    let mut found = false;
+    let mut d = FieldData::default();
+    for attr in attrs.iter().filter(|a| a.path().is_ident("data")) {
+        found = true;
+        attr.parse_nested_meta(|meta| {
+            let key = meta
+                .path
+                .get_ident()
+                .map(|i| i.to_string())
+                .unwrap_or_default();
+            let class = match key.as_str() {
+                "personal" => Some("Personal"),
+                "sensitive" => Some("Sensitive"),
+                "secret" => Some("Secret"),
+                _ => None,
+            };
+            if let Some(class) = class {
+                if d.class.is_some() {
+                    return Err(meta.error(
+                        "a field has one class: personal, sensitive or secret (sensitive \
+                         includes personal)",
+                    ));
+                }
+                d.class = Some((class, meta.path.span()));
+                return Ok(());
+            }
+            match key.as_str() {
+                "subject" => d.subject = true,
+                "encrypted" => d.encrypted = true,
+                "purpose" => d.purpose = Some(purpose(meta.value()?.parse()?)?),
+                "retention" => d.retention = Some(retention(meta.value()?.parse()?)?),
+                _ => {
+                    return Err(
+                        meta.error(format!("unknown data class or option `{key}`: {USAGE}"))
+                    );
+                }
+            }
+            Ok(())
+        })?;
+    }
+    if !found {
+        return Ok(None);
+    }
+    if d.class.is_none() {
+        if d.subject {
+            // The identifier of a person is personal data.
+            d.class = Some(("Personal", Span::call_site()));
+        } else {
+            let attr = attrs.iter().find(|a| a.path().is_ident("data"));
+            return Err(syn::Error::new(
+                attr.map_or(Span::call_site(), |a| a.span()),
+                format!("#[data] needs a class: {USAGE}"),
+            ));
+        }
+    }
+    Ok(Some(d))
+}
+
+fn opt(s: &Option<String>) -> TokenStream {
+    match s {
+        Some(s) => quote!(::core::option::Option::Some(#s)),
+        None => quote!(::core::option::Option::None),
+    }
+}
+
+pub fn expand(item: TokenStream) -> syn::Result<TokenStream> {
+    let input: DeriveInput = syn::parse2(item)?;
+    let ident = &input.ident;
+    let name = ident.to_string();
+    let name = name.strip_prefix("r#").unwrap_or(&name).to_string();
+    let Data::Struct(data) = &input.data else {
+        return Err(syn::Error::new(
+            ident.span(),
+            "#[derive(Classified)] works on structs with named fields",
+        ));
+    };
+    let Fields::Named(fields) = &data.fields else {
+        return Err(syn::Error::new(
+            ident.span(),
+            "#[derive(Classified)] works on structs with named fields",
+        ));
+    };
+
+    // Struct-level defaults: `#[data(purpose = "…", retention = "…")]`.
+    let (mut default_purpose, mut default_retention) = (None, None);
+    for attr in input.attrs.iter().filter(|a| a.path().is_ident("data")) {
+        attr.parse_nested_meta(|meta| {
+            if meta.path.is_ident("purpose") {
+                default_purpose = Some(purpose(meta.value()?.parse()?)?);
+            } else if meta.path.is_ident("retention") {
+                default_retention = Some(retention(meta.value()?.parse()?)?);
+            } else {
+                return Err(meta.error(
+                    "on the struct, #[data] takes purpose = \"…\" and retention = \"…\" (the \
+                     defaults of its fields); put the class on each field: #[data(personal)]",
+                ));
+            }
+            Ok(())
+        })?;
+    }
+
+    let rename_all = serde_str(&input.attrs, "rename_all");
+    let mut entries = Vec::new();
+    let mut debug_fields = Vec::new();
+    let mut bounds = Vec::new();
+    for field in &fields.named {
+        let fident = field.ident.as_ref().expect("named field");
+        let raw = fident.to_string();
+        let raw = raw.strip_prefix("r#").unwrap_or(&raw).to_string();
+        match parse_field(&field.attrs)? {
+            Some(d) => {
+                let json = serde_str(&field.attrs, "rename").unwrap_or_else(|| match &rename_all {
+                    Some(rule) => rename(&raw, rule),
+                    None => raw.clone(),
+                });
+                let (class, _) = d.class.expect("class set");
+                let class = syn::Ident::new(class, Span::call_site());
+                let purpose = opt(&d.purpose.or_else(|| default_purpose.clone()));
+                let retention = opt(&d.retention.or_else(|| default_retention.clone()));
+                let (subject, encrypted) = (d.subject, d.encrypted);
+                entries.push(quote! {
+                    ::phurax::data::DataField {
+                        field: #raw,
+                        json: #json,
+                        class: ::phurax::data::DataClass::#class,
+                        purpose: #purpose,
+                        retention: #retention,
+                        subject: #subject,
+                        encrypted: #encrypted,
+                    }
+                });
+                debug_fields.push(quote! {
+                    .field(#raw, &::phurax::data::Redacted(::phurax::data::DataClass::#class))
+                });
+            }
+            None => {
+                let ty = &field.ty;
+                bounds.push(quote!(#ty: ::core::fmt::Debug));
+                debug_fields.push(quote!(.field(#raw, &self.#fident)));
+            }
+        }
+    }
+    if entries.is_empty() {
+        return Err(syn::Error::new(
+            ident.span(),
+            format!(
+                "#[derive(Classified)] without classified fields: mark the fields that hold \
+                 personal, sensitive or secret data; {USAGE}"
+            ),
+        ));
+    }
+
+    let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
+    let generic = !input.generics.params.is_empty();
+    // Generic structs: every unclassified field needs `Debug`.
+    let debug_where = if generic {
+        let existing = where_clause.into_iter().flat_map(|w| w.predicates.iter());
+        quote!(where #(#existing,)* #(#bounds,)*)
+    } else {
+        quote!(#where_clause)
+    };
+    // A generic type is listed once, under its name without parameters.
+    let p = private();
+    Ok(quote! {
+        impl #impl_generics ::phurax::data::Classified for #ident #ty_generics #where_clause {
+            const DATA_FIELDS: &'static [::phurax::data::DataField] = &[#(#entries),*];
+        }
+
+        impl #impl_generics ::core::fmt::Debug for #ident #ty_generics #debug_where {
+            fn fmt(&self, __f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+                __f.debug_struct(#name)
+                    #(#debug_fields)*
+                    .finish()
+            }
+        }
+
+        #p::inventory::submit! {
+            ::phurax::data::ClassifiedType {
+                name: #name,
+                module: ::core::module_path!(),
+                fields: &[#(#entries),*],
+            }
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn retention() {
+        assert!(super::valid_retention("7y"));
+        assert!(!super::valid_retention("7h"));
+        assert!(!super::valid_retention("0d"));
+    }
+}

@@ -89,6 +89,8 @@ pub fn expand(item: TokenStream) -> syn::Result<TokenStream> {
                 )
             })?,
     };
+    let name = ident.to_string();
+    let name = name.strip_prefix("r#").unwrap_or(&name).to_string();
     let id_ident = id_field.ident.as_ref().expect("named field");
     let id_ty = &id_field.ty;
     let id_col = id_ident.to_string();
@@ -172,6 +174,15 @@ pub fn expand(item: TokenStream) -> syn::Result<TokenStream> {
         #scope_impl
 
         ::phurax::db::__entity!(#ident);
+
+        // Where the data map finds the table of a classified type.
+        ::phurax::__private::inventory::submit! {
+            ::phurax::data::EntityTable {
+                name: #name,
+                module: ::core::module_path!(),
+                table: #table,
+            }
+        }
     })
 }
 

@@ -102,7 +102,7 @@ fn parse_rules(attrs: &[syn::Attribute]) -> syn::Result<Rules> {
 }
 
 /// The value of `#[serde(rename = "…")]` / `#[serde(rename_all = "…")]`.
-fn serde_str(attrs: &[syn::Attribute], key: &str) -> Option<String> {
+pub(crate) fn serde_str(attrs: &[syn::Attribute], key: &str) -> Option<String> {
     let mut found = None;
     for attr in attrs.iter().filter(|a| a.path().is_ident("serde")) {
         let _ = attr.parse_nested_meta(|meta| {
@@ -128,7 +128,7 @@ fn words(name: &str) -> Vec<String> {
         .collect()
 }
 
-fn rename(name: &str, rule: &str) -> String {
+pub(crate) fn rename(name: &str, rule: &str) -> String {
     let w = words(name);
     let cap = |s: &String| {
         let mut c = s.chars();

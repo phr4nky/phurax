@@ -16,7 +16,7 @@ use syn::spanned::Spanned;
 use syn::{Fields, FnArg, ImplItem, ItemImpl, ItemStruct, LitInt, LitStr, Meta, ReturnType, Type};
 
 use crate::controller::{ACCESS, AccessRule, doc_text, parse_rate_limit};
-use crate::util::{first_generic, last_ident, private, take_attrs};
+use crate::util::{first_generic, last_ident, private, take_attrs, written};
 
 fn is_ident(s: &str) -> bool {
     let mut chars = s.chars();
@@ -451,6 +451,8 @@ impl RpcMethod {
             },
             None => quote!(::core::option::Option::None),
         };
+        let request_type = written(&self.request_msg);
+        let response_type = written(&self.response_msg);
         quote! {
             ::phurax::web::RouteInfo {
                 method: "GRPC",
@@ -475,6 +477,8 @@ impl RpcMethod {
                 inputs: ::std::vec::Vec::new(),
                 validated: false,
                 deprecation: ::core::option::Option::None,
+                request_types: ::std::vec![#request_type],
+                response_type: ::core::option::Option::Some(#response_type),
             }
         }
     }

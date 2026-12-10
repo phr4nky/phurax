@@ -619,6 +619,9 @@ fn self_report(profile_config: Option<&Config>) -> serde_json::Value {
         "features": crate::introspect::features(),
         "hardening": crate::introspect::hardening(profile_config),
         "api_diff": api_diff_report(profile_config),
+        // Classified types and the endpoints that receive or return them
+        // (`cargo phurax data-map`): names and classes, never values.
+        "data": crate::data::report(),
     });
     #[cfg(feature = "openapi")]
     {
