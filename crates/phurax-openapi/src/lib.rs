@@ -240,6 +240,18 @@ pub fn build_document(config: &Config, routes: &[RouteInfo]) -> Result<Value> {
                 }
             }
         }
+        if let Some(idem) = r.idempotency {
+            params.push(json!({
+                "name": "Idempotency-Key", "in": "header",
+                "required": idem.required,
+                "description": format!(
+                    "A unique value per operation (such as a UUID), sent again unchanged on retries: \
+                     a retry gets the stored response for {} seconds (header `Idempotent-Replayed: true`)",
+                    idem.ttl_secs
+                ),
+                "schema": { "type": "string", "minLength": 1, "maxLength": 255 }
+            }));
+        }
         if !params.is_empty() {
             op.insert("parameters".into(), Value::Array(params));
         }
@@ -289,6 +301,21 @@ pub fn build_document(config: &Config, routes: &[RouteInfo]) -> Result<Value> {
                 problem_response(&format!(
                     "more than {limit}: retry after `Retry-After` seconds"
                 )),
+            );
+        }
+        if r.idempotency.is_some() {
+            op.insert("x-phurax-idempotent".into(), json!(true));
+            responses.insert(
+                "400".into(),
+                problem_response("bad request (also an invalid or missing `Idempotency-Key`)"),
+            );
+            responses.insert(
+                "409".into(),
+                problem_response("a request with this `Idempotency-Key` is still running"),
+            );
+            responses.insert(
+                "422".into(),
+                problem_response("this `Idempotency-Key` was used for a different request"),
             );
         }
         responses.insert("500".into(), problem_response("internal error"));

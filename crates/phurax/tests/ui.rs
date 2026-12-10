@@ -35,6 +35,8 @@ fn ui() {
     t.compile_fail("tests/ui/agent_approvers_without_approve.rs");
     t.compile_fail("tests/ui/unknown_path_param.rs");
     t.compile_fail("tests/ui/rate_limit_bad_period.rs");
+    t.compile_fail("tests/ui/idempotent_on_get.rs");
+    t.compile_fail("tests/ui/idempotent_bad_ttl.rs");
     t.compile_fail("tests/ui/cached_principal.rs");
     t.compile_fail("tests/ui/cached_redis_max.rs");
     t.compile_fail("tests/ui/cached_redis_without_feature.rs");

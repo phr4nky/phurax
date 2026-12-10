@@ -44,7 +44,7 @@ cargo phurax verify --quantum               # also: no replaceable quantum-vulne
 | Answers from your documents with sources (RAG), per tenant and role | `knowledge` | `recipes/knowledge.rs` |
 | A test set for an agent, answers or a prompt, scored in `cargo test` (evaluation) | `llm`, `testing` | `recipes/agent_eval.rs` |
 
-Everything else (caching, retries and circuit breakers, REST clients, WebSockets, MCP tools,
+Everything else (caching, retries and circuit breakers, idempotent requests, REST clients, WebSockets, MCP tools,
 sessions for browsers, API keys, secrets, tracing, Kubernetes manifests) is in
 `references/reference.md`: a dense fact sheet with the exact attribute, config key and call of
 every feature. Search it for the feature name (`grep -n "Caching" …`) before writing code from

@@ -90,6 +90,9 @@ impl PhuraxBuilder {
         // Inside authentication and ticket redemption: counts verified
         // principals.
         extensions.push(Box::new(crate::rate_limit::RateLimitExtension));
+        // After Redis (its store); its endpoint layers read the store from
+        // the request.
+        extensions.push(Box::new(crate::idempotency_key::IdempotencyKeyExtension));
         extensions.push(Box::new(crate::flags::FlagsExtension));
         #[cfg(feature = "ai")]
         extensions.push(Box::new(phurax_ai::McpExtension::default()));
@@ -557,6 +560,10 @@ fn print_routes() {
                 "access": r.access,
                 "audited": r.audited,
                 "rate_limit": r.rate_limit.map(|l| l.to_string()),
+                "idempotent": r.idempotency.map(|i| serde_json::json!({
+                    "required": i.required,
+                    "ttl_secs": i.ttl_secs,
+                })),
                 "middleware": r.middleware,
                 "summary": r.summary,
                 "status": r.status,

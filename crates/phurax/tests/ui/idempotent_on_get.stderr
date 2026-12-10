@@ -1,0 +1,5 @@
+error: #[idempotent] is for endpoints that change state (#[post], #[put], #[patch] or #[delete]); a #[get] request is safe to repeat already: remove #[idempotent]
+  --> tests/ui/idempotent_on_get.rs:10:5
+   |
+10 |     #[idempotent]
+   |     ^

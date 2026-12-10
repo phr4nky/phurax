@@ -138,6 +138,8 @@ pub struct RouteInfo {
     pub status: u16,
     /// `#[rate_limit(…)]` of the endpoint.
     pub rate_limit: Option<EndpointLimit>,
+    /// `#[idempotent]` of the endpoint (`Idempotency-Key` header).
+    pub idempotency: Option<EndpointIdempotency>,
     /// Middleware named with `#[with(…)]` (controller, then endpoint); global
     /// middleware runs before it, see `middleware::global_names`.
     pub middleware: Vec<&'static str>,
@@ -164,6 +166,16 @@ impl std::fmt::Display for EndpointLimit {
         };
         write!(f, "{}/{unit}", self.max)
     }
+}
+
+/// The `#[idempotent]` of an endpoint: requests with an `Idempotency-Key`
+/// header run once, retries get the stored response for `ttl_secs`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EndpointIdempotency {
+    /// Requests without the header are refused with `400`.
+    pub required: bool,
+    /// How long a response is kept for retries, in seconds.
+    pub ttl_secs: u64,
 }
 
 /// A controller, submitted by `#[controller]`.

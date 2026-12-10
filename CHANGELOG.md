@@ -13,6 +13,15 @@ All notable changes to this project are documented here. The format follows
   then get `503` with `Retry-After: 1`. Health, metrics, the Dev UI and `exempt` path prefixes are
   never shed. Metrics `http_server_requests_in_flight`, `http_server_concurrency_limit`,
   `http_server_requests_shed_total`; a warning at most once a minute while shedding.
+- Idempotent HTTP requests (draft-ietf-httpapi-idempotency-key-header): `#[idempotent]` on a
+  `POST`, `PUT`, `PATCH` or `DELETE` endpoint runs a request with an `Idempotency-Key` header once
+  and answers retries with the stored response (`Idempotent-Replayed: true`) for `ttl_secs`
+  (default 24 hours). Keys are scoped to the caller (subject and tenant, anonymous: client
+  address) and the endpoint; the same key with another request gets `422`, a retry while the
+  first runs `409`; server errors and cancelled requests release the key.
+  `#[idempotent(required)]` refuses requests without the header. `[http.idempotency] store =
+  "memory"|"redis"`, `max_response_bytes`, `max_entries`, `max_memory_bytes`. OpenAPI documents
+  the header; `#[idempotent]` on a `GET` is a compile error. `phurax::idempotency_key`.
 - Security events for SIEMs (feature `security-events`): every `phurax::audit` event as an OCSF
   1.3 event (Authentication, Account Change, API Activity) with the client address, to the log
   (`[security_events] sink = "log"`, target `phurax::security_events`) or in batches to a collector

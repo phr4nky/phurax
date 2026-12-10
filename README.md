@@ -1087,6 +1087,55 @@ impl Orders { /* … */ }
   response header and, as `RequestId`, in the request extensions.
 - `cargo phurax routes --json` lists the middleware of each endpoint and the global ones.
 
+### Idempotent requests
+
+A client that lost the answer to a payment or an order sends it again. With `#[idempotent]` and
+an `Idempotency-Key` header (draft-ietf-httpapi-idempotency-key-header) the endpoint runs once and
+the retry gets the first response:
+
+```rust
+#[post("/payments")]
+#[authenticated]
+#[idempotent(required)]          // 400 without the header; ttl_secs = 86400 by default
+async fn pay(&self, Json(payment): Json<Payment>) -> Result<Created<Receipt>> { … }
+```
+
+```toml
+[http.idempotency]
+store = "redis"                  # share keys between instances ("memory" by default)
+max_response_bytes = 1048576     # larger responses are sent, not kept
+```
+
+- **Replay:** the first request with a key runs. Its status, body and the headers `Content-Type`,
+  `Content-Language`, `Content-Location`, `Location`, `ETag` and `Last-Modified` are kept for
+  `ttl_secs` (at most 7 days). A retry with the same key gets them with
+  `Idempotent-Replayed: true`, and the handler does not run again. `Set-Cookie` is never replayed.
+- **Per caller:** a key belongs to the principal (subject and tenant), or to the client address
+  for anonymous requests. The endpoint and its route template are part of the scope too. Another
+  user who sends the same key starts their own request and never gets someone else's response.
+  Anonymous clients should use unguessable keys (a fresh UUID).
+- **Conflicts:** the same key with a different request (SHA-256 of path, query and body) gets
+  `422`. A retry while the first request still runs gets `409` with `Retry-After`.
+- **Failures are not kept:** `5xx`, `408`, `409`, `425` and `429` release the key, and so does a
+  request that was cancelled or panicked, so the retry runs again. Make such handlers
+  transactional. Other client errors (`4xx`) are kept like successes.
+- **Large responses:** a response over `max_response_bytes` is sent but not kept. The key stays
+  used and a retry gets `409` instead of a second run, so return an id and let the client `GET`
+  the rest.
+- **Keys:** 1 to 255 visible ASCII characters, bare or as a quoted string (`"…"`). Longer keys,
+  control characters and repeated headers get `400`.
+- **Order:** the key is checked after the rate limit, the access rule and middleware. A caller
+  who may no longer call the endpoint gets no replay.
+- **Store:** `memory` (per instance, bounded by `max_entries = 10000` and
+  `max_memory_bytes = 67108864`) or `redis` (shared; key names are SHA-256 hashes, the values hold
+  the kept responses). The store fails closed: while it is unreachable or full, requests with a
+  key get `503`. A running request holds its key for the request timeout plus 30 seconds (10
+  minutes without a timeout).
+- Only `POST`, `PUT`, `PATCH` and `DELETE` endpoints may be idempotent. On a `GET` the attribute
+  is a compile error. OpenAPI documents the header and the `409`/`422` answers, and
+  `cargo phurax routes --json` shows `idempotent`. Outcomes are counted in
+  `http_server_idempotency_total{outcome}`.
+
 ### Errors that do not leak
 
 Handlers return `phurax::Result<T>`. Client errors become RFC 9457 problem-details responses.
@@ -2720,6 +2769,8 @@ with the name of the variable to set.
 | `http.rate_limit.requests_per_minute` | `0` (off)                 |
 | `http.rate_limit.per_principal`       | `0` (off)                 |
 | `http.rate_limit.per_tenant`          | `0` (off)                 |
+| `http.idempotency.store`              | `memory`                  |
+| `http.idempotency.max_response_bytes` | `1048576`                 |
 | `auth.session.enabled`                | `false`                   |
 | `auth.api_keys.enabled`               | `false`                   |
 | `otel.endpoint` (feature `otel`) | unset: no export (`OTEL_EXPORTER_OTLP_ENDPOINT` works too) |

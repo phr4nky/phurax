@@ -60,6 +60,8 @@ struct HttpConfig {
     cors: CorsConfig,
     rate_limit: RateLimitConfig,
     load_shedding: crate::shedding::LoadSheddingConfig,
+    // `[http.idempotency]`: read by phurax's idempotency-key extension.
+    idempotency: serde::de::IgnoredAny,
     #[cfg(feature = "ws")]
     websockets: crate::ws::WsConfig,
     #[cfg(not(feature = "ws"))]
@@ -79,6 +81,7 @@ impl Default for HttpConfig {
             cors: CorsConfig::default(),
             rate_limit: RateLimitConfig::default(),
             load_shedding: Default::default(),
+            idempotency: Default::default(),
             websockets: Default::default(),
             uploads: Default::default(),
         }
@@ -341,10 +344,11 @@ async fn timeout(limit: Duration, req: Request, next: Next) -> Response {
     }
 }
 
-/// `http.max_body_bytes`, for code that reads a body in pieces (gRPC
-/// request streams) and so past the extractors that enforce the limit.
+/// `http.max_body_bytes` (or the upload limit for multipart requests), for
+/// code that reads a body itself (gRPC request streams, `#[idempotent]`) and
+/// so past the extractors that enforce the limit.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct MaxBodyBytes(#[cfg_attr(not(feature = "grpc"), allow(dead_code))] pub usize);
+pub struct MaxBodyBytes(pub usize);
 
 /// Uploads (`multipart/form-data`) may be as large as
 /// `http.uploads.max_request_bytes`; the extractor limits them as they are

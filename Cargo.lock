@@ -3421,6 +3421,7 @@ dependencies = [
  "futures-util",
  "h3",
  "h3-quinn",
+ "http-body",
  "http-body-util",
  "hyper",
  "hyper-util",
