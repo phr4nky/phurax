@@ -767,6 +767,42 @@ In your own code, `agent.chat_streamed(chat, sender)` sends the same steps as `A
 (`TextDelta` pieces, the turn's `Text`, `ToolCall`, `ToolResult`). When the receiver is dropped,
 the run stops and the tokens used are still counted.
 
+#### Disclosing AI-generated content
+
+Return `AiGenerated<T>` from an endpoint and the response says, machine-readably, that a model
+wrote it: the `AI-Disclosure` header of the IETF draft
+[AI Content Disclosure Header](https://datatracker.ietf.org/doc/draft-abaris-aicdh/), a
+structured-field dictionary (RFC 9651). Telling people when content comes from a model is good
+practice everywhere, and some rules require it.
+
+```rust
+#[post("/summaries")]
+#[authenticated]
+async fn summarize(&self, principal: Principal, doc: Json<Doc>) -> Result<AiGenerated<Summary>> {
+    let reply = self.llm.chat(Chat::new().user(&doc.text).on_behalf_of(&principal)).await?;
+    Ok(AiGenerated::from_reply(&reply, Summary { text: reply.text.clone() }))
+}
+```
+
+```text
+AI-Disclosure: mode=machine-generated, model="claude-opus-5-5", provider="Anthropic", date=@1733900000
+```
+
+- `from_reply` takes a `Reply` or an `AgentReply`: mode `machine-generated`, the model id and
+  provider that answered (after fallback; `Anthropic`, `OpenAI`, or the host of `base_url` for
+  other OpenAI-compatible servers). `.reviewed_by("editorial-team")` adds the reviewer and makes
+  it `ai-originated`.
+- Content from elsewhere: `AiGenerated::new(Disclosure::new(AiMode::AiModified).model("…")
+  .provider("…"), body)`. Modes: `none`, `ai-modified`, `ai-originated`, `machine-generated`.
+- The body is JSON like any return value (status `200`, `.status(StatusCode::CREATED)` for
+  another); the header is set on success only. OpenAPI documents the header on these endpoints.
+- Agents served by the framework disclose on their own: A2A answers carry the header and
+  `metadata["ai-disclosure"]`; AG-UI streams carry `AI-Disclosure: mode=machine-generated` and,
+  before `RUN_FINISHED`, a `CUSTOM` event `phurax.ai_disclosure` with model and provider.
+- Header injection is impossible: a value with a control character (CR, LF …) is left out,
+  other non-ASCII characters become `?`, quotes and backslashes are escaped, values stop at 256
+  characters. For other responses, `disclosure.insert_into(response.headers_mut())`.
+
 #### Embeddings
 
 `self.llm.embed(Embed::documents(texts))` and `Embed::query(question)` return one vector per text
@@ -3175,8 +3211,6 @@ Next:
 
 - **Security**
   - Post-quantum signatures (ML-DSA) for access tokens, once JOSE standardises them
-- **Compliance**
-  - Disclosure helper that marks AI-generated content in responses
 
 ## License
 

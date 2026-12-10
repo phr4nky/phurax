@@ -59,6 +59,9 @@ pub use phurax_macros::{
 /// Fault tolerance: `#[retry]`, `#[timeout]`, `#[circuit_breaker]`.
 pub use phurax_macros::{circuit_breaker, retry, timeout};
 pub use phurax_web as web;
+/// Disclosure of AI-generated content: [`AiGenerated`] responses carry the
+/// `AI-Disclosure` header (see [`web::disclosure`]).
+pub use phurax_web::{AiGenerated, AiMode, Disclosure};
 pub use phurax_web::{Created, NoContent};
 
 /// Middleware around endpoints: `#[middleware]` on `impl Middleware for
@@ -311,9 +314,9 @@ pub mod prelude {
     #[cfg(feature = "webhooks")]
     pub use crate::webhooks::{IncomingWebhook, VerifiedWebhook, Webhooks};
     pub use crate::{
-        Created, Error, Json, NoContent, Phurax, Policy, Principal, Query, Result, Tenant,
-        application, audited, authenticated, circuit_breaker, config, controller, delete, get,
-        idempotent, patch, permissions_allowed, permit_all, post, put, rate_limit, retry,
+        AiGenerated, Created, Error, Json, NoContent, Phurax, Policy, Principal, Query, Result,
+        Tenant, application, audited, authenticated, circuit_breaker, config, controller, delete,
+        get, idempotent, patch, permissions_allowed, permit_all, post, put, rate_limit, retry,
         roles_allowed, service, timeout,
     };
     pub use crate::{agent, tool, tools};

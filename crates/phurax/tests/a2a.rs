@@ -194,3 +194,36 @@ async fn unsupported_requests_get_a2a_errors() {
     let (_, body) = post(&app, "/a2a/OrderAgent", user, &send("  ")).await;
     assert_eq!(body["error"]["code"], -32602);
 }
+
+#[phurax::test]
+async fn answers_disclose_that_a_model_wrote_them() {
+    let app = app().await;
+    let res = reqwest::Client::new()
+        .post(app.url("/a2a/OrderAgent"))
+        .header(TEST_USER_HEADER, "sam@acme; support")
+        .json(&send("Where is my order?"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200);
+    let header = res.headers()["ai-disclosure"].to_str().unwrap().to_string();
+    assert!(
+        header.starts_with("mode=machine-generated, model=\"echo-1\", provider=\"mock\", date=@"),
+        "{header}"
+    );
+    let body: Value = res.json().await.unwrap();
+    let disclosure = &body["result"]["metadata"]["ai-disclosure"];
+    assert_eq!(disclosure["mode"], "machine-generated");
+    assert_eq!(disclosure["model"], "echo-1");
+    assert_eq!(disclosure["provider"], "mock");
+
+    // Errors are not content: no disclosure.
+    let res = reqwest::Client::new()
+        .post(app.url("/a2a/OrderAgent"))
+        .header(TEST_USER_HEADER, "bob@acme; user")
+        .json(&send("hi"))
+        .send()
+        .await
+        .unwrap();
+    assert!(res.headers().get("ai-disclosure").is_none());
+}

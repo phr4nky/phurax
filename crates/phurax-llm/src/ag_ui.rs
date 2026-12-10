@@ -21,6 +21,10 @@
 //! - **Bounded**: at most 100 messages and 64 KiB of text. A run stops when
 //!   the client disconnects.
 //! - Text arrives as the model writes it (`TEXT_MESSAGE_CONTENT` per piece).
+//! - **Disclosed.** The response carries `AI-Disclosure:
+//!   mode=machine-generated`; before `RUN_FINISHED` a `CUSTOM` event
+//!   `phurax.ai_disclosure` names the model and provider that answered (see
+//!   [`phurax_web::disclosure`]).
 
 use std::sync::{Arc, OnceLock};
 
@@ -237,7 +241,12 @@ async fn handle(state: Arc<State>, name: String, req: Request) -> Response {
         };
         let (result, ()) = tokio::join!(agent.chat_streamed(chat, events), forward);
         let last = match result {
-            Ok(_) => json!({"type": "RUN_FINISHED", "threadId": thread, "runId": run}),
+            Ok(reply) => {
+                let disclosure = phurax_web::Discloses::disclosure(&reply);
+                let _ = tx.send(json!({"type": "CUSTOM", "name": "phurax.ai_disclosure",
+                                       "value": disclosure.to_json()}));
+                json!({"type": "RUN_FINISHED", "threadId": thread, "runId": run})
+            }
             Err(e) if e.status().is_server_error() => {
                 let error_id = uuid::Uuid::new_v4().simple().to_string();
                 tracing::error!(%error_id, agent = name, error = ?e, "AG-UI run failed");
@@ -257,7 +266,10 @@ async fn handle(state: Arc<State>, name: String, req: Request) -> Response {
         let line = format!("data: {frame}\n\n");
         Some((Ok::<_, std::convert::Infallible>(line), rx))
     });
-    (
+    // The model that answers is known only at the end (fallback): the
+    // header says how, the `phurax.ai_disclosure` event before
+    // `RUN_FINISHED` says which.
+    let mut res = (
         [
             (header::CONTENT_TYPE, "text/event-stream"),
             (header::CACHE_CONTROL, "no-cache"),
@@ -265,7 +277,10 @@ async fn handle(state: Arc<State>, name: String, req: Request) -> Response {
         [("x-accel-buffering", "no")],
         Body::from_stream(stream),
     )
-        .into_response()
+        .into_response();
+    phurax_web::Disclosure::new(phurax_web::AiMode::MachineGenerated)
+        .insert_into(res.headers_mut());
+    res
 }
 
 /// AG-UI events from agent events: a text message is open while its

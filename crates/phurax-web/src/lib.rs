@@ -1,6 +1,7 @@
 //! HTTP layer: controller registry, response helpers, router assembly, server
 //! and the Security Dev UI.
 
+pub mod disclosure;
 #[cfg(feature = "grpc")]
 pub mod grpc;
 pub mod hardening;
@@ -17,6 +18,7 @@ pub mod webtransport;
 #[cfg(feature = "ws")]
 pub mod ws;
 
+pub use disclosure::{AiGenerated, AiMode, Discloses, Disclosure};
 #[cfg(feature = "uploads")]
 pub use upload::{Saved, Upload, Uploads};
 
@@ -136,6 +138,9 @@ pub struct RouteInfo {
     pub response: Option<SchemaFn>,
     /// Success status code.
     pub status: u16,
+    /// The success response carries `AI-Disclosure` (returns
+    /// [`AiGenerated`]).
+    pub ai_disclosure: bool,
     /// `#[rate_limit(…)]` of the endpoint.
     pub rate_limit: Option<EndpointLimit>,
     /// `#[idempotent]` of the endpoint (`Idempotency-Key` header).

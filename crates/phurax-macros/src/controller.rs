@@ -182,7 +182,7 @@ fn reply_kind(ty: &Type) -> ReplyKind {
     match last_ident(ty).as_deref() {
         Some(
             "Response" | "Created" | "NoContent" | "Json" | "Html" | "StatusCode" | "Redirect"
-            | "Sse" | "Bytes" | "String" | "str" | "Body" | "Problem",
+            | "Sse" | "Bytes" | "String" | "str" | "Body" | "Problem" | "AiGenerated",
         ) => ReplyKind::Raw,
         _ => ReplyKind::Json,
     }
@@ -196,7 +196,7 @@ fn response_doc(ty: &Type) -> (Option<Type>, u16) {
     match last_ident(ty).as_deref() {
         Some("Created") => (first_generic(ty).cloned(), 201),
         Some("NoContent") => (None, 204),
-        Some("Json") => (first_generic(ty).cloned(), 200),
+        Some("Json" | "AiGenerated") => (first_generic(ty).cloned(), 200),
         _ => match reply_kind(ty) {
             ReplyKind::Json => (Some(ty.clone()), 200),
             _ => (None, 200),
@@ -836,6 +836,7 @@ fn expand_route(
         .map(schema_of)
         .unwrap_or_else(|| quote!(::core::option::Option::None));
     let (resp_ty, status) = response_doc(&value_ty);
+    let ai_disclosure = last_ident(&value_ty).as_deref() == Some("AiGenerated");
     let response = resp_ty
         .as_ref()
         .map(schema_of)
@@ -872,6 +873,7 @@ fn expand_route(
             body: #body,
             response: #response,
             status: #status,
+            ai_disclosure: #ai_disclosure,
             rate_limit: #rate_info,
             idempotency: #idempotent_info,
             middleware: ::std::vec![#(#with_names),*],

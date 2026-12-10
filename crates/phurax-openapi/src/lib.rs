@@ -267,6 +267,16 @@ pub fn build_document(config: &Config, routes: &[RouteInfo]) -> Result<Value> {
         if let Some(s) = r.response.and_then(|f| f()) {
             ok["content"] = json!({ "application/json": { "schema": hoist(s, &mut components) } });
         }
+        if r.ai_disclosure {
+            ok["headers"] = json!({ "AI-Disclosure": {
+                "description": "Whether and how AI made this content: a structured-field \
+                                dictionary (RFC 9651) with mode, model, provider, \
+                                reviewed-by and date (draft-abaris-aicdh)",
+                "schema": { "type": "string" },
+                "example": "mode=machine-generated, model=\"claude-opus-5-5\", \
+                            provider=\"Anthropic\", date=@1733900000"
+            }});
+        }
         responses.insert(r.status.to_string(), ok);
         if r.body.is_some() || r.query.is_some() || !r.path_params.is_empty() {
             responses.insert("400".into(), problem_response("bad request"));
