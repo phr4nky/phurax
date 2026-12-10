@@ -117,6 +117,8 @@ impl PhuraxBuilder {
         extensions.push(Box::new(crate::encryption::EncryptionExtension));
         #[cfg(feature = "signed-urls")]
         extensions.push(Box::new(crate::signed_urls::SignedUrlsExtension));
+        #[cfg(feature = "pagination")]
+        extensions.push(Box::new(crate::pagination::PaginationExtension));
         #[cfg(feature = "audit-trail")]
         extensions.push(Box::new(crate::audit_trail::AuditTrailExtension::default()));
         #[cfg(feature = "security-events")]

@@ -51,6 +51,34 @@ pub mod probe {
         }
     }
 
+    /// The schema of `phurax::Page<T>` from the schema of `T` (an item
+    /// without a schema is any value); the definitions `T` refers to move
+    /// up, so they still become components.
+    pub fn page_schema(item: Option<serde_json::Value>) -> Option<serde_json::Value> {
+        use serde_json::{Map, Value, json};
+        let mut defs = Map::new();
+        let mut items = item.unwrap_or_else(|| json!({}));
+        if let Some(o) = items.as_object_mut() {
+            if let Some(Value::Object(d)) = o.remove("$defs") {
+                defs.extend(d);
+            }
+            o.remove("$schema");
+        }
+        let mut page = json!({
+            "type": "object",
+            "description": "One page; `next` is the cursor of the next page (`null` on the last), also sent as `Link: <…>; rel=\"next\"`",
+            "properties": {
+                "items": { "type": "array", "items": items },
+                "next": { "type": ["string", "null"] }
+            },
+            "required": ["items", "next"]
+        });
+        if !defs.is_empty() {
+            page["$defs"] = Value::Object(defs);
+        }
+        Some(page)
+    }
+
     /// Fallback for all other types.
     pub trait NoSchema {
         fn schema(&self) -> Option<serde_json::Value>;
@@ -260,6 +288,20 @@ pub fn build_document(config: &Config, routes: &[RouteInfo]) -> Result<Value> {
                 "schema": { "type": "string" }
             }));
         }
+        if r.paginated {
+            let default: u64 = config.get_or("pagination.default_limit", 20u64)?;
+            let max: u64 = config.get_or("pagination.max_limit", 100u64)?;
+            params.push(json!({
+                "name": "cursor", "in": "query", "required": false,
+                "description": "The `next` cursor of the previous page; omit it for the first page",
+                "schema": { "type": "string" }
+            }));
+            params.push(json!({
+                "name": "limit", "in": "query", "required": false,
+                "description": format!("Items per page; larger values are lowered to {max}"),
+                "schema": { "type": "integer", "minimum": 1, "default": default }
+            }));
+        }
         if !params.is_empty() {
             op.insert("parameters".into(), Value::Array(params));
         }
@@ -286,7 +328,7 @@ pub fn build_document(config: &Config, routes: &[RouteInfo]) -> Result<Value> {
             }});
         }
         responses.insert(r.status.to_string(), ok);
-        if r.body.is_some() || r.query.is_some() || !r.path_params.is_empty() {
+        if r.body.is_some() || r.query.is_some() || r.paginated || !r.path_params.is_empty() {
             responses.insert("400".into(), problem_response("bad request"));
         }
         match r.access {
@@ -474,6 +516,7 @@ mod tests {
             inputs: Vec::new(),
             validated: false,
             deprecation: None,
+            paginated: false,
         };
         let config = Config::from_toml_str("", phurax_core::Profile::Test).unwrap();
         let doc = build_document(&config, &[route]).unwrap();

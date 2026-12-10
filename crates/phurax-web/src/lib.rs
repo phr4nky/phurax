@@ -225,6 +225,9 @@ pub struct RouteInfo {
     pub path_params: Vec<ParamInfo>,
     /// Schema of `Query<T>`.
     pub query: Option<SchemaFn>,
+    /// Whether the endpoint takes a `PageRequest` (query parameters
+    /// `cursor` and `limit`).
+    pub paginated: bool,
     /// Schema of the `Json<T>` request body.
     pub body: Option<SchemaFn>,
     /// Schema of the success response.

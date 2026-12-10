@@ -81,6 +81,8 @@ mailer = ["dep:lettre", "dep:uuid", "dep:base64"]
 signed-urls = ["dep:aws-lc-rs", "dep:base64"]
 ## Field encryption (`Encryption`): AES-256-GCM or hybrid ML-KEM-768 + X25519, context-bound, key rotation, blind indexes.
 encryption = ["dep:aws-lc-rs", "dep:base64"]
+## Keyset pagination (`PageRequest<K>`, `Page<T>`): AES-256-GCM sealed cursors bound to endpoint, caller and expiry, `Link` headers.
+pagination = ["dep:aws-lc-rs", "dep:base64"]
 ## TLS for the HTTP server with client certificates (`[server.tls]`) and mTLS identities (`[auth.mtls]`); ML-DSA certificates from `cargo phurax pki`.
 tls = ["phurax-web/tls"]
 ## Audit trail: `phurax::audit` events as hash-chained records with ML-DSA-65 signed checkpoints (`cargo phurax audit-trail verify`).
@@ -195,6 +197,10 @@ required-features = ["security-events", "testing"]
 [[test]]
 name = "signed_urls"
 required-features = ["signed-urls", "security", "testing"]
+
+[[test]]
+name = "pagination"
+required-features = ["pagination", "security", "testing"]
 
 [[test]]
 name = "encryption"

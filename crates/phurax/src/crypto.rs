@@ -204,6 +204,22 @@ pub fn inventory(config: Option<&Config>) -> Vec<CryptoAsset> {
     out.extend(server_tls(config, network.post_quantum));
     #[cfg(feature = "encryption")]
     out.extend(field_encryption(config));
+    if cfg!(feature = "pagination") {
+        out.push(CryptoAsset::new(
+            "AES-256-GCM (pagination cursors)",
+            "ae",
+            "sealing pagination cursors, bound to endpoint, caller and expiry",
+            "pagination",
+            5,
+        ));
+        out.push(CryptoAsset::new(
+            "HKDF-SHA256 (pagination cursors)",
+            "kdf",
+            "a key per pagination cursor from the configured key",
+            "pagination.keys",
+            5,
+        ));
+    }
     if cfg!(feature = "audit-trail") {
         out.push(
             CryptoAsset::new(

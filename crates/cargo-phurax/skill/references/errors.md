@@ -69,6 +69,10 @@ one only silences the message.
 | `encryption: … is not base64url` / `has N bytes, not 32` | The value was cut or is not from `cargo phurax encryption-key`; create it again. | — |
 | `encryption: … private_key does not belong to its public_key` | Both halves come from one `cargo phurax encryption-key <id> --hybrid` run. | — |
 | `encryption: key \`x\` has no private_key on this instance` | This instance only seals (public key only): open on an instance with `…__PRIVATE_KEY`. | Copying the private key to every instance. |
+| `pagination: endpoints take a \`PageRequest\`, but no key seals their cursors` | `openssl rand -base64 32` into `PHURAX_PAGINATION__KEYS__P1` (secret store), the same value on every instance. | A key in `phurax.toml`; one key per instance (cursors then fail on the others). |
+| `pagination: pagination.keys.<id> … is not 32 bytes of base64` | Create the key again with `openssl rand -base64 32`; the value was cut or is a password. | Padding a short password to 32 characters. |
+| `pagination: several keys: set [pagination] current` / `current = "x" has no key` | Set `current` to the newest key and keep the older ones until `ttl_secs` passed. | Deleting the old key at once: every open cursor turns into a 400. |
+| `invalid or expired cursor` (400) | The client starts again without `cursor`. Cursors only work on the endpoint and for the user and tenant that got them, until `ttl_secs`. | Raising `ttl_secs` to hours or days to hide it; building cursors yourself. |
 | `a sealed value does not open` (500, reason in the log) | Open with the same context as `seal`; keep old keys configured until values are resealed. | — |
 | `#[tasks] needs the \`tasks\` feature of phurax and a database with transactions` | `cargo phurax add tasks` and a database feature other than `cassandra`. | `tokio::spawn` after the commit (lost on a restart, never retried). |
 | `a #[task] takes one argument` / `only traits defined in the current crate can be implemented` for a `#[task]` | Wrap the data in a struct of your crate with `#[derive(Serialize, Deserialize)]`; it names the task. | — |
