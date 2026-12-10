@@ -1,6 +1,7 @@
 //! `cargo phurax` – the Phurax command line.
 
 mod api_diff;
+mod data_map;
 mod kube;
 mod pki;
 mod skill;
@@ -250,6 +251,27 @@ enum Cmd {
         /// Output format.
         #[arg(long, value_enum, default_value = "text")]
         format: DiffFormat,
+    },
+    /// Write the data map: which types hold personal, sensitive or secret
+    /// data (`#[derive(Classified)]`), the tables they are stored in, the
+    /// endpoints that receive or return them, and the LLM uses and third
+    /// parties that receive data. A record of processing from code.
+    DataMap {
+        /// Output file (default: data-map.md, or data-map.json with
+        /// `--format json`).
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        /// The profile whose configuration counts.
+        #[arg(long, default_value = "prod")]
+        profile: String,
+        /// `md` or `json`.
+        #[arg(long, default_value = "md")]
+        format: String,
+        /// Fail on findings marked ERROR (an endpoint that returns a secret
+        /// field); warnings (no retention period, sensitive data stored in
+        /// plain text, personal data sent to an LLM unredacted) are shown.
+        #[arg(long)]
+        check: bool,
     },
     /// Check dependencies for known vulnerabilities and license issues.
     Audit,
@@ -813,6 +835,12 @@ fn main() {
             (None, Some(base)) => api_diff(&base, &profile, check, format),
             (None, None) => Err(anyhow::anyhow!("pass --save FILE or --base FILE")),
         },
+        Cmd::DataMap {
+            output,
+            profile,
+            format,
+            check,
+        } => data_map(output, &profile, &format, check),
         Cmd::Audit => audit(),
         Cmd::AuditTrail {
             action: TrailCmd::Key { id },
@@ -1803,6 +1831,31 @@ fn api_diff(base: &Path, profile: &str, check: bool, format: DiffFormat) -> Resu
                 .map(|c| c.id.as_str())
                 .unwrap_or_default()
         );
+    }
+    Ok(())
+}
+
+fn data_map(output: Option<PathBuf>, profile: &str, format: &str, check: bool) -> Result<()> {
+    if !matches!(profile, "dev" | "test" | "prod") {
+        bail!("--profile is dev, test or prod");
+    }
+    if !matches!(format, "md" | "json") {
+        bail!("--format is md or json");
+    }
+    let output = output.unwrap_or_else(|| PathBuf::from(format!("data-map.{format}")));
+    let (name, version, _) = kube::project(Path::new("."))?;
+    let report = app_report(profile)?;
+    let (map, findings) = data_map::build(&name, &version, profile, &report)?;
+    let text = match format {
+        "json" => serde_json::to_string_pretty(&map)?,
+        _ => data_map::markdown(&map),
+    };
+    fs::write(&output, text)?;
+    print!("{}", data_map::summary(&map, &findings));
+    println!("wrote {}", output.display());
+    let errors = findings.iter().filter(|f| f.level == "error").count();
+    if check && errors > 0 {
+        bail!("{errors} finding(s) to fix before the review (or the release)");
     }
     Ok(())
 }

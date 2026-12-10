@@ -9,6 +9,7 @@ mod rest_client;
 mod agent;
 mod application;
 mod cached;
+mod classified;
 mod consumer;
 mod controller;
 mod deprecation;
@@ -181,6 +182,21 @@ pub fn middleware(attr: TokenStream, item: TokenStream) -> TokenStream {
 #[proc_macro_derive(Validate, attributes(validate))]
 pub fn derive_validate(item: TokenStream) -> TokenStream {
     validate::expand(item.into())
+        .unwrap_or_else(|e| e.to_compile_error())
+        .into()
+}
+
+/// Classifies the fields of a struct that hold personal, sensitive or secret
+/// data: `#[data(personal)]`, `#[data(sensitive)]`, `#[data(secret)]`, with
+/// optional `subject` (identifies the person), `encrypted` (stored sealed),
+/// `purpose = "…"` and `retention = "30d"` (`d`, `w`, `m`, `y`; on the struct
+/// as defaults for its fields). Generates `Debug` (do not derive it too),
+/// which prints `[personal]` (…) instead of these values, the OpenAPI
+/// extension `x-data-classification` and the entries of `cargo phurax
+/// data-map`.
+#[proc_macro_derive(Classified, attributes(data))]
+pub fn derive_classified(item: TokenStream) -> TokenStream {
+    classified::expand(item.into())
         .unwrap_or_else(|e| e.to_compile_error())
         .into()
 }

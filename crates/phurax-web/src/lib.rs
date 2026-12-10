@@ -256,6 +256,12 @@ pub struct RouteInfo {
     pub validated: bool,
     /// `#[api_deprecated(…)]` of the endpoint (or its controller).
     pub deprecation: Option<Deprecation>,
+    /// The request types as written (`Json<T>` body, `Query<T>`, gRPC
+    /// request message), e.g. `CreateUser`: the data map matches them to
+    /// classified types.
+    pub request_types: Vec<&'static str>,
+    /// The success response type as written, e.g. `Vec<UserView>`.
+    pub response_type: Option<&'static str>,
 }
 
 /// The limit of a `#[rate_limit(per_minute = 10)]` endpoint: at most `max`

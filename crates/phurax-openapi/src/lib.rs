@@ -192,6 +192,49 @@ fn rewrite_refs(v: &mut Value) {
     }
 }
 
+/// Marks the properties of `#[derive(Classified)]` types with
+/// `x-data-classification` (`personal`, `sensitive`, `secret`): in
+/// `components.schemas` by name, inline schemas by their `title`.
+fn classify(doc: &mut Value, types: &[&'static phurax_core::data::ClassifiedType]) {
+    fn mark(schema: &mut Map<String, Value>, t: &phurax_core::data::ClassifiedType) {
+        let Some(props) = schema.get_mut("properties").and_then(Value::as_object_mut) else {
+            return;
+        };
+        for f in t.fields {
+            if let Some(Value::Object(p)) = props.get_mut(f.json) {
+                p.insert("x-data-classification".into(), json!(f.class.as_str()));
+            }
+        }
+    }
+    fn walk(v: &mut Value, types: &[&'static phurax_core::data::ClassifiedType]) {
+        match v {
+            Value::Object(o) => {
+                if let Some(title) = o.get("title").and_then(Value::as_str)
+                    && let Some(t) = types.iter().find(|t| t.name == title)
+                {
+                    mark(o, t);
+                }
+                o.values_mut().for_each(|v| walk(v, types));
+            }
+            Value::Array(a) => a.iter_mut().for_each(|v| walk(v, types)),
+            _ => {}
+        }
+    }
+    if types.is_empty() {
+        return;
+    }
+    if let Some(schemas) = doc["components"]["schemas"].as_object_mut() {
+        for (name, schema) in schemas.iter_mut() {
+            if let Some(t) = types.iter().find(|t| t.name == name)
+                && let Value::Object(o) = schema
+            {
+                mark(o, t);
+            }
+        }
+    }
+    walk(doc, types);
+}
+
 fn problem_response(description: &str) -> Value {
     json!({
         "description": description,
@@ -423,6 +466,7 @@ pub fn build_document(config: &Config, routes: &[RouteInfo]) -> Result<Value> {
         "paths": paths,
         "components": { "schemas": components }
     });
+    classify(&mut doc, &phurax_core::data::types());
     let mut schemes = Map::new();
     if any_secured {
         schemes.insert(
@@ -477,6 +521,54 @@ mod tests {
     }
 
     #[test]
+    fn classified_properties_are_marked() {
+        static PASSWORD: phurax_core::data::DataField = phurax_core::data::DataField {
+            field: "password_hash",
+            json: "passwordHash",
+            class: phurax_core::data::DataClass::Secret,
+            purpose: None,
+            retention: None,
+            subject: false,
+            encrypted: false,
+        };
+        static ACCOUNT: phurax_core::data::ClassifiedType = phurax_core::data::ClassifiedType {
+            name: "Account",
+            module: "shop",
+            fields: std::slice::from_ref(&PASSWORD),
+        };
+        let mut doc = json!({
+            "paths": { "/a": { "post": { "requestBody": { "content": { "application/json": {
+                "schema": { "title": "Account", "properties": { "passwordHash": {"type": "string"}, "name": {"type": "string"} } }
+            } } } } } },
+            "components": { "schemas": {
+                "Account": { "properties": { "passwordHash": {"type": "string"} } },
+                "Other": { "properties": { "passwordHash": {"type": "string"} } }
+            } }
+        });
+        classify(&mut doc, &[&ACCOUNT]);
+        let inline =
+            &doc["paths"]["/a"]["post"]["requestBody"]["content"]["application/json"]["schema"];
+        assert_eq!(
+            inline["properties"]["passwordHash"]["x-data-classification"],
+            "secret"
+        );
+        assert!(
+            inline["properties"]["name"]
+                .get("x-data-classification")
+                .is_none()
+        );
+        assert_eq!(
+            doc["components"]["schemas"]["Account"]["properties"]["passwordHash"]["x-data-classification"],
+            "secret"
+        );
+        assert!(
+            doc["components"]["schemas"]["Other"]["properties"]["passwordHash"]
+                .get("x-data-classification")
+                .is_none()
+        );
+    }
+
+    #[test]
     fn hoists_definitions() {
         #[allow(unused_imports)]
         use probe::{NoSchema as _, ViaJsonSchema as _};
@@ -517,6 +609,8 @@ mod tests {
             validated: false,
             deprecation: None,
             paginated: false,
+            request_types: Vec::new(),
+            response_type: None,
         };
         let config = Config::from_toml_str("", phurax_core::Profile::Test).unwrap();
         let doc = build_document(&config, &[route]).unwrap();

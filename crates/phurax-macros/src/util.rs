@@ -40,6 +40,11 @@ pub fn first_generic(ty: &Type) -> Option<&Type> {
     })
 }
 
+/// A type as written, without spaces: `Vec<UserView>`.
+pub fn written(ty: &Type) -> String {
+    quote!(#ty).to_string().replace(' ', "")
+}
+
 pub fn is_unit(ty: &Type) -> bool {
     matches!(ty, Type::Tuple(t) if t.elems.is_empty())
 }

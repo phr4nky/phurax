@@ -9,6 +9,10 @@ one only silences the message.
 |---|---|---|
 | `only tools ask the client (\`Ask\`)` | Take `ask: Ask` in a `#[tool]`; prompts and resources answer right away. | Calling a tool from the prompt to get at `Ask`. |
 | `endpoint … declares no access rule` (also `RPC …`, `tool …`, `query …`, `mutation …`) | Add the rule the feature needs: `#[permissions_allowed("res:action")]`, `#[roles_allowed("role")]` or `#[authenticated]`. Ask the user if it is unclear. | `#[permit_all]` to get past the compiler. |
+| `unknown data class or option` / `#[data] needs a class` | Pick the class: `personal` (identifies a person), `sensitive` (health, biometrics, beliefs, financial accounts …), `secret` (credentials); options `subject`, `encrypted`, `purpose`, `retention`. | Removing `#[data]` from the field. |
+| `retention \`…\` is not a period` | A number with `d`, `w`, `m` or `y`: `retention = "30d"`, `"7y"`; ask the owner how long the data is needed. | A huge period to pass. |
+| `#[derive(Classified)] without classified fields` | Mark the fields that hold such data, or drop the derive if the struct holds none. | — |
+| `conflicting implementations of trait \`Debug\`` (with `Classified`) | Remove `Debug` from the derive list: `Classified` writes a `Debug` that redacts classified fields. | Removing `Classified`. |
 | `only one of #[permit_all], #[authenticated], …` | Keep one rule. Two conditions: use a permission that both roles are granted, or check the resource with a `Policy`. | — |
 | `#[signed_url] works on #[get] endpoints only` | Let the link open a page or a `GET` that shows what will happen; the change itself is a `POST` with `#[authenticated]` (or a permission). | Making the change on `GET` so a link can trigger it. |
 | `#[signed_url] is for #[get] endpoints of a #[controller]` | Tools, GraphQL fields and RPCs need a caller identity: use `#[authenticated]`, `#[roles_allowed]` or `#[permissions_allowed]`. | — |
@@ -171,6 +175,9 @@ A start error is a `configuration error:` line that names the key or environment
 | `aibom`: `calls may name no declared use` | Declare every use in `[llm.purposes]` and pass `.purpose("…")` on each call. | `require_purpose = false`. |
 | `aibom`: `an agent with tools runs under no declared use` | `#[agent(purpose = "…", …)]`. | — |
 | `third-parties`: `who provides it? add [third_parties."host"]` | Describe the host: `provider`, and `critical = true` with `contract` and `exit_plan` if the application cannot work without it. | Leaving it out of the configuration to pass the check. |
+| `data-map`: `returns <Type>.<field>, classified secret` | Return a view type without the credential (`UserView` without `password_hash`). | Reclassifying the field as `personal`. |
+| `data-map`: `personal data without a retention period` | Ask how long it is needed; `#[data(retention = "…")]` on the struct or field, and delete or anonymize after it (`#[every]` job). | — |
+| `data-map`: `is sensitive and stored in plain text` | Seal it with `Encryption::seal` (or `Erasure` per person) and mark it `#[data(sensitive, encrypted)]`. | Marking `encrypted` without sealing. |
 | `third-parties`: `connects without encryption` | Use the TLS scheme of the URL (`https`, `rediss`, `tls`, `smtps`). | — |
 | `threat-model`: `N open threat(s) rated high` | Apply the fix the threat names (`#[rate_limit(per_minute = …)]` or `[http.rate_limit] requests_per_minute`, an access rule on the tool, `#[agent(approve = ["…"])]`, a TLS scheme, removing active content from `[http.uploads] allowed_types`). | `#[permit_all]` removed by making the endpoint `#[authenticated]` only to pass the check when it must stay public; editing the generated file. |
 | `threat-model`: `this version of phurax reports no hardening settings` | Update the `phurax` dependency to the version of `cargo-phurax`. | — |

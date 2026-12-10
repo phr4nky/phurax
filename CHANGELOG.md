@@ -18,6 +18,15 @@ All notable changes to this project are documented here. The format follows
   endpoint takes a `PageRequest` and no key is set. OpenAPI documents `cursor`, `limit` and the
   page schema; the crypto inventory lists the cursor encryption; recipe `pagination.rs` in the
   skill.
+- Data classification: `#[derive(Classified)]` with `#[data(personal)]`, `#[data(sensitive)]`,
+  `#[data(secret)]` on fields (options `subject`, `encrypted`, `purpose`, `retention`; struct-level
+  defaults) generates a `Debug` that prints `[personal]` (…) instead of the values, the metadata
+  `T::DATA_FIELDS`, and `x-data-classification` on the OpenAPI properties. The app self-report gets
+  a `data` section, and `cargo phurax data-map [--profile prod] [--format md|json] [--check]`
+  writes the data map: classified types with tables, endpoints that receive or return them, LLM
+  uses and third parties as recipients; `--check` fails on endpoints that return secret fields
+  and warns on stored personal data without retention, unencrypted sensitive fields and LLM uses
+  with `personal_data = "allow"`. `RouteInfo` gains `request_types` and `response_type`.
 - Load shedding (`[http.load_shedding]`, off by default): `mode = "fixed"` limits requests in flight
   to `max_in_flight`; `mode = "adaptive"` adapts the limit to latency (Gradient2 style) between
   `min_limit` and `max_limit`. Requests over the limit wait up to `queue_ms` (50) for a slot and

@@ -7,17 +7,25 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-#[derive(Entity, Serialize, JsonSchema, Clone, Debug)]
+/// `Classified` writes `Debug`: names and emails print as `[personal]`.
+#[derive(Entity, Classified, Serialize, JsonSchema, Clone)]
 #[entity(table = "users")]
+#[data(purpose = "user directory", retention = "2y")]
 pub struct User {
+    #[data(subject)]
     pub id: Uuid,
+    #[data(personal)]
     pub name: String,
+    #[data(personal)]
     pub email: String,
 }
 
-#[derive(Deserialize, JsonSchema)]
+#[derive(Deserialize, JsonSchema, Classified)]
+#[data(purpose = "user directory")]
 pub struct NewUser {
+    #[data(personal)]
     pub name: String,
+    #[data(personal)]
     pub email: String,
 }
 

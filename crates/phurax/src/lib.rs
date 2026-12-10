@@ -33,6 +33,7 @@ mod app;
 #[cfg(phurax_has_db)]
 pub mod cluster_lock;
 pub mod crypto;
+pub mod data;
 mod devui;
 pub mod fault;
 #[cfg(feature = "grpc")]
@@ -92,7 +93,11 @@ pub use phurax_macros::{agent, tool, tools};
 
 /// Request extractors and response types from axum.
 pub use axum::{Json, extract::Query};
+/// Data classification: `#[derive(Classified)]` with `#[data(personal)]`,
+/// `#[data(sensitive)]`, `#[data(secret)]` on fields (see [`data`]).
+pub use phurax_core::data::Classified;
 pub use phurax_core::validate::{FieldError, Validate};
+pub use phurax_macros::Classified;
 pub use phurax_macros::Validate;
 
 /// Persistence: `Db`, `Entity`, `Repository<T>` on Cassandra/ScyllaDB.
@@ -309,6 +314,7 @@ pub mod sse {
 
 /// Everything an application usually needs: `use phurax::prelude::*;`
 pub mod prelude {
+    pub use crate::Classified;
     #[cfg(feature = "signed-urls")]
     pub use crate::SignedUrlGrant;
     pub use crate::Validate;
