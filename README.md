@@ -1887,6 +1887,37 @@ let stock: Stock = self.inventory.get("/stock/42").on_behalf_of(&principal).send
   [crypto.accept]
   "network.post_quantum" = "the payment provider offers ML-KEM from Q3"
   ```
+- `cargo phurax third-parties` writes the register of third-party providers
+  (`third-parties.cdx.json`, CycloneDX 1.6 services) for outsourcing, vendor and supply-chain
+  reviews: every service outside the application that the prod configuration (or `--profile`)
+  connects to, from REST clients and their token endpoints, LLM providers, the database, Redis,
+  the broker, the identity provider, Vault, SMTP, the OTLP collector and webhook targets. MCP and
+  A2A clients appear as users of their REST client. Endpoints are reduced to scheme, host and
+  port: never credentials, paths or query strings. What the configuration cannot know is
+  described per host:
+
+  ```toml
+  [third_parties."api.anthropic.com"]
+  provider = "Anthropic PBC"
+  critical = true                       # the application cannot work without it
+  contract = "MSA-2026-17"
+  exit_plan = "fallback to the local model, runbook 12"
+  location = "US"
+  data = ["prompts", "personal data (redacted)"]
+  ```
+
+  ```text
+    KIND       HOST                             PROVIDER                 CRITICAL SOURCE
+    database   db.prod.example.com              Acme Cloud               yes      db.url
+    cache      cache.prod.example.com           ?                                 redis.url
+    ERROR    cache.prod.example.com: who provides it? add [third_parties."cache.prod.example.com"] …
+    ERROR    cache.prod.example.com: redis.url connects without encryption …
+  ```
+
+  `--check` fails on a host nobody described, a critical provider without `contract` or
+  `exit_plan`, and unencrypted connections to other machines; descriptions of hosts the profile no
+  longer uses are noted. URLs set through `PHURAX_*` variables count, so run it with the
+  deployment's environment. `phurax::third_parties::inventory(config)` returns the same list.
 - Field encryption (`cargo phurax add encryption`) seals personal data before it is stored, with
   AES-256 or hybrid post-quantum keys; see [Field encryption](#field-encryption). `Erasure` deletes
   a data subject's data everywhere, backups included, by deleting its key.
@@ -2962,8 +2993,6 @@ Next:
 - **Security**
   - Post-quantum signatures (ML-DSA) for access tokens, once JOSE standardises them
 - **Compliance**
-  - Register of third-party providers (`cargo phurax third-parties`) from the REST clients, LLM
-    providers, brokers and databases an application uses, for outsourcing and supply-chain reviews
   - Security events (failed logins, refused access, rate limits, approvals) as a stream for
     SIEMs, in a standard format, for incident detection and reporting
   - Disclosure helper that marks AI-generated content in responses

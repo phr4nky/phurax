@@ -194,6 +194,23 @@ enum Cmd {
         #[arg(long)]
         check: bool,
     },
+    /// Write the register of third-party providers (CycloneDX 1.6 services):
+    /// every API, LLM provider, database, cache, broker, identity provider,
+    /// secret store, mail and telemetry server the application connects to,
+    /// with what `[third_parties."host"]` says about its provider.
+    ThirdParties {
+        /// Output file.
+        #[arg(short, long, default_value = "third-parties.cdx.json")]
+        output: PathBuf,
+        /// The profile whose configuration counts.
+        #[arg(long, default_value = "prod")]
+        profile: String,
+        /// Fail on findings marked ERROR (a provider nobody described, a
+        /// critical one without contract or exit plan, a plaintext
+        /// connection).
+        #[arg(long)]
+        check: bool,
+    },
     /// Check dependencies for known vulnerabilities and license issues.
     Audit,
     /// Create an API key for a machine client: prints the key (once) and the
@@ -687,6 +704,11 @@ fn main() {
             profile,
             check,
         } => aibom(&output, &profile, check),
+        Cmd::ThirdParties {
+            output,
+            profile,
+            check,
+        } => third_parties(&output, &profile, check),
         Cmd::Audit => audit(),
         Cmd::AuditTrail {
             action: TrailCmd::Key { id },
@@ -1482,6 +1504,90 @@ fn aibom_text(
     Ok((serde_json::to_string_pretty(&bom)?, text, errors))
 }
 
+fn third_parties(output: &Path, profile: &str, check: bool) -> Result<()> {
+    if !matches!(profile, "dev" | "test" | "prod") {
+        bail!("--profile is dev, test or prod");
+    }
+    let (name, version, _) = kube::project(Path::new("."))?;
+    let report = app_report(profile)?;
+    let (bom, text, errors) = third_parties_text(&name, &version, &report["third_parties"])?;
+    fs::write(output, bom)?;
+    print!("{text}");
+    println!("wrote {}", output.display());
+    if check && errors > 0 {
+        bail!("{errors} finding(s) to fix before the review (or the release)");
+    }
+    Ok(())
+}
+
+/// The register and its summary from the application's `third_parties`
+/// report: (BOM, text, number of errors).
+fn third_parties_text(
+    name: &str,
+    version: &str,
+    report: &serde_json::Value,
+) -> Result<(String, String, usize)> {
+    if report.is_null() {
+        bail!("this version of phurax reports no third parties: update the phurax dependency");
+    }
+    if let Some(e) = report["error"].as_str() {
+        bail!("the configuration does not load: {e}");
+    }
+    let services = report["services"].as_array().cloned().unwrap_or_default();
+    let mut text = format!(
+        "  {:<10} {:<32} {:<24} {:<8} {}\n",
+        "KIND", "HOST", "PROVIDER", "CRITICAL", "SOURCE"
+    );
+    for s in &services {
+        text.push_str(&format!(
+            "  {:<10} {:<32} {:<24} {:<8} {}\n",
+            s["group"].as_str().unwrap_or_default(),
+            s["name"].as_str().unwrap_or_default(),
+            s["provider"]["name"].as_str().unwrap_or("?"),
+            if property(s, "phurax:critical") == "true" {
+                "yes"
+            } else {
+                ""
+            },
+            property(s, "phurax:source"),
+        ));
+    }
+    let mut errors = 0;
+    for f in report["findings"].as_array().into_iter().flatten() {
+        let level = if f["level"] == "error" {
+            errors += 1;
+            "ERROR"
+        } else {
+            "note"
+        };
+        text.push_str(&format!(
+            "  {level:<8} {}: {}\n",
+            f["subject"].as_str().unwrap_or_default(),
+            f["message"].as_str().unwrap_or_default()
+        ));
+    }
+    text.push_str(&format!(
+        "{} connection(s) to third parties, {errors} finding(s) to fix.\n",
+        services.len()
+    ));
+    let bom = serde_json::json!({
+        "bomFormat": "CycloneDX",
+        "specVersion": "1.6",
+        "serialNumber": format!("urn:uuid:{}", uuid_v4()?),
+        "version": 1,
+        "metadata": {
+            "component": { "type": "application", "name": name, "version": version, "bom-ref": "application" },
+            "tools": { "components": [{ "type": "application", "name": "cargo-phurax", "version": env!("CARGO_PKG_VERSION") }] },
+        },
+        "services": services,
+        "dependencies": [{
+            "ref": "application",
+            "dependsOn": services.iter().filter_map(|s| s["bom-ref"].as_str()).collect::<Vec<_>>(),
+        }],
+    });
+    Ok((serde_json::to_string_pretty(&bom)?, text, errors))
+}
+
 /// A random UUID (version 4) for the BOM's serial number.
 fn uuid_v4() -> Result<String> {
     let mut b = [0u8; 16];
@@ -2084,6 +2190,33 @@ mod tests {
             "{summary}"
         );
         assert!(trusted_keys(&["nokey".into()]).is_err());
+    }
+
+    #[test]
+    fn third_parties_summarize_and_count_errors() {
+        let report = serde_json::json!({
+            "services": [
+                { "bom-ref": "api:pay", "name": "api.pay.example", "group": "api",
+                  "provider": { "name": "Pay Ltd" }, "endpoints": ["https://api.pay.example"],
+                  "properties": [{ "name": "phurax:critical", "value": "true" },
+                                 { "name": "phurax:source", "value": "rest_clients.pay.base_url" }] }
+            ],
+            "findings": [
+                { "level": "error", "subject": "api.pay.example", "message": "needs exit_plan" },
+                { "level": "note", "subject": "old.example", "message": "unused" }
+            ]
+        });
+        let (bom, text, errors) = third_parties_text("shop", "1.0.0", &report).unwrap();
+        assert_eq!(errors, 1);
+        assert!(
+            text.contains("api.pay.example") && text.contains("Pay Ltd"),
+            "{text}"
+        );
+        assert!(text.contains("yes"), "{text}");
+        let bom: serde_json::Value = serde_json::from_str(&bom).unwrap();
+        assert_eq!(bom["services"][0]["bom-ref"], "api:pay");
+        assert_eq!(bom["dependencies"][0]["dependsOn"][0], "api:pay");
+        assert!(third_parties_text("shop", "1", &serde_json::Value::Null).is_err());
     }
 
     #[test]

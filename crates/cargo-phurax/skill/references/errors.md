@@ -147,3 +147,5 @@ A start error is a `configuration error:` line that names the key or environment
 | `aibom`: `a high-risk use needs records that cannot be altered unnoticed` | `cargo phurax add audit-trail` and keep the logs at least six months. | Lowering the risk class. |
 | `aibom`: `calls may name no declared use` | Declare every use in `[llm.purposes]` and pass `.purpose("…")` on each call. | `require_purpose = false`. |
 | `aibom`: `an agent with tools runs under no declared use` | `#[agent(purpose = "…", …)]`. | — |
+| `third-parties`: `who provides it? add [third_parties."host"]` | Describe the host: `provider`, and `critical = true` with `contract` and `exit_plan` if the application cannot work without it. | Leaving it out of the configuration to pass the check. |
+| `third-parties`: `connects without encryption` | Use the TLS scheme of the URL (`https`, `rediss`, `tls`, `smtps`). | — |
