@@ -133,7 +133,7 @@ aws-lc-rs = { version = "1", optional = true }
 base64 = { version = "0.23", optional = true }
 async-graphql = { version = "7.2", optional = true, default-features = false, features = ["dynamic-schema"] }
 schemars = { workspace = true, optional = true }
-lettre = { version = "0.11.25", optional = true, default-features = false, features = ["builder", "smtp-transport", "pool", "tokio1", "tokio1-rustls", "aws-lc-rs", "rustls-native-certs"] }
+lettre = { version = "0.11.26", optional = true, default-features = false, features = ["builder", "smtp-transport", "pool", "tokio1", "tokio1-rustls", "aws-lc-rs", "rustls-native-certs"] }
 
 [dev-dependencies]
 schemars.workspace = true
