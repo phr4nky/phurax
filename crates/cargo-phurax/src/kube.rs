@@ -144,9 +144,11 @@ const SECRET_FILES_DIR: &str = "/run/secrets/phurax";
 /// EKS Pod Identity Agent.
 const METADATA_V4: &str = r#"["169.254.169.254/32", "169.254.169.252/32", "100.100.100.200/32", "169.254.170.2/32", "169.254.170.23/32"]"#;
 
-/// IPv6 credential endpoints: AWS instance metadata and the EKS Pod Identity
-/// Agent.
-const METADATA_V6: &str = r#"["fd00:ec2::254/128", "fd00:ec2::23/128"]"#;
+/// IPv6 credential endpoints: AWS instance metadata, the EKS Pod Identity
+/// Agent, GCP instance metadata (IPv6-only instances) and OCI instance
+/// metadata (IPv6-only VNICs).
+const METADATA_V6: &str =
+    r#"["fd00:ec2::254/128", "fd00:ec2::23/128", "fd20:ce::254/128", "fd00:c1::a9fe:a9fe/128"]"#;
 
 /// `NAME=secret/key` → (name, secret, key).
 fn secret_env(spec: &str) -> Result<(String, String, String)> {
@@ -454,9 +456,10 @@ spec:
   # (instance metadata), 169.254.169.252 (GKE metadata server: Workload
   # Identity redirects 169.254.169.254 there, port 988), 100.100.100.200
   # (Alibaba Cloud), 169.254.170.2 (ECS task credentials), 169.254.170.23 and
-  # fd00:ec2::23 (EKS Pod Identity Agent). If the application needs one of
-  # them (e.g. Workload Identity), allow that one only. Narrow this to the
-  # services the application calls.
+  # fd00:ec2::23 (EKS Pod Identity Agent), fd20:ce::254 (GCP) and
+  # fd00:c1::a9fe:a9fe (OCI) instance metadata on IPv6-only nodes. If the
+  # application needs one of them (e.g. Workload Identity), allow that one
+  # only. Narrow this to the services the application calls.
   egress:
     - to:
         - namespaceSelector: {{}}
@@ -679,6 +682,8 @@ mod tests {
             "169.254.170.23/32",
             "fd00:ec2::254/128",
             "fd00:ec2::23/128",
+            "fd20:ce::254/128",
+            "fd00:c1::a9fe:a9fe/128",
         ] {
             assert!(
                 y.contains(&format!("\"{blocked}\"")),
