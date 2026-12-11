@@ -99,6 +99,31 @@ pub struct ClassifiedType {
 
 inventory::collect!(ClassifiedType);
 
+/// The types of the unclassified fields of a classified type, as written
+/// (e.g. `Option<Account>`), submitted by `#[derive(Classified)]`: the data
+/// map follows them to classified types nested inside.
+#[derive(Debug)]
+pub struct ClassifiedNesting {
+    /// The type name.
+    pub name: &'static str,
+    /// The module it is declared in.
+    pub module: &'static str,
+    /// The types of its unclassified fields, as written.
+    pub field_types: &'static [&'static str],
+}
+
+inventory::collect!(ClassifiedNesting);
+
+/// The types of the unclassified fields of the classified types named
+/// `name` (any module), as written.
+pub fn field_types_of(name: &str) -> Vec<&'static str> {
+    inventory::iter::<ClassifiedNesting>
+        .into_iter()
+        .filter(|n| n.name == name)
+        .flat_map(|n| n.field_types.iter().copied())
+        .collect()
+}
+
 /// The table of an entity, submitted by `#[derive(Entity)]`: the data map
 /// names where classified types are stored.
 #[derive(Debug)]
