@@ -106,6 +106,19 @@ async fn orders_follow_the_access_rules() {
     assert_eq!(cancel("mara; manager").await.unwrap().status(), 204);
     assert_eq!(cancel("mara; manager").await.unwrap().status(), 404);
 
+    // Ids are never reused: after the delete a new order gets a new id.
+    let again: Value = http
+        .post(app.url("/api/orders"))
+        .header(TEST_USER_HEADER, clerk)
+        .json(&json!({ "sku": "sku-2", "quantity": 1 }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(again["id"], 2);
+
     // A role: only administrators clear the list.
     let clear = |user: &'static str| {
         http.delete(app.url("/api/orders"))
@@ -220,6 +233,16 @@ async fn stale_changes_are_refused() {
         }
         req.send()
     };
+    // Another clerk's order: 403 from the policy, whatever the ETag.
+    let other = http
+        .patch(app.url("/api/orders/1"))
+        .header(TEST_USER_HEADER, "otto; clerk")
+        .header("if-match", &etag)
+        .json(&json!({ "quantity": 9 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(other.status(), 403);
     // Without If-Match: 428. With the current ETag: 200.
     assert_eq!(change(None, 3).await.unwrap().status(), 428);
     assert_eq!(change(Some(&etag), 3).await.unwrap().status(), 200);

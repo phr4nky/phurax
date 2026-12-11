@@ -6,6 +6,15 @@
 //! project and service and **reused** across restarts, so `cargo phurax dev`
 //! restarts in seconds. Ports are bound to 127.0.0.1 only.
 //!
+//! The containers use well-known development credentials (database user
+//! `phurax`/`phurax`, Keycloak `admin`/`admin` and test users such as
+//! `alice`/`alice`; Redis, NATS and Kafka without authentication), so that a
+//! reused container keeps working across restarts. 127.0.0.1 keeps them off
+//! the network, not away from other accounts of the same machine: on a
+//! shared host (a multi-user workstation, a CI runner shared between
+//! projects) switch Dev Services off and configure your own services. Never
+//! put data into them that other local users must not read.
+//!
 //! Switch them off with `devservices.enabled = false`. Remove them with
 //! `docker rm -f $(docker ps -aq --filter label=phurax.devservice)`.
 

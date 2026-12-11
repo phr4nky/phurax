@@ -1,7 +1,8 @@
 //! `cargo phurax kube`: Kubernetes manifests with secure defaults.
 //!
 //! Deployment, Service, ServiceAccount (no API token), NetworkPolicy (only
-//! the HTTP port is reachable) and, with more than one replica, a
+//! the HTTP port is reachable; no egress to the cloud metadata service)
+//! and, with more than one replica, a
 //! PodDisruptionBudget. The pod runs as the distroless `nonroot` user with a
 //! read-only root filesystem, no privilege escalation, all capabilities
 //! dropped and the runtime's seccomp profile; probes use `/q/health/*`.
@@ -176,7 +177,26 @@ fn q(s: &str) -> String {
     if plain {
         s.to_string()
     } else {
-        format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
+        // Double-quoted YAML: every line break and control character
+        // escaped, so a value (a version from Cargo.toml) stays one scalar
+        // and cannot start a line of its own (`---`, a new key).
+        let mut out = String::with_capacity(s.len() + 2);
+        out.push('"');
+        for c in s.chars() {
+            match c {
+                '\\' => out.push_str("\\\\"),
+                '"' => out.push_str("\\\""),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                c if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}' | '\u{feff}') => {
+                    let _ = write!(out, "\\u{:04x}", u32::from(c));
+                }
+                c => out.push(c),
+            }
+        }
+        out.push('"');
+        out
     }
 }
 
@@ -414,11 +434,23 @@ spec:
   podSelector:
     matchLabels:
       app.kubernetes.io/name: {app}
-  policyTypes: ["Ingress"]
+  policyTypes: ["Ingress", "Egress"]
   ingress:
     - ports:
         - port: http
-{from}"#,
+{from}  # Everything but the cloud metadata service (instance credentials): a
+  # request forgery in the application cannot read them. Narrow this to the
+  # services the application calls.
+  egress:
+    - to:
+        - namespaceSelector: {{}}
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except: ["169.254.169.254/32", "100.100.100.200/32"]
+        - ipBlock:
+            cidr: ::/0
+            except: ["fd00:ec2::254/128"]
+"#,
         from = match &o.ingress_namespace {
             // Only the ingress controller's namespace reaches the pods.
             Some(ns) => format!(
@@ -466,6 +498,9 @@ spec:
         let _ = write!(
             y,
             r#"---
+# The Ingress publishes every route of the HTTP port, the management routes
+# too (/q/metrics, /q/openapi, /q/health): block the /q/ prefix at the
+# ingress controller if they must stay internal.
 apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:
@@ -596,6 +631,31 @@ mod tests {
         )
         .unwrap();
         assert!(!single.contains("PodDisruptionBudget"));
+    }
+
+    #[test]
+    fn a_version_cannot_add_documents_and_egress_is_restricted() {
+        let evil = "1\n---\napiVersion: v1\nkind: Pod\nmetadata:\n  name: x";
+        let y = render(
+            "shop",
+            evil,
+            8080,
+            &KubeOptions {
+                image: Some("shop:1".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(y.matches("\n---\n").count(), 4, "{y}");
+        assert!(!y.contains("\nkind: Pod\n"), "{y}");
+        for needle in [
+            "policyTypes: [\"Ingress\", \"Egress\"]",
+            "  egress:\n    - to:\n        - namespaceSelector: {}\n",
+            "except: [\"169.254.169.254/32\", \"100.100.100.200/32\"]",
+            "except: [\"fd00:ec2::254/128\"]",
+        ] {
+            assert!(y.contains(needle), "missing `{needle}`:\n{y}");
+        }
     }
 
     #[test]
@@ -746,6 +806,8 @@ mod tests {
         assert_eq!(q("1"), "\"1\"");
         assert_eq!(q("ghcr.io/a/b:1.0"), "ghcr.io/a/b:1.0");
         assert_eq!(q("a\"b"), "\"a\\\"b\"");
+        assert_eq!(q("1\n---\nkind: Pod"), "\"1\\n---\\nkind: Pod\"");
+        assert_eq!(q("a\r\tb\u{2028}\u{7}"), "\"a\\r\\tb\\u2028\\u0007\"");
         assert!(
             render(
                 "a",

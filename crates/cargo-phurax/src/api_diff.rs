@@ -7,7 +7,8 @@
 //! the `openapi` feature. Changes fall into four categories: wider access
 //! (`security`), changes that break clients (`breaking`), narrower access
 //! (`tightened`) and the rest (`compatible`). The first two fail `--check`
-//! unless `[api_diff.accept]` names them with a reason.
+//! unless `[api_diff.accept]` names them with a reason, by their key: the id
+//! plus a digest of the old and new values (`security:widened:GET /x#…`).
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
@@ -73,6 +74,20 @@ pub struct Change {
     pub subject: String,
     /// What changed, in plain words.
     pub message: String,
+}
+
+impl Change {
+    /// The key in `[api_diff.accept]`: the id plus a digest of what changed
+    /// (old and new values, as in the message), e.g.
+    /// `security:widened:GET /x#1a2b3c4d`. An acceptance covers exactly the
+    /// reviewed change: a further widening of the same endpoint has another
+    /// key and fails `--check` again.
+    pub fn key(&self) -> String {
+        use sha2::Digest as _;
+        let digest = sha2::Sha256::digest(self.message.as_bytes());
+        let hex: String = digest[..4].iter().map(|b| format!("{b:02x}")).collect();
+        format!("{}#{hex}", self.id)
+    }
 }
 
 fn change(
@@ -590,6 +605,19 @@ fn entries(
             )),
             Some(n) => {
                 out.extend(access_change(&subject, &o["access"], &n["access"]));
+                if label == "tool"
+                    && o["read_only"] == Value::Bool(true)
+                    && n["read_only"] != Value::Bool(true)
+                {
+                    out.push(change(
+                        Category::Security,
+                        "writes",
+                        &subject,
+                        None,
+                        "the tool is no longer read-only: it may change state now, review which \
+                         agents may call it",
+                    ));
+                }
                 if label == "tool"
                     && o["destructive"] != Value::Bool(true)
                     && n["destructive"] == Value::Bool(true)
@@ -1308,27 +1336,38 @@ impl Report {
     pub fn failing(&self) -> usize {
         self.changes
             .iter()
-            .filter(|c| c.category.fails() && !self.accept.contains_key(&c.id))
+            .filter(|c| c.category.fails() && !self.accept.contains_key(&c.key()))
             .count()
     }
 
-    /// Accepted ids that match no change (stale entries).
+    /// Accepted keys that match no change (stale entries).
     pub fn unused(&self) -> Vec<&str> {
         self.accept
             .keys()
-            .filter(|id| !self.changes.iter().any(|c| &c.id == *id))
+            .filter(|key| !self.changes.iter().any(|c| &c.key() == *key))
             .map(String::as_str)
             .collect()
+    }
+
+    /// The note for an unused key: an id without the digest (written for an
+    /// older cargo-phurax) names the key to use after review.
+    fn unused_note(&self, key: &str) -> String {
+        match self.changes.iter().find(|c| c.id == key) {
+            Some(c) => format!(
+                "[api_diff.accept] \"{key}\" names the change without its digest, so it \
+                 accepts nothing: review the change, then accept it as \"{}\"",
+                c.key()
+            ),
+            None => format!("[api_diff.accept] \"{key}\" matches no change: remove it"),
+        }
     }
 
     /// The report for people, grouped by category.
     pub fn text(&self, base: &str) -> String {
         if self.changes.is_empty() {
             let mut out = format!("No changes to the API against {base}.\n");
-            for id in self.unused() {
-                out.push_str(&format!(
-                    "  note: [api_diff.accept] \"{id}\" matches no change: remove it\n"
-                ));
+            for key in self.unused() {
+                out.push_str(&format!("  note: {}\n", self.unused_note(key)));
             }
             return out;
         }
@@ -1345,17 +1384,15 @@ impl Report {
             }
             out.push_str(&format!("\n{}\n", cat.heading()));
             for c in items {
-                out.push_str(&format!("  {}\n      {}\n", c.id, c.message));
-                if let Some(reason) = self.accept.get(&c.id) {
+                out.push_str(&format!("  {}\n      {}\n", c.key(), c.message));
+                if let Some(reason) = self.accept.get(&c.key()) {
                     out.push_str(&format!("      accepted: {reason}\n"));
                 }
             }
         }
         out.push('\n');
-        for id in self.unused() {
-            out.push_str(&format!(
-                "note: [api_diff.accept] \"{id}\" matches no change: remove it\n"
-            ));
+        for key in self.unused() {
+            out.push_str(&format!("note: {}\n", self.unused_note(key)));
         }
         let count = |cat: Category| self.changes.iter().filter(|c| c.category == cat).count();
         out.push_str(&format!(
@@ -1377,11 +1414,12 @@ impl Report {
             "base": base,
             "changes": self.changes.iter().map(|c| json!({
                 "id": c.id,
+                "accept_key": c.key(),
                 "category": c.category.name(),
                 "subject": c.subject,
                 "message": c.message,
-                "fails_check": c.category.fails() && !self.accept.contains_key(&c.id),
-                "accepted": self.accept.get(&c.id),
+                "fails_check": c.category.fails() && !self.accept.contains_key(&c.key()),
+                "accepted": self.accept.get(&c.key()),
             })).collect::<Vec<_>>(),
             "unused_accept": self.unused(),
             "failing": self.failing(),
@@ -2005,10 +2043,24 @@ mod tests {
             accept: BTreeMap::new(),
         };
         assert_eq!(report.failing(), 1);
-        report.accept.insert(
-            "security:public:GET /a".into(),
-            "status page for the load balancer".into(),
+        // The id alone (an older form) accepts nothing and says what to write.
+        report
+            .accept
+            .insert("security:public:GET /a".into(), "old form".into());
+        assert_eq!(report.failing(), 1);
+        assert!(
+            report
+                .text("b")
+                .contains("without its digest, so it accepts nothing"),
+            "{}",
+            report.text("b")
         );
+        report.accept.clear();
+        let key = report.changes[0].key();
+        assert!(key.starts_with("security:public:GET /a#"), "{key}");
+        report
+            .accept
+            .insert(key, "status page for the load balancer".into());
         report
             .accept
             .insert("breaking:removed:GET /z".into(), "old".into());
@@ -2029,6 +2081,40 @@ mod tests {
             accept: BTreeMap::new(),
         };
         assert_eq!(tightened.failing(), 0);
+    }
+
+    /// An acceptance covers the reviewed values only: widening the same
+    /// endpoint further fails again.
+    #[test]
+    fn an_acceptance_does_not_cover_a_wider_change() {
+        let old = route("GET", "/x", roles(&["admin"]));
+        let reviewed = one_route(old.clone(), route("GET", "/x", roles(&["admin", "clerk"])));
+        let wider = one_route(old, route("GET", "/x", roles(&["admin", "clerk", "guest"])));
+        assert_eq!(reviewed[0].id, wider[0].id);
+        assert_ne!(reviewed[0].key(), wider[0].key());
+        let accept: BTreeMap<String, String> =
+            [(reviewed[0].key(), "clerks need it".to_string())].into();
+        let ok = Report {
+            changes: reviewed,
+            accept: accept.clone(),
+        };
+        assert_eq!(ok.failing(), 0);
+        let again = Report {
+            changes: wider,
+            accept,
+        };
+        assert_eq!(again.failing(), 1);
+    }
+
+    #[test]
+    fn a_tool_that_stops_being_read_only_is_a_security_change() {
+        let mut old = snap(vec![]);
+        old["tools"] = json!([{ "name": "notes", "access": roles(&["agent"]),
+                               "read_only": true, "destructive": false }]);
+        let mut new = old.clone();
+        new["tools"][0]["read_only"] = json!(false);
+        assert_eq!(ids(&diff(&old, &new)), ["security:writes:tool notes"]);
+        assert!(diff(&new, &old).is_empty());
     }
 
     #[test]
