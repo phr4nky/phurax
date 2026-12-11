@@ -287,7 +287,10 @@ pub struct Expect {
     /// whole trail (`--unpinned`).
     pub allow_unpinned: bool,
     /// Every chain must run from its start record (seq 0) to its stop
-    /// record (`--complete`): for instances that have shut down.
+    /// record (`--complete`): for instances that have shut down. Without
+    /// it, a chain must still begin at its start record (unless a
+    /// [`Start`] given to [`verify_from`] says otherwise), but may end
+    /// without a stop record (a running instance).
     pub complete: bool,
     /// RFC 3339 UTC time (`2026-12-09T10:00:00Z`): every chain without a
     /// stop record must have a signed record at or after it
@@ -299,6 +302,25 @@ pub struct Expect {
     /// reaching at least this sequence number (`--expect-seq CHAIN=SEQ`):
     /// the [`Report::heads`] of an earlier verification.
     pub seq: BTreeMap<String, u64>,
+}
+
+/// Where chains may begin. By default (and with [`verify`] and
+/// [`verify_with`]) every chain must begin with its signed start record
+/// (seq 0): without it, records cut from the beginning of a chain go
+/// unnoticed, because the later checkpoints still verify.
+#[derive(Debug, Default, Clone)]
+pub struct Start {
+    /// Chains that must be in the input from at most this sequence number
+    /// on (`--expect-from CHAIN=SEQ`): for a log whose older part was
+    /// rotated away after an earlier verification (whose anchor is a good
+    /// lower bound). A chain not named here must begin with its start
+    /// record.
+    pub from: BTreeMap<String, u64>,
+    /// Accept chains that begin after their start record, as a warning
+    /// (`--allow-partial`): the records before the first one in the input
+    /// are not checked, and whoever edits the log can remove them. Never
+    /// with [`Expect::complete`].
+    pub allow_partial: bool,
 }
 
 /// `YYYY-MM-DDTHH:MM:SS[.fraction]Z` as a string that sorts by time.
@@ -360,10 +382,21 @@ pub fn verify<'a>(
 }
 
 /// [`verify`], and what the trail must contain according to `expect`.
+/// Every chain must begin with its start record (see [`verify_from`]).
 pub fn verify_with<'a>(
     lines: impl IntoIterator<Item = &'a str>,
     trusted: &BTreeMap<String, String>,
     expect: &Expect,
+) -> Report {
+    verify_from(lines, trusted, expect, &Start::default())
+}
+
+/// [`verify_with`] for chains that may begin later, as `start` allows.
+pub fn verify_from<'a>(
+    lines: impl IntoIterator<Item = &'a str>,
+    trusted: &BTreeMap<String, String>,
+    expect: &Expect,
+    start: &Start,
 ) -> Report {
     let mut report = Report {
         pinned: !trusted.is_empty(),
@@ -433,9 +466,18 @@ pub fn verify_with<'a>(
             records,
             trusted,
             expect,
+            start,
             until.as_deref(),
             &mut report,
         );
+    }
+    for chain in start.from.keys() {
+        if !chains.contains_key(chain) {
+            report.errors.push(format!(
+                "{chain}: expected (--expect-from) in the input, but no record of it is: the \
+                 chain was removed or a log file is missing"
+            ));
+        }
     }
     for (chain, &want) in &expect.seq {
         match report.heads.iter().find(|(c, _)| c == chain) {
@@ -464,6 +506,7 @@ fn verify_chain(
     records: &BTreeMap<u64, (String, Value)>,
     trusted: &BTreeMap<String, String>,
     expect: &Expect,
+    start: &Start,
     until: Option<&str>,
     report: &mut Report,
 ) {
@@ -471,14 +514,27 @@ fn verify_chain(
         return;
     };
     let mut keys: BTreeMap<String, String> = trusted.clone();
+    // A chain begins with its signed start record: without it, records
+    // cut from the beginning go unnoticed (the later checkpoints still
+    // verify). Only an explicit lower bound or `allow_partial` relaxes it.
     if first != 0 {
         let text = format!("{chain}: starts at seq {first} (earlier records are not in the input)");
-        if expect.complete {
-            report
+        match start.from.get(chain) {
+            _ if expect.complete => report
                 .errors
-                .push(format!("{text}; --complete needs the whole chain"));
-        } else {
-            report.warnings.push(text);
+                .push(format!("{text}; --complete needs the whole chain")),
+            Some(&from) if first <= from => {}
+            Some(&from) => report.errors.push(format!(
+                "{text}; expected (--expect-from) from seq {from} on: records {from}..={} were \
+                 cut",
+                first - 1
+            )),
+            None if start.allow_partial => report.warnings.push(text),
+            None => report.errors.push(format!(
+                "{text}: records were cut from its beginning, or the log was rotated (pass \
+                 --expect-from {chain}=SEQ with the anchor of the verification that covered the \
+                 rotated part, or --allow-partial to accept it unchecked)"
+            )),
         }
     }
     let mut signed = 0;
@@ -923,6 +979,98 @@ mod tests {
                 .any(|e| e.contains("signed records end at seq 4")),
             "{r:?}"
         );
+    }
+
+    /// A running chain: start, events, checkpoints, no stop.
+    fn running() -> (Vec<String>, BTreeMap<String, String>) {
+        let k = key("t1");
+        let trusted = BTreeMap::from([("t1".to_string(), k.public_key())]);
+        let mut w = Writer::new("orders/abc", k);
+        let mut out = vec![w.start("2026-12-09T10:00:00Z", Map::new()).unwrap()];
+        for i in 0..3 {
+            out.push(
+                w.event(
+                    "2026-12-09T10:00:01Z",
+                    json!({"action": "MARKER_deleted_event", "id": i}),
+                )
+                .unwrap(),
+            );
+        }
+        out.push(w.checkpoint("2026-12-09T10:01:00Z").unwrap()); // 4
+        for i in 0..2 {
+            out.push(
+                w.event("2026-12-09T10:01:10Z", json!({"action": "kept", "id": i}))
+                    .unwrap(),
+            );
+        }
+        out.push(w.checkpoint("2026-12-09T10:02:00Z").unwrap()); // 7
+        (out, trusted)
+    }
+
+    /// Records cut from the start of a chain (its signed start
+    /// record and the events after it) make the trail fail, also when the
+    /// tail expectations are met; an intact running chain verifies.
+    #[test]
+    fn a_trail_cut_at_its_start_fails() {
+        let (lines, trusted) = running();
+        let tail = Expect {
+            until: Some("2026-12-09T10:01:30Z".into()),
+            seq: BTreeMap::from([("orders/abc".to_string(), 7)]),
+            ..Expect::default()
+        };
+        let r = check_with(&lines, &trusted, &tail);
+        assert!(r.ok(), "{r:?}");
+        assert!(check(&lines, &trusted).ok());
+        let cut = &lines[4..];
+        for e in [&tail, &Expect::default()] {
+            let r = check_with(cut, &trusted, e);
+            assert!(!r.ok(), "{r:?}");
+            assert!(
+                r.errors.iter().any(|e| e.contains("starts at seq 4")),
+                "{r:?}"
+            );
+        }
+        // A rotated log, with the lower bound of the earlier verification.
+        let start = |lines: &[String], e: &Expect, st: &Start| {
+            verify_from(lines.iter().map(String::as_str), &trusted, e, st)
+        };
+        let none = Expect::default();
+        let from = |chain: &str, n: u64| Start {
+            from: BTreeMap::from([(chain.to_string(), n)]),
+            ..Start::default()
+        };
+        assert!(start(cut, &none, &from("orders/abc", 4)).ok());
+        assert!(start(cut, &none, &from("orders/abc", 6)).ok());
+        let r = start(cut, &none, &from("orders/abc", 2));
+        assert!(
+            r.errors
+                .iter()
+                .any(|e| e.contains("records 2..=3 were cut")),
+            "{r:?}"
+        );
+        assert!(start(&lines, &none, &from("orders/abc", 0)).ok());
+        // Another chain's bound relaxes nothing for this one.
+        assert!(!start(cut, &none, &from("orders/def", 4)).ok());
+        // A chain named there must be in the input.
+        let r = start(&lines, &none, &from("orders/def", 0));
+        assert!(r.errors.iter().any(|e| e.contains("orders/def")), "{r:?}");
+        // Explicitly partial: a warning, as before; never with --complete.
+        let partial = Start {
+            allow_partial: true,
+            ..Start::default()
+        };
+        let r = start(cut, &none, &partial);
+        assert!(r.ok(), "{r:?}");
+        assert!(
+            r.warnings.iter().any(|w| w.contains("starts at seq 4")),
+            "{r:?}"
+        );
+        let complete = Expect {
+            complete: true,
+            ..Expect::default()
+        };
+        assert!(!start(cut, &complete, &partial).ok());
+        assert!(!start(cut, &complete, &from("orders/abc", 4)).ok());
     }
 
     #[test]
