@@ -7,6 +7,7 @@
 //! key_file = "/run/tls/tls.key"
 //! client_ca_file = "/run/tls/ca.crt"     # roots for client certificates
 //! client_auth = "require"                # "none" (default), "optional" or "require"
+//! client_crl_files = ["/run/tls/ca.crl"] # revoked client certificates (PEM or DER CRLs)
 //! ```
 //!
 //! - Key exchange follows the process's `[network] post_quantum` policy
@@ -15,6 +16,11 @@
 //! - The certificate and key are read again when their files change (every
 //!   `reload_secs`, 60), so rotated Kubernetes secrets take effect without a
 //!   restart; a broken pair keeps the old one and is logged.
+//! - With `client_crl_files`, client certificates are checked against those
+//!   certificate revocation lists: a revoked one fails the handshake. Only
+//!   the client certificate itself is checked, and one whose issuer has no
+//!   list among the files is refused too. The files are read at start:
+//!   restart (or roll out) to load a new list.
 //! - The verified client certificate reaches handlers and middleware as the
 //!   request extension [`PeerCertificate`]; only this server and HTTP/3
 //!   (`[server.http3]`, which applies the same `client_auth`) set it.
@@ -28,7 +34,7 @@ use axum::Router;
 use axum::extract::ConnectInfo;
 use phurax_core::{Config, Error, Result};
 use rustls::pki_types::pem::PemObject;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
+use rustls::pki_types::{CertificateDer, CertificateRevocationListDer, PrivateKeyDer, ServerName};
 use rustls::server::{ClientHello, ResolvesServerCert, WebPkiClientVerifier};
 use rustls::sign::CertifiedKey;
 use serde::Deserialize;
@@ -58,6 +64,8 @@ pub struct TlsConfig {
     pub client_ca_file: Option<String>,
     /// See [`ClientAuth`].
     pub client_auth: ClientAuth,
+    /// Certificate revocation lists for client certificates (PEM or DER).
+    pub client_crl_files: Vec<String>,
     /// How often the certificate files are checked for changes.
     pub reload_secs: u64,
     /// How long a TLS handshake may take.
@@ -71,6 +79,7 @@ impl Default for TlsConfig {
             key_file: None,
             client_ca_file: None,
             client_auth: ClientAuth::None,
+            client_crl_files: Vec::new(),
             reload_secs: 60,
             handshake_timeout_secs: 10,
         }
@@ -94,6 +103,11 @@ impl TlsConfig {
             return Err(Error::config(
                 "server.tls.client_auth needs client_ca_file: the roots that issue client \
                  certificates (`cargo phurax pki ca` writes one)",
+            ));
+        }
+        if !cfg.client_crl_files.is_empty() && cfg.client_auth == ClientAuth::None {
+            return Err(Error::config(
+                "server.tls.client_crl_files needs client_auth = \"require\" or \"optional\"",
             ));
         }
         if !(1..=3600).contains(&cfg.reload_secs) {
@@ -139,7 +153,30 @@ impl TlsConfig {
                 "server.tls.client_ca_file holds no certificate",
             ));
         }
-        let verifier = WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider);
+        let mut crls = Vec::new();
+        for path in &self.client_crl_files {
+            let data = std::fs::read(path).map_err(|e| {
+                Error::config(format!(
+                    "server.tls.client_crl_files: cannot read {path}: {e}"
+                ))
+            })?;
+            let pem: Vec<_> = CertificateRevocationListDer::pem_slice_iter(&data)
+                .collect::<std::result::Result<_, _>>()
+                .map_err(|_| {
+                    Error::config(format!(
+                        "server.tls.client_crl_files: {path} is not a PEM or DER revocation list"
+                    ))
+                })?;
+            if pem.is_empty() {
+                crls.push(CertificateRevocationListDer::from(data));
+            } else {
+                crls.extend(pem);
+            }
+        }
+        let mut verifier = WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider);
+        if !crls.is_empty() {
+            verifier = verifier.with_crls(crls).only_check_end_entity_revocation();
+        }
         let verifier = if auth == ClientAuth::Optional {
             verifier.allow_unauthenticated()
         } else {
@@ -191,12 +228,28 @@ pub fn ml_dsa_variant(path: &str) -> Option<&'static str> {
 
 /// The verified client certificate of the connection (its leaf, DER).
 #[derive(Clone, Debug)]
-pub struct PeerCertificate(Arc<CertificateDer<'static>>);
+pub struct PeerCertificate(
+    Arc<CertificateDer<'static>>,
+    phurax_core::ClientCertThumbprint,
+);
 
 impl PeerCertificate {
     /// The certificate, DER.
     pub fn der(&self) -> &[u8] {
         self.0.as_ref()
+    }
+
+    /// Its SHA-256 thumbprint (RFC 8705 `x5t#S256`).
+    pub fn thumbprint(&self) -> &phurax_core::ClientCertThumbprint {
+        &self.1
+    }
+
+    fn new(der: CertificateDer<'static>) -> Self {
+        use base64::Engine;
+        use sha2::Digest;
+        let thumbprint = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(sha2::Sha256::digest(der.as_ref()));
+        Self(Arc::new(der), phurax_core::ClientCertThumbprint(thumbprint))
     }
 
     /// Whether the certificate is valid for a DNS name or IP address (its
@@ -216,14 +269,12 @@ impl PeerCertificate {
 
     /// The leaf of a verified peer chain.
     pub(crate) fn from_chain(chain: &[CertificateDer<'_>]) -> Option<Self> {
-        chain
-            .first()
-            .map(|c| Self(Arc::new(c.clone().into_owned())))
+        chain.first().map(|c| Self::new(c.clone().into_owned()))
     }
 
     #[doc(hidden)]
     pub fn for_tests(der: Vec<u8>) -> Self {
-        Self(Arc::new(CertificateDer::from(der)))
+        Self::new(CertificateDer::from(der))
     }
 }
 
@@ -394,6 +445,7 @@ async fn serve_connection(
         move |mut req: axum::http::Request<hyper::body::Incoming>| {
             req.extensions_mut().insert(ConnectInfo(addr));
             if let Some(peer) = &peer {
+                req.extensions_mut().insert(peer.thumbprint().clone());
                 req.extensions_mut().insert(peer.clone());
             }
             req
@@ -434,6 +486,16 @@ mod tests {
                 "[server.tls]\ncert_file = \"a\"\nkey_file = \"b\"\nclient_auth = \"maybe\"\n"
             )
             .is_err()
+        );
+        let crl_without_client_auth = load_cfg(
+            "[server.tls]\ncert_file = \"a\"\nkey_file = \"b\"\nclient_crl_files = [\"c\"]\n",
+        )
+        .unwrap_err();
+        assert!(
+            crl_without_client_auth
+                .to_string()
+                .contains("client_crl_files"),
+            "{crl_without_client_auth}"
         );
     }
 }

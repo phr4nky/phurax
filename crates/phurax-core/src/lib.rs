@@ -25,7 +25,10 @@ pub use extension::{Extension, HealthCheck, HealthStatus};
 pub use net::{NetworkConfig, PostQuantum, tls_provider};
 pub use request::RequestId;
 pub use secrets::{Secret, SecretSource, Secrets};
-pub use security::{Access, AccessToken, PermissionMap, Policy, Principal, SignedUrlGrant, Tenant};
+pub use security::{
+    Access, AccessToken, ClientCertThumbprint, PermissionMap, Policy, Principal, SignedUrlGrant,
+    Tenant,
+};
 
 #[doc(hidden)]
 pub use inventory;
