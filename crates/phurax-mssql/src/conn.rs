@@ -26,28 +26,123 @@ fn breaks_connection(e: &tiberius::error::Error) -> bool {
     !matches!(e, E::Server(_) | E::Conversion(_))
 }
 
+/// `sql` without its comments (`--` to the end of the line, `/* … */`,
+/// which nest in T-SQL). String literals are kept: a keyword inside one
+/// only makes [`changes_session`] close a connection it could have kept.
+fn strip_comments(sql: &str) -> String {
+    let mut out = String::with_capacity(sql.len());
+    let mut chars = sql.chars().peekable();
+    let mut depth = 0usize;
+    let mut quote: Option<char> = None;
+    while let Some(c) = chars.next() {
+        if depth > 0 {
+            if c == '*' && chars.peek() == Some(&'/') {
+                chars.next();
+                depth -= 1;
+                out.push(' ');
+            } else if c == '/' && chars.peek() == Some(&'*') {
+                chars.next();
+                depth += 1;
+            }
+            continue;
+        }
+        if let Some(q) = quote {
+            out.push(c);
+            if c == q {
+                quote = None;
+            }
+            continue;
+        }
+        match c {
+            '\'' | '"' | '[' => {
+                quote = Some(if c == '[' { ']' } else { c });
+                out.push(c);
+            }
+            '-' if chars.peek() == Some(&'-') => {
+                for c in chars.by_ref() {
+                    if c == '\n' {
+                        break;
+                    }
+                }
+                out.push('\n');
+            }
+            '/' if chars.peek() == Some(&'*') => {
+                chars.next();
+                depth = 1;
+            }
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
 /// Whether `sql` may change state that outlives it on the connection and
-/// that the next user must not inherit: the security context and the
-/// session context. (Ordinary `SET` options and temporary tables are not
-/// detected; use [`Connection::client`] for those, which always closes the
-/// connection.)
+/// that the next user must not inherit, so the pool must close the
+/// connection instead of reusing it. Conservative: everything that is not
+/// recognisably a plain statement counts.
+/// - the security context and the session context set directly
+///   (`EXECUTE AS`, `sp_set_session_context`, `SET CONTEXT_INFO`,
+///   `SETUSER`, `sp_setapprole`);
+/// - any procedure call or dynamic SQL (`EXEC`/`EXECUTE`, `sp_executesql`,
+///   or a text that does not start with a known statement keyword, such as
+///   a bare procedure name), as a procedure may set any of the above: the
+///   usual row-level-security wrapper `EXEC dbo.set_tenant @P1`;
+/// - temporary tables and procedures (`#name`);
+/// - a `SET` option at the start of the text (`SET LANGUAGE …`; `SET @v`
+///   is a variable).
+///
+/// Not detected: `SET` options after the first statement of a text and
+/// state set by a trigger. Use [`Connection::client`] for those, which
+/// always closes the connection.
 fn changes_session(sql: &str) -> bool {
-    let words: Vec<String> = sql
-        .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+    let words: Vec<String> = strip_comments(sql)
+        .split(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '@' | '#' | '$')))
         .filter(|w| !w.is_empty())
         .map(str::to_ascii_uppercase)
         .collect();
-    words.windows(2).any(|w| {
-        matches!(
-            (w[0].as_str(), w[1].as_str()),
-            ("EXECUTE" | "EXEC", "AS") | ("SET", "CONTEXT_INFO")
-        )
-    }) || words.iter().any(|w| {
-        matches!(
-            w.as_str(),
-            "SP_SET_SESSION_CONTEXT" | "SETUSER" | "SP_SETAPPROLE"
-        )
-    })
+    let Some(first) = words.first() else {
+        return false;
+    };
+    let plain_start = matches!(
+        first.as_str(),
+        "SELECT"
+            | "INSERT"
+            | "UPDATE"
+            | "DELETE"
+            | "MERGE"
+            | "WITH"
+            | "DECLARE"
+            | "IF"
+            | "BEGIN"
+            | "CREATE"
+            | "ALTER"
+            | "DROP"
+            | "TRUNCATE"
+            | "COMMIT"
+            | "ROLLBACK"
+            | "SAVE"
+            | "WAITFOR"
+            | "THROW"
+            | "RAISERROR"
+            | "PRINT"
+            | "RETURN"
+    ) || (first == "SET" && words.get(1).is_some_and(|w| w.starts_with('@')));
+    !plain_start
+        || words
+            .windows(2)
+            .any(|w| w[0] == "SET" && w[1] == "CONTEXT_INFO")
+        || words.iter().any(|w| {
+            w.starts_with('#')
+                || matches!(
+                    w.as_str(),
+                    "EXEC"
+                        | "EXECUTE"
+                        | "SP_EXECUTESQL"
+                        | "SP_SET_SESSION_CONTEXT"
+                        | "SETUSER"
+                        | "SP_SETAPPROLE"
+                )
+        })
 }
 
 pub(crate) fn as_params<'a>(params: &'a [ColumnData<'static>]) -> Vec<&'a dyn ToSql> {
@@ -141,9 +236,12 @@ impl Connection {
     /// Rows of a query: `conn.query("SELECT … WHERE id = @P1", &[&id])`.
     ///
     /// A statement that changes the session's security context or context
-    /// (`EXECUTE AS`, `sp_set_session_context`, `CONTEXT_INFO`, `SETUSER`)
+    /// (`EXECUTE AS`, `sp_set_session_context`, `CONTEXT_INFO`, `SETUSER`),
+    /// calls a procedure or dynamic SQL (`EXEC …`, `sp_executesql`), creates
+    /// a temporary table or sets an option (`SET …` as the first statement)
     /// makes the pool close the connection afterwards, so the next request
-    /// never runs as this one's user or tenant.
+    /// never runs as this one's user or tenant. Plain statements keep it
+    /// pooled.
     pub async fn query(&mut self, sql: &'static str, params: &[&dyn ToSql]) -> Result<Vec<Row>> {
         self.note_session_state(sql);
         self.fetch(sql, params).await
@@ -358,6 +456,22 @@ mod tests {
             "SET CONTEXT_INFO 0x01",
             "SETUSER 'x'",
             "EXEC sp_setapprole 'role', 'pw'",
+            // A procedure that sets the session context (RLS wrapper), and
+            // dynamic SQL (K74/R2-K23 bypass).
+            "EXEC dbo.set_tenant @P1",
+            "dbo.set_tenant @P1",
+            "[dbo].[set_tenant] @P1",
+            "EXECUTE sp_executesql @P1",
+            "EXEC(@P1)",
+            "DECLARE @s NVARCHAR(100) = @P1; EXEC (@s)",
+            "SELECT 1; EXEC dbo.set_tenant @P1",
+            "/* SELECT */ dbo.set_tenant @P1",
+            "-- SELECT\ndbo.set_tenant @P1",
+            // Session-scoped objects and options.
+            "CREATE TABLE #scratch (id INT)",
+            "SELECT * INTO #scratch FROM t",
+            "SET LANGUAGE us_english",
+            "SET ANSI_NULLS OFF",
         ] {
             assert!(changes_session(sql), "{sql}");
         }
@@ -365,6 +479,11 @@ mod tests {
             "SELECT name FROM users WHERE id = @P1",
             "UPDATE t SET executed_as = @P1",
             "INSERT INTO t (context) VALUES (@P1)",
+            "  select 1",
+            "WITH x AS (SELECT 1 AS a) SELECT a FROM x",
+            "SET @x = 1",
+            "IF OBJECT_ID(N'x', N'U') IS NULL CREATE TABLE x (id INT)",
+            "DELETE FROM t WHERE id = @P1 -- not EXEC dbo.x\n",
         ] {
             assert!(!changes_session(sql), "{sql}");
         }

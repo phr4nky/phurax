@@ -297,6 +297,17 @@ mod with_mongodb {
         }
         let mine = repo.tenant(&acme);
         assert_eq!(mine.list_all().await.unwrap(), vec![plan.clone()]);
+
+        // A twin's document that sorts first does not take the first (or
+        // only) slot of a scoped find: `acme` still gets its own.
+        let twin = Tenant::new_unchecked(acme.id().to_uppercase());
+        let first = FoldedNote(note(&format!("{run}-twin"), twin.id(), "plan", 0));
+        repo.tenant(&twin).persist(&first).await.unwrap();
+        let by_rank = || mine.find(doc! { "title": "plan" }).sort(doc! { "rank": 1 });
+        assert_eq!(by_rank().optional().await.unwrap(), Some(plan.clone()));
+        assert_eq!(by_rank().one().await.unwrap(), plan);
+        assert_eq!(by_rank().limit(1).all().await.unwrap(), vec![plan.clone()]);
+        assert!(repo.tenant(&twin).delete_by_id(&first.0.id).await.unwrap());
         assert!(mine.delete_by_id(&plan.0.id).await.unwrap());
     }
 

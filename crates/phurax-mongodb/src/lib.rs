@@ -987,6 +987,9 @@ impl<E: Entity> Scoped<'_, E> {
 
     /// Like [`Repository::find`]; the filter is combined with the tenant as
     /// `{"$and": [filter, {tenant: …}]}`, so `$or` in it cannot widen it.
+    /// It runs under the `simple` (binary) collation, whatever the
+    /// collection's default collation, so string comparisons in the filter
+    /// and the sort are binary too.
     pub fn find(&self, filter: Document) -> Find<E> {
         self.ops.find(filter)
     }
@@ -1015,6 +1018,15 @@ impl<E: Entity> Find<E> {
         self
     }
 
+    /// Scoped finds compare under the `simple` (binary) collation, like the
+    /// other scoped operations: under a case- or accent-folding collection
+    /// collation another tenant's documents would match the tenant filter
+    /// and take the first (or `limit`) slots before the exact check in Rust
+    /// drops them. The caller's filter and sort are compared binary too.
+    fn collation(&self) -> Option<Collation> {
+        self.tenant.as_ref().map(|_| exact_collation())
+    }
+
     fn filter(&self) -> Result<Document> {
         match &self.tenant {
             None => Ok(self.filter.clone()),
@@ -1034,6 +1046,7 @@ impl<E: Entity> Find<E> {
             .find(self.filter()?)
             .maybe(self.sort.clone(), |a, s| a.sort(s))
             .maybe(self.limit, |a, n| a.limit(n))
+            .maybe(self.collation(), |a, c| a.collation(c))
             .await
             .map_err(internal)?;
         let docs: Vec<Document> = cursor.try_collect().await.map_err(internal)?;
@@ -1051,6 +1064,7 @@ impl<E: Entity> Find<E> {
         Ok(coll
             .find_one(self.filter()?)
             .maybe(self.sort.clone(), |a, s| a.sort(s))
+            .maybe(self.collation(), |a, c| a.collation(c))
             .await
             .map_err(internal)?
             .map(from_document)
