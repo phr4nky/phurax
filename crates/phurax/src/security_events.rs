@@ -340,7 +340,8 @@ const GAP_SOURCE: &str = "\0gap";
 /// The two parts of the queue. Failures (refused requests, logins, rate
 /// limits) below high severity are what an anonymous client provokes
 /// cheaply: they hold at most half of the queue, so they never push out
-/// the rest (successful logins, account changes, high-severity events).
+/// the rest (successful logins, account changes, high-severity events),
+/// which hold at most the other half, so failures always have room.
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Part {
     Cheap = 0,
@@ -419,10 +420,11 @@ fn source_of(event: &Value, part: Part) -> String {
 /// many as it does is dropped itself. So a flood from one source pushes
 /// out only its own older events, and a flood from many sources (one event
 /// each) cannot push out the events queued before it: it is dropped and
-/// counted. The rule is the same for both parts, and a part only ever makes
-/// room within itself: a flood of successes or audited actions (reserved)
-/// never pushes out queued failures, even of its own source, and cheap
-/// failures never take more than half of the queue.
+/// counted. The rule is the same for both parts, a part only ever makes
+/// room within itself, and each part holds at most half of the queue: a
+/// flood of successes or audited actions (reserved) never pushes out queued
+/// failures, even of its own source, and never takes the half kept for
+/// failures that come later; cheap failures never take the other half.
 struct Pending {
     /// By arrival: the source and the event.
     events: BTreeMap<u64, (String, Value)>,
@@ -437,6 +439,8 @@ struct Pending {
     cap: usize,
     /// Most cheap events.
     cheap_cap: usize,
+    /// Most reserved events: the other half.
+    reserved_cap: usize,
     /// Events dropped since the last `security_events.dropped` event.
     dropped: u64,
     app: String,
@@ -453,6 +457,7 @@ impl Pending {
             next: 0,
             cap,
             cheap_cap: (cap / 2).max(1),
+            reserved_cap: (cap - cap / 2).max(1),
             dropped: 0,
             app,
         }
@@ -562,13 +567,16 @@ impl Pending {
         let part = Part::of(&event);
         let source = source_of(&event, part);
         loop {
-            let room = if part == Part::Cheap && self.held[Part::Cheap as usize] >= self.cheap_cap {
-                self.evict_fair(Part::Cheap, &source)
-            } else if self.len() >= self.cap {
+            let part_cap = match part {
+                Part::Cheap => self.cheap_cap,
+                Part::Reserved => self.reserved_cap,
+            };
+            // (The gap report is in neither part: at most one more.)
+            let room = if self.held[part as usize] >= part_cap {
                 // Only the event's own part makes room, by the same fairness
-                // rule for every kind: a success or an audited action never
-                // pushes out a queued failure (the cheap part is capped at
-                // half, so the reserved part always has the other half).
+                // rule for every kind, and each part holds at most its half:
+                // successes and audited actions never push out or crowd out
+                // failures, and cheap failures never crowd out the rest.
                 self.evict_fair(part, &source)
             } else {
                 break;
@@ -823,7 +831,8 @@ mod tests {
 
     #[test]
     fn a_flood_pushes_out_only_the_flooding_sources_events() {
-        let mut p = Pending::new(6, "shop".into());
+        // Six places for these (reserved) events.
+        let mut p = Pending::new(12, "shop".into());
         let event = |a: &str, ip: Option<&str>| match ip {
             Some(ip) => json!({ "unmapped": { "action": a }, "src_endpoint": { "ip": ip } }),
             None => json!({ "unmapped": { "action": a } }),
@@ -856,21 +865,23 @@ mod tests {
                 "genuine.1",
                 "genuine.2",
                 "genuine.3",
+                "gap",
                 "flood.99",
                 "attack",
                 "v6.again"
             ]
         );
-        assert_eq!(p.dropped, 99);
-        // Delivered: the gap is reported first, then new events follow.
-        let (ids, batch) = p.batch(6);
-        assert_eq!(batch.len(), 6);
+        // 99 dropped: the first in the waiting gap report.
+        assert_eq!(p.dropped, 98);
+        // Delivered: the next gap is reported first, then new events follow.
+        let (ids, batch) = p.batch(7);
+        assert_eq!(batch.len(), 7);
         p.delivered(&ids);
         assert!(p.is_empty() && p.by_count.iter().all(BTreeSet::is_empty) && p.sources.is_empty());
         assert_eq!(p.held, [0, 0]);
         p.push(event("later", None));
         let (_, batch) = p.batch(10);
-        assert_eq!(batch[0]["unmapped"]["count"], 99, "{}", batch[0]);
+        assert_eq!(batch[0]["unmapped"]["count"], 98, "{}", batch[0]);
         assert_eq!(batch[0]["severity_id"], 4);
         assert_eq!(batch[1]["unmapped"]["action"], "later");
         assert_eq!(p.dropped, 0);
@@ -924,8 +935,7 @@ mod tests {
         // One gap report waits, not one per drop.
         assert_eq!(p.count_of(GAP_SOURCE), 1);
         // Successful logins (reserved) still get in, into the reserved
-        // half; once that is full, by the fairness rule within it (here
-        // their source's own oldest), never in place of queued refusals.
+        // half (4 places), never in place of queued refusals.
         for i in 0..3 {
             p.push(audit(
                 "INFO",
@@ -935,9 +945,13 @@ mod tests {
             ));
         }
         let logins = actions(&p).iter().filter(|a| *a == "login").count();
-        assert_eq!(logins, 3, "{:?}", actions(&p));
-        assert_eq!(p.len(), 8);
-        assert_eq!(p.held, [4, 3]);
+        assert_eq!(logins, 4, "{:?}", actions(&p));
+        assert_eq!(p.held, [4, 4]);
+        // Once it is full, by the fairness rule within it (here their
+        // source's own oldest).
+        p.push(audit("INFO", "login", Some("192.0.2.7"), Some("u3")));
+        assert_eq!(p.held, [4, 4]);
+        assert_eq!(p.len(), 9, "and the gap report");
         for a in ["login.refused", "api_key.refused"] {
             assert!(actions(&p).iter().any(|k| k == a), "{a}");
         }
@@ -976,14 +990,33 @@ mod tests {
             p.push(audit("INFO", "login", Some(&ip), Some("x")));
         }
         assert_eq!(refused(&p), 5, "{:?}", actions(&p));
-        assert_eq!(p.held[Part::Cheap as usize], 5);
-        assert_eq!(p.len(), 10);
+        assert_eq!(p.held, [5, 5]);
+        assert_eq!(p.len(), 11, "and the gap report");
         assert_eq!(p.count_of(GAP_SOURCE), 1);
+    }
+
+    /// r8: successes and audited actions that come first never take the
+    /// half kept for failures, so later refused logins still get in.
+    #[test]
+    fn successes_never_crowd_out_later_failures() {
+        let mut p = Pending::new(10, "shop".into());
+        for i in 0..5000 {
+            let action = if i % 2 == 0 { "login" } else { "orders.create" };
+            let ip = format!("2001:db8:{:x}:{:x}::1", 100 + i / 256, i % 256);
+            p.push(audit("INFO", action, Some(&ip), Some(&format!("u{i}"))));
+        }
+        assert_eq!(p.held[Part::Reserved as usize], 5);
+        for _ in 0..20 {
+            p.push(audit("WARN", "login.refused", Some("198.51.100.9"), None));
+        }
+        let refused = actions(&p).iter().filter(|a| *a == "login.refused").count();
+        assert_eq!(refused, 5, "{:?}", actions(&p));
+        assert!(p.len() <= 11);
     }
 
     #[test]
     fn events_without_an_address_are_counted_per_user_or_action() {
-        let mut p = Pending::new(6, "shop".into());
+        let mut p = Pending::new(12, "shop".into());
         p.push(audit("WARN", "credentials.rotated", None, None));
         p.push(audit("WARN", "secret.changed", None, Some("ops")));
         // A flood of address-less events of one user (a background task's
@@ -1001,7 +1034,7 @@ mod tests {
 
     #[test]
     fn events_dropped_during_a_delivery_are_not_delivered_twice() {
-        let mut p = Pending::new(2, "shop".into());
+        let mut p = Pending::new(4, "shop".into());
         let event = |a: &str| json!({ "unmapped": { "action": a }, "src_endpoint": { "ip": "203.0.113.9" } });
         p.push(event("a"));
         p.push(event("b"));

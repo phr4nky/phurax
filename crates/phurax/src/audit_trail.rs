@@ -96,6 +96,9 @@ struct Refusals {
     max: usize,
     /// Most refusals waiting that are not the first of their pair.
     max_repeated: usize,
+    /// Most first refusals of one network (all its actions together) under
+    /// pressure: a 128th of the places left then (at least 1).
+    network_firsts: usize,
     tally: Mutex<Tally>,
 }
 
@@ -103,6 +106,8 @@ struct Refusals {
 struct Tally {
     window: Option<Instant>,
     seen: HashSet<(String, String)>,
+    /// First refusals per network under pressure, in this window.
+    firsts: HashMap<String, usize>,
     /// Dropped refusals per action, per (source, action), and once that is
     /// full per (network, action).
     by_action: HashMap<String, u64>,
@@ -139,6 +144,7 @@ impl Refusals {
             waiting: AtomicUsize::new(0),
             max,
             max_repeated: max - max / 2,
+            network_firsts: (max / 2 - max / 4).div_ceil(128).max(1),
             tally: Mutex::new(Tally::default()),
         }
     }
@@ -151,23 +157,30 @@ impl Refusals {
     /// `waiting` refusals queued. Under pressure (half of [`SEEN`] used, or
     /// half of the places kept for first refusals taken), a pair is new
     /// only if its network and action are too, and those are remembered
-    /// instead: a flood from many addresses of one network gets one first
-    /// refusal per action, not thousands, and the reservation stays for
-    /// other networks.
+    /// instead, and one network (all its actions together) gets at most
+    /// `network_firsts` of them: a flood from many addresses or actions of
+    /// one network gets a few first refusals, not thousands, and the rest
+    /// of the reservation needs at least 128 networks.
     fn first(&self, pair: &(String, String), waiting: usize) -> bool {
         let now = Instant::now();
         let mut t = self.tally();
         if t.window.is_none_or(|w| now.duration_since(w) >= WINDOW) {
             t.window = Some(now);
             t.seen.clear();
+            t.firsts.clear();
         }
         if t.seen.contains(pair) || t.seen.len() >= SEEN {
             return false;
         }
         let reserved_half = self.max_repeated + (self.max - self.max_repeated) / 2;
         if t.seen.len() >= SEEN / 2 || waiting >= reserved_half {
-            let network = (network_of(&pair.0), pair.1.clone());
-            return t.seen.insert(network);
+            let network = network_of(&pair.0);
+            let taken = t.firsts.get(&network).copied().unwrap_or(0);
+            if taken >= self.network_firsts || !t.seen.insert((network.clone(), pair.1.clone())) {
+                return false;
+            }
+            *t.firsts.entry(network).or_default() += 1;
+            return true;
         }
         t.seen.insert(pair.clone());
         true
@@ -760,6 +773,40 @@ mod tests {
         assert_eq!(r["by_source"][1]["count"], 49, "{record}");
     }
 
+    /// r8: a few networks times many actions cannot use up the places
+    /// kept for first refusals either: each network gets a few.
+    #[tokio::test]
+    async fn a_few_networks_with_many_actions_cannot_use_up_the_first_refusal_places() {
+        let (tx, mut rx) = mpsc::channel::<Message>(1 << 16);
+        let dropped = Arc::new(AtomicU64::new(0));
+        // 512 places for repeated refusals, 512 for firsts; pressure
+        // after 768, then two per network.
+        let refusals = Arc::new(Refusals::new(1024));
+        assert_eq!(refusals.network_firsts, 2);
+        let sink = queue_sink(tx, dropped.clone(), refusals.clone());
+        // The writer stalls; refusals from 768 addresses fill the places
+        // up to the pressure mark.
+        for i in 0..768 {
+            let ip = format!("10.{}.{}.1", i >> 8, i & 255);
+            sink("WARN", event("http.refused", 401, Some(&ip)));
+        }
+        assert_eq!(refusals.waiting.load(Ordering::Relaxed), 768);
+        // 16 /24s, 20 actions, 4 addresses each.
+        for net in 0..16 {
+            for a in 0..20 {
+                for host in 0..4 {
+                    let ip = format!("203.0.{net}.{host}");
+                    sink("WARN", event(&format!("x{a}.refused"), 401, Some(&ip)));
+                }
+            }
+        }
+        assert!(refusals.waiting.load(Ordering::Relaxed) <= 768 + 16 * 2);
+        // The victim's first refused login still gets a place.
+        sink("WARN", event("login.refused", 401, Some("198.51.100.4")));
+        let kept = drain(&mut rx, &refusals);
+        assert!(kept.iter().any(|a| a == "login.refused"), "{kept:?}");
+    }
+
     #[tokio::test]
     async fn many_networks_cannot_use_up_the_first_refusal_places() {
         let (tx, mut rx) = mpsc::channel::<Message>(1 << 16);
@@ -791,8 +838,8 @@ mod tests {
         flood(30_000, 32_000);
         assert!(refusals.waiting.load(Ordering::Relaxed) <= 32 + 16 + 1);
         // The victim's first refused login (another network) still gets a
-        // place, and so does one from the attacker's network (one per
-        // network and action).
+        // place; the attacker's network has used its share of firsts (one
+        // here, a 128th of the places under pressure).
         sink(
             "WARN",
             event("login.refused", 401, Some("2001:db8:99:1::5")),
@@ -809,7 +856,7 @@ mod tests {
         let kept = drain(&mut rx, &refusals);
         assert_eq!(
             kept.iter().filter(|a| *a == "login.refused").count(),
-            2,
+            1,
             "{kept:?}"
         );
         assert!(kept.iter().any(|a| a == "api_key.refused"));

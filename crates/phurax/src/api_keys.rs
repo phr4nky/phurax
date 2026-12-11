@@ -354,6 +354,14 @@ impl ApiKeys {
         {
             return Ok(k.clone());
         }
+        self.lookup_fresh(id).await
+    }
+
+    /// [`lookup`](Self::lookup) without the cache (the result is cached).
+    async fn lookup_fresh(&self, id: &str) -> Result<Option<StoredKey>> {
+        if let Some(k) = self.inner.configured.get(id) {
+            return Ok(Some(k.clone()));
+        }
         let found = match &self.inner.store {
             Some(store) => store.get_api_key(id).await?.map(StoredKey::from),
             None => None,
@@ -419,7 +427,8 @@ impl ApiKeys {
 
     /// Whether the key a principal of [`verify`](Self::verify) was made
     /// from still holds: known, not revoked, not expired, the same subject.
-    /// `None` for other principals.
+    /// `None` for other principals. Asks the store, not the lookup cache,
+    /// so a key revoked on another instance is seen at once.
     pub async fn principal_still_valid(&self, principal: &Principal) -> Result<Option<bool>> {
         if principal.claims["auth"].as_str() != Some("api_key") {
             return Ok(None);
@@ -428,7 +437,7 @@ impl ApiKeys {
             return Ok(Some(false));
         };
         let valid = self
-            .lookup(&id.to_ascii_lowercase())
+            .lookup_fresh(&id.to_ascii_lowercase())
             .await?
             .is_some_and(|k| {
                 !k.revoked
@@ -768,6 +777,13 @@ mod tests {
         }
         let gone = keys_of(&[]);
         assert_eq!(gone.principal_still_valid(&p).await.unwrap(), Some(false));
+        // r8: the cache is not asked. A key revoked on another instance is
+        // still cached here as valid; the store no longer has it valid.
+        let stale = keys_of(&[]);
+        let cached = keys.inner.configured.get(&id).unwrap().clone();
+        stale.remember(&id, Some(cached));
+        assert!(stale.lookup(&id).await.unwrap().is_some());
+        assert_eq!(stale.principal_still_valid(&p).await.unwrap(), Some(false));
     }
 
     #[test]

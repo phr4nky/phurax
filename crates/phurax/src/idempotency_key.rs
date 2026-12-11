@@ -16,8 +16,8 @@
 //! max_entries = 100000            # memory store: most keys held
 //! max_entries_per_caller = 1000   # memory store: most keys of one caller (default max_entries / 100, at least 100)
 //! max_memory_bytes = 67108864     # memory store: most bytes held (keys, responses, 256 per key)
-//! max_memory_bytes_per_caller = 1049856 # memory store: most bytes of one caller (default max_memory_bytes / 100,
-//!                                 # at least 64 KiB and one response of max_response_bytes)
+//! max_memory_bytes_per_caller = 671088 # memory store: most bytes of one caller (default max_memory_bytes / 100,
+//!                                 # at least 64 KiB; larger responses are sent, not kept)
 //! max_request_bytes = 1048576     # most request body bytes read to fingerprint a request (default http.max_body_bytes)
 //! ```
 //!
@@ -47,8 +47,11 @@
 //!   and `429` are not kept: the key is released and a retry runs again (make
 //!   such handlers transactional). So is a request that was cancelled or
 //!   panicked.
-//! - A response larger than `max_response_bytes` is sent, not kept: the key
-//!   stays used, and a retry gets `409` instead of a second run.
+//! - A response larger than `max_response_bytes`, or than what is left of
+//!   the caller's share of the memory store (`max_memory_bytes_per_caller`,
+//!   a hundredth of `max_memory_bytes`: 655 KiB by default), is sent, not
+//!   kept: the key stays used, and a retry gets `409` instead of a second
+//!   run.
 //! - Keys have 1 to 255 visible ASCII characters (a quoted structured-field
 //!   string is accepted); others get `400`. `#[idempotent(required)]` refuses
 //!   requests without the header with `400`.
@@ -1310,21 +1313,25 @@ impl Extension for IdempotencyKeyExtension {
                 if let Some(max) = cfg.max_memory_bytes_per_caller {
                     if max == 0 {
                         return Err(Error::config(
-                            "http.idempotency.max_memory_bytes_per_caller must be at least 1 (default: a hundredth of max_memory_bytes, at least 64 KiB and one response of max_response_bytes)",
+                            "http.idempotency.max_memory_bytes_per_caller must be at least 1 (default: a hundredth of max_memory_bytes, at least 64 KiB)",
                         ));
                     }
                     store = store.max_bytes_per_caller(max);
-                } else {
-                    // One caller's share holds at least one response of the
-                    // largest size that is kept.
-                    let one = cfg
-                        .max_response_bytes
-                        .saturating_add(ENTRY_OVERHEAD + 1024)
-                        .min(cfg.max_memory_bytes);
-                    let (_, bytes) = store.caller_share();
-                    if bytes < one {
-                        store = store.max_bytes_per_caller(one);
-                    }
+                }
+                // The share stays a fraction of the store, so filling it
+                // takes about a hundred callers whatever the response size:
+                // a response larger than what is left of its caller's share
+                // is sent but not kept (a retry gets 409, never a second
+                // run).
+                let (_, bytes) = store.caller_share();
+                if cfg.max_response_bytes.saturating_add(ENTRY_OVERHEAD + 1024) > bytes {
+                    tracing::info!(
+                        max_response_bytes = cfg.max_response_bytes,
+                        max_memory_bytes_per_caller = bytes,
+                        "idempotency: responses larger than a caller's share of the memory store are sent \
+                         but not kept: a retry with the same key gets 409 instead of the response. Raise \
+                         http.idempotency.max_memory_bytes_per_caller (and max_memory_bytes) to keep them"
+                    );
                 }
                 if !config.profile().is_dev_or_test() {
                     let (keys, bytes) = store.caller_share();

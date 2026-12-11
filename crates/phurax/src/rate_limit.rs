@@ -34,8 +34,8 @@
 //! (`ipv6_prefix`, default `/64`: one subscriber or cloud host gets a whole
 //! /64), IPv4-mapped IPv6 addresses (`::ffff:192.0.2.1`) as the IPv4 address.
 
-use std::collections::{HashMap, VecDeque};
-use std::net::{IpAddr, Ipv6Addr};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -68,6 +68,47 @@ fn address_key(ip: IpAddr, ipv6_prefix: u8) -> String {
     }
 }
 
+/// Bits of an IPv6 client network that owns counters in the memory store
+/// (see [`MemoryRateStore`]): one site or customer.
+const OWNER_V6_BITS: u8 = 48;
+/// Bits of an IPv4 client network that owns counters in the memory store.
+const OWNER_V4_BITS: u32 = 24;
+
+/// The owner of an anonymous client's counters in the memory store: its
+/// IPv4 `/24`, or its IPv6 `/48` (the configured `ipv6_prefix` when that
+/// is shorter).
+fn network_owner(ip: IpAddr, ipv6_prefix: u8) -> String {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => {
+            let mask = u32::MAX << (32 - OWNER_V4_BITS);
+            format!(
+                "net:{}/{OWNER_V4_BITS}",
+                Ipv4Addr::from(u32::from(v4) & mask)
+            )
+        }
+        IpAddr::V6(v6) => {
+            let bits = u32::from(ipv6_prefix.clamp(1, 128).min(OWNER_V6_BITS));
+            let mask = u128::MAX.checked_shl(128 - bits).unwrap_or(0);
+            format!("net:{}/{bits}", Ipv6Addr::from(u128::from(v6) & mask))
+        }
+    }
+}
+
+/// One counter with who and what it limits, for a bounded store such as
+/// [`MemoryRateStore`].
+#[derive(Clone, Copy, Debug)]
+pub struct RateKey<'a> {
+    /// The counter's name, as in [`RateStore::hit`].
+    pub key: &'a str,
+    /// The client the counter belongs to: `net:<IPv6 /48 or IPv4 /24>`,
+    /// `principal:<subject>`, `tenant:<id>`. A bounded store makes room
+    /// by taking counters from the owners that hold the most.
+    pub owner: &'a str,
+    /// What is limited, from a fixed set: `endpoint:<action>`,
+    /// `principal`, `tenant`.
+    pub scope: &'a str,
+}
+
 /// Counts requests per key and fixed window.
 pub trait RateStore: Send + Sync + 'static {
     /// Adds one request for `key` in the one-minute `window` and returns the
@@ -89,8 +130,7 @@ pub trait RateStore: Send + Sync + 'static {
     }
 
     /// [`hit_period`](Self::hit_period) for a counter whose limit is
-    /// `limit`, so a bounded store knows which counters it must not drop
-    /// (those at or near their limit). The default ignores the limit.
+    /// `limit`. The default ignores the limit.
     fn hit_limited<'a>(
         &'a self,
         key: &'a str,
@@ -101,21 +141,44 @@ pub trait RateStore: Send + Sync + 'static {
         let _ = limit;
         self.hit_period(key, window, period_secs)
     }
+
+    /// [`hit_limited`](Self::hit_limited) with the counter's owner and
+    /// scope, so a bounded store can share its room fairly between
+    /// clients. The default counts `key.key`.
+    fn hit_owned<'a>(
+        &'a self,
+        key: RateKey<'a>,
+        window: u64,
+        period_secs: u64,
+        limit: u64,
+    ) -> BoxFuture<'a, Result<u64>> {
+        self.hit_limited(key.key, window, period_secs, limit)
+    }
 }
 
 /// Counters in this process, at most `max_entries` (default
 /// [`DEFAULT_MAX_ENTRIES`], `http.rate_limit.max_entries`).
 ///
-/// Ended windows go first. When every counter is in its current window, a
-/// new key takes the place of the oldest counter that has used the least
-/// of its limit, but only of one that has used less than half of it: a
-/// client at or near its limit is never reset by a flood of new keys. When
-/// no such counter is left (a flood of keys that each use half their limit
-/// or more), new keys are counted together until there is room again: an
-/// IPv6 client with its `/48`, an IPv4 client with its `/24`, principals
-/// and tenants all together (per endpoint), so the flood limits itself
-/// and those networks, not the clients already counted. Every step is
-/// amortised O(1): no scan of the counters per request.
+/// Every counter has an owner: an anonymous client's IPv6 `/48` or IPv4
+/// `/24`, a principal, a tenant. When the store is full, ended windows go
+/// first. Then a new key takes the place of a counter of the owner that
+/// holds the most counters, if that owner holds at least two more than
+/// the new key's owner, so the room is shared fairly between owners: a
+/// flood from a few networks takes room only from itself, and filling the
+/// store so that an owner holding `c` counters must give way takes
+/// `max_entries / (c + 1)` owners (100000 for a new client by default,
+/// 1000 for an owner holding 99 counters). The owner gives up its oldest
+/// counter that used less than half its limit, else its oldest; that
+/// counter's hits stay in the
+/// owner's shared counter for that scope (keeping the highest), and its
+/// keys count there for the rest of the window, so making room never
+/// resets a limit. When no owner holds two more, the new key is counted in
+/// its own owner's shared counter of that scope: only clients of the same
+/// network (or the same principal or tenant) share a budget. Only when an
+/// owner holds no counter at all to give (the store is full of as many
+/// owners as it has counters), new keys of a scope share one counter per
+/// scope and period (at most [`MAX_OVERFLOW`]). Every step is amortised
+/// O(1): no scan of the counters per request.
 pub struct MemoryRateStore {
     counts: Mutex<Counters>,
     max_entries: usize,
@@ -125,110 +188,153 @@ pub struct MemoryRateStore {
 /// store.
 pub const DEFAULT_MAX_ENTRIES: usize = 100_000;
 
-/// Fill tiers of a counter: `hits * 8 / limit`, 8 at or over the limit.
-const TIERS: usize = 9;
-/// Counters in a tier below this (less than half the limit used) may make
-/// room for new keys.
-const EVICTABLE: usize = 4;
+/// Most last-resort counters (one per scope and period) of the memory
+/// store; past that, new ones count together per period.
+pub const MAX_OVERFLOW: usize = 1024;
 
-/// One counter: its window, hits, period and limit (`0`: unknown).
-#[derive(Clone, Copy)]
+/// Where a counter lives.
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum Slot {
+    /// The counter of one key, per period.
+    Key(u64, Box<str>),
+    /// The keys of one owner and scope that had no counter of their own,
+    /// and the counters the owner gave up, per period.
+    Shared(u64, Arc<str>, Arc<str>),
+}
+
+impl Slot {
+    fn period(&self) -> u64 {
+        match self {
+            Self::Key(p, _) | Self::Shared(p, _, _) => *p,
+        }
+    }
+}
+
+/// One counter: its window, hits, limit (`0`: unknown), owner and scope.
 struct Counter {
     window: u64,
     hits: u64,
     limit: u64,
+    owner: Arc<str>,
+    scope: Arc<str>,
 }
 
-/// The tier of `hits` against `limit`; for an unknown limit `log2(hits)`
-/// (so 16 hits or more are never evicted).
-fn fill_tier(hits: u64, limit: u64) -> usize {
-    let t = hits
-        .saturating_mul(8)
-        .checked_div(limit)
-        .unwrap_or_else(|| u64::from(hits.max(1).ilog2()));
-    (t as usize).min(TIERS - 1)
+/// Whether `hits` used half of `limit` or more (for an unknown limit: 16
+/// hits or more).
+fn heavy(hits: u64, limit: u64) -> bool {
+    if limit > 0 {
+        hits.saturating_mul(2) >= limit
+    } else {
+        hits >= 16
+    }
+}
+
+/// The counters of one owner.
+#[derive(Default)]
+struct Owner {
+    held: usize,
+    /// Its key counters below half their limit and at half or more, in
+    /// the order they got there. Entries of replaced windows or of
+    /// counters that moved up are skipped when they come up, and swept out
+    /// once the queues outgrow the map.
+    queues: [VecDeque<(Slot, u64)>; 2],
 }
 
 #[derive(Default)]
 struct Counters {
-    map: HashMap<String, Counter>,
+    map: HashMap<Slot, Counter>,
     /// Per period: the latest window seen, and the counters by when their
     /// window began (oldest first), to drop ended ones.
-    order: HashMap<u64, (u64, VecDeque<(String, u64)>)>,
-    /// Per fill tier: counters in the order they reached it. Entries of
-    /// replaced windows or of counters that moved up are skipped when they
-    /// come up, and swept out once the queues outgrow the map.
-    tiers: [VecDeque<(String, u64)>; TIERS],
-    /// Counters of keys counted together (see [`aggregate_key`]).
-    aggregates: HashMap<String, Counter>,
-    /// When ended aggregates were last dropped.
-    aggregates_purged: Option<std::time::Instant>,
-    /// When aggregation was last logged.
+    order: HashMap<u64, (u64, VecDeque<(Slot, u64)>)>,
+    owners: HashMap<Arc<str>, Owner>,
+    /// Owners by how many counters they hold (index; `0` stays empty), so
+    /// the last set holds the owners that hold the most.
+    by_held: Vec<HashSet<Arc<str>>>,
+    /// Entries in `order` and in the owners' queues.
+    queued: usize,
+    /// Last resort: per scope and period, its window and hits.
+    overflow: HashMap<(Arc<str>, u64), (u64, u64)>,
+    /// When shared counting was last logged.
     warned: Option<std::time::Instant>,
 }
 
-/// Most aggregate counters; past that, new ones count per endpoint and
-/// period.
-const MAX_AGGREGATES: usize = 4096;
-
-/// The key `key` is counted under when there is no room for it: the client
-/// address part by network (IPv6 `/48`, IPv4 `/24`), principals and
-/// tenants all together, keeping the endpoint part.
-fn aggregate_key(key: &str) -> String {
-    let at = |marker: &str| {
-        if key.starts_with(marker) {
-            Some(0)
-        } else {
-            key.find(&format!(":{marker}")).map(|i| i + 1)
-        }
-    };
-    if let Some(i) = key.rfind(":ip:").map(|i| i + 1).or_else(|| at("ip:")) {
-        let (prefix, addr) = key.split_at(i);
-        let addr = &addr[3..];
-        let addr = addr.split_once('/').map_or(addr, |(a, _)| a);
-        return match addr.parse::<IpAddr>() {
-            Ok(IpAddr::V6(v6)) => {
-                let net = Ipv6Addr::from(u128::from(v6) & (u128::MAX << 80));
-                format!("{prefix}ip:{net}/48*")
-            }
-            Ok(IpAddr::V4(v4)) => {
-                let net = std::net::Ipv4Addr::from(u32::from(v4) & 0xffff_ff00);
-                format!("{prefix}ip:{net}/24*")
-            }
-            Err(_) => format!("{prefix}ip:*"),
-        };
-    }
-    for marker in ["principal:", "tenant:"] {
-        if let Some(i) = at(marker) {
-            return format!("{}{marker}*", &key[..i]);
-        }
-    }
-    "*".to_string()
-}
-
 impl Counters {
-    /// Whether `(key, window)` is the current counter of `key` in tier `t`.
-    fn current(&self, key: &str, window: u64, t: usize) -> bool {
-        self.map
-            .get(key)
-            .is_some_and(|c| c.window == window && fill_tier(c.hits, c.limit) == t)
+    fn held(&self, owner: &str) -> usize {
+        self.owners.get(owner).map_or(0, |o| o.held)
+    }
+
+    /// Moves `owner` from the set of owners holding `from` to `to`.
+    fn regroup(&mut self, owner: &Arc<str>, from: usize, to: usize) {
+        if let Some(set) = self.by_held.get_mut(from) {
+            set.remove(owner);
+        }
+        if to > 0 {
+            if self.by_held.len() <= to {
+                self.by_held.resize_with(to + 1, HashSet::new);
+            }
+            self.by_held[to].insert(owner.clone());
+        }
+        while self.by_held.last().is_some_and(HashSet::is_empty) {
+            self.by_held.pop();
+        }
+    }
+
+    /// Adds a counter at `slot` (which holds none).
+    fn insert(&mut self, slot: Slot, counter: Counter) {
+        let (owner, window) = (counter.owner.clone(), counter.window);
+        let queue = matches!(slot, Slot::Key(..)).then(|| heavy(counter.hits, counter.limit));
+        let o = self.owners.entry(owner.clone()).or_default();
+        o.held += 1;
+        let held = o.held;
+        if let Some(heavy) = queue {
+            o.queues[usize::from(heavy)].push_back((slot.clone(), window));
+            self.queued += 1;
+        }
+        self.regroup(&owner, held - 1, held);
+        self.order
+            .entry(slot.period())
+            .or_insert((window, VecDeque::new()))
+            .1
+            .push_back((slot.clone(), window));
+        self.queued += 1;
+        self.map.insert(slot, counter);
+    }
+
+    /// Removes the counter at `slot`.
+    fn remove(&mut self, slot: &Slot) -> Option<Counter> {
+        let counter = self.map.remove(slot)?;
+        let mut held = 0;
+        if let Some(o) = self.owners.get_mut(&counter.owner) {
+            o.held = o.held.saturating_sub(1);
+            held = o.held;
+            if held == 0
+                && let Some(o) = self.owners.remove(&counter.owner)
+            {
+                self.queued -= o.queues.iter().map(VecDeque::len).sum::<usize>();
+            }
+        }
+        self.regroup(&counter.owner, held + 1, held);
+        Some(counter)
     }
 
     /// Drops counters of ended windows of `period` (before `latest`).
     fn expire(&mut self, period: u64, latest: u64) {
-        let Some((seen, queue)) = self.order.get_mut(&period) else {
-            return;
-        };
-        *seen = (*seen).max(latest);
-        let latest = *seen;
-        while let Some((key, window)) = queue.front() {
-            if *window >= latest {
-                break;
+        loop {
+            let Some((seen, queue)) = self.order.get_mut(&period) else {
+                return;
+            };
+            *seen = (*seen).max(latest);
+            let latest = *seen;
+            if queue.front().is_none_or(|(_, window)| *window >= latest) {
+                return;
             }
-            if self.map.get(key).is_some_and(|c| c.window == *window) {
-                self.map.remove(key);
+            let Some((slot, window)) = queue.pop_front() else {
+                return;
+            };
+            self.queued -= 1;
+            if self.map.get(&slot).is_some_and(|c| c.window == window) {
+                self.remove(&slot);
             }
-            queue.pop_front();
         }
     }
 
@@ -240,13 +346,22 @@ impl Counters {
         }
     }
 
-    /// Drops the oldest counter of the lowest tier below [`EVICTABLE`]:
-    /// `false` when there is none. Each stale entry is popped once.
-    fn evict_lightest(&mut self) -> bool {
-        for t in 0..EVICTABLE {
-            while let Some((key, window)) = self.tiers[t].pop_front() {
-                if self.current(&key, window, t) {
-                    self.map.remove(&key);
+    /// Takes one key counter from `owner`: the oldest below half its limit,
+    /// else the oldest. Its hits stay in the owner's shared counter of its
+    /// scope. `false` when the owner holds no key counter.
+    fn give_up(&mut self, owner: &Arc<str>) -> bool {
+        for t in 0..2 {
+            while let Some((slot, window)) = self
+                .owners
+                .get_mut(owner)
+                .and_then(|o| o.queues[t].pop_front())
+            {
+                self.queued -= 1;
+                let current = self.map.get(&slot).is_some_and(|c| {
+                    c.window == window && usize::from(heavy(c.hits, c.limit)) == t
+                });
+                if current && let Some(counter) = self.remove(&slot) {
+                    self.keep(slot.period(), counter);
                     return true;
                 }
             }
@@ -254,56 +369,109 @@ impl Counters {
         false
     }
 
-    /// Removes stale queue entries once the queues outnumber the map:
-    /// O(n) after at least n pushes.
-    fn sweep(&mut self, max: usize) {
-        let queued = self.order.values().map(|(_, q)| q.len()).sum::<usize>()
-            + self.tiers.iter().map(VecDeque::len).sum::<usize>();
-        if queued <= 4 * max.max(self.map.len()) + 64 {
-            return;
-        }
-        let map = &self.map;
-        for (_, queue) in self.order.values_mut() {
-            queue.retain(|(key, window)| map.get(key).is_some_and(|c| c.window == *window));
-        }
-        self.order.retain(|_, (_, q)| !q.is_empty());
-        for (t, queue) in self.tiers.iter_mut().enumerate() {
-            queue.retain(|(key, window)| {
-                map.get(key)
-                    .is_some_and(|c| c.window == *window && fill_tier(c.hits, c.limit) == t)
-            });
+    /// Keeps the hits of a removed key counter in its owner's shared
+    /// counter of its scope, so its key goes on from there.
+    fn keep(&mut self, period: u64, counter: Counter) {
+        let slot = Slot::Shared(period, counter.owner.clone(), counter.scope.clone());
+        match self.map.get_mut(&slot) {
+            Some(s) if s.window == counter.window => s.hits = s.hits.max(counter.hits),
+            Some(s) if s.window > counter.window => {}
+            Some(_) => {
+                self.remove(&slot);
+                self.insert(slot, counter);
+            }
+            None => self.insert(slot, counter),
         }
     }
 
-    /// Counts a hit of `key` (`<period>:<key>`) together with others of its
-    /// network or kind: there was no room for a counter of its own.
-    fn aggregate(&mut self, period: u64, key: &str, window: u64, limit: u64, wall: u64) -> u64 {
-        let now = std::time::Instant::now();
-        let mut name = format!("{period}:{}", aggregate_key(key));
-        if !self.aggregates.contains_key(&name) && self.aggregates.len() >= MAX_AGGREGATES {
-            // Ended aggregates go, at most once a second.
-            if self
-                .aggregates_purged
-                .is_none_or(|t| now.duration_since(t).as_secs() >= 1)
-            {
-                self.aggregates_purged = Some(now);
-                let latest: HashMap<u64, u64> =
-                    self.order.iter().map(|(p, (w, _))| (*p, *w)).collect();
-                self.aggregates.retain(|name, c| {
-                    let p = name
-                        .split_once(':')
-                        .and_then(|(p, _)| p.parse::<u64>().ok())
-                        .unwrap_or(1);
-                    let current = latest.get(&p).copied().unwrap_or(0).max(wall / p.max(1));
-                    c.window >= current
-                });
+    /// Makes room for a new counter of `owner`, taking counters only from
+    /// an owner that holds at least two more. `false` when there is none.
+    fn make_room(&mut self, owner: &str, max: usize, wall: u64) -> bool {
+        if self.map.len() >= max {
+            self.expire_all(wall);
+        }
+        while self.map.len() >= max {
+            let most = self.by_held.len().saturating_sub(1);
+            if most < self.held(owner) + 2 {
+                return false;
             }
-            if self.aggregates.len() >= MAX_AGGREGATES {
-                let endpoint = key.rsplit_once(':').map_or("", |(e, _)| e);
-                name = format!("{period}:{endpoint}:*");
+            let Some(victim) = self.by_held[most].iter().next().cloned() else {
+                return false;
+            };
+            if !self.give_up(&victim) {
+                return false;
             }
         }
+        true
+    }
+
+    /// Counts a hit in `slot`, a shared counter in `window`.
+    fn count_shared(&mut self, slot: &Slot, window: u64) -> u64 {
+        self.warn_shared();
+        match self.map.get_mut(slot) {
+            Some(c) if c.window == window => {
+                c.hits += 1;
+                c.hits
+            }
+            _ => 1,
+        }
+    }
+
+    /// Counts a new key of `owner` in its shared counter of `scope`: the
+    /// owner holds the most (or close to it) and the store is full.
+    fn share(
+        &mut self,
+        (period, owner, scope): (u64, Arc<str>, Arc<str>),
+        window: u64,
+        limit: u64,
+        max: usize,
+    ) -> u64 {
+        let slot = Slot::Shared(period, owner.clone(), scope.clone());
+        if self.map.get(&slot).is_some_and(|c| c.window != window) {
+            self.remove(&slot);
+        }
+        loop {
+            if self.map.contains_key(&slot) {
+                return self.count_shared(&slot, window);
+            }
+            if self.map.len() < max {
+                self.insert(
+                    slot.clone(),
+                    Counter {
+                        window,
+                        hits: 0,
+                        limit,
+                        owner: owner.clone(),
+                        scope: scope.clone(),
+                    },
+                );
+                return self.count_shared(&slot, window);
+            }
+            if !self.give_up(&owner) {
+                break;
+            }
+        }
+        // The owner holds nothing it could give: as many owners as
+        // counters.
+        self.warn_shared();
+        let key = if self.overflow.len() < MAX_OVERFLOW
+            || self.overflow.contains_key(&(scope.clone(), period))
+        {
+            (scope, period)
+        } else {
+            (Arc::from("*"), period)
+        };
+        let (w, hits) = self.overflow.entry(key).or_insert((window, 0));
+        if *w != window {
+            (*w, *hits) = (window, 0);
+        }
+        *hits += 1;
+        *hits
+    }
+
+    fn warn_shared(&mut self) {
         metrics::counter!("http_server_rate_limit_aggregated_total").increment(1);
+        let now = std::time::Instant::now();
         if self
             .warned
             .is_none_or(|t| now.duration_since(t).as_secs() >= 60)
@@ -311,25 +479,38 @@ impl Counters {
             self.warned = Some(now);
             tracing::warn!(
                 counters = self.map.len(),
-                "rate limit: the memory store is full of counters in use; new clients are counted \
-                 together per network until there is room (raise http.rate_limit.max_entries, or use \
-                 store = \"redis\")"
+                owners = self.owners.len(),
+                "rate limit: the memory store is full; new clients of the networks (principals, \
+                 tenants) holding the most counters are counted together until there is room \
+                 (raise http.rate_limit.max_entries, or use store = \"redis\")"
             );
         }
-        let c = self.aggregates.entry(name).or_insert(Counter {
-            window,
-            hits: 0,
-            limit,
-        });
-        if c.window != window {
-            *c = Counter {
-                window,
-                hits: 0,
-                limit,
-            };
+    }
+
+    /// Removes stale queue entries once the queues outnumber the map:
+    /// O(n) after at least n pushes.
+    fn sweep(&mut self, max: usize) {
+        if self.queued <= 4 * max.max(self.map.len()) + 64 {
+            return;
         }
-        c.hits += 1;
-        c.hits
+        let map = &self.map;
+        let mut queued = 0;
+        for (_, queue) in self.order.values_mut() {
+            queue.retain(|(slot, window)| map.get(slot).is_some_and(|c| c.window == *window));
+            queued += queue.len();
+        }
+        self.order.retain(|_, (_, q)| !q.is_empty());
+        for owner in self.owners.values_mut() {
+            for (t, queue) in owner.queues.iter_mut().enumerate() {
+                queue.retain(|(slot, window)| {
+                    map.get(slot).is_some_and(|c| {
+                        c.window == *window && usize::from(heavy(c.hits, c.limit)) == t
+                    })
+                });
+                queued += queue.len();
+            }
+        }
+        self.queued = queued;
     }
 }
 
@@ -348,63 +529,82 @@ impl MemoryRateStore {
         }
     }
 
-    fn hit_now(&self, key: &str, window: u64, period: u64, limit: u64) -> u64 {
+    fn hit_now(&self, key: RateKey<'_>, window: u64, period: u64, limit: u64) -> u64 {
         self.hit_at(key, window, period, limit, unix_now())
+    }
+
+    /// A key without owner: its own owner.
+    fn hit_key(&self, key: &str, window: u64, period: u64, limit: u64) -> u64 {
+        let owner = format!("key:{key}");
+        let key = RateKey {
+            key,
+            owner: &owner,
+            scope: "",
+        };
+        self.hit_now(key, window, period, limit)
     }
 
     /// [`hit_now`](Self::hit_now) at the wall-clock time `wall` (Unix
     /// seconds), which tells ended windows of other periods.
-    fn hit_at(&self, key: &str, window: u64, period: u64, limit: u64, wall: u64) -> u64 {
+    fn hit_at(&self, key: RateKey<'_>, window: u64, period: u64, limit: u64, wall: u64) -> u64 {
         let period = period.max(1);
         let mut c = self.counts.lock().unwrap_or_else(|e| e.into_inner());
-        let full_key = format!("{period}:{key}");
+        let slot = Slot::Key(period, key.key.into());
         c.expire(period, window);
-        if !c.map.contains_key(&full_key) {
-            // Full: ended windows first, then the lightest counters; never
-            // one at or near its limit.
-            if c.map.len() >= self.max_entries {
-                c.expire_all(wall);
+        if !c.map.contains_key(&slot) {
+            let owner: Arc<str> = key.owner.into();
+            let scope: Arc<str> = key.scope.into();
+            // Keys of an owner that gave up counters of this scope go on in
+            // its shared counter for the rest of the window.
+            let shared = Slot::Shared(period, owner.clone(), scope.clone());
+            if c.map.get(&shared).is_some_and(|s| s.window == window) {
+                return c.count_shared(&shared, window);
             }
-            while c.map.len() >= self.max_entries {
-                if !c.evict_lightest() {
-                    return c.aggregate(period, key, window, limit, wall);
-                }
+            if !c.make_room(&owner, self.max_entries, wall) {
+                let hits = c.share((period, owner, scope), window, limit, self.max_entries);
+                c.sweep(self.max_entries);
+                return hits;
             }
-            c.map.insert(
-                full_key.clone(),
+            c.insert(
+                slot.clone(),
                 Counter {
                     window,
                     hits: 0,
                     limit,
+                    owner,
+                    scope,
                 },
             );
-            c.order
-                .entry(period)
-                .or_insert((window, VecDeque::new()))
-                .1
-                .push_back((full_key.clone(), window));
         }
         let counters = &mut *c;
-        let entry = counters.map.get_mut(&full_key).expect("just inserted");
+        let Some(entry) = counters.map.get_mut(&slot) else {
+            return 1;
+        };
+        let mut queue = None;
         if entry.window != window {
-            *entry = Counter {
-                window,
-                hits: 0,
-                limit,
-            };
+            entry.window = window;
+            entry.hits = 0;
+            queue = Some(0);
             counters
                 .order
                 .entry(period)
                 .or_insert((window, VecDeque::new()))
                 .1
-                .push_back((full_key.clone(), window));
+                .push_back((slot.clone(), window));
+            counters.queued += 1;
         }
-        let before = (entry.hits > 0).then(|| fill_tier(entry.hits, entry.limit));
+        let was = entry.hits > 0 && heavy(entry.hits, entry.limit);
         entry.hits += 1;
         entry.limit = limit;
-        let (hits, after) = (entry.hits, fill_tier(entry.hits, limit));
-        if before != Some(after) {
-            counters.tiers[after].push_back((full_key, window));
+        let hits = entry.hits;
+        if heavy(hits, limit) && !was {
+            queue = Some(1);
+        }
+        if let Some(t) = queue
+            && let Some(o) = counters.owners.get_mut(&entry.owner)
+        {
+            o.queues[t].push_back((slot.clone(), window));
+            counters.queued += 1;
         }
         counters.sweep(self.max_entries);
         hits
@@ -418,7 +618,7 @@ impl MemoryRateStore {
 
 impl RateStore for MemoryRateStore {
     fn hit<'a>(&'a self, key: &'a str, window: u64) -> BoxFuture<'a, Result<u64>> {
-        Box::pin(async move { Ok(self.hit_now(key, window, WINDOW_SECS, 0)) })
+        Box::pin(async move { Ok(self.hit_key(key, window, WINDOW_SECS, 0)) })
     }
 
     fn hit_period<'a>(
@@ -427,12 +627,22 @@ impl RateStore for MemoryRateStore {
         window: u64,
         period_secs: u64,
     ) -> BoxFuture<'a, Result<u64>> {
-        Box::pin(async move { Ok(self.hit_now(key, window, period_secs, 0)) })
+        Box::pin(async move { Ok(self.hit_key(key, window, period_secs, 0)) })
     }
 
     fn hit_limited<'a>(
         &'a self,
         key: &'a str,
+        window: u64,
+        period_secs: u64,
+        limit: u64,
+    ) -> BoxFuture<'a, Result<u64>> {
+        Box::pin(async move { Ok(self.hit_key(key, window, period_secs, limit)) })
+    }
+
+    fn hit_owned<'a>(
+        &'a self,
+        key: RateKey<'a>,
         window: u64,
         period_secs: u64,
         limit: u64,
@@ -490,12 +700,12 @@ impl RateLimits {
         self
     }
 
-    async fn hit(&self, key: &str, window: u64, limit: u64) -> u64 {
+    async fn hit(&self, key: RateKey<'_>, window: u64, limit: u64) -> u64 {
         self.hit_period(key, window, WINDOW_SECS, limit).await
     }
 
-    async fn hit_period(&self, key: &str, window: u64, period: u64, limit: u64) -> u64 {
-        match self.store.hit_limited(key, window, period, limit).await {
+    async fn hit_period(&self, key: RateKey<'_>, window: u64, period: u64, limit: u64) -> u64 {
+        match self.store.hit_owned(key, window, period, limit).await {
             Ok(n) => n,
             Err(e) => {
                 let mut last = self.last_warning.lock().unwrap_or_else(|p| p.into_inner());
@@ -513,13 +723,13 @@ impl RateLimits {
     async fn exceeded(&self, principal: &Principal, window: u64) -> Option<&'static str> {
         let mut over = None;
         if self.per_principal > 0 {
-            let n = self
-                .hit(
-                    &format!("principal:{}", principal.subject),
-                    window,
-                    self.per_principal,
-                )
-                .await;
+            let key = format!("principal:{}", principal.subject);
+            let key = RateKey {
+                key: &key,
+                owner: &key,
+                scope: "principal",
+            };
+            let n = self.hit(key, window, self.per_principal).await;
             if n > self.per_principal {
                 over = Some("principal");
             }
@@ -527,9 +737,13 @@ impl RateLimits {
         if self.per_tenant > 0
             && let Some(tenant) = principal.tenant.as_deref().filter(|t| !t.is_empty())
         {
-            let n = self
-                .hit(&format!("tenant:{tenant}"), window, self.per_tenant)
-                .await;
+            let key = format!("tenant:{tenant}");
+            let key = RateKey {
+                key: &key,
+                owner: &key,
+                scope: "tenant",
+            };
+            let n = self.hit(key, window, self.per_tenant).await;
             if n > self.per_tenant && over.is_none() {
                 over = Some("tenant");
             }
@@ -591,21 +805,35 @@ pub async fn __endpoint(
         .get::<RateLimits>()
         .cloned()
         .unwrap_or_else(fallback_limits);
-    let who = match (
+    // The counter's owner, kept apart from its name: a subject that
+    // contains `:ip:` is still that principal's.
+    let (who, owner) = match (
         req.extensions().get::<Principal>(),
         req.extensions().get::<phurax_web::hardening::ClientIp>(),
     ) {
-        (Some(p), _) => format!("principal:{}", p.subject),
-        (None, Some(ip)) => address_key(ip.0, limits.ipv6_prefix),
+        (Some(p), _) => {
+            let who = format!("principal:{}", p.subject);
+            (who.clone(), who)
+        }
+        (None, Some(ip)) => (
+            address_key(ip.0, limits.ipv6_prefix),
+            network_owner(ip.0, limits.ipv6_prefix),
+        ),
         // No address known (e.g. in-process tests): one shared counter.
-        (None, None) => "anonymous".to_string(),
+        (None, None) => ("anonymous".to_string(), "anonymous".to_string()),
     };
     let period = limit.period_secs.max(1);
     let now = unix_now();
     let window = now / period;
+    let scope = format!("endpoint:{action}");
+    let key = format!("{scope}:{who}");
     let n = limits
         .hit_period(
-            &format!("endpoint:{action}:{who}"),
+            RateKey {
+                key: &key,
+                owner: &owner,
+                scope: &scope,
+            },
             window,
             period,
             limit.max,
@@ -818,101 +1046,193 @@ mod tests {
         );
     }
 
+    /// `action`'s counter of the client at `ip` (IPv6 per /64) at Unix
+    /// time `t`.
+    fn ip(store: &MemoryRateStore, action: &str, ip: &str, t: u64, period: u64, max: u64) -> u64 {
+        let addr: IpAddr = ip.parse().unwrap();
+        let scope = format!("endpoint:{action}");
+        let key = format!("{scope}:{}", address_key(addr, 64));
+        let owner = network_owner(addr, 64);
+        let key = RateKey {
+            key: &key,
+            owner: &owner,
+            scope: &scope,
+        };
+        store.hit_at(key, t / period, period, max, t)
+    }
+
+    /// `action`'s counter of principal `sub` (`action` empty: the global
+    /// per-principal counter), per minute, at Unix time `t`.
+    fn user(store: &MemoryRateStore, action: &str, sub: &str, t: u64, max: u64) -> u64 {
+        let who = format!("principal:{sub}");
+        let (scope, key) = if action.is_empty() {
+            ("principal".to_string(), who.clone())
+        } else {
+            let scope = format!("endpoint:{action}");
+            let key = format!("{scope}:{who}");
+            (scope, key)
+        };
+        let key = RateKey {
+            key: &key,
+            owner: &who,
+            scope: &scope,
+        };
+        store.hit_at(key, t / 60, 60, max, t)
+    }
+
+    /// An address in /64 number `i` of /48 number `net`.
+    fn v6(net: u32, i: u32) -> String {
+        format!("2001:{:x}:{:x}:{i:x}::1", 0xdb8 + (net >> 16), net & 0xffff)
+    }
+
     fn queued(store: &MemoryRateStore) -> usize {
         let c = store.counts.lock().unwrap();
-        c.order.values().map(|(_, q)| q.len()).sum::<usize>()
-            + c.tiers.iter().map(VecDeque::len).sum::<usize>()
+        let order = c.order.values().map(|(_, q)| q.len()).sum::<usize>();
+        let owners = c
+            .owners
+            .values()
+            .flat_map(|o| o.queues.iter())
+            .map(VecDeque::len)
+            .sum::<usize>();
+        assert_eq!(c.queued, order + owners);
+        assert_eq!(
+            c.owners.values().map(|o| o.held).sum::<usize>(),
+            c.map.len()
+        );
+        for (held, set) in c.by_held.iter().enumerate() {
+            for owner in set {
+                assert_eq!(c.owners[owner].held, held);
+            }
+        }
+        c.queued
     }
 
     #[test]
     fn a_flood_of_new_keys_never_resets_a_limited_client() {
         let store = MemoryRateStore::new(1000);
-        let w = 10;
+        let t = 600;
         // The victim's attacker is at its limit (5 a minute).
         for i in 1..=5 {
-            assert_eq!(
-                store.hit_at("endpoint:login:ip:198.51.100.7", w, 60, 5, 0),
-                i
-            );
+            assert_eq!(ip(&store, "login", "198.51.100.7", t, 60, 5), i);
         }
-        // 200000 one-request keys (IPv6 /64s), more than the store holds.
+        // 200000 one-request keys (IPv6 /64s of four /48s), more than the
+        // store holds.
         for i in 0..200_000u32 {
-            let key = format!(
-                "endpoint:login:ip:2001:db8:{:x}:{:x}::/64",
-                i >> 16,
-                i & 0xffff
-            );
-            assert_eq!(store.hit_at(&key, w, 60, 5, 0), 1);
+            ip(&store, "login", &v6(i >> 16, i & 0xffff), t, 60, 5);
         }
         // Bounded, and the limited client keeps its count.
         assert!(store.len() <= 1000);
         assert!(queued(&store) <= 4 * 1000 + 64 + 1000);
-        assert_eq!(
-            store.hit_at("endpoint:login:ip:198.51.100.7", w, 60, 5, 0),
-            6
-        );
-        // A client that used half its limit is not reset either.
+        assert_eq!(ip(&store, "login", "198.51.100.7", t, 60, 5), 6);
+        // A client that used half its limit is not reset either, not even
+        // by as many principals as the store has counters.
         let half = MemoryRateStore::new(10);
-        assert_eq!(half.hit_at("principal:alice", w, 60, 4, 0), 1);
-        assert_eq!(half.hit_at("principal:alice", w, 60, 4, 0), 2);
+        assert_eq!(user(&half, "", "alice", t, 4), 1);
+        assert_eq!(user(&half, "", "alice", t, 4), 2);
         for i in 0..1000 {
-            half.hit_at(&format!("principal:u{i}"), w, 60, 4, 0);
+            user(&half, "", &format!("u{i}"), t, 4);
         }
-        assert_eq!(half.hit_at("principal:alice", w, 60, 4, 0), 3);
+        assert_eq!(user(&half, "", "alice", t, 4), 3);
+        assert!(half.len() <= 10);
     }
 
     #[test]
-    fn a_flood_of_heavy_keys_is_counted_per_network() {
-        let store = MemoryRateStore::new(100);
-        let w = 10;
-        // 100 /64s of one /48 use half their limit each: no counter may
-        // make room for a new key.
-        for i in 0..100 {
-            let key = format!("endpoint:login:ip:2001:db8:1:{i:x}::/64");
-            store.hit_at(&key, w, 60, 4, 0);
-            store.hit_at(&key, w, 60, 4, 0);
+    fn two_networks_cannot_make_honest_clients_share_a_budget() {
+        // The attack: a per-hour endpoint with a limit of 1, one request
+        // from each of many /64s of two /48s, more than the store holds.
+        let store = MemoryRateStore::new(1000);
+        let (hour, t) = (3600, 3_600_000);
+        let now = |s: &MemoryRateStore, a: &str, addr: &str| ip(s, a, addr, t, hour, 1);
+        for i in 0..3000 {
+            now(&store, "reset", &v6(i % 2, i));
         }
-        // New /64s of that /48 are counted together: over the limit after
-        // four requests of all of them.
-        let counts: Vec<u64> = (0..6)
-            .map(|i| {
-                store.hit_at(
-                    &format!("endpoint:login:ip:2001:db8:1:{:x}::/64", 1000 + i),
-                    w,
+        assert_eq!(store.len(), 1000);
+        // Honest principals and clients of other networks each keep a
+        // budget of their own, per endpoint and globally.
+        for u in 0..50 {
+            let sub = format!("user{u}");
+            assert_eq!(user(&store, "orders", &sub, t, 5), 1);
+            assert_eq!(user(&store, "", &sub, t, 300), 1);
+            assert_eq!(user(&store, "orders", &sub, t, 5), 2);
+        }
+        for n in 0..50 {
+            let addr = format!("192.0.{n}.7");
+            assert_eq!(ip(&store, "login", &addr, t, 60, 5), 1);
+            assert_eq!(ip(&store, "login", &addr, t, 60, 5), 2);
+            assert_eq!(now(&store, "reset", &v6(100 + n, 1)), 1);
+        }
+        assert!(store.len() <= 1000);
+        // The flood's new /64s share one budget per /48, and making room
+        // reset none of its clients: every one is still over its limit.
+        assert!(now(&store, "reset", &v6(0, 0xfff0)) > 1000);
+        for i in 0..3000 {
+            assert!(
+                now(&store, "reset", &v6(i % 2, i)) > 1,
+                "client {i} was reset"
+            );
+        }
+        // As many networks as half the store's counters (500 /48s here,
+        // 50000 by default) still leave every new network its own counter.
+        let wide = MemoryRateStore::new(1000);
+        for i in 0..20_000 {
+            ip(&wide, "reset", &v6(i % 500, i), t, hour, 1);
+        }
+        for n in 0..20 {
+            assert_eq!(ip(&wide, "reset", &v6(1000 + n, 1), t, hour, 1), 1);
+        }
+        assert!(wide.len() <= 1000);
+    }
+
+    #[test]
+    fn churn_keeps_the_store_bounded() {
+        let store = MemoryRateStore::new(1000);
+        // 200000 networks, several endpoints and periods, across windows.
+        for i in 0..200_000u32 {
+            let t = u64::from(i / 50_000) * 3600;
+            let action = ["a", "b", "c"][(i % 3) as usize];
+            ip(
+                &store,
+                action,
+                &v6(i, 1),
+                t,
+                [60, 3600][(i % 2) as usize],
+                1,
+            );
+            if i % 7 == 0 {
+                ip(
+                    &store,
+                    action,
+                    &format!("10.{}.{}.1", i >> 16, (i >> 8) & 0xff),
+                    t,
                     60,
-                    4,
-                    0,
-                )
-            })
-            .collect();
-        assert_eq!(counts, [1, 2, 3, 4, 5, 6]);
-        // Another network and another endpoint count on their own.
-        assert_eq!(
-            store.hit_at("endpoint:login:ip:2001:db8:2:1::/64", w, 60, 4, 0),
-            1
-        );
-        assert_eq!(
-            store.hit_at("endpoint:other:ip:2001:db8:1:ffff::/64", w, 60, 4, 0),
-            1
-        );
-        assert_eq!(store.hit_at("endpoint:login:ip:192.0.2.1", w, 60, 4, 0), 1);
-        assert_eq!(store.hit_at("endpoint:login:ip:192.0.2.2", w, 60, 4, 0), 2);
-        // Counted clients go on as before.
-        assert_eq!(
-            store.hit_at("endpoint:login:ip:2001:db8:1:0::/64", w, 60, 4, 0),
-            3
-        );
-        assert_eq!(store.len(), 100);
-        // Once their window ends, new keys get counters of their own again.
-        assert_eq!(
-            store.hit_at("endpoint:login:ip:2001:db8:1:3e8::/64", w + 1, 60, 4, 0),
-            1
-        );
-        assert_eq!(
-            store.hit_at("endpoint:login:ip:2001:db8:1:3e8::/64", w + 1, 60, 4, 0),
-            2
-        );
-        assert!(store.len() <= 100);
+                    1,
+                );
+            }
+        }
+        assert!(store.len() <= 1000);
+        let q = queued(&store);
+        assert!(q <= 4 * 1000 + 64 + 1000, "{q} queued");
+        let c = store.counts.lock().unwrap();
+        assert!(c.owners.len() <= 1000);
+        assert!(c.by_held.len() <= 1001);
+        // One last-resort counter per scope and period at most.
+        assert!(c.overflow.len() <= 6, "{}", c.overflow.len());
+    }
+
+    #[test]
+    fn a_subject_naming_an_address_counts_as_that_principal() {
+        let store = MemoryRateStore::new(10);
+        // The /24 fills the store and its new clients share a counter.
+        for i in 0..10 {
+            ip(&store, "a", &format!("198.51.100.{i}"), 60, 60, 1);
+        }
+        assert_eq!(ip(&store, "a", "198.51.100.200", 60, 60, 1), 2);
+        // A principal whose subject names an address of that /24 has its
+        // own counter and does not spend the network's.
+        let sub = "evil:ip:198.51.100.1";
+        assert_eq!(user(&store, "a", sub, 60, 1), 1);
+        assert_eq!(user(&store, "a", sub, 60, 1), 2);
+        assert_eq!(ip(&store, "a", "198.51.100.201", 60, 60, 1), 3);
     }
 
     #[test]
@@ -920,33 +1240,34 @@ mod tests {
         let store = MemoryRateStore::new(10);
         for i in 0..10 {
             for _ in 0..4 {
-                store.hit_at(&format!("principal:u{i}"), 1, 60, 4, 0);
+                user(&store, "", &format!("u{i}"), 60, 4);
             }
         }
         // Every counter is at its limit, but in an ended window.
-        assert_eq!(store.hit_at("principal:new", 2, 60, 4, 0), 1);
-        assert_eq!(store.hit_at("principal:new", 2, 60, 4, 0), 2);
-        assert_eq!(store.hit_at("principal:u1", 2, 60, 4, 0), 1);
+        assert_eq!(user(&store, "", "new", 120, 4), 1);
+        assert_eq!(user(&store, "", "new", 120, 4), 2);
+        assert_eq!(user(&store, "", "u1", 120, 4), 1);
         assert!(store.len() <= 10);
     }
 
     #[test]
-    fn aggregate_keys() {
-        assert_eq!(
-            aggregate_key("endpoint:a::b:ip:2001:db8:1:2::/64"),
-            "endpoint:a::b:ip:2001:db8:1::/48*"
-        );
-        assert_eq!(
-            aggregate_key("endpoint:x:ip:192.0.2.77"),
-            "endpoint:x:ip:192.0.2.0/24*"
-        );
-        assert_eq!(
-            aggregate_key("endpoint:x:principal:alice:1"),
-            "endpoint:x:principal:*"
-        );
-        assert_eq!(aggregate_key("principal:alice"), "principal:*");
-        assert_eq!(aggregate_key("tenant:acme"), "tenant:*");
-        assert_eq!(aggregate_key("endpoint:x:anonymous"), "*");
+    fn keys_without_owner_are_their_own() {
+        let store = MemoryRateStore::new(10);
+        let hit = |k: &str| {
+            let owner = format!("key:{k}");
+            let key = RateKey {
+                key: k,
+                owner: &owner,
+                scope: "",
+            };
+            store.hit_at(key, 1, 60, 0, 60)
+        };
+        for i in 0..100 {
+            hit(&format!("k{i}"));
+        }
+        assert!(store.len() <= 10);
+        // The first ten keep their counters.
+        assert_eq!(hit("k0"), 2);
     }
 
     #[test]
@@ -970,6 +1291,19 @@ mod tests {
         assert_ne!(
             address_key(ip("::ffff:192.0.2.1"), 64),
             address_key(ip("::ffff:192.0.2.2"), 64)
+        );
+        // Owners in the memory store: /48, /24, or a shorter prefix.
+        assert_eq!(
+            network_owner(ip("2001:db8:1:2::1"), 64),
+            "net:2001:db8:1::/48"
+        );
+        assert_eq!(
+            network_owner(ip("2001:db8:1:2::1"), 32),
+            "net:2001:db8::/32"
+        );
+        assert_eq!(
+            network_owner(ip("::ffff:192.0.2.77"), 64),
+            "net:192.0.2.0/24"
         );
     }
 }

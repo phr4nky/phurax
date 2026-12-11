@@ -1224,8 +1224,12 @@ impl Agent {
 
     /// Whether the saved caller's credential still holds, by the
     /// [`CredentialChecks`](phurax_core::CredentialChecks) of the
-    /// application (API keys, browser sessions); `true` when none knows it
-    /// (bearer tokens end at their `exp`, which is checked separately).
+    /// application (API keys, browser sessions). Bearer tokens and client
+    /// certificates no check knows hold (a token ends at its `exp`, which
+    /// is checked separately). An API key or a session no check knows is
+    /// an error (`409`, the call keeps waiting): without its check (an
+    /// `Llm` built outside the application, or without the API-key or
+    /// session extension) a revoked key or an ended session would run.
     async fn credential_holds(&self, paused: &Paused) -> Result<bool> {
         let Some(principal) = paused.principal() else {
             return Ok(true);
@@ -1237,10 +1241,43 @@ impl Agent {
             .get()
             .and_then(std::sync::Weak::upgrade)
             .and_then(|c| c.try_get::<phurax_core::CredentialChecks>());
-        let Some(checks) = checks else {
-            return Ok(true);
+        let verdict = match checks {
+            Some(checks) => checks.still_valid(&principal).await?,
+            None => None,
         };
-        Ok(checks.still_valid(&principal).await? != Some(false))
+        match verdict {
+            Some(holds) => {
+                if !holds && principal.claims.get("phurax_session").is_some() {
+                    tracing::info!(
+                        agent = self.spec.name,
+                        "agent approval: the caller's session is gone. With auth.session.store = \"memory\" \
+                         and several instances, a session made on another instance is unknown here: \
+                         use a shared session store for approvals across instances"
+                    );
+                }
+                Ok(holds)
+            }
+            None if crate::approval::revocable(&principal.claims) => {
+                let kind = if principal.claims["auth"].as_str() == Some("api_key") {
+                    "API key"
+                } else {
+                    "session"
+                };
+                tracing::warn!(
+                    agent = self.spec.name,
+                    kind,
+                    "agent approval: no credential check knows this caller's {kind}, so a paused call \
+                     cannot be decided. Build the Llm through the application (LlmExtension) with the \
+                     API-key and session extensions"
+                );
+                Err(Error::conflict(format!(
+                    "cannot check whether the {kind} of `{}` still holds (no credential check is \
+                     registered for it), so the call of `{}` cannot run as them yet",
+                    paused.pending.requested_by, paused.pending.tool
+                )))
+            }
+            None => Ok(true),
+        }
     }
 
     /// Checks the arguments of a call to a remote tool or agent with

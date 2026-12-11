@@ -24,6 +24,14 @@
 //! resource read and prompt get is written to the audit log and counts
 //! against the caller's rate limit. Tool output, resource content, prompt
 //! messages and the error texts of all three pass the output guard.
+//!
+//! Rate limit: anonymous callers count per address (IPv6 per `/64`). Under
+//! a flood (more than 10000 callers within a minute) anonymous callers of
+//! one IPv4 `/24` or IPv6 `/48` share a window, never a wider network. Past
+//! 100000 anonymous windows, a new anonymous caller whose IPv4 `/16` (IPv6
+//! `/32`) holds more windows than the average network is refused, and past
+//! 200000 every new anonymous caller is; callers with a window and
+//! logged-in callers are not affected.
 
 use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
@@ -89,7 +97,7 @@ struct State {
     tools: OnceLock<Vec<(&'static ToolRegistration, ToolFn)>>,
     resources: OnceLock<Vec<(&'static ResourceRegistration, ToolFn)>>,
     prompts: OnceLock<Vec<(&'static PromptRegistration, ToolFn)>>,
-    calls: Mutex<HashMap<String, (Instant, u32)>>,
+    calls: Mutex<Calls>,
     /// The size of `calls` at which it is swept next (see
     /// [`within_rate_limit`]).
     sweep_at: std::sync::atomic::AtomicUsize,
@@ -180,7 +188,7 @@ impl Extension for McpExtension {
             tools: OnceLock::new(),
             resources: OnceLock::new(),
             prompts: OnceLock::new(),
-            calls: Mutex::new(HashMap::new()),
+            calls: Mutex::new(Calls::default()),
             sweep_at: std::sync::atomic::AtomicUsize::new(RATE_ENTRIES),
             pending: Arc::default(),
         });
@@ -811,17 +819,52 @@ const RATE_ENTRIES: usize = 10_000;
 /// reached with that many identities within one minute).
 const LIMITED_ENTRIES: usize = 10 * RATE_ENTRIES;
 
-/// The networks anonymous callers share a window by under pressure, coarser
-/// each step: (IPv4 prefix, IPv6 prefix, map size that step brings it down
-/// to). Alone, a caller is counted by its address (IPv6 by its /64).
-const SHARED_PREFIXES: [(u8, u8, usize); 3] = [
-    (24, 48, RATE_ENTRIES),
-    (16, 32, LIMITED_ENTRIES / 2),
-    (8, 16, LIMITED_ENTRIES),
-];
+/// The network anonymous callers share a window by under pressure: IPv4
+/// `/24`, IPv6 `/48` (never wider). Alone, a caller is counted by its
+/// address (IPv6 by its /64).
+const SHARED_BITS: (u8, u8) = (24, 48);
+
+/// The networks whose anonymous windows are counted for their share once
+/// there are [`ANONYMOUS_ENTRIES`]: IPv4 `/16`, IPv6 `/32`. They never
+/// share a window; a network over its share only gets no new ones.
+const SHARE_BITS: (u8, u8) = (16, 32);
+
+/// Anonymous windows past which a new one is opened only for a network
+/// (see [`SHARE_BITS`]) not over its share (the average of all networks),
+/// and twice that the most there are.
+const ANONYMOUS_ENTRIES: usize = LIMITED_ENTRIES;
+
+/// The rate-limit windows, and the anonymous ones counted per network
+/// (see [`SHARE_BITS`]; recounted by every [`sweep`]).
+#[derive(Default)]
+struct Calls {
+    map: HashMap<String, (Instant, u32)>,
+    anonymous: usize,
+    networks: HashMap<String, usize>,
+    swept: Option<Instant>,
+    warned: Option<Instant>,
+}
+
+/// The key a network of anonymous callers is counted for its share by.
+fn share_key(ip: std::net::IpAddr) -> String {
+    net_key(
+        ip,
+        if ip.is_ipv4() {
+            SHARE_BITS.0
+        } else {
+            SHARE_BITS.1
+        },
+    )
+}
 
 /// Fixed one-minute window per caller. An anonymous caller whose network
-/// shares a window (see [`sweep`]) counts in that window.
+/// shares a window (see [`sweep`]) counts in that window. Past
+/// [`ANONYMOUS_ENTRIES`] anonymous windows, a new anonymous caller whose
+/// IPv4 `/16` (IPv6 `/32`) holds more than its share (the average of the
+/// networks with windows) is refused (counted as over its limit) instead
+/// of opening another window; past twice that,
+/// every new anonymous caller is. Callers with a window and logged-in
+/// callers are not affected.
 fn within_rate_limit(state: &State, caller: &str) -> bool {
     let limit = state.config.max_calls_per_minute;
     if limit == 0 {
@@ -830,34 +873,68 @@ fn within_rate_limit(state: &State, caller: &str) -> bool {
     let mut calls = state.calls.lock().unwrap_or_else(|e| e.into_inner());
     let now = Instant::now();
     let sweep_at = state.sweep_at.load(std::sync::atomic::Ordering::Relaxed);
-    if calls.len() > sweep_at.max(RATE_ENTRIES) {
+    // Also every ten seconds while new anonymous windows are refused, so
+    // ended windows give their places back.
+    let crowded = calls.anonymous >= ANONYMOUS_ENTRIES
+        && calls
+            .swept
+            .is_none_or(|t| now.duration_since(t) >= Duration::from_secs(10));
+    if calls.map.len() > sweep_at.max(RATE_ENTRIES) || crowded {
         sweep(&mut calls, limit, now);
         // The next sweep once the map has doubled: sorting stays rare.
         state
             .sweep_at
-            .store(2 * calls.len(), std::sync::atomic::Ordering::Relaxed);
+            .store(2 * calls.map.len(), std::sync::atomic::Ordering::Relaxed);
     }
-    // The coarsest shared window of the caller's network, if any. One that
-    // ended goes: its callers are counted alone again.
+    // The shared window of the caller's network, if any. One that ended
+    // goes: its callers are counted alone again.
     let mut key = caller.to_string();
-    if let Some((ip, _)) = anonymous_net(caller) {
-        let shared = SHARED_PREFIXES
-            .iter()
-            .rev()
-            .map(|&(v4, v6, _)| net_key(ip, if ip.is_ipv4() { v4 } else { v6 }))
-            .find(|k| calls.contains_key(k));
-        if let Some(net) = shared {
-            if calls
-                .get(&net)
-                .is_some_and(|(start, _)| now.duration_since(*start) < Duration::from_secs(60))
-            {
+    let anonymous = anonymous_net(caller).map(|(ip, _)| ip);
+    if let Some(ip) = anonymous {
+        let net = net_key(
+            ip,
+            if ip.is_ipv4() {
+                SHARED_BITS.0
+            } else {
+                SHARED_BITS.1
+            },
+        );
+        if let Some((start, _)) = calls.map.get(&net) {
+            if now.duration_since(*start) < Duration::from_secs(60) {
                 key = net;
             } else {
-                calls.remove(&net);
+                calls.map.remove(&net);
             }
         }
     }
-    let entry = calls.entry(key).or_insert((now, 0));
+    let calls = &mut *calls;
+    if let Some(ip) = anonymous
+        && !calls.map.contains_key(&key)
+    {
+        let network = share_key(ip);
+        if calls.anonymous >= ANONYMOUS_ENTRIES {
+            let held = calls.networks.get(&network).copied().unwrap_or(0);
+            let share = calls.anonymous / calls.networks.len().max(1);
+            if held > share || calls.anonymous >= 2 * ANONYMOUS_ENTRIES {
+                if calls
+                    .warned
+                    .is_none_or(|t| now.duration_since(t) >= Duration::from_secs(60))
+                {
+                    calls.warned = Some(now);
+                    tracing::warn!(
+                        network = %network,
+                        windows = calls.anonymous,
+                        "MCP rate limit: too many anonymous callers in one minute; new callers of \
+                         networks over their share are refused (require authentication for MCP)"
+                    );
+                }
+                return false;
+            }
+        }
+        calls.anonymous += 1;
+        *calls.networks.entry(network).or_default() += 1;
+    }
+    let entry = calls.map.entry(key).or_insert((now, 0));
     if now.duration_since(entry.0) >= Duration::from_secs(60) {
         *entry = (now, 0);
     }
@@ -874,15 +951,30 @@ fn within_rate_limit(state: &State, caller: &str) -> bool {
 ///    [`RATE_ENTRIES`];
 /// 3. while still over [`RATE_ENTRIES`], anonymous callers of one /24
 ///    (IPv4) or /48 (IPv6) share one window, the network with the most
-///    callers first; past half of [`LIMITED_ENTRIES`] also of one /16 or
-///    /32, past [`LIMITED_ENTRIES`] of one /8 or /16. The shared window
-///    has the most calls of any of them and the latest start, so none of
-///    them gets a call back; only callers of the same network share it,
-///    until it ends;
+///    callers first. The shared window has the most calls of any of them
+///    and the latest start, so none of them gets a call back; only callers
+///    of the same network share it, until it ends. Windows are never
+///    shared wider: memory is bounded by refusing new anonymous windows to
+///    networks over their share (see [`within_rate_limit`]);
 /// 4. only past [`LIMITED_ENTRIES`] logged-in callers (that many identities
 ///    close to their limit within one minute), those whose window ends
 ///    first go.
-fn sweep(calls: &mut HashMap<String, (Instant, u32)>, limit: u32, now: Instant) {
+///
+/// Then the anonymous windows are recounted per network.
+fn sweep(state: &mut Calls, limit: u32, now: Instant) {
+    sweep_windows(&mut state.map, limit, now);
+    state.swept = Some(now);
+    state.networks.clear();
+    state.anonymous = 0;
+    for k in state.map.keys() {
+        if let Some((ip, _)) = anonymous_net(k) {
+            state.anonymous += 1;
+            *state.networks.entry(share_key(ip)).or_default() += 1;
+        }
+    }
+}
+
+fn sweep_windows(calls: &mut HashMap<String, (Instant, u32)>, limit: u32, now: Instant) {
     calls.retain(|_, (start, _)| now.duration_since(*start) < Duration::from_secs(60));
     if calls.len() <= RATE_ENTRIES {
         return;
@@ -898,11 +990,9 @@ fn sweep(calls: &mut HashMap<String, (Instant, u32)>, limit: u32, now: Instant) 
     for (_, _, k) in &far[..drop] {
         calls.remove(k);
     }
-    // (3) Anonymous callers of one network share a window.
-    for &(v4, v6, target) in &SHARED_PREFIXES {
-        if calls.len() <= target {
-            continue;
-        }
+    // (3) Anonymous callers of one /24 (/48) share a window.
+    if calls.len() > RATE_ENTRIES {
+        let (v4, v6) = SHARED_BITS;
         let mut nets: HashMap<String, Vec<String>> = HashMap::new();
         for k in calls.keys() {
             if let Some((ip, bits)) = anonymous_net(k) {
@@ -916,7 +1006,7 @@ fn sweep(calls: &mut HashMap<String, (Instant, u32)>, limit: u32, now: Instant) 
             nets.into_iter().filter(|(_, m)| m.len() > 1).collect();
         nets.sort_unstable_by_key(|(_, m)| std::cmp::Reverse(m.len()));
         for (net, members) in nets {
-            if calls.len() <= target {
+            if calls.len() <= RATE_ENTRIES {
                 break;
             }
             let mut shared: Option<(Instant, u32)> = None;
@@ -1089,7 +1179,7 @@ mod tests {
             tools: OnceLock::new(),
             resources: OnceLock::new(),
             prompts: OnceLock::new(),
-            calls: Mutex::new(HashMap::new()),
+            calls: Mutex::new(Calls::default()),
             sweep_at: std::sync::atomic::AtomicUsize::new(RATE_ENTRIES),
             pending: Arc::default(),
         }
@@ -1152,7 +1242,7 @@ mod tests {
                 &s,
                 &format!("anonymous:10.{}.{}.{}", i >> 16, (i >> 8) & 255, i & 255),
             );
-            assert!(s.calls.lock().unwrap().len() <= 2 * LIMITED_ENTRIES + 1);
+            assert!(s.calls.lock().unwrap().map.len() <= 2 * LIMITED_ENTRIES + 1);
         }
         assert!(
             !within_rate_limit(&s, "principal:heavy"),
@@ -1209,7 +1299,7 @@ mod tests {
             let who = format!("anonymous:2001:db8:{:x}:{:x}::/64", i >> 16, i & 0xffff);
             within_rate_limit(&s, &who);
             within_rate_limit(&s, &who);
-            assert!(s.calls.lock().unwrap().len() <= 2 * LIMITED_ENTRIES + 1);
+            assert!(s.calls.lock().unwrap().map.len() <= 2 * LIMITED_ENTRIES + 1);
         }
         assert!(!within_rate_limit(&s, "principal:heavy"));
         // The flood's own networks share their (limited) windows.
@@ -1228,15 +1318,65 @@ mod tests {
         let old = Instant::now()
             .checked_sub(Duration::from_secs(61))
             .unwrap_or_else(Instant::now);
-        s.calls.lock().unwrap().insert(shared.clone(), (old, 99));
+        s.calls
+            .lock()
+            .unwrap()
+            .map
+            .insert(shared.clone(), (old, 99));
         assert!(within_rate_limit(&s, "anonymous:192.0.2.7"));
-        assert!(!s.calls.lock().unwrap().contains_key(&shared));
+        assert!(!s.calls.lock().unwrap().map.contains_key(&shared));
         // One still running counts its callers.
         s.calls
             .lock()
             .unwrap()
+            .map
             .insert(shared.clone(), (Instant::now(), 2));
         assert!(!within_rate_limit(&s, "anonymous:192.0.2.8"));
+    }
+
+    /// r8: windows are shared by a /24 (/48) at most, so a flood of
+    /// limited callers in many /24s never limits an unrelated caller of the
+    /// same /16; past [`ANONYMOUS_ENTRIES`] windows only networks over
+    /// their share get no new one, and the map stays bounded.
+    #[test]
+    fn shared_windows_never_span_more_than_one_network() {
+        let s = state(McpConfig {
+            max_calls_per_minute: 2,
+            ..McpConfig::default()
+        });
+        let at = |a: &str| caller(None, Some(a.parse().unwrap()));
+        // Two limited callers in one /16.
+        for a in ["172.16.1.1", "172.16.2.1"] {
+            for _ in 0..3 {
+                within_rate_limit(&s, &at(a));
+            }
+        }
+        // 120000 limited callers, each alone in its /24 (470 /16s).
+        for i in 0..120_000u32 {
+            let who = at(&format!(
+                "{}.{}.{}.1",
+                1 + (i >> 16),
+                (i >> 8) & 255,
+                i & 255
+            ));
+            within_rate_limit(&s, &who);
+            within_rate_limit(&s, &who);
+            assert!(s.calls.lock().unwrap().map.len() <= 2 * ANONYMOUS_ENTRIES + 1);
+        }
+        // An unrelated caller of the first /16 has its own window.
+        let near = at("172.16.3.9");
+        assert!(within_rate_limit(&s, &near) && within_rate_limit(&s, &near));
+        assert!(!within_rate_limit(&s, &near));
+        // So has a caller of a network the flood does not use, IPv4 or IPv6.
+        for other in ["198.51.100.9", "2001:db8:1:2::1"] {
+            let other = at(other);
+            assert!(within_rate_limit(&s, &other) && within_rate_limit(&s, &other));
+        }
+        // A new caller of a /16 holding more than its share gets no window.
+        assert!(!within_rate_limit(&s, &at("1.0.0.9")));
+        // Callers with a window go on as before.
+        assert!(!within_rate_limit(&s, &at("1.0.0.1")));
+        assert!(!within_rate_limit(&s, &at("172.16.1.1")));
     }
 
     #[test]
@@ -1277,7 +1417,7 @@ mod tests {
                 &s,
                 &format!("anonymous:10.{}.{}.{}", i >> 16, (i >> 8) & 255, i & 255),
             );
-            assert!(s.calls.lock().unwrap().len() <= RATE_ENTRIES + 1);
+            assert!(s.calls.lock().unwrap().map.len() <= RATE_ENTRIES + 1);
         }
         assert!(!within_rate_limit(&s, "principal:heavy"));
         // Ten times as many limited callers as callers kept: the map stays
@@ -1288,7 +1428,7 @@ mod tests {
             for _ in 0..3 {
                 within_rate_limit(&s, &who);
             }
-            assert!(s.calls.lock().unwrap().len() <= 2 * LIMITED_ENTRIES + 1);
+            assert!(s.calls.lock().unwrap().map.len() <= 2 * LIMITED_ENTRIES + 1);
         }
         assert!(started.elapsed().as_secs() < 60);
     }
