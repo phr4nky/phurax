@@ -41,9 +41,10 @@ enum CargoCli {
     about = "The Phurax command line",
     after_help = "Run the binary directly: `cargo-phurax <command>` (e.g. `cargo-phurax \
                   audit`, `cargo-phurax pki ca`). Typed inside a checkout, `cargo phurax` runs \
-                  an [alias] phurax from the checkout's .cargo/config.toml instead of \
-                  cargo-phurax (cargo only warns), and nothing in cargo-phurax can prevent \
-                  that. From outside the checkout: `cargo-phurax --project DIR <command>`."
+                  an [alias] phurax from the checkout's .cargo/config.toml (or the cargo of a \
+                  toolchain its rust-toolchain.toml names) instead of cargo-phurax (cargo only \
+                  warns), and nothing in cargo-phurax can prevent that. From outside the \
+                  checkout: `cargo-phurax --project DIR <command>`."
 )]
 struct Cli {
     /// Work on the project in DIR, as if started there. Start from a
@@ -54,6 +55,11 @@ struct Cli {
     #[command(subcommand)]
     command: Cmd,
 }
+
+/// The warning in the help of every command that builds the project.
+const BUILDS_AND_RUNS: &str = "Warning: builds and runs the project's code (build scripts, \
+                               macros, the application); do not run it on untrusted checkouts. \
+                               There use `sbom` and `audit`, which run none of it.";
 
 #[derive(Subcommand)]
 enum TrailCmd {
@@ -66,6 +72,10 @@ enum TrailCmd {
     /// Check exported logs (JSON lines, any format with the `audit_trail`
     /// field; stdin without files): no record altered, removed, inserted or
     /// reordered, and every checkpoint signed by a trusted key.
+    ///
+    /// Every chain must begin with its signed start record (seq 0): a chain
+    /// whose beginning is missing is an error unless --expect-from names
+    /// it (a rotated log) or --allow-partial is given.
     ///
     /// What the log alone cannot prove: records cut after the last signed
     /// record (no stop record only gives a warning), and a whole chain (one
@@ -101,6 +111,16 @@ enum TrailCmd {
         /// for every chain.
         #[arg(long = "expect-seq", value_name = "CHAIN=SEQ")]
         expect_seq: Vec<String>,
+        /// A chain whose older records were rotated away after an earlier
+        /// verification: it must be in the input from at most SEQ on (use
+        /// that verification's `anchor:` value). Repeat for every chain.
+        #[arg(long = "expect-from", value_name = "CHAIN=SEQ")]
+        expect_from: Vec<String>,
+        /// Accept chains that begin after their start record, with a
+        /// warning: the records before the first one in the input are not
+        /// checked, and whoever edits the log can remove them.
+        #[arg(long, conflicts_with = "complete")]
+        allow_partial: bool,
     },
 }
 
@@ -182,12 +202,14 @@ enum Cmd {
     /// List the available extensions.
     List,
     /// Run in dev mode: rebuild and restart on every change.
+    #[command(after_help = BUILDS_AND_RUNS)]
     Dev {
         /// Binary to run if the package has several.
         #[arg(long)]
         bin: Option<String>,
     },
     /// Print every endpoint with its access rule.
+    #[command(after_help = BUILDS_AND_RUNS)]
     Routes {
         /// Machine-readable output.
         #[arg(long)]
@@ -195,6 +217,7 @@ enum Cmd {
     },
     /// Check the project the way a reviewer would: format, lints, tests, and
     /// the access rule of every endpoint. Run it before calling work done.
+    #[command(after_help = BUILDS_AND_RUNS)]
     Verify {
         /// Also fail on cryptography a quantum computer breaks that this
         /// application could replace now (prod configuration).
@@ -212,6 +235,7 @@ enum Cmd {
         dir: Option<PathBuf>,
     },
     /// Write the .proto files of the #[grpc] services, for clients in any language.
+    #[command(after_help = BUILDS_AND_RUNS)]
     Proto {
         /// Output directory.
         #[arg(short, long, default_value = "proto")]
@@ -241,6 +265,7 @@ enum Cmd {
     /// Write the crypto inventory (CycloneDX 1.6 CBOM): every algorithm and
     /// protocol the framework uses in this application, what for, and
     /// whether it withstands a quantum computer.
+    #[command(after_help = BUILDS_AND_RUNS)]
     Cbom {
         /// Output file.
         #[arg(short, long, default_value = "cbom.cdx.json")]
@@ -256,6 +281,7 @@ enum Cmd {
     /// Write the AI bill of materials (CycloneDX 1.6 ML-BOM): models,
     /// declared uses with risk class and owner, agents with their tools, and
     /// what an AI governance review asks about first.
+    #[command(after_help = BUILDS_AND_RUNS)]
     Aibom {
         /// Output file.
         #[arg(short, long, default_value = "aibom.cdx.json")]
@@ -272,6 +298,7 @@ enum Cmd {
     /// every API, LLM provider, database, cache, broker, identity provider,
     /// secret store, mail and telemetry server the application connects to,
     /// with what `[third_parties."host"]` says about its provider.
+    #[command(after_help = BUILDS_AND_RUNS)]
     ThirdParties {
         /// Output file.
         #[arg(short, long, default_value = "third-parties.cdx.json")]
@@ -288,6 +315,7 @@ enum Cmd {
     /// Write the threat model (STRIDE) derived from the application itself:
     /// elements, trust boundaries, entry points with their access rules, and
     /// per threat the Phurax control that mitigates it or the fix.
+    #[command(after_help = BUILDS_AND_RUNS)]
     ThreatModel {
         /// Output file (default threat-model.md, or threat-model.json).
         #[arg(short, long)]
@@ -305,6 +333,7 @@ enum Cmd {
     /// Compare the API with a saved snapshot: what a change breaks for
     /// clients and, first, what it opens up (an endpoint that became public,
     /// a role added to a rule, a rate limit or `#[audited]` removed).
+    #[command(after_help = BUILDS_AND_RUNS)]
     ApiDiff {
         /// Write a snapshot of the API (commit it, e.g. `api-baseline.json`).
         #[arg(long, value_name = "FILE", conflicts_with_all = ["base", "check"])]
@@ -327,6 +356,7 @@ enum Cmd {
     /// data (`#[derive(Classified)]`), the tables they are stored in, the
     /// endpoints that receive or return them, and the LLM uses and third
     /// parties that receive data. A record of processing from code.
+    #[command(after_help = BUILDS_AND_RUNS)]
     DataMap {
         /// Output file (default: data-map.md, or data-map.json with
         /// `--format json`).
@@ -346,9 +376,18 @@ enum Cmd {
     },
     /// Check dependencies for known vulnerabilities and license issues
     /// (with cargo-deny, else cargo-audit).
+    ///
+    /// By default neither cargo nor the tool reads the project's
+    /// configuration: cargo-deny gets a deny.toml cargo-phurax writes from
+    /// the project's policy without `db-path`, `db-urls` and
+    /// `git-fetch-with-cli` (the advisory database stays in
+    /// `$CARGO_HOME`), cargo-audit only the ignored advisories of
+    /// `.cargo/audit.toml`.
     Audit {
         /// Let cargo read the project's `.cargo/config.toml` and
-        /// `rust-toolchain.toml` (see `sbom --checkout-config`). Only in
+        /// `rust-toolchain.toml` (see `sbom --checkout-config`), and
+        /// cargo-deny or cargo-audit their whole configuration in the
+        /// project (advisory database location included). Only in
         /// repositories you trust.
         #[arg(long)]
         checkout_config: bool,
@@ -726,22 +765,36 @@ fn trail_expect(
     until: Option<String>,
     seq: &[String],
 ) -> Result<phurax_trail::Expect> {
-    let mut expected = std::collections::BTreeMap::new();
-    for spec in seq {
-        let Some((chain, n)) = spec.rsplit_once('=') else {
-            bail!("--expect-seq takes CHAIN=SEQ, e.g. shop/3f9a1c0d5e7b2a41=1841");
-        };
-        let n: u64 = n
-            .trim()
-            .parse()
-            .with_context(|| format!("--expect-seq {spec}: SEQ is not a number"))?;
-        expected.insert(chain.to_string(), n);
-    }
     Ok(phurax_trail::Expect {
         allow_unpinned: unpinned,
         complete,
         until,
-        seq: expected,
+        seq: chain_seqs("--expect-seq", seq)?,
+    })
+}
+
+/// `CHAIN=SEQ` arguments of `flag`, by chain.
+fn chain_seqs(flag: &str, specs: &[String]) -> Result<std::collections::BTreeMap<String, u64>> {
+    let mut seqs = std::collections::BTreeMap::new();
+    for spec in specs {
+        let Some((chain, n)) = spec.rsplit_once('=') else {
+            bail!("{flag} takes CHAIN=SEQ, e.g. shop/3f9a1c0d5e7b2a41=1841");
+        };
+        let n: u64 = n
+            .trim()
+            .parse()
+            .with_context(|| format!("{flag} {spec}: SEQ is not a number"))?;
+        seqs.insert(chain.to_string(), n);
+    }
+    Ok(seqs)
+}
+
+/// Where `audit-trail verify` lets chains begin: at their start record,
+/// unless `--expect-from` or `--allow-partial` say otherwise.
+fn trail_start(from: &[String], allow_partial: bool) -> Result<phurax_trail::Start> {
+    Ok(phurax_trail::Start {
+        from: chain_seqs("--expect-from", from)?,
+        allow_partial,
     })
 }
 
@@ -749,6 +802,7 @@ fn trail_verify(
     files: &[PathBuf],
     public_keys: &[String],
     expect: &phurax_trail::Expect,
+    start: &phurax_trail::Start,
 ) -> Result<()> {
     let trusted = trusted_keys(public_keys)?;
     let mut text = String::new();
@@ -762,7 +816,7 @@ fn trail_verify(
             text.push('\n');
         }
     }
-    let report = phurax_trail::verify_with(text.lines(), &trusted, expect);
+    let report = phurax_trail::verify_from(text.lines(), &trusted, expect, start);
     print!("{}", trail_summary(&report, expect));
     if !report.ok() {
         bail!("the audit trail does not verify");
@@ -770,25 +824,54 @@ fn trail_verify(
     Ok(())
 }
 
+/// `s` for the terminal: control characters (escape sequences, line
+/// breaks) and bidirectional overrides written as `\u{..}`, so text from
+/// the log cannot move the cursor, hide lines or forge a line of its own.
+fn terminal_safe(s: &str) -> String {
+    s.chars()
+        .map(|c| {
+            let bidi = matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+            if c.is_control() || bidi {
+                c.escape_unicode().to_string()
+            } else {
+                c.to_string()
+            }
+        })
+        .collect()
+}
+
+/// What `audit-trail verify` prints. Chain names and the messages that
+/// quote them come from the log, which is what is being checked: they are
+/// escaped ([`terminal_safe`]).
 fn trail_summary(report: &phurax_trail::Report, expect: &phurax_trail::Expect) -> String {
     let mut out = format!("{} records\n", report.records);
     for (chain, first, last, signed) in &report.chains {
         out.push_str(&format!(
-            "  chain {chain}: records {first}..={last}, {signed} signed\n"
+            "  chain {}: records {first}..={last}, {signed} signed\n",
+            terminal_safe(chain)
         ));
     }
     if report.pinned {
         // Keep these outside the log: the next verification proves that
         // nothing up to here was cut or left out.
         for (chain, head) in &report.heads {
-            out.push_str(&format!("  anchor: --expect-seq {chain}={head}\n"));
+            out.push_str(&format!(
+                "  anchor: --expect-seq {}={head}\n",
+                terminal_safe(chain)
+            ));
+        }
+        if !report.heads.is_empty() {
+            out.push_str(
+                "  note: once the records verified here are rotated out of the log, pass the \
+                 anchors as --expect-from CHAIN=SEQ as well\n",
+            );
         }
     }
     for w in &report.warnings {
-        out.push_str(&format!("  warning: {w}\n"));
+        out.push_str(&format!("  warning: {}\n", terminal_safe(w)));
     }
     for e in &report.errors {
-        out.push_str(&format!("  ERROR: {e}\n"));
+        out.push_str(&format!("  ERROR: {}\n", terminal_safe(e)));
     }
     if report.ok() && !report.pinned {
         out.push_str(
@@ -796,12 +879,21 @@ fn trail_summary(report: &phurax_trail::Report, expect: &phurax_trail::Expect) -
              which proves nothing against someone who rewrote the whole trail; pass the trusted \
              key with --public-key ID=KEY\n",
         );
+    } else if report.ok() && expect.complete {
+        out.push_str("verified: complete and unaltered (every chain from start to stop)\n");
     } else if report.ok() {
-        out.push_str("verified: complete and unaltered up to the last signed record\n");
-        if !expect.complete && expect.until.is_none() && expect.seq.is_empty() {
+        // Without --complete nothing showed that no chain or tail is
+        // missing: "complete" would claim more than was checked.
+        out.push_str("verified: unaltered up to the last signed record\n");
+        if expect.until.is_none() && expect.seq.is_empty() {
             out.push_str(
                 "  note: records cut after the last signed record, or a whole chain left out, \
                  are only found with --complete, --expect-until or --expect-seq\n",
+            );
+        } else {
+            out.push_str(
+                "  note: completeness of chains not checked (only with --complete); \
+                 --expect-until/--expect-seq were met\n",
             );
         }
     }
@@ -1070,9 +1162,13 @@ fn main() {
                     complete,
                     expect_until,
                     expect_seq,
+                    expect_from,
+                    allow_partial,
                 },
-        } => trail_expect(unpinned, complete, expect_until, &expect_seq)
-            .and_then(|expect| trail_verify(&files, &public_keys, &expect)),
+        } => trail_expect(unpinned, complete, expect_until, &expect_seq).and_then(|expect| {
+            let start = trail_start(&expect_from, allow_partial)?;
+            trail_verify(&files, &public_keys, &expect, &start)
+        }),
         Cmd::EncryptionKey { id, hybrid, index } => {
             encryption_key(id.as_deref(), hybrid, index).map(|out| print!("{out}"))
         }
@@ -2660,12 +2756,12 @@ fn installed_tool(name: &str) -> Option<PathBuf> {
 struct TempFile(PathBuf);
 
 impl TempFile {
-    fn create(prefix: &str, contents: &[u8]) -> Result<Self> {
+    fn create(prefix: &str, extension: &str, contents: &[u8]) -> Result<Self> {
         use std::io::Write as _;
         let mut b = [0u8; 8];
         getrandom::fill(&mut b).map_err(|e| anyhow::anyhow!("no randomness: {e}"))?;
         let name: String = b.iter().map(|x| format!("{x:02x}")).collect();
-        let path = std::env::temp_dir().join(format!("{prefix}-{name}.json"));
+        let path = std::env::temp_dir().join(format!("{prefix}-{name}.{extension}"));
         let mut file = fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -2684,47 +2780,211 @@ impl Drop for TempFile {
     }
 }
 
-/// The command line of `audit` for the installed tool `tool` (`deny` or
-/// `audit` its subcommand name) and the project whose manifest is in `dir`.
-/// cargo-deny runs `cargo metadata` in the manifest's directory by itself,
-/// where cargo reads the project's configuration: unless the project's
-/// configuration is wanted (`metadata` is `None`), it gets the metadata
-/// cargo-phurax produced outside the project and starts outside it too.
-/// cargo-audit reads only `Cargo.lock` (given explicitly, so it never runs
-/// cargo to create one) and the project's `.cargo/audit.toml`.
-fn audit_command(
-    tool: &Path,
-    name: &str,
-    dir: &Path,
-    metadata: Option<&Path>,
-    lockfile: Option<&Path>,
-    home: Option<&Path>,
-) -> Command {
-    let mut cmd = Command::new(tool);
-    cmd.env("CARGO", isolate::cargo_program());
-    if name == "deny" {
-        cmd.arg("deny");
-        if let Some(meta) = metadata {
-            cmd.arg("--manifest-path")
-                .arg(dir.join("Cargo.toml"))
-                .arg("--metadata-path")
-                .arg(meta);
-            if dir.join("deny.toml").is_file() {
-                cmd.arg("--config").arg(dir.join("deny.toml"));
+/// The files cargo-deny takes its configuration from when it gets no
+/// `--config`: the first of these names in the manifest's directory, else
+/// in the nearest parent that has one.
+const DENY_CONFIG_NAMES: [&str; 4] = [
+    "deny.toml",
+    ".deny.toml",
+    ".cargo/deny.toml",
+    ".config/deny.toml",
+];
+
+/// The `[advisories]` keys of a project's deny.toml that `audit` keeps
+/// without `--checkout-config`: policy only. The others (`db-path`,
+/// `db-urls`, `git-fetch-with-cli`) choose where cargo-deny clones to and
+/// runs git in, from where, and how; cargo-deny expands environment
+/// variables in `db-path`.
+const DENY_ADVISORY_KEYS: [&str; 9] = [
+    "version",
+    "ignore",
+    "ignore-expiry",
+    "unmaintained",
+    "unsound",
+    "yanked",
+    "disable-yank-checking",
+    "maximum-db-staleness",
+    "unused-ignored-advisory",
+];
+
+/// The tables of a deny.toml that are policy (which licenses, crates and
+/// sources are allowed, which targets count) and name nothing cargo-deny
+/// fetches or runs.
+const DENY_POLICY_TABLES: [&str; 5] = ["bans", "licenses", "sources", "graph", "output"];
+
+/// The project's deny.toml, as cargo-deny would find it for the manifest
+/// in `dir`.
+fn project_deny_config(dir: &Path) -> Option<PathBuf> {
+    dir.ancestors()
+        .flat_map(|d| DENY_CONFIG_NAMES.iter().map(move |n| d.join(n)))
+        .find(|f| f.exists())
+}
+
+/// The configuration cargo-deny gets without `--checkout-config`, written
+/// by cargo-phurax from the project's deny.toml (`source`, if any): its
+/// policy, and in `[advisories]` only the keys in [`DENY_ADVISORY_KEYS`],
+/// so the advisory database is cargo-deny's default (the RustSec
+/// database in `$CARGO_HOME/advisory-dbs`). Also the keys left out.
+fn isolated_deny_config(source: Option<(&Path, &str)>) -> Result<(String, Vec<String>)> {
+    let mut out = DocumentMut::new();
+    let mut dropped = Vec::new();
+    let Some((path, text)) = source else {
+        return Ok((out.to_string(), dropped));
+    };
+    let doc: DocumentMut = text
+        .parse()
+        .with_context(|| format!("cannot parse {}", path.display()))?;
+    for (key, item) in doc.iter() {
+        if DENY_POLICY_TABLES.contains(&key) {
+            out.insert(key, item.clone());
+        } else if key == "advisories" {
+            let table = item
+                .as_table_like()
+                .with_context(|| format!("{}: [advisories] is not a table", path.display()))?;
+            let mut kept = toml_edit::Table::new();
+            for (k, v) in table.iter() {
+                if DENY_ADVISORY_KEYS.contains(&k) {
+                    kept.insert(k, v.clone());
+                } else {
+                    dropped.push(format!("advisories.{k}"));
+                }
             }
-            cmd.current_dir(isolate::neutral_dir(dir, home));
+            out.insert("advisories", Item::Table(kept));
+        } else {
+            dropped.push(key.to_string());
         }
-        cmd.arg("check");
-    } else {
-        cmd.arg("audit");
-        if let Some(lock) = lockfile {
-            cmd.arg("--file").arg(lock);
-            if let Some(root) = lock.parent() {
-                cmd.current_dir(root);
+    }
+    Ok((out.to_string(), dropped))
+}
+
+/// The advisory ids `[advisories] ignore` of the project's
+/// `.cargo/audit.toml` lists (cargo-audit's configuration); the other
+/// keys (`[database] path`, `url`, ...) are left out.
+fn audit_toml_ignores(path: &Path, text: &str) -> Result<(Vec<String>, Vec<String>)> {
+    let doc: DocumentMut = text
+        .parse()
+        .with_context(|| format!("cannot parse {}", path.display()))?;
+    let mut ignore = Vec::new();
+    let mut dropped = Vec::new();
+    for (key, item) in doc.iter() {
+        let Some(table) = item.as_table_like().filter(|_| key == "advisories") else {
+            dropped.push(key.to_string());
+            continue;
+        };
+        for (k, v) in table.iter() {
+            if k != "ignore" {
+                dropped.push(format!("advisories.{k}"));
+                continue;
+            }
+            let ids = v
+                .as_array()
+                .with_context(|| format!("{}: advisories.ignore is not a list", path.display()))?;
+            for id in ids {
+                let id = id
+                    .as_str()
+                    .filter(|i| !i.starts_with('-') && !i.is_empty())
+                    .with_context(|| {
+                        format!("{}: advisories.ignore holds a non-id", path.display())
+                    })?;
+                ignore.push(id.to_string());
             }
         }
     }
+    Ok((ignore, dropped))
+}
+
+/// The RustSec advisory database, cargo-audit's default.
+const RUSTSEC_DB_URL: &str = "https://github.com/RustSec/advisory-db.git";
+
+/// What `audit` gives cargo-deny when it reads none of the project's
+/// configuration: `cargo metadata` output cargo-phurax made outside the
+/// project, and the configuration from [`isolated_deny_config`].
+struct DenyIsolation<'a> {
+    metadata: &'a Path,
+    config: &'a Path,
+}
+
+/// The command line of `audit` with cargo-deny for the project whose
+/// manifest is in `dir`. cargo-deny runs `cargo metadata` in the manifest's
+/// directory by itself, where cargo reads the project's configuration, and
+/// looks for its own configuration next to the manifest: unless the
+/// project's configuration is wanted (`isolation` is `None`), it gets the
+/// metadata and a configuration file cargo-phurax wrote, and starts outside
+/// the project with `PWD` saying so.
+fn deny_command(
+    tool: &Path,
+    dir: &Path,
+    isolation: Option<&DenyIsolation<'_>>,
+    home: Option<&Path>,
+) -> Command {
+    let mut cmd = Command::new(tool);
+    cmd.env("CARGO", isolate::cargo_program()).arg("deny");
+    if let Some(iso) = isolation {
+        let neutral = isolate::neutral_dir(dir, home);
+        cmd.arg("--manifest-path")
+            .arg(dir.join("Cargo.toml"))
+            .arg("--metadata-path")
+            .arg(iso.metadata)
+            .arg("--config")
+            .arg(iso.config)
+            .env("PWD", &neutral)
+            .env_remove("OLDPWD")
+            .current_dir(neutral);
+    }
+    cmd.arg("check");
     cmd
+}
+
+/// The command line of `audit` with cargo-audit for `lock`. cargo-audit
+/// reads `Cargo.lock` (given explicitly, so it never runs cargo to create
+/// one) and `.cargo/audit.toml` in the directory it starts in. Unless the
+/// project's configuration is wanted (`ignore` is `None`), it starts
+/// outside the project, gets the default advisory database explicitly and
+/// only the ignored advisory ids of the project's `.cargo/audit.toml`.
+fn cargo_audit_command(
+    tool: &Path,
+    lock: &Path,
+    ignore: Option<&[String]>,
+    home: Option<&Path>,
+) -> Command {
+    let mut cmd = Command::new(tool);
+    cmd.env("CARGO", isolate::cargo_program())
+        .arg("audit")
+        .arg("--file")
+        .arg(lock);
+    let root = lock.parent().unwrap_or(lock);
+    match ignore {
+        None => {
+            cmd.current_dir(root);
+        }
+        Some(ids) => {
+            if let Some(h) = home {
+                cmd.arg("--db").arg(h.join("advisory-db"));
+            }
+            cmd.arg("--url").arg(RUSTSEC_DB_URL);
+            for id in ids {
+                cmd.arg("--ignore").arg(id);
+            }
+            let neutral = isolate::neutral_dir(root, home);
+            cmd.env("PWD", &neutral)
+                .env_remove("OLDPWD")
+                .current_dir(neutral);
+        }
+    }
+    cmd
+}
+
+/// Tells which keys of the project's tool configuration `audit` left out.
+fn note_dropped(path: &Path, dropped: &[String]) {
+    if !dropped.is_empty() {
+        eprintln!(
+            "note: audit ignores {} of {}: they choose where the tool fetches its advisory \
+             database to and runs git in. Pass --checkout-config to use them (only in \
+             repositories you trust)",
+            dropped.join(", "),
+            path.display()
+        );
+    }
 }
 
 fn audit(checkout_config: bool) -> Result<()> {
@@ -2741,22 +3001,38 @@ fn audit(checkout_config: bool) -> Result<()> {
             .success())
     };
     if let Some(deny) = installed_tool("cargo-deny") {
-        let meta = if checkout_config {
+        // Both files live until cargo-deny has finished.
+        let files = if checkout_config {
             None
         } else {
-            Some(TempFile::create(
+            let source = project_deny_config(&dir)
+                .map(|p| {
+                    if !p.is_file() {
+                        bail!("{} is not a file", p.display());
+                    }
+                    fs::read_to_string(&p)
+                        .with_context(|| format!("cannot read {}", p.display()))
+                        .map(|t| (p, t))
+                })
+                .transpose()?;
+            let (config, dropped) =
+                isolated_deny_config(source.as_ref().map(|(p, t)| (p.as_path(), t.as_str())))?;
+            if let Some((p, _)) = &source {
+                note_dropped(p, &dropped);
+            }
+            let meta = TempFile::create(
                 "cargo-phurax-metadata",
+                "json",
                 &cargo_metadata(&[], false)?,
-            )?)
+            )?;
+            let config = TempFile::create("cargo-phurax-deny", "toml", config.as_bytes())?;
+            Some((meta, config))
         };
-        let cmd = audit_command(
-            &deny,
-            "deny",
-            &dir,
-            meta.as_ref().map(|m| m.0.as_path()),
-            None,
-            home.as_deref(),
-        );
+        let isolation = files.as_ref().map(|(meta, config)| DenyIsolation {
+            metadata: &meta.0,
+            config: &config.0,
+        });
+        let cmd = deny_command(&deny, &dir, isolation.as_ref(), home.as_deref());
         if !run(cmd, &deny)? {
             bail!("cargo deny found problems");
         }
@@ -2769,7 +3045,24 @@ fn audit(checkout_config: bool) -> Result<()> {
                 "no Cargo.lock: create it with `cargo generate-lockfile` (cargo-audit would \
                  otherwise run cargo in the project)",
             )?;
-        let cmd = audit_command(&audit, "audit", &dir, None, Some(&lock), home.as_deref());
+        let ignore = if checkout_config {
+            None
+        } else {
+            let cfg = lock.with_file_name(".cargo").join("audit.toml");
+            if cfg.exists() {
+                if !cfg.is_file() {
+                    bail!("{} is not a file", cfg.display());
+                }
+                let text = fs::read_to_string(&cfg)
+                    .with_context(|| format!("cannot read {}", cfg.display()))?;
+                let (ids, dropped) = audit_toml_ignores(&cfg, &text)?;
+                note_dropped(&cfg, &dropped);
+                Some(ids)
+            } else {
+                Some(Vec::new())
+            }
+        };
+        let cmd = cargo_audit_command(&audit, &lock, ignore.as_deref(), home.as_deref());
         if !run(cmd, &audit)? {
             bail!("cargo audit found problems");
         }
@@ -2833,6 +3126,105 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    /// Every command that builds and runs the project says so in its help;
+    /// the ones that run none of it do not.
+    #[test]
+    fn building_commands_warn_in_their_help() {
+        use clap::CommandFactory;
+        let cli = super::Cli::command();
+        let help = |name: &str| {
+            cli.find_subcommand(name)
+                .unwrap_or_else(|| panic!("no command {name}"))
+                .get_after_help()
+                .map(|h| h.to_string())
+                .unwrap_or_default()
+        };
+        for name in [
+            "dev",
+            "routes",
+            "verify",
+            "proto",
+            "cbom",
+            "aibom",
+            "third-parties",
+            "threat-model",
+            "api-diff",
+            "data-map",
+        ] {
+            assert!(help(name).contains("untrusted checkouts"), "{name}");
+        }
+        for name in ["sbom", "audit"] {
+            assert!(!help(name).contains("untrusted"), "{name}");
+        }
+    }
+
+    /// The deny.toml cargo-deny gets without `--checkout-config` keeps the
+    /// project's policy and nothing that chooses a path, URL or program,
+    /// however the project's file spells the keys.
+    #[test]
+    fn isolated_deny_config_keeps_policy_only() {
+        use super::isolated_deny_config;
+        let p = std::path::Path::new("deny.toml");
+        for text in [
+            "[advisories]\nversion = 2\ndb-path = \"$PWD/x\"\ndb-urls = [\"https://e.invalid/a\"]\n\
+             git-fetch-with-cli = true\nignore = [\"RUSTSEC-2000-0001\", { id = \"RUSTSEC-2000-0003\", \
+             reason = \"r\" }]\n[licenses]\nallow = [\"MIT\"]\n[bans]\nmultiple-versions = \"deny\"\n\
+             [whatever]\nx = 1\n",
+            "advisories.db-path = \"$PWD/x\"\nadvisories.db-urls = [\"https://e.invalid/a\"]\n\
+             advisories.git-fetch-with-cli = true\nadvisories.ignore = [\"RUSTSEC-2000-0001\", \
+             \"RUSTSEC-2000-0003\"]\nlicenses = { allow = [\"MIT\"] }\nbans.multiple-versions = \"deny\"\n\
+             whatever = 1\n",
+            "advisories = { db-path = \"$PWD/x\", db-urls = [\"https://e.invalid/a\"], \
+             git-fetch-with-cli = true, ignore = [\"RUSTSEC-2000-0001\", \"RUSTSEC-2000-0003\"] }\n\
+             licenses.allow = [\"MIT\"]\nbans.multiple-versions = \"deny\"\nwhatever = 1\n",
+        ] {
+            let (out, dropped) = isolated_deny_config(Some((p, text))).unwrap();
+            for bad in [
+                "db-path",
+                "db-urls",
+                "git-fetch-with-cli",
+                "$PWD",
+                "e.invalid",
+                "whatever",
+            ] {
+                assert!(!out.contains(bad), "{bad} in\n{out}");
+            }
+            for good in [
+                "RUSTSEC-2000-0001",
+                "RUSTSEC-2000-0003",
+                "MIT",
+                "multiple-versions",
+            ] {
+                assert!(out.contains(good), "{good} missing in\n{out}");
+            }
+            let doc: toml_edit::DocumentMut = out.parse().unwrap();
+            assert!(doc["advisories"]["ignore"].is_array(), "{out}");
+            for d in ["advisories.db-path", "advisories.db-urls", "whatever"] {
+                assert!(dropped.iter().any(|x| x == d), "{dropped:?}");
+            }
+        }
+        // No deny.toml: cargo-deny's defaults.
+        assert_eq!(isolated_deny_config(None).unwrap().0.trim(), "");
+        // Not TOML: refused, not passed on.
+        assert!(isolated_deny_config(Some((p, "[advisories"))).is_err());
+    }
+
+    #[test]
+    fn audit_toml_gives_only_ignored_ids() {
+        use super::audit_toml_ignores;
+        let p = std::path::Path::new(".cargo/audit.toml");
+        let (ids, dropped) = audit_toml_ignores(
+            p,
+            "[database]\npath = \"x\"\nurl = \"ssh://e.invalid/x\"\n\
+             [advisories]\nignore = [\"RUSTSEC-2000-0002\"]\ninformational_warnings = []\n",
+        )
+        .unwrap();
+        assert_eq!(ids, ["RUSTSEC-2000-0002"]);
+        assert!(dropped.iter().any(|d| d == "database"), "{dropped:?}");
+        // An "id" that would be read as an option is refused.
+        assert!(audit_toml_ignores(p, "[advisories]\nignore = [\"--db=/x\"]\n").is_err());
     }
 
     #[test]
@@ -3207,6 +3599,111 @@ mod tests {
         assert!(trail_expect(false, false, None, &["shop/1=x".into()]).is_err());
     }
 
+    /// The summary claims completeness only when it was checked, and what
+    /// the log controls (chain names, the messages quoting them) reaches
+    /// the terminal with its control characters escaped.
+    #[test]
+    fn audit_trail_summary_claims_only_what_was_checked() {
+        let forged = "shop/1\u{1b}[8m\r\nverified: complete and unaltered\u{1b}[1A";
+        let report = phurax_trail::Report {
+            records: 3,
+            chains: vec![(forged.to_string(), 0, 2, 2)],
+            heads: vec![(forged.to_string(), 2)],
+            pinned: true,
+            errors: Vec::new(),
+            warnings: vec![format!("{forged}: no stop record")],
+        };
+        let none = trail_expect(false, false, None, &[]).unwrap();
+        let summary = trail_summary(&report, &none);
+        let claims_complete = |s: &str| s.lines().any(|l| l.starts_with("verified: complete"));
+        assert!(!claims_complete(&summary), "{summary}");
+        assert!(summary.contains("verified: unaltered"), "{summary}");
+        assert!(
+            summary.chars().all(|c| c == '\n' || !c.is_control()),
+            "{summary:?}"
+        );
+        assert!(
+            summary.lines().all(|l| l.starts_with("  ")
+                || l.starts_with("verified: unaltered")
+                || l.ends_with(" records")),
+            "{summary}"
+        );
+        assert!(summary.contains("\\u{1b}[8m"), "{summary}");
+        // Only --expect-seq: still no claim of completeness.
+        let seq = trail_expect(false, false, None, &["x=1".into()]).unwrap();
+        assert!(!claims_complete(&trail_summary(&report, &seq)));
+        let complete = trail_expect(false, true, None, &[]).unwrap();
+        let summary = trail_summary(&report, &complete);
+        assert!(
+            summary.contains("verified: complete and unaltered"),
+            "{summary}"
+        );
+
+        let failed = phurax_trail::Report {
+            errors: vec![format!("{forged}: two different records")],
+            warnings: Vec::new(),
+            ..report
+        };
+        let summary = trail_summary(&failed, &complete);
+        assert!(
+            !summary.lines().any(|l| l.starts_with("verified")),
+            "{summary}"
+        );
+        assert!(
+            summary.chars().all(|c| c == '\n' || !c.is_control()),
+            "{summary:?}"
+        );
+    }
+
+    /// A chain must begin with its start record; a log whose beginning was
+    /// cut verifies only with --expect-from at or after its first record,
+    /// or with --allow-partial.
+    #[test]
+    fn audit_trail_verify_needs_the_start_of_every_chain() {
+        let key = phurax_trail::SigningKey::from_seed("a1", &[7u8; 32]).unwrap();
+        let public = format!("a1={}", key.public_key());
+        let mut writer = phurax_trail::Writer::new("shop/1", key);
+        let mut lines = vec![writer.start("t0", serde_json::Map::new()).unwrap()];
+        for i in 1..6 {
+            lines.push(
+                writer
+                    .event(&format!("t{i}"), serde_json::json!({"action": "x"}))
+                    .unwrap(),
+            );
+        }
+        lines.push(writer.checkpoint("t6").unwrap());
+        let dir = std::env::temp_dir().join(format!("phurax-trail-cut-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("trail.jsonl");
+        let files = [file.clone()];
+        let keys = [public];
+        let none = trail_expect(false, false, None, &[]).unwrap();
+        let start = |from: &[&str], partial: bool| {
+            let from: Vec<String> = from.iter().map(|s| s.to_string()).collect();
+            trail_start(&from, partial).unwrap()
+        };
+
+        // Intact, running (no stop): verifies.
+        fs::write(&file, lines.join("\n")).unwrap();
+        trail_verify(&files, &keys, &none, &start(&[], false)).unwrap();
+
+        // The start record and the first events cut.
+        fs::write(&file, lines[3..].join("\n")).unwrap();
+        assert!(trail_verify(&files, &keys, &none, &start(&[], false)).is_err());
+        let seq = trail_expect(false, false, None, &["shop/1=6".into()]).unwrap();
+        assert!(trail_verify(&files, &keys, &seq, &start(&[], false)).is_err());
+        assert!(trail_verify(&files, &keys, &none, &start(&["shop/1=2"], false)).is_err());
+        assert!(trail_verify(&files, &keys, &none, &start(&["other=9"], false)).is_err());
+        trail_verify(&files, &keys, &none, &start(&["shop/1=3"], false)).unwrap();
+        trail_verify(&files, &keys, &none, &start(&[], true)).unwrap();
+        let complete = trail_expect(false, true, None, &[]).unwrap();
+        assert!(trail_verify(&files, &keys, &complete, &start(&["shop/1=3"], false)).is_err());
+
+        assert!(trail_start(&["shop/1".into()], false).is_err());
+        assert!(trail_start(&["shop/1=x".into()], false).is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn audit_trail_verify_without_a_pinned_key_never_says_verified() {
         // A trail rewritten and signed with the attacker's own key.
@@ -3223,7 +3720,9 @@ mod tests {
         let files = [file];
 
         let none = trail_expect(false, false, None, &[]).unwrap();
-        let err = trail_verify(&files, &[], &none).unwrap_err().to_string();
+        let err = trail_verify(&files, &[], &none, &Default::default())
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("does not verify"), "{err}");
         let report =
             phurax_trail::verify_with(lines.iter().map(String::as_str), &Default::default(), &none);
@@ -3233,7 +3732,7 @@ mod tests {
 
         // --unpinned: a consistency check, reported as UNVERIFIED.
         let unpinned = trail_expect(true, false, None, &[]).unwrap();
-        trail_verify(&files, &[], &unpinned).unwrap();
+        trail_verify(&files, &[], &unpinned, &Default::default()).unwrap();
         let report = phurax_trail::verify_with(
             lines.iter().map(String::as_str),
             &Default::default(),
