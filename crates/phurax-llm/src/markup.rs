@@ -61,9 +61,85 @@ pub(crate) struct MdImage {
     /// The target as written (inline images only; references are not
     /// resolved).
     pub(crate) target: Option<String>,
-    /// The image text holds a code span or raw HTML, which a renderer may
-    /// read so that the image ends elsewhere.
+    /// A renderer may read it otherwise: the image text holds a code span
+    /// or raw HTML (so the image may end elsewhere), or the inline part is
+    /// not exactly what CommonMark accepts (a line break, a table cell
+    /// separator, text after the title, deep parentheses...), and then a
+    /// renderer reads `![text]` as a reference to a definition.
     pub(crate) ambiguous: bool,
+}
+
+/// Whether `s` (from `(` to `)`) is an inline destination and title exactly
+/// as CommonMark reads them, on one line.
+fn inline_exact(s: &[u8]) -> bool {
+    let Some(inner) = s.strip_prefix(b"(").and_then(|s| s.strip_suffix(b")")) else {
+        return false;
+    };
+    let punct = |k: usize| inner.get(k).is_some_and(u8::is_ascii_punctuation);
+    let blank = |c: &u8| matches!(c, b' ' | b'\t');
+    let mut k = inner.iter().take_while(|c| blank(c)).count();
+    if inner.get(k) == Some(&b'<') {
+        k += 1;
+        loop {
+            match inner.get(k) {
+                Some(b'\\') if punct(k + 1) => k += 2,
+                Some(b'>') => break,
+                None | Some(b'<' | b'\n' | b'\r') => return false,
+                Some(_) => k += 1,
+            }
+        }
+        k += 1;
+    } else {
+        let mut depth = 0usize;
+        while let Some(&c) = inner.get(k) {
+            match c {
+                b'\\' if punct(k + 1) => {
+                    k += 2;
+                    continue;
+                }
+                _ if c.is_ascii_control() || c == b' ' => break,
+                b'(' => {
+                    depth += 1;
+                    if depth > 8 {
+                        return false;
+                    }
+                }
+                b')' if depth == 0 => return false,
+                b')' => depth -= 1,
+                _ => {}
+            }
+            k += 1;
+        }
+        if depth != 0 {
+            return false;
+        }
+    }
+    let space = inner[k..].iter().take_while(|c| blank(c)).count();
+    k += space;
+    if k == inner.len() {
+        return true;
+    }
+    let close = match inner[k] {
+        b'"' => b'"',
+        b'\'' => b'\'',
+        b'(' => b')',
+        _ => return false,
+    };
+    if space == 0 {
+        return false;
+    }
+    k += 1;
+    loop {
+        match inner.get(k) {
+            Some(b'\\') if punct(k + 1) => k += 2,
+            Some(&c) if c == close => break,
+            None | Some(b'\n' | b'\r') => return false,
+            Some(b'(') if close == b')' => return false,
+            Some(_) => k += 1,
+        }
+    }
+    k += 1;
+    inner[k..].iter().all(blank)
 }
 
 /// The Markdown image at `start` (where the text has `![`).
@@ -92,17 +168,23 @@ pub(crate) fn md_image(text: &str, start: usize, budget: &mut Budget) -> Parse<M
     }
     let close = j;
     let ambiguous = text[start + 2..close].contains(['`', '<']);
-    let image = |end, target| {
+    let image = |end, target, exact: bool| {
         Parse::Done(MdImage {
             end,
             target,
-            ambiguous,
+            ambiguous: ambiguous || !exact,
         })
     };
     match b.get(close + 1) {
+        // `![ref]` at the end of the text is a reference image too, but a
+        // stream may still add `(target)`: the caller decides.
         None => Parse::Open,
         Some(b'(') => match destination(text, close + 1, budget) {
-            Parse::Done((end, target)) => image(end, Some(target)),
+            Parse::Done((end, target)) => {
+                let exact = !text[start..end].contains(['\n', '\r', '|'])
+                    && inline_exact(&b[close + 1..end]);
+                image(end, Some(target), exact)
+            }
             Parse::Open => Parse::Open,
             Parse::Unread => Parse::Unread,
         },
@@ -118,15 +200,15 @@ pub(crate) fn md_image(text: &str, start: usize, budget: &mut Budget) -> Parse<M
                         k += 2;
                         continue;
                     }
-                    Some(b']') => return image(k + 1, None),
+                    Some(b']') => return image(k + 1, None, true),
                     // Not a reference label: a shortcut reference.
-                    Some(b'[') => return image(close + 1, None),
+                    Some(b'[') => return image(close + 1, None, true),
                     _ => {}
                 }
                 k += 1;
             }
         }
-        Some(_) => image(close + 1, None),
+        Some(_) => image(close + 1, None, true),
     }
 }
 
@@ -200,24 +282,12 @@ pub(crate) fn destination(text: &str, open: usize, budget: &mut Budget) -> Parse
     }
 }
 
-/// The end of the destination of a reference definition whose `:` is at
+/// The end and the target of a reference definition whose `:` is at
 /// `colon` (`[ref]: target`, the target possibly on the next line).
-fn definition(text: &str, colon: usize, budget: &mut Budget) -> Parse<usize> {
+pub(crate) fn definition(text: &str, colon: usize, budget: &mut Budget) -> Parse<(usize, String)> {
     let b = text.as_bytes();
-    let mut k = colon + 1;
-    while matches!(b.get(k), Some(b' ' | b'\t')) {
-        k += 1;
-    }
-    if b.get(k) == Some(&b'\r') {
-        k += 1;
-    }
-    if b.get(k) == Some(&b'\n') {
-        k += 1;
-    }
-    while matches!(b.get(k), Some(b' ' | b'\t')) {
-        k += 1;
-    }
-    let angle = b.get(k) == Some(&b'<');
+    let (mut k, angle) = definition_start(text, colon);
+    let s = k + usize::from(angle);
     loop {
         if !budget.take() {
             return Parse::Unread;
@@ -228,12 +298,38 @@ fn definition(text: &str, colon: usize, budget: &mut Budget) -> Parse<usize> {
                 k += 2;
                 continue;
             }
-            Some(b'>') if angle => return Parse::Done(k + 1),
-            Some(c) if !angle && c.is_ascii_whitespace() => return Parse::Done(k),
+            Some(b'>') if angle => return Parse::Done((k + 1, text[s..k].to_string())),
+            Some(c) if !angle && c.is_ascii_whitespace() => {
+                return Parse::Done((k, text[s..k].to_string()));
+            }
             _ => {}
         }
         k += 1;
     }
+}
+
+/// Where the target of a reference definition whose `:` is at `colon`
+/// begins, and whether it is written in `<…>`.
+pub(crate) fn definition_start(text: &str, colon: usize) -> (usize, bool) {
+    let b = text.as_bytes();
+    let mut k = colon + 1;
+    while matches!(b.get(k), Some(b' ' | b'\t')) {
+        k += 1;
+    }
+    if b.get(k) == Some(&b'\r') {
+        k += 1;
+    }
+    if b.get(k) == Some(&b'\n') {
+        k += 1;
+        // Block quote markers of the next line.
+        while matches!(b.get(k), Some(b' ' | b'\t' | b'>')) {
+            k += 1;
+        }
+    }
+    while matches!(b.get(k), Some(b' ' | b'\t')) {
+        k += 1;
+    }
+    (k, b.get(k) == Some(&b'<'))
 }
 
 /// An HTML start tag.
@@ -254,6 +350,16 @@ pub(crate) fn tag_start(text: &str, i: usize) -> bool {
 
 fn html_space(c: u8) -> bool {
     matches!(c, b' ' | b'\t' | b'\n' | b'\r' | b'\x0c')
+}
+
+/// Whether a line of `text[range]` after the first begins with `>`: in a
+/// block quote CommonMark takes that `>` away before it reads the HTML, so
+/// a tag may end elsewhere than this reader sees.
+pub(crate) fn quote_marker_inside(text: &str, range: Range<usize>) -> bool {
+    text[range]
+        .split('\n')
+        .skip(1)
+        .any(|line| line.trim_start_matches([' ', '\t']).starts_with('>'))
 }
 
 /// The HTML start tag at `start`, read like the HTML tokenizer does
@@ -399,9 +505,14 @@ pub(crate) fn tag(text: &str, start: usize, budget: &mut Budget) -> Parse<Tag> {
 
 /// Ranges of a text where a placeholder must not be put back: Markdown link
 /// and image destinations (`](…)`, also `<…>` with spaces), reference
-/// definitions (`[ref]: …`) and whole HTML tags (every attribute value).
-/// A destination or definition the text ends in runs to the end; what the
-/// budget does not cover counts as a link too.
+/// definitions (`[ref]: …`), autolinks (`<…@…>`) and whole HTML tags (every
+/// attribute value; also what a placeholder put back after `<` makes one). A destination or definition the text ends in runs to
+/// the end; what the budget does not cover counts as a link too.
+///
+/// Every position where a renderer may begin one is read, also inside a
+/// construct already found (ranges overlap): a code span, comment, CDATA
+/// section or HTML block can make a renderer skip what this reader took
+/// for a tag or destination, and the real one may begin inside it.
 pub(crate) fn link_ranges(text: &str) -> Vec<Range<usize>> {
     let b = text.as_bytes();
     let mut budget = Budget::for_text(text);
@@ -414,25 +525,60 @@ pub(crate) fn link_ranges(text: &str) -> Vec<Range<usize>> {
         }
         if tag_start(text, i) {
             match tag(text, i, &mut budget) {
-                Parse::Done(t) => {
-                    out.push(i..t.end);
-                    i = t.end;
-                    continue;
-                }
+                // In a block quote the tag may go on after this end.
+                Parse::Done(t) if quote_marker_inside(text, i..t.end) => out.push(i..b.len()),
+                Parse::Done(t) => out.push(i..t.end),
                 Parse::Open => {}
                 Parse::Unread => {
                     out.push(i..b.len());
                     break;
                 }
             }
-        } else if b[i] == b']' && !escaped(text, i) {
+        } else if b[i] == b'<' {
+            // A placeholder put back right after `<` makes a tag
+            // (`<[EMAIL_1] style=…>` becomes `<ada@… style=…>`).
+            if b.get(i + 1).is_some_and(|c| !html_space(*c)) {
+                match tag(text, i, &mut budget) {
+                    Parse::Done(t) if quote_marker_inside(text, i..t.end) => {
+                        out.push(i..b.len());
+                    }
+                    Parse::Done(t) => out.push(i..t.end),
+                    // A stream holds it (a tag that begins with a letter
+                    // is held by `open_construct`).
+                    Parse::Open => out.push(i..b.len()),
+                    Parse::Unread => {
+                        out.push(i..b.len());
+                        break;
+                    }
+                }
+            }
+            // An autolink such as `<x.[EMAIL_1].evil.example>`.
+            let mut k = i + 1;
+            while let Some(&c) = b.get(k) {
+                if !budget.take() {
+                    out.push(i..b.len());
+                    return out;
+                }
+                if c.is_ascii_whitespace() || c == b'<' || c == b'>' {
+                    break;
+                }
+                k += 1;
+            }
+            match b.get(k) {
+                Some(b'>') => out.push(i..k + 1),
+                // The text ends inside it.
+                None => out.push(i..k),
+                Some(_) => {}
+            }
+        } else if b[i] == b']' {
+            // Escaped or not: in a code span a backslash is text.
             let end = match b.get(i + 1) {
                 Some(b'(') => match destination(text, i + 1, &mut budget) {
                     Parse::Done((end, _)) => Some(end),
                     _ => None,
                 },
                 Some(b':') => match definition(text, i + 1, &mut budget) {
-                    Parse::Done(end) => Some(end),
+                    Parse::Done((end, _)) => Some(end),
                     _ => None,
                 },
                 _ => {
@@ -441,11 +587,7 @@ pub(crate) fn link_ranges(text: &str) -> Vec<Range<usize>> {
                 }
             };
             match end {
-                Some(end) => {
-                    out.push(i..end);
-                    i = end;
-                    continue;
-                }
+                Some(end) => out.push(i..end),
                 None => {
                     out.push(i..b.len());
                     break;
@@ -486,11 +628,11 @@ pub(crate) fn open_construct(text: &str) -> Option<(usize, Defuse)> {
                 Parse::Open | Parse::Unread => Some(Defuse::Escape(i)),
             }
         } else if tag_start(text, i) {
+            // A complete tag is not skipped: a renderer may read it as
+            // text (in a code span or comment) and a tag or image that
+            // begins inside it as the real one.
             match tag(text, i, &mut budget) {
-                Parse::Done(t) => {
-                    i = t.end;
-                    continue;
-                }
+                Parse::Done(_) => None,
                 Parse::Open | Parse::Unread => Some(Defuse::Lt(i)),
             }
         } else if b[i] == b']' && !escaped(text, i) {
@@ -536,6 +678,23 @@ pub(crate) fn neutralise_long(held: &mut String, max: usize) {
             Defuse::Wait => return,
         }
     }
+}
+
+/// Text with every `[`, `]`, `\` and `<` made inert (`\[`, `\]`, `\\`,
+/// `&lt;`): no image, link, definition or tag can begin or end in it, also
+/// joined with what follows (for text a stream can hold no longer).
+pub(crate) fn defuse_all(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + text.len() / 8);
+    for c in text.chars() {
+        match c {
+            '[' => out.push_str("\\["),
+            ']' => out.push_str("\\]"),
+            '\\' => out.push_str("\\\\"),
+            '<' => out.push_str("&lt;"),
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 /// Named character references that may change how a URL reads; any other
@@ -637,18 +796,19 @@ fn decode(text: &str, markdown: bool) -> Option<String> {
                 i += 1;
                 continue;
             }
-            let value = u32::from_str_radix(&digits[..n.min(8)], if hex { 16 } else { 10 })
-                .ok()
-                .filter(|_| n <= 8)
-                .and_then(char::from_u32)
-                .filter(|c| *c != '\0')
-                .unwrap_or('\u{fffd}');
             let mut end = i + 1 + 1 + usize::from(hex) + n;
-            if b.get(end) == Some(&b';') {
+            let semicolon = b.get(end) == Some(&b';');
+            if semicolon {
                 end += 1;
             }
+            // CommonMark reads at most 7 decimal or 6 hex digits and needs
+            // the `;`, HTML reads any number of digits (leading zeros) and
+            // none: a reference the two read differently is unreadable.
+            if markdown && (!semicolon || n > if hex { 6 } else { 7 }) {
+                return None;
+            }
             out.push_str(&text[last..i]);
-            out.push(value);
+            out.push(numeric(&digits[..n], if hex { 16 } else { 10 }));
             i = end;
             last = i;
             continue;
@@ -667,6 +827,32 @@ fn decode(text: &str, markdown: bool) -> Option<String> {
     }
     out.push_str(&text[last..]);
     Some(out)
+}
+
+/// The character of a numeric character reference with these digits, as
+/// the HTML tokenizer decodes it (any number of leading zeros; zero, too
+/// large and surrogates become U+FFFD; 0x80–0x9F are read as
+/// windows-1252). CommonMark decodes the references it accepts the same
+/// way.
+fn numeric(digits: &str, radix: u32) -> char {
+    const C1: [char; 32] = [
+        '\u{20AC}', '\u{81}', '\u{201A}', '\u{192}', '\u{201E}', '\u{2026}', '\u{2020}',
+        '\u{2021}', '\u{2C6}', '\u{2030}', '\u{160}', '\u{2039}', '\u{152}', '\u{8D}', '\u{17D}',
+        '\u{8F}', '\u{90}', '\u{2018}', '\u{2019}', '\u{201C}', '\u{201D}', '\u{2022}', '\u{2013}',
+        '\u{2014}', '\u{2DC}', '\u{2122}', '\u{161}', '\u{203A}', '\u{153}', '\u{9D}', '\u{17E}',
+        '\u{178}',
+    ];
+    let mut value: u32 = 0;
+    for d in digits.chars() {
+        let d = d.to_digit(radix).unwrap_or(0);
+        value = value.saturating_mul(radix).saturating_add(d).min(0x11_0000);
+    }
+    match value {
+        0x80..=0x9F => C1[(value - 0x80) as usize],
+        _ => char::from_u32(value)
+            .filter(|c| *c != '\0')
+            .unwrap_or('\u{fffd}'),
+    }
 }
 
 /// Every way a frontend may read a target or attribute value: as written,
@@ -708,6 +894,22 @@ mod tests {
         assert!(decode("&unknownname;", false).is_none());
         assert_eq!(decode("\\/\\/e", true).unwrap(), "//e");
         assert_eq!(decode("\\&#58;", true).unwrap(), "&#58;");
+        // F-046: leading zeros as the HTML tokenizer reads them; a
+        // reference CommonMark reads otherwise is unreadable in Markdown.
+        assert_eq!(decode("&#x0000000003a;", false).unwrap(), ":");
+        assert_eq!(decode("&#00000000058;x", false).unwrap(), ":x");
+        assert_eq!(
+            decode("&#x80;&#0;&#xD800;", false).unwrap(),
+            "\u{20AC}\u{fffd}\u{fffd}"
+        );
+        assert_eq!(
+            decode("&#99999999999999999999;", false).unwrap(),
+            "\u{fffd}"
+        );
+        assert_eq!(decode("&#x3a;&#0000058;", true).unwrap(), "::");
+        assert!(decode("&#x000003a;", true).is_none());
+        assert!(decode("&#00000058;", true).is_none());
+        assert!(decode("&#58", true).is_none());
         let r = readings("&amp;#58;", false).unwrap();
         assert!(r.contains(&"&#58;".to_string()) && r.contains(&":".to_string()));
     }

@@ -80,6 +80,8 @@ pub mod approval;
 mod batch;
 mod budget;
 pub mod eval;
+#[cfg(test)]
+mod fuzz;
 pub mod governance;
 mod image;
 pub mod leak;
