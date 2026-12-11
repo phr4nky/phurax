@@ -18,13 +18,17 @@
 //!   `http.rate_limit.ipv6_prefix` network, /64 by default) holds at most
 //!   that many connections; more are closed right after the accept, so one
 //!   host cannot take every slot. Peers listed in
-//!   `http.rate_limit.trusted_proxies` (addresses or CIDR ranges, e.g. the
-//!   pod network of a Kubernetes ingress controller) are not limited:
+//!   `http.rate_limit.trusted_proxies` (addresses or CIDR ranges: only the
+//!   proxies themselves, e.g. a Kubernetes ingress controller's pod IPs, not
+//!   a whole pod network whose every pod could then forge its client
+//!   address) are not limited:
 //!   behind a proxy the peer is the proxy, which carries many clients (limit
 //!   connections per client on the proxy itself). Behind a proxy that is
 //!   not listed, every client shares the proxy's share, so list it or raise
 //!   the limit; the first time a client address reaches the limit, the log
-//!   says so with the address.
+//!   says so with the address. The share is one for all listeners of the
+//!   process: connections over TCP and over HTTP/3 (`[server.http3]`, also
+//!   WebTransport) count against the same share of an address.
 //! - `header_read_timeout_secs` applies to every HTTP/1.1 request, also
 //!   while a kept-alive connection waits for its next one, and to the first
 //!   request of any connection (HTTP/2 included), counted from the accept.
@@ -71,6 +75,42 @@ pub struct ConnectionLimits {
     /// A connection without a byte read or written for this long is closed
     /// (`None`: never).
     pub idle_timeout: Option<Duration>,
+    /// The open connections per client address. Every listener given a
+    /// clone of these limits (TCP and HTTP/3) counts against the same
+    /// share; [`ConnectionLimits::load`] and `default` start a fresh count.
+    pub shares: ClientShares,
+}
+
+/// Open connections per client address, shared by the listeners that get
+/// clones of one [`ConnectionLimits`]: one address holds
+/// `max_connections_per_client` connections over TCP and HTTP/3 together.
+/// Not configuration: two counts always compare equal.
+#[derive(Clone, Default)]
+pub struct ClientShares {
+    pub(crate) clients: Arc<Clients>,
+    pub(crate) warned: Arc<Mutex<WarnedClients>>,
+}
+
+impl std::fmt::Debug for ClientShares {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ClientShares")
+    }
+}
+
+impl PartialEq for ClientShares {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for ClientShares {}
+
+impl ClientShares {
+    /// Logs that `key` reached its share on `listener`, once per address.
+    pub(crate) fn at_limit(&self, key: IpAddr, peer: IpAddr, max: usize, listener: &str) {
+        let mut warned = self.warned.lock().unwrap_or_else(|e| e.into_inner());
+        at_client_limit(&mut warned, key, peer, max, listener);
+    }
 }
 
 impl Default for ConnectionLimits {
@@ -82,6 +122,7 @@ impl Default for ConnectionLimits {
             ipv6_prefix: 64,
             header_read_timeout: Duration::from_secs(30),
             idle_timeout: Some(Duration::from_secs(300)),
+            shares: ClientShares::default(),
         }
     }
 }
@@ -129,6 +170,7 @@ impl ConnectionLimits {
             ipv6_prefix,
             header_read_timeout: Duration::from_secs(header),
             idle_timeout: (idle > 0).then(|| Duration::from_secs(idle)),
+            shares: ClientShares::default(),
         })
     }
 
@@ -601,8 +643,8 @@ pub(crate) fn at_client_limit(
         max,
         listener,
         "http.max_connections_per_client reached by {peer}: its further connections are closed. \
-         If {peer} is a proxy or load balancer that carries many clients, list it (or its \
-         network, e.g. \"10.0.0.0/8\") in http.rate_limit.trusted_proxies; otherwise raise \
+         If {peer} is a proxy or load balancer that carries many clients, list it (or a range \
+         only such proxies use) in http.rate_limit.trusted_proxies; otherwise raise \
          http.max_connections_per_client (0 = off) if one host legitimately needs more"
     );
 }
@@ -623,9 +665,8 @@ where
     let builder = limits.builder();
     let graceful = hyper_util::server::graceful::GracefulShutdown::new();
     let slots = Arc::new(tokio::sync::Semaphore::new(limits.max_connections));
-    let clients = Arc::new(Clients::default());
+    let clients = limits.shares.clients.clone();
     let mut warned = false;
-    let mut warned_clients = WarnedClients::default();
     tokio::pin!(shutdown);
     loop {
         // A free slot first, then the next client: past the cap, clients
@@ -669,13 +710,9 @@ where
             match clients.take(key, limits.max_connections_per_client) {
                 Some(c) => Some(c),
                 None => {
-                    at_client_limit(
-                        &mut warned_clients,
-                        key,
-                        peer,
-                        limits.max_connections_per_client,
-                        "http",
-                    );
+                    limits
+                        .shares
+                        .at_limit(key, peer, limits.max_connections_per_client, "http");
                     // Closed at once; the slot is free again.
                     drop(tcp);
                     continue;

@@ -25,7 +25,7 @@
 //!
 //! [http.rate_limit]
 //! requests_per_minute = 600         # per client IP, 0 = off (default)
-//! trusted_proxies = ["10.0.0.1", "10.244.0.0/16"]  # X-Forwarded-For only behind these
+//! trusted_proxies = ["10.0.0.1", "10.0.5.0/28"]  # X-Forwarded-For only behind these (only the proxies, not a whole pod network)
 //! per_principal = 300               # per authenticated subject (phurax)
 //! per_tenant = 3000                 # per tenant (phurax)
 //! store = "redis"                   # share those counters between instances

@@ -520,11 +520,14 @@ spec:
 # The Ingress publishes every route of the HTTP port, the management routes
 # too (/q/metrics, /q/openapi, /q/health): block the /q/ prefix at the
 # ingress controller if they must stay internal.
-# Behind it every request comes from an ingress controller pod. List the
-# controller's pod network (CIDR) in phurax.toml under [http.rate_limit]
-# trusted_proxies, e.g. trusted_proxies = ["<pod CIDR of the controller>"],
-# so the client address comes from X-Forwarded-For; otherwise all clients
-# share one http.max_connections_per_client share and one rate limit.
+# Behind it every request comes from an ingress controller pod. In
+# phurax.toml under [http.rate_limit] list only the controller there:
+# trusted_proxies = ["<ingress controller pod IPs or CIDR>"] (its pod IPs,
+# a range only its pods get, or the source range of its Service), so the
+# client address comes from X-Forwarded-For. Do not list the whole pod
+# network: every pod in it could then forge its client address and get a
+# fresh rate limit and connection share per forged address. Unlisted, all
+# clients share one http.max_connections_per_client share and one rate limit.
 apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:
@@ -777,6 +780,14 @@ mod tests {
         ] {
             assert!(y.contains(needle), "missing `{needle}`:\n{y}");
         }
+        // Only the ingress controller is to be trusted, not the pod network:
+        // any pod in it could forge its client address.
+        assert!(
+            y.contains("<ingress controller pod IPs or CIDR>")
+                && y.contains("Do not list the whole pod")
+                && !y.contains("pod network (CIDR)"),
+            "{y}"
+        );
         // The autoscaler owns the replica count.
         assert!(!y.contains("  replicas: 2"), "{y}");
         assert_eq!(y.matches("\n---\n").count(), 6);
