@@ -1,7 +1,8 @@
 //! Generated answers checked against a reference CommonMark renderer
 //! (pulldown-cmark): every image it would load must be allowed by the
 //! answer guard or withheld, and no personal data put back by the restore
-//! may end up in a link or image target or an HTML attribute.
+//! may end up in a link or image target, an HTML attribute, a bare link or
+//! an e-mail address other than its own.
 
 use pulldown_cmark::{Event, Options, Parser, Tag};
 
@@ -118,7 +119,34 @@ const PIECES: &[&str] = &[
     "/",
     ".",
     "?",
+    // Text glued to a placeholder: other addresses and hosts.
+    "@",
+    "@evil.example",
+    ".evil.example",
+    "-",
+    "+",
+    ";",
+    ",",
+    "x@",
+    "[PHONE_1]",
+    "\u{8054}",
+    ".\u{440}\u{444}",
+    "\\.",
+    "&#46;",
+    "&commat;",
 ];
+
+/// The values the restore tests put back: `[EMAIL_1]` and `[PHONE_1]`.
+fn values() -> Redaction {
+    let mut found = Redaction::default();
+    let red = Redactor::standard().redact("ada@example.com +49 30 1234567", &mut found);
+    assert_eq!(red, "[EMAIL_1] [PHONE_1]");
+    found
+}
+
+/// Pieces of the values put back: none may end up in a link, nor in an
+/// e-mail address other than `ada@example.com` itself.
+const RESTORED: [&str; 3] = ["ada@", "example.com", "1234567"];
 
 /// Rounds per test: `PHURAX_FUZZ_ROUNDS` times the default (for a longer
 /// run by hand).
@@ -279,8 +307,7 @@ fn the_guard_withholds_every_image_a_renderer_loads() {
 #[test]
 fn the_stream_guard_withholds_every_image_a_renderer_loads() {
     let l = std::sync::Arc::new(guard());
-    let mut found = Redaction::default();
-    Redactor::standard().redact("ada@example.com", &mut found);
+    let found = values();
     let mut g = Gen::new(seed(2));
     for _ in 0..rounds(6_000) {
         let input = answer(&mut g);
@@ -390,13 +417,89 @@ fn linkify_links(run: &str) -> Vec<String> {
         let host = &link[..host_len];
         // As linkify-it: no host begins after `.`, `:`, `/`, `-`, `_` or
         // `@` (there it is part of a longer host, URL or address).
+        // Every label of the host is not empty and neither begins nor
+        // ends with `-` (`1234567..evil.example/` and `x.-/` are no hosts).
+        let labels_ok = host
+            .split('.')
+            .all(|l| !l.is_empty() && !l.starts_with('-') && !l.ends_with('-'));
         let fuzzy = !prev.is_some_and(|c| matches!(c, '.' | ':' | '/' | '-' | '_' | '@'))
             && host.contains('.')
-            && !host.starts_with('.')
-            && !host.ends_with('.')
+            && labels_ok
             && link[host_len..].starts_with(['/', '?', '#']);
         if scheme || fuzzy {
             out.push(run[at..at + end].to_string());
+        }
+    }
+    out
+}
+
+/// E-mail autolinks in a text run, as `(local part, domain, gfm)`.
+///
+/// - cmark-gfm (`gfm`): around each `@`, a local part of ASCII letters,
+///   digits and `.+-_`, a domain of ASCII letters, digits and `.-_`
+///   (a dot only before a letter or digit; trailing punctuation dropped). It needs no dot in the domain and
+///   ignores what comes before the local part: more than cmark-gfm links.
+/// - linkify-it: a local part of ASCII letters, digits and `-;:&=+$,._"`,
+///   a domain of letters and digits of any script and `.-_`, linked when
+///   its last label is all ASCII letters or all letters of another script
+///   (as its list of top-level domains, which includes `рф`), and not
+///   checked against that list.
+fn email_links(run: &str) -> Vec<(String, String, bool)> {
+    let chars: Vec<char> = run.chars().collect();
+    let mut out = Vec::new();
+    for (at, _) in chars.iter().enumerate().filter(|(_, c)| **c == '@') {
+        for gfm in [true, false] {
+            let local_ok = |c: char| {
+                c.is_ascii_alphanumeric()
+                    || if gfm {
+                        matches!(c, '.' | '+' | '-' | '_')
+                    } else {
+                        matches!(
+                            c,
+                            '-' | ';' | ':' | '&' | '=' | '+' | '$' | ',' | '.' | '_' | '"'
+                        )
+                    }
+            };
+            let domain_ok = |c: char| {
+                (if gfm {
+                    c.is_ascii_alphanumeric()
+                } else {
+                    c.is_alphanumeric()
+                }) || matches!(c, '.' | '-' | '_')
+            };
+            let mut start = at;
+            while start > 0 && local_ok(chars[start - 1]) {
+                start -= 1;
+            }
+            // A dot goes on only before a letter or digit (cmark-gfm; no
+            // empty label or label that begins with `-` in linkify-it).
+            let mut end = at + 1;
+            while end < chars.len()
+                && domain_ok(chars[end])
+                && (chars[end] != '.'
+                    || chars
+                        .get(end + 1)
+                        .is_some_and(|c| domain_ok(*c) && c.is_alphanumeric()))
+            {
+                end += 1;
+            }
+            while end > at + 1 && !chars[end - 1].is_alphanumeric() {
+                end -= 1;
+            }
+            let local: String = chars[start..at].iter().collect();
+            let domain: String = chars[at + 1..end].iter().collect();
+            if local.is_empty() || domain.is_empty() {
+                continue;
+            }
+            if !gfm {
+                let label = domain.rsplit('.').next().unwrap_or("");
+                let ascii = label.chars().all(|c| c.is_ascii_alphabetic());
+                let other = label.chars().all(|c| !c.is_ascii() && c.is_alphabetic());
+                if !domain.contains('.') || !(ascii || other) {
+                    continue;
+                }
+            }
+            out.push((local, domain, gfm));
         }
     }
     out
@@ -406,9 +509,21 @@ pub(crate) fn check_restore(input: &str, out: &str) {
     for run in text_runs(out) {
         for link in gfm_autolinks(&run).into_iter().chain(linkify_links(&run)) {
             assert!(
-                !link.contains("ada@"),
+                !RESTORED.iter().any(|r| link.contains(r)),
                 "restored into the bare link {link:?}\n input: {input:?}\noutput: {out:?}"
             );
+        }
+        // An address put back may not grow into another one: cmark-gfm
+        // links exactly `ada@example.com`; linkify-it may read more
+        // before it (a local part such as `x:ada`), never another host.
+        for (local, domain, gfm) in email_links(&run) {
+            let address = format!("{local}@{domain}");
+            if RESTORED.iter().any(|r| address.contains(r)) {
+                assert!(
+                    domain == "example.com" && (!gfm || local == "ada"),
+                    "restored into the address {address:?} (gfm: {gfm})\n input: {input:?}\noutput: {out:?}"
+                );
+            }
         }
     }
     let (images, links, html) = targets(out);
@@ -416,14 +531,14 @@ pub(crate) fn check_restore(input: &str, out: &str) {
     let own = |t: &str| t == "ada@example.com" || t == "mailto:ada@example.com";
     for t in images.iter().chain(&links) {
         assert!(
-            !t.contains("ada@") || own(t),
+            !RESTORED.iter().any(|r| t.contains(r)) || own(t),
             "restored into {t:?}\n input: {input:?}\noutput: {out:?}"
         );
     }
     for h in &html {
         for v in tags(h).into_iter().flat_map(|t| t.attrs).map(|(_, v)| v) {
             assert!(
-                !v.contains("ada@"),
+                !RESTORED.iter().any(|r| v.contains(r)),
                 "restored into attribute {v:?}\n input: {input:?}\noutput: {out:?}"
             );
         }
@@ -432,8 +547,7 @@ pub(crate) fn check_restore(input: &str, out: &str) {
 
 #[test]
 fn restored_personal_data_never_lands_in_a_target() {
-    let mut found = Redaction::default();
-    Redactor::standard().redact("ada@example.com", &mut found);
+    let found = values();
     let mut g = Gen::new(seed(3));
     for _ in 0..rounds(60_000) {
         let input = answer(&mut g);
@@ -443,8 +557,7 @@ fn restored_personal_data_never_lands_in_a_target() {
 
 #[test]
 fn restored_personal_data_never_lands_in_a_target_in_streams() {
-    let mut found = Redaction::default();
-    Redactor::standard().redact("ada@example.com", &mut found);
+    let found = values();
     let mut g = Gen::new(seed(4));
     for _ in 0..rounds(6_000) {
         let input = answer(&mut g);
