@@ -45,7 +45,11 @@ async fn instances_share_the_budget() {
     assert_eq!(err.status(), 429);
 
     let redis = a.container().get::<Redis>().await.unwrap();
-    let keys: Vec<String> = redis.connection().keys("phurax:llm:*").await.unwrap();
+    let keys: Vec<String> = redis
+        .connection()
+        .keys("phurax:*:llm:budget:*")
+        .await
+        .unwrap();
     assert!(!keys.is_empty());
     assert!(keys.iter().all(|k| !k.contains(tenant.id())), "{keys:?}");
 }
