@@ -9,9 +9,11 @@ use phurax::prelude::*;
 use phurax::testing::TestApp;
 use serde::{Deserialize, Serialize};
 
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[derive(Serialize, Deserialize, Validate, Clone, Debug, PartialEq)]
 struct OrderPlaced {
     id: u32,
+    /// Messages break this rule like a REST body would: dead letter.
+    #[validate(range(max = 1_000_000))]
     total_cents: u64,
 }
 
@@ -104,8 +106,25 @@ async fn publish_consume_and_dead_letter() {
         .publish("it.orders", &"not an order")
         .await
         .unwrap();
-    eventually("two dead letters", || DEAD.lock().unwrap().len() >= 2).await;
-    assert!(RECEIVED.lock().unwrap().iter().all(|o| o.id != 13));
+    // `#[derive(Validate)]` rules hold for messages as for REST bodies.
+    messaging
+        .publish(
+            "it.orders",
+            &OrderPlaced {
+                id: 14,
+                total_cents: 2_000_000,
+            },
+        )
+        .await
+        .unwrap();
+    eventually("three dead letters", || DEAD.lock().unwrap().len() >= 3).await;
+    assert!(
+        RECEIVED
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|o| o.id != 13 && o.id != 14)
+    );
 
     // Topics are validated before anything is sent.
     assert!(messaging.publish("it.*", &order).await.is_err());

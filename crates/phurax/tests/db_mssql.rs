@@ -298,6 +298,47 @@ async fn a_dropped_transaction_never_reaches_the_next_user() {
 }
 
 #[phurax::test]
+async fn session_state_never_reaches_the_next_user() {
+    // One connection: the next user gets the same one, unless the pool
+    // closed it.
+    let Some((_app, db)) = start(builder().set("db.max_connections", 1i64)).await else {
+        return;
+    };
+    let context =
+        "SELECT CAST(SESSION_CONTEXT(N'phurax_tenant') AS NVARCHAR(50)) AS t, @@SPID AS spid";
+    let read = |rows: Vec<phurax::db::Row>| {
+        (
+            phurax::db::column::<Option<String>>(&rows[0], "t").unwrap(),
+            phurax::db::column::<i16>(&rows[0], "spid").unwrap(),
+        )
+    };
+    let before = read(db.query(context, &[]).await.unwrap());
+    assert_eq!(before.0, None);
+    {
+        let mut conn = db.connection().await.unwrap();
+        conn.execute("EXEC sp_set_session_context N'phurax_tenant', N'acme'", &[])
+            .await
+            .unwrap();
+        let (tenant, _) = read(conn.query(context, &[]).await.unwrap());
+        assert_eq!(tenant.as_deref(), Some("acme"));
+    }
+    let (tenant, _) = read(db.query(context, &[]).await.unwrap());
+    assert_eq!(tenant, None, "the session context of the previous user");
+
+    // A connection whose raw client was handed out is not reused either.
+    let spid = {
+        let mut conn = db.connection().await.unwrap();
+        let _ = conn.client();
+        read(conn.query(context, &[]).await.unwrap()).1
+    };
+    let (_, next) = read(db.query(context, &[]).await.unwrap());
+    assert_ne!(next, spid, "the pool closed the connection");
+    // Ordinary statements keep the connection pooled.
+    let (_, again) = read(db.query(context, &[]).await.unwrap());
+    assert_eq!(again, next);
+}
+
+#[phurax::test]
 async fn claim_message_leaves_the_transaction_usable() {
     let Some((_app, db)) = start(builder()).await else {
         return;

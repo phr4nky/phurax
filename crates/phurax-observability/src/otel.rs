@@ -438,6 +438,23 @@ pub fn continue_trace<'a>(
     span: &tracing::Span,
     headers: impl IntoIterator<Item = (&'a str, &'a str)>,
 ) {
+    let _ = span.set_parent(extract(headers));
+}
+
+/// For a sender whose trace context is not trusted (a message from a queue
+/// anyone may publish to): `span` starts a new trace (with its own sampling
+/// decision) and only links to the trace named in `headers`, so the sender
+/// can neither join a trace of its choice nor force or suppress sampling.
+/// Call it where [`continue_trace`] would be called.
+pub fn link_trace<'a>(span: &tracing::Span, headers: impl IntoIterator<Item = (&'a str, &'a str)>) {
+    use opentelemetry::trace::TraceContextExt as _;
+    let named = extract(headers).span().span_context().clone();
+    if named.is_valid() {
+        span.add_link(named);
+    }
+}
+
+fn extract<'a>(headers: impl IntoIterator<Item = (&'a str, &'a str)>) -> opentelemetry::Context {
     struct Map(Vec<(String, String)>);
     impl Extractor for Map {
         fn get(&self, key: &str) -> Option<&str> {
@@ -454,8 +471,7 @@ pub fn continue_trace<'a>(
         .into_iter()
         .map(|(k, v)| (k.to_string(), v.to_string()))
         .collect());
-    let parent = TraceContextPropagator::new().extract(&map);
-    let _ = span.set_parent(parent);
+    TraceContextPropagator::new().extract(&map)
 }
 
 #[cfg(test)]

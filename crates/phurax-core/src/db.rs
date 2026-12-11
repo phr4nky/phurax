@@ -461,28 +461,43 @@ pub struct SqlSyntax {
     pub quotes: &'static [(char, char)],
     /// `#` starts a comment (MySQL).
     pub hash_comments: bool,
+    /// `$tag$…$tag$` and `$$…$$` are strings (PostgreSQL, CQL). They are
+    /// refused: the text inside could hide a `)`.
+    pub dollar_quotes: bool,
+    /// `q'[…]'` / `nq'{…}'` are strings with their own delimiters (Oracle).
+    /// They are refused.
+    pub q_quotes: bool,
 }
 
 impl SqlSyntax {
-    /// PostgreSQL and Oracle: `'text'`, `"ident"`.
+    /// PostgreSQL, Oracle and CQL: `'text'`, `"ident"` (dollar quotes and
+    /// `q'…'` quotes are refused).
     pub const STANDARD: SqlSyntax = SqlSyntax {
         quotes: &[('\'', '\''), ('"', '"')],
         hash_comments: false,
+        dollar_quotes: true,
+        q_quotes: true,
     };
     /// MySQL / MariaDB: also `` `ident` `` and `#` comments.
     pub const MYSQL: SqlSyntax = SqlSyntax {
         quotes: &[('\'', '\''), ('"', '"'), ('`', '`')],
         hash_comments: true,
+        dollar_quotes: false,
+        q_quotes: false,
     };
     /// SQLite: `'…'`, `"…"`, `` `…` `` and `[…]`.
     pub const SQLITE: SqlSyntax = SqlSyntax {
         quotes: &[('\'', '\''), ('"', '"'), ('`', '`'), ('[', ']')],
         hash_comments: false,
+        dollar_quotes: false,
+        q_quotes: false,
     };
     /// SQL Server: `'…'`, `"…"` and `[…]`.
     pub const MSSQL: SqlSyntax = SqlSyntax {
         quotes: &[('\'', '\''), ('"', '"'), ('[', ']')],
         hash_comments: false,
+        dollar_quotes: false,
+        q_quotes: false,
     };
 }
 
@@ -493,8 +508,9 @@ impl SqlSyntax {
 /// tenant filter must not depend on how they are written: a fragment that
 /// could leave its parentheses (`"id = $1) OR (1=1"`), end the statement
 /// (`;`) or comment out the rest (`--`, `/*`, `#` on MySQL) is refused, as
-/// are backslashes (escape rules differ between databases and modes) and
-/// unclosed quotes. The error is internal (`500`); the log names the
+/// are backslashes (escape rules differ between databases and modes),
+/// unclosed quotes, and quotes with their own delimiters (PostgreSQL and
+/// CQL dollar quotes, Oracle `q'…'`), whose content this check cannot see. The error is internal (`500`); the log names the
 /// fragment and the reason.
 pub fn check_clause(what: &str, sql: &str, syntax: SqlSyntax) -> Result<()> {
     let refuse = |why: &str| {
@@ -504,7 +520,26 @@ pub fn check_clause(what: &str, sql: &str, syntax: SqlSyntax) -> Result<()> {
     };
     let mut depth = 0i32;
     let mut chars = sql.chars().peekable();
+    // The character before `c` outside quotes: `$tag$` opens a string only
+    // where an identifier (which may contain `$`) does not continue.
+    let mut prev = None::<char>;
+    let ident = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '$');
     while let Some(c) = chars.next() {
+        let before = prev.replace(c);
+        if syntax.dollar_quotes
+            && c == '$'
+            && !ident(before)
+            && chars
+                .peek()
+                .is_some_and(|n| *n == '$' || n.is_alphabetic() || *n == '_')
+        {
+            return refuse("dollar-quoted strings are not allowed");
+        }
+        // `q'` and `nq'`: an identifier is never directly followed by a
+        // string, so a `q` before the quote is the prefix.
+        if syntax.q_quotes && c == '\'' && matches!(before, Some('q' | 'Q')) {
+            return refuse("q-quoted strings are not allowed");
+        }
         if let Some(&(_, close)) = syntax.quotes.iter().find(|(open, _)| *open == c) {
             loop {
                 match chars.next() {
@@ -591,6 +626,14 @@ mod clause_tests {
             ("[group] = ?1", SqlSyntax::SQLITE),
             ("[a)] = @P1", SqlSyntax::MSSQL),
             ("created_at DESC, id", SqlSyntax::STANDARD),
+            // Placeholders and identifiers with `$` are no dollar quotes.
+            ("a = $1 AND b = $2", SqlSyntax::STANDARD),
+            ("v$session.sid = :1", SqlSyntax::STANDARD),
+            ("price$ = $1", SqlSyntax::STANDARD),
+            ("seq = 'q'", SqlSyntax::STANDARD),
+            ("a$$b = $1", SqlSyntax::STANDARD),
+            // MySQL has no dollar quotes.
+            ("a = $x", SqlSyntax::MYSQL),
         ] {
             check_clause("clause", sql, syntax).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
         }
@@ -611,6 +654,15 @@ mod clause_tests {
             ("[a = 1", SqlSyntax::MSSQL),
             // `[` is no quote on PostgreSQL: its parentheses count.
             ("arr[1) OR (1=1] = 1", SqlSyntax::STANDARD),
+            // Dollar quotes (PostgreSQL, CQL): the checker would take the
+            // `'` inside for a quote and miss the `)` between them.
+            ("a = $$'$$) OR (1=1 OR b = $$'$$", SqlSyntax::STANDARD),
+            ("a = $x$'$x$) OR (1=1 OR b = $x$'$x$", SqlSyntax::STANDARD),
+            ("a = $_$x$_$", SqlSyntax::STANDARD),
+            // Oracle q-quotes: `q'[')]'` hides the `)`.
+            ("a = q'[') OR (1=1 OR b = ']'", SqlSyntax::STANDARD),
+            ("a = Q'{x}'", SqlSyntax::STANDARD),
+            ("a = nq'<x>'", SqlSyntax::STANDARD),
         ] {
             assert!(
                 check_clause("clause", sql, syntax).is_err(),

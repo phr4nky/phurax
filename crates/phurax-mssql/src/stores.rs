@@ -479,6 +479,15 @@ CREATE TABLE phurax_subject_keys (
     created_at DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME()
 )";
 
+/// `WHERE subject = @P1`, compared exactly: T-SQL's `=` ignores trailing
+/// spaces under every collation (`victim ` equals `victim`). The first
+/// comparison uses the key, the second compares the lengths in bytes.
+macro_rules! exact_subject {
+    () => {
+        "WHERE subject = @P1 AND DATALENGTH(subject) = DATALENGTH(@P1)"
+    };
+}
+
 #[async_trait]
 impl SubjectKeyStore for Db {
     async fn create_subject_keys(&self) -> Result<()> {
@@ -488,7 +497,10 @@ impl SubjectKeyStore for Db {
     async fn get_subject_key(&self, subject: &str) -> Result<Option<String>> {
         let rows = self
             .query(
-                "SELECT wrapped_key FROM phurax_subject_keys WHERE subject = @P1",
+                concat!(
+                    "SELECT wrapped_key FROM phurax_subject_keys ",
+                    exact_subject!()
+                ),
                 &[&subject],
             )
             .await?;
@@ -511,7 +523,7 @@ impl SubjectKeyStore for Db {
     async fn delete_subject_key(&self, subject: &str) -> Result<bool> {
         let n = self
             .execute(
-                "DELETE FROM phurax_subject_keys WHERE subject = @P1",
+                concat!("DELETE FROM phurax_subject_keys ", exact_subject!()),
                 &[&subject],
             )
             .await?;

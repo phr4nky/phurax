@@ -96,6 +96,14 @@ fn check_subject(subject: &str) -> Result<()> {
              (use an opaque id, not an e-mail address)"
         )));
     }
+    // MySQL's PAD SPACE collations and SQL Server's `=` ignore trailing
+    // spaces: `victim ` would match the key of `victim`, and erasing it
+    // would shred the other subject's data.
+    if subject.trim() != subject {
+        return Err(Error::bad_request(
+            "erasure: the subject id starts or ends with whitespace; trim it (use an opaque id)",
+        ));
+    }
     if subject.starts_with(TOMBSTONE_PREFIX) {
         return Err(Error::bad_request(format!(
             "erasure: subject ids starting with `{TOMBSTONE_PREFIX}` are reserved for erasure \
@@ -649,5 +657,40 @@ mod tests {
                 .is_err()
         );
         assert!(a.open::<i32>("s", "t.c", "pxe1.dev.AAAA").await.is_err());
+    }
+
+    /// Some databases compare `victim ` and `victim` as equal: a subject
+    /// with leading or trailing whitespace is refused before any store call,
+    /// so erasing it cannot shred another subject's key.
+    #[tokio::test]
+    async fn refuses_subjects_with_surrounding_whitespace() {
+        let store = Arc::new(MemoryStore::default());
+        let a = erasure(store.clone(), 60);
+        let sealed = a.seal("victim", "t.c", &7).await.unwrap();
+        for padded in [
+            "victim ",
+            " victim",
+            "victim\u{a0}",
+            "victim\u{3000}",
+            "victim\t",
+        ] {
+            assert!(
+                matches!(a.erase(padded).await, Err(Error::BadRequest(_))),
+                "{padded:?}"
+            );
+            assert!(a.seal(padded, "t.c", &1).await.is_err(), "{padded:?}");
+            assert!(
+                a.open::<i32>(padded, "t.c", &sealed).await.is_err(),
+                "{padded:?}"
+            );
+            assert!(a.forget_erasure(padded).await.is_err(), "{padded:?}");
+        }
+        assert_eq!(
+            a.open::<i32>("victim", "t.c", &sealed).await.unwrap(),
+            Some(7)
+        );
+        assert!(store.get_subject_key("victim").await.unwrap().is_some());
+        // Inner spaces stay allowed.
+        assert!(a.seal("first last", "t.c", &1).await.is_ok());
     }
 }

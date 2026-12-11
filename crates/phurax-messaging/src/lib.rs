@@ -33,10 +33,16 @@
 //!
 //! Delivery: every message is handled by one instance of a consumer group.
 //! A message whose payload is too large or not valid JSON for the handler's
-//! type, or whose handler returns an error, is published to `<topic>.dlq`
-//! and acknowledged, so a single poisoned message never blocks a consumer.
-//! On Kafka offsets are committed only after the handler (or the
-//! dead-letter publish) finished: at-least-once.
+//! type, breaks the type's `#[derive(Validate)]` rules, or whose handler
+//! returns an error, is published to `<topic>.dlq` and acknowledged, so a
+//! single poisoned message never blocks a consumer. If the dead-letter
+//! publish fails, the message is not acknowledged (Kafka: the offset is not
+//! committed) and is handled again after a pause: at-least-once.
+//!
+//! Consumers start a new trace for each message and link to the trace named
+//! in its `traceparent` header, as anyone who can publish to the topic sets
+//! it. `messaging.trust_incoming_context = true` continues that trace
+//! instead (all producers are your own services).
 //!
 //! Every published message carries a `phurax-message-id` header (a UUID, or
 //! the id given to [`Messaging::publish_with_id`]). A consumer method may
@@ -101,17 +107,47 @@ pub const MAX_MESSAGE_ID_LEN: usize = 200;
 /// (Kafka topic/partition/offset, JetStream stream sequence). Core NATS has
 /// neither and no redelivery: such messages get a random id.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct MessageId(String);
+pub struct MessageId {
+    id: String,
+    /// For an id the producer assigned to a CloudEvent: the topic and the
+    /// event's `source`. CloudEvents ids are unique only per source
+    /// (`source` + `id` identify an event), so idempotent consumers record
+    /// them under this scope. (Without a source the handler name, bound to
+    /// one topic, is the scope.)
+    scope: Option<String>,
+}
 
 impl MessageId {
+    fn new(id: String) -> Self {
+        Self { id, scope: None }
+    }
+
     /// The id, e.g. a UUID or `kafka:orders:0:42`.
     pub fn as_str(&self) -> &str {
-        &self.0
+        &self.id
+    }
+
+    /// Where a producer-assigned CloudEvents id is unique: the topic and
+    /// the event's `source`, separated by a newline (`None` without a
+    /// source, for broker positions and for ids made with
+    /// `MessageId::try_from`). Used by `Processed`.
+    #[doc(hidden)]
+    pub fn scope(&self) -> Option<&str> {
+        self.scope.as_deref()
+    }
+
+    fn scoped(mut self, topic: &str, source: Option<&str>) -> Self {
+        if let Some(source) = source
+            && self.is_assigned()
+        {
+            self.scope = Some(format!("{topic}\n{source}"));
+        }
+        self
     }
 
     /// `true` for an id the producer assigned (not a broker position).
     pub fn is_assigned(&self) -> bool {
-        !self.0.contains(':')
+        !self.id.contains(':')
     }
 
     /// `phurax-message-id`, else a CloudEvents id (`ce_id` / `ce-id`) of
@@ -125,8 +161,17 @@ impl MessageId {
                     .find(|(k, _)| k == name)
                     .map(|(_, v)| v.as_str())
                     .filter(|v| valid_message_id(v))
-                    .map(|v| Self(v.to_string()))
+                    .map(|v| Self::new(v.to_string()))
             })
+    }
+
+    /// The CloudEvents `source` of a binary-mode event (`ce_source` on
+    /// Kafka, `ce-source` on NATS).
+    fn source_header(headers: &[(String, String)]) -> Option<&str> {
+        headers
+            .iter()
+            .find(|(k, _)| k == "ce_source" || k == "ce-source")
+            .map(|(_, v)| v.as_str())
     }
 }
 
@@ -137,7 +182,7 @@ impl TryFrom<String> for MessageId {
     /// `Processed::contains`.
     fn try_from(id: String) -> Result<Self> {
         if valid_message_id(&id) {
-            Ok(Self(id))
+            Ok(Self::new(id))
         } else {
             Err(Error::bad_request("invalid message id"))
         }
@@ -146,7 +191,7 @@ impl TryFrom<String> for MessageId {
 
 impl std::fmt::Display for MessageId {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.id)
     }
 }
 
@@ -271,14 +316,16 @@ pub fn consumers() -> Vec<(&'static str, &'static str)> {
 /// (`traceparent`, `tracestate`), never application data.
 type TraceHeaders = Vec<(String, String)>;
 
-const TRACE_HEADERS: [&str; 6] = [
+const TRACE_HEADERS: [&str; 8] = [
     "traceparent",
     "tracestate",
     MESSAGE_ID_HEADER,
-    // CloudEvents: the event id (Kafka `ce_`, NATS and HTTP `ce-`) and the
-    // content mode.
+    // CloudEvents: the event id and source (Kafka `ce_`, NATS and HTTP
+    // `ce-`) and the content mode.
     "ce_id",
     "ce-id",
+    "ce_source",
+    "ce-source",
     "content-type",
 ];
 
@@ -338,6 +385,9 @@ pub struct Messaging {
     max_payload: usize,
     /// `[messaging.cloudevents]`: the `source` of published events.
     cloudevents: Option<Arc<str>>,
+    /// `messaging.trust_incoming_context`: consumers continue the trace
+    /// named in a message (else they start one and link to it).
+    trust_trace: bool,
 }
 
 impl Messaging {
@@ -675,9 +725,11 @@ fn cloudevent_headers(kind: &str, source: &str, topic: &str, id: &str) -> Vec<(S
 
 /// A CloudEvent in structured mode (`content-type:
 /// application/cloudevents+json`) from another producer: its `data` (or
-/// `data_base64`) and `id`. `(None, None)` for every other message.
+/// `data_base64`) and `id` (scoped by its `source`). `(None, None)` for
+/// every other message.
 #[allow(clippy::type_complexity)]
 fn structured_cloudevent(
+    topic: &str,
     headers: &[(String, String)],
     payload: &[u8],
 ) -> std::result::Result<(Option<Vec<u8>>, Option<MessageId>), String> {
@@ -695,11 +747,12 @@ fn structured_cloudevent(
     if event.get("specversion").and_then(|v| v.as_str()) != Some("1.0") {
         return Err("invalid CloudEvent: specversion must be 1.0".into());
     }
+    let source = event.get("source").and_then(|v| v.as_str());
     let id = event
         .get("id")
         .and_then(|v| v.as_str())
         .filter(|v| valid_message_id(v))
-        .map(|v| MessageId(v.to_string()));
+        .map(|v| MessageId::new(v.to_string()).scoped(topic, source));
     let data = match (event.get("data"), event.get("data_base64")) {
         (Some(data), None) => serde_json::to_vec(data).map_err(|e| e.to_string())?,
         (None, Some(b64)) => {
@@ -717,8 +770,26 @@ fn structured_cloudevent(
     Ok((Some(data), id))
 }
 
+/// What the broker loop does with a message after [`Dispatch::handle`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[must_use]
+enum Delivery {
+    /// Handled, or published to the dead-letter topic: acknowledge it.
+    Done,
+    /// Failed, and the dead-letter publish failed too: do not acknowledge,
+    /// deliver it again later (at-least-once).
+    Retry,
+}
+
+/// How long a broker loop waits before handling a message again whose
+/// dead-letter publish failed: doubling from one second up to 30 seconds.
+fn retry_delay(attempt: u32) -> std::time::Duration {
+    std::time::Duration::from_secs(1u64 << attempt.min(5)).min(std::time::Duration::from_secs(30))
+}
+
 /// Runs one consumer's handler for a message: size limit, decoding, dead
-/// letters, logging. Never fails, so the broker loop always acknowledges.
+/// letters, logging. A failed message is acknowledged only once it is in
+/// the dead-letter topic (or dead letters are off).
 struct Dispatch {
     topic: String,
     handler_name: &'static str,
@@ -737,7 +808,7 @@ impl Dispatch {
         headers: TraceHeaders,
         payload: Vec<u8>,
         position: Option<String>,
-    ) {
+    ) -> Delivery {
         let span = tracing::info_span!(
             "messaging.process",
             otel.name = %format_args!("{} process", self.topic),
@@ -746,14 +817,23 @@ impl Dispatch {
             messaging.destination.name = %self.topic,
             messaging.consumer.handler = self.handler_name,
         );
+        // Anyone who can publish to the topic sets these headers: continue
+        // their trace only if configured, else start one and link to it.
         #[cfg(feature = "otel")]
-        phurax_observability::otel::continue_trace(
-            &span,
-            headers.iter().map(|(k, v)| (k.as_str(), v.as_str())),
-        );
-        let id = MessageId::from_header(&headers).unwrap_or_else(|| {
-            MessageId(position.unwrap_or_else(|| format!("random:{}", uuid::Uuid::new_v4())))
-        });
+        {
+            let named = headers.iter().map(|(k, v)| (k.as_str(), v.as_str()));
+            if self.messaging.trust_trace {
+                phurax_observability::otel::continue_trace(&span, named);
+            } else {
+                phurax_observability::otel::link_trace(&span, named);
+            }
+        }
+        let id = match MessageId::from_header(&headers) {
+            Some(id) => id.scoped(&self.topic, MessageId::source_header(&headers)),
+            None => MessageId::new(
+                position.unwrap_or_else(|| format!("random:{}", uuid::Uuid::new_v4())),
+            ),
+        };
         self.handle_in_span(key, headers, payload, id)
             .instrument(span)
             .await
@@ -765,7 +845,7 @@ impl Dispatch {
         headers: TraceHeaders,
         payload: Vec<u8>,
         id: MessageId,
-    ) {
+    ) -> Delivery {
         let started = Instant::now();
         let failure = if payload.len() > self.max_payload {
             Some((
@@ -777,7 +857,7 @@ impl Dispatch {
                 ),
             ))
         } else {
-            let result = match structured_cloudevent(&headers, &payload) {
+            let result = match structured_cloudevent(&self.topic, &headers, &payload) {
                 Err(e) => Err(HandleError::Decode(e)),
                 Ok((data, event_id)) => {
                     let data = data.unwrap_or_else(|| payload.clone());
@@ -806,7 +886,7 @@ impl Dispatch {
         metrics::counter!("messaging_client_consumed_messages_total", &labels).increment(1);
         let Some((_, reason)) = failure else {
             tracing::debug!(topic = %self.topic, handler = self.handler_name, "message handled");
-            return;
+            return Delivery::Done;
         };
         tracing::warn!(
             topic = %self.topic,
@@ -837,9 +917,11 @@ impl Dispatch {
             )
             .increment(1);
             if let Err(e) = sent {
-                tracing::error!(topic = %dlq, error = %e, "dead-letter publish failed");
+                tracing::error!(topic = %dlq, error = %e, "dead-letter publish failed; the message is not acknowledged and is handled again");
+                return Delivery::Retry;
             }
         }
+        Delivery::Done
     }
 }
 
@@ -967,6 +1049,7 @@ impl Extension for MessagingExtension {
             kind,
             max_payload,
             cloudevents: cloudevents_source(config)?,
+            trust_trace: config.get_or("messaging.trust_incoming_context", false)?,
         };
         container.add_health_check(Arc::new(MessagingHealth(messaging.clone())));
         container.insert(messaging);
@@ -1047,18 +1130,54 @@ mod tests {
         assert!(MessageId::from_header(&[("ce_id".into(), "bad id!".into())]).is_none());
     }
 
+    /// CloudEvents ids are unique only per source: the same id from
+    /// another source or on another topic is another message for
+    /// idempotent consumers. Broker positions need no scope.
+    #[test]
+    fn assigned_ids_are_scoped_by_topic_and_source() {
+        let headers = |source: &str| -> TraceHeaders {
+            trace_context([("ce_id", "order-42"), ("ce_source", source)])
+        };
+        let scope = |topic: &str, h: &TraceHeaders| {
+            MessageId::from_header(h)
+                .unwrap()
+                .scoped(topic, MessageId::source_header(h))
+        };
+        let shop = scope("orders", &headers("/shop"));
+        let other = scope("orders", &headers("/attacker"));
+        let elsewhere = scope("refunds", &headers("/shop"));
+        assert_eq!(shop.as_str(), "order-42");
+        assert_eq!(other.as_str(), "order-42");
+        assert_ne!(shop.scope(), other.scope());
+        assert_ne!(shop.scope(), elsewhere.scope());
+        assert_eq!(shop.scope(), Some("orders\n/shop"));
+        // Without a source the handler (bound to one topic) is the scope.
+        let plain = trace_context([(MESSAGE_ID_HEADER, "order-42")]);
+        assert_eq!(scope("orders", &plain).scope(), None);
+        let position = MessageId::new("kafka:orders:0:7".into()).scoped("orders", Some("/x"));
+        assert_eq!(position.scope(), None);
+        assert_eq!(
+            MessageId::try_from("order-42".to_string()).unwrap().scope(),
+            None
+        );
+    }
+
     #[test]
     fn structured_cloudevents_are_unwrapped() {
         let ct = |v: &str| vec![("content-type".to_string(), v.to_string())];
         let structured = ct("application/cloudevents+json; charset=utf-8");
         let (data, id) = structured_cloudevent(
+            "t",
             &structured,
             br#"{"specversion":"1.0","id":"e1","source":"/x","type":"t","data":{"n":1}}"#,
         )
         .unwrap();
         assert_eq!(data.unwrap(), br#"{"n":1}"#);
-        assert_eq!(id.unwrap().as_str(), "e1");
+        let id = id.unwrap();
+        assert_eq!(id.as_str(), "e1");
+        assert_eq!(id.scope(), Some("t\n/x"));
         let (data, _) = structured_cloudevent(
+            "t",
             &structured,
             br#"{"specversion":"1.0","id":"e2","source":"/x","type":"t","data_base64":"aGk="}"#,
         )
@@ -1066,17 +1185,17 @@ mod tests {
         assert_eq!(data.unwrap(), b"hi");
         // Other messages pass unchanged.
         assert_eq!(
-            structured_cloudevent(&ct("application/json"), b"{}").unwrap(),
+            structured_cloudevent("t", &ct("application/json"), b"{}").unwrap(),
             (None, None)
         );
-        assert_eq!(structured_cloudevent(&[], b"x").unwrap(), (None, None));
+        assert_eq!(structured_cloudevent("t", &[], b"x").unwrap(), (None, None));
         for bad in [
             &b"not json"[..],
             br#"{"specversion":"0.3","data":{}}"#,
             br#"{"specversion":"1.0","data":{},"data_base64":"aGk="}"#,
             br#"{"specversion":"1.0","data_base64":"!!"}"#,
         ] {
-            assert!(structured_cloudevent(&structured, bad).is_err());
+            assert!(structured_cloudevent("t", &structured, bad).is_err());
         }
     }
 
@@ -1102,14 +1221,14 @@ mod tests {
         }
         let h = Handler::json(|_: Order| async { Ok(()) });
         assert!(
-            h.call(br#"{"id": 7}"#.to_vec(), MessageId("t-1".into()))
+            h.call(br#"{"id": 7}"#.to_vec(), MessageId::new("t-1".into()))
                 .await
                 .is_ok()
         );
         match h
             .call(
                 br#"{"id": "secret-value"}"#.to_vec(),
-                MessageId("t-2".into()),
+                MessageId::new("t-2".into()),
             )
             .await
         {
@@ -1122,7 +1241,7 @@ mod tests {
         let failing = Handler::json(|_: Order| async { Err(Error::bad_request("nope")) });
         assert!(matches!(
             failing
-                .call(br#"{"id": 1}"#.to_vec(), MessageId("t-3".into()))
+                .call(br#"{"id": 1}"#.to_vec(), MessageId::new("t-3".into()))
                 .await,
             Err(HandleError::Handler(_))
         ));
@@ -1136,6 +1255,105 @@ mod tests {
         let mut config = config;
         config.set("messaging.broker", "mqtt");
         assert!(broker_kind(&config).is_err());
+    }
+}
+
+#[cfg(test)]
+mod delivery_tests {
+    use super::*;
+
+    /// Tests that run `Dispatch::handle` one at a time: a callsite first hit
+    /// on a thread without a subscriber can race with the trace test's
+    /// scoped subscriber.
+    pub(crate) static SERIAL: Mutex<()> = Mutex::new(());
+
+    /// A broker that refuses dead letters.
+    struct NoDeadLetters;
+
+    #[async_trait]
+    impl Broker for NoDeadLetters {
+        async fn publish(
+            &self,
+            topic: &str,
+            _key: Option<&[u8]>,
+            _headers: &[(String, String)],
+            _payload: Vec<u8>,
+        ) -> Result<()> {
+            if topic.ends_with(".dlq") {
+                Err(Error::unavailable(
+                    "no write access to the dead-letter topic",
+                ))
+            } else {
+                Ok(())
+            }
+        }
+        async fn consume(
+            &self,
+            _topic: &str,
+            _group: &str,
+            _dispatch: Arc<Dispatch>,
+        ) -> Result<tokio::task::JoinHandle<()>> {
+            unreachable!()
+        }
+        async fn health(&self) -> std::result::Result<(), String> {
+            Ok(())
+        }
+    }
+
+    fn dispatch(handler: Handler, dead_letter: bool) -> Dispatch {
+        Dispatch {
+            topic: "orders".into(),
+            handler_name: "Test::on_order",
+            handler,
+            max_payload: 1024,
+            dead_letter,
+            messaging: Messaging {
+                broker: Arc::new(NoDeadLetters),
+                kind: "memory",
+                max_payload: 1024,
+                cloudevents: None,
+                trust_trace: false,
+            },
+        }
+    }
+
+    /// A failed message whose dead-letter publish fails is not acknowledged:
+    /// the broker loop delivers it again instead of losing it.
+    #[test]
+    fn a_failed_dead_letter_publish_is_not_acknowledged() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(dead_letter_failures());
+    }
+
+    async fn dead_letter_failures() {
+        let failing = Handler::json(|_: u32| async { Err(Error::conflict("no")) });
+        let d = dispatch(failing.clone(), true);
+        assert_eq!(
+            d.handle(None, Vec::new(), b"7".to_vec(), None).await,
+            Delivery::Retry
+        );
+        // Undecodable payloads too.
+        assert_eq!(
+            d.handle(None, Vec::new(), b"not json".to_vec(), None).await,
+            Delivery::Retry
+        );
+        // Handled messages, and failures without dead letters, are done.
+        let ok = dispatch(Handler::json(|_: u32| async { Ok(()) }), true);
+        assert_eq!(
+            ok.handle(None, Vec::new(), b"7".to_vec(), None).await,
+            Delivery::Done
+        );
+        let dropped = dispatch(failing, false);
+        assert_eq!(
+            dropped.handle(None, Vec::new(), b"7".to_vec(), None).await,
+            Delivery::Done
+        );
+        assert_eq!(retry_delay(0), std::time::Duration::from_secs(1));
+        assert_eq!(retry_delay(40), std::time::Duration::from_secs(30));
     }
 }
 
@@ -1187,6 +1405,9 @@ mod trace_tests {
 
     #[test]
     fn trace_context_flows_through_messages() {
+        let _serial = crate::delivery_tests::SERIAL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let provider = opentelemetry_sdk::trace::SdkTracerProvider::builder().build();
         let subscriber = tracing_subscriber::registry()
             .with(tracing_opentelemetry::layer().with_tracer(provider.tracer("test")));
@@ -1202,6 +1423,7 @@ mod trace_tests {
                     kind: "memory",
                     max_payload: 1024,
                     cloudevents: None,
+                    trust_trace: true,
                 };
                 let root = tracing::info_span!("root");
                 let root_id = {
@@ -1237,9 +1459,12 @@ mod trace_tests {
                     dead_letter: true,
                     messaging: messaging.clone(),
                 };
-                dispatch
-                    .handle(None, headers.clone(), payload.clone(), None)
-                    .await;
+                assert_eq!(
+                    dispatch
+                        .handle(None, headers.clone(), payload.clone(), None)
+                        .await,
+                    Delivery::Done
+                );
                 assert_eq!(
                     trace_id(&seen.lock().unwrap()).as_deref(),
                     Some(root_id.as_str())
@@ -1250,10 +1475,46 @@ mod trace_tests {
                     handler: Handler::json(|_: u32| async { Err(Error::conflict("no")) }),
                     ..dispatch
                 };
-                failing.handle(None, headers, payload, None).await;
+                assert_eq!(
+                    failing
+                        .handle(None, headers.clone(), payload.clone(), None)
+                        .await,
+                    Delivery::Done
+                );
                 let (topic, dlq_headers, _) = memory.0.lock().unwrap().pop().unwrap();
                 assert_eq!(topic, "orders.created.dlq");
                 assert_eq!(trace_id(&dlq_headers).as_deref(), Some(root_id.as_str()));
+
+                // By default the producer's trace is not continued: the
+                // consumer starts its own and only links to it.
+                let untrusted = Dispatch {
+                    topic: "orders.created".into(),
+                    handler_name: "Test::on_order",
+                    handler: Handler::json({
+                        let sink = seen.clone();
+                        move |_: u32| {
+                            let sink = sink.clone();
+                            async move {
+                                *sink.lock().unwrap() = outgoing_trace_context();
+                                Ok(())
+                            }
+                        }
+                    }),
+                    max_payload: 1024,
+                    dead_letter: true,
+                    messaging: Messaging {
+                        trust_trace: false,
+                        ..messaging.clone()
+                    },
+                };
+                assert_eq!(
+                    untrusted
+                        .handle(None, headers.clone(), payload.clone(), None)
+                        .await,
+                    Delivery::Done
+                );
+                let own = trace_id(&seen.lock().unwrap()).expect("the consumer has a trace");
+                assert_ne!(own, root_id, "a producer's trace is not joined by default");
             });
         });
     }

@@ -50,6 +50,18 @@ struct Doc {
     title: String,
 }
 
+/// A [`Doc`] in a table whose tenant column has a nondeterministic
+/// (case- and accent-insensitive) collation: PostgreSQL only.
+#[cfg(phurax_db = "postgres")]
+#[derive(Entity, Serialize, Clone, Debug, PartialEq)]
+#[entity(table = "conformance_folded_docs")]
+struct FoldedDoc {
+    id: String,
+    #[tenant]
+    tenant: String,
+    title: String,
+}
+
 fn docker_available() -> bool {
     std::process::Command::new("docker")
         .args(["info", "--format", "{{.ServerVersion}}"])
@@ -91,6 +103,8 @@ async fn backend_conformance() {
     repository(&db, &run).await;
     timestamps(&db, &run).await;
     tenants(&db, &run).await;
+    #[cfg(phurax_db = "postgres")]
+    folded_tenants(&db, &run).await;
     locks(&db, &run).await;
     #[cfg(phurax_db_tx)]
     processed(&db, &run).await;
@@ -266,6 +280,60 @@ async fn tenants(db: &Db, run: &str) {
     assert_eq!(mine.update(&renamed).await.unwrap(), renamed);
     assert!(mine.delete_by_id(&plan.id).await.unwrap());
     assert!(mine.list_all().await.unwrap().is_empty());
+}
+
+/// A tenant column with a nondeterministic collation folds `ACME` and
+/// `ácme` into `acme` under `=`: the tenant filter still compares exactly.
+/// (Created here, not in a migration: the Dev Service is shared.)
+#[cfg(phurax_db = "postgres")]
+async fn folded_tenants(db: &Db, run: &str) {
+    for sql in [
+        "CREATE COLLATION IF NOT EXISTS conformance_fold \
+         (provider = icu, locale = 'und-u-ks-level1', deterministic = false)",
+        "CREATE TABLE IF NOT EXISTS conformance_folded_docs (id TEXT PRIMARY KEY, \
+         tenant TEXT COLLATE conformance_fold NOT NULL, title TEXT NOT NULL)",
+    ] {
+        phurax::db::sqlx::query(sql)
+            .execute(db.pool())
+            .await
+            .unwrap();
+    }
+    let docs = Repository::<FoldedDoc>::new((*db).clone());
+    let acme = Tenant::new_unchecked(format!("acme-{run}"));
+    let plan = FoldedDoc {
+        id: format!("{run}-folded"),
+        tenant: acme.id().to_string(),
+        title: "secret plan".into(),
+    };
+    docs.tenant(&acme).persist(&plan).await.unwrap();
+    let folded: i64 = phurax::db::sqlx::query_scalar(
+        "SELECT COUNT(*) FROM conformance_folded_docs WHERE tenant = $1",
+    )
+    .bind(acme.id().to_uppercase())
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    assert_eq!(folded, 1, "the collation folds case");
+    for twin in [acme.id().to_uppercase(), acme.id().replacen('a', "á", 1)] {
+        let twin = Tenant::new_unchecked(twin);
+        let other = docs.tenant(&twin);
+        assert!(other.list_all().await.unwrap().is_empty(), "{twin}");
+        assert_eq!(other.count().await.unwrap(), 0, "{twin}");
+        assert_eq!(other.find_by_id(&plan.id).await.unwrap(), None, "{twin}");
+        let moved = FoldedDoc {
+            tenant: twin.id().to_string(),
+            title: "moved".into(),
+            ..plan.clone()
+        };
+        assert!(
+            matches!(other.update(&moved).await, Err(Error::NotFound(_))),
+            "{twin}"
+        );
+        assert!(!other.delete_by_id(&plan.id).await.unwrap(), "{twin}");
+    }
+    let mine = docs.tenant(&acme);
+    assert_eq!(mine.list_all().await.unwrap(), vec![plan.clone()]);
+    assert!(mine.delete_by_id(&plan.id).await.unwrap());
 }
 
 #[cfg(phurax_db = "postgres")]
@@ -543,6 +611,15 @@ async fn subject_keys(db: &Db, run: &str) {
     assert_eq!(
         db.get_subject_key(&subject.to_uppercase()).await.unwrap(),
         None
+    );
+    // Trailing spaces make another subject (MySQL PAD SPACE, SQL Server's
+    // `=`): neither reads nor deletes the key of `subject`.
+    let padded = format!("{subject} ");
+    assert_eq!(db.get_subject_key(&padded).await.unwrap(), None);
+    assert!(!db.delete_subject_key(&padded).await.unwrap());
+    assert_eq!(
+        db.get_subject_key(&subject).await.unwrap().as_deref(),
+        Some(wrapped.as_str())
     );
     assert!(db.delete_subject_key(&subject).await.unwrap());
     assert!(!db.delete_subject_key(&subject).await.unwrap());
