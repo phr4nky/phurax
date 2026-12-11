@@ -132,6 +132,16 @@ pub struct OidcConfig {
     /// so its admin cannot hand out the application's `admin` role.
     #[serde(default)]
     pub trust_roles: bool,
+    /// Client ids whose ID tokens this application can come across (its
+    /// own `[auth.session]` login, a single-page app of the same
+    /// registration). An untyped token whose `aud` names one of them is
+    /// taken as an ID token, and refused, unless it carries a claim only
+    /// access tokens have (`scope`, `scp`, `client_id`, `cid`, `azpacr`,
+    /// `appidacr`, or `token_use = "access"`). Unset: the
+    /// `[auth.session] client_id` when sessions are on; `[]` turns the
+    /// check off.
+    #[serde(default)]
+    pub id_token_clients: Option<Vec<String>>,
 }
 
 /// The roles a mapped value grants: one name or a list.
@@ -292,6 +302,11 @@ pub const RESERVED_SUBJECT_PREFIXES: &[&str] = &["oidc:", "mtls:", "api-key:"];
 /// Claims only ID tokens carry (OpenID Connect Core 3.1.3.6, 3.3.2.11 and
 /// Financial-grade API `s_hash`): a token with one is not an access token.
 const ID_TOKEN_CLAIMS: &[&str] = &["nonce", "at_hash", "c_hash", "s_hash"];
+
+/// Claims of access tokens that ID tokens do not have: RFC 9068
+/// `client_id` and `scope`, Okta `cid`, Microsoft Entra `scp`, `azpacr`
+/// and `appidacr`.
+const ACCESS_TOKEN_CLAIMS: &[&str] = &["scope", "scp", "client_id", "cid", "azpacr", "appidacr"];
 
 /// Why a token was rejected (logged at debug level, never sent to clients).
 #[derive(Debug)]
@@ -594,6 +609,31 @@ impl Verifier {
                 "the token carries the ID-token claim `{claim}`: an ID token is not an access token"
             )));
         }
+        // Amazon Cognito names the kind of token.
+        if let Some(token_use) = data.claims.get("token_use")
+            && token_use.as_str() != Some("access")
+        {
+            return Err(Rejected(format!(
+                "token_use {token_use} is not an access token"
+            )));
+        }
+        // An ID token without `nonce` (code flow, as `[auth.session]` logs
+        // in) looks like a minimal access token. For audiences that are
+        // clients receiving ID tokens, an access token must show what it is.
+        if !typed_access
+            && let Some(client) = self.id_token_client(&data.claims)
+            && !ACCESS_TOKEN_CLAIMS
+                .iter()
+                .any(|c| data.claims.get(*c).is_some())
+            && data.claims.get("token_use").is_none()
+        {
+            return Err(Rejected(format!(
+                "the token is issued to the client {client:?}, which receives ID tokens, and \
+                 carries no access-token claim (scope, scp, client_id, …): an ID token is not \
+                 an access token. If the identity provider issues such minimal access tokens, \
+                 set `auth.oidc.id_token_clients = []` or give the API its own audience"
+            )));
+        }
         let principal = self.principal(data.claims);
         if self.namespace.is_none() {
             for (what, value) in [
@@ -613,6 +653,20 @@ impl Verifier {
             }
         }
         Ok(principal)
+    }
+
+    /// The configured ID-token client the token's `aud` names, if any.
+    fn id_token_client<'a>(&'a self, claims: &serde_json::Value) -> Option<&'a str> {
+        let clients = self.config.id_token_clients.as_deref()?;
+        let named = |c: &str| match claims.get("aud") {
+            Some(serde_json::Value::String(a)) => a == c,
+            Some(serde_json::Value::Array(all)) => all.iter().any(|a| a.as_str() == Some(c)),
+            _ => false,
+        };
+        clients
+            .iter()
+            .map(String::as_str)
+            .find(|c| !c.is_empty() && named(c))
     }
 
     fn principal(&self, claims: serde_json::Value) -> Principal {
@@ -897,7 +951,18 @@ impl Extension for OidcExtension {
                 "the oidc extension needs `auth.oidc.issuer` (or Docker for the Keycloak Dev Service in dev/test)",
             ));
         }
-        let oidc: OidcConfig = config.get_section("auth.oidc")?;
+        let mut oidc: OidcConfig = config.get_section("auth.oidc")?;
+        if oidc.id_token_clients.is_none() {
+            // The application's own login receives ID tokens for its client.
+            let session: session::SessionConfig = config.get_section("auth.session")?;
+            oidc.id_token_clients = Some(
+                session
+                    .client_id
+                    .filter(|c| session.enabled && !c.is_empty())
+                    .into_iter()
+                    .collect(),
+            );
+        }
         let network = phurax_core::NetworkConfig::load(config)?;
         let dev = config.profile().is_dev_or_test();
         let dpop: DpopConfig = config.get_section("auth.dpop")?;
@@ -1117,6 +1182,7 @@ mod tests {
             issuers: BTreeMap::new(),
             shared_subjects: false,
             trust_roles: false,
+            id_token_clients: None,
         };
         let network = phurax_core::NetworkConfig {
             proxy: Some(format!("http://127.0.0.1:{port}")),
@@ -1182,6 +1248,7 @@ mod tests {
             issuers: BTreeMap::new(),
             shared_subjects: false,
             trust_roles: false,
+            id_token_clients: None,
         });
         let p = v.principal(serde_json::json!({
             "sub": "123", "preferred_username": "alice",
@@ -1552,6 +1619,61 @@ mod tests {
         .unwrap();
         let typed = jsonwebtoken::encode(&header, &claims, &key).unwrap();
         assert!(v.verify(&typed).await.is_ok());
+    }
+
+    /// An ID token without `nonce` for a client that receives ID tokens is
+    /// not an access token, even when that client id is the API audience.
+    #[tokio::test]
+    async fn untyped_id_tokens_of_login_clients_are_refused() {
+        let mut v = two_providers().await;
+        let id_token = sign(
+            Key::Staff,
+            serde_json::json!({ "iss": STAFF, "sub": "alice", "aud": "orders", "auth_time": 1 }),
+        );
+        // Without a login client configured, the token cannot be told apart.
+        assert!(v.verify(&id_token).await.is_ok());
+        v.config.id_token_clients = Some(vec!["orders".into()]);
+        let err = v.verify(&id_token).await.unwrap_err();
+        assert!(err.0.contains("ID token"), "{}", err.0);
+        // Also with `aud` as an array.
+        let listed = sign(
+            Key::Staff,
+            serde_json::json!({ "iss": STAFF, "sub": "alice", "aud": ["orders", "x"] }),
+        );
+        assert!(v.verify(&listed).await.is_err());
+        // Access tokens of common providers carry a claim that says so.
+        for (claim, value) in [
+            ("scope", serde_json::json!("openid orders")),
+            ("scp", serde_json::json!("orders.read")),
+            ("client_id", serde_json::json!("web")),
+            ("cid", serde_json::json!("0oa1")),
+            ("azpacr", serde_json::json!("1")),
+            ("appidacr", serde_json::json!("1")),
+            ("token_use", serde_json::json!("access")),
+        ] {
+            let token = sign(
+                Key::Staff,
+                serde_json::json!({ "iss": STAFF, "sub": "alice", "aud": "orders", claim: value }),
+            );
+            assert!(
+                v.verify(&token).await.is_ok(),
+                "refused a token with {claim}"
+            );
+        }
+        // Keycloak's typed tokens are judged by their type.
+        let keycloak = sign(
+            Key::Staff,
+            serde_json::json!({ "iss": STAFF, "sub": "alice", "aud": "orders", "typ": "Bearer" }),
+        );
+        assert!(v.verify(&keycloak).await.is_ok());
+        // Cognito ID tokens are refused whatever the configuration.
+        v.config.id_token_clients = Some(vec![]);
+        assert!(v.verify(&id_token).await.is_ok());
+        let cognito_id = sign(
+            Key::Staff,
+            serde_json::json!({ "iss": STAFF, "sub": "alice", "aud": "orders", "token_use": "id" }),
+        );
+        assert!(v.verify(&cognito_id).await.is_err());
     }
 
     /// A token bound to a client certificate (RFC 8705) needs that

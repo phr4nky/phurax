@@ -19,20 +19,30 @@
 //! - With `client_crl_files`, client certificates are checked against those
 //!   certificate revocation lists: a revoked one fails the handshake. Only
 //!   the client certificate itself is checked, and one whose issuer has no
-//!   list among the files is refused too. The files are read at start:
-//!   restart (or roll out) to load a new list.
+//!   list among the files is refused too. An expired list (past its
+//!   `nextUpdate`) refuses every client certificate, and says so in the log:
+//!   publish the next list in time. The files are read again when they
+//!   change (every `reload_secs`), so a newly revoked certificate is refused
+//!   without a restart; a list that does not load keeps the old one.
 //! - The verified client certificate reaches handlers and middleware as the
 //!   request extension [`PeerCertificate`]; only this server and HTTP/3
 //!   (`[server.http3]`, which applies the same `client_auth`) set it.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime};
 
 use axum::Router;
 use phurax_core::{Config, Error, Result};
+use rustls::DigitallySignedStruct;
+use rustls::DistinguishedName;
+use rustls::SignatureScheme;
+use rustls::client::danger::HandshakeSignatureValid;
+use rustls::pki_types::UnixTime;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, CertificateRevocationListDer, PrivateKeyDer, ServerName};
+use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::server::{ClientHello, ResolvesServerCert, WebPkiClientVerifier};
 use rustls::sign::CertifiedKey;
 use serde::Deserialize;
@@ -123,10 +133,41 @@ impl TlsConfig {
     /// `client_ca_file`, or `None` for `client_auth = "none"`. Every listener
     /// that serves the router (TCP here, QUIC in `http3`) uses it, so a
     /// certificate requirement holds on all of them.
+    ///
+    /// With `client_crl_files`, the lists are read again when their files
+    /// change (checked every `reload_secs` while a Tokio runtime runs).
     pub(crate) fn client_verifier(
         &self,
         provider: Arc<rustls::crypto::CryptoProvider>,
-    ) -> Result<Option<Arc<dyn rustls::server::danger::ClientCertVerifier>>> {
+    ) -> Result<Option<Arc<dyn ClientCertVerifier>>> {
+        let Some(inner) = self.build_client_verifier(provider.clone())? else {
+            return Ok(None);
+        };
+        if self.client_crl_files.is_empty() {
+            return Ok(Some(inner));
+        }
+        let reloading = Arc::new(CrlReloading::new(self.clone(), provider, inner));
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let weak = Arc::downgrade(&reloading);
+            let every = Duration::from_secs(self.reload_secs);
+            runtime.spawn(async move {
+                let mut tick = tokio::time::interval(every);
+                tick.tick().await;
+                loop {
+                    tick.tick().await;
+                    // Ends with the last listener that uses the verifier.
+                    let Some(r) = weak.upgrade() else { break };
+                    let _ = tokio::task::spawn_blocking(move || r.reload_if_changed()).await;
+                }
+            });
+        }
+        Ok(Some(reloading))
+    }
+
+    fn build_client_verifier(
+        &self,
+        provider: Arc<rustls::crypto::CryptoProvider>,
+    ) -> Result<Option<Arc<dyn ClientCertVerifier>>> {
         let auth = self.client_auth;
         if auth == ClientAuth::None {
             return Ok(None);
@@ -173,7 +214,12 @@ impl TlsConfig {
         }
         let mut verifier = WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider);
         if !crls.is_empty() {
-            verifier = verifier.with_crls(crls).only_check_end_entity_revocation();
+            // An expired list no longer says whether a certificate was
+            // revoked since: refuse instead of trusting it forever.
+            verifier = verifier
+                .with_crls(crls)
+                .only_check_end_entity_revocation()
+                .enforce_revocation_expiration();
         }
         let verifier = if auth == ClientAuth::Optional {
             verifier.allow_unauthenticated()
@@ -274,6 +320,133 @@ impl PeerCertificate {
     pub fn for_tests(der: Vec<u8>) -> Self {
         Self::new(CertificateDer::from(der))
     }
+}
+
+/// The client certificate verifier, built again when the revocation lists
+/// (or the roots) change on disk.
+#[derive(Debug)]
+struct CrlReloading {
+    cfg: TlsConfig,
+    provider: Arc<rustls::crypto::CryptoProvider>,
+    /// The roots' names offered to clients (from the first build).
+    hints: Vec<DistinguishedName>,
+    current: RwLock<(Arc<dyn ClientCertVerifier>, Option<SystemTime>)>,
+    /// Whether an expired list was logged since the last (re)load.
+    expired_logged: AtomicBool,
+}
+
+impl CrlReloading {
+    fn new(
+        cfg: TlsConfig,
+        provider: Arc<rustls::crypto::CryptoProvider>,
+        inner: Arc<dyn ClientCertVerifier>,
+    ) -> Self {
+        let stamp = crl_stamp(&cfg);
+        Self {
+            hints: inner.root_hint_subjects().to_vec(),
+            cfg,
+            provider,
+            current: RwLock::new((inner, stamp)),
+            expired_logged: AtomicBool::new(false),
+        }
+    }
+
+    fn inner(&self) -> Arc<dyn ClientCertVerifier> {
+        self.current
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .0
+            .clone()
+    }
+
+    fn reload_if_changed(&self) {
+        let stamp = crl_stamp(&self.cfg);
+        if stamp == self.current.read().unwrap_or_else(|e| e.into_inner()).1 {
+            return;
+        }
+        match self.cfg.build_client_verifier(self.provider.clone()) {
+            Ok(Some(verifier)) => {
+                *self.current.write().unwrap_or_else(|e| e.into_inner()) = (verifier, stamp);
+                self.expired_logged.store(false, Ordering::Relaxed);
+                tracing::info!("server.tls: client certificate revocation lists reloaded");
+            }
+            Ok(None) => {}
+            Err(e) => tracing::warn!(
+                error = %e,
+                "server.tls: the changed client_crl_files do not load, keeping the old lists"
+            ),
+        }
+    }
+}
+
+impl ClientCertVerifier for CrlReloading {
+    fn offer_client_auth(&self) -> bool {
+        self.inner().offer_client_auth()
+    }
+
+    fn client_auth_mandatory(&self) -> bool {
+        self.inner().client_auth_mandatory()
+    }
+
+    fn root_hint_subjects(&self) -> &[DistinguishedName] {
+        &self.hints
+    }
+
+    fn verify_client_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        now: UnixTime,
+    ) -> std::result::Result<ClientCertVerified, rustls::Error> {
+        let result = self
+            .inner()
+            .verify_client_cert(end_entity, intermediates, now);
+        if let Err(rustls::Error::InvalidCertificate(
+            rustls::CertificateError::ExpiredRevocationList
+            | rustls::CertificateError::ExpiredRevocationListContext { .. },
+        )) = &result
+            && !self.expired_logged.swap(true, Ordering::Relaxed)
+        {
+            tracing::error!(
+                files = ?self.cfg.client_crl_files,
+                "server.tls: a client certificate revocation list has expired (past its \
+                 nextUpdate), so client certificates of its issuer are refused: replace the \
+                 file with the current list (it is read again within reload_secs)"
+            );
+        }
+        result
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+        self.inner().verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+        self.inner().verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.inner().supported_verify_schemes()
+    }
+}
+
+/// The newest modification time of the revocation lists and the roots.
+fn crl_stamp(cfg: &TlsConfig) -> Option<SystemTime> {
+    cfg.client_crl_files
+        .iter()
+        .chain(cfg.client_ca_file.as_ref())
+        .filter_map(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok())
+        .max()
 }
 
 /// The server certificate, read again when its files change.

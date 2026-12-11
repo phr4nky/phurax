@@ -56,6 +56,9 @@ pub const KEY_PREFIX: &str = "phx_";
 
 /// Most key ids kept in the lookup cache.
 const MAX_CACHED: usize = 10_000;
+/// How long a WebSocket or WebTransport session opened with an API key may
+/// stay open (the principal's `exp`), so a revoked key does not keep one.
+const CONNECTION_SECS: i64 = 15 * 60;
 
 /// `[auth.api_keys]`.
 #[derive(Clone, Debug, Deserialize)]
@@ -396,7 +399,14 @@ impl ApiKeys {
         p.name = Some(stored.name.clone());
         p.permissions = stored.permissions.iter().cloned().collect();
         p.tenant = stored.tenant.clone();
-        p.claims = serde_json::json!({ "auth": "api_key", "api_key_id": stored.id });
+        // `exp` bounds long-lived connections (WebSockets, WebTransport):
+        // they close then, so a revoked or expired key does not keep one
+        // open; the client reconnects with the key if it is still valid.
+        let exp = stored
+            .expires_at
+            .unwrap_or(i64::MAX)
+            .min(now().saturating_add(CONNECTION_SECS));
+        p.claims = serde_json::json!({ "auth": "api_key", "api_key_id": stored.id, "exp": exp });
         Ok(Some(p))
     }
 
@@ -646,6 +656,21 @@ mod tests {
         let cache = keys.lock_cache();
         assert_eq!(cache.len(), 1);
         assert!(cache.contains_key("abcdefabcdefabcd"));
+    }
+
+    /// Long-lived connections opened with a key close within minutes, so
+    /// a revoked key does not keep one open.
+    #[tokio::test]
+    async fn key_principals_expire_for_long_lived_connections() {
+        let (id, key, h) = generate();
+        let keys = keys(&[(&id, &h)]);
+        let p = keys.verify(&key).await.unwrap().unwrap();
+        let at = p.expires_at().expect("an expiry");
+        let left = at
+            .duration_since(std::time::SystemTime::now())
+            .unwrap_or_default();
+        assert!(left <= Duration::from_secs(CONNECTION_SECS as u64));
+        assert!(left >= Duration::from_secs(CONNECTION_SECS as u64 - 5));
     }
 
     #[test]

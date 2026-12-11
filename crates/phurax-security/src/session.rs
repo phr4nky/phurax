@@ -102,6 +102,9 @@ const LOGIN_TTL: Duration = Duration::from_secs(600);
 const REFRESH_MARGIN: u64 = 30;
 /// `last_seen` is written at most this often (fewer store writes).
 const TOUCH_INTERVAL: u64 = 60;
+/// How long the principal of a passkey session is valid for long-lived
+/// connections (its `exp`): they close then, as with a short access token.
+const PASSKEY_PRINCIPAL_SECS: u64 = 300;
 
 /// `[auth.session]`.
 #[derive(Clone, Deserialize)]
@@ -835,11 +838,19 @@ impl Sessions {
                 self.store.delete(&store_key("session", id)).await?;
                 return Ok(None);
             }
-            let principal = snapshot.principal();
+            let mut principal = snapshot.principal();
             if t >= record.last_seen + TOUCH_INTERVAL {
                 record.last_seen = t;
                 self.save(id, &record).await?;
             }
+            // Like an access token, the principal expires soon: WebSockets
+            // and WebTransport sessions opened with it close then, so a
+            // logout or a removed passkey reaches them within minutes (the
+            // client reconnects with the session if it still holds).
+            let exp = (record.created + self.cfg.max_age_secs)
+                .min(record.last_seen + self.cfg.idle_timeout_secs)
+                .min(t + PASSKEY_PRINCIPAL_SECS);
+            principal.claims["exp"] = serde_json::json!(exp);
             let info = SessionInfo {
                 csrf_token: record.csrf.clone(),
                 expires_in_secs: (record.created + self.cfg.max_age_secs).saturating_sub(t),
