@@ -25,15 +25,21 @@
 //! - Names match exactly: a wildcard certificate (`*.shop.internal`) names
 //!   no client, and a certificate that names more than one configured
 //!   client is ambiguous and stays anonymous too.
+//! - A browser sends its client certificate with every request, also with
+//!   one another site makes it send (CSRF). A changing request (`POST`,
+//!   `PUT`, `PATCH`, `DELETE`, …) that a browser marks as not same-origin
+//!   (`Sec-Fetch-Site` other than `same-origin` or `none`, or an `Origin`
+//!   of another host) is refused with `403` when the certificate names a
+//!   client. Services do not send these headers and are not affected.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use axum::Router;
 use axum::extract::Request;
-use axum::http::header;
+use axum::http::{HeaderMap, Method, header};
 use axum::middleware::Next;
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use phurax_core::{Container, Error, Principal, Result};
 use phurax_web::tls::{ClientAuth, PeerCertificate, TlsConfig};
 use serde::Deserialize;
@@ -178,6 +184,31 @@ fn identify_client<'a>(clients: &'a [Client], cert: &PeerCertificate) -> Identif
     }
 }
 
+/// Whether a browser says a changing request comes from another site.
+fn cross_site_change(method: &Method, headers: &HeaderMap) -> bool {
+    if matches!(
+        *method,
+        Method::GET | Method::HEAD | Method::OPTIONS | Method::TRACE
+    ) {
+        return false;
+    }
+    let text = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
+    if let Some(site) = text("sec-fetch-site") {
+        return !(site.eq_ignore_ascii_case("same-origin") || site.eq_ignore_ascii_case("none"));
+    }
+    // Older browsers: an Origin header whose host is not this one.
+    match text("origin") {
+        None => false,
+        Some(origin) => {
+            let host = text("host").unwrap_or_default();
+            let origin_host = origin
+                .split_once("://")
+                .map_or("", |(_, rest)| rest.split('/').next().unwrap_or_default());
+            origin == "null" || !origin_host.eq_ignore_ascii_case(host)
+        }
+    }
+}
+
 async fn identify(
     clients: Arc<Vec<Client>>,
     api_key_header: Arc<str>,
@@ -190,6 +221,22 @@ async fn identify(
     if !other_credentials && let Some(cert) = req.extensions().get::<PeerCertificate>().cloned() {
         match identify_client(&clients, &cert) {
             Identified::Client(client) => {
+                if cross_site_change(req.method(), req.headers()) {
+                    tracing::warn!(
+                        target: "phurax::audit",
+                        action = "mtls.cross_site",
+                        subject = %client.principal.subject,
+                        method = %req.method(),
+                        path = %req.uri().path(),
+                        outcome = "refused",
+                        "cross-site request with a client certificate refused"
+                    );
+                    return phurax_core::error::Problem::new(
+                        axum::http::StatusCode::FORBIDDEN,
+                        Some("cross-site request refused".into()),
+                    )
+                    .into_response();
+                }
                 req.extensions_mut().insert(client.principal.clone());
             }
             Identified::Unknown => tracing::warn!(
@@ -275,6 +322,35 @@ mod tests {
             Identified::Unknown => "unknown".into(),
             Identified::Ambiguous(names) => format!("ambiguous {names:?}"),
         }
+    }
+
+    #[test]
+    fn browsers_cannot_be_made_to_change_things_cross_site() {
+        let headers = |pairs: &[(&'static str, &'static str)]| {
+            let mut h = HeaderMap::new();
+            h.insert("host", "api.shop.internal".parse().unwrap());
+            for (k, v) in pairs {
+                h.insert(*k, v.parse().unwrap());
+            }
+            h
+        };
+        let refused =
+            |m: Method, h: &[(&'static str, &'static str)]| cross_site_change(&m, &headers(h));
+        // Cross-site and same-site (another subdomain) changes: refused.
+        assert!(refused(Method::POST, &[("sec-fetch-site", "cross-site")]));
+        assert!(refused(Method::DELETE, &[("sec-fetch-site", "same-site")]));
+        assert!(refused(Method::POST, &[("origin", "https://evil.example")]));
+        assert!(refused(Method::POST, &[("origin", "null")]));
+        // Same origin, typed URLs and services without browser headers pass.
+        assert!(!refused(Method::POST, &[("sec-fetch-site", "same-origin")]));
+        assert!(!refused(Method::POST, &[("sec-fetch-site", "none")]));
+        assert!(!refused(
+            Method::POST,
+            &[("origin", "https://api.shop.internal")]
+        ));
+        assert!(!refused(Method::POST, &[]));
+        // Reading is not changing.
+        assert!(!refused(Method::GET, &[("sec-fetch-site", "cross-site")]));
     }
 
     #[test]

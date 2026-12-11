@@ -116,7 +116,9 @@ struct StoredKey {
 pub struct NewApiKey {
     /// A label, e.g. the client's name (`billing-service`).
     pub name: String,
-    /// The principal's subject; default `api-key:<name>`.
+    /// The principal's subject; default `api-key:<name>#<id>`, unique per
+    /// key (names are labels and may repeat). Set it to keep one identity
+    /// across rotated keys of the same client.
     pub subject: Option<String>,
     /// Roles of the principal.
     pub roles: Vec<String>,
@@ -268,7 +270,7 @@ impl ApiKeys {
         let (id, key, hash) = generate();
         let subject = new
             .subject
-            .unwrap_or_else(|| format!("api-key:{}", new.name));
+            .unwrap_or_else(|| format!("api-key:{}#{id}", new.name));
         let record = ApiKeyRecord {
             id: id.clone(),
             name: new.name.clone(),
@@ -490,6 +492,18 @@ impl Extension for ApiKeyExtension {
         }
         let mut configured = HashMap::new();
         for (name, k) in &cfg.keys {
+            // The name becomes the subject `api-key:<name>`: no `#` or `:`,
+            // so it never equals an issued key's `api-key:<name>#<id>`.
+            if name.is_empty()
+                || !name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.')
+            {
+                return Err(Error::config(format!(
+                    "auth.api_keys.keys.{name}: use only letters, digits, `-`, `_` and `.` in the \
+                     name (it becomes the subject `api-key:<name>`)"
+                )));
+            }
             let hex_ok = k
                 .hash
                 .strip_prefix("sha256:")

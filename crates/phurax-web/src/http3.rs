@@ -328,7 +328,11 @@ pub(crate) fn prepare(
     parts.extensions.insert(ConnectInfo(remote));
     // Only the listener sets it: a value from elsewhere never stays.
     parts.extensions.remove::<PeerCertificate>();
+    parts
+        .extensions
+        .remove::<phurax_core::ClientCertThumbprint>();
     if let Some(peer) = peer {
+        parts.extensions.insert(peer.thumbprint().clone());
         parts.extensions.insert(peer.clone());
     }
 }

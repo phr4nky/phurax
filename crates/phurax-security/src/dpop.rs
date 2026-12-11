@@ -21,8 +21,13 @@
 //!
 //! Seen `jti` values are kept in memory per instance: a proof replayed to
 //! another instance within `max_age_secs` is not detected there. Keep
-//! `max_age_secs` short. They are kept per key, with a quota per key: a
-//! client that floods proofs signed by its own key only locks out that key.
+//! `max_age_secs` short. They are kept per key, with a quota per key and
+//! one per subject (the token's `sub`, over all its keys): a client that
+//! floods proofs signed by its own keys only locks out its own tokens.
+//!
+//! The request path must be in normal form: a path with dot segments
+//! (`/a/../b`, also percent-encoded) is refused, because the router does not
+//! resolve them while `htu` comparison would.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -78,6 +83,9 @@ const MAX_SEEN: usize = 500_000;
 /// The most proofs remembered for one key (`cnf.jkt`): a key that sends
 /// more within `max_age_secs` is refused, other keys are not affected.
 const MAX_SEEN_PER_KEY: usize = 10_000;
+/// The most proofs remembered for one subject over all its keys: one user
+/// with many bound keys cannot fill [`MAX_SEEN`] alone.
+const MAX_SEEN_PER_SUBJECT: usize = 20_000;
 /// A proof's most bytes.
 const MAX_PROOF: usize = 8 * 1024;
 /// How far in the future `iat` may be (clock skew).
@@ -98,8 +106,31 @@ pub struct Dpop {
 #[derive(Default)]
 struct Seen {
     by_key: HashMap<String, HashMap<String, u64>>,
+    /// The subject each key's proofs were counted for.
+    subject_of: HashMap<String, String>,
+    /// Entries per subject, over its keys.
+    by_subject: HashMap<String, usize>,
     /// Entries over all keys.
     total: usize,
+}
+
+impl Seen {
+    /// Forgets expired entries and recounts.
+    fn prune(&mut self, now: u64) {
+        self.by_key.retain(|_, jtis| {
+            jtis.retain(|_, t| *t >= now);
+            !jtis.is_empty()
+        });
+        let by_key = &self.by_key;
+        self.subject_of.retain(|k, _| by_key.contains_key(k));
+        self.by_subject.clear();
+        for (k, jtis) in &self.by_key {
+            if let Some(subject) = self.subject_of.get(k) {
+                *self.by_subject.entry(subject.clone()).or_default() += jtis.len();
+            }
+        }
+        self.total = self.by_key.values().map(HashMap::len).sum();
+    }
 }
 
 /// One request's proof, method and URL.
@@ -112,6 +143,8 @@ pub(crate) struct Proof<'a> {
     pub(crate) host: Option<&'a str>,
     pub(crate) token: &'a str,
     pub(crate) jkt: &'a str,
+    /// The token's subject (quota over all its keys).
+    pub(crate) subject: &'a str,
 }
 
 fn now() -> u64 {
@@ -209,8 +242,15 @@ impl Dpop {
             }
         };
         let prefix = base.path().trim_end_matches('/');
+        let raw = format!("{prefix}{path}");
         let mut url = base.clone();
-        url.set_path(&format!("{prefix}{path}"));
+        url.set_path(&raw);
+        // `set_path` resolves dot segments (also `%2e%2e`), the router does
+        // not: the proof would be checked for another path than the one
+        // routed. Only a path that is already in normal form is accepted.
+        if url.path() != raw || has_dot_segment(path) {
+            return Err(reject("the request path is not in normal form"));
+        }
         Ok(url.to_string())
     }
 
@@ -294,28 +334,54 @@ impl Dpop {
         let jti = text("jti")
             .filter(|j| !j.is_empty() && j.len() <= 256)
             .ok_or_else(|| reject("no jti"))?;
-        self.first_use(&thumb, jti, iat + self.config.max_age_secs + FUTURE_SKEW)
+        self.first_use(
+            p.subject,
+            &thumb,
+            jti,
+            iat + self.config.max_age_secs + FUTURE_SKEW,
+        )
     }
 
     /// Remembers a proof of key `jkt` until it is too old anyway; refuses
     /// one seen before. Fails closed when the key's quota (or the global
     /// bound) is full: a flood of proofs must not open a replay window, and
     /// one key's flood must not lock out the others.
-    fn first_use(&self, jkt: &str, jti: &str, until: u64) -> std::result::Result<(), Rejected> {
+    fn first_use(
+        &self,
+        subject: &str,
+        jkt: &str,
+        jti: &str,
+        until: u64,
+    ) -> std::result::Result<(), Rejected> {
         let mut guard = self.seen.lock().unwrap_or_else(|e| e.into_inner());
         let seen = &mut *guard;
         let now = now();
-        if seen.total >= MAX_SEEN {
-            seen.by_key.retain(|_, jtis| {
-                jtis.retain(|_, t| *t >= now);
-                !jtis.is_empty()
-            });
-            seen.total = seen.by_key.values().map(HashMap::len).sum();
+        if seen.total >= MAX_SEEN
+            || seen.by_subject.get(subject).copied().unwrap_or(0) >= MAX_SEEN_PER_SUBJECT
+        {
+            seen.prune(now);
+            if seen.by_subject.get(subject).copied().unwrap_or(0) >= MAX_SEEN_PER_SUBJECT {
+                tracing::warn!(
+                    subject,
+                    "DPoP: too many recent proofs for one subject; proof refused"
+                );
+                return Err(reject(
+                    "too many recent proofs for this subject (send fewer requests \
+                     or lower auth.dpop.max_age_secs)",
+                ));
+            }
             if seen.total >= MAX_SEEN {
                 tracing::warn!("DPoP: too many recent proofs to remember; proof refused");
                 return Err(reject("too many recent proofs"));
             }
         }
+        // A key counts for the subject that first used it (a key bound to
+        // tokens of several subjects is charged to the first).
+        let owner = seen
+            .subject_of
+            .entry(jkt.to_string())
+            .or_insert_with(|| subject.to_string())
+            .clone();
         let jtis = seen.by_key.entry(jkt.to_string()).or_default();
         if jtis.contains_key(jti) {
             return Err(reject("replayed (jti seen before)"));
@@ -323,7 +389,11 @@ impl Dpop {
         if jtis.len() >= MAX_SEEN_PER_KEY {
             let before = jtis.len();
             jtis.retain(|_, t| *t >= now);
-            seen.total -= before - jtis.len();
+            let freed = before - jtis.len();
+            seen.total -= freed;
+            if let Some(n) = seen.by_subject.get_mut(&owner) {
+                *n = n.saturating_sub(freed);
+            }
             if jtis.len() >= MAX_SEEN_PER_KEY {
                 tracing::warn!(
                     jkt,
@@ -337,8 +407,18 @@ impl Dpop {
         }
         jtis.insert(jti.to_string(), until);
         seen.total += 1;
+        *seen.by_subject.entry(owner).or_default() += 1;
         Ok(())
     }
+}
+
+/// Whether a raw request path has a `.` or `..` segment, also
+/// percent-encoded (`%2e`) or split by a backslash.
+fn has_dot_segment(path: &str) -> bool {
+    path.split(['/', '\\']).any(|segment| {
+        let lower = segment.to_ascii_lowercase().replace("%2e", ".");
+        lower == "." || lower == ".."
+    })
 }
 
 #[cfg(test)]
@@ -423,6 +503,7 @@ pub(crate) mod tests {
             host: Some("evil.example"),
             token: "the-token",
             jkt,
+            subject: "alice",
         })
     }
 
@@ -459,11 +540,13 @@ pub(crate) mod tests {
         let d = dpop();
         let until = now() + 60;
         for i in 0..MAX_SEEN_PER_KEY {
-            d.first_use("attacker-jkt", &format!("TEST-{i}"), until)
+            d.first_use("mallory", "attacker-jkt", &format!("TEST-{i}"), until)
                 .unwrap();
         }
         // The flooding key is refused (fail closed, no replay window) ...
-        let err = d.first_use("attacker-jkt", "TEST-more", until).unwrap_err();
+        let err = d
+            .first_use("mallory", "attacker-jkt", "TEST-more", until)
+            .unwrap_err();
         assert!(err.0.contains("too many recent proofs"), "{}", err.0);
         // ... every other key still passes, once.
         let key = ClientKey::new();
@@ -476,13 +559,13 @@ pub(crate) mod tests {
                 .contains("replayed")
         );
         // The same jti under another key is a different proof.
-        assert!(d.first_use("other-jkt", "TEST-0", until).is_ok());
+        assert!(d.first_use("bob", "other-jkt", "TEST-0", until).is_ok());
         // Expired entries free the key's quota again.
         let d = dpop();
         for i in 0..MAX_SEEN_PER_KEY {
-            d.first_use("k", &format!("TEST-{i}"), 0).unwrap();
+            d.first_use("alice", "k", &format!("TEST-{i}"), 0).unwrap();
         }
-        assert!(d.first_use("k", "TEST-new", until).is_ok());
+        assert!(d.first_use("alice", "k", "TEST-new", until).is_ok());
         assert_eq!(d.seen.lock().unwrap().total, 1);
     }
 
@@ -586,6 +669,63 @@ pub(crate) mod tests {
         .unwrap();
         assert!(check(&d, &hs, &key.jkt()).is_err());
         let _ = Algorithm::ES256;
+    }
+
+    #[test]
+    fn one_subject_with_many_keys_does_not_lock_out_others() {
+        let d = dpop();
+        let until = now() + 60;
+        // One user floods with many bound keys, each under its own quota.
+        let mut refused = false;
+        'keys: for k in 0..10 {
+            for i in 0..MAX_SEEN_PER_KEY {
+                if let Err(e) =
+                    d.first_use("mallory", &format!("key-{k}"), &format!("TEST-{i}"), until)
+                {
+                    assert!(e.0.contains("subject"), "{}", e.0);
+                    refused = true;
+                    break 'keys;
+                }
+            }
+        }
+        assert!(refused, "the subject quota never applied");
+        assert!(d.seen.lock().unwrap().total <= MAX_SEEN_PER_SUBJECT);
+        // A fresh key of the same subject is refused too ...
+        assert!(d.first_use("mallory", "key-new", "TEST-x", until).is_err());
+        // ... everybody else still passes.
+        let key = ClientKey::new();
+        let proof = key.proof("POST", "https://api.example.com/v1/orders", "the-token");
+        assert!(check(&d, &proof, &key.jkt()).is_ok());
+    }
+
+    #[test]
+    fn paths_with_dot_segments_are_refused() {
+        let key = ClientKey::new();
+        let d = dpop();
+        // The proof names /v1/orders; the request goes to a raw path that
+        // normalises to it but is routed elsewhere.
+        for raw in [
+            "/x/../orders",
+            "/x/%2e%2e/orders",
+            "/x/%2E%2E/orders",
+            "/./orders",
+            "/x/.%2e/orders",
+        ] {
+            let proof = key.proof("POST", "https://api.example.com/v1/orders", "the-token");
+            let r = d.check(Proof {
+                proof: &proof,
+                method: "POST",
+                path: raw,
+                host: None,
+                token: "the-token",
+                jkt: &key.jkt(),
+                subject: "alice",
+            });
+            assert!(r.is_err(), "{raw} was accepted");
+        }
+        // A dot inside a segment is just a name.
+        assert!(!has_dot_segment("/files/a..b/.well-known"));
+        assert!(has_dot_segment("/a\\..\\b"));
     }
 
     #[test]

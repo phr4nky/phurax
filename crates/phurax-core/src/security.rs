@@ -191,6 +191,14 @@ impl std::fmt::Debug for AccessToken {
     }
 }
 
+/// The SHA-256 thumbprint of the client certificate verified in the TLS
+/// handshake, base64url without padding: the value certificate-bound access
+/// tokens carry in `cnf.x5t#S256` (RFC 8705). The TLS listeners (TCP and
+/// HTTP/3) put it in the request extensions next to the certificate; no
+/// other code sets it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClientCertThumbprint(pub String);
+
 impl Principal {
     /// A principal with a subject and roles (useful in tests).
     pub fn new(

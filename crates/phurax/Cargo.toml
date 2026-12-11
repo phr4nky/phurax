@@ -37,7 +37,7 @@ mongodb = ["dep:phurax-mongodb"]
 ## Apache Cassandra 4+ / ScyllaDB (no transactions: no outbox or idempotent consumers).
 cassandra = ["dep:phurax-cassandra"]
 ## Redis client.
-redis = ["dep:phurax-redis", "phurax-core/redis", "phurax-llm?/redis"]
+redis = ["dep:phurax-redis", "phurax-core/redis", "phurax-llm?/redis", "dep:aws-lc-rs"]
 ## REST client with SSRF protection: RestClient, #[rest_client("name")].
 rest-client = ["dep:phurax-client"]
 ## Secrets from HashiCorp Vault (KV v2) via `[secrets.vault]`.
