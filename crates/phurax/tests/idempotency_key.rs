@@ -375,6 +375,25 @@ async fn too_large_responses_are_sent_but_not_kept() {
     assert_eq!(second.status(), 409);
 }
 
+/// r8: a caller's byte share is a fraction of the store, not raised to one
+/// `max_response_bytes` response; a response larger than what is left of
+/// it is sent but not kept, and a retry never runs it again.
+#[phurax::test]
+async fn responses_over_the_callers_share_are_sent_but_not_kept() {
+    let app = TestApp::start_with(
+        Phurax::builder()
+            .set("http.idempotency.max_memory_bytes_per_caller", 450i64)
+            .extension(TestIdentity),
+    )
+    .await;
+    let (alice, key, p) = (unique("alice"), unique("key"), payment(&unique("big")));
+    let first = pay(&app, "/payments", Some(&alice), Some(&key), &p).await;
+    assert_eq!(first.status(), 201);
+    // Kept as used without its response: 409, not a second run.
+    let second = pay(&app, "/payments", Some(&alice), Some(&key), &p).await;
+    assert_eq!(second.status(), 409);
+}
+
 #[phurax::test]
 async fn a_full_memory_store_refuses_new_keys_and_never_drops_kept_ones() {
     let app = TestApp::start_with(

@@ -8,22 +8,21 @@
 //!   most `max_health_watchers` `Watch` streams are open at once (default
 //!   100), and one client (address, IPv6 `/64`) holds at most
 //!   `max_health_watchers_per_client` of them (default a tenth): its oldest
-//!   stream ends when it opens one more. When all are taken, a new client's
-//!   stream ends the oldest stream of the client holding the most only if
-//!   that client holds at least two more than the new one and the stream
-//!   has been open for a minute. Else clients are grouped by network (an
-//!   IPv6 `/48`, an IPv4 `/24`): the network holding the most streams loses
-//!   its oldest stream that has been open for a minute, if it holds at
-//!   least two more than the new stream's network. Else the
-//!   oldest stream of all ends once it has been open for ten minutes.
-//!   Otherwise the new stream is refused with `RESOURCE_EXHAUSTED` and
-//!   established streams keep running. An ended stream gets `UNAVAILABLE`,
-//!   and the caller watches again. So one client cannot hold every slot,
-//!   many clients of one network cannot either, many clients with one
-//!   stream each cannot keep ending other clients' streams (every stream
-//!   runs for at least a minute, and ten unless its network holds the
-//!   most), and no set of streams holds every place for longer than ten
-//!   minutes.
+//!   stream ends when it opens one more. When all are taken, clients are
+//!   grouped by network (an IPv6 `/48`, an IPv4 `/24`), and only a stream
+//!   of a network over its share (more than the average of the networks
+//!   with streams and the new one's) that has been open for a minute may
+//!   end for a new client: the oldest stream of the client holding the
+//!   most, if that client holds at least two more than the new one; else
+//!   of the network holding the most, if it holds at least two more than
+//!   the new stream's network. Else the new client's own oldest stream
+//!   ends if it has one. Otherwise the new stream is refused with
+//!   `RESOURCE_EXHAUSTED` and established streams keep running. An ended
+//!   stream gets `UNAVAILABLE`, and the caller watches again. So one
+//!   client cannot hold every slot, many clients of one network cannot
+//!   either, and a network within its share never loses a stream to
+//!   another client; every place taken needs about `max_health_watchers`
+//!   networks with one stream each.
 //! - `grpc.reflection.v1.ServerReflection` (and `v1alpha`): the services
 //!   and messages of the application, for grpcurl, Postman and other
 //!   tools. `[grpc] reflection = "off" | "public" | "authenticated"`; the
@@ -394,21 +393,13 @@ fn watch_client(parts: &axum::http::request::Parts) -> String {
 struct Watchers {
     max: usize,
     per_client: usize,
-    /// How long a stream runs before another client (or another client of
-    /// the network holding the most) may end it.
+    /// How long a stream runs before another client may end it.
     min_lifetime: Duration,
-    /// How long a stream runs before any new client may end it when no
-    /// other rule frees a place.
-    hold: Duration,
     state: std::sync::Mutex<WatchState>,
 }
 
 /// A stream another client may end once it has run this long.
 const WATCH_MIN_LIFETIME: Duration = Duration::from_secs(60);
-
-/// The oldest stream ends for a new client once it has run this long, when
-/// every place is taken by clients and networks with one stream each.
-const WATCH_HOLD: Duration = Duration::from_secs(600);
 
 /// The network a `Health/Watch` client (see [`watch_client`]) belongs to:
 /// an IPv6 `/64` by its `/48`, an IPv4 address by its `/24`; anything else
@@ -474,74 +465,71 @@ impl Watchers {
     }
 
     fn with_min_lifetime(max: usize, per_client: usize, min_lifetime: Duration) -> Arc<Self> {
-        Self::with_lifetimes(max, per_client, min_lifetime, WATCH_HOLD.max(min_lifetime))
-    }
-
-    fn with_lifetimes(
-        max: usize,
-        per_client: usize,
-        min_lifetime: Duration,
-        hold: Duration,
-    ) -> Arc<Self> {
         let max = max.max(1);
         Arc::new(Self {
             max,
             per_client: per_client.clamp(1, max),
             min_lifetime,
-            hold,
             state: std::sync::Mutex::new(WatchState::default()),
         })
     }
 
     /// The client whose oldest stream ends for a new stream of `client`
-    /// when every place is taken and neither a heavier client nor `client`
-    /// itself gives one up: the client with the oldest stream (open for
-    /// `min_lifetime`) of the network holding the most streams, if that
-    /// network is not `client`'s and holds at least two more; else the
-    /// client with the oldest stream of all once it has run for `hold`.
-    /// O(open streams), only when all places are taken.
-    fn by_network(
+    /// when every place is taken. Only a stream of a network over its
+    /// share may end: a network (see [`watch_network`]) holding more than
+    /// the average of the networks with streams and the new stream's. Of
+    /// those, the client holding the most ends its oldest stream if it
+    /// holds at least two more than `client` (`own` streams); else the
+    /// network holding the most, if it is not `client`'s and holds at least
+    /// two more, ends the oldest stream of its client holding the most.
+    /// Either stream must have run for `min_lifetime`. O(open streams),
+    /// only when all places are taken.
+    fn victim(
         &self,
         state: &WatchState,
         client: &str,
+        own: usize,
         now: std::time::Instant,
     ) -> Option<String> {
         use std::collections::HashMap;
         let mine = watch_network(client);
-        // Per network: its streams, and its client with the oldest stream
-        // (by id: ids grow in opening order) that may end.
-        type Oldest<'a> = Option<(u64, std::time::Instant, &'a String)>;
-        let mut networks: HashMap<String, (usize, Oldest<'_>)> = HashMap::new();
-        let mut oldest: Oldest<'_> = None;
+        // Per network: its streams, and its client holding the most whose
+        // oldest stream may end (ties: the older stream).
+        type Best<'a> = Option<(usize, std::cmp::Reverse<u64>, &'a String)>;
+        let mut networks: HashMap<String, (usize, Best<'_>)> = HashMap::new();
         for (who, streams) in &state.clients {
             let Some((id, (opened, _))) = streams.first_key_value() else {
                 continue;
             };
-            if oldest.is_none_or(|(i, _, _)| *id < i) {
-                oldest = Some((*id, *opened, who));
-            }
             let entry = networks.entry(watch_network(who)).or_default();
             entry.0 += streams.len();
-            if now.duration_since(*opened) >= self.min_lifetime
-                && entry.1.is_none_or(|(i, _, _)| *id < i)
+            let candidate = (streams.len(), std::cmp::Reverse(*id), who);
+            if who != client
+                && now.duration_since(*opened) >= self.min_lifetime
+                && entry.1.is_none_or(|best| candidate > best)
             {
-                entry.1 = Some((*id, *opened, who));
+                entry.1 = Some(candidate);
             }
         }
-        let own = networks.get(&mine).map_or(0, |n| n.0);
-        let heaviest = networks
-            .iter()
-            .filter(|(net, (held, _))| **net != mine && *held > own + 1)
-            .filter_map(|(_, (held, old))| {
-                old.map(|(id, _, who)| (*held, std::cmp::Reverse(id), who))
-            })
-            .max();
-        if let Some((_, _, who)) = heaviest {
+        let total: usize = networks.values().map(|(held, _)| held).sum();
+        let count = networks.len() + usize::from(!networks.contains_key(&mine));
+        let over = |held: usize| held * count > total;
+        let own_network = networks.get(&mine).map_or(0, |(held, _)| *held);
+        let over_share = || networks.iter().filter(|(_, (held, _))| over(*held));
+        // The client holding the most, of a network over its share.
+        if let Some((_, _, who)) = over_share()
+            .filter_map(|(_, (_, best))| *best)
+            .filter(|(held, _, _)| *held > own + 1)
+            .max()
+        {
             return Some(who.clone());
         }
-        oldest
-            .filter(|(_, t, _)| now.duration_since(*t) >= self.hold)
-            .map(|(_, _, who)| who.clone())
+        // The network holding the most, if over its share.
+        over_share()
+            .filter(|(net, (held, _))| **net != mine && *held > own_network + 1)
+            .filter_map(|(_, (held, best))| best.map(|b| (*held, b)))
+            .max()
+            .map(|(_, (_, _, who))| who.clone())
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, WatchState> {
@@ -550,12 +538,10 @@ impl Watchers {
 
     /// A place for one more stream of `client`, and the signal that ends
     /// it early. Over the client's share its own oldest stream ends. When
-    /// all places are taken: the oldest stream of the client holding the
-    /// most ends if that client holds at least two more than `client` and
-    /// the stream has run for `min_lifetime`; else `client`'s own oldest
-    /// ends if it has one; else a stream chosen by network (see
-    /// [`by_network`](Self::by_network)); else the new stream is refused
-    /// (`None`).
+    /// all places are taken, a stream of a network over its share ends
+    /// (see [`victim`](Self::victim)); else `client`'s own oldest ends if
+    /// it has one; else the new stream is refused (`None`). A stream of a
+    /// network within its share never ends for another client.
     fn open(
         self: &Arc<Self>,
         client: &str,
@@ -566,22 +552,10 @@ impl Watchers {
         let evict = if own >= self.per_client {
             Some(client.to_string())
         } else if state.open >= self.max {
-            let heavier = state
-                .clients
-                .iter()
-                .filter(|(who, streams)| {
-                    who.as_str() != client
-                        && streams.len() > own + 1
-                        && streams.first_key_value().is_some_and(|(_, (opened, _))| {
-                            now.duration_since(*opened) >= self.min_lifetime
-                        })
-                })
-                .max_by_key(|(_, streams)| streams.len())
-                .map(|(who, _)| who.clone());
-            match heavier {
+            match self.victim(&state, client, own, now) {
                 Some(who) => Some(who),
                 None if own > 0 => Some(client.to_string()),
-                None => Some(self.by_network(&state, client, now)?),
+                None => return None,
             }
         } else {
             None
@@ -941,8 +915,8 @@ mod tests {
 
     #[test]
     fn many_streams_of_one_network_give_way_to_a_new_watcher() {
-        // Without the minimum lifetime, with the default hold.
-        let watchers = Watchers::with_lifetimes(100, 10, Duration::ZERO, WATCH_HOLD);
+        // Without the minimum lifetime.
+        let watchers = Watchers::with_min_lifetime(100, 10, Duration::ZERO);
         // One stream from each of 100 /64s of one /48 takes every place.
         let mut flood: Vec<_> = (0..100)
             .map(|i| watchers.open(&format!("2001:db8:1:{i:x}::/64")).unwrap())
@@ -955,13 +929,12 @@ mod tests {
         assert!(flood[1..].iter_mut().all(|(_, e)| e.try_recv().is_err()));
         assert_eq!(watchers.lock().open, 100);
         // The flooding network cannot take that place back: its new stream
-        // is refused (its own network never gives way to it, and no stream
-        // has been open for the hold time).
+        // is refused (its own network never gives way to it).
         assert!(watchers.open("2001:db8:1:ffff::/64").is_none());
         let (_, mut lb_ended) = lb.unwrap();
         assert!(lb_ended.try_recv().is_err());
         // The same for IPv4, by /24.
-        let v4 = Watchers::with_lifetimes(10, 2, Duration::ZERO, WATCH_HOLD);
+        let v4 = Watchers::with_min_lifetime(10, 2, Duration::ZERO);
         let mut flood: Vec<_> = (0..10)
             .map(|i| v4.open(&format!("203.0.113.{i}")).unwrap())
             .collect();
@@ -972,24 +945,31 @@ mod tests {
     }
 
     #[test]
-    fn streams_of_many_networks_give_way_after_the_hold_time() {
-        // One stream each from four /48s: a fifth network is refused while
-        // they are young, so they are not churned ...
-        let young = Watchers::with_lifetimes(4, 1, Duration::ZERO, WATCH_HOLD);
-        let _held: Vec<_> = (0..4)
-            .map(|i| young.open(&format!("2001:db8:{i:x}:1::/64")).unwrap())
-            .collect();
-        assert!(young.open("2001:db8:ff:1::/64").is_none());
-        // ... but once the oldest has run for the hold time, it gives way.
-        let held = Watchers::with_lifetimes(4, 1, Duration::ZERO, Duration::ZERO);
+    fn streams_of_networks_within_their_share_never_end() {
+        // One stream each from four /48s: a fifth network is refused, also
+        // when the streams are old.
+        let held = Watchers::with_min_lifetime(4, 1, Duration::ZERO);
         let mut streams: Vec<_> = (0..4)
             .map(|i| held.open(&format!("2001:db8:{i:x}:1::/64")).unwrap())
             .collect();
-        let newcomer = held.open("2001:db8:ff:1::/64");
-        assert!(newcomer.is_some());
-        assert!(streams[0].1.try_recv().is_ok());
-        assert!(streams[1..].iter_mut().all(|(_, e)| e.try_recv().is_err()));
-        assert_eq!(held.lock().open, 4);
+        assert!(held.open("2001:db8:ff:1::/64").is_none());
+        assert!(streams.iter_mut().all(|(_, e)| e.try_recv().is_err()));
+        // r8: a flood from one /48 holds every other place; its new /64s
+        // never end the established watchers of other networks.
+        let watchers = Watchers::with_min_lifetime(100, 10, Duration::ZERO);
+        let mut honest: Vec<_> = (0..5)
+            .map(|i| watchers.open(&format!("198.51.{i}.7")).unwrap())
+            .collect();
+        let _flood: Vec<_> = (0..95)
+            .map(|i| watchers.open(&format!("2001:db8:1:{i:x}::/64")).unwrap())
+            .collect();
+        for i in 95..10_000 {
+            assert!(watchers.open(&format!("2001:db8:1:{i:x}::/64")).is_none());
+        }
+        assert!(honest.iter_mut().all(|(_, e)| e.try_recv().is_err()));
+        // A new honest network still gets a place, from the flood.
+        assert!(watchers.open("203.0.113.9").is_some());
+        assert!(honest.iter_mut().all(|(_, e)| e.try_recv().is_err()));
     }
 
     #[test]
