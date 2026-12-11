@@ -22,7 +22,7 @@ All notable changes to this project are documented here. The format follows
   `#[data(secret)]` on fields (options `subject`, `encrypted`, `purpose`, `retention`; struct-level
   defaults) generates a `Debug` that prints `[personal]` (…) instead of the values, the metadata
   `T::DATA_FIELDS`, and `x-data-classification` on the OpenAPI properties. The app self-report gets
-  a `data` section, and `cargo phurax data-map [--profile prod] [--format md|json] [--check]`
+  a `data` section, and `cargo-phurax data-map [--profile prod] [--format md|json] [--check]`
   writes the data map: classified types with tables, endpoints that receive or return them, LLM
   uses and third parties as recipients; `--check` fails on endpoints that return secret fields
   and warns on stored personal data without retention, unencrypted sensitive fields and LLM uses
@@ -42,7 +42,7 @@ All notable changes to this project are documented here. The format follows
   `#[idempotent(required)]` refuses requests without the header. `[http.idempotency] store =
   "memory"|"redis"`, `max_response_bytes`, `max_entries`, `max_memory_bytes`. OpenAPI documents
   the header; `#[idempotent]` on a `GET` is a compile error. `phurax::idempotency_key`.
-- `cargo phurax threat-model [--profile prod] [--output FILE] [--format md|json] [--check]`: a
+- `cargo-phurax threat-model [--profile prod] [--output FILE] [--format md|json] [--check]`: a
   STRIDE threat model derived from the built application (`threat-model.md` or `.json`):
   elements (anonymous and authenticated clients, service clients, MCP agents, third parties, LLM
   providers, the application, data stores), trust boundaries (internet, data stores, third
@@ -78,16 +78,16 @@ All notable changes to this project are documented here. The format follows
   (appended); `[http.deprecation] enforce_sunset = true` answers `410 Gone` from the sunset day on
   (default `false`); metric `http_deprecated_requests_total{method, route}` and an `info` log per
   caller, endpoint and day (target `phurax::deprecation`); OpenAPI `deprecated: true` with
-  `x-sunset`; dates in `cargo phurax routes`, and `cargo phurax verify` warns about sunsets less
+  `x-sunset`; dates in `cargo-phurax routes`, and `cargo-phurax verify` warns about sunsets less
   than 30 days away or past. Dates and link are checked at compile time.
 - Signed URLs (feature `signed-urls`): `#[signed_url]`, an access rule for `#[get]` endpoints
   reachable only through a time-limited link, and `SignedUrls::sign`/`sign_for` to make one
   (`exp`, `kid`, optional `sub`, `sig`: HMAC-SHA256 over the exact path and the sorted query).
   Keys under `[signed_urls] keys` with `current` and `max_ttl_secs`, rotation by key id, a random
-  key per run in dev and test, a startup error in prod without one; `cargo phurax signed-url-key`.
+  key per run in dev and test, a startup error in prod without one; `cargo-phurax signed-url-key`.
   Refused links get the same `403` for every reason, logged as `signed_url.refused`; a link with
   a subject becomes the request's principal (`SignedUrlGrant` for the details). `Access::SignedUrl`
-  in the Security Dev UI, `cargo phurax routes` and OpenAPI (`signedUrl` scheme); `#[signed_url]`
+  in the Security Dev UI, `cargo-phurax routes` and OpenAPI (`signedUrl` scheme); `#[signed_url]`
   on other verbs, tools, GraphQL fields or RPCs, or with another rule, is a compile error.
 - Security events for SIEMs (feature `security-events`): every `phurax::audit` event as an OCSF
   1.3 event (Authentication, Account Change, API Activity) with the client address, to the log
@@ -100,13 +100,13 @@ All notable changes to this project are documented here. The format follows
   `client_ip`, and the framework's security events name their `action` (`login`,
   `login.refused`, `logout`, `passkey.*`, `api_key.*`, `csrf.refused`, `websocket.refused`,
   `rate_limit`, `policy.denied`, …).
-- `cargo phurax third-parties [--profile prod] [--check]`: the register of third-party providers
+- `cargo-phurax third-parties [--profile prod] [--check]`: the register of third-party providers
   (CycloneDX 1.6 services) from the configuration: REST clients and token endpoints, LLM providers,
   database, Redis, broker, identity provider, Vault, SMTP, OTLP collector, SIEM collector, webhook targets; host
   and port only, never credentials. `[third_parties."host"]` records provider, criticality,
   contract, exit plan, location and data; `--check` fails on undescribed hosts, critical providers
   without contract or exit plan, and plaintext connections. `phurax::third_parties`.
-- `cargo phurax api-diff --save FILE` / `--base FILE [--check] [--format text|json]`: compares the
+- `cargo-phurax api-diff --save FILE` / `--base FILE [--check] [--format text|json]`: compares the
   API with a committed snapshot (endpoints with access rules, rate limits and `#[audited]`, MCP
   tools, resources, prompts, GraphQL fields, the OpenAPI document). Security changes come first
   (endpoint made public, roles or permissions added, rate limit or `#[audited]` removed, new
@@ -117,7 +117,7 @@ All notable changes to this project are documented here. The format follows
   application's self-report (`PHURAX_PRINT_ROUTES`) now includes the OpenAPI document (feature
   `openapi`) and the accepted changes.
 
-- `[llm] regulations = ["eu-ai-act"]`: opt-in references to the EU AI Act in `cargo phurax aibom`
+- `[llm] regulations = ["eu-ai-act"]`: opt-in references to the EU AI Act in `cargo-phurax aibom`
   findings. Without it, findings and docs name practices only, not one jurisdiction's articles.
 
 - Reviewed agent tool calls (human oversight): `#[agent(approve = ["cancel_order"],
@@ -129,7 +129,7 @@ All notable changes to this project are documented here. The format follows
   get `404`. Paused runs wait in `[llm.approvals] store = "memory" | "redis"`, `ttl_secs`. Audit
   events, metric `llm_agent_approvals_total`, AG-UI `CUSTOM` event `phurax.approval_required`,
   and an `aibom` note for high-risk agents that act without approval.
-- `cargo phurax aibom [--profile prod] [--check]`: the AI register as an AI bill of materials
+- `cargo-phurax aibom [--profile prod] [--check]`: the AI register as an AI bill of materials
   (CycloneDX 1.6: models as `machine-learning-model` components, declared uses with risk class and
   owner, agents with their tools, dependencies) plus AI governance review findings; `--check` fails on
   unclassified uses, undeclared calls, high-risk uses without the signed audit trail or caller
@@ -145,17 +145,17 @@ All notable changes to this project are documented here. The format follows
   rotation. `[auth.mtls.clients]` maps verified client certificates (by DNS name) to principals, so
   access rules apply to services; a token or API key in the request wins. The verified certificate
   is available as `phurax::tls::PeerCertificate`.
-- `cargo phurax pki ca` and `cargo phurax pki issue <name>`: an internal CA with ML-DSA-65
+- `cargo-phurax pki ca` and `cargo-phurax pki issue <name>`: an internal CA with ML-DSA-65
   certificates (or ECDSA P-256 with `--classic`) for TLS and mTLS between services; keys are
   written owner-only and never overwritten.
 - The crypto inventory lists incoming TLS and the server and client CA certificates by their
   algorithm; ML-DSA certificates count as quantum-safe, classical ones as `FIX`.
 - Audit trail (feature `audit-trail`): every `phurax::audit` event is also logged as a
   hash-chained record; the start, checkpoints (every `checkpoint_secs` / `checkpoint_every`) and
-  the stop are signed with ML-DSA-65 (FIPS 204). `cargo phurax audit-trail key <id>` creates the
-  key, `cargo phurax audit-trail verify <logs> --public-key id=…` finds altered, removed, inserted
+  the stop are signed with ML-DSA-65 (FIPS 204). `cargo-phurax audit-trail key <id>` creates the
+  key, `cargo-phurax audit-trail verify <logs> --public-key id=…` finds altered, removed, inserted
   or reordered records in exported JSON logs. New crate `phurax-trail` (format and verifier).
-- Quantum-readiness gate: `cargo phurax verify --quantum` and `cargo phurax cbom --check` fail on
+- Quantum-readiness gate: `cargo-phurax verify --quantum` and `cargo-phurax cbom --check` fail on
   cryptography a quantum computer breaks that the application could replace now. Each weak CBOM
   asset says what replacing it takes (fix, waiting for a standard, decided by others);
   `[crypto.accept]` keeps one with a recorded reason. The inventory now also lists passkeys, DPoP
@@ -164,7 +164,7 @@ All notable changes to this project are documented here. The format follows
 - Field encryption (feature `encryption`): `Encryption::seal(context, &value)` / `open` with
   AES-256-GCM keys or hybrid post-quantum key pairs (ML-KEM-768 + X25519; instances with only the
   public key seal but cannot open), values bound to their context, key rotation (`primary`,
-  `reseal`), blind indexes for lookups. `cargo phurax encryption-key [--hybrid | --index]` creates
+  `reseal`), blind indexes for lookups. `cargo-phurax encryption-key [--hybrid | --index]` creates
   keys; the CBOM lists them.
 - Background tasks (feature `tasks`): `#[tasks]` impl blocks with `#[task]` methods;
   `Tasks::enqueue(&mut tx, &arg)` and `enqueue_in(…, delay)` record a task in the outbox, run
@@ -175,7 +175,7 @@ All notable changes to this project are documented here. The format follows
   methods, each with an access rule (checked on every call, `UNAUTHENTICATED`/`FORBIDDEN` error
   codes). The schema follows the Rust types (`JsonSchema`): objects, input objects, enums, `Long`
   and `JSON` scalars. Depth, complexity and size limits; introspection off in prod; JSON `POST`
-  only. Fields appear in `cargo phurax routes`/`verify` and the Dev UI (`/q/dev/graphql`).
+  only. Fields appear in `cargo-phurax routes`/`verify` and the Dev UI (`/q/dev/graphql`).
 - `[outbox] relay = false`: an instance records outbox rows but leaves sending them to the others.
 - Mailer (feature `mailer`): `Mailer::send(&mut tx, Mail)` records a mail in the outbox, sent
   over SMTP after the commit with retries and a stable `Message-ID`; `send_now` sends at once.
@@ -225,7 +225,8 @@ All notable changes to this project are documented here. The format follows
   GIF, WebP recognised by their bytes, at most 5 MiB). Uses with `personal_data = "block"`
   refuse images, which cannot be checked for personal data.
 - PDF and image documents for knowledge: `Document::pdf` extracts the text (`[knowledge]
-  max_pdf_bytes`, parsed apart so a hostile file cannot crash or stall the application);
+  max_pdf_bytes`, parsed on a thread of its own with a 16 MiB stack after checks that refuse files
+  whose nesting, size or parse work would crash or stall the application);
   `Document::image` is read by a model that sees (`[knowledge] vision_model`), and its text and
   description are indexed, checked for prompt injections like any document.
 - Hybrid search for knowledge (`[knowledge] search = "hybrid"`, the default): passages are found
@@ -296,7 +297,7 @@ All notable changes to this project are documented here. The format follows
   (`grpc.reflection.v1` and `v1alpha`) for grpcurl and Postman, public in dev and test and off in
   prod (`[grpc] reflection = "off" | "public" | "authenticated"`, `[grpc] health = false`).
   `phurax::grpc::descriptors()` builds the protobuf descriptors of the services.
-- Crypto inventory: `cargo phurax cbom` writes a CycloneDX 1.6 cryptography bill of materials
+- Crypto inventory: `cargo-phurax cbom` writes a CycloneDX 1.6 cryptography bill of materials
   (`cbom.cdx.json`) as the built application reports it: TLS key exchange groups and cipher suites
   under `[network] post_quantum`, token signature algorithms, session encryption, API key hashing
   and randomness, each with its purpose and NIST quantum security level. The summary marks what a
@@ -309,9 +310,9 @@ All notable changes to this project are documented here. The format follows
 - gRPC messages take enums and maps: `#[grpc_enum]` on an enum with numbered variants (one `= 0`,
   which unknown numbers decode as), and `HashMap<K, V>` / `BTreeMap<K, V>` fields with `String`,
   `bool` or integer keys. Messages encode exactly as `protoc`-generated code does, and
-  `cargo phurax proto` writes `enum` and `map<…>` declarations. `FieldKind::Enum` and
+  `cargo-phurax proto` writes `enum` and `map<…>` declarations. `FieldKind::Enum` and
   `Label::Map` are new variants in the schema types.
-- LLM gateway (feature `llm`, `cargo phurax add llm`): `Llm` with `chat`, `ask` and `extract`
+- LLM gateway (feature `llm`, `cargo-phurax add llm`): `Llm` with `chat`, `ask` and `extract`
   (structured output into a `JsonSchema` type) for Anthropic and OpenAI-compatible models under
   `[llm.models.<name>]`. Personal data (e-mail, IBAN, card, phone, IPv4 and own patterns) is
   replaced by placeholders before a request leaves and restored in the answer; tokens are
@@ -363,7 +364,7 @@ All notable changes to this project are documented here. The format follows
   credential rotation, cluster-wide jobs and runtime API keys work on all of them; the
   transactional outbox and idempotent consumers on all but Cassandra (which has no multi-row
   transactions: `#[incoming(…, idempotent)]` does not compile there and says why).
-  `cargo phurax add <database>` replaces another database feature. A conformance test
+  `cargo-phurax add <database>` replaces another database feature. A conformance test
   (`crates/phurax/tests/db.rs`) runs the same checks against every backend, in CI too.
 - `phurax::db::Timestamp`: points in time (a `jiff::Timestamp`) for entity fields and `find`
   parameters on every database, stored in its timestamp type in UTC.
@@ -377,7 +378,7 @@ All notable changes to this project are documented here. The format follows
   code around endpoints. `#[with(Type)]` applies it to a controller or an endpoint,
   `#[middleware(global, order = N)]` to every endpoint (`[middleware.<Type>] enabled = false`
   turns one off). It runs after the rate limit and the access rule and cannot change the caller's
-  principal. `cargo phurax routes --json` lists it.
+  principal. `cargo-phurax routes --json` lists it.
 - Request ids: every request carries `RequestId`, from a plain `X-Request-Id` of the caller or
   random; it is in the log span (`request.id`) and the `X-Request-Id` response header.
 - Enterprise environments ([ENTERPRISE.md](ENTERPRISE.md)):
@@ -390,8 +391,98 @@ All notable changes to this project are documented here. The format follows
   - `[auth.oidc.issuers.<name>]` accepts tokens of further identity providers, each with its own
     keys, audience, claims and mapping.
   - `[devservices] registry` pulls every Dev Service image from a registry mirror.
-  - `cargo phurax new --phurax-git <url>` / `--phurax-registry <name>` (defaults from `PHURAX_GIT`
+  - `cargo-phurax new --phurax-git <url>` / `--phurax-registry <name>` (defaults from `PHURAX_GIT`
     / `PHURAX_REGISTRY`) take Phurax from an internal mirror or Cargo registry.
+- HTTP listener limits (plain and TLS): `[http] max_connections` (10000; more clients wait in the
+  kernel backlog), `header_read_timeout_secs` (30, 1 to 3600: request headers, and a connection's
+  first request, must arrive by then), `idle_timeout_secs` (300, `0` = off, at most 86400) and
+  `max_connections_per_client` (256, `0` = off: open connections of one client address over TCP and
+  HTTP/3 together, IPv6 per `http.rate_limit.ipv6_prefix` network; peers in
+  `http.rate_limit.trusted_proxies` are exempt). `phurax_web::ConnectionLimits` (fields
+  `max_connections`, `max_connections_per_client`, `trusted_proxies`, `ipv6_prefix`,
+  `header_read_timeout`, `idle_timeout`, `shares`; not `Copy`), `serve_with_limits` and
+  `tls::serve_with_limits` take them; `serve` and `tls::serve` use the defaults.
+  `ConnectionLimits::shares` (`phurax_web::ClientShares`) is the per-address count: listeners given
+  clones of one `ConnectionLimits` share it, and `http3::Http3Config::with_connection_limits` makes
+  HTTP/3 use the TCP listener's (`App::serve` does this).
+- `http.rate_limit.trusted_proxies` takes addresses and CIDR ranges (e.g. `"10.0.5.0/28"`; `/0` is
+  refused); `ConnectionLimits::trusted_proxies` is `Vec<phurax_core::IpNet>`, and
+  `phurax_core::net::trusted_proxies(config)` / `is_trusted_proxy` load and match the list for
+  every user of it (listener, rate limiter, `X-Forwarded-For`, WebSockets, OpenTelemetry, HTTP/3,
+  Dev UI).
+- HTTP/3: `[server.http3] handshake_timeout_secs` (10, 1 to 60); `idle_timeout_secs` (30, 1 to 600)
+  also bounds a request body or response without progress.
+- WebSockets: `[http.websockets] max_connections_per_client` (50) and `idle_timeout_secs` (300, `0`
+  = never). `Principal::expires_at()` returns when the credential of a request ends (`exp` claim or
+  signed URL expiry; `None` for API keys without an expiry, passkey sessions, client certificates
+  and test identities). `Principal::revalidate_at()` (claim `revalidate_at`) returns when
+  long-lived connections and streams opened with it close: `expires_at()`, or earlier for passkey
+  sessions (5 minutes) and API keys (15 minutes).
+- Server-sent events: `phurax_web::sse::end_at_expiry(response, principal)` and `end_at(response,
+  time)` end an event stream at a given time; the application applies it to every route.
+- Identity: `[auth.oidc.issuers.<name>] trust_roles = true` takes a further provider's roles and
+  permissions as they are; `phurax_security::RESERVED_SUBJECT_PREFIXES`. `[auth.oidc]
+  id_token_clients` (client ids that receive ID tokens; default the `[auth.session] client_id` when
+  sessions are on, `[]` = off). `[auth.passkeys]
+  register_max_auth_age_secs` (300, 30 to 86400) and `GET /auth/login?reauth=true` (asks the
+  identity provider for `max_age=0`, `prompt=login`); `SessionInfo::authenticated_at`.
+- Sessions: `[auth.session] max_pending_per_client` (1000), `max_sessions_per_subject` (100, memory
+  store) and `logout_id_token_hint` (false). `SessionStore::put_new_session` (provided method,
+  defaults to `put`), `MemorySessionStore::with_limits(per_client, per_subject)` and
+  `phurax_security::session::client_bucket()`.
+- mTLS: `[server.tls] client_crl_files = [..]` (PEM or DER revocation lists, read again when the
+  files change, every `reload_secs` (60); needs `client_auth`). `phurax_core::ClientCertThumbprint`
+  and `PeerCertificate::thumbprint()`.
+- `app.store_secret` (`PHURAX_APP__STORE_SECRET`, at least 32 bytes, the same on every instance): an
+  HMAC-SHA256 over namespace, key and value on sessions, pending logins, passkeys and WebSocket
+  tickets in Redis.
+- Idempotency: `[http.idempotency] max_entries_per_caller` (a hundredth of `max_entries`, at least
+  100), `max_memory_bytes_per_caller` (a hundredth of `max_memory_bytes`, at least 64 KiB) and
+  `max_request_bytes` (default `http.max_body_bytes`: how much of a body is read to fingerprint it);
+  `idempotency_key::MIN_ENTRIES_PER_CALLER`, `MIN_BYTES_PER_CALLER`, `ENTRY_OVERHEAD` (256),
+  `MemoryIdempotencyStore::caller_share()`, `IdempotencyStore::retry_after` (default `None`);
+  metric `http_server_idempotency_store_full_total{reason}` (`caller_share`, `network_share`,
+  `store_full`) and outcome `caller_full` in `http_server_idempotency_total`.
+- Rate limits: `http.rate_limit.max_entries` (100000, at least 1): the most counters of the memory
+  store (also the fallback while Redis is down). `RateStore::hit_owned` with `rate_limit::RateKey`
+  and `RateStore::hit_limited` (both defaulted, Redis unchanged),
+  `MemoryRateStore::new(max_entries)`, `rate_limit::DEFAULT_MAX_ENTRIES`, `MAX_OVERFLOW`,
+  `RateLimits::fallback_max_entries`; metric `http_server_rate_limit_aggregated_total`.
+- Credential re-checks: `phurax_core::CredentialCheck` and the container registry
+  `CredentialChecks` (`CredentialChecks::of(container)`, `add`, `still_valid`);
+  `ApiKeys::principal_still_valid` and `Sessions::principal_still_valid`, registered by the API-key
+  and session extensions. Session principals carry the claims `phurax_session` (a hash of the
+  session id, not the cookie) and, for passkey sessions, `phurax_passkey`.
+- GraphQL: `[graphql] max_root_fields` (20) and `max_root_mutations` (10).
+- Webhooks: `Webhooks::handle(name, &hook, |hook| async { … })` verifies a delivery, claims its
+  `webhook-id` in the replay store and runs the handler; `[webhooks] replay_store = "auto" | "redis"
+  | "memory"` (auto: Redis when the redis extension is configured).
+- Health: `[grpc] max_health_watchers` (100, at least 1) and `max_health_watchers_per_client` (a
+  tenth of `max_health_watchers`), metric `grpc_health_watch_refused_total`;
+  `Container::readiness()` with `CheckOutcome`, `READINESS_CACHE` (1 s) and `CHECK_TIMEOUT` in
+  phurax-core.
+- OpenTelemetry: `[otel] allow_plaintext` (prod: allow an `http://` collector off this host);
+  `otel::continue_trace_from(span, headers, trusted)` and `otel::link_trace(span, headers)` for
+  transports with a trust rule; `messaging.trust_incoming_context` (false; `true`/`"always"`
+  continue the producer's trace, `"never"` = `false`, other words are refused at startup).
+- Messaging: `messaging.dead_letter_retries` (12): how often Kafka publishes a dead letter again
+  before the consumer stops, and after how many deliveries JetStream reports the consumer.
+- Validation: `phurax_core::validate::MAX_FIELD_ERRORS` (100), the most field errors a `422` lists.
+- AI: `[llm] image_hosts`, `[llm.approvals] requester_ttl_secs` (3600, 60 to `ttl_secs`), `[a2a]
+  max_runs_per_minute` and `[ag_ui] max_runs_per_minute` (30, `0` = off), `[mcp]
+  serve_approval_tools` (false), `phurax::ai::guard::scan_json`.
+- `cargo-phurax sbom --package <name> [--target <triple>]` writes the SBOM of one binary (its normal
+  and build dependencies only); release SBOMs use it. New projects get a `.dockerignore` (`/target`,
+  `.git`, `.env`, `.env.*`, `/pki/`, `**/*.key`).
+- Metric `audit_trail_dropped_total`; `phurax::audit_trail::QUEUE` (65,536), `REFUSALS` (half of
+  it, the most refusals and failures waiting) and `DROPPED_SOURCES` (1000, the client-and-action
+  pairs the `audit_trail.dropped` record counts by name); its `refusals` field holds `by_action`,
+  `other_actions`, `by_source`, `by_network` and `other`.
+- Dev Services: `DevService::secret_env(KEY)` gives a container a random password, read back on
+  reuse; `Running::secret()` / `require_secret()`.
+- Data map: `#[derive(Classified)]` also registers the field types of a type's unclassified
+  fields (`phurax::data::ClassifiedNesting`, `field_types_of`), and `phurax::data::report()` follows
+  them and the routes' JSON schemas to nested classified types.
 
 ### Changed
 - `phurax_core::audit::set_sink` is now `add_sink`: several sinks (the audit trail and the
@@ -430,7 +521,7 @@ All notable changes to this project are documented here. The format follows
   `count` (was one event per field with `field` and `code`).
 - Feature `http3` enables `tls`: with HTTP/3 on, `[server.tls]` is read and validated.
 - `BudgetStore` has a new method `release` (default: the reservation stays counted).
-- `cargo phurax third-parties --check` fails on unencrypted `amqp`, `mqtt`, `ldap` and `ftp`
+- `cargo-phurax third-parties --check` fails on unencrypted `amqp`, `mqtt`, `ldap` and `ftp`
   connections to other hosts.
 - Oracle repositories refuse tenant ids longer than 1000 bytes with `400` (Oracle could not
   compare longer ones exactly).
@@ -443,10 +534,10 @@ All notable changes to this project are documented here. The format follows
   directly by other services start their own trace unless configured.
 - The Dev UI answers only loopback clients with a localhost `Host` (`[devui] allow_remote = true`
   in the dev profile opens it).
-- `cargo phurax audit-trail verify` and `phurax::audit_trail::verify` fail without a trusted
+- `cargo-phurax audit-trail verify` and `phurax::audit_trail::verify` fail without a trusted
   public key (`--unpinned` / `Expect { allow_unpinned: true, .. }` for a consistency check);
   `Report` has new fields `heads` and `pinned`.
-- `cargo phurax pki ca` / `pki issue` refuse to write keys into a git work tree that does not
+- `cargo-phurax pki ca` / `pki issue` refuse to write keys into a git work tree that does not
   ignore them (`--allow-unignored`).
 - Token-claim permissions ending in `*` are ignored (`auth.oidc.permissions_claim_wildcards =
   true` restores them).
@@ -456,6 +547,227 @@ All notable changes to this project are documented here. The format follows
   ids starting with `phurax:erased:` are refused with `400`.
 - Remote MCP tools and A2A agents get personal-data placeholders unless `restore_pii = true`;
   `[llm.pii] restore = false` also keeps placeholders for local tools.
+- Upgrade notes for the security fixes below:
+  - In prod, an application that uses Redis (sessions, WebSocket tickets, rate limits, idempotency,
+    caches, webhooks, LLM approvals and budgets) must set `app.name` or `app.namespace`; the
+    executable's name is no longer used as the namespace and the start fails otherwise.
+  - Further OIDC providers (`[auth.oidc.issuers.<name>]`) grant no roles or permissions unless
+    mapped with `role_mapping`; set `trust_roles = true` to keep taking them as they are.
+    `permissions_claim` on such a provider without `trust_roles` stops the start. A startup warning
+    names providers without a mapping.
+  - An untyped bearer token whose `aud` names a client that receives ID tokens
+    (`auth.oidc.id_token_clients`, by default the `[auth.session] client_id`) must carry an
+    access-token claim (`scope`, `scp`, `client_id`, `cid`, `azpacr`, `appidacr`, `token_use`),
+    otherwise `401`. If the identity provider issues such minimal access tokens for that client, set
+    `id_token_clients = []`, or better give the API its own audience. Tokens with a `token_use`
+    other than `access` (Amazon Cognito ID tokens) are refused.
+  - `[auth.session] post_logout_redirect_uri` must be an absolute `https://` URL outside dev/test.
+    `logout_url` no longer carries `id_token_hint` (`logout_id_token_hint = true` restores it;
+    without it the identity provider may ask the user to confirm the logout).
+  - Adding a passkey needs an identity-provider login at most `register_max_auth_age_secs` (300)
+    old, otherwise `403`. Passkey sessions stored before the upgrade carry no credential id and end
+    once.
+  - API keys issued at runtime run as `api-key:<name>#<id>` instead of `api-key:<name>`; pass
+    `NewApiKey::subject` to keep one identity across rotated keys. Configured key names may contain
+    only letters, digits, `-`, `_` and `.`.
+  - Paused agent runs and token budgets in Redis are under `phurax:<app.namespace>:llm:…`: runs
+    stored before the upgrade are not found, and budget counters restart once. A run of a caller
+    without a token expiry (API keys without one, passkey sessions, client certificates), or whose
+    credential the server can revoke (API keys, browser and passkey sessions, even with a later
+    expiry), can only be decided for `requester_ttl_secs` (3600); a run continued after an approval
+    keeps the bound of its first pause. When the decision comes, a revoked or expired key or an
+    ended session (logged out, timed out, passkey removed) discards the run with `409`; a check that
+    fails (store down) answers `503` and the call keeps waiting. An `Llm` that has no check for an
+    API key or session caller (built outside the application, or without the API-key or session
+    extension) answers `409` and keeps the call waiting. With `auth.session.store = "memory"` and
+    several instances, a session made on another instance counts as ended: use a shared session
+    store for approvals.
+  - In prod with `auth.oidc.issuer`, the MCP server needs `[mcp] resource` (the start fails
+    otherwise). Tools that an agent calls only after approval are no longer served on `/mcp`
+    (`serve_approval_tools = true`).
+  - LLM answers withhold images from other hosts as `[WITHHELD_IMAGE]`; list the hosts you serve
+    images from in `[llm] image_hosts`. The guard also withholds `<script>`, `<style>`, `<iframe>`,
+    `<object>`, `<link>`, `<meta>`, event handlers, `srcset`, `poster`, `background`, CSS `url()`
+    and `href` on non-link elements; `image_hosts = ["*"]` turns off this whole HTML check, not only
+    the image hosts. In streams, an unfinished image, tag or link is held back up to 4 KiB, then
+    sent defused (`\![`, `&lt;img`). A2A and AG-UI allow 30 runs per caller and minute (A2A counts
+    only `message/send`); AG-UI passes assistant messages of the client to the model as unverified
+    earlier replies inside the next user message.
+  - HTTP connections close after 300 s without a byte or without an open request
+    (`http.idle_timeout_secs`; HTTP/2 pings no longer keep them open) and WebSockets after 300 s
+    without traffic (`http.websockets.idle_timeout_secs`): send pings on quiet sockets. WebSockets,
+    WebTransport sessions and server-sent event streams (on every route: controllers, MCP progress
+    streams, AG-UI, `into_sse()`, own routers) end at `Principal::revalidate_at()`: when the
+    credential they were opened with expires, and for passkey sessions within 5 minutes and API keys
+    within 15 minutes, so clients must reconnect (a logout, removed passkey or revoked key then
+    takes effect; `EventSource` reconnects itself). Closing the connection under a socket held by
+    other tasks, and the WebSocket idle timeout, need phurax's listener and HTTP/1.1: under plain
+    `axum::serve` or over HTTP/2 only the handler is stopped, and a warning is logged once.
+  - HTTP/3: a connection with no open request closes after `server.http3.idle_timeout_secs` (30)
+    even when the client sends QUIC PINGs; a WebTransport session that moves no data for that long
+    (no stream, byte, datagram or other request) closes too, so send a datagram as a heartbeat; and
+    a request whose body sends nothing, or whose response the client takes nothing of, for that long
+    is ended. A client that pauses an upload or download longer loses that request: raise
+    `idle_timeout_secs` (at most 600) for slow clients. A QUIC handshake not done within
+    `handshake_timeout_secs` (10) is dropped.
+  - One client address holds at most `http.max_connections_per_client` (256) connections over TCP
+    and HTTP/3 together; further ones are closed at once. Behind a proxy that is not in
+    `http.rate_limit.trusted_proxies`, all clients share the proxy's share: list the proxy there
+    (and limit connections on the proxy) or raise the limit. The log names a client address the
+    first time it reaches the limit. `trusted_proxies` takes CIDR ranges; list only the proxies
+    themselves (in Kubernetes the ingress controller's pod IPs or a range only its pods get), never
+    a whole pod network, whose every pod could then forge its client address.
+  - A `422` lists at most 100 field errors; when there were more, its `detail` reads "the request
+    is invalid (the first 100 errors)".
+  - Text, CSV, Markdown and JSON uploads that contain HTML tags (also inside JSON strings) are
+    refused with `415` unless an active type is allowed by name.
+  - The idempotency memory store never evicts a kept key before its ttl. A caller over its share
+    (`max_entries_per_caller`, `max_memory_bytes_per_caller`: a hundredth of the store by default,
+    at least 100 keys and 64 KiB), or the anonymous callers of one network (IPv6 `/48`, IPv4 `/24`)
+    over a tenth together, get `429` for new keys, and a full store `503`, both with `Retry-After`;
+    replays and requests without a key are unaffected. `max_entries` defaults to 100000, and each
+    key counts its response plus 256 bytes against `max_memory_bytes`. An integration that sends
+    more than 1000 idempotent requests per `ttl_secs` gets `429` unless its share is raised.
+    Responses larger than what is left of the caller's byte share (655 KiB with the defaults, below
+    `max_response_bytes`) are sent but not kept, so a retry gets `409`. In prod the memory store
+    logs a warning at startup: use `store = "redis"` for endpoints with side effects. Idempotent
+    endpoints read at most `http.idempotency.max_request_bytes` (default `http.max_body_bytes`) of a
+    body, also for multipart requests; raise it for idempotent uploads.
+  - GraphQL requests with more than 20 root query fields or 10 root mutation fields (aliases and
+    fragments included) get `400`.
+  - In prod, an `http://` OpenTelemetry collector off this host (`otel.endpoint` or
+    `OTEL_EXPORTER_OTLP_*ENDPOINT`) stops the start unless `otel.allow_plaintext = true`. Message
+    consumers start their own trace and link to the producer's (`messaging.trust_incoming_context =
+    true` continues it).
+  - `#[incoming]` payloads are checked against their `#[derive(Validate)]` rules; a message that
+    breaks them goes to `<topic>.dlq`. A failed message whose dead-letter publish fails is no longer
+    acknowledged: Kafka publishes the dead letter again (not the handler) with a backoff (1 s
+    doubling to 30 s) at most `messaging.dead_letter_retries` (12, about four minutes) times, then
+    stops the consumer without committing; the messaging health check reports it until the
+    dead-letter topic is writable and the application is restarted. JetStream naks it with a delay
+    and reports the consumer in the health check after that many deliveries.
+  - Idempotent consumers record CloudEvents ids per `source` (`ce_source`/`ce-source`, or `source`
+    of structured events): CloudEvents messages handled before the upgrade may be handled once more.
+    Pass the `MessageId` the handler received to `Processed::contains`.
+  - Erasure refuses subject ids with leading or trailing whitespace (`400`).
+  - Audit trail records are written in format v2 (signed over their whole content); `cargo-phurax
+    audit-trail verify` checks v1 and v2. The verifier reads `audit_trail` only at the top level,
+    under `fields`, `jsonPayload` or `jsonPayload.fields`.
+  - A full security event queue drops events fairly per source (client address, IPv6 `/64`; else
+    the user; else the action) instead of the oldest event overall. Failures below High severity and
+    all other events (successes, account changes, audited actions) each hold at most half of
+    `[security_events] queue`, also while the other half is empty.
+  - gRPC `Health/Watch`: one client (address, IPv6 `/64`) holds at most
+    `grpc.max_health_watchers_per_client` (a tenth of `max_health_watchers`) streams. When all are
+    taken, only a stream (open for at least a minute) of a network over its share (IPv6 `/48`, IPv4
+    `/24`) ends for a new client, with `UNAVAILABLE`; otherwise the new stream gets
+    `RESOURCE_EXHAUSTED`. `max_health_watchers = 0` is a configuration error (`health = false` turns
+    Health off).
+  - `Container::readiness()`: a check that panics no longer re-panics in the caller; readiness
+    reports a failed `readiness` outcome and the next probe runs the checks again.
+  - `#[cached(store = "redis")]` keys are `<prefix>:<length of the name>:<name>:<hash>`: values
+    cached before the upgrade are not read again and expire by their TTL.
+  - With `[otel] trust_incoming_context = "trusted_proxies"`, a trusted proxy's `traceparent` is
+    continued only if the request names its hops (`X-Forwarded-For` or `Forwarded: for=`) and all
+    of them are trusted proxies: make the proxy send one of these headers, or traces start anew at
+    the application.
+  - MongoDB: scoped `find(..).all()`, `optional()` and `one()` filter and sort under the `simple`
+    (binary) collation, whatever the collection's default collation, so case- or accent-insensitive
+    matches and orders no longer apply there.
+  - SQL Server: a pooled connection is closed instead of reused after a procedure call or dynamic
+    SQL (`EXEC …`, `sp_executesql`, a bare procedure name), a temporary table, a `SET` option
+    anywhere in the text or a transaction or cursor the text opens, on every path (`Db::query`,
+    `Db::execute`, repositories, `Connection::query`/`execute`), and after migrations; such calls
+    cost a new connection.
+  - mTLS: a revocation list in `server.tls.client_crl_files` past its `nextUpdate` refuses the
+    client certificates of its issuer (others with a current list pass): publish the next list in
+    time (it is read again within `reload_secs` when its content changed).
+  - Knowledge: `max_pdf_work_bytes` also counts the work of loading a PDF, not only of reading its
+    text, and the PDFs of one tenant are parsed one at a time. Rare legit files are refused:
+    encrypted files with object streams, object streams inside object streams, `/Length` chains over
+    4 hops, more than 1024 cross-reference sections, more than 4096 cross-reference entries that
+    point at no object. The limit also counts what parsing builds in memory (about 150 bytes per
+    number or name, 600 per array or content operator, 256 per code of a font's `/ToUnicode` ranges
+    while the page is read): a page's content must fit in it together with the loaded document, and
+    a PDF's parse peaks at about twice the limit. Font parsing is charged at about one byte per
+    nanosecond of parser time (1 KiB per CMap value, 64 bytes per hexadecimal digit) on every page
+    that loads the font, and the check's walk over what a font or colour space refers to at about
+    1 KiB per reference: PDFs whose fonts carry very large CMaps and are used on many pages may need
+    a higher limit. PDFs whose font CMaps or Type1 programs nest more than 64 levels are refused.
+  - `cargo-phurax new` pins Phurax to the commit the CLI was built from (`rev`), or its release tag
+    `v<version>`, instead of the moving default branch.
+  - `cargo-phurax api-diff`: `[api_diff.accept]` keys carry a 128-bit digest (32 hex digits) of
+    the old and new values (`security:widened:GET /x#3f9c0a17d2b84e6c5a1f0e9d7b2c4a86`), so an
+    acceptance no longer covers a further change of the same endpoint; entries without the digest,
+    or with the 8-digit digest of earlier builds, accept nothing, and the report prints the key to
+    use. A tool that loses `read_only` is a `security:writes` change.
+  - `cargo-phurax pki` refuses to write keys into a Docker build context whose `.dockerignore` does
+    not exclude them (`--allow-unignored` warns instead); it also reads BuildKit's
+    `<Dockerfile>.dockerignore` files, which take precedence over `.dockerignore`: every ignore file
+    of the context must exclude the keys, and a Dockerfile (also `Dockerfile.prod`,
+    `app.Dockerfile`, `Containerfile`) without its own ignore file needs a `.dockerignore`. Every
+    context on the key's path is checked, and Dockerfiles in other directories of the project
+    (`docker/Dockerfile`) as if built from the common parent: such repositories need an ignore file
+    that excludes `pki/`. `cargo-phurax kube` NetworkPolicies restrict egress to the cloud
+    credential endpoints (instance metadata, also IPv6 on AWS, GCP and OCI, GKE metadata server,
+    ECS task credentials, EKS Pod Identity Agent): an application that uses Workload Identity or Pod
+    Identity needs an explicit allow rule for its endpoint. With `--host`, the Ingress no longer
+    publishes `/q` (it goes to a Service without endpoints, `<name>-closed`): probes and in-cluster
+    scrapers reach the pod directly; add an Exact path for `/q/health/ready` if an external monitor
+    needs it.
+    `cargo-phurax audit` needs the `cargo-deny`/`cargo-audit` binaries on an absolute `PATH` entry
+    or in `$CARGO_HOME/bin`.
+  - Dev Services: PostgreSQL, MySQL (root now `MYSQL_RANDOM_ROOT_PASSWORD`), SQL Server, Oracle and
+    the Keycloak administrator get a random password per container instead of `phurax`/`admin`.
+    Existing containers are recreated once (dev data lost once); `docker inspect
+    phurax-<project>-<service>` shows the password.
+  - The Dev UI refuses HTTP/1.0 requests (nginx's default towards upstreams) and every request from
+    a peer in `http.rate_limit.trusted_proxies`.
+  - The per-endpoint (`#[rate_limit]`) and per-principal memory store holds at most
+    `http.rate_limit.max_entries` (100000) counters; when it is full, new clients of a network (or
+    principal, tenant) that already holds many counters share one budget until the window ends.
+  - MCP: under a flood of anonymous callers, callers of one `/24` (IPv6 `/48`) share a rate window,
+    and past 100,000 anonymous windows new anonymous callers of a `/16` (IPv6 `/32`) holding more
+    than the average are refused.
+  - The prompt-injection scanner (`phurax::ai::guard::scan`, MCP, agents, A2A, knowledge) matches
+    override phrases across line breaks and blank lines and reads about 680 more characters as
+    Latin letters; knowledge documents whose phrase spans two passages or the title and the text are
+    refused under `injection = "reject"`.
+  - LLM answers: a placeholder glued to letters, digits, `@`, `-`, `_` or `.` plus a letter after
+    it, or to an ASCII letter, digit or one of `.+-_@` before it (`[EMAIL_1]s`, `x[EMAIL_1]`), keeps
+    the placeholder; streams hold a placeholder back until the next characters decide (at most 256
+    bytes). Inline images CommonMark reads as references (`![x](/a.png "t" extra)`, across lines, in
+    a table cell) and, in answers with an image, reference definitions to other hosts are withheld;
+    tags spanning a line that starts with `>` are withheld.
+  - `cargo-phurax third-parties`: a `messaging.url` in which several servers carry credentials lists
+    only the last of them; put credentials into `[messaging.nats]`/`[messaging.kafka]` to list every
+    server.
+  - `messaging.trust_incoming_context` accepts `"always"` and `"never"`; other words, also
+    `"trusted_proxies"`, stop the start.
+  - Call the CLI as `cargo-phurax <command>`: the README, `llms.txt`, the agent skill, the
+    `AGENTS.md` and ignore files `cargo-phurax new` writes, and the messages of Phurax and
+    cargo-phurax now all say `cargo-phurax …`. Typed inside a checkout, `cargo phurax` runs an
+    `[alias] phurax` from the checkout's `.cargo/config.toml` instead. cargo-phurax warns when such
+    an alias shadows `cargo phurax`, refuses to run when cargo started it while one is visible, and
+    prints a shell function that sends a typed `cargo phurax` to the binary.
+  - `cargo-phurax sbom` and `cargo-phurax audit` no longer read the project's `.cargo/config.toml`
+    and `rust-toolchain.toml`. A project that defines a registry, source replacement or `[patch]`
+    there passes `--checkout-config`. `cargo-phurax audit` with cargo-audit needs a `Cargo.lock`.
+- `app_namespace` moved to `phurax_core::namespace` (`phurax::namespace` re-exports it).
+- `SqlSyntax` has two new fields, `dollar_quotes` and `q_quotes`.
+- `#[derive(Classified)]` reads `#[serde(rename(serialize = "…"))]` and `rename_all(serialize = …)`;
+  a rename form it cannot parse is a compile error instead of being ignored.
+- `cargo-phurax threat-model` lists public gRPC methods and public MCP tools that are not read-only
+  as unauthenticated state changes. The skill's REST recipe gives out ids from a counter and checks
+  the order policy on `PATCH` too.
+- In prod, Oracle `oracle://` URLs and Cassandra without `db.tls = true` log a warning at startup.
+- `OidcConfig` has a new field `id_token_clients`; code that builds it with a struct literal needs
+  `id_token_clients: None`.
+- `Webhooks::verify` is deprecated: it remembers webhook ids in this instance only, even with Redis
+  configured, and logs a warning when a shared replay store is configured. Use `Webhooks::handle`.
+- `mask_url_password` hides everything before a userinfo `@` except a plain user name (a token
+  userinfo such as `https://TOKEN@host` included), so `http://h/p@x` is shown as `http://***@x`.
+- `cargo-phurax` runs as `cargo-phurax <command>` as well as `cargo phurax <command>`.
 
 ### Security
 - `lettre` 0.11.26 (feature `mailer`): fixes RUSTSEC-2026-0665 to -0669 (header and SMTP
@@ -528,8 +840,6 @@ All notable changes to this project are documented here. The format follows
 - Redis-backed state is separated per application (see Changed); tickets, sessions and passkeys
   carry the namespace in the stored value, so another application on the same Redis can no
   longer redeem them.
-- Idempotency: each caller holds at most `http.idempotency.max_entries_per_caller` keys (default
-  a tenth of `max_entries`), and a full store evicts the oldest completed keys before refusing.
 - `#[cached]`: same-named methods of two types in one module no longer share a cache.
 - Agents: tool errors (local, remote MCP, A2A) and the auto-review refusal reason pass
   `tool_output_guard` and the size cut; the MCP server guards error texts of `tools/call`,
@@ -542,7 +852,12 @@ All notable changes to this project are documented here. The format follows
   so concurrent calls can no longer all pass the check; failed calls and answers without usage
   count the estimate instead of zero.
 - Approving or rejecting a paused agent run after the requester's token expired returns `409`
-  and discards the run. `PendingApproval` shows `requester_roles` and `requester_expires_at`.
+  and discards the run. `PendingApproval` shows `requester_roles` and `requester_expires_at`. A
+  call paused by an API key or a browser or passkey session can be decided for `[llm.approvals]
+  requester_ttl_secs` at most, even when the key expires later, and at decision time the key
+  (read from the store, not the lookup cache) and the session are checked again: a key revoked or a
+  session logged out since discards the run (`409`). Without a registered check for such a caller
+  the decision fails closed (`409`, the call keeps waiting).
 - Knowledge: PDFs with self-drawing, too deep or too often drawn Form XObjects or a looping page
   tree are refused with `400` (before: stack overflow, process abort). Streams are measured with
   bounded decoders first: more than `max_pdf_decompressed_bytes` (128 MiB) decompressed, or
@@ -558,7 +873,7 @@ All notable changes to this project are documented here. The format follows
   and drop other tenants' rows in Rust; before, case-, accent- or trailing-space-insensitive
   collations let tenant `ACME` or `acme ` reach rows of `acme`.
 - `#[validate(range(...))]` rejects NaN for `f32`/`f64` fields.
-- `cargo phurax third-parties`, the SBOM and the threat model no longer show part of a database
+- `cargo-phurax third-parties`, the SBOM and the threat model no longer show part of a database
   password containing `/`, `?` or `#`; unknown or plaintext schemes are no longer reported as
   "TLS with certificate verification".
 - A WebSocket ticket only authenticates the handshake of an endpoint that takes a `WsUpgrade`;
@@ -582,7 +897,7 @@ All notable changes to this project are documented here. The format follows
 - A request continues an incoming W3C `traceparent` only from a trusted proxy; other requests
   start a new trace sampled by `otel.sample_ratio` and link the one they named, so clients can no
   longer force or suppress sampling or join a known trace.
-- `cargo phurax audit-trail verify` no longer reports a trail verified against the key named in
+- `cargo-phurax audit-trail verify` no longer reports a trail verified against the key named in
   the trail; `--complete`, `--expect-until` and `--expect-seq` (anchors printed by each run)
   detect logs cut back to a checkpoint and chains left out.
 - New projects ignore `/pki/` and `*.key`, and `pki` refuses to write private keys where git
@@ -597,15 +912,363 @@ All notable changes to this project are documented here. The format follows
 - Agents no longer put personal data back into arguments of remote MCP tools and A2A agents, and
   `[llm] answer_guard` checks those arguments (metric `llm_tool_argument_leaks_total`).
 - Errors for invalid `#[tool]` arguments no longer echo values from the request.
+- HTTP listener: hyper's header read timeout now applies (before, it was silently dropped because no
+  timer was set); a connection that sends no request within `http.header_read_timeout_secs` (30) or
+  no byte for `http.idle_timeout_secs` (300) is closed, a TLS handshake must finish by the same
+  deadline, and at most `http.max_connections` (10000) are open, at most
+  `http.max_connections_per_client` (256) of them from one client address (IPv6 per
+  `http.rate_limit.ipv6_prefix` network, peers in `http.rate_limit.trusted_proxies` exempt).
+  `idle_timeout_secs` also closes connections without an open request, so HTTP/2 `PING` or
+  `WINDOW_UPDATE` frames no longer keep them open, and upgraded connections (WebSockets) keep their
+  `max_connections` slot until the socket closes. Slow, silent or single hosts can no longer hold
+  every socket. The first time a client address reaches `max_connections_per_client`, a warning
+  names it and points to `http.rate_limit.trusted_proxies`, which takes CIDR ranges.
+- HTTP/3: one client address holds at most `http.max_connections_per_client` connections together
+  with its TCP connections (`trusted_proxies` exempt). A QUIC connection counts from its first
+  packet after a QUIC retry, otherwise once its handshake is done. An address may have one unproven
+  handshake under way, which takes no place (a spoofed Initial cannot keep the real client off
+  TCP); further connections from it must pass a retry first, and a proven address at its share is
+  refused. Handshakes have their own deadline `server.http3.handshake_timeout_secs` (10), which
+  PINGs do not extend. A connection without an open request is closed after
+  `server.http3.idle_timeout_secs` even when the client sends PINGs. A stream counts as a request
+  only once its headers arrived; without them within `http.header_read_timeout_secs` it is reset
+  (`H3_REQUEST_INCOMPLETE`), also before a WebTransport session.
+- HTTP/3 and WebTransport: after its headers, a request whose body sends nothing, or whose response
+  the client takes no data of (no flow-control credit), for `server.http3.idle_timeout_secs` (30) is
+  ended (`H3_REQUEST_INCOMPLETE` / `H3_REQUEST_CANCELLED`), so it no longer keeps its connection and
+  share place open past the idle timeout. WebTransport sessions that move no data for that long are
+  closed, even when the client sends QUIC PINGs and the handler never returns.
+- WebSockets: at most `http.websockets.max_connections_per_client` (50) sockets per client address
+  (IPv6 per `/64`, `trusted_proxies` honoured; `429` beyond); idle sockets close; WebSocket and
+  WebTransport sessions close when the credential they were opened with expires, and a handshake
+  with an expired credential gets `401`. The idle timeout and credential expiry close the connection
+  itself, so tasks holding the socket's halves lose it too; WebTransport closes its QUIC connection.
+  Sessions opened with a passkey session close within 5 minutes and those opened with an API key
+  within 15 minutes (`Principal::revalidate_at`), so a logout, removed passkey or revoked key
+  reaches open sockets. When the server terminates TLS, or a proxy listed in
+  `http.rate_limit.trusted_proxies` reports https (`X-Forwarded-Proto` or `Forwarded: proto=`), a
+  handshake from the `http://` origin of the same host is refused. A warning is logged once when the
+  idle timeout or credential expiry cannot close a socket's connection (plain `axum::serve`, or
+  HTTP/2).
+- Server-sent event streams end when the caller's credential expires or must be checked again
+  (`Principal::revalidate_at`; signed links at their expiry), on controller endpoints and every
+  other route (MCP progress streams, AG-UI, `into_sse()`, own routers), as WebSockets and
+  WebTransport sessions do.
+- A `multipart/form-data` Content-Type raises the body limit only on endpoints that take `Uploads`;
+  everywhere else, including `#[idempotent]`, gRPC and GraphQL, `http.max_body_bytes` holds. The
+  idempotency layer itself buffers at most `http.idempotency.max_request_bytes`.
+- Uploads: HTML, SVG and XML are recognised anywhere in a text file (any case, any element,
+  comments, processing instructions, tags split across chunks), also after the first bytes while the
+  file is read, so they are never accepted as `text/plain`, `text/csv`, Markdown or JSON. Any
+  element, including unknown or custom ones, with an event-handler attribute (`on…`) counts as
+  markup, also deep inside long tags split across chunks.
+- Adaptive load shedding no longer counts time spent waiting for a client's request body as latency,
+  so slow clients cannot shrink the limit.
+- `Cache-Control: no-store` on responses to credentialed requests stays when `[http.headers] enabled
+  = false`.
+- The per-IP rate limiter tracks at most 100,000 clients; when the table is full, the oldest window
+  among those with the fewest requests is dropped to make room (never a `429` for a new client; a
+  client over its limit is not reset by requests from many other addresses), and each request costs
+  amortised O(1).
+- Rate limits (`per_principal`, `per_tenant`, `#[rate_limit]`, memory store): the store holds at
+  most `http.rate_limit.max_entries` counters (100000) and no longer scans all counters on every
+  request. It is shared fairly per owner (IPv6 `/48`, IPv4 `/24`, principal, tenant): a new client
+  takes room only from the owner holding the most, whose hits stay in its own shared counter, so
+  making room never resets a limit, and a flood from a few networks no longer makes the clients of
+  other networks, or all principals of an endpoint, share one budget. A subject that contains
+  `:ip:` counts as that principal.
+- Dev UI: never covered by CORS; refuses requests forwarded by a proxy (`Forwarded`,
+  `X-Forwarded-*`, `X-Real-IP`, `Via`, …), HTTP/1.0 requests (nginx's default upstream protocol),
+  requests from peers in `http.rate_limit.trusted_proxies` and browser requests from other origins;
+  masks credentials in URL query strings, passwords containing `/`, `?`, `#` or `@`, PEM blocks,
+  `Bearer`/`Basic` values, Kafka `ssl.key.pem`- and `sasl.jaas.config`-style keys, and strings
+  inside lists. `mask_url_password` masks a userinfo that is only a token (`https://TOKEN@host`) and
+  credential query parameters after an `@` in the query.
+- Configuration errors no longer echo string values or unknown enum variants; the `Debug` output of
+  `NetworkConfig` hides the proxy credentials.
+- Validation runs for list and optional bodies (`Json<Vec<T>>`, `Json<Option<T>>`, `Query<Vec<T>>`),
+  item by item, and stop at 100 field errors (`MAX_FIELD_ERRORS`; a `422` lists no more).
+  `#[validate(email)]` refuses quoted local parts and markup or header characters (`<
+  > " , ; : ( ) [ ] \`).
+- OIDC: further providers (`[auth.oidc.issuers.<name>]`) no longer grant roles or permissions from
+  their tokens unless mapped with `role_mapping` or marked `trust_roles = true`; before, an
+  administrator of a partner identity provider could grant any role of the application.
+- OIDC: tokens of the primary identity provider whose `sub` or tenant starts with `oidc:`, `mtls:`
+  or `api-key:` are refused, so they cannot act as another authenticator's principal. Untyped tokens
+  carrying ID-token claims (`nonce`, `at_hash`, `c_hash`, `s_hash`) are refused as access tokens,
+  and so are tokens with a `token_use` other than `access` (Amazon Cognito). An untyped token whose
+  `aud` names a client that receives ID tokens (`auth.oidc.id_token_clients`, by default the
+  `[auth.session] client_id`) must carry an access-token claim (`scope`, `scp`, `client_id`, `cid`,
+  `azpacr`, `appidacr`, `token_use`), so an ID token without `nonce` is no bearer token.
+  Certificate-bound access tokens (`cnf.x5t#S256`, RFC 8705) are accepted only over a TLS connection
+  presenting that client certificate.
+- Passkeys: adding one needs a recent identity-provider login (`register_max_auth_age_secs`), so a
+  stolen session cannot register a permanent login; removing a passkey ends the sessions started
+  with it.
+- Cookie sessions: the logout URL no longer carries the ID token; `post_logout_redirect_uri` is no
+  longer completed from the `Host` header in prod; pending logins and passkey challenges are capped
+  per client address (`max_pending_per_client`) and memory-store sessions per subject
+  (`max_sessions_per_subject`), so one client or account cannot use up the shared limits;
+  `#[middleware(global)]` also runs around `/auth/*`.
+- mTLS: changing requests with a client certificate that a browser marks as cross-site
+  (`Sec-Fetch-Site`, or an `Origin` of another host) are refused with `403` (audit
+  `mtls.cross_site`); `[server.tls] client_crl_files` checks client certificates against revocation
+  lists. A list past its `nextUpdate` refuses the client certificates of its issuer (logged as an
+  error) instead of being trusted, and the lists are read again when their files change (every
+  `reload_secs`), so a newly revoked certificate is refused without a restart. Changes of the lists,
+  the client CA and the server certificate and key are detected by content, also when a replaced
+  file keeps an older modification time.
+- DPoP: request paths with dot segments (also `%2e` or a backslash) are refused, so a proof's `htu`
+  always names the path the router serves; paths with characters that URLs percent-encode (`"`,
+  `{`, `}`, `^`, non-ASCII) are accepted. The replay store keeps proofs per subject with indexed
+  expiry (no scan of the whole store per request) and never fails closed: over a subject's quota
+  (20,000 proofs over all its keys) or the global bound (500,000), the oldest proofs of that
+  subject, or of the subject holding the most, are forgotten early, and that subject's older proofs
+  are then refused, so an evicted proof can never be replayed. One user with many keys only delays
+  its own proofs; other subjects are never refused.
+- Redis: with `app.store_secret`, sessions, pending logins, passkeys and WebSocket tickets carry an
+  HMAC, so a Redis writer without the secret can no longer plant or move them. Without it, prod logs
+  a warning. The HMAC does not stop replays: a Redis writer can put back an older value under the
+  same key (a passkey list from before a passkey was removed, say), so restrict Redis access too.
+- API keys issued at runtime get a unique subject (`api-key:<name>#<id>`), so two keys with the same
+  name are no longer one principal; configured key names can no longer collide with issued keys or
+  `oidc:`/`mtls:` principals.
+- Erasure: MySQL and SQL Server compare subject keys byte for byte (no PAD SPACE), and subject ids
+  with surrounding whitespace are refused, so erasing `victim ` can no longer delete the key of
+  `victim`. Oracle subject-key and handled-message lookups compare with `NLSSORT(…,
+  'NLS_SORT=BINARY')`, whatever the NLS settings.
+- PostgreSQL: the tenant filter also compares under `COLLATE "C"`, so a tenant column with a
+  nondeterministic collation no longer lets `ACME` read or change rows of `acme`; scoped `update`
+  and `delete_by_id` roll back a row that is not the tenant's. MongoDB: scoped repository
+  operations, `find(..).all()`, `optional()` and `one()` included, use the `simple` collation and
+  re-check the tenant in Rust, whatever the collection's default collation, so another tenant's
+  document can no longer take the first or limited slots.
+- MongoDB outbox: leases are renewed while a relay pass runs, so a pass longer than 60 s no longer
+  lets a second instance send the same messages.
+- `find` clauses and `order_by` fragments with PostgreSQL/CQL dollar quotes (`$$`, `$tag$`) or
+  Oracle `q'…'` quotes are refused.
+- Kafka: every spelling librdkafka reads as false for `enable.ssl.certificate.verification` (`0`,
+  `f`, `no`, `off`, empty) is refused, and so is any `ssl.endpoint.identification.algorithm` other
+  than `https`.
+- SQL Server: a pooled connection whose raw `client()` was used, or that ran `EXECUTE AS`,
+  `sp_set_session_context`, `SET CONTEXT_INFO`, `SETUSER` or `sp_setapprole`, a procedure call or
+  dynamic SQL (`EXEC …`, `sp_executesql`, a bare procedure name), a temporary table, a `SET` option
+  anywhere in the text, or a transaction or cursor opened by the text, is closed instead of reused
+  by the next caller, so `SESSION_CONTEXT` or a security context set inside a procedure never
+  reaches the next request. This holds for `Db::query`, `Db::execute` and repository statements as
+  well as `Connection::query/execute`, and the migration connection is never reused, so a
+  migration's `SET` options no longer reach application queries. State set by triggers is not
+  detected.
+- Idempotent consumers record producer-assigned CloudEvents ids per topic and `source`, so the same
+  id from another source no longer suppresses a message.
+- Idempotency (memory store): kept keys are never evicted before their ttl, so no retry runs twice
+  because others filled the store. Keys and kept responses are bounded per caller (a hundredth of
+  the store by default, at least 100 keys and 64 KiB; anonymous IPv6 callers per `/64`) and for the
+  anonymous callers of one `/48` or `/24` together (a tenth), so filling the store takes about a
+  hundred identities. A caller or network over its share gets `429`, a full store `503` for new
+  keys, both with `Retry-After`; replays and requests without a key are unaffected. A response
+  larger than what is left of the caller's share is sent but not kept (a retry gets `409`).
+  Refusals are counted (`http_server_idempotency_store_full_total`) and logged with a pointer to
+  `store = "redis"`, and in prod the memory store logs a warning at startup.
+- GraphQL: at most `graphql.max_root_fields` (20) root query fields and `graphql.max_root_mutations`
+  (10) root mutation fields per request, aliases and fragments included; more get `400` before any
+  field runs, so aliases can no longer multiply one guess into thousands.
+- Webhooks: `Webhooks::handle` remembers ids in Redis when configured, so a delivery is accepted
+  once across instances and restarts, and marks them seen only after the handler succeeds. A
+  `webhook-timestamp` near `u64::MAX` no longer overflows. `Webhooks::verify`, which remembers ids
+  per instance only, is deprecated and logs a warning when a shared replay store is configured.
+- Health: readiness checks run at most about once a second for all probes together
+  (`/q/health/ready`, `/q/health`, gRPC Health), so probe floods no longer hammer the database; one
+  run of the checks at a time is shared by all probes, so a probe whose client disconnects leaves
+  no task behind and does not make the next probe run them again. At most
+  `grpc.max_health_watchers` (100) Health/Watch streams, at most
+  `grpc.max_health_watchers_per_client` (a tenth) per client (address, IPv6 `/64`). When all are
+  taken, only streams of a network (IPv6 `/48`, IPv4 `/24`) holding more than its share, open for at
+  least a minute, give way to new watchers; otherwise the new stream gets `RESOURCE_EXHAUSTED`, so a
+  flood can no longer end established watchers of networks within their share.
+- Audit trail: the writer queue is bounded (65,536 events); dropped events are counted and recorded
+  as an `audit_trail.dropped` record. Refusals and failures (refused requests and logins, rate
+  limits, denied policies) take at most half of the queue (`REFUSALS`), so a flood of them cannot
+  crowd out successful privileged actions. Half of those places are kept for the first refusal of
+  each client and action per minute (per network and action under pressure, at most a 128th of the
+  places per network across all its actions), so a flood of cheap `401`s does not hide a refused
+  login; the `audit_trail.dropped` record counts dropped refusals per action, per client and action
+  and per network and action. Signed records (format v2) are signed over their whole
+  content, not only the chain hash; v1 trails still verify, and a v2 record cannot be downgraded.
+  The verifier reads `audit_trail` only from known places in a log line, not at any depth.
+- Security events: when the queue is full, events are dropped fairly per source (client address,
+  IPv6 `/64`; else the user; else the action), followed by one `security_events.dropped` event at a
+  time. Failures below High severity and all other events each hold at most half of the queue and
+  make room only within it, so successes and audited actions never push out queued failures or take
+  the room later failures need. A new source only pushes out a source holding at least two more
+  events, so a flood from one source pushes out only its own events and many sources with one
+  event each cannot push out the events queued before them. Events are queued without an
+  intermediate channel, so floods during a slow delivery follow the same rule.
+- Erasure: a key loaded while the subject is erased is not cached again after the erasure.
+  `#[cached(store = "redis")]`: an invalidation bumps a generation, so a load that began before it
+  no longer stores its stale value. Its keys carry the cache name's length
+  (`<prefix>:<len>:<name>:<hash>`), so invalidating a cache never deletes the generation key or
+  entries of a cache whose name starts the same (`Cards` / `Cards::card`).
+- Third-party register: a messaging password containing `,` (also followed by `/`, `?`, `#`,
+  `://`, or `,<scheme>://` after a piece that looks like `host:port`) no longer leaks into the
+  register, neither in part nor with the user name as a server entry.
+- OpenTelemetry: in prod a plaintext `http://` collector off this host is refused unless
+  `otel.allow_plaintext = true`; behind a trusted proxy a forwarded outside client's `traceparent`
+  is no longer continued, and a trusted proxy's request is continued only if it names its hops
+  (`X-Forwarded-For` or `Forwarded: for=`) and all of them are trusted proxies; message consumers
+  link to the producer's trace instead of continuing it.
+- LLM: built-in personal-data patterns match ASCII digits only, and the IBAN check no longer panics
+  on digits of other scripts (fullwidth, Devanagari), which aborted requests and streams.
+- LLM: tool-call arguments, tool results and approval events that `Agent::chat_streamed` and AG-UI
+  send to frontends pass `[llm] answer_guard` like the answer. Personal data is no longer put back
+  into placeholders inside URLs or Markdown link and image targets. Images that load from another
+  host are withheld (`[WITHHELD_IMAGE]`), so steered text cannot send conversation data out through
+  an image URL. Image targets are judged as a renderer reads them (character references with any
+  number of leading zeros, Markdown escapes), at any length, and a numeric reference CommonMark
+  reads differently is withheld; `src=` hidden in other attributes, `<image>`, `poster`, `srcset`,
+  `background`, `href` on non-links, CSS `url()` in `style` and in any other attribute (SVG
+  `filter`, `fill`, `mask`, `clip-path`, `stroke`, `marker-*`, `cursor`), event handlers and
+  elements such as `<script>`, `<style>`, `<iframe>`, `<object>`, `<link>` and `<meta>` are withheld
+  too. A reference image at the very end of an answer (`![ref]`), inline images CommonMark would
+  read as references and, in answers with an image, reference definitions to other hosts are
+  withheld; a `!` before a withheld image no longer leaves `![WITHHELD_IMAGE]`, what the guard takes
+  out can no longer close a tag around a loading attribute (the result is checked again), and tags
+  continued in a block quote are withheld. In streams, unfinished images, tags and links are held
+  back and defused past 4 KiB instead of going out in pieces, pieces never end in `!` or a
+  backslash or leave a construct open for the next piece, held text is read again only after it has
+  grown by an eighth (linear work), text held past 64 KiB goes out defused, and a private key
+  without its end is withheld up to its end. API keys kept in the secret store, also rotated ones,
+  are withheld from answers and outbound tool arguments.
+- LLM: personal data is not put back into a placeholder anywhere in a URL or a Markdown link or
+  image destination (also `<…>` with spaces), a reference definition, an autolink or an HTML tag
+  (also a tag the placeholder itself would begin, `<[EMAIL_1] style=…>`, and links or tags a code
+  span, comment or CDATA section seemed to hide), also across stream pieces; `<[EMAIL_1]>` alone is
+  put back. Only ASCII spaces, tabs and line breaks end a URL, so a no-break space, U+3000, U+2028
+  or an invisible character no longer does; bare hosts with a path (`example.com/?q=`) and URLs
+  written with escapes or character references count as URLs, and a vertical tab no longer hides a
+  link destination or reference definition. A placeholder whose surrounding text would make the
+  value part of another e-mail address or host (`[EMAIL_1].evil.example`, `[EMAIL_1]@x`,
+  `[IBAN_1]@evil.example`, `x.[EMAIL_1]`, also written with escapes or character references) stays a
+  placeholder; streams hold it back until the next characters decide (at most 256 bytes) or the
+  answer ends. Restoring stays linear in text without spaces.
+- LLM: Redis keys of paused agent runs and token budgets carry `app.namespace`, stored runs are
+  bound to it, and budget keys are encoded unambiguously, so applications sharing a Redis no longer
+  see each other's runs or budgets.
+- LLM: an approver must belong to the caller's tenant, or to none when the caller has none; a paused
+  call of a caller whose credential has no `exp`, or that the server can revoke (API keys, browser
+  and passkey sessions), can be approved for `requester_ttl_secs` only.
+- LLM: A2A and AG-UI limit agent runs per caller (`max_runs_per_minute`, 30; A2A counts only
+  `message/send`, so polling with `tasks/get` uses up no runs); AG-UI no longer takes
+  assistant messages of the client as the agent's own turns. Eval Markdown summaries no longer form
+  www/e-mail autolinks or @mentions.
+- MCP: `[mcp] resource` is required in prod with OIDC (OAuth metadata no longer follows the `Host`
+  header), and outside prod only a plain host name is used; anonymous callers are rate-limited per
+  address instead of sharing one bucket; resource template variables refuse percent-encoded,
+  backslash and control-character traversal; tools that an agent calls only after approval are not
+  served unless `serve_approval_tools = true`. The rate-limit map stays bounded without forgetting
+  a caller close to its limit: callers with fewer than half their calls go first, then anonymous
+  callers of one `/24` (IPv6 `/48`), never a wider network, share a window with the most calls of
+  any of them; past 100,000 anonymous windows new anonymous callers of a `/16` (IPv6 `/32`) holding
+  more than the average are refused, past 200,000 every new anonymous caller. Elicitation:
+  anonymous callers share half of the open-request pool, and when a share is full the oldest
+  request of the caller with the most open requests ends instead of new callers being refused.
+- MCP and agents: the prompt-injection scanner normalises Unicode (NFKD, combining marks, Cyrillic,
+  Greek, Armenian, Cherokee, Coptic, Lisu, Latin small capital and IPA look-alikes, and every other
+  character Unicode's confusables data (UTS #39, 18.0.0) gives a single Latin letter as prototype,
+  from a generated table without a new dependency; `I`, `l` and vertical bars read as one letter;
+  invisible characters standing in for spaces), matches override phrases across line breaks and
+  blank lines, and scans remote tool schemas as text.
+- Knowledge: a prompt-injection phrase split between two passages, between a document's title and
+  its text, or across line breaks is found when the document is added (each passage is scanned as
+  the model sees it, with its title, and the whole text once more).
+- REST client: relative paths with control characters or leading or trailing spaces are refused, and
+  a check after parsing refuses any path whose segments the URL parser would remove. SSRF:
+  `64:ff9b:1::/48` and `::ffff:0:a.b.c.d` are blocked.
+- Knowledge: everything the PDF library does while it loads a file (decoding cross-reference and
+  object streams with every filter in a chain, including LZW, ASCII85 and PNG predictor rows;
+  copying stream data; following `/Length` references; parsing object-stream entries) is measured
+  before the load and counted against `max_pdf_decompressed_bytes` and `max_pdf_work_bytes`. Small
+  hostile files can no longer exhaust memory or overflow the stack (escaped names such as
+  `/Encr#79pt`, `stream` followed by spaces, chained or LZW filters, huge `/Columns` predictors,
+  never-ending cross-reference streams, overlapping streams, object streams naming each other).
+  Encrypted PDFs with compressed objects are refused whatever their `/Type`; a page whose
+  `/Contents` names one stream many times is charged before its content is built. What parsing
+  builds in memory (about 120 bytes per two-byte number, 600 per array or content operator) is
+  charged too: object parsing, every object-stream entry (repeated ones included), every
+  cross-reference entry and every page or Form XObject content stream, before anything parses them.
+  Cross-reference entries that point at no object are charged at every entry, a file with more than
+  4096 of them is refused, and the PDF library's own log lines (one per broken entry) are counted
+  instead of written to the application log.
+- Knowledge: a PDF whose font CMap (`/ToUnicode`, a Type0 `/Encoding`) or Type1 font program nests a
+  few thousand `[`, `(`, `<<` or `{` overflowed the stack of the PDF parser's thread and aborted the
+  whole process. Every such stream in the document is now scanned before the parser runs, and one
+  nested more than 64 deep is refused with `400`. The parser also runs on a thread of its own with a
+  16 MiB stack instead of a 2 MiB blocking thread.
+- Knowledge: font CMaps are charged against `max_pdf_work_bytes` before the parser runs: 256 bytes
+  per code of a `/ToUnicode` range held while the page is read (one `<00000000> <FFFFFFFF>` range
+  built gigabytes from a file of under 1 KB), text bytes × code ranges of a Type0 encoding (45 s of
+  CPU from a 12 KB file), and the parse of every CMap and Type1 program on every page that loads
+  the font, per byte and per value as measured on the parsers (a 29 KB file had kept a parser
+  thread busy for 52 s); a stream that is both a font's `/ToUnicode` and its `/Encoding` is charged
+  for both parses. Groups the CMap parser skips (a range running backwards) no longer stop the
+  count, and wherever the check expects the parser to fail it counts everything the parser could
+  still insert.
+- Knowledge: the PDF check walks what a font or colour space refers to once per object instead of
+  once per name, charges the walk at what it costs (about 1 KiB per reference) and stops once
+  `max_pdf_work_bytes` is used up (a 5 MB file had held a parser thread for 17 s before it was
+  accepted).
+- `cargo-phurax pki` no longer lets git discover a repository inside the key directory: a checkout
+  that commits `pki/` laid out as a git directory (with `core.fsmonitor`) could run commands. Git
+  now gets the enclosing work tree's `.git` explicitly, with fsmonitor and hooks off.
+- The CLI no longer writes through symbolic links: `skill`, `new`, `add`, `kube`, `sbom`, `cbom`,
+  `aibom`, `third-parties`, `threat-model`, `data-map`, `api-diff --save`, `proto` and `pki` refuse
+  a link in a relative output path and replace files atomically.
+- `cargo-phurax audit` runs the installed `cargo-deny`/`cargo-audit` directly, so an `[alias]` in
+  the checkout's `.cargo/config.toml` cannot redirect it. cargo-phurax can be called directly as
+  `cargo-phurax <command>`, warns when an `[alias] phurax` shadows `cargo phurax` in the checkout,
+  and refuses to run when cargo started it while such an alias is visible; use `cargo-phurax …` in
+  repositories you did not write.
+- `cargo-phurax sbom` and `cargo-phurax audit` start cargo outside the project
+  (`--manifest-path`), and cargo-deny gets the metadata cargo-phurax made there: cargo reads its
+  configuration and rustup the toolchain from the directory they start in, so a checkout's
+  `[build] rustc`, credential provider or `rust-toolchain.toml` no longer runs (before, only the
+  rustc wrappers were switched off, and cargo-deny ran `cargo metadata` in the project itself).
+  `--checkout-config` restores the old behaviour for trusted projects. New `--project DIR` works
+  on a checkout from a directory outside it.
+- `cargo-phurax new --phurax-git` refuses any credentials in the URL (also a token as the user
+  name).
+- `cargo-phurax pki` refuses to write keys into a Docker build context that does not exclude them,
+  also reading BuildKit's `<Dockerfile>.dockerignore` files and Dockerfile variants
+  (`Dockerfile.prod`, `app.Dockerfile`), every context on the key's path (not only the nearest)
+  and Dockerfiles in other directories built with a parent as context. `cargo-phurax kube` escapes
+  values as YAML (a version with a line break can no longer add documents), and its NetworkPolicy
+  also restricts egress: no access to the cloud metadata service (169.254.169.254; IPv6
+  fd00:ec2::254 on AWS, fd20:ce::254 on GCP, fd00:c1::a9fe:a9fe on OCI), the GKE metadata server
+  (169.254.169.252), Alibaba Cloud (100.100.100.200), ECS task credentials (169.254.170.2) or the
+  EKS Pod Identity Agent (169.254.170.23, fd00:ec2::23). With `--host` the Ingress no longer
+  publishes `/q/*` (health, metrics, OpenAPI, Dev UI), and its comment says to list only the
+  ingress controller in `trusted_proxies`, never the whole pod network.
+- Dev Services: PostgreSQL, MySQL, SQL Server, Oracle and the Keycloak administrator use a random
+  password per container (128 bits) instead of a fixed one. It is kept when the container is reused
+  and is never on a command line.
+- `cargo-phurax data-map`: endpoints also list classified types nested in their request or response
+  (in fields of classified types, and through the JSON schema with `openapi`), so `--check` catches
+  a nested `secret` field.
+- `cargo-phurax api-diff`: accept keys carry a 128-bit digest (32 hex digits) instead of 32 bits,
+  so a later change can no longer be ground onto an accepted key; keys with the old digest are not
+  honoured, and the report prints the new key to accept after review.
+- Release: binaries are built in a job without `id-token`; a separate job checks their SHA-256 sums,
+  attests and publishes them. CI: the Oracle Instant Client is pinned to a version and checked
+  against its SHA-256.
 
 ### Fixed
-- Two `cargo phurax` messages (`skill`, `verify` lint hint) printed stray line breaks and spaces.
+- Two `cargo-phurax` messages (`skill`, `verify` lint hint) printed stray line breaks and spaces.
 - AG-UI: a client that disconnects no longer aborts the run before its tokens are counted; the
   run stops at the next piece and pays for what it used.
 - Tests that start several applications with the `oidc` extension at once failed with
   `File exists (os error 17)`: each start deleted and re-created the realm file of the Keycloak
   Dev Service. The file is now replaced in one step.
-- The files of a new project (`cargo phurax new`) were not formatted as `cargo fmt` formats them.
+- The files of a new project (`cargo-phurax new`) were not formatted as `cargo fmt` formats them.
 - Callers that stop waiting (a request that times out, a client that disconnects) no longer leave
   state behind:
   - A job started with `Scheduler::trigger` was marked as running for ever and never ran again.
@@ -627,12 +1290,12 @@ All notable changes to this project are documented here. The format follows
 - For coding agents:
   - The Phurax skill: a guide, a reference, errors with their fixes, and recipes for REST, tests,
     Postgres with tenants, events and jobs, and gRPC. The recipes are compiled with the framework
-    and the REST recipe runs with its tests. `cargo phurax skill [--global | --dir DIR]` installs
-    it; `cargo phurax new` puts it into every project, with a `CLAUDE.md` that points to
+    and the REST recipe runs with its tests. `cargo-phurax skill [--global | --dir DIR]` installs
+    it; `cargo-phurax new` puts it into every project, with a `CLAUDE.md` that points to
     `AGENTS.md`.
-  - `cargo phurax verify`: format check, clippy with `-D warnings`, tests, and a list of every
+  - `cargo-phurax verify`: format check, clippy with `-D warnings`, tests, and a list of every
     endpoint, RPC and tool that is callable without a login.
-- gRPC services (feature `grpc`, `cargo phurax add grpc`):
+- gRPC services (feature `grpc`, `cargo-phurax add grpc`):
   - `#[grpc("package.Service")]` on an impl block makes its `#[rpc]` methods gRPC methods,
     served over HTTP/2 on the application's port. `#[grpc_message]` makes a struct a protobuf
     message (`#[tag(N)]` on every field); no build script, no `protoc`.
@@ -641,7 +1304,7 @@ All notable changes to this project are documented here. The format follows
     `http.max_body_bytes` apply as for REST endpoints, and `grpc-timeout` is honoured.
   - `Error` maps to gRPC status codes; internal errors answer `INTERNAL` with an error id only.
     Non-gRPC content types (`415`), HTTP/1.1 (`505`) and compressed messages are refused.
-  - `cargo phurax proto` writes the `.proto` files of the services; `cargo phurax routes` and the
+  - `cargo-phurax proto` writes the `.proto` files of the services; `cargo-phurax routes` and the
     Security Dev UI list gRPC methods.
   - Spans (`grpc.request`) and the metrics `rpc_server_requests_total` and
     `rpc_server_duration_seconds`.
@@ -660,7 +1323,7 @@ All notable changes to this project are documented here. The format follows
   - Values are never logged or shown: `Secret` prints `***`, changes are audited by key name, the
     Dev UI masks every key from a secret source. A failing source keeps the last good values.
   - Vault: `https` outside dev/test, no redirects, bounded responses, error texts not passed on.
-  - `cargo phurax kube --secret-files SECRET` mounts a Secret as such a directory.
+  - `cargo-phurax kube --secret-files SECRET` mounts a Secret as such a directory.
 - OpenTelemetry log export (`[otel] logs`, `logs_level`):
   - Log events and audit events go to the OTLP collector as log records (`/v1/logs`), with the
     trace and span id of their request.
@@ -680,7 +1343,7 @@ All notable changes to this project are documented here. The format follows
     too.
   - Uses the same store as the global limits (memory or Redis); the answer is `429` with
     `Retry-After`.
-  - Shown by `cargo phurax routes` and in OpenAPI (`429`, `x-phurax-rate-limit`).
+  - Shown by `cargo-phurax routes` and in OpenAPI (`429`, `x-phurax-rate-limit`).
   - The client address is available to handlers and layers as the request extension
     `phurax::web::hardening::ClientIp`.
   - `RateStore::hit_period` serves windows other than a minute.
@@ -697,7 +1360,7 @@ All notable changes to this project are documented here. The format follows
     the endpoints' access rules.
   - **Storage:** only SHA-256 hashes are stored, and hashes are compared in constant time.
   - **Errors:** refusals all look the same, and the audit log records the key id only.
-  - **Keys from the configuration:** created with the new `cargo phurax api-key <name>`.
+  - **Keys from the configuration:** created with the new `cargo-phurax api-key <name>`.
   - **Keys at runtime with `postgres`:** `ApiKeys::issue`, `revoke` and `list` (table
     `phurax_api_keys`), with expiry, rotation through several keys per client and `last_used_at`.
 - Cookie sessions for browser frontends (`[auth.session]`, backend-for-frontend):
@@ -719,9 +1382,9 @@ All notable changes to this project are documented here. The format follows
 - WebSocket tickets: at most `max_tickets_per_subject` (20) unused tickets per principal, shared
   through Redis with a hashed subject. Beyond that, `WsTickets::issue` answers `429`. New:
   `Error::too_many_requests` (429) and `TicketStore::hold`/`release`.
-- `cargo phurax kube`: hardened Kubernetes manifests (Deployment with probes and a restricted
+- `cargo-phurax kube`: hardened Kubernetes manifests (Deployment with probes and a restricted
   pod security context, Service, ServiceAccount without token, NetworkPolicy, PodDisruptionBudget).
-- `cargo phurax kube`: `--host` adds an Ingress with TLS only (`--tls-secret`, `--ingress-class`,
+- `cargo-phurax kube`: `--host` adds an Ingress with TLS only (`--tls-secret`, `--ingress-class`,
   `--cert-manager-issuer`; `--ingress-namespace` limits the NetworkPolicy to the ingress
   controller), `--max-replicas`/`--cpu-target` a HorizontalPodAutoscaler (the Deployment then
   leaves the replica count to it), `--secret-env NAME=secret/key` single variables from Secret
@@ -738,7 +1401,7 @@ All notable changes to this project are documented here. The format follows
   settings, collector password masked, `OTEL_EXPORTER_OTLP_HEADERS` only as set/unset, the
   page's own `traceparent`), with JSON twins.
 - Dev UI pages **Messaging** (broker, consumers with groups and dead-letter topics) and **MCP Tools**
-  (access rules, read-only/destructive), with JSON twins; `cargo phurax routes` lists MCP tools and
+  (access rules, read-only/destructive), with JSON twins; `cargo-phurax routes` lists MCP tools and
   consumers too. `PHURAX_PRINT_ROUTES` now prints `{"routes": [...], "tools": [...], "consumers": [...]}`
   (the CLI still reads the old array).
 - Container images of the examples (`examples/Dockerfile`: distroless, non-root, digest-pinned
@@ -751,7 +1414,7 @@ All notable changes to this project are documented here. The format follows
   read permissions from the token. Wildcards in required permissions are a compile error.
 - Policies: attribute-based rules as `Policy<R>` types, checked with `principal.authorize(&r, &P)`;
   denials return `403` and are logged with the policy name. OpenAPI, the Security Dev UI and
-  `cargo phurax routes` show permission rules.
+  `cargo-phurax routes` show permission rules.
 - Dev UI at `/q/dev` (dev profile, localhost only): overview, effective configuration with secrets
   and URL passwords masked, components, running Dev Services and live health checks; every page
   has a JSON twin for agents (`/q/dev/index.json`, …).
@@ -778,7 +1441,7 @@ All notable changes to this project are documented here. The format follows
 - MCP resources (`#[resource("scheme://path/{var}")]`, static and templated, compile-time checked
   against the parameters) and prompts (`#[prompt]`), each with a mandatory access rule, per-caller
   visibility, audit and rate limit; resource content passes the output guard, prompt arguments are
-  sanitized. Shown in the Dev UI (MCP Tools page), `cargo phurax routes` and the security overview.
+  sanitized. Shown in the Dev UI (MCP Tools page), `cargo-phurax routes` and the security overview.
 - MCP streaming: tools take `progress: Progress`; calls with a `progressToken` that accept
   `text/event-stream` are answered as SSE with `notifications/progress`, then the result.
 - MCP tool and prompt arguments with `#[derive(Validate)]` are validated before the call; field
@@ -832,11 +1495,11 @@ All notable changes to this project are documented here. The format follows
 - Scheduler (built in): `#[scheduled]` impl blocks with `#[every("30s")]` and `#[cron("0 3 * * *")]`
   methods (UTC, 5 or 6 fields), no overlapping runs, failures and panics logged and counted,
   per-job switches and schedule overrides under `[scheduler.jobs.<name>]`, injectable `Scheduler`
-  with job status and `trigger`, Dev UI page `/q/dev/jobs`, jobs in `cargo phurax routes`.
+  with job status and `trigger`, Dev UI page `/q/dev/jobs`, jobs in `cargo-phurax routes`.
 - Cluster-wide jobs: `cluster` runs a job on one instance per tick, with a Postgres lock table
   (`phurax_job_locks`, database clock, crash-safe expiry `lock_at_most`); `ClusterLock` trait for
   other stores; Dev UI shows how many ticks ran elsewhere.
-- CLI `cargo phurax`: `new`, `add`, `list`, `dev`, `routes`, `sbom`, `audit`.
+- CLI `cargo-phurax`: `new`, `add`, `list`, `dev`, `routes`, `sbom`, `audit`.
 - Examples `hello` and `users`.
 - Transactional outbox (`postgres` + `nats`/`kafka`): `Outbox::publish(&mut tx, topic, &value)`
   records messages in the caller's transaction (`phurax_outbox`); a relay on every instance sends

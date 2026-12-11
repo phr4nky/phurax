@@ -308,7 +308,10 @@ pub mod session;
 
 /// Server-sent events: an endpoint returns
 /// `Sse<impl Stream<Item = Result<Event, Infallible>>>`; its access rule is
-/// checked before the stream starts.
+/// checked before the stream starts. The stream ends when the caller's
+/// credential expires or must be checked again
+/// (`Principal::revalidate_at`: a token's `exp`, passkey sessions after 5
+/// minutes, API keys after 15); a browser's `EventSource` reconnects.
 pub mod sse {
     pub use axum::response::sse::{Event, KeepAlive, Sse};
 }
@@ -398,7 +401,7 @@ macro_rules! __ai_required {
 #[macro_export]
 macro_rules! __ai_required {
     () => {
-        ::core::compile_error!("#[tools] needs the `ai` feature of phurax (`cargo phurax add ai`)");
+        ::core::compile_error!("#[tools] needs the `ai` feature of phurax (`cargo-phurax add ai`)");
     };
 }
 
@@ -416,7 +419,7 @@ macro_rules! __tasks_required {
     () => {
         ::core::compile_error!(
             "#[tasks] needs the `tasks` feature of phurax and a database with transactions \
-             (`cargo phurax add tasks` and postgres, mysql, sqlite, mssql, oracle or mongodb)"
+             (`cargo-phurax add tasks` and postgres, mysql, sqlite, mssql, oracle or mongodb)"
         );
     };
 }
@@ -434,7 +437,7 @@ macro_rules! __graphql_required {
 macro_rules! __graphql_required {
     () => {
         ::core::compile_error!(
-            "#[graphql] needs the `graphql` feature of phurax (`cargo phurax add graphql`)"
+            "#[graphql] needs the `graphql` feature of phurax (`cargo-phurax add graphql`)"
         );
     };
 }
@@ -452,7 +455,7 @@ macro_rules! __llm_required {
 macro_rules! __llm_required {
     () => {
         ::core::compile_error!(
-            "#[agent] needs the `llm` feature of phurax (`cargo phurax add llm`)"
+            "#[agent] needs the `llm` feature of phurax (`cargo-phurax add llm`)"
         );
     };
 }
@@ -473,7 +476,7 @@ macro_rules! __grpc_item {
     ($what:literal; $($item:tt)*) => {
         ::core::compile_error!(::core::concat!(
             $what,
-            " needs the `grpc` feature of phurax (`cargo phurax add grpc`)"
+            " needs the `grpc` feature of phurax (`cargo-phurax add grpc`)"
         ));
     };
 }
@@ -492,7 +495,7 @@ macro_rules! __security_required {
     () => {
         ::core::compile_error!(
             "#[authenticated], #[roles_allowed] and #[permissions_allowed] need an authentication mechanism: \
-             enable the `oidc` feature of phurax (`cargo phurax add oidc`)"
+             enable the `oidc` feature of phurax (`cargo-phurax add oidc`)"
         );
     };
 }
@@ -510,7 +513,7 @@ macro_rules! __signed_urls_required {
 macro_rules! __signed_urls_required {
     () => {
         ::core::compile_error!(
-            "#[signed_url] needs the `signed-urls` feature of phurax (`cargo phurax add signed-urls`)"
+            "#[signed_url] needs the `signed-urls` feature of phurax (`cargo-phurax add signed-urls`)"
         );
     };
 }
@@ -529,7 +532,7 @@ macro_rules! __messaging_required {
     () => {
         ::core::compile_error!(
             "#[consumer] needs a message broker: enable the `nats` or `kafka` feature of phurax \
-             (`cargo phurax add nats`)"
+             (`cargo-phurax add nats`)"
         );
     };
 }

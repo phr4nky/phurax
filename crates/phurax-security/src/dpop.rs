@@ -21,11 +21,19 @@
 //!
 //! Seen `jti` values are kept in memory per instance: a proof replayed to
 //! another instance within `max_age_secs` is not detected there. Keep
-//! `max_age_secs` short. They are kept per key, with a quota per key: a
-//! client that floods proofs signed by its own key only locks out that key.
+//! `max_age_secs` short. They are kept per subject (the token's `sub`, over
+//! all its keys) with a quota per subject and a bound overall. Over either,
+//! the oldest proofs of that subject (or of the subject with the most) are
+//! forgotten early and that subject's proofs older than them are refused:
+//! a client that floods proofs only delays its own requests, it never locks
+//! out other subjects and never opens a replay window.
+//!
+//! The request path must be in normal form: a path with dot segments
+//! (`/a/../b`, also percent-encoded) is refused, because the router does not
+//! resolve them while `htu` comparison would.
 
-use std::collections::HashMap;
-use std::sync::Mutex;
+use std::collections::{BTreeSet, HashMap};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
@@ -72,12 +80,15 @@ impl Default for DpopConfig {
     }
 }
 
-/// The most proofs remembered against replays, over all keys (bounds the
-/// memory; reaching it needs many keys, each over its quota).
+/// The most proofs remembered against replays, over all subjects (bounds
+/// the memory). When it is reached, the oldest proofs of the subject with
+/// the most entries are forgotten early (see [`SubjectSeen::floor`]): nobody
+/// else is refused.
 const MAX_SEEN: usize = 500_000;
-/// The most proofs remembered for one key (`cnf.jkt`): a key that sends
-/// more within `max_age_secs` is refused, other keys are not affected.
-const MAX_SEEN_PER_KEY: usize = 10_000;
+/// The most proofs remembered for one subject (the token's `sub`) over all
+/// its keys. A subject over it has its own oldest proofs forgotten early;
+/// other subjects are not affected.
+const MAX_SEEN_PER_SUBJECT: usize = 20_000;
 /// A proof's most bytes.
 const MAX_PROOF: usize = 8 * 1024;
 /// How far in the future `iat` may be (clock skew).
@@ -90,16 +101,140 @@ pub struct Dpop {
     /// without one.
     base: Option<url::Url>,
     dev: bool,
-    /// Proofs seen, per key.
+    /// Proofs seen, per subject.
     seen: Mutex<Seen>,
 }
 
-/// Seen proofs: `jkt` → `jti` → when it may be forgotten.
+/// A remembered proof: SHA-256 over its key's thumbprint and its `jti`
+/// (fixed size, whatever the `jti`).
+type ProofId = [u8; 32];
+
+fn proof_id(jkt: &str, jti: &str) -> ProofId {
+    let mut hash = Sha256::new();
+    hash.update(jkt.as_bytes());
+    hash.update([0]);
+    hash.update(jti.as_bytes());
+    hash.finalize().into()
+}
+
+/// One subject's seen proofs. A replay carries the same access token
+/// (`ath`), so it is always checked against the same subject.
+#[derive(Default)]
+struct SubjectSeen {
+    /// Proof → when it may be forgotten.
+    ids: HashMap<ProofId, u64>,
+    /// The same, oldest first.
+    order: BTreeSet<(u64, ProofId)>,
+    /// Proofs were forgotten early up to this expiry: a proof that expires
+    /// at or before it is refused, so an evicted proof cannot be replayed.
+    floor: u64,
+}
+
+/// Seen proofs, with indexes that keep every operation logarithmic (no
+/// full scan per request).
 #[derive(Default)]
 struct Seen {
-    by_key: HashMap<String, HashMap<String, u64>>,
-    /// Entries over all keys.
+    subjects: HashMap<Arc<str>, SubjectSeen>,
+    /// Every proof, by expiry: expired ones are dropped from the front.
+    expiry: BTreeSet<(u64, Arc<str>, ProofId)>,
+    /// Subjects by their number of proofs (the heaviest is evicted from).
+    sizes: BTreeSet<(usize, Arc<str>)>,
+    /// Subjects without proofs kept only for their floor, by floor.
+    floors: BTreeSet<(u64, Arc<str>)>,
+    /// Proofs over all subjects.
     total: usize,
+}
+
+impl Seen {
+    fn count(&self, subject: &str) -> usize {
+        self.subjects.get(subject).map_or(0, |s| s.ids.len())
+    }
+
+    fn resize(&mut self, subject: &Arc<str>, before: usize, after: usize) {
+        if before > 0 {
+            self.sizes.remove(&(before, subject.clone()));
+        }
+        if after > 0 {
+            self.sizes.insert((after, subject.clone()));
+        }
+    }
+
+    fn insert(&mut self, subject: &str, id: ProofId, until: u64) {
+        let key = match self.subjects.get_key_value(subject) {
+            Some((k, _)) => k.clone(),
+            None => Arc::from(subject),
+        };
+        let entry = self.subjects.entry(key.clone()).or_default();
+        let before = entry.ids.len();
+        entry.ids.insert(id, until);
+        entry.order.insert((until, id));
+        let after = entry.ids.len();
+        self.expiry.insert((until, key.clone(), id));
+        self.total += 1;
+        self.resize(&key, before, after);
+    }
+
+    /// Forgets one proof; `evicted` (forgotten before its expiry) raises
+    /// the subject's floor.
+    fn remove(&mut self, subject: &Arc<str>, until: u64, id: ProofId, now: u64, evicted: bool) {
+        let Some(entry) = self.subjects.get_mut(subject) else {
+            return;
+        };
+        if entry.ids.remove(&id).is_none() {
+            return;
+        }
+        entry.order.remove(&(until, id));
+        if evicted {
+            entry.floor = entry.floor.max(until);
+        }
+        let after = entry.ids.len();
+        let floor = entry.floor;
+        self.expiry.remove(&(until, subject.clone(), id));
+        self.total -= 1;
+        self.resize(subject, after + 1, after);
+        if after == 0 {
+            if floor >= now {
+                self.floors.insert((floor, subject.clone()));
+            } else {
+                self.subjects.remove(subject);
+            }
+        }
+    }
+
+    /// Forgets expired proofs and floors; each entry is dropped once, so
+    /// the cost is amortised over the requests that added them.
+    fn expire(&mut self, now: u64) {
+        while self
+            .expiry
+            .first()
+            .is_some_and(|(until, _, _)| *until < now)
+        {
+            if let Some((until, subject, id)) = self.expiry.pop_first() {
+                self.remove(&subject, until, id, now, false);
+            }
+        }
+        while self.floors.first().is_some_and(|(floor, _)| *floor < now) {
+            if let Some((_, subject)) = self.floors.pop_first()
+                && self
+                    .subjects
+                    .get(&subject)
+                    .is_some_and(|s| s.ids.is_empty() && s.floor < now)
+            {
+                self.subjects.remove(&subject);
+            }
+        }
+    }
+
+    /// Forgets the oldest proof of `subject` early (raising its floor).
+    fn evict_oldest(&mut self, subject: &Arc<str>, now: u64) {
+        let oldest = self
+            .subjects
+            .get(subject)
+            .and_then(|s| s.order.first().copied());
+        if let Some((until, id)) = oldest {
+            self.remove(subject, until, id, now, true);
+        }
+    }
 }
 
 /// One request's proof, method and URL.
@@ -112,6 +247,8 @@ pub(crate) struct Proof<'a> {
     pub(crate) host: Option<&'a str>,
     pub(crate) token: &'a str,
     pub(crate) jkt: &'a str,
+    /// The token's subject (quota over all its keys).
+    pub(crate) subject: &'a str,
 }
 
 fn now() -> u64 {
@@ -209,8 +346,17 @@ impl Dpop {
             }
         };
         let prefix = base.path().trim_end_matches('/');
+        let raw = format!("{prefix}{path}");
         let mut url = base.clone();
-        url.set_path(&format!("{prefix}{path}"));
+        url.set_path(&raw);
+        // `set_path` resolves dot segments (also `%2e%2e`) and turns a
+        // backslash into `/`, the router does not: the proof would be checked for
+        // another path than the one routed. Only a path that is already in
+        // normal form is accepted; percent-encoding characters such as `{`
+        // or `"` (which `url` does and clients do in `htu`) is no change.
+        if url.path() != url_path_encoding(&raw) || has_dot_segment(path) {
+            return Err(reject("the request path is not in normal form"));
+        }
         Ok(url.to_string())
     }
 
@@ -294,51 +440,115 @@ impl Dpop {
         let jti = text("jti")
             .filter(|j| !j.is_empty() && j.len() <= 256)
             .ok_or_else(|| reject("no jti"))?;
-        self.first_use(&thumb, jti, iat + self.config.max_age_secs + FUTURE_SKEW)
+        self.first_use(
+            p.subject,
+            &thumb,
+            jti,
+            iat + self.config.max_age_secs + FUTURE_SKEW,
+        )
     }
 
     /// Remembers a proof of key `jkt` until it is too old anyway; refuses
-    /// one seen before. Fails closed when the key's quota (or the global
-    /// bound) is full: a flood of proofs must not open a replay window, and
-    /// one key's flood must not lock out the others.
-    fn first_use(&self, jkt: &str, jti: &str, until: u64) -> std::result::Result<(), Rejected> {
+    /// one seen before. Memory is bounded per subject and overall: when a
+    /// bound is reached, the oldest proofs of that subject (or of the
+    /// heaviest subject) are forgotten early and that subject's older
+    /// proofs are refused from then on. A flood only costs the flooding
+    /// subject; no other subject is refused and no replay window opens.
+    fn first_use(
+        &self,
+        subject: &str,
+        jkt: &str,
+        jti: &str,
+        until: u64,
+    ) -> std::result::Result<(), Rejected> {
         let mut guard = self.seen.lock().unwrap_or_else(|e| e.into_inner());
         let seen = &mut *guard;
         let now = now();
-        if seen.total >= MAX_SEEN {
-            seen.by_key.retain(|_, jtis| {
-                jtis.retain(|_, t| *t >= now);
-                !jtis.is_empty()
-            });
-            seen.total = seen.by_key.values().map(HashMap::len).sum();
-            if seen.total >= MAX_SEEN {
-                tracing::warn!("DPoP: too many recent proofs to remember; proof refused");
-                return Err(reject("too many recent proofs"));
+        seen.expire(now);
+        let id = proof_id(jkt, jti);
+        if let Some(entry) = seen.subjects.get(subject) {
+            if entry.ids.contains_key(&id) {
+                return Err(reject("replayed (jti seen before)"));
+            }
+            if until <= entry.floor {
+                return Err(too_old(subject));
             }
         }
-        let jtis = seen.by_key.entry(jkt.to_string()).or_default();
-        if jtis.contains_key(jti) {
-            return Err(reject("replayed (jti seen before)"));
-        }
-        if jtis.len() >= MAX_SEEN_PER_KEY {
-            let before = jtis.len();
-            jtis.retain(|_, t| *t >= now);
-            seen.total -= before - jtis.len();
-            if jtis.len() >= MAX_SEEN_PER_KEY {
-                tracing::warn!(
-                    jkt,
-                    "DPoP: too many recent proofs for one key; proof refused"
+        if seen.count(subject) >= MAX_SEEN_PER_SUBJECT {
+            let key = seen.subjects.get_key_value(subject).map(|(k, _)| k.clone());
+            if let Some(key) = key {
+                tracing::debug!(
+                    subject,
+                    "DPoP: subject over its proof quota; its oldest proof is forgotten early"
                 );
-                return Err(reject(
-                    "too many recent proofs for this key (send fewer requests per key \
-                     or lower auth.dpop.max_age_secs)",
-                ));
+                seen.evict_oldest(&key, now);
             }
         }
-        jtis.insert(jti.to_string(), until);
-        seen.total += 1;
+        if seen.total >= MAX_SEEN {
+            let heaviest = seen.sizes.last().map(|(_, s)| s.clone());
+            if let Some(heaviest) = heaviest {
+                tracing::debug!(
+                    subject = &*heaviest,
+                    "DPoP: proof store full; the oldest proof of the heaviest subject is \
+                     forgotten early"
+                );
+                seen.evict_oldest(&heaviest, now);
+            }
+        }
+        // The eviction may have passed this proof's expiry.
+        if seen.subjects.get(subject).is_some_and(|s| until <= s.floor) {
+            return Err(too_old(subject));
+        }
+        seen.insert(subject, id, until);
         Ok(())
     }
+}
+
+/// The refusal of a proof older than the ones a flooding subject still has
+/// remembered.
+fn too_old(subject: &str) -> Rejected {
+    tracing::warn!(
+        subject,
+        "DPoP: too many recent proofs for one subject; an older proof was refused"
+    );
+    reject(
+        "too many recent proofs for this subject, this one is older than those \
+         remembered (send fewer requests or lower auth.dpop.max_age_secs)",
+    )
+}
+
+/// `raw` with the bytes percent-encoded that `url` encodes in a path (`"`,
+/// `{`, `}`, non-ASCII, …), and nothing else changed. The set is asked from
+/// `url` itself, so it follows the crate's version.
+fn url_path_encoding(raw: &str) -> String {
+    static ENCODED: LazyLock<[bool; 128]> = LazyLock::new(|| {
+        let mut table = [false; 128];
+        if let Ok(mut url) = url::Url::parse("https://host.invalid/") {
+            for b in 0u8..128 {
+                url.set_path(&format!("/{}", b as char));
+                table[usize::from(b)] = url.path() == format!("/%{b:02X}");
+            }
+        }
+        table
+    });
+    let mut out = String::with_capacity(raw.len());
+    for &b in raw.as_bytes() {
+        if b >= 128 || ENCODED[usize::from(b)] {
+            out.push_str(&format!("%{b:02X}"));
+        } else {
+            out.push(char::from(b));
+        }
+    }
+    out
+}
+
+/// Whether a raw request path has a `.` or `..` segment, also
+/// percent-encoded (`%2e`) or split by a backslash.
+fn has_dot_segment(path: &str) -> bool {
+    path.split(['/', '\\']).any(|segment| {
+        let lower = segment.to_ascii_lowercase().replace("%2e", ".");
+        lower == "." || lower == ".."
+    })
 }
 
 #[cfg(test)]
@@ -423,6 +633,7 @@ pub(crate) mod tests {
             host: Some("evil.example"),
             token: "the-token",
             jkt,
+            subject: "alice",
         })
     }
 
@@ -455,17 +666,37 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn one_key_flooding_proofs_does_not_lock_out_other_keys() {
+    fn a_flooding_subject_only_delays_itself() {
         let d = dpop();
         let until = now() + 60;
-        for i in 0..MAX_SEEN_PER_KEY {
-            d.first_use("attacker-jkt", &format!("TEST-{i}"), until)
+        // One subject floods with several keys, past its quota: its oldest
+        // proofs are forgotten early, newer ones still pass.
+        for i in 0..MAX_SEEN_PER_SUBJECT + 100 {
+            let key = format!("key-{}", i % 4);
+            d.first_use("mallory", &key, &format!("TEST-{i}"), until + i as u64)
                 .unwrap();
         }
-        // The flooding key is refused (fail closed, no replay window) ...
-        let err = d.first_use("attacker-jkt", "TEST-more", until).unwrap_err();
+        assert_eq!(
+            d.seen.lock().unwrap().count("mallory"),
+            MAX_SEEN_PER_SUBJECT
+        );
+        // An evicted proof is not replayable: it is older than the floor.
+        let err = d
+            .first_use("mallory", "key-0", "TEST-0", until)
+            .unwrap_err();
         assert!(err.0.contains("too many recent proofs"), "{}", err.0);
-        // ... every other key still passes, once.
+        // A remembered one is refused as a replay.
+        let last = MAX_SEEN_PER_SUBJECT + 99;
+        let err = d
+            .first_use(
+                "mallory",
+                &format!("key-{}", last % 4),
+                &format!("TEST-{last}"),
+                until + last as u64,
+            )
+            .unwrap_err();
+        assert!(err.0.contains("replayed"), "{}", err.0);
+        // Everybody else passes, once.
         let key = ClientKey::new();
         let proof = key.proof("POST", "https://api.example.com/v1/orders", "the-token");
         assert!(check(&d, &proof, &key.jkt()).is_ok());
@@ -476,14 +707,65 @@ pub(crate) mod tests {
                 .contains("replayed")
         );
         // The same jti under another key is a different proof.
-        assert!(d.first_use("other-jkt", "TEST-0", until).is_ok());
-        // Expired entries free the key's quota again.
+        assert!(d.first_use("bob", "other-jkt", "TEST-0", until).is_ok());
+    }
+
+    #[test]
+    fn expired_proofs_are_forgotten_without_a_full_scan() {
         let d = dpop();
-        for i in 0..MAX_SEEN_PER_KEY {
-            d.first_use("k", &format!("TEST-{i}"), 0).unwrap();
+        for i in 0..1000 {
+            d.first_use("alice", "k", &format!("TEST-{i}"), 0).unwrap();
         }
-        assert!(d.first_use("k", "TEST-new", until).is_ok());
-        assert_eq!(d.seen.lock().unwrap().total, 1);
+        // Expired entries (and the empty subject) are dropped from the
+        // expiry index on the next request.
+        let until = now() + 60;
+        assert!(d.first_use("bob", "k2", "TEST-new", until).is_ok());
+        let seen = d.seen.lock().unwrap();
+        assert_eq!(seen.total, 1);
+        assert_eq!(seen.expiry.len(), 1);
+        assert_eq!(seen.sizes.len(), 1);
+        assert!(!seen.subjects.contains_key("alice"));
+    }
+
+    #[test]
+    fn a_full_store_evicts_from_the_heaviest_subject_and_refuses_nobody() {
+        let d = dpop();
+        let until = now() + 60;
+        // Fill the whole store: many subjects at their quota (the attack
+        // needed 25 accounts), one of them heavier.
+        {
+            let mut seen = d.seen.lock().unwrap();
+            let mut n = 0usize;
+            let mut s = 0usize;
+            while n < MAX_SEEN {
+                let subject = format!("mallory-{s}");
+                let quota = if s == 0 {
+                    MAX_SEEN_PER_SUBJECT
+                } else {
+                    MAX_SEEN_PER_SUBJECT - 1
+                };
+                for i in 0..quota.min(MAX_SEEN - n) {
+                    seen.insert(&subject, proof_id("k", &format!("{i}")), until + i as u64);
+                    n += 1;
+                }
+                s += 1;
+            }
+            assert_eq!(seen.total, MAX_SEEN);
+        }
+        // New subjects still pass; the heaviest one pays.
+        for i in 0..10 {
+            assert!(
+                d.first_use(&format!("honest-{i}"), "hk", "TEST-1", until)
+                    .is_ok()
+            );
+        }
+        let seen = d.seen.lock().unwrap();
+        assert_eq!(seen.total, MAX_SEEN);
+        assert!(seen.count("mallory-0") < MAX_SEEN_PER_SUBJECT);
+        assert!(seen.subjects["mallory-0"].floor >= until);
+        drop(seen);
+        // The evicted proofs of the heaviest subject cannot be replayed.
+        assert!(d.first_use("mallory-0", "k", "0", until).is_err());
     }
 
     #[test]
@@ -586,6 +868,70 @@ pub(crate) mod tests {
         .unwrap();
         assert!(check(&d, &hs, &key.jkt()).is_err());
         let _ = Algorithm::ES256;
+    }
+
+    #[test]
+    fn paths_with_dot_segments_are_refused() {
+        let key = ClientKey::new();
+        let d = dpop();
+        // The proof names /v1/orders; the request goes to a raw path that
+        // normalises to it but is routed elsewhere.
+        for raw in [
+            "/x/../orders",
+            "/x/%2e%2e/orders",
+            "/x/%2E%2E/orders",
+            "/./orders",
+            "/x/.%2e/orders",
+        ] {
+            let proof = key.proof("POST", "https://api.example.com/v1/orders", "the-token");
+            let r = d.check(Proof {
+                proof: &proof,
+                method: "POST",
+                path: raw,
+                host: None,
+                token: "the-token",
+                jkt: &key.jkt(),
+                subject: "alice",
+            });
+            assert!(r.is_err(), "{raw} was accepted");
+        }
+        // Characters that `url` percent-encodes are no change of the path:
+        // the proof names them encoded (or raw, which `url` encodes).
+        for (raw, htu) in [
+            ("/search/a|b", "https://api.example.com/v1/search/a|b"),
+            ("/q/{id}", "https://api.example.com/v1/q/{id}"),
+            ("/q/%7Bid%7D", "https://api.example.com/v1/q/%7Bid%7D"),
+            ("/q/\"x\"", "https://api.example.com/v1/q/%22x%22"),
+            ("/q/a^b", "https://api.example.com/v1/q/a^b"),
+            ("/q/caf\u{e9}", "https://api.example.com/v1/q/caf%C3%A9"),
+        ] {
+            let proof = key.proof("POST", htu, "the-token");
+            let r = d.check(Proof {
+                proof: &proof,
+                method: "POST",
+                path: raw,
+                host: None,
+                token: "the-token",
+                jkt: &key.jkt(),
+                subject: "alice",
+            });
+            assert!(r.is_ok(), "{raw}: {r:?}");
+        }
+        // A backslash is still refused: `url` turns it into `/`.
+        let proof = key.proof("POST", "https://api.example.com/v1/a/b", "the-token");
+        let r = d.check(Proof {
+            proof: &proof,
+            method: "POST",
+            path: "/a\\b",
+            host: None,
+            token: "the-token",
+            jkt: &key.jkt(),
+            subject: "alice",
+        });
+        assert!(r.is_err(), "a backslash path was accepted");
+        // A dot inside a segment is just a name.
+        assert!(!has_dot_segment("/files/a..b/.well-known"));
+        assert!(has_dot_segment("/a\\..\\b"));
     }
 
     #[test]

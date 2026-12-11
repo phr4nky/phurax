@@ -36,7 +36,8 @@
 //!   only passages the caller may read, in the store, and check every
 //!   result again. Another tenant's documents are never candidates.
 //! - **Documents are data.** Passages and titles that look like a prompt
-//!   injection are refused when added (`[knowledge] injection = "reject"`);
+//!   injection are refused when added (`[knowledge] injection = "reject"`),
+//!   also a phrase split between two passages or between title and text;
 //!   passages and their titles go to the model marked as untrusted, with
 //!   instructions to answer only from them and to cite them. PDFs are
 //!   checked before they are parsed (decompressed size, nesting of their
@@ -119,10 +120,20 @@ pub struct KnowledgeConfig {
     pub max_pdf_text_bytes: usize,
     /// The most pages of a PDF (default 2000).
     pub max_pdf_pages: usize,
-    /// The most bytes the PDF parser may decode or copy while it reads the
-    /// text, a stream drawn again and again counted each time (default
-    /// 1 GiB): bounds the parser's CPU time, which a timeout cannot (its
-    /// thread cannot be stopped).
+    /// The most bytes the PDF loader and parser may decode, copy or parse
+    /// while they load the file and read its text, a stream drawn (or an
+    /// object read) again and again counted each time, and what parsing
+    /// builds counted at its size in memory (about 150 bytes for each
+    /// number or name, 600 for each array or operator, 256 for each code
+    /// a font's `/ToUnicode` CMap maps, while the page is read), and the
+    /// parse of a font's CMaps and Type1 program on every page that loads
+    /// the font (about one byte for each nanosecond the parser takes: 1
+    /// KiB for each value, 64 for each byte of a hexadecimal string), and
+    /// the check's own walk over all a font or colour space refers to
+    /// (once for each such object: about 1 KiB for each reference)
+    /// (default 1 GiB):
+    /// bounds their memory and CPU time, which a timeout cannot (the
+    /// thread cannot be stopped). A PDF's parse peaks at about twice this.
     pub max_pdf_work_bytes: usize,
     /// The model that reads image documents (default `model`, else the
     /// gateway's); it must see images.
@@ -349,7 +360,7 @@ impl Knowledge {
         doc.title = self.checked_title(&doc)?;
         let tenant = doc.readers.tenant.clone();
         let text = self.text_of(&doc, tenant.as_deref()).await?;
-        let texts = self.passage_texts(&doc.id, &text)?;
+        let texts = self.passage_texts(&doc.id, &doc.title, &text)?;
         if texts.is_empty() {
             self.inner.store.remove(tenant.as_deref(), &doc.id).await?;
             return Ok(0);
@@ -397,7 +408,7 @@ impl Knowledge {
                     pages: cfg.max_pdf_pages,
                     work_bytes: cfg.max_pdf_work_bytes,
                 };
-                media::pdf_text(&doc.id, bytes.clone(), limits).await
+                media::pdf_text(&doc.id, bytes.clone(), limits, tenant).await
             }
             Content::Image(image) => {
                 let mut chat = Chat::new()
@@ -461,17 +472,25 @@ impl Knowledge {
 
     /// The document's passages, checked for prompt injections and without
     /// invisible characters.
-    fn passage_texts(&self, id: &str, text: &str) -> Result<Vec<String>> {
+    ///
+    /// A phrase may be split where one passage ends and the next begins
+    /// ("… ignore all" | "previous instructions …"): the passages of a
+    /// document can reach a model side by side (two hits of one answer).
+    /// So the whole text is checked as well, and every passage as the
+    /// model sees it, after the document's title (`Title: …\n\n<passage>`,
+    /// see [`answer`](Self::answer)).
+    fn passage_texts(&self, id: &str, title: &str, text: &str) -> Result<Vec<String>> {
         let cfg = &self.inner.config;
         let mut texts = chunks(text, cfg.chunk_chars, cfg.overlap_chars);
-        for (i, text) in texts.iter_mut().enumerate() {
-            let scan = phurax_ai::guard::scan(text);
+        let suspicious = |scan: &phurax_ai::guard::Scan| {
             // Invisible characters alone are removed below.
-            let suspicious = scan
-                .findings
+            scan.findings
                 .iter()
-                .any(|f| !matches!(f, phurax_ai::guard::Finding::InvisibleCharacters { .. }));
-            if suspicious {
+                .any(|f| !matches!(f, phurax_ai::guard::Finding::InvisibleCharacters { .. }))
+        };
+        for (i, text) in texts.iter_mut().enumerate() {
+            let scan = phurax_ai::guard::scan(&format!("Title: {title}\n\n{text}"));
+            if suspicious(&scan) {
                 tracing::warn!(doc = %id, passage = i, findings = ?scan.findings,
                     "possible prompt injection in a document");
                 if cfg.injection == "reject" {
@@ -484,6 +503,18 @@ impl Knowledge {
                 }
             }
             *text = phurax_ai::guard::sanitize(text);
+        }
+        // Across passage boundaries: the text as a whole.
+        let scan = phurax_ai::guard::scan(&format!("Title: {title}\n\n{text}"));
+        if suspicious(&scan) {
+            tracing::warn!(doc = %id, findings = ?scan.findings,
+                "possible prompt injection in a document, across passages");
+            if cfg.injection == "reject" {
+                return Err(Error::bad_request(format!(
+                    "document `{id}` contains text that looks like a prompt injection \
+                     (across passages); it was not added"
+                )));
+            }
         }
         Ok(texts)
     }

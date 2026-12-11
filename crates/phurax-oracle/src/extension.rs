@@ -248,6 +248,11 @@ impl Extension for DbExtension {
         let url: String = config.get("db.url")?;
         let password: Option<String> = config.get_opt("db.password")?;
         let params = parse(&url, password.as_deref())?;
+        if let Some(warning) =
+            crate::url::plaintext_warning(&params, !config.profile().is_dev_or_test())
+        {
+            tracing::warn!("{warning}");
+        }
         let max: u32 = config.get_or("db.max_connections", 10)?;
         if max == 0 {
             return Err(Error::config("db.max_connections must be at least 1"));
@@ -291,13 +296,16 @@ async fn dev_url(config: &Config) -> Result<Option<String>> {
     }
     let image = phurax_devservices::image(config, "oracle", DEV_IMAGE)?;
     let spec = phurax_devservices::DevService::new("oracle", image, 1521)
-        .env("ORACLE_PASSWORD", "phurax")
+        // SYS/SYSTEM and the application user share the generated password.
+        .secret_env("ORACLE_PASSWORD")
         .env("APP_USER", "phurax")
-        .env("APP_USER_PASSWORD", "phurax");
+        .secret_env("APP_USER_PASSWORD");
     let r = phurax_devservices::start(config, &spec).await?;
     Ok(Some(format!(
-        "oracle://phurax:phurax@{}:{}/FREEPDB1",
-        r.host, r.port
+        "oracle://phurax:{}@{}:{}/FREEPDB1",
+        r.require_secret("oracle")?,
+        r.host,
+        r.port
     )))
 }
 

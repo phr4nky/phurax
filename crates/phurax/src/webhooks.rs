@@ -11,6 +11,9 @@
 //! [webhooks.incoming.payments]               # incoming
 //! secrets = ["whsec_…"]                      # several while a secret is rotated
 //! tolerance_secs = 300
+//!
+//! [webhooks]
+//! replay_store = "auto"   # "auto" (Redis when configured), "redis" or "memory"
 //! ```
 //!
 //! ```ignore
@@ -20,12 +23,16 @@
 //! self.webhooks.send(&mut tx, "billing", "invoice.paid", &invoice).await?;
 //! tx.commit().await?;
 //!
-//! // Incoming: verify before reading.
+//! // Incoming: verified, then handled once (across instances with Redis).
 //! #[post("/hooks/payments")]
 //! #[permit_all]
 //! async fn payments(&self, hook: IncomingWebhook) -> Result<()> {
-//!     let event: PaymentEvent = self.webhooks.verify("payments", &hook)?.json()?;
-//!     …
+//!     self.webhooks
+//!         .handle("payments", &hook, |hook| async move {
+//!             let event: PaymentEvent = hook.json()?;
+//!             …
+//!         })
+//!         .await
 //! }
 //! ```
 //!
@@ -41,7 +48,19 @@
 //! - Incoming webhooks are refused (`401`) unless one signature matches one
 //!   configured secret or public key (compared in constant time), the
 //!   timestamp is within `tolerance_secs`, and the `webhook-id` was not seen
-//!   before by this instance.
+//!   before.
+//! - [`Webhooks::handle`] remembers the `webhook-id` in the replay store:
+//!   Redis when the `redis` extension is configured (`replay_store =
+//!   "auto"`), so a delivery is accepted once by all instances and across
+//!   restarts; otherwise this instance's memory. The id counts as seen only
+//!   when the handler succeeds: if it fails (or is cancelled), the id is
+//!   released and the sender's retry is accepted. While it runs, the same id
+//!   is refused. With Redis unreachable, deliveries get `503` (the sender
+//!   retries).
+//! - [`Webhooks::verify`] is deprecated: it checks the same, but remembers
+//!   the id in this instance's memory only, even with Redis configured, so
+//!   a replay to another instance or after a restart (within
+//!   `tolerance_secs`) is accepted again. Use `handle`.
 
 // Sending needs a database with transactions (the outbox).
 #![cfg_attr(not(phurax_db_tx), allow(dead_code))]
@@ -77,6 +96,7 @@ const MAX_PAYLOAD: usize = 1024 * 1024;
 struct WebhooksConfig {
     endpoints: BTreeMap<String, EndpointConfig>,
     incoming: BTreeMap<String, IncomingConfig>,
+    replay_store: Option<String>,
 }
 
 #[derive(Clone, Deserialize)]
@@ -245,7 +265,7 @@ fn valid_id(id: &str) -> bool {
 // --------------------------------------------------------------- incoming
 
 /// An incoming webhook before verification: its body and its
-/// `webhook-*` headers. Read it with [`Webhooks::verify`].
+/// `webhook-*` headers. Read it with [`Webhooks::handle`].
 pub struct IncomingWebhook {
     id: Option<String>,
     timestamp: Option<String>,
@@ -329,6 +349,9 @@ struct Inner {
     incoming: HashMap<String, Incoming>,
     /// `name/webhook-id` → expiry.
     seen: Mutex<HashMap<String, u64>>,
+    /// Where [`Webhooks::handle`] remembers ids; `None`: `seen`.
+    #[cfg(feature = "redis")]
+    shared: Option<SharedSeen>,
     endpoints: Vec<String>,
     #[cfg(phurax_db_tx)]
     store: Option<Arc<dyn phurax_core::db::OutboxStore>>,
@@ -364,10 +387,25 @@ impl Component for Webhooks {
                     },
                 );
             }
+            #[cfg(feature = "redis")]
+            let shared = shared_seen(c, cfg.replay_store.as_deref())?;
+            #[cfg(not(feature = "redis"))]
+            match cfg.replay_store.as_deref() {
+                None | Some("auto" | "memory") => {}
+                Some("redis") => {
+                    return Err(Error::config(
+                        "webhooks.replay_store = \"redis\" needs the `redis` feature of phurax \
+                         (`cargo-phurax add redis`)",
+                    ));
+                }
+                Some(other) => return Err(unknown_store(other)),
+            }
             Ok(Self {
                 inner: Arc::new(Inner {
                     incoming,
                     seen: Mutex::new(HashMap::new()),
+                    #[cfg(feature = "redis")]
+                    shared,
                     endpoints: cfg.endpoints.keys().cloned().collect(),
                     #[cfg(phurax_db_tx)]
                     store: match c.try_get::<crate::db::Db>() {
@@ -387,17 +425,83 @@ impl Component for Webhooks {
 impl Webhooks {
     /// Checks an incoming webhook against `[webhooks.incoming.<name>]`:
     /// one valid signature, a timestamp within `tolerance_secs`, an id not
-    /// seen before. Fails with `401` (the reason is logged, not sent).
+    /// seen before by this instance (remembered here at once; see
+    /// [`handle`](Self::handle) for ids shared by all instances). Fails
+    /// with `401` (the reason is logged, not sent).
+    ///
+    /// The id is remembered in this instance's memory only, even when a
+    /// shared replay store (Redis) is configured: a replay sent to another
+    /// instance, or after a restart, is accepted again.
+    #[deprecated(
+        note = "remembers webhook ids per instance only (replays to other instances are accepted); \
+                use `Webhooks::handle`, which uses the shared replay store (Redis when configured)"
+    )]
     pub fn verify(&self, name: &str, hook: &IncomingWebhook) -> Result<VerifiedWebhook> {
+        let (verified, expires) = self.check(name, hook)?;
+        #[cfg(feature = "redis")]
+        if self.inner.shared.is_some() {
+            static WARNED: std::sync::Once = std::sync::Once::new();
+            WARNED.call_once(|| {
+                tracing::warn!(
+                    webhook = name,
+                    "Webhooks::verify remembers webhook ids in this instance only, although a \
+                     shared replay store (Redis) is configured: replays to other instances are \
+                     accepted; use Webhooks::handle"
+                );
+            });
+        }
+        self.claim_local(name, &verified.id, expires)?;
+        Ok(verified)
+    }
+
+    /// Verifies an incoming webhook (one valid signature, a timestamp
+    /// within `tolerance_secs`, an id not seen before; else `401`) and
+    /// runs `handler` with it, once: the `webhook-id` is claimed in the
+    /// replay store (Redis when configured, shared by all instances and
+    /// kept across restarts; else this instance's memory) and counts as
+    /// seen only if `handler` succeeds. When it fails or is cancelled, the
+    /// id is released, so the sender's retry runs again. A delivery whose
+    /// id is claimed (handled, or still running) is refused with `401`.
+    pub async fn handle<T, F, Fut>(
+        &self,
+        name: &str,
+        hook: &IncomingWebhook,
+        handler: F,
+    ) -> Result<T>
+    where
+        F: FnOnce(VerifiedWebhook) -> Fut,
+        Fut: std::future::Future<Output = Result<T>>,
+    {
+        let (verified, expires) = self.check(name, hook)?;
+        let id = verified.id.clone();
+        let mut claim = self.claim(name, &id, expires).await?;
+        match handler(verified).await {
+            Ok(v) => {
+                claim.armed = false;
+                Ok(v)
+            }
+            Err(e) => {
+                claim.armed = false;
+                self.release(name, &id).await;
+                Err(e)
+            }
+        }
+    }
+
+    fn refuse(name: &str, why: &str) -> Error {
+        tracing::warn!(target: "phurax::audit", action = "webhook.refused", webhook = name, why, "incoming webhook refused");
+        Error::unauthorized("invalid webhook signature")
+    }
+
+    /// Signature and age; the verified webhook and when its id may be
+    /// forgotten (past the tolerance, a replay is refused by its age).
+    fn check(&self, name: &str, hook: &IncomingWebhook) -> Result<(VerifiedWebhook, u64)> {
         let Some(incoming) = self.inner.incoming.get(name) else {
             return Err(Error::config(format!(
                 "no [webhooks.incoming.{name}]: add it with the sender's secrets"
             )));
         };
-        let refuse = |why: &str| {
-            tracing::warn!(target: "phurax::audit", action = "webhook.refused", webhook = name, why, "incoming webhook refused");
-            Error::unauthorized("invalid webhook signature")
-        };
+        let refuse = |why: &str| Self::refuse(name, why);
         let (Some(id), Some(ts), Some(sig)) = (&hook.id, &hook.timestamp, &hook.signature) else {
             return Err(refuse(
                 "missing or repeated webhook-id, -timestamp or -signature",
@@ -410,30 +514,83 @@ impl Webhooks {
             .parse()
             .map_err(|_| refuse("invalid webhook-timestamp"))?;
         let t = now();
-        if timestamp + incoming.tolerance < t || timestamp > t + incoming.tolerance {
+        // Checked: a timestamp near u64::MAX must not overflow.
+        if timestamp.saturating_add(incoming.tolerance) < t
+            || timestamp > t.saturating_add(incoming.tolerance)
+        {
             return Err(refuse("webhook-timestamp outside the tolerance"));
         }
         if !verify_signature(&incoming.keys, sig, id, timestamp, &hook.body) {
             return Err(refuse("no matching signature"));
         }
+        Ok((
+            VerifiedWebhook {
+                id: id.clone(),
+                timestamp,
+                body: hook.body.clone(),
+            },
+            timestamp
+                .saturating_add(incoming.tolerance)
+                .saturating_add(1),
+        ))
+    }
+
+    /// Remembers `name/id` in this instance until `expires`; refused if it
+    /// is known.
+    fn claim_local(&self, name: &str, id: &str, expires: u64) -> Result<()> {
+        let t = now();
         // Only signed ids are remembered: forged requests cannot fill the cache.
         let mut seen = self.inner.seen.lock().unwrap_or_else(|e| e.into_inner());
         if seen.len() >= MAX_SEEN {
             seen.retain(|_, expires| *expires > t);
             if seen.len() >= MAX_SEEN {
-                return Err(refuse("too many webhooks within the tolerance"));
+                return Err(Self::refuse(name, "too many webhooks within the tolerance"));
             }
         }
         let key = format!("{name}/{id}");
         if seen.get(&key).is_some_and(|expires| *expires > t) {
-            return Err(refuse("webhook-id seen before (replay)"));
+            return Err(Self::refuse(name, "webhook-id seen before (replay)"));
         }
-        seen.insert(key, timestamp + incoming.tolerance + 1);
-        Ok(VerifiedWebhook {
-            id: id.clone(),
-            timestamp,
-            body: hook.body.clone(),
+        seen.insert(key, expires);
+        Ok(())
+    }
+
+    fn release_local(&self, name: &str, id: &str) {
+        let mut seen = self.inner.seen.lock().unwrap_or_else(|e| e.into_inner());
+        seen.remove(&format!("{name}/{id}"));
+    }
+
+    /// Claims `name/id` in the replay store until `expires`.
+    async fn claim(&self, name: &str, id: &str, expires: u64) -> Result<Claim> {
+        #[cfg(feature = "redis")]
+        if let Some(shared) = &self.inner.shared {
+            let ttl = expires.saturating_sub(now()).max(1);
+            if !shared.claim(name, id, ttl).await? {
+                return Err(Self::refuse(name, "webhook-id seen before (replay)"));
+            }
+            return Ok(Claim {
+                webhooks: self.clone(),
+                name: name.to_string(),
+                id: id.to_string(),
+                armed: true,
+            });
+        }
+        self.claim_local(name, id, expires)?;
+        Ok(Claim {
+            webhooks: self.clone(),
+            name: name.to_string(),
+            id: id.to_string(),
+            armed: true,
         })
+    }
+
+    async fn release(&self, name: &str, id: &str) {
+        #[cfg(feature = "redis")]
+        if let Some(shared) = &self.inner.shared {
+            shared.release(name, id).await;
+            return;
+        }
+        self.release_local(name, id);
     }
 
     /// Records a delivery of `data` as event `event_type` to
@@ -498,6 +655,113 @@ impl Webhooks {
         )
         .await?;
         Ok(id)
+    }
+}
+
+/// A claimed id while the handler runs: released when dropped armed (the
+/// handler was cancelled or panicked), so the sender's retry runs.
+struct Claim {
+    webhooks: Webhooks,
+    name: String,
+    id: String,
+    armed: bool,
+}
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        #[cfg(feature = "redis")]
+        if self.webhooks.inner.shared.is_some() {
+            if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                let (w, name, id) = (
+                    self.webhooks.clone(),
+                    std::mem::take(&mut self.name),
+                    std::mem::take(&mut self.id),
+                );
+                rt.spawn(async move { w.release(&name, &id).await });
+            }
+            return;
+        }
+        self.webhooks.release_local(&self.name, &self.id);
+    }
+}
+
+fn unknown_store(other: &str) -> Error {
+    Error::config(format!(
+        "webhooks.replay_store: `{other}` is unknown (use \"auto\", \"redis\" or \"memory\")"
+    ))
+}
+
+/// Incoming ids in Redis, shared by all instances of the application.
+#[cfg(feature = "redis")]
+struct SharedSeen {
+    conn: phurax_redis::redis::aio::ConnectionManager,
+    namespace: String,
+}
+
+#[cfg(feature = "redis")]
+fn shared_seen(c: &Container, store: Option<&str>) -> Result<Option<SharedSeen>> {
+    let redis = c.try_get::<phurax_redis::Redis>();
+    let use_redis = match store {
+        None | Some("auto") => redis.is_some(),
+        Some("memory") => false,
+        Some("redis") => {
+            if redis.is_none() {
+                return Err(Error::config(
+                    "webhooks.replay_store = \"redis\" needs the redis extension (`[redis] url`)",
+                ));
+            }
+            true
+        }
+        Some(other) => return Err(unknown_store(other)),
+    };
+    match redis {
+        Some(redis) if use_redis => Ok(Some(SharedSeen {
+            conn: redis.connection(),
+            namespace: crate::namespace::app_namespace(c.config())?,
+        })),
+        _ => Ok(None),
+    }
+}
+
+#[cfg(feature = "redis")]
+impl SharedSeen {
+    fn key(&self, name: &str, id: &str) -> String {
+        // `name` and `id` are checked: no `:` or spaces in them.
+        format!("phurax:{}:webhook-seen:{name}:{id}", self.namespace)
+    }
+
+    /// `true` if the id was free and is now claimed for `ttl_secs`.
+    async fn claim(&self, name: &str, id: &str, ttl_secs: u64) -> Result<bool> {
+        use phurax_redis::redis;
+        let mut c = self.conn.clone();
+        let set: Option<String> = redis::cmd("SET")
+            .arg(self.key(name, id))
+            .arg(1)
+            .arg("NX")
+            .arg("EX")
+            .arg(ttl_secs)
+            .query_async(&mut c)
+            .await
+            .map_err(|e| {
+                tracing::warn!(error = %e, "webhook replay store (Redis) unavailable: delivery refused");
+                Error::unavailable("the webhook replay store is unavailable")
+            })?;
+        Ok(set.is_some())
+    }
+
+    async fn release(&self, name: &str, id: &str) {
+        use phurax_redis::redis;
+        let mut c = self.conn.clone();
+        let res: redis::RedisResult<i64> = redis::cmd("DEL")
+            .arg(self.key(name, id))
+            .query_async(&mut c)
+            .await;
+        if let Err(e) = res {
+            tracing::warn!(error = %e, "webhook replay store: releasing an id failed; it expires on its own");
+        }
     }
 }
 
@@ -617,6 +881,7 @@ impl Deliverer {
 }
 
 #[cfg(test)]
+#[allow(deprecated)] // `verify` stays covered while it exists.
 mod tests {
     use super::*;
 
@@ -642,6 +907,8 @@ mod tests {
                     },
                 )]),
                 seen: Mutex::new(HashMap::new()),
+                #[cfg(feature = "redis")]
+                shared: None,
                 endpoints: vec![],
                 #[cfg(phurax_db_tx)]
                 store: None,
@@ -725,6 +992,67 @@ mod tests {
             w.verify("nope", &hook("m10", ts, &good("m10", ts), b"{}"))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn huge_timestamps_are_refused_without_overflow() {
+        let w = webhooks(&[SECRET]);
+        let key = parse_key(SECRET, "t").unwrap();
+        for ts in [u64::MAX, u64::MAX - 1, u64::MAX - 300] {
+            let sig = sign(&key, "big", ts, b"{}").unwrap();
+            // Refused by its age (it used to overflow, a panic in debug builds).
+            assert_eq!(
+                w.verify("in", &hook("big", ts, &sig, b"{}"))
+                    .unwrap_err()
+                    .status()
+                    .as_u16(),
+                401,
+                "{ts}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn handled_ids_are_seen_only_after_success() {
+        let w = webhooks(&[SECRET]);
+        let key = parse_key(SECRET, "t").unwrap();
+        let ts = now();
+        let sig = sign(&key, "msg_h", ts, b"{}").unwrap();
+        let h = hook("msg_h", ts, &sig, b"{}");
+        // The handler fails: the id is released, the sender's retry runs.
+        let r: Result<()> = w
+            .handle("in", &h, |_| async { Err(Error::unavailable("db down")) })
+            .await;
+        assert_eq!(r.unwrap_err().status().as_u16(), 503);
+        let runs = std::sync::atomic::AtomicU32::new(0);
+        let ok = w
+            .handle("in", &h, |v| {
+                runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async move { Ok(v.id) }
+            })
+            .await
+            .unwrap();
+        assert_eq!(ok, "msg_h");
+        // Succeeded: a replay is refused and the handler does not run.
+        let r = w
+            .handle("in", &h, |_| {
+                runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async { Ok(()) }
+            })
+            .await;
+        assert_eq!(r.unwrap_err().status().as_u16(), 401);
+        assert!(w.verify("in", &h).is_err());
+        assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 1);
+        // A cancelled handler releases its id too.
+        let sig = sign(&key, "msg_c", ts, b"{}").unwrap();
+        let c = hook("msg_c", ts, &sig, b"{}");
+        let pending = w.handle("in", &c, |_| std::future::pending::<Result<()>>());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), pending)
+                .await
+                .is_err()
+        );
+        assert!(w.handle("in", &c, |_| async { Ok(()) }).await.is_ok());
     }
 
     #[test]

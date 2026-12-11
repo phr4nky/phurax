@@ -26,7 +26,11 @@
 //! - `GET /auth/session` tells the frontend whether it is logged in, who it
 //!   is and the CSRF token to send with changing requests.
 //! - `POST /auth/logout` ends the session and returns the identity
-//!   provider's logout URL.
+//!   provider's logout URL (without the ID token: `id_token_hint` is sent
+//!   only with `logout_id_token_hint = true`).
+//! - `GET /auth/login?reauth=true` asks the identity provider to
+//!   authenticate the user again (`max_age=0`, `prompt=login`), as adding a
+//!   passkey needs a recent authentication.
 //!
 //! Every request with the session cookie (and without a bearer token) runs
 //! as the session's principal, so the endpoints' access rules apply as for
@@ -46,15 +50,21 @@
 //!   `state`; the PKCE verifier stays on the server; a login can be finished
 //!   once, within 10 minutes.
 //! - The identity provider's answers never reach the browser.
+//! - Pending logins are capped per client address
+//!   (`max_pending_per_client`) and sessions per subject
+//!   (`max_sessions_per_subject`, memory store): one client or one account
+//!   cannot use up the limits everybody shares.
 //!
 //! With `[auth.passkeys]` (see [`crate::passkeys`]) users log in with a
 //! passkey as well:
 //! - `POST /auth/passkeys/register/options` and `POST /auth/passkeys/register`
 //!   add a passkey for the logged-in user (only in a session from the
-//!   identity provider, with the CSRF token);
+//!   identity provider whose authentication is at most
+//!   `[auth.passkeys] register_max_auth_age_secs` old, with the CSRF token);
 //! - `GET /auth/passkeys` lists them, `DELETE /auth/passkeys/{id}` removes one;
 //! - `POST /auth/passkeys/login/options` and `POST /auth/passkeys/login` log
-//!   in with a passkey and start a session (new id, new CSRF token).
+//!   in with a passkey and start a session (new id, new CSRF token); the
+//!   session ends when that passkey is removed.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
@@ -92,6 +102,10 @@ const LOGIN_TTL: Duration = Duration::from_secs(600);
 const REFRESH_MARGIN: u64 = 30;
 /// `last_seen` is written at most this often (fewer store writes).
 const TOUCH_INTERVAL: u64 = 60;
+/// How long the principal of a passkey session is valid for long-lived
+/// connections (its `revalidate_at`): they close then, as with a short
+/// access token.
+const PASSKEY_PRINCIPAL_SECS: u64 = 300;
 
 /// `[auth.session]`.
 #[derive(Clone, Deserialize)]
@@ -122,6 +136,18 @@ pub struct SessionConfig {
     pub max_sessions: usize,
     /// Prefix of the endpoints.
     pub path: String,
+    /// Pending logins and passkey challenges one client address (IPv6: its
+    /// /64) may hold at once; a client over it drops its own oldest one,
+    /// never another client's.
+    pub max_pending_per_client: usize,
+    /// Sessions one subject may hold at once in the memory store; a new
+    /// login over it ends that subject's oldest session.
+    pub max_sessions_per_subject: usize,
+    /// `true` sends the ID token as `id_token_hint` in the logout URL.
+    /// Off by default: the logout URL goes through the browser, which
+    /// should never see a token. Without it the identity provider may ask
+    /// the user to confirm the logout.
+    pub logout_id_token_hint: bool,
 }
 
 impl Default for SessionConfig {
@@ -138,6 +164,9 @@ impl Default for SessionConfig {
             store: "memory".into(),
             max_sessions: 100_000,
             path: "/auth".into(),
+            max_pending_per_client: 1_000,
+            max_sessions_per_subject: 100,
+            logout_id_token_hint: false,
         }
     }
 }
@@ -172,7 +201,20 @@ impl SessionConfig {
                 self.store
             ));
         }
+        if self.max_pending_per_client == 0 || self.max_sessions_per_subject == 0 {
+            return err(
+                "max_pending_per_client and max_sessions_per_subject must be at least 1".into(),
+            );
+        }
         if !dev_or_test {
+            if let Some(after) = &self.post_logout_redirect_uri
+                && !after.starts_with("https://")
+            {
+                return err(format!(
+                    "post_logout_redirect_uri must be an absolute https URL outside dev/test \
+                     (got `{after}`): a path would be completed from the request's Host header"
+                ));
+            }
             if !self.redirect_uri.starts_with("https://") {
                 return err(format!(
                     "redirect_uri must be an absolute https URL outside dev/test (got `{}`)",
@@ -216,6 +258,33 @@ pub trait SessionStore: Send + Sync + 'static {
     ) -> BoxFuture<'a, Result<()>> {
         self.put(key, value, ttl)
     }
+    /// Stores a new session of `subject` (a login). A bounded store keeps
+    /// at most a few per subject, so one account cannot fill it.
+    fn put_new_session<'a>(
+        &'a self,
+        key: &'a str,
+        subject: &'a str,
+        value: Vec<u8>,
+        ttl: Duration,
+    ) -> BoxFuture<'a, Result<()>> {
+        let _ = subject;
+        self.put(key, value, ttl)
+    }
+}
+
+/// The client a pending login is counted for: a hash of the request's
+/// client address (IPv6: its /64), `None` outside a request or without an
+/// address. Stores use it to cap pending entries per client.
+pub fn client_bucket() -> Option<String> {
+    let ip = phurax_core::audit::client_ip()?;
+    let bytes: Vec<u8> = match ip.to_canonical() {
+        std::net::IpAddr::V4(v4) => v4.octets().to_vec(),
+        std::net::IpAddr::V6(v6) => v6.octets()[..8].to_vec(),
+    };
+    let mut h = Sha256::new();
+    h.update(b"phurax-pending-client:");
+    h.update(&bytes);
+    Some(hex(&h.finalize()[..16]))
 }
 
 type Entries = HashMap<String, (Instant, Vec<u8>)>;
@@ -224,9 +293,13 @@ type Entries = HashMap<String, (Instant, Vec<u8>)>;
 /// sessions). Holds at most `max` sessions, and apart from them at most
 /// `max` pending logins: when those are full the oldest pending login is
 /// dropped, so anonymous login requests can neither block sessions nor
-/// stop new logins.
+/// stop new logins. One client address holds at most `per_client` pending
+/// logins (over it, its own oldest is dropped) and one subject at most
+/// `per_subject` sessions (a new login ends its oldest).
 pub struct MemorySessionStore {
     max: usize,
+    per_client: usize,
+    per_subject: usize,
     entries: Mutex<Store>,
 }
 
@@ -237,15 +310,30 @@ struct Store {
     /// Pending keys in the order they were stored (with their expiry, to
     /// skip ones replaced or taken since).
     order: VecDeque<(Instant, String)>,
+    /// Pending keys per client bucket, oldest first.
+    by_client: HashMap<String, VecDeque<(Instant, String)>>,
+    /// Session keys per subject, oldest first.
+    by_subject: HashMap<String, VecDeque<String>>,
 }
 
 impl MemorySessionStore {
     /// A store for at most `max` sessions and `max` pending logins.
     pub fn new(max: usize) -> Self {
+        let max = max.max(1);
+        let defaults = SessionConfig::default();
         Self {
-            max: max.max(1),
+            max,
+            per_client: defaults.max_pending_per_client,
+            per_subject: defaults.max_sessions_per_subject,
             entries: Mutex::new(Store::default()),
         }
+    }
+
+    /// Caps pending logins per client address and sessions per subject.
+    pub fn with_limits(mut self, per_client: usize, per_subject: usize) -> Self {
+        self.per_client = per_client.max(1);
+        self.per_subject = per_subject.max(1);
+        self
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Store> {
@@ -285,6 +373,30 @@ impl SessionStore for MemorySessionStore {
             let store = &mut *guard;
             store.pending.insert(key.to_string(), (expires, value));
             store.order.push_back((expires, key.to_string()));
+            // One client over its share drops its own oldest entries.
+            if let Some(bucket) = client_bucket() {
+                let pending = &mut store.pending;
+                let mine = store.by_client.entry(bucket).or_default();
+                mine.push_back((expires, key.to_string()));
+                if mine.len() > self.per_client {
+                    mine.retain(|(at, k)| pending.get(k).is_some_and(|(e, _)| e == at && *e > now));
+                }
+                while mine.len() > self.per_client {
+                    let Some((at, old)) = mine.pop_front() else {
+                        break;
+                    };
+                    if pending.get(&old).is_some_and(|(e, _)| *e == at) {
+                        pending.remove(&old);
+                    }
+                }
+                if store.by_client.len() > 2 * self.max + 16 {
+                    let pending = &store.pending;
+                    store.by_client.retain(|_, keys| {
+                        keys.retain(|(at, k)| pending.get(k).is_some_and(|(e, _)| e == at));
+                        !keys.is_empty()
+                    });
+                }
+            }
             // Over the limit: drop expired, then the oldest pending logins.
             while store.pending.len() > self.max {
                 let Some((at, old)) = store.order.pop_front() else {
@@ -302,6 +414,41 @@ impl SessionStore for MemorySessionStore {
                     .retain(|(at, k)| pending.get(k).is_some_and(|(e, _)| e == at));
             }
             Ok(())
+        })
+    }
+
+    fn put_new_session<'a>(
+        &'a self,
+        key: &'a str,
+        subject: &'a str,
+        value: Vec<u8>,
+        ttl: Duration,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            {
+                let now = Instant::now();
+                let mut guard = self.lock();
+                let store = &mut *guard;
+                let sessions = &mut store.sessions;
+                let mine = store.by_subject.entry(subject.to_string()).or_default();
+                mine.retain(|k| sessions.get(k).is_some_and(|(e, _)| *e > now));
+                // The subject's oldest sessions make room for the new one.
+                while mine.len() >= self.per_subject {
+                    let Some(old) = mine.pop_front() else {
+                        break;
+                    };
+                    sessions.remove(&old);
+                }
+                mine.push_back(key.to_string());
+                if store.by_subject.len() > 2 * self.max + 16 {
+                    let sessions = &store.sessions;
+                    store.by_subject.retain(|_, keys| {
+                        keys.retain(|k| sessions.contains_key(k));
+                        !keys.is_empty()
+                    });
+                }
+            }
+            self.put(key, value, ttl).await
         })
     }
 
@@ -355,11 +502,24 @@ fn hex(bytes: &[u8]) -> String {
 /// The store key for a secret (cookie value or login state): a hash, so the
 /// store never holds the secret.
 fn store_key(kind: &str, secret: &str) -> String {
+    format!("{kind}:{}", session_ref(secret))
+}
+
+/// The hash of a session id the store keys it by: what a principal of the
+/// session carries (claim [`SESSION_CLAIM`]) so that work running as it
+/// later can ask whether the session still holds. It is not the cookie and
+/// does not lead to it.
+fn session_ref(secret: &str) -> String {
     let mut h = Sha256::new();
     h.update(b"phurax-session-id:");
     h.update(secret.as_bytes());
-    format!("{kind}:{}", hex(&h.finalize()))
+    hex(&h.finalize())
 }
+
+/// Claim of a session's principal: its [`session_ref`].
+const SESSION_CLAIM: &str = "phurax_session";
+/// Claim of a passkey session's principal: the passkey's credential id.
+const PASSKEY_CLAIM: &str = "phurax_passkey";
 
 fn cipher(secret: &str) -> LessSafeKey {
     let mut h = Sha256::new();
@@ -419,6 +579,10 @@ struct Record {
     /// A passkey session: who it runs as (no tokens then).
     #[serde(default)]
     passkey: Option<Snapshot>,
+    /// The passkey a passkey session was started with: removing it ends
+    /// the session.
+    #[serde(default)]
+    passkey_credential: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -455,6 +619,10 @@ pub struct SessionInfo {
     pub expires_in_secs: u64,
     /// The session started with a passkey, not at the identity provider.
     pub via_passkey: bool,
+    /// When the user last authenticated at the identity provider (Unix
+    /// seconds): the token's `auth_time`, else the login that started the
+    /// session, whichever is older.
+    pub authenticated_at: u64,
 }
 
 /// Cookie sessions: the login endpoints and the middleware.
@@ -472,6 +640,40 @@ pub struct Sessions {
 }
 
 impl Sessions {
+    /// Whether the session a principal of this session middleware was made
+    /// from still holds: not logged out, not past its idle or maximum
+    /// lifetime (the store drops it then), and for a passkey session its
+    /// passkey not removed. `None` for principals of other credentials.
+    pub async fn principal_still_valid(&self, principal: &Principal) -> Result<Option<bool>> {
+        let Some(reference) = principal.claims.get(SESSION_CLAIM) else {
+            return Ok(None);
+        };
+        let Some(reference) = reference
+            .as_str()
+            .filter(|r| r.len() == 64 && r.bytes().all(|b| b.is_ascii_hexdigit()))
+        else {
+            return Ok(Some(false));
+        };
+        if self
+            .store
+            .get(&format!("session:{reference}"))
+            .await?
+            .is_none()
+        {
+            return Ok(Some(false));
+        }
+        if let Some(credential) = principal.claims.get(PASSKEY_CLAIM) {
+            let active = match (&self.passkeys, credential.as_str()) {
+                (Some(passkeys), Some(credential)) => {
+                    passkeys.is_active(&principal.subject, credential).await?
+                }
+                _ => false,
+            };
+            return Ok(Some(active));
+        }
+        Ok(Some(true))
+    }
+
     /// Reaches the identity provider as `[network]` says (egress proxy,
     /// internal certificate authorities).
     pub fn with_network(mut self, network: &phurax_core::NetworkConfig) -> Result<Self> {
@@ -601,6 +803,20 @@ impl Sessions {
             .await
     }
 
+    /// Stores a new session of `subject` (a login).
+    async fn create(&self, id: &str, subject: &str, record: &Record) -> Result<()> {
+        let plain = serde_json::to_vec(record).map_err(Error::internal)?;
+        let ttl = self.cfg.idle_timeout_secs.min(self.cfg.max_age_secs).max(1);
+        self.store
+            .put_new_session(
+                &store_key("session", id),
+                subject,
+                seal(id, &plain),
+                Duration::from_secs(ttl),
+            )
+            .await
+    }
+
     async fn token_request(&self, form: &[(&str, &str)]) -> Result<TokenResponse> {
         let endpoints = self.endpoints().await?;
         let client_id = self.cfg.client_id.as_deref().unwrap_or_default();
@@ -658,15 +874,42 @@ impl Sessions {
             return Ok(None);
         }
         if let Some(snapshot) = &record.passkey {
-            let principal = snapshot.principal();
+            // A removed passkey ends the sessions it started.
+            let active = match (&self.passkeys, &record.passkey_credential) {
+                (Some(passkeys), Some(credential)) => {
+                    passkeys.is_active(snapshot.subject(), credential).await?
+                }
+                _ => false,
+            };
+            if !active {
+                tracing::info!(target: "phurax::audit", action = "session.passkey_removed", "session ended: its passkey was removed");
+                self.store.delete(&store_key("session", id)).await?;
+                return Ok(None);
+            }
+            let mut principal = snapshot.principal();
             if t >= record.last_seen + TOUCH_INTERVAL {
                 record.last_seen = t;
                 self.save(id, &record).await?;
+            }
+            // Like an access token, the principal must be checked again
+            // soon: WebSockets and WebTransport sessions opened with it close
+            // then, so a logout or a removed passkey reaches them within
+            // minutes (the client reconnects with the session if it still
+            // holds). It is not an `exp`: the session itself lasts longer,
+            // and a paused agent run of this caller is not cut to minutes.
+            let check = (record.created + self.cfg.max_age_secs)
+                .min(record.last_seen + self.cfg.idle_timeout_secs)
+                .min(t + PASSKEY_PRINCIPAL_SECS);
+            principal.claims["revalidate_at"] = serde_json::json!(check);
+            principal.claims[SESSION_CLAIM] = serde_json::json!(session_ref(id));
+            if let Some(credential) = &record.passkey_credential {
+                principal.claims[PASSKEY_CLAIM] = serde_json::json!(credential);
             }
             let info = SessionInfo {
                 csrf_token: record.csrf.clone(),
                 expires_in_secs: (record.created + self.cfg.max_age_secs).saturating_sub(t),
                 via_passkey: true,
+                authenticated_at: 0,
             };
             return Ok(Some((principal, info)));
         }
@@ -676,7 +919,7 @@ impl Sessions {
             };
             record = r;
         }
-        let principal = match self.verifier.verify(&record.access_token).await {
+        let mut principal = match self.verifier.verify(&record.access_token).await {
             Ok(p) => p,
             Err(crate::Rejected(reason)) => {
                 tracing::debug!(%reason, "session token rejected");
@@ -688,10 +931,18 @@ impl Sessions {
             record.last_seen = t;
             self.save(id, &record).await?;
         }
+        if principal.claims.is_object() {
+            principal.claims[SESSION_CLAIM] = serde_json::json!(session_ref(id));
+        }
         let info = SessionInfo {
             csrf_token: record.csrf.clone(),
             expires_in_secs: (record.created + self.cfg.max_age_secs).saturating_sub(t),
             via_passkey: false,
+            authenticated_at: principal
+                .claims
+                .get("auth_time")
+                .and_then(serde_json::Value::as_u64)
+                .map_or(record.created, |a| a.min(record.created)),
         };
         Ok(Some((principal, info)))
     }
@@ -816,6 +1067,9 @@ fn redirect(to: &str, status: StatusCode) -> Response {
 #[derive(Deserialize)]
 struct LoginQuery {
     return_to: Option<String>,
+    /// `true` asks the identity provider to authenticate the user again.
+    #[serde(default)]
+    reauth: bool,
 }
 
 async fn login(
@@ -853,6 +1107,11 @@ async fn login(
         .append_pair("state", &state)
         .append_pair("code_challenge", &challenge)
         .append_pair("code_challenge_method", "S256");
+    if q.reauth {
+        url.query_pairs_mut()
+            .append_pair("max_age", "0")
+            .append_pair("prompt", "login");
+    }
     let mut res = redirect(url.as_str(), StatusCode::FOUND);
     set_cookie(&mut res, LOGIN_COOKIE, &state, LOGIN_TTL.as_secs());
     Ok(res)
@@ -925,8 +1184,9 @@ async fn callback(
         last_seen: created,
         csrf: random(32),
         passkey: None,
+        passkey_credential: None,
     };
-    s.save(&id, &record).await?;
+    s.create(&id, &principal.subject, &record).await?;
     if let Some(passkeys) = &s.passkeys {
         passkeys.refresh(&principal).await?;
     }
@@ -989,7 +1249,7 @@ async fn logout(State(s): State<Arc<Sessions>>, headers: HeaderMap) -> Result<Re
                 if let Some(after) = &after {
                     q.append_pair("post_logout_redirect_uri", after);
                 }
-                if let Some(hint) = &hint {
+                if let Some(hint) = hint.as_ref().filter(|_| s.cfg.logout_id_token_hint) {
                     q.append_pair("id_token_hint", hint);
                 }
             }
@@ -1035,12 +1295,29 @@ fn json_no_store(body: serde_json::Value) -> Response {
     res
 }
 
+/// Adding a passkey needs a recent authentication at the identity
+/// provider: a stolen session cookie must not become a lasting login.
+fn recently_authenticated(s: &Sessions, info: Option<&SessionInfo>) -> Result<()> {
+    let max_age = passkeys(s)?.register_max_auth_age_secs();
+    let at = info.map_or(0, |i| i.authenticated_at);
+    if now().saturating_sub(at) > max_age {
+        tracing::info!(target: "phurax::audit", action = "passkey.refused", ceremony = "registration", reason = "authentication too old", "passkey refused");
+        return Err(Error::forbidden(format!(
+            "log in again to add a passkey: {}/login?reauth=true",
+            s.cfg.path
+        )));
+    }
+    Ok(())
+}
+
 async fn passkey_register_options(
     State(s): State<Arc<Sessions>>,
     principal: Option<axum::Extension<Principal>>,
     info: Option<axum::Extension<SessionInfo>>,
 ) -> Result<Response> {
+    let fresh = info.as_ref().map(|i| i.0.clone());
     let p = session_user((principal, info), true)?;
+    recently_authenticated(&s, fresh.as_ref())?;
     Ok(json_no_store(passkeys(&s)?.registration_options(&p).await?))
 }
 
@@ -1050,7 +1327,9 @@ async fn passkey_register(
     info: Option<axum::Extension<SessionInfo>>,
     axum::Json(body): axum::Json<serde_json::Value>,
 ) -> Result<Response> {
+    let fresh = info.as_ref().map(|i| i.0.clone());
     let p = session_user((principal, info), true)?;
+    recently_authenticated(&s, fresh.as_ref())?;
     let id = passkeys(&s)?.register(&p, &body).await?;
     Ok(json_no_store(serde_json::json!({ "id": id })))
 }
@@ -1108,7 +1387,7 @@ async fn passkey_login(
 ) -> Result<Response> {
     refuse_cross_site(&headers)?;
     let binding = cookie(&headers, PASSKEY_COOKIE).unwrap_or_default();
-    let principal = passkeys(&s)?.login(&body, binding).await?;
+    let (principal, credential) = passkeys(&s)?.login(&body, binding).await?;
     if let Some(old) = cookie(&headers, SESSION_COOKIE) {
         s.store.delete(&store_key("session", old)).await?;
     }
@@ -1123,8 +1402,9 @@ async fn passkey_login(
         last_seen: created,
         csrf: random(32),
         passkey: Some(Snapshot::of(&principal)),
+        passkey_credential: Some(credential),
     };
-    s.save(&id, &record).await?;
+    s.create(&id, &principal.subject, &record).await?;
     tracing::info!(target: "phurax::audit", action = "login", subject = %principal.subject, "session login with a passkey");
     let mut res = json_no_store(serde_json::json!({
         "authenticated": true,
@@ -1138,6 +1418,12 @@ async fn passkey_login(
 
 fn forbidden(why: &str) -> Response {
     Problem::new(StatusCode::FORBIDDEN, Some(why.to_string())).into_response()
+}
+
+impl phurax_core::CredentialCheck for Sessions {
+    fn still_valid<'a>(&'a self, principal: &'a Principal) -> BoxFuture<'a, Result<Option<bool>>> {
+        Box::pin(self.principal_still_valid(principal))
+    }
 }
 
 /// The middleware: runs requests that carry the session cookie (and no
@@ -1244,6 +1530,73 @@ mod tests {
         assert!(store.get("login:TEST-999").await.unwrap().is_none());
     }
 
+    /// One client flooding pending logins only drops its own: a victim's
+    /// login from another address survives.
+    #[tokio::test]
+    async fn one_client_cannot_evict_other_clients_pending_logins() {
+        let store = MemorySessionStore::new(100).with_limits(10, 100);
+        let ttl = Duration::from_secs(600);
+        let scope = |ip: &str| Some(ip.parse::<std::net::IpAddr>().unwrap());
+        phurax_core::audit::request_scope(scope("192.0.2.1"), async {
+            store
+                .put_pending("login:victim", b"v".to_vec(), ttl)
+                .await
+                .unwrap();
+        })
+        .await;
+        phurax_core::audit::request_scope(scope("198.51.100.7"), async {
+            for i in 0..10_000 {
+                store
+                    .put_pending(&format!("login:TEST-{i}"), b"x".to_vec(), ttl)
+                    .await
+                    .unwrap();
+            }
+        })
+        .await;
+        assert_eq!(store.take("login:victim").await.unwrap().unwrap(), b"v");
+        // The flooder keeps only its newest ones.
+        assert!(store.lock().pending.len() <= 10);
+        assert!(store.get("login:TEST-9999").await.unwrap().is_some());
+        // An IPv6 client is one client per /64.
+        phurax_core::audit::request_scope(scope("2001:db8::1"), async {
+            assert_eq!(client_bucket(), {
+                phurax_core::audit::request_scope(scope("2001:db8::ffff"), async {
+                    client_bucket()
+                })
+                .await
+                .0
+            });
+        })
+        .await;
+    }
+
+    /// One account logging in again and again ends its own oldest sessions
+    /// instead of filling the store for everybody.
+    #[tokio::test]
+    async fn one_subject_cannot_fill_the_session_store() {
+        let store = MemorySessionStore::new(10).with_limits(10, 3);
+        let ttl = Duration::from_secs(600);
+        store
+            .put_new_session("session:bob", "bob", b"b".to_vec(), ttl)
+            .await
+            .unwrap();
+        for i in 0..1000 {
+            store
+                .put_new_session(&format!("session:TEST-{i}"), "mallory", b"m".to_vec(), ttl)
+                .await
+                .unwrap();
+        }
+        assert_eq!(store.get("session:bob").await.unwrap().unwrap(), b"b");
+        assert!(store.get("session:TEST-999").await.unwrap().is_some());
+        assert!(store.get("session:TEST-0").await.unwrap().is_none());
+        assert_eq!(store.lock().sessions.len(), 4);
+        // Others still log in.
+        store
+            .put_new_session("session:carol", "carol", b"c".to_vec(), ttl)
+            .await
+            .unwrap();
+    }
+
     #[test]
     fn return_to_stays_local() {
         assert_eq!(safe_return_to(None).unwrap(), "/");
@@ -1293,6 +1646,25 @@ mod tests {
         };
         assert!(public.validate(true).is_ok());
         assert!(public.validate(false).is_err());
+        // A logout target given as a path would be completed from the Host
+        // header: only an absolute https URL in prod.
+        let path_after_logout = SessionConfig {
+            post_logout_redirect_uri: Some("/".into()),
+            ..ok.clone()
+        };
+        assert!(path_after_logout.validate(true).is_ok());
+        let e = path_after_logout.validate(false).unwrap_err().to_string();
+        assert!(e.contains("post_logout_redirect_uri"), "{e}");
+        let http_after_logout = SessionConfig {
+            post_logout_redirect_uri: Some("http://app.example.com/".into()),
+            ..ok.clone()
+        };
+        assert!(http_after_logout.validate(false).is_err());
+        let https_after_logout = SessionConfig {
+            post_logout_redirect_uri: Some("https://app.example.com/".into()),
+            ..ok.clone()
+        };
+        assert!(https_after_logout.validate(false).is_ok());
         assert!(!format!("{ok:?}").contains("\"s\""));
     }
 }

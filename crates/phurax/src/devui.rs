@@ -285,12 +285,41 @@ fn display_value_with(value: &Value, secret: bool) -> (String, bool) {
     }
     match value {
         Value::String(s) => {
+            if looks_like_key_material(s) {
+                return ("***".into(), true);
+            }
             let masked = mask_url_password(s);
             let secret = masked != *s;
             (masked, secret)
         }
+        // Lists of URLs (brokers, nodes) each with their own credentials.
+        Value::Array(items) if items.iter().any(Value::is_str) => {
+            let mut secret = false;
+            let shown: Vec<String> = items
+                .iter()
+                .map(|item| {
+                    let (v, s) = display_value_with(item, false);
+                    secret |= s;
+                    match item {
+                        Value::String(_) => format!("{v:?}"),
+                        _ => v,
+                    }
+                })
+                .collect();
+            (format!("[{}]", shown.join(", ")), secret)
+        }
         other => (other.to_string(), false),
     }
+}
+
+/// Values that are credentials whatever their key: PEM blocks (private
+/// keys), `Bearer`/`Basic` authorization values.
+fn looks_like_key_material(value: &str) -> bool {
+    let v = value.trim_start();
+    v.contains("-----BEGIN")
+        || v.get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case("bearer "))
+        || v.get(..6).is_some_and(|p| p.eq_ignore_ascii_case("basic "))
 }
 
 /// For an entry of a key ring (`signed_urls.keys.k1`): a short SHA-256
@@ -600,7 +629,7 @@ fn render_devservices(d: &Json) -> (String, String) {
     let services = d["services"].as_array().cloned().unwrap_or_default();
     if d["enabled"] != true {
         b.push_str(
-            "<p>Dev Services are not compiled in: <code>cargo phurax add devservices</code>.</p>",
+            "<p>Dev Services are not compiled in: <code>cargo-phurax add devservices</code>.</p>",
         );
     } else if services.is_empty() {
         b.push_str("<p>No Dev Service was needed: every service is configured explicitly.</p>");
@@ -633,7 +662,7 @@ fn render_messaging(d: &Json) -> (String, String) {
     let mut b = String::new();
     let brokers = d["brokers"].as_array().cloned().unwrap_or_default();
     if brokers.is_empty() {
-        b.push_str("<p>No broker compiled in: <code>cargo phurax add nats</code> or <code>cargo phurax add kafka</code>.</p>");
+        b.push_str("<p>No broker compiled in: <code>cargo-phurax add nats</code> or <code>cargo-phurax add kafka</code>.</p>");
         b.push_str(&json_link("/q/dev/messaging.json"));
         return ("Messaging".into(), b);
     }
@@ -667,7 +696,7 @@ fn render_messaging(d: &Json) -> (String, String) {
 fn render_ai(d: &Json) -> (String, String) {
     let mut b = String::new();
     if d["compiled"] != true {
-        b.push_str("<p>The LLM gateway is not compiled in: <code>cargo phurax add llm</code>.</p>");
+        b.push_str("<p>The LLM gateway is not compiled in: <code>cargo-phurax add llm</code>.</p>");
         b.push_str(&json_link("/q/dev/ai.json"));
         return ("AI Register".into(), b);
     }
@@ -783,7 +812,7 @@ fn render_ai(d: &Json) -> (String, String) {
 fn render_tools(d: &Json) -> (String, String) {
     let mut b = String::new();
     if d["enabled"] != true {
-        b.push_str("<p>The MCP server is not compiled in: <code>cargo phurax add ai</code>.</p>");
+        b.push_str("<p>The MCP server is not compiled in: <code>cargo-phurax add ai</code>.</p>");
         b.push_str(&json_link("/q/dev/tools.json"));
         return ("MCP Tools".into(), b);
     }
@@ -1002,7 +1031,7 @@ fn render_outbox(d: &Json) -> (String, String) {
 fn render_otel(d: &Json) -> (String, String) {
     let mut b = String::new();
     if d["compiled"] != true {
-        b.push_str("<p class=muted>OpenTelemetry is not compiled in: enable the <code>otel</code> feature (<code>cargo phurax add otel</code>) and set <code>[otel] endpoint</code>.</p>");
+        b.push_str("<p class=muted>OpenTelemetry is not compiled in: enable the <code>otel</code> feature (<code>cargo-phurax add otel</code>) and set <code>[otel] endpoint</code>.</p>");
         b.push_str(&json_link("/q/dev/otel.json"));
         return ("OpenTelemetry".into(), b);
     }
@@ -1194,6 +1223,26 @@ mod tests {
         assert_eq!((v.as_str(), m), ("postgres://u:***@h/db", true));
         let (v, m) = display_value("server.port", &Value::Integer(8080));
         assert_eq!((v.as_str(), m), ("8080", false));
+        // Credentials in a URL's query, a password with delimiters, key
+        // material under keys without a marker word, lists of URLs.
+        for (key, value) in [
+            ("db.url", "postgres://h/db?password=MARKER"),
+            ("redis.url", "redis://h:6379?token=MARKER"),
+            ("db.url", "postgres://app:MARKER/x@db:5432/x"),
+            ("messaging.kafka.ssl.key.pem", "MARKER"),
+            ("messaging.kafka.\"sasl.jaas.config\"", "MARKER"),
+            ("app.signing", "-----BEGIN PRIVATE KEY-----\nMARKER"),
+            ("app.upstream_auth", "Bearer MARKER"),
+        ] {
+            let (v, m) = display_value(key, &Value::String(value.into()));
+            assert!(m && !v.contains("MARKER"), "{key}: {v}");
+        }
+        let brokers = Value::Array(vec![
+            Value::String("amqp://u:MARKER@h1".into()),
+            Value::String("amqp://h2".into()),
+        ]);
+        let (v, m) = display_value("messaging.nodes", &brokers);
+        assert!(m && !v.contains("MARKER") && v.contains("amqp://h2"), "{v}");
     }
 
     #[test]

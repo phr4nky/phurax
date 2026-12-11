@@ -1,4 +1,4 @@
-//! Recipe: tables, queries and data per tenant. `cargo phurax add postgres`.
+//! Recipe: tables, queries and data per tenant. `cargo-phurax add postgres`.
 //!
 //! Schema changes are SQL files in `migrations/`, applied at start in dev
 //! and test, e.g. `migrations/20260101000000_create_documents.sql`:

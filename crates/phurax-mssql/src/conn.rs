@@ -26,6 +26,251 @@ fn breaks_connection(e: &tiberius::error::Error) -> bool {
     !matches!(e, E::Server(_) | E::Conversion(_))
 }
 
+/// `sql` without its comments (`--` to the end of the line, `/* … */`,
+/// which nest in T-SQL). String literals are kept: a keyword inside one
+/// only makes [`changes_session`] close a connection it could have kept.
+fn strip_comments(sql: &str) -> String {
+    let mut out = String::with_capacity(sql.len());
+    let mut chars = sql.chars().peekable();
+    let mut depth = 0usize;
+    let mut quote: Option<char> = None;
+    while let Some(c) = chars.next() {
+        if depth > 0 {
+            if c == '*' && chars.peek() == Some(&'/') {
+                chars.next();
+                depth -= 1;
+                out.push(' ');
+            } else if c == '/' && chars.peek() == Some(&'*') {
+                chars.next();
+                depth += 1;
+            }
+            continue;
+        }
+        if let Some(q) = quote {
+            out.push(c);
+            if c == q {
+                quote = None;
+            }
+            continue;
+        }
+        match c {
+            '\'' | '"' | '[' => {
+                quote = Some(if c == '[' { ']' } else { c });
+                out.push(c);
+            }
+            '-' if chars.peek() == Some(&'-') => {
+                for c in chars.by_ref() {
+                    if c == '\n' {
+                        break;
+                    }
+                }
+                out.push('\n');
+            }
+            '/' if chars.peek() == Some(&'*') => {
+                chars.next();
+                depth = 1;
+            }
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// Whether `sql` may change state that outlives it on the connection and
+/// that the next user must not inherit, so the pool must close the
+/// connection instead of reusing it. Conservative: everything that is not
+/// recognisably a plain statement counts.
+/// - the security context and the session context set directly
+///   (`EXECUTE AS`, `sp_set_session_context`, `SET CONTEXT_INFO`,
+///   `SETUSER`, `sp_setapprole`);
+/// - any procedure call or dynamic SQL (`EXEC`/`EXECUTE`, `sp_executesql`,
+///   or a text that does not start with a known statement keyword, such as
+///   a bare procedure name), as a procedure may set any of the above: the
+///   usual row-level-security wrapper `EXEC dbo.set_tenant @P1`;
+/// - temporary tables and procedures (`#name`);
+/// - a `SET` option anywhere in the text (`SET LANGUAGE …`, also after
+///   another statement: `SELECT 1; SET ANSI_NULLS OFF`). Only `SET @v …`
+///   (a variable) and `SET <column> =` (an `UPDATE`/`MERGE` assignment,
+///   also `+=` and the other compound operators) are no option; anything
+///   else after `SET` counts;
+/// - transactions and cursors opened by the text itself (`BEGIN TRAN`,
+///   `SAVE TRANSACTION`, `DECLARE … CURSOR`): a transaction or a global
+///   cursor left open would reach the next user.
+///
+/// tiberius sends these texts through `sp_executesql`, whose end already
+/// undoes `SET` options; the `SET` and transaction rules are a
+/// conservative second line (a few connections, never a leak).
+///
+/// Not detected: state set by a trigger the statement fires
+/// (`sp_set_session_context` or `SET CONTEXT_INFO` inside a trigger lasts
+/// for the session). The client cannot see triggers; do not set session
+/// context in triggers, or run such statements through
+/// [`Connection::client`], which always closes the connection.
+fn changes_session(sql: &str) -> bool {
+    let stripped = strip_comments(sql);
+    changes_session_words(&stripped) || sets_session_state(&tokens(&stripped))
+}
+
+/// A token of T-SQL text without comments: string literals and quoted
+/// identifiers are single tokens, so a keyword inside them does not count.
+#[derive(Debug, PartialEq)]
+enum Token<'a> {
+    /// A keyword, a plain identifier or a `@variable` / `#temp` name.
+    Word(&'a str),
+    /// `[name]` or `"name"`.
+    Quoted,
+    /// `'text'`.
+    Literal,
+    Punct(char),
+}
+
+fn tokens(sql: &str) -> Vec<Token<'_>> {
+    let word = |c: char| c.is_alphanumeric() || matches!(c, '_' | '@' | '#' | '$');
+    let mut out = Vec::new();
+    let mut chars = sql.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
+        if c.is_whitespace() {
+            continue;
+        }
+        if word(c) {
+            let mut end = i + c.len_utf8();
+            while let Some(&(j, d)) = chars.peek() {
+                if !word(d) {
+                    break;
+                }
+                end = j + d.len_utf8();
+                chars.next();
+            }
+            out.push(Token::Word(&sql[i..end]));
+            continue;
+        }
+        let close = match c {
+            '\'' => Some('\''),
+            '"' => Some('"'),
+            '[' => Some(']'),
+            _ => None,
+        };
+        let Some(close) = close else {
+            out.push(Token::Punct(c));
+            continue;
+        };
+        // Up to the closing character; a doubled one is an escape.
+        while let Some((_, d)) = chars.next() {
+            if d == close {
+                if chars.peek().is_some_and(|&(_, e)| e == close) {
+                    chars.next();
+                    continue;
+                }
+                break;
+            }
+        }
+        out.push(if c == '\'' {
+            Token::Literal
+        } else {
+            Token::Quoted
+        });
+    }
+    out
+}
+
+/// `SET` options, transactions and cursors anywhere in the text (see
+/// [`changes_session`]). Fails closed: a `SET` not followed by a variable
+/// or by `<column> =` counts.
+fn sets_session_state(tokens: &[Token<'_>]) -> bool {
+    for (i, t) in tokens.iter().enumerate() {
+        let Token::Word(w) = t else { continue };
+        if ["TRAN", "TRANSACTION", "CURSOR"]
+            .iter()
+            .any(|k| w.eq_ignore_ascii_case(k))
+        {
+            // `SET TRANSACTION ISOLATION LEVEL`, `BEGIN TRAN`, `SAVE TRAN`,
+            // `COMMIT TRAN`, `DECLARE c CURSOR`: all leave state or end
+            // one the pool tracks.
+            return true;
+        }
+        if !w.eq_ignore_ascii_case("SET") {
+            continue;
+        }
+        let mut j = i + 1;
+        match tokens.get(j) {
+            Some(Token::Word(v)) if v.starts_with('@') => continue,
+            Some(Token::Word(_) | Token::Quoted) => j += 1,
+            _ => return true,
+        }
+        // A qualified column: `t.col`, `[t].[col]`.
+        while matches!(tokens.get(j), Some(Token::Punct('.')))
+            && matches!(tokens.get(j + 1), Some(Token::Word(_) | Token::Quoted))
+        {
+            j += 2;
+        }
+        let assignment = match tokens.get(j) {
+            Some(Token::Punct('=')) => true,
+            Some(Token::Punct('+' | '-' | '*' | '/' | '%' | '&' | '^' | '|')) => {
+                matches!(tokens.get(j + 1), Some(Token::Punct('=')))
+            }
+            _ => false,
+        };
+        if !assignment {
+            return true;
+        }
+    }
+    false
+}
+
+/// The keyword checks of [`changes_session`] on the words of `sql` (comments
+/// stripped; words inside literals count too, which only costs a
+/// connection).
+fn changes_session_words(sql: &str) -> bool {
+    let words: Vec<String> = sql
+        .split(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '@' | '#' | '$')))
+        .filter(|w| !w.is_empty())
+        .map(str::to_ascii_uppercase)
+        .collect();
+    let Some(first) = words.first() else {
+        return false;
+    };
+    let plain_start = matches!(
+        first.as_str(),
+        "SELECT"
+            | "INSERT"
+            | "UPDATE"
+            | "DELETE"
+            | "MERGE"
+            | "WITH"
+            | "DECLARE"
+            | "IF"
+            | "BEGIN"
+            | "CREATE"
+            | "ALTER"
+            | "DROP"
+            | "TRUNCATE"
+            | "COMMIT"
+            | "ROLLBACK"
+            | "SAVE"
+            | "WAITFOR"
+            | "THROW"
+            | "RAISERROR"
+            | "PRINT"
+            | "RETURN"
+    ) || (first == "SET" && words.get(1).is_some_and(|w| w.starts_with('@')));
+    !plain_start
+        || words
+            .windows(2)
+            .any(|w| w[0] == "SET" && w[1] == "CONTEXT_INFO")
+        || words.iter().any(|w| {
+            w.starts_with('#')
+                || matches!(
+                    w.as_str(),
+                    "EXEC"
+                        | "EXECUTE"
+                        | "SP_EXECUTESQL"
+                        | "SP_SET_SESSION_CONTEXT"
+                        | "SETUSER"
+                        | "SP_SETAPPROLE"
+                )
+        })
+}
+
 pub(crate) fn as_params<'a>(params: &'a [ColumnData<'static>]) -> Vec<&'a dyn ToSql> {
     params.iter().map(|p| p as &dyn ToSql).collect()
 }
@@ -43,6 +288,11 @@ pub struct Connection {
     /// was dropped): the connection is out of sync.
     busy: bool,
     broken: bool,
+    /// The connection may carry session state of its user (the raw client
+    /// was handed out, or a statement changed the security context or
+    /// `SESSION_CONTEXT`): the pool closes it instead of giving it to the
+    /// next user, as SQL Server has no reset a client can send in T-SQL.
+    stateful: bool,
 }
 
 impl std::fmt::Debug for Connection {
@@ -70,6 +320,7 @@ impl Connection {
             in_transaction: false,
             busy: false,
             broken: false,
+            stateful: false,
         })
     }
 
@@ -83,7 +334,11 @@ impl Connection {
         })
     }
 
+    /// Every statement with parameters passes here (`Db::query`,
+    /// `Connection::query`, repositories, `find` clauses), so session state
+    /// is noted for all of them.
     pub(crate) async fn fetch(&mut self, sql: &str, params: &[&dyn ToSql]) -> Result<Vec<Row>> {
+        self.note_session_state(sql);
         self.busy = true;
         let result = match self.client.query(sql, params).await {
             Ok(stream) => stream.into_first_result().await,
@@ -93,6 +348,7 @@ impl Connection {
     }
 
     pub(crate) async fn run(&mut self, sql: &str, params: &[&dyn ToSql]) -> Result<u64> {
+        self.note_session_state(sql);
         self.busy = true;
         let result = self.client.execute(sql, params).await.map(|r| r.total());
         self.done(result)
@@ -109,22 +365,41 @@ impl Connection {
     }
 
     /// Rows of a query: `conn.query("SELECT … WHERE id = @P1", &[&id])`.
+    ///
+    /// A statement that changes the session's security context or context
+    /// (`EXECUTE AS`, `sp_set_session_context`, `CONTEXT_INFO`, `SETUSER`),
+    /// calls a procedure or dynamic SQL (`EXEC …`, `sp_executesql`), creates
+    /// a temporary table, opens a transaction or cursor, or sets an option
+    /// (`SET …` anywhere in the text) makes the pool close the connection afterwards, so the next request
+    /// never runs as this one's user or tenant. Plain statements keep it
+    /// pooled.
     pub async fn query(&mut self, sql: &'static str, params: &[&dyn ToSql]) -> Result<Vec<Row>> {
         self.fetch(sql, params).await
     }
 
-    /// Runs a statement; returns the affected rows.
+    /// Runs a statement; returns the affected rows. Session state as for
+    /// [`Connection::query`].
     pub async fn execute(&mut self, sql: &'static str, params: &[&dyn ToSql]) -> Result<u64> {
         self.run(sql, params).await
     }
 
     /// The tiberius client, for what [`Connection::query`] does not cover.
     ///
-    /// Read every result to the end; a dropped result stream leaves the
-    /// connection unusable (the pool then discards it). Do not commit or
-    /// roll back the transaction of a [`Transaction`] through it.
+    /// The pool closes the connection when it is returned instead of
+    /// reusing it: a result stream dropped half-read would leave it out of
+    /// sync, and what was sent through it may have changed the session (a
+    /// security context, `SESSION_CONTEXT`, `SET` options, temporary
+    /// tables). Do not commit or roll back the transaction of a
+    /// [`Transaction`] through it.
     pub fn client(&mut self) -> &mut Client<Compat<TcpStream>> {
+        self.stateful = true;
         &mut self.client
+    }
+
+    fn note_session_state(&mut self, sql: &str) {
+        if changes_session(sql) {
+            self.stateful = true;
+        }
     }
 
     /// Whether this connection is inside a transaction begun by Phurax.
@@ -204,7 +479,7 @@ impl bb8::ManageConnection for Manager {
     }
 
     fn has_broken(&self, conn: &mut Connection) -> bool {
-        conn.broken || conn.busy || conn.in_transaction
+        conn.broken || conn.busy || conn.in_transaction || conn.stateful
     }
 }
 
@@ -290,6 +565,83 @@ impl Drop for Transaction {
                 });
             }
             Err(_) => conn.discard(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Statements that leave a security or session context behind make the
+    /// pool close the connection; ordinary statements keep it pooled.
+    #[test]
+    fn detects_statements_that_change_the_session() {
+        for sql in [
+            "EXECUTE AS USER = N'tenant_a'",
+            "exec as login = 'x'",
+            "EXEC sp_set_session_context N'tenant', @P1",
+            "EXEC sys.sp_set_session_context @key = N'tenant', @value = @P1",
+            "SET CONTEXT_INFO 0x01",
+            "SETUSER 'x'",
+            "EXEC sp_setapprole 'role', 'pw'",
+            // A procedure that sets the session context (RLS wrapper), and
+            // dynamic SQL (K74/R2-K23 bypass).
+            "EXEC dbo.set_tenant @P1",
+            "dbo.set_tenant @P1",
+            "[dbo].[set_tenant] @P1",
+            "EXECUTE sp_executesql @P1",
+            "EXEC(@P1)",
+            "DECLARE @s NVARCHAR(100) = @P1; EXEC (@s)",
+            "SELECT 1; EXEC dbo.set_tenant @P1",
+            "/* SELECT */ dbo.set_tenant @P1",
+            "-- SELECT\ndbo.set_tenant @P1",
+            // Session-scoped objects and options.
+            "CREATE TABLE #scratch (id INT)",
+            "SELECT * INTO #scratch FROM t",
+            "SET LANGUAGE us_english",
+            "SET ANSI_NULLS OFF",
+            // Options after the first statement (K74 rest).
+            "SELECT 1; SET ANSI_NULLS OFF",
+            "UPDATE t SET a = @P1; SET LANGUAGE us_english",
+            "UPDATE t SET a = @P1\nSET DATEFORMAT dmy",
+            "SELECT 1 SET NOCOUNT ON",
+            "DECLARE @x INT = 1; set xact_abort on",
+            "SELECT 1; SET IDENTITY_INSERT t ON",
+            "SELECT 1; SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED",
+            "SELECT 1; SET ROWCOUNT 1",
+            "SELECT 1; SET CONTEXT_INFO 0x01",
+            "SELECT 1; /* x */ SET /* y */ QUOTED_IDENTIFIER OFF",
+            "SELECT 1; SET",
+            "UPDATE t SET a = 1; IF 1 = 1 SET LOCK_TIMEOUT 0",
+            // Transactions and cursors opened by the text.
+            "BEGIN TRAN; UPDATE t SET a = 1",
+            "SELECT 1; BEGIN TRANSACTION",
+            "SAVE TRANSACTION s",
+            "DECLARE c CURSOR GLOBAL FOR SELECT 1; OPEN c",
+        ] {
+            assert!(changes_session(sql), "{sql}");
+        }
+        for sql in [
+            "SELECT name FROM users WHERE id = @P1",
+            "UPDATE t SET executed_as = @P1",
+            "INSERT INTO t (context) VALUES (@P1)",
+            "  select 1",
+            "WITH x AS (SELECT 1 AS a) SELECT a FROM x",
+            "SET @x = 1",
+            "IF OBJECT_ID(N'x', N'U') IS NULL CREATE TABLE x (id INT)",
+            "DELETE FROM t WHERE id = @P1 -- not EXEC dbo.x\n",
+            // Assignments are no options.
+            "UPDATE t SET a = @P1, b = @P2 WHERE id = @P3",
+            "UPDATE [t] SET [a] = @P1; IF @@ROWCOUNT > 0 SELECT [a] FROM [t]",
+            "UPDATE t SET t.a = 1, [b] += 2 WHERE x = 'SET LANGUAGE x'",
+            "UPDATE t SET \"a\" -= 1",
+            "MERGE t USING s ON t.id = s.id WHEN MATCHED THEN UPDATE SET a = s.a;",
+            "DECLARE @n INT; SET @n = 1; SELECT @n",
+            "SELECT 'BEGIN TRAN; SET NOCOUNT ON' AS note",
+            "SELECT [transaction], [cursor] FROM t",
+        ] {
+            assert!(!changes_session(sql), "{sql}");
         }
     }
 }

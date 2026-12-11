@@ -7,6 +7,7 @@
 //! key_file = "/run/tls/tls.key"
 //! client_ca_file = "/run/tls/ca.crt"     # roots for client certificates
 //! client_auth = "require"                # "none" (default), "optional" or "require"
+//! client_crl_files = ["/run/tls/ca.crl"] # revoked client certificates (PEM or DER CRLs)
 //! ```
 //!
 //! - Key exchange follows the process's `[network] post_quantum` policy
@@ -15,20 +16,37 @@
 //! - The certificate and key are read again when their files change (every
 //!   `reload_secs`, 60), so rotated Kubernetes secrets take effect without a
 //!   restart; a broken pair keeps the old one and is logged.
+//! - With `client_crl_files`, client certificates are checked against those
+//!   certificate revocation lists: a revoked one fails the handshake. Only
+//!   the client certificate itself is checked, and one whose issuer has no
+//!   list among the files is refused too. An expired list (past its
+//!   `nextUpdate`) refuses the client certificates of its issuer (those of
+//!   other issuers with a current list still pass), and says so in the log:
+//!   publish the next list in time. The files are read again when they
+//!   change (every `reload_secs`), so a newly revoked certificate is refused
+//!   without a restart; a list that does not load keeps the old one.
+//! - A change is a change of a file's content: a file replaced with a copy
+//!   that keeps an older modification time (`cp -p`, `rsync -t`, unpacked
+//!   archives) is picked up too.
 //! - The verified client certificate reaches handlers and middleware as the
 //!   request extension [`PeerCertificate`]; only this server and HTTP/3
 //!   (`[server.http3]`, which applies the same `client_auth`) set it.
 
-use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use axum::Router;
-use axum::extract::ConnectInfo;
 use phurax_core::{Config, Error, Result};
+use rustls::DigitallySignedStruct;
+use rustls::DistinguishedName;
+use rustls::SignatureScheme;
+use rustls::client::danger::HandshakeSignatureValid;
+use rustls::pki_types::UnixTime;
 use rustls::pki_types::pem::PemObject;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
+use rustls::pki_types::{CertificateDer, CertificateRevocationListDer, PrivateKeyDer, ServerName};
+use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::server::{ClientHello, ResolvesServerCert, WebPkiClientVerifier};
 use rustls::sign::CertifiedKey;
 use serde::Deserialize;
@@ -58,6 +76,8 @@ pub struct TlsConfig {
     pub client_ca_file: Option<String>,
     /// See [`ClientAuth`].
     pub client_auth: ClientAuth,
+    /// Certificate revocation lists for client certificates (PEM or DER).
+    pub client_crl_files: Vec<String>,
     /// How often the certificate files are checked for changes.
     pub reload_secs: u64,
     /// How long a TLS handshake may take.
@@ -71,6 +91,7 @@ impl Default for TlsConfig {
             key_file: None,
             client_ca_file: None,
             client_auth: ClientAuth::None,
+            client_crl_files: Vec::new(),
             reload_secs: 60,
             handshake_timeout_secs: 10,
         }
@@ -87,13 +108,18 @@ impl TlsConfig {
         if cfg.cert_file.is_none() || cfg.key_file.is_none() {
             return Err(Error::config(
                 "server.tls needs cert_file and key_file (PEM); create an internal certificate \
-                 with `cargo phurax pki issue <name>`",
+                 with `cargo-phurax pki issue <name>`",
             ));
         }
         if cfg.client_auth != ClientAuth::None && cfg.client_ca_file.is_none() {
             return Err(Error::config(
                 "server.tls.client_auth needs client_ca_file: the roots that issue client \
-                 certificates (`cargo phurax pki ca` writes one)",
+                 certificates (`cargo-phurax pki ca` writes one)",
+            ));
+        }
+        if !cfg.client_crl_files.is_empty() && cfg.client_auth == ClientAuth::None {
+            return Err(Error::config(
+                "server.tls.client_crl_files needs client_auth = \"require\" or \"optional\"",
             ));
         }
         if !(1..=3600).contains(&cfg.reload_secs) {
@@ -111,10 +137,41 @@ impl TlsConfig {
     /// `client_ca_file`, or `None` for `client_auth = "none"`. Every listener
     /// that serves the router (TCP here, QUIC in `http3`) uses it, so a
     /// certificate requirement holds on all of them.
+    ///
+    /// With `client_crl_files`, the lists are read again when their files
+    /// change (checked every `reload_secs` while a Tokio runtime runs).
     pub(crate) fn client_verifier(
         &self,
         provider: Arc<rustls::crypto::CryptoProvider>,
-    ) -> Result<Option<Arc<dyn rustls::server::danger::ClientCertVerifier>>> {
+    ) -> Result<Option<Arc<dyn ClientCertVerifier>>> {
+        let Some(inner) = self.build_client_verifier(provider.clone())? else {
+            return Ok(None);
+        };
+        if self.client_crl_files.is_empty() {
+            return Ok(Some(inner));
+        }
+        let reloading = Arc::new(CrlReloading::new(self.clone(), provider, inner));
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let weak = Arc::downgrade(&reloading);
+            let every = Duration::from_secs(self.reload_secs);
+            runtime.spawn(async move {
+                let mut tick = tokio::time::interval(every);
+                tick.tick().await;
+                loop {
+                    tick.tick().await;
+                    // Ends with the last listener that uses the verifier.
+                    let Some(r) = weak.upgrade() else { break };
+                    let _ = tokio::task::spawn_blocking(move || r.reload_if_changed()).await;
+                }
+            });
+        }
+        Ok(Some(reloading))
+    }
+
+    fn build_client_verifier(
+        &self,
+        provider: Arc<rustls::crypto::CryptoProvider>,
+    ) -> Result<Option<Arc<dyn ClientCertVerifier>>> {
         let auth = self.client_auth;
         if auth == ClientAuth::None {
             return Ok(None);
@@ -139,7 +196,35 @@ impl TlsConfig {
                 "server.tls.client_ca_file holds no certificate",
             ));
         }
-        let verifier = WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider);
+        let mut crls = Vec::new();
+        for path in &self.client_crl_files {
+            let data = std::fs::read(path).map_err(|e| {
+                Error::config(format!(
+                    "server.tls.client_crl_files: cannot read {path}: {e}"
+                ))
+            })?;
+            let pem: Vec<_> = CertificateRevocationListDer::pem_slice_iter(&data)
+                .collect::<std::result::Result<_, _>>()
+                .map_err(|_| {
+                    Error::config(format!(
+                        "server.tls.client_crl_files: {path} is not a PEM or DER revocation list"
+                    ))
+                })?;
+            if pem.is_empty() {
+                crls.push(CertificateRevocationListDer::from(data));
+            } else {
+                crls.extend(pem);
+            }
+        }
+        let mut verifier = WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider);
+        if !crls.is_empty() {
+            // An expired list no longer says whether a certificate was
+            // revoked since: refuse instead of trusting it forever.
+            verifier = verifier
+                .with_crls(crls)
+                .only_check_end_entity_revocation()
+                .enforce_revocation_expiration();
+        }
         let verifier = if auth == ClientAuth::Optional {
             verifier.allow_unauthenticated()
         } else {
@@ -191,12 +276,28 @@ pub fn ml_dsa_variant(path: &str) -> Option<&'static str> {
 
 /// The verified client certificate of the connection (its leaf, DER).
 #[derive(Clone, Debug)]
-pub struct PeerCertificate(Arc<CertificateDer<'static>>);
+pub struct PeerCertificate(
+    Arc<CertificateDer<'static>>,
+    phurax_core::ClientCertThumbprint,
+);
 
 impl PeerCertificate {
     /// The certificate, DER.
     pub fn der(&self) -> &[u8] {
         self.0.as_ref()
+    }
+
+    /// Its SHA-256 thumbprint (RFC 8705 `x5t#S256`).
+    pub fn thumbprint(&self) -> &phurax_core::ClientCertThumbprint {
+        &self.1
+    }
+
+    fn new(der: CertificateDer<'static>) -> Self {
+        use base64::Engine;
+        use sha2::Digest;
+        let thumbprint = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(sha2::Sha256::digest(der.as_ref()));
+        Self(Arc::new(der), phurax_core::ClientCertThumbprint(thumbprint))
     }
 
     /// Whether the certificate is valid for a DNS name or IP address (its
@@ -216,15 +317,157 @@ impl PeerCertificate {
 
     /// The leaf of a verified peer chain.
     pub(crate) fn from_chain(chain: &[CertificateDer<'_>]) -> Option<Self> {
-        chain
-            .first()
-            .map(|c| Self(Arc::new(c.clone().into_owned())))
+        chain.first().map(|c| Self::new(c.clone().into_owned()))
     }
 
     #[doc(hidden)]
     pub fn for_tests(der: Vec<u8>) -> Self {
-        Self(Arc::new(CertificateDer::from(der)))
+        Self::new(CertificateDer::from(der))
     }
+}
+
+/// The client certificate verifier, built again when the revocation lists
+/// (or the roots) change on disk.
+#[derive(Debug)]
+struct CrlReloading {
+    cfg: TlsConfig,
+    provider: Arc<rustls::crypto::CryptoProvider>,
+    /// The roots' names offered to clients (from the first build).
+    hints: Vec<DistinguishedName>,
+    current: RwLock<(Arc<dyn ClientCertVerifier>, Stamp)>,
+    /// Whether an expired list was logged since the last (re)load.
+    expired_logged: AtomicBool,
+}
+
+impl CrlReloading {
+    fn new(
+        cfg: TlsConfig,
+        provider: Arc<rustls::crypto::CryptoProvider>,
+        inner: Arc<dyn ClientCertVerifier>,
+    ) -> Self {
+        let stamp = crl_stamp(&cfg);
+        Self {
+            hints: inner.root_hint_subjects().to_vec(),
+            cfg,
+            provider,
+            current: RwLock::new((inner, stamp)),
+            expired_logged: AtomicBool::new(false),
+        }
+    }
+
+    fn inner(&self) -> Arc<dyn ClientCertVerifier> {
+        self.current
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .0
+            .clone()
+    }
+
+    fn reload_if_changed(&self) {
+        let stamp = crl_stamp(&self.cfg);
+        if stamp == self.current.read().unwrap_or_else(|e| e.into_inner()).1 {
+            return;
+        }
+        match self.cfg.build_client_verifier(self.provider.clone()) {
+            Ok(Some(verifier)) => {
+                *self.current.write().unwrap_or_else(|e| e.into_inner()) = (verifier, stamp);
+                self.expired_logged.store(false, Ordering::Relaxed);
+                tracing::info!("server.tls: client certificate revocation lists reloaded");
+            }
+            Ok(None) => {}
+            Err(e) => tracing::warn!(
+                error = %e,
+                "server.tls: the changed client_crl_files do not load, keeping the old lists"
+            ),
+        }
+    }
+}
+
+impl ClientCertVerifier for CrlReloading {
+    fn offer_client_auth(&self) -> bool {
+        self.inner().offer_client_auth()
+    }
+
+    fn client_auth_mandatory(&self) -> bool {
+        self.inner().client_auth_mandatory()
+    }
+
+    fn root_hint_subjects(&self) -> &[DistinguishedName] {
+        &self.hints
+    }
+
+    fn verify_client_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        now: UnixTime,
+    ) -> std::result::Result<ClientCertVerified, rustls::Error> {
+        let result = self
+            .inner()
+            .verify_client_cert(end_entity, intermediates, now);
+        if let Err(rustls::Error::InvalidCertificate(
+            rustls::CertificateError::ExpiredRevocationList
+            | rustls::CertificateError::ExpiredRevocationListContext { .. },
+        )) = &result
+            && !self.expired_logged.swap(true, Ordering::Relaxed)
+        {
+            tracing::error!(
+                files = ?self.cfg.client_crl_files,
+                "server.tls: a client certificate revocation list has expired (past its \
+                 nextUpdate), so client certificates of its issuer are refused: replace the \
+                 file with the current list (it is read again within reload_secs)"
+            );
+        }
+        result
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+        self.inner().verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+        self.inner().verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.inner().supported_verify_schemes()
+    }
+}
+
+/// What the files hold, one digest per file (`None`: unreadable): a file
+/// whose content changed is seen whatever its modification time says.
+type Stamp = Vec<Option<[u8; 32]>>;
+
+fn file_stamp<'a>(paths: impl IntoIterator<Item = &'a std::path::Path>) -> Stamp {
+    use sha2::Digest;
+    paths
+        .into_iter()
+        .map(|p| {
+            std::fs::read(p)
+                .ok()
+                .map(|data| sha2::Sha256::digest(&data).into())
+        })
+        .collect()
+}
+
+/// The content of the revocation lists and the roots.
+fn crl_stamp(cfg: &TlsConfig) -> Stamp {
+    file_stamp(
+        cfg.client_crl_files
+            .iter()
+            .chain(cfg.client_ca_file.as_ref())
+            .map(std::path::Path::new),
+    )
 }
 
 /// The server certificate, read again when its files change.
@@ -233,7 +476,7 @@ struct Reloading {
     cert: PathBuf,
     key: PathBuf,
     provider: Arc<rustls::crypto::CryptoProvider>,
-    current: RwLock<(Arc<CertifiedKey>, Option<SystemTime>)>,
+    current: RwLock<(Arc<CertifiedKey>, Stamp)>,
 }
 
 impl Reloading {
@@ -282,9 +525,8 @@ impl ResolvesServerCert for Reloading {
     }
 }
 
-fn stamp(cert: &PathBuf, key: &PathBuf) -> Option<SystemTime> {
-    let modified = |p: &PathBuf| std::fs::metadata(p).and_then(|m| m.modified()).ok();
-    modified(cert).max(modified(key))
+fn stamp(cert: &std::path::Path, key: &std::path::Path) -> Stamp {
+    file_stamp([cert, key])
 }
 
 fn load(
@@ -313,12 +555,34 @@ fn load(
         .map_err(|e| Error::config(format!("server.tls: certificate and key: {e}")))
 }
 
-/// Serves the router over TLS until SIGINT/SIGTERM, then lets open
-/// connections finish (up to 30 s).
+/// Serves the router over TLS until SIGINT/SIGTERM with the default
+/// [`ConnectionLimits`](crate::ConnectionLimits), then lets open connections
+/// finish (up to 30 s).
 pub async fn serve(
     router: Router,
     listener: tokio::net::TcpListener,
     cfg: TlsConfig,
+) -> Result<()> {
+    serve_with_limits(router, listener, cfg, crate::ConnectionLimits::default()).await
+}
+
+/// Serves the router over TLS until SIGINT/SIGTERM with these connection
+/// limits (`[http]`), then lets open connections finish (up to 30 s).
+pub async fn serve_with_limits(
+    router: Router,
+    listener: tokio::net::TcpListener,
+    cfg: TlsConfig,
+    limits: crate::ConnectionLimits,
+) -> Result<()> {
+    serve_tls(router, listener, cfg, limits, crate::shutdown_signal()).await
+}
+
+async fn serve_tls(
+    router: Router,
+    listener: tokio::net::TcpListener,
+    cfg: TlsConfig,
+    limits: crate::ConnectionLimits,
+    shutdown: impl std::future::Future<Output = ()>,
 ) -> Result<()> {
     let (config, resolver) = cfg.rustls()?;
     let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
@@ -336,75 +600,40 @@ pub async fn serve(
         }
     });
     let handshake = Duration::from_secs(cfg.handshake_timeout_secs);
-    let graceful = hyper_util::server::graceful::GracefulShutdown::new();
-    let builder =
-        hyper_util::server::conn::auto::Builder::new(hyper_util::rt::TokioExecutor::new());
-    let shutdown = crate::shutdown_signal();
-    tokio::pin!(shutdown);
-    loop {
-        tokio::select! {
-            accepted = listener.accept() => {
-                let (tcp, addr) = match accepted {
-                    Ok(a) => a,
-                    Err(e) => {
-                        tracing::warn!(error = %e, "server.tls: accept failed");
-                        tokio::time::sleep(Duration::from_millis(50)).await;
-                        continue;
-                    }
-                };
-                let acceptor = acceptor.clone();
-                let router = router.clone();
-                let builder = builder.clone();
-                let watcher = graceful.watcher();
-                tokio::spawn(async move {
-                    let tls = match tokio::time::timeout(handshake, acceptor.accept(tcp)).await {
-                        Ok(Ok(tls)) => tls,
-                        Ok(Err(e)) => {
-                            tracing::debug!(%addr, error = %e, "TLS handshake failed");
-                            return;
-                        }
-                        Err(_) => return,
-                    };
-                    serve_connection(tls, addr, router, builder, watcher).await;
-                });
+    let result = crate::server::accept_loop(listener, limits, shutdown, move |tcp, addr, slot| {
+        let acceptor = acceptor.clone();
+        let router = router.clone();
+        async move {
+            // Within the handshake timeout and the connection's header
+            // deadline, whichever comes first.
+            let deadline = slot
+                .header_deadline()
+                .min(tokio::time::Instant::now() + handshake);
+            let tls = match tokio::time::timeout_at(deadline, acceptor.accept(tcp)).await {
+                Ok(Ok(tls)) => tls,
+                Ok(Err(e)) => {
+                    tracing::debug!(%addr, error = %e, "TLS handshake failed");
+                    return;
+                }
+                Err(_) => return,
+            };
+            let mut extensions = axum::http::Extensions::new();
+            extensions.insert(crate::server::SecureTransport);
+            if let Some(peer) = tls
+                .get_ref()
+                .1
+                .peer_certificates()
+                .and_then(PeerCertificate::from_chain)
+            {
+                extensions.insert(peer.thumbprint().clone());
+                extensions.insert(peer);
             }
-            _ = &mut shutdown => break,
+            slot.serve(tls, addr, router, extensions).await;
         }
-    }
-    drop(listener);
+    })
+    .await;
     reload.abort();
-    let _ = tokio::time::timeout(Duration::from_secs(30), graceful.shutdown()).await;
-    Ok(())
-}
-
-async fn serve_connection(
-    tls: tokio_rustls::server::TlsStream<tokio::net::TcpStream>,
-    addr: SocketAddr,
-    router: Router,
-    builder: hyper_util::server::conn::auto::Builder<hyper_util::rt::TokioExecutor>,
-    watcher: hyper_util::server::graceful::Watcher,
-) {
-    let peer = tls
-        .get_ref()
-        .1
-        .peer_certificates()
-        .and_then(PeerCertificate::from_chain);
-    let service = tower::ServiceExt::map_request(
-        router,
-        move |mut req: axum::http::Request<hyper::body::Incoming>| {
-            req.extensions_mut().insert(ConnectInfo(addr));
-            if let Some(peer) = &peer {
-                req.extensions_mut().insert(peer.clone());
-            }
-            req
-        },
-    );
-    let service = hyper_util::service::TowerToHyperService::new(service);
-    let connection =
-        builder.serve_connection_with_upgrades(hyper_util::rt::TokioIo::new(tls), service);
-    if let Err(e) = watcher.watch(connection.into_owned()).await {
-        tracing::debug!(%addr, error = %e, "connection ended with an error");
-    }
+    result
 }
 
 #[cfg(test)]
@@ -434,6 +663,16 @@ mod tests {
                 "[server.tls]\ncert_file = \"a\"\nkey_file = \"b\"\nclient_auth = \"maybe\"\n"
             )
             .is_err()
+        );
+        let crl_without_client_auth = load_cfg(
+            "[server.tls]\ncert_file = \"a\"\nkey_file = \"b\"\nclient_crl_files = [\"c\"]\n",
+        )
+        .unwrap_err();
+        assert!(
+            crl_without_client_auth
+                .to_string()
+                .contains("client_crl_files"),
+            "{crl_without_client_auth}"
         );
     }
 }

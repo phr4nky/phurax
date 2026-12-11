@@ -30,6 +30,16 @@ fn bad(detail: &str) -> Error {
     Error::config(format!("{EXPECTED}: {detail}"))
 }
 
+/// The startup warning for a plaintext `db.url` (`oracle://`) in prod:
+/// SQL and rows cross the network unencrypted unless the server enforces
+/// Oracle native network encryption. `None` for `oracles://` and in dev/test.
+pub(crate) fn plaintext_warning(params: &ConnectParams, prod: bool) -> Option<&'static str> {
+    (prod && !params.connect_string.starts_with("tcps://")).then_some(
+        "db.url uses oracle:// (no TLS): SQL, credentials exchange and rows travel unencrypted \
+         unless the server enforces native network encryption; use oracles:// (TCPS)",
+    )
+}
+
 /// Parses `oracle://user:password@host[:port]/service[?params]`. `password`
 /// (from `db.password`) replaces the URL's password. Query parameters are
 /// passed on to Easy Connect Plus (`?connect_timeout=10&wallet_location=…`).
@@ -161,6 +171,16 @@ fn decode(s: &str) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `oracle://` connects without TLS: a warning at startup in prod.
+    #[test]
+    fn plaintext_urls_are_reported_in_prod() {
+        let plain = parse("oracle://app:pw@db.example/ORCLPDB1", None).unwrap();
+        let tls = parse("oracles://app:pw@db.example/ORCLPDB1", None).unwrap();
+        assert!(plaintext_warning(&plain, true).is_some_and(|w| w.contains("oracles://")));
+        assert_eq!(plaintext_warning(&plain, false), None);
+        assert_eq!(plaintext_warning(&tls, true), None);
+    }
 
     #[test]
     fn parses_easy_connect() {

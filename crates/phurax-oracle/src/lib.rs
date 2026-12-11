@@ -1062,6 +1062,11 @@ impl<E: Entity> Scoped<'_, E> {
     }
 
     /// Inserts a row; `403` if the entity's tenant is not this tenant.
+    ///
+    /// The key is unique across tenants: `409` for an id another tenant
+    /// already uses tells the caller that the id exists. Let the server
+    /// choose ids (a random UUID) for tenant data, or put the tenant into
+    /// the key, rather than accepting ids from clients.
     pub async fn persist(&self, entity: &E) -> Result<E> {
         self.ops.persist(entity).await
     }

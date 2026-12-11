@@ -1,4 +1,4 @@
-//! Recipe: a list endpoint with keyset pagination (`cargo phurax add
+//! Recipe: a list endpoint with keyset pagination (`cargo-phurax add
 //! pagination`).
 //!
 //! The client gets `{"items": [...], "next": "<cursor>"}` and a

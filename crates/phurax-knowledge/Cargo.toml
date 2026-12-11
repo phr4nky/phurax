@@ -32,6 +32,13 @@ tracing.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
+# `log` records into `tracing`, as the application's subscriber does
+# (the PDF parser's log lines).
+tracing-log = "0.2"
+# The CMap parser pdf-extract uses, to check `media::fonts` against it.
+adobe-cmap-parser = "=0.4.1"
+# The Type1 parser pdf-extract uses, likewise.
+type1-encoding-parser = "=0.1.1"
 
 [lints]
 workspace = true

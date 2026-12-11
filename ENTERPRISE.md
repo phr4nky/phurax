@@ -51,7 +51,7 @@ post_quantum = "require"                   # default "prefer"
   `require` means TLS 1.3 with X25519MLKEM768 or SECP256R1MLKEM768. The policy is the TLS policy
   of the process, set at startup; a second application in the same process with another policy
   does not start.
-- **Crypto inventory.** `cargo phurax cbom` writes `cbom.cdx.json`, a CycloneDX 1.6 cryptography
+- **Crypto inventory.** `cargo-phurax cbom` writes `cbom.cdx.json`, a CycloneDX 1.6 cryptography
   bill of materials. The built application reports it, so it lists what is really in use: the TLS
   key exchange groups and cipher suites under the configured policy, the token signature
   algorithms, session encryption, API key hashing, the random generator. Each entry has its
@@ -61,7 +61,17 @@ post_quantum = "require"                   # default "prefer"
   `prod`). Cryptography in your own code and in drivers with their own TLS (Kafka, SQL Server,
   Oracle, MongoDB) is not part of it.
 - Phurax serves plain HTTP; TLS towards clients ends at the ingress or the service mesh
-  (`cargo phurax kube` writes the Ingress).
+  (`cargo-phurax kube` writes the Ingress). The generated Ingress does not publish `/q` (health,
+  metrics, OpenAPI): probes and in-cluster scrapers reach the pod directly.
+- Behind an ingress, list only the ingress controller in `[http.rate_limit] trusted_proxies` (its
+  pod IPs, or a CIDR range only its pods use), never the whole pod network: every host in a listed
+  range can set the client address in `X-Forwarded-For`. Unlisted, all clients share the proxy's
+  connection share (`http.max_connections_per_client`) and rate limit; the log names the proxy the
+  first time it reaches the share.
+- The NetworkPolicy of `cargo-phurax kube` blocks egress to the cloud credential endpoints
+  (instance metadata, including the IPv6 addresses of AWS, GCP and OCI, GKE metadata server, ECS
+  task credentials, EKS Pod Identity Agent). An application that uses Workload Identity or Pod
+  Identity needs an explicit allow rule for its endpoint.
 
 ## Identity providers
 
@@ -88,6 +98,11 @@ tenant_claim = "tid"
 - A token that carries no group list (Entra ID leaves it out for members of very many groups)
   grants no roles. Prefer app roles (`roles_claim = "roles"`) or filter the groups assigned to the
   application.
+- ID tokens are no bearer tokens. An untyped token whose `aud` names a client that receives ID
+  tokens (`id_token_clients`, by default the `[auth.session] client_id`) must carry an access-token
+  claim (`scope`, `scp`, `client_id`, `cid`, `azpacr`, `appidacr` or `token_use`). Give the API its
+  own audience (an app registration of its own in Entra ID); set `id_token_clients = []` only if
+  your provider issues access tokens without any of these claims for that client.
 
 Several providers, for example staff and partners:
 
@@ -106,9 +121,14 @@ roles_claim = "groups"
 ```
 
 Each provider has its own keys, audience, claims and mapping. The `iss` claim of a token only
-selects whose rules apply; the signature decides. A token signed by one provider that names another
-is refused, as is any issuer that is not listed. Outside dev/test every provider needs an
-`audience` and `https`. Cookie sessions (`[auth.session]`) log in at the provider of `[auth.oidc]`.
+selects whose rules apply; the signature decides. A further provider grants no roles and no
+permissions of its own unless they are mapped with `role_mapping`; only when you trust its
+administrators with this application's roles, set `trust_roles = true` under
+`[auth.oidc.issuers.<name>]` (`permissions_claim` there needs it too). Tokens of `[auth.oidc]` whose
+`sub` or tenant starts with `oidc:`, `mtls:` or `api-key:` are refused. A token signed by one
+provider that names another is refused, as is any issuer that is not listed. Outside dev/test every
+provider needs an `audience` and `https`. Cookie sessions (`[auth.session]`) log in at the provider
+of `[auth.oidc]`.
 
 ## Internal mirrors and restricted build environments
 
@@ -117,9 +137,17 @@ Nothing in a build or a test run has to reach the public internet.
 | What | Default | Internal source |
 |---|---|---|
 | Crates | crates.io | Cargo's own source replacement or registry in `.cargo/config.toml` |
-| Phurax in a new project | the public git repository | `cargo phurax new shop --phurax-git https://git.corp.example/mirrors/phurax`, or `--phurax-registry corp` for a Cargo registry; `PHURAX_GIT` / `PHURAX_REGISTRY` set the default per workstation or CI |
+| Phurax in a new project | the public git repository | `cargo-phurax new shop --phurax-git https://git.corp.example/mirrors/phurax`, or `--phurax-registry corp` for a Cargo registry; `PHURAX_GIT` / `PHURAX_REGISTRY` set the default per workstation or CI |
 | Dev Service images | Docker Hub, Quay | `[devservices] registry = "registry.corp.example/mirror"`, or one image with `[devservices.postgres] image = "…"` |
 | The CLI | release archives with SBOM, checksums and signed provenance | verify with `gh attestation verify`, then host it internally |
+
+Pipelines call the CLI as the binary, `cargo-phurax <command>` (`cargo-phurax audit`,
+`cargo-phurax sbom`), as all Phurax documentation does: typed inside a checkout, `cargo phurax`
+runs an `[alias] phurax` from the checkout's `.cargo/config.toml` instead (pull requests, vendored
+projects). `cargo-phurax --project DIR <command>` works on a checkout from a directory outside it.
+`sbom` and `audit` start cargo outside the project, so the checkout's `.cargo/config.toml` and
+`rust-toolchain.toml` are not read; a project that needs its own registry, source replacement or
+`[patch]` configuration for them passes `--checkout-config` (trusted repositories only).
 
 Below the mirror, images keep their upstream repository path without the host: `postgres:17-alpine`
 is pulled as `<registry>/library/postgres:17-alpine`, `quay.io/keycloak/keycloak:26.4` as
@@ -136,7 +164,7 @@ What the framework enforces, and what stays with the application team.
 
 | Control | In Phurax | Yours |
 |---|---|---|
-| Access control | Every REST endpoint, RPC, MCP tool and WebSocket declares an access rule or the build fails. Roles, permissions, policies per resource. `cargo phurax routes --json` lists every rule for review; `cargo phurax verify` prints the public endpoints. | Choosing the rules; reviewing the public list. |
+| Access control | Every REST endpoint, RPC, MCP tool and WebSocket declares an access rule or the build fails. Roles, permissions, policies per resource. `cargo-phurax routes --json` lists every rule for review; `cargo-phurax verify` prints the public endpoints. | Choosing the rules; reviewing the public list. |
 | Authentication | OIDC bearer tokens (asymmetric algorithms only, issuer, audience, expiry, token type), API keys for machines, cookie sessions with PKCE and CSRF protection. | The identity provider, MFA, user lifecycle. |
 | Tenant separation | A `#[tenant]` column makes every repository access name a tenant; the type system refuses the rest. | Marking the column. |
 | Audit trail | `#[audited]` records who called what with which outcome, including refused and aborted requests, on the tracing target `phurax::audit`; logs can be exported over OTLP. | Marking the endpoints; storing, protecting and retaining the log. |
@@ -145,8 +173,8 @@ What the framework enforces, and what stays with the application team.
 | Input handling | Validation on REST, gRPC and MCP; SQL only through bound parameters; body, header and time limits by default. | Validation rules for your types. |
 | Error handling | Problem-details responses without internal messages; details go to the log. | — |
 | Availability | Rate limits per IP, principal, tenant and endpoint; timeouts, retries, circuit breakers; health and readiness endpoints. | Limits that fit your load. |
-| Supply chain | `cargo deny` policy for licenses, advisories and sources; `cargo phurax sbom` (CycloneDX); `cargo phurax cbom` (crypto inventory with quantum security levels); `cargo phurax audit`; signed provenance for released binaries and images. | Running them in your pipeline; your own dependencies. |
-| Development tools | Dev Services, the Dev UI and test identities exist in the `dev` and `test` profiles only and bind to `127.0.0.1`. | Running `prod` in production. |
+| Supply chain | `cargo deny` policy for licenses, advisories and sources; `cargo-phurax sbom` (CycloneDX); `cargo-phurax cbom` (crypto inventory with quantum security levels); `cargo-phurax audit`; signed provenance for released binaries and images. | Running them in your pipeline; your own dependencies. |
+| Development tools | Dev Services, the Dev UI and test identities exist in the `dev` and `test` profiles only and bind to `127.0.0.1`; database and Keycloak admin passwords are random per container. | Running `prod` in production; switching Dev Services off on shared machines. |
 | Outgoing calls | REST clients refuse internal addresses, foreign hosts and downgrade redirects by default. | Naming the destinations a service may reach. |
 
 Phurax is not certified against any standard, and its cryptography (rustls with aws-lc-rs) is not
@@ -163,4 +191,4 @@ it.
 - **Support.** Phurax is a community project: questions and bugs are handled in the GitHub issue
   tracker, without a service level agreement.
 - **License.** MIT or Apache-2.0, at your option. The licenses of all dependencies are limited by
-  the allow-list in `deny.toml`; `cargo phurax sbom` lists them for your own review.
+  the allow-list in `deny.toml`; `cargo-phurax sbom` lists them for your own review.

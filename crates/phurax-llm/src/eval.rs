@@ -544,7 +544,10 @@ impl fmt::Display for Comparison {
 }
 
 /// Text for a Markdown table cell: one line, at most 300 characters, and
-/// every character Markdown or HTML would act on escaped.
+/// every character Markdown or HTML would act on escaped. A word joiner
+/// (U+2060, invisible) follows each `@` and precedes each `.`, so GitHub's
+/// extended autolinks (`www.…`, e-mail addresses) and `@mentions` do not
+/// form either.
 fn text(s: &str) -> String {
     let mut out = String::new();
     for (i, c) in s.chars().enumerate() {
@@ -562,7 +565,9 @@ fn text(s: &str) -> String {
                 out.push('\\');
                 out.push(c);
             }
-            c if c.is_control() => {}
+            '@' => out.push_str("@\u{2060}"),
+            '.' => out.push_str("\u{2060}."),
+            c if c.is_control() || phurax_ai::guard::is_invisible(c) => {}
             c => out.push(c),
         }
     }

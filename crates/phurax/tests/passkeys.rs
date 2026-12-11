@@ -35,11 +35,52 @@ impl Reports {
         Ok(principal.subject)
     }
 
+    /// Seconds until long-lived connections of the principal close, and
+    /// until its credential expires: `<close> <expiry>`.
+    #[get("/expiry")]
+    #[authenticated]
+    async fn expiry(&self, principal: Principal) -> Result<String> {
+        let left = |at: Option<SystemTime>| {
+            at.and_then(|at| at.duration_since(SystemTime::now()).ok())
+                .map_or("none".into(), |left| left.as_secs().to_string())
+        };
+        Ok(format!(
+            "{} {}",
+            left(principal.revalidate_at()),
+            left(principal.expires_at())
+        ))
+    }
+
+    /// Keeps the principal, as a paused agent run does.
+    #[get("/keep")]
+    #[authenticated]
+    async fn keep(&self, principal: Principal) -> Result<String> {
+        *KEPT.lock().unwrap() = Some(principal);
+        Ok("kept".into())
+    }
+
     #[post("/")]
     #[authenticated]
     async fn create(&self, principal: Principal) -> Result<String> {
         Ok(format!("created by {}", principal.subject))
     }
+}
+
+/// The principal kept by `/reports/keep` (only one test asks for it).
+static KEPT: Mutex<Option<Principal>> = Mutex::new(None);
+
+/// Keeps the principal of `cookie`'s session, and tells whether its
+/// session still holds, as an approval of a paused agent run asks.
+async fn kept(app: &TestApp, cookie: &str) -> Principal {
+    assert_eq!(get(app, "/reports/keep", cookie).await.0, 200);
+    KEPT.lock().unwrap().take().expect("kept")
+}
+
+async fn holds(app: &TestApp, principal: &Principal) -> Option<bool> {
+    phurax::core::CredentialChecks::of(app.container())
+        .still_valid(principal)
+        .await
+        .unwrap()
 }
 
 fn now() -> u64 {
@@ -62,6 +103,8 @@ struct Idp {
     token_calls: Mutex<Vec<String>>,
     /// Lifetime of the next access token.
     lifetime: Mutex<u64>,
+    /// `auth_time` of the next access token.
+    auth_time: Mutex<Option<u64>>,
 }
 
 impl Idp {
@@ -70,11 +113,17 @@ impl Idp {
         header.kid = Some("test-key".into());
         jsonwebtoken::encode(
             &header,
-            &json!({
-                "iss": *self.issuer.lock().unwrap(), "sub": sub,
-                "exp": now() + *self.lifetime.lock().unwrap(),
-                "realm_access": { "roles": ["user"] }
-            }),
+            &{
+                let mut claims = json!({
+                    "iss": *self.issuer.lock().unwrap(), "sub": sub,
+                    "exp": now() + *self.lifetime.lock().unwrap(),
+                    "realm_access": { "roles": ["user"] }
+                });
+                if let Some(at) = *self.auth_time.lock().unwrap() {
+                    claims["auth_time"] = at.into();
+                }
+                claims
+            },
             &EncodingKey::from_rsa_pem(PRIVATE_KEY).unwrap(),
         )
         .unwrap()
@@ -540,6 +589,21 @@ async fn register_a_passkey_and_log_in_with_it() {
         get(&app, "/reports/mine", &passkey_session).await,
         (200, "alice".into())
     );
+    // Work that runs as it later (an approved agent tool call) can ask
+    // whether the session still holds: it does, as does the IdP session.
+    let by_passkey = kept(&app, &passkey_session).await;
+    assert_eq!(holds(&app, &by_passkey).await, Some(true));
+    let by_idp = kept(&app, &session).await;
+    assert_eq!(holds(&app, &by_idp).await, Some(true));
+    // WebSockets opened with it close within minutes (`revalidate_at`), so
+    // a logout or a removed passkey reaches them. That is no `exp`: paused
+    // agent runs of the caller are not cut to minutes.
+    let (status, left) = get(&app, "/reports/expiry", &passkey_session).await;
+    assert_eq!(status, 200);
+    let (left, exp) = left.split_once(' ').unwrap();
+    let left: u64 = left.parse().expect("the passkey principal has a bound");
+    assert!((1..=300).contains(&left), "{left}");
+    assert_eq!(exp, "none");
     let token2 = csrf(&app, &passkey_session).await;
     let res = client()
         .post(app.url("/reports"))
@@ -572,6 +636,75 @@ async fn register_a_passkey_and_log_in_with_it() {
         .unwrap();
     assert_eq!(res.status(), 204);
     assert_eq!(passkey_login(&app, &mut a).await.status(), 401);
+    // ... and the session it started has ended, also for work kept from
+    // it (F-047).
+    assert_eq!(get(&app, "/reports/mine", &passkey_session).await.0, 401);
+    assert_eq!(holds(&app, &by_passkey).await, Some(false));
+    // The IdP session is not affected ...
+    assert_eq!(get(&app, "/reports/mine", &session).await.0, 200);
+    assert_eq!(holds(&app, &by_idp).await, Some(true));
+    // ... until its logout.
+    let res = client()
+        .post(app.url("/auth/logout"))
+        .header("cookie", &session)
+        .header("x-csrf-token", &token)
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        res.status().is_success() || res.status().is_redirection(),
+        "{}",
+        res.status()
+    );
+    assert_eq!(holds(&app, &by_idp).await, Some(false));
+    // Principals of other credentials are not the session's to judge.
+    let bearer = Principal::new("alice", ["user"]);
+    assert_eq!(holds(&app, &bearer).await, None);
+}
+
+/// A stolen session cookie cannot add a passkey once the user's
+/// authentication at the identity provider is old: re-authenticate first.
+#[phurax::test]
+async fn adding_a_passkey_needs_a_recent_authentication() {
+    let (issuer, idp) = mock_idp().await;
+    let app = app(&issuer, &[]).await;
+    // An SSO login: the user authenticated at the IdP an hour ago.
+    *idp.auth_time.lock().unwrap() = Some(now() - 3600);
+    let session = login(&app).await;
+    let token = csrf(&app, &session).await;
+    let res = post(
+        &app,
+        "/auth/passkeys/register/options",
+        &session,
+        Some(&token),
+        &json!({}),
+    )
+    .await;
+    assert_eq!(res.status(), 403);
+    let text = res.text().await.unwrap();
+    assert!(text.contains("reauth=true"), "{text}");
+    let res = post(
+        &app,
+        "/auth/passkeys/register",
+        &session,
+        Some(&token),
+        &json!({}),
+    )
+    .await;
+    assert_eq!(res.status(), 403);
+    // Authenticated again just now: allowed.
+    *idp.auth_time.lock().unwrap() = Some(now());
+    let session = login(&app).await;
+    let token = csrf(&app, &session).await;
+    let res = post(
+        &app,
+        "/auth/passkeys/register/options",
+        &session,
+        Some(&token),
+        &json!({}),
+    )
+    .await;
+    assert_eq!(res.status(), 200);
 }
 
 #[phurax::test]

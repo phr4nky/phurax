@@ -191,6 +191,14 @@ impl std::fmt::Debug for AccessToken {
     }
 }
 
+/// The SHA-256 thumbprint of the client certificate verified in the TLS
+/// handshake, base64url without padding: the value certificate-bound access
+/// tokens carry in `cnf.x5t#S256` (RFC 8705). The TLS listeners (TCP and
+/// HTTP/3) put it in the request extensions next to the certificate; no
+/// other code sets it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClientCertThumbprint(pub String);
+
 impl Principal {
     /// A principal with a subject and roles (useful in tests).
     pub fn new(
@@ -205,6 +213,35 @@ impl Principal {
             permissions: BTreeSet::new(),
             claims: serde_json::Value::Null,
             access_token: None,
+        }
+    }
+
+    /// When the credential that authenticated the principal expires: the
+    /// token's `exp` claim (bearer tokens, browser sessions, WebSocket
+    /// tickets, API keys with an expiry) or the expiry of a signed URL;
+    /// `None` for credentials without one (API keys without an expiry,
+    /// passkey sessions, client certificates, test identities). Paused
+    /// agent runs (`[llm.approvals]`) are not continued past it.
+    pub fn expires_at(&self) -> Option<std::time::SystemTime> {
+        let exp = self
+            .claims
+            .get("exp")
+            .or_else(|| self.claims.get("signed_url").and_then(|s| s.get("exp")))?;
+        unix_time(exp)
+    }
+
+    /// When a long-lived connection opened with this principal (WebSocket,
+    /// WebTransport) closes: [`expires_at`](Self::expires_at), or earlier
+    /// for credentials that must be checked again while in use (claim
+    /// `revalidate_at`: passkey sessions after 5 minutes and API keys after
+    /// 15, so a logout, a removed passkey or a revoked key reaches open
+    /// connections; the client reconnects if the credential still holds).
+    /// It does not end the credential itself.
+    pub fn revalidate_at(&self) -> Option<std::time::SystemTime> {
+        let check = self.claims.get("revalidate_at").and_then(unix_time);
+        match (self.expires_at(), check) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
         }
     }
 
@@ -406,9 +443,117 @@ impl<S: Send + Sync> FromRequestParts<S> for Tenant {
     }
 }
 
+/// A Unix time in seconds from a JSON claim (integer or number).
+fn unix_time(v: &serde_json::Value) -> Option<std::time::SystemTime> {
+    let secs = v
+        .as_u64()
+        .or_else(|| v.as_f64().filter(|f| *f >= 0.0).map(|f| f as u64))
+        .or_else(|| v.as_i64().map(|i| i.max(0) as u64))?;
+    std::time::UNIX_EPOCH.checked_add(std::time::Duration::from_secs(secs))
+}
+
+/// Checks whether the credential a [`Principal`] was made from still holds
+/// (an API key not revoked, a session not logged out): for work that runs
+/// as the principal long after its request, such as an agent's tool call
+/// that waited for an approval. Registered by the extension that issues
+/// the credential (see [`CredentialChecks`]).
+pub trait CredentialCheck: Send + Sync {
+    /// `Some(true)` if the credential still holds, `Some(false)` if it has
+    /// ended (revoked, expired, logged out, removed), `None` if the
+    /// principal's credential is not one this check knows.
+    fn still_valid<'a>(
+        &'a self,
+        principal: &'a Principal,
+    ) -> crate::BoxFuture<'a, Result<Option<bool>>>;
+}
+
+/// The [`CredentialCheck`]s of an application, in its [`Container`](crate::Container):
+/// extensions add theirs with [`CredentialChecks::of`], consumers ask with
+/// [`CredentialChecks::still_valid`].
+#[derive(Default)]
+pub struct CredentialChecks {
+    checks: std::sync::RwLock<Vec<std::sync::Arc<dyn CredentialCheck>>>,
+}
+
+impl CredentialChecks {
+    /// The checks of `container` (created on first use).
+    pub fn of(container: &crate::Container) -> std::sync::Arc<Self> {
+        match container.try_get::<Self>() {
+            Some(checks) => checks,
+            None => container.insert(Self::default()),
+        }
+    }
+
+    /// Adds a check.
+    pub fn add(&self, check: std::sync::Arc<dyn CredentialCheck>) {
+        self.checks
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(check);
+    }
+
+    /// `Some(false)` if a check says the principal's credential has ended,
+    /// `Some(true)` if one says it holds and none that it ended, `None` if
+    /// no check knows it. An error of a check is returned (fail closed: the
+    /// caller does not go on as the principal).
+    pub async fn still_valid(&self, principal: &Principal) -> Result<Option<bool>> {
+        let checks = self
+            .checks
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let mut known = None;
+        for check in checks {
+            match check.still_valid(principal).await? {
+                Some(false) => return Ok(Some(false)),
+                Some(true) => known = Some(true),
+                None => {}
+            }
+        }
+        Ok(known)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn credential_expiry_comes_from_the_claims() {
+        let at = |v: serde_json::Value| {
+            let mut p = Principal::new("alice", ["user"]);
+            p.claims = v;
+            p.expires_at()
+        };
+        let t = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        assert_eq!(at(serde_json::json!({ "exp": 1_700_000_000u64 })), Some(t));
+        assert_eq!(at(serde_json::json!({ "exp": 1_700_000_000.5 })), Some(t));
+        assert_eq!(
+            at(serde_json::json!({ "signed_url": { "exp": 1_700_000_000u64 } })),
+            Some(t)
+        );
+        assert_eq!(at(serde_json::json!({ "auth": "api_key" })), None);
+        assert_eq!(at(serde_json::json!({ "exp": "soon" })), None);
+        assert_eq!(at(serde_json::Value::Null), None);
+
+        // A bound for open connections is not the credential's end.
+        let mut p = Principal::new("alice", ["user"]);
+        let soon = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000);
+        p.claims = serde_json::json!({ "auth": "api_key", "revalidate_at": 1_600_000_000u64 });
+        assert_eq!(p.expires_at(), None);
+        assert_eq!(p.revalidate_at(), Some(soon));
+        p.claims["exp"] = serde_json::json!(1_700_000_000u64);
+        assert_eq!(p.expires_at(), Some(t));
+        assert_eq!(p.revalidate_at(), Some(soon), "the earlier of both");
+        p.claims["revalidate_at"] = serde_json::json!(1_800_000_000u64);
+        assert_eq!(
+            p.revalidate_at(),
+            Some(t),
+            "never past the credential's end"
+        );
+        p.claims = serde_json::json!({ "exp": 1_700_000_000u64 });
+        assert_eq!(p.revalidate_at(), Some(t));
+    }
 
     #[test]
     fn deny_rules() {

@@ -13,6 +13,9 @@
 //! - outside `dev`/`test` an `audience` is mandatory and the `aud` claim is
 //!   required, so tokens issued to other clients of the same IdP are rejected,
 //! - ID tokens and other non-access tokens (`typ` header or claim) are rejected,
+//!   as are untyped tokens with ID-token claims (`nonce`, `at_hash`, …); a
+//!   minimal ID token (code flow, no `nonce`) is told apart only for the
+//!   clients in `id_token_clients`,
 //! - outside `dev`/`test` the issuer, JWKS URL and discovered `jwks_uri` must be
 //!   `https`, redirects are not followed, and the discovery document's
 //!   `issuer` must match the configured one,
@@ -29,7 +32,17 @@
 //! permissions_claim = "scope"                     # optional, fills Principal::permissions
 //! permissions_claim_wildcards = false             # default: `x:*` / `*` from tokens are ignored
 //! jwks_url = "…"                                  # optional, default from discovery
+//! id_token_clients = ["my-spa"]                   # clients whose ID tokens could reach the API
 //! ```
+//!
+//! `id_token_clients` defaults to the `[auth.session] client_id` when
+//! sessions are on, and to none otherwise. Without sessions, list the client
+//! ids of single-page or mobile apps whose ID tokens carry the API's
+//! audience (an app registered with the same client id as the API): their
+//! ID tokens are then refused as access tokens unless they carry an
+//! access-token claim (`scope`, `scp`, `client_id`, …). It is not on by
+//! default without sessions because identity providers that issue access
+//! tokens without any of those claims would see them refused.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -125,6 +138,25 @@ pub struct OidcConfig {
     /// of a user of another provider and act as them.
     #[serde(default)]
     pub shared_subjects: bool,
+    /// Only under `[auth.oidc.issuers.<name>]`: `true` takes the roles
+    /// (`roles_claim`) and permissions (`permissions_claim`) in this
+    /// provider's tokens as they are. Off by default: without a
+    /// `role_mapping` such a provider grants no roles and no permissions,
+    /// so its admin cannot hand out the application's `admin` role.
+    #[serde(default)]
+    pub trust_roles: bool,
+    /// Client ids whose ID tokens this application can come across (its
+    /// own `[auth.session]` login, a single-page app of the same
+    /// registration). An untyped token whose `aud` names one of them is
+    /// taken as an ID token, and refused, unless it carries a claim only
+    /// access tokens have (`scope`, `scp`, `client_id`, `cid`, `azpacr`,
+    /// `appidacr`, or `token_use = "access"`). Unset: the
+    /// `[auth.session] client_id` when sessions are on, otherwise none;
+    /// `[]` turns the check off. Set it explicitly when an app's client id
+    /// is the API's audience and sessions are off (each provider under
+    /// `[auth.oidc.issuers.<name>]` has its own list, none by default).
+    #[serde(default)]
+    pub id_token_clients: Option<Vec<String>>,
 }
 
 /// The roles a mapped value grants: one name or a list.
@@ -166,6 +198,12 @@ impl OidcConfig {
                 "`auth.oidc.shared_subjects` only applies to [auth.oidc.issuers.<name>]: remove it",
             ));
         }
+        if self.trust_roles {
+            return Err(Error::config(
+                "`auth.oidc.trust_roles` only applies to [auth.oidc.issuers.<name>]: remove it \
+                 (the roles of [auth.oidc] are always taken)",
+            ));
+        }
         if let Some(name) = self.issuers.keys().find(|n| {
             n.is_empty()
                 || !n
@@ -191,6 +229,14 @@ impl OidcConfig {
             if key != "auth.oidc" && !cfg.issuers.is_empty() {
                 return Err(Error::config(format!(
                     "`{key}.issuers` is not supported: list every identity provider under [auth.oidc.issuers.<name>]"
+                )));
+            }
+            if key != "auth.oidc" && cfg.permissions_claim.is_some() && !cfg.trust_roles {
+                return Err(Error::config(format!(
+                    "`{key}.permissions_claim` would take permissions from another identity \
+                     provider's tokens as they are, so its admin could grant any of them: set \
+                     `{key}.trust_roles = true` if you trust that provider with this \
+                     application's permissions, or remove permissions_claim"
                 )));
             }
             if let Some((from, _)) = cfg
@@ -255,7 +301,27 @@ pub struct Verifier {
     /// Prefix of subjects and tenants (`oidc:<name>:`) for a provider under
     /// `auth.oidc.issuers` without `shared_subjects`.
     namespace: Option<String>,
+    /// Whether roles and permissions are taken from the claims as they are:
+    /// always for `[auth.oidc]`, for a further provider only with
+    /// `trust_roles` (its `role_mapping` applies either way).
+    trusted_claims: bool,
 }
+
+/// Prefixes of subjects and tenants that other authenticators give out
+/// (`oidc:<name>:` for further identity providers, `mtls:` for client
+/// certificates, `api-key:` for API keys). A token of a provider whose
+/// subjects are not namespaced is refused when its `sub` or tenant starts
+/// with one: it would act as that other principal.
+pub const RESERVED_SUBJECT_PREFIXES: &[&str] = &["oidc:", "mtls:", "api-key:"];
+
+/// Claims only ID tokens carry (OpenID Connect Core 3.1.3.6, 3.3.2.11 and
+/// Financial-grade API `s_hash`): a token with one is not an access token.
+const ID_TOKEN_CLAIMS: &[&str] = &["nonce", "at_hash", "c_hash", "s_hash"];
+
+/// Claims of access tokens that ID tokens do not have: RFC 9068
+/// `client_id` and `scope`, Okta `cid`, Microsoft Entra `scp`, `azpacr`
+/// and `appidacr`.
+const ACCESS_TOKEN_CLAIMS: &[&str] = &["scope", "scp", "client_id", "cid", "azpacr", "appidacr"];
 
 /// Why a token was rejected (logged at debug level, never sent to clients).
 #[derive(Debug)]
@@ -305,6 +371,14 @@ impl Verifier {
                 if !v.config.shared_subjects {
                     v.namespace = Some(format!("oidc:{name}:"));
                 }
+                v.trusted_claims = v.config.trust_roles;
+                if !v.trusted_claims && v.config.role_mapping.is_empty() {
+                    tracing::warn!(
+                        provider = %name,
+                        "auth.oidc.issuers.{name}: roles in this provider's tokens are ignored; \
+                         map them with role_mapping, or set trust_roles = true to take them as they are"
+                    );
+                }
                 v
             })
             .collect();
@@ -312,6 +386,7 @@ impl Verifier {
         Self {
             additional,
             namespace: None,
+            trusted_claims: true,
             config,
             http,
             jwks_url: RwLock::new(jwks_url),
@@ -524,14 +599,89 @@ impl Verifier {
         }
         // Keycloak marks its tokens with a `typ` claim: `Bearer` for access
         // tokens, `ID`, `Refresh`, `Logout` … for the others.
-        if let Some(typ) = data.claims.get("typ").and_then(|v| v.as_str())
+        let keycloak_typ = data.claims.get("typ").and_then(|v| v.as_str());
+        if let Some(typ) = keycloak_typ
             && !typ.eq_ignore_ascii_case("bearer")
         {
             return Err(Rejected(format!(
                 "token type {typ:?} is not an access token"
             )));
         }
-        Ok(self.principal(data.claims))
+        // Other identity providers mark ID tokens by nothing but their
+        // claims: `nonce` and the `*_hash` claims are defined for ID tokens
+        // only. A token typed as an access token (RFC 9068 `at+jwt`, or
+        // Keycloak's `Bearer`) is judged by its type instead.
+        let typed_access = keycloak_typ.is_some()
+            || header.typ.as_deref().is_some_and(|t| {
+                t.eq_ignore_ascii_case("at+jwt") || t.eq_ignore_ascii_case("application/at+jwt")
+            });
+        if !typed_access
+            && let Some(claim) = ID_TOKEN_CLAIMS
+                .iter()
+                .find(|c| data.claims.get(**c).is_some())
+        {
+            return Err(Rejected(format!(
+                "the token carries the ID-token claim `{claim}`: an ID token is not an access token"
+            )));
+        }
+        // Amazon Cognito names the kind of token.
+        if let Some(token_use) = data.claims.get("token_use")
+            && token_use.as_str() != Some("access")
+        {
+            return Err(Rejected(format!(
+                "token_use {token_use} is not an access token"
+            )));
+        }
+        // An ID token without `nonce` (code flow, as `[auth.session]` logs
+        // in) looks like a minimal access token. For audiences that are
+        // clients receiving ID tokens, an access token must show what it is.
+        if !typed_access
+            && let Some(client) = self.id_token_client(&data.claims)
+            && !ACCESS_TOKEN_CLAIMS
+                .iter()
+                .any(|c| data.claims.get(*c).is_some())
+            && data.claims.get("token_use").is_none()
+        {
+            return Err(Rejected(format!(
+                "the token is issued to the client {client:?}, which receives ID tokens, and \
+                 carries no access-token claim (scope, scp, client_id, …): an ID token is not \
+                 an access token. If the identity provider issues such minimal access tokens, \
+                 set `auth.oidc.id_token_clients = []` or give the API its own audience"
+            )));
+        }
+        let principal = self.principal(data.claims);
+        if self.namespace.is_none() {
+            for (what, value) in [
+                ("sub", Some(principal.subject.as_str())),
+                ("tenant", principal.tenant.as_deref()),
+            ] {
+                if let Some(value) = value
+                    && let Some(prefix) = RESERVED_SUBJECT_PREFIXES
+                        .iter()
+                        .find(|p| value.starts_with(**p))
+                {
+                    return Err(Rejected(format!(
+                        "the {what} claim starts with `{prefix}`, which names principals of \
+                         another authenticator"
+                    )));
+                }
+            }
+        }
+        Ok(principal)
+    }
+
+    /// The configured ID-token client the token's `aud` names, if any.
+    fn id_token_client<'a>(&'a self, claims: &serde_json::Value) -> Option<&'a str> {
+        let clients = self.config.id_token_clients.as_deref()?;
+        let named = |c: &str| match claims.get("aud") {
+            Some(serde_json::Value::String(a)) => a == c,
+            Some(serde_json::Value::Array(all)) => all.iter().any(|a| a.as_str() == Some(c)),
+            _ => false,
+        };
+        clients
+            .iter()
+            .map(String::as_str)
+            .find(|c| !c.is_empty() && named(c))
     }
 
     fn principal(&self, claims: serde_json::Value) -> Principal {
@@ -542,10 +692,14 @@ impl Verifier {
                 .filter_map(|value| self.config.role_mapping.get(value))
                 .flat_map(|mapped| mapped.names().iter().cloned())
                 .collect();
+        } else if !self.trusted_claims {
+            // A further provider's admin must not grant this application's
+            // roles: only mapped values count, unless the operator trusts it.
+            roles.clear();
         }
         let mut permissions = match self.config.permissions_claim.as_deref() {
-            Some(path) => string_set(claim_path(&claims, path)),
-            None => BTreeSet::new(),
+            Some(path) if self.trusted_claims => string_set(claim_path(&claims, path)),
+            _ => BTreeSet::new(),
         };
         if !self.config.permissions_claim_wildcards {
             // `Principal::has_permission` reads a trailing `*` as a wildcard;
@@ -713,6 +867,28 @@ async fn check_request(verifier: &Verifier, dpop: &Dpop, mut req: Request, next:
             return unauthorized();
         }
     };
+    // A token bound to a client certificate (RFC 8705) is accepted only
+    // over a TLS connection that presented that certificate.
+    if let Some(x5t) = principal.claims.get("cnf").and_then(|c| c.get("x5t#S256")) {
+        let presented = req.extensions().get::<phurax_core::ClientCertThumbprint>();
+        let bound = x5t.as_str().is_some_and(|x5t| {
+            presented.is_some_and(|p| {
+                x5t.len() == p.0.len()
+                    && x5t
+                        .bytes()
+                        .zip(p.0.bytes())
+                        .fold(0u8, |acc, (a, b)| acc | (a ^ b))
+                        == 0
+            })
+        });
+        if !bound {
+            tracing::debug!(
+                with_certificate = presented.is_some(),
+                "a certificate-bound token (cnf.x5t#S256) without its client certificate"
+            );
+            return unauthorized();
+        }
+    }
     let jkt = principal
         .claims
         .pointer("/cnf/jkt")
@@ -752,6 +928,7 @@ async fn check_request(verifier: &Verifier, dpop: &Dpop, mut req: Request, next:
                     .and_then(|h| h.to_str().ok()),
                 token: &token,
                 jkt: &jkt,
+                subject: &principal.subject,
             });
             if let Err(Rejected(reason)) = checked {
                 tracing::debug!(%reason, "DPoP proof rejected");
@@ -761,6 +938,21 @@ async fn check_request(verifier: &Verifier, dpop: &Dpop, mut req: Request, next:
     }
     req.extensions_mut().insert(principal);
     next.run(req).await
+}
+
+/// `auth.oidc.id_token_clients`, or by default the application's own login
+/// client (`[auth.session] client_id`, when sessions are on).
+fn id_token_clients(oidc: &OidcConfig, config: &Config) -> Result<Vec<String>> {
+    if let Some(explicit) = &oidc.id_token_clients {
+        return Ok(explicit.clone());
+    }
+    // The application's own login receives ID tokens for its client.
+    let session: session::SessionConfig = config.get_section("auth.session")?;
+    Ok(session
+        .client_id
+        .filter(|c| session.enabled && !c.is_empty())
+        .into_iter()
+        .collect())
 }
 
 /// The OIDC extension.
@@ -789,7 +981,8 @@ impl Extension for OidcExtension {
                 "the oidc extension needs `auth.oidc.issuer` (or Docker for the Keycloak Dev Service in dev/test)",
             ));
         }
-        let oidc: OidcConfig = config.get_section("auth.oidc")?;
+        let mut oidc: OidcConfig = config.get_section("auth.oidc")?;
+        oidc.id_token_clients = Some(id_token_clients(&oidc, config)?);
         let network = phurax_core::NetworkConfig::load(config)?;
         let dev = config.profile().is_dev_or_test();
         let dpop: DpopConfig = config.get_section("auth.dpop")?;
@@ -858,7 +1051,8 @@ mod devservice {
             phurax_devservices::image(config, "keycloak", "quay.io/keycloak/keycloak:26.4")?;
         let spec = phurax_devservices::DevService::new("keycloak", image, 8080)
             .env("KC_BOOTSTRAP_ADMIN_USERNAME", "admin")
-            .env("KC_BOOTSTRAP_ADMIN_PASSWORD", "admin")
+            // `docker inspect` shows it, for the admin console.
+            .secret_env("KC_BOOTSTRAP_ADMIN_PASSWORD")
             .args(["start-dev", "--import-realm"])
             .mount(realm_file, "/opt/keycloak/data/import/phurax-realm.json");
         let running = phurax_devservices::start(config, &spec).await?;
@@ -1008,6 +1202,8 @@ mod tests {
             role_mapping: BTreeMap::new(),
             issuers: BTreeMap::new(),
             shared_subjects: false,
+            trust_roles: false,
+            id_token_clients: None,
         };
         let network = phurax_core::NetworkConfig {
             proxy: Some(format!("http://127.0.0.1:{port}")),
@@ -1072,6 +1268,8 @@ mod tests {
             role_mapping: BTreeMap::new(),
             issuers: BTreeMap::new(),
             shared_subjects: false,
+            trust_roles: false,
+            id_token_clients: None,
         });
         let p = v.principal(serde_json::json!({
             "sub": "123", "preferred_username": "alice",
@@ -1305,6 +1503,269 @@ mod tests {
             assert!(v.verify(&token).await.is_err(), "accepted: {what}");
         }
         assert!(v.verify("not-a-token").await.is_err());
+    }
+
+    /// A further provider's admin cannot hand out this application's roles
+    /// or permissions unless they are mapped or explicitly trusted.
+    #[tokio::test]
+    async fn further_providers_grant_no_roles_by_default() {
+        let config = |extra: &str| -> OidcConfig {
+            toml::from_str(&format!(
+                "issuer = \"{STAFF}\"\n[issuers.partners]\nissuer = \"{DIRECTORY}\"\n{extra}"
+            ))
+            .unwrap()
+        };
+        let claims = serde_json::json!({
+            "sub": "mallory", "realm_access": { "roles": ["admin"] }, "scope": "orders:delete"
+        });
+        let v = Verifier::with_network(config(""), false, &Default::default()).unwrap();
+        let p = v.additional[0].principal(claims.clone());
+        assert!(!p.has_role("admin"));
+        assert!(p.roles.is_empty());
+        // The primary provider keeps its roles.
+        assert!(v.principal(claims.clone()).has_role("admin"));
+        // Mapped values still count.
+        let v = Verifier::with_network(
+            config("[issuers.partners.role_mapping]\npartner-admin = \"partner\""),
+            false,
+            &Default::default(),
+        )
+        .unwrap();
+        let mapped = serde_json::json!({ "sub": "x", "realm_access": { "roles": ["admin", "partner-admin"] } });
+        let p = v.additional[0].principal(mapped);
+        assert_eq!(
+            p.roles.iter().map(String::as_str).collect::<Vec<_>>(),
+            ["partner"]
+        );
+        // Permissions from a further provider need the opt-in.
+        let err = Verifier::with_network(
+            config("permissions_claim = \"scope\""),
+            false,
+            &Default::default(),
+        )
+        .err()
+        .unwrap()
+        .to_string();
+        assert!(err.contains("trust_roles"), "{err}");
+        // Trusted by the operator: taken as they are.
+        let v = Verifier::with_network(
+            config("trust_roles = true\npermissions_claim = \"scope\""),
+            false,
+            &Default::default(),
+        )
+        .unwrap();
+        let p = v.additional[0].principal(claims);
+        assert!(p.has_role("admin"));
+        assert!(p.has_permission("orders:delete"));
+        // Not a key of the primary provider.
+        let primary: OidcConfig =
+            toml::from_str("issuer = \"https://a.example\"\ntrust_roles = true").unwrap();
+        assert!(Verifier::with_network(primary, false, &Default::default()).is_err());
+    }
+
+    /// The primary provider's subjects are not namespaced: one that looks
+    /// like another authenticator's principal is refused.
+    #[tokio::test]
+    async fn primary_subjects_cannot_name_other_authenticators() {
+        let v = two_providers().await;
+        for (sub, tenant) in [
+            ("oidc:directory:alice", None),
+            ("mtls:billing", None),
+            ("api-key:billing", None),
+            ("alice", Some("oidc:directory:acme")),
+        ] {
+            let mut claims = serde_json::json!({ "iss": STAFF, "sub": sub, "aud": "orders" });
+            if let Some(t) = tenant {
+                claims["tenant"] = t.into();
+            }
+            let token = sign(Key::Staff, claims);
+            // The tenant claim is only read with tenant_claim: check both ways.
+            let mut with_tenant = two_providers().await;
+            with_tenant.config.tenant_claim = Some("tenant".into());
+            let refused = v.verify(&token).await.is_err() || tenant.is_some();
+            assert!(refused, "accepted sub {sub}");
+            assert!(
+                with_tenant.verify(&token).await.is_err(),
+                "accepted {sub} / {tenant:?}"
+            );
+        }
+        // A namespaced provider may use any sub: it gets its own prefix.
+        let token = sign(
+            Key::Directory,
+            serde_json::json!({ "iss": DIRECTORY, "sub": "mtls:billing", "aud": "api://orders" }),
+        );
+        assert_eq!(
+            v.verify(&token).await.unwrap().subject,
+            "oidc:directory:mtls:billing"
+        );
+        let ok = sign(
+            Key::Staff,
+            serde_json::json!({ "iss": STAFF, "sub": "alice", "aud": "orders" }),
+        );
+        assert!(v.verify(&ok).await.is_ok());
+    }
+
+    /// ID tokens are refused as access tokens also from providers that do
+    /// not type their tokens.
+    #[tokio::test]
+    async fn id_tokens_are_not_access_tokens() {
+        let v = two_providers().await;
+        for claim in ["nonce", "at_hash", "c_hash", "s_hash"] {
+            let token = sign(
+                Key::Staff,
+                serde_json::json!({ "iss": STAFF, "sub": "alice", "aud": "orders", claim: "x" }),
+            );
+            assert!(
+                v.verify(&token).await.is_err(),
+                "accepted a token with {claim}"
+            );
+        }
+        // Keycloak's access tokens may carry a nonce: their typ claim decides.
+        let keycloak = sign(
+            Key::Staff,
+            serde_json::json!({ "iss": STAFF, "sub": "alice", "aud": "orders", "typ": "Bearer", "nonce": "n" }),
+        );
+        assert!(v.verify(&keycloak).await.is_ok());
+        // So does an RFC 9068 header type.
+        let mut header = jsonwebtoken::Header::new(Algorithm::RS256);
+        header.kid = Some("test-key".into());
+        header.typ = Some("at+jwt".into());
+        let claims = serde_json::json!({
+            "iss": STAFF, "sub": "alice", "aud": "orders", "nonce": "n",
+            "exp": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() + 300
+        });
+        let key = jsonwebtoken::EncodingKey::from_rsa_pem(include_bytes!(
+            "../tests/fixtures/test-only-private.pem"
+        ))
+        .unwrap();
+        let typed = jsonwebtoken::encode(&header, &claims, &key).unwrap();
+        assert!(v.verify(&typed).await.is_ok());
+    }
+
+    /// `id_token_clients` can be set without `[auth.session]`; unset, it is
+    /// the session's login client, or none without sessions.
+    #[test]
+    fn id_token_clients_default_and_explicit() {
+        let clients = |toml: &str| {
+            let config = Config::from_toml_str(toml, phurax_core::Profile::Prod).unwrap();
+            let oidc: OidcConfig = config.get_section("auth.oidc").unwrap();
+            id_token_clients(&oidc, &config).unwrap()
+        };
+        let base = "[auth.oidc]\nissuer = \"https://idp.example\"\naudience = \"orders\"\n";
+        assert!(clients(base).is_empty());
+        assert_eq!(
+            clients(&format!("{base}id_token_clients = [\"orders\", \"spa\"]\n")),
+            ["orders", "spa"]
+        );
+        let session = "[auth.session]\nenabled = true\nclient_id = \"web\"\n";
+        assert_eq!(clients(&format!("{base}{session}")), ["web"]);
+        assert!(clients(&format!("{base}id_token_clients = []\n{session}")).is_empty());
+        let off = "[auth.session]\nenabled = false\nclient_id = \"web\"\n";
+        assert!(clients(&format!("{base}{off}")).is_empty());
+    }
+
+    /// An ID token without `nonce` for a client that receives ID tokens is
+    /// not an access token, even when that client id is the API audience.
+    #[tokio::test]
+    async fn untyped_id_tokens_of_login_clients_are_refused() {
+        let mut v = two_providers().await;
+        let id_token = sign(
+            Key::Staff,
+            serde_json::json!({ "iss": STAFF, "sub": "alice", "aud": "orders", "auth_time": 1 }),
+        );
+        // Without a login client configured, the token cannot be told apart.
+        assert!(v.verify(&id_token).await.is_ok());
+        v.config.id_token_clients = Some(vec!["orders".into()]);
+        let err = v.verify(&id_token).await.unwrap_err();
+        assert!(err.0.contains("ID token"), "{}", err.0);
+        // Also with `aud` as an array.
+        let listed = sign(
+            Key::Staff,
+            serde_json::json!({ "iss": STAFF, "sub": "alice", "aud": ["orders", "x"] }),
+        );
+        assert!(v.verify(&listed).await.is_err());
+        // Access tokens of common providers carry a claim that says so.
+        for (claim, value) in [
+            ("scope", serde_json::json!("openid orders")),
+            ("scp", serde_json::json!("orders.read")),
+            ("client_id", serde_json::json!("web")),
+            ("cid", serde_json::json!("0oa1")),
+            ("azpacr", serde_json::json!("1")),
+            ("appidacr", serde_json::json!("1")),
+            ("token_use", serde_json::json!("access")),
+        ] {
+            let token = sign(
+                Key::Staff,
+                serde_json::json!({ "iss": STAFF, "sub": "alice", "aud": "orders", claim: value }),
+            );
+            assert!(
+                v.verify(&token).await.is_ok(),
+                "refused a token with {claim}"
+            );
+        }
+        // Keycloak's typed tokens are judged by their type.
+        let keycloak = sign(
+            Key::Staff,
+            serde_json::json!({ "iss": STAFF, "sub": "alice", "aud": "orders", "typ": "Bearer" }),
+        );
+        assert!(v.verify(&keycloak).await.is_ok());
+        // Cognito ID tokens are refused whatever the configuration.
+        v.config.id_token_clients = Some(vec![]);
+        assert!(v.verify(&id_token).await.is_ok());
+        let cognito_id = sign(
+            Key::Staff,
+            serde_json::json!({ "iss": STAFF, "sub": "alice", "aud": "orders", "token_use": "id" }),
+        );
+        assert!(v.verify(&cognito_id).await.is_err());
+    }
+
+    /// A token bound to a client certificate (RFC 8705) needs that
+    /// certificate on the connection.
+    #[tokio::test]
+    async fn certificate_bound_tokens_need_their_certificate() {
+        use tower::ServiceExt;
+        let v = Arc::new(two_providers().await);
+        let app = Router::new()
+            .route(
+                "/",
+                axum::routing::get(|p: axum::Extension<Principal>| async move { p.0.subject }),
+            )
+            .layer(axum::middleware::from_fn(
+                move |req: Request, next: Next| authenticate(v.clone(), req, next),
+            ));
+        let bound = sign(
+            Key::Staff,
+            serde_json::json!({
+                "iss": STAFF, "sub": "alice", "aud": "orders",
+                "cnf": { "x5t#S256": "bwcK0esc3ACC3DB2Y5_lESsXE8o9ltc05O89jdN-dg2" }
+            }),
+        );
+        let call = |cert: Option<&str>| {
+            let mut req = axum::http::Request::get("/")
+                .header("authorization", format!("Bearer {bound}"))
+                .body(axum::body::Body::empty())
+                .unwrap();
+            if let Some(c) = cert {
+                req.extensions_mut()
+                    .insert(phurax_core::ClientCertThumbprint(c.into()));
+            }
+            app.clone().oneshot(req)
+        };
+        assert_eq!(call(None).await.unwrap().status(), 401);
+        assert_eq!(
+            call(Some("another-certificate-thumbprint-000000000000"))
+                .await
+                .unwrap()
+                .status(),
+            401
+        );
+        assert_eq!(
+            call(Some("bwcK0esc3ACC3DB2Y5_lESsXE8o9ltc05O89jdN-dg2"))
+                .await
+                .unwrap()
+                .status(),
+            200
+        );
     }
 
     #[test]

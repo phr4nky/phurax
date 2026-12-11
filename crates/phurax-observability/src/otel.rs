@@ -9,6 +9,7 @@
 //! trust_incoming_context = "trusted_proxies" # whose traceparent is continued (see below)
 //! logs = true                               # export log events (default: with export)
 //! logs_level = "info"                       # least severe level exported (default: log.level)
+//! allow_plaintext = false                   # prod: allow an http:// collector off this host
 //! ```
 //!
 //! Log records carry the trace and span id of the request they belong to,
@@ -19,17 +20,36 @@
 //!
 //! Export starts when an endpoint is configured (or `enabled = true`);
 //! collector credentials go in `OTEL_EXPORTER_OTLP_HEADERS`, never in
-//! `phurax.toml`. Only W3C trace context (`traceparent`, `tracestate`) is
+//! `phurax.toml`. In prod the collector must be reached over `https://`
+//! (or `http://` on this host: `localhost`, `127.0.0.1`, `[::1]`, a sidecar):
+//! log export carries audit events, and the headers carry the collector's
+//! credentials. Set `allow_plaintext = true` for a collector in a network
+//! you trust to be private. Only W3C trace context (`traceparent`, `tracestate`) is
 //! read from requests – no baggage, so callers cannot inject attributes.
 //!
 //! A request continues the caller's trace (trace id and sampling decision)
 //! only if `trust_incoming_context` allows it: `"trusted_proxies"` (default)
 //! for requests whose peer is listed in `http.rate_limit.trusted_proxies`,
 //! `"always"` for every caller (services that only other services of the
-//! same system reach), `"never"` for none. Any other request starts a new
+//! same system reach), `"never"` for none. Behind a trusted proxy, only
+//! requests the proxy did not forward for an outside client continue the
+//! trace: the proxy must say whom it forwards for (`X-Forwarded-For` or
+//! `Forwarded: for=`), and every hop named must be a trusted proxy too.
+//! When a hop is an outside client, or the request names none (a proxy
+//! that does not add these headers could be forwarding anyone's
+//! `traceparent`), it is not continued. Any other request starts a new
 //! trace, sampled by `sample_ratio`, with a link to the trace it named – so
 //! an anonymous client can neither force its requests to be recorded (or
 //! not recorded) nor attach them to another trace.
+//!
+//! This relies on the trusted proxy writing these headers itself: it must
+//! append the address it received the request from (or replace what the
+//! client sent). A proxy that passes a client's `X-Forwarded-For`,
+//! `Forwarded` and `traceparent` on unchanged lets that client name trusted
+//! hops itself and so continue its own trace; the server cannot tell such
+//! a request from one the proxy forwarded for a trusted service. Fix it at
+//! the proxy (append or overwrite `X-Forwarded-For`, or drop `traceparent`
+//! and `tracestate` from outside requests), or use `"never"`.
 
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
@@ -77,6 +97,9 @@ pub struct OtelConfig {
     /// (default; peers in `http.rate_limit.trusted_proxies`), `always` or
     /// `never`.
     pub trust_incoming_context: Option<String>,
+    /// In prod, allow an `http://` collector that is not on this host
+    /// (default false).
+    pub allow_plaintext: Option<bool>,
 }
 
 /// Whose incoming W3C trace context a request span continues
@@ -86,7 +109,7 @@ pub(crate) enum IncomingContext {
     /// Every caller (the behaviour of plain OpenTelemetry).
     Always,
     /// Only a peer in `http.rate_limit.trusted_proxies`.
-    TrustedProxies(Vec<std::net::IpAddr>),
+    TrustedProxies(Vec<phurax_core::IpNet>),
     /// No caller: every request starts a new trace.
     Never,
 }
@@ -95,13 +118,9 @@ impl IncomingContext {
     pub(crate) fn load(config: &Config) -> Result<Self> {
         let cfg: OtelConfig = config.get_section("otel")?;
         match cfg.trust_incoming_context.as_deref() {
-            None | Some("trusted_proxies") => {
-                let trusted: Vec<std::net::IpAddr> =
-                    config.get_or("http.rate_limit.trusted_proxies", Vec::new())?;
-                Ok(Self::TrustedProxies(
-                    trusted.into_iter().map(|ip| ip.to_canonical()).collect(),
-                ))
-            }
+            None | Some("trusted_proxies") => Ok(Self::TrustedProxies(
+                phurax_core::net::trusted_proxies(config)?,
+            )),
             Some("always") => Ok(Self::Always),
             Some("never") => Ok(Self::Never),
             Some(other) => Err(Error::config(format!(
@@ -113,15 +132,69 @@ impl IncomingContext {
 
     /// Whether a request from `peer` (the socket address, not a forwarded
     /// one: it is the hop that wrote the header) may continue its trace.
-    pub(crate) fn trusts(&self, peer: Option<std::net::IpAddr>) -> bool {
+    /// Behind a trusted proxy only if the request did not come from an
+    /// outside client: it must name its hops (`X-Forwarded-For` or
+    /// `Forwarded: for=`; a proxy that adds neither could be passing on
+    /// anyone's `traceparent`), and every hop must be a trusted proxy too.
+    pub(crate) fn trusts(&self, peer: Option<std::net::IpAddr>, headers: &HeaderMap) -> bool {
         match self {
             Self::Always => true,
             Self::Never => false,
             Self::TrustedProxies(trusted) => {
-                peer.is_some_and(|p| trusted.contains(&p.to_canonical()))
+                let is_trusted =
+                    |ip: std::net::IpAddr| phurax_core::net::is_trusted_proxy(trusted, ip);
+                if !peer.is_some_and(is_trusted) {
+                    return false;
+                }
+                let mut hops = 0usize;
+                let mut all_trusted = true;
+                let mut hop = |ip: Option<std::net::IpAddr>| {
+                    hops += 1;
+                    all_trusted &= ip.is_some_and(is_trusted);
+                };
+                for value in headers.get_all("x-forwarded-for") {
+                    let Ok(v) = value.to_str() else {
+                        return false;
+                    };
+                    v.split(',')
+                        .map(str::trim)
+                        .filter(|e| !e.is_empty())
+                        .for_each(|e| hop(forwarded_ip(e)));
+                }
+                for value in headers.get_all("forwarded") {
+                    let Ok(v) = value.to_str() else {
+                        return false;
+                    };
+                    for element in v.split(',') {
+                        for pair in element.split(';') {
+                            let Some((k, v)) = pair.trim().split_once('=') else {
+                                continue;
+                            };
+                            if k.trim().eq_ignore_ascii_case("for") {
+                                hop(forwarded_ip(v.trim().trim_matches('"')));
+                            }
+                        }
+                    }
+                }
+                hops > 0 && all_trusted
             }
         }
     }
+}
+
+/// One `X-Forwarded-For` entry: `ip`, `ip:port`, `[v6]` or `[v6]:port`.
+fn forwarded_ip(entry: &str) -> Option<std::net::IpAddr> {
+    if let Ok(ip) = entry.parse::<std::net::IpAddr>() {
+        return Some(ip);
+    }
+    if let Ok(addr) = entry.parse::<std::net::SocketAddr>() {
+        return Some(addr.ip());
+    }
+    entry
+        .strip_prefix('[')
+        .and_then(|e| e.strip_suffix(']'))
+        .and_then(|e| e.parse::<std::net::Ipv6Addr>().ok())
+        .map(std::net::IpAddr::V6)
 }
 
 /// Targets whose events are never exported as logs: the exporter's HTTP
@@ -188,7 +261,23 @@ pub(crate) fn validate(config: &Config) -> Result<()> {
             "otel.logs_level: `{level}` is not a level (trace, debug, info, warn, error)"
         )));
     }
-    check_endpoint(&cfg)
+    check_endpoint(&cfg)?;
+    if !config.profile().is_dev_or_test() && !cfg.allow_plaintext.unwrap_or(false) {
+        let env = |name: &str| std::env::var(name).ok().map(|v| (name.to_string(), v));
+        let endpoints = cfg
+            .endpoint
+            .clone()
+            .map(|e| ("otel.endpoint".to_string(), e))
+            .into_iter()
+            .chain(env("OTEL_EXPORTER_OTLP_ENDPOINT"))
+            .chain(env("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"))
+            .chain(env("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT"))
+            .chain(env("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT"));
+        for (source, endpoint) in endpoints {
+            check_transport(&source, &endpoint)?;
+        }
+    }
+    Ok(())
 }
 
 fn check_endpoint(cfg: &OtelConfig) -> Result<()> {
@@ -200,6 +289,35 @@ fn check_endpoint(cfg: &OtelConfig) -> Result<()> {
         )));
     }
     Ok(())
+}
+
+/// In prod: `https://`, or `http://` to this host only. Spans and logs
+/// (audit events) and the collector credentials of
+/// `OTEL_EXPORTER_OTLP_HEADERS` would otherwise cross the network in clear.
+fn check_transport(source: &str, endpoint: &str) -> Result<()> {
+    let lower = endpoint.trim().to_ascii_lowercase();
+    let Some(rest) = lower.strip_prefix("http://") else {
+        return Ok(());
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let authority = authority.rsplit('@').next().unwrap_or("");
+    let host = if authority.starts_with('[') {
+        authority
+            .split(']')
+            .next()
+            .map(|h| format!("{h}]"))
+            .unwrap_or_default()
+    } else {
+        authority.split(':').next().unwrap_or("").to_string()
+    };
+    if matches!(host.as_str(), "localhost" | "127.0.0.1" | "[::1]") {
+        return Ok(());
+    }
+    Err(Error::config(format!(
+        "{source}: `http://{host}` sends spans, log events (audit events included) and the \
+         collector credentials unencrypted; use https:// for a collector off this host, or set \
+         otel.allow_plaintext = true if the network to it is private"
+    )))
 }
 
 /// Runs every export with telemetry suppressed: events that the exporter's
@@ -399,7 +517,7 @@ pub(crate) fn set_parent_from(
         return;
     }
     let parent = TraceContextPropagator::new().extract(&HeaderExtractor(headers));
-    if incoming.trusts(peer) {
+    if incoming.trusts(peer, headers) {
         let _ = span.set_parent(parent);
     } else {
         let named = parent.span().span_context().clone();
@@ -425,7 +543,9 @@ pub fn current_trace_headers() -> Vec<(String, String)> {
 }
 
 /// Makes `span` continue the trace in `headers` of an incoming message or
-/// request: the counterpart of [`current_trace_headers`]. Call it right
+/// request: the counterpart of [`current_trace_headers`]. Only for headers
+/// of a sender you trust (its trace id and sampling decision are taken);
+/// otherwise use [`continue_trace_from`]. Call it right
 /// after creating the span, before it is entered (a started span keeps its
 /// parent).
 ///
@@ -438,6 +558,23 @@ pub fn continue_trace<'a>(
     span: &tracing::Span,
     headers: impl IntoIterator<Item = (&'a str, &'a str)>,
 ) {
+    let _ = span.set_parent(extract(headers));
+}
+
+/// For a sender whose trace context is not trusted (a message from a queue
+/// anyone may publish to): `span` starts a new trace (with its own sampling
+/// decision) and only links to the trace named in `headers`, so the sender
+/// can neither join a trace of its choice nor force or suppress sampling.
+/// Call it where [`continue_trace`] would be called.
+pub fn link_trace<'a>(span: &tracing::Span, headers: impl IntoIterator<Item = (&'a str, &'a str)>) {
+    use opentelemetry::trace::TraceContextExt as _;
+    let named = extract(headers).span().span_context().clone();
+    if named.is_valid() {
+        span.add_link(named);
+    }
+}
+
+fn extract<'a>(headers: impl IntoIterator<Item = (&'a str, &'a str)>) -> opentelemetry::Context {
     struct Map(Vec<(String, String)>);
     impl Extractor for Map {
         fn get(&self, key: &str) -> Option<&str> {
@@ -454,8 +591,42 @@ pub fn continue_trace<'a>(
         .into_iter()
         .map(|(k, v)| (k.to_string(), v.to_string()))
         .collect());
-    let parent = TraceContextPropagator::new().extract(&map);
-    let _ = span.set_parent(parent);
+    TraceContextPropagator::new().extract(&map)
+}
+
+/// [`continue_trace`] if `trusted`, else `span` starts a new trace (sampled
+/// by this service) with a link to the one the headers name: a sender that
+/// is not trusted can neither force its messages to be recorded (or not)
+/// nor attach them to another trace. For message consumers and other
+/// transports with the trust rule of HTTP (`trust_incoming_context`).
+pub fn continue_trace_from<'a>(
+    span: &tracing::Span,
+    headers: impl IntoIterator<Item = (&'a str, &'a str)>,
+    trusted: bool,
+) {
+    use opentelemetry::trace::TraceContextExt as _;
+    if trusted {
+        continue_trace(span, headers);
+        return;
+    }
+    let map: Vec<(String, String)> = headers
+        .into_iter()
+        .map(|(k, v)| (k.to_ascii_lowercase(), v.to_string()))
+        .collect();
+    let mut h = HeaderMap::new();
+    for (k, v) in &map {
+        if let (Ok(name), Ok(value)) = (
+            axum::http::HeaderName::from_bytes(k.as_bytes()),
+            axum::http::HeaderValue::from_str(v),
+        ) {
+            h.append(name, value);
+        }
+    }
+    let parent = TraceContextPropagator::new().extract(&HeaderExtractor(&h));
+    let named = parent.span().span_context().clone();
+    if named.is_valid() {
+        span.add_link(named);
+    }
 }
 
 #[cfg(test)]
@@ -471,26 +642,33 @@ mod tests {
         let proxy: std::net::IpAddr = "10.0.0.1".parse().unwrap();
         let client: std::net::IpAddr = "203.0.113.9".parse().unwrap();
         let default = IncomingContext::load(&config("")).unwrap();
-        assert!(!default.trusts(Some(client)));
-        assert!(!default.trusts(Some(proxy)));
-        assert!(!default.trusts(None));
+        let none = HeaderMap::new();
+        assert!(!default.trusts(Some(client), &none));
+        assert!(!default.trusts(Some(proxy), &none));
+        assert!(!default.trusts(None, &none));
         let behind = IncomingContext::load(&config(
             "[http.rate_limit]\ntrusted_proxies = [\"10.0.0.1\"]\n",
         ))
         .unwrap();
-        assert!(behind.trusts(Some(proxy)));
+        let inside = {
+            let mut h = HeaderMap::new();
+            h.insert("x-forwarded-for", "10.0.0.1".parse().unwrap());
+            h
+        };
+        assert!(behind.trusts(Some(proxy), &inside));
         // An IPv4-mapped peer is the same proxy.
-        assert!(behind.trusts(Some("::ffff:10.0.0.1".parse().unwrap())));
-        assert!(!behind.trusts(Some(client)));
+        assert!(behind.trusts(Some("::ffff:10.0.0.1".parse().unwrap()), &inside));
+        assert!(!behind.trusts(Some(client), &none));
+        assert!(!behind.trusts(Some(client), &inside));
         let always =
             IncomingContext::load(&config("[otel]\ntrust_incoming_context = \"always\"\n"))
                 .unwrap();
-        assert!(always.trusts(Some(client)) && always.trusts(None));
+        assert!(always.trusts(Some(client), &none) && always.trusts(None, &none));
         let never = IncomingContext::load(&config(
             "[otel]\ntrust_incoming_context = \"never\"\n[http.rate_limit]\ntrusted_proxies = [\"10.0.0.1\"]\n",
         ))
         .unwrap();
-        assert!(!never.trusts(Some(proxy)));
+        assert!(!never.trusts(Some(proxy), &none));
         let err = IncomingContext::load(&config("[otel]\ntrust_incoming_context = \"yes\"\n"))
             .unwrap_err()
             .to_string();
@@ -499,5 +677,120 @@ mod tests {
             "{err}"
         );
         assert!(validate(&config("[otel]\ntrust_incoming_context = \"yes\"\n")).is_err());
+    }
+
+    #[test]
+    fn a_proxy_forwarding_an_outside_client_is_not_trusted() {
+        let proxy: std::net::IpAddr = "10.0.0.1".parse().unwrap();
+        let behind = IncomingContext::load(&config(
+            "[http.rate_limit]\ntrusted_proxies = [\"10.0.0.1\", \"10.0.0.2\"]\n",
+        ))
+        .unwrap();
+        let xff = |v: &str| {
+            let mut h = HeaderMap::new();
+            h.insert("x-forwarded-for", v.parse().unwrap());
+            h
+        };
+        // A client on the Internet, its traceparent passed on by the proxy.
+        assert!(!behind.trusts(Some(proxy), &xff("203.0.113.9")));
+        assert!(!behind.trusts(Some(proxy), &xff("203.0.113.9, 10.0.0.2")));
+        assert!(!behind.trusts(Some(proxy), &xff("garbage")));
+        // Only trusted hops: the request started inside.
+        assert!(behind.trusts(Some(proxy), &xff("10.0.0.2")));
+        assert!(behind.trusts(Some(proxy), &xff("10.0.0.2:4711")));
+        // Trusted proxies may be networks.
+        let pods = IncomingContext::load(&config(
+            "[http.rate_limit]\ntrusted_proxies = [\"10.244.0.0/16\"]\n",
+        ))
+        .unwrap();
+        let pod: std::net::IpAddr = "10.244.7.1".parse().unwrap();
+        assert!(pods.trusts(Some(pod), &xff("10.244.3.2")));
+        assert!(!pods.trusts(Some(pod), &xff("203.0.113.9, 10.244.3.2")));
+        assert!(!pods.trusts(Some("10.245.0.1".parse().unwrap()), &xff("10.244.3.2")));
+    }
+
+    #[test]
+    fn a_proxy_that_names_no_hop_is_not_trusted() {
+        let proxy: std::net::IpAddr = "10.0.0.1".parse().unwrap();
+        let behind = IncomingContext::load(&config(
+            "[http.rate_limit]\ntrusted_proxies = [\"10.0.0.1\", \"10.0.0.2\"]\n",
+        ))
+        .unwrap();
+        let headers = |name: &'static str, v: &str| {
+            let mut h = HeaderMap::new();
+            h.insert(name, v.parse().unwrap());
+            h
+        };
+        // No X-Forwarded-For: the proxy may be passing on an outside
+        // client's traceparent.
+        assert!(!behind.trusts(Some(proxy), &HeaderMap::new()));
+        assert!(!behind.trusts(Some(proxy), &headers("x-forwarded-for", " , ")));
+        // RFC 7239 `Forwarded` counts like X-Forwarded-For.
+        assert!(!behind.trusts(Some(proxy), &headers("forwarded", "for=203.0.113.9")));
+        assert!(!behind.trusts(
+            Some(proxy),
+            &headers("forwarded", "for=10.0.0.2, for=\"[2001:db8::1]:4711\"")
+        ));
+        assert!(!behind.trusts(Some(proxy), &headers("forwarded", "proto=https")));
+        assert!(behind.trusts(
+            Some(proxy),
+            &headers("forwarded", "for=10.0.0.2;proto=https")
+        ));
+        assert!(behind.trusts(Some(proxy), &headers("forwarded", "For=\"10.0.0.2:80\"")));
+        // Both headers: every hop of both must be trusted.
+        let mut both = headers("x-forwarded-for", "10.0.0.2");
+        both.insert("forwarded", "for=203.0.113.9".parse().unwrap());
+        assert!(!behind.trusts(Some(proxy), &both));
+    }
+
+    #[test]
+    fn plaintext_collectors_off_this_host_are_refused_in_prod() {
+        let err = validate(&config(
+            "[otel]\nendpoint = \"http://otel-collector:4318\"\n",
+        ))
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("allow_plaintext") && err.contains("https"),
+            "{err}"
+        );
+        for ok in [
+            "[otel]\nendpoint = \"https://otel-collector:4318\"\n",
+            "[otel]\nendpoint = \"http://localhost:4318\"\n",
+            "[otel]\nendpoint = \"http://127.0.0.1:4318\"\n",
+            "[otel]\nendpoint = \"http://[::1]:4318\"\n",
+            "[otel]\nendpoint = \"http://otel-collector:4318\"\nallow_plaintext = true\n",
+        ] {
+            assert!(validate(&config(ok)).is_ok(), "{ok}");
+        }
+        // Dev and test keep plain http.
+        let dev = Config::from_toml_str(
+            "[otel]\nendpoint = \"http://otel-collector:4318\"\n",
+            phurax_core::Profile::Dev,
+        )
+        .unwrap();
+        assert!(validate(&dev).is_ok());
+        assert!(check_transport("x", "http://localhost.evil.example:4318").is_err());
+        assert!(check_transport("x", "http://user@127.0.0.1.evil:80").is_err());
+    }
+
+    #[test]
+    fn untrusted_message_headers_only_link() {
+        use opentelemetry::trace::TraceContextExt as _;
+        use tracing_subscriber::layer::SubscriberExt as _;
+        let provider = SdkTracerProvider::builder().build();
+        let subscriber = tracing_subscriber::registry()
+            .with(tracing_opentelemetry::layer().with_tracer(provider.tracer("t")));
+        tracing::subscriber::with_default(subscriber, || {
+            let incoming = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";
+            let span = tracing::info_span!("consume");
+            continue_trace_from(&span, [("traceparent", incoming)], false);
+            let trace = span.context().span().span_context().trace_id().to_string();
+            assert_ne!(trace, "0af7651916cd43dd8448eb211c80319c");
+            let span = tracing::info_span!("consume");
+            continue_trace_from(&span, [("TraceParent", incoming)], true);
+            let trace = span.context().span().span_context().trace_id().to_string();
+            assert_eq!(trace, "0af7651916cd43dd8448eb211c80319c");
+        });
     }
 }

@@ -2,7 +2,7 @@
 //! application it connects to (APIs, LLM providers, databases, caches,
 //! brokers, identity providers, secret stores, mail and telemetry servers,
 //! webhook targets), read from the configuration of a profile, for
-//! outsourcing, supply-chain and vendor reviews (`cargo phurax third-parties`).
+//! outsourcing, supply-chain and vendor reviews (`cargo-phurax third-parties`).
 //!
 //! Endpoints are reduced to scheme, host and port: never credentials, paths
 //! or query strings. What the configuration cannot know is described per host
@@ -92,7 +92,7 @@ pub struct Provider {
     pub data: Vec<String>,
 }
 
-/// A finding of [`findings`]: `error` fails `cargo phurax third-parties
+/// A finding of [`findings`]: `error` fails `cargo-phurax third-parties
 /// --check`.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct Finding {
@@ -107,9 +107,17 @@ pub struct Finding {
 /// `scheme://host:port` and the host, from a URL or `host[:port]`.
 fn endpoint(raw: &str, default_scheme: &str) -> Option<(String, String)> {
     let raw = raw.trim();
+    // Only a valid scheme (RFC 3986: a letter, then letters, digits, `+`,
+    // `-`, `.`) counts: in `app:1234,nats://u@host` the `://` is part of a
+    // password, and the text before it must not become the scheme.
+    let valid = |s: &str| {
+        s.starts_with(|c: char| c.is_ascii_alphabetic())
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+    };
     let (scheme, rest) = match raw.split_once("://") {
-        Some((s, r)) => (s.to_ascii_lowercase(), r),
-        None => (default_scheme.to_string(), raw),
+        Some((s, r)) if valid(s) => (s.to_ascii_lowercase(), r),
+        _ => (default_scheme.to_string(), raw),
     };
     // Credentials go first, up to the last `@`: a password may contain `/`,
     // `?` or `#`, so cutting at those first would leak its beginning. An `@`
@@ -128,6 +136,32 @@ fn endpoint(raw: &str, default_scheme: &str) -> Option<(String, String)> {
         return None;
     }
     Some((format!("{scheme}://{authority}"), host.to_ascii_lowercase()))
+}
+
+/// The servers of a comma-separated list (`messaging.url`). A password may
+/// contain `,` and after it anything, even `<scheme>://…@`, so a list such
+/// as `nats://app:1234,nats://x@host:4222` may be one URL whose password is
+/// `1234,nats://x`: no piece before the last `@` of the list can be told
+/// apart from a part of a password. Fail closed:
+/// - every piece up to the last piece that holds an `@` (after its scheme)
+///   is one entry, which [`endpoint`] cuts at its last `@`;
+/// - every piece after it is a server of its own (it cannot belong to a
+///   password, as no `@` follows it).
+///
+/// A list in which several servers carry credentials
+/// (`nats://u:p@a:4222,nats://u:p@b:4222`) therefore lists only the last
+/// of them; put the credentials into `[messaging.nats]` (`token`, `user`
+/// and `password`) or `[messaging.kafka]` (`sasl.*`) to have every server
+/// listed.
+fn servers(list: &str) -> Vec<String> {
+    let pieces: Vec<&str> = list.split(',').collect();
+    let has_credentials = |p: &str| p.split_once("://").map_or(p, |(_, r)| r).contains('@');
+    let Some(last) = pieces.iter().rposition(|p| has_credentials(p)) else {
+        return pieces.into_iter().map(str::to_string).collect();
+    };
+    let mut out = vec![pieces[..=last].join(",")];
+    out.extend(pieces[last + 1..].iter().map(|p| p.to_string()));
+    out
 }
 
 fn table(config: &Config, key: &str) -> BTreeMap<String, Value> {
@@ -170,7 +204,7 @@ pub fn inventory(config: &Config) -> Vec<ThirdParty> {
     }
     if let Some(url) = text(config, "messaging.url") {
         let broker = text(config, "messaging.broker").unwrap_or_else(|| "broker".into());
-        for (i, one) in url.split(',').enumerate() {
+        for (i, one) in servers(&url).iter().enumerate() {
             let name = if i == 0 {
                 broker.clone()
             } else {
@@ -384,7 +418,7 @@ pub fn to_cyclonedx(parties: &[ThirdParty], described: &BTreeMap<String, Provide
 }
 
 /// The register of the configuration in `PHURAX_PROFILE`, for
-/// `cargo phurax third-parties`.
+/// `cargo-phurax third-parties`.
 pub(crate) fn report(config: Option<&Config>) -> Value {
     let Some(config) = config else {
         return json!({"error": "the configuration does not load"});
@@ -430,6 +464,71 @@ mod tests {
         assert!(endpoint("", "https").is_none());
         assert!(endpoint("https://", "https").is_none());
         assert!(endpoint("https://user:pw@", "https").is_none());
+        // `://` inside a password is no scheme.
+        let (e, _) = endpoint("app:12,34://x@db.example.com:5432", "tcp").unwrap();
+        assert_eq!(e, "tcp://db.example.com:5432");
+    }
+
+    #[test]
+    fn messaging_passwords_with_commas_never_leak() {
+        let hosts = |url: &str| -> Vec<(String, String)> {
+            let c = config(&format!(
+                "[messaging]\nbroker = \"nats\"\nurl = \"{url}\"\n"
+            ));
+            inventory(&c)
+                .into_iter()
+                .filter(|p| p.kind == "broker")
+                .map(|p| (p.endpoint, p.host))
+                .collect()
+        };
+        for url in [
+            "nats://app:MARK,ER@nats.internal:4222",
+            "nats://app:MA,RK,ER@nats.internal:4222",
+            "nats://app:MARK,ER@nats.internal:4222,nats://other.internal:4222",
+            "nats://other.internal:4222,nats://app:MARK,ER@nats.internal:4222",
+            // A delimiter after the comma (K54 bypass).
+            "nats://app:MARK,ER/XX@nats.internal:4222",
+            "nats://app:MARK,ER?XX@nats.internal:4222",
+            "nats://app:MARK,ER#XX@nats.internal:4222",
+            "nats://app:MA,RK/E,R@nats.internal:4222",
+            "nats://app:MARK,ER://XX@nats.internal:4222",
+            "nats://app:MARK,ER/XX@nats.internal:4222,nats://other.internal:4222",
+            // A password that starts like `host:port` and continues with a
+            // URL holding credentials.
+            "nats://app:1234MA,nats://ER@nats.internal:4222",
+            "nats://app:1234,nats://MAER@nats.internal:4222",
+            "app:1234,nats://MA:ER@nats.internal:4222",
+            "nats://app:1234,MA:ER@nats.internal:4222",
+            "nats://app:1234,nats://MA,ER@x:1,nats://y@nats.internal:4222",
+            "nats://other.internal:4222,nats://app:1234,nats://MAER@nats.internal:4222",
+        ] {
+            let found = hosts(url);
+            let text = format!("{found:?}");
+            assert!(
+                !text.contains("MA")
+                    && !text.contains("ER")
+                    && !text.contains("app")
+                    && !text.contains("1234"),
+                "{url}: {text}"
+            );
+            assert!(
+                found.iter().any(|(_, h)| h == "nats.internal"),
+                "{url}: {text}"
+            );
+        }
+        // Plain lists keep every server.
+        assert_eq!(
+            servers("kafka-1:9092,kafka-2:9092,kafka-3:9092"),
+            vec!["kafka-1:9092", "kafka-2:9092", "kafka-3:9092"]
+        );
+        assert_eq!(
+            servers("nats://u:p@a:4222,b:4222"),
+            vec!["nats://u:p@a:4222", "b:4222"]
+        );
+        assert_eq!(
+            servers("nats://a:4222,nats://u:p@b:4222,nats://c:4222"),
+            vec!["nats://a:4222,nats://u:p@b:4222", "nats://c:4222"]
+        );
     }
 
     #[test]

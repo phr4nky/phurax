@@ -1,5 +1,5 @@
 //! A user directory: Postgres via Repository<T>, Redis, OIDC with roles,
-//! audit logging and OpenAPI. Run it with `cargo phurax dev`.
+//! audit logging and OpenAPI. Run it with `cargo-phurax dev`.
 
 use phurax::prelude::*;
 use phurax::redis::AsyncCommands;

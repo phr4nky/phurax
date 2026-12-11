@@ -49,10 +49,11 @@ pub(crate) async fn migrate(db: &Db, dir: &Path) -> Result<usize> {
         )));
     }
     let result = apply(&mut conn, &migrations, dir).await;
-    if conn.batch(UNLOCK).await.is_err() {
-        // Closing the session releases the lock.
-        conn.discard();
-    }
+    conn.batch(UNLOCK).await.ok();
+    // Never pooled again: a migration file may set options (`SET …`) or
+    // leave other session state, and closing the session also releases the
+    // lock if the unlock failed.
+    conn.discard();
     result
 }
 

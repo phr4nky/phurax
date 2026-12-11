@@ -1,4 +1,4 @@
-error: #[cached(store = "redis")] needs the `redis` feature of phurax (`cargo phurax add redis`)
+error: #[cached(store = "redis")] needs the `redis` feature of phurax (`cargo-phurax add redis`)
  --> tests/ui/cached_redis_without_feature.rs:8:5
   |
 8 |     #[cached(ttl = "5m", store = "redis")]

@@ -25,9 +25,11 @@
 //! instances ([`RedisCache`]). Parameters must be `Serialize`, the value
 //! `Serialize + DeserializeOwned`.
 //!
-//! - Keys are `<prefix>:<cache name>:<SHA-256 of the parameters>`: parameter
-//!   values (e-mail addresses, tenant ids) never appear in Redis key names,
-//!   and tenants stay apart exactly as in memory.
+//! - Keys are `<prefix>:<length of the cache name>:<cache name>:<SHA-256 of
+//!   the parameters>`: parameter values (e-mail addresses, tenant ids) never
+//!   appear in Redis key names, and tenants stay apart exactly as in memory.
+//!   The length keeps caches apart whose names start the same (`Cards` and
+//!   `Cards::card`): invalidating one never touches the other's keys.
 //! - Values are JSON. A value that no longer decodes (the type changed in a
 //!   new release) counts as a miss and is replaced.
 //! - Values larger than `max_value_bytes` are returned but not stored.
@@ -36,6 +38,11 @@
 //!   logged at most every 30 s per cache.
 //! - Concurrent calls with the same key on one instance wait for one
 //!   computation; Redis evicts by its own `maxmemory` policy (no `max`).
+//! - [`invalidate`] first bumps the cache's generation
+//!   (`<prefix>:<length>:<cache name>#generation`), then deletes the entries. A value
+//!   computed by a load that began before (on any instance) is returned to
+//!   its caller but not stored, so an old value never outlives the
+//!   invalidation.
 //!
 //! ```toml
 //! [cache.redis]
@@ -347,6 +354,35 @@ mod redis_store {
         out
     }
 
+    /// The keys of one cache start with `<prefix>:<len>:<name>`: with the
+    /// length, no other cache's keys start with the same `<…>:<name>:`
+    /// (a name that is a `:`-prefix of another, such as `Cards` of
+    /// `Cards::card`, has another length).
+    fn scope(prefix: &str, name: &str) -> String {
+        format!("{prefix}:{}:{name}", name.len())
+    }
+
+    /// The key of one entry (`hex`: the hash of the parameters).
+    pub(super) fn entry_key(prefix: &str, name: &str, hex: &str) -> String {
+        format!("{}:{hex}", scope(prefix, name))
+    }
+
+    /// The glob of a cache's entries (what an invalidation deletes): no
+    /// other cache's entries and no generation key match it.
+    pub(super) fn entries_pattern(prefix: &str, name: &str) -> String {
+        format!("{}:*", escape_glob(&scope(prefix, name)))
+    }
+
+    /// The generation of a cache: never matched by any [`entries_pattern`].
+    pub(super) fn generation_key(prefix: &str, name: &str) -> String {
+        format!("{}#generation", scope(prefix, name))
+    }
+
+    /// Stores the value only while the cache's generation is the one read
+    /// before the value was computed (no invalidation in between).
+    const SET_IF_GENERATION: &str = "if (redis.call('GET', KEYS[2]) or '') == ARGV[2] then \
+         redis.call('SET', KEYS[1], ARGV[1], 'PX', ARGV[3]) return 1 end return 0";
+
     /// Runs its closure when dropped.
     struct OnDrop<F: FnMut()>(F);
 
@@ -395,6 +431,12 @@ mod redis_store {
             self.owned.get().copied().unwrap_or(self.name)
         }
 
+        /// Bumped by every invalidation. Outside the entries' pattern
+        /// (`<prefix>:<name>:*`), so deleting the entries keeps it.
+        fn generation_key(&self, shared: &Shared) -> String {
+            generation_key(&shared.prefix, self.name())
+        }
+
         fn warn(&self, what: &str, error: &dyn std::fmt::Display) {
             let mut last = self.last_warning.lock().unwrap_or_else(|e| e.into_inner());
             if last.is_none_or(|t| t.elapsed() > Duration::from_secs(30)) {
@@ -407,9 +449,22 @@ mod redis_store {
     impl<K: Send, V: Send + Sync> Clear for RedisCache<K, V> {
         fn clear(&self) -> BoxFuture<'_, ()> {
             Box::pin(async move {
+                // Loads on this instance that are still running are not
+                // joined by later calls.
+                *self.inflight.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 let Some(shared) = shared() else { return };
-                let pattern = format!("{}:{}:*", shared.prefix, escape_glob(self.name()));
+                let pattern = entries_pattern(&shared.prefix, self.name());
                 let mut conn = shared.conn.clone();
+                // Generation first: a load that read the old one does not
+                // store its value after the entries are gone.
+                if let Err(e) = redis::cmd("INCR")
+                    .arg(self.generation_key(&shared))
+                    .query_async::<i64>(&mut conn)
+                    .await
+                {
+                    tracing::warn!(cache = self.name(), error = %e, "Redis cache could not be invalidated");
+                    return;
+                }
                 let mut cursor = 0u64;
                 loop {
                     let res: redis::RedisResult<(u64, Vec<String>)> = redis::cmd("SCAN")
@@ -464,7 +519,7 @@ mod redis_store {
             let bytes = serde_json::to_vec(key).ok()?;
             let hash = Sha256::digest(&bytes);
             let hex: String = hash.iter().map(|b| format!("{b:02x}")).collect();
-            Some(format!("{}:{}:{hex}", shared.prefix, self.name()))
+            Some(entry_key(&shared.prefix, self.name(), &hex))
         }
 
         /// The cached value for `key`, or the result of `compute` (stored
@@ -528,11 +583,18 @@ mod redis_store {
                 return compute.await;
             };
             let mut conn = shared.conn.clone();
-            match redis::cmd("GET")
+            let gkey = self.generation_key(&shared);
+            // The entry and the generation it belongs to, read together.
+            let mut generation = None;
+            match redis::cmd("MGET")
                 .arg(&rkey)
-                .query_async::<Option<Vec<u8>>>(&mut conn)
+                .arg(&gkey)
+                .query_async::<(Option<Vec<u8>>, Option<String>)>(&mut conn)
                 .await
-            {
+                .map(|(value, g)| {
+                    generation = Some(g.unwrap_or_default());
+                    value
+                }) {
                 Ok(Some(bytes)) => match serde_json::from_slice::<V>(&bytes) {
                     Ok(v) => {
                         self.hits.fetch_add(1, Ordering::Relaxed);
@@ -547,15 +609,20 @@ mod redis_store {
             }
             self.misses.fetch_add(1, Ordering::Relaxed);
             let value = compute.await?;
+            // Without the generation (Redis failed) nothing is stored.
+            let Some(generation) = generation else {
+                return Ok(value);
+            };
             match serde_json::to_vec(&value) {
                 Ok(bytes) if bytes.len() <= shared.max_value_bytes => {
                     let ttl_ms = self.ttl.as_millis().max(1) as u64;
-                    if let Err(e) = redis::cmd("SET")
-                        .arg(&rkey)
+                    if let Err(e) = redis::Script::new(SET_IF_GENERATION)
+                        .key(&rkey)
+                        .key(&gkey)
                         .arg(bytes)
-                        .arg("PX")
+                        .arg(generation)
                         .arg(ttl_ms)
-                        .query_async::<()>(&mut conn)
+                        .invoke_async::<i64>(&mut conn)
                         .await
                     {
                         self.warn("the value could not be stored", &e);
@@ -582,7 +649,7 @@ macro_rules! __redis_cache_required {
 macro_rules! __redis_cache_required {
     () => {
         ::core::compile_error!(
-            "#[cached(store = \"redis\")] needs the `redis` feature of phurax (`cargo phurax add redis`)"
+            "#[cached(store = \"redis\")] needs the `redis` feature of phurax (`cargo-phurax add redis`)"
         );
     };
 }
@@ -714,5 +781,56 @@ mod tests {
         let shop = redis_store::default_prefix("shop");
         assert_eq!(shop, "phurax:shop:cache");
         assert_ne!(shop, redis_store::default_prefix("admin"));
+    }
+
+    /// An invalidation deletes the entries but must keep the generation it
+    /// bumped: a deleted generation would read like an older one again.
+    #[cfg(feature = "redis")]
+    #[test]
+    fn the_generation_survives_an_invalidation() {
+        // Redis glob with `*` and `\` escapes only (what the patterns use).
+        fn glob(pattern: &str, s: &str) -> bool {
+            fn go(p: &[char], s: &[char]) -> bool {
+                match p.split_first() {
+                    None => s.is_empty(),
+                    Some(('*', rest)) => (0..=s.len()).any(|i| go(rest, &s[i..])),
+                    Some(('\\', rest)) => match (rest.split_first(), s.split_first()) {
+                        (Some((c, rest)), Some((d, s))) => c == d && go(rest, s),
+                        _ => false,
+                    },
+                    Some((c, rest)) => s.split_first().is_some_and(|(d, s)| c == d && go(rest, s)),
+                }
+            }
+            let p: Vec<char> = pattern.chars().collect();
+            let s: Vec<char> = s.chars().collect();
+            go(&p, &s)
+        }
+        let prefix = "phurax:shop:cache";
+        let names = [
+            "Cards",
+            "Cards::card",
+            "Cards::card#generation",
+            "C*",
+            "Cards:",
+        ];
+        for name in names {
+            let pattern = redis_store::entries_pattern(prefix, name);
+            assert!(glob(
+                &pattern,
+                &redis_store::entry_key(prefix, name, "ab12")
+            ));
+            for other in names {
+                // Never the generation of any cache: deleting it would make
+                // the generation read like an older one again.
+                let generation = redis_store::generation_key(prefix, other);
+                assert!(!glob(&pattern, &generation), "{pattern} {generation}");
+                // Nor the entries of another cache whose name starts the
+                // same (`Cards` and `Cards::card`).
+                if other != name {
+                    let entry = redis_store::entry_key(prefix, other, "ab12");
+                    assert!(!glob(&pattern, &entry), "{pattern} {entry}");
+                }
+            }
+        }
     }
 }

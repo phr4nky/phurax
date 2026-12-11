@@ -38,8 +38,11 @@ fn embedded_v4(ip: Ipv6Addr) -> Option<Ipv4Addr> {
     let s = ip.segments();
     let tail = Ipv4Addr::new((s[6] >> 8) as u8, s[6] as u8, (s[7] >> 8) as u8, s[7] as u8);
     match s {
-        // ::ffff:a.b.c.d (mapped) and ::a.b.c.d (compatible, deprecated)
-        [0, 0, 0, 0, 0, 0xffff, _, _] | [0, 0, 0, 0, 0, 0, _, _] => Some(tail),
+        // ::ffff:a.b.c.d (mapped), ::ffff:0:a.b.c.d (translated, SIIT)
+        // and ::a.b.c.d (compatible, deprecated)
+        [0, 0, 0, 0, 0, 0xffff, _, _]
+        | [0, 0, 0, 0, 0xffff, 0, _, _]
+        | [0, 0, 0, 0, 0, 0, _, _] => Some(tail),
         // NAT64 64:ff9b::/96
         [0x64, 0xff9b, 0, 0, 0, 0, _, _] => Some(tail),
         // 6to4 2002:AABB:CCDD::/48
@@ -65,6 +68,9 @@ fn v6_reason(ip: Ipv6Addr) -> Option<&'static str> {
     }
     let s0 = ip.segments()[0];
     Some(match s0 {
+        // Local-use NAT64 (RFC 8215): translated to IPv4 by a gateway of
+        // the network itself, to any address including internal ones.
+        0x0064 if ip.segments()[1..3] == [0xff9b, 0x0001] => "local-use NAT64 (64:ff9b:1::/48)",
         _ if s0 & 0xfe00 == 0xfc00 => "unique local (fc00::/7)",
         _ if s0 & 0xffc0 == 0xfe80 => "link-local (fe80::/10)",
         _ if s0 & 0xffc0 == 0xfec0 => "site-local (fec0::/10)",
@@ -181,6 +187,11 @@ mod tests {
             "::ffff:169.254.169.254",
             "::127.0.0.1",
             "64:ff9b::a9fe:a9fe",
+            "64:ff9b:1::a9fe:a9fe",
+            "64:ff9b:1:a9fe:a9:fe00::",
+            "64:ff9b:1:ffff::8.8.8.8",
+            "::ffff:0:a9fe:a9fe",
+            "::ffff:0:127.0.0.1",
             "2002:7f00:1::",
             "fd00::1",
             "fe80::1",
@@ -197,7 +208,9 @@ mod tests {
             "100.128.0.1",
             "2606:4700::1111",
             "::ffff:8.8.8.8",
+            "::ffff:0:8.8.8.8",
             "2002:0808:0808::",
+            "64:ff9b:2::1",
         ] {
             assert!(!blocked(ip), "{ip}");
         }

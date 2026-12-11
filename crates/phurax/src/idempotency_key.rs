@@ -13,9 +13,12 @@
 //! [http.idempotency]
 //! store = "redis"                 # "memory" (per instance, default) or "redis" (shared)
 //! max_response_bytes = 1048576    # larger responses are not kept
-//! max_entries = 10000             # memory store: most keys held
-//! max_entries_per_caller = 1000   # memory store: most keys of one caller (default max_entries / 10)
-//! max_memory_bytes = 67108864     # memory store: most bytes held
+//! max_entries = 100000            # memory store: most keys held
+//! max_entries_per_caller = 1000   # memory store: most keys of one caller (default max_entries / 100, at least 100)
+//! max_memory_bytes = 67108864     # memory store: most bytes held (keys, responses, 256 per key)
+//! max_memory_bytes_per_caller = 671088 # memory store: most bytes of one caller (default max_memory_bytes / 100,
+//!                                 # at least 64 KiB; larger responses are sent, not kept)
+//! max_request_bytes = 1048576     # most request body bytes read to fingerprint a request (default http.max_body_bytes)
 //! ```
 //!
 //! - The first request with a key runs; its status, body and the headers
@@ -24,9 +27,19 @@
 //!   (default 24 hours). A retry with the same key and the same request gets
 //!   them back with `Idempotent-Replayed: true`; the handler does not run.
 //! - Keys are scoped to the caller: the principal's subject and tenant, for
-//!   anonymous requests the client address. A key of another caller is a
+//!   anonymous requests the client address (`http.rate_limit.trusted_proxies`
+//!   decides when `X-Forwarded-For` is believed). A key of another caller is a
 //!   new key, never someone else's response. Also part of the scope: the
-//!   endpoint, the method and the route template.
+//!   endpoint, the method and the route template. Anonymous clients behind
+//!   one address (a NAT, a proxy that is not trusted) share that scope: on
+//!   endpoints where that matters, require authentication. The quotas of
+//!   anonymous IPv6 clients count per network (`http.rate_limit.ipv6_prefix`,
+//!   default `/64`), as the rate limiter does, so the addresses of one
+//!   network share one quota.
+//! - The request body is read (to fingerprint it) up to `max_request_bytes`,
+//!   by default `http.max_body_bytes`, also for a request that declares
+//!   `multipart/form-data` (whose own limit is the larger upload limit):
+//!   larger bodies get `413`. Raise it for an idempotent upload endpoint.
 //! - The same key with a different request (SHA-256 of the path, query and
 //!   body) is refused with `422`; while the first request still runs, a
 //!   second one gets `409`.
@@ -34,18 +47,35 @@
 //!   and `429` are not kept: the key is released and a retry runs again (make
 //!   such handlers transactional). So is a request that was cancelled or
 //!   panicked.
-//! - A response larger than `max_response_bytes` is sent, not kept: the key
-//!   stays used, and a retry gets `409` instead of a second run.
+//! - A response larger than `max_response_bytes`, or than what is left of
+//!   the caller's share of the memory store (`max_memory_bytes_per_caller`,
+//!   a hundredth of `max_memory_bytes`: 655 KiB by default), is sent, not
+//!   kept: the key stays used, and a retry gets `409` instead of a second
+//!   run.
 //! - Keys have 1 to 255 visible ASCII characters (a quoted structured-field
 //!   string is accepted); others get `400`. `#[idempotent(required)]` refuses
 //!   requests without the header with `400`.
-//! - The store is fail-closed: while it is unreachable or full, idempotent
-//!   requests with a key get `503`. A full memory store first drops expired
-//!   keys, then the oldest completed ones; one caller holds at most
-//!   `max_entries_per_caller` keys (its own oldest completed key makes
-//!   room), so one caller cannot lock everyone else out.
+//! - The store is fail-closed: while it is unreachable, idempotent requests
+//!   with a key get `503`. A kept key is never evicted before its ttl ends
+//!   (an evicted key would let a retry run the request again). So the
+//!   memory store refuses new keys when there is no room, as narrowly as
+//!   possible: one caller holds at most `max_entries_per_caller` keys and
+//!   `max_memory_bytes_per_caller` bytes (a hundredth of the store), and the
+//!   anonymous callers of one network (an IPv6 `/48`, an IPv4 `/24`) a
+//!   tenth together; past that their new keys get `429`
+//!   with `Retry-After`; when the whole store is full, new keys get `503`
+//!   with `Retry-After`. Retries of kept keys are still answered, and
+//!   requests without an `Idempotency-Key` are never affected. Refusals are
+//!   counted (`http_server_idempotency_store_full_total`, by `reason`:
+//!   `caller_share`, `network_share`, `store_full`) and logged. What
+//!   remains: about a hundred identities (accounts, or anonymous clients
+//!   from ten networks) at their share still fill the memory store for
+//!   `ttl_secs`. Use the Redis store for endpoints with side effects, with
+//!   many clients or more than one instance (in prod the memory store logs
+//!   a warning at startup), or size `max_entries` and `max_memory_bytes`
+//!   for the keys of one `ttl_secs`.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::poll_fn;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -124,37 +154,115 @@ pub trait IdempotencyStore: Send + Sync + 'static {
 
     /// Removes `key` if it still holds `current`.
     fn remove<'a>(&'a self, key: &'a str, current: &'a [u8]) -> BoxFuture<'a, Result<()>>;
+
+    /// After [`put_new_for`](Self::put_new_for) refused a new key
+    /// (`Error::TooManyRequests`: `caller` holds its share;
+    /// `Error::Unavailable`: the store is full), how long until a key of
+    /// `caller` (of the whole store, for `""`) expires. Sent as
+    /// `Retry-After`. The default does not know (`None`).
+    fn retry_after(&self, caller: &str) -> Option<Duration> {
+        let _ = caller;
+        None
+    }
 }
 
 /// Keys in this process, bounded by entries and bytes, and per caller.
 ///
-/// When it is full, expired keys go first, then the oldest completed ones
-/// (their responses are no longer replayed). Keys of running requests are
-/// never evicted (that would run a request twice): when only those are
-/// left, new keys get `503`. One caller holds at most `max_per_caller`
-/// keys; past that its own oldest completed key makes room, so one caller
-/// cannot push everyone else out.
+/// A key is kept until its ttl ends, never evicted earlier: a completed key
+/// that went early would let the caller's retry run the request a second
+/// time (a second payment). So when there is no room, new keys are refused
+/// instead, as narrowly as possible:
+///
+/// - One caller holds at most `max_per_caller` keys and
+///   `max_bytes_per_caller` bytes. Past that, its new keys are refused with
+///   `429` (`Error::TooManyRequests`) until its own keys expire; other
+///   callers are not affected.
+/// - When the whole store is full, new keys are refused with `503`
+///   (`Error::Unavailable`) until keys expire. Retries of keys already held
+///   are still answered (replayed, or `409` while running), and requests
+///   without an `Idempotency-Key` are not affected.
+///
+/// [`retry_after`](IdempotencyStore::retry_after) tells how long until a key
+/// expires (`Retry-After`). Refusals are counted
+/// (`http_server_idempotency_store_full_total`, by `reason`) and logged at
+/// most once a minute, pointing to the shared store (`store = "redis"`),
+/// which is the store for many clients or more than one instance.
+///
+/// Bytes are the keys and values plus [`ENTRY_OVERHEAD`] per key (the
+/// indexes), so `max_bytes` bounds the memory the store uses.
 pub struct MemoryIdempotencyStore {
     entries: Mutex<MemoryEntries>,
     max_entries: usize,
     max_bytes: usize,
     max_per_caller: usize,
+    max_bytes_per_caller: usize,
+    /// Most keys and bytes of the anonymous callers of one network (an IPv6
+    /// `/48`, an IPv4 `/24`).
+    max_per_network: usize,
+    max_bytes_per_network: usize,
+    /// When a "caller over its share" / "network over its share" / "store
+    /// full" warning was last logged.
+    warned: Mutex<[Option<Instant>; 3]>,
+}
+
+/// The fewest keys a caller's default share holds, whatever `max_entries`.
+pub const MIN_ENTRIES_PER_CALLER: usize = 100;
+/// The fewest bytes a caller's default share holds, whatever
+/// `max_memory_bytes`.
+pub const MIN_BYTES_PER_CALLER: usize = 64 * 1024;
+
+/// A caller's default share: a hundredth, at least `min`, at most `max`.
+fn default_share(max: usize, min: usize) -> usize {
+    (max / 100).max(min).min(max)
+}
+
+/// Bytes counted per key besides the key and value (map entry, expiry
+/// index, caller bookkeeping).
+pub const ENTRY_OVERHEAD: usize = 256;
+
+/// The bytes a key costs in the memory store.
+fn cost(key: &str, value: &[u8]) -> usize {
+    key.len() + value.len() + ENTRY_OVERHEAD
 }
 
 struct Entry {
     until: Instant,
     value: Vec<u8>,
     caller: String,
-    /// Unique per write; orders completed keys oldest first.
+    /// The caller's network (see [`network_of`]), if it has one.
+    network: Option<String>,
+    /// Unique per write; tells keys with the same expiry apart.
     id: u64,
-    /// Completed (`replace`d), so it may be evicted.
-    done: bool,
+}
+
+/// The network an anonymous caller's quota belongs to: an IPv6 network
+/// (`network:<net>/<bits>`, longer than `/48`) by its `/48`, an IPv4
+/// address by its `/24`. Principals have none.
+fn network_of(caller: &str) -> Option<String> {
+    use std::net::{Ipv4Addr, Ipv6Addr};
+    if let Some((net, bits)) = caller
+        .strip_prefix("network:")
+        .and_then(|n| n.rsplit_once('/'))
+    {
+        let net: Ipv6Addr = net.parse().ok()?;
+        let bits: u8 = bits.parse().ok()?;
+        if bits <= 48 {
+            return None;
+        }
+        let net = Ipv6Addr::from(u128::from(net) & (u128::MAX << 80));
+        return Some(format!("{net}/48"));
+    }
+    let v4: Ipv4Addr = caller.strip_prefix("address:")?.parse().ok()?;
+    let net = Ipv4Addr::from(u32::from(v4) & 0xffff_ff00);
+    Some(format!("{net}/24"))
 }
 
 #[derive(Default)]
 struct CallerEntries {
     count: usize,
-    done: BTreeMap<u64, String>,
+    bytes: usize,
+    /// The caller's keys by expiry.
+    expiry: BTreeSet<(Instant, u64)>,
 }
 
 #[derive(Default)]
@@ -163,10 +271,21 @@ struct MemoryEntries {
     bytes: usize,
     /// All keys by expiry.
     expiry: BTreeMap<(Instant, u64), String>,
-    /// Completed keys, oldest first.
-    done: BTreeMap<u64, String>,
     callers: HashMap<String, CallerEntries>,
+    /// The same per network of anonymous callers.
+    networks: HashMap<String, CallerEntries>,
     next_id: u64,
+}
+
+/// Why a key does not fit.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Full {
+    /// The caller is at its share.
+    Caller,
+    /// The caller's network is at its share.
+    Network,
+    /// The store is full.
+    Store,
 }
 
 impl MemoryEntries {
@@ -192,33 +311,42 @@ impl MemoryEntries {
         let Some(e) = self.map.remove(key) else {
             return;
         };
-        self.bytes -= key.len() + e.value.len();
+        let size = cost(key, &e.value);
+        self.bytes -= size;
         self.expiry.remove(&(e.until, e.id));
-        if e.done {
-            self.done.remove(&e.id);
-        }
-        if let Some(c) = self.callers.get_mut(&e.caller) {
-            c.count -= 1;
-            if e.done {
-                c.done.remove(&e.id);
-            }
-            if c.count == 0 {
-                self.callers.remove(&e.caller);
+        for (map, who) in [
+            (&mut self.callers, Some(&e.caller)),
+            (&mut self.networks, e.network.as_ref()),
+        ] {
+            let Some(who) = who else { continue };
+            if let Some(c) = map.get_mut(who) {
+                c.count -= 1;
+                c.bytes -= size;
+                c.expiry.remove(&(e.until, e.id));
+                if c.count == 0 {
+                    map.remove(who);
+                }
             }
         }
     }
 
-    fn insert(&mut self, key: &str, caller: &str, value: &[u8], until: Instant, done: bool) {
+    fn insert(&mut self, key: &str, caller: &str, value: &[u8], until: Instant) {
         self.remove_key(key);
         self.next_id += 1;
         let id = self.next_id;
-        self.bytes += key.len() + value.len();
+        let size = cost(key, value);
+        self.bytes += size;
         self.expiry.insert((until, id), key.to_string());
+        let network = network_of(caller);
         let c = self.callers.entry(caller.to_string()).or_default();
         c.count += 1;
-        if done {
-            c.done.insert(id, key.to_string());
-            self.done.insert(id, key.to_string());
+        c.bytes += size;
+        c.expiry.insert((until, id));
+        if let Some(net) = &network {
+            let n = self.networks.entry(net.clone()).or_default();
+            n.count += 1;
+            n.bytes += size;
+            n.expiry.insert((until, id));
         }
         self.map.insert(
             key.to_string(),
@@ -226,74 +354,203 @@ impl MemoryEntries {
                 until,
                 value: value.to_vec(),
                 caller: caller.to_string(),
+                network,
                 id,
-                done,
             },
         );
-    }
-
-    /// Evicts the oldest completed key; `false` if there is none.
-    fn evict_oldest_done(&mut self) -> bool {
-        let Some((_, key)) = self.done.first_key_value() else {
-            return false;
-        };
-        let key = key.clone();
-        self.remove_key(&key);
-        true
-    }
-
-    /// Evicts the oldest completed key of `caller`; `false` if it has none.
-    fn evict_oldest_done_of(&mut self, caller: &str) -> bool {
-        let Some(key) = self
-            .callers
-            .get(caller)
-            .and_then(|c| c.done.first_key_value())
-            .map(|(_, k)| k.clone())
-        else {
-            return false;
-        };
-        self.remove_key(&key);
-        true
     }
 
     fn count_of(&self, caller: &str) -> usize {
         self.callers.get(caller).map_or(0, |c| c.count)
     }
+
+    fn bytes_of(&self, caller: &str) -> usize {
+        self.callers.get(caller).map_or(0, |c| c.bytes)
+    }
+
+    /// Keys and bytes held by the network `network`.
+    fn network_held(&self, network: &str) -> (usize, usize) {
+        self.networks
+            .get(network)
+            .map_or((0, 0), |c| (c.count, c.bytes))
+    }
+
+    /// When the next key of `caller` (of the store, for `None`) expires.
+    fn next_expiry(&self, caller: Option<&str>) -> Option<Instant> {
+        match caller {
+            Some(c) => self
+                .callers
+                .get(c)
+                .and_then(|c| c.expiry.first())
+                .map(|(until, _)| *until),
+            None => self.expiry.first_key_value().map(|((until, _), _)| *until),
+        }
+    }
 }
 
 impl MemoryIdempotencyStore {
-    /// At most `max_entries` keys and `max_bytes` bytes; one caller holds
-    /// at most a tenth of the keys (see [`max_per_caller`](Self::max_per_caller)).
+    /// At most `max_entries` keys and `max_bytes` bytes. One caller holds
+    /// at most a hundredth of the keys (at least
+    /// [`MIN_ENTRIES_PER_CALLER`]) and of the bytes (at least
+    /// [`MIN_BYTES_PER_CALLER`]), so it takes about a hundred callers to
+    /// fill the store (see [`max_per_caller`](Self::max_per_caller) and
+    /// [`max_bytes_per_caller`](Self::max_bytes_per_caller)). The anonymous
+    /// callers of one network (an IPv6 `/48`, an IPv4 `/24`) hold at most a
+    /// tenth together.
     pub fn new(max_entries: usize, max_bytes: usize) -> Self {
         let max_entries = max_entries.max(1);
+        let max_bytes = max_bytes.max(1);
+        let max_per_caller = default_share(max_entries, MIN_ENTRIES_PER_CALLER);
+        let max_bytes_per_caller = default_share(max_bytes, MIN_BYTES_PER_CALLER);
         Self {
             entries: Mutex::new(MemoryEntries::default()),
             max_entries,
-            max_bytes: max_bytes.max(1),
-            max_per_caller: (max_entries / 10).max(1),
+            max_bytes,
+            max_per_caller,
+            max_bytes_per_caller,
+            max_per_network: (max_entries / 10).max(max_per_caller),
+            max_bytes_per_network: (max_bytes / 10).max(max_bytes_per_caller),
+            warned: Mutex::new([None, None, None]),
         }
     }
 
     /// At most `max` keys per caller (at least 1, at most `max_entries`).
+    /// The share of a network is at least as large.
     pub fn max_per_caller(mut self, max: usize) -> Self {
         self.max_per_caller = max.clamp(1, self.max_entries);
+        self.max_per_network = self.max_per_network.max(self.max_per_caller);
         self
     }
 
-    fn full() -> Error {
-        Error::unavailable("the idempotency store is full")
+    /// At most `max` bytes (keys, kept responses and
+    /// [`ENTRY_OVERHEAD`] per key) per caller (at least 1, at most
+    /// `max_bytes`). The share of a network is at least as large.
+    pub fn max_bytes_per_caller(mut self, max: usize) -> Self {
+        self.max_bytes_per_caller = max.clamp(1, self.max_bytes);
+        self.max_bytes_per_network = self.max_bytes_per_network.max(self.max_bytes_per_caller);
+        self
     }
 
-    fn caller_full() -> Error {
-        Error::unavailable("too many idempotent requests of this caller are still running")
+    /// The keys and bytes one caller may hold.
+    pub fn caller_share(&self) -> (usize, usize) {
+        (self.max_per_caller, self.max_bytes_per_caller)
+    }
+
+    /// Whether `size` more bytes (and one more key when `new_key`) fit for
+    /// `caller`. Nothing is evicted. An empty caller is unscoped
+    /// (`put_new`): no per-caller share.
+    fn room(
+        &self,
+        e: &MemoryEntries,
+        caller: &str,
+        size: usize,
+        new_key: bool,
+    ) -> std::result::Result<(), Full> {
+        let extra = usize::from(new_key);
+        if !caller.is_empty()
+            && (e.count_of(caller) + extra > self.max_per_caller
+                || e.bytes_of(caller) + size > self.max_bytes_per_caller)
+        {
+            return Err(Full::Caller);
+        }
+        if let Some(net) = network_of(caller) {
+            let (count, bytes) = e.network_held(&net);
+            if count + extra > self.max_per_network || bytes + size > self.max_bytes_per_network {
+                return Err(Full::Network);
+            }
+        }
+        if e.map.len() + extra > self.max_entries || e.bytes + size > self.max_bytes {
+            return Err(Full::Store);
+        }
+        Ok(())
+    }
+
+    /// The error for a refused new key: counted, and logged at most once a
+    /// minute per kind.
+    fn refuse(&self, full: Full, e: &MemoryEntries, caller: &str) -> Error {
+        let reason = match full {
+            Full::Caller => "caller_share",
+            Full::Network => "network_share",
+            Full::Store => "store_full",
+        };
+        metrics::counter!("http_server_idempotency_store_full_total", "reason" => reason)
+            .increment(1);
+        let now = Instant::now();
+        let log = {
+            let mut warned = self.warned.lock().unwrap_or_else(|p| p.into_inner());
+            let slot = &mut warned[full as usize];
+            let due = slot.is_none_or(|t| now.duration_since(t) >= Duration::from_secs(60));
+            if due {
+                *slot = Some(now);
+            }
+            due
+        };
+        match full {
+            Full::Caller => {
+                if log {
+                    tracing::warn!(
+                        caller,
+                        keys = e.count_of(caller),
+                        bytes = e.bytes_of(caller),
+                        max_entries_per_caller = self.max_per_caller,
+                        max_memory_bytes_per_caller = self.max_bytes_per_caller,
+                        "idempotency: a caller holds its whole share of the memory store; its new keys get 429 until its keys expire \
+                         (kept keys are never evicted early). Raise http.idempotency.max_entries_per_caller / \
+                         max_memory_bytes_per_caller, or use the shared store (http.idempotency.store = \"redis\")"
+                    );
+                }
+                Error::too_many_requests(
+                    "this caller holds too many Idempotency-Keys at the moment: retry later with the same key",
+                )
+            }
+            Full::Network => {
+                if log {
+                    let net = network_of(caller).unwrap_or_default();
+                    let (keys, bytes) = e.network_held(&net);
+                    tracing::warn!(
+                        network = %net,
+                        keys,
+                        bytes,
+                        max_entries = self.max_per_network,
+                        max_memory_bytes = self.max_bytes_per_network,
+                        "idempotency: the anonymous callers of one network hold a tenth of the memory store; \
+                         their new keys get 429 until their keys expire (kept keys are never evicted early). \
+                         Require authentication on such endpoints, or use the shared store (http.idempotency.store = \"redis\")"
+                    );
+                }
+                Error::too_many_requests(
+                    "the clients of this network hold too many Idempotency-Keys at the moment: retry later with the same key",
+                )
+            }
+            Full::Store => {
+                if log {
+                    tracing::warn!(
+                        keys = e.map.len(),
+                        bytes = e.bytes,
+                        max_entries = self.max_entries,
+                        max_memory_bytes = self.max_bytes,
+                        "idempotency: the memory store is full; new Idempotency-Keys get 503 until keys expire \
+                         (kept keys are never evicted early, requests without a key are not affected). \
+                         Use the shared store (http.idempotency.store = \"redis\"), or raise \
+                         http.idempotency.max_entries / max_memory_bytes"
+                    );
+                }
+                Error::unavailable("the idempotency store is full")
+            }
+        }
     }
 }
 
 impl Default for MemoryIdempotencyStore {
     fn default() -> Self {
-        Self::new(10_000, 64 * 1024 * 1024)
+        Self::new(DEFAULT_MAX_ENTRIES, DEFAULT_MAX_MEMORY_BYTES)
     }
 }
+
+/// Default of `max_entries` of the memory store.
+const DEFAULT_MAX_ENTRIES: usize = 100_000;
+/// Default of `max_memory_bytes` of the memory store.
+const DEFAULT_MAX_MEMORY_BYTES: usize = 64 * 1024 * 1024;
 
 impl IdempotencyStore for MemoryIdempotencyStore {
     fn put_new<'a>(
@@ -319,20 +576,10 @@ impl IdempotencyStore for MemoryIdempotencyStore {
                 return Ok(Some(v.clone()));
             }
             e.purge(now);
-            // The caller's own oldest completed keys make room first (an
-            // empty caller is unscoped: `put_new`).
-            while !caller.is_empty() && e.count_of(caller) >= self.max_per_caller {
-                if !e.evict_oldest_done_of(caller) {
-                    return Err(Self::caller_full());
-                }
+            if let Err(full) = self.room(&e, caller, cost(key, value), true) {
+                return Err(self.refuse(full, &e, caller));
             }
-            let size = key.len() + value.len();
-            while e.map.len() >= self.max_entries || e.bytes + size > self.max_bytes {
-                if !e.evict_oldest_done() {
-                    return Err(Self::full());
-                }
-            }
-            e.insert(key, caller, value, now + ttl, false);
+            e.insert(key, caller, value, now + ttl);
             Ok(None)
         })
     }
@@ -351,21 +598,22 @@ impl IdempotencyStore for MemoryIdempotencyStore {
                 return Ok(());
             }
             let grows = value.len().saturating_sub(current.len());
-            if e.bytes + grows > self.max_bytes {
-                e.purge(now);
-                // Older completed keys make room; never this running one.
-                while e.bytes + grows > self.max_bytes {
-                    if !e.evict_oldest_done() {
-                        return Err(Self::full());
-                    }
-                }
-            }
             let caller = e
                 .map
                 .get(key)
                 .map(|en| en.caller.clone())
                 .unwrap_or_default();
-            e.insert(key, &caller, value, now + ttl, true);
+            if grows > 0 {
+                e.purge(now);
+                // Nothing is evicted for a larger value either: the caller
+                // keeps the key without the response (`Unkept`).
+                if self.room(&e, &caller, grows, false).is_err() {
+                    return Err(Error::too_large(
+                        "no room to keep this response in the idempotency store",
+                    ));
+                }
+            }
+            e.insert(key, &caller, value, now + ttl);
             Ok(())
         })
     }
@@ -382,6 +630,22 @@ impl IdempotencyStore for MemoryIdempotencyStore {
             Ok(())
         })
     }
+
+    fn retry_after(&self, caller: &str) -> Option<Duration> {
+        let now = Instant::now();
+        let e = self.entries.lock().unwrap_or_else(|p| p.into_inner());
+        // A caller below its share waits for its network's next key.
+        let network = network_of(caller).filter(|_| e.count_of(caller) < self.max_per_caller);
+        let until = match network {
+            Some(net) => e
+                .networks
+                .get(&net)
+                .and_then(|n| n.expiry.first())
+                .map(|(until, _)| *until),
+            None => e.next_expiry((!caller.is_empty()).then_some(caller)),
+        }?;
+        Some(until.saturating_duration_since(now))
+    }
 }
 
 /// The store and limits of `[http.idempotency]`, used by every
@@ -393,6 +657,10 @@ pub struct IdempotencyKeys {
     /// How long a running request holds its key: past the request timeout,
     /// so a crashed instance does not block the key for good.
     lock_ttl: Duration,
+    /// Most request body bytes read to fingerprint a request.
+    max_request_bytes: usize,
+    /// Network size of an anonymous IPv6 caller for the per-caller quotas.
+    ipv6_prefix: u8,
 }
 
 impl IdempotencyKeys {
@@ -407,9 +675,31 @@ impl IdempotencyKeys {
             store,
             max_response_bytes,
             lock_ttl,
+            max_request_bytes: DEFAULT_MAX_REQUEST_BYTES,
+            ipv6_prefix: IPV6_PREFIX,
         }
     }
+
+    /// Reads at most `max` request body bytes to fingerprint a request
+    /// (default 1 MiB, `http.max_body_bytes` when configured), whatever
+    /// larger limit the request has (an upload's): larger bodies get `413`.
+    pub fn max_request_bytes(mut self, max: usize) -> Self {
+        self.max_request_bytes = max.max(1);
+        self
+    }
+
+    /// Counts the keys of anonymous IPv6 callers per `/bits` network for
+    /// the per-caller quotas (default 64, as `http.rate_limit.ipv6_prefix`).
+    pub fn ipv6_prefix(mut self, bits: u8) -> Self {
+        self.ipv6_prefix = bits.clamp(1, 128);
+        self
+    }
 }
+
+/// Default of `max_request_bytes` (and of `http.max_body_bytes`).
+const DEFAULT_MAX_REQUEST_BYTES: usize = 1024 * 1024;
+/// Default network size of an anonymous IPv6 caller (as the rate limiter).
+const IPV6_PREFIX: u8 = 64;
 
 /// What a key holds (encoded as bytes for the store).
 #[derive(Debug, PartialEq)]
@@ -552,16 +842,36 @@ fn header_key(headers: &HeaderMap) -> std::result::Result<Option<String>, &'stat
     Ok(Some(String::from_utf8_lossy(bytes).into_owned()))
 }
 
-/// Who the key belongs to: the principal (subject and tenant) or, for
-/// anonymous requests, the client address. `None` when neither is known.
-fn caller(req: &Request) -> Option<String> {
+/// Who the key belongs to: `(scope, quota)`. The scope is the principal
+/// (subject and tenant) or, for anonymous requests, the client address; the
+/// quota is counted per scope too, except for an anonymous IPv6 client: per
+/// `/ipv6_prefix` network, so a client cannot get a fresh quota from each
+/// address of its network. `None` when neither is known.
+fn caller(req: &Request, ipv6_prefix: u8) -> Option<(String, String)> {
     if let Some(p) = req.extensions().get::<Principal>() {
         let tenant = p.tenant.as_deref().unwrap_or("");
-        return Some(format!("principal:{}:{tenant}:{}", tenant.len(), p.subject));
+        let scope = format!("principal:{}:{tenant}:{}", tenant.len(), p.subject);
+        return Some((scope.clone(), scope));
     }
     req.extensions()
         .get::<phurax_web::hardening::ClientIp>()
-        .map(|ip| format!("address:{}", ip.0))
+        .map(|ip| address_caller(ip.0, ipv6_prefix))
+}
+
+/// The scope and quota key of an anonymous client address.
+fn address_caller(ip: std::net::IpAddr, ipv6_prefix: u8) -> (String, String) {
+    use std::net::IpAddr;
+    let ip = ip.to_canonical();
+    let quota = match ip {
+        IpAddr::V4(v4) => format!("address:{v4}"),
+        IpAddr::V6(v6) => {
+            let bits = u32::from(ipv6_prefix.clamp(1, 128));
+            let mask = u128::MAX.checked_shl(128 - bits).unwrap_or(0);
+            let net = std::net::Ipv6Addr::from(u128::from(v6) & mask);
+            format!("network:{net}/{bits}")
+        }
+    };
+    (format!("address:{ip}"), quota)
 }
 
 fn hash_fields(fields: &[&[u8]]) -> [u8; 32] {
@@ -608,6 +918,15 @@ fn unavailable(e: &Error) -> Response {
         StatusCode::SERVICE_UNAVAILABLE,
         "idempotent requests are unavailable at the moment: retry later with the same Idempotency-Key",
     )
+}
+
+/// Sets `Retry-After` (whole seconds, at least 1) when the store knows it.
+fn retry_after(res: &mut Response, after: Option<Duration>) {
+    if let Some(after) = after {
+        let secs = after.as_secs() + u64::from(after.subsec_nanos() > 0);
+        res.headers_mut()
+            .insert(header::RETRY_AFTER, HeaderValue::from(secs.max(1)));
+    }
 }
 
 /// A key held by a running request; released when dropped unless the
@@ -763,7 +1082,12 @@ pub async fn __endpoint(
         Ok(None) => return next.run(req).await,
         Err(reason) => return problem(StatusCode::BAD_REQUEST, reason),
     };
-    let Some(caller) = caller(&req) else {
+    let keys = req
+        .extensions()
+        .get::<IdempotencyKeys>()
+        .cloned()
+        .unwrap_or_else(fallback_keys);
+    let Some((caller, quota)) = caller(&req, keys.ipv6_prefix) else {
         // Anonymous, and no client address (a server without one): no scope
         // to keep a response in that only this caller could read.
         tracing::debug!(
@@ -772,15 +1096,11 @@ pub async fn __endpoint(
         );
         return next.run(req).await;
     };
-    let keys = req
-        .extensions()
-        .get::<IdempotencyKeys>()
-        .cloned()
-        .unwrap_or_else(fallback_keys);
-    let max_body = req
-        .extensions()
-        .get::<phurax_web::hardening::MaxBodyBytes>()
-        .map_or(1024 * 1024, |m| m.0);
+    // The endpoint's own body limit, never the larger upload limit a
+    // request gets by declaring `multipart/form-data`: this layer buffers
+    // the body before any extractor could refuse it.
+    let max_body =
+        phurax_web::hardening::MaxBodyBytes::limit(req.extensions(), keys.max_request_bytes);
     let (parts, body) = req.into_parts();
     let Ok(bytes) = axum::body::to_bytes(body, max_body).await else {
         return problem(
@@ -808,10 +1128,25 @@ pub async fn __endpoint(
     .encode();
     let held = match keys
         .store
-        .put_new_for(&caller, &store_key, &running, keys.lock_ttl)
+        .put_new_for(&quota, &store_key, &running, keys.lock_ttl)
         .await
     {
-        Err(e) => return unavailable(&e),
+        Err(e) if e.status() == StatusCode::TOO_MANY_REQUESTS => {
+            // This caller holds its share of keys: only its new keys wait.
+            count("caller_full");
+            tracing::debug!(endpoint = action, error = %e, "idempotency: caller over its share");
+            let mut res = problem(
+                StatusCode::TOO_MANY_REQUESTS,
+                "too many Idempotency-Keys of this caller are kept at the moment: retry later with the same key",
+            );
+            retry_after(&mut res, keys.store.retry_after(&quota));
+            return res;
+        }
+        Err(e) => {
+            let mut res = unavailable(&e);
+            retry_after(&mut res, keys.store.retry_after(""));
+            return res;
+        }
         Ok(Some(existing)) => {
             let Some(record) = Record::decode(&existing) else {
                 return unavailable(&Error::unavailable("unreadable idempotency record"));
@@ -852,7 +1187,7 @@ pub async fn __endpoint(
                     count("unkept");
                     problem(
                         StatusCode::CONFLICT,
-                        "the request with this Idempotency-Key was processed, but its response was too large to keep: it is not sent again",
+                        "the request with this Idempotency-Key was processed, but its response could not be kept (too large, or no room in the store): it is not sent again",
                     )
                 }
             };
@@ -923,6 +1258,8 @@ struct IdempotencyConfig {
     max_entries: usize,
     max_entries_per_caller: Option<usize>,
     max_memory_bytes: usize,
+    max_memory_bytes_per_caller: Option<usize>,
+    max_request_bytes: Option<usize>,
 }
 
 impl Default for IdempotencyConfig {
@@ -930,9 +1267,11 @@ impl Default for IdempotencyConfig {
         Self {
             store: "memory".into(),
             max_response_bytes: 1024 * 1024,
-            max_entries: 10_000,
+            max_entries: DEFAULT_MAX_ENTRIES,
             max_entries_per_caller: None,
-            max_memory_bytes: 64 * 1024 * 1024,
+            max_memory_bytes: DEFAULT_MAX_MEMORY_BYTES,
+            max_memory_bytes_per_caller: None,
+            max_request_bytes: None,
         }
     }
 }
@@ -957,7 +1296,7 @@ impl Extension for IdempotencyKeyExtension {
         }
         if cfg.max_entries == 0 || cfg.max_memory_bytes == 0 {
             return Err(Error::config(
-                "http.idempotency.max_entries and max_memory_bytes must be at least 1 (defaults 10000 and 67108864)",
+                "http.idempotency.max_entries and max_memory_bytes must be at least 1 (defaults 100000 and 67108864)",
             ));
         }
         let store: Arc<dyn IdempotencyStore> = match cfg.store.as_str() {
@@ -966,10 +1305,46 @@ impl Extension for IdempotencyKeyExtension {
                 if let Some(max) = cfg.max_entries_per_caller {
                     if max == 0 {
                         return Err(Error::config(
-                            "http.idempotency.max_entries_per_caller must be at least 1 (default: a tenth of max_entries)",
+                            "http.idempotency.max_entries_per_caller must be at least 1 (default: a hundredth of max_entries, at least 100)",
                         ));
                     }
                     store = store.max_per_caller(max);
+                }
+                if let Some(max) = cfg.max_memory_bytes_per_caller {
+                    if max == 0 {
+                        return Err(Error::config(
+                            "http.idempotency.max_memory_bytes_per_caller must be at least 1 (default: a hundredth of max_memory_bytes, at least 64 KiB)",
+                        ));
+                    }
+                    store = store.max_bytes_per_caller(max);
+                }
+                // The share stays a fraction of the store, so filling it
+                // takes about a hundred callers whatever the response size:
+                // a response larger than what is left of its caller's share
+                // is sent but not kept (a retry gets 409, never a second
+                // run).
+                let (_, bytes) = store.caller_share();
+                if cfg.max_response_bytes.saturating_add(ENTRY_OVERHEAD + 1024) > bytes {
+                    tracing::info!(
+                        max_response_bytes = cfg.max_response_bytes,
+                        max_memory_bytes_per_caller = bytes,
+                        "idempotency: responses larger than a caller's share of the memory store are sent \
+                         but not kept: a retry with the same key gets 409 instead of the response. Raise \
+                         http.idempotency.max_memory_bytes_per_caller (and max_memory_bytes) to keep them"
+                    );
+                }
+                if !config.profile().is_dev_or_test() {
+                    let (keys, bytes) = store.caller_share();
+                    tracing::warn!(
+                        max_entries = cfg.max_entries,
+                        max_memory_bytes = cfg.max_memory_bytes,
+                        max_entries_per_caller = keys,
+                        max_memory_bytes_per_caller = bytes,
+                        "idempotency: http.idempotency.store = \"memory\" keeps keys in this instance only, \
+                         and a kept key is never evicted early: about a hundred callers at their share fill it, \
+                         and then new Idempotency-Keys get 503 until keys expire. For endpoints with side \
+                         effects (payments, orders) use the shared store (http.idempotency.store = \"redis\")"
+                    );
                 }
                 Arc::new(store)
             }
@@ -988,11 +1363,21 @@ impl Extension for IdempotencyKeyExtension {
         } else {
             Duration::from_secs(600)
         };
-        container.insert(IdempotencyKeys::new(
-            store,
-            cfg.max_response_bytes,
-            lock_ttl,
-        ));
+        let max_request_bytes = match cfg.max_request_bytes {
+            Some(0) => {
+                return Err(Error::config(
+                    "http.idempotency.max_request_bytes must be at least 1 (default: http.max_body_bytes)",
+                ));
+            }
+            Some(max) => max,
+            None => config.get_or("http.max_body_bytes", DEFAULT_MAX_REQUEST_BYTES)?,
+        };
+        let ipv6_prefix: u8 = config.get_or("http.rate_limit.ipv6_prefix", IPV6_PREFIX)?;
+        container.insert(
+            IdempotencyKeys::new(store, cfg.max_response_bytes, lock_ttl)
+                .max_request_bytes(max_request_bytes)
+                .ipv6_prefix(ipv6_prefix),
+        );
         Ok(())
     }
 
@@ -1007,7 +1392,7 @@ impl Extension for IdempotencyKeyExtension {
 #[cfg(not(feature = "redis"))]
 fn redis_store(_: &Container) -> Result<Arc<dyn IdempotencyStore>> {
     Err(Error::config(
-        "http.idempotency.store = \"redis\" needs the `redis` feature of phurax (`cargo phurax add redis`)",
+        "http.idempotency.store = \"redis\" needs the `redis` feature of phurax (`cargo-phurax add redis`)",
     ))
 }
 
@@ -1221,40 +1606,199 @@ mod tests {
         assert_eq!(store.put_new("k", b"again", ttl).await.unwrap(), None);
     }
 
+    fn status(r: Result<Option<Vec<u8>>>) -> StatusCode {
+        r.expect_err("refused").status()
+    }
+
+    /// The indexes agree with the keys.
+    fn assert_consistent(store: &MemoryIdempotencyStore) {
+        let e = store.entries.lock().unwrap();
+        assert_eq!(e.expiry.len(), e.map.len());
+        assert_eq!(
+            e.bytes,
+            e.map.iter().map(|(k, v)| cost(k, &v.value)).sum::<usize>()
+        );
+        for (who, c) in &e.callers {
+            let mine: Vec<_> = e.map.iter().filter(|(_, v)| &v.caller == who).collect();
+            assert_eq!(c.count, mine.len(), "{who}");
+            assert_eq!(c.expiry.len(), mine.len(), "{who}");
+            assert_eq!(
+                c.bytes,
+                mine.iter().map(|(k, v)| cost(k, &v.value)).sum::<usize>(),
+                "{who}"
+            );
+        }
+        assert_eq!(
+            e.callers.values().map(|c| c.count).sum::<usize>(),
+            e.map.len()
+        );
+        for (net, c) in &e.networks {
+            let mine: Vec<_> = e
+                .map
+                .iter()
+                .filter(|(_, v)| v.network.as_ref() == Some(net))
+                .collect();
+            assert_eq!(c.count, mine.len(), "{net}");
+            assert_eq!(c.expiry.len(), mine.len(), "{net}");
+            assert_eq!(
+                c.bytes,
+                mine.iter().map(|(k, v)| cost(k, &v.value)).sum::<usize>(),
+                "{net}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn filling_the_store_takes_a_hundred_identities() {
+        // The default shares of a 10000-key store: 100 keys per caller.
+        let store = MemoryIdempotencyStore::new(10_000, 64 * 1024 * 1024);
+        assert_eq!(store.caller_share().0, 100);
+        let ttl = Duration::from_secs(3600);
+        let put = |who: String, k: String| {
+            let store = &store;
+            async move { store.put_new_for(&who, &k, b"run", ttl).await }
+        };
+        // Ten accounts at their share hold a tenth of the store, not all of
+        // it: each further key of theirs gets 429, an honest caller's new
+        // key still gets in.
+        for who in 0..10 {
+            for i in 0..100 {
+                assert_eq!(
+                    put(format!("principal:m{who}"), format!("m{who}-{i}"))
+                        .await
+                        .unwrap(),
+                    None
+                );
+            }
+            assert_eq!(
+                status(put(format!("principal:m{who}"), format!("m{who}-x")).await),
+                StatusCode::TOO_MANY_REQUESTS
+            );
+        }
+        assert_eq!(
+            put("principal:alice".into(), "a-1".into()).await.unwrap(),
+            None
+        );
+        // Anonymous clients from 100 /64s of one /48 hold at most a tenth
+        // together (1000 keys): then their new keys get 429, not the store
+        // 503, and other networks still get keys.
+        let mut refused = 0;
+        for net in 0..100 {
+            for i in 0..100 {
+                let who = format!("network:2001:db8:1:{net:x}::/64");
+                match put(who, format!("n{net}-{i}")).await {
+                    Ok(None) => {}
+                    Err(e) if e.status() == StatusCode::TOO_MANY_REQUESTS => refused += 1,
+                    other => panic!("{other:?}"),
+                }
+            }
+        }
+        assert_eq!(refused, 100 * 100 - 1000);
+        assert!(store.retry_after("network:2001:db8:1:ff::/64").unwrap() <= ttl);
+        assert_eq!(
+            put("network:2001:db8:2:1::/64".into(), "v-1".into())
+                .await
+                .unwrap(),
+            None
+        );
+        // IPv4 clients count per /24 the same way.
+        assert_eq!(
+            put("address:192.0.2.7".into(), "v4-1".into())
+                .await
+                .unwrap(),
+            None
+        );
+        assert_consistent(&store);
+        // Filling the rest takes another 78 callers at their share.
+        let held = store.entries.lock().unwrap().map.len();
+        assert_eq!(held, 1000 + 1 + 1000 + 2);
+        let mut callers = 0;
+        'fill: for who in 0.. {
+            callers += 1;
+            for i in 0..100 {
+                match put(format!("principal:f{who}"), format!("f{who}-{i}")).await {
+                    Ok(None) => {}
+                    Err(e) if e.status() == StatusCode::SERVICE_UNAVAILABLE => break 'fill,
+                    other => panic!("{other:?}"),
+                }
+            }
+        }
+        assert_eq!(callers, 80);
+        assert_consistent(&store);
+    }
+
     #[tokio::test]
     async fn memory_store_is_bounded_and_expires() {
-        let store = MemoryIdempotencyStore::new(2, 64);
+        let store = MemoryIdempotencyStore::new(2, 1 << 20);
         let short = Duration::from_millis(20);
         let long = Duration::from_secs(60);
         assert_eq!(store.put_new("a", b"1", short).await.unwrap(), None);
         assert_eq!(store.put_new("b", b"2", long).await.unwrap(), None);
         // Full while both run: refused, not evicted (that would run a
         // request twice).
-        assert!(store.put_new("c", b"3", long).await.is_err());
+        assert_eq!(
+            status(store.put_new("c", b"3", long).await),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert!(store.retry_after("").unwrap() <= short);
         tokio::time::sleep(Duration::from_millis(40)).await;
         // `a` expired: its place is free again.
         assert_eq!(store.put_new("c", b"3", long).await.unwrap(), None);
-        // The byte limit holds too.
-        let big = MemoryIdempotencyStore::new(10, 16);
+        // Completed keys are not evicted either.
+        store.replace("b", b"2", b"done", long).await.unwrap();
+        store.replace("c", b"3", b"done", long).await.unwrap();
+        assert!(store.put_new("d", b"4", long).await.is_err());
+        assert_eq!(
+            store.put_new("b", b"x", long).await.unwrap(),
+            Some(b"done".to_vec())
+        );
+        // The byte limit holds too, with the overhead of a key counted.
+        let big = MemoryIdempotencyStore::new(10, ENTRY_OVERHEAD + 16);
         assert!(big.put_new("k", &[0; 32], long).await.is_err());
         assert_eq!(big.put_new("k", &[0; 4], long).await.unwrap(), None);
         assert!(big.replace("k", &[0; 4], &[1; 32], long).await.is_err());
+        assert_eq!(
+            big.put_new("k", b"x", long).await.unwrap(),
+            Some(vec![0; 4])
+        );
+        assert_consistent(&store);
+        assert_consistent(&big);
     }
 
     #[tokio::test]
-    async fn one_caller_cannot_fill_the_store() {
+    async fn a_caller_over_its_share_waits_for_its_own_keys() {
         let store = MemoryIdempotencyStore::new(10, 1 << 20).max_per_caller(3);
         let ttl = Duration::from_secs(60);
-        // The attacker's keys complete (e.g. 404): it keeps at most 3, its
-        // own oldest completed keys make room.
-        for i in 0..50 {
+        for i in 0..3 {
             let k = format!("attacker-{i}");
             assert_eq!(
                 store.put_new_for("mallory", &k, b"run", ttl).await.unwrap(),
-                None,
-                "{k}"
+                None
             );
             store.replace(&k, b"run", b"done", ttl).await.unwrap();
+        }
+        // Over its share: its new keys get 429 until its keys expire, and
+        // none of its kept keys is evicted.
+        for i in 3..50 {
+            assert_eq!(
+                status(
+                    store
+                        .put_new_for("mallory", &format!("attacker-{i}"), b"run", ttl)
+                        .await
+                ),
+                StatusCode::TOO_MANY_REQUESTS
+            );
+        }
+        let after = store.retry_after("mallory").unwrap();
+        assert!(after > Duration::from_secs(58) && after <= ttl, "{after:?}");
+        for i in 0..3 {
+            assert_eq!(
+                store
+                    .put_new_for("mallory", &format!("attacker-{i}"), b"run", ttl)
+                    .await
+                    .unwrap(),
+                Some(b"done".to_vec())
+            );
         }
         // Everyone else still gets new keys.
         for who in ["alice", "bob", "carol"] {
@@ -1267,23 +1811,17 @@ mod tests {
                 "{who}"
             );
         }
-        // The newest completed keys of the attacker are still replayed.
-        assert_eq!(
-            store
-                .put_new_for("mallory", "attacker-49", b"run", ttl)
-                .await
-                .unwrap(),
-            Some(b"done".to_vec())
-        );
-        // Running keys are never evicted: a caller with only running keys
-        // at its quota is refused, others are not.
+        // Running keys count too; a retry of one still gets `run` (409).
         for i in 0..3 {
             store
                 .put_new_for("slow", &format!("s{i}"), b"run", ttl)
                 .await
                 .unwrap();
         }
-        assert!(store.put_new_for("slow", "s3", b"run", ttl).await.is_err());
+        assert_eq!(
+            status(store.put_new_for("slow", "s3", b"run", ttl).await),
+            StatusCode::TOO_MANY_REQUESTS
+        );
         assert_eq!(
             store
                 .put_new_for("slow", "s0", b"other", ttl)
@@ -1291,46 +1829,213 @@ mod tests {
                 .unwrap(),
             Some(b"run".to_vec())
         );
+        // An expired key frees the share.
+        let short = MemoryIdempotencyStore::new(10, 1 << 20).max_per_caller(1);
+        short
+            .put_new_for("a", "1", b"run", Duration::from_millis(20))
+            .await
+            .unwrap();
+        assert!(short.put_new_for("a", "2", b"run", ttl).await.is_err());
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert_eq!(
+            short.put_new_for("a", "2", b"run", ttl).await.unwrap(),
+            None
+        );
+        assert_consistent(&store);
+        assert_consistent(&short);
     }
 
     #[tokio::test]
-    async fn a_full_store_evicts_completed_keys_oldest_first() {
-        let store = MemoryIdempotencyStore::new(3, 1 << 20).max_per_caller(3);
+    async fn a_full_store_refuses_new_keys_and_answers_kept_ones() {
+        // Ten callers at their share fill the store with completed keys
+        // (many identities, or a day of ordinary traffic).
+        let store = MemoryIdempotencyStore::new(100, 1 << 20).max_per_caller(10);
         let ttl = Duration::from_secs(60);
-        for (who, k) in [("a", "1"), ("b", "2"), ("c", "3")] {
-            store.put_new_for(who, k, b"run", ttl).await.unwrap();
+        for who in 0..10 {
+            for i in 0..10 {
+                let k = format!("c{who}-{i}");
+                store
+                    .put_new_for(&format!("caller{who}"), &k, b"run", ttl)
+                    .await
+                    .unwrap();
+                store.replace(&k, b"run", b"done", ttl).await.unwrap();
+            }
         }
-        store.replace("2", b"run", b"done", ttl).await.unwrap();
-        store.replace("1", b"run", b"done", ttl).await.unwrap();
-        // Full: `2` completed first and goes; `1` and the running `3` stay.
+        // A new key gets 503 with a Retry-After; nothing is evicted.
+        for who in ["alice", "bob"] {
+            assert_eq!(
+                status(
+                    store
+                        .put_new_for(who, &format!("{who}-k"), b"run", ttl)
+                        .await
+                ),
+                StatusCode::SERVICE_UNAVAILABLE
+            );
+        }
+        assert!(store.retry_after("").unwrap() <= ttl);
+        for who in 0..10 {
+            for i in 0..10 {
+                assert_eq!(
+                    store
+                        .put_new_for("x", &format!("c{who}-{i}"), b"x", ttl)
+                        .await
+                        .unwrap(),
+                    Some(b"done".to_vec())
+                );
+            }
+        }
+        assert_consistent(&store);
+        // Bytes: large responses fill the store; a new key waits, the kept
+        // ones stay.
+        let per = cost("m0", &[7; 100]);
+        let bytes = MemoryIdempotencyStore::new(1000, 3 * per).max_bytes_per_caller(3 * per);
+        for i in 0..3 {
+            let k = format!("m{i}");
+            bytes.put_new_for("mallory", &k, b"r", ttl).await.unwrap();
+            bytes.replace(&k, b"r", &[7; 100], ttl).await.unwrap();
+        }
         assert_eq!(
-            store.put_new_for("d", "4", b"run", ttl).await.unwrap(),
+            status(bytes.put_new_for("victim", "v", b"r", ttl).await),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        for i in 0..3 {
+            assert_eq!(
+                bytes
+                    .put_new_for("x", &format!("m{i}"), b"x", ttl)
+                    .await
+                    .unwrap(),
+                Some(vec![7; 100])
+            );
+        }
+        assert_consistent(&bytes);
+    }
+
+    #[tokio::test]
+    async fn large_responses_of_one_caller_never_evict_another_callers_key() {
+        let store = MemoryIdempotencyStore::new(1000, 100_000).max_bytes_per_caller(10_000);
+        let ttl = Duration::from_secs(60);
+        assert_eq!(
+            store.put_new_for("victim", "v", b"run", ttl).await.unwrap(),
             None
         );
+        store.replace("v", b"run", b"order 1", ttl).await.unwrap();
+        for i in 0..100 {
+            let k = format!("m{i}");
+            if store
+                .put_new_for("mallory", &k, b"run", ttl)
+                .await
+                .is_ok_and(|v| v.is_none())
+            {
+                // Past its byte share a response is not kept.
+                let _ = store.replace(&k, b"run", &[7; 400], ttl).await;
+            }
+        }
         assert_eq!(
-            store.put_new_for("x", "1", b"x", ttl).await.unwrap(),
-            Some(b"done".to_vec())
+            store.put_new_for("victim", "v", b"run", ttl).await.unwrap(),
+            Some(b"order 1".to_vec())
         );
+        let mallory = store.entries.lock().unwrap().callers["mallory"].bytes;
+        assert!(mallory <= 10_000);
+        // A response larger than the caller's budget is refused (the
+        // caller then keeps the key without the response).
         assert_eq!(
-            store.put_new_for("x", "3", b"x", ttl).await.unwrap(),
-            Some(b"run".to_vec())
-        );
-        assert_eq!(
-            store.put_new_for("e", "5", b"run", ttl).await.unwrap(),
+            store.put_new_for("bob", "b", b"run", ttl).await.unwrap(),
             None
         );
-        // Only running keys left: refused.
-        assert!(store.put_new_for("f", "6", b"run", ttl).await.is_err());
-        let e = store.entries.lock().unwrap();
-        assert_eq!(e.map.len(), 3);
-        assert_eq!(e.expiry.len(), 3);
-        assert!(e.done.is_empty());
+        assert!(store.replace("b", b"run", &[1; 20_000], ttl).await.is_err());
         assert_eq!(
-            e.bytes,
-            e.map
-                .iter()
-                .map(|(k, v)| k.len() + v.value.len())
-                .sum::<usize>()
+            store.put_new_for("victim", "v", b"run", ttl).await.unwrap(),
+            Some(b"order 1".to_vec())
+        );
+        let tight = MemoryIdempotencyStore::new(100, 10_000).max_bytes_per_caller(50);
+        assert_eq!(
+            status(tight.put_new_for("a", "k", &[0; 60], ttl).await),
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        assert_consistent(&store);
+    }
+
+    #[tokio::test]
+    async fn many_identities_cannot_make_an_honest_retry_run_twice() {
+        // The default limits; an honest integration holds its share of
+        // completed keys (100 payments) within their ttl.
+        let store = MemoryIdempotencyStore::new(10_000, 64 * 1024 * 1024);
+        let ttl = Duration::from_secs(3600);
+        for i in 0..100 {
+            let k = format!("pay-{i}");
+            assert_eq!(
+                store
+                    .put_new_for("merchant", &k, b"run", ttl)
+                    .await
+                    .unwrap(),
+                None
+            );
+            store.replace(&k, b"run", b"charged", ttl).await.unwrap();
+        }
+        // An attacker with 1000 identities (IPv6 /64s, accounts) sends 20
+        // fresh keys from each, all completed.
+        for who in 0..1000 {
+            for i in 0..20 {
+                let k = format!("m{who}-{i}");
+                if store
+                    .put_new_for(&format!("mallory{who}"), &k, b"run", ttl)
+                    .await
+                    .is_ok_and(|v| v.is_none())
+                {
+                    store.replace(&k, b"run", b"done", ttl).await.unwrap();
+                }
+            }
+        }
+        // Every retry of the merchant is still replayed, never run again.
+        for i in 0..100 {
+            assert_eq!(
+                store
+                    .put_new_for("merchant", &format!("pay-{i}"), b"run", ttl)
+                    .await
+                    .unwrap(),
+                Some(b"charged".to_vec()),
+                "pay-{i}"
+            );
+        }
+        // The store is full: new keys wait (503), of anyone (the merchant
+        // also holds its whole share: 429).
+        assert_eq!(
+            status(store.put_new_for("merchant", "pay-new", b"run", ttl).await),
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        assert_eq!(
+            status(store.put_new_for("alice", "a-new", b"run", ttl).await),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(
+            status(store.put_new_for("mallory9999", "m", b"run", ttl).await),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_consistent(&store);
+    }
+
+    #[test]
+    fn anonymous_ipv6_quotas_count_per_network() {
+        let ip = |s: &str| s.parse::<std::net::IpAddr>().unwrap();
+        let (scope1, quota1) = address_caller(ip("2001:db8:1:2::1"), 64);
+        let (scope2, quota2) = address_caller(ip("2001:db8:1:2:ffff::9"), 64);
+        // Each address keeps its own keys, but one network one quota.
+        assert_ne!(scope1, scope2);
+        assert_eq!(quota1, quota2);
+        assert_eq!(quota1, "network:2001:db8:1:2::/64");
+        let (_, other) = address_caller(ip("2001:db8:1:3::1"), 64);
+        assert_ne!(quota1, other);
+        // IPv4 (also mapped) is the address.
+        assert_eq!(
+            address_caller(ip("::ffff:192.0.2.1"), 64),
+            (
+                "address:192.0.2.1".to_string(),
+                "address:192.0.2.1".to_string()
+            )
+        );
+        assert_eq!(
+            address_caller(ip("2001:db8::1"), 128).1,
+            "network:2001:db8::1/128"
         );
     }
 

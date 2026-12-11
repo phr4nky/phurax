@@ -11,7 +11,7 @@
 //! enabled = true
 //! cache_secs = 30                 # how long a verified key is trusted without a lookup
 //!
-//! # Keys without a database: `cargo phurax api-key billing` prints the key
+//! # Keys without a database: `cargo-phurax api-key billing` prints the key
 //! # (give it to the client) and this entry (it holds only a hash).
 //! [auth.api_keys.keys.billing]
 //! id = "3f9c0a7d5e2b4c18"
@@ -56,6 +56,10 @@ pub const KEY_PREFIX: &str = "phx_";
 
 /// Most key ids kept in the lookup cache.
 const MAX_CACHED: usize = 10_000;
+/// How long a WebSocket or WebTransport session opened with an API key may
+/// stay open (the principal's `revalidate_at`), so a revoked key does not
+/// keep one.
+const CONNECTION_SECS: i64 = 15 * 60;
 
 /// `[auth.api_keys]`.
 #[derive(Clone, Debug, Deserialize)]
@@ -116,7 +120,9 @@ struct StoredKey {
 pub struct NewApiKey {
     /// A label, e.g. the client's name (`billing-service`).
     pub name: String,
-    /// The principal's subject; default `api-key:<name>`.
+    /// The principal's subject; default `api-key:<name>#<id>`, unique per
+    /// key (names are labels and may repeat). Set it to keep one identity
+    /// across rotated keys of the same client.
     pub subject: Option<String>,
     /// Roles of the principal.
     pub roles: Vec<String>,
@@ -268,7 +274,7 @@ impl ApiKeys {
         let (id, key, hash) = generate();
         let subject = new
             .subject
-            .unwrap_or_else(|| format!("api-key:{}", new.name));
+            .unwrap_or_else(|| format!("api-key:{}#{id}", new.name));
         let record = ApiKeyRecord {
             id: id.clone(),
             name: new.name.clone(),
@@ -348,6 +354,14 @@ impl ApiKeys {
         {
             return Ok(k.clone());
         }
+        self.lookup_fresh(id).await
+    }
+
+    /// [`lookup`](Self::lookup) without the cache (the result is cached).
+    async fn lookup_fresh(&self, id: &str) -> Result<Option<StoredKey>> {
+        if let Some(k) = self.inner.configured.get(id) {
+            return Ok(Some(k.clone()));
+        }
         let found = match &self.inner.store {
             Some(store) => store.get_api_key(id).await?.map(StoredKey::from),
             None => None,
@@ -394,8 +408,43 @@ impl ApiKeys {
         p.name = Some(stored.name.clone());
         p.permissions = stored.permissions.iter().cloned().collect();
         p.tenant = stored.tenant.clone();
-        p.claims = serde_json::json!({ "auth": "api_key", "api_key_id": stored.id });
+        // `revalidate_at` bounds long-lived connections (WebSockets,
+        // WebTransport): they close then, so a revoked key does not keep one
+        // open; the client reconnects with the key if it is still valid.
+        // `exp` is the key's own expiry (if it has one): a paused agent run
+        // waiting for approval is bounded by it, not by the connection limit.
+        let mut claims = serde_json::json!({
+            "auth": "api_key",
+            "api_key_id": stored.id,
+            "revalidate_at": now().saturating_add(CONNECTION_SECS),
+        });
+        if let Some(exp) = stored.expires_at {
+            claims["exp"] = serde_json::json!(exp);
+        }
+        p.claims = claims;
         Ok(Some(p))
+    }
+
+    /// Whether the key a principal of [`verify`](Self::verify) was made
+    /// from still holds: known, not revoked, not expired, the same subject.
+    /// `None` for other principals. Asks the store, not the lookup cache,
+    /// so a key revoked on another instance is seen at once.
+    pub async fn principal_still_valid(&self, principal: &Principal) -> Result<Option<bool>> {
+        if principal.claims["auth"].as_str() != Some("api_key") {
+            return Ok(None);
+        }
+        let Some(id) = principal.claims["api_key_id"].as_str() else {
+            return Ok(Some(false));
+        };
+        let valid = self
+            .lookup_fresh(&id.to_ascii_lowercase())
+            .await?
+            .is_some_and(|k| {
+                !k.revoked
+                    && k.expires_at.is_none_or(|t| t > now())
+                    && k.subject == principal.subject
+            });
+        Ok(Some(valid))
     }
 
     /// Records the last use (at most once a minute per key and instance).
@@ -490,13 +539,25 @@ impl Extension for ApiKeyExtension {
         }
         let mut configured = HashMap::new();
         for (name, k) in &cfg.keys {
+            // The name becomes the subject `api-key:<name>`: no `#` or `:`,
+            // so it never equals an issued key's `api-key:<name>#<id>`.
+            if name.is_empty()
+                || !name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.')
+            {
+                return Err(Error::config(format!(
+                    "auth.api_keys.keys.{name}: use only letters, digits, `-`, `_` and `.` in the \
+                     name (it becomes the subject `api-key:<name>`)"
+                )));
+            }
             let hex_ok = k
                 .hash
                 .strip_prefix("sha256:")
                 .is_some_and(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()));
             if k.id.len() != 16 || !k.id.bytes().all(|b| b.is_ascii_hexdigit()) || !hex_ok {
                 return Err(Error::config(format!(
-                    "auth.api_keys.keys.{name}: id must be 16 hex digits and hash `sha256:<64 hex>` (create both with `cargo phurax api-key {name}`)"
+                    "auth.api_keys.keys.{name}: id must be 16 hex digits and hash `sha256:<64 hex>` (create both with `cargo-phurax api-key {name}`)"
                 )));
             }
             let stored = StoredKey {
@@ -531,7 +592,7 @@ impl Extension for ApiKeyExtension {
         };
         #[cfg(not(phurax_has_db))]
         let store: Option<Arc<dyn ApiKeyStore>> = None;
-        container.insert(ApiKeys {
+        let keys = container.insert(ApiKeys {
             inner: Arc::new(Inner {
                 configured,
                 store,
@@ -540,6 +601,9 @@ impl Extension for ApiKeyExtension {
                 touched: Mutex::new(HashMap::new()),
             }),
         });
+        // Work that runs as a key's principal later (an approved agent tool
+        // call) asks whether the key still holds.
+        phurax_core::CredentialChecks::of(container).add(keys);
         Ok(())
     }
 
@@ -560,9 +624,19 @@ impl Extension for ApiKeyExtension {
     }
 }
 
+impl phurax_core::CredentialCheck for ApiKeys {
+    fn still_valid<'a>(&'a self, principal: &'a Principal) -> BoxFuture<'a, Result<Option<bool>>> {
+        Box::pin(self.principal_still_valid(principal))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn keys_of(configured: &[(&str, &str)]) -> ApiKeys {
+        keys(configured)
+    }
 
     fn keys(configured: &[(&str, &str)]) -> ApiKeys {
         ApiKeys {
@@ -632,6 +706,84 @@ mod tests {
         let cache = keys.lock_cache();
         assert_eq!(cache.len(), 1);
         assert!(cache.contains_key("abcdefabcdefabcd"));
+    }
+
+    /// Long-lived connections opened with a key close within minutes, so
+    /// a revoked key does not keep one open. That bound is not the key's
+    /// expiry: a key without one has no `exp` (paused agent runs of its
+    /// caller keep `[llm.approvals] requester_ttl_secs`).
+    #[tokio::test]
+    async fn key_principals_expire_for_long_lived_connections() {
+        let (id, key, h) = generate();
+        let keys = keys(&[(&id, &h)]);
+        let p = keys.verify(&key).await.unwrap().unwrap();
+        assert_eq!(p.expires_at(), None, "the key has no expiry");
+        assert!(p.claims.get("exp").is_none());
+        let at = p.revalidate_at().expect("a bound for connections");
+        let left = at
+            .duration_since(std::time::SystemTime::now())
+            .unwrap_or_default();
+        assert!(left <= Duration::from_secs(CONNECTION_SECS as u64));
+        assert!(left >= Duration::from_secs(CONNECTION_SECS as u64 - 5));
+
+        // A key with an expiry: that is the principal's `exp`, the
+        // connection bound stays the earlier one.
+        let later = now() + 7 * 86_400;
+        let keys = {
+            let mut inner = Arc::try_unwrap(keys.inner).ok().expect("one owner");
+            inner.cache.lock().unwrap().clear();
+            inner.configured.get_mut(&id).unwrap().expires_at = Some(later);
+            ApiKeys {
+                inner: Arc::new(inner),
+            }
+        };
+        let p = keys.verify(&key).await.unwrap().unwrap();
+        assert_eq!(p.claims["exp"], serde_json::json!(later));
+        assert!(p.revalidate_at().unwrap() < p.expires_at().unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_revoked_or_expired_key_no_longer_holds() {
+        let (id, key, h) = generate();
+        let keys = keys(&[(&id, &h)]);
+        let p = keys.verify(&key).await.unwrap().unwrap();
+        assert_eq!(keys.principal_still_valid(&p).await.unwrap(), Some(true));
+        // Other principals are not this check's.
+        let other = Principal::new("alice", ["admin"]);
+        assert_eq!(keys.principal_still_valid(&other).await.unwrap(), None);
+        // Another subject with this key's id does not pass.
+        let mut forged = p.clone();
+        forged.subject = "mallory".into();
+        assert_eq!(
+            keys.principal_still_valid(&forged).await.unwrap(),
+            Some(false)
+        );
+        // Revoked, expired or gone: ended.
+        let changes: [fn(&mut StoredKey); 2] =
+            [|k| k.revoked = true, |k| k.expires_at = Some(now() - 1)];
+        for change in changes {
+            let mut stored = keys.inner.configured.get(&id).unwrap().clone();
+            change(&mut stored);
+            let ended = ApiKeys {
+                inner: Arc::new(Inner {
+                    configured: HashMap::from([(id.clone(), stored)]),
+                    store: None,
+                    cache_ttl: Duration::from_secs(30),
+                    cache: Mutex::new(HashMap::new()),
+                    touched: Mutex::new(HashMap::new()),
+                }),
+            };
+            assert_eq!(ended.principal_still_valid(&p).await.unwrap(), Some(false));
+        }
+        let gone = keys_of(&[]);
+        assert_eq!(gone.principal_still_valid(&p).await.unwrap(), Some(false));
+        // r8: the cache is not asked. A key revoked on another instance is
+        // still cached here as valid; the store no longer has it valid.
+        let stale = keys_of(&[]);
+        let cached = keys.inner.configured.get(&id).unwrap().clone();
+        stale.remember(&id, Some(cached));
+        assert!(stale.lookup(&id).await.unwrap().is_some());
+        assert_eq!(stale.principal_still_valid(&p).await.unwrap(), Some(false));
     }
 
     #[test]

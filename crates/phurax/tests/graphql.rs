@@ -210,6 +210,59 @@ async fn requests_are_limited() {
     assert_eq!(res.status().as_u16(), 405);
 }
 
+/// Aliases run a root field once each: one HTTP request (one hit of the
+/// rate limit) must not try hundreds of values.
+#[phurax::test]
+async fn aliases_cannot_multiply_root_fields() {
+    let app = TestApp::start_with(Phurax::builder().extension(TestIdentity)).await;
+    let aliases = |n: usize| -> String {
+        (0..n)
+            .map(|i| format!("a{i}: books(first: {i}) {{ id }} "))
+            .collect()
+    };
+    let (status, r) = post(
+        &app,
+        None,
+        json!({ "query": format!("{{ {} }}", aliases(20)) }),
+    )
+    .await;
+    assert_eq!(status, 200, "{r}");
+    assert!(r["data"]["a19"].is_array(), "{r}");
+    let (status, r) = post(
+        &app,
+        None,
+        json!({ "query": format!("{{ {} }}", aliases(21)) }),
+    )
+    .await;
+    assert_eq!(status, 400, "{r}");
+    assert!(
+        r["errors"][0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("graphql.max_root_fields"),
+        "{r}"
+    );
+    // Mutations: 10 by default, the 11th refused before any runs.
+    let mutations: String = (0..11)
+        .map(|i| {
+            format!("m{i}: addBook(input: {{ title: \"MARKER{i}\", pageCount: 1 }}) {{ id }} ")
+        })
+        .collect();
+    let (status, r) = post(
+        &app,
+        Some("alice; librarian"),
+        json!({ "query": format!("mutation {{ {mutations} }}") }),
+    )
+    .await;
+    assert_eq!(status, 400, "{r}");
+    let (_, r) = post(&app, None, json!({ "query": "{ books { title } }" })).await;
+    assert!(!r.to_string().contains("MARKER"), "no mutation ran: {r}");
+    // Fragments do not get around it.
+    let q = format!("{{ ...F ...F }} fragment F on Query {{ {} }}", aliases(11));
+    let (status, _) = post(&app, None, json!({ "query": q })).await;
+    assert_eq!(status, 400);
+}
+
 #[phurax::test]
 async fn no_introspection_in_prod_unless_enabled() {
     let app = TestApp::start_with(
@@ -341,10 +394,11 @@ async fn refusals_are_audited_once_per_request() {
     let app = TestApp::start_with(Phurax::builder().extension(TestIdentity)).await;
     let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let _guard = tracing::subscriber::set_default(AuditCounter(count.clone()));
-    let aliases: String = (0..50).map(|i| format!("a{i}: me ")).collect();
+    // Within graphql.max_root_fields (20).
+    let aliases: String = (0..20).map(|i| format!("a{i}: me ")).collect();
     let (status, r) = post(&app, None, json!({ "query": format!("{{ {aliases} }}") })).await;
     assert_eq!(status, 200);
-    assert_eq!(r["errors"].as_array().map(Vec::len), Some(50), "{r}");
+    assert_eq!(r["errors"].as_array().map(Vec::len), Some(20), "{r}");
     assert_eq!(code(&r), "UNAUTHENTICATED", "{r}");
     assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 1);
 }

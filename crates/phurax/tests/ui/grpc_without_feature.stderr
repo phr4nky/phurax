@@ -1,4 +1,4 @@
-error: #[grpc_message] needs the `grpc` feature of phurax (`cargo phurax add grpc`)
+error: #[grpc_message] needs the `grpc` feature of phurax (`cargo-phurax add grpc`)
  --> tests/ui/grpc_without_feature.rs:3:1
   |
 3 | #[grpc_message]
@@ -6,7 +6,7 @@ error: #[grpc_message] needs the `grpc` feature of phurax (`cargo phurax add grp
   |
   = note: this error originates in the macro `::phurax::__grpc_item` which comes from the expansion of the attribute macro `grpc_message` (in Nightly builds, run with -Z macro-backtrace for more info)
 
-error: #[grpc] needs the `grpc` feature of phurax (`cargo phurax add grpc`)
+error: #[grpc] needs the `grpc` feature of phurax (`cargo-phurax add grpc`)
   --> tests/ui/grpc_without_feature.rs:12:1
    |
 12 | #[grpc("demo.Echo")]

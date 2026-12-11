@@ -202,7 +202,9 @@ impl Db {
     }
 
     /// Rows of a query on a pooled connection:
-    /// `db.query("SELECT … WHERE id = @P1", &[&id])`.
+    /// `db.query("SELECT … WHERE id = @P1", &[&id])`. A statement that may
+    /// leave session state behind closes the connection afterwards, as for
+    /// [`Connection::query`].
     pub async fn query(&self, sql: &'static str, params: &[&dyn ToSql]) -> Result<Vec<Row>> {
         self.connection().await?.fetch(sql, params).await
     }
@@ -941,6 +943,11 @@ impl<E: Entity<Backend>> Scoped<'_, E> {
     }
 
     /// Inserts a row; `403` if the entity's tenant is not this tenant.
+    ///
+    /// The key is unique across tenants: `409` for an id another tenant
+    /// already uses tells the caller that the id exists. Let the server
+    /// choose ids (a random UUID) for tenant data, or put the tenant into
+    /// the key, rather than accepting ids from clients.
     pub async fn persist(&self, entity: &E) -> Result<E> {
         self.ops.persist(entity).await
     }

@@ -13,6 +13,7 @@ phurax-core.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 serde_json.workspace = true
+getrandom = "0.4"
 
 [lints]
 workspace = true

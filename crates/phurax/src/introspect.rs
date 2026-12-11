@@ -1,6 +1,6 @@
 //! What the application exposes besides HTTP endpoints: MCP tools,
 //! resources and prompts, and message consumers. Shared by the Dev UI and `PHURAX_PRINT_ROUTES`
-//! (`cargo phurax routes`).
+//! (`cargo-phurax routes`).
 
 #[allow(unused_imports)]
 use phurax_core::Config;
@@ -204,7 +204,7 @@ pub(crate) fn features() -> Vec<&'static str> {
 }
 
 /// The effective hardening of a configuration (defaults filled in), for
-/// `cargo phurax threat-model`. Only switches, limits, counts and origins:
+/// `cargo-phurax threat-model`. Only switches, limits, counts and origins:
 /// never a secret, URL credential or key.
 pub(crate) fn hardening(config: Option<&Config>) -> Value {
     let Some(c) = config else {

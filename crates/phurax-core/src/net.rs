@@ -38,8 +38,9 @@ use serde::Deserialize;
 
 use crate::{Config, Error, Result};
 
-/// The `[network]` section.
-#[derive(Clone, Debug, Default, Deserialize)]
+/// The `[network]` section. `Debug` shows the proxy without its
+/// credentials.
+#[derive(Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct NetworkConfig {
     /// PEM files with certificate authorities to trust in addition to the
@@ -52,6 +53,17 @@ pub struct NetworkConfig {
     pub no_proxy: Vec<String>,
     /// Post-quantum key exchange in TLS: `prefer` (default) or `require`.
     pub post_quantum: PostQuantum,
+}
+
+impl std::fmt::Debug for NetworkConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NetworkConfig")
+            .field("ca_certs", &self.ca_certs)
+            .field("proxy", &self.proxy_for_logs())
+            .field("no_proxy", &self.no_proxy)
+            .field("post_quantum", &self.post_quantum)
+            .finish()
+    }
 }
 
 /// `[network] post_quantum`.
@@ -251,10 +263,179 @@ impl NetworkConfig {
     }
 }
 
+/// One address or a network in CIDR notation (`10.0.0.1`, `10.0.0.0/8`,
+/// `fd00::/8`), as `http.rate_limit.trusted_proxies` lists them. IPv4 in
+/// IPv6 (`::ffff:10.0.0.0/104`) is the IPv4 network; bits past the prefix
+/// are ignored (`10.0.0.1/8` is `10.0.0.0/8`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct IpNet {
+    addr: std::net::IpAddr,
+    prefix: u8,
+}
+
+impl IpNet {
+    /// The network of `addr` with `prefix` bits; `None` when the prefix is
+    /// longer than the address.
+    pub fn new(addr: std::net::IpAddr, prefix: u8) -> Option<Self> {
+        use std::net::IpAddr;
+        let (addr, prefix) = match addr {
+            IpAddr::V6(v6) if v6.to_ipv4_mapped().is_some() && prefix >= 96 => {
+                (addr.to_canonical(), prefix - 96)
+            }
+            other => (other, prefix),
+        };
+        let net = match addr {
+            IpAddr::V4(v4) if prefix <= 32 => {
+                let mask = u32::MAX.checked_shl(32 - u32::from(prefix)).unwrap_or(0);
+                IpAddr::V4((u32::from(v4) & mask).into())
+            }
+            IpAddr::V6(v6) if prefix <= 128 => {
+                let mask = u128::MAX.checked_shl(128 - u32::from(prefix)).unwrap_or(0);
+                IpAddr::V6((u128::from(v6) & mask).into())
+            }
+            _ => return None,
+        };
+        Some(Self { addr: net, prefix })
+    }
+
+    /// The network's first address.
+    pub fn addr(&self) -> std::net::IpAddr {
+        self.addr
+    }
+
+    /// The prefix length (32 or 128: a single address).
+    pub fn prefix(&self) -> u8 {
+        self.prefix
+    }
+
+    /// Whether `ip` (IPv4 in IPv6 counted as IPv4) is in the network.
+    pub fn contains(&self, ip: std::net::IpAddr) -> bool {
+        Self::new(ip.to_canonical(), self.prefix).is_some_and(|n| n.addr == self.addr)
+    }
+}
+
+impl From<std::net::IpAddr> for IpNet {
+    fn from(ip: std::net::IpAddr) -> Self {
+        let ip = ip.to_canonical();
+        let prefix = if ip.is_ipv4() { 32 } else { 128 };
+        Self { addr: ip, prefix }
+    }
+}
+
+impl std::str::FromStr for IpNet {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, String> {
+        let bad = || format!("`{s}` is not an address or CIDR range (e.g. 10.0.0.1 or 10.0.0.0/8)");
+        let s = s.trim();
+        match s.split_once('/') {
+            None => s
+                .parse::<std::net::IpAddr>()
+                .map(Self::from)
+                .map_err(|_| bad()),
+            Some((addr, prefix)) => {
+                let addr = addr.parse::<std::net::IpAddr>().map_err(|_| bad())?;
+                if prefix.is_empty() || !prefix.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(bad());
+                }
+                let prefix: u8 = prefix.parse().map_err(|_| bad())?;
+                Self::new(addr, prefix).ok_or_else(bad)
+            }
+        }
+    }
+}
+
+impl std::fmt::Display for IpNet {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let host = if self.addr.is_ipv4() { 32 } else { 128 };
+        if self.prefix == host {
+            write!(f, "{}", self.addr)
+        } else {
+            write!(f, "{}/{}", self.addr, self.prefix)
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for IpNet {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        let s = String::deserialize(d)?;
+        s.parse().map_err(serde::de::Error::custom)
+    }
+}
+
+impl serde::Serialize for IpNet {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        s.collect_str(self)
+    }
+}
+
+/// `http.rate_limit.trusted_proxies`: the proxies whose `X-Forwarded-For`
+/// (and `traceparent`) is believed and whose connections are not limited
+/// per client. Addresses and CIDR ranges; a range of everything (`/0`) is
+/// refused, as it would let any client name its own address.
+pub fn trusted_proxies(config: &Config) -> Result<Vec<IpNet>> {
+    let list: Vec<IpNet> = config
+        .get_or("http.rate_limit.trusted_proxies", Vec::new())
+        .map_err(|e| Error::config(format!("http.rate_limit.trusted_proxies: {e}")))?;
+    if let Some(all) = list.iter().find(|n| n.prefix() == 0) {
+        return Err(Error::config(format!(
+            "http.rate_limit.trusted_proxies: `{all}` trusts every address, so any client could \
+             name its own address in X-Forwarded-For: list the proxies' addresses or networks"
+        )));
+    }
+    Ok(list)
+}
+
+/// Whether `ip` is one of `list` (see [`trusted_proxies`]).
+pub fn is_trusted_proxy(list: &[IpNet], ip: std::net::IpAddr) -> bool {
+    list.iter().any(|n| n.contains(ip))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::Profile;
+
+    #[test]
+    fn trusted_proxies_take_addresses_and_ranges() {
+        let net = |s: &str| s.parse::<IpNet>();
+        let ip = |s: &str| s.parse::<std::net::IpAddr>().unwrap();
+        let n = net("10.0.0.0/8").unwrap();
+        assert!(n.contains(ip("10.1.2.3")) && n.contains(ip("::ffff:10.1.2.3")));
+        assert!(!n.contains(ip("11.0.0.1")) && !n.contains(ip("::1")));
+        let one = net("10.0.0.1").unwrap();
+        assert!(one.contains(ip("10.0.0.1")) && !one.contains(ip("10.0.0.2")));
+        assert_eq!(one.to_string(), "10.0.0.1");
+        assert_eq!(net("::ffff:10.0.0.1").unwrap(), one);
+        assert_eq!(net("::ffff:10.0.0.0/104").unwrap(), n);
+        assert_eq!(net("10.9.9.9/8").unwrap(), n, "host bits are ignored");
+        let v6 = net("fd00:1::/32").unwrap();
+        assert!(v6.contains(ip("fd00:1:ffff::1")) && !v6.contains(ip("fd00:2::1")));
+        assert_eq!(v6.to_string(), "fd00:1::/32");
+        for bad in [
+            "10.0.0.0/33",
+            "::/129",
+            "10.0.0.0/",
+            "10.0.0.0/+8",
+            "proxy",
+            "10.0.0/8",
+        ] {
+            assert!(net(bad).is_err(), "{bad}");
+        }
+
+        let load =
+            |toml: &str| trusted_proxies(&Config::from_toml_str(toml, Profile::Prod).unwrap());
+        assert!(load("").unwrap().is_empty());
+        let list = load("[http.rate_limit]\ntrusted_proxies = [\"10.0.0.1\", \"10.244.0.0/16\"]\n")
+            .unwrap();
+        assert!(is_trusted_proxy(&list, ip("10.244.3.4")));
+        assert!(is_trusted_proxy(&list, ip("10.0.0.1")));
+        assert!(!is_trusted_proxy(&list, ip("10.0.0.2")));
+        let e = load("[http.rate_limit]\ntrusted_proxies = [\"0.0.0.0/0\"]\n").unwrap_err();
+        assert!(e.to_string().contains("every address"), "{e}");
+        let e = load("[http.rate_limit]\ntrusted_proxies = [\"nope\"]\n").unwrap_err();
+        assert!(e.to_string().contains("trusted_proxies"), "{e}");
+    }
 
     fn load(toml: &str) -> Result<NetworkConfig> {
         NetworkConfig::load(&Config::from_toml_str(toml, Profile::Test).unwrap())
@@ -324,5 +505,12 @@ mod tests {
             Some("http://proxy.corp:3128")
         );
         assert!(!format!("{:?}", net.proxy_for_logs()).contains("s3cr3t"));
+        // Also when the whole section is printed with `{:?}`.
+        let debug = format!("{net:?}");
+        assert!(
+            !debug.contains("s3cr3t") && !debug.contains("svc:"),
+            "{debug}"
+        );
+        assert!(debug.contains("proxy.corp:3128"), "{debug}");
     }
 }

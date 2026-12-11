@@ -278,8 +278,17 @@ pub fn prompts() -> Vec<&'static PromptRegistration> {
     inventory::iter::<PromptRegistration>.into_iter().collect()
 }
 
+/// Names of the tools that `#[agent]`s call only after an approval
+/// (`approve = [...]`), put into the container by the LLM gateway. The MCP
+/// server does not serve them unless `[mcp] serve_approval_tools = true`.
+#[derive(Clone, Debug, Default)]
+pub struct ApprovalTools(pub Vec<String>);
+
 /// Matches `uri` against a template like `docs://{space}/pages/{id}`.
-/// Variables match one non-empty path segment: no `/`, `?`, `#`, and no `..`.
+/// Variables match one non-empty path segment: no `/`, `?`, `#`, `\`,
+/// control characters or malformed `%` escapes, not only dots (`.`, `..`),
+/// and none of these percent-encoded either (also twice), so a handler
+/// that decodes the value or uses it in a path cannot be led elsewhere.
 pub fn match_template(template: &str, uri: &str) -> Option<serde_json::Map<String, Value>> {
     let mut vars = serde_json::Map::new();
     let mut rest_t = template;
@@ -298,11 +307,7 @@ pub fn match_template(template: &str, uri: &str) -> Option<serde_json::Map<Strin
                     rest_u.find(next)?
                 };
                 let value = &rest_u[..len];
-                if value.is_empty()
-                    || value.contains(['/', '?', '#'])
-                    || value == ".."
-                    || value == "."
-                {
+                if !safe_segment(value) {
                     return None;
                 }
                 vars.insert(name.to_string(), Value::String(value.to_string()));
@@ -318,6 +323,52 @@ pub fn match_template(template: &str, uri: &str) -> Option<serde_json::Map<Strin
         }
     }
     rest_u.is_empty().then_some(vars)
+}
+
+/// Whether a template variable's value is one harmless path segment, as
+/// written and once or twice percent-decoded.
+fn safe_segment(value: &str) -> bool {
+    let mut bytes = value.as_bytes().to_vec();
+    for _ in 0..3 {
+        if bytes.is_empty()
+            || bytes.iter().all(|b| matches!(b, b'.' | b' '))
+            || bytes
+                .iter()
+                .any(|b| matches!(b, b'/' | b'?' | b'#' | b'\\') || b.is_ascii_control())
+            || String::from_utf8_lossy(&bytes)
+                .chars()
+                .any(char::is_control)
+        {
+            return false;
+        }
+        if !bytes.contains(&b'%') {
+            return true;
+        }
+        match percent_decode(&bytes) {
+            Some(decoded) => bytes = decoded,
+            None => return false,
+        }
+    }
+    // Still encoded after three rounds: refused.
+    false
+}
+
+/// `%XX` decoded; `None` for a malformed escape.
+fn percent_decode(s: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(s.len());
+    let mut i = 0;
+    while i < s.len() {
+        if s[i] == b'%' {
+            let hex = s.get(i + 1..i + 3)?;
+            let hex = std::str::from_utf8(hex).ok()?;
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+            i += 3;
+        } else {
+            out.push(s[i]);
+            i += 1;
+        }
+    }
+    Some(out)
 }
 
 /// Parses a URI template variable. Errors name the variable, never the value.
@@ -579,6 +630,43 @@ mod tests {
         assert!(match_template("catalog://products/{id}", "catalog://products/").is_none());
         assert!(match_template("catalog://products/{id}", "catalog://products/1/2").is_none());
         assert!(match_template("catalog://products/{id}", "catalog://products/..").is_none());
+        // K42/S07: encoded, backslash and control-character traversal.
+        for bad in [
+            "%2e%2e",
+            "%2E.",
+            "..%2f..%2fetc",
+            "%252e%252e",
+            "%25252e%25252e",
+            "..\\..\\x",
+            "a%5cb",
+            "a%00b",
+            "a\tb",
+            "a%0Ab",
+            "...",
+            "%",
+            "%zz",
+            "a%2",
+            "a\u{85}b",
+        ] {
+            assert!(
+                match_template(
+                    "catalog://products/{id}",
+                    &format!("catalog://products/{bad}")
+                )
+                .is_none(),
+                "{bad:?}"
+            );
+        }
+        for good in ["42", "a%20b", "caf%C3%A9", "x.y", ".hidden", "v1..2"] {
+            assert!(
+                match_template(
+                    "catalog://products/{id}",
+                    &format!("catalog://products/{good}")
+                )
+                .is_some(),
+                "{good:?}"
+            );
+        }
         assert!(match_template("catalog://products/{id}", "catalog://orders/1").is_none());
         assert!(match_template("catalog://info", "catalog://info").is_some());
         assert!(match_template("catalog://info", "catalog://info2").is_none());

@@ -80,9 +80,12 @@ pub mod approval;
 mod batch;
 mod budget;
 pub mod eval;
+#[cfg(test)]
+mod fuzz;
 pub mod governance;
 mod image;
 pub mod leak;
+mod markup;
 pub mod mcp_client;
 pub mod pii;
 mod provider;
@@ -556,6 +559,11 @@ pub struct LlmConfig {
     /// wrote: `redact` (default: `[WITHHELD_<KIND>]`), `block` (an error)
     /// or `off` (see [`leak`]).
     pub answer_guard: Option<AnswerGuard>,
+    /// Hosts that images in answers may load from (Markdown `![…](…)`,
+    /// HTML `<img>`); images from other hosts are withheld by the answer
+    /// guard (`[WITHHELD_IMAGE]`). Relative sources always stay; `["*"]`
+    /// allows any host.
+    pub image_hosts: Vec<String>,
     /// Regulations whose specific references the AI-BOM findings add, opt-in:
     /// `["eu-ai-act"]`. Without it the findings name practices only.
     pub regulations: Vec<String>,
@@ -581,6 +589,14 @@ pub struct ApprovalsConfig {
     pub store: Option<String>,
     /// How long a run waits for a person (default 86400, 60 to 2592000).
     pub ttl_secs: Option<u64>,
+    /// How long after the call a run of a caller whose credential has no
+    /// end of its own (no `exp` claim: API keys without an expiry, passkey
+    /// sessions, client certificates), or one the server can revoke (API
+    /// keys, browser sessions: the earlier of this and their `exp`), can
+    /// still be approved (default 3600, at most `ttl_secs`). Approved later,
+    /// it could run with rights the caller has lost since. A revoked API
+    /// key or a logged-out session ends it when the decision comes.
+    pub requester_ttl_secs: Option<u64>,
 }
 
 /// `[llm.pii]`.
@@ -684,6 +700,8 @@ struct Inner {
     container: OnceLock<Weak<Container>>,
     approvals: Arc<dyn ApprovalStore>,
     approval_ttl: std::time::Duration,
+    /// See [`ApprovalsConfig::requester_ttl_secs`].
+    approval_requester_ttl: std::time::Duration,
     approval_mode: approval::Mode,
     approval_reviewer: Option<String>,
     approval_policies: BTreeMap<String, String>,
@@ -736,6 +754,17 @@ impl Llm {
                 "llm.approvals.ttl_secs: 60 to 2592000 (how long a tool call waits for a decision)",
             ));
         }
+        let requester_ttl: u64 = config.get_or(
+            "llm.approvals.requester_ttl_secs",
+            3_600u64.min(approval_ttl),
+        )?;
+        if !(60..=approval_ttl).contains(&requester_ttl) {
+            return Err(Error::config(format!(
+                "llm.approvals.requester_ttl_secs: 60 to {approval_ttl} (llm.approvals.ttl_secs): \
+                 how long a call of a caller without a token expiry (API key, client \
+                 certificate) can be approved"
+            )));
+        }
         let approval_mode = match config
             .get_or("llm.approvals.mode", "auto".to_string())?
             .as_str()
@@ -758,7 +787,7 @@ impl Llm {
             if !aibom::REGULATIONS.contains(&r.as_str()) {
                 return Err(Error::config(format!(
                     "llm.regulations: `{r}` is unknown (known: {:?}); leave it out unless you \
-                     want its references in `cargo phurax aibom`",
+                     want its references in `cargo-phurax aibom`",
                     aibom::REGULATIONS
                 )));
             }
@@ -844,6 +873,7 @@ impl Llm {
                 container: OnceLock::new(),
                 approvals,
                 approval_ttl: std::time::Duration::from_secs(approval_ttl),
+                approval_requester_ttl: std::time::Duration::from_secs(requester_ttl),
                 approval_mode,
                 approval_reviewer,
                 approval_policies,
@@ -865,13 +895,28 @@ impl Llm {
                 batch_poll: std::time::Duration::from_secs(cfg.batch_poll_secs.unwrap_or(30)),
                 sanitize: cfg.sanitize.unwrap_or(true),
                 redactor,
-                leaks: Arc::new(leak::Leaks::new(
-                    cfg.answer_guard.unwrap_or_default(),
-                    cfg.models
-                        .values()
-                        .filter_map(|m| m.api_key.clone())
-                        .collect(),
-                )),
+                leaks: Arc::new({
+                    let leaks = leak::Leaks::new(
+                        cfg.answer_guard.unwrap_or_default(),
+                        cfg.models
+                            .values()
+                            .filter_map(|m| m.api_key.clone())
+                            .collect(),
+                    )
+                    .with_image_hosts(cfg.image_hosts.clone());
+                    // Keys kept (and rotated) in the secret store count
+                    // as well, at their current value.
+                    match &secrets {
+                        Some(secrets) => leaks.with_stored(
+                            secrets.clone(),
+                            cfg.models
+                                .keys()
+                                .map(|name| format!("llm.models.{name}.api_key"))
+                                .collect(),
+                        ),
+                        None => leaks,
+                    }
+                }),
                 restore: cfg.pii.restore.unwrap_or(true),
                 tokens_per_day: cfg.budget.tokens_per_day.unwrap_or(0),
                 tenants: cfg.budget.tenants,
@@ -981,7 +1026,7 @@ impl Llm {
     pub async fn used_today(&self, tenant: Option<&str>) -> Result<u64> {
         self.inner
             .store
-            .used(tenant.unwrap_or("-"), budget::today())
+            .used(&budget::tenant_key(tenant.unwrap_or("-")), budget::today())
             .await
     }
 
@@ -1274,10 +1319,10 @@ impl Llm {
             .get(&tenant)
             .copied()
             .unwrap_or(inner.tokens_per_day);
-        let mut budgets = vec![(tenant.clone(), limit)];
+        let mut budgets = vec![(budget::tenant_key(&tenant), limit)];
         if let Some(p) = purpose {
             budgets.push((
-                format!("{tenant}\u{1f}{}", p.name),
+                budget::purpose_key(&tenant, &p.name),
                 p.tokens_per_day.unwrap_or(0),
             ));
         }
@@ -2082,6 +2127,15 @@ impl Extension for LlmExtension {
         };
         let secrets = container.try_get::<Secrets>().map(|s| (*s).clone());
         let llm = Llm::build(config, secrets, store, approvals)?;
+        // Tools that agents call only after an approval: the MCP server
+        // does not serve them without that review.
+        let mut approval_tools: Vec<String> = agent::agents()
+            .iter()
+            .flat_map(|a| a.approve.iter().map(|t| t.to_string()))
+            .collect();
+        approval_tools.sort();
+        approval_tools.dedup();
+        container.insert(phurax_ai::ApprovalTools(approval_tools));
         let _ = llm.inner.container.set(Arc::downgrade(container));
         tracing::info!(models = ?llm.models(), default = ?llm.inner.default, "LLM gateway ready");
         container.insert(llm);
@@ -2092,7 +2146,7 @@ impl Extension for LlmExtension {
 #[cfg(not(feature = "redis"))]
 fn redis_approvals(_: &Container) -> Result<Arc<dyn ApprovalStore>> {
     Err(Error::config(
-        "llm.approvals.store = \"redis\" needs the `redis` feature of phurax (`cargo phurax add redis`)",
+        "llm.approvals.store = \"redis\" needs the `redis` feature of phurax (`cargo-phurax add redis`)",
     ))
 }
 
@@ -2101,15 +2155,16 @@ fn redis_approvals(container: &Container) -> Result<Arc<dyn ApprovalStore>> {
     let redis = container.try_get::<phurax_redis::Redis>().ok_or_else(|| {
         Error::config("llm.approvals.store = \"redis\" needs the redis extension (`[redis] url`)")
     })?;
-    Ok(Arc::new(approval::redis_store::RedisApprovalStore(
-        redis.connection(),
-    )))
+    Ok(Arc::new(approval::redis_store::RedisApprovalStore {
+        connection: redis.connection(),
+        namespace: phurax_core::namespace::app_namespace(container.config())?,
+    }))
 }
 
 #[cfg(not(feature = "redis"))]
 fn redis_store(_: &Container) -> Result<Arc<dyn BudgetStore>> {
     Err(Error::config(
-        "llm.budget.store = \"redis\" needs the `redis` feature of phurax (`cargo phurax add redis`)",
+        "llm.budget.store = \"redis\" needs the `redis` feature of phurax (`cargo-phurax add redis`)",
     ))
 }
 
@@ -2118,9 +2173,10 @@ fn redis_store(container: &Container) -> Result<Arc<dyn BudgetStore>> {
     let redis = container.try_get::<phurax_redis::Redis>().ok_or_else(|| {
         Error::config("llm.budget.store = \"redis\" needs the redis extension (`[redis] url`)")
     })?;
-    Ok(Arc::new(budget::redis_store::RedisBudgetStore(
-        redis.connection(),
-    )))
+    Ok(Arc::new(budget::redis_store::RedisBudgetStore {
+        connection: redis.connection(),
+        namespace: phurax_core::namespace::app_namespace(container.config())?,
+    }))
 }
 
 #[cfg(test)]

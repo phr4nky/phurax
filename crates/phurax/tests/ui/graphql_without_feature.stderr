@@ -1,4 +1,4 @@
-error: #[graphql] needs the `graphql` feature of phurax (`cargo phurax add graphql`)
+error: #[graphql] needs the `graphql` feature of phurax (`cargo-phurax add graphql`)
  --> tests/ui/graphql_without_feature.rs:6:1
   |
 6 | #[graphql]

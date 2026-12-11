@@ -282,7 +282,11 @@ async fn rotated_database_password_reaches_new_connections() {
 
     let dir = temp_dir();
     std::fs::write(dir.join("db__password"), "first-pw").unwrap();
-    let url = admin_url.replacen("phurax:phurax@", &format!("{role}@"), 1);
+    // Dev Services give the container a random password: replace whatever
+    // user and password the admin URL carries.
+    let (scheme, rest) = admin_url.split_once("://").unwrap();
+    let host = &rest[rest.find('@').unwrap() + 1..];
+    let url = format!("{scheme}://{role}@{host}");
     let toml = format!(
         "app.greeting = \"x\"\n[db]\nurl = \"{url}\"\nmigrate_at_start = false\n[secrets]\ndir = {:?}\nrefresh_secs = 1\n",
         dir.display().to_string()

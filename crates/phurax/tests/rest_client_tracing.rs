@@ -88,6 +88,8 @@ async fn trace_context_reaches_upstream() {
     let body = reqwest::Client::new()
         .get(format!("http://{addr}/gw/both"))
         .header("traceparent", format!("00-{trace_id}-{parent_span}-01"))
+        // The proxy names its hops (here only itself): the request started inside.
+        .header("x-forwarded-for", "127.0.0.1")
         .send()
         .await
         .unwrap()

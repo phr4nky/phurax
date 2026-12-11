@@ -6,6 +6,10 @@
 //! [http]
 //! max_body_bytes = 1048576          # larger requests get 413
 //! request_timeout_secs = 30         # slower handlers get 503 (0 = off)
+//! max_connections = 10000           # open connections (see `server`)
+//! max_connections_per_client = 256  # of one client address (0 = off)
+//! header_read_timeout_secs = 30     # slow request headers are cut off
+//! idle_timeout_secs = 300           # silent connections close (0 = off)
 //!
 //! [http.headers]
 //! hsts = true                       # default: true in prod
@@ -21,7 +25,7 @@
 //!
 //! [http.rate_limit]
 //! requests_per_minute = 600         # per client IP, 0 = off (default)
-//! trusted_proxies = ["10.0.0.1"]    # use X-Forwarded-For only behind these
+//! trusted_proxies = ["10.0.0.1", "10.0.5.0/28"]  # X-Forwarded-For only behind these (only the proxies, not a whole pod network)
 //! per_principal = 300               # per authenticated subject (phurax)
 //! per_tenant = 3000                 # per tenant (phurax)
 //! store = "redis"                   # share those counters between instances
@@ -31,7 +35,7 @@
 //! max_in_flight = 100               # more concurrent requests get 503
 //! ```
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -77,6 +81,11 @@ struct HttpConfig {
     uploads: serde::de::IgnoredAny,
     /// `[http.deprecation]`, checked by the deprecation extension.
     deprecation: serde::de::IgnoredAny,
+    // The listener's limits: read and checked by `ConnectionLimits::load`.
+    max_connections: serde::de::IgnoredAny,
+    max_connections_per_client: serde::de::IgnoredAny,
+    header_read_timeout_secs: serde::de::IgnoredAny,
+    idle_timeout_secs: serde::de::IgnoredAny,
 }
 
 impl Default for HttpConfig {
@@ -93,6 +102,10 @@ impl Default for HttpConfig {
             websockets: Default::default(),
             uploads: Default::default(),
             deprecation: Default::default(),
+            max_connections: Default::default(),
+            max_connections_per_client: Default::default(),
+            header_read_timeout_secs: Default::default(),
+            idle_timeout_secs: Default::default(),
         }
     }
 }
@@ -153,7 +166,8 @@ impl Default for CorsConfig {
 #[serde(default, deny_unknown_fields)]
 struct RateLimitConfig {
     requests_per_minute: u32,
-    trusted_proxies: Vec<IpAddr>,
+    // Read and checked by `phurax_core::net::trusted_proxies`.
+    trusted_proxies: serde::de::IgnoredAny,
     // Applied after authentication by phurax's rate-limit extension.
     per_principal: u64,
     per_tenant: u64,
@@ -163,8 +177,26 @@ struct RateLimitConfig {
 
 /// Wraps the router with the hardening layers configured under `[http]`.
 /// Call it on the complete router (outermost layers).
-pub fn harden(mut router: Router, config: &Config) -> Result<Router> {
+pub fn harden(router: Router, config: &Config) -> Result<Router> {
+    #[cfg(feature = "uploads")]
+    let upload_routes = crate::routes()
+        .into_iter()
+        .filter(|r| r.inputs.contains(&"Uploads"))
+        .map(|r| (r.method.to_string(), r.path.to_string()))
+        .collect();
+    #[cfg(not(feature = "uploads"))]
+    let upload_routes = UploadRoutes::new();
+    harden_with(router, config, upload_routes)
+}
+
+/// The endpoints that take `Uploads`: `(method, route template)`.
+type UploadRoutes = std::collections::HashSet<(String, String)>;
+
+fn harden_with(mut router: Router, config: &Config, upload_routes: UploadRoutes) -> Result<Router> {
+    #[cfg(not(feature = "uploads"))]
+    let _ = upload_routes;
     let http: HttpConfig = config.get_section("http")?;
+    crate::ConnectionLimits::load(config)?;
     let profile = config.profile();
 
     // Innermost first: ETags, timeout, load shedding, body limit, headers,
@@ -197,28 +229,40 @@ pub fn harden(mut router: Router, config: &Config) -> Result<Router> {
     #[cfg(feature = "uploads")]
     let uploads = {
         http.uploads.check()?;
-        crate::upload::UploadLimits(Arc::new(http.uploads.clone()))
+        (
+            crate::upload::UploadLimits(Arc::new(http.uploads.clone())),
+            Arc::new(upload_routes),
+        )
     };
     router = router
         .layer(DefaultBodyLimit::max(max))
         .layer(axum::middleware::from_fn(
             move |req: Request, next: Next| {
                 #[cfg(feature = "uploads")]
-                let req = with_uploads(&uploads, req);
+                let req = with_uploads(&uploads.0, &uploads.1, req);
                 body_limit(max, req, next)
             },
         ));
-    if http.headers.enabled {
-        let mut headers = security_headers(&http.headers, profile)?;
-        let api_key_header: String = config.get_or("auth.api_keys.header", "x-api-key".into())?;
-        headers.api_key_header = HeaderName::from_bytes(
-            api_key_header.to_ascii_lowercase().as_bytes(),
-        )
+    let api_key_header: String = config.get_or("auth.api_keys.header", "x-api-key".into())?;
+    let api_key_header = HeaderName::from_bytes(api_key_header.to_ascii_lowercase().as_bytes())
         .map_err(|_| {
             Error::config(format!(
                 "auth.api_keys.header: `{api_key_header}` is not a header name, e.g. \"x-api-key\""
             ))
         })?;
+    // Not a header an ingress can set for the application: it depends on
+    // the request. So it stays when `[http.headers] enabled = false`.
+    {
+        let api_key_header = api_key_header.clone();
+        router = router.layer(axum::middleware::from_fn(
+            move |req: Request, next: Next| {
+                let api_key_header = api_key_header.clone();
+                async move { no_store_with_credentials(&api_key_header, req, next).await }
+            },
+        ));
+    }
+    if http.headers.enabled {
+        let headers = security_headers(&http.headers, profile)?;
         let headers = Arc::new(headers);
         router = router.layer(axum::middleware::from_fn(
             move |req: Request, next: Next| {
@@ -237,13 +281,22 @@ pub fn harden(mut router: Router, config: &Config) -> Result<Router> {
             }
         }
         http.websockets.validate()?;
-        let policy = crate::ws::WsPolicy::from_config(&http.websockets);
+        let ipv6_prefix = http
+            .rate_limit
+            .ipv6_prefix
+            .unwrap_or(IPV6_PREFIX)
+            .clamp(1, 128);
+        let policy = crate::ws::WsPolicy::from_config(&http.websockets, ipv6_prefix);
         router = router.layer(axum::Extension(policy));
     }
     if let Some(cors) = cors_layer(&http.cors, profile)? {
         router = router.layer(cors);
+        // The Dev UI (configuration, captured mails) is for the developer's
+        // own browser tab only: no other site may read it through CORS,
+        // whatever `allowed_origins` says.
+        router = router.layer(axum::middleware::from_fn(no_cors_for_dev_ui));
     }
-    let trusted: Arc<[IpAddr]> = http.rate_limit.trusted_proxies.clone().into();
+    let trusted: Arc<[phurax_core::IpNet]> = phurax_core::net::trusted_proxies(config)?.into();
     if http.rate_limit.requests_per_minute > 0 {
         let ipv6_prefix = http.rate_limit.ipv6_prefix.unwrap_or(IPV6_PREFIX);
         if !(1..=128).contains(&ipv6_prefix) {
@@ -253,9 +306,9 @@ pub fn harden(mut router: Router, config: &Config) -> Result<Router> {
         }
         let limiter = Arc::new(RateLimiter {
             limit: http.rate_limit.requests_per_minute,
-            trusted: http.rate_limit.trusted_proxies.clone(),
+            trusted: trusted.clone(),
             ipv6_prefix,
-            windows: Mutex::new(HashMap::new()),
+            windows: Mutex::new(Windows::new()),
         });
         router = router.layer(axum::middleware::from_fn(
             move |req: Request, next: Next| {
@@ -272,6 +325,11 @@ pub fn harden(mut router: Router, config: &Config) -> Result<Router> {
             let ip = client_ip(&req, &trusted);
             if let Some(ip) = ip {
                 req.extensions_mut().insert(ClientIp(ip));
+            }
+            // Behind a TLS-terminating proxy: the scheme the client used,
+            // believed only from a trusted proxy (WebSocket origin check).
+            if forwarded_https(&req, &trusted) {
+                req.extensions_mut().insert(crate::server::SecureTransport);
             }
             let refusals = refusals.clone();
             let method = req.method().clone();
@@ -394,13 +452,29 @@ impl MaxBodyBytes {
 
 /// Uploads (`multipart/form-data`) may be as large as
 /// `http.uploads.max_request_bytes`; the extractor limits them as they are
-/// read. Other extractors keep `http.max_body_bytes` (`DefaultBodyLimit`).
+/// read. Only on endpoints that take `Uploads`: anywhere else a multipart
+/// body keeps `http.max_body_bytes` like any other, so code that buffers a
+/// body (`#[idempotent]`, gRPC, GraphQL) never reads more because a client
+/// claimed to upload.
 #[cfg(feature = "uploads")]
-fn with_uploads(limits: &crate::upload::UploadLimits, mut req: Request) -> Request {
-    if crate::upload::is_multipart(&req) {
+fn with_uploads(
+    limits: &crate::upload::UploadLimits,
+    routes: &UploadRoutes,
+    mut req: Request,
+) -> Request {
+    if crate::upload::is_multipart(&req) && takes_uploads(routes, &req) {
         req.extensions_mut().insert(limits.clone());
     }
     req
+}
+
+/// Whether the request was routed to an endpoint that takes `Uploads`.
+#[cfg(feature = "uploads")]
+fn takes_uploads(routes: &UploadRoutes, req: &Request) -> bool {
+    let Some(path) = req.extensions().get::<axum::extract::MatchedPath>() else {
+        return false;
+    };
+    routes.contains(&(req.method().as_str().to_string(), path.as_str().to_string()))
 }
 
 async fn body_limit(max: usize, mut req: Request, next: Next) -> Response {
@@ -428,8 +502,6 @@ async fn body_limit(max: usize, mut req: Request, next: Next) -> Response {
 struct SecurityHeaders {
     fixed: Vec<(HeaderName, HeaderValue)>,
     csp: HeaderValue,
-    /// `auth.api_keys.header`: a credential like `Authorization`.
-    api_key_header: HeaderName,
 }
 
 /// Whether the request carries credentials, so that its response may hold
@@ -497,12 +569,10 @@ fn security_headers(cfg: &HeadersConfig, profile: Profile) -> Result<SecurityHea
     Ok(SecurityHeaders {
         fixed,
         csp: header_value("content_security_policy", &cfg.content_security_policy)?,
-        api_key_header: HeaderName::from_static("x-api-key"),
     })
 }
 
 async fn apply_headers(headers: &SecurityHeaders, req: Request, next: Next) -> Response {
-    let authenticated = carries_credentials(&req, &headers.api_key_header);
     let mut res = next.run(req).await;
     let h = res.headers_mut();
     for (name, value) in &headers.fixed {
@@ -522,11 +592,43 @@ async fn apply_headers(headers: &SecurityHeaders, req: Request, next: Next) -> R
         };
         h.insert(header::CONTENT_SECURITY_POLICY, csp);
     }
-    // Responses to requests with credentials (any kind, not only
-    // `Authorization`) carry personal data: keep them out of shared and
-    // browser caches unless the handler decided otherwise.
-    if authenticated && !h.contains_key(header::CACHE_CONTROL) {
-        h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    res
+}
+
+/// Responses to requests with credentials (any kind, not only
+/// `Authorization`) carry personal data: keep them out of shared and
+/// browser caches unless the handler decided otherwise.
+async fn no_store_with_credentials(
+    api_key_header: &HeaderName,
+    req: Request,
+    next: Next,
+) -> Response {
+    let authenticated = carries_credentials(&req, api_key_header);
+    let mut res = next.run(req).await;
+    if authenticated && !res.headers().contains_key(header::CACHE_CONTROL) {
+        res.headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
+    res
+}
+
+/// Removes CORS headers from Dev UI responses (and so fails preflights).
+async fn no_cors_for_dev_ui(req: Request, next: Next) -> Response {
+    let dev_ui = {
+        let path = req.uri().path();
+        path == "/q/dev" || path.starts_with("/q/dev/") || path.starts_with("/q/dev.")
+    };
+    let mut res = next.run(req).await;
+    if dev_ui {
+        let names: Vec<HeaderName> = res
+            .headers()
+            .keys()
+            .filter(|n| n.as_str().starts_with("access-control-"))
+            .cloned()
+            .collect();
+        for name in names {
+            res.headers_mut().remove(name);
+        }
     }
     res
 }
@@ -609,12 +711,12 @@ pub struct ClientIp(pub IpAddr);
 
 /// The client address in canonical form (an IPv4-mapped IPv6 address as
 /// IPv4), so one client has one address whatever socket it came through.
-fn client_ip(req: &Request, trusted: &[IpAddr]) -> Option<IpAddr> {
+fn client_ip(req: &Request, trusted: &[phurax_core::IpNet]) -> Option<IpAddr> {
     let peer = req
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
         .map(|c| c.0.ip().to_canonical())?;
-    let is_trusted = |ip: &IpAddr| trusted.iter().any(|t| t.to_canonical() == *ip);
+    let is_trusted = |ip: &IpAddr| phurax_core::net::is_trusted_proxy(trusted, *ip);
     if !is_trusted(&peer) {
         return Some(peer);
     }
@@ -643,6 +745,47 @@ fn client_ip(req: &Request, trusted: &[IpAddr]) -> Option<IpAddr> {
     Some(peer)
 }
 
+/// `true` if the peer is a trusted proxy and says the client reached it
+/// over https: the last (the peer's own) entry of `X-Forwarded-Proto` or
+/// the `proto` of the last `Forwarded` element.
+fn forwarded_https(req: &Request, trusted: &[phurax_core::IpNet]) -> bool {
+    let Some(peer) = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|c| c.0.ip().to_canonical())
+    else {
+        return false;
+    };
+    if !phurax_core::net::is_trusted_proxy(trusted, peer) {
+        return false;
+    }
+    let last = |name: &str, sep: char| {
+        req.headers()
+            .get_all(name)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .flat_map(|v| v.split(sep))
+            .map(str::trim)
+            .rfind(|e| !e.is_empty())
+            .map(str::to_string)
+    };
+    let https = |v: &str| {
+        matches!(
+            v.trim_matches('"').to_ascii_lowercase().as_str(),
+            "https" | "wss"
+        )
+    };
+    if last("x-forwarded-proto", ',').is_some_and(|p| https(&p)) {
+        return true;
+    }
+    last("forwarded", ',').is_some_and(|element| {
+        element.split(';').any(|pair| {
+            pair.split_once('=')
+                .is_some_and(|(k, v)| k.trim().eq_ignore_ascii_case("proto") && https(v.trim()))
+        })
+    })
+}
+
 /// One `X-Forwarded-For` entry: `ip`, `ip:port`, `[v6]` or `[v6]:port`,
 /// canonical (port stripped, IPv4-mapped IPv6 as IPv4).
 fn forwarded_ip(entry: &str) -> Option<IpAddr> {
@@ -666,7 +809,7 @@ const IPV6_PREFIX: u8 = 64;
 
 /// The per-IP limiter's key: IPv4 as is, IPv6 as its `/prefix` network, so
 /// a client cannot get a fresh budget from each address of its network.
-fn rate_key(ip: IpAddr, ipv6_prefix: u8) -> IpAddr {
+pub(crate) fn rate_key(ip: IpAddr, ipv6_prefix: u8) -> IpAddr {
     match ip.to_canonical() {
         IpAddr::V4(v4) => IpAddr::V4(v4),
         IpAddr::V6(v6) => {
@@ -677,11 +820,143 @@ fn rate_key(ip: IpAddr, ipv6_prefix: u8) -> IpAddr {
     }
 }
 
+/// Clients the per-IP limiter tracks at most. Past it, a window of the
+/// clients with the fewest requests is dropped (the oldest of them; it
+/// starts afresh on its next request): the map never grows past it, a flood
+/// from many addresses never locks out clients the limiter does not know
+/// yet, and a client over its limit is not reset by a stream of one-request
+/// addresses (only by as many heavier windows, each within its own limit).
+const RATE_CLIENTS: usize = 100_000;
+
+/// How long a client's budget lasts.
+const RATE_WINDOW: Duration = Duration::from_secs(60);
+
+/// Hit tiers of the per-IP limiter: a window with `n` requests is in tier
+/// `log2(n)`.
+const RATE_TIERS: usize = 32;
+
+/// Windows of the per-IP limiter. `order` holds their starts in the order
+/// they began (oldest first), to drop ended ones; `tiers[t]` the windows
+/// that reached `2^t` requests, in the order they did, to choose which to
+/// drop when the table is full: the oldest of the lowest tier. Entries whose
+/// window was replaced since (or moved to a higher tier) are skipped when
+/// they come up, and swept out once the queues hold more than twice the
+/// table.
+struct Windows {
+    map: HashMap<IpAddr, (Instant, u32)>,
+    order: VecDeque<(IpAddr, Instant)>,
+    tiers: [VecDeque<(IpAddr, Instant)>; RATE_TIERS],
+}
+
+fn tier(hits: u32) -> usize {
+    hits.max(1).ilog2() as usize
+}
+
+impl Windows {
+    fn new() -> Self {
+        Self {
+            map: HashMap::new(),
+            order: VecDeque::new(),
+            tiers: std::array::from_fn(|_| VecDeque::new()),
+        }
+    }
+
+    /// Whether `(key, start)` is the current window of `key` in tier `t`.
+    fn current(&self, key: &IpAddr, start: Instant, t: usize) -> bool {
+        self.map
+            .get(key)
+            .is_some_and(|(s, n)| *s == start && tier(*n) == t)
+    }
+
+    /// Drops the oldest window (`order`'s front) if it is still current.
+    fn pop_oldest(&mut self) -> Option<Instant> {
+        let (key, start) = self.order.pop_front()?;
+        if self.map.get(&key).is_some_and(|(s, _)| *s == start) {
+            self.map.remove(&key);
+        }
+        Some(start)
+    }
+
+    /// Drops the oldest window of the lowest tier: `false` when there is
+    /// none. Each stale entry is popped once, so amortised O(1).
+    fn evict_lightest(&mut self) -> bool {
+        for t in 0..RATE_TIERS {
+            while let Some(&(key, start)) = self.tiers[t].front() {
+                self.tiers[t].pop_front();
+                if self.current(&key, start, t) {
+                    self.map.remove(&key);
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Removes the entries of replaced windows from the queues once they
+    /// outnumber the table: O(n) after at least n pushes.
+    fn sweep(&mut self, max: usize) {
+        let queued = self.order.len() + self.tiers.iter().map(VecDeque::len).sum::<usize>();
+        if queued <= 4 * max.max(self.map.len()) + 64 {
+            return;
+        }
+        let map = &self.map;
+        self.order
+            .retain(|(key, start)| map.get(key).is_some_and(|(s, _)| s == start));
+        for (t, queue) in self.tiers.iter_mut().enumerate() {
+            queue.retain(|(key, start)| {
+                map.get(key)
+                    .is_some_and(|(s, n)| s == start && tier(*n) == t)
+            });
+        }
+    }
+
+    /// Counts a request of `key` at `now`: `Some(secs)` to wait when over
+    /// `limit`. Amortised O(1): every window is queued once in `order` and
+    /// at most once per tier, and dropped once.
+    fn hit(&mut self, key: IpAddr, limit: u32, max: usize, now: Instant) -> Option<u64> {
+        // Ended windows go first, oldest first.
+        while self
+            .order
+            .front()
+            .is_some_and(|(_, start)| now.saturating_duration_since(*start) >= RATE_WINDOW)
+        {
+            self.pop_oldest();
+        }
+        if !self.map.contains_key(&key) {
+            // Full: make room by dropping the lightest windows, never by
+            // refusing the new client.
+            while self.map.len() >= max.max(1) {
+                if !self.evict_lightest() && self.pop_oldest().is_none() {
+                    break;
+                }
+            }
+            self.map.insert(key, (now, 0));
+            self.order.push_back((key, now));
+        }
+        let entry = self.map.get_mut(&key)?;
+        if now.saturating_duration_since(entry.0) >= RATE_WINDOW {
+            *entry = (now, 0);
+            self.order.push_back((key, now));
+        }
+        entry.1 = entry.1.saturating_add(1);
+        let (start, hits) = *entry;
+        if hits.is_power_of_two() {
+            self.tiers[tier(hits)].push_back((key, start));
+        }
+        self.sweep(max);
+        (hits > limit).then(|| {
+            60u64
+                .saturating_sub(now.saturating_duration_since(start).as_secs())
+                .max(1)
+        })
+    }
+}
+
 struct RateLimiter {
     limit: u32,
-    trusted: Vec<IpAddr>,
+    trusted: Arc<[phurax_core::IpNet]>,
     ipv6_prefix: u8,
-    windows: Mutex<HashMap<IpAddr, (Instant, u32)>>,
+    windows: Mutex<Windows>,
 }
 
 impl RateLimiter {
@@ -699,25 +974,12 @@ impl RateLimiter {
         let Some(client) = self.client(&req) else {
             return next.run(req).await;
         };
-        let retry_after = {
-            let mut windows = self.windows.lock().unwrap_or_else(|e| e.into_inner());
-            let now = Instant::now();
-            if windows.len() > 100_000 {
-                windows
-                    .retain(|_, (start, _)| now.duration_since(*start) < Duration::from_secs(60));
-            }
-            let key = rate_key(client, self.ipv6_prefix);
-            let entry = windows.entry(key).or_insert((now, 0));
-            if now.duration_since(entry.0) >= Duration::from_secs(60) {
-                *entry = (now, 0);
-            }
-            entry.1 = entry.1.saturating_add(1);
-            (entry.1 > self.limit).then(|| {
-                60u64
-                    .saturating_sub(now.duration_since(entry.0).as_secs())
-                    .max(1)
-            })
-        };
+        let retry_after = self.windows.lock().unwrap_or_else(|e| e.into_inner()).hit(
+            rate_key(client, self.ipv6_prefix),
+            self.limit,
+            RATE_CLIENTS,
+            Instant::now(),
+        );
         if let Some(secs) = retry_after {
             let mut res = Problem::new(
                 StatusCode::TOO_MANY_REQUESTS,
@@ -781,6 +1043,44 @@ mod tests {
         assert!(r.seen.lock().unwrap().is_empty());
     }
 
+    #[tokio::test]
+    async fn cors_never_covers_the_dev_ui() {
+        let config =
+            Config::from_toml_str("[http.cors]\nallowed_origins = [\"*\"]\n", Profile::Dev)
+                .unwrap();
+        let router = harden(
+            Router::new()
+                .route("/q/dev/mail.json", axum::routing::get(|| async { "mail" }))
+                .route("/api/x", axum::routing::get(|| async { "x" })),
+            &config,
+        )
+        .unwrap();
+        let get = |path: &'static str, method: &'static str| {
+            let router = router.clone();
+            async move {
+                let mut b = Request::builder()
+                    .method(method)
+                    .uri(path)
+                    .header("origin", "https://evil.test");
+                if method == "OPTIONS" {
+                    b = b.header("access-control-request-method", "GET");
+                }
+                tower::ServiceExt::oneshot(router, b.body(axum::body::Body::empty()).unwrap())
+                    .await
+                    .unwrap()
+            }
+        };
+        let api = get("/api/x", "GET").await;
+        assert_eq!(api.headers()["access-control-allow-origin"], "*");
+        for method in ["GET", "OPTIONS"] {
+            let dev = get("/q/dev/mail.json", method).await;
+            assert!(
+                dev.headers().get("access-control-allow-origin").is_none(),
+                "{method}"
+            );
+        }
+    }
+
     #[test]
     fn origins() {
         assert!(valid_origin("https://app.example.com"));
@@ -814,7 +1114,7 @@ mod tests {
         let mut req = b.body(axum::body::Body::empty()).unwrap();
         req.extensions_mut()
             .insert(ConnectInfo(SocketAddr::new(peer.parse().unwrap(), 4711)));
-        let trusted: Vec<IpAddr> = trusted.iter().map(|t| t.parse().unwrap()).collect();
+        let trusted: Vec<phurax_core::IpNet> = trusted.iter().map(|t| t.parse().unwrap()).collect();
         client_ip(&req, &trusted)
     }
 
@@ -866,6 +1166,105 @@ mod tests {
             forwarded("192.0.2.9", &["198.51.100.77"], &proxy),
             ip("192.0.2.9")
         );
+        // Trusted proxies may be networks (an ingress controller's pods).
+        let pods = ["10.244.0.0/16"];
+        assert_eq!(
+            forwarded("10.244.1.2", &["198.51.100.77, 10.244.3.4"], &pods),
+            ip("198.51.100.77")
+        );
+        assert_eq!(
+            forwarded("10.245.1.2", &["198.51.100.77"], &pods),
+            ip("10.245.1.2")
+        );
+    }
+
+    #[test]
+    fn the_per_ip_table_is_bounded() {
+        let mut w = Windows::new();
+        let t = Instant::now();
+        let ip = |i: u32| IpAddr::from(std::net::Ipv4Addr::from(0x0a00_0000 + i));
+        for i in 0..100 {
+            assert_eq!(
+                w.hit(ip(i), 10, 100, t + Duration::from_millis(u64::from(i))),
+                None
+            );
+        }
+        // Full: a new client is let in (never 429 for being new); the
+        // oldest window makes room.
+        let later = t + Duration::from_secs(2);
+        assert_eq!(w.hit(ip(1000), 10, 100, later), None);
+        assert_eq!(w.map.len(), 100);
+        assert!(!w.map.contains_key(&ip(0)), "the oldest window was dropped");
+        assert_eq!(w.hit(ip(5), 10, 100, later), None);
+        // A flood of new addresses never locks anyone out, and the table
+        // and its queue stay bounded.
+        for i in 0..10_000 {
+            assert_eq!(w.hit(ip(2000 + i), 10, 100, later), None);
+        }
+        assert_eq!(w.hit(ip(99_999), 10, 100, later), None);
+        assert_eq!(w.map.len(), 100);
+        let queued = w.order.len() + w.tiers.iter().map(VecDeque::len).sum::<usize>();
+        assert!(queued <= 4 * 100 + 64 + 2, "{queued}");
+        // Ended windows are dropped also below the cap.
+        let mut w = Windows::new();
+        w.hit(ip(1), 10, 100, t);
+        w.hit(ip(2), 10, 100, t + Duration::from_secs(61));
+        assert_eq!(w.map.len(), 1);
+        assert_eq!(w.order.len(), 1);
+        // The limit itself, and a fresh budget after the window.
+        let mut w = Windows::new();
+        for _ in 0..3 {
+            assert_eq!(w.hit(ip(1), 3, 100, t), None);
+        }
+        assert_eq!(w.hit(ip(1), 3, 100, t), Some(60));
+        assert_eq!(w.hit(ip(1), 3, 100, t + Duration::from_secs(30)), Some(30));
+        assert_eq!(w.hit(ip(1), 3, 100, t + Duration::from_secs(60)), None);
+    }
+
+    /// A client over its limit is not reset by sending one request from
+    /// each of more addresses than the table holds: those windows are
+    /// lighter and go first.
+    #[test]
+    fn cycling_addresses_does_not_reset_a_limited_client() {
+        let mut w = Windows::new();
+        let t = Instant::now();
+        let ip = |i: u32| IpAddr::from(std::net::Ipv4Addr::from(0x0a00_0000 + i));
+        let attacker = ip(0);
+        for _ in 0..10 {
+            assert_eq!(w.hit(attacker, 10, 100, t), None);
+        }
+        assert!(w.hit(attacker, 10, 100, t).is_some());
+        for i in 1..=10_000 {
+            let at = t + Duration::from_millis(u64::from(i));
+            assert_eq!(w.hit(ip(i), 10, 100, at), None, "new clients get in");
+        }
+        let later = t + Duration::from_secs(20);
+        assert!(
+            w.hit(attacker, 10, 100, later).is_some(),
+            "still limited after the table turned over a hundred times"
+        );
+        assert_eq!(w.map.len(), 100);
+        let queued = w.order.len() + w.tiers.iter().map(VecDeque::len).sum::<usize>();
+        assert!(queued <= 4 * 100 + 64 + 2, "{queued}");
+
+        // Only windows at least as heavy push it out, and each of them was
+        // a client within its own budget: once every other window holds
+        // more requests, the oldest heavy one goes, never a new client.
+        let mut w = Windows::new();
+        for i in 0..100 {
+            for _ in 0..16 {
+                w.hit(ip(i), 10, 100, t);
+            }
+        }
+        assert_eq!(w.hit(ip(500), 10, 100, t), None, "a new client gets in");
+        assert!(
+            !w.map.contains_key(&ip(0)),
+            "the oldest of the heaviest went"
+        );
+        assert!(
+            w.hit(ip(1), 10, 100, t).is_some(),
+            "the others stay limited"
+        );
     }
 
     #[test]
@@ -912,6 +1311,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn no_store_stays_when_security_headers_are_off() {
+        // An ingress sets CSP and HSTS; personal responses must still not be
+        // stored by caches.
+        let config =
+            Config::from_toml_str("[http.headers]\nenabled = false\n", Profile::Prod).unwrap();
+        let router = harden(
+            Router::new().route("/me", axum::routing::get(|| async { "personal" })),
+            &config,
+        )
+        .unwrap();
+        let req = Request::builder()
+            .uri("/me")
+            .header("authorization", "Bearer marker")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let res = tower::ServiceExt::oneshot(router, req).await.unwrap();
+        assert_eq!(res.headers()[header::CACHE_CONTROL], "no-store");
+        assert!(res.headers().get(header::CONTENT_SECURITY_POLICY).is_none());
+    }
+
+    #[tokio::test]
     async fn no_store_reaches_the_response() {
         let config = Config::from_toml_str("", Profile::Test).unwrap();
         let router = harden(
@@ -942,6 +1362,115 @@ mod tests {
     }
 
     #[test]
+    fn only_trusted_proxies_tell_the_scheme() {
+        let req = |peer: &str, headers: &[(&str, &str)]| {
+            let mut b = Request::builder();
+            for (k, v) in headers {
+                b = b.header(*k, *v);
+            }
+            let mut req = b.body(axum::body::Body::empty()).unwrap();
+            req.extensions_mut()
+                .insert(ConnectInfo(SocketAddr::new(peer.parse().unwrap(), 4711)));
+            req
+        };
+        let trusted: Vec<phurax_core::IpNet> = vec!["10.0.0.0/28".parse().unwrap()];
+        let https = |peer, headers: &[(&str, &str)]| forwarded_https(&req(peer, headers), &trusted);
+        assert!(https("10.0.0.1", &[("x-forwarded-proto", "https")]));
+        assert!(
+            https("10.0.0.1", &[("x-forwarded-proto", "http, https")]),
+            "the proxy's own entry"
+        );
+        assert!(!https("10.0.0.1", &[("x-forwarded-proto", "https, http")]));
+        assert!(https(
+            "10.0.0.1",
+            &[("forwarded", "for=1.2.3.4;proto=HTTPS")]
+        ));
+        assert!(https(
+            "10.0.0.1",
+            &[("forwarded", "proto=http, for=1.2.3.4;proto=\"https\"")]
+        ));
+        assert!(!https(
+            "10.0.0.1",
+            &[("forwarded", "proto=https, for=1.2.3.4")]
+        ));
+        assert!(!https("10.0.0.1", &[]));
+        // Anyone else's word is not taken.
+        assert!(!https("203.0.113.9", &[("x-forwarded-proto", "https")]));
+        assert!(!https("203.0.113.9", &[("forwarded", "proto=https")]));
+    }
+
+    /// Behind a TLS-terminating proxy in `trusted_proxies`, a WebSocket
+    /// handshake from the `http://` origin of the same host is refused, as
+    /// when the server terminates TLS itself.
+    #[cfg(feature = "ws")]
+    #[tokio::test]
+    async fn http_origins_are_refused_behind_a_tls_proxy() {
+        let config = Config::from_toml_str(
+            "[http.rate_limit]\ntrusted_proxies = [\"10.0.0.1\"]\n",
+            Profile::Test,
+        )
+        .unwrap();
+        let router = harden(
+            Router::new().route(
+                "/ws",
+                axum::routing::get(|ws: crate::ws::WsUpgrade| async move {
+                    ws.on_upgrade(|_| async {})
+                }),
+            ),
+            &config,
+        )
+        .unwrap();
+        let status = |peer: &str, proto: Option<&str>, origin: &str| {
+            let mut b = Request::builder()
+                .uri("/ws")
+                .header(header::HOST, "app.example.com")
+                .header(header::ORIGIN, origin)
+                .header(header::CONNECTION, "upgrade")
+                .header(header::UPGRADE, "websocket")
+                .header("sec-websocket-version", "13")
+                .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==");
+            if let Some(p) = proto {
+                b = b.header("x-forwarded-proto", p);
+            }
+            let mut req = b.body(axum::body::Body::empty()).unwrap();
+            req.extensions_mut()
+                .insert(ConnectInfo(SocketAddr::new(peer.parse().unwrap(), 4711)));
+            let router = router.clone();
+            async move {
+                tower::ServiceExt::oneshot(router, req)
+                    .await
+                    .unwrap()
+                    .status()
+                    .as_u16()
+            }
+        };
+        assert_eq!(
+            status("10.0.0.1", Some("https"), "http://app.example.com").await,
+            403
+        );
+        // Not refused by the origin check (no upgradable connection in
+        // this test, hence not 101).
+        assert_ne!(
+            status("10.0.0.1", Some("https"), "https://app.example.com").await,
+            403
+        );
+        assert_ne!(
+            status("10.0.0.1", Some("http"), "http://app.example.com").await,
+            403
+        );
+        assert_ne!(
+            status("10.0.0.1", None, "http://app.example.com").await,
+            403
+        );
+        // A client cannot make others' handshakes fail, nor is its word
+        // needed: an untrusted peer's header is ignored.
+        assert_ne!(
+            status("203.0.113.9", Some("https"), "http://app.example.com").await,
+            403
+        );
+    }
+
+    #[test]
     fn the_body_limit_never_grows_past_a_handlers_cap() {
         let mut ext = axum::http::Extensions::new();
         assert_eq!(MaxBodyBytes::limit(&ext, 4096), 4096);
@@ -949,6 +1478,53 @@ mod tests {
         assert_eq!(MaxBodyBytes::limit(&ext, 4096), 1024);
         ext.insert(MaxBodyBytes(1 << 20));
         assert_eq!(MaxBodyBytes::limit(&ext, 4096), 4096);
+    }
+
+    #[cfg(feature = "uploads")]
+    #[tokio::test]
+    async fn only_upload_endpoints_raise_the_body_limit() {
+        let config = Config::from_toml_str(
+            "[http]\nmax_body_bytes = 1024\n[http.uploads]\nmax_file_bytes = 4096\nmax_request_bytes = 65536\n",
+            Profile::Test,
+        )
+        .unwrap();
+        let seen = |req: Request| async move {
+            let max = req.extensions().get::<MaxBodyBytes>().map(|m| m.0);
+            format!("{max:?}")
+        };
+        let router = Router::new()
+            .route("/files/{bucket}", axum::routing::post(seen))
+            .route("/json", axum::routing::post(seen));
+        let uploads: UploadRoutes = [("POST".to_string(), "/files/{bucket}".to_string())].into();
+        let router = harden_with(router, &config, uploads).unwrap();
+        let call = |path: &'static str, length: usize| {
+            let router = router.clone();
+            async move {
+                let req = Request::builder()
+                    .method("POST")
+                    .uri(path)
+                    .header("content-type", "multipart/form-data; boundary=x")
+                    .header("content-length", length.to_string())
+                    .body(axum::body::Body::from(vec![b'a'; length]))
+                    .unwrap();
+                let res = tower::ServiceExt::oneshot(router, req).await.unwrap();
+                let status = res.status();
+                let body = axum::body::to_bytes(res.into_body(), 4096).await.unwrap();
+                (status, String::from_utf8_lossy(&body).to_string())
+            }
+        };
+        // The upload endpoint gets the upload limit.
+        assert_eq!(
+            call("/files/a", 4096).await,
+            (StatusCode::OK, "Some(65536)".into())
+        );
+        // Anywhere else a multipart claim changes nothing: 413 at its length,
+        // and readers that buffer the body keep http.max_body_bytes.
+        assert_eq!(call("/json", 4096).await.0, StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(
+            call("/json", 10).await,
+            (StatusCode::OK, "Some(1024)".into())
+        );
     }
 
     #[test]

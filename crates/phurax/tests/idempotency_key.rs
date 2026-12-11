@@ -265,6 +265,29 @@ async fn anonymous_callers_are_scoped_to_their_address() {
 }
 
 #[phurax::test]
+async fn a_multipart_declaration_does_not_raise_the_buffered_body_limit() {
+    // With the `uploads` feature a request that declares multipart gets the
+    // (larger) upload limit; the idempotency layer, which buffers the body
+    // before any extractor runs, keeps the endpoint's http.max_body_bytes.
+    let app = TestApp::start_with(
+        Phurax::builder()
+            .set("http.max_body_bytes", 4096i64)
+            .extension(TestIdentity),
+    )
+    .await;
+    let res = reqwest::Client::new()
+        .post(app.url("/payments/public"))
+        .header("idempotency-key", unique("key"))
+        .header("content-type", "multipart/form-data; boundary=marker")
+        .body(vec![b'a'; 64 * 1024])
+        .send()
+        .await
+        .unwrap();
+    // Refused before the handler (which would answer 200).
+    assert_eq!(res.status(), 413);
+}
+
+#[phurax::test]
 async fn required_keys_and_invalid_keys_get_400() {
     let app = app().await;
     let alice = unique("alice");
@@ -350,6 +373,74 @@ async fn too_large_responses_are_sent_but_not_kept() {
     // The key stays used: no second run, a 409 instead.
     let second = pay(&app, "/payments", Some(&alice), Some(&key), &p).await;
     assert_eq!(second.status(), 409);
+}
+
+/// r8: a caller's byte share is a fraction of the store, not raised to one
+/// `max_response_bytes` response; a response larger than what is left of
+/// it is sent but not kept, and a retry never runs it again.
+#[phurax::test]
+async fn responses_over_the_callers_share_are_sent_but_not_kept() {
+    let app = TestApp::start_with(
+        Phurax::builder()
+            .set("http.idempotency.max_memory_bytes_per_caller", 450i64)
+            .extension(TestIdentity),
+    )
+    .await;
+    let (alice, key, p) = (unique("alice"), unique("key"), payment(&unique("big")));
+    let first = pay(&app, "/payments", Some(&alice), Some(&key), &p).await;
+    assert_eq!(first.status(), 201);
+    // Kept as used without its response: 409, not a second run.
+    let second = pay(&app, "/payments", Some(&alice), Some(&key), &p).await;
+    assert_eq!(second.status(), 409);
+}
+
+#[phurax::test]
+async fn a_full_memory_store_refuses_new_keys_and_never_drops_kept_ones() {
+    let app = TestApp::start_with(
+        Phurax::builder()
+            .set("http.idempotency.max_entries", 4i64)
+            .set("http.idempotency.max_entries_per_caller", 2i64)
+            .extension(TestIdentity),
+    )
+    .await;
+    let (alice, bob, carol) = (unique("alice"), unique("bob"), unique("carol"));
+    let kept = unique("key");
+    let p = payment(&unique("order"));
+    let first = pay(&app, "/payments", Some(&alice), Some(&kept), &p).await;
+    assert_eq!(first.status(), 201);
+    let first: Receipt = first.json().await.unwrap();
+    let k = unique("key");
+    assert_eq!(
+        pay(&app, "/payments", Some(&alice), Some(&k), &payment("a2"))
+            .await
+            .status(),
+        201
+    );
+    // Alice is at her share: her new key waits (429), nothing is evicted.
+    let over = pay(&app, "/payments", Some(&alice), Some(&unique("key")), &p).await;
+    assert_eq!(over.status(), 429);
+    let after: u64 = over.headers()["retry-after"]
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!((1..=86_400).contains(&after), "{after}");
+    for _ in 0..2 {
+        let k = unique("key");
+        let r = pay(&app, "/payments", Some(&bob), Some(&k), &payment("b")).await;
+        assert_eq!(r.status(), 201);
+    }
+    // The store is full: a new key of anyone gets 503 with Retry-After.
+    let full = pay(&app, "/payments", Some(&carol), Some(&unique("key")), &p).await;
+    assert_eq!(full.status(), 503);
+    assert!(full.headers().contains_key("retry-after"));
+    // Requests without a key are not affected.
+    let plain = pay(&app, "/payments", Some(&carol), None, &payment("c")).await;
+    assert_eq!(plain.status(), 201);
+    // Alice's retry is replayed, not run again.
+    let retry = pay(&app, "/payments", Some(&alice), Some(&kept), &p).await;
+    assert_eq!(retry.headers()["idempotent-replayed"], "true");
+    assert_eq!(retry.json::<Receipt>().await.unwrap(), first);
 }
 
 #[phurax::test]

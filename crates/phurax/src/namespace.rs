@@ -4,63 +4,141 @@
 //!
 //! ```toml
 //! [app]
-//! namespace = "orders"   # default: `app.name`, else the executable's name
+//! namespace = "orders"   # default: `app.name`, else (dev and test only) the executable's name
 //! ```
+//!
+//! In prod, an application that uses Redis must set `app.namespace` or
+//! `app.name`: the executable's name is often the same for every
+//! application (`server`, `app` in container images), and two applications
+//! with one namespace on one Redis would share sessions, WebSocket tickets,
+//! rate limits and idempotency records.
 //!
 //! Every key starts with `phurax:<namespace>:`, and values that grant
 //! access (WebSocket tickets, sessions, passkeys) also carry the namespace,
 //! so a record copied under another application's key is refused.
+//!
+//! The namespace only keeps honest applications apart. With
+//! `app.store_secret` (at least 32 bytes, e.g. `PHURAX_APP__STORE_SECRET`,
+//! the same on every instance) these values also carry an HMAC-SHA256 over
+//! the namespace, the key and the value: a client that can write to the
+//! Redis but does not know the secret can no longer plant a WebSocket
+//! ticket, session or passkey record. Setting or changing the secret ends
+//! the stored sessions, tickets and passkeys.
+//!
+//! The HMAC does not stop replays: a client that can read and write the
+//! Redis can put back a value this application sealed earlier under the
+//! same key (a passkey list from before a passkey was removed, a session
+//! record from before a logout until its own `max_age_secs` and idle
+//! timeout). Only state outside that Redis could tell an old value from
+//! the current one; protect the Redis against writers (ACLs, TLS, network
+//! policy) and treat the secret as defense in depth against writers that
+//! cannot read.
 #![cfg_attr(not(feature = "redis"), allow(dead_code))]
 
+#[cfg(test)]
+use phurax_core::namespace::MAX_LEN;
+#[allow(unused_imports)]
+pub(crate) use phurax_core::namespace::app_namespace;
 use phurax_core::{Config, Error, Result};
 
-/// Longest namespace.
-const MAX_LEN: usize = 64;
+/// Smallest `app.store_secret`, in bytes.
+const MIN_SECRET: usize = 32;
+/// Bytes of the HMAC appended with `app.store_secret`.
+const TAG_LEN: usize = 32;
 
-/// Lower-case letters, digits, `-`, `_` and `.`; everything else becomes
-/// `-`. `None` if nothing usable is left.
-fn sanitize(raw: &str) -> Option<String> {
-    let s: String = raw
-        .trim()
-        .chars()
-        .map(|c| c.to_ascii_lowercase())
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
-                c
-            } else {
-                '-'
-            }
-        })
-        .take(MAX_LEN)
-        .collect();
-    let s = s.trim_matches('-').to_string();
-    (!s.is_empty()).then_some(s)
+/// How access-granting values in the shared store are bound to this
+/// application: its namespace, and with `app.store_secret` an HMAC.
+#[derive(Clone)]
+#[cfg_attr(
+    not(all(feature = "redis", any(feature = "oidc", feature = "websockets"))),
+    allow(dead_code)
+)]
+pub(crate) struct Binding {
+    pub(crate) namespace: String,
+    #[cfg(feature = "redis")]
+    mac: Option<aws_lc_rs::hmac::Key>,
 }
 
-/// The name of the running executable (normally the package's binary).
-fn executable_name() -> Option<String> {
-    let exe = std::env::current_exe().ok()?;
-    sanitize(exe.file_stem()?.to_str()?)
-}
+#[cfg_attr(
+    not(all(feature = "redis", any(feature = "oidc", feature = "websockets"))),
+    allow(dead_code)
+)]
+impl Binding {
+    /// The namespace and `app.store_secret` of the configuration.
+    pub(crate) fn load(config: &Config) -> Result<Self> {
+        let namespace = app_namespace(config)?;
+        let secret = config.get_opt::<String>("app.store_secret")?;
+        if let Some(secret) = &secret
+            && secret.len() < MIN_SECRET
+        {
+            return Err(Error::config(format!(
+                "app.store_secret must be at least {MIN_SECRET} bytes (PHURAX_APP__STORE_SECRET; \
+                 e.g. `openssl rand -base64 48`)"
+            )));
+        }
+        if secret.is_none() && !config.profile().is_dev_or_test() {
+            tracing::warn!(
+                "app.store_secret is not set: sessions, passkeys and WebSocket tickets in Redis \
+                 are bound to the namespace only, so anyone who can write to that Redis can \
+                 forge them; set PHURAX_APP__STORE_SECRET (32+ bytes, the same on every instance)"
+            );
+        }
+        Ok(Self::new(namespace, secret.as_deref()))
+    }
 
-/// The namespace: `app.namespace`, else `app.name`, else the executable's
-/// name, else `phurax`.
-pub(crate) fn app_namespace(config: &Config) -> Result<String> {
-    if let Some(raw) = config.get_opt::<String>("app.namespace")? {
-        return sanitize(&raw).ok_or_else(|| {
-            Error::config(
-                "app.namespace must contain letters or digits (it separates this application's \
-                 keys in a shared Redis), e.g. app.namespace = \"orders\"",
-            )
-        });
+    /// A binding to `namespace`, with an HMAC under `secret` if given.
+    pub(crate) fn new(namespace: String, secret: Option<&str>) -> Self {
+        #[cfg(not(feature = "redis"))]
+        let _ = secret;
+        Self {
+            namespace,
+            #[cfg(feature = "redis")]
+            mac: secret
+                .map(|s| aws_lc_rs::hmac::Key::new(aws_lc_rs::hmac::HMAC_SHA256, s.as_bytes())),
+        }
     }
-    if let Some(ns) = config
-        .get_opt::<String>("app.name")?
-        .and_then(|n| sanitize(&n))
-    {
-        return Ok(ns);
+
+    #[cfg(feature = "redis")]
+    fn tag_input(&self, key: &str, value: &[u8]) -> Vec<u8> {
+        let mut input = Vec::with_capacity(32 + self.namespace.len() + key.len() + value.len());
+        input.extend_from_slice(b"phurax-store-v1\0");
+        for part in [self.namespace.as_bytes(), key.as_bytes()] {
+            input.extend_from_slice(&(part.len() as u32).to_be_bytes());
+            input.extend_from_slice(part);
+        }
+        input.extend_from_slice(value);
+        input
     }
-    Ok(executable_name().unwrap_or_else(|| "phurax".to_string()))
+
+    /// `value`, stored under `key`, bound to this application.
+    pub(crate) fn seal(&self, key: &str, value: &[u8]) -> Vec<u8> {
+        #[cfg_attr(not(feature = "redis"), allow(unused_mut))]
+        let mut out = seal(&self.namespace, value);
+        #[cfg(feature = "redis")]
+        if let Some(mac) = &self.mac {
+            let tag = aws_lc_rs::hmac::sign(mac, &self.tag_input(key, value));
+            out.extend_from_slice(tag.as_ref());
+        }
+        #[cfg(not(feature = "redis"))]
+        let _ = key;
+        out
+    }
+
+    /// The value of [`Binding::seal`] read from `key`, `None` if it was not
+    /// sealed by this application (for this key).
+    pub(crate) fn open(&self, key: &str, sealed: &[u8]) -> Option<Vec<u8>> {
+        #[cfg(feature = "redis")]
+        if let Some(mac) = &self.mac {
+            let split = sealed.len().checked_sub(TAG_LEN)?;
+            let (body, tag) = sealed.split_at(split);
+            let value = open(&self.namespace, body)?;
+            aws_lc_rs::hmac::verify(mac, &self.tag_input(key, &value), tag).ok()?;
+            return Some(value);
+        }
+        #[cfg(not(feature = "redis"))]
+        let _ = (key, TAG_LEN);
+        open(&self.namespace, sealed)
+    }
 }
 
 /// `value` bound to `namespace`: `<len><namespace><value>`.
@@ -93,8 +171,8 @@ pub(crate) fn open(namespace: &str, sealed: &[u8]) -> Option<Vec<u8>> {
 mod tests {
     use super::*;
 
-    fn config(toml: &str) -> Config {
-        Config::from_toml_str(toml, phurax_core::Profile::Test).unwrap()
+    fn config(toml: &str) -> phurax_core::Config {
+        phurax_core::Config::from_toml_str(toml, phurax_core::Profile::Test).unwrap()
     }
 
     #[test]
@@ -108,10 +186,70 @@ mod tests {
             "shop--1"
         );
         assert!(app_namespace(&config("[app]\nnamespace = \"***\"")).is_err());
-        // Without either: the executable's name, never empty.
+        // Without either: the executable's name, never empty (dev/test).
         let ns = app_namespace(&config("")).unwrap();
         assert!(!ns.is_empty() && ns.len() <= MAX_LEN);
         assert!(!ns.contains(['*', '?', '[', ']', '\\', ':']));
+    }
+
+    /// With `app.store_secret`, a value someone wrote to the store without
+    /// the secret, or moved to another key, is refused.
+    #[cfg(feature = "redis")]
+    #[test]
+    fn values_need_the_store_secret() {
+        let secret = "0123456789abcdef0123456789abcdef";
+        let app = Binding::new("shop".into(), Some(secret));
+        let sealed = app.seal("ws-ticket:a", b"{\"subject\":\"alice\"}");
+        assert_eq!(
+            app.open("ws-ticket:a", &sealed).as_deref(),
+            Some(&b"{\"subject\":\"alice\"}"[..])
+        );
+        // Moved to another key.
+        assert_eq!(app.open("ws-ticket:b", &sealed), None);
+        // Forged by a Redis writer who knows the namespace but not the secret.
+        let forged =
+            Binding::new("shop".into(), None).seal("ws-ticket:a", b"{\"subject\":\"admin\"}");
+        assert_eq!(app.open("ws-ticket:a", &forged), None);
+        let other = Binding::new("shop".into(), Some("another-secret-another-secret-xx"));
+        assert_eq!(
+            app.open("ws-ticket:a", &other.seal("ws-ticket:a", b"x")),
+            None
+        );
+        // Tampered value.
+        let mut tampered = sealed.clone();
+        tampered[6] ^= 1;
+        assert_eq!(app.open("ws-ticket:a", &tampered), None);
+        assert_eq!(app.open("ws-ticket:a", b""), None);
+        // Without a secret: the namespace binding as before.
+        let plain = Binding::new("shop".into(), None);
+        assert_eq!(
+            plain.open("k", &plain.seal("k", b"v")).as_deref(),
+            Some(&b"v"[..])
+        );
+        // Too short a secret stops the start.
+        let short = Config::from_toml_str(
+            "[app]\nnamespace = \"shop\"\nstore_secret = \"short\"",
+            phurax_core::Profile::Test,
+        )
+        .unwrap();
+        assert!(Binding::load(&short).is_err());
+    }
+
+    #[test]
+    fn prod_needs_an_explicit_namespace() {
+        let prod = |toml: &str| Config::from_toml_str(toml, phurax_core::Profile::Prod).unwrap();
+        // Two images that both call their binary `server` must not share
+        // one namespace by accident.
+        let err = app_namespace(&prod("")).unwrap_err().to_string();
+        assert!(err.contains("app.name"), "{err}");
+        assert_eq!(
+            app_namespace(&prod("[app]\nname = \"orders\"")).unwrap(),
+            "orders"
+        );
+        assert_eq!(
+            app_namespace(&prod("[app]\nnamespace = \"billing\"")).unwrap(),
+            "billing"
+        );
     }
 
     #[test]

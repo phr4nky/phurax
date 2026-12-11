@@ -21,6 +21,7 @@ tracing.workspace = true
 uuid.workspace = true
 tokio.workspace = true
 futures-util.workspace = true
+unicode-normalization.workspace = true
 
 [lints]
 workspace = true

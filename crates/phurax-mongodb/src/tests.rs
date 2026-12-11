@@ -45,6 +45,34 @@ impl Entity for Note {
 
 impl TenantScoped for Note {}
 
+/// A [`Note`] in a collection whose default collation ignores case and
+/// accents (strength 1).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct FoldedNote(Note);
+
+impl Entity for FoldedNote {
+    type Id = String;
+    const TABLE: &'static str = "phurax_test_folded_notes";
+    const ID_COLUMN: &'static str = "id";
+    const COLUMNS: &'static [&'static str] = Note::COLUMNS;
+    const TENANT_COLUMN: Option<&'static str> = Some("tenant");
+
+    fn id(&self) -> &String {
+        &self.0.id
+    }
+    fn tenant(&self) -> Option<&str> {
+        Some(&self.0.tenant)
+    }
+    fn bind_columns(&self, b: &mut Binder) -> Result<()> {
+        self.0.bind_columns(b)
+    }
+    fn from_row(row: &Row) -> Result<Self> {
+        Note::from_row(row).map(Self)
+    }
+}
+
+impl TenantScoped for FoldedNote {}
+
 fn note(id: &str, tenant: &str, title: &str, rank: i32) -> Note {
     Note {
         id: id.into(),
@@ -211,6 +239,76 @@ mod with_mongodb {
             repo.tenant(&acme_t).persist(&mine).await,
             Err(Error::Conflict(_))
         ));
+    }
+
+    /// A collection created with a case- and accent-insensitive default
+    /// collation: tenant `ACME` (or `ácme`) neither reads, counts, changes
+    /// nor deletes the documents of `acme`.
+    #[tokio::test]
+    async fn the_tenant_filter_ignores_the_collection_collation() {
+        let Some(db) = db().await else { return };
+        let created = db
+            .database()
+            .create_collection(FoldedNote::TABLE)
+            .collation(
+                Collation::builder()
+                    .locale("en")
+                    .strength(mongodb::options::CollationStrength::Primary)
+                    .build(),
+            )
+            .await;
+        if let Err(e) = created
+            && !e.to_string().contains("already exists")
+        {
+            panic!("{e}");
+        }
+        let run = run_id();
+        let repo = Repository::<FoldedNote>::new(db);
+        let acme = Tenant::new_unchecked(format!("acme-{run}"));
+        let plan = FoldedNote(note(&format!("{run}-plan"), acme.id(), "plan", 1));
+        repo.tenant(&acme).persist(&plan).await.unwrap();
+        // The collation really folds: an unscoped filter on `ACME-…` finds it.
+        let folded = repo
+            .collection()
+            .count_documents(doc! { "tenant": acme.id().to_uppercase() })
+            .await
+            .unwrap();
+        assert_eq!(folded, 1, "the test collection must fold case");
+
+        for twin in [acme.id().to_uppercase(), acme.id().replacen('a', "á", 1)] {
+            let twin = Tenant::new_unchecked(twin);
+            let other = repo.tenant(&twin);
+            assert_eq!(other.find_by_id(&plan.0.id).await.unwrap(), None, "{twin}");
+            assert!(other.list_all().await.unwrap().is_empty(), "{twin}");
+            assert!(other.page(0, 10).await.unwrap().is_empty(), "{twin}");
+            assert_eq!(other.count().await.unwrap(), 0, "{twin}");
+            let found = other.find(doc! { "title": "plan" }).all().await.unwrap();
+            assert!(found.is_empty(), "{twin}");
+            let moved = FoldedNote(Note {
+                tenant: twin.id().to_string(),
+                title: "moved".into(),
+                ..plan.0.clone()
+            });
+            assert!(
+                matches!(other.update(&moved).await, Err(Error::NotFound(_))),
+                "{twin}"
+            );
+            assert!(!other.delete_by_id(&plan.0.id).await.unwrap(), "{twin}");
+        }
+        let mine = repo.tenant(&acme);
+        assert_eq!(mine.list_all().await.unwrap(), vec![plan.clone()]);
+
+        // A twin's document that sorts first does not take the first (or
+        // only) slot of a scoped find: `acme` still gets its own.
+        let twin = Tenant::new_unchecked(acme.id().to_uppercase());
+        let first = FoldedNote(note(&format!("{run}-twin"), twin.id(), "plan", 0));
+        repo.tenant(&twin).persist(&first).await.unwrap();
+        let by_rank = || mine.find(doc! { "title": "plan" }).sort(doc! { "rank": 1 });
+        assert_eq!(by_rank().optional().await.unwrap(), Some(plan.clone()));
+        assert_eq!(by_rank().one().await.unwrap(), plan);
+        assert_eq!(by_rank().limit(1).all().await.unwrap(), vec![plan.clone()]);
+        assert!(repo.tenant(&twin).delete_by_id(&first.0.id).await.unwrap());
+        assert!(mine.delete_by_id(&plan.0.id).await.unwrap());
     }
 
     #[tokio::test]
@@ -407,6 +505,49 @@ mod with_mongodb {
         other.finish(&[]).await.unwrap();
         let sent: Vec<i64> = mine.iter().map(|r| r.id).collect();
         batch.finish(&sent).await.unwrap();
+    }
+
+    /// A relay pass that takes longer than the lease keeps its messages:
+    /// the lease is renewed while the batch is alive, so a second relay
+    /// does not send them at the same time.
+    #[tokio::test]
+    async fn a_long_pass_renews_its_lease() {
+        let Some(db) = db().await else { return };
+        let _serial = OUTBOX.lock().await;
+        db.create_outbox().await.unwrap();
+        let id = format!("long-{}", run_id());
+        let mut tx = db.begin().await.unwrap();
+        write_outbox(
+            &mut tx,
+            OutboxRecord {
+                topic: "long",
+                key: None,
+                trace: "[]",
+                payload: b"x",
+                message_id: &id,
+                delay_secs: 0.0,
+            },
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        let mine = |rows: &[OutboxRow]| -> Vec<i64> {
+            rows.iter()
+                .filter(|r| r.message_id == id)
+                .map(|r| r.id)
+                .collect()
+        };
+        // A lease of 1.5 s, and a pass that takes three times as long.
+        let batch = crate::stores::claim_outbox(&db, 10_000, i32::MAX, 1_500)
+            .await
+            .unwrap();
+        let ids = mine(batch.rows());
+        assert_eq!(ids.len(), 1);
+        tokio::time::sleep(Duration::from_millis(4_500)).await;
+        let other = db.claim_outbox(10_000, i32::MAX).await.unwrap();
+        assert!(mine(other.rows()).is_empty(), "the lease was renewed");
+        other.finish(&[]).await.unwrap();
+        batch.finish(&ids).await.unwrap();
     }
 
     #[tokio::test]

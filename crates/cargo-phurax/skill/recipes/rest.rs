@@ -1,7 +1,7 @@
 //! Recipe: REST endpoints with configuration, validation, errors, access
 //! rules and a policy.
 //!
-//! Protected endpoints need a way to log in: run `cargo phurax add oidc`
+//! Protected endpoints need a way to log in: run `cargo-phurax add oidc`
 //! once (without it `#[authenticated]` and the other rules do not build).
 //! Tests need no login server, see `api_test.rs`.
 //!
@@ -15,6 +15,7 @@
 //! ```
 
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use phurax::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -56,12 +57,13 @@ pub struct Order {
     pub ordered_by: String,
 }
 
-/// A rule that depends on the resource: who may cancel an order. Use a
-/// policy when an attribute cannot say it ("the owner, or someone with a
-/// permission").
-pub struct MayCancel;
+/// A rule that depends on the resource: who may change or cancel an order.
+/// Use a policy when an attribute cannot say it ("the owner, or someone with
+/// a permission"). Check it on every endpoint that acts on one existing
+/// resource, not only on delete.
+pub struct MayChange;
 
-impl Policy<Order> for MayCancel {
+impl Policy<Order> for MayChange {
     fn allows(&self, principal: &Principal, order: &Order) -> bool {
         order.ordered_by == principal.subject || principal.has_permission("orders:manage")
     }
@@ -74,6 +76,9 @@ pub struct Orders {
     #[inject]
     config: ShopConfig,
     orders: Mutex<Vec<Order>>,
+    /// The last id given out. Never `len() + 1`: after a delete that would
+    /// give a new order the id of an existing one.
+    last_id: AtomicU64,
 }
 
 /// Middleware: code around endpoints, as a service with injection. It
@@ -125,11 +130,15 @@ impl Orders {
     /// someone changed the order meanwhile). `ETag::of` is the ETag Phurax
     /// put on the GET of the same JSON; with a version column use
     /// `ETag::from_version(order.version)` and return `Tagged(etag, order)`.
+    /// The permission lets clerks in; the policy decides per order (403 for
+    /// another clerk's order).
     #[patch("/{id}")]
     #[permissions_allowed("orders:write")]
+    #[audited]
     async fn change(
         &self,
         id: u64,
+        principal: Principal,
         if_match: IfMatch,
         Json(change): Json<QuantityChange>,
     ) -> Result<Order> {
@@ -138,6 +147,7 @@ impl Orders {
             .iter_mut()
             .find(|o| o.id == id)
             .ok_or_else(|| Error::not_found("no such order"))?;
+        principal.authorize(&*order, &MayChange)?;
         if_match.check(&ETag::of(order)?)?;
         order.quantity = change.quantity;
         Ok(order.clone())
@@ -161,7 +171,7 @@ impl Orders {
         }
         let mut orders = self.orders.lock().unwrap();
         let order = Order {
-            id: orders.len() as u64 + 1,
+            id: self.last_id.fetch_add(1, Ordering::Relaxed) + 1,
             sku: new.sku,
             quantity: new.quantity,
             currency: self.config.currency.clone(),
@@ -183,7 +193,7 @@ impl Orders {
             .iter()
             .position(|o| o.id == id)
             .ok_or_else(|| Error::not_found("no such order"))?;
-        principal.authorize(&orders[position], &MayCancel)?;
+        principal.authorize(&orders[position], &MayChange)?;
         orders.remove(position);
         Ok(())
     }

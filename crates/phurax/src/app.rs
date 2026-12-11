@@ -317,10 +317,22 @@ impl PhuraxBuilder {
                 );
                 router = router.merge(dev_ui);
             } else {
-                router = router.merge(dev_ui.layer(axum::middleware::from_fn(local_peer_only)));
+                // A proxy listed in trusted_proxies forwards other clients,
+                // also when it adds no forwarding header.
+                let trusted: Arc<[phurax_core::IpNet]> =
+                    phurax_core::net::trusted_proxies(container.config())?.into();
+                router = router.merge(dev_ui.layer(axum::middleware::from_fn(
+                    move |req: axum::extract::Request, next: axum::middleware::Next| {
+                        local_peer_only(trusted.clone(), req, next)
+                    },
+                )));
             }
         }
         router = router.fallback(phurax_web::not_found);
+        // Inside authentication: event streams of every route (MCP, AG-UI,
+        // own routers) end when the caller's credential expires or must be
+        // checked again, as WebSockets do.
+        router = router.layer(axum::middleware::from_fn(phurax_web::sse::__end_at_expiry));
         // Role → permission mapping. Added before the extensions' layers, so it
         // runs after authentication and before the endpoints' access checks.
         let permissions: phurax_core::PermissionMap =
@@ -454,18 +466,27 @@ impl App {
             env!("CARGO_PKG_VERSION"),
             self.started.elapsed()
         );
+        // Connection cap and time limits for slow or silent clients.
+        let limits = phurax_web::ConnectionLimits::load(self.container.config())?;
+        // HTTP/3 counts against the same per-client share as TCP.
+        #[cfg(feature = "http3")]
+        let shared_limits = limits.clone();
         #[cfg(feature = "tls")]
         let serve_tcp = |router: axum::Router, listener: tokio::net::TcpListener| {
             let tls = tls.clone();
             async move {
                 match tls {
-                    Some(cfg) => phurax_web::tls::serve(router, listener, cfg).await,
-                    None => phurax_web::serve(router, listener).await,
+                    Some(cfg) => {
+                        phurax_web::tls::serve_with_limits(router, listener, cfg, limits).await
+                    }
+                    None => phurax_web::serve_with_limits(router, listener, limits).await,
                 }
             }
         };
         #[cfg(not(feature = "tls"))]
-        let serve_tcp = phurax_web::serve;
+        let serve_tcp = |router: axum::Router, listener: tokio::net::TcpListener| {
+            phurax_web::serve_with_limits(router, listener, limits)
+        };
         if profile == Profile::Dev {
             tracing::info!("security overview: {scheme}://{addr}/q/dev/security");
         }
@@ -475,6 +496,7 @@ impl App {
             match phurax_web::http3::Http3Config::load(config)? {
                 None => serve_tcp(self.router, listener).await,
                 Some(cfg) => {
+                    let cfg = cfg.with_connection_limits(shared_limits);
                     let endpoint = cfg.bind(addr)?;
                     let udp = endpoint.local_addr().map_err(Error::internal)?;
                     tracing::info!("HTTP/3 on udp {udp}");
@@ -559,45 +581,77 @@ async fn local_host_only(
     }
 }
 
+/// Headers a reverse proxy or tunnel adds: a request that carries one was
+/// forwarded, so its loopback peer says nothing about the client.
+const FORWARDING_HEADERS: [&str; 9] = [
+    "forwarded",
+    "x-forwarded-for",
+    "x-forwarded-host",
+    "x-forwarded-proto",
+    "x-real-ip",
+    "via",
+    "cf-connecting-ip",
+    "true-client-ip",
+    "x-client-ip",
+];
+
 /// `true` if the request comes from this machine: a loopback peer address
-/// and a `Host` naming localhost. Without a known peer (no `ConnectInfo`) the
-/// answer is `false`.
-fn is_local_request(req: &axum::extract::Request) -> bool {
+/// that is not one of `trusted` (`http.rate_limit.trusted_proxies`: a
+/// proxy there forwards other clients' requests, with or without headers),
+/// a `Host` naming localhost, no header a proxy adds when it forwards a
+/// request, not HTTP/1.0 (what nginx's `proxy_pass` sends by default, which
+/// adds none of those headers; browsers and current tools send HTTP/1.1 or
+/// newer), and, from a browser, an `Origin` on this machine (another site
+/// cannot read the Dev UI through the developer's browser). Without a known
+/// peer (no `ConnectInfo`) the answer is `false`.
+fn is_local_request(req: &axum::extract::Request, trusted: &[phurax_core::IpNet]) -> bool {
     let peer_is_loopback = req
         .extensions()
         .get::<axum::extract::ConnectInfo<SocketAddr>>()
-        .is_some_and(|c| match c.0.ip() {
-            std::net::IpAddr::V6(v6) => v6
-                .to_ipv4_mapped()
-                .map_or(v6.is_loopback(), |v4| v4.is_loopback()),
-            ip => ip.is_loopback(),
+        .is_some_and(|c| {
+            let ip = c.0.ip().to_canonical();
+            ip.is_loopback() && !phurax_core::net::is_trusted_proxy(trusted, ip)
         });
+    let old_http = req.version() < axum::http::Version::HTTP_11;
     let host = req
         .headers()
         .get(axum::http::header::HOST)
         .and_then(|v| v.to_str().ok())
         .or_else(|| req.uri().authority().map(|a| a.as_str()))
         .unwrap_or("");
-    peer_is_loopback && is_local_host(host)
+    let forwarded = FORWARDING_HEADERS
+        .iter()
+        .any(|h| req.headers().contains_key(*h));
+    let foreign_origin = req
+        .headers()
+        .get(axum::http::header::ORIGIN)
+        .is_some_and(|o| {
+            o.to_str()
+                .ok()
+                .and_then(|o| o.split_once("://"))
+                .is_none_or(|(_, authority)| !is_local_host(authority))
+        });
+    peer_is_loopback && is_local_host(host) && !forwarded && !old_http && !foreign_origin
 }
 
 /// Guards the Dev UI (`/q/dev/*`) in every profile and on every bind address.
 async fn local_peer_only(
+    trusted: Arc<[phurax_core::IpNet]>,
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
-    if is_local_request(&req) {
+    if is_local_request(&req, &trusted) {
         next.run(req).await
     } else {
         axum::response::IntoResponse::into_response(Error::forbidden(
-            "the Dev UI only answers clients on this machine (http://localhost:<port>/q/dev); \
-             to reach it from elsewhere, e.g. from outside a dev container, set \
+            "the Dev UI only answers clients on this machine (http://localhost:<port>/q/dev, \
+             HTTP/1.1 or newer, not through a proxy); to reach it from elsewhere, e.g. from outside a dev container, set \
              [devui] allow_remote = true (dev profile only, no authentication)",
         ))
     }
 }
 
-/// The `.proto` files of the `#[grpc]` services (`cargo phurax proto`).
+/// The `.proto` files of the `#[grpc]` services (`cargo-phurax proto`).
 fn proto_files() -> std::collections::BTreeMap<String, String> {
     #[cfg(feature = "grpc")]
     return phurax_web::grpc::proto_files();
@@ -605,7 +659,7 @@ fn proto_files() -> std::collections::BTreeMap<String, String> {
     Default::default()
 }
 
-/// Prints all endpoints as JSON and exits (used by `cargo phurax routes`).
+/// Prints all endpoints as JSON and exits (used by `cargo-phurax routes`).
 fn print_routes() {
     let profile_config = phurax_core::Profile::from_env().and_then(Config::load).ok();
     let all = self_report(profile_config.as_ref());
@@ -613,7 +667,7 @@ fn print_routes() {
 }
 
 /// What the application reports about itself: endpoints with their access
-/// rules, MCP tools, the crypto inventory, … (`cargo phurax routes`, `cbom`,
+/// rules, MCP tools, the crypto inventory, … (`cargo-phurax routes`, `cbom`,
 /// `api-diff`, …). `config` is the configuration of the profile in
 /// PHURAX_PROFILE (default prod); without a readable one the defaults apply.
 fn self_report(profile_config: Option<&Config>) -> serde_json::Value {
@@ -667,12 +721,12 @@ fn self_report(profile_config: Option<&Config>) -> serde_json::Value {
         .map(crate::crypto::CryptoAsset::to_cyclonedx)
         .collect::<Vec<_>>(),
         "third_parties": crate::third_parties::report(profile_config),
-        // What `cargo phurax threat-model` reads besides the entry points.
+        // What `cargo-phurax threat-model` reads besides the entry points.
         "features": crate::introspect::features(),
         "hardening": crate::introspect::hardening(profile_config),
         "api_diff": api_diff_report(profile_config),
         // Classified types and the endpoints that receive or return them
-        // (`cargo phurax data-map`): names and classes, never values.
+        // (`cargo-phurax data-map`): names and classes, never values.
         "data": crate::data::report(),
     });
     #[cfg(feature = "openapi")]
@@ -686,7 +740,7 @@ fn self_report(profile_config: Option<&Config>) -> serde_json::Value {
     all
 }
 
-/// The changes `cargo phurax api-diff --check` lets pass: `[api_diff.accept]`
+/// The changes `cargo-phurax api-diff --check` lets pass: `[api_diff.accept]`
 /// maps a change id to the reason; an empty reason accepts nothing.
 fn api_diff_report(config: Option<&Config>) -> serde_json::Value {
     let Some(config) = config else {
@@ -720,7 +774,7 @@ fn openapi_report(config: Option<&Config>) -> serde_json::Value {
 }
 
 /// The AI register of the profile in PHURAX_PROFILE as CycloneDX components
-/// with the review findings, for `cargo phurax aibom`.
+/// with the review findings, for `cargo-phurax aibom`.
 #[cfg(feature = "llm")]
 fn ai_report() -> serde_json::Value {
     let config = match phurax_core::Profile::from_env().and_then(Config::load) {
@@ -784,6 +838,10 @@ mod host_tests {
     use axum::extract::ConnectInfo;
     use std::net::SocketAddr;
 
+    fn local(req: &axum::extract::Request) -> bool {
+        is_local_request(req, &[])
+    }
+
     fn request(peer: Option<&str>, host: &str) -> axum::extract::Request {
         let mut req = axum::http::Request::get("/q/dev/config.json")
             .header("host", host)
@@ -798,31 +856,65 @@ mod host_tests {
 
     #[test]
     fn dev_ui_needs_a_loopback_peer_and_a_local_host() {
-        assert!(is_local_request(&request(
-            Some("127.0.0.1:5000"),
-            "localhost:8080"
-        )));
-        assert!(is_local_request(&request(Some("[::1]:5000"), "[::1]:8080")));
-        assert!(is_local_request(&request(
+        assert!(local(&request(Some("127.0.0.1:5000"), "localhost:8080")));
+        assert!(local(&request(Some("[::1]:5000"), "[::1]:8080")));
+        assert!(local(&request(
             Some("[::ffff:127.0.0.1]:5000"),
             "127.0.0.1:8080"
         )));
         // A client on the network, even one that sends `Host: localhost`.
-        assert!(!is_local_request(&request(
-            Some("192.0.2.7:5000"),
-            "localhost:8080"
-        )));
-        assert!(!is_local_request(&request(
-            Some("[2001:db8::1]:5000"),
-            "localhost"
-        )));
+        assert!(!local(&request(Some("192.0.2.7:5000"), "localhost:8080")));
+        assert!(!local(&request(Some("[2001:db8::1]:5000"), "localhost")));
         // DNS rebinding: a local peer, a foreign Host.
-        assert!(!is_local_request(&request(
-            Some("127.0.0.1:5000"),
-            "evil.test:8080"
-        )));
+        assert!(!local(&request(Some("127.0.0.1:5000"), "evil.test:8080")));
         // Unknown peer: refused.
-        assert!(!is_local_request(&request(None, "localhost:8080")));
+        assert!(!local(&request(None, "localhost:8080")));
+    }
+
+    #[test]
+    fn dev_ui_refuses_forwarded_and_cross_site_requests() {
+        // A reverse proxy or tunnel on this machine: loopback peer and a
+        // localhost Host, but it says that it forwarded the request.
+        for (name, value) in [
+            ("x-forwarded-for", "203.0.113.9"),
+            ("forwarded", "for=203.0.113.9"),
+            ("x-real-ip", "203.0.113.9"),
+            ("via", "1.1 proxy"),
+            ("x-forwarded-host", "dev.example.com"),
+            ("cf-connecting-ip", "203.0.113.9"),
+        ] {
+            let mut req = request(Some("127.0.0.1:5000"), "localhost:8080");
+            req.headers_mut().insert(name, value.parse().unwrap());
+            assert!(!local(&req), "{name}");
+        }
+        // A page of another site read through the developer's browser.
+        for origin in ["https://evil.test", "null"] {
+            let mut req = request(Some("127.0.0.1:5000"), "localhost:8080");
+            req.headers_mut().insert("origin", origin.parse().unwrap());
+            assert!(!local(&req), "{origin}");
+        }
+        // A proxy that adds no forwarding header and rewrites Host to
+        // localhost: nginx's bare `proxy_pass` speaks HTTP/1.0 upstream.
+        let mut req = request(Some("127.0.0.1:5000"), "127.0.0.1:8080");
+        *req.version_mut() = axum::http::Version::HTTP_10;
+        assert!(!local(&req), "HTTP/1.0 from a proxy");
+        // One listed in trusted_proxies is never a local client, whatever
+        // it sends.
+        let trusted: Vec<phurax_core::IpNet> = vec!["127.0.0.1".parse().unwrap()];
+        let req = request(Some("127.0.0.1:5000"), "localhost:8080");
+        assert!(!is_local_request(&req, &trusted), "a trusted proxy");
+        let req = request(Some("[::ffff:127.0.0.1]:5000"), "localhost:8080");
+        assert!(
+            !is_local_request(&req, &trusted),
+            "a trusted proxy (mapped)"
+        );
+        let req = request(Some("[::1]:5000"), "localhost:8080");
+        assert!(is_local_request(&req, &trusted), "another local peer");
+        // The Dev UI's own pages (same origin) still work.
+        let mut req = request(Some("127.0.0.1:5000"), "localhost:8080");
+        req.headers_mut()
+            .insert("origin", "http://localhost:8080".parse().unwrap());
+        assert!(local(&req));
     }
 
     #[test]

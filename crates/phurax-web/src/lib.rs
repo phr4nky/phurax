@@ -10,7 +10,9 @@ pub mod hardening;
 #[cfg(feature = "http3")]
 pub mod http3;
 pub mod middleware;
+pub mod server;
 mod shedding;
+pub mod sse;
 #[cfg(feature = "tls")]
 pub mod tls;
 #[cfg(feature = "uploads")]
@@ -23,11 +25,11 @@ pub mod ws;
 pub use conditional::{ETag, IfMatch, Tagged};
 pub use deprecation::Deprecation;
 pub use disclosure::{AiGenerated, AiMode, Discloses, Disclosure};
+pub use server::{ClientShares, ConnectionLimits};
 #[cfg(feature = "uploads")]
 pub use upload::{Saved, Upload, Uploads};
 
 use std::collections::BTreeMap;
-use std::net::SocketAddr;
 use std::sync::Arc;
 
 use axum::Router;
@@ -134,11 +136,22 @@ pub async fn __guard(
         done: false,
     });
     let signed = req.extensions().get::<phurax_core::SignedUrlGrant>();
+    // An event stream ends with the credential it was opened with: the
+    // principal's, or a signed link's own expiry.
+    let stream_bound = principal
+        .as_ref()
+        .and_then(phurax_core::Principal::revalidate_at)
+        .or_else(|| {
+            signed.and_then(|g| {
+                std::time::UNIX_EPOCH.checked_add(std::time::Duration::from_secs(g.expires_at))
+            })
+        });
     let response = match refused {
         Some(err) => err.into_response(),
         None => match access.check_request(principal.as_ref(), signed) {
             Ok(()) => {
                 let mut res = next.run(req).await;
+                res = sse::end_at(res, stream_bound);
                 if access == Access::SignedUrl {
                     // Shared caches must not keep serving a link's response
                     // after it expired.
@@ -165,7 +178,7 @@ fn verify_signed_url(
         None => {
             tracing::error!(
                 "a #[signed_url] endpoint without signed URL keys: enable the `signed-urls` \
-                 feature of phurax (`cargo phurax add signed-urls`)"
+                 feature of phurax (`cargo-phurax add signed-urls`)"
             );
             Err("signed URLs are not configured")
         }
@@ -263,7 +276,7 @@ pub struct RouteInfo {
     pub middleware: Vec<&'static str>,
     /// The type names of the handler's other parameters (`Json`, `Query`,
     /// `Uploads`, `WsUpgrade`, `Principal`, …): what the endpoint accepts,
-    /// for the threat model (`cargo phurax threat-model`).
+    /// for the threat model (`cargo-phurax threat-model`).
     pub inputs: Vec<&'static str>,
     /// Whether the `Json<T>` body and `Query<T>` types check themselves
     /// (`#[derive(Validate)]`); `false` without either.
@@ -400,15 +413,20 @@ pub async fn not_found() -> Response {
     .into_response()
 }
 
-/// Binds the listener and serves until SIGINT/SIGTERM.
+/// Serves until SIGINT/SIGTERM with the default [`ConnectionLimits`].
 pub async fn serve(router: Router, listener: tokio::net::TcpListener) -> Result<()> {
-    axum::serve(
-        listener,
-        router.into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .with_graceful_shutdown(shutdown_signal())
-    .await
-    .map_err(Error::internal)
+    serve_with_limits(router, listener, ConnectionLimits::default()).await
+}
+
+/// Serves until SIGINT/SIGTERM with these connection limits (load them
+/// from `[http]` with [`ConnectionLimits::load`]), then lets open
+/// connections finish (up to 30 s).
+pub async fn serve_with_limits(
+    router: Router,
+    listener: tokio::net::TcpListener,
+    limits: ConnectionLimits,
+) -> Result<()> {
+    server::serve_with(router, listener, limits, shutdown_signal()).await
 }
 
 /// Resolves on Ctrl+C or SIGTERM.

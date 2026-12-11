@@ -35,14 +35,26 @@
 //!   or without the HTTP/3 handshake cannot produce a session (`400`).
 //! - **Cross-site sessions** are refused: a request with an `Origin` must come
 //!   from the same origin as `:authority` or from `allowed_origins` (`403`).
+//! - A session ends when the credential it was opened with expires or must
+//!   be checked again (a token's `exp`; passkey sessions after 5 minutes,
+//!   API keys after 15; see `Principal::revalidate_at`): its QUIC connection is
+//!   closed then, so streams and an `Arc<Session>` held by spawned tasks
+//!   stop working too.
 //! - One session per connection; streams waiting for the endpoint are bounded
 //!   (`max_pending_streams`), further ones are reset. Stream counts, idle
 //!   timeout and connection limits are those of `[server.http3]`.
+//! - A session that moved no data for `server.http3.idle_timeout_secs` (no
+//!   stream opened, no byte read or written on its streams, no datagram,
+//!   no other request open on the connection) is closed, even when the
+//!   client sends QUIC `PING`s and the handler never returns. Send a
+//!   datagram or stream data now and then to keep a quiet session open.
 
 use std::net::SocketAddr;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use axum::Router;
 use axum::body::Body;
@@ -152,17 +164,23 @@ struct Slot(Arc<Mutex<Option<Handler>>>);
 /// rule. Answer with [`WebTransport::on_session`].
 pub struct WebTransport {
     slot: Slot,
+    /// When the credential the session is opened with expires.
+    expires_at: Option<std::time::SystemTime>,
 }
 
 impl<S: Send + Sync> FromRequestParts<S> for WebTransport {
     type Rejection = Response;
 
     async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, Response> {
+        let expires_at = parts
+            .extensions
+            .get::<phurax_core::Principal>()
+            .and_then(phurax_core::Principal::revalidate_at);
         parts
             .extensions
             .get::<Slot>()
             .cloned()
-            .map(|slot| Self { slot })
+            .map(|slot| Self { slot, expires_at })
             .ok_or_else(|| {
                 Error::bad_request(
                     "expected a WebTransport session request over HTTP/3 \
@@ -175,16 +193,118 @@ impl<S: Send + Sync> FromRequestParts<S> for WebTransport {
 
 impl WebTransport {
     /// Accepts the session: `handler` runs with it once the client is told.
-    /// The session ends when `handler` returns.
+    /// The session ends when `handler` returns, or when the credential it
+    /// was opened with expires (a token's `exp`): the handler is stopped
+    /// then and the client must open a new session with a fresh one. A
+    /// session that moved no data for `server.http3.idle_timeout_secs` is
+    /// closed as well.
     pub fn on_session<F, Fut>(self, handler: F) -> Response
     where
         F: FnOnce(Session) -> Fut + Send + 'static,
         Fut: Future<Output = ()> + Send + 'static,
     {
-        *self.slot.0.lock().unwrap_or_else(|e| e.into_inner()) =
-            Some(Box::new(move |s| Box::pin(handler(s))));
+        let expires_at = self.expires_at;
+        *self.slot.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(move |s| {
+            let quic = s.quic.clone();
+            Box::pin(async move {
+                if until_expiry(handler(s), expires_at).await {
+                    // Dropping the handler does not reach streams or an
+                    // `Arc<Session>` it gave to other tasks: close the
+                    // connection under all of them (one session each).
+                    quic.close(0u32.into(), b"credential expired");
+                }
+            })
+        }));
         StatusCode::OK.into_response()
     }
+}
+
+/// Runs a session's handler until it returns or the credential expires;
+/// `true` when it expired.
+async fn until_expiry(
+    handler: impl Future<Output = ()>,
+    expires_at: Option<std::time::SystemTime>,
+) -> bool {
+    let Some(at) = expires_at else {
+        handler.await;
+        return false;
+    };
+    let left = at
+        .duration_since(std::time::SystemTime::now())
+        .unwrap_or_default();
+    tokio::select! {
+        () = handler => false,
+        () = tokio::time::sleep(left) => {
+            tracing::info!(target: "phurax::audit", action = "webtransport.expired", "WebTransport session closed: its credential expired");
+            true
+        }
+    }
+}
+
+/// When a session last moved data, and how many other requests of its
+/// connection are open: QUIC `PING`s keep the transport alive, so a session
+/// without either for the idle timeout is closed by this.
+struct SessionIdle {
+    start: tokio::time::Instant,
+    last_ms: AtomicU64,
+    open: AtomicUsize,
+}
+
+impl SessionIdle {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            start: tokio::time::Instant::now(),
+            last_ms: AtomicU64::new(0),
+            open: AtomicUsize::new(0),
+        })
+    }
+
+    /// Records data moving now.
+    fn touch(&self) {
+        let ms = u64::try_from(self.start.elapsed().as_millis()).unwrap_or(u64::MAX);
+        self.last_ms.fetch_max(ms, Ordering::Relaxed);
+    }
+
+    /// One open request; counts as activity until it is dropped.
+    fn busy(self: &Arc<Self>) -> SessionBusy {
+        self.open.fetch_add(1, Ordering::Relaxed);
+        self.touch();
+        SessionBusy(self.clone())
+    }
+
+    /// Resolves once nothing moved and no request was open for `limit`.
+    async fn idle(&self, limit: Duration) {
+        loop {
+            if self.open.load(Ordering::Relaxed) > 0 {
+                tokio::time::sleep(limit).await;
+                continue;
+            }
+            let last = self.start + Duration::from_millis(self.last_ms.load(Ordering::Relaxed));
+            let deadline = last + limit;
+            if tokio::time::Instant::now() >= deadline {
+                return;
+            }
+            tokio::time::sleep_until(deadline).await;
+        }
+    }
+}
+
+/// A request open on a session's connection.
+struct SessionBusy(Arc<SessionIdle>);
+
+impl Drop for SessionBusy {
+    fn drop(&mut self) {
+        self.0.open.fetch_sub(1, Ordering::Relaxed);
+        self.0.touch();
+    }
+}
+
+/// Records progress of a stream poll as session activity.
+fn moved<T>(activity: &SessionIdle, poll: Poll<std::io::Result<T>>) -> Poll<std::io::Result<T>> {
+    if matches!(poll, Poll::Ready(Ok(_))) {
+        activity.touch();
+    }
+    poll
 }
 
 /// A WebTransport session: streams and datagrams with one client. All
@@ -197,6 +317,9 @@ pub struct Session {
     datagrams: tokio::sync::Mutex<Reader>,
     sender: Mutex<Sender>,
     remote: SocketAddr,
+    /// The QUIC connection, closed when the credential expires.
+    quic: quinn::Connection,
+    activity: Arc<SessionIdle>,
 }
 
 impl Session {
@@ -218,7 +341,8 @@ impl Session {
             .open_bi(self.wt.session_id())
             .await
             .map_err(|e| Error::unavailable(format!("WebTransport stream: {e}")))?;
-        Ok(BiStream(Box::pin(s)))
+        self.activity.touch();
+        Ok(BiStream(Box::pin(s), self.activity.clone()))
     }
 
     /// Opens a stream towards the client.
@@ -228,7 +352,8 @@ impl Session {
             .open_uni(self.wt.session_id())
             .await
             .map_err(|e| Error::unavailable(format!("WebTransport stream: {e}")))?;
-        Ok(SendStream(Box::pin(s)))
+        self.activity.touch();
+        Ok(SendStream(Box::pin(s), self.activity.clone()))
     }
 
     /// Sends an unreliable datagram (it may be lost; it must fit in one
@@ -238,7 +363,9 @@ impl Session {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .send_datagram(data.into())
-            .map_err(|e| Error::bad_request(format!("datagram not sent: {e:?}")))
+            .map_err(|e| Error::bad_request(format!("datagram not sent: {e:?}")))?;
+        self.activity.touch();
+        Ok(())
     }
 
     /// The next datagram of this session; `None` once the session is over.
@@ -248,6 +375,7 @@ impl Session {
         loop {
             let d = reader.read_datagram().await.ok()?;
             if h3_webtransport::SessionId::from(d.stream_id()) == id {
+                self.activity.touch();
                 let mut payload = d.into_payload();
                 return Some(payload.copy_to_bytes(payload.remaining()));
             }
@@ -261,11 +389,11 @@ impl Session {
 }
 
 /// A stream in both directions ([`AsyncRead`] + [`AsyncWrite`]).
-pub struct BiStream(Pin<Box<WtBidi>>);
+pub struct BiStream(Pin<Box<WtBidi>>, Arc<SessionIdle>);
 /// A stream from the client ([`AsyncRead`]).
-pub struct RecvStream(Pin<Box<WtRecv>>);
+pub struct RecvStream(Pin<Box<WtRecv>>, Arc<SessionIdle>);
 /// A stream to the client ([`AsyncWrite`]).
-pub struct SendStream(Pin<Box<WtSend>>);
+pub struct SendStream(Pin<Box<WtSend>>, Arc<SessionIdle>);
 
 impl AsyncRead for BiStream {
     fn poll_read(
@@ -273,7 +401,8 @@ impl AsyncRead for BiStream {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
-        self.0.as_mut().poll_read(cx, buf)
+        let poll = self.0.as_mut().poll_read(cx, buf);
+        moved(&self.1, poll)
     }
 }
 
@@ -283,13 +412,16 @@ impl AsyncWrite for BiStream {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
-        self.0.as_mut().poll_write(cx, buf)
+        let poll = self.0.as_mut().poll_write(cx, buf);
+        moved(&self.1, poll)
     }
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        self.0.as_mut().poll_flush(cx)
+        let poll = self.0.as_mut().poll_flush(cx);
+        moved(&self.1, poll)
     }
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        self.0.as_mut().poll_shutdown(cx)
+        let poll = self.0.as_mut().poll_shutdown(cx);
+        moved(&self.1, poll)
     }
 }
 
@@ -299,7 +431,8 @@ impl AsyncRead for RecvStream {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
-        self.0.as_mut().poll_read(cx, buf)
+        let poll = self.0.as_mut().poll_read(cx, buf);
+        moved(&self.1, poll)
     }
 }
 
@@ -309,13 +442,16 @@ impl AsyncWrite for SendStream {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
-        self.0.as_mut().poll_write(cx, buf)
+        let poll = self.0.as_mut().poll_write(cx, buf);
+        moved(&self.1, poll)
     }
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        self.0.as_mut().poll_flush(cx)
+        let poll = self.0.as_mut().poll_flush(cx);
+        moved(&self.1, poll)
     }
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        self.0.as_mut().poll_shutdown(cx)
+        let poll = self.0.as_mut().poll_shutdown(cx);
+        moved(&self.1, poll)
     }
 }
 
@@ -328,31 +464,59 @@ fn is_session_request(req: &Request<()>) -> bool {
 /// session request an endpoint accepts takes the connection over.
 pub(crate) async fn connection(
     router: Router,
+    quic: quinn::Connection,
     mut h3: h3::server::Connection<Conn, Bytes>,
     remote: SocketAddr,
     peer: Option<PeerCertificate>,
     cfg: &Http3Config,
 ) -> std::result::Result<(), h3::error::ConnectionError> {
-    while let Some(resolver) = h3.accept().await? {
-        // Request headers arrive within the idle timeout or not at all.
-        let resolved = tokio::time::timeout(
-            std::time::Duration::from_secs(cfg.idle_timeout_secs),
-            resolver.resolve_request(),
-        )
-        .await;
+    let limit = std::time::Duration::from_secs(cfg.idle_timeout_secs);
+    // QUIC `PING`s keep the transport open: without a request (or a
+    // session) for `idle_timeout_secs` the connection is closed here.
+    let idle = crate::http3::RequestIdle::new();
+    let headers = cfg.header_timeout();
+    loop {
+        let resolver = tokio::select! {
+            // Idle first: a client that keeps opening streams cannot hold
+            // the close off.
+            biased;
+            () = idle.idle(limit) => {
+                crate::http3::close_idle(&quic, remote);
+                return Ok(());
+            }
+            accepted = h3.accept() => match accepted? {
+                Some(resolver) => resolver,
+                None => break,
+            },
+        };
+        // A request is open once its headers arrived (within
+        // `http.header_read_timeout_secs`, else the stream is reset): a
+        // stream that never sends them does not hold the idle close off.
+        let resolved = tokio::select! {
+            biased;
+            () = idle.idle(limit) => {
+                crate::http3::close_idle(&quic, remote);
+                return Ok(());
+            }
+            resolved = crate::http3::request_head(resolver, headers, remote) => resolved,
+        };
         let (req, stream) = match resolved {
-            Ok(Ok(r)) => r,
-            Ok(Err(e)) => {
+            Ok(Some(r)) => r,
+            Ok(None) => continue,
+            Err(e) => {
                 tracing::debug!(%remote, error = %e, "invalid HTTP/3 request");
                 continue;
             }
-            Err(_) => continue,
         };
         if !is_session_request(&req) {
             let router = router.clone();
             let peer = peer.clone();
+            let busy = idle.busy();
             tokio::spawn(async move {
-                if let Err(e) = crate::http3::request(router, req, stream, remote, peer).await {
+                let _busy = busy;
+                if let Err(e) =
+                    crate::http3::request(router, req, stream, remote, peer, limit).await
+                {
                     tracing::debug!(%remote, error = %e, "HTTP/3 request failed");
                 }
             });
@@ -366,11 +530,13 @@ pub(crate) async fn connection(
                         tracing::info!(target: "phurax::audit", action = "webtransport.session", %remote, path = uri.path(), "WebTransport session");
                         run(
                             router,
+                            quic,
                             Arc::new(wt),
                             handler,
                             remote,
                             peer,
                             &cfg.webtransport,
+                            limit,
                         )
                         .await;
                     }
@@ -380,7 +546,7 @@ pub(crate) async fn connection(
             }
             Err(res) => {
                 let (mut send, _recv) = stream.split();
-                if let Err(e) = crate::http3::respond(&mut send, res).await {
+                if let Err(e) = crate::http3::respond(&mut send, res, limit).await {
                     tracing::debug!(%remote, error = %e, "HTTP/3 response failed");
                 }
             }
@@ -433,16 +599,23 @@ async fn decide(
 }
 
 /// Feeds the session's streams to the handler and serves the connection's
-/// other requests until the handler returns.
+/// other requests until the handler returns, or closes the connection when
+/// the session moved nothing for `idle`. `idle` also bounds each stalled
+/// read or write of the connection's other requests.
+#[allow(clippy::too_many_arguments)]
 async fn run(
     router: Router,
+    quic: quinn::Connection,
     wt: Arc<Wt>,
     handler: Handler,
     remote: SocketAddr,
     peer: Option<PeerCertificate>,
     cfg: &WebTransportConfig,
+    idle: Duration,
 ) {
     let id = wt.session_id();
+    let activity = SessionIdle::new();
+    activity.touch();
     let (bi_tx, bi) = mpsc::channel(cfg.max_pending_streams);
     let (uni_tx, uni) = mpsc::channel(cfg.max_pending_streams);
     let session = Session {
@@ -452,28 +625,34 @@ async fn run(
         datagrams: tokio::sync::Mutex::new(wt.datagram_reader()),
         sender: Mutex::new(wt.datagram_sender()),
         remote,
+        quic: quic.clone(),
+        activity: activity.clone(),
     };
     let driver = async {
         loop {
             tokio::select! {
                 accepted = wt.accept_bi() => match accepted {
                     Ok(Some(AcceptedBi::BidiStream(sid, s))) if sid == id => {
+                        activity.touch();
                         // Full: the stream is dropped, which resets it.
-                        let _ = bi_tx.try_send(BiStream(Box::pin(s)));
+                        let _ = bi_tx.try_send(BiStream(Box::pin(s), activity.clone()));
                     }
                     Ok(Some(AcceptedBi::BidiStream(..))) => {}
                     Ok(Some(AcceptedBi::Request(req, stream))) => {
                         let router = router.clone();
                         let peer = peer.clone();
+                        let busy = activity.busy();
                         tokio::spawn(async move {
-                            let _ = other_request(router, req, stream, remote, peer).await;
+                            let _busy = busy;
+                            let _ = other_request(router, req, stream, remote, peer, idle).await;
                         });
                     }
                     Ok(None) | Err(_) => break,
                 },
                 accepted = wt.accept_uni() => match accepted {
                     Ok(Some((sid, s))) if sid == id => {
-                        let _ = uni_tx.try_send(RecvStream(Box::pin(s)));
+                        activity.touch();
+                        let _ = uni_tx.try_send(RecvStream(Box::pin(s), activity.clone()));
                     }
                     Ok(Some(_)) => {}
                     Ok(None) | Err(_) => break,
@@ -484,6 +663,12 @@ async fn run(
     tokio::select! {
         () = driver => {}
         () = handler(session) => {}
+        // A handler that never returns, on a connection the client keeps
+        // open with PINGs, does not hold the session forever.
+        () = activity.idle(idle) => {
+            tracing::debug!(%remote, "WebTransport session closed: no data for idle_timeout_secs");
+            crate::http3::close_idle(&quic, remote);
+        }
     }
 }
 
@@ -495,18 +680,83 @@ async fn other_request(
     stream: Stream,
     remote: SocketAddr,
     peer: Option<PeerCertificate>,
+    stall: std::time::Duration,
 ) -> std::result::Result<(), h3::error::StreamError> {
     if is_session_request(&req) {
         let (mut send, _recv) = stream.split();
         let res = Error::conflict("one WebTransport session per connection").into_response();
-        return crate::http3::respond(&mut send, res).await;
+        return crate::http3::respond(&mut send, res, stall).await;
     }
-    crate::http3::request(router, req, stream, remote, peer).await
+    crate::http3::request(router, req, stream, remote, peer, stall).await
 }
 
 #[cfg(test)]
 mod tests {
+
+    #[tokio::test(start_paused = true)]
+    async fn a_session_ends_when_its_credential_expires() {
+        let at = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_secs(61),
+                until_expiry(std::future::pending::<()>(), Some(at)),
+            )
+            .await
+            .expect("closed at expiry"),
+            "reported as expired, so the connection is closed"
+        );
+        assert!(!until_expiry(async {}, Some(at)).await);
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_secs(3600),
+                until_expiry(std::future::pending::<()>(), None)
+            )
+            .await
+            .is_err()
+        );
+    }
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_session_without_data_goes_idle() {
+        let limit = Duration::from_secs(30);
+        let activity = SessionIdle::new();
+        activity.touch();
+        let start = tokio::time::Instant::now();
+        activity.idle(limit).await;
+        assert_eq!(start.elapsed(), limit, "idle after the limit without data");
+
+        // Data moving now and then keeps it open; it goes idle a limit
+        // after the last of it.
+        let activity = SessionIdle::new();
+        let start = tokio::time::Instant::now();
+        let feeder = {
+            let activity = activity.clone();
+            tokio::spawn(async move {
+                for _ in 0..10 {
+                    tokio::time::sleep(Duration::from_secs(20)).await;
+                    activity.touch();
+                }
+            })
+        };
+        activity.idle(limit).await;
+        assert_eq!(start.elapsed(), Duration::from_secs(200) + limit);
+        feeder.await.unwrap();
+
+        // An open request on the connection holds it off; idle a limit
+        // after it ends.
+        let activity = SessionIdle::new();
+        let busy = activity.busy();
+        let start = tokio::time::Instant::now();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(600), activity.idle(limit))
+                .await
+                .is_err()
+        );
+        drop(busy);
+        activity.idle(limit).await;
+        assert!(start.elapsed() >= Duration::from_secs(600) + limit);
+    }
 
     fn parts(origin: Option<&str>) -> Parts {
         let mut b = Request::builder().uri("https://app.example.com:8443/live");

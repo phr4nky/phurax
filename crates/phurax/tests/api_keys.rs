@@ -128,7 +128,7 @@ async fn invalid_configuration_stops_the_startup() {
     .await
     .err()
     .unwrap();
-    assert!(err.to_string().contains("cargo phurax api-key"), "{err}");
+    assert!(err.to_string().contains("cargo-phurax api-key"), "{err}");
 }
 
 #[cfg(feature = "postgres")]
@@ -153,12 +153,16 @@ async fn issued_keys_rotate_and_revoke() {
     assert!(!format!("{first:?}").contains(&first.key));
     assert_eq!(
         call(&app, Some(&first.key)).await,
-        (200, "api-key:shipping ".into())
+        (200, format!("api-key:shipping#{} ", first.id))
     );
 
-    // Rotation: both keys work until the old one is revoked.
+    // Rotation: both keys work until the old one is revoked. Two keys with
+    // the same name are two principals unless the app gives them a subject.
     let second = keys.issue(new("shipping")).await.unwrap();
-    assert_eq!(call(&app, Some(&second.key)).await.0, 200);
+    assert_eq!(
+        call(&app, Some(&second.key)).await,
+        (200, format!("api-key:shipping#{} ", second.id))
+    );
     assert_eq!(call(&app, Some(&first.key)).await.0, 200);
     assert!(keys.revoke(&first.id).await.unwrap());
     assert!(!keys.revoke(&first.id).await.unwrap());
@@ -188,4 +192,25 @@ async fn issued_keys_rotate_and_revoke() {
             .await
             .unwrap();
     assert!(stored.starts_with("sha256:") && !stored.contains(secret));
+}
+
+/// A configured key's name becomes its subject `api-key:<name>`: a name that
+/// could look like an issued key's subject (`api-key:<name>#<id>`) or another
+/// authenticator's principal stops the start.
+#[tokio::test]
+async fn configured_key_names_cannot_share_an_identity() {
+    let (id, _, hash) = generate();
+    for name in ["\"shipping#0123456789abcdef\"", "\"oidc:x\"", "\"a b\""] {
+        let toml = format!(
+            "[auth.api_keys]\nenabled = true\n[auth.api_keys.keys.{name}]\nid = \"{id}\"\nhash = \"{hash}\"\n"
+        );
+        let started = Phurax::builder_bare()
+            .config(Config::from_toml_str(&toml, Profile::Test).unwrap())
+            .set("server.port", 0i64)
+            .extension(ApiKeyExtension)
+            .build()
+            .await;
+        let err = started.err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(err.contains("use only letters"), "{name}: {err}");
+    }
 }

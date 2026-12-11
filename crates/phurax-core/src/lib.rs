@@ -12,6 +12,7 @@ pub mod data;
 pub mod db;
 pub mod error;
 pub mod extension;
+pub mod namespace;
 pub mod net;
 pub mod request;
 pub mod secrets;
@@ -19,13 +20,19 @@ pub mod security;
 pub mod validate;
 
 pub use config::{Config, Profile};
-pub use container::{BoxFuture, Component, ComponentRegistration, Container};
+pub use container::{
+    BoxFuture, CHECK_TIMEOUT, CheckOutcome, Component, ComponentRegistration, Container,
+    READINESS_CACHE,
+};
 pub use error::{Error, Result};
 pub use extension::{Extension, HealthCheck, HealthStatus};
-pub use net::{NetworkConfig, PostQuantum, tls_provider};
+pub use net::{IpNet, NetworkConfig, PostQuantum, tls_provider};
 pub use request::RequestId;
 pub use secrets::{Secret, SecretSource, Secrets};
-pub use security::{Access, AccessToken, PermissionMap, Policy, Principal, SignedUrlGrant, Tenant};
+pub use security::{
+    Access, AccessToken, ClientCertThumbprint, CredentialCheck, CredentialChecks, PermissionMap,
+    Policy, Principal, SignedUrlGrant, Tenant,
+};
 
 #[doc(hidden)]
 pub use inventory;

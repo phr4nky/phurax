@@ -4,6 +4,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use phurax::core::{Container, Extension, HealthCheck};
 use phurax::grpc::Code;
@@ -131,10 +132,15 @@ async fn health_reports_the_readiness_checks() {
         Code::NotFound
     );
 
+    // Results are shared for about a second (READINESS_CACHE): a flood of
+    // probes runs the checks once.
+    let wait = || tokio::time::sleep(phurax::core::READINESS_CACHE + Duration::from_millis(100));
     down.store(true, Ordering::SeqCst);
+    wait().await;
     let answer = check("").await.unwrap();
     down.store(false, Ordering::SeqCst);
     assert_eq!(answer.status, ServingStatus::NotServing);
+    wait().await;
 
     // A stock client (tonic) watches: the first message is the current status.
     use axum::http::uri::PathAndQuery;

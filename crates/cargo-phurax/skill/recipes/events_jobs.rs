@@ -1,5 +1,5 @@
 //! Recipe: events between services and scheduled jobs.
-//! `cargo phurax add nats` (or `kafka`); jobs need no extension.
+//! `cargo-phurax add nats` (or `kafka`); jobs need no extension.
 //!
 //! In dev and test the broker starts in Docker; production sets
 //! `PHURAX_MESSAGING__URL`.

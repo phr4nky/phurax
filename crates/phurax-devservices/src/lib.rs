@@ -3,8 +3,30 @@
 //! When an extension needs infrastructure (a database, Redis, Keycloak) and the
 //! application runs in the `dev` or `test` profile without a configured URL,
 //! the extension asks this crate for a container. Containers are labelled per
-//! project and service and **reused** across restarts, so `cargo phurax dev`
+//! project and service and **reused** across restarts, so `cargo-phurax dev`
 //! restarts in seconds. Ports are bound to 127.0.0.1 only.
+//!
+//! Database passwords are not fixed: a service that declares one with
+//! [`DevService::secret_env`] gets a random password (128 bits) when its
+//! container is created, and the extension builds its connection URL from
+//! [`Running::secret`]. A reused container keeps its password: it is read
+//! back from the container (`docker inspect`), so restarts stay fast and
+//! the data stays. The password reaches `docker run` through the
+//! environment of the `docker` process, never its command line, so other
+//! accounts on the machine do not see it in the process list. PostgreSQL,
+//! MySQL, SQL Server, Oracle and the Keycloak administrator use it.
+//!
+//! What stays well known: the Keycloak realm's test users (`alice`/`alice`,
+//! …), which exist to log in with. Redis, NATS, Kafka, MongoDB and
+//! Cassandra run without authentication. Ports are bound to 127.0.0.1,
+//! which keeps them off the network, not away from other accounts of the
+//! same machine: on a shared host (a multi-user workstation, a CI runner
+//! shared between projects) switch Dev Services off and configure your own
+//! services. Never put data into them that other local users must not read.
+//!
+//! The password of a database container is shown by
+//! `docker inspect phurax-<project>-<service>` (for your own database
+//! client): whoever can run `docker` can read it anyway.
 //!
 //! Switch them off with `devservices.enabled = false`. Remove them with
 //! `docker rm -f $(docker ps -aq --filter label=phurax.devservice)`.
@@ -17,6 +39,21 @@ use tokio::process::Command;
 
 /// Label key on every Dev Service container.
 pub const LABEL: &str = "phurax.devservice";
+
+/// The value of an environment variable that receives the container's
+/// generated password (see [`DevService::secret_env`]).
+pub const SECRET: &str = "${phurax.devservice.secret}";
+
+/// A new password for a container: `Pd0` and 32 hex digits (128 random
+/// bits). Letters and digits only, so it needs no escaping in a URL, with
+/// upper and lower case and a digit, as SQL Server's password policy wants.
+fn new_secret() -> Result<String> {
+    let mut b = [0u8; 16];
+    getrandom::fill(&mut b)
+        .map_err(|e| Error::config(format!("Dev Services: no randomness for a password: {e}")))?;
+    let hex: String = b.iter().map(|x| format!("{x:02x}")).collect();
+    Ok(format!("Pd0{hex}"))
+}
 const IMAGE_LABEL: &str = "phurax.devservice.image";
 
 /// Description of a container.
@@ -114,6 +151,75 @@ impl DevService {
         self
     }
 
+    /// Sets the environment variable `key` to the container's password: a
+    /// random one when the container is created, the same one when it is
+    /// reused. Read it from [`Running::secret`] for the connection URL.
+    pub fn secret_env(self, key: impl Into<String>) -> Self {
+        self.env(key, SECRET)
+    }
+
+    /// The environment variables that receive the password.
+    fn secret_keys(&self) -> Vec<&str> {
+        self.env
+            .iter()
+            .filter(|(_, v)| v == SECRET)
+            .map(|(k, _)| k.as_str())
+            .collect()
+    }
+
+    /// The `docker run` arguments for the container `key` and the
+    /// environment of the `docker` process: a variable with the password
+    /// is passed as `-e NAME` and its value through that environment, so
+    /// it never appears on a command line.
+    fn run_args(&self, key: &str, secret: Option<&str>) -> (Vec<String>, Vec<(String, String)>) {
+        let mut args = vec![
+            s("run"),
+            s("-d"),
+            s("--label"),
+            format!("{LABEL}={key}"),
+            s("--label"),
+            format!("{IMAGE_LABEL}={}", self.fingerprint()),
+            s("--name"),
+            format!("phurax-{key}"),
+            s("-p"),
+            match self.host_port {
+                Some(hp) => format!("127.0.0.1:{hp}:{}", self.port),
+                None => format!("127.0.0.1::{}", self.port),
+            },
+        ];
+        let mut envs = Vec::new();
+        for (k, v) in &self.env {
+            args.push(s("-e"));
+            if v == SECRET {
+                args.push(k.clone());
+                envs.push((k.clone(), secret.unwrap_or_default().to_string()));
+            } else {
+                args.push(format!("{k}={v}"));
+            }
+        }
+        for (host, container) in &self.mounts {
+            args.push(s("-v"));
+            args.push(format!("{}:{container}:ro", host.display()));
+        }
+        if let Some(platform) = &self.platform {
+            args.push(format!("--platform={platform}"));
+        }
+        args.push(self.image.clone());
+        args.extend(self.args.iter().cloned());
+        (args, envs)
+    }
+
+    /// The password of an existing container, from its environment as
+    /// `docker inspect --format '{{json .Config.Env}}'` prints it.
+    fn secret_in(&self, env_json: &str) -> Option<String> {
+        let key = *self.secret_keys().first()?;
+        let env: Vec<String> = serde_json::from_str(env_json).ok()?;
+        env.iter()
+            .find_map(|e| e.strip_prefix(key)?.strip_prefix('='))
+            .filter(|v| !v.is_empty() && *v != SECRET)
+            .map(String::from)
+    }
+
     /// Adds command arguments.
     pub fn args<I: IntoIterator<Item = S>, S: Into<String>>(mut self, args: I) -> Self {
         self.args.extend(args.into_iter().map(Into::into));
@@ -128,7 +234,7 @@ impl DevService {
 }
 
 /// A started (or reused) container.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Running {
     /// Container id.
     pub id: String,
@@ -138,6 +244,36 @@ pub struct Running {
     pub port: u16,
     /// `true` if an existing container was reused.
     pub reused: bool,
+    secret: Option<String>,
+}
+
+impl Running {
+    /// The container's password, when the service declared one with
+    /// [`DevService::secret_env`].
+    pub fn secret(&self) -> Option<&str> {
+        self.secret.as_deref()
+    }
+
+    /// The container's password, or an error naming the service.
+    pub fn require_secret(&self, service: &str) -> Result<&str> {
+        self.secret().ok_or_else(|| {
+            Error::config(format!(
+                "the {service} Dev Service has no password (its spec needs secret_env)"
+            ))
+        })
+    }
+}
+
+impl std::fmt::Debug for Running {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Running")
+            .field("id", &self.id)
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("reused", &self.reused)
+            .field("secret", &self.secret.as_ref().map(|_| "[secret]"))
+            .finish()
+    }
 }
 
 /// The image of the Dev Service `name`: `devservices.<name>.image` if set,
@@ -210,8 +346,14 @@ pub fn project_name(config: &Config) -> String {
 }
 
 async fn docker(args: &[String]) -> Result<String> {
+    docker_with_env(args, &[]).await
+}
+
+/// `docker` with extra environment variables (passwords for `-e NAME`).
+async fn docker_with_env(args: &[String], envs: &[(String, String)]) -> Result<String> {
     let out = Command::new("docker")
         .args(args)
+        .envs(envs.iter().map(|(k, v)| (k, v)))
         .output()
         .await
         .map_err(|e| {
@@ -320,6 +462,7 @@ async fn start_locked(config: &Config, spec: &DevService) -> Result<Running> {
     .await?;
     let mut reused = false;
     let mut id = None;
+    let mut secret = None;
     if let Some(line) = found.lines().next() {
         let mut parts = line.split_whitespace();
         let (cid, state, image) = (
@@ -327,12 +470,28 @@ async fn start_locked(config: &Config, spec: &DevService) -> Result<Running> {
             parts.next().unwrap_or(""),
             parts.next().unwrap_or(""),
         );
-        if image == spec.fingerprint() {
+        let uses_secret = !spec.secret_keys().is_empty();
+        // The password of a reused container, read back from it. A container
+        // without one (made by an older version) is replaced.
+        let existing = if image == spec.fingerprint() && uses_secret {
+            let env = docker(&[
+                s("inspect"),
+                s("--format"),
+                s("{{json .Config.Env}}"),
+                s(cid),
+            ])
+            .await?;
+            spec.secret_in(&env)
+        } else {
+            None
+        };
+        if image == spec.fingerprint() && (!uses_secret || existing.is_some()) {
             if state != "running" {
                 docker(&[s("start"), s(cid)]).await?;
             }
             reused = true;
             id = Some(cid.to_string());
+            secret = existing;
         } else {
             docker(&[s("rm"), s("-f"), s(cid)]).await?;
         }
@@ -341,35 +500,11 @@ async fn start_locked(config: &Config, spec: &DevService) -> Result<Running> {
         Some(id) => id,
         None => {
             tracing::info!(service = %spec.name, image = %spec.image, "Dev Services: starting container (first start may pull the image)");
-            let mut args = vec![
-                s("run"),
-                s("-d"),
-                s("--label"),
-                format!("{LABEL}={key}"),
-                s("--label"),
-                format!("{IMAGE_LABEL}={}", spec.fingerprint()),
-                s("--name"),
-                format!("phurax-{key}"),
-                s("-p"),
-                match spec.host_port {
-                    Some(hp) => format!("127.0.0.1:{hp}:{}", spec.port),
-                    None => format!("127.0.0.1::{}", spec.port),
-                },
-            ];
-            for (k, v) in &spec.env {
-                args.push(s("-e"));
-                args.push(format!("{k}={v}"));
+            if !spec.secret_keys().is_empty() {
+                secret = Some(new_secret()?);
             }
-            for (host, container) in &spec.mounts {
-                args.push(s("-v"));
-                args.push(format!("{}:{container}:ro", host.display()));
-            }
-            if let Some(platform) = &spec.platform {
-                args.push(format!("--platform={platform}"));
-            }
-            args.push(spec.image.clone());
-            args.extend(spec.args.iter().cloned());
-            docker(&args).await?
+            let (args, envs) = spec.run_args(&key, secret.as_deref());
+            docker_with_env(&args, &envs).await?
         }
     };
     let mapping = docker(&[s("port"), id.clone(), format!("{}/tcp", spec.port)]).await?;
@@ -388,6 +523,7 @@ async fn start_locked(config: &Config, spec: &DevService) -> Result<Running> {
         host: "127.0.0.1".into(),
         port,
         reused,
+        secret,
     };
     wait_for_port(&running.host, running.port, Duration::from_secs(60)).await?;
     tracing::info!(service = %spec.name, port, reused, "Dev Services: {} ready", spec.name);
@@ -501,6 +637,64 @@ mod tests {
                 .args(["-js"])
                 .fingerprint()
         );
+    }
+
+    #[test]
+    fn passwords_are_random_and_never_on_the_command_line() {
+        let spec = DevService::new("postgres", "postgres:17-alpine", 5432)
+            .env("POSTGRES_USER", "phurax")
+            .secret_env("POSTGRES_PASSWORD");
+        let a = new_secret().unwrap();
+        let b = new_secret().unwrap();
+        assert_ne!(a, b);
+        assert_eq!(a.len(), 35);
+        assert!(a.starts_with("Pd0") && a.chars().all(|c| c.is_ascii_alphanumeric()));
+        let (args, envs) = spec.run_args("shop-postgres", Some(&a));
+        assert!(!args.iter().any(|x| x.contains(&a)), "{args:?}");
+        assert!(!args.iter().any(|x| x.contains(SECRET)), "{args:?}");
+        let e = args.iter().position(|x| x == "POSTGRES_PASSWORD").unwrap();
+        assert_eq!(args[e - 1], "-e");
+        assert!(args.contains(&"POSTGRES_USER=phurax".to_string()));
+        assert_eq!(envs, [("POSTGRES_PASSWORD".to_string(), a.clone())]);
+        assert!(args.contains(&"127.0.0.1::5432".to_string()));
+        // The fingerprint does not depend on the password: the container
+        // is reused, with the password read back from it.
+        assert_eq!(
+            spec.fingerprint(),
+            DevService::new("postgres", "postgres:17-alpine", 5432)
+                .env("POSTGRES_USER", "phurax")
+                .secret_env("POSTGRES_PASSWORD")
+                .fingerprint()
+        );
+        let env = serde_json::json!([
+            "POSTGRES_USER=phurax",
+            format!("POSTGRES_PASSWORD={a}"),
+            "PATH=/usr/bin"
+        ])
+        .to_string();
+        assert_eq!(spec.secret_in(&env).as_deref(), Some(a.as_str()));
+        // Whatever the container holds; none: the container is replaced.
+        assert_eq!(
+            spec.secret_in(r#"["POSTGRES_PASSWORD_FILE=/x","POSTGRES_PASSWORD=b"]"#),
+            Some("b".into())
+        );
+        assert_eq!(spec.secret_in(r#"["POSTGRES_USER=phurax"]"#), None);
+        assert_eq!(spec.secret_in(r#"["POSTGRES_PASSWORD="]"#), None);
+        assert_eq!(spec.secret_in("not json"), None);
+        assert_eq!(
+            DevService::new("redis", "redis:7", 6379).secret_in(&env),
+            None
+        );
+        // Debug never prints it.
+        let running = Running {
+            id: "c".into(),
+            host: "127.0.0.1".into(),
+            port: 1,
+            reused: false,
+            secret: Some(a.clone()),
+        };
+        assert!(!format!("{running:?}").contains(&a));
+        assert_eq!(running.require_secret("postgres").unwrap(), a);
     }
 
     #[test]

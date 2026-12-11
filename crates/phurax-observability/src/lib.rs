@@ -348,21 +348,23 @@ impl Extension for ObservabilityExtension {
     }
 }
 
+/// Readiness for the public probes: the checks run at most about once a
+/// second however many probes arrive (`Container::readiness` shares one
+/// run and reuses it briefly), since the probes skip rate limiting and load
+/// shedding.
 async fn readiness(container: Arc<Container>) -> Response {
-    let mut checks = Vec::new();
-    for check in container.health_checks() {
-        let result = tokio_timeout(check.check()).await;
-        // The error text of a failing check (driver messages with user names,
-        // hosts, TLS details) is logged, never returned: the endpoint is public.
-        if let Err(error) = &result {
-            tracing::warn!(check = check.name(), %error, "health check failed");
-        }
-        checks.push(HealthStatus {
-            name: check.name().to_string(),
-            status: if result.is_ok() { "UP" } else { "DOWN" },
+    // The error text of a failing check (driver messages with user names,
+    // hosts, TLS details) is logged, never returned: the endpoint is public.
+    let checks: Vec<HealthStatus> = container
+        .readiness()
+        .await
+        .iter()
+        .map(|c| HealthStatus {
+            name: c.name.clone(),
+            status: if c.error.is_none() { "UP" } else { "DOWN" },
             error: None,
-        });
-    }
+        })
+        .collect();
     let up = checks.iter().all(|c| c.status == "UP");
     let status = if up {
         StatusCode::OK
@@ -377,15 +379,6 @@ async fn readiness(container: Arc<Container>) -> Response {
         })),
     )
         .into_response()
-}
-
-async fn tokio_timeout(
-    fut: impl std::future::Future<Output = std::result::Result<(), String>>,
-) -> std::result::Result<(), String> {
-    // A hanging check must not hang the probe; 5 s is the Kubernetes default timeout.
-    tokio::time::timeout(std::time::Duration::from_secs(5), fut)
-        .await
-        .unwrap_or_else(|_| Err("timed out".into()))
 }
 
 /// A bounded label for the HTTP method: clients can send any method token,
@@ -453,6 +446,35 @@ mod tests {
         let body = String::from_utf8(body.to_vec()).unwrap();
         assert!(body.contains("DOWN"), "{body}");
         assert!(!body.contains("MARKER_USER"), "{body}");
+    }
+
+    struct Slow(std::sync::atomic::AtomicUsize);
+
+    #[async_trait::async_trait]
+    impl phurax_core::HealthCheck for Slow {
+        fn name(&self) -> &str {
+            "db"
+        }
+        async fn check(&self) -> std::result::Result<(), String> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_flood_of_readiness_probes_runs_the_checks_once() {
+        let config = phurax_core::Config::from_toml_str("", phurax_core::Profile::Prod).unwrap();
+        let container = std::sync::Arc::new(phurax_core::Container::new(config));
+        let check = std::sync::Arc::new(Slow(Default::default()));
+        container.add_health_check(check.clone());
+        let probes: Vec<_> = (0..200)
+            .map(|_| tokio::spawn(super::readiness(container.clone())))
+            .collect();
+        for p in probes {
+            assert_eq!(p.await.unwrap().status(), 200);
+        }
+        assert_eq!(check.0.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[test]

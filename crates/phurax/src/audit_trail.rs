@@ -2,7 +2,7 @@
 //! denied policies, MCP tools, LLM switches, your own
 //! `tracing::info!(target: "phurax::audit", …)`) is also logged as a
 //! hash-chained record, and checkpoints are signed with ML-DSA-65.
-//! `cargo phurax audit-trail verify` proves that no record of an exported log
+//! `cargo-phurax audit-trail verify` proves that no record of an exported log
 //! was altered, removed, inserted or reordered up to its last signed record;
 //! records cut after that and whole chains left out are only found against
 //! expectations from outside the log ([`Expect`]). See [`phurax_trail`] for
@@ -11,20 +11,38 @@
 //! ```toml
 //! [audit_trail]
 //! key_id = "a2026"
-//! # signing_key from PHURAX_AUDIT_TRAIL__SIGNING_KEY (`cargo phurax audit-trail key a2026`)
+//! # signing_key from PHURAX_AUDIT_TRAIL__SIGNING_KEY (`cargo-phurax audit-trail key a2026`)
 //! checkpoint_secs = 60
 //! checkpoint_every = 1000
 //! ```
+//!
+//! Events wait for the writer in a queue of [`QUEUE`] events. Refusals and
+//! failures (anything an anonymous client can provoke cheaply: refused
+//! requests and logins, rate limits, denied policies) take at most
+//! [`REFUSALS`] places of it, so a flood of them cannot crowd out the
+//! successful actions (`#[audited]` changes, approvals, key changes)
+//! logged meanwhile. Half of those places are kept for the first refusal
+//! of each source (client address, an IPv6 client by its `/64`; else the
+//! subject) and action in a minute, so a flood of cheap `401`s does not
+//! hide the first refused login or API key of the same or another client.
+//! A flood beyond that never blocks the request that logs an event: the
+//! event is dropped and counted (`audit_trail_dropped_total`), and the next
+//! record of the chain is an `audit_trail.dropped` event with the count
+//! and, for dropped refusals, the counts per action and per source and
+//! action (the most frequent [`DROPPED_SOURCES`]), so the gap and who
+//! caused it are in the signed trail itself.
 
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use phurax_core::{Config, Container, Error, Result};
 use phurax_trail::{FIELD, SigningKey, Writer};
 
-/// Checks exported trails (what `cargo phurax audit-trail verify` runs).
+/// Checks exported trails (what `cargo-phurax audit-trail verify` runs).
 pub use phurax_trail::{Expect, Report, verify, verify_with};
 use serde_json::{Map, Value};
 use tokio::sync::{mpsc, oneshot};
@@ -49,8 +67,205 @@ impl Default for TrailConfig {
     }
 }
 
+/// Most events waiting for the writer.
+pub const QUEUE: usize = 65_536;
+
+/// Most refusals and failures waiting for the writer: the rest of
+/// [`QUEUE`] stays free for other events. Half of them are kept for the
+/// first refusal of a source and action in a minute.
+pub const REFUSALS: usize = QUEUE / 2;
+
+/// Most (source, action) pairs of dropped refusals an
+/// `audit_trail.dropped` record names; the rest are counted together.
+pub const DROPPED_SOURCES: usize = 1000;
+
+/// How long a (source, action) pair counts as seen.
+const WINDOW: Duration = Duration::from_secs(60);
+/// Most pairs remembered per window (past that, none counts as first).
+/// Past half of it, new pairs count per network (an IPv6 `/48`, an IPv4
+/// `/24`) and action, so many addresses of one network cannot use it up.
+const SEEN: usize = 16_384;
+/// Most actions counted separately in a gap record.
+const DROPPED_ACTIONS: usize = 100;
+
+/// The refusals of the sink: how many wait for the writer, the (source,
+/// action) pairs seen in this window, and what was dropped.
+struct Refusals {
+    waiting: AtomicUsize,
+    /// Most refusals waiting.
+    max: usize,
+    /// Most refusals waiting that are not the first of their pair.
+    max_repeated: usize,
+    /// Most first refusals of one network (all its actions together) under
+    /// pressure: a 128th of the places left then (at least 1).
+    network_firsts: usize,
+    tally: Mutex<Tally>,
+}
+
+#[derive(Default)]
+struct Tally {
+    window: Option<Instant>,
+    seen: HashSet<(String, String)>,
+    /// First refusals per network under pressure, in this window.
+    firsts: HashMap<String, usize>,
+    /// Dropped refusals per action, per (source, action), and once that is
+    /// full per (network, action).
+    by_action: HashMap<String, u64>,
+    by_source: HashMap<(String, String), u64>,
+    by_network: HashMap<(String, String), u64>,
+    /// Dropped refusals of pairs past the limits.
+    other: u64,
+    /// Dropped refusals of actions past [`DROPPED_ACTIONS`].
+    other_actions: u64,
+}
+
+/// The network of a refusal's source (see [`source_of`]): an IPv6 `/64` by
+/// its `/48`, an IPv4 address by its `/24`; a subject (or nobody) is its
+/// own.
+fn network_of(source: &str) -> String {
+    use std::net::{Ipv4Addr, Ipv6Addr};
+    if let Some(net) = source
+        .strip_suffix("/64")
+        .and_then(|n| n.parse::<Ipv6Addr>().ok())
+    {
+        let net = Ipv6Addr::from(u128::from(net) & (u128::MAX << 80));
+        return format!("{net}/48");
+    }
+    if let Ok(v4) = source.parse::<Ipv4Addr>() {
+        let net = Ipv4Addr::from(u32::from(v4) & 0xffff_ff00);
+        return format!("{net}/24");
+    }
+    source.to_string()
+}
+
+impl Refusals {
+    fn new(max: usize) -> Self {
+        Self {
+            waiting: AtomicUsize::new(0),
+            max,
+            max_repeated: max - max / 2,
+            network_firsts: (max / 2 - max / 4).div_ceil(128).max(1),
+            tally: Mutex::new(Tally::default()),
+        }
+    }
+
+    fn tally(&self) -> std::sync::MutexGuard<'_, Tally> {
+        self.tally.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Whether `pair` is new in this window (and remembers it), with
+    /// `waiting` refusals queued. Under pressure (half of [`SEEN`] used, or
+    /// half of the places kept for first refusals taken), a pair is new
+    /// only if its network and action are too, and those are remembered
+    /// instead, and one network (all its actions together) gets at most
+    /// `network_firsts` of them: a flood from many addresses or actions of
+    /// one network gets a few first refusals, not thousands, and the rest
+    /// of the reservation needs at least 128 networks.
+    fn first(&self, pair: &(String, String), waiting: usize) -> bool {
+        let now = Instant::now();
+        let mut t = self.tally();
+        if t.window.is_none_or(|w| now.duration_since(w) >= WINDOW) {
+            t.window = Some(now);
+            t.seen.clear();
+            t.firsts.clear();
+        }
+        if t.seen.contains(pair) || t.seen.len() >= SEEN {
+            return false;
+        }
+        let reserved_half = self.max_repeated + (self.max - self.max_repeated) / 2;
+        if t.seen.len() >= SEEN / 2 || waiting >= reserved_half {
+            let network = network_of(&pair.0);
+            let taken = t.firsts.get(&network).copied().unwrap_or(0);
+            if taken >= self.network_firsts || !t.seen.insert((network.clone(), pair.1.clone())) {
+                return false;
+            }
+            *t.firsts.entry(network).or_default() += 1;
+            return true;
+        }
+        t.seen.insert(pair.clone());
+        true
+    }
+
+    /// Counts a dropped refusal of `pair`.
+    fn dropped(&self, pair: (String, String)) {
+        let mut t = self.tally();
+        let action_known = t.by_action.contains_key(&pair.1) || t.by_action.len() < DROPPED_ACTIONS;
+        if action_known {
+            *t.by_action.entry(pair.1.clone()).or_default() += 1;
+        } else {
+            t.other_actions += 1;
+        }
+        if t.by_source.contains_key(&pair) || t.by_source.len() < DROPPED_SOURCES {
+            *t.by_source.entry(pair).or_default() += 1;
+            return;
+        }
+        // Many sources: counted per network from now on.
+        let network = (network_of(&pair.0), pair.1);
+        if t.by_network.contains_key(&network) || t.by_network.len() < DROPPED_SOURCES {
+            *t.by_network.entry(network).or_default() += 1;
+        } else {
+            t.other += 1;
+        }
+    }
+
+    /// The counts of dropped refusals so far, for a gap record; they start
+    /// again.
+    fn take(&self) -> Option<Value> {
+        let mut t = self.tally();
+        if t.by_source.is_empty() && t.by_network.is_empty() && t.other == 0 {
+            return None;
+        }
+        let by_action: Map<String, Value> = std::mem::take(&mut t.by_action)
+            .into_iter()
+            .map(|(a, n)| (a, n.into()))
+            .collect();
+        let sorted = |map: HashMap<(String, String), u64>, name: &str| -> Vec<Value> {
+            let mut list: Vec<_> = map.into_iter().collect();
+            list.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            list.into_iter()
+                .map(|((who, action), n)| serde_json::json!({ name: who, "action": action, "count": n }))
+                .collect()
+        };
+        let by_source = sorted(std::mem::take(&mut t.by_source), "source");
+        let by_network = sorted(std::mem::take(&mut t.by_network), "network");
+        let other = std::mem::take(&mut t.other);
+        let other_actions = std::mem::take(&mut t.other_actions);
+        Some(serde_json::json!({
+            "by_action": by_action,
+            "other_actions": other_actions,
+            "by_source": by_source,
+            "by_network": by_network,
+            "other": other,
+        }))
+    }
+}
+
+/// Who a refusal is counted against: its client address (an IPv6 client by
+/// its `/64`), else its subject, else nobody (`""`).
+fn source_of(fields: &Map<String, Value>) -> String {
+    use std::net::IpAddr;
+    let ip = fields
+        .get("client_ip")
+        .and_then(Value::as_str)
+        .and_then(|ip| ip.parse::<IpAddr>().ok())
+        .map(|ip| ip.to_canonical());
+    match ip {
+        Some(IpAddr::V4(v4)) => v4.to_string(),
+        Some(IpAddr::V6(v6)) => {
+            let net = std::net::Ipv6Addr::from(u128::from(v6) & (u128::MAX << 64));
+            format!("{net}/64")
+        }
+        None => fields
+            .get("subject")
+            .and_then(Value::as_str)
+            .map(|s| format!("subject:{s}"))
+            .unwrap_or_default(),
+    }
+}
+
 enum Message {
-    Event(String, Map<String, Value>, String),
+    /// Level, fields, time, and whether it counts against [`REFUSALS`].
+    Event(String, Map<String, Value>, String, bool),
     Stop(oneshot::Sender<()>),
 }
 
@@ -70,12 +285,12 @@ fn signing_key(config: &Config, cfg: &TrailConfig) -> Result<(SigningKey, bool)>
             let seed = B64.decode(seed.trim()).map_err(|_| {
                 config_error(
                     "signing_key (PHURAX_AUDIT_TRAIL__SIGNING_KEY) is not base64url; create one \
-                     with `cargo phurax audit-trail key <id>`",
+                     with `cargo-phurax audit-trail key <id>`",
                 )
             })?;
             let key = SigningKey::from_seed(id, &seed).map_err(|e| {
                 config_error(format!(
-                    "{e}; create the key with `cargo phurax audit-trail key <id>`"
+                    "{e}; create the key with `cargo-phurax audit-trail key <id>`"
                 ))
             })?;
             Ok((key, false))
@@ -89,7 +304,7 @@ fn signing_key(config: &Config, cfg: &TrailConfig) -> Result<(SigningKey, bool)>
         }
         _ => Err(config_error(
             "set key_id and signing_key (PHURAX_AUDIT_TRAIL__SIGNING_KEY, from the environment or \
-             [secrets]): `cargo phurax audit-trail key a1` prints both",
+             [secrets]): `cargo-phurax audit-trail key a1` prints both",
         )),
     }
 }
@@ -98,12 +313,7 @@ fn signing_key(config: &Config, cfg: &TrailConfig) -> Result<(SigningKey, bool)>
 /// record at shutdown.
 #[derive(Default)]
 pub(crate) struct AuditTrailExtension {
-    running: Mutex<
-        Option<(
-            phurax_core::audit::AuditSink,
-            mpsc::UnboundedSender<Message>,
-        )>,
-    >,
+    running: Mutex<Option<(phurax_core::audit::AuditSink, mpsc::Sender<Message>)>>,
 }
 
 /// The public key (base64url) of a signing key seed: what verifiers trust.
@@ -192,11 +402,10 @@ impl phurax_core::Extension for AuditTrailExtension {
             tracing::info!(chain, key = key_id, fingerprint, "audit trail started");
         }
 
-        let (tx, mut rx) = mpsc::unbounded_channel::<Message>();
-        let sender = tx.clone();
-        let sink: phurax_core::audit::AuditSink = Arc::new(move |level, fields| {
-            let _ = sender.send(Message::Event(level.to_string(), fields, now()));
-        });
+        let (tx, mut rx) = mpsc::channel::<Message>(QUEUE);
+        let dropped = Arc::new(AtomicU64::new(0));
+        let refusals = Arc::new(Refusals::new(REFUSALS));
+        let sink = queue_sink(tx.clone(), dropped.clone(), refusals.clone());
         let every = cfg.checkpoint_every;
         let period = Duration::from_secs(cfg.checkpoint_secs);
         tokio::spawn(async move {
@@ -206,7 +415,16 @@ impl phurax_core::Extension for AuditTrailExtension {
             loop {
                 tokio::select! {
                     message = rx.recv() => match message {
-                        Some(Message::Event(level, mut fields, at)) => {
+                        Some(Message::Event(level, mut fields, at, refusal)) => {
+                            if refusal {
+                                refusals.waiting.fetch_sub(1, Ordering::Relaxed);
+                            }
+                            if let Some(r) = note_dropped(&mut writer, &dropped, &refusals) {
+                                match r {
+                                    Ok(r) => emit(&r),
+                                    Err(e) => fail(e),
+                                }
+                            }
                             fields.insert("level".into(), level.to_lowercase().into());
                             match writer.event(&at, Value::Object(fields)) {
                                 Ok(r) => emit(&r),
@@ -220,6 +438,12 @@ impl phurax_core::Extension for AuditTrailExtension {
                             }
                         }
                         Some(Message::Stop(done)) => {
+                            if let Some(r) = note_dropped(&mut writer, &dropped, &refusals) {
+                                match r {
+                                    Ok(r) => emit(&r),
+                                    Err(e) => fail(e),
+                                }
+                            }
                             match writer.stop(&now()) {
                                 Ok(r) => emit(&r),
                                 Err(e) => fail(e),
@@ -230,6 +454,12 @@ impl phurax_core::Extension for AuditTrailExtension {
                         None => return,
                     },
                     _ = tick.tick() => {
+                        if let Some(r) = note_dropped(&mut writer, &dropped, &refusals) {
+                            match r {
+                                Ok(r) => emit(&r),
+                                Err(e) => fail(e),
+                            }
+                        }
                         if writer.unsigned() > 0 {
                             match writer.checkpoint(&now()) {
                                 Ok(r) => emit(&r),
@@ -254,11 +484,118 @@ impl phurax_core::Extension for AuditTrailExtension {
         if let Some((sink, tx)) = running {
             phurax_core::audit::clear_sink(&sink);
             let (done, wait) = oneshot::channel();
-            if tx.send(Message::Stop(done)).is_ok() {
-                let _ = tokio::time::timeout(Duration::from_secs(5), wait).await;
-            }
+            let _ = tokio::time::timeout(Duration::from_secs(5), async move {
+                if tx.send(Message::Stop(done)).await.is_ok() {
+                    let _ = wait.await;
+                }
+            })
+            .await;
         }
     }
+}
+
+/// Whether an event is a refusal or failure: the kind an anonymous client
+/// can provoke in bulk.
+fn refusal(fields: &Map<String, Value>) -> bool {
+    let action = fields.get("action").and_then(Value::as_str).unwrap_or("");
+    matches!(
+        fields.get("outcome").and_then(Value::as_str),
+        Some("failure" | "denied" | "anonymous")
+    ) || fields
+        .get("status")
+        .and_then(Value::as_u64)
+        .is_some_and(|s| s >= 400)
+        || action.ends_with("refused")
+        || action.ends_with("failed")
+        || matches!(action, "rate_limit" | "policy.denied")
+}
+
+/// The sink of `phurax::audit`: queues an event for the writer without
+/// ever waiting. Refusals take at most `refusals.max` places (counted in
+/// `refusals.waiting` until the writer takes them), half of them only for
+/// the first refusal of a (source, action) pair in a window; an event that
+/// finds no place is counted in `dropped` (a refusal also per pair).
+fn queue_sink(
+    tx: mpsc::Sender<Message>,
+    dropped: Arc<AtomicU64>,
+    refusals: Arc<Refusals>,
+) -> phurax_core::audit::AuditSink {
+    Arc::new(move |level, fields| {
+        // No logging here (inside the subscriber): the writer reports the
+        // gap with the next record.
+        let drop_one = || {
+            dropped.fetch_add(1, Ordering::Relaxed);
+            metrics::counter!("audit_trail_dropped_total").increment(1);
+        };
+        let is_refusal = refusal(&fields);
+        let pair = is_refusal.then(|| {
+            let action = fields.get("action").and_then(Value::as_str).unwrap_or("");
+            (source_of(&fields), action.to_string())
+        });
+        if let Some(pair) = &pair {
+            let waiting = refusals.waiting.fetch_add(1, Ordering::Relaxed);
+            let room = waiting < refusals.max_repeated
+                || (waiting < refusals.max && refusals.first(pair, waiting));
+            if !room {
+                refusals.waiting.fetch_sub(1, Ordering::Relaxed);
+                refusals.dropped(pair.clone());
+                drop_one();
+                return;
+            }
+        }
+        if let Err(e) = tx.try_send(Message::Event(level.to_string(), fields, now(), is_refusal)) {
+            if is_refusal {
+                refusals.waiting.fetch_sub(1, Ordering::Relaxed);
+            }
+            if let mpsc::error::TrySendError::Full(_) = e {
+                if let Some(pair) = pair {
+                    refusals.dropped(pair);
+                }
+                drop_one();
+            }
+        }
+    })
+}
+
+/// An `audit_trail.dropped` event with the number of events dropped since
+/// the last one, if any were, and the dropped refusals per action and per
+/// source and action.
+fn note_dropped(
+    writer: &mut Writer,
+    dropped: &AtomicU64,
+    refusals: &Refusals,
+) -> Option<std::result::Result<String, String>> {
+    let n = dropped.swap(0, Ordering::Relaxed);
+    (n > 0).then(|| {
+        let tally = refusals.take();
+        let top: Vec<String> = tally
+            .as_ref()
+            .and_then(|t| t["by_source"].as_array())
+            .map(|a| {
+                a.iter()
+                    .take(5)
+                    .map(|e| format!("{} {} x{}", e["source"], e["action"], e["count"]))
+                    .collect()
+            })
+            .unwrap_or_default();
+        tracing::warn!(
+            count = n,
+            queue = QUEUE,
+            top_refusals = ?top,
+            "audit trail: the queue was full and audit events were dropped; an \
+             audit_trail.dropped record marks the gap and counts the dropped refusals per source"
+        );
+        let mut event = serde_json::json!({
+            "action": "audit_trail.dropped",
+            "count": n,
+            "level": "error",
+            "message": "audit events dropped: the audit trail queue was full",
+        });
+        if let Some(t) = tally {
+            event["refusals"] = t;
+        }
+        writer.event(&now(), event)
+    })
 }
 
 #[cfg(test)]
@@ -278,7 +615,7 @@ mod tests {
             Ok(_) => panic!("accepted {toml}"),
             Err(e) => e.to_string(),
         };
-        assert!(err("").contains("cargo phurax audit-trail key"));
+        assert!(err("").contains("cargo-phurax audit-trail key"));
         assert!(err("[audit_trail]\nkey_id = \"a1\"\n").contains("signing_key"));
         assert!(
             err("[audit_trail]\nkey_id = \"a1\"\nsigning_key = \"%%\"\n").contains("base64url")
@@ -302,5 +639,240 @@ mod tests {
         assert!(!ephemeral && k.id() == "a1");
         let (k, ephemeral) = key("", Profile::Test).unwrap();
         assert!(ephemeral && k.id() == "dev");
+    }
+
+    #[tokio::test]
+    async fn a_flood_is_bounded_counted_and_recorded() {
+        let (tx, mut rx) = mpsc::channel::<Message>(4);
+        let dropped = Arc::new(AtomicU64::new(0));
+        let refusals = Arc::new(Refusals::new(4));
+        let sink = queue_sink(tx, dropped.clone(), refusals.clone());
+        // Never blocks, never grows past the queue.
+        for i in 0..1000 {
+            let mut fields = Map::new();
+            fields.insert("action".into(), format!("flood.{i}").into());
+            sink("INFO", fields);
+        }
+        assert_eq!(dropped.load(Ordering::Relaxed), 996);
+        let mut queued = 0;
+        while rx.try_recv().is_ok() {
+            queued += 1;
+        }
+        assert_eq!(queued, 4);
+        // The gap becomes a record of the chain, then the count restarts.
+        let (key, _) = key("", Profile::Test).unwrap();
+        let mut writer = Writer::new("t/1", key);
+        writer.start(&now(), Map::new()).unwrap();
+        let record = note_dropped(&mut writer, &dropped, &refusals)
+            .unwrap()
+            .unwrap();
+        assert!(record.contains("audit_trail.dropped"), "{record}");
+        assert!(record.contains("\"count\":996"), "{record}");
+        assert!(!record.contains("refusals"), "{record}");
+        assert!(note_dropped(&mut writer, &dropped, &refusals).is_none());
+    }
+
+    fn event(action: &str, status: u64, ip: Option<&str>) -> Map<String, Value> {
+        let mut fields = Map::new();
+        fields.insert("action".into(), action.into());
+        fields.insert("status".into(), status.into());
+        if let Some(ip) = ip {
+            fields.insert("client_ip".into(), ip.into());
+        }
+        fields
+    }
+
+    /// Takes what waits, as the writer does.
+    fn drain(rx: &mut mpsc::Receiver<Message>, refusals: &Refusals) -> Vec<String> {
+        let mut actions = Vec::new();
+        while let Ok(Message::Event(_, fields, _, is_refusal)) = rx.try_recv() {
+            if is_refusal {
+                refusals.waiting.fetch_sub(1, Ordering::Relaxed);
+            }
+            actions.push(fields["action"].as_str().unwrap().to_string());
+        }
+        actions
+    }
+
+    #[tokio::test]
+    async fn a_flood_of_refusals_leaves_room_for_other_events() {
+        let (tx, mut rx) = mpsc::channel::<Message>(8);
+        let dropped = Arc::new(AtomicU64::new(0));
+        let refusals = Arc::new(Refusals::new(4));
+        let sink = queue_sink(tx, dropped.clone(), refusals.clone());
+        // An anonymous flood of refused requests from one address takes
+        // only its share: the two shared places, and one kept for its
+        // first refusal.
+        for _ in 0..1000 {
+            sink("WARN", event("http.refused", 401, Some("203.0.113.9")));
+        }
+        assert_eq!(refusals.waiting.load(Ordering::Relaxed), 3);
+        // A privileged action logged during the flood still gets a place.
+        sink("INFO", event("OrderController::delete", 204, None));
+        sink("INFO", event("api_key.created", 201, None));
+        assert_eq!(dropped.load(Ordering::Relaxed), 997);
+        assert_eq!(
+            drain(&mut rx, &refusals),
+            [
+                "http.refused",
+                "http.refused",
+                "http.refused",
+                "OrderController::delete",
+                "api_key.created"
+            ]
+        );
+        // Taken by the writer: refusals have their places again.
+        assert_eq!(refusals.waiting.load(Ordering::Relaxed), 0);
+        sink("WARN", event("login.refused", 401, None));
+        assert!(matches!(rx.try_recv(), Ok(Message::Event(_, _, _, true))));
+    }
+
+    #[tokio::test]
+    async fn a_flood_of_401s_does_not_hide_the_first_refused_login() {
+        let (tx, mut rx) = mpsc::channel::<Message>(64);
+        let dropped = Arc::new(AtomicU64::new(0));
+        let refusals = Arc::new(Refusals::new(8));
+        let sink = queue_sink(tx, dropped.clone(), refusals.clone());
+        // Cheap 401s fill the refusal places, then the attacker (same
+        // address) guesses passwords, and a user elsewhere is refused.
+        for _ in 0..1000 {
+            sink("WARN", event("http.refused", 401, Some("2001:db8:1:2::1")));
+        }
+        for _ in 0..50 {
+            sink(
+                "WARN",
+                event("login.refused", 401, Some("2001:db8:1:2::77")),
+            );
+        }
+        sink("WARN", event("api_key.refused", 401, Some("198.51.100.4")));
+        let kept = drain(&mut rx, &refusals);
+        assert_eq!(kept.iter().filter(|a| *a == "http.refused").count(), 5);
+        // The first refused login of the attacker's network and the other
+        // client's refusal are in the trail.
+        assert_eq!(kept.iter().filter(|a| *a == "login.refused").count(), 1);
+        assert!(kept.iter().any(|a| a == "api_key.refused"));
+        // The dropped ones are counted per source and action.
+        let (key, _) = key("", Profile::Test).unwrap();
+        let mut writer = Writer::new("t/1", key);
+        writer.start(&now(), Map::new()).unwrap();
+        let record = note_dropped(&mut writer, &dropped, &refusals)
+            .unwrap()
+            .unwrap();
+        let v: Value = serde_json::from_str(&record).unwrap();
+        let body = v
+            .as_object()
+            .and_then(|o| o.values().find(|x| x.get("refusals").is_some()))
+            .cloned()
+            .unwrap_or(v.clone());
+        let r = &body["refusals"];
+        assert_eq!(r["by_action"]["http.refused"], 995, "{record}");
+        assert_eq!(r["by_action"]["login.refused"], 49, "{record}");
+        assert_eq!(r["by_source"][0]["source"], "2001:db8:1:2::/64", "{record}");
+        assert_eq!(r["by_source"][0]["action"], "http.refused", "{record}");
+        assert_eq!(r["by_source"][1]["action"], "login.refused", "{record}");
+        assert_eq!(r["by_source"][1]["count"], 49, "{record}");
+    }
+
+    /// r8: a few networks times many actions cannot use up the places
+    /// kept for first refusals either: each network gets a few.
+    #[tokio::test]
+    async fn a_few_networks_with_many_actions_cannot_use_up_the_first_refusal_places() {
+        let (tx, mut rx) = mpsc::channel::<Message>(1 << 16);
+        let dropped = Arc::new(AtomicU64::new(0));
+        // 512 places for repeated refusals, 512 for firsts; pressure
+        // after 768, then two per network.
+        let refusals = Arc::new(Refusals::new(1024));
+        assert_eq!(refusals.network_firsts, 2);
+        let sink = queue_sink(tx, dropped.clone(), refusals.clone());
+        // The writer stalls; refusals from 768 addresses fill the places
+        // up to the pressure mark.
+        for i in 0..768 {
+            let ip = format!("10.{}.{}.1", i >> 8, i & 255);
+            sink("WARN", event("http.refused", 401, Some(&ip)));
+        }
+        assert_eq!(refusals.waiting.load(Ordering::Relaxed), 768);
+        // 16 /24s, 20 actions, 4 addresses each.
+        for net in 0..16 {
+            for a in 0..20 {
+                for host in 0..4 {
+                    let ip = format!("203.0.{net}.{host}");
+                    sink("WARN", event(&format!("x{a}.refused"), 401, Some(&ip)));
+                }
+            }
+        }
+        assert!(refusals.waiting.load(Ordering::Relaxed) <= 768 + 16 * 2);
+        // The victim's first refused login still gets a place.
+        sink("WARN", event("login.refused", 401, Some("198.51.100.4")));
+        let kept = drain(&mut rx, &refusals);
+        assert!(kept.iter().any(|a| a == "login.refused"), "{kept:?}");
+    }
+
+    #[tokio::test]
+    async fn many_networks_cannot_use_up_the_first_refusal_places() {
+        let (tx, mut rx) = mpsc::channel::<Message>(1 << 16);
+        let dropped = Arc::new(AtomicU64::new(0));
+        let refusals = Arc::new(Refusals::new(64));
+        let sink = queue_sink(tx, dropped.clone(), refusals.clone());
+        let flood = |from: u32, to: u32| {
+            for i in from..to {
+                let ip = format!("2001:db8:1:{:x}::1", i + 3);
+                sink("WARN", event("http.refused", 401, Some(&ip)));
+            }
+        };
+        // While the writer keeps up, refusals from 20000 /64s of one /48
+        // (more than `SEEN`) are remembered per /64 only up to half of it,
+        // then per network.
+        for chunk in 0..400 {
+            flood(chunk * 50, chunk * 50 + 50);
+            drain(&mut rx, &refusals);
+        }
+        assert!(refusals.tally().seen.len() <= SEEN / 2 + 1);
+        // A new window: the writer stalls. Cheap 401s fill the repeated
+        // half, then refusals from 2000 more /64s of the /48: they take at
+        // most half of the places kept for first refusals, plus one for
+        // their network.
+        refusals.tally().window = None;
+        for _ in 0..100 {
+            sink("WARN", event("http.refused", 401, Some("2001:db8:1:2::1")));
+        }
+        flood(30_000, 32_000);
+        assert!(refusals.waiting.load(Ordering::Relaxed) <= 32 + 16 + 1);
+        // The victim's first refused login (another network) still gets a
+        // place; the attacker's network has used its share of firsts (one
+        // here, a 128th of the places under pressure).
+        sink(
+            "WARN",
+            event("login.refused", 401, Some("2001:db8:99:1::5")),
+        );
+        sink(
+            "WARN",
+            event("login.refused", 401, Some("2001:db8:1:ffff::5")),
+        );
+        sink(
+            "WARN",
+            event("login.refused", 401, Some("2001:db8:1:fffe::5")),
+        );
+        sink("WARN", event("api_key.refused", 401, Some("198.51.100.4")));
+        let kept = drain(&mut rx, &refusals);
+        assert_eq!(
+            kept.iter().filter(|a| *a == "login.refused").count(),
+            1,
+            "{kept:?}"
+        );
+        assert!(kept.iter().any(|a| a == "api_key.refused"));
+        // Past `DROPPED_SOURCES` the dropped refusals are counted per
+        // network, and every one per action.
+        let r = refusals.take().unwrap();
+        let total: u64 = r["by_action"]
+            .as_object()
+            .unwrap()
+            .values()
+            .map(|v| v.as_u64().unwrap())
+            .sum();
+        assert_eq!(total, dropped.load(Ordering::Relaxed));
+        assert_eq!(r["by_source"].as_array().unwrap().len(), DROPPED_SOURCES);
+        assert_eq!(r["by_network"][0]["network"], "2001:db8:1::/48", "{r}");
+        assert_eq!(r["by_network"][0]["action"], "http.refused", "{r}");
+        assert_eq!(r["other"], 0);
     }
 }

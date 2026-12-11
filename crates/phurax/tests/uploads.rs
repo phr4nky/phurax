@@ -61,6 +61,15 @@ impl Files {
     async fn json(&self, body: Json<serde_json::Value>) -> Result<String> {
         Ok(body.to_string().len().to_string())
     }
+
+    /// `#[idempotent]` reads the body before the handler: it must not read
+    /// the upload limit's worth because a client claimed to upload.
+    #[post("/idempotent")]
+    #[permit_all]
+    #[idempotent]
+    async fn idempotent(&self, body: Json<serde_json::Value>) -> Result<String> {
+        Ok(body.to_string().len().to_string())
+    }
 }
 
 /// A part: field, file name, content type, bytes.
@@ -166,6 +175,22 @@ async fn types_are_checked_by_their_bytes() {
         ("a.svg", "image/svg+xml", &svg[..]),
         ("a.png", "image/png", &svg[..]),
         ("a.txt", "text/plain", &html[..]),
+        // Markup that does not start the file, or uses other tags.
+        (
+            "b.txt",
+            "text/plain",
+            &b"Dear user,\n<img src=x onerror=steal()>"[..],
+        ),
+        (
+            "c.csv",
+            "text/csv",
+            &b"name\n<Details open ontoggle=steal()>"[..],
+        ),
+        (
+            "d.txt",
+            "application/octet-stream",
+            &b"hi <a href=javascript:steal()>x</a>"[..],
+        ),
         // A claim that does not match the bytes.
         ("a.pdf", "application/pdf", PNG),
         // Not recognised at all.
@@ -267,4 +292,60 @@ async fn limits_apply_while_reading() {
         .await
         .unwrap();
     assert_eq!(res.status().as_u16(), 400);
+}
+
+#[phurax::test]
+async fn a_multipart_claim_does_not_raise_the_limit_of_other_endpoints() {
+    let app = start().await;
+    // 8 KiB: below the upload limit (16 KiB), above http.max_body_bytes (1 KiB).
+    let (ty, body) = multipart(&[("f", Some("a.txt"), Some("text/plain"), &[b'a'; 8000])]);
+    for path in ["/files/idempotent", "/files/json"] {
+        let res = reqwest::Client::new()
+            .post(app.url(path))
+            .header("content-type", &ty)
+            .header("idempotency-key", "marker-1")
+            .body(body.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status().as_u16(), 413, "{path}");
+    }
+    // The upload endpoint still takes it.
+    let (status, body) = post(
+        &app,
+        "/files/in/claim",
+        &[
+            ("f", Some("a.txt"), Some("text/plain"), &[b'a'; 4000]),
+            ("g", Some("b.txt"), Some("text/plain"), &[b'b'; 4000]),
+        ],
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+}
+
+#[phurax::test]
+async fn markup_deep_in_a_text_file_is_refused() {
+    let app = start().await;
+    // Harmless text first (past the bytes the type is decided on), then
+    // markup, split across the network chunks the server reads.
+    let mut text = b"line of text\n".repeat(200);
+    text.extend_from_slice(b"<script>steal()</script>\n");
+    let before = std::fs::read_dir(dir("deep")).unwrap().count();
+    let (status, body) = post(
+        &app,
+        "/files/in/deep",
+        &[("f", Some("notes.txt"), Some("text/plain"), &text)],
+    )
+    .await;
+    assert_eq!(status, 415, "{body}");
+    assert_eq!(std::fs::read_dir(dir("deep")).unwrap().count(), before);
+    // Plain text of the same size is fine.
+    let text = b"a < b, c > d, <ada@example.com>\n".repeat(100);
+    let (status, body) = post(
+        &app,
+        "/files/in/deep",
+        &[("f", Some("notes.txt"), Some("text/plain"), &text)],
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
 }

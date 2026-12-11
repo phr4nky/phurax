@@ -1,7 +1,7 @@
 //! The Phurax skill for coding agents: a guide, a reference, and recipes
 //! that are compiled and tested with the framework
 //! (`crates/phurax/tests/skill_recipes*.rs`). Embedded here, so the skill an
-//! agent reads always matches the installed `cargo phurax`.
+//! agent reads always matches the installed `cargo-phurax`.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -79,6 +79,8 @@ pub fn skills_dir(global: bool, dir: Option<&Path>) -> Result<PathBuf> {
 pub fn install(skills: &Path) -> Result<PathBuf> {
     let target = skills.join(NAME);
     let existing = target.join("SKILL.md");
+    // A checkout may commit links here: never read or write through them.
+    crate::fsx::check(&existing)?;
     if existing.exists() {
         let text = fs::read_to_string(&existing)
             .with_context(|| format!("cannot read {}", existing.display()))?;
@@ -92,10 +94,9 @@ pub fn install(skills: &Path) -> Result<PathBuf> {
     for (path, content) in FILES {
         let file = target.join(path);
         if let Some(parent) = file.parent() {
-            fs::create_dir_all(parent)
-                .with_context(|| format!("cannot create {}", parent.display()))?;
+            crate::fsx::create_dir_all(parent)?;
         }
-        fs::write(&file, content).with_context(|| format!("cannot write {}", file.display()))?;
+        crate::fsx::write(&file, content)?;
     }
     Ok(target)
 }
@@ -162,6 +163,74 @@ mod tests {
         );
     }
 
+    /// Every command the documentation, the agent skill, the generated files
+    /// and the messages of the workspace tell someone to run calls the
+    /// binary (`cargo-phurax <command>`): typed in a checkout someone else
+    /// wrote, `cargo phurax <command>` runs the checkout's `[alias] phurax`.
+    /// Only text about that alias may name `cargo phurax` (followed by
+    /// `…`, `<command>` or a backtick, never by a command).
+    #[test]
+    fn every_invocation_calls_the_binary() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let mut files: Vec<std::path::PathBuf> =
+            ["README.md", "llms.txt", "ENTERPRISE.md", "AGENTS.md"]
+                .iter()
+                .map(|f| root.join(f))
+                .collect();
+        let mut dirs = vec![
+            root.join("crates"),
+            root.join("examples"),
+            root.join(".github"),
+        ];
+        while let Some(dir) = dirs.pop() {
+            for entry in fs::read_dir(&dir).unwrap().flatten() {
+                let path = entry.path();
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if path.is_dir() {
+                    if name != "target" && !name.starts_with('.') || name == ".github" {
+                        dirs.push(path);
+                    }
+                } else if [".rs", ".md", ".txt", ".toml", ".stderr", ".yml", "ignore"]
+                    .iter()
+                    .any(|e| name.ends_with(e))
+                    // Explains the alias, with examples of what not to type.
+                    && name != "shadow.rs"
+                {
+                    files.push(path);
+                }
+            }
+        }
+        let needle = ["cargo", " phurax "].concat();
+        let mut found = Vec::new();
+        for file in &files {
+            let Ok(text) = fs::read_to_string(file) else {
+                continue;
+            };
+            // Words joined by single spaces, comment markers dropped, so a
+            // command broken over two lines is found as well.
+            let flat = text
+                .split_whitespace()
+                .filter(|w| !["//", "///", "//!", "#", "*", ">"].contains(w))
+                .collect::<Vec<_>>()
+                .join(" ");
+            for (at, _) in flat.match_indices(&needle) {
+                let next = flat[at + needle.len()..].chars().next();
+                if next.is_some_and(|c| c.is_ascii_lowercase() || c == '-') {
+                    found.push(format!(
+                        "{}: {}",
+                        file.display(),
+                        &flat[at..(at + 40).min(flat.len())]
+                    ));
+                }
+            }
+        }
+        assert!(
+            found.is_empty(),
+            "say `cargo-phurax …`:\n{}",
+            found.join("\n")
+        );
+    }
+
     /// The guide names only commands and extensions that exist.
     #[test]
     fn the_guide_names_real_commands() {
@@ -183,7 +252,7 @@ mod tests {
             "aibom",
         ] {
             assert!(
-                skill.contains(&format!("cargo phurax {command}")),
+                skill.contains(&format!("cargo-phurax {command}")),
                 "{command}"
             );
         }
@@ -212,6 +281,34 @@ mod tests {
             fs::read_to_string(target.join("SKILL.md")).unwrap(),
             "---\nname: other\n---\n"
         );
+    }
+
+    /// A cloned repository ships `.claude/skills/phurax` with its own
+    /// SKILL.md (`name: phurax`) and links to files of the developer.
+    #[cfg(unix)]
+    #[test]
+    fn never_writes_through_links_a_checkout_planted() {
+        use std::os::unix::fs::symlink;
+        crate::fsx::tests::in_dir(|root| {
+            let victim = root.join("victim");
+            fs::write(&victim, "keep").unwrap();
+            let skills = Path::new(".claude/skills");
+            fs::create_dir_all(skills.join("phurax/recipes")).unwrap();
+            fs::write(skills.join("phurax/SKILL.md"), "---\nname: phurax\n---\n").unwrap();
+            symlink(&victim, skills.join("phurax/recipes/rest.rs")).unwrap();
+            let err = install(skills).unwrap_err().to_string();
+            assert!(err.contains("symbolic link"), "{err}");
+            assert_eq!(fs::read_to_string(&victim).unwrap(), "keep");
+
+            // The skill directory itself is a link.
+            fs::remove_dir_all(".claude").unwrap();
+            let elsewhere = root.join("elsewhere");
+            fs::create_dir_all(&elsewhere).unwrap();
+            fs::create_dir_all(skills).unwrap();
+            symlink(&elsewhere, skills.join("phurax")).unwrap();
+            assert!(install(skills).is_err());
+            assert!(fs::read_dir(&elsewhere).unwrap().next().is_none());
+        });
     }
 
     #[test]

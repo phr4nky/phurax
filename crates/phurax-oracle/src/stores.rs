@@ -346,6 +346,23 @@ pub async fn claim_message(
     conn.run(move |c| claim_on(c, &consumer, &message_id)).await
 }
 
+/// `NLSSORT(<column>) = NLSSORT(<param>)` with `NLS_SORT=BINARY`: compares
+/// the bytes whatever the session's NLS settings. `=` alone ignores case or
+/// accents with `NLS_COMP=LINGUISTIC` and a `_CI`/`_AI` `NLS_SORT`, so an
+/// erasure of `ALICE` would delete the key of `alice`. Placed next to a plain
+/// `<column> = <param>`, which keeps the index usable.
+macro_rules! binary_eq {
+    ($column:literal, $param:literal) => {
+        concat!(
+            "NLSSORT(",
+            $column,
+            ", 'NLS_SORT=BINARY') = NLSSORT(",
+            $param,
+            ", 'NLS_SORT=BINARY')"
+        )
+    };
+}
+
 #[async_trait]
 impl ProcessedStore for Db {
     async fn create_processed(&self) -> Result<()> {
@@ -358,9 +375,14 @@ impl ProcessedStore for Db {
         self.run(move |c| {
             let n: i64 = c
                 .query_row_as(
-                    "SELECT COUNT(*) FROM phurax_processed_messages
-                     WHERE consumer = :1 AND message_id = :2",
-                    &[&consumer, &message_id],
+                    concat!(
+                        "SELECT COUNT(*) FROM phurax_processed_messages WHERE consumer = :1 \
+                         AND message_id = :2 AND ",
+                        binary_eq!("consumer", ":3"),
+                        " AND ",
+                        binary_eq!("message_id", ":4")
+                    ),
+                    &[&consumer, &message_id, &consumer, &message_id],
                 )
                 .map_err(db_error)?;
             Ok(n > 0)
@@ -623,8 +645,11 @@ impl SubjectKeyStore for Db {
         self.run(move |c| {
             let rows = c
                 .query(
-                    "SELECT wrapped_key FROM phurax_subject_keys WHERE subject = :1",
-                    &[&subject],
+                    concat!(
+                        "SELECT wrapped_key FROM phurax_subject_keys WHERE subject = :1 AND ",
+                        binary_eq!("subject", ":2")
+                    ),
+                    &[&subject, &subject],
                 )
                 .map_err(db_error)?;
             match rows.into_iter().next() {
@@ -659,8 +684,11 @@ impl SubjectKeyStore for Db {
         self.run(move |c| {
             let stmt = c
                 .execute(
-                    "DELETE FROM phurax_subject_keys WHERE subject = :1",
-                    &[&subject],
+                    concat!(
+                        "DELETE FROM phurax_subject_keys WHERE subject = :1 AND ",
+                        binary_eq!("subject", ":2")
+                    ),
+                    &[&subject, &subject],
                 )
                 .map_err(db_error)?;
             Ok(rows_affected(&stmt)? == 1)
@@ -672,6 +700,16 @@ impl SubjectKeyStore for Db {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Framework-table lookups compare the bytes, not with the session's
+    /// (possibly linguistic, case-insensitive) `=`.
+    #[test]
+    fn framework_lookups_compare_bytes() {
+        assert_eq!(
+            binary_eq!("subject", ":2"),
+            "NLSSORT(subject, 'NLS_SORT=BINARY') = NLSSORT(:2, 'NLS_SORT=BINARY')"
+        );
+    }
 
     #[test]
     fn interval_seconds() {

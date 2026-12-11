@@ -400,6 +400,30 @@ async fn origins_and_rate_limits() {
     assert!(other.get("result").is_some());
 }
 
+/// K34: anonymous callers of public tools are limited per address, not
+/// all together.
+#[phurax::test]
+async fn anonymous_callers_are_limited_per_address() {
+    let app =
+        app("require_auth = false\n[http.rate_limit]\ntrusted_proxies = [\"127.0.0.1\"]").await;
+    let send = |from: &'static str| {
+        reqwest::Client::new()
+            .post(app.url("/mcp"))
+            .header("x-forwarded-for", from)
+            .json(&call("customer_note", json!({})))
+            .send()
+    };
+    for _ in 0..10 {
+        let r: Value = send("203.0.113.7").await.unwrap().json().await.unwrap();
+        assert!(r.get("result").is_some(), "{r}");
+    }
+    let limited: Value = send("203.0.113.7").await.unwrap().json().await.unwrap();
+    assert_eq!(limited["error"]["code"], -32000, "{limited}");
+    // Another anonymous client is not affected.
+    let other: Value = send("198.51.100.9").await.unwrap().json().await.unwrap();
+    assert!(other.get("result").is_some(), "{other}");
+}
+
 #[phurax::test]
 async fn tools_in_dev_ui() {
     let app = Phurax::builder_bare()

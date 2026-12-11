@@ -722,11 +722,16 @@ mod tests {
     fn round_trip_and_bindings() {
         let pg = pagination("", Profile::Test, true).unwrap();
         let a = alice();
-        let cursor = pg.seal(&bind(Some(&a)), &(17i64, "x".to_string())).unwrap();
+        let cursor = pg
+            .seal(&bind(Some(&a)), &(917_364_028_551i64, "x".to_string()))
+            .unwrap();
         assert!(cursor.len() < 200, "{cursor}");
-        assert!(!cursor.contains("17"), "the position is not readable");
+        assert!(
+            !cursor.contains("917364028551"),
+            "the position is not readable"
+        );
         let p: Option<(i64, String)> = pg.open(&bind(Some(&a)), &cursor);
-        assert_eq!(p, Some((17, "x".into())));
+        assert_eq!(p, Some((917_364_028_551, "x".into())));
 
         // Another endpoint, method, user, tenant, or anonymous: refused.
         let other = [

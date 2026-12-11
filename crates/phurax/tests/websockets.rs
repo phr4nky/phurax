@@ -48,6 +48,74 @@ impl Live {
         });
         Sse::new(s)
     }
+
+    /// Server-sent events without an end: one tick every 200 ms.
+    #[get("/forever")]
+    #[authenticated]
+    async fn forever(
+        &self,
+    ) -> Sse<
+        impl futures_util::Stream<Item = std::result::Result<Event, std::convert::Infallible>> + use<>,
+    > {
+        Sse::new(endless_ticks())
+    }
+}
+
+fn endless_ticks()
+-> impl futures_util::Stream<Item = std::result::Result<Event, std::convert::Infallible>> {
+    futures_util::stream::unfold(0u32, |n| async move {
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        Some((Ok(Event::default().data(format!("tick {n}"))), n + 1))
+    })
+}
+
+/// An identity whose token expires: `x-expires-in: <secs>` authenticates
+/// `bob` with an `exp` that many seconds ahead. Its routes include a plain
+/// (non-controller) event stream.
+struct ExpiringIdentity;
+
+#[async_trait::async_trait]
+impl phurax::core::Extension for ExpiringIdentity {
+    fn name(&self) -> &'static str {
+        "expiring-identity"
+    }
+
+    fn provides_identity(&self) -> bool {
+        true
+    }
+
+    fn routes(&self, _: &std::sync::Arc<phurax::core::Container>) -> Result<Option<axum::Router>> {
+        Ok(Some(axum::Router::new().route(
+            "/plain/forever",
+            axum::routing::get(|| async { Sse::new(endless_ticks()) }),
+        )))
+    }
+
+    fn wrap(
+        &self,
+        router: axum::Router,
+        _: &std::sync::Arc<phurax::core::Container>,
+    ) -> Result<axum::Router> {
+        Ok(router.layer(axum::middleware::from_fn(
+            |mut req: axum::extract::Request, next: axum::middleware::Next| async move {
+                let secs = req
+                    .headers()
+                    .get("x-expires-in")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|v| v.parse::<u64>().ok());
+                if let Some(secs) = secs {
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap()
+                        .as_secs();
+                    let mut p = Principal::new("bob", ["user"]);
+                    p.claims = serde_json::json!({"sub": "bob", "exp": now + secs});
+                    req.extensions_mut().insert(p);
+                }
+                next.run(req).await
+            },
+        )))
+    }
 }
 
 async fn app() -> TestApp {
@@ -182,4 +250,45 @@ async fn server_sent_events_follow_the_access_rule() {
     assert_eq!(r.headers()["content-type"], "text/event-stream");
     let body = r.text().await.unwrap();
     assert!(body.contains("data: tick 2"), "{body}");
+}
+
+/// An event stream ends when the credential it was opened with expires,
+/// on controller endpoints and on plain routes alike; one without expiry
+/// keeps going.
+#[tokio::test]
+async fn server_sent_events_end_when_the_credential_expires() {
+    let app = TestApp::start_with(
+        Phurax::builder()
+            .config(Config::from_toml_str("", Profile::Test).unwrap())
+            .extension(TestIdentity)
+            .extension(ExpiringIdentity),
+    )
+    .await;
+    let client = reqwest::Client::new();
+    for path in ["/live/forever", "/plain/forever"] {
+        let r = client
+            .get(app.url(path))
+            .header("x-expires-in", "2")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200, "{path}");
+        let body = tokio::time::timeout(std::time::Duration::from_secs(8), r.text())
+            .await
+            .unwrap_or_else(|_| panic!("{path}: the stream outlived the credential"))
+            .unwrap();
+        assert!(body.contains("data: tick 3"), "{path}: {body}");
+    }
+    // A test identity has no expiry: the stream goes on.
+    let mut r = client
+        .get(app.url("/live/forever"))
+        .header(TEST_USER_HEADER, "alice")
+        .send()
+        .await
+        .unwrap();
+    let open = tokio::time::timeout(std::time::Duration::from_secs(4), async {
+        while r.chunk().await.unwrap().is_some() {}
+    })
+    .await;
+    assert!(open.is_err(), "a stream without expiry was ended");
 }

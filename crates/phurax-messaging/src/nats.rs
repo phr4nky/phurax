@@ -308,10 +308,30 @@ impl Broker for NatsBroker {
                                 .info()
                                 .ok()
                                 .map(|i| format!("nats:{}:{}", i.stream, i.stream_sequence));
-                            dispatch
-                                .handle(None, headers, msg.payload.to_vec(), position)
+                            let delivered = msg
+                                .info()
+                                .map(|i| u64::try_from(i.delivered).unwrap_or(1))
+                                .unwrap_or(1);
+                            let delivery = dispatch
+                                .handle(None, headers, msg.payload.to_vec(), position.clone())
                                 .await;
-                            if let Err(e) = msg.ack().await {
+                            if let Some(position) = &position {
+                                dispatch.note_redelivery(&delivery, position, delivered);
+                            }
+                            // A message neither handled nor dead-lettered is
+                            // redelivered later instead of acknowledged.
+                            let ack = match delivery {
+                                crate::Delivery::Done => msg.ack().await,
+                                crate::Delivery::Retry(_) => {
+                                    let attempt = u32::try_from(delivered.saturating_sub(1))
+                                        .unwrap_or(u32::MAX);
+                                    msg.ack_with(jetstream::AckKind::Nak(Some(crate::retry_delay(
+                                        attempt,
+                                    ))))
+                                    .await
+                                }
+                            };
+                            if let Err(e) = ack {
                                 tracing::warn!(topic = %topic, error = %e, "JetStream ack failed");
                             }
                         }
@@ -333,7 +353,8 @@ impl Broker for NatsBroker {
         Ok(tokio::spawn(async move {
             while let Some(msg) = sub.next().await {
                 let headers = nats_trace_context(msg.headers.as_ref());
-                dispatch
+                // Core NATS has no redelivery: nothing to acknowledge.
+                let _ = dispatch
                     .handle(None, headers, msg.payload.to_vec(), None)
                     .await;
             }

@@ -6,11 +6,17 @@
 //! [mcp]
 //! path = "/mcp"
 //! allowed_origins = []           # browser origins allowed to call (requests with another Origin get 403)
-//! max_calls_per_minute = 60      # per caller, tools/call only
+//! max_calls_per_minute = 60      # per caller (anonymous callers: per address)
 //! output_guard = "sanitize"      # "sanitize" | "block" | "off"
 //! require_auth = true            # default: true if any tool is not #[permit_all]
-//! resource = "https://api.example.com/mcp"   # public URL, for OAuth metadata behind proxies
+//! resource = "https://api.example.com/mcp"   # public URL for OAuth metadata (required in prod with OIDC)
+//! serve_approval_tools = false   # also serve tools agents call only after approval
 //! ```
+//!
+//! Tools an `#[agent]` may call only after an approval (`approve = [...]`)
+//! are not served here by default: over MCP the calling client's model
+//! would choose them with no review. `serve_approval_tools = true` serves
+//! them anyway.
 //!
 //! Authorization: `tools/list`, `resources/list`, `resources/templates/list`
 //! and `prompts/list` only show what the caller may use; using anything else
@@ -18,6 +24,14 @@
 //! resource read and prompt get is written to the audit log and counts
 //! against the caller's rate limit. Tool output, resource content, prompt
 //! messages and the error texts of all three pass the output guard.
+//!
+//! Rate limit: anonymous callers count per address (IPv6 per `/64`). Under
+//! a flood (more than 10000 callers within a minute) anonymous callers of
+//! one IPv4 `/24` or IPv6 `/48` share a window, never a wider network. Past
+//! 100000 anonymous windows, a new anonymous caller whose IPv4 `/16` (IPv6
+//! `/32`) holds more windows than the average network is refused, and past
+//! 200000 every new anonymous caller is; callers with a window and
+//! logged-in callers are not affected.
 
 use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
@@ -56,6 +70,7 @@ struct McpConfig {
     output_guard: OutputGuard,
     require_auth: Option<bool>,
     resource: Option<String>,
+    serve_approval_tools: bool,
 }
 
 impl Default for McpConfig {
@@ -68,6 +83,7 @@ impl Default for McpConfig {
             output_guard: OutputGuard::Sanitize,
             require_auth: None,
             resource: None,
+            serve_approval_tools: false,
         }
     }
 }
@@ -75,11 +91,16 @@ impl Default for McpConfig {
 struct State {
     config: McpConfig,
     require_auth: bool,
+    /// Tools not served: agents call them only after an approval.
+    withheld: HashSet<String>,
     issuer: Option<String>,
     tools: OnceLock<Vec<(&'static ToolRegistration, ToolFn)>>,
     resources: OnceLock<Vec<(&'static ResourceRegistration, ToolFn)>>,
     prompts: OnceLock<Vec<(&'static PromptRegistration, ToolFn)>>,
-    calls: Mutex<HashMap<String, (Instant, u32)>>,
+    calls: Mutex<Calls>,
+    /// The size of `calls` at which it is swept next (see
+    /// [`within_rate_limit`]).
+    sweep_at: std::sync::atomic::AtomicUsize,
     /// Requests to clients (elicitation, sampling) awaiting an answer.
     pending: Arc<crate::ask::Pending>,
 }
@@ -138,14 +159,37 @@ impl Extension for McpExtension {
                 || prompts().iter().any(|p| p.access != Access::Public)
         });
         let issuer: Option<String> = container.config().get_opt("auth.oidc.issuer")?;
+        if issuer.is_some()
+            && config.resource.is_none()
+            && container.config().profile() == phurax_core::Profile::Prod
+        {
+            return Err(phurax_core::Error::config(
+                "mcp.resource is missing: set [mcp] resource to the public URL of the MCP \
+                 endpoint (e.g. \"https://api.example.com/mcp\"); OAuth metadata names it, and \
+                 a Host header is not trusted in prod",
+            ));
+        }
+        let withheld: HashSet<String> = if config.serve_approval_tools {
+            HashSet::new()
+        } else {
+            container
+                .try_get::<crate::ApprovalTools>()
+                .map(|t| t.0.iter().cloned().collect())
+                .unwrap_or_default()
+        };
+        if !withheld.is_empty() {
+            tracing::info!(tools = ?withheld, "MCP does not serve tools that agents call only after approval ([mcp] serve_approval_tools)");
+        }
         let state = Arc::new(State {
             config: config.clone(),
             require_auth,
+            withheld,
             issuer,
             tools: OnceLock::new(),
             resources: OnceLock::new(),
             prompts: OnceLock::new(),
-            calls: Mutex::new(HashMap::new()),
+            calls: Mutex::new(Calls::default()),
+            sweep_at: std::sync::atomic::AtomicUsize::new(RATE_ENTRIES),
             pending: Arc::default(),
         });
         let _ = self.state.set(state.clone());
@@ -225,9 +269,15 @@ fn resource_url(state: &State, headers: &HeaderMap) -> String {
     if let Some(r) = &state.config.resource {
         return r.clone();
     }
+    // Outside prod (where `resource` is required): a plain host name only.
     let host = headers
         .get(header::HOST)
         .and_then(|h| h.to_str().ok())
+        .filter(|h| {
+            !h.is_empty()
+                && h.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b".-:[]".contains(&b))
+        })
         .unwrap_or("localhost");
     format!("http://{host}{}", state.config.path)
 }
@@ -314,6 +364,11 @@ async fn handle(state: Arc<State>, req: Request) -> Response {
         );
     }
     let principal = req.extensions().get::<Principal>().cloned();
+    let client = req
+        .extensions()
+        .get::<phurax_web::hardening::ClientIp>()
+        .map(|c| c.0);
+    let who = caller(principal.as_ref(), client);
     if state.require_auth && principal.is_none() {
         return unauthorized(state, &headers);
     }
@@ -346,9 +401,7 @@ async fn handle(state: Arc<State>, req: Request) -> Response {
         // A response from the client: to an elicitation or sampling request
         // of one of this caller's tool calls, or nothing to do.
         if obj.contains_key("result") || obj.contains_key("error") {
-            state
-                .pending
-                .answer(&caller(principal.as_ref()), msg.clone());
+            state.pending.answer(&who, msg.clone());
         }
         return StatusCode::ACCEPTED.into_response();
     };
@@ -405,11 +458,11 @@ async fn handle(state: Arc<State>, req: Request) -> Response {
                 .any(|t| t.asks && params["name"].as_str() == Some(t.name));
             match token {
                 token if wants_stream && (token.is_some() || asks) => {
-                    stream_call(state.clone(), id, params, principal, token)
+                    stream_call(state.clone(), id, params, principal, who, token)
                 }
                 _ => json_response(
                     StatusCode::OK,
-                    call(state, &id, params, principal, Progress::default()).await,
+                    call(state, &id, params, principal, &who, Progress::default()).await,
                 ),
             }
         }
@@ -421,16 +474,17 @@ async fn handle(state: Arc<State>, req: Request) -> Response {
             &id,
             json!({ "resourceTemplates": list_resources(state, principal.as_ref(), true) }),
         ),
-        "resources/read" => {
-            json_response(StatusCode::OK, read(state, &id, &params, principal).await)
-        }
+        "resources/read" => json_response(
+            StatusCode::OK,
+            read(state, &id, &params, principal, &who).await,
+        ),
         "prompts/list" => rpc_result(
             &id,
             json!({ "prompts": list_prompts(state, principal.as_ref()) }),
         ),
         "prompts/get" => json_response(
             StatusCode::OK,
-            get_prompt(state, &id, &params, principal).await,
+            get_prompt(state, &id, &params, principal, &who).await,
         ),
         _ => rpc_error(StatusCode::OK, &id, -32601, "method not found"),
     }
@@ -443,17 +497,13 @@ fn stream_call(
     id: Value,
     params: Value,
     principal: Option<Principal>,
+    who: String,
     token: Option<Value>,
 ) -> Response {
     let (tx, rx) = tokio::sync::mpsc::channel::<Value>(64);
-    let progress = Progress::streaming(
-        token,
-        tx.clone(),
-        caller(principal.as_ref()),
-        state.pending.clone(),
-    );
+    let progress = Progress::streaming(token, tx.clone(), who.clone(), state.pending.clone());
     tokio::spawn(async move {
-        let response = call(&state, &id, params, principal, progress).await;
+        let response = call(&state, &id, params, principal, &who, progress).await;
         // Waits for room: the final response must not be dropped.
         let _ = tx.send(response).await;
     });
@@ -467,10 +517,20 @@ fn stream_call(
         .into_response()
 }
 
-fn caller(principal: Option<&Principal>) -> String {
-    principal
-        .map(|p| p.subject.clone())
-        .unwrap_or_else(|| "anonymous".into())
+/// Whose rate limit and open requests a request counts against: the
+/// principal, or for anonymous callers their address (an IPv6 address by
+/// its /64), so one anonymous client cannot use up everyone's share.
+fn caller(principal: Option<&Principal>, client: Option<std::net::IpAddr>) -> String {
+    match (principal, client) {
+        (Some(p), _) => format!("principal:{}", p.subject),
+        (None, Some(std::net::IpAddr::V4(ip))) => format!("anonymous:{ip}"),
+        (None, Some(std::net::IpAddr::V6(ip))) => {
+            let s = ip.segments();
+            format!("anonymous:{:x}:{:x}:{:x}:{:x}::/64", s[0], s[1], s[2], s[3])
+        }
+        // No address known (e.g. in-process tests): one shared counter.
+        (None, None) => "anonymous".into(),
+    }
 }
 
 fn audit(handler: &str, action: &str, principal: Option<&Principal>, status: u16) {
@@ -552,7 +612,13 @@ fn list_resources(state: &State, principal: Option<&Principal>, templates: bool)
         .collect()
 }
 
-async fn read(state: &State, id: &Value, params: &Value, principal: Option<Principal>) -> Value {
+async fn read(
+    state: &State,
+    id: &Value,
+    params: &Value,
+    principal: Option<Principal>,
+    who: &str,
+) -> Value {
     let uri = params["uri"].as_str().unwrap_or_default();
     let action = format!(
         "resources/read {}",
@@ -583,7 +649,7 @@ async fn read(state: &State, id: &Value, params: &Value, principal: Option<Princ
         audit("mcp", &action, principal.as_ref(), 404);
         return error_msg(id, -32002, "resource not found");
     };
-    if !within_rate_limit(state, &caller(principal.as_ref())) {
+    if !within_rate_limit(state, who) {
         audit(reg.handler, &action, principal.as_ref(), 429);
         return error_msg(id, -32000, "rate limit exceeded: try again later");
     }
@@ -648,6 +714,7 @@ async fn get_prompt(
     id: &Value,
     params: &Value,
     principal: Option<Principal>,
+    who: &str,
 ) -> Value {
     let name = params["name"].as_str().unwrap_or_default();
     let action = format!("prompts/get {}", name.chars().take(64).collect::<String>());
@@ -661,7 +728,7 @@ async fn get_prompt(
         audit("mcp", &action, principal.as_ref(), 404);
         return error_msg(id, -32602, "unknown prompt");
     };
-    if !within_rate_limit(state, &caller(principal.as_ref())) {
+    if !within_rate_limit(state, who) {
         audit(reg.handler, &action, principal.as_ref(), 429);
         return error_msg(id, -32000, "rate limit exceeded: try again later");
     }
@@ -719,7 +786,9 @@ fn visible<'a>(
         .get()
         .into_iter()
         .flatten()
-        .filter(move |(reg, _)| reg.access.check(principal).is_ok())
+        .filter(move |(reg, _)| {
+            !state.withheld.contains(reg.name) && reg.access.check(principal).is_ok()
+        })
 }
 
 fn list(state: &State, principal: Option<&Principal>) -> Vec<Value> {
@@ -741,7 +810,61 @@ fn list(state: &State, principal: Option<&Principal>) -> Vec<Value> {
         .collect()
 }
 
-/// Fixed one-minute window per caller.
+/// Callers whose rate-limit window is kept: past that, callers far from
+/// their limit are dropped, then anonymous callers of one network share a
+/// window (see [`sweep`]).
+const RATE_ENTRIES: usize = 10_000;
+
+/// Logged-in callers close to their limit that are kept at most (only
+/// reached with that many identities within one minute).
+const LIMITED_ENTRIES: usize = 10 * RATE_ENTRIES;
+
+/// The network anonymous callers share a window by under pressure: IPv4
+/// `/24`, IPv6 `/48` (never wider). Alone, a caller is counted by its
+/// address (IPv6 by its /64).
+const SHARED_BITS: (u8, u8) = (24, 48);
+
+/// The networks whose anonymous windows are counted for their share once
+/// there are [`ANONYMOUS_ENTRIES`]: IPv4 `/16`, IPv6 `/32`. They never
+/// share a window; a network over its share only gets no new ones.
+const SHARE_BITS: (u8, u8) = (16, 32);
+
+/// Anonymous windows past which a new one is opened only for a network
+/// (see [`SHARE_BITS`]) not over its share (the average of all networks),
+/// and twice that the most there are.
+const ANONYMOUS_ENTRIES: usize = LIMITED_ENTRIES;
+
+/// The rate-limit windows, and the anonymous ones counted per network
+/// (see [`SHARE_BITS`]; recounted by every [`sweep`]).
+#[derive(Default)]
+struct Calls {
+    map: HashMap<String, (Instant, u32)>,
+    anonymous: usize,
+    networks: HashMap<String, usize>,
+    swept: Option<Instant>,
+    warned: Option<Instant>,
+}
+
+/// The key a network of anonymous callers is counted for its share by.
+fn share_key(ip: std::net::IpAddr) -> String {
+    net_key(
+        ip,
+        if ip.is_ipv4() {
+            SHARE_BITS.0
+        } else {
+            SHARE_BITS.1
+        },
+    )
+}
+
+/// Fixed one-minute window per caller. An anonymous caller whose network
+/// shares a window (see [`sweep`]) counts in that window. Past
+/// [`ANONYMOUS_ENTRIES`] anonymous windows, a new anonymous caller whose
+/// IPv4 `/16` (IPv6 `/32`) holds more than its share (the average of the
+/// networks with windows) is refused (counted as over its limit) instead
+/// of opening another window; past twice that,
+/// every new anonymous caller is. Callers with a window and logged-in
+/// callers are not affected.
 fn within_rate_limit(state: &State, caller: &str) -> bool {
     let limit = state.config.max_calls_per_minute;
     if limit == 0 {
@@ -749,15 +872,200 @@ fn within_rate_limit(state: &State, caller: &str) -> bool {
     }
     let mut calls = state.calls.lock().unwrap_or_else(|e| e.into_inner());
     let now = Instant::now();
-    if calls.len() > 10_000 {
-        calls.retain(|_, (start, _)| now.duration_since(*start) < Duration::from_secs(60));
+    let sweep_at = state.sweep_at.load(std::sync::atomic::Ordering::Relaxed);
+    // Also every ten seconds while new anonymous windows are refused, so
+    // ended windows give their places back.
+    let crowded = calls.anonymous >= ANONYMOUS_ENTRIES
+        && calls
+            .swept
+            .is_none_or(|t| now.duration_since(t) >= Duration::from_secs(10));
+    if calls.map.len() > sweep_at.max(RATE_ENTRIES) || crowded {
+        sweep(&mut calls, limit, now);
+        // The next sweep once the map has doubled: sorting stays rare.
+        state
+            .sweep_at
+            .store(2 * calls.map.len(), std::sync::atomic::Ordering::Relaxed);
     }
-    let entry = calls.entry(caller.to_string()).or_insert((now, 0));
+    // The shared window of the caller's network, if any. One that ended
+    // goes: its callers are counted alone again.
+    let mut key = caller.to_string();
+    let anonymous = anonymous_net(caller).map(|(ip, _)| ip);
+    if let Some(ip) = anonymous {
+        let net = net_key(
+            ip,
+            if ip.is_ipv4() {
+                SHARED_BITS.0
+            } else {
+                SHARED_BITS.1
+            },
+        );
+        if let Some((start, _)) = calls.map.get(&net) {
+            if now.duration_since(*start) < Duration::from_secs(60) {
+                key = net;
+            } else {
+                calls.map.remove(&net);
+            }
+        }
+    }
+    let calls = &mut *calls;
+    if let Some(ip) = anonymous
+        && !calls.map.contains_key(&key)
+    {
+        let network = share_key(ip);
+        if calls.anonymous >= ANONYMOUS_ENTRIES {
+            let held = calls.networks.get(&network).copied().unwrap_or(0);
+            let share = calls.anonymous / calls.networks.len().max(1);
+            if held > share || calls.anonymous >= 2 * ANONYMOUS_ENTRIES {
+                if calls
+                    .warned
+                    .is_none_or(|t| now.duration_since(t) >= Duration::from_secs(60))
+                {
+                    calls.warned = Some(now);
+                    tracing::warn!(
+                        network = %network,
+                        windows = calls.anonymous,
+                        "MCP rate limit: too many anonymous callers in one minute; new callers of \
+                         networks over their share are refused (require authentication for MCP)"
+                    );
+                }
+                return false;
+            }
+        }
+        calls.anonymous += 1;
+        *calls.networks.entry(network).or_default() += 1;
+    }
+    let entry = calls.map.entry(key).or_insert((now, 0));
     if now.duration_since(entry.0) >= Duration::from_secs(60) {
         *entry = (now, 0);
     }
-    entry.1 += 1;
+    entry.1 = entry.1.saturating_add(1);
     entry.1 <= limit
+}
+
+/// Makes room in the rate-limit map without giving a caller close to its
+/// limit a fresh window:
+/// 1. windows that ended go;
+/// 2. callers with fewer than half their calls go (a dropped caller starts
+///    a new window, which gives it back fewer than half its calls),
+///    anonymous before logged-in, fewest calls first, down to half of
+///    [`RATE_ENTRIES`];
+/// 3. while still over [`RATE_ENTRIES`], anonymous callers of one /24
+///    (IPv4) or /48 (IPv6) share one window, the network with the most
+///    callers first. The shared window has the most calls of any of them
+///    and the latest start, so none of them gets a call back; only callers
+///    of the same network share it, until it ends. Windows are never
+///    shared wider: memory is bounded by refusing new anonymous windows to
+///    networks over their share (see [`within_rate_limit`]);
+/// 4. only past [`LIMITED_ENTRIES`] logged-in callers (that many identities
+///    close to their limit within one minute), those whose window ends
+///    first go.
+///
+/// Then the anonymous windows are recounted per network.
+fn sweep(state: &mut Calls, limit: u32, now: Instant) {
+    sweep_windows(&mut state.map, limit, now);
+    state.swept = Some(now);
+    state.networks.clear();
+    state.anonymous = 0;
+    for k in state.map.keys() {
+        if let Some((ip, _)) = anonymous_net(k) {
+            state.anonymous += 1;
+            *state.networks.entry(share_key(ip)).or_default() += 1;
+        }
+    }
+}
+
+fn sweep_windows(calls: &mut HashMap<String, (Instant, u32)>, limit: u32, now: Instant) {
+    calls.retain(|_, (start, _)| now.duration_since(*start) < Duration::from_secs(60));
+    if calls.len() <= RATE_ENTRIES {
+        return;
+    }
+    // (2) Far from the limit.
+    let mut far: Vec<(bool, u32, String)> = calls
+        .iter()
+        .filter(|(_, (_, n))| u64::from(*n) * 2 < u64::from(limit))
+        .map(|(k, (_, n))| (k.starts_with("principal:"), *n, k.clone()))
+        .collect();
+    far.sort_unstable();
+    let drop = calls.len().saturating_sub(RATE_ENTRIES / 2).min(far.len());
+    for (_, _, k) in &far[..drop] {
+        calls.remove(k);
+    }
+    // (3) Anonymous callers of one /24 (/48) share a window.
+    if calls.len() > RATE_ENTRIES {
+        let (v4, v6) = SHARED_BITS;
+        let mut nets: HashMap<String, Vec<String>> = HashMap::new();
+        for k in calls.keys() {
+            if let Some((ip, bits)) = anonymous_net(k) {
+                let to = if ip.is_ipv4() { v4 } else { v6 };
+                if bits >= to {
+                    nets.entry(net_key(ip, to)).or_default().push(k.clone());
+                }
+            }
+        }
+        let mut nets: Vec<(String, Vec<String>)> =
+            nets.into_iter().filter(|(_, m)| m.len() > 1).collect();
+        nets.sort_unstable_by_key(|(_, m)| std::cmp::Reverse(m.len()));
+        for (net, members) in nets {
+            if calls.len() <= RATE_ENTRIES {
+                break;
+            }
+            let mut shared: Option<(Instant, u32)> = None;
+            for m in &members {
+                if let Some((start, n)) = calls.remove(m) {
+                    shared = Some(match shared {
+                        Some((s, c)) => (s.max(start), c.max(n)),
+                        None => (start, n),
+                    });
+                }
+            }
+            if let Some(shared) = shared {
+                calls.insert(net, shared);
+            }
+        }
+    }
+    // (4) Logged-in callers close to their limit, by the ten thousand.
+    let mut order: Vec<(Instant, String)> = calls
+        .iter()
+        .filter(|(k, _)| k.starts_with("principal:"))
+        .map(|(k, (start, _))| (*start, k.clone()))
+        .collect();
+    if order.len() > LIMITED_ENTRIES {
+        order.sort_unstable();
+        let drop = order.len() - LIMITED_ENTRIES / 2;
+        for (_, k) in &order[..drop] {
+            calls.remove(k);
+        }
+    }
+}
+
+/// The address and prefix length of an anonymous caller's key: its address
+/// (`anonymous:203.0.113.7`, 32 bits), its /64 (`anonymous:2001:db8:1:2::/64`)
+/// or a network sharing a window (`anonymous:203.0.113.0/24`).
+fn anonymous_net(key: &str) -> Option<(std::net::IpAddr, u8)> {
+    let rest = key.strip_prefix("anonymous:")?;
+    let (addr, bits) = match rest.split_once('/') {
+        Some((a, b)) => (a, b.parse().ok()?),
+        None => (rest, 32),
+    };
+    let ip: std::net::IpAddr = addr.parse().ok()?;
+    let max = if ip.is_ipv4() { 32 } else { 128 };
+    (bits <= max).then_some((ip, bits))
+}
+
+/// The key of the network of `bits` bits that `ip` is in.
+fn net_key(ip: std::net::IpAddr, bits: u8) -> String {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let mask = u32::MAX.checked_shl(32 - u32::from(bits)).unwrap_or(0);
+            let net = std::net::Ipv4Addr::from(u32::from(v4) & mask);
+            format!("anonymous:{net}/{bits}")
+        }
+        std::net::IpAddr::V6(v6) => {
+            let mask = u128::MAX.checked_shl(128 - u32::from(bits)).unwrap_or(0);
+            let net = std::net::Ipv6Addr::from(u128::from(v6) & mask);
+            format!("anonymous:{net}/{bits}")
+        }
+    }
 }
 
 async fn call(
@@ -765,6 +1073,7 @@ async fn call(
     id: &Value,
     params: Value,
     principal: Option<Principal>,
+    who: &str,
     progress: Progress,
 ) -> Value {
     let name = params["name"].as_str().unwrap_or_default().to_string();
@@ -779,7 +1088,7 @@ async fn call(
         audit("mcp", &action, p, 403);
         return error_msg(id, -32602, "unknown tool");
     };
-    if !within_rate_limit(state, &caller(p)) {
+    if !within_rate_limit(state, who) {
         audit(reg.handler, &action, p, 429);
         return error_msg(id, -32000, "rate limit exceeded: try again later");
     }
@@ -824,4 +1133,303 @@ async fn call(
         result["structuredContent"] = json!({ "errors": errors });
     }
     result_msg(id, result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn container(toml: &str, profile: phurax_core::Profile) -> Arc<Container> {
+        Arc::new(Container::new(
+            phurax_core::Config::from_toml_str(toml, profile).unwrap(),
+        ))
+    }
+
+    /// K32: with OIDC, prod needs the public URL of the endpoint; the Host
+    /// header is not trusted for OAuth metadata.
+    #[test]
+    fn prod_with_oidc_needs_the_resource_url() {
+        let toml = "[auth.oidc]\nissuer = \"https://idp.example\"\n[mcp]\nenabled = true\n";
+        let err = McpExtension::default()
+            .routes(&container(toml, phurax_core::Profile::Prod))
+            .expect_err("refused");
+        assert!(err.to_string().contains("mcp.resource"), "{err}");
+        let ok = format!("{toml}resource = \"https://api.example.com/mcp\"\n");
+        assert!(
+            McpExtension::default()
+                .routes(&container(&ok, phurax_core::Profile::Prod))
+                .unwrap()
+                .is_some()
+        );
+        // Outside prod the Host header is used, but only a plain host name.
+        assert!(
+            McpExtension::default()
+                .routes(&container(toml, phurax_core::Profile::Dev))
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    fn state(config: McpConfig) -> State {
+        State {
+            config,
+            require_auth: false,
+            withheld: HashSet::new(),
+            issuer: Some("https://idp.example".into()),
+            tools: OnceLock::new(),
+            resources: OnceLock::new(),
+            prompts: OnceLock::new(),
+            calls: Mutex::new(Calls::default()),
+            sweep_at: std::sync::atomic::AtomicUsize::new(RATE_ENTRIES),
+            pending: Arc::default(),
+        }
+    }
+
+    #[test]
+    fn the_host_header_is_filtered() {
+        let s = state(McpConfig::default());
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::HOST,
+            HeaderValue::from_static("evil.example\" x=\"y"),
+        );
+        assert_eq!(resource_url(&s, &headers), "http://localhost/mcp");
+        headers.insert(header::HOST, HeaderValue::from_static("api.local:8080"));
+        assert_eq!(resource_url(&s, &headers), "http://api.local:8080/mcp");
+        let res = unauthorized(&s, &HeaderMap::new());
+        assert_eq!(
+            res.headers()[header::WWW_AUTHENTICATE],
+            "Bearer resource_metadata=\"http://localhost/.well-known/oauth-protected-resource\""
+        );
+    }
+
+    /// K34: anonymous callers count by their address (IPv6 by its /64),
+    /// not all together.
+    #[test]
+    fn anonymous_callers_are_counted_per_address() {
+        let s = state(McpConfig {
+            max_calls_per_minute: 2,
+            ..McpConfig::default()
+        });
+        let a = caller(None, Some("203.0.113.7".parse().unwrap()));
+        let b = caller(None, Some("198.51.100.9".parse().unwrap()));
+        let v6a = caller(None, Some("2001:db8:1:2::1".parse().unwrap()));
+        let v6b = caller(None, Some("2001:db8:1:2:ffff::9".parse().unwrap()));
+        assert_eq!(v6a, v6b, "one /64 is one caller");
+        assert_ne!(a, b);
+        assert_ne!(
+            caller(Some(&Principal::new("anonymous:203.0.113.7", ["x"])), None),
+            a
+        );
+        assert!(within_rate_limit(&s, &a) && within_rate_limit(&s, &a));
+        assert!(!within_rate_limit(&s, &a));
+        assert!(within_rate_limit(&s, &b), "another address is not affected");
+        assert!(within_rate_limit(&s, &v6a));
+    }
+
+    /// K34: callers from many addresses keep the rate-limit map bounded,
+    /// and a caller over its limit stays limited.
+    #[test]
+    fn the_rate_limit_map_stays_bounded() {
+        let s = state(McpConfig {
+            max_calls_per_minute: 1,
+            ..McpConfig::default()
+        });
+        assert!(within_rate_limit(&s, "principal:heavy"));
+        assert!(!within_rate_limit(&s, "principal:heavy"));
+        for i in 0..3 * RATE_ENTRIES {
+            within_rate_limit(
+                &s,
+                &format!("anonymous:10.{}.{}.{}", i >> 16, (i >> 8) & 255, i & 255),
+            );
+            assert!(s.calls.lock().unwrap().map.len() <= 2 * LIMITED_ENTRIES + 1);
+        }
+        assert!(
+            !within_rate_limit(&s, "principal:heavy"),
+            "a caller over its limit is never reset by the sweep"
+        );
+    }
+
+    /// r7: a caller kept just under its limit is not reset by a flood of
+    /// limited and fresh callers that makes the map sweep.
+    #[test]
+    fn the_rate_limit_sweep_keeps_callers_close_to_their_limit() {
+        let s = state(McpConfig {
+            max_calls_per_minute: 10,
+            ..McpConfig::default()
+        });
+        for _ in 0..9 {
+            assert!(within_rate_limit(&s, "principal:victim"));
+        }
+        for i in 0..6_000 {
+            let who = format!("anonymous:10.{}.{}.{}", i >> 16, (i >> 8) & 255, i & 255);
+            for _ in 0..10 {
+                within_rate_limit(&s, &who);
+            }
+        }
+        for i in 0..3 * RATE_ENTRIES {
+            within_rate_limit(
+                &s,
+                &format!("anonymous:2001:db8:{:x}:{:x}::/64", i >> 16, i & 0xffff),
+            );
+        }
+        assert!(within_rate_limit(&s, "principal:victim"));
+        assert!(
+            !within_rate_limit(&s, "principal:victim"),
+            "the victim's window was reset by the sweep"
+        );
+    }
+
+    /// r7: more than [`LIMITED_ENTRIES`] limited /64s from one allocation
+    /// share windows by network instead of making the sweep forget a
+    /// limited caller; other networks keep their own window.
+    #[test]
+    fn many_limited_networks_share_a_window_instead_of_resetting_others() {
+        let s = state(McpConfig {
+            max_calls_per_minute: 2,
+            ..McpConfig::default()
+        });
+        for _ in 0..3 {
+            within_rate_limit(&s, "principal:heavy");
+        }
+        let near = caller(None, Some("2001:db8:ffff:1::1".parse().unwrap()));
+        assert!(within_rate_limit(&s, &near));
+        for i in 0..150_000u32 {
+            // 2001:db8:0000::/44 .. : one /44, 150k /64s.
+            let who = format!("anonymous:2001:db8:{:x}:{:x}::/64", i >> 16, i & 0xffff);
+            within_rate_limit(&s, &who);
+            within_rate_limit(&s, &who);
+            assert!(s.calls.lock().unwrap().map.len() <= 2 * LIMITED_ENTRIES + 1);
+        }
+        assert!(!within_rate_limit(&s, "principal:heavy"));
+        // The flood's own networks share their (limited) windows.
+        assert!(!within_rate_limit(
+            &s,
+            &caller(None, Some("2001:db8:1:ffff::1".parse().unwrap()))
+        ));
+        // Others keep theirs: a near caller has one call left, a new one two.
+        assert!(within_rate_limit(&s, &near));
+        assert!(!within_rate_limit(&s, &near));
+        let other = caller(None, Some("198.51.100.9".parse().unwrap()));
+        assert!(within_rate_limit(&s, &other) && within_rate_limit(&s, &other));
+        assert!(!within_rate_limit(&s, &other));
+        // A shared window that ended goes; its callers count alone again.
+        let shared = "anonymous:192.0.2.0/24".to_string();
+        let old = Instant::now()
+            .checked_sub(Duration::from_secs(61))
+            .unwrap_or_else(Instant::now);
+        s.calls
+            .lock()
+            .unwrap()
+            .map
+            .insert(shared.clone(), (old, 99));
+        assert!(within_rate_limit(&s, "anonymous:192.0.2.7"));
+        assert!(!s.calls.lock().unwrap().map.contains_key(&shared));
+        // One still running counts its callers.
+        s.calls
+            .lock()
+            .unwrap()
+            .map
+            .insert(shared.clone(), (Instant::now(), 2));
+        assert!(!within_rate_limit(&s, "anonymous:192.0.2.8"));
+    }
+
+    /// r8: windows are shared by a /24 (/48) at most, so a flood of
+    /// limited callers in many /24s never limits an unrelated caller of the
+    /// same /16; past [`ANONYMOUS_ENTRIES`] windows only networks over
+    /// their share get no new one, and the map stays bounded.
+    #[test]
+    fn shared_windows_never_span_more_than_one_network() {
+        let s = state(McpConfig {
+            max_calls_per_minute: 2,
+            ..McpConfig::default()
+        });
+        let at = |a: &str| caller(None, Some(a.parse().unwrap()));
+        // Two limited callers in one /16.
+        for a in ["172.16.1.1", "172.16.2.1"] {
+            for _ in 0..3 {
+                within_rate_limit(&s, &at(a));
+            }
+        }
+        // 120000 limited callers, each alone in its /24 (470 /16s).
+        for i in 0..120_000u32 {
+            let who = at(&format!(
+                "{}.{}.{}.1",
+                1 + (i >> 16),
+                (i >> 8) & 255,
+                i & 255
+            ));
+            within_rate_limit(&s, &who);
+            within_rate_limit(&s, &who);
+            assert!(s.calls.lock().unwrap().map.len() <= 2 * ANONYMOUS_ENTRIES + 1);
+        }
+        // An unrelated caller of the first /16 has its own window.
+        let near = at("172.16.3.9");
+        assert!(within_rate_limit(&s, &near) && within_rate_limit(&s, &near));
+        assert!(!within_rate_limit(&s, &near));
+        // So has a caller of a network the flood does not use, IPv4 or IPv6.
+        for other in ["198.51.100.9", "2001:db8:1:2::1"] {
+            let other = at(other);
+            assert!(within_rate_limit(&s, &other) && within_rate_limit(&s, &other));
+        }
+        // A new caller of a /16 holding more than its share gets no window.
+        assert!(!within_rate_limit(&s, &at("1.0.0.9")));
+        // Callers with a window go on as before.
+        assert!(!within_rate_limit(&s, &at("1.0.0.1")));
+        assert!(!within_rate_limit(&s, &at("172.16.1.1")));
+    }
+
+    #[test]
+    fn network_keys() {
+        let v4: std::net::IpAddr = "203.0.113.77".parse().unwrap();
+        assert_eq!(net_key(v4, 24), "anonymous:203.0.113.0/24");
+        assert_eq!(net_key(v4, 8), "anonymous:203.0.0.0/8");
+        let v6: std::net::IpAddr = "2001:db8:1:2::9".parse().unwrap();
+        assert_eq!(net_key(v6, 48), "anonymous:2001:db8:1::/48");
+        assert_eq!(net_key(v6, 16), "anonymous:2001::/16");
+        assert_eq!(
+            anonymous_net("anonymous:2001:db8:1:2::/64"),
+            Some(("2001:db8:1:2::".parse().unwrap(), 64))
+        );
+        assert_eq!(
+            anonymous_net("anonymous:10.1.2.3"),
+            Some(("10.1.2.3".parse().unwrap(), 32))
+        );
+        assert_eq!(anonymous_net("anonymous"), None);
+        assert_eq!(anonymous_net("principal:anonymous:10.1.2.3"), None);
+        assert_eq!(anonymous_net("anonymous:10.0.0.0/33"), None);
+    }
+
+    /// Callers under their limit are dropped first (fewest calls first);
+    /// callers at or over it stay, also when another 10k callers come.
+    #[test]
+    fn the_rate_limit_sweep_keeps_limited_callers() {
+        let s = state(McpConfig {
+            max_calls_per_minute: 3,
+            ..McpConfig::default()
+        });
+        for _ in 0..3 {
+            assert!(within_rate_limit(&s, "principal:heavy"));
+        }
+        assert!(within_rate_limit(&s, "principal:light"));
+        for i in 0..4 * RATE_ENTRIES {
+            within_rate_limit(
+                &s,
+                &format!("anonymous:10.{}.{}.{}", i >> 16, (i >> 8) & 255, i & 255),
+            );
+            assert!(s.calls.lock().unwrap().map.len() <= RATE_ENTRIES + 1);
+        }
+        assert!(!within_rate_limit(&s, "principal:heavy"));
+        // Ten times as many limited callers as callers kept: the map stays
+        // bounded and the sweep rare.
+        let started = std::time::Instant::now();
+        for i in 0..3 * LIMITED_ENTRIES {
+            let who = format!("anonymous:10.{}.{}.{}", i >> 16, (i >> 8) & 255, i & 255);
+            for _ in 0..3 {
+                within_rate_limit(&s, &who);
+            }
+            assert!(s.calls.lock().unwrap().map.len() <= 2 * LIMITED_ENTRIES + 1);
+        }
+        assert!(started.elapsed().as_secs() < 60);
+    }
 }

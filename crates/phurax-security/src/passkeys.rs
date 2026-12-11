@@ -10,6 +10,7 @@
 //! rp_name = "Example"
 //! user_verification = "required"              # or "preferred"
 //! snapshot_max_age_secs = 604800              # log in at the IdP at least weekly
+//! register_max_auth_age_secs = 300            # adding a passkey needs a login this recent
 //! ```
 //!
 //! Endpoints under `[auth.session] path` (default `/auth`), see the session
@@ -29,6 +30,12 @@
 //!   `snapshot_max_age_secs` (default 7 days): the user logs in at the
 //!   identity provider again, so a user disabled or demoted there loses the
 //!   old roles. Passkey logins never make the snapshot younger.
+//! - Adding a passkey needs an authentication at the identity provider at
+//!   most `register_max_auth_age_secs` old (default 5 minutes; the token's
+//!   `auth_time`, else the session's login): a stolen session cookie does
+//!   not become a lasting passkey. `GET /auth/login?reauth=true` asks the
+//!   identity provider to authenticate the user again.
+//! - Removing a passkey ends the sessions started with it.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -66,6 +73,9 @@ pub struct PasskeyConfig {
     /// How old the user's last identity-provider login may be for a
     /// passkey login, in seconds (default 7 days).
     pub snapshot_max_age_secs: u64,
+    /// How old the user's authentication at the identity provider may be
+    /// to add a passkey, in seconds (default 300).
+    pub register_max_auth_age_secs: u64,
 }
 
 impl Default for PasskeyConfig {
@@ -79,6 +89,7 @@ impl Default for PasskeyConfig {
             timeout_secs: 300,
             max_per_user: 10,
             snapshot_max_age_secs: 7 * 24 * 3600,
+            register_max_auth_age_secs: 300,
         }
     }
 }
@@ -134,6 +145,9 @@ impl PasskeyConfig {
                 KEEP.as_secs()
             ));
         }
+        if !(30..=86_400).contains(&self.register_max_auth_age_secs) {
+            return err("register_max_auth_age_secs must be 30 to 86400".into());
+        }
         Ok(())
     }
 }
@@ -163,6 +177,10 @@ impl Snapshot {
             permissions: p.permissions.clone(),
             taken: now(),
         }
+    }
+
+    pub(crate) fn subject(&self) -> &str {
+        &self.subject
     }
 
     pub(crate) fn principal(&self) -> Principal {
@@ -243,6 +261,24 @@ impl Passkeys {
 
     fn ttl(&self) -> Duration {
         Duration::from_secs(self.cfg.timeout_secs)
+    }
+
+    pub(crate) fn register_max_auth_age_secs(&self) -> u64 {
+        self.cfg.register_max_auth_age_secs
+    }
+
+    /// Whether passkey `id` is still registered for `subject`.
+    pub(crate) async fn is_active(&self, subject: &str, id: &str) -> Result<bool> {
+        let Some(user) = self.get::<User>(&key("user", subject)).await? else {
+            return Ok(false);
+        };
+        if !user.credentials.iter().any(|c| c == id) {
+            return Ok(false);
+        }
+        Ok(self
+            .get::<Credential>(&key("cred", id))
+            .await?
+            .is_some_and(|c| c.subject == subject))
     }
 
     fn uv_required(&self) -> bool {
@@ -429,8 +465,8 @@ impl Passkeys {
     }
 
     /// Checks the login assertion in `body` from the browser holding
-    /// `binding`; returns the principal to log in.
-    pub(crate) async fn login(&self, body: &Value, binding: &str) -> Result<Principal> {
+    /// `binding`; returns the principal to log in and the passkey's id.
+    pub(crate) async fn login(&self, body: &Value, binding: &str) -> Result<(Principal, String)> {
         let refuse = |r| Self::refuse("login", r);
         let client_json = webauthn::unb64(
             str_at(body, "/response/clientDataJSON").map_err(refuse)?,
@@ -503,7 +539,7 @@ impl Passkeys {
         self.put(&cred_key, &cred, KEEP).await?;
         self.put(&user_key, &user, KEEP).await?;
         tracing::info!(target: "phurax::audit", action = "login", subject = %cred.subject, "passkey login");
-        Ok(user.snapshot.principal())
+        Ok((user.snapshot.principal(), id))
     }
 
     /// The passkeys of `subject`.
@@ -631,11 +667,13 @@ mod tests {
         let pk = passkeys();
         let mut a = registered(&pk).await;
         let (options, binding) = pk.login_options().await.unwrap();
-        let p = pk
+        let (p, id) = pk
             .login(&assertion(&a, &challenge(&options), ORIGIN), &binding)
             .await
             .unwrap();
         assert_eq!(p.subject, "alice");
+        assert!(pk.is_active("alice", &id).await.unwrap());
+        assert!(!pk.is_active("bob", &id).await.unwrap());
         assert!(p.roles.contains("admin"));
         assert_eq!(p.tenant.as_deref(), Some("t1"));
         // Again with a new challenge and a higher counter.
@@ -647,6 +685,9 @@ mod tests {
                 .is_ok()
         );
         assert_eq!(pk.list("alice").await.unwrap().len(), 1);
+        // Removed: no longer active, so its sessions end.
+        assert!(pk.remove("alice", &id).await.unwrap());
+        assert!(!pk.is_active("alice", &id).await.unwrap());
     }
 
     /// Sets when alice's snapshot was taken.
@@ -690,7 +731,7 @@ mod tests {
         pk.refresh(&demoted).await.unwrap();
         a.count = 5;
         let (body, binding) = login(&pk, &a, ORIGIN).await;
-        let p = pk.login(&body, &binding).await.unwrap();
+        let (p, _) = pk.login(&body, &binding).await.unwrap();
         assert!(p.roles.is_empty());
     }
 
