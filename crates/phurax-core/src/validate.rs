@@ -31,6 +31,11 @@ use serde::Serialize;
 #[doc(hidden)]
 pub use regex::Regex;
 
+/// Field errors reported at most for one value: a list body with many
+/// invalid items yields this many, not one per item, so a `422` stays small
+/// whatever the request holds.
+pub const MAX_FIELD_ERRORS: usize = 100;
+
 /// One failed rule.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct FieldError {
@@ -53,6 +58,7 @@ pub trait Validate {
     fn validate(&self) -> crate::Result<()> {
         let mut errors = Vec::new();
         self.validate_into("", &mut errors);
+        errors.truncate(MAX_FIELD_ERRORS);
         if errors.is_empty() {
             Ok(())
         } else {
@@ -76,6 +82,10 @@ fn validate_items<'a, T: Validate + 'a>(
 ) {
     let base = prefix.strip_suffix('.').unwrap_or(prefix);
     for (i, item) in items.into_iter().enumerate() {
+        // Enough to report: the rest of the list is not looked at.
+        if errors.len() >= MAX_FIELD_ERRORS {
+            break;
+        }
         item.validate_into(&format!("{base}[{i}]."), errors);
     }
 }
@@ -117,6 +127,7 @@ impl<T: Validate> Validate for Option<T> {
 pub(crate) fn summary(errors: &[FieldError]) -> String {
     errors
         .iter()
+        .take(MAX_FIELD_ERRORS)
         .map(|e| format!("{} {}", e.field, e.message))
         .collect::<Vec<_>>()
         .join("; ")
@@ -440,6 +451,31 @@ mod tests {
         assert!((&&Probe(&list)).__phurax_validate().is_err());
         assert!((&&TypeProbe::<Vec<Item>>(core::marker::PhantomData)).__phurax_validated());
         assert!((&&TypeProbe::<Option<Item>>(core::marker::PhantomData)).__phurax_validated());
+    }
+
+    #[test]
+    fn a_long_invalid_list_reports_a_bounded_number_of_errors() {
+        struct Item;
+        impl Validate for Item {
+            fn validate_into(&self, prefix: &str, errors: &mut Vec<FieldError>) {
+                push(errors, prefix, "name", "required", "is required".into());
+                push(errors, prefix, "sku", "required", "is required".into());
+            }
+        }
+        let list: Vec<Item> = std::iter::repeat_with(|| Item).take(300_000).collect();
+        let mut raw = Vec::new();
+        list.validate_into("", &mut raw);
+        // The walk stops once enough are found (at most one item more).
+        assert!(raw.len() <= MAX_FIELD_ERRORS + 2, "{}", raw.len());
+        let Err(crate::Error::Validation(errors)) = list.validate() else {
+            panic!("invalid");
+        };
+        assert_eq!(errors.len(), MAX_FIELD_ERRORS);
+        assert_eq!(errors[0].field, "[0].name");
+        // Also an error built by hand is capped in the response.
+        let many = vec![errors[0].clone(); 10 * MAX_FIELD_ERRORS];
+        let p = crate::Error::Validation(many).into_problem();
+        assert_eq!(p.errors.len(), MAX_FIELD_ERRORS);
     }
 
     #[test]
