@@ -394,7 +394,8 @@ enum Cmd {
         /// A Secret mounted as files and reloaded when it changes (`[secrets] dir`).
         #[arg(long, value_name = "SECRET")]
         secret_files: Option<String>,
-        /// Public host name: adds an Ingress with TLS.
+        /// Public host name: adds an Ingress with TLS (management routes
+        /// under /q/ are not published).
         #[arg(long)]
         host: Option<String>,
         /// TLS Secret of the Ingress (default `<name>-tls`).
