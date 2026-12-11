@@ -330,14 +330,6 @@ async fn handle(state: &ServerState, name: &str, req: Request) -> Response {
             .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
         return res;
     };
-    if !state.runs.allow(&principal) {
-        return rpc_error(
-            StatusCode::TOO_MANY_REQUESTS,
-            &Value::Null,
-            -32000,
-            "too many agent runs: try again in a minute ([a2a] max_runs_per_minute)",
-        );
-    }
     // At most MAX_BODY, and never more than `http.max_body_bytes`.
     let max = phurax_web::hardening::MaxBodyBytes::limit(req.extensions(), MAX_BODY);
     let body = match axum::body::to_bytes(req.into_body(), max).await {
@@ -359,7 +351,17 @@ async fn handle(state: &ServerState, name: &str, req: Request) -> Response {
         return rpc_error(StatusCode::BAD_REQUEST, &id, -32600, "invalid request");
     }
     match msg["method"].as_str().unwrap_or_default() {
-        "message/send" => {}
+        // Only what runs the agent counts as a run.
+        "message/send" => {
+            if !state.runs.allow(&principal) {
+                return rpc_error(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    &id,
+                    -32000,
+                    "too many agent runs: try again in a minute ([a2a] max_runs_per_minute)",
+                );
+            }
+        }
         "message/stream" | "tasks/resubscribe" | "tasks/pushNotificationConfig/set" => {
             return rpc_error(
                 StatusCode::OK,
