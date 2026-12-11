@@ -59,6 +59,7 @@ grpc = ["axum/http2", "dep:flate2", "dep:prost", "dep:prost-types", "dep:http-bo
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
 futures-util.workspace = true
+http-body-util.workspace = true
 
 [lints]
 workspace = true

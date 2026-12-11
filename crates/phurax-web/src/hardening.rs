@@ -326,6 +326,11 @@ fn harden_with(mut router: Router, config: &Config, upload_routes: UploadRoutes)
             if let Some(ip) = ip {
                 req.extensions_mut().insert(ClientIp(ip));
             }
+            // Behind a TLS-terminating proxy: the scheme the client used,
+            // believed only from a trusted proxy (WebSocket origin check).
+            if forwarded_https(&req, &trusted) {
+                req.extensions_mut().insert(crate::server::SecureTransport);
+            }
             let refusals = refusals.clone();
             let method = req.method().clone();
             let path = req.uri().path().to_string();
@@ -738,6 +743,47 @@ fn client_ip(req: &Request, trusted: &[phurax_core::IpNet]) -> Option<IpAddr> {
         last_trusted = ip;
     }
     Some(peer)
+}
+
+/// `true` if the peer is a trusted proxy and says the client reached it
+/// over https: the last (the peer's own) entry of `X-Forwarded-Proto` or
+/// the `proto` of the last `Forwarded` element.
+fn forwarded_https(req: &Request, trusted: &[phurax_core::IpNet]) -> bool {
+    let Some(peer) = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|c| c.0.ip().to_canonical())
+    else {
+        return false;
+    };
+    if !phurax_core::net::is_trusted_proxy(trusted, peer) {
+        return false;
+    }
+    let last = |name: &str, sep: char| {
+        req.headers()
+            .get_all(name)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .flat_map(|v| v.split(sep))
+            .map(str::trim)
+            .rfind(|e| !e.is_empty())
+            .map(str::to_string)
+    };
+    let https = |v: &str| {
+        matches!(
+            v.trim_matches('"').to_ascii_lowercase().as_str(),
+            "https" | "wss"
+        )
+    };
+    if last("x-forwarded-proto", ',').is_some_and(|p| https(&p)) {
+        return true;
+    }
+    last("forwarded", ',').is_some_and(|element| {
+        element.split(';').any(|pair| {
+            pair.split_once('=')
+                .is_some_and(|(k, v)| k.trim().eq_ignore_ascii_case("proto") && https(v.trim()))
+        })
+    })
 }
 
 /// One `X-Forwarded-For` entry: `ip`, `ip:port`, `[v6]` or `[v6]:port`,
@@ -1313,6 +1359,115 @@ mod tests {
             .unwrap();
         let res = tower::ServiceExt::oneshot(router, req).await.unwrap();
         assert!(res.headers().get(header::CACHE_CONTROL).is_none());
+    }
+
+    #[test]
+    fn only_trusted_proxies_tell_the_scheme() {
+        let req = |peer: &str, headers: &[(&str, &str)]| {
+            let mut b = Request::builder();
+            for (k, v) in headers {
+                b = b.header(*k, *v);
+            }
+            let mut req = b.body(axum::body::Body::empty()).unwrap();
+            req.extensions_mut()
+                .insert(ConnectInfo(SocketAddr::new(peer.parse().unwrap(), 4711)));
+            req
+        };
+        let trusted: Vec<phurax_core::IpNet> = vec!["10.0.0.0/28".parse().unwrap()];
+        let https = |peer, headers: &[(&str, &str)]| forwarded_https(&req(peer, headers), &trusted);
+        assert!(https("10.0.0.1", &[("x-forwarded-proto", "https")]));
+        assert!(
+            https("10.0.0.1", &[("x-forwarded-proto", "http, https")]),
+            "the proxy's own entry"
+        );
+        assert!(!https("10.0.0.1", &[("x-forwarded-proto", "https, http")]));
+        assert!(https(
+            "10.0.0.1",
+            &[("forwarded", "for=1.2.3.4;proto=HTTPS")]
+        ));
+        assert!(https(
+            "10.0.0.1",
+            &[("forwarded", "proto=http, for=1.2.3.4;proto=\"https\"")]
+        ));
+        assert!(!https(
+            "10.0.0.1",
+            &[("forwarded", "proto=https, for=1.2.3.4")]
+        ));
+        assert!(!https("10.0.0.1", &[]));
+        // Anyone else's word is not taken.
+        assert!(!https("203.0.113.9", &[("x-forwarded-proto", "https")]));
+        assert!(!https("203.0.113.9", &[("forwarded", "proto=https")]));
+    }
+
+    /// Behind a TLS-terminating proxy in `trusted_proxies`, a WebSocket
+    /// handshake from the `http://` origin of the same host is refused, as
+    /// when the server terminates TLS itself.
+    #[cfg(feature = "ws")]
+    #[tokio::test]
+    async fn http_origins_are_refused_behind_a_tls_proxy() {
+        let config = Config::from_toml_str(
+            "[http.rate_limit]\ntrusted_proxies = [\"10.0.0.1\"]\n",
+            Profile::Test,
+        )
+        .unwrap();
+        let router = harden(
+            Router::new().route(
+                "/ws",
+                axum::routing::get(|ws: crate::ws::WsUpgrade| async move {
+                    ws.on_upgrade(|_| async {})
+                }),
+            ),
+            &config,
+        )
+        .unwrap();
+        let status = |peer: &str, proto: Option<&str>, origin: &str| {
+            let mut b = Request::builder()
+                .uri("/ws")
+                .header(header::HOST, "app.example.com")
+                .header(header::ORIGIN, origin)
+                .header(header::CONNECTION, "upgrade")
+                .header(header::UPGRADE, "websocket")
+                .header("sec-websocket-version", "13")
+                .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==");
+            if let Some(p) = proto {
+                b = b.header("x-forwarded-proto", p);
+            }
+            let mut req = b.body(axum::body::Body::empty()).unwrap();
+            req.extensions_mut()
+                .insert(ConnectInfo(SocketAddr::new(peer.parse().unwrap(), 4711)));
+            let router = router.clone();
+            async move {
+                tower::ServiceExt::oneshot(router, req)
+                    .await
+                    .unwrap()
+                    .status()
+                    .as_u16()
+            }
+        };
+        assert_eq!(
+            status("10.0.0.1", Some("https"), "http://app.example.com").await,
+            403
+        );
+        // Not refused by the origin check (no upgradable connection in
+        // this test, hence not 101).
+        assert_ne!(
+            status("10.0.0.1", Some("https"), "https://app.example.com").await,
+            403
+        );
+        assert_ne!(
+            status("10.0.0.1", Some("http"), "http://app.example.com").await,
+            403
+        );
+        assert_ne!(
+            status("10.0.0.1", None, "http://app.example.com").await,
+            403
+        );
+        // A client cannot make others' handshakes fail, nor is its word
+        // needed: an untrusted peer's header is ignored.
+        assert_ne!(
+            status("203.0.113.9", Some("https"), "http://app.example.com").await,
+            403
+        );
     }
 
     #[test]

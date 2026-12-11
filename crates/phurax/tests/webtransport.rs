@@ -47,6 +47,13 @@ impl Live {
         }))
     }
 
+    /// Holds the session and never returns.
+    #[get("/hold")]
+    #[permit_all]
+    async fn hold(&self, wt: WebTransport) -> Result<axum::response::Response> {
+        Ok(wt.on_session(|_session| std::future::pending::<()>()))
+    }
+
     /// Takes no sessions: a plain endpoint.
     #[get("/plain")]
     #[permit_all]
@@ -127,6 +134,11 @@ struct Client {
 }
 
 async fn connect(tls: &Tls, port: u16) -> Client {
+    connect_with(tls, port, false).await
+}
+
+/// `ping`: the client sends a QUIC PING every 100 ms.
+async fn connect_with(tls: &Tls, port: u16, ping: bool) -> Client {
     let mut roots = rustls::RootCertStore::empty();
     roots.add(tls.cert_der.clone().into()).unwrap();
     let mut crypto = rustls::ClientConfig::builder_with_provider(Arc::new(
@@ -139,7 +151,13 @@ async fn connect(tls: &Tls, port: u16) -> Client {
     crypto.alpn_protocols = vec![b"h3".to_vec()];
     let quic = quinn::crypto::rustls::QuicClientConfig::try_from(crypto).unwrap();
     let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
-    endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(quic)));
+    let mut config = quinn::ClientConfig::new(Arc::new(quic));
+    if ping {
+        let mut transport = quinn::TransportConfig::default();
+        transport.keep_alive_interval(Some(std::time::Duration::from_millis(100)));
+        config.transport_config(Arc::new(transport));
+    }
+    endpoint.set_default_client_config(config);
     let addr: SocketAddr = ([127, 0, 0, 1], port).into();
     let conn = endpoint.connect(addr, "localhost").unwrap().await.unwrap();
     // Control stream with SETTINGS: extended CONNECT, datagrams, WebTransport.
@@ -423,4 +441,43 @@ async fn streams_without_headers_do_not_keep_a_connection_open() {
         other => panic!("closed otherwise: {other}"),
     }
     keep.abort();
+}
+
+/// An accepted session whose handler never returns is closed after
+/// `server.http3.idle_timeout_secs` without data, although the client sends
+/// QUIC PINGs; datagrams now and then keep a session open.
+#[phurax::test]
+async fn sessions_without_data_are_closed_despite_pings() {
+    let tls = tls();
+    let (_app, port) = app_with(&tls, &[("server.http3.idle_timeout_secs", 2.into())]).await;
+
+    let client = connect_with(&tls, port, true).await;
+    let (status, _, _connect) = client.session("/live/hold", None).await;
+    assert_eq!(status, 200);
+    let closed = tokio::time::timeout(std::time::Duration::from_secs(6), client.conn.closed())
+        .await
+        .expect("the idle session was closed although the client sends PINGs");
+    match closed {
+        quinn::ConnectionError::ApplicationClosed(c) => {
+            assert_eq!(c.error_code.into_inner(), 0x0100)
+        }
+        other => panic!("closed otherwise: {other}"),
+    }
+
+    // A session that sends a datagram every 500 ms stays open.
+    let client = connect_with(&tls, port, true).await;
+    let (status, session, _connect) = client.session("/live/echo", None).await;
+    assert_eq!(status, 200);
+    let mut d = Vec::new();
+    varint(session / 4, &mut d);
+    d.extend(b"keep");
+    for _ in 0..10 {
+        client.conn.send_datagram(d.clone().into()).unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+    assert!(
+        client.conn.close_reason().is_none(),
+        "a session with data was closed: {:?}",
+        client.conn.close_reason()
+    );
 }

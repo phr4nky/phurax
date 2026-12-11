@@ -32,8 +32,15 @@
 //!   also through a ticket or a session) is closed when it expires, one
 //!   opened with a passkey session or an API key after 5 or 15 minutes (see
 //!   `Principal::revalidate_at`); the client reconnects with a fresh one.
-//! - When the server terminates TLS itself (`[server.tls]`), a browser
-//!   handshake from the `http://` origin of the same host is refused.
+//! - Closing the connection on idle or expiry needs phurax's listener
+//!   (`App::serve`, `phurax_web::serve`) and HTTP/1.1. Under another server
+//!   (plain `axum::serve`) or over HTTP/2 only the handler is stopped: tasks
+//!   it gave the socket to keep it, and the idle timeout does not apply. A
+//!   warning is logged once when that happens.
+//! - When the server terminates TLS itself (`[server.tls]`), or a proxy in
+//!   `http.rate_limit.trusted_proxies` says the client used https
+//!   (`X-Forwarded-Proto` / `Forwarded: proto=`), a browser handshake from
+//!   the `http://` origin of the same host is refused.
 //!
 //! - **Browsers** cannot send an `Authorization` header on a WebSocket
 //!   handshake. They fetch a short-lived, single-use ticket from an
@@ -252,8 +259,9 @@ impl WsUpgrade {
     /// `max_connections_per_client`) until it returns. The handler is
     /// stopped and the socket closed when it was idle for
     /// `idle_timeout_secs` or the credential it was opened with expires.
-    /// The connection itself is closed then, so tasks the handler gave the
-    /// socket (or its halves) to cannot go on using it.
+    /// Over HTTP/1.1 on phurax's listener the connection itself is closed
+    /// then, so tasks the handler gave the socket (or its halves) to cannot
+    /// go on using it; elsewhere only the handler is stopped (logged once).
     pub fn on_upgrade<F, Fut>(self, handler: F) -> Response
     where
         F: FnOnce(WebSocket) -> Fut + Send + 'static,
@@ -324,6 +332,49 @@ async fn supervise(
     }
 }
 
+/// Why the idle timeout and credential expiry cannot close a socket's
+/// connection: they stop the handler only, so tasks it gave the socket to
+/// keep it, and the idle timeout does not apply.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Unenforced {
+    /// Not served by phurax's listener (e.g. plain `axum::serve`).
+    OtherServer,
+    /// A WebSocket over HTTP/2 (RFC 8441): closing the connection would
+    /// close its other requests too.
+    Http2,
+}
+
+fn unenforced_close(version: axum::http::Version, built_in_listener: bool) -> Unenforced {
+    if built_in_listener && version != axum::http::Version::HTTP_11 {
+        Unenforced::Http2
+    } else {
+        Unenforced::OtherServer
+    }
+}
+
+/// Logs once per process and reason that limits are not fully enforced.
+fn warn_unenforced(why: Unenforced) {
+    static OTHER: std::sync::Once = std::sync::Once::new();
+    static HTTP2: std::sync::Once = std::sync::Once::new();
+    match why {
+        Unenforced::OtherServer => OTHER.call_once(|| {
+            tracing::warn!(
+                "WebSocket served without phurax's listener (e.g. plain axum::serve): on idle \
+                 timeout or credential expiry only the handler is stopped; tasks it gave the \
+                 socket to keep it open, and http.websockets.idle_timeout_secs does not apply. \
+                 Serve the application with App::serve or phurax_web::serve"
+            );
+        }),
+        Unenforced::Http2 => HTTP2.call_once(|| {
+            tracing::warn!(
+                "WebSocket over HTTP/2: on credential expiry only the handler is stopped; tasks \
+                 it gave the socket to keep it open, and http.websockets.idle_timeout_secs does \
+                 not apply. Keep the socket inside the handler"
+            );
+        }),
+    }
+}
+
 impl<S: Send + Sync> FromRequestParts<S> for WsUpgrade {
     type Rejection = Response;
 
@@ -368,6 +419,15 @@ impl<S: Send + Sync> FromRequestParts<S> for WsUpgrade {
             })
             .flatten();
         let idle = policy.idle;
+        if connection.is_none() && (idle.is_some() || expires_at.is_some()) {
+            warn_unenforced(unenforced_close(
+                parts.version,
+                parts
+                    .extensions
+                    .get::<crate::server::ConnectionActivity>()
+                    .is_some(),
+            ));
+        }
         let max = policy.max_message_bytes;
         Ok(Self {
             inner: inner.max_message_size(max).max_frame_size(max),
@@ -989,6 +1049,25 @@ mod tests {
         assert!(p.client_slot(&parts(None, "x")).unwrap().is_none());
     }
 
+    #[test]
+    fn unenforced_closes_are_told_apart() {
+        use axum::http::Version;
+        assert_eq!(
+            unenforced_close(Version::HTTP_11, false),
+            Unenforced::OtherServer,
+            "plain axum::serve"
+        );
+        assert_eq!(
+            unenforced_close(Version::HTTP_2, false),
+            Unenforced::OtherServer
+        );
+        assert_eq!(unenforced_close(Version::HTTP_2, true), Unenforced::Http2);
+        // Logged once per reason; repeated handshakes do not log again.
+        for _ in 0..3 {
+            warn_unenforced(Unenforced::OtherServer);
+            warn_unenforced(Unenforced::Http2);
+        }
+    }
     #[tokio::test(start_paused = true)]
     async fn idle_and_expired_sockets_are_closed() {
         let forever = std::future::pending::<()>();

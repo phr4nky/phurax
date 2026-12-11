@@ -12,6 +12,7 @@ pub mod http3;
 pub mod middleware;
 pub mod server;
 mod shedding;
+pub mod sse;
 #[cfg(feature = "tls")]
 pub mod tls;
 #[cfg(feature = "uploads")]
@@ -135,11 +136,22 @@ pub async fn __guard(
         done: false,
     });
     let signed = req.extensions().get::<phurax_core::SignedUrlGrant>();
+    // An event stream ends with the credential it was opened with: the
+    // principal's, or a signed link's own expiry.
+    let stream_bound = principal
+        .as_ref()
+        .and_then(phurax_core::Principal::revalidate_at)
+        .or_else(|| {
+            signed.and_then(|g| {
+                std::time::UNIX_EPOCH.checked_add(std::time::Duration::from_secs(g.expires_at))
+            })
+        });
     let response = match refused {
         Some(err) => err.into_response(),
         None => match access.check_request(principal.as_ref(), signed) {
             Ok(()) => {
                 let mut res = next.run(req).await;
+                res = sse::end_at(res, stream_bound);
                 if access == Access::SignedUrl {
                     // Shared caches must not keep serving a link's response
                     // after it expired.
