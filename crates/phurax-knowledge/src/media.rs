@@ -1132,7 +1132,9 @@ impl<'a> Work<'a> {
 
     /// What pdf-extract's font parsers cost when the named font is loaded:
     /// every scanned font stream the font refers to (directly or through
-    /// other objects).
+    /// other objects) under a key pdf-extract parses it for, once for each
+    /// such key (a stream that is both the `/ToUnicode` and the
+    /// `/Encoding` of a font is parsed twice).
     fn font_load(&mut self, resources: &'a pdf_extract::Dictionary, name: &[u8]) -> FontLoad {
         use pdf_extract::Object;
 
@@ -1149,34 +1151,56 @@ impl<'a> Work<'a> {
             .and_then(|x| x.get(name).ok());
         let mut load = FontLoad::default();
         let mut seen = HashSet::new();
+        let mut parsed = HashSet::new();
         let mut todo: Vec<&Object> = font.into_iter().collect();
         while let Some(object) = todo.pop() {
-            match object {
+            let dict = match object {
                 Object::Reference(r) => {
                     if seen.insert(*r)
                         && let Ok(o) = doc.get_object(*r)
                     {
-                        for grammar in [fonts::Grammar::CMap, fonts::Grammar::Type1] {
-                            let Some(parse) = self.fonts.get(&(*r, grammar)) else {
-                                continue;
-                            };
-                            let codes = usize::try_from(parse.codes).unwrap_or(usize::MAX);
-                            load.work = load
-                                .work
-                                .saturating_add(parse.work)
-                                .saturating_add(codes.saturating_mul(fonts::CODE_WORK));
-                            load.maps = load
-                                .maps
-                                .saturating_add(codes.saturating_mul(fonts::CODE_BYTES));
-                            load.lookup = load.lookup.saturating_add(parse.ranges);
-                        }
                         todo.push(o);
                     }
+                    continue;
                 }
-                Object::Array(items) => todo.extend(items),
-                Object::Dictionary(dict) => todo.extend(dict.iter().map(|(_, o)| o)),
-                Object::Stream(stream) => todo.extend(stream.dict.iter().map(|(_, o)| o)),
-                _ => {}
+                Object::Array(items) => {
+                    todo.extend(items);
+                    continue;
+                }
+                Object::Dictionary(dict) => dict,
+                Object::Stream(stream) => &stream.dict,
+                _ => continue,
+            };
+            for (role, value) in dict.iter() {
+                todo.push(value);
+                let grammar = match role.as_slice() {
+                    b"ToUnicode" | b"Encoding" => fonts::Grammar::CMap,
+                    b"FontFile" => fonts::Grammar::Type1,
+                    _ => continue,
+                };
+                let Ok((Some(id), _)) = doc.dereference(value) else {
+                    continue;
+                };
+                let Some(parse) = self.fonts.get(&(id, grammar)) else {
+                    continue;
+                };
+                if !parsed.insert((id, role.as_slice())) {
+                    continue;
+                }
+                load.work = load.work.saturating_add(parse.work);
+                match role.as_slice() {
+                    b"ToUnicode" => {
+                        let codes = usize::try_from(parse.codes).unwrap_or(usize::MAX);
+                        load.work = load
+                            .work
+                            .saturating_add(codes.saturating_mul(fonts::CODE_WORK));
+                        load.maps = load
+                            .maps
+                            .saturating_add(codes.saturating_mul(fonts::CODE_BYTES));
+                    }
+                    b"Encoding" => load.lookup = load.lookup.saturating_add(parse.ranges),
+                    _ => {}
+                }
             }
             if load.work > self.max || load.maps > self.max {
                 break;
@@ -2280,6 +2304,66 @@ mod tests {
         assert!(extract(&bytes, small).is_ok());
         let bytes = font_page(TO_UNICODE, &bfrange("0000", "3FFF"), TEXT, 256);
         let err = refused(&bytes, small);
+        assert!(matches!(err, Refused::Work(_)), "{err:?}");
+    }
+
+    /// The checks `extract` runs before the parser, without the parser.
+    fn checks(bytes: &[u8], limits: PdfLimits) -> std::result::Result<(), Refused> {
+        let mut budget = load::Budget::new(limits.decompressed_bytes, limits.work_bytes);
+        load::preflight(bytes, &mut budget)?;
+        let doc = pdf_extract::Document::load_mem(bytes).unwrap();
+        let costs = check_streams(&doc, limits.decompressed_bytes)?;
+        let fonts = check_fonts(&doc)?;
+        check_pages(&doc, &costs, &fonts, limits, budget.work())
+    }
+
+    /// A ToUnicode CMap of one hexadecimal string of `n` digits.
+    fn hex_cmap(n: usize) -> Vec<u8> {
+        format!("<{}>", "41".repeat(n / 2)).into_bytes()
+    }
+
+    /// F-045 (cost): pdf-extract parses a font's CMap again on every page
+    /// that uses it, at about 50 ns per byte of a hexadecimal string. A
+    /// 29 KB file (8 MiB of hex digits on 120 pages) kept the parser busy
+    /// for 52 s; its parse is charged per byte and per page.
+    #[test]
+    fn font_parsing_is_charged_per_byte_and_page() {
+        let work = fonts::scan(&hex_cmap(1 << 20), fonts::Grammar::CMap).work;
+        assert!(work >= 64 << 20, "{work}");
+        let bytes = font_page(TO_UNICODE, &hex_cmap(8 << 20), TEXT, 120);
+        let err = refused(&bytes, limits());
+        assert!(matches!(err, Refused::Work(_)), "{err:?}");
+        // 64 KiB of digits cost 4 MiB of work for each page that loads it.
+        let small = PdfLimits {
+            work_bytes: 64 * MIB,
+            ..limits()
+        };
+        let bytes = font_page(TO_UNICODE, &hex_cmap(64 << 10), TEXT, 4);
+        assert!(extract(&bytes, small).unwrap().contains("Hello"));
+        let bytes = font_page(TO_UNICODE, &hex_cmap(64 << 10), TEXT, 32);
+        let err = refused(&bytes, small);
+        assert!(matches!(err, Refused::Work(_)), "{err:?}");
+    }
+
+    /// A stream that is both the `/ToUnicode` and the `/Encoding` of a
+    /// Type0 font is parsed twice (`get_unicode_map`, `get_byte_mapping`)
+    /// and charged twice. (In `font_page` it is the CIDFont's `/FontFile`
+    /// too, a third parse.)
+    #[test]
+    fn a_font_stream_parsed_twice_is_charged_twice() {
+        let both = "<< /Type /Font /Subtype /Type0 /BaseFont /Foo /Encoding 6 0 R \
+                    /ToUnicode 6 0 R /DescendantFonts [7 0 R] >>";
+        let data = hex_cmap(32 << 10);
+        let work = fonts::scan(&data, fonts::Grammar::CMap).work;
+        let pages = 16;
+        let limits = PdfLimits {
+            work_bytes: pages * work * 5 / 2,
+            ..limits()
+        };
+        let once = font_page(TYPE0, &data, TEXT, pages);
+        checks(&once, limits).unwrap();
+        let twice = font_page(both, &data, TEXT, pages);
+        let err = checks(&twice, limits).unwrap_err();
         assert!(matches!(err, Refused::Work(_)), "{err:?}");
     }
 
