@@ -3,7 +3,10 @@
 //! - `grpc.health.v1.Health` (`Check`, `Watch`): the readiness checks of
 //!   `/q/health/ready`, for Kubernetes gRPC probes, load balancers and
 //!   service meshes. Public, like `/q/health`; `[grpc] health = false`
-//!   turns it off.
+//!   turns it off. The checks run at most about once a second for all
+//!   callers together (the result is shared with `/q/health/ready`), and at
+//!   most `max_health_watchers` `Watch` streams are open at once (default
+//!   100; more get `RESOURCE_EXHAUSTED`).
 //! - `grpc.reflection.v1.ServerReflection` (and `v1alpha`): the services
 //!   and messages of the application, for grpcurl, Postman and other
 //!   tools. `[grpc] reflection = "off" | "public" | "authenticated"`; the
@@ -13,6 +16,7 @@
 //! ```toml
 //! [grpc]
 //! health = true                 # default
+//! max_health_watchers = 100     # default: open Health/Watch streams at most
 //! reflection = "authenticated"  # default: "public" in dev/test, "off" in prod
 //! ```
 
@@ -216,6 +220,7 @@ enum Reflection {
 struct GrpcConfig {
     health: bool,
     reflection: Option<Reflection>,
+    max_health_watchers: usize,
 }
 
 impl Default for GrpcConfig {
@@ -223,6 +228,7 @@ impl Default for GrpcConfig {
         Self {
             health: true,
             reflection: None,
+            max_health_watchers: 100,
         }
     }
 }
@@ -285,7 +291,7 @@ pub(crate) fn router(container: &Arc<Container>, config: &Config) -> Result<Rout
     let cfg: GrpcConfig = config.get_section("grpc")?;
     let mut router = Router::new();
     if cfg.health {
-        router = router.merge(health_routes(container));
+        router = router.merge(health_routes(container, cfg.max_health_watchers));
     }
     for rpc in reflection_rpcs_for(reflection(&cfg, config.profile()))? {
         router = router.merge(reflection_route(rpc));
@@ -293,7 +299,8 @@ pub(crate) fn router(container: &Arc<Container>, config: &Config) -> Result<Rout
     Ok(router)
 }
 
-fn health_routes(container: &Arc<Container>) -> Router {
+fn health_routes(container: &Arc<Container>, max_watchers: usize) -> Router {
+    let watchers = Arc::new(tokio::sync::Semaphore::new(max_watchers));
     let c = Arc::clone(container);
     let check = Router::new().route(
         CHECK.path,
@@ -307,7 +314,8 @@ fn health_routes(container: &Arc<Container>) -> Router {
         WATCH.path,
         post(move |req: Request| {
             let c = Arc::clone(&c);
-            async move { __call(&WATCH, req, move |_, request| watch(c, request)).await }
+            let watchers = Arc::clone(&watchers);
+            async move { __call(&WATCH, req, move |_, request| watch(c, watchers, request)).await }
         }),
     );
     layered(check, &CHECK).merge(layered(watch, &WATCH))
@@ -327,12 +335,22 @@ async fn check(
     })
 }
 
-/// `Health/Watch`: the status now, then every change.
+/// `Health/Watch`: the status now, then every change. At most as many
+/// streams as `watchers` has permits are open at once.
 async fn watch(
     container: Arc<Container>,
+    watchers: Arc<tokio::sync::Semaphore>,
     request: HealthCheckRequest,
 ) -> std::result::Result<ResponseStream<HealthCheckResponse>, Status> {
+    let Ok(permit) = watchers.try_acquire_owned() else {
+        return Err(Status::new(
+            Code::ResourceExhausted,
+            "too many Health/Watch streams are open: use Health/Check or retry later",
+        ));
+    };
     Ok(ResponseStream::new(move |out| async move {
+        // Held while the stream is open: dropped with it.
+        let _permit = permit;
         let mut last = None;
         loop {
             let now = if known(&request.service) {
@@ -388,7 +406,6 @@ fn reflection(cfg: &GrpcConfig, profile: Profile) -> Reflection {
 }
 
 const WATCH_INTERVAL: Duration = Duration::from_secs(5);
-const CHECK_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// `""` (the whole server) or a service of this server.
 fn known(service: &str) -> bool {
@@ -398,16 +415,20 @@ fn known(service: &str) -> bool {
             .any(|s| s.name == service)
 }
 
-/// The readiness checks, as `/q/health/ready` runs them. Failures are not
-/// returned (the service is public); `/q/health/ready` logs them.
+/// The readiness checks, as `/q/health/ready` runs them (one shared run,
+/// reused for about a second). Failures are not returned (the service is
+/// public); they are logged.
 async fn status(container: &Container) -> ServingStatus {
-    for check in container.health_checks() {
-        match tokio::time::timeout(CHECK_TIMEOUT, check.check()).await {
-            Ok(Ok(())) => {}
-            _ => return ServingStatus::NotServing,
-        }
+    if container
+        .readiness()
+        .await
+        .iter()
+        .all(|c| c.error.is_none())
+    {
+        ServingStatus::Serving
+    } else {
+        ServingStatus::NotServing
     }
-    ServingStatus::Serving
 }
 
 /// Answers each reflection request in turn.
@@ -515,5 +536,34 @@ mod tests {
             .err()
             .unwrap();
         assert!(err.to_string().contains("reflection"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn health_watch_streams_are_capped() {
+        let container = Arc::new(Container::new(
+            Config::from_toml_str("", Profile::Test).unwrap(),
+        ));
+        let watchers = Arc::new(tokio::sync::Semaphore::new(2));
+        let request = || HealthCheckRequest {
+            service: String::new(),
+        };
+        let a = watch(container.clone(), watchers.clone(), request())
+            .await
+            .unwrap();
+        let b = watch(container.clone(), watchers.clone(), request())
+            .await
+            .unwrap();
+        let refused = watch(container.clone(), watchers.clone(), request())
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code, Code::ResourceExhausted);
+        // A closed stream frees its place.
+        drop(a);
+        assert!(
+            watch(container.clone(), watchers.clone(), request())
+                .await
+                .is_ok()
+        );
+        drop(b);
     }
 }

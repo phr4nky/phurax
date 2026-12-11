@@ -16,6 +16,8 @@
 //! max_entries = 10000             # memory store: most keys held
 //! max_entries_per_caller = 1000   # memory store: most keys of one caller (default max_entries / 10)
 //! max_memory_bytes = 67108864     # memory store: most bytes held
+//! max_memory_bytes_per_caller = 6710886 # memory store: most bytes of one caller (default max_memory_bytes / 10)
+//! max_request_bytes = 1048576     # most request body bytes read to fingerprint a request (default http.max_body_bytes)
 //! ```
 //!
 //! - The first request with a key runs; its status, body and the headers
@@ -24,9 +26,19 @@
 //!   (default 24 hours). A retry with the same key and the same request gets
 //!   them back with `Idempotent-Replayed: true`; the handler does not run.
 //! - Keys are scoped to the caller: the principal's subject and tenant, for
-//!   anonymous requests the client address. A key of another caller is a
+//!   anonymous requests the client address (`http.rate_limit.trusted_proxies`
+//!   decides when `X-Forwarded-For` is believed). A key of another caller is a
 //!   new key, never someone else's response. Also part of the scope: the
-//!   endpoint, the method and the route template.
+//!   endpoint, the method and the route template. Anonymous clients behind
+//!   one address (a NAT, a proxy that is not trusted) share that scope: on
+//!   endpoints where that matters, require authentication. The quotas of
+//!   anonymous IPv6 clients count per network (`http.rate_limit.ipv6_prefix`,
+//!   default `/64`), as the rate limiter does, so the addresses of one
+//!   network share one quota.
+//! - The request body is read (to fingerprint it) up to `max_request_bytes`,
+//!   by default `http.max_body_bytes`, also for a request that declares
+//!   `multipart/form-data` (whose own limit is the larger upload limit):
+//!   larger bodies get `413`. Raise it for an idempotent upload endpoint.
 //! - The same key with a different request (SHA-256 of the path, query and
 //!   body) is refused with `422`; while the first request still runs, a
 //!   second one gets `409`.
@@ -41,9 +53,13 @@
 //!   requests without the header with `400`.
 //! - The store is fail-closed: while it is unreachable or full, idempotent
 //!   requests with a key get `503`. A full memory store first drops expired
-//!   keys, then the oldest completed ones; one caller holds at most
-//!   `max_entries_per_caller` keys (its own oldest completed key makes
-//!   room), so one caller cannot lock everyone else out.
+//!   keys, then the oldest completed keys of the same caller; it never
+//!   evicts another caller's key before it expires (that caller's retry
+//!   would run again). One caller holds at most `max_entries_per_caller`
+//!   keys and `max_memory_bytes_per_caller` bytes, so one caller cannot push
+//!   everyone else out; when the whole store is full, new keys get `503`
+//!   until keys expire (size `max_entries` and `max_memory_bytes` for the
+//!   keys of one `ttl_secs`, or use the Redis store).
 
 use std::collections::{BTreeMap, HashMap};
 use std::future::poll_fn;
@@ -128,17 +144,20 @@ pub trait IdempotencyStore: Send + Sync + 'static {
 
 /// Keys in this process, bounded by entries and bytes, and per caller.
 ///
-/// When it is full, expired keys go first, then the oldest completed ones
-/// (their responses are no longer replayed). Keys of running requests are
-/// never evicted (that would run a request twice): when only those are
-/// left, new keys get `503`. One caller holds at most `max_per_caller`
-/// keys; past that its own oldest completed key makes room, so one caller
-/// cannot push everyone else out.
+/// When it is full, expired keys go first, then the oldest completed keys
+/// of the caller that needs room (their responses are no longer replayed).
+/// Keys of other callers are never evicted before they expire, and keys of
+/// running requests never (either would run a request twice): when the
+/// caller has nothing left to evict, its new keys get `503`. One caller
+/// holds at most `max_per_caller` keys and `max_bytes_per_caller` bytes;
+/// past that its own oldest completed key makes room, so one caller cannot
+/// push everyone else out.
 pub struct MemoryIdempotencyStore {
     entries: Mutex<MemoryEntries>,
     max_entries: usize,
     max_bytes: usize,
     max_per_caller: usize,
+    max_bytes_per_caller: usize,
 }
 
 struct Entry {
@@ -154,6 +173,7 @@ struct Entry {
 #[derive(Default)]
 struct CallerEntries {
     count: usize,
+    bytes: usize,
     done: BTreeMap<u64, String>,
 }
 
@@ -199,6 +219,7 @@ impl MemoryEntries {
         }
         if let Some(c) = self.callers.get_mut(&e.caller) {
             c.count -= 1;
+            c.bytes -= key.len() + e.value.len();
             if e.done {
                 c.done.remove(&e.id);
             }
@@ -216,6 +237,7 @@ impl MemoryEntries {
         self.expiry.insert((until, id), key.to_string());
         let c = self.callers.entry(caller.to_string()).or_default();
         c.count += 1;
+        c.bytes += key.len() + value.len();
         if done {
             c.done.insert(id, key.to_string());
             self.done.insert(id, key.to_string());
@@ -230,16 +252,6 @@ impl MemoryEntries {
                 done,
             },
         );
-    }
-
-    /// Evicts the oldest completed key; `false` if there is none.
-    fn evict_oldest_done(&mut self) -> bool {
-        let Some((_, key)) = self.done.first_key_value() else {
-            return false;
-        };
-        let key = key.clone();
-        self.remove_key(&key);
-        true
     }
 
     /// Evicts the oldest completed key of `caller`; `false` if it has none.
@@ -259,18 +271,26 @@ impl MemoryEntries {
     fn count_of(&self, caller: &str) -> usize {
         self.callers.get(caller).map_or(0, |c| c.count)
     }
+
+    fn bytes_of(&self, caller: &str) -> usize {
+        self.callers.get(caller).map_or(0, |c| c.bytes)
+    }
 }
 
 impl MemoryIdempotencyStore {
     /// At most `max_entries` keys and `max_bytes` bytes; one caller holds
-    /// at most a tenth of the keys (see [`max_per_caller`](Self::max_per_caller)).
+    /// at most a tenth of the keys and a tenth of the bytes (see
+    /// [`max_per_caller`](Self::max_per_caller) and
+    /// [`max_bytes_per_caller`](Self::max_bytes_per_caller)).
     pub fn new(max_entries: usize, max_bytes: usize) -> Self {
         let max_entries = max_entries.max(1);
+        let max_bytes = max_bytes.max(1);
         Self {
             entries: Mutex::new(MemoryEntries::default()),
             max_entries,
-            max_bytes: max_bytes.max(1),
+            max_bytes,
             max_per_caller: (max_entries / 10).max(1),
+            max_bytes_per_caller: (max_bytes / 10).max(1),
         }
     }
 
@@ -280,12 +300,54 @@ impl MemoryIdempotencyStore {
         self
     }
 
+    /// At most `max` bytes (keys and kept responses) per caller (at least 1,
+    /// at most `max_bytes`).
+    pub fn max_bytes_per_caller(mut self, max: usize) -> Self {
+        self.max_bytes_per_caller = max.clamp(1, self.max_bytes);
+        self
+    }
+
     fn full() -> Error {
+        tracing::warn!(
+            "idempotency store full: new keys are refused until keys expire \
+             (raise http.idempotency.max_entries / max_memory_bytes, or use store = \"redis\")"
+        );
         Error::unavailable("the idempotency store is full")
     }
 
+    /// Makes room for `size` more bytes (and one more key when `new_key`)
+    /// by evicting the oldest completed keys of `caller` only: other
+    /// callers' keys stay until they expire. An empty caller is unscoped
+    /// (`put_new`): no per-caller budget, its own keys make room.
+    fn make_room(
+        &self,
+        e: &mut MemoryEntries,
+        caller: &str,
+        size: usize,
+        new_key: bool,
+    ) -> Result<()> {
+        let extra = usize::from(new_key);
+        if !caller.is_empty() {
+            while e.count_of(caller) + extra > self.max_per_caller
+                || e.bytes_of(caller) + size > self.max_bytes_per_caller
+            {
+                if !e.evict_oldest_done_of(caller) {
+                    return Err(Self::caller_full());
+                }
+            }
+        }
+        while e.map.len() + extra > self.max_entries || e.bytes + size > self.max_bytes {
+            if !e.evict_oldest_done_of(caller) {
+                return Err(Self::full());
+            }
+        }
+        Ok(())
+    }
+
     fn caller_full() -> Error {
-        Error::unavailable("too many idempotent requests of this caller are still running")
+        Error::unavailable(
+            "this caller's idempotency keys are at their limit (running requests or a response too large to keep)",
+        )
     }
 }
 
@@ -319,19 +381,8 @@ impl IdempotencyStore for MemoryIdempotencyStore {
                 return Ok(Some(v.clone()));
             }
             e.purge(now);
-            // The caller's own oldest completed keys make room first (an
-            // empty caller is unscoped: `put_new`).
-            while !caller.is_empty() && e.count_of(caller) >= self.max_per_caller {
-                if !e.evict_oldest_done_of(caller) {
-                    return Err(Self::caller_full());
-                }
-            }
-            let size = key.len() + value.len();
-            while e.map.len() >= self.max_entries || e.bytes + size > self.max_bytes {
-                if !e.evict_oldest_done() {
-                    return Err(Self::full());
-                }
-            }
+            // Only the caller's own oldest completed keys make room.
+            self.make_room(&mut e, caller, key.len() + value.len(), true)?;
             e.insert(key, caller, value, now + ttl, false);
             Ok(None)
         })
@@ -351,20 +402,18 @@ impl IdempotencyStore for MemoryIdempotencyStore {
                 return Ok(());
             }
             let grows = value.len().saturating_sub(current.len());
-            if e.bytes + grows > self.max_bytes {
-                e.purge(now);
-                // Older completed keys make room; never this running one.
-                while e.bytes + grows > self.max_bytes {
-                    if !e.evict_oldest_done() {
-                        return Err(Self::full());
-                    }
-                }
-            }
             let caller = e
                 .map
                 .get(key)
                 .map(|en| en.caller.clone())
                 .unwrap_or_default();
+            if grows > 0 {
+                e.purge(now);
+                // Older completed keys of the same caller make room; never
+                // this running one (it is not completed) and never another
+                // caller's.
+                self.make_room(&mut e, &caller, grows, false)?;
+            }
             e.insert(key, &caller, value, now + ttl, true);
             Ok(())
         })
@@ -393,6 +442,10 @@ pub struct IdempotencyKeys {
     /// How long a running request holds its key: past the request timeout,
     /// so a crashed instance does not block the key for good.
     lock_ttl: Duration,
+    /// Most request body bytes read to fingerprint a request.
+    max_request_bytes: usize,
+    /// Network size of an anonymous IPv6 caller for the per-caller quotas.
+    ipv6_prefix: u8,
 }
 
 impl IdempotencyKeys {
@@ -407,9 +460,31 @@ impl IdempotencyKeys {
             store,
             max_response_bytes,
             lock_ttl,
+            max_request_bytes: DEFAULT_MAX_REQUEST_BYTES,
+            ipv6_prefix: IPV6_PREFIX,
         }
     }
+
+    /// Reads at most `max` request body bytes to fingerprint a request
+    /// (default 1 MiB, `http.max_body_bytes` when configured), whatever
+    /// larger limit the request has (an upload's): larger bodies get `413`.
+    pub fn max_request_bytes(mut self, max: usize) -> Self {
+        self.max_request_bytes = max.max(1);
+        self
+    }
+
+    /// Counts the keys of anonymous IPv6 callers per `/bits` network for
+    /// the per-caller quotas (default 64, as `http.rate_limit.ipv6_prefix`).
+    pub fn ipv6_prefix(mut self, bits: u8) -> Self {
+        self.ipv6_prefix = bits.clamp(1, 128);
+        self
+    }
 }
+
+/// Default of `max_request_bytes` (and of `http.max_body_bytes`).
+const DEFAULT_MAX_REQUEST_BYTES: usize = 1024 * 1024;
+/// Default network size of an anonymous IPv6 caller (as the rate limiter).
+const IPV6_PREFIX: u8 = 64;
 
 /// What a key holds (encoded as bytes for the store).
 #[derive(Debug, PartialEq)]
@@ -552,16 +627,36 @@ fn header_key(headers: &HeaderMap) -> std::result::Result<Option<String>, &'stat
     Ok(Some(String::from_utf8_lossy(bytes).into_owned()))
 }
 
-/// Who the key belongs to: the principal (subject and tenant) or, for
-/// anonymous requests, the client address. `None` when neither is known.
-fn caller(req: &Request) -> Option<String> {
+/// Who the key belongs to: `(scope, quota)`. The scope is the principal
+/// (subject and tenant) or, for anonymous requests, the client address; the
+/// quota is counted per scope too, except for an anonymous IPv6 client: per
+/// `/ipv6_prefix` network, so a client cannot get a fresh quota from each
+/// address of its network. `None` when neither is known.
+fn caller(req: &Request, ipv6_prefix: u8) -> Option<(String, String)> {
     if let Some(p) = req.extensions().get::<Principal>() {
         let tenant = p.tenant.as_deref().unwrap_or("");
-        return Some(format!("principal:{}:{tenant}:{}", tenant.len(), p.subject));
+        let scope = format!("principal:{}:{tenant}:{}", tenant.len(), p.subject);
+        return Some((scope.clone(), scope));
     }
     req.extensions()
         .get::<phurax_web::hardening::ClientIp>()
-        .map(|ip| format!("address:{}", ip.0))
+        .map(|ip| address_caller(ip.0, ipv6_prefix))
+}
+
+/// The scope and quota key of an anonymous client address.
+fn address_caller(ip: std::net::IpAddr, ipv6_prefix: u8) -> (String, String) {
+    use std::net::IpAddr;
+    let ip = ip.to_canonical();
+    let quota = match ip {
+        IpAddr::V4(v4) => format!("address:{v4}"),
+        IpAddr::V6(v6) => {
+            let bits = u32::from(ipv6_prefix.clamp(1, 128));
+            let mask = u128::MAX.checked_shl(128 - bits).unwrap_or(0);
+            let net = std::net::Ipv6Addr::from(u128::from(v6) & mask);
+            format!("network:{net}/{bits}")
+        }
+    };
+    (format!("address:{ip}"), quota)
 }
 
 fn hash_fields(fields: &[&[u8]]) -> [u8; 32] {
@@ -763,7 +858,12 @@ pub async fn __endpoint(
         Ok(None) => return next.run(req).await,
         Err(reason) => return problem(StatusCode::BAD_REQUEST, reason),
     };
-    let Some(caller) = caller(&req) else {
+    let keys = req
+        .extensions()
+        .get::<IdempotencyKeys>()
+        .cloned()
+        .unwrap_or_else(fallback_keys);
+    let Some((caller, quota)) = caller(&req, keys.ipv6_prefix) else {
         // Anonymous, and no client address (a server without one): no scope
         // to keep a response in that only this caller could read.
         tracing::debug!(
@@ -772,15 +872,11 @@ pub async fn __endpoint(
         );
         return next.run(req).await;
     };
-    let keys = req
-        .extensions()
-        .get::<IdempotencyKeys>()
-        .cloned()
-        .unwrap_or_else(fallback_keys);
-    let max_body = req
-        .extensions()
-        .get::<phurax_web::hardening::MaxBodyBytes>()
-        .map_or(1024 * 1024, |m| m.0);
+    // The endpoint's own body limit, never the larger upload limit a
+    // request gets by declaring `multipart/form-data`: this layer buffers
+    // the body before any extractor could refuse it.
+    let max_body =
+        phurax_web::hardening::MaxBodyBytes::limit(req.extensions(), keys.max_request_bytes);
     let (parts, body) = req.into_parts();
     let Ok(bytes) = axum::body::to_bytes(body, max_body).await else {
         return problem(
@@ -808,7 +904,7 @@ pub async fn __endpoint(
     .encode();
     let held = match keys
         .store
-        .put_new_for(&caller, &store_key, &running, keys.lock_ttl)
+        .put_new_for(&quota, &store_key, &running, keys.lock_ttl)
         .await
     {
         Err(e) => return unavailable(&e),
@@ -923,6 +1019,8 @@ struct IdempotencyConfig {
     max_entries: usize,
     max_entries_per_caller: Option<usize>,
     max_memory_bytes: usize,
+    max_memory_bytes_per_caller: Option<usize>,
+    max_request_bytes: Option<usize>,
 }
 
 impl Default for IdempotencyConfig {
@@ -933,6 +1031,8 @@ impl Default for IdempotencyConfig {
             max_entries: 10_000,
             max_entries_per_caller: None,
             max_memory_bytes: 64 * 1024 * 1024,
+            max_memory_bytes_per_caller: None,
+            max_request_bytes: None,
         }
     }
 }
@@ -971,6 +1071,14 @@ impl Extension for IdempotencyKeyExtension {
                     }
                     store = store.max_per_caller(max);
                 }
+                if let Some(max) = cfg.max_memory_bytes_per_caller {
+                    if max == 0 {
+                        return Err(Error::config(
+                            "http.idempotency.max_memory_bytes_per_caller must be at least 1 (default: a tenth of max_memory_bytes)",
+                        ));
+                    }
+                    store = store.max_bytes_per_caller(max);
+                }
                 Arc::new(store)
             }
             "redis" => redis_store(container)?,
@@ -988,11 +1096,21 @@ impl Extension for IdempotencyKeyExtension {
         } else {
             Duration::from_secs(600)
         };
-        container.insert(IdempotencyKeys::new(
-            store,
-            cfg.max_response_bytes,
-            lock_ttl,
-        ));
+        let max_request_bytes = match cfg.max_request_bytes {
+            Some(0) => {
+                return Err(Error::config(
+                    "http.idempotency.max_request_bytes must be at least 1 (default: http.max_body_bytes)",
+                ));
+            }
+            Some(max) => max,
+            None => config.get_or("http.max_body_bytes", DEFAULT_MAX_REQUEST_BYTES)?,
+        };
+        let ipv6_prefix: u8 = config.get_or("http.rate_limit.ipv6_prefix", IPV6_PREFIX)?;
+        container.insert(
+            IdempotencyKeys::new(store, cfg.max_response_bytes, lock_ttl)
+                .max_request_bytes(max_request_bytes)
+                .ipv6_prefix(ipv6_prefix),
+        );
         Ok(())
     }
 
@@ -1294,7 +1412,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_full_store_evicts_completed_keys_oldest_first() {
+    async fn a_full_store_never_evicts_other_callers_keys() {
         let store = MemoryIdempotencyStore::new(3, 1 << 20).max_per_caller(3);
         let ttl = Duration::from_secs(60);
         for (who, k) in [("a", "1"), ("b", "2"), ("c", "3")] {
@@ -1302,35 +1420,112 @@ mod tests {
         }
         store.replace("2", b"run", b"done", ttl).await.unwrap();
         store.replace("1", b"run", b"done", ttl).await.unwrap();
-        // Full: `2` completed first and goes; `1` and the running `3` stay.
+        // Full: a new caller is refused; the completed keys of `a` and `b`
+        // stay (their retries are replayed, not run again).
+        assert!(store.put_new_for("d", "4", b"run", ttl).await.is_err());
         assert_eq!(
-            store.put_new_for("d", "4", b"run", ttl).await.unwrap(),
+            store.put_new_for("x", "1", b"x", ttl).await.unwrap(),
+            Some(b"done".to_vec())
+        );
+        assert_eq!(
+            store.put_new_for("x", "2", b"x", ttl).await.unwrap(),
+            Some(b"done".to_vec())
+        );
+        // `b` makes room with its own completed key.
+        assert_eq!(
+            store.put_new_for("b", "5", b"run", ttl).await.unwrap(),
             None
         );
         assert_eq!(
             store.put_new_for("x", "1", b"x", ttl).await.unwrap(),
             Some(b"done".to_vec())
         );
-        assert_eq!(
-            store.put_new_for("x", "3", b"x", ttl).await.unwrap(),
-            Some(b"run".to_vec())
-        );
-        assert_eq!(
-            store.put_new_for("e", "5", b"run", ttl).await.unwrap(),
-            None
-        );
-        // Only running keys left: refused.
-        assert!(store.put_new_for("f", "6", b"run", ttl).await.is_err());
+        // `c` has only its running key: refused.
+        assert!(store.put_new_for("c", "6", b"run", ttl).await.is_err());
         let e = store.entries.lock().unwrap();
         assert_eq!(e.map.len(), 3);
         assert_eq!(e.expiry.len(), 3);
-        assert!(e.done.is_empty());
         assert_eq!(
             e.bytes,
             e.map
                 .iter()
                 .map(|(k, v)| k.len() + v.value.len())
                 .sum::<usize>()
+        );
+        for (who, c) in &e.callers {
+            let bytes: usize = e
+                .map
+                .iter()
+                .filter(|(_, v)| &v.caller == who)
+                .map(|(k, v)| k.len() + v.value.len())
+                .sum();
+            assert_eq!(c.bytes, bytes, "{who}");
+        }
+    }
+
+    #[tokio::test]
+    async fn large_responses_of_one_caller_never_evict_another_callers_key() {
+        // 10 callers' worth of bytes; the attacker's large kept responses
+        // only ever push out its own older ones.
+        let store = MemoryIdempotencyStore::new(1000, 10_000);
+        let ttl = Duration::from_secs(60);
+        assert_eq!(
+            store.put_new_for("victim", "v", b"run", ttl).await.unwrap(),
+            None
+        );
+        store.replace("v", b"run", b"order 1", ttl).await.unwrap();
+        for i in 0..100 {
+            let k = format!("m{i}");
+            assert_eq!(
+                store.put_new_for("mallory", &k, b"run", ttl).await.unwrap(),
+                None,
+                "{k}"
+            );
+            store.replace(&k, b"run", &[7; 400], ttl).await.unwrap();
+        }
+        assert_eq!(
+            store.put_new_for("victim", "v", b"run", ttl).await.unwrap(),
+            Some(b"order 1".to_vec())
+        );
+        let mallory = store.entries.lock().unwrap().callers["mallory"].bytes;
+        assert!(mallory <= 1000);
+        // A response larger than the caller's budget is refused (the
+        // caller then keeps the key without the response).
+        assert_eq!(
+            store.put_new_for("bob", "b", b"run", ttl).await.unwrap(),
+            None
+        );
+        assert!(store.replace("b", b"run", &[1; 2000], ttl).await.is_err());
+        assert_eq!(
+            store.put_new_for("victim", "v", b"run", ttl).await.unwrap(),
+            Some(b"order 1".to_vec())
+        );
+        let tight = MemoryIdempotencyStore::new(100, 10_000).max_bytes_per_caller(50);
+        assert!(tight.put_new_for("a", "k", &[0; 60], ttl).await.is_err());
+    }
+
+    #[test]
+    fn anonymous_ipv6_quotas_count_per_network() {
+        let ip = |s: &str| s.parse::<std::net::IpAddr>().unwrap();
+        let (scope1, quota1) = address_caller(ip("2001:db8:1:2::1"), 64);
+        let (scope2, quota2) = address_caller(ip("2001:db8:1:2:ffff::9"), 64);
+        // Each address keeps its own keys, but one network one quota.
+        assert_ne!(scope1, scope2);
+        assert_eq!(quota1, quota2);
+        assert_eq!(quota1, "network:2001:db8:1:2::/64");
+        let (_, other) = address_caller(ip("2001:db8:1:3::1"), 64);
+        assert_ne!(quota1, other);
+        // IPv4 (also mapped) is the address.
+        assert_eq!(
+            address_caller(ip("::ffff:192.0.2.1"), 64),
+            (
+                "address:192.0.2.1".to_string(),
+                "address:192.0.2.1".to_string()
+            )
+        );
+        assert_eq!(
+            address_caller(ip("2001:db8::1"), 128).1,
+            "network:2001:db8::1/128"
         );
     }
 

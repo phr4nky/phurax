@@ -3,7 +3,7 @@
 //!
 //! ```toml
 //! [app]
-//! namespace = "orders"   # default: `app.name`, else the executable's name
+//! namespace = "orders"   # default: `app.name`, else (dev and test only) the executable's name
 //! ```
 
 use crate::{Config, Error, Result};
@@ -37,9 +37,11 @@ fn executable_name() -> Option<String> {
     sanitize(exe.file_stem()?.to_str()?)
 }
 
-/// The namespace: `app.namespace`, else `app.name`, else the executable's
-/// name, else `phurax`. Keys of shared stores start with
-/// `phurax:<namespace>:`.
+/// The namespace: `app.namespace`, else `app.name`, else (dev and test
+/// only) the executable's name, else `phurax`. In prod without either
+/// setting: a configuration error, because the executable's name (often
+/// `server` in container images) does not separate applications on a shared
+/// Redis. Keys of shared stores start with `phurax:<namespace>:`.
 pub fn app_namespace(config: &Config) -> Result<String> {
     if let Some(raw) = config.get_opt::<String>("app.namespace")? {
         return sanitize(&raw).ok_or_else(|| {
@@ -54,6 +56,15 @@ pub fn app_namespace(config: &Config) -> Result<String> {
         .and_then(|n| sanitize(&n))
     {
         return Ok(ns);
+    }
+    if !config.profile().is_dev_or_test() {
+        return Err(Error::config(
+            "app.name (or app.namespace) must be set in prod when Redis is used: it separates \
+             this application's keys (sessions, tickets, rate limits, idempotency records, \
+             cache) from other applications on the same Redis, and the executable's name \
+             (often `server` in container images) does not; e.g. [app] name = \"orders\" or \
+             PHURAX_APP__NAME=orders",
+        ));
     }
     Ok(executable_name().unwrap_or_else(|| "phurax".to_string()))
 }

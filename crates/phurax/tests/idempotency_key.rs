@@ -265,6 +265,29 @@ async fn anonymous_callers_are_scoped_to_their_address() {
 }
 
 #[phurax::test]
+async fn a_multipart_declaration_does_not_raise_the_buffered_body_limit() {
+    // With the `uploads` feature a request that declares multipart gets the
+    // (larger) upload limit; the idempotency layer, which buffers the body
+    // before any extractor runs, keeps the endpoint's http.max_body_bytes.
+    let app = TestApp::start_with(
+        Phurax::builder()
+            .set("http.max_body_bytes", 4096i64)
+            .extension(TestIdentity),
+    )
+    .await;
+    let res = reqwest::Client::new()
+        .post(app.url("/payments/public"))
+        .header("idempotency-key", unique("key"))
+        .header("content-type", "multipart/form-data; boundary=marker")
+        .body(vec![b'a'; 64 * 1024])
+        .send()
+        .await
+        .unwrap();
+    // Refused before the handler (which would answer 200).
+    assert_eq!(res.status(), 413);
+}
+
+#[phurax::test]
 async fn required_keys_and_invalid_keys_get_400() {
     let app = app().await;
     let alice = unique("alice");

@@ -16,8 +16,16 @@
 //! Events carry the client address (`src_endpoint.ip`) when they come from a
 //! request. 401, 403 and 429 responses no endpoint or layer reported become
 //! `http.refused` events, one per client and status a minute.
+//!
+//! While the collector is down, up to `queue` events wait for it. When the
+//! queue is full, the *newest* events are dropped, never the oldest: a flood
+//! of events an attacker provokes cannot push out the genuine ones logged
+//! before it. Dropped events are counted (`security_events_dropped_total`),
+//! and a `security_events.dropped` event with the count follows as soon as
+//! there is room again, so the SIEM sees the gap.
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -318,6 +326,86 @@ fn emit_log(event: &Value) {
     tracing::info!(target: "phurax::security_events", ocsf = %event, "security event");
 }
 
+/// Events waiting for the collector: at most `cap`; when full, new events
+/// are dropped (and counted), the waiting ones are kept.
+struct Pending {
+    events: VecDeque<Value>,
+    cap: usize,
+    /// Events dropped since the last `security_events.dropped` event.
+    dropped: u64,
+    app: String,
+}
+
+impl Pending {
+    fn new(cap: usize, app: String) -> Self {
+        Self {
+            events: VecDeque::new(),
+            cap,
+            dropped: 0,
+            app,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.events.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.events.is_empty()
+    }
+
+    fn iter(&self) -> std::collections::vec_deque::Iter<'_, Value> {
+        self.events.iter()
+    }
+
+    fn drain(&mut self, range: std::ops::RangeTo<usize>) {
+        self.events.drain(range);
+    }
+
+    /// Queues `event` after the report of an earlier gap; drops it (and
+    /// counts it) when the queue is full.
+    fn push(&mut self, event: Value) {
+        self.note_gap();
+        if self.events.len() >= self.cap {
+            self.dropped += 1;
+            metrics::counter!("security_events_dropped_total").increment(1);
+            return;
+        }
+        self.events.push_back(event);
+    }
+
+    /// Queues the `security_events.dropped` event once there is room.
+    fn note_gap(&mut self) {
+        if self.events.len() < self.cap
+            && let Some(gap) = self.gap_event()
+        {
+            self.events.push_back(gap);
+        }
+    }
+
+    /// The `security_events.dropped` event for the events dropped so far,
+    /// if any; the count starts again.
+    fn gap_event(&mut self) -> Option<Value> {
+        if self.dropped == 0 {
+            return None;
+        }
+        let count = std::mem::take(&mut self.dropped);
+        let mut fields = Map::new();
+        fields.insert("action".into(), "security_events.dropped".into());
+        fields.insert("count".into(), count.into());
+        fields.insert(
+            "message".into(),
+            format!("{count} security events were dropped: the queue was full").into(),
+        );
+        Some(to_ocsf(
+            "ERROR",
+            fields,
+            jiff::Timestamp::now().as_millisecond(),
+            &self.app,
+        ))
+    }
+}
+
 /// Sends one batch; `Err` keeps it for the next attempt.
 async fn send(
     client: &reqwest::Client,
@@ -362,6 +450,8 @@ impl phurax_core::Extension for SecurityEventsExtension {
         let (tx, mut rx) = mpsc::channel::<Message>(cfg.queue);
         let sender = tx.clone();
         let name = app.clone();
+        let channel_dropped = Arc::new(AtomicU64::new(0));
+        let sink_dropped = channel_dropped.clone();
         let audit: phurax_core::audit::AuditSink = Arc::new(move |level, fields| {
             let action = fields
                 .get("action")
@@ -373,13 +463,14 @@ impl phurax_core::Extension for SecurityEventsExtension {
             let time = jiff::Timestamp::now().as_millisecond();
             let event = to_ocsf(level, fields, time, &name);
             if sender.try_send(Message::Event(event)).is_err() {
+                sink_dropped.fetch_add(1, Ordering::Relaxed);
                 metrics::counter!("security_events_dropped_total").increment(1);
             }
         });
         let (batch_size, queue) = (cfg.batch_size, cfg.queue);
         let period = Duration::from_secs(cfg.flush_secs);
         tokio::spawn(async move {
-            let mut pending: VecDeque<Value> = VecDeque::new();
+            let mut pending = Pending::new(queue, app.clone());
             let mut tick = tokio::time::interval(period);
             tick.tick().await;
             let mut backoff = Duration::ZERO;
@@ -390,15 +481,15 @@ impl phurax_core::Extension for SecurityEventsExtension {
                     message = rx.recv(), if stop.is_none() => match message {
                         Some(Message::Event(event)) => {
                             metrics::counter!("security_events_total").increment(1);
+                            pending.dropped += channel_dropped.swap(0, Ordering::Relaxed);
                             if let Sink::Log = sink {
+                                if let Some(gap) = pending.gap_event() {
+                                    emit_log(&gap);
+                                }
                                 emit_log(&event);
                                 continue;
                             }
-                            if pending.len() == queue {
-                                pending.pop_front();
-                                metrics::counter!("security_events_dropped_total").increment(1);
-                            }
-                            pending.push_back(event);
+                            pending.push(event);
                             pending.len() >= batch_size
                         }
                         Some(Message::Stop(done)) => {
@@ -407,7 +498,16 @@ impl phurax_core::Extension for SecurityEventsExtension {
                         }
                         None => return,
                     },
-                    _ = tick.tick() => !pending.is_empty(),
+                    _ = tick.tick() => {
+                        pending.dropped += channel_dropped.swap(0, Ordering::Relaxed);
+                        if let Sink::Log = sink
+                            && let Some(gap) = pending.gap_event()
+                        {
+                            emit_log(&gap);
+                        }
+                        pending.note_gap();
+                        !pending.is_empty()
+                    }
                 };
                 let Sink::Http { client, url, token } = &sink else {
                     if let Some(done) = stop.take() {
@@ -478,6 +578,32 @@ impl phurax_core::Extension for SecurityEventsExtension {
 mod tests {
     use super::*;
     use phurax_core::Profile;
+
+    #[test]
+    fn a_full_queue_keeps_the_oldest_events_and_reports_the_gap() {
+        let mut p = Pending::new(3, "shop".into());
+        let event = |a: &str| json!({ "unmapped": { "action": a } });
+        p.push(event("genuine.1"));
+        p.push(event("genuine.2"));
+        p.push(event("genuine.3"));
+        // An attacker's flood while the collector is down.
+        for i in 0..100 {
+            p.push(event(&format!("flood.{i}")));
+        }
+        let kept: Vec<&Value> = p.iter().collect();
+        assert_eq!(kept.len(), 3);
+        assert_eq!(kept[0]["unmapped"]["action"], "genuine.1");
+        assert_eq!(kept[2]["unmapped"]["action"], "genuine.3");
+        assert_eq!(p.dropped, 100);
+        // Delivered: the gap is reported first, then new events follow.
+        p.drain(..3);
+        p.push(event("later"));
+        let gap = &p.events[0];
+        assert_eq!(gap["unmapped"]["count"], 100, "{gap}");
+        assert_eq!(gap["severity_id"], 4, "{gap}");
+        assert_eq!(p.events[1]["unmapped"]["action"], "later");
+        assert_eq!(p.dropped, 0);
+    }
 
     fn fields(v: Value) -> Map<String, Value> {
         v.as_object().unwrap().clone()

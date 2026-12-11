@@ -20,7 +20,10 @@ pub mod security;
 pub mod validate;
 
 pub use config::{Config, Profile};
-pub use container::{BoxFuture, Component, ComponentRegistration, Container};
+pub use container::{
+    BoxFuture, CHECK_TIMEOUT, CheckOutcome, Component, ComponentRegistration, Container,
+    READINESS_CACHE,
+};
 pub use error::{Error, Result};
 pub use extension::{Extension, HealthCheck, HealthStatus};
 pub use net::{NetworkConfig, PostQuantum, tls_provider};

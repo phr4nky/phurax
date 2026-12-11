@@ -15,7 +15,14 @@
 //! checkpoint_secs = 60
 //! checkpoint_every = 1000
 //! ```
+//!
+//! Events wait for the writer in a queue of [`QUEUE`] events. A flood
+//! beyond that never blocks the request that logs an event: the event is
+//! dropped and counted (`audit_trail_dropped_total`), and the next record
+//! of the chain is an `audit_trail.dropped` event with the count, so the gap
+//! is in the signed trail itself.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -48,6 +55,9 @@ impl Default for TrailConfig {
         }
     }
 }
+
+/// Most events waiting for the writer.
+pub const QUEUE: usize = 65_536;
 
 enum Message {
     Event(String, Map<String, Value>, String),
@@ -98,12 +108,7 @@ fn signing_key(config: &Config, cfg: &TrailConfig) -> Result<(SigningKey, bool)>
 /// record at shutdown.
 #[derive(Default)]
 pub(crate) struct AuditTrailExtension {
-    running: Mutex<
-        Option<(
-            phurax_core::audit::AuditSink,
-            mpsc::UnboundedSender<Message>,
-        )>,
-    >,
+    running: Mutex<Option<(phurax_core::audit::AuditSink, mpsc::Sender<Message>)>>,
 }
 
 /// The public key (base64url) of a signing key seed: what verifiers trust.
@@ -192,11 +197,9 @@ impl phurax_core::Extension for AuditTrailExtension {
             tracing::info!(chain, key = key_id, fingerprint, "audit trail started");
         }
 
-        let (tx, mut rx) = mpsc::unbounded_channel::<Message>();
-        let sender = tx.clone();
-        let sink: phurax_core::audit::AuditSink = Arc::new(move |level, fields| {
-            let _ = sender.send(Message::Event(level.to_string(), fields, now()));
-        });
+        let (tx, mut rx) = mpsc::channel::<Message>(QUEUE);
+        let dropped = Arc::new(AtomicU64::new(0));
+        let sink = queue_sink(tx.clone(), dropped.clone());
         let every = cfg.checkpoint_every;
         let period = Duration::from_secs(cfg.checkpoint_secs);
         tokio::spawn(async move {
@@ -207,6 +210,12 @@ impl phurax_core::Extension for AuditTrailExtension {
                 tokio::select! {
                     message = rx.recv() => match message {
                         Some(Message::Event(level, mut fields, at)) => {
+                            if let Some(r) = note_dropped(&mut writer, &dropped) {
+                                match r {
+                                    Ok(r) => emit(&r),
+                                    Err(e) => fail(e),
+                                }
+                            }
                             fields.insert("level".into(), level.to_lowercase().into());
                             match writer.event(&at, Value::Object(fields)) {
                                 Ok(r) => emit(&r),
@@ -220,6 +229,12 @@ impl phurax_core::Extension for AuditTrailExtension {
                             }
                         }
                         Some(Message::Stop(done)) => {
+                            if let Some(r) = note_dropped(&mut writer, &dropped) {
+                                match r {
+                                    Ok(r) => emit(&r),
+                                    Err(e) => fail(e),
+                                }
+                            }
                             match writer.stop(&now()) {
                                 Ok(r) => emit(&r),
                                 Err(e) => fail(e),
@@ -230,6 +245,12 @@ impl phurax_core::Extension for AuditTrailExtension {
                         None => return,
                     },
                     _ = tick.tick() => {
+                        if let Some(r) = note_dropped(&mut writer, &dropped) {
+                            match r {
+                                Ok(r) => emit(&r),
+                                Err(e) => fail(e),
+                            }
+                        }
                         if writer.unsigned() > 0 {
                             match writer.checkpoint(&now()) {
                                 Ok(r) => emit(&r),
@@ -254,11 +275,55 @@ impl phurax_core::Extension for AuditTrailExtension {
         if let Some((sink, tx)) = running {
             phurax_core::audit::clear_sink(&sink);
             let (done, wait) = oneshot::channel();
-            if tx.send(Message::Stop(done)).is_ok() {
-                let _ = tokio::time::timeout(Duration::from_secs(5), wait).await;
-            }
+            let _ = tokio::time::timeout(Duration::from_secs(5), async move {
+                if tx.send(Message::Stop(done)).await.is_ok() {
+                    let _ = wait.await;
+                }
+            })
+            .await;
         }
     }
+}
+
+/// The sink of `phurax::audit`: queues an event for the writer without
+/// ever waiting; when the queue is full, the event is counted in `dropped`.
+fn queue_sink(tx: mpsc::Sender<Message>, dropped: Arc<AtomicU64>) -> phurax_core::audit::AuditSink {
+    Arc::new(move |level, fields| {
+        if let Err(mpsc::error::TrySendError::Full(_)) =
+            tx.try_send(Message::Event(level.to_string(), fields, now()))
+        {
+            // No logging here (inside the subscriber): the writer reports
+            // the gap with the next record.
+            dropped.fetch_add(1, Ordering::Relaxed);
+            metrics::counter!("audit_trail_dropped_total").increment(1);
+        }
+    })
+}
+
+/// An `audit_trail.dropped` event with the number of events dropped since
+/// the last one, if any were.
+fn note_dropped(
+    writer: &mut Writer,
+    dropped: &AtomicU64,
+) -> Option<std::result::Result<String, String>> {
+    let n = dropped.swap(0, Ordering::Relaxed);
+    (n > 0).then(|| {
+        tracing::warn!(
+            count = n,
+            queue = QUEUE,
+            "audit trail: the queue was full and audit events were dropped; an \
+             audit_trail.dropped record marks the gap"
+        );
+        writer.event(
+            &now(),
+            serde_json::json!({
+                "action": "audit_trail.dropped",
+                "count": n,
+                "level": "error",
+                "message": "audit events dropped: the audit trail queue was full",
+            }),
+        )
+    })
 }
 
 #[cfg(test)]
@@ -302,5 +367,32 @@ mod tests {
         assert!(!ephemeral && k.id() == "a1");
         let (k, ephemeral) = key("", Profile::Test).unwrap();
         assert!(ephemeral && k.id() == "dev");
+    }
+
+    #[tokio::test]
+    async fn a_flood_is_bounded_counted_and_recorded() {
+        let (tx, mut rx) = mpsc::channel::<Message>(4);
+        let dropped = Arc::new(AtomicU64::new(0));
+        let sink = queue_sink(tx, dropped.clone());
+        // Never blocks, never grows past the queue.
+        for i in 0..1000 {
+            let mut fields = Map::new();
+            fields.insert("action".into(), format!("flood.{i}").into());
+            sink("INFO", fields);
+        }
+        assert_eq!(dropped.load(Ordering::Relaxed), 996);
+        let mut queued = 0;
+        while rx.try_recv().is_ok() {
+            queued += 1;
+        }
+        assert_eq!(queued, 4);
+        // The gap becomes a record of the chain, then the count restarts.
+        let (key, _) = key("", Profile::Test).unwrap();
+        let mut writer = Writer::new("t/1", key);
+        writer.start(&now(), Map::new()).unwrap();
+        let record = note_dropped(&mut writer, &dropped).unwrap().unwrap();
+        assert!(record.contains("audit_trail.dropped"), "{record}");
+        assert!(record.contains("\"count\":996"), "{record}");
+        assert!(note_dropped(&mut writer, &dropped).is_none());
     }
 }

@@ -4,8 +4,14 @@
 //!
 //! ```toml
 //! [app]
-//! namespace = "orders"   # default: `app.name`, else the executable's name
+//! namespace = "orders"   # default: `app.name`, else (dev and test only) the executable's name
 //! ```
+//!
+//! In prod, an application that uses Redis must set `app.namespace` or
+//! `app.name`: the executable's name is often the same for every
+//! application (`server`, `app` in container images), and two applications
+//! with one namespace on one Redis would share sessions, WebSocket tickets,
+//! rate limits and idempotency records.
 //!
 //! Every key starts with `phurax:<namespace>:`, and values that grant
 //! access (WebSocket tickets, sessions, passkeys) also carry the namespace,
@@ -170,7 +176,7 @@ mod tests {
             "shop--1"
         );
         assert!(app_namespace(&config("[app]\nnamespace = \"***\"")).is_err());
-        // Without either: the executable's name, never empty.
+        // Without either: the executable's name, never empty (dev/test).
         let ns = app_namespace(&config("")).unwrap();
         assert!(!ns.is_empty() && ns.len() <= MAX_LEN);
         assert!(!ns.contains(['*', '?', '[', ']', '\\', ':']));
@@ -217,6 +223,23 @@ mod tests {
         )
         .unwrap();
         assert!(Binding::load(&short).is_err());
+    }
+
+    #[test]
+    fn prod_needs_an_explicit_namespace() {
+        let prod = |toml: &str| Config::from_toml_str(toml, phurax_core::Profile::Prod).unwrap();
+        // Two images that both call their binary `server` must not share
+        // one namespace by accident.
+        let err = app_namespace(&prod("")).unwrap_err().to_string();
+        assert!(err.contains("app.name"), "{err}");
+        assert_eq!(
+            app_namespace(&prod("[app]\nname = \"orders\"")).unwrap(),
+            "orders"
+        );
+        assert_eq!(
+            app_namespace(&prod("[app]\nnamespace = \"billing\"")).unwrap(),
+            "billing"
+        );
     }
 
     #[test]

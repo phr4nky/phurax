@@ -36,6 +36,11 @@
 //!   logged at most every 30 s per cache.
 //! - Concurrent calls with the same key on one instance wait for one
 //!   computation; Redis evicts by its own `maxmemory` policy (no `max`).
+//! - [`invalidate`] first bumps the cache's generation
+//!   (`<prefix>:<cache name>#generation`), then deletes the entries. A value
+//!   computed by a load that began before (on any instance) is returned to
+//!   its caller but not stored, so an old value never outlives the
+//!   invalidation.
 //!
 //! ```toml
 //! [cache.redis]
@@ -347,6 +352,21 @@ mod redis_store {
         out
     }
 
+    /// The glob of a cache's entries (what an invalidation deletes).
+    pub(super) fn entries_pattern(prefix: &str, name: &str) -> String {
+        format!("{prefix}:{}:*", escape_glob(name))
+    }
+
+    /// The generation of a cache: never matched by [`entries_pattern`].
+    pub(super) fn generation_key(prefix: &str, name: &str) -> String {
+        format!("{prefix}:{name}#generation")
+    }
+
+    /// Stores the value only while the cache's generation is the one read
+    /// before the value was computed (no invalidation in between).
+    const SET_IF_GENERATION: &str = "if (redis.call('GET', KEYS[2]) or '') == ARGV[2] then \
+         redis.call('SET', KEYS[1], ARGV[1], 'PX', ARGV[3]) return 1 end return 0";
+
     /// Runs its closure when dropped.
     struct OnDrop<F: FnMut()>(F);
 
@@ -395,6 +415,12 @@ mod redis_store {
             self.owned.get().copied().unwrap_or(self.name)
         }
 
+        /// Bumped by every invalidation. Outside the entries' pattern
+        /// (`<prefix>:<name>:*`), so deleting the entries keeps it.
+        fn generation_key(&self, shared: &Shared) -> String {
+            generation_key(&shared.prefix, self.name())
+        }
+
         fn warn(&self, what: &str, error: &dyn std::fmt::Display) {
             let mut last = self.last_warning.lock().unwrap_or_else(|e| e.into_inner());
             if last.is_none_or(|t| t.elapsed() > Duration::from_secs(30)) {
@@ -407,9 +433,22 @@ mod redis_store {
     impl<K: Send, V: Send + Sync> Clear for RedisCache<K, V> {
         fn clear(&self) -> BoxFuture<'_, ()> {
             Box::pin(async move {
+                // Loads on this instance that are still running are not
+                // joined by later calls.
+                *self.inflight.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 let Some(shared) = shared() else { return };
-                let pattern = format!("{}:{}:*", shared.prefix, escape_glob(self.name()));
+                let pattern = entries_pattern(&shared.prefix, self.name());
                 let mut conn = shared.conn.clone();
+                // Generation first: a load that read the old one does not
+                // store its value after the entries are gone.
+                if let Err(e) = redis::cmd("INCR")
+                    .arg(self.generation_key(&shared))
+                    .query_async::<i64>(&mut conn)
+                    .await
+                {
+                    tracing::warn!(cache = self.name(), error = %e, "Redis cache could not be invalidated");
+                    return;
+                }
                 let mut cursor = 0u64;
                 loop {
                     let res: redis::RedisResult<(u64, Vec<String>)> = redis::cmd("SCAN")
@@ -528,11 +567,18 @@ mod redis_store {
                 return compute.await;
             };
             let mut conn = shared.conn.clone();
-            match redis::cmd("GET")
+            let gkey = self.generation_key(&shared);
+            // The entry and the generation it belongs to, read together.
+            let mut generation = None;
+            match redis::cmd("MGET")
                 .arg(&rkey)
-                .query_async::<Option<Vec<u8>>>(&mut conn)
+                .arg(&gkey)
+                .query_async::<(Option<Vec<u8>>, Option<String>)>(&mut conn)
                 .await
-            {
+                .map(|(value, g)| {
+                    generation = Some(g.unwrap_or_default());
+                    value
+                }) {
                 Ok(Some(bytes)) => match serde_json::from_slice::<V>(&bytes) {
                     Ok(v) => {
                         self.hits.fetch_add(1, Ordering::Relaxed);
@@ -547,15 +593,20 @@ mod redis_store {
             }
             self.misses.fetch_add(1, Ordering::Relaxed);
             let value = compute.await?;
+            // Without the generation (Redis failed) nothing is stored.
+            let Some(generation) = generation else {
+                return Ok(value);
+            };
             match serde_json::to_vec(&value) {
                 Ok(bytes) if bytes.len() <= shared.max_value_bytes => {
                     let ttl_ms = self.ttl.as_millis().max(1) as u64;
-                    if let Err(e) = redis::cmd("SET")
-                        .arg(&rkey)
+                    if let Err(e) = redis::Script::new(SET_IF_GENERATION)
+                        .key(&rkey)
+                        .key(&gkey)
                         .arg(bytes)
-                        .arg("PX")
+                        .arg(generation)
                         .arg(ttl_ms)
-                        .query_async::<()>(&mut conn)
+                        .invoke_async::<i64>(&mut conn)
                         .await
                     {
                         self.warn("the value could not be stored", &e);
@@ -714,5 +765,24 @@ mod tests {
         let shop = redis_store::default_prefix("shop");
         assert_eq!(shop, "phurax:shop:cache");
         assert_ne!(shop, redis_store::default_prefix("admin"));
+    }
+
+    /// An invalidation deletes the entries but must keep the generation it
+    /// bumped: a deleted generation would read like an older one again.
+    #[cfg(feature = "redis")]
+    #[test]
+    fn the_generation_survives_an_invalidation() {
+        fn glob(pattern: &str, s: &str) -> bool {
+            // Enough for `<literal>*` with escapes.
+            let lit = pattern.strip_suffix('*').unwrap().replace('\\', "");
+            s.starts_with(&lit)
+        }
+        let pattern = redis_store::entries_pattern("phurax:shop:cache", "Cards::card");
+        let generation = redis_store::generation_key("phurax:shop:cache", "Cards::card");
+        assert!(glob(&pattern, "phurax:shop:cache:Cards::card:ab12"));
+        assert!(!glob(&pattern, &generation), "{generation}");
+        // Nor by the entries of another cache whose name starts the same.
+        let other = redis_store::entries_pattern("phurax:shop:cache", "Cards::card#generation");
+        assert!(!glob(&other, &generation));
     }
 }

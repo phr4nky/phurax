@@ -130,6 +130,44 @@ fn endpoint(raw: &str, default_scheme: &str) -> Option<(String, String)> {
     Some((format!("{scheme}://{authority}"), host.to_ascii_lowercase()))
 }
 
+/// The servers of a comma-separated list (`messaging.url`). A password may
+/// contain `,`: a piece is joined with the following ones up to the next
+/// one that has credentials (an `@`) without starting a URL of its own, so
+/// no part of a password becomes an entry. In a list without schemes that
+/// can merge servers (one entry instead of several), never leak.
+fn servers(list: &str) -> Vec<String> {
+    let pieces: Vec<&str> = list.split(',').collect();
+    let has_credentials = |p: &str| {
+        let rest = p.split_once("://").map_or(p, |(_, r)| r);
+        rest.split(['/', '?', '#'])
+            .next()
+            .unwrap_or("")
+            .contains('@')
+    };
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < pieces.len() {
+        // The last piece up to the next URL that still holds credentials.
+        let mut end = i;
+        for (j, piece) in pieces.iter().enumerate().skip(i + 1) {
+            if piece.contains("://") {
+                break;
+            }
+            if has_credentials(piece) {
+                end = j;
+            }
+        }
+        // The current piece has its own credentials and the rest are
+        // plain servers: no join needed.
+        if has_credentials(pieces[i]) && !pieces[i + 1..=end].iter().any(|p| has_credentials(p)) {
+            end = i;
+        }
+        out.push(pieces[i..=end].join(","));
+        i = end + 1;
+    }
+    out
+}
+
 fn table(config: &Config, key: &str) -> BTreeMap<String, Value> {
     config
         .get_opt::<BTreeMap<String, Value>>(key)
@@ -170,7 +208,7 @@ pub fn inventory(config: &Config) -> Vec<ThirdParty> {
     }
     if let Some(url) = text(config, "messaging.url") {
         let broker = text(config, "messaging.broker").unwrap_or_else(|| "broker".into());
-        for (i, one) in url.split(',').enumerate() {
+        for (i, one) in servers(&url).iter().enumerate() {
             let name = if i == 0 {
                 broker.clone()
             } else {
@@ -430,6 +468,46 @@ mod tests {
         assert!(endpoint("", "https").is_none());
         assert!(endpoint("https://", "https").is_none());
         assert!(endpoint("https://user:pw@", "https").is_none());
+    }
+
+    #[test]
+    fn messaging_passwords_with_commas_never_leak() {
+        let hosts = |url: &str| -> Vec<(String, String)> {
+            let c = config(&format!(
+                "[messaging]\nbroker = \"nats\"\nurl = \"{url}\"\n"
+            ));
+            inventory(&c)
+                .into_iter()
+                .filter(|p| p.kind == "broker")
+                .map(|p| (p.endpoint, p.host))
+                .collect()
+        };
+        for url in [
+            "nats://app:MARK,ER@nats.internal:4222",
+            "nats://app:MA,RK,ER@nats.internal:4222",
+            "nats://app:MARK,ER@nats.internal:4222,nats://other.internal:4222",
+            "nats://other.internal:4222,nats://app:MARK,ER@nats.internal:4222",
+        ] {
+            let found = hosts(url);
+            let text = format!("{found:?}");
+            assert!(
+                !text.contains("MA") && !text.contains("ER") && !text.contains("app"),
+                "{url}: {text}"
+            );
+            assert!(
+                found.iter().any(|(_, h)| h == "nats.internal"),
+                "{url}: {text}"
+            );
+        }
+        // Plain lists keep every server.
+        assert_eq!(
+            servers("kafka-1:9092,kafka-2:9092,kafka-3:9092"),
+            vec!["kafka-1:9092", "kafka-2:9092", "kafka-3:9092"]
+        );
+        assert_eq!(
+            servers("nats://u:p@a:4222,b:4222"),
+            vec!["nats://u:p@a:4222", "b:4222"]
+        );
     }
 
     #[test]
