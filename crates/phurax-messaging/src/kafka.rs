@@ -242,22 +242,20 @@ impl Broker for KafkaBroker {
                         let position =
                             format!("kafka:{}:{}:{}", msg.topic(), msg.partition(), msg.offset());
                         // The offset is committed only once the message is
-                        // handled or dead-lettered: while the dead-letter
-                        // topic cannot be written, the message is handled
-                        // again (the partition waits, keeping its order).
-                        let mut attempt = 0;
-                        while dispatch
-                            .handle(
-                                key.clone(),
-                                headers.clone(),
-                                payload.clone(),
-                                Some(position.clone()),
-                            )
+                        // handled or dead-lettered. While the dead-letter
+                        // topic cannot be written, the dead letter is
+                        // published again with backoff (the partition waits,
+                        // keeping its order); after messaging.
+                        // dead_letter_retries the consumer stops uncommitted
+                        // and the health check reports it.
+                        let delivery = dispatch
+                            .handle(key, headers, payload, Some(position.clone()))
+                            .await;
+                        if !dispatch
+                            .settle_in_place(delivery, &position, crate::retry_delay)
                             .await
-                            == crate::Delivery::Retry
                         {
-                            tokio::time::sleep(crate::retry_delay(attempt)).await;
-                            attempt += 1;
+                            return;
                         }
                         if let Err(e) = consumer.commit_message(&msg, CommitMode::Async) {
                             tracing::warn!(topic = %topic, error = %e, "offset commit failed");

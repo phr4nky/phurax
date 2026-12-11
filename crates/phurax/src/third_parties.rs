@@ -131,39 +131,61 @@ fn endpoint(raw: &str, default_scheme: &str) -> Option<(String, String)> {
 }
 
 /// The servers of a comma-separated list (`messaging.url`). A password may
-/// contain `,`: a piece is joined with the following ones up to the next
-/// one that has credentials (an `@`) without starting a URL of its own, so
-/// no part of a password becomes an entry. In a list without schemes that
-/// can merge servers (one entry instead of several), never leak.
+/// contain `,` (and after it `/`, `?`, `#` or even `://`), so no part of a
+/// password may become an entry of its own:
+/// - a piece that is neither a plain server (`[scheme://]host[:port]`, the
+///   port a number) nor holds credentials (an `@` anywhere, as
+///   [`endpoint`] cuts credentials at the last `@`) is the start of a
+///   password: it is joined with the following pieces;
+/// - the following pieces up to the next URL that hold credentials belong
+///   to it too.
+///
+/// In a list without schemes that can merge servers (one entry instead of
+/// several), never leak.
 fn servers(list: &str) -> Vec<String> {
     let pieces: Vec<&str> = list.split(',').collect();
-    let has_credentials = |p: &str| {
-        let rest = p.split_once("://").map_or(p, |(_, r)| r);
-        rest.split(['/', '?', '#'])
-            .next()
-            .unwrap_or("")
-            .contains('@')
+    let after_scheme =
+        |p: &'_ str| -> String { p.split_once("://").map_or(p, |(_, r)| r).to_string() };
+    let has_credentials = |p: &str| after_scheme(p).contains('@');
+    let plain_server = |p: &str| {
+        let rest = after_scheme(p);
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        if authority.starts_with('[') {
+            return match authority.split_once(']') {
+                Some((_, "")) => true,
+                Some((_, port)) => port
+                    .strip_prefix(':')
+                    .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())),
+                None => false,
+            };
+        }
+        match authority.split_once(':') {
+            None => !authority.is_empty(),
+            Some((host, port)) => {
+                !host.is_empty() && !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit())
+            }
+        }
     };
     let mut out = Vec::new();
     let mut i = 0;
     while i < pieces.len() {
-        // The last piece up to the next URL that still holds credentials.
         let mut end = i;
-        for (j, piece) in pieces.iter().enumerate().skip(i + 1) {
+        while end + 1 < pieces.len() && !has_credentials(pieces[end]) && !plain_server(pieces[end])
+        {
+            end += 1;
+        }
+        // The last piece up to the next URL that still holds credentials.
+        let mut last = end;
+        for (j, piece) in pieces.iter().enumerate().skip(end + 1) {
             if piece.contains("://") {
                 break;
             }
             if has_credentials(piece) {
-                end = j;
+                last = j;
             }
         }
-        // The current piece has its own credentials and the rest are
-        // plain servers: no join needed.
-        if has_credentials(pieces[i]) && !pieces[i + 1..=end].iter().any(|p| has_credentials(p)) {
-            end = i;
-        }
-        out.push(pieces[i..=end].join(","));
-        i = end + 1;
+        out.push(pieces[i..=last].join(","));
+        i = last + 1;
     }
     out
 }
@@ -487,6 +509,13 @@ mod tests {
             "nats://app:MA,RK,ER@nats.internal:4222",
             "nats://app:MARK,ER@nats.internal:4222,nats://other.internal:4222",
             "nats://other.internal:4222,nats://app:MARK,ER@nats.internal:4222",
+            // A delimiter after the comma (K54 bypass).
+            "nats://app:MARK,ER/XX@nats.internal:4222",
+            "nats://app:MARK,ER?XX@nats.internal:4222",
+            "nats://app:MARK,ER#XX@nats.internal:4222",
+            "nats://app:MA,RK/E,R@nats.internal:4222",
+            "nats://app:MARK,ER://XX@nats.internal:4222",
+            "nats://app:MARK,ER/XX@nats.internal:4222,nats://other.internal:4222",
         ] {
             let found = hosts(url);
             let text = format!("{found:?}");

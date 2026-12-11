@@ -36,8 +36,17 @@
 //! type, breaks the type's `#[derive(Validate)]` rules, or whose handler
 //! returns an error, is published to `<topic>.dlq` and acknowledged, so a
 //! single poisoned message never blocks a consumer. If the dead-letter
-//! publish fails, the message is not acknowledged (Kafka: the offset is not
-//! committed) and is handled again after a pause: at-least-once.
+//! publish fails, the message is never acknowledged or dropped:
+//! - Kafka publishes the dead letter again (not the handler) with backoff
+//!   (1 s doubling to 30 s), at most `messaging.dead_letter_retries` times
+//!   (default 12, about four minutes). Then the consumer stops without
+//!   committing the offset and the messaging health check reports it, until
+//!   the dead-letter topic is writable and the application restarts.
+//! - JetStream redelivers the message after the same backoff (the handler
+//!   runs again; other messages keep flowing). After
+//!   `messaging.dead_letter_retries` deliveries the health check reports
+//!   the consumer until the message is settled.
+//! - Core NATS has no redelivery: the message is lost and logged.
 //!
 //! Consumers start a new trace for each message and link to the trace named
 //! in its `traceparent` header, as anyone who can publish to the topic sets
@@ -388,6 +397,8 @@ pub struct Messaging {
     /// `messaging.trust_incoming_context`: consumers continue the trace
     /// named in a message (else they start one and link to it).
     trust_trace: bool,
+    /// Consumers that cannot dead-letter a failed message (health check).
+    stalled: Stalled,
 }
 
 impl Messaging {
@@ -771,20 +782,70 @@ fn structured_cloudevent(
 }
 
 /// What the broker loop does with a message after [`Dispatch::handle`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 #[must_use]
 enum Delivery {
     /// Handled, or published to the dead-letter topic: acknowledge it.
     Done,
-    /// Failed, and the dead-letter publish failed too: do not acknowledge,
-    /// deliver it again later (at-least-once).
-    Retry,
+    /// Failed, and the dead-letter publish failed too: do not acknowledge.
+    /// Kafka publishes the dead letter again in place
+    /// ([`Dispatch::settle_in_place`]); JetStream redelivers the message.
+    Retry(DeadLetter),
+}
+
+/// A dead letter whose publish failed, kept to publish it again without
+/// running the handler again.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DeadLetter {
+    topic: String,
+    key: Option<Vec<u8>>,
+    headers: TraceHeaders,
+    body: Vec<u8>,
 }
 
 /// How long a broker loop waits before handling a message again whose
 /// dead-letter publish failed: doubling from one second up to 30 seconds.
 fn retry_delay(attempt: u32) -> std::time::Duration {
     std::time::Duration::from_secs(1u64 << attempt.min(5)).min(std::time::Duration::from_secs(30))
+}
+
+/// Default of `messaging.dead_letter_retries`: with [`retry_delay`] about
+/// four minutes before a consumer gives up on a dead letter.
+const DEFAULT_DEAD_LETTER_RETRIES: u32 = 12;
+
+/// Consumers that cannot get a failed message into its dead-letter topic.
+/// While one is listed, the messaging health check is down: the message is
+/// neither acknowledged nor dropped, so an operator has to act (grant write
+/// access to `<topic>.dlq`, create it, raise its size limit) and restart.
+/// One entry per consumer, so the map is bounded by the consumer count.
+#[derive(Clone, Default)]
+struct Stalled(Arc<Mutex<std::collections::BTreeMap<String, (String, String)>>>);
+
+impl Stalled {
+    fn report(&self, consumer: String, position: String, problem: String) {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(consumer, (position, problem));
+    }
+
+    /// The message at `position` was settled after all: clear its report.
+    fn settled(&self, consumer: &str, position: &str) {
+        let mut map = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if map.get(consumer).is_some_and(|(p, _)| p == position) {
+            map.remove(consumer);
+        }
+    }
+
+    fn problems(&self) -> Option<String> {
+        let map = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        (!map.is_empty()).then(|| {
+            map.iter()
+                .map(|(consumer, (_, problem))| format!("{consumer}: {problem}"))
+                .collect::<Vec<_>>()
+                .join("; ")
+        })
+    }
 }
 
 /// Runs one consumer's handler for a message: size limit, decoding, dead
@@ -796,10 +857,101 @@ struct Dispatch {
     handler: Handler,
     max_payload: usize,
     dead_letter: bool,
+    /// `messaging.dead_letter_retries`: how often a failed dead-letter
+    /// publish is tried again before the consumer reports itself stalled.
+    dead_letter_retries: u32,
     messaging: Messaging,
 }
 
 impl Dispatch {
+    /// The name of this consumer in health reports.
+    fn consumer(&self) -> String {
+        format!("{} ({})", self.topic, self.handler_name)
+    }
+
+    /// Publishes a dead letter, with metrics and an error log on failure.
+    async fn publish_dead_letter(&self, letter: &DeadLetter) -> Result<()> {
+        let sent = self
+            .messaging
+            .broker
+            .publish(
+                &letter.topic,
+                letter.key.as_deref(),
+                &letter.headers,
+                letter.body.clone(),
+            )
+            .await;
+        metrics::counter!(
+            "messaging_dead_letters_total",
+            "system" => self.messaging.kind,
+            "destination" => destination_label(&self.topic),
+            "error_type" => if sent.is_ok() { "none" } else { "publish_failed" },
+        )
+        .increment(1);
+        if let Err(e) = &sent {
+            tracing::error!(topic = %letter.topic, error = %e, "dead-letter publish failed; the message is not acknowledged");
+        }
+        sent
+    }
+
+    /// Kafka: a partition is consumed in order, so a message whose dead
+    /// letter cannot be published is settled in place. The dead letter (not
+    /// the handler) is published again with backoff, at most
+    /// `messaging.dead_letter_retries` times. Returns `true` once the offset
+    /// may be committed; `false` when the consumer must stop: the message
+    /// is then neither committed nor dropped, the consumer is reported in
+    /// the health check and its partitions go to the group's other members
+    /// (or wait for a restart), which start again at this message.
+    async fn settle_in_place(
+        &self,
+        delivery: Delivery,
+        position: &str,
+        delay: impl Fn(u32) -> std::time::Duration,
+    ) -> bool {
+        let Delivery::Retry(letter) = delivery else {
+            return true;
+        };
+        for attempt in 0..self.dead_letter_retries {
+            tokio::time::sleep(delay(attempt)).await;
+            if self.publish_dead_letter(&letter).await.is_ok() {
+                return true;
+            }
+        }
+        let problem = format!(
+            "consumer stopped: the failed message at {position} could not be published to \
+             `{}` after {} retries; it is not committed. Make the dead-letter topic writable \
+             and restart",
+            letter.topic, self.dead_letter_retries
+        );
+        tracing::error!(topic = %self.topic, handler = self.handler_name, %position, "{problem}");
+        self.messaging
+            .stalled
+            .report(self.consumer(), position.to_string(), problem);
+        false
+    }
+
+    /// JetStream: redelivery is per message, so the stream keeps flowing.
+    /// After `messaging.dead_letter_retries` redeliveries the consumer is
+    /// reported in the health check until the message is settled.
+    fn note_redelivery(&self, delivery: &Delivery, position: &str, delivered: u64) {
+        match delivery {
+            Delivery::Done => self.messaging.stalled.settled(&self.consumer(), position),
+            Delivery::Retry(letter) if delivered > u64::from(self.dead_letter_retries) => {
+                self.messaging.stalled.report(
+                    self.consumer(),
+                    position.to_string(),
+                    format!(
+                        "the failed message at {position} could not be published to `{}` \
+                         in {delivered} deliveries; it is redelivered until the \
+                         dead-letter topic is writable",
+                        letter.topic
+                    ),
+                );
+            }
+            Delivery::Retry(_) => {}
+        }
+    }
+
     /// `position`: where the broker keeps the message (the same on every
     /// redelivery), used as its id when the producer assigned none.
     async fn handle(
@@ -896,29 +1048,20 @@ impl Dispatch {
             "message could not be handled"
         );
         if self.dead_letter {
-            let dlq = format!("{}.dlq", self.topic);
             // Oversized payloads are not forwarded (they would be rejected
             // again); the dead letter records the reason only.
-            let body = if payload.len() > self.max_payload {
-                Vec::new()
-            } else {
-                payload
+            let letter = DeadLetter {
+                topic: format!("{}.dlq", self.topic),
+                key,
+                headers,
+                body: if payload.len() > self.max_payload {
+                    Vec::new()
+                } else {
+                    payload
+                },
             };
-            let sent = self
-                .messaging
-                .broker
-                .publish(&dlq, key.as_deref(), &headers, body)
-                .await;
-            metrics::counter!(
-                "messaging_dead_letters_total",
-                "system" => self.messaging.kind,
-                "destination" => destination,
-                "error_type" => if sent.is_ok() { "none" } else { "publish_failed" },
-            )
-            .increment(1);
-            if let Err(e) = sent {
-                tracing::error!(topic = %dlq, error = %e, "dead-letter publish failed; the message is not acknowledged and is handled again");
-                return Delivery::Retry;
+            if self.publish_dead_letter(&letter).await.is_err() {
+                return Delivery::Retry(letter);
             }
         }
         Delivery::Done
@@ -933,6 +1076,9 @@ impl HealthCheck for MessagingHealth {
         self.0.kind
     }
     async fn check(&self) -> std::result::Result<(), String> {
+        if let Some(problems) = self.0.stalled.problems() {
+            return Err(problems);
+        }
         self.0.broker.health().await
     }
 }
@@ -1050,6 +1196,7 @@ impl Extension for MessagingExtension {
             max_payload,
             cloudevents: cloudevents_source(config)?,
             trust_trace: config.get_or("messaging.trust_incoming_context", false)?,
+            stalled: Stalled::default(),
         };
         container.add_health_check(Arc::new(MessagingHealth(messaging.clone())));
         container.insert(messaging);
@@ -1064,6 +1211,8 @@ impl Extension for MessagingExtension {
         let messaging = container.get::<Messaging>().await?;
         let default_group = default_group(config)?;
         let dead_letter: bool = config.get_or("messaging.dead_letter", true)?;
+        let dead_letter_retries: u32 =
+            config.get_or("messaging.dead_letter_retries", DEFAULT_DEAD_LETTER_RETRIES)?;
         for reg in inventory::iter::<ConsumerRegistration> {
             let handler = (reg.build)(container).await?;
             let group = reg.group.unwrap_or(&default_group);
@@ -1073,6 +1222,7 @@ impl Extension for MessagingExtension {
                 handler,
                 max_payload: messaging.max_payload,
                 dead_letter,
+                dead_letter_retries,
                 messaging: (*messaging).clone(),
             });
             let task = messaging.broker.consume(reg.topic, group, dispatch).await?;
@@ -1307,12 +1457,14 @@ mod delivery_tests {
             handler,
             max_payload: 1024,
             dead_letter,
+            dead_letter_retries: 3,
             messaging: Messaging {
                 broker: Arc::new(NoDeadLetters),
                 kind: "memory",
                 max_payload: 1024,
                 cloudevents: None,
                 trust_trace: false,
+                stalled: Stalled::default(),
             },
         }
     }
@@ -1332,15 +1484,15 @@ mod delivery_tests {
     async fn dead_letter_failures() {
         let failing = Handler::json(|_: u32| async { Err(Error::conflict("no")) });
         let d = dispatch(failing.clone(), true);
-        assert_eq!(
+        assert!(matches!(
             d.handle(None, Vec::new(), b"7".to_vec(), None).await,
-            Delivery::Retry
-        );
+            Delivery::Retry(_)
+        ));
         // Undecodable payloads too.
-        assert_eq!(
+        assert!(matches!(
             d.handle(None, Vec::new(), b"not json".to_vec(), None).await,
-            Delivery::Retry
-        );
+            Delivery::Retry(_)
+        ));
         // Handled messages, and failures without dead letters, are done.
         let ok = dispatch(Handler::json(|_: u32| async { Ok(()) }), true);
         assert_eq!(
@@ -1354,6 +1506,123 @@ mod delivery_tests {
         );
         assert_eq!(retry_delay(0), std::time::Duration::from_secs(1));
         assert_eq!(retry_delay(40), std::time::Duration::from_secs(30));
+    }
+
+    /// A broker whose dead-letter topic accepts a publish only after
+    /// `fail` refusals; counts handler runs and publishes.
+    #[derive(Default)]
+    struct FlakyDeadLetters {
+        fail: std::sync::atomic::AtomicU32,
+        published: std::sync::atomic::AtomicU32,
+    }
+
+    #[async_trait]
+    impl Broker for FlakyDeadLetters {
+        async fn publish(
+            &self,
+            _topic: &str,
+            _key: Option<&[u8]>,
+            _headers: &[(String, String)],
+            _payload: Vec<u8>,
+        ) -> Result<()> {
+            use std::sync::atomic::Ordering::SeqCst;
+            self.published.fetch_add(1, SeqCst);
+            let left = self.fail.load(SeqCst);
+            if left > 0 {
+                self.fail.store(left - 1, SeqCst);
+                Err(Error::unavailable("dead-letter topic not writable"))
+            } else {
+                Ok(())
+            }
+        }
+        async fn consume(
+            &self,
+            _topic: &str,
+            _group: &str,
+            _dispatch: Arc<Dispatch>,
+        ) -> Result<tokio::task::JoinHandle<()>> {
+            unreachable!()
+        }
+        async fn health(&self) -> std::result::Result<(), String> {
+            Ok(())
+        }
+    }
+
+    /// Kafka settles a message whose dead letter cannot be published in
+    /// place, but only `dead_letter_retries` times: then the consumer stops
+    /// without committing (never drops the message) and the health check
+    /// reports it. The handler is not run again.
+    #[test]
+    fn dead_letter_retries_are_bounded_and_reported() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(bounded_retries());
+    }
+
+    async fn bounded_retries() {
+        use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
+        let runs = Arc::new(AtomicU32::new(0));
+        let counter = runs.clone();
+        let failing = Handler::json(move |_: u32| {
+            counter.fetch_add(1, SeqCst);
+            async { Err(Error::conflict("no")) }
+        });
+        let no_wait = |_| std::time::Duration::ZERO;
+
+        // The DLQ never accepts: 1 + 3 publishes, then stop and report.
+        let broker = Arc::new(FlakyDeadLetters::default());
+        broker.fail.store(u32::MAX, SeqCst);
+        let mut d = dispatch(failing.clone(), true);
+        d.messaging.broker = broker.clone();
+        let health = MessagingHealth(d.messaging.clone());
+        assert!(health.check().await.is_ok());
+        let delivery = d.handle(None, Vec::new(), b"7".to_vec(), None).await;
+        assert!(
+            !d.settle_in_place(delivery, "kafka:orders:0:42", no_wait)
+                .await
+        );
+        assert_eq!(broker.published.load(SeqCst), 4);
+        assert_eq!(runs.load(SeqCst), 1, "the handler is not run again");
+        let report = health.check().await.unwrap_err();
+        assert!(report.contains("kafka:orders:0:42"), "{report}");
+        assert!(report.contains("orders.dlq"), "{report}");
+
+        // The DLQ accepts on the second retry: commit, nothing reported.
+        let broker = Arc::new(FlakyDeadLetters::default());
+        broker.fail.store(2, SeqCst);
+        let mut d = dispatch(failing, true);
+        d.messaging.broker = broker.clone();
+        let delivery = d.handle(None, Vec::new(), b"7".to_vec(), None).await;
+        assert!(
+            d.settle_in_place(delivery, "kafka:orders:0:43", no_wait)
+                .await
+        );
+        assert_eq!(broker.published.load(SeqCst), 3);
+        assert!(MessagingHealth(d.messaging.clone()).check().await.is_ok());
+
+        // JetStream: reported once the deliveries exceed the bound, cleared
+        // when the message is settled.
+        let letter = DeadLetter {
+            topic: "orders.dlq".into(),
+            key: None,
+            headers: Vec::new(),
+            body: Vec::new(),
+        };
+        let health = MessagingHealth(d.messaging.clone());
+        d.note_redelivery(&Delivery::Retry(letter.clone()), "nats:S:9", 3);
+        assert!(health.check().await.is_ok());
+        d.note_redelivery(&Delivery::Retry(letter), "nats:S:9", 4);
+        assert!(health.check().await.unwrap_err().contains("nats:S:9"));
+        d.note_redelivery(&Delivery::Done, "nats:S:10", 1);
+        assert!(
+            health.check().await.is_err(),
+            "another message does not clear it"
+        );
+        d.note_redelivery(&Delivery::Done, "nats:S:9", 5);
+        assert!(health.check().await.is_ok());
     }
 }
 
@@ -1424,6 +1693,7 @@ mod trace_tests {
                     max_payload: 1024,
                     cloudevents: None,
                     trust_trace: true,
+                    stalled: Stalled::default(),
                 };
                 let root = tracing::info_span!("root");
                 let root_id = {
@@ -1457,6 +1727,7 @@ mod trace_tests {
                     }),
                     max_payload: 1024,
                     dead_letter: true,
+                    dead_letter_retries: 3,
                     messaging: messaging.clone(),
                 };
                 assert_eq!(
@@ -1502,6 +1773,7 @@ mod trace_tests {
                     }),
                     max_payload: 1024,
                     dead_letter: true,
+                    dead_letter_retries: 3,
                     messaging: Messaging {
                         trust_trace: false,
                         ..messaging.clone()
