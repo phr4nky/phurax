@@ -9,7 +9,7 @@ use syn::spanned::Spanned;
 use syn::{Data, DeriveInput, Fields, LitStr};
 
 use crate::util::private;
-use crate::validate::{rename, serde_str};
+use crate::validate::rename;
 
 const USAGE: &str = "use #[data(personal)], #[data(sensitive)] or #[data(secret)], with optional \
                      `subject`, `encrypted`, `purpose = \"…\"` and `retention = \"30d\"`";
@@ -121,6 +121,42 @@ fn parse_field(attrs: &[syn::Attribute]) -> syn::Result<Option<FieldData>> {
     Ok(Some(d))
 }
 
+/// The JSON (output) name serde uses from `#[serde(rename = "…")]`,
+/// `#[serde(rename(serialize = "…"))]` (and the same for `rename_all`):
+/// the name a response and the OpenAPI schema carry. `rename(deserialize =
+/// "…")` alone does not change it. A form that does not parse is an error,
+/// so the metadata never silently names another field.
+fn serde_name(attrs: &[syn::Attribute], key: &str) -> syn::Result<Option<String>> {
+    let mut found = None;
+    for attr in attrs.iter().filter(|a| a.path().is_ident("serde")) {
+        attr.parse_nested_meta(|meta| {
+            if meta.path.is_ident(key) {
+                if meta.input.peek(syn::Token![=]) {
+                    found = Some(meta.value()?.parse::<LitStr>()?.value());
+                } else if meta.input.peek(syn::token::Paren) {
+                    meta.parse_nested_meta(|inner| {
+                        let value = inner.value()?.parse::<LitStr>()?.value();
+                        if inner.path.is_ident("serialize") {
+                            found = Some(value);
+                        } else if !inner.path.is_ident("deserialize") {
+                            return Err(inner.error("expected `serialize` or `deserialize`"));
+                        }
+                        Ok(())
+                    })?;
+                }
+            } else if meta.input.peek(syn::Token![=]) {
+                let _ = meta.value()?.parse::<syn::Expr>()?;
+            } else if meta.input.peek(syn::token::Paren) {
+                let content;
+                syn::parenthesized!(content in meta.input);
+                let _: TokenStream = content.parse()?;
+            }
+            Ok(())
+        })?;
+    }
+    Ok(found)
+}
+
 fn opt(s: &Option<String>) -> TokenStream {
     match s {
         Some(s) => quote!(::core::option::Option::Some(#s)),
@@ -164,7 +200,7 @@ pub fn expand(item: TokenStream) -> syn::Result<TokenStream> {
         })?;
     }
 
-    let rename_all = serde_str(&input.attrs, "rename_all");
+    let rename_all = serde_name(&input.attrs, "rename_all")?;
     let mut entries = Vec::new();
     let mut debug_fields = Vec::new();
     let mut bounds = Vec::new();
@@ -174,10 +210,11 @@ pub fn expand(item: TokenStream) -> syn::Result<TokenStream> {
         let raw = raw.strip_prefix("r#").unwrap_or(&raw).to_string();
         match parse_field(&field.attrs)? {
             Some(d) => {
-                let json = serde_str(&field.attrs, "rename").unwrap_or_else(|| match &rename_all {
-                    Some(rule) => rename(&raw, rule),
-                    None => raw.clone(),
-                });
+                let json =
+                    serde_name(&field.attrs, "rename")?.unwrap_or_else(|| match &rename_all {
+                        Some(rule) => rename(&raw, rule),
+                        None => raw.clone(),
+                    });
                 let (class, _) = d.class.expect("class set");
                 let class = syn::Ident::new(class, Span::call_site());
                 let purpose = opt(&d.purpose.or_else(|| default_purpose.clone()));
@@ -251,6 +288,55 @@ pub fn expand(item: TokenStream) -> syn::Result<TokenStream> {
 
 #[cfg(test)]
 mod tests {
+    use super::serde_name;
+
+    fn attrs(item: &str) -> Vec<syn::Attribute> {
+        let s: syn::ItemStruct = syn::parse_str(&format!("{item} struct S;")).unwrap();
+        s.attrs
+    }
+
+    #[test]
+    fn serde_names_in_every_form() {
+        let name = |a: &str, key: &str| serde_name(&attrs(a), key).unwrap();
+        assert_eq!(
+            name(r#"#[serde(rename = "x")]"#, "rename").as_deref(),
+            Some("x")
+        );
+        assert_eq!(
+            name(
+                r#"#[serde(rename(serialize = "out", deserialize = "in"))]"#,
+                "rename"
+            )
+            .as_deref(),
+            Some("out")
+        );
+        assert_eq!(
+            name(r#"#[serde(default, rename(serialize = "out"))]"#, "rename").as_deref(),
+            Some("out")
+        );
+        assert_eq!(
+            name(r#"#[serde(rename(deserialize = "in"))]"#, "rename"),
+            None
+        );
+        assert_eq!(
+            name(
+                r#"#[serde(rename_all(serialize = "camelCase"))]"#,
+                "rename_all"
+            )
+            .as_deref(),
+            Some("camelCase")
+        );
+        assert_eq!(
+            name(
+                r#"#[serde(skip_serializing_if = "Option::is_none", with(x), rename = "y")]"#,
+                "rename"
+            )
+            .as_deref(),
+            Some("y")
+        );
+        assert!(serde_name(&attrs(r#"#[serde(rename(other = "z"))]"#), "rename").is_err());
+    }
+
     #[test]
     fn retention() {
         assert!(super::valid_retention("7y"));

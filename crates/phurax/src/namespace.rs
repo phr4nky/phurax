@@ -4,8 +4,14 @@
 //!
 //! ```toml
 //! [app]
-//! namespace = "orders"   # default: `app.name`, else the executable's name
+//! namespace = "orders"   # default: `app.name`, else (dev and test only) the executable's name
 //! ```
+//!
+//! In prod, an application that uses Redis must set `app.namespace` or
+//! `app.name`: the executable's name is often the same for every
+//! application (`server`, `app` in container images), and two applications
+//! with one namespace on one Redis would share sessions, WebSocket tickets,
+//! rate limits and idempotency records.
 //!
 //! Every key starts with `phurax:<namespace>:`, and values that grant
 //! access (WebSocket tickets, sessions, passkeys) also carry the namespace,
@@ -43,8 +49,9 @@ fn executable_name() -> Option<String> {
     sanitize(exe.file_stem()?.to_str()?)
 }
 
-/// The namespace: `app.namespace`, else `app.name`, else the executable's
-/// name, else `phurax`.
+/// The namespace: `app.namespace`, else `app.name`, else (dev and test
+/// only) the executable's name, else `phurax`. In prod without either
+/// setting: a configuration error (see the module docs).
 pub(crate) fn app_namespace(config: &Config) -> Result<String> {
     if let Some(raw) = config.get_opt::<String>("app.namespace")? {
         return sanitize(&raw).ok_or_else(|| {
@@ -59,6 +66,15 @@ pub(crate) fn app_namespace(config: &Config) -> Result<String> {
         .and_then(|n| sanitize(&n))
     {
         return Ok(ns);
+    }
+    if !config.profile().is_dev_or_test() {
+        return Err(Error::config(
+            "app.name (or app.namespace) must be set in prod when Redis is used: it separates \
+             this application's keys (sessions, tickets, rate limits, idempotency records, \
+             cache) from other applications on the same Redis, and the executable's name \
+             (often `server` in container images) does not; e.g. [app] name = \"orders\" or \
+             PHURAX_APP__NAME=orders",
+        ));
     }
     Ok(executable_name().unwrap_or_else(|| "phurax".to_string()))
 }
@@ -108,10 +124,27 @@ mod tests {
             "shop--1"
         );
         assert!(app_namespace(&config("[app]\nnamespace = \"***\"")).is_err());
-        // Without either: the executable's name, never empty.
+        // Without either: the executable's name, never empty (dev/test).
         let ns = app_namespace(&config("")).unwrap();
         assert!(!ns.is_empty() && ns.len() <= MAX_LEN);
         assert!(!ns.contains(['*', '?', '[', ']', '\\', ':']));
+    }
+
+    #[test]
+    fn prod_needs_an_explicit_namespace() {
+        let prod = |toml: &str| Config::from_toml_str(toml, phurax_core::Profile::Prod).unwrap();
+        // Two images that both call their binary `server` must not share
+        // one namespace by accident.
+        let err = app_namespace(&prod("")).unwrap_err().to_string();
+        assert!(err.contains("app.name"), "{err}");
+        assert_eq!(
+            app_namespace(&prod("[app]\nname = \"orders\"")).unwrap(),
+            "orders"
+        );
+        assert_eq!(
+            app_namespace(&prod("[app]\nnamespace = \"billing\"")).unwrap(),
+            "billing"
+        );
     }
 
     #[test]

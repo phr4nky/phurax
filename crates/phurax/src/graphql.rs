@@ -34,7 +34,17 @@
 //! max_depth = 12
 //! max_complexity = 1000
 //! max_query_bytes = 32768
+//! max_root_fields = 20     # most root query fields (aliases included) per request
+//! max_root_mutations = 10  # most root mutation fields (aliases included) per request
 //! ```
+//!
+//! An alias runs a root field once more: `a: verifyCode(code: "1") b:
+//! verifyCode(code: "2") …` would try many codes in one HTTP request, which
+//! `http.rate_limit` counts once. A request with more root fields than
+//! `max_root_fields` (queries) or `max_root_mutations` (mutations), aliases
+//! and fragments included, is refused with `400` before any field runs.
+//! Keep fields that guess secrets (codes, passwords) out of GraphQL or
+//! rate-limit them in the service.
 
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
@@ -159,6 +169,8 @@ struct GraphqlConfig {
     max_depth: usize,
     max_complexity: usize,
     max_query_bytes: usize,
+    max_root_fields: usize,
+    max_root_mutations: usize,
 }
 
 impl Default for GraphqlConfig {
@@ -169,6 +181,8 @@ impl Default for GraphqlConfig {
             max_depth: 12,
             max_complexity: 1000,
             max_query_bytes: 32 * 1024,
+            max_root_fields: 20,
+            max_root_mutations: 10,
         }
     }
 }
@@ -611,6 +625,10 @@ struct State {
     schema: OnceLock<Schema>,
     resolvers: OnceLock<Vec<Resolver>>,
     max_query_bytes: usize,
+    /// Most root query fields per request (aliases included).
+    max_root_fields: usize,
+    /// Most root mutation fields per request (aliases included).
+    max_root_mutations: usize,
     /// `#[middleware(global)]`, around every request to the endpoint.
     middleware: phurax_web::middleware::GlobalChain,
 }
@@ -831,6 +849,12 @@ async fn execute(state: &State, principal: Option<Principal>, body: &Bytes) -> R
             "the application is starting",
         );
     };
+    if let Some((ty, count)) = root_fields(&request.query, request.operation_name.as_deref())
+        && let Err(message) = check_root_fields(ty, count, state)
+    {
+        tracing::warn!(target: "phurax::audit", action = "graphql.refused", count, "graphql request with too many root fields refused");
+        return bad(StatusCode::BAD_REQUEST, &message);
+    }
     let mut gql = async_graphql::Request::new(request.query);
     if let Some(vars) = request.variables.filter(|v| !v.is_null()) {
         gql = gql.variables(async_graphql::Variables::from_json(vars));
@@ -857,6 +881,100 @@ async fn execute(state: &State, principal: Option<Principal>, body: &Bytes) -> R
         .into_response()
 }
 
+/// Refuses more root fields than the limit of the operation's type.
+fn check_root_fields(
+    ty: async_graphql::parser::types::OperationType,
+    count: usize,
+    state: &State,
+) -> std::result::Result<(), String> {
+    use async_graphql::parser::types::OperationType;
+    let (max, what, key) = match ty {
+        OperationType::Mutation => (state.max_root_mutations, "mutation", "max_root_mutations"),
+        _ => (state.max_root_fields, "query", "max_root_fields"),
+    };
+    if count > max {
+        return Err(format!(
+            "the {what} has {count} root fields (aliases included), more than the {max} allowed \
+             (graphql.{key}): send fewer per request"
+        ));
+    }
+    Ok(())
+}
+
+/// How many root fields the operation that runs selects, aliases, inline
+/// fragments and fragment spreads included (`__typename` and other
+/// introspection fields not counted), with its type. Without an operation
+/// name, the largest operation of the document. `None` when the query does
+/// not parse (the executor reports that).
+fn root_fields(
+    query: &str,
+    operation_name: Option<&str>,
+) -> Option<(async_graphql::parser::types::OperationType, usize)> {
+    use async_graphql::parser::types::{DocumentOperations, Selection, SelectionSet};
+    use async_graphql::parser::types::{FragmentDefinition, OperationType};
+    use async_graphql::{Name, Positioned};
+
+    type Fragments = HashMap<Name, Positioned<FragmentDefinition>>;
+
+    fn count(
+        set: &SelectionSet,
+        fragments: &Fragments,
+        memo: &mut HashMap<Name, usize>,
+        visiting: &mut std::collections::HashSet<Name>,
+    ) -> usize {
+        let mut n = 0usize;
+        for item in &set.items {
+            n = n.saturating_add(match &item.node {
+                Selection::Field(f) => usize::from(!f.node.name.node.starts_with("__")),
+                Selection::InlineFragment(i) => {
+                    count(&i.node.selection_set.node, fragments, memo, visiting)
+                }
+                Selection::FragmentSpread(s) => {
+                    let name = &s.node.fragment_name.node;
+                    if let Some(known) = memo.get(name) {
+                        *known
+                    } else if let Some(def) = fragments.get(name) {
+                        // A cycle is invalid (the executor refuses it).
+                        if !visiting.insert(name.clone()) {
+                            0
+                        } else {
+                            let c = count(&def.node.selection_set.node, fragments, memo, visiting);
+                            visiting.remove(name);
+                            memo.insert(name.clone(), c);
+                            c
+                        }
+                    } else {
+                        0
+                    }
+                }
+            });
+        }
+        n
+    }
+
+    let doc = async_graphql::parser::parse_query(query).ok()?;
+    let mut memo = HashMap::new();
+    let mut visiting = std::collections::HashSet::new();
+    let mut best: Option<(OperationType, usize)> = None;
+    let mut consider = |ty: OperationType, set: &SelectionSet| {
+        let c = count(set, &doc.fragments, &mut memo, &mut visiting);
+        if best.is_none_or(|(_, b)| c > b) {
+            best = Some((ty, c));
+        }
+    };
+    match &doc.operations {
+        DocumentOperations::Single(op) => consider(op.node.ty, &op.node.selection_set.node),
+        DocumentOperations::Multiple(ops) => {
+            for (name, op) in ops {
+                if operation_name.is_none_or(|wanted| wanted == name.as_str()) {
+                    consider(op.node.ty, &op.node.selection_set.node);
+                }
+            }
+        }
+    }
+    best
+}
+
 // -------------------------------------------------------------- extension
 
 /// Serves the GraphQL endpoint when `#[graphql]` fields exist.
@@ -881,15 +999,23 @@ impl Extension for GraphqlExtension {
                 "graphql.path must start with `/` and not be under /q/",
             ));
         }
-        if cfg.max_depth == 0 || cfg.max_complexity == 0 || cfg.max_query_bytes == 0 {
+        if cfg.max_depth == 0
+            || cfg.max_complexity == 0
+            || cfg.max_query_bytes == 0
+            || cfg.max_root_fields == 0
+            || cfg.max_root_mutations == 0
+        {
             return Err(Error::config(
-                "graphql.max_depth, max_complexity and max_query_bytes must be at least 1",
+                "graphql.max_depth, max_complexity, max_query_bytes, max_root_fields and \
+                 max_root_mutations must be at least 1",
             ));
         }
         let state = Arc::new(State {
             schema: OnceLock::new(),
             resolvers: OnceLock::new(),
             max_query_bytes: cfg.max_query_bytes,
+            max_root_fields: cfg.max_root_fields,
+            max_root_mutations: cfg.max_root_mutations,
             middleware: Default::default(),
         });
         let prod = !container.config().profile().is_dev_or_test();
@@ -1013,6 +1139,55 @@ mod tests {
         assert!(v.as_list().is_some());
         assert!(output(json!("x"), &list).is_err());
         assert!(output(Value::Null, &list).unwrap().is_none());
+    }
+
+    #[test]
+    fn aliases_and_fragments_count_as_root_fields() {
+        use async_graphql::parser::types::OperationType;
+        let aliases: String = (0..30)
+            .map(|i| format!("a{i}: verifyCode(code: \"MARKER{i}\") "))
+            .collect();
+        assert_eq!(
+            root_fields(&format!("{{ {aliases} }}"), None),
+            Some((OperationType::Query, 30))
+        );
+        assert_eq!(
+            root_fields(&format!("mutation {{ {aliases} }}"), None),
+            Some((OperationType::Mutation, 30))
+        );
+        // Fragments and inline fragments are expanded; __typename is free.
+        let q = "query { ...F ...F ... on Query { c: x d: x } __typename } \
+                 fragment F on Query { a: x b: x ...G } fragment G on Query { e: x }";
+        assert_eq!(root_fields(q, None), Some((OperationType::Query, 8)));
+        // Nested fragments are counted once each (no blow-up), cycles end.
+        let q = "{ ...A } fragment A on Query { x ...A }";
+        assert_eq!(root_fields(q, None), Some((OperationType::Query, 1)));
+        // The named operation is the one that counts.
+        let q = "query Small { x } mutation Big { a: m b: m c: m }";
+        assert_eq!(
+            root_fields(q, Some("Small")),
+            Some((OperationType::Query, 1))
+        );
+        assert_eq!(root_fields(q, None), Some((OperationType::Mutation, 3)));
+        assert_eq!(root_fields("{ not valid", None), None);
+    }
+
+    #[test]
+    fn too_many_root_fields_are_refused() {
+        use async_graphql::parser::types::OperationType;
+        let state = State {
+            schema: OnceLock::new(),
+            resolvers: OnceLock::new(),
+            max_query_bytes: 32 * 1024,
+            max_root_fields: 20,
+            max_root_mutations: 10,
+            middleware: Default::default(),
+        };
+        assert!(check_root_fields(OperationType::Mutation, 10, &state).is_ok());
+        let err = check_root_fields(OperationType::Mutation, 11, &state).unwrap_err();
+        assert!(err.contains("graphql.max_root_mutations"), "{err}");
+        assert!(check_root_fields(OperationType::Query, 20, &state).is_ok());
+        assert!(check_root_fields(OperationType::Query, 21, &state).is_err());
     }
 
     #[test]

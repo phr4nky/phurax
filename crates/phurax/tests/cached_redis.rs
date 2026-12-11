@@ -9,6 +9,9 @@ use phurax::{Config, Profile, Redis, Tenant};
 use serde::{Deserialize, Serialize};
 
 static LOADS: AtomicU32 = AtomicU32::new(0);
+/// The slow load has read the database and waits for `GATE`.
+static STARTED: tokio::sync::Notify = tokio::sync::Notify::const_new();
+static GATE: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct Card {
@@ -24,6 +27,10 @@ impl Cards {
     #[cached(ttl = "1m", store = "redis", name = "test.card")]
     async fn card(&self, email: &str, tenant: Tenant) -> Result<Card> {
         LOADS.fetch_add(1, Ordering::SeqCst);
+        if email == "slow@example.com" {
+            STARTED.notify_one();
+            GATE.notified().await;
+        }
         if email == "missing@example.com" {
             return Err(Error::not_found("no such card"));
         }
@@ -125,6 +132,29 @@ async fn redis_cache() {
     assert!(keys(&redis).await.is_empty());
     cards.card("alice@example.com", acme).await.unwrap();
     assert_eq!(LOADS.load(Ordering::SeqCst), 6);
+
+    // A load that read the old data before an invalidation does not store
+    // it after the invalidation (it would be served for the whole ttl).
+    phurax::cache::invalidate("test.card").await;
+    let slow = {
+        let cards = cards.clone();
+        tokio::spawn(async move {
+            cards
+                .card("slow@example.com", Tenant::new_unchecked("acme"))
+                .await
+        })
+    };
+    STARTED.notified().await;
+    assert!(phurax::cache::invalidate("test.card").await);
+    GATE.notify_one();
+    slow.await.unwrap().unwrap();
+    assert!(keys(&redis).await.is_empty(), "{:?}", keys(&redis).await);
+    // The next load stores again.
+    cards
+        .card("slow2@example.com", Tenant::new_unchecked("acme"))
+        .await
+        .unwrap();
+    assert_eq!(keys(&redis).await.len(), 1);
 
     let stats = phurax::cache::stats();
     let s = stats.iter().find(|s| s.name == "test.card").unwrap();

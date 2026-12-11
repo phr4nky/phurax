@@ -53,6 +53,24 @@ pub struct Container {
     resolving: Mutex<Vec<&'static str>>,
     health: Mutex<Vec<Arc<dyn HealthCheck>>>,
     names: Mutex<Vec<&'static str>>,
+    /// The last readiness run, shared by every probe (see [`Container::readiness`]).
+    readiness: tokio::sync::Mutex<Option<(std::time::Instant, Arc<Vec<CheckOutcome>>)>>,
+}
+
+/// How long a readiness result is reused: public probes (`/q/health/ready`,
+/// gRPC `Health`) never run the checks (database round trips) more often.
+pub const READINESS_CACHE: std::time::Duration = std::time::Duration::from_secs(1);
+/// Longest a readiness check may take; slower ones count as failed.
+pub const CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The outcome of one readiness check.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CheckOutcome {
+    /// The check's name.
+    pub name: String,
+    /// `None` when it passed; the reason it failed (for logs only: it may
+    /// hold driver messages with hosts and user names).
+    pub error: Option<String>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -68,6 +86,7 @@ impl Container {
             resolving: Mutex::new(Vec::new()),
             health: Mutex::new(Vec::new()),
             names: Mutex::new(Vec::new()),
+            readiness: tokio::sync::Mutex::new(None),
         }
     }
 
@@ -157,12 +176,76 @@ impl Container {
     pub fn health_checks(&self) -> Vec<Arc<dyn HealthCheck>> {
         lock(&self.health).clone()
     }
+
+    /// Runs the readiness checks, each within [`CHECK_TIMEOUT`], for the
+    /// public probes. Concurrent callers share one run, and its result is
+    /// reused for [`READINESS_CACHE`]: a flood of probes runs the checks
+    /// (and their database round trips) at most about once a second.
+    /// Failures are logged here, once per run.
+    pub async fn readiness(&self) -> Arc<Vec<CheckOutcome>> {
+        let mut cached = self.readiness.lock().await;
+        if let Some((at, outcome)) = cached.as_ref()
+            && at.elapsed() < READINESS_CACHE
+        {
+            return outcome.clone();
+        }
+        let mut outcomes = Vec::new();
+        for check in self.health_checks() {
+            let result = tokio::time::timeout(CHECK_TIMEOUT, check.check())
+                .await
+                .unwrap_or_else(|_| Err("timed out".into()));
+            if let Err(error) = &result {
+                tracing::warn!(check = check.name(), %error, "health check failed");
+            }
+            outcomes.push(CheckOutcome {
+                name: check.name().to_string(),
+                error: result.err(),
+            });
+        }
+        let outcome = Arc::new(outcomes);
+        *cached = Some((std::time::Instant::now(), outcome.clone()));
+        outcome
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::Profile;
+
+    struct Counting(std::sync::atomic::AtomicUsize);
+
+    #[async_trait::async_trait]
+    impl HealthCheck for Counting {
+        fn name(&self) -> &str {
+            "db"
+        }
+        async fn check(&self) -> std::result::Result<(), String> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn readiness_runs_are_shared_and_cached() {
+        let c = Arc::new(Container::new(Config::empty(Profile::Test)));
+        let check = Arc::new(Counting(Default::default()));
+        c.add_health_check(check.clone());
+        // A burst of probes: one run of the check.
+        let probes: Vec<_> = (0..50)
+            .map(|_| {
+                let c = c.clone();
+                tokio::spawn(async move { c.readiness().await })
+            })
+            .collect();
+        for p in probes {
+            let r = p.await.unwrap();
+            assert_eq!(r.len(), 1);
+            assert_eq!(r[0].error, None);
+        }
+        assert_eq!(check.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
 
     struct Leaf(u32);
     impl Component for Leaf {

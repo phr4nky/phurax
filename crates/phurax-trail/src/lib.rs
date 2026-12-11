@@ -6,7 +6,9 @@
 //! it, so a record that is altered, removed, inserted or reordered breaks the
 //! chain. *Signed* records (the start of a chain, checkpoints every minute or
 //! every 1000 records, and the stop at shutdown) carry an ML-DSA-65 (FIPS 204)
-//! signature over the chain position and the hash before them: whoever holds
+//! signature over their whole content (chain position, the hash before them,
+//! time, key, and for the start record its public key and info; version 1
+//! records signed only the position, hash and time): whoever holds
 //! the log cannot rewrite it and compute the chain again without the signing
 //! key. ML-DSA withstands a quantum computer, so trails kept for ten years
 //! stay verifiable.
@@ -24,8 +26,9 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use serde_json::{Map, Value, json};
 
-/// The format version in every record.
-pub const VERSION: u64 = 1;
+/// The format version of new records. Version 1 records (whose signature
+/// does not cover the rest of the record) are still verified.
+pub const VERSION: u64 = 2;
 /// The signature algorithm of signed records.
 pub const ALGORITHM: &str = "ML-DSA-65";
 /// The log field that holds a record.
@@ -36,6 +39,7 @@ pub const SEED_LEN: usize = 32;
 pub const PUBLIC_KEY_LEN: usize = 1952;
 const SIGNATURE_LEN: usize = 3309;
 const CONTEXT: &[u8] = b"phurax-trail-v1";
+const CONTEXT_V2: &[u8] = b"phurax-trail-v2";
 
 /// A key id: 1–32 lowercase letters, digits or `_`.
 pub fn valid_key_id(id: &str) -> bool {
@@ -103,7 +107,49 @@ pub fn hash(record: &str) -> String {
     B64.encode(digest::digest(&digest::SHA256, record.as_bytes()).as_ref())
 }
 
-/// What a signed record's signature covers.
+/// What a version 2 signed record's signature covers: every field of the
+/// record but `sig`, in a canonical form (keys sorted at every level).
+fn signed_content(record: &Map<String, Value>) -> Vec<u8> {
+    fn canonical(v: &Value, out: &mut String) {
+        match v {
+            Value::Object(m) => {
+                let mut keys: Vec<&String> = m.keys().collect();
+                keys.sort();
+                out.push('{');
+                for (i, k) in keys.into_iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    out.push_str(&Value::String(k.clone()).to_string());
+                    out.push(':');
+                    canonical(&m[k], out);
+                }
+                out.push('}');
+            }
+            Value::Array(a) => {
+                out.push('[');
+                for (i, item) in a.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    canonical(item, out);
+                }
+                out.push(']');
+            }
+            other => out.push_str(&other.to_string()),
+        }
+    }
+    let mut text = String::new();
+    let mut fields = record.clone();
+    fields.remove("sig");
+    canonical(&Value::Object(fields), &mut text);
+    let mut m = CONTEXT_V2.to_vec();
+    m.push(0);
+    m.extend_from_slice(text.as_bytes());
+    m
+}
+
+/// What a version 1 signed record's signature covers.
 fn signed_message(chain: &str, seq: u64, kind: &str, prev: &str, at: &str) -> Vec<u8> {
     let mut m = Vec::new();
     for part in [
@@ -161,9 +207,9 @@ impl Writer {
         record.insert("kind".into(), json!(kind));
         record.extend(extra);
         if kind != "event" {
-            let message = signed_message(&self.chain, self.seq, kind, &self.prev, at);
             record.insert("key".into(), json!(self.key.id));
             record.insert("alg".into(), json!(ALGORITHM));
+            let message = signed_content(&record);
             record.insert("sig".into(), json!(self.key.sign(&message)?));
             self.unsigned = 0;
         } else {
@@ -271,25 +317,34 @@ fn sortable_time(t: &str) -> Option<String> {
     ok.then(|| format!("{}T{}.{frac:0<9}", &main[..10], &main[11..]))
 }
 
+/// Where a JSON log line may carry the record: the field [`FIELD`] at the
+/// top level (Phurax's JSON logs), under `fields` (tracing's JSON format
+/// without flattening), or under `jsonPayload` (Google Cloud Logging).
+/// Nowhere else: a nested value elsewhere (a logged request body, another
+/// event's data) is not the trail.
+const FIELD_PATHS: [&[&str]; 4] = [
+    &[],
+    &["fields"],
+    &["jsonPayload"],
+    &["jsonPayload", "fields"],
+];
+
 /// The record in a log line: the line itself, or the string field
-/// [`FIELD`] anywhere in a JSON log line.
+/// [`FIELD`] of a JSON log line at one of the places where loggers put it
+/// (top level, `fields`, `jsonPayload`).
 pub fn extract(line: &str) -> Option<String> {
-    fn find(v: &Value) -> Option<&str> {
-        match v {
-            Value::Object(m) => m
-                .get(FIELD)
-                .and_then(Value::as_str)
-                .or_else(|| m.values().find_map(find)),
-            Value::Array(a) => a.iter().find_map(find),
-            _ => None,
-        }
-    }
     let line = line.trim();
     let value: Value = serde_json::from_str(line).ok()?;
     if value.get("v").is_some() && value.get("chain").is_some() && value.get("seq").is_some() {
         return Some(line.to_string());
     }
-    find(&value).map(String::from)
+    FIELD_PATHS.iter().find_map(|path| {
+        let mut v = &value;
+        for key in *path {
+            v = v.get(key)?;
+        }
+        v.get(FIELD).and_then(Value::as_str).map(String::from)
+    })
 }
 
 /// Checks the records in `lines` (log lines in any JSON format, or bare
@@ -332,7 +387,7 @@ pub fn verify_with<'a>(
             report.errors.push("a record is not JSON".into());
             continue;
         };
-        if value["v"] != json!(VERSION) {
+        if value["v"] != json!(1) && value["v"] != json!(VERSION) {
             report
                 .errors
                 .push(format!("unknown record version {}", value["v"]));
@@ -469,8 +524,12 @@ fn verify_chain(
                 }
             }
             let ok = keys.get(key_id).is_some_and(|public| {
-                let at = value["at"].as_str().unwrap_or_default();
-                let message = signed_message(chain, seq, kind, record_prev, at);
+                let message = if value["v"] == json!(1) {
+                    let at = value["at"].as_str().unwrap_or_default();
+                    signed_message(chain, seq, kind, record_prev, at)
+                } else {
+                    value.as_object().map(signed_content).unwrap_or_default()
+                };
                 let sig = B64
                     .decode(value["sig"].as_str().unwrap_or_default())
                     .unwrap_or_default();
@@ -651,6 +710,109 @@ mod tests {
         );
         let r = check(&lines[1..], &BTreeMap::new());
         assert!(r.errors.iter().any(|e| e.contains("not known")), "{r:?}");
+    }
+
+    #[test]
+    fn the_last_signed_record_cannot_be_altered() {
+        let (lines, trusted) = trail();
+        // The stop record is last: no record after it checks its hash, so
+        // only its signature can catch a change of its content.
+        let last = lines.len() - 1;
+        let mut stop: Value = serde_json::from_str(&lines[last]).unwrap();
+        stop["note"] = json!("MARKER: nothing happened");
+        let mut altered = lines.clone();
+        altered[last] = stop.to_string();
+        let r = check(&altered, &trusted);
+        assert!(
+            r.errors
+                .iter()
+                .any(|e| e.contains(&format!("signature of record {last}"))),
+            "{r:?}"
+        );
+        // The start record's info is covered too.
+        let mut start: Value = serde_json::from_str(&lines[0]).unwrap();
+        start["info"] = json!({"app": "MARKER"});
+        let mut altered = vec![start.to_string()];
+        altered.extend(lines[1..].iter().cloned());
+        let r = check(&altered, &trusted);
+        assert!(
+            r.errors.iter().any(|e| e.contains("signature of record 0")),
+            "{r:?}"
+        );
+        // Turning it into a version 1 record does not help.
+        stop = serde_json::from_str(&lines[last]).unwrap();
+        stop["v"] = json!(1);
+        let mut altered = lines.clone();
+        altered[last] = stop.to_string();
+        assert!(!check(&altered, &trusted).ok());
+        // Field order does not matter (a log shipper may reorder keys).
+        let reordered: Vec<String> = lines
+            .iter()
+            .map(|l| {
+                let v: Value = serde_json::from_str(l).unwrap();
+                let mut pairs: Vec<(String, Value)> =
+                    v.as_object().unwrap().clone().into_iter().collect();
+                pairs.reverse();
+                let body: Vec<String> = pairs
+                    .iter()
+                    .map(|(k, v)| format!("{}:{}", json!(k), v))
+                    .collect();
+                format!("{{{}}}", body.join(","))
+            })
+            .collect();
+        // (Hashes are over the text as written, so only the signed records
+        // that end the chain can be checked like this: the stop record.)
+        let mut mixed = lines.clone();
+        mixed[last] = reordered[last].clone();
+        assert!(
+            check(&mixed, &trusted).ok(),
+            "{:?}",
+            check(&mixed, &trusted)
+        );
+    }
+
+    #[test]
+    fn version_1_records_still_verify() {
+        let k = key("t1");
+        let trusted = BTreeMap::from([("t1".to_string(), k.public_key())]);
+        // A version 1 start record, as older releases wrote it.
+        let at = "2026-12-09T10:00:00Z";
+        let message = signed_message("old/1", 0, "start", "", at);
+        let sig = k.sign(&message).unwrap();
+        let start = json!({
+            "v": 1, "chain": "old/1", "seq": 0, "prev": "", "at": at, "kind": "start",
+            "public_key": k.public_key(), "info": {}, "key": "t1", "alg": ALGORITHM, "sig": sig,
+        })
+        .to_string();
+        let r = check(&[start], &trusted);
+        assert!(r.ok(), "{r:?}");
+        assert_eq!(r.chains, vec![("old/1".into(), 0, 0, 1)]);
+    }
+
+    #[test]
+    fn records_are_taken_only_from_known_places_in_a_log_line() {
+        let (lines, _) = trail();
+        let record = &lines[1];
+        for line in [
+            json!({ FIELD: record }),
+            json!({ "fields": { FIELD: record } }),
+            json!({ "jsonPayload": { FIELD: record } }),
+            json!({ "jsonPayload": { "fields": { FIELD: record } } }),
+        ] {
+            assert_eq!(
+                extract(&line.to_string()).as_deref(),
+                Some(record.as_str()),
+                "{line}"
+            );
+        }
+        // A value nested in another event's data is not a record.
+        for line in [
+            json!({ "fields": { "body": { FIELD: "MARKER" } } }),
+            json!({ "request": { "json": { FIELD: "MARKER" } } }),
+            json!({ "list": [{ FIELD: "MARKER" }] }),
+        ] {
+            assert_eq!(extract(&line.to_string()), None, "{line}");
+        }
     }
 
     #[test]

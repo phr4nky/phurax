@@ -87,6 +87,9 @@ struct Inner {
     table: tokio::sync::OnceCell<()>,
     cache_ttl: Duration,
     cache: Mutex<HashMap<String, (Encryption, Instant)>>,
+    /// Counts erasures on this instance (changed under the `cache` lock):
+    /// a key read from the store before an erasure is not cached after it.
+    erasures: std::sync::atomic::AtomicU64,
 }
 
 fn check_subject(subject: &str) -> Result<()> {
@@ -135,6 +138,7 @@ impl Erasure {
                 table: tokio::sync::OnceCell::new(),
                 cache_ttl: cache,
                 cache: Mutex::new(HashMap::new()),
+                erasures: std::sync::atomic::AtomicU64::new(0),
             }),
         })
     }
@@ -155,11 +159,23 @@ impl Erasure {
             .map(|(k, _)| k.clone())
     }
 
-    fn remember(&self, subject: &str, key: &Encryption) {
+    /// The erasure count, taken before a key is read from the store.
+    fn generation(&self) -> u64 {
+        self.inner
+            .erasures
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Caches `key`, unless an erasure ran on this instance since
+    /// `generation` was taken (the key may be the erased one).
+    fn remember(&self, subject: &str, key: &Encryption, generation: u64) {
         if self.inner.cache_ttl.is_zero() {
             return;
         }
         let mut cache = self.inner.cache.lock().unwrap_or_else(|e| e.into_inner());
+        if self.generation() != generation {
+            return;
+        }
         if cache.len() >= MAX_CACHED {
             cache.retain(|_, (_, at)| at.elapsed() < self.inner.cache_ttl);
             if cache.len() >= MAX_CACHED {
@@ -188,6 +204,7 @@ impl Erasure {
         if let Some(k) = self.cached(subject) {
             return Ok(Stored::Key(k));
         }
+        let generation = self.generation();
         self.table().await?;
         if self.tombstoned(subject).await? {
             return Ok(Stored::Erased);
@@ -196,7 +213,7 @@ impl Erasure {
             return Ok(Stored::Nothing);
         };
         let key = self.unwrap_key(subject, &wrapped)?;
-        self.remember(subject, &key);
+        self.remember(subject, &key, generation);
         Ok(Stored::Key(key))
     }
 
@@ -222,6 +239,7 @@ impl Erasure {
             Stored::Erased => return Err(erased()),
             Stored::Nothing => {}
         }
+        let generation = self.generation();
         let raw = Encryption::random_data_key()?;
         let wrapped = self
             .inner
@@ -240,7 +258,7 @@ impl Erasure {
                 return Err(erased());
             }
             let key = Encryption::from_data_key(&raw);
-            self.remember(subject, &key);
+            self.remember(subject, &key, generation);
             return Ok(key);
         }
         // Another instance created it first: use theirs.
@@ -287,11 +305,13 @@ impl Erasure {
     }
 
     fn forget_cached(&self, subject: &str) {
+        let mut cache = self.inner.cache.lock().unwrap_or_else(|e| e.into_inner());
+        // Under the lock: a load that read the key before this erasure
+        // sees the new count in `remember` and does not cache it.
         self.inner
-            .cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(subject);
+            .erasures
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        cache.remove(subject);
     }
 
     /// Erases a subject: writes a tombstone, so `seal` for it fails from
@@ -488,6 +508,75 @@ mod tests {
                 .as_deref(),
             Some("bob@example.com")
         );
+    }
+
+    /// Reads `subject`'s key, then waits for `gate` before returning it
+    /// (once): a load that is still running when the erasure happens.
+    struct SlowRead {
+        inner: MemoryStore,
+        subject: &'static str,
+        armed: std::sync::atomic::AtomicBool,
+        reading: tokio::sync::Notify,
+        gate: tokio::sync::Notify,
+    }
+
+    #[async_trait::async_trait]
+    impl SubjectKeyStore for SlowRead {
+        async fn create_subject_keys(&self) -> Result<()> {
+            Ok(())
+        }
+        async fn get_subject_key(&self, subject: &str) -> Result<Option<String>> {
+            let value = self.inner.get_subject_key(subject).await?;
+            if subject == self.subject
+                && value.is_some()
+                && self.armed.swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                self.reading.notify_one();
+                self.gate.notified().await;
+            }
+            Ok(value)
+        }
+        async fn insert_subject_key(&self, subject: &str, wrapped: &str) -> Result<bool> {
+            self.inner.insert_subject_key(subject, wrapped).await
+        }
+        async fn delete_subject_key(&self, subject: &str) -> Result<bool> {
+            self.inner.delete_subject_key(subject).await
+        }
+    }
+
+    #[tokio::test]
+    async fn a_key_loaded_during_an_erasure_is_not_cached_after_it() {
+        let store = Arc::new(SlowRead {
+            inner: MemoryStore::default(),
+            subject: "c-9",
+            armed: std::sync::atomic::AtomicBool::new(false),
+            reading: tokio::sync::Notify::new(),
+            gate: tokio::sync::Notify::new(),
+        });
+        let a = erasure(store.clone(), 60);
+        let sealed = a.seal("c-9", "customers.email", "MARKER").await.unwrap();
+        a.forget_cached("c-9");
+        store.armed.store(true, std::sync::atomic::Ordering::SeqCst);
+        // A load reads the key from the store and stalls ...
+        let loading = {
+            let a = a.clone();
+            let sealed = sealed.clone();
+            tokio::spawn(async move { a.open::<String>("c-9", "customers.email", &sealed).await })
+        };
+        store.reading.notified().await;
+        // ... the subject is erased meanwhile ...
+        assert!(a.erase("c-9").await.unwrap());
+        store.gate.notify_one();
+        // ... the stalled load may still answer with what it read, but it
+        // does not put the erased key back into the cache.
+        let _ = loading.await.unwrap();
+        assert_eq!(
+            a.open::<String>("c-9", "customers.email", &sealed)
+                .await
+                .unwrap(),
+            None
+        );
+        assert!(a.seal("c-9", "customers.email", "again").await.is_err());
     }
 
     #[tokio::test]
