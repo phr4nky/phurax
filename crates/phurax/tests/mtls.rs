@@ -282,6 +282,101 @@ async fn revoked_client_certificates_are_refused() {
     assert_eq!(res.text().await.unwrap(), "mtls:billing");
 }
 
+fn crl_pem(ca: &Ca, next_update: (i32, u8, u8), revoked: &[u64]) -> String {
+    rcgen::CertificateRevocationListParams {
+        this_update: rcgen::date_time_ymd(2024, 1, 1),
+        next_update: rcgen::date_time_ymd(next_update.0, next_update.1, next_update.2),
+        crl_number: rcgen::SerialNumber::from(1u64),
+        issuing_distribution_point: None,
+        revoked_certs: revoked
+            .iter()
+            .map(|serial| rcgen::RevokedCertParams {
+                serial_number: rcgen::SerialNumber::from(*serial),
+                revocation_time: rcgen::date_time_ymd(2024, 1, 1),
+                reason_code: Some(rcgen::RevocationReason::KeyCompromise),
+                invalidity_date: None,
+            })
+            .collect(),
+        key_identifier_method: rcgen::KeyIdMethod::Sha256,
+    }
+    .signed_by(&ca.issuer)
+    .unwrap()
+    .pem()
+    .unwrap()
+}
+
+/// An expired revocation list no longer vouches for any certificate.
+#[tokio::test]
+async fn an_expired_revocation_list_refuses_client_certificates() {
+    let s = start_with("require", |ca, dir| {
+        std::fs::write(dir.join("ca.crl"), crl_pem(ca, (2024, 6, 1), &[666])).unwrap();
+        vec![(
+            "server.tls.client_crl_files",
+            dir.join("ca.crl").to_str().unwrap().to_string(),
+        )]
+    })
+    .await;
+    let valid = client(
+        &s,
+        Some(leaf_with_serial(
+            &s.ca,
+            "billing.shop.internal",
+            true,
+            Some(7),
+        )),
+    );
+    assert!(valid.get(url(&s, "/invoices")).send().await.is_err());
+}
+
+/// A certificate revoked after start is refused once the new list is on
+/// disk, without a restart.
+#[tokio::test]
+async fn a_changed_revocation_list_is_read_again() {
+    let ca = ca("phurax test CA");
+    let (cert, key) = leaf(&ca, "localhost", false);
+    let dir = dir();
+    let path = |f: &str| dir.join(f).to_str().unwrap().to_string();
+    std::fs::write(dir.join("tls.crt"), &cert).unwrap();
+    std::fs::write(dir.join("tls.key"), &key).unwrap();
+    std::fs::write(dir.join("ca.crt"), &ca.pem).unwrap();
+    std::fs::write(dir.join("ca.crl"), crl_pem(&ca, (2099, 1, 1), &[])).unwrap();
+    let b = Phurax::builder()
+        .set("server.tls.cert_file", path("tls.crt"))
+        .set("server.tls.key_file", path("tls.key"))
+        .set("server.tls.client_ca_file", path("ca.crt"))
+        .set("server.tls.client_auth", "require")
+        .set("server.tls.client_crl_files", vec![path("ca.crl")])
+        .set("server.tls.reload_secs", 1)
+        .set("auth.mtls.clients.billing.name", "billing.shop.internal")
+        .set("auth.mtls.clients.billing.roles", vec!["service"]);
+    let s = Setup {
+        app: TestApp::start_with(b).await,
+        ca,
+    };
+    let identity = leaf_with_serial(&s.ca, "billing.shop.internal", true, Some(666));
+    let res = client(&s, Some(identity.clone()))
+        .get(url(&s, "/invoices"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.text().await.unwrap(), "mtls:billing");
+    std::fs::write(dir.join("ca.crl"), crl_pem(&s.ca, (2099, 1, 1), &[666])).unwrap();
+    let mut refused = false;
+    for _ in 0..50 {
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        if client(&s, Some(identity.clone()))
+            .get(url(&s, "/invoices"))
+            .send()
+            .await
+            .is_err()
+        {
+            refused = true;
+            break;
+        }
+    }
+    assert!(refused, "the new revocation list was not loaded");
+}
+
 /// A browser holding a client certificate cannot be made to change things
 /// from another site; services (no browser headers) can.
 #[tokio::test]

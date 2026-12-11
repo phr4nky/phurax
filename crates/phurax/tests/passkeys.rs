@@ -35,6 +35,16 @@ impl Reports {
         Ok(principal.subject)
     }
 
+    /// Seconds until the principal expires for long-lived connections.
+    #[get("/expiry")]
+    #[authenticated]
+    async fn expiry(&self, principal: Principal) -> Result<String> {
+        Ok(principal
+            .expires_at()
+            .and_then(|at| at.duration_since(std::time::SystemTime::now()).ok())
+            .map_or("none".into(), |left| left.as_secs().to_string()))
+    }
+
     #[post("/")]
     #[authenticated]
     async fn create(&self, principal: Principal) -> Result<String> {
@@ -548,6 +558,12 @@ async fn register_a_passkey_and_log_in_with_it() {
         get(&app, "/reports/mine", &passkey_session).await,
         (200, "alice".into())
     );
+    // WebSockets opened with it close within minutes (`exp`), so a logout
+    // or a removed passkey reaches them.
+    let (status, left) = get(&app, "/reports/expiry", &passkey_session).await;
+    assert_eq!(status, 200);
+    let left: u64 = left.parse().expect("the passkey principal has an expiry");
+    assert!((1..=300).contains(&left), "{left}");
     let token2 = csrf(&app, &passkey_session).await;
     let res = client()
         .post(app.url("/reports"))

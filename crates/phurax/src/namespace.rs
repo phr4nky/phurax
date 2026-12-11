@@ -24,6 +24,15 @@
 //! Redis but does not know the secret can no longer plant a WebSocket
 //! ticket, session or passkey record. Setting or changing the secret ends
 //! the stored sessions, tickets and passkeys.
+//!
+//! The HMAC does not stop replays: a client that can read and write the
+//! Redis can put back a value this application sealed earlier under the
+//! same key (a passkey list from before a passkey was removed, a session
+//! record from before a logout until its own `max_age_secs` and idle
+//! timeout). Only state outside that Redis could tell an old value from
+//! the current one; protect the Redis against writers (ACLs, TLS, network
+//! policy) and treat the secret as defense in depth against writers that
+//! cannot read.
 #![cfg_attr(not(feature = "redis"), allow(dead_code))]
 
 #[cfg(test)]

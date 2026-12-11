@@ -218,9 +218,11 @@ impl Principal {
 
     /// When the credential that authenticated the principal expires: the
     /// token's `exp` claim (bearer tokens, browser sessions, WebSocket
-    /// tickets) or the expiry of a signed URL; `None` for credentials
-    /// without one (API keys, client certificates, test identities).
-    /// Long-lived connections (WebSockets, WebTransport) close then.
+    /// tickets; passkey sessions and API keys get one minutes ahead, so a
+    /// logout or revocation reaches open connections) or the expiry of a
+    /// signed URL; `None` for credentials without one (client
+    /// certificates, test identities). Long-lived connections (WebSockets,
+    /// WebTransport) close then.
     pub fn expires_at(&self) -> Option<std::time::SystemTime> {
         let exp = self
             .claims
