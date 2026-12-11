@@ -50,8 +50,9 @@ the CLI was built from (`rev = "…"`, or `tag = "v<version>"` without one); pas
 `--phurax-path` or `--phurax-registry` to take Phurax from elsewhere.
 
 Call the CLI as the binary, `cargo-phurax <command>`, as everything here does: typed inside a
-checkout someone else wrote, `cargo phurax <command>` runs the checkout's `[alias] phurax` instead
-(see [Audit, attack surface, supply chain](#audit-attack-surface-supply-chain)).
+checkout someone else wrote, `cargo phurax <command>` runs the checkout's `[alias] phurax` (or the
+`cargo` of a toolchain its `rust-toolchain.toml` names) instead (see
+[Audit, attack surface, supply chain](#audit-attack-surface-supply-chain)).
 
 `cargo-phurax dev` rebuilds and restarts on every change. Add capabilities as you need them:
 
@@ -597,8 +598,10 @@ for (ticket, reply) in tickets.iter().zip(self.llm.batch(chats).await?) {
 - **Every rule of `chat` applies to each chat**: the declared use and its callers, budgets,
   personal data (put back in the answers), audit (`mode = "batch"`). A refused chat gets its error;
   the others go on.
-- **Budgets count half**, like the price. An estimate of each chat's input is counted when the
-  batch is sent, so a batch cannot outrun a budget; the rest is counted when the answer arrives.
+- **Budgets count half**, like the price. Each chat reserves its input and its most output
+  (`max_tokens`), both at half the price, when the batch is sent; chats that no longer fit are
+  refused before it goes out, and each is settled to what it used. Set `max_tokens` lower for
+  batch work under a tight budget.
 - **No fallback**: each chat goes to its model; send the ones that failed again.
 - Anthropic models use the Message Batches API (most batches end within an hour, all within a
   day); the gateway looks every `[llm] batch_poll_secs` (default 30) and reads the results from
@@ -757,7 +760,8 @@ let reply = self.agent.reject(&lead, &id, "already shipped").await?; // the mode
   original caller, with its access rule checked again.
 - Paused runs wait in `[llm.approvals] store = "memory"` (one instance) or `"redis"` (shared,
   feature `redis`, keys under `phurax:<app.namespace>:llm:approval:`) for `ttl_secs` (default
-  86400). The caller's access token is not kept. A run whose caller's token expires can no longer
+  86400); with `app.store_secret` the runs carry an HMAC like sessions, so a Redis writer without
+  the secret cannot plant one, and the approver roles are always the agent's declared `approvers`. The caller's access token is not kept. A run whose caller's token expires can no longer
   be decided (`409`). Callers without a token expiry (API keys without one, passkey sessions,
   client certificates), and callers whose credential the server can revoke (API keys, browser and
   passkey sessions, even with a later expiry), can be approved for `requester_ttl_secs` (default
@@ -1403,7 +1407,9 @@ max_request_bytes = 1048576      # read to fingerprint a request (default http.m
   Raise it for an idempotent upload endpoint.
 - **Store:** `memory` (per instance, bounded by `max_entries = 100000` and `max_memory_bytes =
   67108864`; each key counts its response plus 256 bytes). One caller holds at most
-  `max_entries_per_caller` keys and `max_memory_bytes_per_caller` bytes: a hundredth of each by
+  `max_entries_per_caller` keys and `max_memory_bytes_per_caller` bytes (with `redis`, only the
+  key shares apply: a caller over `max_entries_per_caller` or a network over a tenth of
+  `max_entries` gets `429`; Redis `maxmemory` bounds the bytes): a hundredth of each by
   default, at least 100 keys and 64 KiB (1000 keys and 671088 bytes with the defaults). The
   anonymous callers of one network (IPv6 `/48`, IPv4 `/24`) hold at most a tenth together. A kept
   key is never evicted before its `ttl_secs` ends, because an evicted key would let a retry run the
@@ -1415,7 +1421,7 @@ max_request_bytes = 1048576      # read to fingerprint a request (default http.m
   `store_full`) and logged. About a hundred identities at their share still fill the memory store
   until their keys expire, and an integration that sends more than its share of keys per
   `ttl_secs` gets `429`, so in prod the memory store logs a warning at startup. Use `redis`
-  (shared; key names are SHA-256 hashes, the values hold the kept responses) for endpoints with
+  (shared; key names are SHA-256 hashes, the values hold the kept responses; Redis 5+) for endpoints with
   side effects, with many clients or with more than one instance. The store fails closed: while it
   is unreachable, requests with a key get `503`. A running request holds its key for the request
   timeout plus 30 seconds (10 minutes without a timeout).
@@ -1856,10 +1862,12 @@ sessions started with that passkey end with it.
   - Only a session that started at the identity provider can add passkeys, so a stolen passkey
     session does not become a permanent login.
   - Adding a passkey needs an authentication at the identity provider at most
-    `register_max_auth_age_secs` (default 300 s) old, from the token's `auth_time` or the login
-    time of the session, whichever is older. Otherwise both register endpoints answer `403`: send
-    the user to `/auth/login?reauth=true&return_to=…`, which asks the identity provider for
-    `max_age=0` and `prompt=login`.
+    `register_max_auth_age_secs` (default 300 s) old, taken from the `auth_time` claim of the
+    access token or of the login's verified ID token; removing one (`DELETE /auth/passkeys/{id}`)
+    needs the same. A session whose tokens carry no `auth_time` never counts as recent. Otherwise
+    the endpoints answer `403`: send the user to `/auth/login?reauth=true&return_to=…`, which asks
+    the identity provider for `max_age=0` and `prompt=login` (OIDC then requires `auth_time` in
+    the ID token).
   - Attestation is not requested, so any authenticator is accepted.
   - Supported algorithms are ES256, Ed25519 and RS256 (2048 bits or more).
 - **Storage:** passkeys are kept in the session store. In prod that must be Redis
@@ -1902,11 +1910,14 @@ allowed_types = ["image/png", "image/jpeg", "application/pdf"]   # default: imag
 - **Limits as the bytes arrive.** Each file, the whole request, the number of files and fields
   are counted while reading (`413`), so an upload never fills memory or disk. Only endpoints that
   take `Uploads` accept bodies larger than `http.max_body_bytes`; every other endpoint keeps it,
-  even when the request claims `multipart/form-data`.
+  even when the request claims `multipart/form-data`. `Uploads` on a route the macros did not
+  tag (an alias, a hand-written route) gets the `[http.uploads]` rules too, within
+  `http.max_body_bytes`; on a router without the hardening layer it answers `500`.
 - **No client paths.** `part.file_name()` is the last segment of the client's name without
   control or bidirectional characters (show it, never write to it). `part.save(dir)` stores the
   file under a random name, returns its size and SHA-256, removes a partial file when anything
-  fails, and logs an audit event `upload.save`. For other storage (S3 …) read
+  fails, and logs an audit event `upload.save`; on a text field it refuses with `400` (read it
+  with `part.text()`). For other storage (S3 …) read
   `part.chunk().await?` piece by piece; `part.bytes()` and `part.text()` read small parts whole.
 
 ### WebSockets and server-sent events
@@ -1961,7 +1972,12 @@ impl Live {
   after 15), on every route (controllers, MCP progress streams, AG-UI, `into_sse()`, your own
   routers); `EventSource` reconnects, other clients must reconnect themselves. A signed link's
   stream ends when the link expires. `phurax_web::sse::end_at_expiry` / `end_at` do the same for
-  event streams served outside the application.
+  event streams served outside the application. The same bound applies to every other streamed
+  response of an authenticated request (a body of unknown length, e.g. a long download): it is
+  cut with a connection or stream reset at that time, and the client requests again. gRPC
+  server-streaming and bidirectional calls end with `UNAUTHENTICATED`, and a streamed MCP tool
+  call stops. Credentials without an end (client certificates) are not affected. Audit actions
+  `stream.expired`, `grpc.expired`, `mcp.call_expired`.
 
 **Browsers** cannot set an `Authorization` header on a WebSocket handshake, and a token in the URL
 ends up in access logs, proxies and the browser history. Instead, the page fetches a ticket from an
@@ -2595,7 +2611,8 @@ pub struct Customer {
   `phurax::audit`.
 - `cargo-phurax add audit-trail` chains those events and signs checkpoints with ML-DSA-65;
   `cargo-phurax audit-trail verify` proves that no record of an exported log was altered,
-  removed, inserted or reordered up to its last signed record; a log cut after that or a chain
+  removed, inserted or reordered up to its last signed record, and that every chain begins with
+  its start record (`--expect-from` for rotated logs); a log cut after that or a chain
   left out is only found with `--complete`, `--expect-until` or `--expect-seq` (see
   [Audit trail](#audit-trail)).
 - `cargo-phurax add security-events` streams them, with refused logins and requests and rate
@@ -2625,10 +2642,16 @@ pub struct Customer {
   `cargo-phurax new` writes and the CLI's own messages all do. Typed inside a checkout, `cargo
   phurax …` runs an `[alias] phurax` from the checkout's `.cargo/config.toml` (or one in a parent
   directory) instead of the installed cargo-phurax, and cargo only warns about it, so in a pull
-  request or a downloaded project that would run the project's command. `cargo-phurax …` cannot
+  request or a downloaded project that would run the project's command. A `rust-toolchain.toml`
+  with a `path =` toolchain does the same: rustup runs the checkout's own `cargo` before
+  cargo-phurax ever starts, so cargo-phurax cannot even warn about it. `cargo-phurax …` cannot
   be redirected by a checkout. cargo-phurax warns when it finds such an alias, and refuses to run
-  when cargo started it while one is visible. Commands that build the application (`dev`,
-  `verify`, `routes`, `api-diff`, `cbom`, …) run the repository's code anyway.
+  when cargo started it while one is visible.
+- **Commands that build the application run the repository's code**: `dev`, `verify`, `routes`,
+  `proto`, `api-diff`, `cbom`, `aibom`, `third-parties`, `threat-model` and `data-map` build the
+  project and run it (build scripts, proc macros, the application itself), whatever directory
+  they start in; their `--help` says so. Do not run them on a checkout you do not trust; there
+  use `sbom` and `audit`, which run none of the project's code.
 - `--project DIR` works on the project in DIR from the directory you are in, e.g.
   `cargo-phurax --project ../shop sbom`: cargo looks for aliases and its configuration where it is
   started, not in DIR.
@@ -2637,8 +2660,20 @@ pub struct Customer {
   are not read: a checkout cannot make them run its programs (`[build] rustc`, a credential
   provider, a toolchain of its own). A project that needs its own configuration to resolve its
   dependencies (a registry, source replacement or `[patch]` defined there) gets an error that
-  names the file; pass `--checkout-config` for repositories you trust. cargo-audit gets the
-  project's `Cargo.lock` explicitly and needs one to exist.
+  names the file; pass `--checkout-config` for repositories you trust.
+- `audit` does not let cargo-deny or cargo-audit read their configuration from the project
+  either: it chooses where the advisory database is cloned to and where git runs (cargo-deny
+  expands environment variables in `[advisories] db-path`), which a checkout could point at a git
+  directory of its own or anywhere outside it. cargo-deny always gets a configuration
+  cargo-phurax writes to the temporary directory: the project's `deny.toml` (or `.deny.toml`,
+  `.cargo/deny.toml`, `.config/deny.toml`, where cargo-deny looks) with its policy (`[bans]`,
+  `[licenses]`, `[sources]`, `[graph]`, `[output]`, and in `[advisories]` the ignored advisories,
+  `yanked`, `unmaintained`, `unsound` and the other lint settings), but without `db-path`,
+  `db-urls` and `git-fetch-with-cli`, so cargo-deny uses the RustSec database in
+  `$CARGO_HOME/advisory-dbs`; it names the keys it left out. cargo-audit starts outside the
+  project with the project's `Cargo.lock` (which must exist), `--db $CARGO_HOME/advisory-db` and
+  the RustSec URL, and gets only `[advisories] ignore` of the project's `.cargo/audit.toml` (as
+  `--ignore`). With `--checkout-config` both read the project's own configuration, as before.
 - To make a typed `cargo phurax` safe in every checkout, catch it in your shell before cargo sees
   it (sh, bash, zsh; cargo-phurax prints this line when it finds a shadowing alias):
 
@@ -2985,7 +3020,9 @@ tx.commit().await?;
   SQL runs in `db.with_connection(|c| …)` or `tx.with(|c| …)` (the driver is synchronous; Phurax
   runs it off the async threads). The framework's own lookups compare bytes
   (`NLSSORT(…, 'NLS_SORT=BINARY')`), whatever the NLS settings. In prod, `oracle://` (without TLS)
-  logs a warning at startup: use `oracles://`.
+  logs a warning at startup: use `oracles://`, which checks that the server certificate matches
+  the host (`ssl_server_dn_match=true` is added unless the URL sets it; set
+  `?ssl_server_dn_match=false` or `ssl_server_cert_dn=…` for a server whose certificate does not).
 - **SQL Server** encrypts and verifies the certificate by default (`db.url` options `encrypt`,
   `ca_cert`, `trust_server_certificate` for development only). Migrations cannot use `GO`.
   A connection is not reused after a statement that may leave session state behind: `EXECUTE AS`,
@@ -2996,13 +3033,21 @@ tx.commit().await?;
   `Connection::query`/`execute`. Such calls therefore cost a new connection. State set by a trigger
   is not detected: do not set session context in triggers, or use `client()`, which always closes
   the connection.
+- **Encryption in prod:** a database or Redis connection without TLS is a startup error in
+  `prod`: `postgres://` without `sslmode=require|verify-ca|verify-full` (the default `prefer`
+  counts as plaintext, `PGSSLMODE` too), `mysql://` without `ssl-mode=REQUIRED|VERIFY_CA|VERIFY_IDENTITY`,
+  `mongodb://` without `tls=true` or with `tlsInsecure`/`tlsAllowInvalid*`, Cassandra without
+  `db.tls = true`, `redis://`/`valkey://` and `rediss://…#insecure`. Unix sockets are exempt;
+  loopback is not (a local proxy such as cloud-sql-proxy needs the opt-out). Set
+  `db.allow_plaintext = true` or `redis.allow_plaintext = true` to accept it. A rotated `db.url`
+  without TLS is not applied. SQL Server and Oracle without TLS still log a warning.
 - **SQLite** suits development, tests and single-instance services.
 - **Cassandra** has no multi-row transactions, so the outbox and idempotent consumers are not
   available. Tables use `PRIMARY KEY (id)` or, better for tenants, `PRIMARY KEY ((tenant), id)`;
   `list_all`, `page` and `count` read the whole table (or partition), so query large tables with
   `find` on the partition key. An unscoped `find` that needs filtering says so with
   `.allow_filtering()`. Writes are lightweight transactions (`IF NOT EXISTS`, `IF EXISTS`). In
-  prod, a connection without `db.tls = true` logs a warning at startup.
+  prod, a connection without `db.tls = true` stops the start unless `db.allow_plaintext = true`.
 
 ### Scheduled jobs
 
@@ -3402,8 +3447,16 @@ cargo-phurax audit-trail verify logs/*.json --public-key a2026=@audit-a2026.pub
 ```text
 1842 records
   chain shop/3f9a1c0d5e7b2a41: records 0..=1841, 31 signed
-verified: complete and unaltered up to the last signed record
+  anchor: --expect-seq shop/3f9a1c0d5e7b2a41=1841
+  note: once the records verified here are rotated out of the log, pass the anchors as --expect-from CHAIN=SEQ as well
+verified: unaltered up to the last signed record
+  note: records cut after the last signed record, or a whole chain left out, are only found with --complete, --expect-until or --expect-seq
 ```
+
+With `--complete` (every chain from its start to its stop record) the last line reads
+`verified: complete and unaltered (every chain from start to stop)`; only then does the verifier
+claim completeness. Chain names and messages taken from the log are printed with control
+characters escaped (`\u{1b}`), so a tampered log cannot hide its errors on the terminal.
 
 - Each record names its chain (one per running instance), its sequence number and the SHA-256
   hash of the record before it: an altered, removed, inserted or reordered record breaks the chain.
@@ -3433,6 +3486,14 @@ verified: complete and unaltered up to the last signed record
   `anchor: --expect-seq <chain>=<seq>` line per chain: keep it outside the log and pass it next
   time, with `--complete` or `--expect-until TIME`, to catch a log cut back to a checkpoint or a
   chain left out. Rotate by giving a new `key_id`; pass every trusted key.
+- Every chain must begin with its signed start record (seq 0): a chain whose first records are
+  missing is an error, even with `--expect-seq` or `--expect-until`, because the later
+  checkpoints would still verify. For a log whose older part you rotated away after verifying
+  it, pass `--expect-from CHAIN=SEQ` with the anchor of that verification: the chain must then be
+  in the input from at most SEQ on (a chain named there but missing is an error).
+  `--allow-partial` accepts chains that begin later, as a warning: the records before the first
+  one in the input are not checked. `--complete` overrides both. In code:
+  `phurax::audit_trail::verify_from(lines, &trusted, &expect, &Start { from, allow_partial })`.
 - What it cannot prove: records after the last checkpoint (at most `checkpoint_secs` old, reported
   as a warning), and a log cut after a checkpoint (no stop record: reported). Ship the log to a
   store the application cannot delete from.
@@ -3626,7 +3687,7 @@ namespace = "orders"     # separates this app's keys in a shared Redis (default 
                          # with Redis one of them is required, dev/test fall back to the
                          # executable's name); staging and prod on one Redis need two values
 # store_secret from PHURAX_APP__STORE_SECRET (32+ bytes, the same on every instance): an HMAC on
-# sessions, passkeys and WebSocket tickets in Redis
+# sessions, passkeys, WebSocket tickets and paused agent runs in Redis
 greeting = "Hello"
 
 [db]
@@ -3641,14 +3702,15 @@ app.greeting = "Hello from dev mode"
 ```
 
 Several applications can share one Redis: every key starts with `phurax:<app.namespace>:` and
-values that grant access (sessions, pending logins, passkeys, WebSocket tickets) carry the
+values that grant access (sessions, pending logins, passkeys, WebSocket tickets, paused agent
+runs) carry the
 namespace. In prod, an application that uses Redis must set `app.name` or `app.namespace`; the
 start fails otherwise, because the executable's name (often `server` in container images) does not
 separate applications. The namespace only keeps honest applications apart: set `app.store_secret`
 to add an HMAC-SHA256 over the namespace, the key and the value, so a client that can write to the
 Redis but does not know the secret cannot plant or move these records. Without it, prod logs a
 warning at start; a secret shorter than 32 bytes stops the start. Setting or changing the secret
-ends the stored sessions, tickets and passkeys. The HMAC stops forged values but not replays:
+ends the stored sessions, tickets, passkeys and paused agent runs. The HMAC stops forged values but not replays:
 someone who can read and write the Redis can put back an older value under the same key, for
 example a passkey list from before a passkey was removed. Restrict Redis access as well.
 
