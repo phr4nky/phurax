@@ -49,7 +49,11 @@ fn run_id() -> String {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    format!("{nanos:x}")
+    // The clock can return the same value to tests running in parallel
+    // (microsecond resolution on macOS): a counter keeps the ids apart.
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("{nanos:x}{n:x}")
 }
 
 #[phurax::test]
