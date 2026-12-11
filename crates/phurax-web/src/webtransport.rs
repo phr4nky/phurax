@@ -35,8 +35,9 @@
 //!   or without the HTTP/3 handshake cannot produce a session (`400`).
 //! - **Cross-site sessions** are refused: a request with an `Origin` must come
 //!   from the same origin as `:authority` or from `allowed_origins` (`403`).
-//! - A session ends when the credential it was opened with expires (a
-//!   token's `exp`, see `Principal::expires_at`): its QUIC connection is
+//! - A session ends when the credential it was opened with expires or must
+//!   be checked again (a token's `exp`; passkey sessions after 5 minutes,
+//!   API keys after 15; see `Principal::revalidate_at`): its QUIC connection is
 //!   closed then, so streams and an `Arc<Session>` held by spawned tasks
 //!   stop working too.
 //! - One session per connection; streams waiting for the endpoint are bounded
@@ -167,7 +168,7 @@ impl<S: Send + Sync> FromRequestParts<S> for WebTransport {
         let expires_at = parts
             .extensions
             .get::<phurax_core::Principal>()
-            .and_then(phurax_core::Principal::expires_at);
+            .and_then(phurax_core::Principal::revalidate_at);
         parts
             .extensions
             .get::<Slot>()
@@ -380,13 +381,24 @@ pub(crate) async fn connection(
     peer: Option<PeerCertificate>,
     cfg: &Http3Config,
 ) -> std::result::Result<(), h3::error::ConnectionError> {
-    while let Some(resolver) = h3.accept().await? {
+    let limit = std::time::Duration::from_secs(cfg.idle_timeout_secs);
+    // QUIC `PING`s keep the transport open: without a request (or a
+    // session) for `idle_timeout_secs` the connection is closed here.
+    let idle = crate::http3::RequestIdle::new();
+    loop {
+        let resolver = tokio::select! {
+            accepted = h3.accept() => match accepted? {
+                Some(resolver) => resolver,
+                None => break,
+            },
+            () = idle.idle(limit) => {
+                crate::http3::close_idle(&quic, remote);
+                return Ok(());
+            }
+        };
+        let busy = idle.busy();
         // Request headers arrive within the idle timeout or not at all.
-        let resolved = tokio::time::timeout(
-            std::time::Duration::from_secs(cfg.idle_timeout_secs),
-            resolver.resolve_request(),
-        )
-        .await;
+        let resolved = tokio::time::timeout(limit, resolver.resolve_request()).await;
         let (req, stream) = match resolved {
             Ok(Ok(r)) => r,
             Ok(Err(e)) => {
@@ -399,6 +411,7 @@ pub(crate) async fn connection(
             let router = router.clone();
             let peer = peer.clone();
             tokio::spawn(async move {
+                let _busy = busy;
                 if let Err(e) = crate::http3::request(router, req, stream, remote, peer).await {
                     tracing::debug!(%remote, error = %e, "HTTP/3 request failed");
                 }

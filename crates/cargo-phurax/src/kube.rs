@@ -517,6 +517,11 @@ spec:
 # The Ingress publishes every route of the HTTP port, the management routes
 # too (/q/metrics, /q/openapi, /q/health): block the /q/ prefix at the
 # ingress controller if they must stay internal.
+# Behind it every request comes from an ingress controller pod. List the
+# controller's pod network (CIDR) in phurax.toml under [http.rate_limit]
+# trusted_proxies, e.g. trusted_proxies = ["<pod CIDR of the controller>"],
+# so the client address comes from X-Forwarded-For; otherwise all clients
+# share one http.max_connections_per_client share and one rate limit.
 apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:

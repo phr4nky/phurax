@@ -25,7 +25,7 @@
 //!
 //! [http.rate_limit]
 //! requests_per_minute = 600         # per client IP, 0 = off (default)
-//! trusted_proxies = ["10.0.0.1"]    # use X-Forwarded-For only behind these
+//! trusted_proxies = ["10.0.0.1", "10.244.0.0/16"]  # X-Forwarded-For only behind these
 //! per_principal = 300               # per authenticated subject (phurax)
 //! per_tenant = 3000                 # per tenant (phurax)
 //! store = "redis"                   # share those counters between instances
@@ -166,7 +166,8 @@ impl Default for CorsConfig {
 #[serde(default, deny_unknown_fields)]
 struct RateLimitConfig {
     requests_per_minute: u32,
-    trusted_proxies: Vec<IpAddr>,
+    // Read and checked by `phurax_core::net::trusted_proxies`.
+    trusted_proxies: serde::de::IgnoredAny,
     // Applied after authentication by phurax's rate-limit extension.
     per_principal: u64,
     per_tenant: u64,
@@ -295,7 +296,7 @@ fn harden_with(mut router: Router, config: &Config, upload_routes: UploadRoutes)
         // whatever `allowed_origins` says.
         router = router.layer(axum::middleware::from_fn(no_cors_for_dev_ui));
     }
-    let trusted: Arc<[IpAddr]> = http.rate_limit.trusted_proxies.clone().into();
+    let trusted: Arc<[phurax_core::IpNet]> = phurax_core::net::trusted_proxies(config)?.into();
     if http.rate_limit.requests_per_minute > 0 {
         let ipv6_prefix = http.rate_limit.ipv6_prefix.unwrap_or(IPV6_PREFIX);
         if !(1..=128).contains(&ipv6_prefix) {
@@ -305,7 +306,7 @@ fn harden_with(mut router: Router, config: &Config, upload_routes: UploadRoutes)
         }
         let limiter = Arc::new(RateLimiter {
             limit: http.rate_limit.requests_per_minute,
-            trusted: http.rate_limit.trusted_proxies.clone(),
+            trusted: trusted.clone(),
             ipv6_prefix,
             windows: Mutex::new(Windows::new()),
         });
@@ -705,12 +706,12 @@ pub struct ClientIp(pub IpAddr);
 
 /// The client address in canonical form (an IPv4-mapped IPv6 address as
 /// IPv4), so one client has one address whatever socket it came through.
-fn client_ip(req: &Request, trusted: &[IpAddr]) -> Option<IpAddr> {
+fn client_ip(req: &Request, trusted: &[phurax_core::IpNet]) -> Option<IpAddr> {
     let peer = req
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
         .map(|c| c.0.ip().to_canonical())?;
-    let is_trusted = |ip: &IpAddr| trusted.iter().any(|t| t.to_canonical() == *ip);
+    let is_trusted = |ip: &IpAddr| phurax_core::net::is_trusted_proxy(trusted, *ip);
     if !is_trusted(&peer) {
         return Some(peer);
     }
@@ -773,21 +774,36 @@ pub(crate) fn rate_key(ip: IpAddr, ipv6_prefix: u8) -> IpAddr {
     }
 }
 
-/// Clients the per-IP limiter tracks at most. Past it, the client whose
-/// window began first is dropped (it starts a fresh window on its next
-/// request): the map never grows past it, and a flood from many addresses
-/// never locks out clients the limiter does not know yet.
+/// Clients the per-IP limiter tracks at most. Past it, a window of the
+/// clients with the fewest requests is dropped (the oldest of them; it
+/// starts afresh on its next request): the map never grows past it, a flood
+/// from many addresses never locks out clients the limiter does not know
+/// yet, and a client over its limit is not reset by a stream of one-request
+/// addresses (only by as many heavier windows, each within its own limit).
 const RATE_CLIENTS: usize = 100_000;
 
 /// How long a client's budget lasts.
 const RATE_WINDOW: Duration = Duration::from_secs(60);
 
-/// Windows of the per-IP limiter, and their starts in the order they
-/// began (oldest first). An entry of `order` whose window was replaced
-/// since is skipped when it comes up.
+/// Hit tiers of the per-IP limiter: a window with `n` requests is in tier
+/// `log2(n)`.
+const RATE_TIERS: usize = 32;
+
+/// Windows of the per-IP limiter. `order` holds their starts in the order
+/// they began (oldest first), to drop ended ones; `tiers[t]` the windows
+/// that reached `2^t` requests, in the order they did, to choose which to
+/// drop when the table is full: the oldest of the lowest tier. Entries whose
+/// window was replaced since (or moved to a higher tier) are skipped when
+/// they come up, and swept out once the queues hold more than twice the
+/// table.
 struct Windows {
     map: HashMap<IpAddr, (Instant, u32)>,
     order: VecDeque<(IpAddr, Instant)>,
+    tiers: [VecDeque<(IpAddr, Instant)>; RATE_TIERS],
+}
+
+fn tier(hits: u32) -> usize {
+    hits.max(1).ilog2() as usize
 }
 
 impl Windows {
@@ -795,7 +811,15 @@ impl Windows {
         Self {
             map: HashMap::new(),
             order: VecDeque::new(),
+            tiers: std::array::from_fn(|_| VecDeque::new()),
         }
+    }
+
+    /// Whether `(key, start)` is the current window of `key` in tier `t`.
+    fn current(&self, key: &IpAddr, start: Instant, t: usize) -> bool {
+        self.map
+            .get(key)
+            .is_some_and(|(s, n)| *s == start && tier(*n) == t)
     }
 
     /// Drops the oldest window (`order`'s front) if it is still current.
@@ -807,9 +831,42 @@ impl Windows {
         Some(start)
     }
 
+    /// Drops the oldest window of the lowest tier: `false` when there is
+    /// none. Each stale entry is popped once, so amortised O(1).
+    fn evict_lightest(&mut self) -> bool {
+        for t in 0..RATE_TIERS {
+            while let Some(&(key, start)) = self.tiers[t].front() {
+                self.tiers[t].pop_front();
+                if self.current(&key, start, t) {
+                    self.map.remove(&key);
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Removes the entries of replaced windows from the queues once they
+    /// outnumber the table: O(n) after at least n pushes.
+    fn sweep(&mut self, max: usize) {
+        let queued = self.order.len() + self.tiers.iter().map(VecDeque::len).sum::<usize>();
+        if queued <= 4 * max.max(self.map.len()) + 64 {
+            return;
+        }
+        let map = &self.map;
+        self.order
+            .retain(|(key, start)| map.get(key).is_some_and(|(s, _)| s == start));
+        for (t, queue) in self.tiers.iter_mut().enumerate() {
+            queue.retain(|(key, start)| {
+                map.get(key)
+                    .is_some_and(|(s, n)| s == start && tier(*n) == t)
+            });
+        }
+    }
+
     /// Counts a request of `key` at `now`: `Some(secs)` to wait when over
-    /// `limit`. Amortised O(1): every window is queued once and dropped
-    /// once, when it ends or when room is needed.
+    /// `limit`. Amortised O(1): every window is queued once in `order` and
+    /// at most once per tier, and dropped once.
     fn hit(&mut self, key: IpAddr, limit: u32, max: usize, now: Instant) -> Option<u64> {
         // Ended windows go first, oldest first.
         while self
@@ -820,10 +877,10 @@ impl Windows {
             self.pop_oldest();
         }
         if !self.map.contains_key(&key) {
-            // Full: make room by dropping the oldest windows, never by
+            // Full: make room by dropping the lightest windows, never by
             // refusing the new client.
             while self.map.len() >= max.max(1) {
-                if self.pop_oldest().is_none() {
+                if !self.evict_lightest() && self.pop_oldest().is_none() {
                     break;
                 }
             }
@@ -836,9 +893,14 @@ impl Windows {
             self.order.push_back((key, now));
         }
         entry.1 = entry.1.saturating_add(1);
-        (entry.1 > limit).then(|| {
+        let (start, hits) = *entry;
+        if hits.is_power_of_two() {
+            self.tiers[tier(hits)].push_back((key, start));
+        }
+        self.sweep(max);
+        (hits > limit).then(|| {
             60u64
-                .saturating_sub(now.saturating_duration_since(entry.0).as_secs())
+                .saturating_sub(now.saturating_duration_since(start).as_secs())
                 .max(1)
         })
     }
@@ -846,7 +908,7 @@ impl Windows {
 
 struct RateLimiter {
     limit: u32,
-    trusted: Vec<IpAddr>,
+    trusted: Arc<[phurax_core::IpNet]>,
     ipv6_prefix: u8,
     windows: Mutex<Windows>,
 }
@@ -1006,7 +1068,7 @@ mod tests {
         let mut req = b.body(axum::body::Body::empty()).unwrap();
         req.extensions_mut()
             .insert(ConnectInfo(SocketAddr::new(peer.parse().unwrap(), 4711)));
-        let trusted: Vec<IpAddr> = trusted.iter().map(|t| t.parse().unwrap()).collect();
+        let trusted: Vec<phurax_core::IpNet> = trusted.iter().map(|t| t.parse().unwrap()).collect();
         client_ip(&req, &trusted)
     }
 
@@ -1058,6 +1120,16 @@ mod tests {
             forwarded("192.0.2.9", &["198.51.100.77"], &proxy),
             ip("192.0.2.9")
         );
+        // Trusted proxies may be networks (an ingress controller's pods).
+        let pods = ["10.244.0.0/16"];
+        assert_eq!(
+            forwarded("10.244.1.2", &["198.51.100.77, 10.244.3.4"], &pods),
+            ip("198.51.100.77")
+        );
+        assert_eq!(
+            forwarded("10.245.1.2", &["198.51.100.77"], &pods),
+            ip("10.245.1.2")
+        );
     }
 
     #[test]
@@ -1085,7 +1157,8 @@ mod tests {
         }
         assert_eq!(w.hit(ip(99_999), 10, 100, later), None);
         assert_eq!(w.map.len(), 100);
-        assert!(w.order.len() <= 200, "{}", w.order.len());
+        let queued = w.order.len() + w.tiers.iter().map(VecDeque::len).sum::<usize>();
+        assert!(queued <= 4 * 100 + 64 + 2, "{queued}");
         // Ended windows are dropped also below the cap.
         let mut w = Windows::new();
         w.hit(ip(1), 10, 100, t);
@@ -1100,6 +1173,52 @@ mod tests {
         assert_eq!(w.hit(ip(1), 3, 100, t), Some(60));
         assert_eq!(w.hit(ip(1), 3, 100, t + Duration::from_secs(30)), Some(30));
         assert_eq!(w.hit(ip(1), 3, 100, t + Duration::from_secs(60)), None);
+    }
+
+    /// A client over its limit is not reset by sending one request from
+    /// each of more addresses than the table holds: those windows are
+    /// lighter and go first.
+    #[test]
+    fn cycling_addresses_does_not_reset_a_limited_client() {
+        let mut w = Windows::new();
+        let t = Instant::now();
+        let ip = |i: u32| IpAddr::from(std::net::Ipv4Addr::from(0x0a00_0000 + i));
+        let attacker = ip(0);
+        for _ in 0..10 {
+            assert_eq!(w.hit(attacker, 10, 100, t), None);
+        }
+        assert!(w.hit(attacker, 10, 100, t).is_some());
+        for i in 1..=10_000 {
+            let at = t + Duration::from_millis(u64::from(i));
+            assert_eq!(w.hit(ip(i), 10, 100, at), None, "new clients get in");
+        }
+        let later = t + Duration::from_secs(20);
+        assert!(
+            w.hit(attacker, 10, 100, later).is_some(),
+            "still limited after the table turned over a hundred times"
+        );
+        assert_eq!(w.map.len(), 100);
+        let queued = w.order.len() + w.tiers.iter().map(VecDeque::len).sum::<usize>();
+        assert!(queued <= 4 * 100 + 64 + 2, "{queued}");
+
+        // Only windows at least as heavy push it out, and each of them was
+        // a client within its own budget: once every other window holds
+        // more requests, the oldest heavy one goes, never a new client.
+        let mut w = Windows::new();
+        for i in 0..100 {
+            for _ in 0..16 {
+                w.hit(ip(i), 10, 100, t);
+            }
+        }
+        assert_eq!(w.hit(ip(500), 10, 100, t), None, "a new client gets in");
+        assert!(
+            !w.map.contains_key(&ip(0)),
+            "the oldest of the heaviest went"
+        );
+        assert!(
+            w.hit(ip(1), 10, 100, t).is_some(),
+            "the others stay limited"
+        );
     }
 
     #[test]

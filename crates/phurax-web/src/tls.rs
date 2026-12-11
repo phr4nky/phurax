@@ -20,10 +20,14 @@
 //!   certificate revocation lists: a revoked one fails the handshake. Only
 //!   the client certificate itself is checked, and one whose issuer has no
 //!   list among the files is refused too. An expired list (past its
-//!   `nextUpdate`) refuses every client certificate, and says so in the log:
+//!   `nextUpdate`) refuses the client certificates of its issuer (those of
+//!   other issuers with a current list still pass), and says so in the log:
 //!   publish the next list in time. The files are read again when they
 //!   change (every `reload_secs`), so a newly revoked certificate is refused
 //!   without a restart; a list that does not load keeps the old one.
+//! - A change is a change of a file's content: a file replaced with a copy
+//!   that keeps an older modification time (`cp -p`, `rsync -t`, unpacked
+//!   archives) is picked up too.
 //! - The verified client certificate reaches handlers and middleware as the
 //!   request extension [`PeerCertificate`]; only this server and HTTP/3
 //!   (`[server.http3]`, which applies the same `client_auth`) set it.
@@ -31,7 +35,7 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use axum::Router;
 use phurax_core::{Config, Error, Result};
@@ -330,7 +334,7 @@ struct CrlReloading {
     provider: Arc<rustls::crypto::CryptoProvider>,
     /// The roots' names offered to clients (from the first build).
     hints: Vec<DistinguishedName>,
-    current: RwLock<(Arc<dyn ClientCertVerifier>, Option<SystemTime>)>,
+    current: RwLock<(Arc<dyn ClientCertVerifier>, Stamp)>,
     /// Whether an expired list was logged since the last (re)load.
     expired_logged: AtomicBool,
 }
@@ -440,13 +444,30 @@ impl ClientCertVerifier for CrlReloading {
     }
 }
 
-/// The newest modification time of the revocation lists and the roots.
-fn crl_stamp(cfg: &TlsConfig) -> Option<SystemTime> {
-    cfg.client_crl_files
-        .iter()
-        .chain(cfg.client_ca_file.as_ref())
-        .filter_map(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok())
-        .max()
+/// What the files hold, one digest per file (`None`: unreadable): a file
+/// whose content changed is seen whatever its modification time says.
+type Stamp = Vec<Option<[u8; 32]>>;
+
+fn file_stamp<'a>(paths: impl IntoIterator<Item = &'a std::path::Path>) -> Stamp {
+    use sha2::Digest;
+    paths
+        .into_iter()
+        .map(|p| {
+            std::fs::read(p)
+                .ok()
+                .map(|data| sha2::Sha256::digest(&data).into())
+        })
+        .collect()
+}
+
+/// The content of the revocation lists and the roots.
+fn crl_stamp(cfg: &TlsConfig) -> Stamp {
+    file_stamp(
+        cfg.client_crl_files
+            .iter()
+            .chain(cfg.client_ca_file.as_ref())
+            .map(std::path::Path::new),
+    )
 }
 
 /// The server certificate, read again when its files change.
@@ -455,7 +476,7 @@ struct Reloading {
     cert: PathBuf,
     key: PathBuf,
     provider: Arc<rustls::crypto::CryptoProvider>,
-    current: RwLock<(Arc<CertifiedKey>, Option<SystemTime>)>,
+    current: RwLock<(Arc<CertifiedKey>, Stamp)>,
 }
 
 impl Reloading {
@@ -504,9 +525,8 @@ impl ResolvesServerCert for Reloading {
     }
 }
 
-fn stamp(cert: &PathBuf, key: &PathBuf) -> Option<SystemTime> {
-    let modified = |p: &PathBuf| std::fs::metadata(p).and_then(|m| m.modified()).ok();
-    modified(cert).max(modified(key))
+fn stamp(cert: &std::path::Path, key: &std::path::Path) -> Stamp {
+    file_stamp([cert, key])
 }
 
 fn load(

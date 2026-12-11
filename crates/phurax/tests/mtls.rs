@@ -377,6 +377,119 @@ async fn a_changed_revocation_list_is_read_again() {
     assert!(refused, "the new revocation list was not loaded");
 }
 
+/// A list replaced with a copy that keeps an older modification time
+/// (`cp -p`, `rsync -t`), next to a CA file with a newer one, is read again
+/// too: changes are told by content, not by the newest mtime.
+#[tokio::test]
+async fn a_replaced_revocation_list_with_an_old_mtime_is_read_again() {
+    let ca = ca("phurax test CA");
+    let (cert, key) = leaf(&ca, "localhost", false);
+    let dir = dir();
+    let path = |f: &str| dir.join(f).to_str().unwrap().to_string();
+    let set_mtime = |f: &str, t: std::time::SystemTime| {
+        std::fs::File::options()
+            .write(true)
+            .open(dir.join(f))
+            .unwrap()
+            .set_modified(t)
+            .unwrap();
+    };
+    let now = std::time::SystemTime::now();
+    std::fs::write(dir.join("tls.crt"), &cert).unwrap();
+    std::fs::write(dir.join("tls.key"), &key).unwrap();
+    std::fs::write(dir.join("ca.crt"), &ca.pem).unwrap();
+    std::fs::write(dir.join("ca.crl"), crl_pem(&ca, (2099, 1, 1), &[])).unwrap();
+    // The CA bundle was touched last (a later deploy step).
+    set_mtime("ca.crt", now + std::time::Duration::from_secs(3600));
+    set_mtime("ca.crl", now - std::time::Duration::from_secs(3600));
+    let b = Phurax::builder()
+        .set("server.tls.cert_file", path("tls.crt"))
+        .set("server.tls.key_file", path("tls.key"))
+        .set("server.tls.client_ca_file", path("ca.crt"))
+        .set("server.tls.client_auth", "require")
+        .set("server.tls.client_crl_files", vec![path("ca.crl")])
+        .set("server.tls.reload_secs", 1)
+        .set("auth.mtls.clients.billing.name", "billing.shop.internal")
+        .set("auth.mtls.clients.billing.roles", vec!["service"]);
+    let s = Setup {
+        app: TestApp::start_with(b).await,
+        ca,
+    };
+    let identity = leaf_with_serial(&s.ca, "billing.shop.internal", true, Some(666));
+    let res = client(&s, Some(identity.clone()))
+        .get(url(&s, "/invoices"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.text().await.unwrap(), "mtls:billing");
+    // The new list, its modification time kept from the source.
+    std::fs::write(dir.join("ca.crl"), crl_pem(&s.ca, (2099, 1, 1), &[666])).unwrap();
+    set_mtime("ca.crl", now - std::time::Duration::from_secs(1800));
+    let mut refused = false;
+    for _ in 0..50 {
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        if client(&s, Some(identity.clone()))
+            .get(url(&s, "/invoices"))
+            .send()
+            .await
+            .is_err()
+        {
+            refused = true;
+            break;
+        }
+    }
+    assert!(refused, "the replaced revocation list was not loaded");
+}
+
+/// An expired list refuses the certificates of its issuer only: those of
+/// another CA with a current list still pass.
+#[tokio::test]
+async fn an_expired_revocation_list_refuses_only_its_issuer() {
+    let a = ca("phurax test CA");
+    let b = ca("phurax second CA");
+    let (cert, key) = leaf(&a, "localhost", false);
+    let dir = dir();
+    let path = |f: &str| dir.join(f).to_str().unwrap().to_string();
+    std::fs::write(dir.join("tls.crt"), &cert).unwrap();
+    std::fs::write(dir.join("tls.key"), &key).unwrap();
+    std::fs::write(dir.join("ca.crt"), format!("{}{}", a.pem, b.pem)).unwrap();
+    std::fs::write(dir.join("a.crl"), crl_pem(&a, (2024, 6, 1), &[])).unwrap();
+    std::fs::write(dir.join("b.crl"), crl_pem(&b, (2099, 1, 1), &[])).unwrap();
+    let builder = Phurax::builder()
+        .set("server.tls.cert_file", path("tls.crt"))
+        .set("server.tls.key_file", path("tls.key"))
+        .set("server.tls.client_ca_file", path("ca.crt"))
+        .set("server.tls.client_auth", "require")
+        .set(
+            "server.tls.client_crl_files",
+            vec![path("a.crl"), path("b.crl")],
+        )
+        .set("auth.mtls.clients.billing.name", "billing.shop.internal")
+        .set("auth.mtls.clients.billing.roles", vec!["service"]);
+    let s = Setup {
+        app: TestApp::start_with(builder).await,
+        ca: a,
+    };
+    let of_a = leaf_with_serial(&s.ca, "billing.shop.internal", true, Some(7));
+    let of_b = leaf_with_serial(&b, "billing.shop.internal", true, Some(8));
+    assert!(
+        client(&s, Some(of_a))
+            .get(url(&s, "/invoices"))
+            .send()
+            .await
+            .is_err(),
+        "the expired list's issuer is refused"
+    );
+    assert!(
+        client(&s, Some(of_b))
+            .get(url(&s, "/invoices"))
+            .send()
+            .await
+            .is_ok(),
+        "another issuer with a current list passes"
+    );
+}
+
 /// A browser holding a client certificate cannot be made to change things
 /// from another site; services (no browser headers) can.
 #[tokio::test]
