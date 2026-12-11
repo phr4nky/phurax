@@ -651,26 +651,7 @@ fn check_pages(
         return Err(Refused::Pages(limits.pages));
     }
     let empty = pdf_extract::Dictionary::new();
-    let mut work = Work {
-        doc,
-        costs,
-        fonts,
-        max: limits.work_bytes,
-        // What loading the file cost.
-        used: loaded,
-        loaded,
-        held: 0,
-        draws: 0,
-        steps: HashMap::new(),
-        state: HashMap::new(),
-        measured: HashMap::new(),
-        page_fonts: HashSet::new(),
-        page_streams: HashSet::new(),
-        loads: HashMap::new(),
-        page_maps: 0,
-        page_text: 0,
-        page_lookup: 0,
-    };
+    let mut work = Work::new(doc, costs, fonts, limits.work_bytes, loaded);
     for page_id in doc.page_iter() {
         let Ok(page) = doc.get_dictionary(page_id) else {
             continue;
@@ -870,14 +851,16 @@ struct Work<'a> {
     steps: HashMap<pdf_extract::ObjectId, Rc<Steps>>,
     /// The state work of an XObject with given resources.
     state: HashMap<(pdf_extract::ObjectId, usize), usize>,
-    /// What a named resource costs: (resources, category, name).
-    measured: HashMap<(usize, &'static [u8], Vec<u8>), usize>,
+    /// What a resource costs (`measure`), by the object it names (`target`):
+    /// walked once however many names, resources and pages refer to it.
+    measured: HashMap<usize, usize>,
     /// Font names the current page has loaded.
     page_fonts: HashSet<Vec<u8>>,
     /// What parsing each font stream costs (`check_fonts`).
     fonts: &'a Fonts,
-    /// What loading a named font costs (see `FontLoad`): (resources, name).
-    loads: HashMap<(usize, Vec<u8>), FontLoad>,
+    /// What loading a font costs (see `FontLoad`), by the font object
+    /// (`target`).
+    loads: HashMap<usize, FontLoad>,
     /// The memory the maps of the page's fonts hold (in `held`).
     page_maps: usize,
     /// The bytes of the strings the page shows (its XObjects' at each draw).
@@ -907,7 +890,46 @@ fn key_of(resources: &pdf_extract::Dictionary) -> usize {
     std::ptr::from_ref(resources) as usize
 }
 
+/// The work of visiting one object in a walk over what a resource refers
+/// to (`Work::size`, `Work::font_load`): the check's own time, about one
+/// byte per nanosecond (`walks_are_charged_at_what_they_cost`).
+const VISIT_WORK: usize = 16;
+
+/// The work of following one reference in such a walk: looking the object
+/// up and remembering it, a few cache misses each in a large file (up to
+/// about 450 ns measured, over three million references in random order).
+const FOLLOW_WORK: usize = 1024;
+
 impl<'a> Work<'a> {
+    /// `loaded`: what loading the file cost, already used.
+    fn new(
+        doc: &'a pdf_extract::Document,
+        costs: &'a Costs,
+        fonts: &'a Fonts,
+        max: usize,
+        loaded: usize,
+    ) -> Self {
+        Work {
+            doc,
+            costs,
+            fonts,
+            max,
+            used: loaded,
+            loaded,
+            held: 0,
+            draws: 0,
+            steps: HashMap::new(),
+            state: HashMap::new(),
+            measured: HashMap::new(),
+            page_fonts: HashSet::new(),
+            page_streams: HashSet::new(),
+            loads: HashMap::new(),
+            page_maps: 0,
+            page_text: 0,
+            page_lookup: 0,
+        }
+    }
+
     fn charge(&mut self, bytes: usize) -> std::result::Result<(), Refused> {
         self.used = self.used.saturating_add(bytes);
         if self.used > self.max {
@@ -1082,7 +1104,7 @@ impl<'a> Work<'a> {
                     }
                 }
             }
-            if cost > self.max {
+            if cost > self.max || self.used > self.max {
                 break;
             }
         }
@@ -1106,26 +1128,45 @@ impl<'a> Work<'a> {
         Some(self.size(smask, false))
     }
 
+    /// The named resource of a category, as the resources write it.
+    fn resource(
+        &self,
+        resources: &'a pdf_extract::Dictionary,
+        category: &[u8],
+        name: &[u8],
+    ) -> Option<&'a pdf_extract::Object> {
+        let doc = self.doc;
+        resources
+            .get(category)
+            .ok()
+            .and_then(|x| doc.dereference(x).ok())
+            .and_then(|(_, x)| x.as_dict().ok())
+            .and_then(|x| x.get(name).ok())
+    }
+
+    /// A key for the object a resource names: the same for every name,
+    /// resources and reference that lead to it.
+    fn target(&self, object: &'a pdf_extract::Object) -> usize {
+        let object = self.doc.dereference(object).map_or(object, |(_, o)| o);
+        std::ptr::from_ref(object) as usize
+    }
+
     /// What the named resource of a category costs to load: the bytes of
-    /// all it refers to, streams decoded.
+    /// all it refers to, streams decoded. Walked once for each object.
     fn measure(
         &mut self,
         resources: &'a pdf_extract::Dictionary,
         category: &'static [u8],
         name: &[u8],
     ) -> usize {
-        let key = (key_of(resources), category, name.to_vec());
+        let Some(object) = self.resource(resources, category, name) else {
+            return 0;
+        };
+        let key = self.target(object);
         if let Some(&cost) = self.measured.get(&key) {
             return cost;
         }
-        let doc = self.doc;
-        let cost = resources
-            .get(category)
-            .ok()
-            .and_then(|x| doc.dereference(x).ok())
-            .and_then(|(_, x)| x.as_dict().ok())
-            .and_then(|x| x.get(name).ok())
-            .map_or(0, |o| self.size(o, true));
+        let cost = self.size(object, true);
         self.measured.insert(key, cost);
         cost
     }
@@ -1134,31 +1175,34 @@ impl<'a> Work<'a> {
     /// every scanned font stream the font refers to (directly or through
     /// other objects) under a key pdf-extract parses it for, once for each
     /// such key (a stream that is both the `/ToUnicode` and the
-    /// `/Encoding` of a font is parsed twice).
+    /// `/Encoding` of a font is parsed twice). Walked once for each font
+    /// object; the walk is charged as it goes and stops above the limit.
     fn font_load(&mut self, resources: &'a pdf_extract::Dictionary, name: &[u8]) -> FontLoad {
         use pdf_extract::Object;
 
-        let key = (key_of(resources), name.to_vec());
+        let Some(font) = self.resource(resources, b"Font", name) else {
+            return FontLoad::default();
+        };
+        let key = self.target(font);
         if let Some(&load) = self.loads.get(&key) {
             return load;
         }
         let doc = self.doc;
-        let font = resources
-            .get(b"Font")
-            .ok()
-            .and_then(|x| doc.dereference(x).ok())
-            .and_then(|(_, x)| x.as_dict().ok())
-            .and_then(|x| x.get(name).ok());
         let mut load = FontLoad::default();
         let mut seen = HashSet::new();
         let mut parsed = HashSet::new();
-        let mut todo: Vec<&Object> = font.into_iter().collect();
+        let mut todo: Vec<&Object> = vec![font];
         while let Some(object) = todo.pop() {
+            self.used = self.used.saturating_add(VISIT_WORK);
+            if self.used > self.max {
+                break;
+            }
             let dict = match object {
                 Object::Reference(r) => {
                     if seen.insert(*r)
                         && let Ok(o) = doc.get_object(*r)
                     {
+                        self.used = self.used.saturating_add(FOLLOW_WORK);
                         todo.push(o);
                     }
                     continue;
@@ -1211,15 +1255,18 @@ impl<'a> Work<'a> {
     }
 
     /// The bytes of an object and (with `follow`) of all objects it refers
-    /// to, streams at what they cost to read; stops above the limit.
-    fn size(&self, object: &pdf_extract::Object, follow: bool) -> usize {
+    /// to, streams at what they cost to read. The walk itself is charged
+    /// as it goes (`VISIT_WORK`, `FOLLOW_WORK`) and stops above the limit:
+    /// the next `charge` then refuses.
+    fn size(&mut self, object: &pdf_extract::Object, follow: bool) -> usize {
         use pdf_extract::Object;
 
         let mut total = 0usize;
         let mut seen = HashSet::new();
         let mut todo = vec![(None, object)];
         while let Some((id, object)) = todo.pop() {
-            if total > self.max {
+            self.used = self.used.saturating_add(VISIT_WORK);
+            if total > self.max || self.used > self.max {
                 break;
             }
             total = total.saturating_add(match object {
@@ -1228,6 +1275,7 @@ impl<'a> Work<'a> {
                         && seen.insert(*r)
                         && let Ok(o) = self.doc.get_object(*r)
                     {
+                        self.used = self.used.saturating_add(FOLLOW_WORK);
                         todo.push((Some(*r), o));
                     }
                     8
@@ -2397,5 +2445,137 @@ mod tests {
         let n = 100;
         let bytes = font_page(TYPE0, &code_spaces(n), shows(n).as_bytes(), 1);
         assert!(extract(&bytes, limits()).is_ok());
+    }
+
+    // ---- Walks over what a resource refers to (F-049) -------------------
+
+    /// A document whose font object 10 has an `/X` array (object 11) of
+    /// references to `refs` null objects (100 on), in random order with
+    /// `shuffled`; and resources naming that font `names` times.
+    fn walked_doc(
+        refs: usize,
+        names: usize,
+        shuffled: bool,
+    ) -> (pdf_extract::Document, pdf_extract::Dictionary) {
+        use pdf_extract::{Dictionary, Document, Object};
+        let mut doc = Document::new();
+        let mut ids: Vec<u32> = (0..u32::try_from(refs).unwrap()).map(|i| 100 + i).collect();
+        for &id in &ids {
+            doc.objects.insert((id, 0), Object::Null);
+        }
+        if shuffled {
+            let mut x = 0x5eed_f049_u64;
+            for i in (1..ids.len()).rev() {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                ids.swap(i, usize::try_from(x % (i as u64 + 1)).unwrap());
+            }
+        }
+        let items = ids.iter().map(|&id| Object::Reference((id, 0))).collect();
+        doc.objects.insert((11, 0), Object::Array(items));
+        let mut font = Dictionary::new();
+        font.set("Type", Object::Name(b"Font".to_vec()));
+        font.set("X", Object::Reference((11, 0)));
+        doc.objects.insert((10, 0), Object::Dictionary(font));
+        let mut named = Dictionary::new();
+        for i in 0..names {
+            named.set(format!("F{i}"), Object::Reference((10, 0)));
+        }
+        let mut resources = Dictionary::new();
+        resources.set("Font", Object::Dictionary(named));
+        (doc, resources)
+    }
+
+    /// F-049: a font named many times (by names, resources or references)
+    /// is walked once; each load is still charged its size.
+    #[test]
+    fn a_font_named_many_times_is_walked_once() {
+        let (doc, resources) = walked_doc(10_000, 64, false);
+        let (costs, fonts) = (Costs::new(), Fonts::new());
+        let mut work = Work::new(&doc, &costs, &fonts, usize::MAX, 0);
+        let size = work.measure(&resources, b"Font", b"F0");
+        let load = work.font_load(&resources, b"F0");
+        let walked = work.used;
+        // Both walks follow every reference.
+        assert!(walked >= 2 * 10_000 * FOLLOW_WORK, "{walked}");
+        assert!(size >= 10_000 * 16, "{size}");
+        for i in 1..64 {
+            let name = format!("F{i}");
+            assert_eq!(work.measure(&resources, b"Font", name.as_bytes()), size);
+            assert_eq!(work.font_load(&resources, name.as_bytes()).work, load.work);
+        }
+        assert_eq!(work.used, walked);
+    }
+
+    /// F-049: the walks are charged as they go and stop at the limit,
+    /// however many objects are left.
+    #[test]
+    fn resource_walks_stop_at_the_limit() {
+        let (doc, resources) = walked_doc(100_000, 2, true);
+        let (costs, fonts) = (Costs::new(), Fonts::new());
+        let max = MIB;
+        let step = FOLLOW_WORK + 2 * VISIT_WORK;
+        let mut work = Work::new(&doc, &costs, &fonts, max, 0);
+        work.measure(&resources, b"Font", b"F0");
+        assert!(work.used > max && work.used <= max + step, "{}", work.used);
+        assert!(matches!(work.charge(0), Err(Refused::Work(_))));
+        let mut work = Work::new(&doc, &costs, &fonts, max, 0);
+        work.font_load(&resources, b"F1");
+        assert!(work.used > max && work.used <= max + step, "{}", work.used);
+        assert!(matches!(work.charge(0), Err(Refused::Work(_))));
+    }
+
+    /// F-049 end to end: a font that refers to 20,000 objects costs two
+    /// walks of about 1 KiB per reference (40 MiB), charged on top of
+    /// what loading the file cost; its size (16 bytes per reference) is
+    /// charged on each page that loads it.
+    #[test]
+    fn fonts_referring_to_many_objects_are_charged_for_the_walk() {
+        let refs = 20_000;
+        let nulls: Vec<String> = (0..refs).map(|i| format!("{} 0 R", 100 + i)).collect();
+        let mut pdf = Pdf::new();
+        page_with_text(&mut pdf, TEXT);
+        pdf.obj(
+            5,
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /X 6 0 R >>",
+        )
+        .obj(6, format!("[{}]", nulls.join(" ")).as_bytes());
+        for i in 0..refs {
+            pdf.obj(u32::try_from(100 + i).unwrap(), b"null");
+        }
+        let bytes = pdf.table("/Root 1 0 R");
+        let loaded = preflight_work(&bytes);
+        let with = |extra: usize| PdfLimits {
+            work_bytes: loaded + extra,
+            ..limits()
+        };
+        assert!(extract(&bytes, with(64 * MIB)).unwrap().contains("Hello"));
+        let err = refused(&bytes, with(4 * MIB));
+        assert!(matches!(err, Refused::Work(_)), "{err:?}");
+    }
+
+    /// The walks' work against their time on this machine, references in
+    /// file order and shuffled (`cargo test --release -- --ignored`).
+    #[test]
+    #[ignore = "timing"]
+    fn walks_are_charged_at_what_they_cost() {
+        for refs in [1 << 16, 1 << 20, 3 << 20] {
+            for shuffled in [false, true] {
+                let (doc, resources) = walked_doc(refs, 1, shuffled);
+                let (costs, fonts) = (Costs::new(), Fonts::new());
+                let mut best = f64::MAX;
+                for _ in 0..3 {
+                    let mut work = Work::new(&doc, &costs, &fonts, usize::MAX, 0);
+                    let started = Instant::now();
+                    work.measure(&resources, b"Font", b"F0");
+                    work.font_load(&resources, b"F0");
+                    let ns = started.elapsed().as_nanos() as f64;
+                    best = best.min(work.used as f64 / ns);
+                }
+                eprintln!("refs={refs} shuffled={shuffled}: {best:.2} work/ns");
+                assert!(best >= 1.0, "{best}");
+            }
+        }
     }
 }
