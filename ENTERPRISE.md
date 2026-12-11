@@ -62,6 +62,10 @@ post_quantum = "require"                   # default "prefer"
   Oracle, MongoDB) is not part of it.
 - Phurax serves plain HTTP; TLS towards clients ends at the ingress or the service mesh
   (`cargo phurax kube` writes the Ingress).
+- The NetworkPolicy of `cargo phurax kube` blocks egress to the cloud credential endpoints
+  (instance metadata, GKE metadata server, ECS task credentials, EKS Pod Identity Agent). An
+  application that uses Workload Identity or Pod Identity needs an explicit allow rule for its
+  endpoint.
 
 ## Identity providers
 
@@ -88,6 +92,11 @@ tenant_claim = "tid"
 - A token that carries no group list (Entra ID leaves it out for members of very many groups)
   grants no roles. Prefer app roles (`roles_claim = "roles"`) or filter the groups assigned to the
   application.
+- ID tokens are no bearer tokens. An untyped token whose `aud` names a client that receives ID
+  tokens (`id_token_clients`, by default the `[auth.session] client_id`) must carry an access-token
+  claim (`scope`, `scp`, `client_id`, `cid`, `azpacr`, `appidacr` or `token_use`). Give the API its
+  own audience (an app registration of its own in Entra ID); set `id_token_clients = []` only if
+  your provider issues access tokens without any of these claims for that client.
 
 Several providers, for example staff and partners:
 
@@ -125,6 +134,10 @@ Nothing in a build or a test run has to reach the public internet.
 | Phurax in a new project | the public git repository | `cargo phurax new shop --phurax-git https://git.corp.example/mirrors/phurax`, or `--phurax-registry corp` for a Cargo registry; `PHURAX_GIT` / `PHURAX_REGISTRY` set the default per workstation or CI |
 | Dev Service images | Docker Hub, Quay | `[devservices] registry = "registry.corp.example/mirror"`, or one image with `[devservices.postgres] image = "…"` |
 | The CLI | release archives with SBOM, checksums and signed provenance | verify with `gh attestation verify`, then host it internally |
+
+In pipelines that check out code you did not write (pull requests, vendored projects), call the CLI
+as `cargo-phurax <command>` (`cargo-phurax audit`, `cargo-phurax sbom`): `cargo phurax` there runs
+an `[alias] phurax` from the checkout's `.cargo/config.toml` instead.
 
 Below the mirror, images keep their upstream repository path without the host: `postgres:17-alpine`
 is pulled as `<registry>/library/postgres:17-alpine`, `quay.io/keycloak/keycloak:26.4` as

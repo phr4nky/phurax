@@ -394,22 +394,29 @@ All notable changes to this project are documented here. The format follows
     / `PHURAX_REGISTRY`) take Phurax from an internal mirror or Cargo registry.
 - HTTP listener limits (plain and TLS): `[http] max_connections` (10000; more clients wait in the
   kernel backlog), `header_read_timeout_secs` (30, 1 to 3600: request headers, and a connection's
-  first request, must arrive by then) and `idle_timeout_secs` (300, `0` = off, at most 86400).
-  `phurax_web::ConnectionLimits`, `serve_with_limits` and `tls::serve_with_limits` take them;
-  `serve` and `tls::serve` use the defaults.
+  first request, must arrive by then), `idle_timeout_secs` (300, `0` = off, at most 86400) and
+  `max_connections_per_client` (256, `0` = off: open connections of one client address, IPv6 per
+  `http.rate_limit.ipv6_prefix` network; peers in `http.rate_limit.trusted_proxies` are exempt).
+  `phurax_web::ConnectionLimits` (fields `max_connections_per_client`, `trusted_proxies`,
+  `ipv6_prefix`; not `Copy`), `serve_with_limits` and `tls::serve_with_limits` take them; `serve`
+  and `tls::serve` use the defaults.
 - WebSockets: `[http.websockets] max_connections_per_client` (50) and `idle_timeout_secs` (300, `0`
   = never). `Principal::expires_at()` returns when the credential of a request ends (`exp` claim or
-  signed URL expiry; `None` for API keys, client certificates and test identities).
+  signed URL expiry; passkey sessions at most 5 minutes and API keys at most 15 minutes ahead;
+  `None` for client certificates and test identities).
 - Identity: `[auth.oidc.issuers.<name>] trust_roles = true` takes a further provider's roles and
-  permissions as they are; `phurax_security::RESERVED_SUBJECT_PREFIXES`. `[auth.passkeys]
+  permissions as they are; `phurax_security::RESERVED_SUBJECT_PREFIXES`. `[auth.oidc]
+  id_token_clients` (client ids that receive ID tokens; default the `[auth.session] client_id` when
+  sessions are on, `[]` = off). `[auth.passkeys]
   register_max_auth_age_secs` (300, 30 to 86400) and `GET /auth/login?reauth=true` (asks the
   identity provider for `max_age=0`, `prompt=login`); `SessionInfo::authenticated_at`.
 - Sessions: `[auth.session] max_pending_per_client` (1000), `max_sessions_per_subject` (100, memory
   store) and `logout_id_token_hint` (false). `SessionStore::put_new_session` (provided method,
   defaults to `put`), `MemorySessionStore::with_limits(per_client, per_subject)` and
   `phurax_security::session::client_bucket()`.
-- mTLS: `[server.tls] client_crl_files = [..]` (PEM or DER revocation lists, read at start; needs
-  `client_auth`). `phurax_core::ClientCertThumbprint` and `PeerCertificate::thumbprint()`.
+- mTLS: `[server.tls] client_crl_files = [..]` (PEM or DER revocation lists, read again when the
+  files change, every `reload_secs` (60); needs `client_auth`). `phurax_core::ClientCertThumbprint`
+  and `PeerCertificate::thumbprint()`.
 - `app.store_secret` (`PHURAX_APP__STORE_SECRET`, at least 32 bytes, the same on every instance): an
   HMAC-SHA256 over namespace, key and value on sessions, pending logins, passkeys and WebSocket
   tickets in Redis.
@@ -419,18 +426,23 @@ All notable changes to this project are documented here. The format follows
 - Webhooks: `Webhooks::handle(name, &hook, |hook| async { … })` verifies a delivery, claims its
   `webhook-id` in the replay store and runs the handler; `[webhooks] replay_store = "auto" | "redis"
   | "memory"` (auto: Redis when the redis extension is configured).
-- Health: `[grpc] max_health_watchers` (100); `Container::readiness()` with `CheckOutcome`,
+- Health: `[grpc] max_health_watchers` (100, at least 1) and `max_health_watchers_per_client` (a
+  tenth of `max_health_watchers`); `Container::readiness()` with `CheckOutcome`,
   `READINESS_CACHE` (1 s) and `CHECK_TIMEOUT` in phurax-core.
 - OpenTelemetry: `[otel] allow_plaintext` (prod: allow an `http://` collector off this host);
   `otel::continue_trace_from(span, headers, trusted)` and `otel::link_trace(span, headers)` for
   transports with a trust rule; `messaging.trust_incoming_context` (false).
+- Messaging: `messaging.dead_letter_retries` (12): how often Kafka publishes a dead letter again
+  before the consumer stops, and after how many deliveries JetStream reports the consumer.
+- Validation: `phurax_core::validate::MAX_FIELD_ERRORS` (100), the most field errors a `422` lists.
 - AI: `[llm] image_hosts`, `[llm.approvals] requester_ttl_secs` (3600, 60 to `ttl_secs`), `[a2a]
   max_runs_per_minute` and `[ag_ui] max_runs_per_minute` (30, `0` = off), `[mcp]
   serve_approval_tools` (false), `phurax::ai::guard::scan_json`.
 - `cargo phurax sbom --package <name> [--target <triple>]` writes the SBOM of one binary (its normal
   and build dependencies only); release SBOMs use it. New projects get a `.dockerignore` (`/target`,
   `.git`, `.env`, `.env.*`, `/pki/`, `**/*.key`).
-- Metric `audit_trail_dropped_total`.
+- Metric `audit_trail_dropped_total`; `phurax::audit_trail::QUEUE` (65,536) and `REFUSALS` (half of
+  it, the most refusals and failures waiting).
 
 ### Changed
 - `phurax_core::audit::set_sink` is now `add_sink`: several sinks (the audit trail and the
@@ -503,6 +515,12 @@ All notable changes to this project are documented here. The format follows
     mapped with `role_mapping`; set `trust_roles = true` to keep taking them as they are.
     `permissions_claim` on such a provider without `trust_roles` stops the start. A startup warning
     names providers without a mapping.
+  - An untyped bearer token whose `aud` names a client that receives ID tokens
+    (`auth.oidc.id_token_clients`, by default the `[auth.session] client_id`) must carry an
+    access-token claim (`scope`, `scp`, `client_id`, `cid`, `azpacr`, `appidacr`, `token_use`),
+    otherwise `401`. If the identity provider issues such minimal access tokens for that client, set
+    `id_token_clients = []`, or better give the API its own audience. Tokens with a `token_use`
+    other than `access` (Amazon Cognito ID tokens) are refused.
   - `[auth.session] post_logout_redirect_uri` must be an absolute `https://` URL outside dev/test.
     `logout_url` no longer carries `id_token_hint` (`logout_id_token_hint = true` restores it;
     without it the identity provider may ask the user to confirm the logout).
@@ -514,24 +532,40 @@ All notable changes to this project are documented here. The format follows
     only letters, digits, `-`, `_` and `.`.
   - Paused agent runs and token budgets in Redis are under `phurax:<app.namespace>:llm:…`: runs
     stored before the upgrade are not found, and budget counters restart once. A run of a caller
-    without a token expiry (API key, client certificate) can only be decided for
-    `requester_ttl_secs` (3600).
+    without a token expiry (client certificate) can only be decided for `requester_ttl_secs`
+    (3600); principals of API keys and passkey sessions now carry an `exp` 15 and 5 minutes ahead,
+    so their paused calls must be decided within that time (`409` afterwards).
   - In prod with `auth.oidc.issuer`, the MCP server needs `[mcp] resource` (the start fails
     otherwise). Tools that an agent calls only after approval are no longer served on `/mcp`
     (`serve_approval_tools = true`).
   - LLM answers withhold images from other hosts as `[WITHHELD_IMAGE]`; list the hosts you serve
-    images from in `[llm] image_hosts`. A2A and AG-UI allow 30 runs per caller and minute; AG-UI
-    passes assistant messages of the client to the model as unverified earlier replies inside the
-    next user message.
-  - HTTP connections close after 300 s without a byte (`http.idle_timeout_secs`) and WebSockets
-    after 300 s without traffic (`http.websockets.idle_timeout_secs`): send pings on quiet sockets.
-    WebSocket and WebTransport sessions end when the credential they were opened with expires.
+    images from in `[llm] image_hosts`. The guard also withholds `<script>`, `<style>`, `<iframe>`,
+    `<object>`, `<link>`, `<meta>`, event handlers, `srcset`, `poster`, `background`, CSS `url()`
+    and `href` on non-link elements; `image_hosts = ["*"]` turns off this whole HTML check, not only
+    the image hosts. In streams, an unfinished image, tag or link is held back up to 4 KiB, then
+    sent defused (`\![`, `&lt;img`). A2A and AG-UI allow 30 runs per caller and minute (A2A counts
+    only `message/send`); AG-UI passes assistant messages of the client to the model as unverified
+    earlier replies inside the next user message.
+  - HTTP connections close after 300 s without a byte or without an open request
+    (`http.idle_timeout_secs`; HTTP/2 pings no longer keep them open) and WebSockets after 300 s
+    without traffic (`http.websockets.idle_timeout_secs`): send pings on quiet sockets. WebSocket
+    and WebTransport sessions end when the credential they were opened with expires; sessions opened
+    with a passkey session now end within 5 minutes and those opened with an API key within 15
+    minutes, so clients must reconnect (a logout, removed passkey or revoked key then takes effect).
+  - One client address holds at most `http.max_connections_per_client` (256) connections; further
+    ones are closed at once. Behind a proxy that is not in `http.rate_limit.trusted_proxies`, all
+    clients share the proxy's share: list the proxy there (and limit connections on the proxy) or
+    raise the limit.
+  - A `422` lists at most 100 field errors; when there were more, its `detail` reads "the request
+    is invalid (the first 100 errors)".
   - Text, CSV, Markdown and JSON uploads that contain HTML tags (also inside JSON strings) are
     refused with `415` unless an active type is allowed by name.
-  - A full idempotency memory store answers `503` for new keys instead of evicting other callers'
-    keys; size `max_entries` and `max_memory_bytes` for one `ttl_secs` of keys, or use Redis.
-    Idempotent endpoints read at most `http.idempotency.max_request_bytes` (default
-    `http.max_body_bytes`) of a body, also for multipart requests; raise it for idempotent uploads.
+  - A full idempotency memory store makes room with the oldest completed keys of the caller holding
+    the most (never keys of running requests), so that caller's retry of such a key runs again; only
+    a store full of running requests answers `503`. Size `max_entries` and `max_memory_bytes` for
+    one `ttl_secs` of keys, or use Redis, so that no completed key is evicted early. Idempotent
+    endpoints read at most `http.idempotency.max_request_bytes` (default `http.max_body_bytes`) of a
+    body, also for multipart requests; raise it for idempotent uploads.
   - GraphQL requests with more than 20 root query fields or 10 root mutation fields (aliases and
     fragments included) get `400`.
   - In prod, an `http://` OpenTelemetry collector off this host (`otel.endpoint` or
@@ -540,8 +574,11 @@ All notable changes to this project are documented here. The format follows
     true` continues it).
   - `#[incoming]` payloads are checked against their `#[derive(Validate)]` rules; a message that
     breaks them goes to `<topic>.dlq`. A failed message whose dead-letter publish fails is no longer
-    acknowledged: Kafka handles it again with a backoff (1 s doubling to 30 s) before committing,
-    JetStream naks it with a delay.
+    acknowledged: Kafka publishes the dead letter again (not the handler) with a backoff (1 s
+    doubling to 30 s) at most `messaging.dead_letter_retries` (12, about four minutes) times, then
+    stops the consumer without committing; the messaging health check reports it until the
+    dead-letter topic is writable and the application is restarted. JetStream naks it with a delay
+    and reports the consumer in the health check after that many deliveries.
   - Idempotent consumers record CloudEvents ids per `source` (`ce_source`/`ce-source`, or `source`
     of structured events): CloudEvents messages handled before the upgrade may be handled once more.
     Pass the `MessageId` the handler received to `Processed::contains`.
@@ -549,22 +586,55 @@ All notable changes to this project are documented here. The format follows
   - Audit trail records are written in format v2 (signed over their whole content); `cargo phurax
     audit-trail verify` checks v1 and v2. The verifier reads `audit_trail` only at the top level,
     under `fields`, `jsonPayload` or `jsonPayload.fields`.
-  - A full security event queue keeps the oldest events and drops new ones (before: the oldest were
-    dropped).
+  - A full security event queue drops the oldest event of the client address with the most waiting
+    events (before: the oldest event overall).
+  - gRPC `Health/Watch`: one client (address, IPv6 `/64`) holds at most
+    `grpc.max_health_watchers_per_client` (a tenth of `max_health_watchers`) streams; when all are
+    taken, the oldest stream of the client holding the most ends with `UNAVAILABLE` and must watch
+    again. `max_health_watchers = 0` is a configuration error (`health = false` turns Health off).
+  - `#[cached(store = "redis")]` keys are `<prefix>:<length of the name>:<name>:<hash>`: values
+    cached before the upgrade are not read again and expire by their TTL.
+  - With `[otel] trust_incoming_context = "trusted_proxies"`, a trusted proxy's `traceparent` is
+    continued only if the request names its hops (`X-Forwarded-For` or `Forwarded: for=`) and all
+    of them are trusted proxies: make the proxy send one of these headers, or traces start anew at
+    the application.
+  - MongoDB: scoped `find(..).all()`, `optional()` and `one()` filter and sort under the `simple`
+    (binary) collation, whatever the collection's default collation, so case- or accent-insensitive
+    matches and orders no longer apply there.
+  - SQL Server: a pooled connection is closed instead of reused after a procedure call or dynamic
+    SQL (`EXEC …`, `sp_executesql`, a bare procedure name), a temporary table or a leading `SET`
+    option; such calls cost a new connection.
+  - mTLS: a revocation list in `server.tls.client_crl_files` past its `nextUpdate` refuses the
+    client certificates of its issuer: publish the next list in time (it is read again within
+    `reload_secs`).
   - Knowledge: `max_pdf_work_bytes` also counts the work of loading a PDF, not only of reading its
     text, and the PDFs of one tenant are parsed one at a time. Rare legit files are refused:
     encrypted files with object streams, object streams inside object streams, `/Length` chains over
-    4 hops, more than 1024 cross-reference sections.
+    4 hops, more than 1024 cross-reference sections, more than 4096 cross-reference entries that
+    point at no object. The limit also counts what parsing builds in memory (about 150 bytes per
+    number or name, 600 per array or content operator): a page's content must fit in it together
+    with the loaded document, and a PDF's parse peaks at about twice the limit.
   - `cargo phurax new` pins Phurax to the commit the CLI was built from (`rev`), or its release tag
     `v<version>`, instead of the moving default branch.
-  - `cargo phurax api-diff`: `[api_diff.accept]` keys carry a digest of the old and new values
-    (`security:widened:GET /x#1a2b3c4d`), so an acceptance no longer covers a further change of the
-    same endpoint; entries without the digest accept nothing, and the report prints the key to use.
-    A tool that loses `read_only` is a `security:writes` change.
+  - `cargo phurax api-diff`: `[api_diff.accept]` keys carry a 128-bit digest (32 hex digits) of
+    the old and new values (`security:widened:GET /x#3f9c0a17d2b84e6c5a1f0e9d7b2c4a86`), so an
+    acceptance no longer covers a further change of the same endpoint; entries without the digest,
+    or with the 8-digit digest of earlier builds, accept nothing, and the report prints the key to
+    use. A tool that loses `read_only` is a `security:writes` change.
   - `cargo phurax pki` refuses to write keys into a Docker build context whose `.dockerignore` does
-    not exclude them (`--allow-unignored` warns instead). `cargo phurax kube` NetworkPolicies
-    restrict egress (no cloud metadata service). `cargo phurax audit` needs the
-    `cargo-deny`/`cargo-audit` binaries on an absolute `PATH` entry or in `$CARGO_HOME/bin`.
+    not exclude them (`--allow-unignored` warns instead); it also reads BuildKit's
+    `<Dockerfile>.dockerignore` files, which take precedence over `.dockerignore`: every ignore file
+    of the context must exclude the keys, and a Dockerfile (also `Dockerfile.prod`,
+    `app.Dockerfile`, `Containerfile`) without its own ignore file needs a `.dockerignore`. `cargo
+    phurax kube` NetworkPolicies restrict egress to the cloud credential endpoints (instance
+    metadata, GKE metadata server, ECS task credentials, EKS Pod Identity Agent): an application
+    that uses Workload Identity or Pod Identity needs an explicit allow rule for its endpoint.
+    `cargo phurax audit` needs the `cargo-deny`/`cargo-audit` binaries on an absolute `PATH` entry
+    or in `$CARGO_HOME/bin`.
+  - In a repository you did not write, call `cargo-phurax <command>` directly (`cargo-phurax
+    audit`, `cargo-phurax pki ca`): `cargo phurax` there runs an `[alias] phurax` from the
+    repository's `.cargo/config.toml` instead. cargo-phurax warns when such an alias shadows `cargo
+    phurax` and refuses to run when cargo started it while one is visible.
 - `app_namespace` moved to `phurax_core::namespace` (`phurax::namespace` re-exports it).
 - `SqlSyntax` has two new fields, `dollar_quotes` and `q_quotes`.
 - `#[derive(Classified)]` reads `#[serde(rename(serialize = "…"))]` and `rename_all(serialize = …)`;
@@ -573,6 +643,13 @@ All notable changes to this project are documented here. The format follows
   as unauthenticated state changes. The skill's REST recipe gives out ids from a counter and checks
   the order policy on `PATCH` too.
 - In prod, Oracle `oracle://` URLs and Cassandra without `db.tls = true` log a warning at startup.
+- `OidcConfig` has a new field `id_token_clients`; code that builds it with a struct literal needs
+  `id_token_clients: None`.
+- `Webhooks::verify` is deprecated: it remembers webhook ids in this instance only, even with Redis
+  configured, and logs a warning when a shared replay store is configured. Use `Webhooks::handle`.
+- `mask_url_password` hides everything before a userinfo `@` except a plain user name (a token
+  userinfo such as `https://TOKEN@host` included), so `http://h/p@x` is shown as `http://***@x`.
+- `cargo-phurax` runs as `cargo-phurax <command>` as well as `cargo phurax <command>`.
 
 ### Security
 - `lettre` 0.11.26 (feature `mailer`): fixes RUSTSEC-2026-0665 to -0669 (header and SMTP
@@ -717,40 +794,57 @@ All notable changes to this project are documented here. The format follows
 - HTTP listener: hyper's header read timeout now applies (before, it was silently dropped because no
   timer was set); a connection that sends no request within `http.header_read_timeout_secs` (30) or
   no byte for `http.idle_timeout_secs` (300) is closed, a TLS handshake must finish by the same
-  deadline, and at most `http.max_connections` (10000) are open. Slow or silent clients can no
-  longer hold every socket.
+  deadline, and at most `http.max_connections` (10000) are open, at most
+  `http.max_connections_per_client` (256) of them from one client address (IPv6 per
+  `http.rate_limit.ipv6_prefix` network, peers in `http.rate_limit.trusted_proxies` exempt).
+  `idle_timeout_secs` also closes connections without an open request, so HTTP/2 `PING` or
+  `WINDOW_UPDATE` frames no longer keep them open, and upgraded connections (WebSockets) keep their
+  `max_connections` slot until the socket closes. Slow, silent or single hosts can no longer hold
+  every socket.
 - WebSockets: at most `http.websockets.max_connections_per_client` (50) sockets per client address
   (IPv6 per `/64`, `trusted_proxies` honoured; `429` beyond); idle sockets close; WebSocket and
   WebTransport sessions close when the credential they were opened with expires, and a handshake
-  with an expired credential gets `401`. When the server terminates TLS, a handshake from the
-  `http://` origin of the same host is refused.
+  with an expired credential gets `401`. The idle timeout and credential expiry close the connection
+  itself, so tasks holding the socket's halves lose it too; WebTransport closes its QUIC connection.
+  Sessions opened with a passkey session close within 5 minutes and those opened with an API key
+  within 15 minutes, so a logout, removed passkey or revoked key reaches open sockets. When the
+  server terminates TLS, a handshake from the `http://` origin of the same host is refused.
 - A `multipart/form-data` Content-Type raises the body limit only on endpoints that take `Uploads`;
   everywhere else, including `#[idempotent]`, gRPC and GraphQL, `http.max_body_bytes` holds. The
   idempotency layer itself buffers at most `http.idempotency.max_request_bytes`.
 - Uploads: HTML, SVG and XML are recognised anywhere in a text file (any case, any element,
   comments, processing instructions, tags split across chunks), also after the first bytes while the
-  file is read, so they are never accepted as `text/plain`, `text/csv`, Markdown or JSON.
+  file is read, so they are never accepted as `text/plain`, `text/csv`, Markdown or JSON. Any
+  element, including unknown or custom ones, with an event-handler attribute (`on…`) counts as
+  markup, also deep inside long tags split across chunks.
 - Adaptive load shedding no longer counts time spent waiting for a client's request body as latency,
   so slow clients cannot shrink the limit.
 - `Cache-Control: no-store` on responses to credentialed requests stays when `[http.headers] enabled
   = false`.
-- The per-IP rate limiter tracks at most 100,000 clients and sweeps ended windows every minute; a
-  new client that arrives while the table is full gets `429`.
+- The per-IP rate limiter tracks at most 100,000 clients; when the table is full, the oldest window
+  is dropped to make room (never a `429` for a new client), and each request costs amortised O(1).
 - Dev UI: never covered by CORS; refuses requests forwarded by a proxy (`Forwarded`,
   `X-Forwarded-*`, `X-Real-IP`, `Via`, …) and browser requests from other origins; masks credentials
   in URL query strings, passwords containing `/`, `?`, `#` or `@`, PEM blocks, `Bearer`/`Basic`
   values, Kafka `ssl.key.pem`- and `sasl.jaas.config`-style keys, and strings inside lists.
+  `mask_url_password` masks a userinfo that is only a token (`https://TOKEN@host`) and credential
+  query parameters after an `@` in the query.
 - Configuration errors no longer echo string values or unknown enum variants; the `Debug` output of
   `NetworkConfig` hides the proxy credentials.
 - Validation runs for list and optional bodies (`Json<Vec<T>>`, `Json<Option<T>>`, `Query<Vec<T>>`),
-  item by item. `#[validate(email)]` refuses quoted local parts and markup or header characters (`<
+  item by item, and stop at 100 field errors (`MAX_FIELD_ERRORS`; a `422` lists no more).
+  `#[validate(email)]` refuses quoted local parts and markup or header characters (`<
   > " , ; : ( ) [ ] \`).
 - OIDC: further providers (`[auth.oidc.issuers.<name>]`) no longer grant roles or permissions from
   their tokens unless mapped with `role_mapping` or marked `trust_roles = true`; before, an
   administrator of a partner identity provider could grant any role of the application.
 - OIDC: tokens of the primary identity provider whose `sub` or tenant starts with `oidc:`, `mtls:`
   or `api-key:` are refused, so they cannot act as another authenticator's principal. Untyped tokens
-  carrying ID-token claims (`nonce`, `at_hash`, `c_hash`, `s_hash`) are refused as access tokens.
+  carrying ID-token claims (`nonce`, `at_hash`, `c_hash`, `s_hash`) are refused as access tokens,
+  and so are tokens with a `token_use` other than `access` (Amazon Cognito). An untyped token whose
+  `aud` names a client that receives ID tokens (`auth.oidc.id_token_clients`, by default the
+  `[auth.session] client_id`) must carry an access-token claim (`scope`, `scp`, `client_id`, `cid`,
+  `azpacr`, `appidacr`, `token_use`), so an ID token without `nonce` is no bearer token.
   Certificate-bound access tokens (`cnf.x5t#S256`, RFC 8705) are accepted only over a TLS connection
   presenting that client certificate.
 - Passkeys: adding one needs a recent identity-provider login (`register_max_auth_age_secs`), so a
@@ -764,13 +858,21 @@ All notable changes to this project are documented here. The format follows
 - mTLS: changing requests with a client certificate that a browser marks as cross-site
   (`Sec-Fetch-Site`, or an `Origin` of another host) are refused with `403` (audit
   `mtls.cross_site`); `[server.tls] client_crl_files` checks client certificates against revocation
-  lists.
+  lists. A list past its `nextUpdate` refuses the client certificates of its issuer (logged as an
+  error) instead of being trusted, and the lists are read again when their files change (every
+  `reload_secs`), so a newly revoked certificate is refused without a restart.
 - DPoP: request paths with dot segments (also `%2e` or a backslash) are refused, so a proof's `htu`
-  always names the path the router serves; a per-subject quota (20,000 proofs over all keys) keeps
-  one user with many keys from filling the replay store.
+  always names the path the router serves; paths with characters that URLs percent-encode (`"`,
+  `{`, `}`, `^`, non-ASCII) are accepted. The replay store keeps proofs per subject with indexed
+  expiry (no scan of the whole store per request) and never fails closed: over a subject's quota
+  (20,000 proofs over all its keys) or the global bound (500,000), the oldest proofs of that
+  subject, or of the subject holding the most, are forgotten early, and that subject's older proofs
+  are then refused, so an evicted proof can never be replayed. One user with many keys only delays
+  its own proofs; other subjects are never refused.
 - Redis: with `app.store_secret`, sessions, pending logins, passkeys and WebSocket tickets carry an
   HMAC, so a Redis writer without the secret can no longer plant or move them. Without it, prod logs
-  a warning.
+  a warning. The HMAC does not stop replays: a Redis writer can put back an older value under the
+  same key (a passkey list from before a passkey was removed, say), so restrict Redis access too.
 - API keys issued at runtime get a unique subject (`api-key:<name>#<id>`), so two keys with the same
   name are no longer one principal; configured key names can no longer collide with issued keys or
   `oidc:`/`mtls:` principals.
@@ -780,9 +882,10 @@ All notable changes to this project are documented here. The format follows
   'NLS_SORT=BINARY')`, whatever the NLS settings.
 - PostgreSQL: the tenant filter also compares under `COLLATE "C"`, so a tenant column with a
   nondeterministic collation no longer lets `ACME` read or change rows of `acme`; scoped `update`
-  and `delete_by_id` roll back a row that is not the tenant's. MongoDB: scoped repository operations
-  use the `simple` collation and re-check the tenant in Rust, whatever the collection's default
-  collation.
+  and `delete_by_id` roll back a row that is not the tenant's. MongoDB: scoped repository
+  operations, `find(..).all()`, `optional()` and `one()` included, use the `simple` collation and
+  re-check the tenant in Rust, whatever the collection's default collation, so another tenant's
+  document can no longer take the first or limited slots.
 - MongoDB outbox: leases are renewed while a relay pass runs, so a pass longer than 60 s no longer
   lets a second instance send the same messages.
 - `find` clauses and `order_by` fragments with PostgreSQL/CQL dollar quotes (`$$`, `$tag$`) or
@@ -791,59 +894,89 @@ All notable changes to this project are documented here. The format follows
   `f`, `no`, `off`, empty) is refused, and so is any `ssl.endpoint.identification.algorithm` other
   than `https`.
 - SQL Server: a pooled connection whose raw `client()` was used, or that ran `EXECUTE AS`,
-  `sp_set_session_context`, `SET CONTEXT_INFO`, `SETUSER` or `sp_setapprole`, is closed instead of
-  reused by the next caller.
+  `sp_set_session_context`, `SET CONTEXT_INFO`, `SETUSER` or `sp_setapprole`, a procedure call or
+  dynamic SQL (`EXEC …`, `sp_executesql`, a bare procedure name), a temporary table or a leading
+  `SET` option, is closed instead of reused by the next caller, so `SESSION_CONTEXT` or a security
+  context set inside a procedure never reaches the next request. `SET` options after the first
+  statement of a text and state set by triggers are not detected: use `Connection::client()`.
 - Idempotent consumers record producer-assigned CloudEvents ids per topic and `source`, so the same
   id from another source no longer suppresses a message.
 - Idempotency (memory store): keys and kept responses are bounded per caller in entries and bytes
-  (`max_memory_bytes_per_caller`), and a full store never evicts another caller's completed record
-  before its TTL (that caller's retry would have run again). Quotas of anonymous IPv6 callers count
-  per `/64`.
+  (`max_entries_per_caller`, `max_memory_bytes_per_caller`), so one caller cannot push everyone else
+  out, and a full store no longer refuses new callers: the oldest completed keys of the caller
+  holding the most make room, never keys of running requests. Only a store full of running requests
+  answers `503`. Quotas of anonymous IPv6 callers count per `/64`.
 - GraphQL: at most `graphql.max_root_fields` (20) root query fields and `graphql.max_root_mutations`
   (10) root mutation fields per request, aliases and fragments included; more get `400` before any
   field runs, so aliases can no longer multiply one guess into thousands.
 - Webhooks: `Webhooks::handle` remembers ids in Redis when configured, so a delivery is accepted
   once across instances and restarts, and marks them seen only after the handler succeeds. A
-  `webhook-timestamp` near `u64::MAX` no longer overflows.
+  `webhook-timestamp` near `u64::MAX` no longer overflows. `Webhooks::verify`, which remembers ids
+  per instance only, is deprecated and logs a warning when a shared replay store is configured.
 - Health: readiness checks run at most about once a second for all probes together
-  (`/q/health/ready`, `/q/health`, gRPC Health), so probe floods no longer hammer the database; at
-  most `grpc.max_health_watchers` (100) Health/Watch streams.
+  (`/q/health/ready`, `/q/health`, gRPC Health), so probe floods no longer hammer the database; the
+  checks run in a task of their own, so a probe whose client disconnects no longer makes the next
+  probe run them again. At most `grpc.max_health_watchers` (100) Health/Watch streams, at most
+  `grpc.max_health_watchers_per_client` (a tenth) per client (address, IPv6 `/64`); when all are
+  taken, the oldest stream of the client holding the most ends (`UNAVAILABLE`) instead of new
+  clients being refused.
 - Audit trail: the writer queue is bounded (65,536 events); dropped events are counted and recorded
-  as an `audit_trail.dropped` record. Signed records (format v2) are signed over their whole
+  as an `audit_trail.dropped` record. Refusals and failures (refused requests and logins, rate
+  limits, denied policies) take at most half of the queue (`REFUSALS`), so a flood of them cannot
+  crowd out successful privileged actions. Signed records (format v2) are signed over their whole
   content, not only the chain hash; v1 trails still verify, and a v2 record cannot be downgraded.
   The verifier reads `audit_trail` only from known places in a log line, not at any depth.
-- Security events: a full queue keeps the oldest events and drops new ones, followed by a
-  `security_events.dropped` event, so a flood can no longer push out the events that came before it.
+- Security events: when the queue is full, the oldest event of the client address with the most
+  waiting events is dropped, followed by a `security_events.dropped` event, so a flood only pushes
+  out the flooder's own events, neither the events of others nor those that came before it. Events
+  are queued without an intermediate channel, so floods during a slow delivery follow the same
+  rule.
 - Erasure: a key loaded while the subject is erased is not cached again after the erasure.
   `#[cached(store = "redis")]`: an invalidation bumps a generation, so a load that began before it
-  no longer stores its stale value.
-- Third-party register: a messaging password containing `,` no longer leaks into the register.
+  no longer stores its stale value. Its keys carry the cache name's length
+  (`<prefix>:<len>:<name>:<hash>`), so invalidating a cache never deletes the generation key or
+  entries of a cache whose name starts the same (`Cards` / `Cards::card`).
+- Third-party register: a messaging password containing `,` (also followed by `/`, `?`, `#` or
+  `://`) no longer leaks into the register, neither in part nor with the user name as a server
+  entry.
 - OpenTelemetry: in prod a plaintext `http://` collector off this host is refused unless
   `otel.allow_plaintext = true`; behind a trusted proxy a forwarded outside client's `traceparent`
-  is no longer continued; message consumers link to the producer's trace instead of continuing it.
+  is no longer continued, and a trusted proxy's request is continued only if it names its hops
+  (`X-Forwarded-For` or `Forwarded: for=`) and all of them are trusted proxies; message consumers
+  link to the producer's trace instead of continuing it.
 - LLM: built-in personal-data patterns match ASCII digits only, and the IBAN check no longer panics
   on digits of other scripts (fullwidth, Devanagari), which aborted requests and streams.
 - LLM: tool-call arguments, tool results and approval events that `Agent::chat_streamed` and AG-UI
   send to frontends pass `[llm] answer_guard` like the answer. Personal data is no longer put back
   into placeholders inside URLs or Markdown link and image targets. Images that load from another
   host are withheld (`[WITHHELD_IMAGE]`), so steered text cannot send conversation data out through
-  an image URL. API keys kept in the secret store, also rotated ones, are withheld from answers and
-  outbound tool arguments.
+  an image URL. Image targets are judged as a renderer reads them (character references, Markdown
+  escapes), at any length; `src=` hidden in other attributes, `<image>`, `poster`, `srcset`,
+  `background`, `href` on non-links, CSS `url()` in `style`, event handlers and elements such as
+  `<script>`, `<style>`, `<iframe>`, `<object>`, `<link>` and `<meta>` are withheld too. In streams,
+  unfinished images, tags and links are held back and defused past 4 KiB instead of going out in
+  pieces. Placeholders anywhere in a Markdown link or image destination (also `<…>` with spaces), a
+  reference definition or an HTML tag stay placeholders, also across stream pieces. API keys kept in
+  the secret store, also rotated ones, are withheld from answers and outbound tool arguments.
 - LLM: Redis keys of paused agent runs and token budgets carry `app.namespace`, stored runs are
   bound to it, and budget keys are encoded unambiguously, so applications sharing a Redis no longer
   see each other's runs or budgets.
 - LLM: an approver must belong to the caller's tenant, or to none when the caller has none; a paused
   call of a caller whose credential has no `exp` can be approved for `requester_ttl_secs` only.
-- LLM: A2A and AG-UI limit agent runs per caller (`max_runs_per_minute`, 30); AG-UI no longer takes
+- LLM: A2A and AG-UI limit agent runs per caller (`max_runs_per_minute`, 30; A2A counts only
+  `message/send`, so polling with `tasks/get` uses up no runs); AG-UI no longer takes
   assistant messages of the client as the agent's own turns. Eval Markdown summaries no longer form
   www/e-mail autolinks or @mentions.
 - MCP: `[mcp] resource` is required in prod with OIDC (OAuth metadata no longer follows the `Host`
   header), and outside prod only a plain host name is used; anonymous callers are rate-limited per
   address instead of sharing one bucket; resource template variables refuse percent-encoded,
   backslash and control-character traversal; tools that an agent calls only after approval are not
-  served unless `serve_approval_tools = true`.
-- MCP and agents: the prompt-injection scanner normalises Unicode (NFKD, combining marks, Cyrillic
-  and Greek look-alikes) and scans remote tool schemas as text.
+  served unless `serve_approval_tools = true`. The rate-limit map stays bounded. Elicitation:
+  anonymous callers share half of the open-request pool, and when a share is full the oldest
+  request of the caller with the most open requests ends instead of new callers being refused.
+- MCP and agents: the prompt-injection scanner normalises Unicode (NFKD, combining marks, Cyrillic,
+  Greek, Armenian, Cherokee, Latin small capital and IPA look-alikes, invisible characters standing
+  in for spaces) and scans remote tool schemas as text.
 - REST client: relative paths with control characters or leading or trailing spaces are refused, and
   a check after parsing refuses any path whose segments the URL parser would remove. SSRF:
   `64:ff9b:1::/48` and `::ffff:0:a.b.c.d` are blocked.
@@ -855,7 +988,13 @@ All notable changes to this project are documented here. The format follows
   `/Encr#79pt`, `stream` followed by spaces, chained or LZW filters, huge `/Columns` predictors,
   never-ending cross-reference streams, overlapping streams, object streams naming each other).
   Encrypted PDFs with compressed objects are refused whatever their `/Type`; a page whose
-  `/Contents` names one stream many times is charged before its content is built.
+  `/Contents` names one stream many times is charged before its content is built. What parsing
+  builds in memory (about 120 bytes per two-byte number, 600 per array or content operator) is
+  charged too: object parsing, every object-stream entry (repeated ones included), every
+  cross-reference entry and every page or Form XObject content stream, before anything parses them.
+  Cross-reference entries that point at no object are charged at every entry, a file with more than
+  4096 of them is refused, and the PDF library's own log lines (one per broken entry) are counted
+  instead of written to the application log.
 - `cargo phurax pki` no longer lets git discover a repository inside the key directory: a checkout
   that commits `pki/` laid out as a git directory (with `core.fsmonitor`) could run commands. Git
   now gets the enclosing work tree's `.git` explicitly, with fsmonitor and hooks off.
@@ -863,12 +1002,22 @@ All notable changes to this project are documented here. The format follows
   `aibom`, `third-parties`, `threat-model`, `data-map`, `api-diff --save`, `proto` and `pki` refuse
   a link in a relative output path and replace files atomically.
 - `cargo phurax audit` runs the installed `cargo-deny`/`cargo-audit` directly, so an `[alias]` in
-  the checkout's `.cargo/config.toml` cannot redirect it; `sbom` switches off the checkout's rustc
+  the checkout's `.cargo/config.toml` cannot redirect it. cargo-phurax can be called directly as
+  `cargo-phurax <command>`, warns when an `[alias] phurax` shadows `cargo phurax` in the checkout,
+  and refuses to run when cargo started it while such an alias is visible; use `cargo-phurax …` in
+  repositories you did not write; `sbom` switches off the checkout's rustc
   wrappers. `cargo phurax new --phurax-git` refuses any credentials in the URL (also a token as the
   user name).
-- `cargo phurax pki` refuses to write keys into a Docker build context that does not exclude them.
-  `cargo phurax kube` escapes values as YAML (a version with a line break can no longer add
-  documents), and its NetworkPolicy also restricts egress: no access to the cloud metadata service.
+- `cargo phurax pki` refuses to write keys into a Docker build context that does not exclude them,
+  also reading BuildKit's `<Dockerfile>.dockerignore` files and Dockerfile variants
+  (`Dockerfile.prod`, `app.Dockerfile`). `cargo phurax kube` escapes values as YAML (a version with
+  a line break can no longer add documents), and its NetworkPolicy also restricts egress: no access
+  to the cloud metadata service (169.254.169.254, fd00:ec2::254), the GKE metadata server
+  (169.254.169.252), Alibaba Cloud (100.100.100.200), ECS task credentials (169.254.170.2) or the
+  EKS Pod Identity Agent (169.254.170.23, fd00:ec2::23).
+- `cargo phurax api-diff`: accept keys carry a 128-bit digest (32 hex digits) instead of 32 bits,
+  so a later change can no longer be ground onto an accepted key; keys with the old digest are not
+  honoured, and the report prints the new key to accept after review.
 - Release: binaries are built in a job without `id-token`; a separate job checks their SHA-256 sums,
   attests and publishes them. CI: the Oracle Instant Client is pinned to a version and checked
   against its SHA-256.

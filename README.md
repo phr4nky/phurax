@@ -143,9 +143,14 @@ The `oidc` extension verifies bearer tokens against your identity provider's JWK
 - outside dev/test `auth.oidc.audience` is mandatory and tokens must carry a matching `aud`, so
   tokens issued to other clients of the same identity provider are rejected;
 - ID tokens and other non-access tokens are rejected: by the `typ` header or Keycloak's `typ`
-  claim, and for untyped tokens by the claims only ID tokens carry (`nonce`, `at_hash`, `c_hash`,
-  `s_hash`). An ID token issued without them by a provider that does not type its tokens cannot be
-  told apart: set `audience` to the API's own audience, not to a frontend's client id;
+  claim, by Amazon Cognito's `token_use` (anything but `access`), and for untyped tokens by the
+  claims only ID tokens carry (`nonce`, `at_hash`, `c_hash`, `s_hash`). An untyped token issued to a
+  client that receives ID tokens (`auth.oidc.id_token_clients`, by default the `[auth.session]
+  client_id` when sessions are on) must also carry an access-token claim (`scope`, `scp`,
+  `client_id`, `cid`, `azpacr`, `appidacr` or `token_use`), so an ID token without `nonce` is no
+  bearer token. Set `id_token_clients = []` if your identity provider issues such minimal access
+  tokens for that client, or better, set `audience` to the API's own audience, not to a frontend's
+  client id;
 - tokens bound to a client certificate (`cnf.x5t#S256`, RFC 8705) are accepted only over a TLS
   connection presenting that certificate;
 - tokens of `[auth.oidc]` whose `sub` or tenant starts with `oidc:`, `mtls:` or `api-key:` are
@@ -179,12 +184,14 @@ max_age_secs = 60
   stolen one is useless without the key.
 - `mode = "require"` refuses every token that is not bound. Failures answer `401` with
   `WWW-Authenticate: DPoP error="invalid_dpop_proof"`.
-- Seen proofs are remembered per instance and per key (up to 10,000 recent proofs per key, 20,000
-  per token subject over all its keys and 500,000 in all; beyond that new proofs are refused
-  rather than unchecked, so one client's flood only locks out its own key and one user with many
-  keys only themselves): keep `max_age_secs` short with several instances.
+- Seen proofs are remembered per instance and per token subject (up to 20,000 per subject over all
+  its keys and 500,000 in all). Beyond that the oldest proofs of that subject, or of the subject
+  holding the most, are forgotten early, and that subject's proofs older than the forgotten ones
+  are refused from then on, so a forgotten proof can never be replayed and a flood only delays the
+  flooder's own proofs, never other subjects. Keep `max_age_secs` short with several instances.
 - A request path with `.` or `..` segments (also `%2e` or split by a backslash) is refused, so the
-  `htu` a proof names is always the path the router serves.
+  `htu` a proof names is always the path the router serves. Characters that URLs percent-encode
+  (`"`, `{`, `}`, `^`, non-ASCII) are fine.
 
 ### Permissions and policies
 
@@ -258,7 +265,9 @@ async fn list(&self, tenant: Tenant) -> Result<Vec<Document>> {
   (`404`, so their ids are not revealed) and writing a row for another tenant fails with `403`.
 - The tenant is compared byte for byte, whatever the collation of the column or collection
   (PostgreSQL also under `COLLATE "C"`, MongoDB with the `simple` collation, both re-checked in
-  Rust): tenant `ACME` never reaches rows of `acme`.
+  Rust): tenant `ACME` never reaches rows of `acme`. Scoped MongoDB operations, `find` included,
+  filter and sort under the `simple` (binary) collation, whatever the collection's default
+  collation.
 - The primary key is unique across tenants. When a client may choose the id of a `#[tenant]`
   entity, `persist` answers `409` for an id another tenant already uses, which reveals that the
   id exists. Let the server generate ids (a random UUID) for tenant data, or make the tenant part
@@ -328,11 +337,12 @@ impl Shop {
 - Argument errors never echo the agent's input; internal errors return only an error id.
 - Argument types with `#[derive(Validate)]` are validated before the tool runs, like request
   bodies; the agent gets `structuredContent.errors` (`field`, `code`, `message`) to fix its call.
-- Tool output and resource content are scanned for prompt injection: invisible Unicode (zero-width, bidi overrides,
-  tag characters) is removed and findings are logged, or the output is withheld
+- Tool output and resource content are scanned for prompt injection: invisible Unicode (zero-width,
+  bidi overrides, tag characters) is removed and findings are logged, or the output is withheld
   (`mcp.output_guard = "block"`). The scanner normalises Unicode first (NFKD, combining marks
-  dropped, Cyrillic and Greek look-alikes read as Latin), and the tool schemas of remote MCP
-  servers are scanned as text, not as escaped JSON.
+  dropped, Cyrillic, Greek, Armenian, Cherokee, Latin small capital and IPA look-alikes read as
+  Latin, invisible characters standing in for spaces read as spaces), and the tool schemas of remote
+  MCP servers are scanned as text, not as escaped JSON.
 
 For text you pass to a model yourself, `phurax::ai::guard` has `scan`, `sanitize` and
 `wrap_untrusted` (a randomly delimited block the text cannot break out of).
@@ -373,7 +383,10 @@ async fn book(&self, args: Flight, ask: Ask) -> Result<String> {
   them into `T`.
 - **Sampled text is data.** Invisible characters are removed, and the client sends no context of
   its own (`includeContext: "none"`).
-- **Bounded.** The user has 10 minutes, the model 2. At most 8 open requests per caller.
+- **Bounded.** The user has 10 minutes, the model 2. At most 8 open requests per caller and
+  10,000 in all; anonymous callers (one per address) share half of them. When a share is full, the
+  oldest request of the caller with the most open requests ends (its tool sees the client not
+  answer) instead of new callers being refused.
 - A client that doesn't accept `text/event-stream`, or doesn't support the request, makes the
   tool fail with a message the agent can read.
 
@@ -431,8 +444,9 @@ What every call gets:
 - **Personal data stays inside.** E-mail addresses, IBANs, card numbers (Luhn-checked), phone
   numbers, IPv4 addresses and `[llm.pii] patterns` of your own (`employee = "E-\\d{6}"`) are
   replaced by placeholders such as `[EMAIL_1]` before the request leaves; the answer gets the
-  values back (`restore = false` keeps the placeholders), except inside URLs and Markdown link or
-  image targets, where a placeholder stays a placeholder. The built-in patterns match ASCII
+  values back (`restore = false` keeps the placeholders), except inside URLs, Markdown link or
+  image destinations (also `<…>` with spaces), reference definitions and HTML tags, where a
+  placeholder stays a placeholder, also across stream pieces. The built-in patterns match ASCII
   digits only. Invisible and bidirectional control characters are removed from the messages.
 - **Answers are checked before they leave.** Secrets (private keys, AWS, GitHub, Anthropic,
   OpenAI, Slack, Google and Stripe keys, JSON web tokens, connection strings with a password, the
@@ -445,13 +459,20 @@ What every call gets:
   answers hold back the last 48 bytes and the word being written, so a secret never goes out in
   part. Keys of `[llm.models]` kept in the secret store are withheld at their current value, also
   after a rotation.
-- **No data out through images.** Images in answers that load from another host (Markdown
-  `![…](…)`, reference images, HTML `<img>`) are withheld as `[WITHHELD_IMAGE]`: text that
-  steers the model could otherwise put conversation data into an image URL that the frontend
-  fetches.
+- **No data out through images.** Images and HTML in answers that would make a frontend load
+  something from another host are withheld as `[WITHHELD_IMAGE]`: Markdown images (also reference
+  images), `<img>`/`<image>`, `src=` hidden in other attributes, `srcset`, `poster`, `background`,
+  `href` on non-link elements, CSS `url()` in `style`, event handlers, and elements such as
+  `<script>`, `<style>`, `<iframe>`, `<object>`, `<link>` and `<meta>`. Text that steers the model
+  could otherwise put conversation data into a URL that the frontend fetches. Targets are judged
+  as a renderer reads them, with character references such as `&#58;` and Markdown escapes
+  decoded, at any length; anything the guard cannot read whole is withheld. In streams, an
+  unfinished image, tag or link is held back; past 4 KiB it goes out defused (`\![`, `&lt;img`).
   Relative images and `data:image/*` (not SVG) stay; allow hosts with `[llm] image_hosts =
-  ["cdn.example.com"]` (`["*"]`: any). `answer_guard = "off"` turns the check off, `"block"`
-  refuses such an answer.
+  ["cdn.example.com"]`. `["*"]` turns off this whole HTML check, `<script>` included, not only the
+  host check. A relative image is fetched from your own application with the viewer's cookies, so
+  keep state-changing actions and open redirects off `GET`. `answer_guard = "off"` turns the check
+  off, `"block"` refuses such an answer.
 - **Budgets per tenant.** Tokens are counted per tenant and UTC day; over its budget a tenant gets
   `429`. If the store cannot be reached, calls are refused with `503` rather than run uncounted.
 - **Prompt caching.** Anthropic models cache the system prompt with the tools before it, and a
@@ -706,8 +727,10 @@ let reply = self.agent.reject(&lead, &id, "already shipped").await?; // the mode
 - Paused runs wait in `[llm.approvals] store = "memory"` (one instance) or `"redis"` (shared,
   feature `redis`, keys under `phurax:<app.namespace>:llm:approval:`) for `ttl_secs` (default
   86400). The caller's access token is not kept. A run whose caller's token expires can no longer
-  be decided (`409`); callers without a token expiry (API keys, client certificates) can be
-  approved for `requester_ttl_secs` (default 3600, at most `ttl_secs`) after the call.
+  be decided (`409`); callers without a token expiry (client certificates) can be approved for
+  `requester_ttl_secs` (default 3600, at most `ttl_secs`) after the call. Principals of API keys
+  and passkey sessions carry an `exp` 15 and 5 minutes ahead, so their calls must be decided within
+  that time.
 - Audit events `agent.auto_approval <tool>` (200 allowed, 403 refused),
   `agent.approval_requested <tool>`, `agent.approval <tool>` (200 approved, 403 rejected), metric
   `llm_agent_approvals_total` (`auto_approved`, `auto_rejected`, `requested`, `approved`,
@@ -778,7 +801,8 @@ examples = ["Where is order 7?"]
   Answers are messages, not tasks (`tasks/get` gives `TaskNotFound`). There's no streaming yet
   (`UnsupportedOperation`). Internal errors carry an error id.
 - `[a2a] max_runs_per_minute` (default 30, `0`: no limit) limits runs per caller (tenant and
-  subject); beyond it `429`.
+  subject); beyond it `429`. Only `message/send` counts; `tasks/get` and other methods use up no
+  runs.
 
 Your agents ask remote agents the same way they use tools:
 
@@ -991,16 +1015,21 @@ let hits = self.knowledge.search(Some(&principal), "refunds", 10).await?;   // p
   `max_pdf_text_bytes` (8 MiB). The work of loading and the work the parser will repeat (each
   XObject draw, each `/Contents` reference of a page, fonts per page, colour profiles) count
   together against `max_pdf_work_bytes` (1 GiB); more than that or `max_pdf_pages` (2000) is refused
-  with `400`. PDFs are parsed two at a time, and the PDFs of one tenant one at a time, so one
-  tenant's slow files do not hold up everyone else's; a parse past the 30 s timeout keeps its slot
-  until its thread ends, so later PDFs wait instead of piling up. Titles are checked for injections
-  like passages (at most 500 characters) and reach the model inside the untrusted block. A PDF
-  without text (a scan) is refused: add its pages as images. `Document::image` (PNG, JPEG, GIF, WebP
-  up to 5 MiB, recognised by their bytes) is read by a model that sees (`[knowledge] vision_model`,
-  default `model`): it writes out the image's text and describes charts, tables and diagrams, and
-  that text is found and cited. Both are checked for prompt injections like any document, so
-  instructions written into an image are refused too. Images cannot be checked for personal data: a
-  use with `personal_data = "block"` refuses them.
+  with `400`. The work limit also counts what the PDF library builds while it parses: about 150
+  bytes for each number or name and 600 for each array or content operator, which is far more than
+  their text. Each page's content must fit together with the loaded document before it is parsed,
+  and a PDF's parse peaks at about twice the limit. Files whose cross-reference table points at no
+  object more than 4096 times are refused, and the PDF library's own log lines are counted rather
+  than written to the log. PDFs are parsed two at a time, and the PDFs of one tenant one at a time,
+  so one tenant's slow files do not hold up everyone else's; a parse past the 30 s timeout keeps its
+  slot until its thread ends, so later PDFs wait instead of piling up. Titles are checked for
+  injections like passages (at most 500 characters) and reach the model inside the untrusted block.
+  A PDF without text (a scan) is refused: add its pages as images. `Document::image` (PNG, JPEG,
+  GIF, WebP up to 5 MiB, recognised by their bytes) is read by a model that sees (`[knowledge]
+  vision_model`, default `model`): it writes out the image's text and describes charts, tables and
+  diagrams, and that text is found and cited. Both are checked for prompt injections like any
+  document, so instructions written into an image are refused too. Images cannot be checked for
+  personal data: a use with `personal_data = "block"` refuses them.
 - **Stores.** `postgres` keeps passages in the table `phurax_knowledge` (created at startup with
   the `vector` extension: use a PostgreSQL with pgvector 0.8 or later, in dev
   `devservices.postgres.image = "pgvector/pgvector:pg17"`). `memory` compares every passage and
@@ -1170,7 +1199,8 @@ struct NewUser {
   (`[1].city`).
 - Failures are a `422` problem response with one entry per field (`field` as JSON path, e.g.
   `addresses[1].city`, honouring `serde` renames; `code`; `message`). Messages describe the rule,
-  never the submitted value.
+  never the submitted value. A `422` lists at most 100 field errors (`MAX_FIELD_ERRORS`), and a
+  list body is not walked further once that many are found.
 - Bad JSON never echoes the request either: `invalid type: string, expected u32` instead of the
   value; unknown variants and fields are not repeated; broken JSON is a `400`, the wrong
   `Content-Type` a `415`.
@@ -1322,14 +1352,15 @@ max_request_bytes = 1048576      # read to fingerprint a request (default http.m
   `http.max_body_bytes`), also when it declares `multipart/form-data`; larger bodies get `413`.
   Raise it for an idempotent upload endpoint.
 - **Store:** `memory` (per instance, bounded by `max_entries = 10000`, `max_memory_bytes =
-  67108864`, and per caller by `max_entries_per_caller` and `max_memory_bytes_per_caller` (a tenth
-  of `max_entries` and `max_memory_bytes`); a full store drops expired keys, then the oldest
-  completed keys of the same caller, and never evicts another caller's key before it expires, whose
-  retry would run again) or `redis` (shared; key names are SHA-256 hashes, the values hold the kept
-  responses). The store fails closed: while it is unreachable or full, requests with a key get
-  `503`; size `max_entries` and `max_memory_bytes` for the keys of one `ttl_secs`, or use `redis`. A
-  running request holds its key for the request timeout plus 30 seconds (10 minutes without a
-  timeout).
+  67108864`, and per caller by `max_entries_per_caller` and `max_memory_bytes_per_caller`, a tenth
+  of each). A caller over its share makes room with its own oldest completed keys. A full store
+  drops expired keys, then the oldest completed keys of the caller holding the most, so a new
+  caller always gets a key; that caller's retry of an evicted key runs again. Keys of running
+  requests are never evicted. Or `redis` (shared; key names are SHA-256 hashes, the values hold the
+  kept responses). The store fails closed: while it is unreachable, or full of running requests,
+  requests with a key get `503`. Size `max_entries` and `max_memory_bytes` for the keys of one
+  `ttl_secs`, or use `redis`, so that no completed key is evicted early. A running request holds
+  its key for the request timeout plus 30 seconds (10 minutes without a timeout).
 - Only `POST`, `PUT`, `PATCH` and `DELETE` endpoints may be idempotent. On a `GET` the attribute
   is a compile error. OpenAPI documents the header and the `409`/`422` answers, and
   `cargo phurax routes --json` shows `idempotent`. Outcomes are counted in
@@ -1389,8 +1420,9 @@ sets its own, also with `[http.headers] enabled = false`.
 max_body_bytes = 1048576        # 413 problem response beyond
 request_timeout_secs = 30       # 503 problem response, 0 = off
 max_connections = 10000         # open connections at most; more wait in the backlog
+max_connections_per_client = 256 # open connections of one client address (0 = off)
 header_read_timeout_secs = 30   # a request's headers (and a connection's first request) by then
-idle_timeout_secs = 300         # connections without a byte in either direction close (0 = off)
+idle_timeout_secs = 300         # no byte in either direction, or no open request: close (0 = off)
 
 [http.cors]                     # no CORS headers at all unless origins are listed
 allowed_origins = ["https://app.example.com"]
@@ -1410,9 +1442,16 @@ Slow or silent clients cannot hold the server's sockets (plain and TLS): request
 complete within `header_read_timeout_secs`, a connection that never sends a request or goes quiet
 for `idle_timeout_secs` is closed, a TLS handshake must finish within that deadline and
 `[server.tls] handshake_timeout_secs`, and at most `max_connections` are open at once (a warning
-is logged when the cap is reached). The
-per-IP limiter tracks at most 100,000 clients; while its table is full of running windows, new
-clients get `429`. Configuration errors name the key, never the value you set.
+is logged when the cap is reached). `idle_timeout_secs` also closes a connection that had no
+request open for that long, even if it keeps sending HTTP/2 pings. Upgraded connections
+(WebSockets) count towards `max_connections` until they close. One client address (an IPv6 /64 by
+default, see `rate_limit.ipv6_prefix`) holds at most `max_connections_per_client` connections;
+further ones are closed at once. Peers in `rate_limit.trusted_proxies` are not limited here: behind
+a proxy the peer is the proxy, so list it there and limit connections per client on the proxy (an
+unlisted proxy's clients share one address's share). The per-IP limiter tracks at most 100,000
+clients; when its table is full, the client whose window began first is dropped (it starts a fresh
+window on its next request), so new clients are never refused for lack of room. Configuration
+errors name the key, never the value you set.
 
 **Per-user and per-tenant limits.**
 - **What is counted:** `per_principal` and `per_tenant` run after authentication, so they count
@@ -1781,7 +1820,8 @@ allowed_types = ["image/png", "image/jpeg", "application/pdf"]   # default: imag
   SVG and XML, which browsers run, are refused unless allowed by name, also when they claim to
   be an image or plain text. They are recognised wherever they appear in a text file (any case,
   any element, comments, processing instructions), also after the first bytes while the file is
-  read: text, CSV, Markdown or JSON uploads that contain HTML tags are refused with `415`.
+  read: text, CSV, Markdown or JSON uploads that contain HTML tags are refused with `415`. Any
+  element with an event-handler attribute (`on…`) counts as markup, whatever its name.
 - **Limits as the bytes arrive.** Each file, the whole request, the number of files and fields
   are counted while reading (`413`), so an upload never fills memory or disk. Only endpoints that
   take `Uploads` accept bodies larger than `http.max_body_bytes`; every other endpoint keeps it,
@@ -1826,8 +1866,11 @@ impl Live {
   forwarded address behind `trusted_proxies`; `429` beyond).
 - A socket without traffic for `idle_timeout_secs` (default 300, `0`: never) is closed, so send
   pings to keep a quiet one open. A socket closes when the credential it was opened with expires
-  (a token's `exp`, also through a ticket or a browser session); the client reconnects. API keys
-  and client certificates have no expiry.
+  (a token's `exp`, also through a ticket or a browser session); the client reconnects. Passkey
+  sessions get at most 5 minutes and API keys at most 15 minutes, so a logout, a removed passkey
+  or a revoked key reaches open sockets. Client certificates have no expiry.
+- When the token expires or the socket goes idle, the connection itself is closed. Tasks you gave
+  the socket (or its halves) to see it end too.
 - When the server terminates TLS itself, a handshake from the `http://` origin of the same host
   is refused. Behind a TLS proxy the scheme is unknown: list your origins in `allowed_origins`.
 - `request_timeout_secs` covers the time until the response headers, so it does not cut off
@@ -1901,8 +1944,11 @@ cargo phurax pki issue billing.shop.internal     # pki/billing.shop.internal.{cr
 
 New projects ignore `/pki/` and `*.key` in git and Docker (`.gitignore`, `.dockerignore`). Keys are
 refused where they would leak: in a git work tree that does not ignore them, or in a Docker build
-context whose nearest `.dockerignore` does not exclude them (a `Dockerfile` or `Containerfile`
-without any `.dockerignore` counts). Use `--dir` outside the repository, or `--allow-unignored` to
+context whose ignore files do not exclude them. BuildKit reads `<Dockerfile>.dockerignore` next to
+a Dockerfile in place of `.dockerignore`, so every ignore file of the context (`.dockerignore`,
+`Dockerfile.dockerignore`, `prod.Dockerfile.dockerignore`, …) must exclude the keys, and a
+Dockerfile (`Dockerfile`, `Containerfile`, `Dockerfile.prod`, `app.Dockerfile`, …) without its own
+ignore file needs a `.dockerignore`. Use `--dir` outside the repository, or `--allow-unignored` to
 turn the refusal into a warning. `pki` never lets git discover a repository inside the key
 directory, and writes no file through a symbolic link.
 
@@ -1944,9 +1990,11 @@ async fn list(&self, principal: Principal) -> Result<Vec<Invoice>> { … }   // 
   `reload_secs`, 60), so cert-manager or a rotated Kubernetes secret take effect without a restart;
   a broken pair keeps the old one and logs a warning.
 - **Revocation:** with `client_crl_files`, a revoked client certificate fails the handshake, and
-  a certificate whose issuer has no list among the files is refused. The files are read at
-  start, so restart after publishing a new list. Expired lists are still used, so a list that is
-  not renewed in time causes no outage. No OCSP.
+  a certificate whose issuer has no list among the files is refused. The lists are read again when
+  the files change (every `reload_secs`), so a newly revoked certificate is refused without a
+  restart; a changed list that does not load keeps the old one. An expired list (past its
+  `nextUpdate`) refuses the client certificates of its issuer and logs an error, so publish the
+  next list before `nextUpdate`. No OCSP.
 - **Browsers:** a browser sends its client certificate along with every request. Changing
   requests (not `GET`, `HEAD`, `OPTIONS`, `TRACE`) that name a configured client and that the
   browser marks as cross-site (`Sec-Fetch-Site`, or without it an `Origin` of another host or
@@ -2031,7 +2079,9 @@ async fn live(&self, wt: WebTransport, principal: Principal) -> Result<axum::res
   - One session per connection; other HTTP/3 requests on the connection are served as usual.
   - At most `max_pending_streams` (32) streams wait for the endpoint; further ones are reset.
   - Stream counts, the idle timeout and connection limits come from `[server.http3]`.
-  - A session ends when the credential it was opened with expires (a token's `exp`).
+  - A session ends when the credential it was opened with expires (a token's `exp`; passkey
+    sessions at most 5 minutes, API keys at most 15 minutes). The session's QUIC connection is
+    closed then, including streams held by spawned tasks.
 
 ### gRPC services
 
@@ -2126,8 +2176,13 @@ wins, and a number used by both the message and its oneof does not compile.
   `/q/health` and never returns a check's error text. An unknown service name is `NOT_FOUND`
   (`SERVICE_UNKNOWN` in `Watch`). `[grpc] health = false` turns it off. Readiness results are
   shared by all probes for one second (`/q/health/ready`, `/q/health` and gRPC Health), so a flood
-  of probes runs the checks once; at most `max_health_watchers` (100) `Watch` streams are open at
-  once, further ones get `RESOURCE_EXHAUSTED`.
+  of probes runs the checks once. The checks run in a task of their own, so a probe whose client
+  disconnects does not make the next probe run them again. At most `max_health_watchers` (100)
+  `Watch` streams are open at once, and one client (address, IPv6 /64) holds at most
+  `max_health_watchers_per_client` (a tenth) of them; a client over its share ends its own oldest
+  stream. When all are taken, the oldest stream of the client holding the most ends with
+  `UNAVAILABLE`, and that client watches again. `max_health_watchers = 0` is a configuration error;
+  turn Health off with `health = false`.
 - **Reflection:** `grpc.reflection.v1.ServerReflection` (and `v1alpha`) lets grpcurl, Postman and
   other tools discover the services and messages without `.proto` files (`grpcurl -plaintext
   localhost:8080 list`). Because the schema tells a caller what to try, it is `public` in dev and
@@ -2137,6 +2192,7 @@ wins, and a number used by both the message and its oneof does not compile.
   [grpc]
   health = true                 # default
   max_health_watchers = 100     # default: open Health/Watch streams at most
+  max_health_watchers_per_client = 10  # default: a tenth of max_health_watchers
   reflection = "authenticated"  # "off" | "public" | "authenticated"
   ```
 - **Messages:** every field needs its number, `#[tag(N)]`: it is the wire contract, so it is
@@ -2433,7 +2489,8 @@ pub struct Customer {
   plus messaging, jobs, caches, the outbox (messages not sent yet and given-up ones with their last
   error; sizes, never payloads) and the effective OpenTelemetry export (endpoint with the password
   masked, sampling, metric names, the current page's `traceparent`). Secrets are also masked
-  when they sit in URL query strings, in list items or in values that look like key material (PEM
+  when they sit in URL query strings (also after an `@` in the query), in a URL whose user part is
+  only a token (`https://TOKEN@host`), in list items or in values that look like key material (PEM
   blocks, `Bearer`/`Basic` values). The Dev UI is never readable through CORS, and it refuses
   requests that a proxy forwarded (`Forwarded`, `X-Forwarded-*`, `X-Real-IP`, `Via`, …) and
   browser requests from other origins. A proxy that adds none of these headers and rewrites `Host`
@@ -2443,6 +2500,12 @@ pub struct Customer {
   one binary and what it is built from); `cargo phurax audit` runs the installed `cargo-deny` and
   `cargo-audit` directly, so an `[alias]` in the checkout's `.cargo/config.toml` cannot redirect
   them. The CLI writes no output through a symbolic link and replaces files atomically.
+- **Repositories you did not write.** Cargo runs an `[alias] phurax` from a repository's
+  `.cargo/config.toml` instead of the installed cargo-phurax, and only warns about it. In a pull
+  request or a downloaded project, call the binary directly: `cargo-phurax audit`, `cargo-phurax
+  sbom`, `cargo-phurax pki ca`. cargo-phurax warns when it finds such an alias, and refuses to run
+  when cargo started it while one is visible. Commands that build the application (`dev`, `verify`,
+  `routes`, `api-diff`, `cbom`, …) run the repository's code anyway.
 - `cargo phurax cbom` writes the crypto inventory (CycloneDX 1.6 CBOM, `cbom.cdx.json`): every
   algorithm and protocol the framework uses in the application (TLS groups and suites, token
   signatures, session encryption, hashes, randomness), what for, and its NIST quantum security
@@ -2578,15 +2641,15 @@ cargo phurax api-diff --base api-baseline.json --check   # [--format json]
 
 ```text
 SECURITY: wider access (fails --check)
-  security:public:GET /api/users/stats#5e0c1a7f
+  security:public:GET /api/users/stats#5e0c1a7fca978112ca1bbdcafac231b3
       now public (was roles admin): anyone can call it without credentials
-  security:widened:DELETE /api/users/{id}#b41d9e02
+  security:widened:DELETE /api/users/{id}#b41d9e023e23e8160039594a33894f65
       role(s) support allowed too (was roles admin)
-  security:audit:DELETE /api/users/{id}#7c3f06d5
+  security:audit:DELETE /api/users/{id}#7c3f06d52e7d2c03a9507ae265ecf5b5
       #[audited] removed: its calls are no longer audit events
 
 BREAKING: existing clients may stop working (fails --check)
-  breaking:required:POST /api/users:body.phone#2a98e4c1
+  breaking:required:POST /api/users:body.phone#2a98e4c118ac3e7343f016890c510e93
       new required property `phone`
 ```
 
@@ -2611,13 +2674,14 @@ BREAKING: existing clients may stop working (fails --check)
 
   ```toml
   [api_diff.accept]
-  "security:public:GET /api/users/stats#5e0c1a7f" = "the status page shows the counts"
+  "security:public:GET /api/users/stats#5e0c1a7fca978112ca1bbdcafac231b3" = "the status page shows the counts"
   ```
 
-  The key is the change id plus `#` and a digest of the old and new values, exactly as the report
-  prints it (`accept_key` in JSON). An acceptance covers only that change: widening the same
-  endpoint again fails `--check` again. An entry without the digest accepts nothing, and the
-  report prints the key to use.
+  The key is the change id plus `#` and a 128-bit digest (32 hex digits) of the old and new
+  values, exactly as the report prints it (`accept_key` in JSON). An acceptance covers only that
+  change: widening the same endpoint again fails `--check` again. An entry without the digest
+  accepts nothing, and the report prints the key to use. Keys written by earlier cargo-phurax
+  builds had 8 digits and are no longer accepted; `--check` prints the new key.
 
 ## Built for AI agents (and humans)
 
@@ -2777,10 +2841,12 @@ tx.commit().await?;
   logs a warning at startup: use `oracles://`.
 - **SQL Server** encrypts and verifies the certificate by default (`db.url` options `encrypt`,
   `ca_cert`, `trust_server_certificate` for development only). Migrations cannot use `GO`.
-  Connections whose `client()` was used, or that ran `EXECUTE AS`, `sp_set_session_context`,
-  `SET CONTEXT_INFO`, `SETUSER` or `sp_setapprole`, are closed when returned to the pool. Other
-  session state (`SET` options, temporary tables) made through `query`/`execute` stays on the
-  pooled connection: use `client()` for it.
+  A connection is not reused after a statement that may leave session state behind: `EXECUTE AS`,
+  `sp_set_session_context`, `SET CONTEXT_INFO`, `SETUSER`, `sp_setapprole`, any procedure call or
+  dynamic SQL (`EXEC …`, `sp_executesql`, a bare procedure name), temporary tables, or a leading
+  `SET` option; nor after `client()` was used. Such calls therefore cost a new connection. `SET`
+  options after the first statement of a text and state set by triggers are not detected: use
+  `client()`, which always closes the connection.
 - **SQLite** suits development, tests and single-instance services.
 - **Cassandra** has no multi-row transactions, so the outbox and idempotent consumers are not
   available. Tables use `PRIMARY KEY (id)` or, better for tenants, `PRIMARY KEY ((tenant), id)`;
@@ -2850,8 +2916,13 @@ impl Billing {
 - A message that is too large (`messaging.max_payload_bytes`, 1 MiB), cannot be decoded or makes
   the handler fail goes to `<topic>.dlq` and is acknowledged – one poisoned message never blocks a
   consumer. Decode errors are logged without the payload. If the dead-letter publish fails, the
-  message is not acknowledged: Kafka handles it again after a pause (1 s, doubling up to 30 s)
-  before committing the offset, and JetStream redelivers it after a delay.
+  message is never acknowledged or dropped. Kafka publishes the dead letter again (1 s, doubling up
+  to 30 s; the handler does not run again), at most `messaging.dead_letter_retries` times (default
+  12, about four minutes). It then stops the consumer without committing the offset, and the
+  messaging health check reports the consumer and the message position until the `<topic>.dlq`
+  topic is writable and the application is restarted. JetStream redelivers the message after the
+  same backoff and reports the consumer in the health check after that many deliveries. Core NATS
+  has no redelivery: the message is logged and lost.
 - Topics are checked at compile time and before publishing: no wildcards, so a topic built from
   user input reaches exactly one subject.
 - With the feature `otel`, publishing and handling are spans (`orders.created publish` /
@@ -3075,10 +3146,10 @@ impl Invoices {
   otherwise this instance's memory. The id counts as seen only when the handler succeeds: if it
   fails, is cancelled or panics, the id is released and the sender's retry runs. While it runs,
   the same id is refused. With Redis unreachable, deliveries get `503` (the sender retries).
-- `webhooks.verify(name, &hook)` checks the same but remembers ids in this instance's memory only
-  (up to 100,000; beyond that, new ones are refused) and at once: a replay to another instance or
-  after a restart is accepted again. Prefer `handle`, or keep such handlers idempotent across
-  instances.
+- `webhooks.verify(name, &hook)` is deprecated. It checks the same but remembers ids in this
+  instance's memory only, even with Redis configured (up to 100,000; beyond that, new ones are
+  refused), and at once: a replay to another instance or after a restart is accepted again. It logs
+  a warning when a shared replay store is configured. Use `handle`.
 
 ### Field encryption
 
@@ -3195,7 +3266,9 @@ verified: complete and unaltered up to the last signed record
   first.
 - The writer queue holds 65,536 events. When it is full, events are dropped (never blocking a
   request), counted in `audit_trail_dropped_total`, and an `audit_trail.dropped` record with the
-  count follows in the signed chain.
+  count follows in the signed chain. Refusals and failures (refused requests and logins, rate
+  limits, denied policies) take at most half of the queue, so a flood of them cannot crowd out
+  other audit events.
 - Keep the public key where the application and its operators cannot change it (the auditor, a
   repository, a ticket): verifying without `--public-key` fails (`--unpinned` checks consistency
   against the key in the trail and reports `UNVERIFIED: signer not pinned`). Each run prints an
@@ -3243,10 +3316,11 @@ exclude = ["llm"]                          # leave out actions (`llm` covers `ll
 - `sink = "http"` posts batches (JSON arrays, `batch_size` 100, at least every `flush_secs` 5) to a
   collector such as Vector, Fluent Bit, Logstash or the OpenTelemetry Collector. HTTPS only outside
   dev and test, no redirects, no credentials in the URL, the egress proxy and CAs of `[network]`.
-  A failed delivery is kept and retried with backoff; past `queue` (10000) events the newest are
-  dropped and the oldest kept, the drops are counted (`security_events_dropped_total`), and a
-  `security_events.dropped` event (severity High, the count under `unmapped`) follows as soon as
-  there is room.
+  A failed delivery is kept and retried with backoff; past `queue` (10000) events, the oldest
+  event of the client address (an IPv6 client by its /64) with the most waiting events is dropped,
+  so a flood only pushes out the flooder's own events, never those of others. The drops are counted
+  (`security_events_dropped_total`), and a `security_events.dropped` event (severity High, the
+  count under `unmapped`) follows as soon as there is room.
 - `sink = "log"` writes each event as field `ocsf` on the log target `phurax::security_events`,
   for log shippers that already read the application's logs.
 - Fields OCSF has no place for stay under `unmapped`. Your own events take part as they are; give
@@ -3364,7 +3438,8 @@ pub async fn product(&self, id: Uuid, tenant: Tenant) -> Result<Product> { … }
 
 - Parameters must be `Serialize`, the value `Serialize + DeserializeOwned`. The key is a SHA-256
   hash of the parameters, so e-mail addresses or tenant ids never appear in Redis key names, and
-  tenants stay apart as in memory.
+  tenants stay apart as in memory. Keys are `<prefix>:<length of the cache name>:<cache
+  name>:<hash>`, so caches whose names start the same never touch each other's keys.
 - A value that no longer decodes (its type changed in a new release) counts as a miss and is
   replaced, so rolling deployments need no cache flush.
 - If Redis is down, values are computed without the cache: Redis never takes the application
@@ -3408,7 +3483,9 @@ separate applications. The namespace only keeps honest applications apart: set `
 to add an HMAC-SHA256 over the namespace, the key and the value, so a client that can write to the
 Redis but does not know the secret cannot plant or move these records. Without it, prod logs a
 warning at start; a secret shorter than 32 bytes stops the start. Setting or changing the secret
-ends the stored sessions, tickets and passkeys.
+ends the stored sessions, tickets and passkeys. The HMAC stops forged values but not replays:
+someone who can read and write the Redis can put back an older value under the same key, for
+example a passkey list from before a passkey was removed. Restrict Redis access as well.
 
 Read a section with a typed struct:
 
@@ -3435,10 +3512,12 @@ with the name of the variable to set.
 | `redis.url`            | Dev Service in dev/test                  |
 | `auth.oidc.issuer`     | Keycloak Dev Service in dev/test; `https` required in prod |
 | `auth.oidc.audience`   | required in prod                         |
+| `auth.oidc.id_token_clients` | `[auth.session] client_id` when sessions are on (`[]`: off) |
 | `devservices.enabled`  | `true`                                   |
 | `http.max_body_bytes`  | `1048576`                                |
 | `http.request_timeout_secs` | `30`                                |
 | `http.max_connections` | `10000`                                  |
+| `http.max_connections_per_client` | `256` (`0`: off)              |
 | `http.header_read_timeout_secs` | `30`                            |
 | `http.idle_timeout_secs` | `300` (`0`: off)                       |
 | `http.websockets.max_connections_per_client` | `50`               |
@@ -3463,6 +3542,9 @@ with the name of the variable to set.
 | `otel.trust_incoming_context` | `trusted_proxies`                |
 | `otel.allow_plaintext` | `false`: in prod an `http://` collector must run on this host |
 | `messaging.trust_incoming_context` | `false`: consumers link the producer's trace |
+| `messaging.dead_letter_retries` | `12` (about four minutes)         |
+| `grpc.max_health_watchers` | `100`                                 |
+| `grpc.max_health_watchers_per_client` | a tenth of `max_health_watchers` |
 | `secrets.refresh_secs` | `30` (`0`: read once at startup)        |
 
 ### Feature flags
@@ -3668,9 +3750,11 @@ allow_plaintext = false   # prod: allow an http:// collector off this host
 
 - Incoming W3C `traceparent`/`tracestate` continue the caller's trace only from peers in
   `http.rate_limit.trusted_proxies` (`"always"` for services reached only by your own services,
-  `"never"`); other requests start their own trace with a link to the caller's. Behind a trusted
-  proxy, the context is continued only when every `X-Forwarded-For` entry is a trusted proxy too,
-  so a request forwarded for an outside client starts its own trace. Baggage is not read, so
+  `"never"`); other requests start their own trace with a link to the caller's. A trusted proxy's
+  request is continued only if it names its hops (`X-Forwarded-For` or `Forwarded: for=`) and every
+  hop is a trusted proxy, so a request forwarded for an outside client starts its own trace. A
+  proxy that adds neither header could be passing on any client's `traceparent`, so its requests
+  start their own trace too. Baggage is not read, so
   callers cannot add attributes to your spans.
 - Spans never contain the URL with its query string or request bodies, only the route template.
 - Pass the trace on: `phurax::otel::current_trace_headers()` gives the `traceparent` header for
@@ -3776,7 +3860,10 @@ kubectl apply -f kubernetes.yaml
 - Service, NetworkPolicy (only the HTTP port is reachable) and, with more than one replica, a
   PodDisruptionBudget. Resource requests and limits are set (100m/1 CPU, 128Mi/512Mi).
 - The NetworkPolicy also restricts egress: pods reach other pods and the internet, but not the
-  cloud metadata service (`169.254.169.254`, `100.100.100.200`, `fd00:ec2::254`). Narrow it to the
+  cloud credential endpoints (instance metadata `169.254.169.254` / `fd00:ec2::254`, GKE metadata
+  server `169.254.169.252`, Alibaba Cloud `100.100.100.200`, ECS task credentials `169.254.170.2`,
+  EKS Pod Identity Agent `169.254.170.23` / `fd00:ec2::23`). An application that uses Workload
+  Identity or Pod Identity needs an explicit allow rule for its endpoint. Narrow egress to the
   services your application calls. Values are written as escaped YAML scalars, so a version or
   name with a line break cannot add documents.
 
