@@ -690,6 +690,33 @@ pub fn asyncapi_document(config: &Config) -> Result<serde_json::Value> {
     }))
 }
 
+/// `messaging.trust_incoming_context`: `true`/`"always"` continues the
+/// trace a message names, `false`/`"never"` (default) starts a new one with
+/// a link. The words are those of `otel.trust_incoming_context`; a broker
+/// has no peer address, so `"trusted_proxies"` has no meaning here and is
+/// refused rather than read as either.
+fn trust_incoming_context(config: &Config) -> Result<bool> {
+    #[derive(serde::Deserialize)]
+    #[serde(untagged)]
+    enum Trust {
+        Flag(bool),
+        Word(String),
+    }
+    match config.get_opt::<Trust>("messaging.trust_incoming_context")? {
+        None => Ok(false),
+        Some(Trust::Flag(b)) => Ok(b),
+        Some(Trust::Word(w)) => match w.as_str() {
+            "always" | "true" => Ok(true),
+            "never" | "false" => Ok(false),
+            other => Err(Error::config(format!(
+                "messaging.trust_incoming_context: `{other}` is not one of true, false, \
+                 \"always\" or \"never\" (a broker has no peer address to check \
+                 against trusted proxies)"
+            ))),
+        },
+    }
+}
+
 /// `[messaging.cloudevents]`: `Some(source)` when enabled.
 fn cloudevents_source(config: &Config) -> Result<Option<Arc<str>>> {
     if !config.get_or("messaging.cloudevents.enabled", false)? {
@@ -973,12 +1000,11 @@ impl Dispatch {
         // their trace only if configured, else start one and link to it.
         #[cfg(feature = "otel")]
         {
-            let named = headers.iter().map(|(k, v)| (k.as_str(), v.as_str()));
-            if self.messaging.trust_trace {
-                phurax_observability::otel::continue_trace(&span, named);
-            } else {
-                phurax_observability::otel::link_trace(&span, named);
-            }
+            phurax_observability::otel::continue_trace_from(
+                &span,
+                headers.iter().map(|(k, v)| (k.as_str(), v.as_str())),
+                self.messaging.trust_trace,
+            );
         }
         let id = match MessageId::from_header(&headers) {
             Some(id) => id.scoped(&self.topic, MessageId::source_header(&headers)),
@@ -1195,7 +1221,7 @@ impl Extension for MessagingExtension {
             kind,
             max_payload,
             cloudevents: cloudevents_source(config)?,
-            trust_trace: config.get_or("messaging.trust_incoming_context", false)?,
+            trust_trace: trust_incoming_context(config)?,
             stalled: Stalled::default(),
         };
         container.add_health_check(Arc::new(MessagingHealth(messaging.clone())));
@@ -1255,6 +1281,26 @@ impl Extension for MessagingExtension {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trust_incoming_context_takes_the_words_of_otel() {
+        let read = |toml: &str| {
+            trust_incoming_context(
+                &Config::from_toml_str(toml, phurax_core::Profile::Prod).unwrap(),
+            )
+        };
+        assert!(!read("").unwrap());
+        assert!(read("[messaging]\ntrust_incoming_context = true\n").unwrap());
+        assert!(!read("[messaging]\ntrust_incoming_context = false\n").unwrap());
+        assert!(read("[messaging]\ntrust_incoming_context = \"always\"\n").unwrap());
+        assert!(!read("[messaging]\ntrust_incoming_context = \"never\"\n").unwrap());
+        // No peer address to check: refused, never read as trusted.
+        let e = read("[messaging]\ntrust_incoming_context = \"trusted_proxies\"\n")
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("trust_incoming_context"), "{e}");
+        assert!(read("[messaging]\ntrust_incoming_context = 1\n").is_err());
+    }
 
     #[test]
     fn cloudevents_binary_mode_headers() {
