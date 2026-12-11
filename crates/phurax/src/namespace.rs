@@ -26,6 +26,7 @@
 //! the stored sessions, tickets and passkeys.
 #![cfg_attr(not(feature = "redis"), allow(dead_code))]
 
+use phurax_core::{Config, Error, Result};
 #[cfg(test)]
 use phurax_core::namespace::MAX_LEN;
 #[allow(unused_imports)]
