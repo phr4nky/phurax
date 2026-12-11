@@ -176,9 +176,11 @@ pub fn middleware(attr: TokenStream, item: TokenStream) -> TokenStream {
 }
 
 /// Validation rules for request data: `#[validate(length(min = 1, max = 100))]`,
-/// `range(min, max)`, `email`, `url`, `pattern = "regex"`, `not_blank`,
-/// `required` (Option), `nested`, `custom = "path::to::fn"`. `Json<T>` and
-/// `Query<T>` endpoint parameters are validated before the handler runs.
+/// `range(min, max)`, `email`, `url`, `pattern = "regex"` (matches anywhere
+/// in the value, unanchored: write `^…$` to match the whole value),
+/// `not_blank`, `required` (Option), `nested`, `custom = "path::to::fn"`.
+/// `Json<T>` and `Query<T>` endpoint parameters are validated before the
+/// handler runs.
 #[proc_macro_derive(Validate, attributes(validate))]
 pub fn derive_validate(item: TokenStream) -> TokenStream {
     validate::expand(item.into())

@@ -14,8 +14,12 @@
 //! #[authenticated]
 //! async fn upload(&self, mut uploads: Uploads) -> Result<Vec<Saved>> {
 //!     let mut saved = Vec::new();
-//!     while let Some(file) = uploads.next().await? {
-//!         saved.push(file.save("/var/lib/app/uploads").await?);
+//!     while let Some(mut part) = uploads.next().await? {
+//!         if part.is_file() {
+//!             saved.push(part.save("/var/lib/app/uploads").await?);
+//!         } else {
+//!             let _value = part.text().await?; // a text field
+//!         }
 //!     }
 //!     Ok(saved)
 //! }
@@ -34,6 +38,9 @@
 //! - **No client paths.** [`Upload::file_name`] is the last path segment
 //!   without control characters; [`Upload::save`] stores under a random
 //!   name and removes a partial file when anything fails.
+//! - **Files only.** A part without a file name is a text field
+//!   ([`Upload::is_file`] is `false`): its type is not checked and
+//!   [`Upload::save`] refuses it (`400`); read it with [`Upload::text`].
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -774,7 +781,17 @@ impl Upload {
 
     /// Streams the file into `dir` under a random name; removes what was
     /// written when anything fails.
+    ///
+    /// Only for files: a text field (a part without a file name, see
+    /// [`Upload::is_file`]) has neither a type checked by its bytes nor a
+    /// client file name, so saving one is refused with `400` and nothing is
+    /// written. Read a text field with [`Upload::text`].
     pub async fn save(mut self, dir: impl AsRef<Path>) -> phurax_core::Result<Saved> {
+        let Some(file_name) = self.file_name.clone() else {
+            return Err(phurax_core::Error::bad_request(
+                "a form field without a file name is not a file",
+            ));
+        };
         let id = uuid::Uuid::new_v4().simple().to_string();
         let path = dir.as_ref().join(&id);
         let result = self.write(&path).await;
@@ -785,7 +802,7 @@ impl Upload {
                 Ok(Saved {
                     path,
                     id,
-                    file_name: self.file_name.clone().unwrap_or_else(|| self.name.clone()),
+                    file_name,
                     content_type: self.content_type,
                     bytes,
                     sha256,
@@ -822,7 +839,7 @@ impl Upload {
     }
 }
 
-/// The upload settings, put into requests by the body limit.
+/// `[http.uploads]`, put into every request by the hardening layer.
 #[derive(Clone)]
 pub(crate) struct UploadLimits(pub(crate) Arc<UploadConfig>);
 
@@ -842,11 +859,27 @@ impl<S: Send + Sync> FromRequest<S> for Uploads {
     type Rejection = Response;
 
     async fn from_request(req: Request, _: &S) -> Result<Self, Response> {
-        let config = req
-            .extensions()
-            .get::<UploadLimits>()
-            .map(|l| l.0.clone())
-            .unwrap_or_default();
+        // Without the hardening layer the operator's settings are unknown:
+        // refused rather than read with the built-in defaults.
+        let Some(config) = req.extensions().get::<UploadLimits>().map(|l| l.0.clone()) else {
+            tracing::error!(
+                "Uploads used on a router without the hardening layer: [http.uploads] is \
+                 unknown, so the upload is refused (wrap the router with harden())"
+            );
+            return Err(Problem::new(StatusCode::INTERNAL_SERVER_ERROR, None).into_response());
+        };
+        // The body limit the hardening layer set for this request
+        // (`http.max_body_bytes` unless the endpoint is known to take
+        // uploads), also for a body without Content-Length.
+        let max_body = crate::hardening::MaxBodyBytes::limit(req.extensions(), usize::MAX);
+        let max_body = u64::try_from(max_body).unwrap_or(u64::MAX);
+        let config = if max_body < config.max_request_bytes {
+            let mut narrower = (*config).clone();
+            narrower.max_request_bytes = max_body;
+            Arc::new(narrower)
+        } else {
+            config
+        };
         let boundary = req
             .headers()
             .get(header::CONTENT_TYPE)
@@ -966,6 +999,67 @@ Content-Type: text/plain\r\n\r\n"
             files: 0,
             fields: 0,
         }
+    }
+
+    /// An upload from a raw multipart body (boundary `b`), in one piece.
+    fn raw_uploads(body: &[u8], config: UploadConfig) -> Uploads {
+        let body = Bytes::copy_from_slice(body);
+        Uploads {
+            multipart: multer::Multipart::new(
+                futures_util::stream::iter([Ok::<_, std::io::Error>(body)]),
+                "b",
+            ),
+            config: Arc::new(config),
+            accept: None,
+            files: 0,
+            fields: 0,
+        }
+    }
+
+    #[tokio::test]
+    async fn text_fields_are_not_saved_as_files() {
+        let dir = std::env::temp_dir().join(format!("phurax-upload-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let config = || UploadConfig {
+            allowed_types: vec!["image/png".into()],
+            max_files: 1,
+            ..Default::default()
+        };
+        // A part without a file name is a text field: no type check, no
+        // cleaned name, not counted as a file. save() refuses it.
+        let body = b"--b\r\nContent-Disposition: form-data; name=\"../x0.html\"\r\n\r\n\
+<html><body>PHURAX_MARKER</body></html>\r\n--b--\r\n";
+        let mut u = raw_uploads(body, config());
+        let field = u.next().await.unwrap().unwrap();
+        assert!(!field.is_file());
+        let err = field.save(&dir).await.unwrap_err();
+        assert_eq!(err.status(), StatusCode::BAD_REQUEST, "{err}");
+        assert!(err.to_string().contains("not a file"), "{err}");
+        let mut left = tokio::fs::read_dir(&dir).await.unwrap();
+        assert!(
+            left.next_entry().await.unwrap().is_none(),
+            "nothing written"
+        );
+        // Its value is still readable as text.
+        let mut u = raw_uploads(body, config());
+        let mut field = u.next().await.unwrap().unwrap();
+        assert_eq!(
+            field.text().await.unwrap(),
+            "<html><body>PHURAX_MARKER</body></html>"
+        );
+        // A file is saved, under its cleaned name.
+        let mut body =
+            b"--b\r\nContent-Disposition: form-data; name=\"f\"; filename=\"../a.png\"\r\n\
+Content-Type: image/png\r\n\r\n\x89PNG\r\n\x1a\nMARKER"
+                .to_vec();
+        body.extend_from_slice(b"\r\n--b--\r\n");
+        let mut u = raw_uploads(&body, config());
+        let file = u.next().await.unwrap().unwrap();
+        let saved = file.save(&dir).await.unwrap();
+        assert_eq!(saved.file_name, "a.png");
+        assert_eq!(saved.content_type, "image/png");
+        assert_eq!(saved.bytes, 14);
+        tokio::fs::remove_dir_all(&dir).await.unwrap();
     }
 
     #[tokio::test]

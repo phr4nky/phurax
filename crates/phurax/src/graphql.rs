@@ -45,6 +45,10 @@
 //! and fragments included, is refused with `400` before any field runs.
 //! Keep fields that guess secrets (codes, passwords) out of GraphQL or
 //! rate-limit them in the service.
+//!
+//! A query with more than 64 brackets (`{`, `[`, `(`) open at once, outside
+//! strings and comments, is refused with `400` before it is parsed: deeply
+//! nested list or object values would otherwise exhaust the parser's stack.
 
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
@@ -843,6 +847,14 @@ async fn execute(state: &State, principal: Option<Principal>, body: &Bytes) -> R
             "the query exceeds graphql.max_query_bytes",
         );
     }
+    // Before anything parses it (`root_fields`, the executor).
+    if too_deep(&request.query) {
+        tracing::warn!(target: "phurax::audit", action = "graphql.refused", "graphql request nested too deeply refused");
+        return bad(
+            StatusCode::BAD_REQUEST,
+            &format!("the query nests more than {MAX_NESTING} levels of brackets"),
+        );
+    }
     let Some(schema) = state.schema.get() else {
         return bad(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -879,6 +891,65 @@ async fn execute(state: &State, principal: Option<Principal>, body: &Bytes) -> R
         body,
     )
         .into_response()
+}
+
+/// The most `{`, `[` and `(` open at once in a query. The parser recurses
+/// once per nested list or object value without a limit of its own, so a
+/// few kilobytes of `[[[…` would overflow the worker's stack and abort the
+/// process; deeper queries are refused before they are parsed. Well above
+/// what `max_depth` lets through.
+const MAX_NESTING: usize = 64;
+
+/// Whether more than [`MAX_NESTING`] brackets are open at some point of the
+/// query, in one pass over its text: brackets in strings, block strings and
+/// comments do not count.
+fn too_deep(query: &str) -> bool {
+    let b = query.as_bytes();
+    let mut depth = 0usize;
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            // A comment, to the end of the line.
+            b'#' => {
+                while i < b.len() && !matches!(b[i], b'\n' | b'\r') {
+                    i += 1;
+                }
+                continue;
+            }
+            // A block string: `\"""` is its only escape.
+            b'"' if b[i..].starts_with(b"\"\"\"") => {
+                i += 3;
+                while i < b.len() && !b[i..].starts_with(b"\"\"\"") {
+                    i += if b[i..].starts_with(b"\\\"\"\"") {
+                        4
+                    } else {
+                        1
+                    };
+                }
+                i += 3;
+                continue;
+            }
+            // A string: one line, `\` escapes the next character.
+            b'"' => {
+                i += 1;
+                while i < b.len() && !matches!(b[i], b'"' | b'\n' | b'\r') {
+                    i += if b[i] == b'\\' { 2 } else { 1 };
+                }
+                i += 1;
+                continue;
+            }
+            b'{' | b'[' | b'(' => {
+                depth += 1;
+                if depth > MAX_NESTING {
+                    return true;
+                }
+            }
+            b'}' | b']' | b')' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        i += 1;
+    }
+    false
 }
 
 /// Refuses more root fields than the limit of the operation's type.
@@ -1175,19 +1246,86 @@ mod tests {
     #[test]
     fn too_many_root_fields_are_refused() {
         use async_graphql::parser::types::OperationType;
-        let state = State {
+        let state = idle_state();
+        assert!(check_root_fields(OperationType::Mutation, 10, &state).is_ok());
+        let err = check_root_fields(OperationType::Mutation, 11, &state).unwrap_err();
+        assert!(err.contains("graphql.max_root_mutations"), "{err}");
+        assert!(check_root_fields(OperationType::Query, 20, &state).is_ok());
+        assert!(check_root_fields(OperationType::Query, 21, &state).is_err());
+    }
+
+    fn idle_state() -> State {
+        State {
             schema: OnceLock::new(),
             resolvers: OnceLock::new(),
             max_query_bytes: 32 * 1024,
             max_root_fields: 20,
             max_root_mutations: 10,
             middleware: Default::default(),
+        }
+    }
+
+    #[test]
+    fn deep_bracket_nesting_is_found_without_parsing() {
+        let deep = |open: &str, close: &str, n: usize| {
+            format!("{{ marker(arg: {}1{}) }}", open.repeat(n), close.repeat(n))
         };
-        assert!(check_root_fields(OperationType::Mutation, 10, &state).is_ok());
-        let err = check_root_fields(OperationType::Mutation, 11, &state).unwrap_err();
-        assert!(err.contains("graphql.max_root_mutations"), "{err}");
-        assert!(check_root_fields(OperationType::Query, 20, &state).is_ok());
-        assert!(check_root_fields(OperationType::Query, 21, &state).is_err());
+        // Lists, objects, parentheses and selection sets all count.
+        assert!(too_deep(&deep("[", "]", 4000)));
+        assert!(too_deep(&deep("{a: ", "}", 4000)));
+        assert!(too_deep(&"{ a ".repeat(4000)));
+        assert!(too_deep(&"(".repeat(MAX_NESTING + 1)));
+        assert!(!too_deep(&"(".repeat(MAX_NESTING)));
+        // Closing brackets first do not buy depth later.
+        assert!(too_deep(&format!(
+            "{}{}",
+            "]".repeat(4000),
+            "[".repeat(MAX_NESTING + 1)
+        )));
+        // Brackets inside strings, block strings and comments are text.
+        let text = "[".repeat(4000);
+        assert!(!too_deep(&format!("{{ a(s: \"{text}\") }}")));
+        assert!(!too_deep(&format!("{{ a(s: \"\\\" {text}\") }}")));
+        assert!(!too_deep(&format!(
+            "{{ a(s: \"\"\"{text} \\\"\"\" {text}\"\"\") }}"
+        )));
+        assert!(!too_deep(&format!("# {text}\n{{ a }}")));
+        // ... but the string ends where GraphQL ends it.
+        assert!(too_deep(&format!("{{ a(s: \"\" b: {text}) }}")));
+        assert!(too_deep(&format!("{{ a(s: \"\"\"x\"\"\" b: {text}) }}")));
+        assert!(too_deep(&format!("# x\n{{ a(b: {text}) }}")));
+        // An ordinary query is fine.
+        assert!(!too_deep(
+            "query Q($id: ID!) { book(id: $id, filter: {tags: [\"a\", \"b\"]}) { title author { name } } }"
+        ));
+    }
+
+    #[tokio::test]
+    async fn deeply_nested_queries_are_refused_before_parsing() {
+        let state = idle_state();
+        let call = |query: String| {
+            let body = Bytes::from(serde_json::to_vec(&json!({ "query": query })).unwrap());
+            let state = &state;
+            async move {
+                let res = execute(state, None, &body).await;
+                let status = res.status();
+                let body = axum::body::to_bytes(res.into_body(), 1 << 16)
+                    .await
+                    .unwrap();
+                (status, String::from_utf8_lossy(&body).to_string())
+            }
+        };
+        let deep = format!(
+            "{{ marker(arg: {}1{}) }}",
+            "[".repeat(4000),
+            "]".repeat(4000)
+        );
+        let (status, body) = call(deep).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(body.contains("nests"), "{body}");
+        // A normal query passes the check (the schema is not built here).
+        let (status, _) = call("{ marker(arg: [[1]]) }".into()).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     }
 
     #[test]

@@ -239,7 +239,7 @@ fn harden_with(mut router: Router, config: &Config, upload_routes: UploadRoutes)
         .layer(axum::middleware::from_fn(
             move |req: Request, next: Next| {
                 #[cfg(feature = "uploads")]
-                let req = with_uploads(&uploads.0, &uploads.1, req);
+                let (req, max) = with_uploads(&uploads.0, &uploads.1, max, req);
                 body_limit(max, req, next)
             },
         ));
@@ -450,22 +450,31 @@ impl MaxBodyBytes {
     }
 }
 
+/// `[http.uploads]` on every request, for the `Uploads` extractor wherever
+/// it is used (also as `Result<Uploads, _>`, under a type alias or on a
+/// hand-written route); and the body limit, `max`.
+///
 /// Uploads (`multipart/form-data`) may be as large as
 /// `http.uploads.max_request_bytes`; the extractor limits them as they are
-/// read. Only on endpoints that take `Uploads`: anywhere else a multipart
-/// body keeps `http.max_body_bytes` like any other, so code that buffers a
-/// body (`#[idempotent]`, gRPC, GraphQL) never reads more because a client
-/// claimed to upload.
+/// read. Only on endpoints the macros saw take `Uploads`: anywhere else a
+/// multipart body keeps `http.max_body_bytes` like any other (the extractor
+/// holds it too, also for a body without Content-Length), so code that
+/// buffers a body (`#[idempotent]`, gRPC, GraphQL) never reads more because
+/// a client claimed to upload.
 #[cfg(feature = "uploads")]
 fn with_uploads(
     limits: &crate::upload::UploadLimits,
     routes: &UploadRoutes,
+    max: usize,
     mut req: Request,
-) -> Request {
-    if crate::upload::is_multipart(&req) && takes_uploads(routes, &req) {
-        req.extensions_mut().insert(limits.clone());
-    }
-    req
+) -> (Request, usize) {
+    let max = if crate::upload::is_multipart(&req) && takes_uploads(routes, &req) {
+        usize::try_from(limits.0.max_request_bytes).unwrap_or(usize::MAX)
+    } else {
+        max
+    };
+    req.extensions_mut().insert(limits.clone());
+    (req, max)
 }
 
 /// Whether the request was routed to an endpoint that takes `Uploads`.
@@ -478,11 +487,6 @@ fn takes_uploads(routes: &UploadRoutes, req: &Request) -> bool {
 }
 
 async fn body_limit(max: usize, mut req: Request, next: Next) -> Response {
-    #[cfg(feature = "uploads")]
-    let max = match req.extensions().get::<crate::upload::UploadLimits>() {
-        Some(u) => usize::try_from(u.0.max_request_bytes).unwrap_or(usize::MAX),
-        None => max,
-    };
     let declared = req
         .headers()
         .get(header::CONTENT_LENGTH)
@@ -1524,6 +1528,123 @@ mod tests {
         assert_eq!(
             call("/json", 10).await,
             (StatusCode::OK, "Some(1024)".into())
+        );
+    }
+
+    /// Reads every part of an upload; the bytes read, or the error.
+    #[cfg(feature = "uploads")]
+    async fn read_uploads(mut uploads: crate::upload::Uploads) -> Response {
+        let read = async {
+            let mut n = 0;
+            while let Some(mut part) = uploads.next().await? {
+                n += part.bytes().await?.len();
+            }
+            Ok::<_, Error>(n)
+        };
+        match read.await {
+            Ok(n) => n.to_string().into_response(),
+            Err(e) => e.into_response(),
+        }
+    }
+
+    /// A multipart body (boundary `b`) of one file.
+    #[cfg(feature = "uploads")]
+    fn one_file(content_type: &str, head: &[u8], size: usize) -> Vec<u8> {
+        let mut body = format!(
+            "--b\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a\"\r\n\
+             Content-Type: {content_type}\r\n\r\n"
+        )
+        .into_bytes();
+        body.extend_from_slice(head);
+        body.resize(body.len() + size.saturating_sub(head.len()), b'A');
+        body.extend_from_slice(b"\r\n--b--\r\n");
+        body
+    }
+
+    #[cfg(feature = "uploads")]
+    async fn send_upload(router: &Router, path: &str, body: Vec<u8>, chunked: bool) -> StatusCode {
+        let req = Request::builder()
+            .method("POST")
+            .uri(path)
+            .header("content-type", "multipart/form-data; boundary=b");
+        let req = if chunked {
+            // No Content-Length: the size is only known while reading.
+            let pieces: Vec<std::result::Result<Vec<u8>, std::io::Error>> =
+                body.chunks(512).map(|c| Ok(c.to_vec())).collect();
+            req.body(axum::body::Body::from_stream(futures_util::stream::iter(
+                pieces,
+            )))
+        } else {
+            req.header("content-length", body.len().to_string())
+                .body(axum::body::Body::from(body))
+        };
+        let res = tower::ServiceExt::oneshot(router.clone(), req.unwrap())
+            .await
+            .unwrap();
+        res.status()
+    }
+
+    #[cfg(feature = "uploads")]
+    #[tokio::test]
+    async fn every_upload_gets_the_configured_limits() {
+        let config = Config::from_toml_str(
+            "[http]\nmax_body_bytes = 1024\n[http.uploads]\nallowed_types = [\"image/png\"]\n\
+             max_file_bytes = 8192\nmax_request_bytes = 65536\n",
+            Profile::Test,
+        )
+        .unwrap();
+        let router = Router::new()
+            .route("/tagged", axum::routing::post(read_uploads))
+            .route("/untagged", axum::routing::post(read_uploads));
+        let tagged: UploadRoutes = [("POST".to_string(), "/tagged".to_string())].into();
+        let router = harden_with(router, &config, tagged).unwrap();
+        let png = b"\x89PNG\r\n\x1a\nMARKER";
+        let pdf = b"%PDF-1.7 MARKER";
+        for path in ["/tagged", "/untagged"] {
+            // The operator's allowlist, not the default one (which has PDF).
+            assert_eq!(
+                send_upload(&router, path, one_file("application/pdf", pdf, 100), false).await,
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "{path}"
+            );
+            assert_eq!(
+                send_upload(&router, path, one_file("image/png", png, 100), true).await,
+                StatusCode::OK,
+                "{path}"
+            );
+        }
+        // The endpoint the macro saw takes uploads up to their limit, also
+        // without Content-Length.
+        assert_eq!(
+            send_upload(&router, "/tagged", one_file("image/png", png, 4096), true).await,
+            StatusCode::OK
+        );
+        assert_eq!(
+            send_upload(&router, "/tagged", one_file("image/png", png, 10_000), true).await,
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
+        // Anywhere else http.max_body_bytes holds, also for a chunked body
+        // the length check up front cannot see.
+        assert_eq!(
+            send_upload(&router, "/untagged", one_file("image/png", png, 4096), true).await,
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
+        assert_eq!(
+            send_upload(
+                &router,
+                "/untagged",
+                one_file("image/png", png, 4096),
+                false
+            )
+            .await,
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
+        // Without the hardening layer the settings are unknown: refused,
+        // not read with built-in defaults.
+        let bare = Router::new().route("/untagged", axum::routing::post(read_uploads));
+        assert_eq!(
+            send_upload(&bare, "/untagged", one_file("image/png", png, 100), false).await,
+            StatusCode::INTERNAL_SERVER_ERROR
         );
     }
 
