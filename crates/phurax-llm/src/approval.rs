@@ -44,9 +44,11 @@ pub struct PendingApproval {
     /// the run, use these.
     #[serde(default)]
     pub requester_roles: Vec<String>,
-    /// When the caller's login ends (Unix seconds, the `exp` claim of its
-    /// token), if it has one. After that the call can no longer be decided:
-    /// the run is discarded and the caller has to ask again.
+    /// When the caller's login ends (Unix seconds): the `exp` claim of its
+    /// token, or for a credential without one (API key, client
+    /// certificate) `[llm.approvals] requester_ttl_secs` after the call.
+    /// After that the call can no longer be decided: the run is discarded
+    /// and the caller has to ask again.
     #[serde(default)]
     pub requester_expires_at: Option<u64>,
     /// The caller's tenant.
@@ -149,12 +151,46 @@ pub(crate) mod redis_store {
 
     use super::ApprovalStore;
 
-    /// Paused runs in Redis under `phurax:llm:approval:<id>`, shared by all
-    /// instances; `GETDEL` hands each out once.
-    pub(crate) struct RedisApprovalStore(pub(crate) ConnectionManager);
+    /// Paused runs in Redis under `phurax:<app namespace>:llm:approval:<id>`,
+    /// shared by all instances; `GETDEL` hands each out once. Values carry
+    /// the namespace too: a run copied under another application's key is
+    /// refused.
+    pub(crate) struct RedisApprovalStore {
+        pub(crate) connection: ConnectionManager,
+        pub(crate) namespace: String,
+    }
 
-    fn key(id: &str) -> String {
-        format!("phurax:llm:approval:{id}")
+    impl RedisApprovalStore {
+        fn key(&self, id: &str) -> String {
+            key(&self.namespace, id)
+        }
+    }
+
+    pub(crate) fn key(namespace: &str, id: &str) -> String {
+        format!("phurax:{namespace}:llm:approval:{id}")
+    }
+
+    /// `value` bound to `namespace`: `<len>:<namespace>:<value>`.
+    pub(crate) fn seal(namespace: &str, value: &str) -> String {
+        format!("{}:{namespace}:{value}", namespace.len())
+    }
+
+    /// The value of [`seal`] if it was bound to `namespace`.
+    pub(crate) fn open(namespace: &str, sealed: &str) -> Option<String> {
+        let rest = sealed.strip_prefix(&format!("{}:{namespace}:", namespace.len()))?;
+        Some(rest.to_string())
+    }
+
+    fn opened(namespace: &str, value: Option<String>) -> Option<String> {
+        let value = value?;
+        let opened = open(namespace, &value);
+        if opened.is_none() {
+            tracing::warn!(
+                "a paused agent run in Redis belongs to another application (app.namespace) \
+                 and is ignored"
+            );
+        }
+        opened
     }
 
     impl ApprovalStore for RedisApprovalStore {
@@ -165,9 +201,13 @@ pub(crate) mod redis_store {
             ttl: Duration,
         ) -> BoxFuture<'a, Result<()>> {
             Box::pin(async move {
-                let mut c = self.0.clone();
+                let mut c = self.connection.clone();
                 let _: () = c
-                    .set_ex(key(id), value, ttl.as_secs().max(1))
+                    .set_ex(
+                        self.key(id),
+                        seal(&self.namespace, &value),
+                        ttl.as_secs().max(1),
+                    )
                     .await
                     .map_err(Error::internal)?;
                 Ok(())
@@ -176,19 +216,21 @@ pub(crate) mod redis_store {
 
         fn get<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<Option<String>>> {
             Box::pin(async move {
-                let mut c = self.0.clone();
-                c.get(key(id)).await.map_err(Error::internal)
+                let mut c = self.connection.clone();
+                let value: Option<String> = c.get(self.key(id)).await.map_err(Error::internal)?;
+                Ok(opened(&self.namespace, value))
             })
         }
 
         fn take<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<Option<String>>> {
             Box::pin(async move {
-                let mut c = self.0.clone();
-                redis::cmd("GETDEL")
-                    .arg(key(id))
+                let mut c = self.connection.clone();
+                let value: Option<String> = redis::cmd("GETDEL")
+                    .arg(self.key(id))
                     .query_async(&mut c)
                     .await
-                    .map_err(Error::internal)
+                    .map_err(Error::internal)?;
+                Ok(opened(&self.namespace, value))
             })
         }
     }
@@ -244,6 +286,11 @@ pub(crate) struct Call {
     pub(crate) id: String,
     pub(crate) name: String,
     pub(crate) input: Value,
+    /// The arguments as the caller's frontend may see them: through
+    /// `[llm] answer_guard` like the answer (secrets and personal data the
+    /// model added withheld, the caller's own values put back).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) shown: Option<Value>,
 }
 
 /// A run paused at a tool call, as it is stored.
@@ -436,15 +483,21 @@ pub(crate) fn login_expires_at(claims: &Value) -> Option<u64> {
 }
 
 /// Whether `approver` may decide on `pending`: one of its roles, the same
-/// tenant, and never the caller itself (four eyes).
+/// tenant (a call without a tenant only by an approver without one), and
+/// never the caller itself (four eyes).
 pub(crate) fn check_approver(pending: &PendingApproval, approver: &Principal) -> Result<()> {
     if approver.subject == pending.requested_by {
         return Err(Error::forbidden(
             "a tool call waiting for approval cannot be approved by the caller it runs for",
         ));
     }
-    if pending.tenant.is_some() && approver.tenant != pending.tenant {
-        return Err(Error::forbidden("this approval belongs to another tenant"));
+    if approver.tenant != pending.tenant {
+        return Err(Error::forbidden(if pending.tenant.is_some() {
+            "this approval belongs to another tenant"
+        } else {
+            "this approval belongs to a caller without a tenant: only an approver without a \
+             tenant decides on it"
+        }));
     }
     if !pending.approvers.iter().any(|r| approver.roles.contains(r)) {
         return Err(Error::forbidden(format!(
@@ -490,5 +543,72 @@ mod tests {
             assert_eq!(part_from_json(&part_to_json(&p)).unwrap(), p);
         }
         assert!(part_from_json(&json!({"nope": 1})).is_err());
+    }
+
+    fn pending(tenant: Option<&str>) -> PendingApproval {
+        PendingApproval {
+            id: "apr_1".into(),
+            agent: "A".into(),
+            tool: "cancel".into(),
+            input: json!({}),
+            requested_by: "sam".into(),
+            requester_roles: vec![],
+            requester_expires_at: None,
+            tenant: tenant.map(str::to_string),
+            approvers: vec!["lead".into()],
+            expires_at: 0,
+            reason: None,
+        }
+    }
+
+    fn approver(subject: &str, tenant: Option<&str>) -> Principal {
+        let mut p = Principal::new(subject, ["lead"]);
+        p.tenant = tenant.map(str::to_string);
+        p
+    }
+
+    /// K49: a call of a caller without a tenant is not decided by an
+    /// approver of some tenant; with a tenant, only by its own.
+    #[test]
+    fn approvers_of_other_tenants_are_refused() {
+        let none = pending(None);
+        assert!(check_approver(&none, &approver("lee", None)).is_ok());
+        let err = check_approver(&none, &approver("lee", Some("globex"))).unwrap_err();
+        assert_eq!(err.status(), 403);
+        let acme = pending(Some("acme"));
+        assert!(check_approver(&acme, &approver("lee", Some("acme"))).is_ok());
+        assert_eq!(
+            check_approver(&acme, &approver("lee", Some("globex")))
+                .unwrap_err()
+                .status(),
+            403
+        );
+        assert_eq!(
+            check_approver(&acme, &approver("lee", None))
+                .unwrap_err()
+                .status(),
+            403
+        );
+        assert_eq!(
+            check_approver(&acme, &approver("sam", Some("acme")))
+                .unwrap_err()
+                .status(),
+            403
+        );
+    }
+
+    /// K19: paused runs in Redis are bound to the application's namespace,
+    /// in the key and in the value.
+    #[cfg(feature = "redis")]
+    #[test]
+    fn redis_runs_are_bound_to_the_namespace() {
+        use redis_store::{key, open, seal};
+        assert_eq!(key("shop", "apr_1"), "phurax:shop:llm:approval:apr_1");
+        assert_ne!(key("shop", "apr_1"), key("admin", "apr_1"));
+        let sealed = seal("shop", "{\"run\":1}");
+        assert_eq!(open("shop", &sealed).as_deref(), Some("{\"run\":1}"));
+        assert_eq!(open("admin", &sealed), None);
+        assert_eq!(open("sho", &sealed), None);
+        assert_eq!(open("shop", "{\"run\":1}"), None);
     }
 }

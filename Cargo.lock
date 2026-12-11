@@ -3487,6 +3487,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "tracing",
+ "unicode-normalization",
  "uuid",
 ]
 

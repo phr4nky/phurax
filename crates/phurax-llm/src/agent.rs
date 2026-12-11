@@ -58,6 +58,51 @@ use crate::approval::{
 };
 use crate::{Chat, Llm, Part, Role, Stop, ToolSpec, Turn, Usage};
 
+/// Agent runs per caller and minute, by default, over A2A and AG-UI.
+pub(crate) const RUNS_PER_MINUTE: u32 = 30;
+
+/// A fixed one-minute window of runs per caller (its tenant and subject),
+/// for the transports that start agent runs (A2A, AG-UI). `0`: no limit.
+pub(crate) struct RunLimit {
+    per_minute: u32,
+    runs: std::sync::Mutex<std::collections::HashMap<String, (std::time::Instant, u32)>>,
+}
+
+impl RunLimit {
+    pub(crate) fn new(per_minute: u32) -> Self {
+        Self {
+            per_minute,
+            runs: Default::default(),
+        }
+    }
+
+    /// Counts a run of `principal`; `false` when it is over the limit.
+    pub(crate) fn allow(&self, principal: &Principal) -> bool {
+        if self.per_minute == 0 {
+            return true;
+        }
+        let who = serde_json::to_string(&(&principal.tenant, &principal.subject))
+            .unwrap_or_else(|_| principal.subject.clone());
+        let minute = std::time::Duration::from_secs(60);
+        let now = std::time::Instant::now();
+        let mut runs = self.runs.lock().unwrap_or_else(|e| e.into_inner());
+        if runs.len() > 10_000 {
+            runs.retain(|_, (start, _)| now.duration_since(*start) < minute);
+        }
+        let entry = runs.entry(who).or_insert((now, 0));
+        if now.duration_since(entry.0) >= minute {
+            *entry = (now, 0);
+        }
+        entry.1 += 1;
+        let ok = entry.1 <= self.per_minute;
+        if !ok {
+            tracing::warn!(target: "phurax::audit", action = "rate_limit", scope = "agent_runs",
+                subject = %principal.subject, limit = self.per_minute, "agent run limit exceeded");
+        }
+        ok
+    }
+}
+
 /// What `#[agent]` declares. Rarely used directly.
 #[derive(Clone, Copy, Debug)]
 pub struct AgentSpec {
@@ -171,7 +216,9 @@ pub enum AgentEvent {
     /// A piece of the text of the current turn, as the model writes it.
     /// The turn's [`Text`](Self::Text) follows with all of it.
     TextDelta(String),
-    /// The model calls a tool. `input` holds the original values.
+    /// The model calls a tool. `input` holds the arguments as
+    /// `[llm] answer_guard` lets them out, like the answer: the caller's own
+    /// values put back, secrets and personal data the model added withheld.
     ToolCall {
         /// The call's id.
         id: String,
@@ -181,7 +228,8 @@ pub enum AgentEvent {
         input: Value,
     },
     /// What the model was told about a call: the result after the output
-    /// guard, or why it was refused.
+    /// guard, or why it was refused (secrets and images in it withheld by
+    /// `[llm] answer_guard`).
     ToolResult {
         /// The call's id.
         id: String,
@@ -479,7 +527,7 @@ impl Agent {
     ) -> Result<AgentReply> {
         let emit = |event: AgentEvent| {
             if let Some(events) = events {
-                let _ = events.send(event);
+                let _ = events.send(self.guard_event(event));
             }
         };
         let spec = &self.spec;
@@ -623,12 +671,28 @@ impl Agent {
             let shown_text = shown(&reply.text);
             if !reply.text.is_empty() {
                 emit(AgentEvent::Text(shown_text.clone()));
-                asked.push(Part::Text(redaction.restore(&reply.text)));
+                asked.push(Part::Text(redaction.restore_all(&reply.text)));
             }
+            let personal = self
+                .llm
+                .redactor_for(
+                    run.chat
+                        .purpose
+                        .as_deref()
+                        .and_then(|p| self.llm.inner.purposes.get(p)),
+                )
+                .1;
             let calls = std::mem::take(&mut reply.tool_calls)
                 .into_iter()
                 .map(|c| {
                     let mut input = c.input;
+                    // What the frontend is shown: guarded like the answer
+                    // while it still holds the placeholders.
+                    let mut shown = input.clone();
+                    self.llm
+                        .inner
+                        .leaks
+                        .redact_value(&mut shown, personal.as_ref());
                     // Placeholders are put back only for tools that may get
                     // personal data, and never with `restore = false`.
                     let restores = self.llm.inner.restore
@@ -638,11 +702,13 @@ impl Agent {
                             .is_some_and(|t| t.restores_pii());
                     if restores {
                         redaction.restore_json(&mut input);
+                        redaction.restore_json(&mut shown);
                     }
                     Call {
                         id: c.id,
                         name: c.name,
                         input,
+                        shown: Some(shown),
                     }
                 })
                 .collect();
@@ -707,7 +773,7 @@ impl Agent {
             emit(AgentEvent::ToolCall {
                 id: call.id.clone(),
                 name: call.name.clone(),
-                input: call.input.clone(),
+                input: call.shown.clone().unwrap_or_else(|| call.input.clone()),
             });
             let is_offered = offered.iter().any(|t| t.spec.name == call.name);
             let mut wait: Option<Option<String>> = None;
@@ -769,6 +835,7 @@ impl Agent {
                 }
             }
             if let Some(reason) = wait {
+                let shown = call.shown.clone();
                 let pending = self
                     .pause(
                         run,
@@ -780,7 +847,13 @@ impl Agent {
                         reason,
                     )
                     .await?;
-                emit(AgentEvent::Approval(pending.clone()));
+                // The frontend sees the arguments as guarded; approvers
+                // (pending_approval) see the values the tool would get.
+                let mut event = pending.clone();
+                if let Some(shown) = shown {
+                    event.input = shown;
+                }
+                emit(AgentEvent::Approval(event));
                 return Ok(Some(AgentReply {
                     text,
                     model: answered.model.clone(),
@@ -912,6 +985,36 @@ impl Agent {
         }
     }
 
+    /// An event as the frontend may see it: model-written tool arguments
+    /// and tool results pass `[llm] answer_guard` like the answer (secrets
+    /// and images withheld; they are never refused here, the run goes on).
+    fn guard_event(&self, event: AgentEvent) -> AgentEvent {
+        let leaks = &self.llm.inner.leaks;
+        if !leaks.on() {
+            return event;
+        }
+        match event {
+            AgentEvent::ToolCall {
+                id,
+                name,
+                mut input,
+            } => {
+                leaks.redact_value(&mut input, None);
+                AgentEvent::ToolCall { id, name, input }
+            }
+            AgentEvent::ToolResult { id, content, ok } => AgentEvent::ToolResult {
+                id,
+                content: leaks.redact_text(content, None),
+                ok,
+            },
+            AgentEvent::Approval(mut pending) => {
+                leaks.redact_value(&mut pending.input, None);
+                AgentEvent::Approval(pending)
+            }
+            other => other,
+        }
+    }
+
     /// The model of a run continued after an approval, as configured.
     fn answered_by(&self, model: &str) -> Answered {
         let route = self.llm.inner.routes.get(model);
@@ -945,8 +1048,13 @@ impl Agent {
             requester_roles: principal
                 .map(|p| p.roles.iter().cloned().collect())
                 .unwrap_or_default(),
-            requester_expires_at: principal
-                .and_then(|p| crate::approval::login_expires_at(&p.claims)),
+            // A credential without an end of its own (API key, client
+            // certificate) is trusted for `requester_ttl_secs` only.
+            requester_expires_at: principal.map(|p| {
+                crate::approval::login_expires_at(&p.claims).unwrap_or_else(|| {
+                    crate::approval::now_secs() + self.llm.inner.approval_requester_ttl.as_secs()
+                })
+            }),
             tenant: principal
                 .and_then(|p| p.tenant.clone())
                 .or_else(|| run.chat.tenant.clone()),
@@ -996,8 +1104,10 @@ impl Agent {
     /// caller the agent works for) and the run continues. Returns how it goes
     /// on: an answer, or the next call that waits. A run is continued once;
     /// a second decision gets `404`. Once the caller's login has ended (the
-    /// `exp` claim of its token, [`PendingApproval::requester_expires_at`])
-    /// the run is discarded instead: `409`, the caller asks again.
+    /// `exp` claim of its token, or `[llm.approvals] requester_ttl_secs`
+    /// after the call for credentials without one;
+    /// [`PendingApproval::requester_expires_at`]) the run is discarded
+    /// instead: `409`, the caller asks again.
     pub async fn approve(&self, approver: &Principal, id: &str) -> Result<AgentReply> {
         self.decide(approver, id, Decision::Approve).await
     }
@@ -1037,7 +1147,9 @@ impl Agent {
         // The run continues as the saved caller, with the rights it had
         // then: never after the caller's login has ended.
         if peek
-            .requester_expires_at()
+            .pending
+            .requester_expires_at
+            .or_else(|| peek.requester_expires_at())
             .is_some_and(|exp| exp <= crate::approval::now_secs())
         {
             self.llm.inner.approvals.take(id).await?;
@@ -1273,5 +1385,28 @@ impl std::fmt::Debug for Agent {
                     .collect::<Vec<_>>(),
             )
             .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// K68: runs over A2A and AG-UI are limited per caller (tenant and
+    /// subject), not for everyone together.
+    #[test]
+    fn runs_are_limited_per_caller() {
+        let limit = RunLimit::new(2);
+        let sam = Principal::new("sam", ["support"]);
+        let mut sam_globex = sam.clone();
+        sam_globex.tenant = Some("globex".into());
+        let ann = Principal::new("ann", ["support"]);
+        assert!(limit.allow(&sam));
+        assert!(limit.allow(&sam));
+        assert!(!limit.allow(&sam));
+        assert!(limit.allow(&ann));
+        assert!(limit.allow(&sam_globex));
+        let off = RunLimit::new(0);
+        assert!((0..100).all(|_| off.allow(&sam)));
     }
 }

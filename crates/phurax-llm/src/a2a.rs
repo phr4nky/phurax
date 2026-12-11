@@ -6,6 +6,7 @@
 //! ```toml
 //! [a2a]
 //! url = "https://api.example.com"     # public base URL for the cards (required in prod)
+//! max_runs_per_minute = 30            # per caller (default 30, 0: no limit)
 //!
 //! [a2a.agents.OrderAgent]             # only agents listed here are published
 //! description = "Answers questions about orders and their delivery."
@@ -82,6 +83,8 @@ struct A2aConfig {
     version: Option<String>,
     /// Published agents, by type name.
     agents: BTreeMap<String, PublishedConfig>,
+    /// Runs per caller and minute (default 30, 0: no limit).
+    max_runs_per_minute: Option<u32>,
 }
 
 /// `[a2a.agents.<Agent>]`.
@@ -101,6 +104,7 @@ struct Published {
 }
 
 struct ServerState {
+    runs: crate::agent::RunLimit,
     url: Option<String>,
     version: String,
     issuer: Option<String>,
@@ -159,6 +163,11 @@ impl Extension for A2aExtension {
             );
         }
         let state = Arc::new(ServerState {
+            runs: crate::agent::RunLimit::new(
+                config
+                    .max_runs_per_minute
+                    .unwrap_or(crate::agent::RUNS_PER_MINUTE),
+            ),
             url: config.url.map(|u| u.trim_end_matches('/').to_string()),
             version: config.version.unwrap_or_else(|| "1.0.0".into()),
             issuer: container.config().get_opt("auth.oidc.issuer")?,
@@ -321,6 +330,14 @@ async fn handle(state: &ServerState, name: &str, req: Request) -> Response {
             .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
         return res;
     };
+    if !state.runs.allow(&principal) {
+        return rpc_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            &Value::Null,
+            -32000,
+            "too many agent runs: try again in a minute ([a2a] max_runs_per_minute)",
+        );
+    }
     // At most MAX_BODY, and never more than `http.max_body_bytes`.
     let max = phurax_web::hardening::MaxBodyBytes::limit(req.extensions(), MAX_BODY);
     let body = match axum::body::to_bytes(req.into_body(), max).await {

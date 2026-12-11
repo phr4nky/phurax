@@ -204,9 +204,12 @@ impl McpClient {
                 .get("inputSchema")
                 .cloned()
                 .unwrap_or_else(|| json!({"type": "object"}));
-            // Tool poisoning: instructions hidden in what the model reads.
+            // Tool poisoning: instructions hidden in what the model reads,
+            // the schema's texts read as text (not as escaped JSON).
             let text = format!("{description}\n{schema}");
-            let scan = phurax_ai::guard::scan(&text);
+            let mut scan = phurax_ai::guard::scan(&description);
+            scan.findings
+                .extend(phurax_ai::guard::scan_json(&schema).findings);
             if !scan.is_clean() || text.len() > 20_000 || !schema.is_object() {
                 tracing::warn!(server = %self.name, tool = %allowed, findings = ?scan.findings,
                     "MCP tool dropped: its definition looks like a prompt injection or is malformed");

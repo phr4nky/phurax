@@ -23,6 +23,19 @@ pub trait BudgetStore: Send + Sync {
     }
 }
 
+/// The budget key of a tenant: `t<len>:<tenant>`. With the length in
+/// front, no tenant id can be read as another tenant's key or a key of a
+/// use ([`purpose_key`]).
+pub(crate) fn tenant_key(tenant: &str) -> String {
+    format!("t{}:{tenant}", tenant.len())
+}
+
+/// The budget key of a tenant for one declared use:
+/// `p<len>:<tenant><purpose>`.
+pub(crate) fn purpose_key(tenant: &str, purpose: &str) -> String {
+    format!("p{}:{tenant}{purpose}", tenant.len())
+}
+
 /// The current UTC day.
 pub(crate) fn today() -> u64 {
     SystemTime::now()
@@ -76,28 +89,41 @@ pub(crate) mod redis_store {
     use super::BudgetStore;
 
     /// Counts in Redis, shared by all instances; a key lives two days.
-    pub(crate) struct RedisBudgetStore(pub(crate) ConnectionManager);
+    pub(crate) struct RedisBudgetStore {
+        pub(crate) connection: ConnectionManager,
+        pub(crate) namespace: String,
+    }
 
-    /// `phurax:llm:<sha256(tenant)>:<day>`: no tenant ids in Redis.
-    fn key(tenant: &str, day: u64) -> String {
+    /// `phurax:<app namespace>:llm:budget:<sha256(key)>:<day>`: no tenant
+    /// ids in Redis, and applications sharing it never count together.
+    pub(crate) fn key(namespace: &str, tenant: &str, day: u64) -> String {
         let hash = Sha256::digest(tenant.as_bytes());
         let hex: String = hash.iter().map(|b| format!("{b:02x}")).collect();
-        format!("phurax:llm:{hex}:{day}")
+        format!("phurax:{namespace}:llm:budget:{hex}:{day}")
+    }
+
+    impl RedisBudgetStore {
+        fn key(&self, tenant: &str, day: u64) -> String {
+            key(&self.namespace, tenant, day)
+        }
     }
 
     impl BudgetStore for RedisBudgetStore {
         fn used<'a>(&'a self, tenant: &'a str, day: u64) -> BoxFuture<'a, Result<u64>> {
             Box::pin(async move {
-                let mut c = self.0.clone();
-                let n: Option<u64> = c.get(key(tenant, day)).await.map_err(Error::internal)?;
+                let mut c = self.connection.clone();
+                let n: Option<u64> = c
+                    .get(self.key(tenant, day))
+                    .await
+                    .map_err(Error::internal)?;
                 Ok(n.unwrap_or(0))
             })
         }
 
         fn add<'a>(&'a self, tenant: &'a str, day: u64, tokens: u64) -> BoxFuture<'a, Result<u64>> {
             Box::pin(async move {
-                let mut c = self.0.clone();
-                let k = key(tenant, day);
+                let mut c = self.connection.clone();
+                let k = self.key(tenant, day);
                 let (n,): (u64,) = redis::pipe()
                     .atomic()
                     .incr(&k, tokens)
@@ -122,9 +148,9 @@ pub(crate) mod redis_store {
                 if n < 0 then redis.call('SET', KEYS[1], 0, 'KEEPTTL') end \
                 return 0";
             Box::pin(async move {
-                let mut c = self.0.clone();
+                let mut c = self.connection.clone();
                 let _: i64 = redis::Script::new(RELEASE)
-                    .key(key(tenant, day))
+                    .key(self.key(tenant, day))
                     .arg(tokens)
                     .invoke_async(&mut c)
                     .await
@@ -154,5 +180,33 @@ mod tests {
         assert_eq!(s.add("acme", 12, 9).await.unwrap(), 9);
         s.release("acme", 12, 4).await.unwrap();
         assert_eq!(s.used("acme", 12).await.unwrap(), 5);
+    }
+
+    /// R2-K16: keys of tenants and of their uses never collide, whatever
+    /// characters a tenant id holds.
+    #[test]
+    fn budget_keys_are_unambiguous() {
+        let keys = [
+            tenant_key("acme"),
+            tenant_key("acme\u{1f}support"),
+            purpose_key("acme", "support"),
+            purpose_key("acme\u{1f}", "support"),
+            purpose_key("acme\u{1f}sup", "port"),
+            tenant_key("p4:acmesupport"),
+            tenant_key("-"),
+            purpose_key("-", "x"),
+        ];
+        let unique: std::collections::BTreeSet<_> = keys.iter().collect();
+        assert_eq!(unique.len(), keys.len(), "{keys:?}");
+    }
+
+    /// K19: budget keys in Redis are bound to the application's namespace.
+    #[cfg(feature = "redis")]
+    #[test]
+    fn redis_budget_keys_are_bound_to_the_namespace() {
+        let k = redis_store::key("shop", &tenant_key("acme"), 20_000);
+        assert!(k.starts_with("phurax:shop:llm:budget:"), "{k}");
+        assert!(!k.contains("acme"));
+        assert_ne!(k, redis_store::key("admin", &tenant_key("acme"), 20_000));
     }
 }

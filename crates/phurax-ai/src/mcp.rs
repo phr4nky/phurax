@@ -6,11 +6,17 @@
 //! [mcp]
 //! path = "/mcp"
 //! allowed_origins = []           # browser origins allowed to call (requests with another Origin get 403)
-//! max_calls_per_minute = 60      # per caller, tools/call only
+//! max_calls_per_minute = 60      # per caller (anonymous callers: per address)
 //! output_guard = "sanitize"      # "sanitize" | "block" | "off"
 //! require_auth = true            # default: true if any tool is not #[permit_all]
-//! resource = "https://api.example.com/mcp"   # public URL, for OAuth metadata behind proxies
+//! resource = "https://api.example.com/mcp"   # public URL for OAuth metadata (required in prod with OIDC)
+//! serve_approval_tools = false   # also serve tools agents call only after approval
 //! ```
+//!
+//! Tools an `#[agent]` may call only after an approval (`approve = [...]`)
+//! are not served here by default: over MCP the calling client's model
+//! would choose them with no review. `serve_approval_tools = true` serves
+//! them anyway.
 //!
 //! Authorization: `tools/list`, `resources/list`, `resources/templates/list`
 //! and `prompts/list` only show what the caller may use; using anything else
@@ -56,6 +62,7 @@ struct McpConfig {
     output_guard: OutputGuard,
     require_auth: Option<bool>,
     resource: Option<String>,
+    serve_approval_tools: bool,
 }
 
 impl Default for McpConfig {
@@ -68,6 +75,7 @@ impl Default for McpConfig {
             output_guard: OutputGuard::Sanitize,
             require_auth: None,
             resource: None,
+            serve_approval_tools: false,
         }
     }
 }
@@ -75,6 +83,8 @@ impl Default for McpConfig {
 struct State {
     config: McpConfig,
     require_auth: bool,
+    /// Tools not served: agents call them only after an approval.
+    withheld: HashSet<String>,
     issuer: Option<String>,
     tools: OnceLock<Vec<(&'static ToolRegistration, ToolFn)>>,
     resources: OnceLock<Vec<(&'static ResourceRegistration, ToolFn)>>,
@@ -138,9 +148,31 @@ impl Extension for McpExtension {
                 || prompts().iter().any(|p| p.access != Access::Public)
         });
         let issuer: Option<String> = container.config().get_opt("auth.oidc.issuer")?;
+        if issuer.is_some()
+            && config.resource.is_none()
+            && container.config().profile() == phurax_core::Profile::Prod
+        {
+            return Err(phurax_core::Error::config(
+                "mcp.resource is missing: set [mcp] resource to the public URL of the MCP \
+                 endpoint (e.g. \"https://api.example.com/mcp\"); OAuth metadata names it, and \
+                 a Host header is not trusted in prod",
+            ));
+        }
+        let withheld: HashSet<String> = if config.serve_approval_tools {
+            HashSet::new()
+        } else {
+            container
+                .try_get::<crate::ApprovalTools>()
+                .map(|t| t.0.iter().cloned().collect())
+                .unwrap_or_default()
+        };
+        if !withheld.is_empty() {
+            tracing::info!(tools = ?withheld, "MCP does not serve tools that agents call only after approval ([mcp] serve_approval_tools)");
+        }
         let state = Arc::new(State {
             config: config.clone(),
             require_auth,
+            withheld,
             issuer,
             tools: OnceLock::new(),
             resources: OnceLock::new(),
@@ -225,9 +257,15 @@ fn resource_url(state: &State, headers: &HeaderMap) -> String {
     if let Some(r) = &state.config.resource {
         return r.clone();
     }
+    // Outside prod (where `resource` is required): a plain host name only.
     let host = headers
         .get(header::HOST)
         .and_then(|h| h.to_str().ok())
+        .filter(|h| {
+            !h.is_empty()
+                && h.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b".-:[]".contains(&b))
+        })
         .unwrap_or("localhost");
     format!("http://{host}{}", state.config.path)
 }
@@ -314,6 +352,11 @@ async fn handle(state: Arc<State>, req: Request) -> Response {
         );
     }
     let principal = req.extensions().get::<Principal>().cloned();
+    let client = req
+        .extensions()
+        .get::<phurax_web::hardening::ClientIp>()
+        .map(|c| c.0);
+    let who = caller(principal.as_ref(), client);
     if state.require_auth && principal.is_none() {
         return unauthorized(state, &headers);
     }
@@ -346,9 +389,7 @@ async fn handle(state: Arc<State>, req: Request) -> Response {
         // A response from the client: to an elicitation or sampling request
         // of one of this caller's tool calls, or nothing to do.
         if obj.contains_key("result") || obj.contains_key("error") {
-            state
-                .pending
-                .answer(&caller(principal.as_ref()), msg.clone());
+            state.pending.answer(&who, msg.clone());
         }
         return StatusCode::ACCEPTED.into_response();
     };
@@ -405,11 +446,11 @@ async fn handle(state: Arc<State>, req: Request) -> Response {
                 .any(|t| t.asks && params["name"].as_str() == Some(t.name));
             match token {
                 token if wants_stream && (token.is_some() || asks) => {
-                    stream_call(state.clone(), id, params, principal, token)
+                    stream_call(state.clone(), id, params, principal, who, token)
                 }
                 _ => json_response(
                     StatusCode::OK,
-                    call(state, &id, params, principal, Progress::default()).await,
+                    call(state, &id, params, principal, &who, Progress::default()).await,
                 ),
             }
         }
@@ -421,16 +462,17 @@ async fn handle(state: Arc<State>, req: Request) -> Response {
             &id,
             json!({ "resourceTemplates": list_resources(state, principal.as_ref(), true) }),
         ),
-        "resources/read" => {
-            json_response(StatusCode::OK, read(state, &id, &params, principal).await)
-        }
+        "resources/read" => json_response(
+            StatusCode::OK,
+            read(state, &id, &params, principal, &who).await,
+        ),
         "prompts/list" => rpc_result(
             &id,
             json!({ "prompts": list_prompts(state, principal.as_ref()) }),
         ),
         "prompts/get" => json_response(
             StatusCode::OK,
-            get_prompt(state, &id, &params, principal).await,
+            get_prompt(state, &id, &params, principal, &who).await,
         ),
         _ => rpc_error(StatusCode::OK, &id, -32601, "method not found"),
     }
@@ -443,17 +485,13 @@ fn stream_call(
     id: Value,
     params: Value,
     principal: Option<Principal>,
+    who: String,
     token: Option<Value>,
 ) -> Response {
     let (tx, rx) = tokio::sync::mpsc::channel::<Value>(64);
-    let progress = Progress::streaming(
-        token,
-        tx.clone(),
-        caller(principal.as_ref()),
-        state.pending.clone(),
-    );
+    let progress = Progress::streaming(token, tx.clone(), who.clone(), state.pending.clone());
     tokio::spawn(async move {
-        let response = call(&state, &id, params, principal, progress).await;
+        let response = call(&state, &id, params, principal, &who, progress).await;
         // Waits for room: the final response must not be dropped.
         let _ = tx.send(response).await;
     });
@@ -467,10 +505,20 @@ fn stream_call(
         .into_response()
 }
 
-fn caller(principal: Option<&Principal>) -> String {
-    principal
-        .map(|p| p.subject.clone())
-        .unwrap_or_else(|| "anonymous".into())
+/// Whose rate limit and open requests a request counts against: the
+/// principal, or for anonymous callers their address (an IPv6 address by
+/// its /64), so one anonymous client cannot use up everyone's share.
+fn caller(principal: Option<&Principal>, client: Option<std::net::IpAddr>) -> String {
+    match (principal, client) {
+        (Some(p), _) => format!("principal:{}", p.subject),
+        (None, Some(std::net::IpAddr::V4(ip))) => format!("anonymous:{ip}"),
+        (None, Some(std::net::IpAddr::V6(ip))) => {
+            let s = ip.segments();
+            format!("anonymous:{:x}:{:x}:{:x}:{:x}::/64", s[0], s[1], s[2], s[3])
+        }
+        // No address known (e.g. in-process tests): one shared counter.
+        (None, None) => "anonymous".into(),
+    }
 }
 
 fn audit(handler: &str, action: &str, principal: Option<&Principal>, status: u16) {
@@ -552,7 +600,13 @@ fn list_resources(state: &State, principal: Option<&Principal>, templates: bool)
         .collect()
 }
 
-async fn read(state: &State, id: &Value, params: &Value, principal: Option<Principal>) -> Value {
+async fn read(
+    state: &State,
+    id: &Value,
+    params: &Value,
+    principal: Option<Principal>,
+    who: &str,
+) -> Value {
     let uri = params["uri"].as_str().unwrap_or_default();
     let action = format!(
         "resources/read {}",
@@ -583,7 +637,7 @@ async fn read(state: &State, id: &Value, params: &Value, principal: Option<Princ
         audit("mcp", &action, principal.as_ref(), 404);
         return error_msg(id, -32002, "resource not found");
     };
-    if !within_rate_limit(state, &caller(principal.as_ref())) {
+    if !within_rate_limit(state, who) {
         audit(reg.handler, &action, principal.as_ref(), 429);
         return error_msg(id, -32000, "rate limit exceeded: try again later");
     }
@@ -648,6 +702,7 @@ async fn get_prompt(
     id: &Value,
     params: &Value,
     principal: Option<Principal>,
+    who: &str,
 ) -> Value {
     let name = params["name"].as_str().unwrap_or_default();
     let action = format!("prompts/get {}", name.chars().take(64).collect::<String>());
@@ -661,7 +716,7 @@ async fn get_prompt(
         audit("mcp", &action, principal.as_ref(), 404);
         return error_msg(id, -32602, "unknown prompt");
     };
-    if !within_rate_limit(state, &caller(principal.as_ref())) {
+    if !within_rate_limit(state, who) {
         audit(reg.handler, &action, principal.as_ref(), 429);
         return error_msg(id, -32000, "rate limit exceeded: try again later");
     }
@@ -719,7 +774,9 @@ fn visible<'a>(
         .get()
         .into_iter()
         .flatten()
-        .filter(move |(reg, _)| reg.access.check(principal).is_ok())
+        .filter(move |(reg, _)| {
+            !state.withheld.contains(reg.name) && reg.access.check(principal).is_ok()
+        })
 }
 
 fn list(state: &State, principal: Option<&Principal>) -> Vec<Value> {
@@ -765,6 +822,7 @@ async fn call(
     id: &Value,
     params: Value,
     principal: Option<Principal>,
+    who: &str,
     progress: Progress,
 ) -> Value {
     let name = params["name"].as_str().unwrap_or_default().to_string();
@@ -779,7 +837,7 @@ async fn call(
         audit("mcp", &action, p, 403);
         return error_msg(id, -32602, "unknown tool");
     };
-    if !within_rate_limit(state, &caller(p)) {
+    if !within_rate_limit(state, who) {
         audit(reg.handler, &action, p, 429);
         return error_msg(id, -32000, "rate limit exceeded: try again later");
     }
@@ -824,4 +882,96 @@ async fn call(
         result["structuredContent"] = json!({ "errors": errors });
     }
     result_msg(id, result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn container(toml: &str, profile: phurax_core::Profile) -> Arc<Container> {
+        Arc::new(Container::new(
+            phurax_core::Config::from_toml_str(toml, profile).unwrap(),
+        ))
+    }
+
+    /// K32: with OIDC, prod needs the public URL of the endpoint; the Host
+    /// header is not trusted for OAuth metadata.
+    #[test]
+    fn prod_with_oidc_needs_the_resource_url() {
+        let toml = "[auth.oidc]\nissuer = \"https://idp.example\"\n[mcp]\nenabled = true\n";
+        let err = McpExtension::default()
+            .routes(&container(toml, phurax_core::Profile::Prod))
+            .expect_err("refused");
+        assert!(err.to_string().contains("mcp.resource"), "{err}");
+        let ok = format!("{toml}resource = \"https://api.example.com/mcp\"\n");
+        assert!(
+            McpExtension::default()
+                .routes(&container(&ok, phurax_core::Profile::Prod))
+                .unwrap()
+                .is_some()
+        );
+        // Outside prod the Host header is used, but only a plain host name.
+        assert!(
+            McpExtension::default()
+                .routes(&container(toml, phurax_core::Profile::Dev))
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    fn state(config: McpConfig) -> State {
+        State {
+            config,
+            require_auth: false,
+            withheld: HashSet::new(),
+            issuer: Some("https://idp.example".into()),
+            tools: OnceLock::new(),
+            resources: OnceLock::new(),
+            prompts: OnceLock::new(),
+            calls: Mutex::new(HashMap::new()),
+            pending: Arc::default(),
+        }
+    }
+
+    #[test]
+    fn the_host_header_is_filtered() {
+        let s = state(McpConfig::default());
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::HOST,
+            HeaderValue::from_static("evil.example\" x=\"y"),
+        );
+        assert_eq!(resource_url(&s, &headers), "http://localhost/mcp");
+        headers.insert(header::HOST, HeaderValue::from_static("api.local:8080"));
+        assert_eq!(resource_url(&s, &headers), "http://api.local:8080/mcp");
+        let res = unauthorized(&s, &HeaderMap::new());
+        assert_eq!(
+            res.headers()[header::WWW_AUTHENTICATE],
+            "Bearer resource_metadata=\"http://localhost/.well-known/oauth-protected-resource\""
+        );
+    }
+
+    /// K34: anonymous callers count by their address (IPv6 by its /64),
+    /// not all together.
+    #[test]
+    fn anonymous_callers_are_counted_per_address() {
+        let s = state(McpConfig {
+            max_calls_per_minute: 2,
+            ..McpConfig::default()
+        });
+        let a = caller(None, Some("203.0.113.7".parse().unwrap()));
+        let b = caller(None, Some("198.51.100.9".parse().unwrap()));
+        let v6a = caller(None, Some("2001:db8:1:2::1".parse().unwrap()));
+        let v6b = caller(None, Some("2001:db8:1:2:ffff::9".parse().unwrap()));
+        assert_eq!(v6a, v6b, "one /64 is one caller");
+        assert_ne!(a, b);
+        assert_ne!(
+            caller(Some(&Principal::new("anonymous:203.0.113.7", ["x"])), None),
+            a
+        );
+        assert!(within_rate_limit(&s, &a) && within_rate_limit(&s, &a));
+        assert!(!within_rate_limit(&s, &a));
+        assert!(within_rate_limit(&s, &b), "another address is not affected");
+        assert!(within_rate_limit(&s, &v6a));
+    }
 }

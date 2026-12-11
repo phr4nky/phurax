@@ -50,6 +50,10 @@ impl Orders {
 #[agent(purpose = "order-support", tools = ["order_status", "cancel_order"], max_steps = 4)]
 pub struct OrderAgent;
 
+/// You handle cancellations. Cancel only orders the customer names.
+#[agent(tools = ["order_status", "cancel_order"], approve = ["cancel_order"], approvers = ["lead"])]
+pub struct CancelAgent;
+
 #[service]
 struct Support {
     #[inject]
@@ -122,5 +126,71 @@ async fn the_agent_calls_tools_as_the_caller() {
         agent
             .instructions
             .starts_with("You answer questions about orders.")
+    );
+}
+
+async fn mcp(app: &TestApp, user: &str, body: serde_json::Value) -> serde_json::Value {
+    reqwest::Client::new()
+        .post(app.url("/mcp"))
+        .header(TEST_USER_HEADER, user)
+        .json(&body)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap()
+}
+
+/// K63: a tool an agent calls only after approval is not served over MCP,
+/// where the client's model would call it with no review.
+#[phurax::test]
+async fn tools_that_wait_for_approval_are_not_served_over_mcp() {
+    let app = app().await;
+    let list = mcp(
+        &app,
+        "ada@acme; admin",
+        serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
+    )
+    .await;
+    let names: Vec<&str> = list["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert_eq!(names, ["order_status"], "{list}");
+    let call = mcp(
+        &app,
+        "ada@acme; admin",
+        serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": {"name": "cancel_order", "arguments": {"id": 9}}}),
+    )
+    .await;
+    assert_eq!(call["error"]["message"], "unknown tool", "{call}");
+
+    // Served when the operator says so.
+    let app = TestApp::start_with(
+        Phurax::builder()
+            .set("llm.models.echo.provider", "mock")
+            .set("llm.models.echo.model", "echo-1")
+            .set(
+                "llm.purposes.order-support.description",
+                "Answers customer questions about their orders",
+            )
+            .set("mcp.serve_approval_tools", true)
+            .extension(TestIdentity),
+    )
+    .await;
+    let list = mcp(
+        &app,
+        "ada@acme; admin",
+        serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
+    )
+    .await;
+    assert_eq!(
+        list["result"]["tools"].as_array().unwrap().len(),
+        2,
+        "{list}"
     );
 }
