@@ -60,6 +60,15 @@ pub trait Dialect: sqlx::Database + Sized {
         password: Option<&str>,
     ) -> Result<<Self::Connection as sqlx::Connection>::Options>;
 
+    /// How the connection described by `options` travels without TLS or
+    /// with an unverified one (e.g. `sslmode=prefer`), for the prod check
+    /// (`db.allow_plaintext`); `None` when TLS is required or there is no
+    /// network (a Unix socket, SQLite).
+    fn plaintext(options: &<Self::Connection as sqlx::Connection>::Options) -> Option<String> {
+        let _ = options;
+        None
+    }
+
     /// Dialect-specific pool settings.
     fn pool_options(options: PoolOptions<Self>) -> PoolOptions<Self> {
         options

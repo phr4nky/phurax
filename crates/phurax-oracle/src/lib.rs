@@ -40,7 +40,9 @@
 //! ```
 //!
 //! `db.url` is `oracle://user:password@host[:port]/service_name` (Easy
-//! Connect; port 1521 by default). `oracles://` connects with TLS (`tcps`);
+//! Connect; port 1521 by default). `oracles://` connects with TLS (`tcps`)
+//! and checks that the server certificate names the host
+//! (`ssl_server_dn_match=true` unless the URL sets it);
 //! query parameters are passed on to Easy Connect Plus, e.g.
 //! `?connect_timeout=10&wallet_location=/etc/oracle/wallet`. Percent-encode
 //! `@`, `:` and `%` in the user and password.

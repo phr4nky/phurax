@@ -36,13 +36,16 @@
 //!
 //! ```toml
 //! [db]
-//! url = "mongodb://user:pass@db.example:27017/app?replicaSet=rs0"  # or mongodb+srv://…
+//! url = "mongodb://user:pass@db.example:27017/app?replicaSet=rs0&tls=true"  # or mongodb+srv://…
 //! password = "…"           # optional: replaces the password of the URL
 //! max_connections = 10     # maximum pool size
 //! # url omitted in dev/test: a Dev Service (mongo:8.0, single-node replica set)
 //! ```
 //!
-//! The database is the one named in the URL (default `phurax`).
+//! The database is the one named in the URL (default `phurax`). In prod a
+//! connection without verified TLS (`mongodb://` without `tls=true`,
+//! `tls=false`, `tlsInsecure`, `tlsAllowInvalid…`) is refused unless
+//! `allow_plaintext = true` in `[db]` (the network already encrypts).
 //!
 //! # Transactions need a replica set
 //!
@@ -288,6 +291,103 @@ async fn client_options(
         .unwrap_or_else(|| DEFAULT_DATABASE.to_string());
     options.default_database = Some(database.clone());
     Ok((options, database))
+}
+
+/// Why `url` travels without verified TLS, if it does: `mongodb://`
+/// without `tls=true` (or `ssl=true`), `tls=false` (also for
+/// `mongodb+srv://`, which turns TLS on by default), or TLS without the
+/// certificate or host name check (`tlsInsecure`,
+/// `tlsAllowInvalidCertificates`, `tlsAllowInvalidHostnames`). `None` for
+/// verified TLS and for Unix sockets only.
+fn plaintext(url: &str) -> Option<&'static str> {
+    let srv = url.starts_with("mongodb+srv://");
+    let rest = url.split_once("://").map_or(url, |(_, r)| r);
+    let (authority, query) = match rest.split_once('?') {
+        Some((a, q)) => (a, q),
+        None => (rest, ""),
+    };
+    let hosts = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    let hosts = hosts.split('/').next().unwrap_or_default();
+    if !hosts.is_empty()
+        && hosts
+            .split(',')
+            .all(|h| h.to_ascii_lowercase().ends_with(".sock"))
+    {
+        return None;
+    }
+    let mut tls = srv;
+    let mut unverified = false;
+    for pair in query.split('&') {
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        let on = v.eq_ignore_ascii_case("true");
+        match k.to_ascii_lowercase().as_str() {
+            "tls" | "ssl" => tls = on,
+            "tlsinsecure" | "tlsallowinvalidcertificates" | "tlsallowinvalidhostnames" => {
+                unverified |= on;
+            }
+            _ => {}
+        }
+    }
+    if !tls {
+        Some("no TLS (add tls=true to db.url)")
+    } else if unverified {
+        Some(
+            "TLS without the certificate check (remove tlsInsecure / tlsAllowInvalid… from db.url)",
+        )
+    } else {
+        None
+    }
+}
+
+/// The prod check of `url` (see [`plaintext`]): an error unless
+/// `db.allow_plaintext` (the network already encrypts), as
+/// `messaging.allow_plaintext` for Kafka and NATS.
+fn check_transport(url: &str, prod: bool, allow_plaintext: bool) -> Result<()> {
+    match plaintext(url) {
+        Some(why) if prod && !allow_plaintext => Err(Error::config(format!(
+            "MongoDB connection without verified TLS in prod: {why}, or db.allow_plaintext = \
+             true if the network already encrypts (service mesh)"
+        ))),
+        _ => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod transport_tests {
+    use super::*;
+
+    /// Plaintext and unverified MongoDB connections are refused in
+    /// prod unless `db.allow_plaintext`.
+    #[test]
+    fn prod_refuses_plaintext_mongodb() {
+        for url in [
+            "mongodb://u:p@db.internal:27017/app",
+            "mongodb://db1.internal,db2.internal/app?replicaSet=rs0",
+            "mongodb://db.internal/app?tls=false",
+            "mongodb+srv://u:p@cluster.example/app?tls=false",
+            "mongodb+srv://cluster.example/app?SSL=false",
+            "mongodb://db.internal/app?tls=true&tlsInsecure=true",
+            "mongodb+srv://cluster.example/app?tlsAllowInvalidCertificates=true",
+            "mongodb://db.internal/app?tls=true&tlsAllowInvalidHostnames=true",
+        ] {
+            let e = check_transport(url, true, false)
+                .expect_err(url)
+                .to_string();
+            assert!(e.contains("db.allow_plaintext"), "{e}");
+            assert!(!e.contains("u:p"), "{e}");
+            assert!(check_transport(url, true, true).is_ok(), "{url}");
+            assert!(check_transport(url, false, false).is_ok(), "{url}");
+        }
+        for url in [
+            "mongodb://u:p@db.internal:27017/app?tls=true",
+            "mongodb://db.internal/app?replicaSet=rs0&ssl=true",
+            "mongodb://db.internal/app?TLS=TRUE&tlsInsecure=false",
+            "mongodb+srv://u:p@cluster.example/app",
+            "mongodb://%2Ftmp%2Fmongodb-27017.sock/app",
+        ] {
+            assert!(check_transport(url, true, false).is_ok(), "{url}");
+        }
+    }
 }
 
 async fn build_client(
@@ -1151,6 +1251,9 @@ impl Extension for DbExtension {
         })?;
         let password: Option<String> = config.get_opt("db.password")?;
         let max: u32 = config.get_or("db.max_connections", 10)?;
+        let prod = config.profile() == phurax_core::Profile::Prod;
+        let allow_plaintext: bool = config.get_or("db.allow_plaintext", false)?;
+        check_transport(&url, prod, allow_plaintext)?;
         let db = Db::connect(&url, password.as_deref(), max).await?;
         let wait = if config.profile().is_dev_or_test() {
             90
@@ -1166,7 +1269,8 @@ impl Extension for DbExtension {
         note_migrations(config)?;
         container.add_health_check(Arc::new(Health(db.clone())));
         if let Some(secrets) = container.try_get::<phurax_core::Secrets>() {
-            rotate_credentials(&db, (*secrets).clone(), url, password, max);
+            let transport = (prod, allow_plaintext);
+            rotate_credentials(&db, (*secrets).clone(), url, password, max, transport);
         }
         tracing::info!(database = %db.database().name(), "MongoDB connected");
         container.insert(db);
@@ -1202,6 +1306,7 @@ fn rotate_credentials(
     url: String,
     password: Option<String>,
     max: u32,
+    (prod, allow_plaintext): (bool, bool),
 ) {
     let handle: Weak<RwLock<Handle>> = Arc::downgrade(&db.handle);
     let mut changes = secrets.subscribe();
@@ -1224,7 +1329,11 @@ fn rotate_credentials(
             if next == current {
                 continue;
             }
-            match build_client(&next.0, next.1.as_deref(), max).await {
+            let built = match check_transport(&next.0, prod, allow_plaintext) {
+                Ok(()) => build_client(&next.0, next.1.as_deref(), max).await,
+                Err(e) => Err(e),
+            };
+            match built {
                 Ok((client, database)) => {
                     Db { handle }.replace(client, &database);
                     tracing::info!(target: "phurax::audit", action = "credentials.rotated", "MongoDB credentials rotated: a new client uses them");

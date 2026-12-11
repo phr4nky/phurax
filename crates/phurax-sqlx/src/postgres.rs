@@ -98,6 +98,24 @@ impl Dialect for Postgres {
         })
     }
 
+    /// `sslmode` `disable`, `allow` and `prefer` (the default) accept a
+    /// connection without TLS, which anyone on the path can force.
+    fn plaintext(options: &PgConnectOptions) -> Option<String> {
+        use sqlx::postgres::PgSslMode;
+        if options.get_socket().is_some() || options.get_host().starts_with('/') {
+            return None;
+        }
+        let mode = match options.get_ssl_mode() {
+            PgSslMode::Disable => "disable",
+            PgSslMode::Allow => "allow",
+            PgSslMode::Prefer => "prefer",
+            _ => return None,
+        };
+        Some(format!(
+            "sslmode={mode} (add ?sslmode=verify-full to db.url, or sslmode=require)"
+        ))
+    }
+
     #[allow(unused_variables)]
     fn dev_url(config: &Config) -> BoxFuture<'_, Result<Option<String>>> {
         Box::pin(async move {
