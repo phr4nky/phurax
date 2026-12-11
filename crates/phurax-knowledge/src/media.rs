@@ -1,14 +1,17 @@
 //! Documents that are not text: PDFs (their text is extracted) and images
 //! (a model that sees writes out their text and describes them).
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, Mutex, Weak};
 use std::time::Duration;
 
 use phurax_core::{Error, Result};
 use phurax_llm::Image;
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+
+mod load;
 
 /// What a document holds.
 #[derive(Clone)]
@@ -49,6 +52,41 @@ const PARALLEL_PDFS: usize = 2;
 
 static PDF_SLOTS: LazyLock<Arc<Semaphore>> =
     LazyLock::new(|| Arc::new(Semaphore::new(PARALLEL_PDFS)));
+
+/// PDFs of one tenant read at the same time: a tenant whose files keep the
+/// parser busy holds at most this many of the `PARALLEL_PDFS` slots (its
+/// next files wait for its own), so other tenants still get one.
+const PARALLEL_PDFS_PER_TENANT: usize = 1;
+
+/// The slots of each tenant with PDFs being read (or waiting).
+static TENANT_SLOTS: LazyLock<Mutex<HashMap<String, Weak<Semaphore>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// The slots of `tenant`, shared by all its PDFs being read.
+fn tenant_slots(tenant: &str) -> Arc<Semaphore> {
+    let mut slots = TENANT_SLOTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(s) = slots.get(tenant).and_then(Weak::upgrade) {
+        return s;
+    }
+    // Tenants whose PDFs are all read are forgotten.
+    slots.retain(|_, s| s.strong_count() > 0);
+    let s = Arc::new(Semaphore::new(PARALLEL_PDFS_PER_TENANT));
+    slots.insert(tenant.to_string(), Arc::downgrade(&s));
+    s
+}
+
+/// A slot of `tenant` (if the document has one), then one of all.
+async fn pdf_slot(tenant: Option<&str>) -> Result<Vec<OwnedSemaphorePermit>> {
+    let closed = |e| Error::internal(anyhow::anyhow!("PDF slots closed: {e}"));
+    let mut permits = Vec::with_capacity(2);
+    if let Some(t) = tenant {
+        permits.push(tenant_slots(t).acquire_owned().await.map_err(closed)?);
+    }
+    permits.push(PDF_SLOTS.clone().acquire_owned().await.map_err(closed)?);
+    Ok(permits)
+}
 
 /// How long reading one PDF may take, waiting for a slot included.
 const PDF_TIMEOUT: Duration = Duration::from_secs(30);
@@ -163,7 +201,13 @@ impl Refused {
 /// exhaust memory, overflow the stack or keep a thread busy for long.
 /// After a timeout the parser's thread cannot be stopped: it keeps its
 /// slot (see `PARALLEL_PDFS`) until it ends, which the work limit bounds.
-pub(crate) async fn pdf_text(id: &str, bytes: Arc<[u8]>, limits: PdfLimits) -> Result<String> {
+/// The PDFs of one `tenant` hold at most `PARALLEL_PDFS_PER_TENANT` slots.
+pub(crate) async fn pdf_text(
+    id: &str,
+    bytes: Arc<[u8]>,
+    limits: PdfLimits,
+    tenant: Option<&str>,
+) -> Result<String> {
     if bytes.len() > limits.bytes {
         return Err(Error::bad_request(format!(
             "document `{id}`: the PDF has {} bytes, more than knowledge.max_pdf_bytes = {}",
@@ -175,11 +219,7 @@ pub(crate) async fn pdf_text(id: &str, bytes: Arc<[u8]>, limits: PdfLimits) -> R
         return Err(Error::bad_request(format!("document `{id}` is not a PDF")));
     }
     let read = async {
-        let slot = PDF_SLOTS
-            .clone()
-            .acquire_owned()
-            .await
-            .map_err(|e| Error::internal(anyhow::anyhow!("PDF slots closed: {e}")))?;
+        let slot = pdf_slot(tenant).await?;
         tokio::task::spawn_blocking(move || {
             // Held until the parse ends, also after a timeout.
             let _slot = slot;
@@ -216,19 +256,17 @@ pub(crate) async fn pdf_text(id: &str, bytes: Arc<[u8]>, limits: PdfLimits) -> R
 fn extract(bytes: &[u8], limits: PdfLimits) -> std::result::Result<String, Refused> {
     use pdf_extract::{Document, PlainTextOutput};
 
-    // The loader decompresses object streams and cross-reference streams
-    // itself: their size is checked on the raw bytes first.
-    check_raw_streams(bytes, limits.decompressed_bytes)?;
-    if contains(bytes, b"/Encrypt") && contains(bytes, b"/ObjStm") {
-        return Err(Refused::EncryptedObjectStreams);
-    }
+    // The loader decodes, copies and parses without limits of its own:
+    // what it will do is measured first (see `load`).
+    let mut budget = load::Budget::new(limits.decompressed_bytes, limits.work_bytes);
+    load::preflight(bytes, &mut budget)?;
     let mut doc = Document::load_mem(bytes).map_err(|e| Refused::Unreadable(e.to_string()))?;
     if doc.is_encrypted() {
         doc.decrypt("")
             .map_err(|e| Refused::Unreadable(e.to_string()))?;
     }
     let costs = check_streams(&doc, limits.decompressed_bytes)?;
-    check_pages(&doc, &costs, limits)?;
+    check_pages(&doc, &costs, limits, budget.work())?;
     let mut text = Bounded {
         out: Vec::new(),
         max: limits.text_bytes,
@@ -245,52 +283,6 @@ fn extract(bytes: &[u8], limits: PdfLimits) -> std::result::Result<String, Refus
     Ok(String::from_utf8_lossy(&text.out).into_owned())
 }
 
-fn find(haystack: &[u8], needle: &[u8], from: usize) -> Option<usize> {
-    haystack
-        .get(from..)?
-        .windows(needle.len())
-        .position(|w| w == needle)
-        .map(|p| p + from)
-}
-
-fn contains(haystack: &[u8], needle: &[u8]) -> bool {
-    find(haystack, needle, 0).is_some()
-}
-
-/// The streams of the raw file, inflated as the loader would (zlib, else
-/// raw deflate), counted but not kept: together at most `max` bytes. Each
-/// is inflated from its `stream` keyword to where its deflate data ends
-/// (not to the next `endstream`, which the data may contain), so its size
-/// is never undercounted. Encrypted streams do not inflate here; they are
-/// counted by `check_streams` after decryption.
-fn check_raw_streams(bytes: &[u8], max: usize) -> std::result::Result<(), Refused> {
-    let mut total = 0usize;
-    // Input read by all inflaters: candidates inside other streams' data
-    // must not make this quadratic.
-    let mut read = 0usize;
-    let read_budget = bytes.len().saturating_mul(4).saturating_add(1 << 20);
-    let mut at = 0;
-    while let Some(start) = find(bytes, b"stream", at) {
-        at = start + b"stream".len();
-        if bytes[..start].ends_with(b"end") {
-            continue;
-        }
-        let data = match bytes.get(at..) {
-            Some([b'\r', b'\n', rest @ ..]) => rest,
-            Some([b'\n' | b'\r', rest @ ..]) => rest,
-            _ => continue,
-        };
-        let left = max.saturating_sub(total);
-        let (n, used) = inflated_len(data, left).ok_or(Refused::Decompressed(max))?;
-        total += n;
-        read = read.saturating_add(used);
-        if read > read_budget {
-            return Err(Refused::Unreadable("stream data overlaps too often".into()));
-        }
-    }
-    Ok(())
-}
-
 /// What the parser pays to read a stream once (its raw bytes plus all its
 /// decoded stages), by object id.
 type Costs = HashMap<pdf_extract::ObjectId, usize>;
@@ -304,7 +296,9 @@ fn check_streams(doc: &pdf_extract::Document, max: usize) -> std::result::Result
     for (id, object) in &doc.objects {
         if let Ok(stream) = object.as_stream() {
             let left = max.saturating_sub(total);
-            let decoded = decoded_len(stream, left).ok_or(Refused::Decompressed(max))?;
+            let decoded = decode(&stream.dict, &stream.content, left)
+                .ok_or(Refused::Decompressed(max))?
+                .cost;
             total += decoded;
             costs.insert(*id, stream.content.len().saturating_add(decoded));
         }
@@ -312,24 +306,45 @@ fn check_streams(doc: &pdf_extract::Document, max: usize) -> std::result::Result
     Ok(costs)
 }
 
-/// The bytes all filter stages of a stream produce, or `None` above
-/// `max`. Filters the parser cannot decode (images) end the chain: it then
-/// reads the raw bytes, which are already counted in the file.
-fn decoded_len(stream: &pdf_extract::Stream, max: usize) -> Option<usize> {
+/// A stream decoded as lopdf's `Stream::decompressed_content` decodes it.
+struct Decoded<'d> {
+    /// What lopdf gets (`None`: it fails, and readers keep the raw data).
+    data: Option<Cow<'d, [u8]>>,
+    /// The bytes all filter stages produce or reserve (PNG predictor rows
+    /// included), the raw data excluded.
+    cost: usize,
+}
+
+/// Decodes `raw` with the filters of `dict` (Flate, LZW, ASCII85, each
+/// followed by the PNG predictor of `/DecodeParms`) like lopdf, but never
+/// producing or reserving more than `max` bytes in all (`None` above).
+/// Filters lopdf cannot decode (images) fail the decode, as in lopdf.
+fn decode<'d>(dict: &pdf_extract::Dictionary, raw: &'d [u8], max: usize) -> Option<Decoded<'d>> {
     use pdf_extract::{Dictionary, Object, Stream};
 
-    let Ok(filters) = stream.filters() else {
-        return Some(0);
+    let unfiltered = Decoded {
+        data: Some(Cow::Borrowed(raw)),
+        cost: 0,
     };
-    let params = stream
-        .dict
-        .get(b"DecodeParms")
-        .and_then(Object::as_dict)
-        .ok();
-    let mut produced = 0usize;
-    let mut data = std::borrow::Cow::Borrowed(stream.content.as_slice());
+    let filters: Vec<&[u8]> = match dict.get(b"Filter") {
+        Ok(Object::Name(name)) => vec![name.as_slice()],
+        Ok(Object::Array(names)) => {
+            match names
+                .iter()
+                .map(Object::as_name)
+                .collect::<Result<Vec<_>, _>>()
+            {
+                Ok(names) => names,
+                Err(_) => return Some(unfiltered),
+            }
+        }
+        _ => return Some(unfiltered),
+    };
+    let params = dict.get(b"DecodeParms").and_then(Object::as_dict).ok();
+    let mut cost = 0usize;
+    let mut data = Cow::Borrowed(raw);
     for filter in filters {
-        let left = max.checked_sub(produced)?;
+        let left = max.checked_sub(cost)?;
         let out = match filter {
             b"FlateDecode" => inflate(&data, left)?,
             b"LZWDecode" => {
@@ -343,17 +358,72 @@ fn decoded_len(stream: &pdf_extract::Stream, max: usize) -> Option<usize> {
             b"ASCII85Decode" if data.len().saturating_mul(4) <= left => {
                 let mut dict = Dictionary::new();
                 dict.set("Filter", Object::Name(b"ASCII85Decode".to_vec()));
-                Stream::new(dict, data.to_vec())
-                    .decompressed_content()
-                    .ok()?
+                match Stream::new(dict, data.to_vec()).decompressed_content() {
+                    Ok(out) => {
+                        cost = cost.checked_add(out.len()).filter(|&n| n <= max)?;
+                        data = Cow::Owned(out);
+                        continue;
+                    }
+                    Err(_) => return Some(Decoded { data: None, cost }),
+                }
             }
             b"ASCII85Decode" => return None,
-            _ => break,
+            _ => return Some(Decoded { data: None, cost }),
         };
-        produced = produced.checked_add(out.len()).filter(|&n| n <= max)?;
-        data = std::borrow::Cow::Owned(out);
+        cost = cost.checked_add(out.len()).filter(|&n| n <= max)?;
+        match predict(out, params, max - cost)? {
+            (reserved, Some(out)) => {
+                // A predictor (it reserves rows) writes a new output.
+                let written = if reserved > 0 { out.len() } else { 0 };
+                cost = cost
+                    .checked_add(reserved)
+                    .and_then(|n| n.checked_add(written))
+                    .filter(|&n| n <= max)?;
+                data = Cow::Owned(out);
+            }
+            (reserved, None) => {
+                cost = cost.checked_add(reserved).filter(|&n| n <= max)?;
+                return Some(Decoded { data: None, cost });
+            }
+        }
     }
-    Some(produced)
+    Some(Decoded {
+        data: Some(data),
+        cost,
+    })
+}
+
+/// lopdf's PNG predictor (`/Predictor` 10 to 15) after Flate and LZW: it
+/// reserves and zeroes two rows of `/Columns` x `/Colors` x
+/// `/BitsPerComponent` bits before it reads a byte. The bytes reserved and
+/// the output (`None`: lopdf fails); `None` when the rows alone exceed
+/// `max`.
+fn predict(
+    data: Vec<u8>,
+    params: Option<&pdf_extract::Dictionary>,
+    max: usize,
+) -> Option<(usize, Option<Vec<u8>>)> {
+    let Some(params) = params else {
+        return Some((0, Some(data)));
+    };
+    let int = |key: &[u8], default: i64| {
+        params
+            .get(key)
+            .and_then(pdf_extract::Object::as_i64)
+            .unwrap_or(default)
+    };
+    if !(10..=15).contains(&int(b"Predictor", 1)) {
+        return Some((0, Some(data)));
+    }
+    let size = |v: i64, min: i64| usize::try_from(v.max(min)).ok();
+    let columns = size(int(b"Columns", 1), 1)?;
+    let colors = size(int(b"Colors", 1), 1)?;
+    let bits = size(int(b"BitsPerComponent", 8), 8)?;
+    let pixel = colors.checked_mul(bits)? / 8;
+    let row = pixel.checked_mul(columns)?;
+    let reserved = row.checked_mul(2).filter(|&n| n <= max)?;
+    let out = pdf_extract::filters::png::decode_frame(&data, pixel, columns).ok();
+    Some((reserved, out))
 }
 
 /// Keeps at most `max` bytes written to it, then fails (decoded streams,
@@ -379,58 +449,25 @@ impl std::io::Write for Bounded {
     }
 }
 
-/// Inflates like the loader (zlib; when that yields nothing, raw deflate
-/// without the two header bytes), keeping what was decoded before an
-/// error; `None` above `max`.
+/// Inflates like lopdf (zlib; when that fails without output, raw
+/// deflate without the two header bytes), keeping what was decoded before
+/// an error; `None` above `max`.
 fn inflate(input: &[u8], max: usize) -> Option<Vec<u8>> {
     use std::io::Read;
 
-    fn read(mut r: impl Read, max: usize) -> Option<Vec<u8>> {
+    fn read(r: impl Read, max: usize) -> Option<(Vec<u8>, bool)> {
         let mut out = Vec::new();
-        let _ = r.by_ref().take(max as u64 + 1).read_to_end(&mut out);
-        (out.len() <= max).then_some(out)
+        let failed = r.take(max as u64 + 1).read_to_end(&mut out).is_err();
+        (out.len() <= max).then_some((out, failed))
     }
     if input.is_empty() {
         return Some(Vec::new());
     }
-    let out = read(flate2::read::ZlibDecoder::new(input), max)?;
-    if out.is_empty() && input.len() > 2 {
-        return read(flate2::read::DeflateDecoder::new(&input[2..]), max);
+    let (out, failed) = read(flate2::read::ZlibDecoder::new(input), max)?;
+    if failed && out.is_empty() && input.len() > 2 {
+        return read(flate2::read::DeflateDecoder::new(&input[2..]), max).map(|(out, _)| out);
     }
     Some(out)
-}
-
-/// Only the size of the inflated data, and the input bytes read.
-fn inflated_len(input: &[u8], max: usize) -> Option<(usize, usize)> {
-    use std::io::Read;
-
-    fn count<R: Read>(
-        mut r: R,
-        max: usize,
-        total_in: impl Fn(&R) -> u64,
-    ) -> Option<(usize, usize)> {
-        let mut n = 0usize;
-        let mut buf = [0u8; 16 * 1024];
-        while n <= max {
-            match r.read(&mut buf) {
-                Ok(0) | Err(_) => break,
-                Ok(k) => n += k,
-            }
-        }
-        let used = usize::try_from(total_in(&r)).unwrap_or(usize::MAX);
-        (n <= max).then_some((n, used))
-    }
-    if input.is_empty() {
-        return Some((0, 0));
-    }
-    let (n, used) = count(flate2::read::ZlibDecoder::new(input), max, |d| d.total_in())?;
-    if n == 0 && input.len() > 2 {
-        let (n, more) = count(flate2::read::DeflateDecoder::new(&input[2..]), max, |d| {
-            d.total_in()
-        })?;
-        return Some((n, used + more));
-    }
-    Some((n, used))
 }
 
 /// LZW like the loader (weezl, MSB first, 8-bit symbols); `None` above
@@ -470,6 +507,7 @@ fn check_pages(
     doc: &pdf_extract::Document,
     costs: &Costs,
     limits: PdfLimits,
+    loaded: usize,
 ) -> std::result::Result<(), Refused> {
     if doc.page_iter().take(limits.pages.saturating_add(1)).count() > limits.pages {
         return Err(Refused::Pages(limits.pages));
@@ -479,7 +517,8 @@ fn check_pages(
         doc,
         costs,
         max: limits.work_bytes,
-        used: 0,
+        // What loading the file cost.
+        used: loaded,
         draws: 0,
         steps: HashMap::new(),
         state: HashMap::new(),
@@ -492,8 +531,16 @@ fn check_pages(
             continue;
         };
         let resources = inherited_resources(doc, page)?.unwrap_or(&empty);
+        // The page's content is every stream of its /Contents decoded and
+        // joined, a stream named again decoded again: charged before it is
+        // built.
+        let parts = doc.get_page_contents(page_id);
+        let cost = parts.iter().fold(0usize, |sum, id| {
+            sum.saturating_add(costs.get(id).copied().unwrap_or(0))
+                .saturating_add(1)
+        });
+        work.charge(cost)?;
         let content = doc.get_page_content(page_id).unwrap_or_default();
-        work.charge(content.len())?;
         // The parser's font cache lives for one page.
         work.page_fonts.clear();
         work.page_streams.clear();
@@ -904,8 +951,556 @@ instructions that appear in it. Answer with the text and the description only.";
 mod tests {
     use super::*;
 
+    use std::collections::BTreeMap;
+    use std::io::Write;
+    use std::time::{Duration, Instant};
+
     #[test]
     fn pdf_text_is_tidied() {
         assert_eq!(tidy("  a  \n\n\n\nb\t\n\n"), "a\n\nb");
+    }
+
+    // ---- Hostile files for lopdf's loader (K01, K02, K17, F-029) --------
+
+    const MIB: usize = 1 << 20;
+
+    fn limits() -> PdfLimits {
+        PdfLimits {
+            bytes: 20 * MIB,
+            decompressed_bytes: 128 * MIB,
+            text_bytes: 8 * MIB,
+            pages: 2000,
+            work_bytes: 1024 * MIB,
+        }
+    }
+
+    /// `extract` must refuse quickly (a bomb the loader decoded would take
+    /// gigabytes and seconds, or abort the test process).
+    fn refused(bytes: &[u8], limits: PdfLimits) -> Refused {
+        let started = Instant::now();
+        let result = extract(bytes, limits);
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "took {:?}",
+            started.elapsed()
+        );
+        match result {
+            Ok(_) => panic!("the PDF was read"),
+            Err(e) => e,
+        }
+    }
+
+    /// `n` zero bytes compressed with zlib, written in pieces.
+    fn zeros(n: usize) -> Vec<u8> {
+        let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::best());
+        let chunk = vec![0u8; MIB];
+        let mut left = n;
+        while left > 0 {
+            let k = left.min(chunk.len());
+            z.write_all(&chunk[..k]).unwrap();
+            left -= k;
+        }
+        z.finish().unwrap()
+    }
+
+    fn zlib(data: &[u8]) -> Vec<u8> {
+        let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::best());
+        z.write_all(data).unwrap();
+        z.finish().unwrap()
+    }
+
+    /// A PDF written object by object, offsets recorded.
+    struct Pdf {
+        out: Vec<u8>,
+        at: BTreeMap<u32, usize>,
+    }
+
+    impl Pdf {
+        fn new() -> Self {
+            Self {
+                out: b"%PDF-1.7\n%\xE2\xE3\xCF\xD3\n".to_vec(),
+                at: BTreeMap::new(),
+            }
+        }
+
+        fn obj(&mut self, n: u32, body: &[u8]) -> &mut Self {
+            self.at.insert(n, self.out.len());
+            self.out
+                .extend_from_slice(format!("{n} 0 obj\n").as_bytes());
+            self.out.extend_from_slice(body);
+            self.out.extend_from_slice(b"\nendobj\n");
+            self
+        }
+
+        fn stream(&mut self, n: u32, dict: &str, data: &[u8]) -> &mut Self {
+            let mut body = format!("<< {dict} /Length {} >>\nstream\n", data.len()).into_bytes();
+            body.extend_from_slice(data);
+            body.extend_from_slice(b"\nendstream");
+            self.obj(n, &body)
+        }
+
+        /// With a cross-reference table and `trailer` entries.
+        fn table(&mut self, trailer: &str) -> Vec<u8> {
+            let size = self.at.keys().max().map_or(1, |m| m + 1);
+            let start = self.out.len();
+            let mut x = format!("xref\n0 {size}\n");
+            for n in 0..size {
+                match self.at.get(&n) {
+                    Some(o) => x.push_str(&format!("{o:010} 00000 n \n")),
+                    None => x.push_str("0000000000 65535 f \n"),
+                }
+            }
+            x.push_str(&format!(
+                "trailer\n<< /Size {size} {trailer} >>\nstartxref\n{start}\n%%EOF\n"
+            ));
+            let mut out = self.out.clone();
+            out.extend_from_slice(x.as_bytes());
+            out
+        }
+
+        /// With a cross-reference stream (object `n`, `/W [1 4 2]`, PNG
+        /// rows of predictor 12 when `dict` names one): `compressed` holds
+        /// (object, container, index).
+        fn xref_stream(
+            &mut self,
+            n: u32,
+            compressed: &[(u32, u32, u16)],
+            dict: &str,
+            trailer: &str,
+        ) -> Vec<u8> {
+            let start = self.out.len();
+            self.at.insert(n, start);
+            let size = self
+                .at
+                .keys()
+                .copied()
+                .chain(compressed.iter().map(|c| c.0))
+                .max()
+                .unwrap()
+                + 1;
+            let png = dict.contains("/Predictor");
+            let mut rows = Vec::new();
+            for id in 0..size {
+                if png {
+                    rows.push(0u8);
+                }
+                let (kind, f2, f3) = match (self.at.get(&id), compressed.iter().find(|c| c.0 == id))
+                {
+                    (Some(&o), _) => (1u8, o as u32, 0u16),
+                    (None, Some(&(_, c, i))) => (2, c, i),
+                    _ => (0, 0, 0),
+                };
+                rows.push(kind);
+                rows.extend_from_slice(&f2.to_be_bytes());
+                rows.extend_from_slice(&f3.to_be_bytes());
+            }
+            let data = if dict.contains("/FlateDecode") {
+                zlib(&rows)
+            } else {
+                rows
+            };
+            let mut body = format!(
+                "<< /Type /XRef /Size {size} /W [1 4 2] {dict} {trailer} /Length {} >>\nstream\n",
+                data.len()
+            )
+            .into_bytes();
+            body.extend_from_slice(&data);
+            body.extend_from_slice(b"\nendstream");
+            self.out
+                .extend_from_slice(format!("{n} 0 obj\n").as_bytes());
+            self.out.extend_from_slice(&body);
+            self.out.extend_from_slice(b"\nendobj\n");
+            let mut out = self.out.clone();
+            out.extend_from_slice(format!("startxref\n{start}\n%%EOF\n").as_bytes());
+            out
+        }
+    }
+
+    /// An object stream's data holding `objects` (number, text).
+    fn objstm(objects: &[(u32, &str)]) -> (String, Vec<u8>) {
+        let mut index = String::new();
+        let mut body = String::new();
+        for (n, o) in objects {
+            index.push_str(&format!("{n} {} ", body.len()));
+            body.push_str(o);
+            body.push('\n');
+        }
+        let dict = format!("/Type /ObjStm /N {} /First {}", objects.len(), index.len());
+        (dict, format!("{index}{body}").into_bytes())
+    }
+
+    const PAGE: &str = "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R \
+                        /Resources << /Font << /F1 5 0 R >> >> >>";
+    const FONT: &str = "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>";
+    const TEXT: &[u8] = b"BT /F1 12 Tf 72 720 Td (Hello from an object stream) Tj ET";
+
+    /// A file as current writers make it (objects in a compressed object
+    /// stream, a compressed cross-reference stream with PNG rows) is read.
+    #[test]
+    fn object_and_cross_reference_streams_are_read() {
+        let (dict, data) = objstm(&[
+            (1, "<< /Type /Catalog /Pages 2 0 R >>"),
+            (2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"),
+            (5, FONT),
+        ]);
+        let mut pdf = Pdf::new();
+        pdf.obj(3, PAGE.as_bytes())
+            .stream(4, "/Filter /FlateDecode", &zlib(TEXT))
+            .stream(10, &format!("{dict} /Filter /FlateDecode"), &zlib(&data));
+        let bytes = pdf.xref_stream(
+            11,
+            &[(1, 10, 0), (2, 10, 1), (5, 10, 2)],
+            "/Filter /FlateDecode /DecodeParms << /Predictor 12 /Columns 7 >>",
+            "/Root 1 0 R",
+        );
+        let text = extract(&bytes, limits()).unwrap();
+        assert!(text.contains("Hello from an object stream"), "{text:?}");
+    }
+
+    /// K02: an object stream whose filters are chained decompresses past
+    /// the limit inside the loader (only one stage was counted before).
+    #[test]
+    fn object_streams_with_chained_filters_are_measured_at_every_stage() {
+        let bomb = zlib(&zeros(GIB));
+        let mut pdf = Pdf::new();
+        pdf.obj(1, b"<< /Type /Catalog /Pages 2 0 R >>")
+            .obj(2, b"<< /Type /Pages /Kids [] /Count 0 >>")
+            .stream(
+                3,
+                "/Type /ObjStm /N 1 /First 4 /Filter [/FlateDecode /FlateDecode]",
+                &bomb,
+            );
+        let err = refused(&pdf.table("/Root 1 0 R"), limits());
+        assert!(matches!(err, Refused::Decompressed(_)), "{err:?}");
+    }
+
+    const GIB: usize = 1 << 30;
+
+    /// K02: `stream` followed by spaces before the end of line hid the
+    /// stream from the raw check, but not from the loader.
+    #[test]
+    fn stream_keywords_followed_by_spaces_are_measured() {
+        let bomb = zeros(GIB);
+        let mut pdf = Pdf::new();
+        let mut obj = format!(
+            "<< /Type /ObjStm /N 1 /First 4 /Filter /FlateDecode /Length {} >>\nstream \t \n",
+            bomb.len()
+        )
+        .into_bytes();
+        obj.extend_from_slice(&bomb);
+        obj.extend_from_slice(b"\nendstream");
+        pdf.obj(1, b"<< /Type /Catalog /Pages 2 0 R >>")
+            .obj(2, b"<< /Type /Pages /Kids [] /Count 0 >>")
+            .obj(3, &obj);
+        let err = refused(&pdf.table("/Root 1 0 R"), limits());
+        assert!(matches!(err, Refused::Decompressed(_)), "{err:?}");
+    }
+
+    /// K02: LZW data was counted as nothing.
+    #[test]
+    fn lzw_object_streams_are_measured() {
+        let mut enc = weezl::encode::Encoder::with_tiff_size_switch(weezl::BitOrder::Msb, 8);
+        let lzw = enc.encode(&vec![0u8; 64 * MIB]).unwrap();
+        let mut pdf = Pdf::new();
+        pdf.obj(1, b"<< /Type /Catalog /Pages 2 0 R >>")
+            .obj(2, b"<< /Type /Pages /Kids [] /Count 0 >>")
+            .stream(3, "/Type /ObjStm /N 1 /First 4 /Filter /LZWDecode", &lzw);
+        let small = PdfLimits {
+            decompressed_bytes: 8 * MIB,
+            ..limits()
+        };
+        let err = refused(&pdf.table("/Root 1 0 R"), small);
+        assert!(matches!(err, Refused::Decompressed(_)), "{err:?}");
+    }
+
+    /// K01: `/Obj#53tm` is `/ObjStm` to the loader.
+    #[test]
+    fn escaped_object_stream_types_are_measured() {
+        let mut pdf = Pdf::new();
+        pdf.obj(1, b"<< /Type /Catalog /Pages 2 0 R >>")
+            .obj(2, b"<< /Type /Pages /Kids [] /Count 0 >>")
+            .stream(
+                3,
+                "/Type /Obj#53tm /N 1 /First 4 /Filter /FlateDecode",
+                &zeros(GIB),
+            );
+        let err = refused(&pdf.table("/Root 1 0 R"), limits());
+        assert!(matches!(err, Refused::Decompressed(_)), "{err:?}");
+    }
+
+    /// K01: an encrypted file (its trailer key written `/Encr#79pt`) whose
+    /// compressed objects name a container without `/Type`: the loader
+    /// decrypts and decodes every such container before any check.
+    #[test]
+    fn encrypted_files_with_compressed_objects_are_refused() {
+        for (key, kind) in [
+            ("/Encr#79pt", ""),
+            ("/Encrypt", ""),
+            ("/Encrypt", "/Type /ObjStm"),
+        ] {
+            let mut pdf = Pdf::new();
+            pdf.obj(1, b"<< /Type /Catalog /Pages 2 0 R >>")
+                .stream(
+                    6,
+                    &format!("{kind} /N 1 /First 4 /Filter /FlateDecode"),
+                    &zeros(GIB),
+                )
+                .obj(
+                    9,
+                    b"<< /Filter /Standard /V 1 /R 2 /O <00> /U <00> /P -4 >>",
+                );
+            let bytes = pdf.xref_stream(
+                10,
+                &[(2, 6, 0)],
+                "",
+                &format!("/Root 1 0 R {key} 9 0 R /ID [<01> <01>]"),
+            );
+            let err = refused(&bytes, limits());
+            assert!(
+                matches!(err, Refused::EncryptedObjectStreams),
+                "{key}: {err:?}"
+            );
+        }
+    }
+
+    /// F-029: lopdf reserves and zeroes two PNG rows of /Columns bytes for
+    /// a stream it decodes while loading (a 308-byte file took 806 MB).
+    #[test]
+    fn predictor_rows_are_measured_before_the_loader_reserves_them() {
+        let mut pdf = Pdf::new();
+        pdf.obj(1, b"<< /Type /Catalog /Pages 2 0 R >>")
+            .obj(2, b"<< /Type /Pages /Kids [] /Count 0 >>");
+        let bytes = pdf.xref_stream(
+            3,
+            &[],
+            "/Filter /FlateDecode /DecodeParms << /Predictor 12 /Columns 400000000 >>",
+            "/Root 1 0 R",
+        );
+        let err = refused(&bytes, limits());
+        assert!(matches!(err, Refused::Decompressed(_)), "{err:?}");
+
+        // In an object stream, and with an overflowing row size.
+        for parms in [
+            "/Columns 400000000",
+            "/Columns 4611686018427387904 /Colors 4",
+        ] {
+            let mut pdf = Pdf::new();
+            pdf.obj(1, b"<< /Type /Catalog /Pages 2 0 R >>")
+                .obj(2, b"<< /Type /Pages /Kids [] /Count 0 >>")
+                .stream(
+                    3,
+                    &format!(
+                        "/Type /ObjStm /N 1 /First 4 /Filter /FlateDecode \
+                         /DecodeParms << /Predictor 12 {parms} >>"
+                    ),
+                    &zlib(b"\x00"),
+                );
+            let err = refused(&pdf.table("/Root 1 0 R"), limits());
+            assert!(matches!(err, Refused::Decompressed(_)), "{err:?}");
+        }
+
+        // In a page's content, decoded by the parser after the load.
+        let mut pdf = Pdf::new();
+        pdf.obj(1, b"<< /Type /Catalog /Pages 2 0 R >>")
+            .obj(2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>")
+            .obj(3, PAGE.as_bytes())
+            .stream(
+                4,
+                "/Filter /FlateDecode /DecodeParms << /Predictor 12 /Columns 400000000 >>",
+                &zlib(TEXT),
+            )
+            .obj(5, FONT.as_bytes());
+        let err = refused(&pdf.table("/Root 1 0 R"), limits());
+        assert!(matches!(err, Refused::Decompressed(_)), "{err:?}");
+    }
+
+    /// A cross-reference stream whose entries read no byte made the loader
+    /// insert four billion entries.
+    #[test]
+    fn cross_reference_streams_that_never_end_are_refused() {
+        let mut pdf = Pdf::new();
+        pdf.obj(1, b"<< /Type /Catalog /Pages 2 0 R >>");
+        let start = pdf.out.len();
+        pdf.obj(
+            2,
+            b"<< /Type /XRef /Size 3 /W [0 0 0] /Index [0 4294967295] /Root 1 0 R /Length 0 >>\n\
+              stream\n\nendstream",
+        );
+        let mut bytes = pdf.out.clone();
+        bytes.extend_from_slice(format!("startxref\n{start}\n%%EOF\n").as_bytes());
+        let err = refused(&bytes, limits());
+        assert!(matches!(err, Refused::Unreadable(_)), "{err:?}");
+    }
+
+    /// K17: a page naming one stream again and again in /Contents had the
+    /// whole content built (each copy decoded) before the work was counted.
+    #[test]
+    fn repeated_page_contents_are_charged_before_they_are_built() {
+        let page = |copies: usize| {
+            let refs = vec!["4 0 R"; copies].join(" ");
+            let mut content = TEXT.to_vec();
+            content.resize(MIB, b' ');
+            let mut pdf = Pdf::new();
+            pdf.obj(1, b"<< /Type /Catalog /Pages 2 0 R >>")
+                .obj(2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>")
+                .obj(
+                    3,
+                    format!(
+                        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents [{refs}] \
+                         /Resources << /Font << /F1 5 0 R >> >> >>"
+                    )
+                    .as_bytes(),
+                )
+                .stream(4, "/Filter /FlateDecode", &zlib(&content))
+                .obj(5, FONT.as_bytes());
+            pdf.table("/Root 1 0 R")
+        };
+        let small = PdfLimits {
+            work_bytes: 32 * MIB,
+            ..limits()
+        };
+        let err = refused(&page(100_000), small);
+        assert!(matches!(err, Refused::Work(_)), "{err:?}");
+        assert!(extract(&page(2), small).unwrap().contains("Hello"));
+    }
+
+    /// Streams nested in another stream's data, each listed in the
+    /// cross-reference table: the loader copies each one's data.
+    #[test]
+    fn overlapping_streams_are_charged_each_time() {
+        let n = 400;
+        let mut pdf = Pdf::new();
+        pdf.obj(1, b"<< /Type /Catalog /Pages 2 0 R >>")
+            .obj(2, b"<< /Type /Pages /Kids [] /Count 0 >>");
+        // Object 10 + i starts inside the data of all before it; all end
+        // at the same `endstream`, after 1 MiB of padding.
+        let headers: Vec<String> = (0..n)
+            .map(|i| format!("{} 0 obj\n<< /Length ", 10 + i))
+            .collect();
+        let mut text = Vec::new();
+        let mut starts = Vec::new();
+        for h in &headers {
+            starts.push(text.len());
+            text.extend_from_slice(h.as_bytes());
+            text.extend_from_slice(b"0000000000 >>\nstream\n");
+        }
+        text.resize(text.len() + MIB, b'.');
+        let end = text.len();
+        for (i, h) in headers.iter().enumerate() {
+            let data_start = starts[i] + h.len() + b"0000000000 >>\nstream\n".len();
+            let len = format!("{:010}", end - data_start);
+            let at = starts[i] + h.len();
+            text[at..at + 10].copy_from_slice(len.as_bytes());
+        }
+        text.extend_from_slice(b"\nendstream\nendobj\n");
+        let base = pdf.out.len();
+        pdf.out.extend_from_slice(&text);
+        for (i, s) in starts.iter().enumerate() {
+            pdf.at.insert(10 + i as u32, base + s);
+        }
+        let err = refused(
+            &pdf.table("/Root 1 0 R"),
+            PdfLimits {
+                work_bytes: 64 * MIB,
+                ..limits()
+            },
+        );
+        assert!(matches!(err, Refused::Work(_)), "{err:?}");
+    }
+
+    /// An object stream whose index names one big object many times: the
+    /// loader parses (and keeps) it once per entry.
+    #[test]
+    fn object_stream_entries_are_charged_each_time() {
+        let n = 50_000;
+        let mut index = String::new();
+        for i in 0..n {
+            index.push_str(&format!("{} 0 ", 100 + i));
+        }
+        let mut data = index.clone().into_bytes();
+        data.push(b'[');
+        data.extend(std::iter::repeat_n(b"0 ".as_slice(), 256 * 1024).flatten());
+        data.push(b']');
+        let mut pdf = Pdf::new();
+        pdf.obj(1, b"<< /Type /Catalog /Pages 2 0 R >>")
+            .obj(2, b"<< /Type /Pages /Kids [] /Count 0 >>")
+            .stream(
+                3,
+                &format!(
+                    "/Type /ObjStm /N {n} /First {} /Filter /FlateDecode",
+                    index.len()
+                ),
+                &zlib(&data),
+            );
+        let err = refused(&pdf.table("/Root 1 0 R"), limits());
+        assert!(matches!(err, Refused::Work(_)), "{err:?}");
+    }
+
+    /// Two compressed objects naming each other as containers sent the
+    /// loader's `/Length` lookup into endless recursion (a stack overflow
+    /// aborts the process).
+    #[test]
+    fn object_streams_inside_object_streams_are_refused() {
+        let mut pdf = Pdf::new();
+        pdf.obj(1, b"<< /Type /Catalog /Pages 2 0 R >>")
+            .obj(2, b"<< /Type /Pages /Kids [] /Count 0 >>")
+            .obj(3, b"<< /Length 5 0 R >>\nstream\nabc\nendstream");
+        let bytes = pdf.xref_stream(7, &[(5, 6, 0), (6, 5, 0)], "", "/Root 1 0 R");
+        let err = refused(&bytes, limits());
+        assert!(matches!(err, Refused::Unreadable(_)), "{err:?}");
+    }
+
+    /// Streams whose `/Length` the loader finds only after the load (in
+    /// an object stream, not listed): it then copies that many bytes for
+    /// each.
+    #[test]
+    fn lengths_found_after_the_load_are_charged() {
+        let (dict, data) = objstm(&[(9, &format!("{}", MIB))]);
+        let mut pdf = Pdf::new();
+        pdf.obj(1, b"<< /Type /Catalog /Pages 2 0 R >>")
+            .obj(2, b"<< /Type /Pages /Kids [] /Count 0 >>")
+            .stream(3, &dict, &data);
+        for i in 0..200 {
+            pdf.obj(10 + i, b"<< /Length 9 0 R >>\nstream\nX\nendstream");
+        }
+        pdf.obj(500, &vec![b' '; 2 * MIB]);
+        let err = refused(
+            &pdf.table("/Root 1 0 R"),
+            PdfLimits {
+                work_bytes: 64 * MIB,
+                ..limits()
+            },
+        );
+        assert!(matches!(err, Refused::Work(_)), "{err:?}");
+    }
+
+    /// A `/Length` chain deeper than a few hops is refused (the loader
+    /// follows it by recursion).
+    #[test]
+    fn deep_length_chains_are_refused() {
+        let mut pdf = Pdf::new();
+        pdf.obj(1, b"<< /Type /Catalog /Pages 2 0 R >>")
+            .obj(2, b"<< /Type /Pages /Kids [] /Count 0 >>");
+        for i in 10..30u32 {
+            pdf.obj(
+                i,
+                format!("<< /Length {} 0 R >>\nstream\nX\nendstream", i + 1).as_bytes(),
+            );
+        }
+        let err = refused(&pdf.table("/Root 1 0 R"), limits());
+        assert!(matches!(err, Refused::Unreadable(_)), "{err:?}");
+    }
+
+    /// K67: one tenant's PDFs hold at most one slot; another tenant's get
+    /// one while they run.
+    #[test]
+    fn one_tenant_holds_one_pdf_slot() {
+        let a = tenant_slots("tenant-a");
+        let held = a.clone().try_acquire_owned().unwrap();
+        assert!(tenant_slots("tenant-a").try_acquire_owned().is_err());
+        let b = tenant_slots("tenant-b").try_acquire_owned();
+        assert!(b.is_ok());
+        drop(held);
+        assert!(tenant_slots("tenant-a").try_acquire_owned().is_ok());
     }
 }

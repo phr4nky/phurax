@@ -119,9 +119,10 @@ pub struct KnowledgeConfig {
     pub max_pdf_text_bytes: usize,
     /// The most pages of a PDF (default 2000).
     pub max_pdf_pages: usize,
-    /// The most bytes the PDF parser may decode or copy while it reads the
-    /// text, a stream drawn again and again counted each time (default
-    /// 1 GiB): bounds the parser's CPU time, which a timeout cannot (its
+    /// The most bytes the PDF loader and parser may decode, copy or parse
+    /// while they load the file and read its text, a stream drawn (or an
+    /// object read) again and again counted each time (default 1 GiB):
+    /// bounds their memory and CPU time, which a timeout cannot (the
     /// thread cannot be stopped).
     pub max_pdf_work_bytes: usize,
     /// The model that reads image documents (default `model`, else the
@@ -397,7 +398,7 @@ impl Knowledge {
                     pages: cfg.max_pdf_pages,
                     work_bytes: cfg.max_pdf_work_bytes,
                 };
-                media::pdf_text(&doc.id, bytes.clone(), limits).await
+                media::pdf_text(&doc.id, bytes.clone(), limits, tenant).await
             }
             Content::Image(image) => {
                 let mut chat = Chat::new()
