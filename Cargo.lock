@@ -3567,6 +3567,7 @@ dependencies = [
 name = "phurax-knowledge"
 version = "0.1.0"
 dependencies = [
+ "adobe-cmap-parser",
  "anyhow",
  "async-trait",
  "flate2",
