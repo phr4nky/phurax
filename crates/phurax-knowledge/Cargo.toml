@@ -26,7 +26,7 @@ pdf-extract = "0.12"
 # Bounded decoding of PDF streams before pdf-extract reads them (both are
 # already dependencies of pdf-extract's lopdf).
 flate2 = "1"
-weezl = "0.1"
+weezl = "0.2"
 tokio.workspace = true
 tracing.workspace = true
 
