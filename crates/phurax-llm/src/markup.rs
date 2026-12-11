@@ -217,7 +217,7 @@ pub(crate) fn md_image(text: &str, start: usize, budget: &mut Budget) -> Parse<M
 pub(crate) fn destination(text: &str, open: usize, budget: &mut Budget) -> Parse<(usize, String)> {
     let b = text.as_bytes();
     let mut k = open + 1;
-    while b.get(k).is_some_and(u8::is_ascii_whitespace) {
+    while b.get(k).is_some_and(|c| md_space(*c)) {
         k += 1;
     }
     let target;
@@ -313,7 +313,8 @@ pub(crate) fn definition(text: &str, colon: usize, budget: &mut Budget) -> Parse
 pub(crate) fn definition_start(text: &str, colon: usize) -> (usize, bool) {
     let b = text.as_bytes();
     let mut k = colon + 1;
-    while matches!(b.get(k), Some(b' ' | b'\t')) {
+    let blank = |c: Option<&u8>| c.is_some_and(|c| md_space(*c) && !matches!(c, b'\n' | b'\r'));
+    while blank(b.get(k)) {
         k += 1;
     }
     if b.get(k) == Some(&b'\r') {
@@ -322,14 +323,21 @@ pub(crate) fn definition_start(text: &str, colon: usize) -> (usize, bool) {
     if b.get(k) == Some(&b'\n') {
         k += 1;
         // Block quote markers of the next line.
-        while matches!(b.get(k), Some(b' ' | b'\t' | b'>')) {
+        while blank(b.get(k)) || b.get(k) == Some(&b'>') {
             k += 1;
         }
     }
-    while matches!(b.get(k), Some(b' ' | b'\t')) {
+    while blank(b.get(k)) {
         k += 1;
     }
     (k, b.get(k) == Some(&b'<'))
+}
+
+/// Whitespace as CommonMark renderers skip it between the parts of a link
+/// or definition: ASCII whitespace and also the vertical tab (pulldown-cmark,
+/// CommonMark up to 0.30), which Rust's `is_ascii_whitespace` leaves out.
+pub(crate) fn md_space(c: u8) -> bool {
+    matches!(c, b'\t'..=b'\r' | b' ')
 }
 
 /// An HTML start tag.

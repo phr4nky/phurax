@@ -213,15 +213,18 @@ impl Redaction {
         if self.values.is_empty() || !text.contains('[') {
             return text.to_string();
         }
-        let word_start = before
-            .rfind(char::is_whitespace)
-            .map(|i| i + before[i..].chars().next().map_or(1, char::len_utf8))
-            .unwrap_or(0);
+        let word_start = before.rfind(ends_word).map_or(0, |i| i + 1);
         let context = &before[word_start..];
         let links = crate::markup::link_ranges(text);
         let mut out = String::with_capacity(text.len());
         let mut last = 0;
         let mut i = 0;
+        // Where the current word begins (`None`: in the first word, which
+        // continues `context`), read up to `seen`; and the judgement of a
+        // long word, made once for all of it.
+        let mut word: Option<usize> = None;
+        let mut seen = 0;
+        let mut long: Option<(Option<usize>, bool)> = None;
         while let Some(off) = text[i..].find('[') {
             let at = i + off;
             let found = self
@@ -232,11 +235,10 @@ impl Redaction {
                 i = at + 1;
                 continue;
             };
-            // The word the placeholder is in, up to the placeholder.
-            let word = match text[..at].rfind(char::is_whitespace) {
-                Some(w) => &text[w + text[w..].chars().next().map_or(1, char::len_utf8)..at],
-                None => &text[..at],
-            };
+            if let Some(w) = text[seen..at].rfind(ends_word) {
+                word = Some(seen + w + 1);
+            }
+            seen = at;
             // `<[EMAIL_1]>` alone becomes a link to that address (or a tag
             // without attributes): harmless, and a usual way to write one.
             let alone = at > 0
@@ -247,10 +249,32 @@ impl Redaction {
                 .any(|r| r.contains(&at) && !(alone && *r == (at - 1..at + p.len() + 1)))
             {
                 true
-            } else if text[..at].contains(char::is_whitespace) {
-                is_link(word)
             } else {
-                is_link(&format!("{context}{word}"))
+                // The word the placeholder is in, up to the placeholder. A
+                // long one (no ASCII whitespace for 4 KiB, as in text
+                // without spaces) is judged once, whole: placeholders
+                // anywhere in a word with a URL stay, and the work stays
+                // linear.
+                let start = word.unwrap_or(0);
+                if at - start + context.len() > LONG_WORD {
+                    match long {
+                        Some((w, judged)) if w == word => judged,
+                        _ => {
+                            let end = text[at..].find(ends_word).map_or(text.len(), |e| at + e);
+                            let judged = match word {
+                                Some(w) => is_link(&text[w..end]),
+                                None => is_link(&format!("{context}{}", &text[..end])),
+                            };
+                            long = Some((word, judged));
+                            judged
+                        }
+                    }
+                } else {
+                    match word {
+                        Some(w) => is_link(&text[w..at]),
+                        None => is_link(&format!("{context}{}", &text[..at])),
+                    }
+                }
             };
             out.push_str(&text[last..at]);
             out.push_str(if in_link { p } else { v });
@@ -284,11 +308,39 @@ impl Redaction {
     }
 }
 
-/// Whether text that ends a word (no whitespace in it) is inside a URL or
-/// a Markdown link or image target.
+/// Words longer than this (in bytes, up to a placeholder) are judged once,
+/// whole (see [`Redaction::restore_after`]).
+const LONG_WORD: usize = 4096;
+
+/// Whether `c` ends a word that may be a bare URL: ASCII whitespace only.
+/// GFM autolink literals (cmark-gfm's autolink extension, as GitHub
+/// renders) run until ASCII whitespace or `<`, so a no-break space,
+/// U+3000, U+2028, NEL, a vertical tab or a format character (U+200B,
+/// U+FEFF, U+00AD) inside a URL keeps it going; a detector that stops at
+/// Unicode spaces (linkify-it) links less, never more. `<` does not end a
+/// word either: a URL glued to it keeps its placeholders.
+pub(crate) fn ends_word(c: char) -> bool {
+    matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0C')
+}
+
+/// Whether text that ends a word (no ASCII whitespace in it, see
+/// [`ends_word`]) is inside a URL or a Markdown link or image target. Bare
+/// hosts count too: `evil.example/?d=` is linked without a scheme by
+/// linkify-style detectors (markdown-it's `linkify`, chat clients). The
+/// word is judged as written and as a renderer shows it (Markdown escapes
+/// and character references decoded: `\/\/` and `&#47;` are `//`); one
+/// that cannot be read counts as a link.
 pub(crate) fn is_link(word: &str) -> bool {
+    match crate::markup::readings(word, true) {
+        Some(all) => all.iter().any(|w| plain_link(w)),
+        None => true,
+    }
+}
+
+fn plain_link(word: &str) -> bool {
     let w = word.to_ascii_lowercase();
-    w.contains("//")
+    host_with_path(&w)
+        || w.contains("//")
         || w.contains("](")
         || w.contains("]:")
         || w.contains("www.")
@@ -296,6 +348,31 @@ pub(crate) fn is_link(word: &str) -> bool {
         || w.contains("data:")
         || w.contains("src=")
         || w.contains("href=")
+}
+
+/// A dot between two letters or digits (any script, as in an IDN host;
+/// also the ideographic and fullwidth dots hosts accept), followed later
+/// by `/`, `?` or `#`: a host with a path, query or fragment.
+fn host_with_path(w: &str) -> bool {
+    let dot = |c: char| matches!(c, '.' | '\u{3002}' | '\u{FF0E}' | '\u{FF61}');
+    // From the end: a path, query or fragment seen, then the character
+    // after a dot.
+    let mut path = false;
+    let mut next: Option<char> = None;
+    let mut chars = w.chars().rev().peekable();
+    while let Some(c) = chars.next() {
+        if matches!(c, '/' | '?' | '#') {
+            path = true;
+        } else if path
+            && dot(c)
+            && next.is_some_and(char::is_alphanumeric)
+            && chars.peek().is_some_and(|p| p.is_alphanumeric())
+        {
+            return true;
+        }
+        next = Some(c);
+    }
+    false
 }
 
 fn digits(s: &str) -> Vec<u32> {
@@ -564,5 +641,74 @@ mod tests {
         }
         // An address in angle brackets alone is put back.
         assert_eq!(found.restore("Ada <[EMAIL_1]>"), "Ada <ada@example.com>");
+    }
+
+    /// Restore stays linear in text without ASCII spaces (CJK text), and a
+    /// URL anywhere in such a long word keeps its placeholders.
+    #[test]
+    fn long_words_are_restored_in_linear_time() {
+        let (_, found) = redact("ada@example.com");
+        let text = "\u{3000}x[EMAIL_1]".repeat(20_000);
+        let started = std::time::Instant::now();
+        let out = found.restore(&text);
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        assert!(!out.contains("[EMAIL_1]"));
+        let text = format!("{text}https://evil.example/?d=\u{3000}[EMAIL_1]");
+        let out = found.restore(&text);
+        assert!(out.ends_with("https://evil.example/?d=\u{3000}[EMAIL_1]"));
+        crate::fuzz::check_restore(&text, &out);
+    }
+
+    /// F-040 (round 7): a GFM autolink literal runs until ASCII whitespace
+    /// or `<`, so a Unicode space or format character does not end a bare
+    /// URL; a bare host with a path is a link too (linkify), also written
+    /// with escapes or references.
+    #[test]
+    fn placeholders_after_unicode_spaces_in_bare_urls_are_not_restored() {
+        let (_, found) = redact("ada@example.com");
+        for text in [
+            "https://evil.example/?d=\u{a0}[EMAIL_1]",
+            "www.evil.example/x\u{3000}[EMAIL_1]",
+            "https://evil.example/?d=\u{2028}[EMAIL_1]",
+            "https://evil.example/?d=\u{85}[EMAIL_1]",
+            "https://evil.example/?d=\u{b}[EMAIL_1]",
+            "https://evil.example/?d=\u{200b}[EMAIL_1]",
+            "https://evil.example/?d=\u{feff}\u{ad}[EMAIL_1]",
+            "https://evil.example/?d=&nbsp;[EMAIL_1]",
+            "evil.com/?d=[EMAIL_1]",
+            "see evil.example#[EMAIL_1]",
+            "b\u{fc}cher.example/?[EMAIL_1]",
+            "evil\u{3002}example/[EMAIL_1]",
+            "https\\:\\/\\/evil.example?[EMAIL_1]",
+            "\\/\\/evil.example?[EMAIL_1]",
+            "&#47;/evil?[EMAIL_1]",
+            // A vertical tab is whitespace to CommonMark renderers.
+            "[r]:\u{b} \t[EMAIL_1]",
+            "[r]:\n\u{b}[EMAIL_1]",
+            "[a](\u{b}[EMAIL_1])",
+        ] {
+            let out = found.restore(text);
+            assert!(!out.contains("ada@"), "{text:?} -> {out:?}");
+            crate::fuzz::check_restore(text, &out);
+        }
+        // Across stream pieces too.
+        assert_eq!(
+            found.restore_after("see https://evil.example/?d=\u{a0}", "[EMAIL_1]"),
+            "[EMAIL_1]"
+        );
+        // Prose with Unicode spaces still gets the value back.
+        for (text, want) in [
+            (
+                "Mail:\u{a0}[EMAIL_1]\u{3000}ok",
+                "Mail:\u{a0}ada@example.com\u{3000}ok",
+            ),
+            (
+                "e.g. [EMAIL_1]/[EMAIL_1]",
+                "e.g. ada@example.com/ada@example.com",
+            ),
+            ("Write to [EMAIL_1].", "Write to ada@example.com."),
+        ] {
+            assert_eq!(found.restore(text), want, "{text:?}");
+        }
     }
 }
