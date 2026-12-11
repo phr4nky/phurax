@@ -144,6 +144,15 @@ pub(crate) struct Settings {
     tls: Option<Arc<rustls::ClientConfig>>,
 }
 
+/// The startup warning for a connection without TLS (`db.tls` is off, the
+/// default) in prod. `None` with TLS and in dev/test.
+pub(crate) fn plaintext_warning(tls: bool, prod: bool) -> Option<&'static str> {
+    (prod && !tls).then_some(
+        "db.tls is off: CQL statements, credentials and rows travel unencrypted; add \
+         `tls = true` (and `tls_ca` for a private CA) to [db]",
+    )
+}
+
 impl Connector {
     /// Reads `db.keyspace`, `db.local_datacenter`, `db.tls`, `db.tls_ca`
     /// (and `network.ca_certs` for TLS).
@@ -318,6 +327,14 @@ pub(crate) async fn use_keyspace(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Cassandra connects without TLS by default: a warning in prod.
+    #[test]
+    fn plaintext_is_reported_in_prod() {
+        assert!(plaintext_warning(false, true).is_some_and(|w| w.contains("tls = true")));
+        assert_eq!(plaintext_warning(true, true), None);
+        assert_eq!(plaintext_warning(false, false), None);
+    }
 
     #[test]
     fn parses_urls() {

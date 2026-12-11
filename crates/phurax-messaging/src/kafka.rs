@@ -73,13 +73,18 @@ pub(crate) fn check_security(
     allow_plaintext: bool,
 ) -> Result<()> {
     let get = |k: &str| props.get(k).map(|v| v.trim().to_ascii_lowercase());
-    if get("enable.ssl.certificate.verification").as_deref() == Some("false") {
-        return Err(Error::config(
-            "messaging.kafka.\"enable.ssl.certificate.verification\" = false is not allowed: \
-             configure \"ssl.ca.location\" with the CA that signed the broker certificates",
-        ));
+    // librdkafka reads `false`, `f` and `0` (any case) as false, and
+    // refuses other spellings only at connect: only a true value passes.
+    if let Some(v) = get("enable.ssl.certificate.verification")
+        && !matches!(v.as_str(), "true" | "t" | "1")
+    {
+        return Err(Error::config(format!(
+            "messaging.kafka.\"enable.ssl.certificate.verification\" = \"{v}\" is not allowed \
+             (certificate verification cannot be switched off): remove the property, and \
+             configure \"ssl.ca.location\" with the CA that signed the broker certificates"
+        )));
     }
-    if get("ssl.endpoint.identification.algorithm").as_deref() == Some("none") {
+    if get("ssl.endpoint.identification.algorithm").is_some_and(|v| v != "https") {
         return Err(Error::config(
             "messaging.kafka.\"ssl.endpoint.identification.algorithm\" = \"none\" is not allowed: \
              it disables hostname verification",
@@ -236,7 +241,24 @@ impl Broker for KafkaBroker {
                         let headers = kafka_trace_context(&msg);
                         let position =
                             format!("kafka:{}:{}:{}", msg.topic(), msg.partition(), msg.offset());
-                        dispatch.handle(key, headers, payload, Some(position)).await;
+                        // The offset is committed only once the message is
+                        // handled or dead-lettered: while the dead-letter
+                        // topic cannot be written, the message is handled
+                        // again (the partition waits, keeping its order).
+                        let mut attempt = 0;
+                        while dispatch
+                            .handle(
+                                key.clone(),
+                                headers.clone(),
+                                payload.clone(),
+                                Some(position.clone()),
+                            )
+                            .await
+                            == crate::Delivery::Retry
+                        {
+                            tokio::time::sleep(crate::retry_delay(attempt)).await;
+                            attempt += 1;
+                        }
                         if let Err(e) = consumer.commit_message(&msg, CommitMode::Async) {
                             tracing::warn!(topic = %topic, error = %e, "offset commit failed");
                         }
@@ -485,6 +507,41 @@ mod tests {
             ("ssl.endpoint.identification.algorithm", "NONE"),
         ]);
         assert!(check_security(&p, Profile::Dev, true).is_err());
+    }
+
+    /// Every spelling librdkafka reads as false is refused, not only
+    /// `false` (a TOML integer `0` arrives as `"0"`).
+    #[test]
+    fn verification_cannot_be_disabled_by_any_spelling() {
+        for off in ["0", "f", "F", "FALSE", " false ", "no", "off", ""] {
+            let p = props(&[
+                ("security.protocol", "SSL"),
+                ("enable.ssl.certificate.verification", off),
+            ]);
+            assert!(check_security(&p, Profile::Prod, false).is_err(), "{off:?}");
+        }
+        for on in ["true", "TRUE", "t", "1"] {
+            let p = props(&[
+                ("security.protocol", "SSL"),
+                ("enable.ssl.certificate.verification", on),
+            ]);
+            assert!(check_security(&p, Profile::Prod, false).is_ok(), "{on:?}");
+        }
+        for algorithm in ["none", "", " NONE"] {
+            let p = props(&[
+                ("security.protocol", "SSL"),
+                ("ssl.endpoint.identification.algorithm", algorithm),
+            ]);
+            assert!(
+                check_security(&p, Profile::Prod, false).is_err(),
+                "{algorithm:?}"
+            );
+        }
+        let p = props(&[
+            ("security.protocol", "SSL"),
+            ("ssl.endpoint.identification.algorithm", "HTTPS"),
+        ]);
+        assert!(check_security(&p, Profile::Prod, false).is_ok());
     }
 
     #[test]

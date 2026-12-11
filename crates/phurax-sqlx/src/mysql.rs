@@ -86,6 +86,18 @@ fn decode_mysql_datetime(b: &[u8]) -> Result<phurax_core::db::__jiff::Timestamp>
     phurax_core::db::from_utc_parts(year, month, day, hour, minute, second, micros * 1000)
 }
 
+/// `<statement> WHERE subject = ?`, compared exactly: `utf8mb4_bin` is a
+/// `PAD SPACE` collation (`victim ` equals `victim`). The first comparison
+/// uses the key, the second compares the bytes. Binds the subject twice.
+macro_rules! exact_subject {
+    ($statement:literal) => {
+        concat!(
+            $statement,
+            " WHERE subject = ? AND CAST(subject AS BINARY) = CAST(? AS BINARY)"
+        )
+    };
+}
+
 const SUBJECT_KEYS_CREATE: &str = "CREATE TABLE IF NOT EXISTS phurax_subject_keys (subject VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL PRIMARY KEY, wrapped_key TEXT NOT NULL, created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6))";
 
 #[async_trait]
@@ -95,11 +107,14 @@ impl SubjectKeyStore for Db {
     }
 
     async fn get_subject_key(&self, subject: &str) -> Result<Option<String>> {
-        let row = sqlx::query("SELECT wrapped_key FROM phurax_subject_keys WHERE subject = ?")
-            .bind(subject)
-            .fetch_optional(self.pool())
-            .await
-            .map_err(Error::internal)?;
+        let row = sqlx::query(exact_subject!(
+            "SELECT wrapped_key FROM phurax_subject_keys"
+        ))
+        .bind(subject)
+        .bind(subject)
+        .fetch_optional(self.pool())
+        .await
+        .map_err(Error::internal)?;
         row.map(|r| r.try_get::<String, _>(0).map_err(Error::internal))
             .transpose()
     }
@@ -117,7 +132,8 @@ impl SubjectKeyStore for Db {
     }
 
     async fn delete_subject_key(&self, subject: &str) -> Result<bool> {
-        let done = sqlx::query("DELETE FROM phurax_subject_keys WHERE subject = ?")
+        let done = sqlx::query(exact_subject!("DELETE FROM phurax_subject_keys"))
+            .bind(subject)
             .bind(subject)
             .execute(self.pool())
             .await

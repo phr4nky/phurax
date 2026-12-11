@@ -1102,6 +1102,11 @@ impl<E: Entity<Backend>> Scoped<'_, E> {
     }
 
     /// Inserts a row; `403` if the entity's tenant is not this tenant.
+    ///
+    /// The key is unique across tenants: `409` for an id another tenant
+    /// already uses tells the caller that the id exists. Let the server
+    /// choose ids (a random UUID) for tenant data, or put the tenant into
+    /// the key, rather than accepting ids from clients.
     pub async fn persist(&self, entity: &E) -> Result<E> {
         self.ops.persist(entity).await
     }
@@ -1287,6 +1292,9 @@ impl Extension for DbExtension {
         let connector = connect::Connector::from_config(config)?;
         let settings = connector.settings(&url, password.as_deref())?;
         let dev = config.profile().is_dev_or_test();
+        if let Some(warning) = connect::plaintext_warning(config.get_or("db.tls", false)?, !dev) {
+            tracing::warn!("{warning}");
+        }
         // Cassandra takes a minute to start: wait longer for a Dev Service.
         let wait = Duration::from_secs(if dev { 180 } else { 10 });
         let session = retry(wait, || connect::open(&settings)).await?;

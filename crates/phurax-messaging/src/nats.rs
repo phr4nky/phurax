@@ -308,10 +308,26 @@ impl Broker for NatsBroker {
                                 .info()
                                 .ok()
                                 .map(|i| format!("nats:{}:{}", i.stream, i.stream_sequence));
-                            dispatch
+                            let delivery = dispatch
                                 .handle(None, headers, msg.payload.to_vec(), position)
                                 .await;
-                            if let Err(e) = msg.ack().await {
+                            // A message neither handled nor dead-lettered is
+                            // redelivered later instead of acknowledged.
+                            let ack = match delivery {
+                                crate::Delivery::Done => msg.ack().await,
+                                crate::Delivery::Retry => {
+                                    let attempt = msg
+                                        .info()
+                                        .map(|i| u32::try_from(i.delivered).unwrap_or(u32::MAX))
+                                        .unwrap_or(1)
+                                        .saturating_sub(1);
+                                    msg.ack_with(jetstream::AckKind::Nak(Some(crate::retry_delay(
+                                        attempt,
+                                    ))))
+                                    .await
+                                }
+                            };
+                            if let Err(e) = ack {
                                 tracing::warn!(topic = %topic, error = %e, "JetStream ack failed");
                             }
                         }
@@ -333,7 +349,8 @@ impl Broker for NatsBroker {
         Ok(tokio::spawn(async move {
             while let Some(msg) = sub.next().await {
                 let headers = nats_trace_context(msg.headers.as_ref());
-                dispatch
+                // Core NATS has no redelivery: nothing to acknowledge.
+                let _ = dispatch
                     .handle(None, headers, msg.payload.to_vec(), None)
                     .await;
             }

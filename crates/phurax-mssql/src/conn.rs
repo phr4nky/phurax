@@ -26,6 +26,30 @@ fn breaks_connection(e: &tiberius::error::Error) -> bool {
     !matches!(e, E::Server(_) | E::Conversion(_))
 }
 
+/// Whether `sql` may change state that outlives it on the connection and
+/// that the next user must not inherit: the security context and the
+/// session context. (Ordinary `SET` options and temporary tables are not
+/// detected; use [`Connection::client`] for those, which always closes the
+/// connection.)
+fn changes_session(sql: &str) -> bool {
+    let words: Vec<String> = sql
+        .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+        .filter(|w| !w.is_empty())
+        .map(str::to_ascii_uppercase)
+        .collect();
+    words.windows(2).any(|w| {
+        matches!(
+            (w[0].as_str(), w[1].as_str()),
+            ("EXECUTE" | "EXEC", "AS") | ("SET", "CONTEXT_INFO")
+        )
+    }) || words.iter().any(|w| {
+        matches!(
+            w.as_str(),
+            "SP_SET_SESSION_CONTEXT" | "SETUSER" | "SP_SETAPPROLE"
+        )
+    })
+}
+
 pub(crate) fn as_params<'a>(params: &'a [ColumnData<'static>]) -> Vec<&'a dyn ToSql> {
     params.iter().map(|p| p as &dyn ToSql).collect()
 }
@@ -43,6 +67,11 @@ pub struct Connection {
     /// was dropped): the connection is out of sync.
     busy: bool,
     broken: bool,
+    /// The connection may carry session state of its user (the raw client
+    /// was handed out, or a statement changed the security context or
+    /// `SESSION_CONTEXT`): the pool closes it instead of giving it to the
+    /// next user, as SQL Server has no reset a client can send in T-SQL.
+    stateful: bool,
 }
 
 impl std::fmt::Debug for Connection {
@@ -70,6 +99,7 @@ impl Connection {
             in_transaction: false,
             busy: false,
             broken: false,
+            stateful: false,
         })
     }
 
@@ -109,22 +139,40 @@ impl Connection {
     }
 
     /// Rows of a query: `conn.query("SELECT … WHERE id = @P1", &[&id])`.
+    ///
+    /// A statement that changes the session's security context or context
+    /// (`EXECUTE AS`, `sp_set_session_context`, `CONTEXT_INFO`, `SETUSER`)
+    /// makes the pool close the connection afterwards, so the next request
+    /// never runs as this one's user or tenant.
     pub async fn query(&mut self, sql: &'static str, params: &[&dyn ToSql]) -> Result<Vec<Row>> {
+        self.note_session_state(sql);
         self.fetch(sql, params).await
     }
 
-    /// Runs a statement; returns the affected rows.
+    /// Runs a statement; returns the affected rows. Session state as for
+    /// [`Connection::query`].
     pub async fn execute(&mut self, sql: &'static str, params: &[&dyn ToSql]) -> Result<u64> {
+        self.note_session_state(sql);
         self.run(sql, params).await
     }
 
     /// The tiberius client, for what [`Connection::query`] does not cover.
     ///
-    /// Read every result to the end; a dropped result stream leaves the
-    /// connection unusable (the pool then discards it). Do not commit or
-    /// roll back the transaction of a [`Transaction`] through it.
+    /// The pool closes the connection when it is returned instead of
+    /// reusing it: a result stream dropped half-read would leave it out of
+    /// sync, and what was sent through it may have changed the session (a
+    /// security context, `SESSION_CONTEXT`, `SET` options, temporary
+    /// tables). Do not commit or roll back the transaction of a
+    /// [`Transaction`] through it.
     pub fn client(&mut self) -> &mut Client<Compat<TcpStream>> {
+        self.stateful = true;
         &mut self.client
+    }
+
+    fn note_session_state(&mut self, sql: &str) {
+        if changes_session(sql) {
+            self.stateful = true;
+        }
     }
 
     /// Whether this connection is inside a transaction begun by Phurax.
@@ -204,7 +252,7 @@ impl bb8::ManageConnection for Manager {
     }
 
     fn has_broken(&self, conn: &mut Connection) -> bool {
-        conn.broken || conn.busy || conn.in_transaction
+        conn.broken || conn.busy || conn.in_transaction || conn.stateful
     }
 }
 
@@ -290,6 +338,35 @@ impl Drop for Transaction {
                 });
             }
             Err(_) => conn.discard(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Statements that leave a security or session context behind make the
+    /// pool close the connection; ordinary statements keep it pooled.
+    #[test]
+    fn detects_statements_that_change_the_session() {
+        for sql in [
+            "EXECUTE AS USER = N'tenant_a'",
+            "exec as login = 'x'",
+            "EXEC sp_set_session_context N'tenant', @P1",
+            "EXEC sys.sp_set_session_context @key = N'tenant', @value = @P1",
+            "SET CONTEXT_INFO 0x01",
+            "SETUSER 'x'",
+            "EXEC sp_setapprole 'role', 'pw'",
+        ] {
+            assert!(changes_session(sql), "{sql}");
+        }
+        for sql in [
+            "SELECT name FROM users WHERE id = @P1",
+            "UPDATE t SET executed_as = @P1",
+            "INSERT INTO t (context) VALUES (@P1)",
+        ] {
+            assert!(!changes_session(sql), "{sql}");
         }
     }
 }

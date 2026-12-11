@@ -25,7 +25,10 @@ const LOCKS: &str = "phurax_job_locks";
 const KEYS: &str = "phurax_api_keys";
 const SUBJECT_KEYS: &str = "phurax_subject_keys";
 
-/// How long the relay holds claimed outbox messages.
+/// How long the relay holds claimed outbox messages without renewing the
+/// lease. A batch renews it every third of this while it is alive, so a
+/// pass that takes longer (a slow webhook, a task near `tasks.timeout_secs`)
+/// keeps its messages: another relay never sends them at the same time.
 const LEASE_MILLIS: i64 = 60_000;
 
 /// How long `run_once` retries a claim that conflicts with a concurrent
@@ -186,6 +189,43 @@ struct Batch {
     token: ObjectId,
     rows: Vec<OutboxRow>,
     done: bool,
+    /// Renews the lease until the batch ends.
+    renew: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl Batch {
+    fn stop_renewing(&mut self) {
+        if let Some(task) = self.renew.take() {
+            task.abort();
+        }
+    }
+}
+
+/// Extends the lease of the documents under `token` every third of
+/// `lease_millis`, until aborted.
+fn renew_lease(
+    coll: Collection<Document>,
+    token: ObjectId,
+    lease_millis: i64,
+) -> tokio::task::JoinHandle<()> {
+    let every = Duration::from_millis((lease_millis / 3).max(1) as u64);
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
+        loop {
+            tick.tick().await;
+            let renewed = coll
+                .update_many(
+                    doc! { "lease": token },
+                    vec![doc! { "$set": {
+                        "lease_until": { "$add": ["$$NOW", lease_millis] },
+                    } }],
+                )
+                .await;
+            if let Err(e) = renewed {
+                tracing::warn!(error = %e, "outbox: lease not renewed; another relay may send these messages when it ends");
+            }
+        }
+    })
 }
 
 #[async_trait]
@@ -215,6 +255,7 @@ impl OutboxBatch for Batch {
 
     async fn finish(mut self: Box<Self>, sent: &[i64]) -> Result<()> {
         self.done = true;
+        self.stop_renewing();
         if !sent.is_empty() {
             self.coll
                 .delete_many(doc! { "_id": { "$in": sent }, "lease": self.token })
@@ -232,6 +273,7 @@ impl Drop for Batch {
     /// A batch dropped without `finish` gives its messages back at once,
     /// instead of when the lease ends.
     fn drop(&mut self) {
+        self.stop_renewing();
         if self.done || self.rows.is_empty() {
             return;
         }
@@ -272,6 +314,56 @@ fn outbox_row(d: &Document) -> Result<OutboxRow> {
     })
 }
 
+/// Leases up to `limit` due outbox documents for `lease_millis`, renewed
+/// while the batch is alive.
+pub(crate) async fn claim_outbox(
+    db: &Db,
+    limit: i64,
+    max_attempts: i32,
+    lease_millis: i64,
+) -> Result<Box<dyn OutboxBatch>> {
+    let coll = db.collection::<Document>(OUTBOX);
+    let token = ObjectId::new();
+    // Due, not given up, and not leased by another relay (or its lease
+    // ended). Each document is leased atomically, so two relays never
+    // get the same one.
+    let filter = doc! {
+        "attempts": { "$lt": max_attempts },
+        "$expr": { "$and": [
+            { "$lte": ["$next_attempt_at", "$$NOW"] },
+            { "$lte": [{ "$ifNull": ["$lease_until", DateTime::from_millis(0)] }, "$$NOW"] },
+        ] },
+    };
+    let lease = vec![doc! { "$set": {
+        "lease": token,
+        "lease_until": { "$add": ["$$NOW", lease_millis] },
+    } }];
+    let mut batch = Batch {
+        coll: coll.clone(),
+        token,
+        rows: Vec::new(),
+        done: false,
+        renew: None,
+    };
+    while (batch.rows.len() as i64) < limit {
+        let claimed = coll
+            .find_one_and_update(filter.clone(), lease.clone())
+            .sort(doc! { "_id": 1 })
+            .projection(doc! { "lease": 0, "lease_until": 0 })
+            .return_document(ReturnDocument::After)
+            .await
+            .map_err(internal)?;
+        match claimed {
+            Some(d) => batch.rows.push(outbox_row(&d)?),
+            None => break,
+        }
+    }
+    if !batch.rows.is_empty() {
+        batch.renew = Some(renew_lease(coll, token, lease_millis));
+    }
+    Ok(Box::new(batch))
+}
+
 #[async_trait]
 impl OutboxStore for Db {
     async fn create_outbox(&self) -> Result<()> {
@@ -281,42 +373,7 @@ impl OutboxStore for Db {
     }
 
     async fn claim_outbox(&self, limit: i64, max_attempts: i32) -> Result<Box<dyn OutboxBatch>> {
-        let coll = self.collection::<Document>(OUTBOX);
-        let token = ObjectId::new();
-        // Due, not given up, and not leased by another relay (or its lease
-        // ended). Each document is leased atomically, so two relays never
-        // get the same one.
-        let filter = doc! {
-            "attempts": { "$lt": max_attempts },
-            "$expr": { "$and": [
-                { "$lte": ["$next_attempt_at", "$$NOW"] },
-                { "$lte": [{ "$ifNull": ["$lease_until", DateTime::from_millis(0)] }, "$$NOW"] },
-            ] },
-        };
-        let lease = vec![doc! { "$set": {
-            "lease": token,
-            "lease_until": { "$add": ["$$NOW", LEASE_MILLIS] },
-        } }];
-        let mut batch = Batch {
-            coll: coll.clone(),
-            token,
-            rows: Vec::new(),
-            done: false,
-        };
-        while (batch.rows.len() as i64) < limit {
-            let claimed = coll
-                .find_one_and_update(filter.clone(), lease.clone())
-                .sort(doc! { "_id": 1 })
-                .projection(doc! { "lease": 0, "lease_until": 0 })
-                .return_document(ReturnDocument::After)
-                .await
-                .map_err(internal)?;
-            match claimed {
-                Some(d) => batch.rows.push(outbox_row(&d)?),
-                None => break,
-            }
-        }
-        Ok(Box::new(batch))
+        claim_outbox(self, limit, max_attempts, LEASE_MILLIS).await
     }
 
     async fn outbox_backlog(&self, max_attempts: i32) -> Result<Backlog> {

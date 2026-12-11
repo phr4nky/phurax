@@ -38,6 +38,15 @@
 //! }
 //! ```
 //!
+//! Ids are recorded per consumer method, and so per topic (one
+//! `#[incoming]` per method). A CloudEvent's id is also recorded per its
+//! `source` (`ce_source` / `ce-source`, or `source` of a structured event):
+//! the same id from another source is another message, as CloudEvents
+//! defines (`source` + `id`). Anyone who can publish to the topic can still
+//! use an id before its producer does: let producers assign ids nobody can
+//! guess (the default: a random UUID) rather than order numbers. With
+//! [`Processed::first_time`], use one consumer name per topic.
+//!
 //! Records are kept for `retention_hours` (default 7 days), longer than any
 //! redelivery should take.
 //!
@@ -87,6 +96,27 @@ fn check_consumer(consumer: &str) -> Result<()> {
     Ok(())
 }
 
+/// The name `consumer`'s records of `id` are kept under: `consumer`, or
+/// `consumer#<hash of topic and source>` for a CloudEvents id, so the id
+/// counts once per topic and source.
+fn record_name(consumer: &str, id: &MessageId) -> String {
+    use sha2::Digest;
+    let Some(scope) = id.scope() else {
+        return consumer.to_string();
+    };
+    let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let scope = hex(&sha2::Sha256::digest(scope.as_bytes())[..8]);
+    let name = format!("{consumer}#{scope}");
+    if name.len() <= MAX_CONSUMER_LEN {
+        name
+    } else {
+        format!(
+            "{}#{scope}",
+            hex(&sha2::Sha256::digest(consumer.as_bytes())[..16])
+        )
+    }
+}
+
 impl Processed {
     async fn ready(&self) -> Result<()> {
         self.table
@@ -106,7 +136,7 @@ impl Processed {
     ) -> Result<bool> {
         check_consumer(consumer)?;
         self.ready().await?;
-        crate::db::claim_message(tx, consumer, id.as_str()).await
+        crate::db::claim_message(tx, &record_name(consumer, id), id.as_str()).await
     }
 
     /// Runs `handler` unless `consumer` handled `id` before; records `id`
@@ -124,7 +154,7 @@ impl Processed {
         self.ready().await?;
         if !self
             .store
-            .run_once(consumer, id.as_str(), Box::pin(handler))
+            .run_once(&record_name(consumer, id), id.as_str(), Box::pin(handler))
             .await?
         {
             tracing::debug!(consumer, message_id = %id, "duplicate message skipped");
@@ -132,10 +162,14 @@ impl Processed {
         Ok(())
     }
 
-    /// Whether `consumer` has handled `id` (committed).
+    /// Whether `consumer` has handled `id` (committed). Pass the
+    /// [`MessageId`] the handler received: it carries the topic and source a
+    /// producer-assigned id is recorded under.
     pub async fn contains(&self, consumer: &str, id: &MessageId) -> Result<bool> {
         self.ready().await?;
-        self.store.processed_contains(consumer, id.as_str()).await
+        self.store
+            .processed_contains(&record_name(consumer, id), id.as_str())
+            .await
     }
 }
 
@@ -193,5 +227,23 @@ impl Extension for IdempotencyExtension {
             let _ = tx.send(true);
             let _ = task.await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Without a scope the consumer name is kept; a scoped id is recorded
+    /// per topic and source, within the column's length.
+    #[test]
+    fn records_are_kept_per_topic_and_source() {
+        let plain = MessageId::try_from("order-42".to_string()).unwrap();
+        assert_eq!(
+            record_name("Billing::on_order", &plain),
+            "Billing::on_order"
+        );
+        let long = "c".repeat(MAX_CONSUMER_LEN);
+        assert_eq!(record_name(&long, &plain), long);
     }
 }

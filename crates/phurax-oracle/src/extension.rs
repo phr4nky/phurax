@@ -248,6 +248,11 @@ impl Extension for DbExtension {
         let url: String = config.get("db.url")?;
         let password: Option<String> = config.get_opt("db.password")?;
         let params = parse(&url, password.as_deref())?;
+        if let Some(warning) =
+            crate::url::plaintext_warning(&params, !config.profile().is_dev_or_test())
+        {
+            tracing::warn!("{warning}");
+        }
         let max: u32 = config.get_or("db.max_connections", 10)?;
         if max == 0 {
             return Err(Error::config("db.max_connections must be at least 1"));

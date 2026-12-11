@@ -79,6 +79,15 @@ impl Dialect for Postgres {
         crate::quote_with(ident, '"')
     }
 
+    /// A column with a nondeterministic collation (an ICU collation with
+    /// `deterministic = false`, e.g. `und-u-ks-level2`) would fold case or
+    /// accents: the first comparison can use the index under the column's
+    /// collation, the second compares under `"C"`, which is byte-wise. The
+    /// parameter is numbered, so it is bound once.
+    fn exact_eq(column: &str, param: usize) -> String {
+        format!("({column} = ${param} AND {column} = ${param} COLLATE \"C\")")
+    }
+
     fn connect_options(url: &str, password: Option<&str>) -> Result<PgConnectOptions> {
         let options: PgConnectOptions = url
             .parse()
@@ -554,5 +563,16 @@ mod tests {
         assert_eq!(Postgres::quote("users"), "\"users\"");
         assert_eq!(Postgres::quote("app.users"), "\"app\".\"users\"");
         assert_eq!(Postgres::quote("we\"ird"), "\"we\"\"ird\"");
+    }
+    /// The tenant filter compares under `"C"` as well, so a column with a
+    /// nondeterministic (case- or accent-insensitive) collation does not
+    /// let `ACME` see the rows of `acme`.
+    #[test]
+    fn tenant_filter_is_exact_whatever_the_collation() {
+        assert_eq!(
+            Postgres::exact_eq("\"tenant\"", 2),
+            "(\"tenant\" = $2 AND \"tenant\" = $2 COLLATE \"C\")"
+        );
+        assert_eq!(Postgres::EXACT_EQ_BINDS, 1);
     }
 }

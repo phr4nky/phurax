@@ -452,23 +452,32 @@ impl<'a, E: Entity<D>, D: Dialect> Ops<'a, E, D> {
             D::quote(E::TABLE),
             Self::id_filter(id_param),
         );
-        if D::RETURNING {
+        // A row the database's `=` matched but that is not the tenant's
+        // (checked exactly in Rust) is rolled back, not changed.
+        let mut tx = self.db.begin().await?;
+        let stored = if D::RETURNING {
             let sql = format!("{update} RETURNING {}", Self::columns());
-            return D::fetch_optional(Exec::Pool(self.db.pool()), sql, binder.args)
+            D::fetch_optional(Exec::Conn(&mut *tx), sql, binder.args)
                 .await?
                 .map(|r| E::from_row(&r))
                 .transpose()?
                 .filter(|e| owns(self.tenant, e))
-                .ok_or_else(not_found::<E>);
+        } else {
+            D::execute(Exec::Conn(&mut *tx), update, binder.args).await?;
+            // MySQL counts changed rows, not matched ones: read back instead.
+            self.find_by_id_in(Exec::Conn(&mut *tx), entity.id())
+                .await?
+        };
+        match stored {
+            Some(e) => {
+                tx.commit().await?;
+                Ok(e)
+            }
+            None => {
+                tx.rollback().await?;
+                Err(not_found::<E>())
+            }
         }
-        let mut tx = self.db.begin().await?;
-        D::execute(Exec::Conn(&mut *tx), update, binder.args).await?;
-        // MySQL counts changed rows, not matched ones: read back instead.
-        let stored = self
-            .find_by_id_in(Exec::Conn(&mut *tx), entity.id())
-            .await?;
-        tx.commit().await?;
-        stored.ok_or_else(not_found::<E>)
     }
 
     async fn delete_by_id(&self, id: &E::Id) -> Result<bool> {
@@ -481,7 +490,24 @@ impl<'a, E: Entity<D>, D: Dialect> Ops<'a, E, D> {
         let mut b = Binder::<D>::default();
         b.push(id)?;
         self.bind_tenant(&mut b)?;
-        Ok(D::execute(Exec::Pool(self.db.pool()), sql, b.args).await? > 0)
+        if self.tenant.is_none() || !D::RETURNING {
+            return Ok(D::execute(Exec::Pool(self.db.pool()), sql, b.args).await? > 0);
+        }
+        // Scoped: the deleted row is checked exactly in Rust as well, and
+        // a row of another tenant is rolled back.
+        let sql = format!("{sql} RETURNING {}", Self::columns());
+        let mut tx = self.db.begin().await?;
+        let rows = D::fetch_all(Exec::Conn(&mut *tx), sql, b.args).await?;
+        let mut deleted = false;
+        for row in &rows {
+            if !owns(self.tenant, &E::from_row(row)?) {
+                tx.rollback().await?;
+                return Ok(false);
+            }
+            deleted = true;
+        }
+        tx.commit().await?;
+        Ok(deleted)
     }
 
     fn find(&self, where_clause: &'static str) -> Find<E, D> {
@@ -660,6 +686,11 @@ impl<E: Entity<D>, D: Dialect> Scoped<'_, E, D> {
     }
 
     /// Inserts a row; `403` if the entity's tenant is not this tenant.
+    ///
+    /// The key is unique across tenants: `409` for an id another tenant
+    /// already uses tells the caller that the id exists. Let the server
+    /// choose ids (a random UUID) for tenant data, or put the tenant into
+    /// the key, rather than accepting ids from clients.
     pub async fn persist(&self, entity: &E) -> Result<E> {
         self.ops.persist(entity).await
     }

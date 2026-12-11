@@ -112,7 +112,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use futures_util::TryStreamExt;
 use mongodb::bson::{self as bson_crate, Bson, Document, doc};
-use mongodb::options::ClientOptions;
+use mongodb::options::{ClientOptions, Collation};
 use mongodb::{Client, ClientSession, Collection, Database};
 use phurax_core::db::__jiff;
 use phurax_core::{
@@ -701,18 +701,33 @@ impl<E: Entity> Ops<'_, E> {
         }
     }
 
+    /// The `simple` (binary) collation for scoped operations: a collection
+    /// created with a case- or accent-insensitive default collation would
+    /// otherwise let tenant `ACME` match the documents of `acme`. Unscoped
+    /// operations keep the collection's collation.
+    fn collation(&self) -> Option<Collation> {
+        self.tenant.map(|_| exact_collation())
+    }
+
     async fn find_by_id(&self, id: &E::Id) -> Result<Option<E>> {
-        self.coll()
+        Ok(self
+            .coll()
             .find_one(self.by_id(id)?)
+            .maybe(self.collation(), |a, c| a.collation(c))
             .await
             .map_err(internal)?
             .map(from_document)
-            .transpose()
+            .transpose()?
+            .filter(|e| owns(self.tenant, e)))
     }
 
     async fn collect(&self, cursor: mongodb::Cursor<Document>) -> Result<Vec<E>> {
         let docs: Vec<Document> = cursor.try_collect().await.map_err(internal)?;
-        docs.into_iter().map(from_document).collect()
+        let rows = docs
+            .into_iter()
+            .map(from_document)
+            .collect::<Result<Vec<E>>>()?;
+        Ok(rows.into_iter().filter(|e| owns(self.tenant, e)).collect())
     }
 
     async fn list_all(&self) -> Result<Vec<E>> {
@@ -720,6 +735,7 @@ impl<E: Entity> Ops<'_, E> {
             .coll()
             .find(self.scope()?)
             .sort(doc! { "_id": 1 })
+            .maybe(self.collation(), |a, c| a.collation(c))
             .await
             .map_err(internal)?;
         self.collect(cursor).await
@@ -733,6 +749,7 @@ impl<E: Entity> Ops<'_, E> {
             .sort(doc! { "_id": 1 })
             .skip(u64::from(page) * size)
             .limit(size as i64)
+            .maybe(self.collation(), |a, c| a.collation(c))
             .await
             .map_err(internal)?;
         self.collect(cursor).await
@@ -742,6 +759,7 @@ impl<E: Entity> Ops<'_, E> {
         let n = self
             .coll()
             .count_documents(self.scope()?)
+            .maybe(self.collation(), |a, c| a.collation(c))
             .await
             .map_err(internal)?;
         Ok(i64::try_from(n).unwrap_or(i64::MAX))
@@ -760,6 +778,7 @@ impl<E: Entity> Ops<'_, E> {
         let done = self
             .coll()
             .replace_one(self.by_id(entity.id())?, &doc)
+            .maybe(self.collation(), |a, c| a.collation(c))
             .await
             .map_err(write_error)?;
         if done.matched_count == 0 {
@@ -772,6 +791,7 @@ impl<E: Entity> Ops<'_, E> {
         let done = self
             .coll()
             .delete_one(self.by_id(id)?)
+            .maybe(self.collation(), |a, c| a.collation(c))
             .await
             .map_err(internal)?;
         Ok(done.deleted_count > 0)
@@ -945,6 +965,11 @@ impl<E: Entity> Scoped<'_, E> {
     }
 
     /// Inserts a document; `403` if the entity's tenant is not this tenant.
+    ///
+    /// The key is unique across tenants: `409` for an id another tenant
+    /// already uses tells the caller that the id exists. Let the server
+    /// choose ids (a random UUID) for tenant data, or put the tenant into
+    /// the key, rather than accepting ids from clients.
     pub async fn persist(&self, entity: &E) -> Result<E> {
         self.ops.persist(entity).await
     }
@@ -1012,24 +1037,43 @@ impl<E: Entity> Find<E> {
             .await
             .map_err(internal)?;
         let docs: Vec<Document> = cursor.try_collect().await.map_err(internal)?;
-        docs.into_iter().map(from_document).collect()
+        let rows = docs
+            .into_iter()
+            .map(from_document)
+            .collect::<Result<Vec<E>>>()?;
+        let tenant = self.tenant.as_deref();
+        Ok(rows.into_iter().filter(|e| owns(tenant, e)).collect())
     }
 
     /// The first matching document, if any.
     pub async fn optional(self) -> Result<Option<E>> {
         let coll: Collection<Document> = self.db.collection(E::TABLE);
-        coll.find_one(self.filter()?)
+        Ok(coll
+            .find_one(self.filter()?)
             .maybe(self.sort.clone(), |a, s| a.sort(s))
             .await
             .map_err(internal)?
             .map(from_document)
-            .transpose()
+            .transpose()?
+            .filter(|e| owns(self.tenant.as_deref(), e)))
     }
 
     /// The first matching document, `404` if none.
     pub async fn one(self) -> Result<E> {
         self.optional().await?.ok_or_else(not_found::<E>)
     }
+}
+
+/// The `simple` collation: binary comparison of strings, whatever the
+/// collection's default collation.
+fn exact_collation() -> Collation {
+    Collation::builder().locale("simple").build()
+}
+
+/// Whether a document read in the scope of `tenant` belongs to it, compared
+/// exactly in Rust, whatever the collation let through.
+fn owns<E: Entity>(tenant: Option<&str>, entity: &E) -> bool {
+    tenant.is_none_or(|t| entity.tenant() == Some(t))
 }
 
 /// Applies a builder step only when a value is present.
