@@ -396,6 +396,7 @@ pub struct Messaging {
     cloudevents: Option<Arc<str>>,
     /// `messaging.trust_incoming_context`: consumers continue the trace
     /// named in a message (else they start one and link to it).
+    #[cfg_attr(not(feature = "otel"), allow(dead_code))]
     trust_trace: bool,
     /// Consumers that cannot dead-letter a failed message (health check).
     stalled: Stalled,
@@ -929,6 +930,7 @@ impl Dispatch {
     /// is then neither committed nor dropped, the consumer is reported in
     /// the health check and its partitions go to the group's other members
     /// (or wait for a restart), which start again at this message.
+    #[cfg_attr(not(feature = "kafka"), allow(dead_code))]
     async fn settle_in_place(
         &self,
         delivery: Delivery,
