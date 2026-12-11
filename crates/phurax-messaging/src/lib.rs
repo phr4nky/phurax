@@ -413,9 +413,17 @@ impl Messaging {
         .await
     }
 
-    /// Publishes `value` as JSON under an id of the application (an order
-    /// number, an idempotency key): idempotent consumers handle a message id
-    /// once, however often it is published. See [`valid_message_id`].
+    /// Publishes `value` as JSON under an id of the application (e.g. an
+    /// idempotency key derived from a random value): idempotent consumers
+    /// handle a message id once, however often it is published. See
+    /// [`valid_message_id`].
+    ///
+    /// Anyone who can publish to the topic can send a message with an id
+    /// before its producer does, and the consumer then skips the real
+    /// message as a duplicate. Use ids nobody can guess (a random UUID, as
+    /// [`publish`](Self::publish) assigns), not order numbers or other
+    /// predictable values, unless only trusted producers can publish to the
+    /// topic.
     pub async fn publish_with_id<T: Serialize + ?Sized>(
         &self,
         topic: &str,

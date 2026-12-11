@@ -117,6 +117,29 @@ fn record_name(consumer: &str, id: &MessageId) -> String {
     }
 }
 
+/// The id `id` is recorded under: the id itself, or for a broker position
+/// longer than the column ([`MAX_MESSAGE_ID_LEN`](phurax_messaging::MAX_MESSAGE_ID_LEN),
+/// a long topic or stream name) `<broker>:sha256:<hash of the position>`.
+/// Two colons, so never a real position (three for Kafka, two for NATS
+/// with a hash that is not a number) nor an application id (none), and
+/// never truncated by a database: two long positions stay two records.
+fn record_id(id: &str) -> std::borrow::Cow<'_, str> {
+    use sha2::Digest;
+    if id.len() <= phurax_messaging::MAX_MESSAGE_ID_LEN {
+        return id.into();
+    }
+    let broker = id
+        .split_once(':')
+        .map(|(b, _)| b)
+        .filter(|b| b.len() <= 16)
+        .unwrap_or("id");
+    let hash: String = sha2::Sha256::digest(id.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    format!("{broker}:sha256:{hash}").into()
+}
+
 impl Processed {
     async fn ready(&self) -> Result<()> {
         self.table
@@ -136,7 +159,7 @@ impl Processed {
     ) -> Result<bool> {
         check_consumer(consumer)?;
         self.ready().await?;
-        crate::db::claim_message(tx, &record_name(consumer, id), id.as_str()).await
+        crate::db::claim_message(tx, &record_name(consumer, id), &record_id(id.as_str())).await
     }
 
     /// Runs `handler` unless `consumer` handled `id` before; records `id`
@@ -154,7 +177,11 @@ impl Processed {
         self.ready().await?;
         if !self
             .store
-            .run_once(&record_name(consumer, id), id.as_str(), Box::pin(handler))
+            .run_once(
+                &record_name(consumer, id),
+                &record_id(id.as_str()),
+                Box::pin(handler),
+            )
             .await?
         {
             tracing::debug!(consumer, message_id = %id, "duplicate message skipped");
@@ -168,7 +195,7 @@ impl Processed {
     pub async fn contains(&self, consumer: &str, id: &MessageId) -> Result<bool> {
         self.ready().await?;
         self.store
-            .processed_contains(&record_name(consumer, id), id.as_str())
+            .processed_contains(&record_name(consumer, id), &record_id(id.as_str()))
             .await
     }
 }
@@ -245,5 +272,34 @@ mod tests {
         );
         let long = "c".repeat(MAX_CONSUMER_LEN);
         assert_eq!(record_name(&long, &plain), long);
+    }
+
+    /// Broker positions of long topics fit the column (VARCHAR(200)
+    /// on MySQL, SQL Server and Oracle) and stay distinct: a database never
+    /// truncates two of them into one record.
+    #[test]
+    fn long_positions_are_recorded_within_the_column() {
+        let topic = "t".repeat(240);
+        let a = format!("kafka:{topic}:0:41");
+        let b = format!("kafka:{topic}:0:42");
+        let (ra, rb) = (record_id(&a), record_id(&b));
+        assert_ne!(ra, rb);
+        for r in [&ra, &rb] {
+            assert!(r.len() <= phurax_messaging::MAX_MESSAGE_ID_LEN, "{r}");
+            assert!(r.starts_with("kafka:sha256:"), "{r}");
+        }
+        assert_eq!(record_id(&a), ra, "the same on every redelivery");
+        // Distinct even where the first 200 characters are equal.
+        assert_eq!(a[..200], b[..200]);
+        let nats = record_id(&format!("nats:{}:7", "s".repeat(250))).into_owned();
+        assert!(
+            nats.starts_with("nats:sha256:") && nats.len() <= 200,
+            "{nats}"
+        );
+        // Short positions and application ids are kept as they are.
+        assert_eq!(record_id("kafka:orders:0:7"), "kafka:orders:0:7");
+        assert_eq!(record_id("order-42"), "order-42");
+        let max = "a".repeat(200);
+        assert_eq!(record_id(&max), max);
     }
 }
