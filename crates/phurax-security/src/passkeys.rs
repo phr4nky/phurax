@@ -10,7 +10,7 @@
 //! rp_name = "Example"
 //! user_verification = "required"              # or "preferred"
 //! snapshot_max_age_secs = 604800              # log in at the IdP at least weekly
-//! register_max_auth_age_secs = 300            # adding a passkey needs a login this recent
+//! register_max_auth_age_secs = 300            # adding/removing a passkey needs a login this recent
 //! ```
 //!
 //! Endpoints under `[auth.session] path` (default `/auth`), see the session
@@ -30,12 +30,17 @@
 //!   `snapshot_max_age_secs` (default 7 days): the user logs in at the
 //!   identity provider again, so a user disabled or demoted there loses the
 //!   old roles. Passkey logins never make the snapshot younger.
-//! - Adding a passkey needs an authentication at the identity provider at
-//!   most `register_max_auth_age_secs` old (default 5 minutes; the token's
-//!   `auth_time`, else the session's login): a stolen session cookie does
-//!   not become a lasting passkey. `GET /auth/login?reauth=true` asks the
-//!   identity provider to authenticate the user again.
-//! - Removing a passkey ends the sessions started with it.
+//! - Adding or removing a passkey needs an authentication at the identity
+//!   provider at most `register_max_auth_age_secs` old (default 5 minutes;
+//!   `auth_time` of the access token or of the login's verified ID token,
+//!   never later than the session's login; without `auth_time` it never
+//!   counts as recent): a stolen session cookie neither becomes a lasting
+//!   passkey nor removes the user's passkeys. `GET /auth/login?reauth=true`
+//!   asks the identity provider to authenticate the user again (`max_age=0`,
+//!   so the ID token carries `auth_time`).
+//! - Removing a passkey ends the sessions started with it. Records are
+//!   written back with compare-and-set: a login, renewal or registration
+//!   running while a passkey is removed does not bring it back.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -51,6 +56,10 @@ use crate::webauthn::{self, PublicKey, Refused};
 
 /// Registered passkeys are kept this long after their last use.
 const KEEP: Duration = Duration::from_secs(400 * 24 * 3600);
+
+/// How often a change of a user record is tried again when the record
+/// changed meanwhile.
+const UPDATE_ATTEMPTS: usize = 8;
 
 /// `[auth.passkeys]`.
 #[derive(Clone, Debug, Deserialize)]
@@ -74,7 +83,7 @@ pub struct PasskeyConfig {
     /// passkey login, in seconds (default 7 days).
     pub snapshot_max_age_secs: u64,
     /// How old the user's authentication at the identity provider may be
-    /// to add a passkey, in seconds (default 300).
+    /// to add or remove a passkey, in seconds (default 300).
     pub register_max_auth_age_secs: u64,
 }
 
@@ -293,6 +302,62 @@ impl Passkeys {
             .and_then(|v| serde_json::from_slice(&v).ok()))
     }
 
+    /// The record and its stored bytes (for [`Passkeys::replace`]).
+    async fn get_raw<T: serde::de::DeserializeOwned>(
+        &self,
+        k: &str,
+    ) -> Result<Option<(T, Vec<u8>)>> {
+        Ok(self.store.get(k).await?.and_then(|raw| {
+            let v = serde_json::from_slice(&raw).ok()?;
+            Some((v, raw))
+        }))
+    }
+
+    /// Writes back a record read as `current`; `false` if it was changed or
+    /// removed meanwhile (nothing is written then).
+    async fn replace<T: Serialize>(
+        &self,
+        k: &str,
+        current: &[u8],
+        v: &T,
+        ttl: Duration,
+    ) -> Result<bool> {
+        self.store
+            .replace(
+                k,
+                current,
+                serde_json::to_vec(v).map_err(Error::internal)?,
+                ttl,
+            )
+            .await
+    }
+
+    /// Changes the user record `k` with `change` and writes it back only if
+    /// nobody changed it meanwhile, else reads it again: a passkey removed
+    /// concurrently stays removed. `None` if there is no user record or
+    /// `change` returns `false` (nothing to change).
+    async fn update_user(
+        &self,
+        k: &str,
+        mut change: impl FnMut(&mut User) -> Result<bool>,
+    ) -> Result<Option<User>> {
+        for _ in 0..UPDATE_ATTEMPTS {
+            let Some((mut user, raw)) = self.get_raw::<User>(k).await? else {
+                return Ok(None);
+            };
+            if !change(&mut user)? {
+                return Ok(None);
+            }
+            if self.replace(k, &raw, &user, KEEP).await? {
+                return Ok(Some(user));
+            }
+        }
+        Err(Error::conflict(
+            "the passkeys of this user changed meanwhile: try again",
+        ))
+    }
+
+    /// Stores a new record.
     async fn put<T: Serialize>(&self, k: &str, v: &T, ttl: Duration) -> Result<()> {
         self.store
             .put(k, serde_json::to_vec(v).map_err(Error::internal)?, ttl)
@@ -315,11 +380,11 @@ impl Passkeys {
     /// Updates the principal of a user who has passkeys (at each login
     /// through the identity provider).
     pub(crate) async fn refresh(&self, p: &Principal) -> Result<()> {
-        let k = key("user", &p.subject);
-        if let Some(mut user) = self.get::<User>(&k).await? {
+        self.update_user(&key("user", &p.subject), |user| {
             user.snapshot = Snapshot::of(p);
-            self.put(&k, &user, KEEP).await?;
-        }
+            Ok(true)
+        })
+        .await?;
         Ok(())
     }
 
@@ -412,16 +477,18 @@ impl Passkeys {
             return Err(refuse(Refused("credential already registered")));
         }
         let user_key = key("user", &p.subject);
-        let mut user = self.get::<User>(&user_key).await?.unwrap_or_else(|| User {
-            handle: pending["handle"].as_str().unwrap_or_default().to_string(),
-            credentials: Vec::new(),
-            snapshot: Snapshot::of(p),
-        });
-        if user.credentials.len() >= self.cfg.max_per_user {
-            return Err(Error::conflict("too many passkeys: remove one first"));
+        let max = self.cfg.max_per_user;
+        let too_many = || Error::conflict("too many passkeys: remove one first");
+        if self
+            .get::<User>(&user_key)
+            .await?
+            .is_some_and(|u| u.credentials.len() >= max)
+        {
+            return Err(too_many());
         }
+        let cred_key = key("cred", &id);
         self.put(
-            &key("cred", &id),
+            &cred_key,
             &Credential {
                 subject: p.subject.clone(),
                 key: public_key,
@@ -432,9 +499,34 @@ impl Passkeys {
             KEEP,
         )
         .await?;
-        user.credentials.push(id.clone());
-        user.snapshot = Snapshot::of(p);
-        self.put(&user_key, &user, KEEP).await?;
+        // Added to the user record as it is now: a passkey removed meanwhile
+        // is not written back.
+        let added = self
+            .update_user(&user_key, |user| {
+                if user.credentials.len() >= max {
+                    return Err(too_many());
+                }
+                user.credentials.push(id.clone());
+                user.snapshot = Snapshot::of(p);
+                Ok(true)
+            })
+            .await;
+        match added {
+            Ok(Some(_)) => {}
+            // The user's first passkey.
+            Ok(None) => {
+                let user = User {
+                    handle: pending["handle"].as_str().unwrap_or_default().to_string(),
+                    credentials: vec![id.clone()],
+                    snapshot: Snapshot::of(p),
+                };
+                self.put(&user_key, &user, KEEP).await?;
+            }
+            Err(e) => {
+                self.store.delete(&cred_key).await?;
+                return Err(e);
+            }
+        }
         tracing::info!(target: "phurax::audit", action = "passkey.registered", subject = %p.subject, "passkey registered");
         Ok(id)
     }
@@ -487,8 +579,8 @@ impl Passkeys {
         let raw = webauthn::unb64(str_at(body, "/rawId").map_err(refuse)?, 1023).map_err(refuse)?;
         let id = webauthn::b64(&raw);
         let cred_key = key("cred", &id);
-        let mut cred: Credential = self
-            .get(&cred_key)
+        let (mut cred, cred_raw): (Credential, _) = self
+            .get_raw(&cred_key)
             .await?
             .ok_or_else(|| refuse(Refused("unknown credential")))?;
         let auth = webauthn::unb64(
@@ -506,8 +598,8 @@ impl Passkeys {
             return Err(refuse(Refused("invalid signature")));
         }
         let user_key = key("user", &cred.subject);
-        let user: User = self
-            .get(&user_key)
+        let (user, user_raw): (User, _) = self
+            .get_raw(&user_key)
             .await?
             .ok_or_else(|| refuse(Refused("credential without user")))?;
         if !user.credentials.contains(&id) {
@@ -536,8 +628,16 @@ impl Passkeys {
         }
         cred.sign_count = parsed.sign_count;
         cred.last_used = Some(now());
-        self.put(&cred_key, &cred, KEEP).await?;
-        self.put(&user_key, &user, KEEP).await?;
+        // Written back only if both are unchanged since they were checked: a
+        // passkey removed meanwhile is neither registered again nor logs in,
+        // and of two logins with the same counter only one succeeds.
+        if !self.replace(&cred_key, &cred_raw, &cred, KEEP).await?
+            || !self.replace(&user_key, &user_raw, &user, KEEP).await?
+        {
+            return Err(refuse(Refused(
+                "the passkey was changed or removed during the login",
+            )));
+        }
         tracing::info!(target: "phurax::audit", action = "login", subject = %cred.subject, "passkey login");
         Ok((user.snapshot.principal(), id))
     }
@@ -558,30 +658,31 @@ impl Passkeys {
 
     /// Removes passkey `id` of `subject`; `false` if it is not theirs.
     pub(crate) async fn remove(&self, subject: &str, id: &str) -> Result<bool> {
-        let user_key = key("user", subject);
-        let Some(mut user) = self.get::<User>(&user_key).await? else {
-            return Ok(false);
-        };
-        let before = user.credentials.len();
-        user.credentials.retain(|c| c != id);
-        if user.credentials.len() == before {
+        let removed = self
+            .update_user(&key("user", subject), |user| {
+                let before = user.credentials.len();
+                user.credentials.retain(|c| c != id);
+                Ok(user.credentials.len() != before)
+            })
+            .await?;
+        if removed.is_none() {
             return Ok(false);
         }
         self.store.delete(&key("cred", id)).await?;
-        self.put(&user_key, &user, KEEP).await?;
         tracing::info!(target: "phurax::audit", action = "passkey.removed", subject, "passkey removed");
         Ok(true)
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::session::MemorySessionStore;
+    use crate::session::tests::Gated;
     use crate::webauthn::Cbor;
     use crate::webauthn::tests::{Authenticator, client, enc};
 
-    const ORIGIN: &str = "https://app.example.com";
+    pub(crate) const ORIGIN: &str = "https://app.example.com";
 
     fn passkeys() -> Passkeys {
         Passkeys::new(
@@ -597,7 +698,7 @@ mod tests {
         .unwrap()
     }
 
-    fn alice() -> Principal {
+    pub(crate) fn alice() -> Principal {
         Snapshot {
             subject: "alice".into(),
             name: Some("Alice".into()),
@@ -652,7 +753,7 @@ mod tests {
             .to_string()
     }
 
-    async fn registered(pk: &Passkeys) -> Authenticator {
+    pub(crate) async fn registered(pk: &Passkeys) -> Authenticator {
         let mut a = Authenticator::new();
         let options = pk.registration_options(&alice()).await.unwrap();
         pk.register(&alice(), &registration(&a, &challenge(&options), ORIGIN))
@@ -794,6 +895,104 @@ mod tests {
         a.count = 20;
         let (body, binding) = login(&pk, &a, ORIGIN).await;
         assert!(pk.login(&body, &binding).await.is_err());
+    }
+
+    fn gated_passkeys() -> (Arc<Gated>, Arc<Passkeys>) {
+        let store = Arc::new(Gated::new());
+        let pk = Passkeys::new(
+            PasskeyConfig {
+                enabled: true,
+                rp_id: Some("example.com".into()),
+                origins: vec![ORIGIN.into()],
+                ..Default::default()
+            },
+            store.clone(),
+            false,
+        )
+        .unwrap();
+        (store, Arc::new(pk))
+    }
+
+    async fn credentials(pk: &Passkeys) -> Vec<String> {
+        pk.get::<User>(&key("user", "alice"))
+            .await
+            .unwrap()
+            .map(|u| u.credentials)
+            .unwrap_or_default()
+    }
+
+    /// A login that read the passkey before it was removed must not bring
+    /// it back when it stores the new counter (before: the removed passkey
+    /// was registered again and kept working).
+    #[tokio::test]
+    async fn a_login_racing_a_removal_does_not_revive_the_passkey() {
+        // Paused before the credential's write-back, then before the
+        // user's; `None`: the control without a removal.
+        for gate in [None, Some("passkey-cred:"), Some("passkey-user:")] {
+            let (store, pk) = gated_passkeys();
+            let mut a = registered(&pk).await;
+            let id = webauthn::b64(&a.id);
+            a.count = 2;
+            let (body, binding) = login(&pk, &a, ORIGIN).await;
+            store.arm(gate.unwrap_or("passkey-cred:"));
+            let racing = {
+                let pk = pk.clone();
+                tokio::spawn(async move { pk.login(&body, &binding).await.is_ok() })
+            };
+            store.reached.notified().await;
+            if gate.is_some() {
+                assert!(pk.remove("alice", &id).await.unwrap());
+            }
+            store.release.notify_one();
+            let logged_in = racing.await.unwrap();
+            a.count = 3;
+            let (body, binding) = login(&pk, &a, ORIGIN).await;
+            let again = pk.login(&body, &binding).await.is_ok();
+            if gate.is_none() {
+                assert!(logged_in && again, "control: the passkey works");
+                assert!(pk.is_active("alice", &id).await.unwrap());
+                continue;
+            }
+            assert!(!logged_in, "{gate:?}: login succeeded on a removed passkey");
+            assert!(!again, "{gate:?}: the removed passkey logs in");
+            assert!(!pk.is_active("alice", &id).await.unwrap(), "{gate:?}");
+            assert!(pk.list("alice").await.unwrap().is_empty(), "{gate:?}");
+            assert!(credentials(&pk).await.is_empty(), "{gate:?}");
+        }
+    }
+
+    /// Renewing the snapshot (an IdP login) or registering another passkey
+    /// while one is removed keeps it removed.
+    #[tokio::test]
+    async fn user_updates_racing_a_removal_keep_it_removed() {
+        for registering in [false, true] {
+            let (store, pk) = gated_passkeys();
+            let a = registered(&pk).await;
+            let id = webauthn::b64(&a.id);
+            let b = Authenticator::new();
+            let options = pk.registration_options(&alice()).await.unwrap();
+            store.arm("passkey-user:");
+            let racing = {
+                let pk = pk.clone();
+                let body = registration(&b, &challenge(&options), ORIGIN);
+                tokio::spawn(async move {
+                    if registering {
+                        pk.register(&alice(), &body).await.map(|_| ())
+                    } else {
+                        pk.refresh(&alice()).await
+                    }
+                })
+            };
+            store.reached.notified().await;
+            assert!(pk.remove("alice", &id).await.unwrap());
+            store.release.notify_one();
+            racing.await.unwrap().unwrap();
+            let left = credentials(&pk).await;
+            assert!(!left.contains(&id), "registering={registering}: {left:?}");
+            if registering {
+                assert_eq!(left, vec![webauthn::b64(&b.id)]);
+            }
+        }
     }
 
     #[tokio::test]

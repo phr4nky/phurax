@@ -311,7 +311,7 @@ pub struct Verifier {
 /// (`oidc:<name>:` for further identity providers, `mtls:` for client
 /// certificates, `api-key:` for API keys). A token of a provider whose
 /// subjects are not namespaced is refused when its `sub` or tenant starts
-/// with one: it would act as that other principal.
+/// with one, in any ASCII case: it would act as that other principal.
 pub const RESERVED_SUBJECT_PREFIXES: &[&str] = &["oidc:", "mtls:", "api-key:"];
 
 /// Claims only ID tokens carry (OpenID Connect Core 3.1.3.6, 3.3.2.11 and
@@ -656,9 +656,11 @@ impl Verifier {
                 ("tenant", principal.tenant.as_deref()),
             ] {
                 if let Some(value) = value
-                    && let Some(prefix) = RESERVED_SUBJECT_PREFIXES
-                        .iter()
-                        .find(|p| value.starts_with(**p))
+                    && let Some(prefix) = RESERVED_SUBJECT_PREFIXES.iter().find(|p| {
+                        value
+                            .get(..p.len())
+                            .is_some_and(|start| start.eq_ignore_ascii_case(p))
+                    })
                 {
                     return Err(Rejected(format!(
                         "the {what} claim starts with `{prefix}`, which names principals of \
@@ -668,6 +670,51 @@ impl Verifier {
             }
         }
         Ok(principal)
+    }
+
+    /// Verifies an ID token this provider issued to the client `client_id`
+    /// (OpenID Connect Core 3.1.3.7): signature, `iss`, `aud` naming the
+    /// client (and `azp` the client if it names several), `exp`; returns its
+    /// claims. Only for what a login learns from it (`auth_time`), never to
+    /// authorize a request: that takes an access token ([`Verifier::verify`]).
+    pub async fn verify_id_token(
+        &self,
+        token: &str,
+        client_id: &str,
+    ) -> std::result::Result<serde_json::Value, Rejected> {
+        if client_id.is_empty() {
+            return Err(Rejected("no client id to check the ID token's aud".into()));
+        }
+        let header = jsonwebtoken::decode_header(token)
+            .map_err(|e| Rejected(format!("malformed ID token: {e}")))?;
+        if !ALLOWED.contains(&header.alg) {
+            return Err(Rejected(format!(
+                "algorithm {:?} is not accepted",
+                header.alg
+            )));
+        }
+        let key = self.key_for(header.kid.as_deref(), header.alg).await?;
+        let mut validation = Validation::new(header.alg);
+        validation.set_issuer(&[self.config.issuer.as_str()]);
+        validation.leeway = self.config.leeway;
+        validation.validate_nbf = true;
+        validation.set_required_spec_claims(&["exp", "iss", "sub", "aud"]);
+        validation.set_audience(&[client_id]);
+        let claims = jsonwebtoken::decode::<serde_json::Value>(token, &key, &validation)
+            .map_err(|e| Rejected(format!("invalid ID token: {e}")))?
+            .claims;
+        if !claims.get("iss").is_some_and(|v| v.is_string()) {
+            return Err(Rejected("the iss claim must be a single string".into()));
+        }
+        let several = claims
+            .get("aud")
+            .and_then(|a| a.as_array())
+            .is_some_and(|a| a.len() > 1);
+        let azp = claims.get("azp").and_then(|a| a.as_str());
+        if (several || azp.is_some()) && azp != Some(client_id) {
+            return Err(Rejected("the ID token's azp is not this client".into()));
+        }
+        Ok(claims)
     }
 
     /// The configured ID-token client the token's `aud` names, if any.
@@ -817,12 +864,24 @@ fn challenge(value: &'static str) -> Response {
     r
 }
 
+/// Whether every confirmation method of a `cnf` claim is one this
+/// middleware enforces: `x5t#S256` (RFC 8705) and `jkt` (RFC 9449), both
+/// strings.
+fn understood_binding(cnf: &serde_json::Value) -> bool {
+    cnf.as_object().is_some_and(|methods| {
+        methods.iter().all(|(method, value)| {
+            matches!(method.as_str(), "x5t#S256" | "jkt") && value.is_string()
+        })
+    })
+}
+
 /// The challenge for a missing or invalid DPoP proof (RFC 9449 §7.1).
 const DPOP_CHALLENGE: &str = "DPoP error=\"invalid_dpop_proof\", algs=\"ES256 ES384 RS256 RS384 RS512 PS256 PS384 PS512 EdDSA\"";
 
 /// The middleware: verifies the bearer token, if any, and attaches the
-/// principal. Tokens bound to a key (`cnf.jkt`) need a DPoP proof; see
-/// [`authenticate_with`].
+/// principal. Tokens bound to a key (`cnf.jkt`) need a DPoP proof, tokens
+/// bound to a client certificate (`cnf.x5t#S256`) that certificate; any
+/// other key binding in `cnf` is refused. See [`authenticate_with`].
 pub async fn authenticate(verifier: Arc<Verifier>, req: Request, next: Next) -> Response {
     static DEFAULT: std::sync::LazyLock<Dpop> = std::sync::LazyLock::new(|| {
         Dpop::new(DpopConfig::default(), false).expect("the default DPoP settings are valid")
@@ -867,6 +926,15 @@ async fn check_request(verifier: &Verifier, dpop: &Dpop, mut req: Request, next:
             return unauthorized();
         }
     };
+    // A token bound to a key in a way not checked here (RFC 7800 `jwk`,
+    // `kid`, `jku`, a `jkt` that is not a thumbprint) is refused: used as a
+    // plain bearer token it would lose its binding.
+    if let Some(cnf) = principal.claims.get("cnf")
+        && !understood_binding(cnf)
+    {
+        tracing::debug!("a token with a key binding (cnf) that is not understood");
+        return unauthorized();
+    }
     // A token bound to a client certificate (RFC 8705) is accepted only
     // over a TLS connection that presented that certificate.
     if let Some(x5t) = principal.claims.get("cnf").and_then(|c| c.get("x5t#S256")) {
@@ -1159,7 +1227,7 @@ mod devservice {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// The identity provider is often reachable through the egress proxy
@@ -1311,13 +1379,13 @@ mod tests {
 
     // ------------------------------------------- enterprise identity providers
 
-    const STAFF: &str = "https://login.corp.example/realms/staff";
+    pub(crate) const STAFF: &str = "https://login.corp.example/realms/staff";
     const DIRECTORY: &str = "https://login.directory.example/tenant-1/v2.0";
     const ADMINS: &str = "7c9e6679-7425-40de-944b-e07fc1f90ae7";
 
     /// Two providers with different signing keys; the directory names its
     /// groups by id and maps them to roles.
-    async fn two_providers() -> Verifier {
+    pub(crate) async fn two_providers() -> Verifier {
         let config: OidcConfig = toml::from_str(&format!(
             r#"
             issuer = "{STAFF}"
@@ -1351,12 +1419,12 @@ mod tests {
         v
     }
 
-    enum Key {
+    pub(crate) enum Key {
         Staff,
         Directory,
     }
 
-    fn sign(key: Key, claims: serde_json::Value) -> String {
+    pub(crate) fn sign(key: Key, claims: serde_json::Value) -> String {
         let (pem, kid): (&[u8], _) = match key {
             Key::Staff => (
                 include_bytes!("../tests/fixtures/test-only-private.pem"),
@@ -1573,6 +1641,10 @@ mod tests {
             ("mtls:billing", None),
             ("api-key:billing", None),
             ("alice", Some("oidc:directory:acme")),
+            // Case-insensitively: subjects may be compared that way.
+            ("MTLS:billing", None),
+            ("Api-Key:billing", None),
+            ("alice", Some("OIDC:directory:acme")),
         ] {
             let mut claims = serde_json::json!({ "iss": STAFF, "sub": sub, "aud": "orders" });
             if let Some(t) = tenant {
@@ -1766,6 +1838,87 @@ mod tests {
                 .status(),
             200
         );
+    }
+
+    /// A key binding (`cnf`) the middleware does not understand is refused,
+    /// not ignored: the token is not used as a plain bearer token.
+    #[tokio::test]
+    async fn unknown_key_bindings_are_refused() {
+        use tower::ServiceExt;
+        let v = Arc::new(two_providers().await);
+        let dpop = Arc::new(
+            Dpop::new(
+                DpopConfig {
+                    public_url: Some("https://api.example.com".into()),
+                    ..DpopConfig::default()
+                },
+                false,
+            )
+            .unwrap(),
+        );
+        let app = Router::new()
+            .route(
+                "/",
+                axum::routing::get(|p: axum::Extension<Principal>| async move { p.0.subject }),
+            )
+            .layer(axum::middleware::from_fn(
+                move |req: Request, next: Next| {
+                    authenticate_with(v.clone(), dpop.clone(), req, next)
+                },
+            ));
+        let token = |cnf: Option<serde_json::Value>| {
+            let mut claims = serde_json::json!({ "iss": STAFF, "sub": "alice", "aud": "orders" });
+            if let Some(cnf) = cnf {
+                claims["cnf"] = cnf;
+            }
+            sign(Key::Staff, claims)
+        };
+        let call = |scheme: &str, token: &str, proof: Option<String>| {
+            let mut req = axum::http::Request::get("/")
+                .header("host", "api.example.com")
+                .header("authorization", format!("{scheme} {token}"));
+            if let Some(proof) = proof {
+                req = req.header("dpop", proof);
+            }
+            app.clone()
+                .oneshot(req.body(axum::body::Body::empty()).unwrap())
+        };
+        let key = dpop::tests::ClientKey::new();
+        for (what, cnf) in [
+            ("jkt number", serde_json::json!({ "jkt": 12345 })),
+            ("jkt array", serde_json::json!({ "jkt": [key.jkt()] })),
+            (
+                "jwk",
+                serde_json::json!({ "jwk": { "kty": "EC", "crv": "P-256", "x": "AAAA", "y": "BBBB" } }),
+            ),
+            ("kid", serde_json::json!({ "kid": "TEST-key" })),
+            (
+                "jku",
+                serde_json::json!({ "jku": "https://keys.invalid/k" }),
+            ),
+            (
+                "jkt and kid",
+                serde_json::json!({ "jkt": key.jkt(), "kid": "TEST-key" }),
+            ),
+            ("not an object", serde_json::json!("TEST-cnf")),
+        ] {
+            let t = token(Some(cnf));
+            let status = call("Bearer", &t, None).await.unwrap().status();
+            assert_eq!(status, 401, "{what} as a bearer token");
+            let proof = key.proof("GET", "https://api.example.com/", &t);
+            let status = call("DPoP", &t, Some(proof)).await.unwrap().status();
+            assert_eq!(status, 401, "{what} with a DPoP proof");
+        }
+        // Understood bindings still work: jkt with its proof, and no cnf.
+        let bound = token(Some(serde_json::json!({ "jkt": key.jkt() })));
+        assert_eq!(call("Bearer", &bound, None).await.unwrap().status(), 401);
+        let proof = key.proof("GET", "https://api.example.com/", &bound);
+        assert_eq!(
+            call("DPoP", &bound, Some(proof)).await.unwrap().status(),
+            200
+        );
+        let plain = token(None);
+        assert_eq!(call("Bearer", &plain, None).await.unwrap().status(), 200);
     }
 
     #[test]
