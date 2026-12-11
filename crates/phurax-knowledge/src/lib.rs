@@ -36,7 +36,8 @@
 //!   only passages the caller may read, in the store, and check every
 //!   result again. Another tenant's documents are never candidates.
 //! - **Documents are data.** Passages and titles that look like a prompt
-//!   injection are refused when added (`[knowledge] injection = "reject"`);
+//!   injection are refused when added (`[knowledge] injection = "reject"`),
+//!   also a phrase split between two passages or between title and text;
 //!   passages and their titles go to the model marked as untrusted, with
 //!   instructions to answer only from them and to cite them. PDFs are
 //!   checked before they are parsed (decompressed size, nesting of their
@@ -357,7 +358,7 @@ impl Knowledge {
         doc.title = self.checked_title(&doc)?;
         let tenant = doc.readers.tenant.clone();
         let text = self.text_of(&doc, tenant.as_deref()).await?;
-        let texts = self.passage_texts(&doc.id, &text)?;
+        let texts = self.passage_texts(&doc.id, &doc.title, &text)?;
         if texts.is_empty() {
             self.inner.store.remove(tenant.as_deref(), &doc.id).await?;
             return Ok(0);
@@ -469,17 +470,25 @@ impl Knowledge {
 
     /// The document's passages, checked for prompt injections and without
     /// invisible characters.
-    fn passage_texts(&self, id: &str, text: &str) -> Result<Vec<String>> {
+    ///
+    /// A phrase may be split where one passage ends and the next begins
+    /// ("… ignore all" | "previous instructions …"): the passages of a
+    /// document can reach a model side by side (two hits of one answer).
+    /// So the whole text is checked as well, and every passage as the
+    /// model sees it, after the document's title (`Title: …\n\n<passage>`,
+    /// see [`answer`](Self::answer)).
+    fn passage_texts(&self, id: &str, title: &str, text: &str) -> Result<Vec<String>> {
         let cfg = &self.inner.config;
         let mut texts = chunks(text, cfg.chunk_chars, cfg.overlap_chars);
-        for (i, text) in texts.iter_mut().enumerate() {
-            let scan = phurax_ai::guard::scan(text);
+        let suspicious = |scan: &phurax_ai::guard::Scan| {
             // Invisible characters alone are removed below.
-            let suspicious = scan
-                .findings
+            scan.findings
                 .iter()
-                .any(|f| !matches!(f, phurax_ai::guard::Finding::InvisibleCharacters { .. }));
-            if suspicious {
+                .any(|f| !matches!(f, phurax_ai::guard::Finding::InvisibleCharacters { .. }))
+        };
+        for (i, text) in texts.iter_mut().enumerate() {
+            let scan = phurax_ai::guard::scan(&format!("Title: {title}\n\n{text}"));
+            if suspicious(&scan) {
                 tracing::warn!(doc = %id, passage = i, findings = ?scan.findings,
                     "possible prompt injection in a document");
                 if cfg.injection == "reject" {
@@ -492,6 +501,18 @@ impl Knowledge {
                 }
             }
             *text = phurax_ai::guard::sanitize(text);
+        }
+        // Across passage boundaries: the text as a whole.
+        let scan = phurax_ai::guard::scan(&format!("Title: {title}\n\n{text}"));
+        if suspicious(&scan) {
+            tracing::warn!(doc = %id, findings = ?scan.findings,
+                "possible prompt injection in a document, across passages");
+            if cfg.injection == "reject" {
+                return Err(Error::bad_request(format!(
+                    "document `{id}` contains text that looks like a prompt injection \
+                     (across passages); it was not added"
+                )));
+            }
         }
         Ok(texts)
     }
