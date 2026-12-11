@@ -103,6 +103,11 @@ A start error is a `configuration error:` line that names the key or environment
 | A certificate error towards the identity provider, Vault or an internal API | Name the internal authority once: `[network] ca_certs = ["/path/root-ca.pem"]`. Never turn certificate checks off. |
 | The identity provider or a partner API is only reachable through a proxy | `[network] proxy = "http://host:port"`; a REST client also needs `proxy = true` and a `base_url`. Setting `HTTP_PROXY` does nothing for REST clients, on purpose. |
 | Users have the right directory groups but get `403` | The token carries group ids, not role names: map them in `[auth.oidc.role_mapping]`. With a mapping only mapped values grant roles. |
+| Users of a further identity provider get `403` | `[auth.oidc.issuers.<name>]` grants no roles or permissions of its own: map them in `[auth.oidc.issuers.<name>.role_mapping]`. `trust_roles = true` only when that provider's admins may hand out this application's roles. |
+| `` `auth.oidc.issuers.<name>.permissions_claim` would take permissions from another identity provider's tokens `` | Remove `permissions_claim` there, or set `trust_roles = true` under the issuer if its admins are trusted with this application's permissions. |
+| `app.name (or app.namespace) must be set in prod when Redis is used` | Set `[app] name = "orders"` (or `PHURAX_APP__NAME`); staging and prod on one Redis need two values. |
+| `app.store_secret must be at least 32 bytes` | `PHURAX_APP__STORE_SECRET=$(openssl rand -base64 48)`, the same on every instance. |
+| `mcp.resource is missing` (prod with OIDC) | Set `[mcp] resource` to the public URL of the MCP endpoint, e.g. `"https://api.example.com/mcp"`. |
 | Dev Service images cannot be pulled | `[devservices] registry = "registry.corp/mirror"`, or one image with `[devservices.<name>] image`. |
 | `db.url is not a valid … URL` | Use the form the message names for the enabled database (`postgres://`, `mysql://`, `sqlite://`, `mssql://`, `oracle://`, `mongodb://`, `cassandra://`). The feature chooses the driver, not the URL. |
 | `cannot load the Oracle Instant Client` (DPI-1047) | Install the Oracle Instant Client on the machine and in the container image, then set `db.oracle.lib_dir` (`PHURAX_DB__ORACLE__LIB_DIR`) or `LD_LIBRARY_PATH`. |
@@ -137,6 +142,10 @@ A start error is a `configuration error:` line that names the key or environment
 | `403 the link is invalid or has expired` | A `#[signed_url]` link was changed, expired, made with a key no longer configured, or used on another path; the audit log line `signed_url.refused` has the reason. Make a new link; a proxy that re-encodes the path or query breaks links too. |
 | `500` with only an `error_id` | An internal error. The message is in the server log under that id, on purpose. |
 | `503 the request took too long` | The handler exceeded `http.request_timeout_secs`. |
+| `403 log in again to add a passkey` | The last identity-provider login is older than `[auth.passkeys] register_max_auth_age_secs`. Send the user to `/auth/login?reauth=true&return_to=…`, then register. |
+| `400 the query has N root fields (aliases included)` (GraphQL) | The request runs more root fields than `[graphql] max_root_fields` (20) or `max_root_mutations` (10); aliases and fragments count. Split the request. |
+| `413` from an `#[idempotent]` upload endpoint | The body is read up to `[http.idempotency] max_request_bytes` (default `http.max_body_bytes`) to fingerprint it: raise it for that endpoint's size. |
+| `503` from an `#[idempotent]` endpoint with the memory store | The store is full of other callers' unexpired keys; they are never evicted. Raise `max_entries`/`max_memory_bytes` for one `ttl_secs` of keys, or use `store = "redis"`. |
 | `503 the service is overloaded` (with `Retry-After`) | More requests were in flight than `[http.load_shedding]` allows. Make the handlers faster or raise `max_in_flight`/`max_limit` after measuring; don't switch `mode = "off"` to hide an overload. |
 | `428 this request must be conditional` | The endpoint checks `IfMatch`: GET the resource first and send its `ETag` as `If-Match`. Use `check_if_present` only if blind overwrites are acceptable. |
 | `412 the resource has changed since it was read` | Another client updated it (or `If-Match` was weak or malformed). GET it again, reapply the change, retry with the new ETag. |

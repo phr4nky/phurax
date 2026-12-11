@@ -106,9 +106,14 @@ roles_claim = "groups"
 ```
 
 Each provider has its own keys, audience, claims and mapping. The `iss` claim of a token only
-selects whose rules apply; the signature decides. A token signed by one provider that names another
-is refused, as is any issuer that is not listed. Outside dev/test every provider needs an
-`audience` and `https`. Cookie sessions (`[auth.session]`) log in at the provider of `[auth.oidc]`.
+selects whose rules apply; the signature decides. A further provider grants no roles and no
+permissions of its own unless they are mapped with `role_mapping`; only when you trust its
+administrators with this application's roles, set `trust_roles = true` under
+`[auth.oidc.issuers.<name>]` (`permissions_claim` there needs it too). Tokens of `[auth.oidc]` whose
+`sub` or tenant starts with `oidc:`, `mtls:` or `api-key:` are refused. A token signed by one
+provider that names another is refused, as is any issuer that is not listed. Outside dev/test every
+provider needs an `audience` and `https`. Cookie sessions (`[auth.session]`) log in at the provider
+of `[auth.oidc]`.
 
 ## Internal mirrors and restricted build environments
 
