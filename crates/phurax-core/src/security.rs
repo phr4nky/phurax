@@ -230,8 +230,9 @@ impl Principal {
         unix_time(exp)
     }
 
-    /// When a long-lived connection opened with this principal (WebSocket,
-    /// WebTransport) closes: [`expires_at`](Self::expires_at), or earlier
+    /// When a long-lived connection or stream opened with this principal
+    /// (WebSocket, WebTransport, server-sent events, other streamed response
+    /// bodies, gRPC streams, streamed MCP tool calls) ends: [`expires_at`](Self::expires_at), or earlier
     /// for credentials that must be checked again while in use (claim
     /// `revalidate_at`: passkey sessions after 5 minutes and API keys after
     /// 15, so a logout, a removed passkey or a revoked key reaches open

@@ -136,7 +136,7 @@ pub async fn __guard(
         done: false,
     });
     let signed = req.extensions().get::<phurax_core::SignedUrlGrant>();
-    // An event stream ends with the credential it was opened with: the
+    // A streamed response ends with the credential it was opened with: the
     // principal's, or a signed link's own expiry.
     let stream_bound = principal
         .as_ref()

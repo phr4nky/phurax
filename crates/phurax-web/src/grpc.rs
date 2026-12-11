@@ -28,6 +28,11 @@
 //!
 //! - The access rule runs before the request message, or the first message
 //!   of a request stream, is read.
+//! - Streams end with the caller's credential, as WebSockets and event
+//!   streams do: at [`Principal::revalidate_at`] (a token's `exp`, passkey
+//!   sessions after 5 minutes, API keys after 15) a response stream ends
+//!   with `UNAUTHENTICATED`, and so does a call still reading its request
+//!   stream; the caller calls again with a valid credential.
 //! - Every message of a request stream is limited to `http.max_body_bytes`
 //!   and validated.
 //! - `application/grpc` requests over HTTP/2, and gRPC-Web
@@ -277,6 +282,10 @@ fn finish(mut res: Response, code: Code) -> Response {
         HeaderValue::from_static("gzip, identity"),
     );
     res.extensions_mut().insert(Outcome(code));
+    // One complete message, or a [`StreamBody`] that ends with the
+    // credential itself (with `UNAUTHENTICATED`): the generic cut of
+    // streamed responses would end it without a status.
+    res.extensions_mut().insert(crate::sse::CredentialBound);
     res
 }
 
@@ -890,11 +899,34 @@ fn frame_of(message: &impl prost::Message) -> Result<Bytes, Status> {
     Ok(Bytes::from(frame))
 }
 
+/// When a stream of the caller ends: at [`Principal::revalidate_at`] (a
+/// token's `exp`, passkey sessions after 5 minutes, API keys after 15), as
+/// WebSockets and event streams end then. The caller calls again, and the
+/// new call is authenticated again.
+fn credential_end(principal: Option<&Principal>) -> Option<tokio::time::Instant> {
+    let at = principal?.revalidate_at()?;
+    let left = at
+        .duration_since(std::time::SystemTime::now())
+        .unwrap_or_default();
+    Some(tokio::time::Instant::now() + left.min(MAX_DEADLINE))
+}
+
+fn credential_expired() -> Status {
+    tracing::info!(target: "phurax::audit", action = "grpc.expired", "gRPC stream ended: its credential expired");
+    Status::new(
+        Code::Unauthenticated,
+        "the credential of the call expired or must be checked again",
+    )
+}
+
 /// The body of a streamed response: one frame per message, then the status
-/// as trailers.
+/// as trailers. It ends at the client's deadline and at the end of the
+/// caller's credential.
 struct StreamBody<T> {
     messages: Option<Messages<T>>,
     deadline: Option<Pin<Box<tokio::time::Sleep>>>,
+    /// When the caller's credential ends or must be checked again.
+    credential: Option<Pin<Box<tokio::time::Sleep>>>,
     recorder: Option<Recorder>,
 }
 
@@ -912,11 +944,17 @@ impl<T: prost::Message> http_body::Body for StreamBody<T> {
         };
         let span = this.recorder.as_ref().map(|r| r.span.clone());
         let _entered = span.as_ref().map(tracing::Span::enter);
+        let credential_ended = this
+            .credential
+            .as_mut()
+            .is_some_and(|d| d.as_mut().poll(cx).is_ready());
         let expired = this
             .deadline
             .as_mut()
             .is_some_and(|d| d.as_mut().poll(cx).is_ready());
-        let end = if expired {
+        let end = if credential_ended {
+            credential_expired()
+        } else if expired {
             Status::new(Code::DeadlineExceeded, "the deadline of the call passed")
         } else {
             match messages.as_mut().poll_next(cx) {
@@ -932,6 +970,7 @@ impl<T: prost::Message> http_body::Body for StreamBody<T> {
         // Dropped here, so the method stops with the stream.
         this.messages = None;
         this.deadline = None;
+        this.credential = None;
         if let Some(recorder) = this.recorder.take() {
             recorder.finish(end.code);
         }
@@ -953,6 +992,10 @@ impl<T> Drop for StreamBody<T> {
 /// What an RPC method takes: one message or [`Streaming`].
 #[doc(hidden)]
 pub trait __Incoming: Sized {
+    /// The caller sends a stream: the method runs only as long as the
+    /// caller's credential holds.
+    const STREAMS: bool = false;
+
     fn read(parts: &Parts, body: Body) -> impl Future<Output = Result<Self, Status>> + Send;
 }
 
@@ -963,6 +1006,8 @@ impl<T: prost::Message + Default> __Incoming for T {
 }
 
 impl<T: prost::Message + Default> __Incoming for Streaming<T> {
+    const STREAMS: bool = true;
+
     fn read(parts: &Parts, body: Body) -> impl Future<Output = Result<Self, Status>> + Send {
         let max = max_message(parts);
         let gzip = request_encoding(&parts.headers);
@@ -989,6 +1034,7 @@ pub trait __Outgoing {
 pub struct __Call {
     recorder: Recorder,
     deadline: Option<tokio::time::Instant>,
+    credential: Option<tokio::time::Instant>,
 }
 
 impl<T: prost::Message> __Outgoing for T {
@@ -1012,6 +1058,9 @@ impl<T: prost::Message + 'static> __Outgoing for ResponseStream<T> {
             messages: Some(self.messages),
             deadline: call
                 .deadline
+                .map(|at| Box::pin(tokio::time::sleep_until(at))),
+            credential: call
+                .credential
                 .map(|at| Box::pin(tokio::time::sleep_until(at))),
             recorder: Some(call.recorder),
         };
@@ -1040,22 +1089,37 @@ where
             .map_err(Status::from)?;
         let limit =
             deadline(&parts.headers)?.map(|d| tokio::time::Instant::now() + d.min(MAX_DEADLINE));
+        let credential = credential_end(parts.extensions.get::<Principal>());
         request_encoding(&parts.headers)?;
         let message = In::read(&parts, body).await?;
-        let reply = match limit {
-            Some(at) => tokio::time::timeout_at(at, call(parts, message))
+        let run = async {
+            match limit {
+                Some(at) => tokio::time::timeout_at(at, call(parts, message))
+                    .await
+                    .map_err(|_| {
+                        Status::new(Code::DeadlineExceeded, "the deadline of the call passed")
+                    })?,
+                None => call(parts, message).await,
+            }
+        };
+        // A request stream is read only while the credential holds; the
+        // method (and the stream) is dropped then.
+        let reply = match credential.filter(|_| In::STREAMS) {
+            Some(at) => tokio::time::timeout_at(at, run)
                 .await
-                .map_err(|_| {
-                    Status::new(Code::DeadlineExceeded, "the deadline of the call passed")
-                })?,
-            None => call(parts, message).await,
+                .map_err(|_| credential_expired())?,
+            None => run.await,
         }?;
-        Ok::<_, Status>((reply, limit))
+        Ok::<_, Status>((reply, limit, credential))
     }
     .instrument(span)
     .await;
     match result {
-        Ok((reply, deadline)) => reply.__respond(__Call { recorder, deadline }),
+        Ok((reply, deadline, credential)) => reply.__respond(__Call {
+            recorder,
+            deadline,
+            credential,
+        }),
         Err(status) => {
             recorder.finish(status.code);
             status.response()
@@ -2005,6 +2069,177 @@ fn pascal_case(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod credential_end {
+        use std::time::SystemTime;
+
+        use super::*;
+
+        static RPC: Rpc = Rpc {
+            service: "test.v1.Marker",
+            method: "Watch",
+            path: "/test.v1.Marker/Watch",
+            handler: "Marker::watch",
+            access: Access::Authenticated,
+        };
+
+        fn unix(after: Duration) -> u64 {
+            (SystemTime::now() + after)
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_secs()
+        }
+
+        /// A call of a principal with these claims and one request message.
+        fn request(claims: serde_json::Value) -> Request {
+            let frame = frame_of(&"marker".to_string()).unwrap();
+            with_body(claims, Body::from(frame))
+        }
+
+        /// A call whose request stream never ends (a client that keeps it
+        /// open).
+        fn open_request(claims: serde_json::Value) -> Request {
+            let open = futures_util::stream::pending::<Result<Bytes, std::io::Error>>();
+            with_body(claims, Body::from_stream(open))
+        }
+
+        fn with_body(claims: serde_json::Value, body: Body) -> Request {
+            let mut p = Principal::new("marker-user", ["user"]);
+            p.claims = claims;
+            let mut req = Request::new(body);
+            req.extensions_mut().insert(p);
+            req
+        }
+
+        /// One message every second, without end.
+        fn endless() -> ResponseStream<String> {
+            ResponseStream::from_stream(futures_util::stream::unfold(0u64, |n| async move {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                Some((Ok::<_, Error>(format!("marker-{n}")), n + 1))
+            }))
+        }
+
+        async fn server_stream(claims: serde_json::Value) -> Response {
+            __call::<String, ResponseStream<String>, _, _>(&RPC, request(claims), |_, _| async {
+                Ok(endless())
+            })
+            .await
+        }
+
+        /// Reads the body to its end: the number of messages and the final
+        /// trailers.
+        async fn drain(res: Response) -> (usize, Option<HeaderMap>) {
+            let mut body = res.into_body();
+            let mut messages = 0;
+            while let Some(frame) = body.frame().await {
+                match frame.unwrap().into_trailers() {
+                    Ok(trailers) => return (messages, Some(trailers)),
+                    Err(_) => messages += 1,
+                }
+            }
+            (messages, None)
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn server_streams_end_when_the_credential_expires() {
+            // An API key's bound for open connections.
+            let res =
+                server_stream(serde_json::json!({"revalidate_at": unix(Duration::from_secs(60))}))
+                    .await;
+            assert!(
+                res.extensions()
+                    .get::<crate::sse::CredentialBound>()
+                    .is_some(),
+                "the generic cut leaves the stream to its own trailers"
+            );
+            let (messages, trailers) = tokio::time::timeout(Duration::from_secs(62), drain(res))
+                .await
+                .expect("the stream ends at revalidate_at");
+            assert!(messages > 50, "messages flowed until then: {messages}");
+            let status = __status_of(&trailers.expect("a status")).unwrap();
+            assert_eq!(status.code, Code::Unauthenticated);
+
+            // A token's own `exp`, also when the client asks for a later
+            // deadline.
+            let mut req = request(serde_json::json!({"exp": unix(Duration::from_secs(30))}));
+            req.headers_mut()
+                .insert("grpc-timeout", HeaderValue::from_static("1H"));
+            let res = __call::<String, ResponseStream<String>, _, _>(&RPC, req, |_, _| async {
+                Ok(endless())
+            })
+            .await;
+            let (_, trailers) = tokio::time::timeout(Duration::from_secs(32), drain(res))
+                .await
+                .expect("the credential ends before the client's deadline");
+            assert_eq!(
+                __status_of(&trailers.unwrap()).unwrap().code,
+                Code::Unauthenticated
+            );
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn streams_without_expiry_keep_flowing() {
+            // A client certificate or test identity: no expiry.
+            let res = server_stream(serde_json::json!({})).await;
+            assert!(
+                tokio::time::timeout(Duration::from_secs(3600), drain(res))
+                    .await
+                    .is_err(),
+                "no bound"
+            );
+            // The client's deadline still applies, with its own status.
+            let mut req = request(serde_json::json!({"exp": unix(Duration::from_secs(3600))}));
+            req.headers_mut()
+                .insert("grpc-timeout", HeaderValue::from_static("10S"));
+            let res = __call::<String, ResponseStream<String>, _, _>(&RPC, req, |_, _| async {
+                Ok(endless())
+            })
+            .await;
+            let (_, trailers) = tokio::time::timeout(Duration::from_secs(12), drain(res))
+                .await
+                .unwrap();
+            assert_eq!(
+                __status_of(&trailers.unwrap()).unwrap().code,
+                Code::DeadlineExceeded
+            );
+        }
+
+        /// A client-streaming method that reads until the caller is done.
+        async fn upload(claims: serde_json::Value) -> Response {
+            __call::<Streaming<String>, String, _, _>(
+                &RPC,
+                open_request(claims),
+                |_, mut messages| async move {
+                    let mut n = 0;
+                    while messages.message().await?.is_some() {
+                        n += 1;
+                    }
+                    Ok(format!("marker-{n}"))
+                },
+            )
+            .await
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn request_streams_end_when_the_credential_expires() {
+            let res = tokio::time::timeout(
+                Duration::from_secs(62),
+                upload(serde_json::json!({"revalidate_at": unix(Duration::from_secs(60))})),
+            )
+            .await
+            .expect("the call ends at revalidate_at");
+            assert_eq!(
+                __status_of(res.headers()).unwrap().code,
+                Code::Unauthenticated
+            );
+            // Control: without expiry, the method keeps reading.
+            assert!(
+                tokio::time::timeout(Duration::from_secs(3600), upload(serde_json::json!({})))
+                    .await
+                    .is_err()
+            );
+        }
+    }
 
     #[test]
     fn messages_are_percent_encoded() {
