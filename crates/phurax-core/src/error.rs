@@ -212,8 +212,15 @@ impl Error {
             let mut p = Problem::new(status, None);
             p.error_id = Some(id);
             p
-        } else if let Self::Validation(errors) = self {
+        } else if let Self::Validation(mut errors) = self {
             let mut p = Problem::new(status, Some("the request is invalid".into()));
+            if errors.len() > crate::validate::MAX_FIELD_ERRORS {
+                errors.truncate(crate::validate::MAX_FIELD_ERRORS);
+                p.detail = Some(format!(
+                    "the request is invalid (the first {} errors)",
+                    crate::validate::MAX_FIELD_ERRORS
+                ));
+            }
             p.errors = errors;
             p
         } else {

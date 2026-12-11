@@ -7,6 +7,7 @@
 //! max_body_bytes = 1048576          # larger requests get 413
 //! request_timeout_secs = 30         # slower handlers get 503 (0 = off)
 //! max_connections = 10000           # open connections (see `server`)
+//! max_connections_per_client = 256  # of one client address (0 = off)
 //! header_read_timeout_secs = 30     # slow request headers are cut off
 //! idle_timeout_secs = 300           # silent connections close (0 = off)
 //!
@@ -34,7 +35,7 @@
 //! max_in_flight = 100               # more concurrent requests get 503
 //! ```
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -82,6 +83,7 @@ struct HttpConfig {
     deprecation: serde::de::IgnoredAny,
     // The listener's limits: read and checked by `ConnectionLimits::load`.
     max_connections: serde::de::IgnoredAny,
+    max_connections_per_client: serde::de::IgnoredAny,
     header_read_timeout_secs: serde::de::IgnoredAny,
     idle_timeout_secs: serde::de::IgnoredAny,
 }
@@ -101,6 +103,7 @@ impl Default for HttpConfig {
             uploads: Default::default(),
             deprecation: Default::default(),
             max_connections: Default::default(),
+            max_connections_per_client: Default::default(),
             header_read_timeout_secs: Default::default(),
             idle_timeout_secs: Default::default(),
         }
@@ -770,56 +773,72 @@ pub(crate) fn rate_key(ip: IpAddr, ipv6_prefix: u8) -> IpAddr {
     }
 }
 
-/// Clients the per-IP limiter tracks at most. Past it (after dropping the
-/// windows that ended), a client it does not know yet is refused until
-/// windows end: the map never grows past it, and a flood from many
-/// addresses cannot slip through untracked.
+/// Clients the per-IP limiter tracks at most. Past it, the client whose
+/// window began first is dropped (it starts a fresh window on its next
+/// request): the map never grows past it, and a flood from many addresses
+/// never locks out clients the limiter does not know yet.
 const RATE_CLIENTS: usize = 100_000;
 
-/// Windows of the per-IP limiter, with the last sweep of ended ones.
+/// How long a client's budget lasts.
+const RATE_WINDOW: Duration = Duration::from_secs(60);
+
+/// Windows of the per-IP limiter, and their starts in the order they
+/// began (oldest first). An entry of `order` whose window was replaced
+/// since is skipped when it comes up.
 struct Windows {
     map: HashMap<IpAddr, (Instant, u32)>,
-    swept: Instant,
+    order: VecDeque<(IpAddr, Instant)>,
 }
 
 impl Windows {
     fn new() -> Self {
         Self {
             map: HashMap::new(),
-            swept: Instant::now(),
+            order: VecDeque::new(),
         }
     }
 
+    /// Drops the oldest window (`order`'s front) if it is still current.
+    fn pop_oldest(&mut self) -> Option<Instant> {
+        let (key, start) = self.order.pop_front()?;
+        if self.map.get(&key).is_some_and(|(s, _)| *s == start) {
+            self.map.remove(&key);
+        }
+        Some(start)
+    }
+
     /// Counts a request of `key` at `now`: `Some(secs)` to wait when over
-    /// `limit` (or when the table is full and `key` is new).
+    /// `limit`. Amortised O(1): every window is queued once and dropped
+    /// once, when it ends or when room is needed.
     fn hit(&mut self, key: IpAddr, limit: u32, max: usize, now: Instant) -> Option<u64> {
-        const WINDOW: Duration = Duration::from_secs(60);
-        // Ended windows go once a minute, or when the table is full (at
-        // most once a second, so a full table does not cost a scan per
-        // request).
-        let full = self.map.len() >= max && !self.map.contains_key(&key);
-        if now.duration_since(self.swept) >= WINDOW
-            || (full && now.duration_since(self.swept) >= Duration::from_secs(1))
+        // Ended windows go first, oldest first.
+        while self
+            .order
+            .front()
+            .is_some_and(|(_, start)| now.saturating_duration_since(*start) >= RATE_WINDOW)
         {
-            self.map
-                .retain(|_, (start, _)| now.duration_since(*start) < WINDOW);
-            self.swept = now;
+            self.pop_oldest();
         }
-        if self.map.len() >= max && !self.map.contains_key(&key) {
-            let oldest = self.map.values().map(|(start, _)| *start).min();
-            let wait = oldest.map_or(60, |start| {
-                60u64.saturating_sub(now.duration_since(start).as_secs())
-            });
-            return Some(wait.max(1));
+        if !self.map.contains_key(&key) {
+            // Full: make room by dropping the oldest windows, never by
+            // refusing the new client.
+            while self.map.len() >= max.max(1) {
+                if self.pop_oldest().is_none() {
+                    break;
+                }
+            }
+            self.map.insert(key, (now, 0));
+            self.order.push_back((key, now));
         }
-        let entry = self.map.entry(key).or_insert((now, 0));
-        if now.duration_since(entry.0) >= WINDOW {
+        let entry = self.map.get_mut(&key)?;
+        if now.saturating_duration_since(entry.0) >= RATE_WINDOW {
             *entry = (now, 0);
+            self.order.push_back((key, now));
         }
         entry.1 = entry.1.saturating_add(1);
         (entry.1 > limit).then(|| {
             60u64
-                .saturating_sub(now.duration_since(entry.0).as_secs())
+                .saturating_sub(now.saturating_duration_since(entry.0).as_secs())
                 .max(1)
         })
     }
@@ -1044,34 +1063,43 @@ mod tests {
     #[test]
     fn the_per_ip_table_is_bounded() {
         let mut w = Windows::new();
-        let t = w.swept;
+        let t = Instant::now();
         let ip = |i: u32| IpAddr::from(std::net::Ipv4Addr::from(0x0a00_0000 + i));
         for i in 0..100 {
-            assert_eq!(w.hit(ip(i), 10, 100, t), None);
+            assert_eq!(
+                w.hit(ip(i), 10, 100, t + Duration::from_millis(u64::from(i))),
+                None
+            );
         }
-        // Full: a new client waits, known ones go on.
-        assert!(
-            w.hit(ip(1000), 10, 100, t + Duration::from_secs(2))
-                .is_some()
-        );
-        assert_eq!(w.hit(ip(5), 10, 100, t + Duration::from_secs(2)), None);
+        // Full: a new client is let in (never 429 for being new); the
+        // oldest window makes room.
+        let later = t + Duration::from_secs(2);
+        assert_eq!(w.hit(ip(1000), 10, 100, later), None);
         assert_eq!(w.map.len(), 100);
-        // Once their windows ended, the table makes room.
-        assert_eq!(w.hit(ip(1000), 10, 100, t + Duration::from_secs(61)), None);
-        assert!(w.map.len() <= 100);
-        // Ended windows are dropped once a minute also below the cap.
+        assert!(!w.map.contains_key(&ip(0)), "the oldest window was dropped");
+        assert_eq!(w.hit(ip(5), 10, 100, later), None);
+        // A flood of new addresses never locks anyone out, and the table
+        // and its queue stay bounded.
+        for i in 0..10_000 {
+            assert_eq!(w.hit(ip(2000 + i), 10, 100, later), None);
+        }
+        assert_eq!(w.hit(ip(99_999), 10, 100, later), None);
+        assert_eq!(w.map.len(), 100);
+        assert!(w.order.len() <= 200, "{}", w.order.len());
+        // Ended windows are dropped also below the cap.
         let mut w = Windows::new();
-        let t = w.swept;
         w.hit(ip(1), 10, 100, t);
-        w.hit(ip(2), 10, 100, t + Duration::from_secs(121));
+        w.hit(ip(2), 10, 100, t + Duration::from_secs(61));
         assert_eq!(w.map.len(), 1);
-        // The limit itself.
+        assert_eq!(w.order.len(), 1);
+        // The limit itself, and a fresh budget after the window.
         let mut w = Windows::new();
-        let t = w.swept;
         for _ in 0..3 {
             assert_eq!(w.hit(ip(1), 3, 100, t), None);
         }
         assert_eq!(w.hit(ip(1), 3, 100, t), Some(60));
+        assert_eq!(w.hit(ip(1), 3, 100, t + Duration::from_secs(30)), Some(30));
+        assert_eq!(w.hit(ip(1), 3, 100, t + Duration::from_secs(60)), None);
     }
 
     #[test]

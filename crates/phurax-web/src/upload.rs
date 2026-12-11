@@ -340,10 +340,15 @@ const MARKUP_TAGS: &[&str] = &[
 
 /// Whether text holds markup a browser would act on: a doctype, comment,
 /// CDATA section or processing instruction (`<!`, `<?`), a namespaced
-/// element (`<svg:svg`, `<xsl:…`), or a known HTML/SVG/MathML element, open
-/// or closing, in any case, wherever it appears. `<name` counts only when
-/// the name ends (space, `>` or `/`), so `<ada@example.com>` is text.
+/// element (`<svg:svg`, `<xsl:…`), a known HTML/SVG/MathML element, open
+/// or closing, or any element (also an unknown or custom one) with an
+/// event-handler attribute (`on…`), in any case, wherever it appears.
+/// `<name` counts only when the name ends (space, `>` or `/`), so
+/// `<ada@example.com>` is text.
 fn has_markup(text: &[u8]) -> bool {
+    if HandlerScan::default().feed(text) {
+        return true;
+    }
     let lower = text.to_ascii_lowercase();
     let mut at = 0;
     while let Some(i) = lower[at..].iter().position(|b| *b == b'<') {
@@ -352,6 +357,7 @@ fn has_markup(text: &[u8]) -> bool {
         if matches!(rest.first(), Some(b'!' | b'?')) {
             return true;
         }
+
         let rest = rest.strip_prefix(b"/").unwrap_or(rest);
         let len = rest
             .iter()
@@ -380,6 +386,106 @@ fn has_markup(text: &[u8]) -> bool {
 
 /// Bytes of the end of one chunk kept to find markup split across chunks.
 const MARKUP_CARRY: usize = 32;
+
+/// Where an HTML tokenizer is, as far as event-handler attributes matter.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Tok {
+    #[default]
+    Text,
+    /// After `<`.
+    Lt,
+    TagName,
+    BeforeAttr,
+    AttrName,
+    AfterAttrName,
+    BeforeValue,
+    Quoted(u8),
+    Unquoted,
+}
+
+/// Finds elements of any name (also unknown or custom ones) with an
+/// event-handler attribute (`on` + letter), the way an HTML tokenizer reads
+/// tags: quoted values may hold `>`, a quote inside an unquoted value is a
+/// character, `/` separates attributes. Fed piece by piece, it keeps its
+/// place between pieces, so a long tag split across chunks is still read
+/// as one.
+#[derive(Clone, Debug, Default)]
+struct HandlerScan {
+    tok: Tok,
+    name: [u8; 3],
+    name_len: usize,
+    found: bool,
+}
+
+impl HandlerScan {
+    /// Reads `bytes`; `true` once a handler was seen.
+    fn feed(&mut self, bytes: &[u8]) -> bool {
+        for &b in bytes {
+            if self.found {
+                break;
+            }
+            let b = b.to_ascii_lowercase();
+            let ws = b.is_ascii_whitespace();
+            self.tok = match self.tok {
+                Tok::Text if b == b'<' => Tok::Lt,
+                Tok::Text => Tok::Text,
+                Tok::Lt if b.is_ascii_alphabetic() => Tok::TagName,
+                Tok::Lt if b == b'<' => Tok::Lt,
+                Tok::Lt => Tok::Text,
+                Tok::TagName if ws || b == b'/' => Tok::BeforeAttr,
+                Tok::TagName if b == b'>' => Tok::Text,
+                Tok::TagName => Tok::TagName,
+                Tok::BeforeAttr | Tok::AfterAttrName if ws => self.tok,
+                Tok::BeforeAttr | Tok::AfterAttrName if b == b'/' => Tok::BeforeAttr,
+                Tok::BeforeAttr | Tok::AfterAttrName if b == b'>' => Tok::Text,
+                Tok::AfterAttrName if b == b'=' => Tok::BeforeValue,
+                Tok::BeforeAttr | Tok::AfterAttrName => {
+                    self.name_len = 0;
+                    self.name_byte(b);
+                    Tok::AttrName
+                }
+                Tok::AttrName if ws => Tok::AfterAttrName,
+                Tok::AttrName if b == b'/' => Tok::BeforeAttr,
+                Tok::AttrName if b == b'>' => Tok::Text,
+                Tok::AttrName if b == b'=' => Tok::BeforeValue,
+                Tok::AttrName => {
+                    self.name_byte(b);
+                    Tok::AttrName
+                }
+                Tok::BeforeValue if ws => Tok::BeforeValue,
+                Tok::BeforeValue if b == b'"' || b == b'\'' => Tok::Quoted(b),
+                Tok::BeforeValue if b == b'>' => Tok::Text,
+                Tok::BeforeValue => Tok::Unquoted,
+                // After a quoted value anything but whitespace, `/` or `>`
+                // starts the next attribute: the state before a name.
+                Tok::Quoted(q) if b == q => Tok::BeforeAttr,
+                Tok::Quoted(q) => Tok::Quoted(q),
+                Tok::Unquoted if ws => Tok::BeforeAttr,
+                Tok::Unquoted if b == b'>' => Tok::Text,
+                Tok::Unquoted => Tok::Unquoted,
+            };
+        }
+        self.found
+    }
+
+    fn name_byte(&mut self, b: u8) {
+        if self.name_len < 3 {
+            self.name[self.name_len] = b;
+            self.name_len += 1;
+            if self.name_len == 3 && self.name[..2] == *b"on" && self.name[2].is_ascii_alphabetic()
+            {
+                self.found = true;
+            }
+        }
+    }
+}
+
+/// A text file's scan while it is read: the end of the last chunk, for
+/// tags split across chunks, and the tokenizer for event handlers.
+struct TextScan {
+    carry: Vec<u8>,
+    handlers: HandlerScan,
+}
 
 /// Bytes read before a file's type is decided.
 const SNIFF_BYTES: usize = 512;
@@ -493,8 +599,14 @@ impl Uploads {
         let read = head.len() as u64;
         // Text stays text to its end: markup after the first bytes is
         // refused while reading, like markup at the start.
-        let scan = (family(content_type) == Some(Family::Text))
-            .then(|| head[head.len().saturating_sub(MARKUP_CARRY)..].to_vec());
+        let scan = (family(content_type) == Some(Family::Text)).then(|| {
+            let mut handlers = HandlerScan::default();
+            handlers.feed(&head);
+            TextScan {
+                carry: head[head.len().saturating_sub(MARKUP_CARRY)..].to_vec(),
+                handlers,
+            }
+        });
         Ok(Some(Upload {
             name,
             file_name: Some(clean_name(&raw_name)),
@@ -571,8 +683,9 @@ pub struct Upload {
     limit: u64,
     config: Arc<UploadConfig>,
     /// A text file checked for markup as it is read (the end of the
-    /// previous chunk, to see tags split across chunks); `None` when not.
-    scan: Option<Vec<u8>>,
+    /// previous chunk, to see tags split across chunks, and the event
+    /// handler tokenizer); `None` when not.
+    scan: Option<TextScan>,
 }
 
 /// A file [`Upload::save`] stored.
@@ -630,15 +743,15 @@ impl Upload {
                 };
                 return Err(too_large(what, self.limit));
             }
-            if let Some(carry) = self.scan.as_mut() {
-                let mut window = std::mem::take(carry);
+            if let Some(scan) = self.scan.as_mut() {
+                let mut window = std::mem::take(&mut scan.carry);
                 window.extend_from_slice(c);
-                if has_markup(&window) {
+                if scan.handlers.feed(c) || has_markup(&window) {
                     return Err(unsupported(
                         "the file holds markup (HTML, SVG or XML) and is not accepted as text",
                     ));
                 }
-                *carry = window[window.len().saturating_sub(MARKUP_CARRY)..].to_vec();
+                scan.carry = window[window.len().saturating_sub(MARKUP_CARRY)..].to_vec();
             }
         }
         Ok(chunk)
@@ -799,6 +912,14 @@ mod tests {
             b"text then <iframe src=//evil.test></iframe>",
             b"<details open ontoggle=alert(1)>",
             b"</title><script>x</script>",
+            // Unknown and custom elements with event handlers.
+            b"<x onfocus=alert(1) autofocus>",
+            b"<my-widget tabindex=1 ONFOCUS=alert(1)>",
+            b"<x/onfocus=alert(1)>",
+            b"<x title=\">\" onfocus=alert(1)>",
+            b"<x a=\"1\"onfocus=alert(1)>",
+            b"<x a=b\"c onfocus=alert(1)>",
+            b"<x$y onpointerenter=alert(1)>",
         ] {
             assert_eq!(sniff(active), Some(Family::Active), "{active:?}");
         }
@@ -810,6 +931,9 @@ mod tests {
             b"x <3 y",
             b"<<<>>>",
             b"ends with <scr",
+            b"<x title=\"onfocus=1\">",
+            b"Vec<T> on stack",
+            b"<x data-on=1 no=2>",
         ] {
             assert_eq!(sniff(text), Some(Family::Text), "{text:?}");
         }
@@ -850,6 +974,17 @@ Content-Type: text/plain\r\n\r\n"
         text.extend_from_slice(b"<scr");
         text.extend_from_slice(b"ipt>steal()</script>");
         // Pieces of 7 bytes: the tag is split across them.
+        let mut u = uploads(&text, 7);
+        let mut file = u.next().await.unwrap().unwrap();
+        assert_eq!(file.content_type(), "text/plain");
+        let err = file.bytes().await.unwrap_err();
+        assert!(err.to_string().contains("markup"), "{err}");
+        // An unknown element whose handler comes after a long attribute,
+        // far past the bytes carried from chunk to chunk.
+        let mut text = b"plain line\n".repeat(100);
+        text.extend_from_slice(b"<x-y title=\"");
+        text.extend(std::iter::repeat_n(b'a', 2000));
+        text.extend_from_slice(b"\" onfocus=steal() autofocus>");
         let mut u = uploads(&text, 7);
         let mut file = u.next().await.unwrap().unwrap();
         assert_eq!(file.content_type(), "text/plain");

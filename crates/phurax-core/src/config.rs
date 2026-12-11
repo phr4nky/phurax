@@ -362,12 +362,16 @@ pub fn is_key_ring_entry(key: &str) -> bool {
 }
 
 /// Masks the credentials of a URL: the password in
-/// `postgres://user:pw@host/db` and the values of query parameters such as
+/// `postgres://user:pw@host/db`, a userinfo without a colon (a token, as in
+/// `https://TOKEN@host/repo`), and the values of query parameters such as
 /// `?password=…`, `?sslpassword=…` or `?token=…`.
 ///
 /// The user information ends at the *last* `@`: a password may contain `/`,
-/// `?`, `#` or `@`, so cutting at those first would leak it. A URL with an
-/// `@` in its path may be masked more than needed, never less.
+/// `?`, `#` or `@`, so cutting at those first would leak it. Everything
+/// before that `@` is hidden except a plain user name (text before the
+/// first `:` without `/`, `?` or `#`). So a URL with an `@` in its path or
+/// query may be masked more than needed, never less: when that `@` sits in
+/// the query, credential parameters after it are masked too.
 pub fn mask_url_password(value: &str) -> String {
     let Some(scheme_end) = value.find("://") else {
         return value.to_string();
@@ -375,26 +379,41 @@ pub fn mask_url_password(value: &str) -> String {
     let scheme = &value[..scheme_end];
     let mut rest = &value[scheme_end + 3..];
     let mut out = format!("{scheme}://");
+    // Set when the cut at the last `@` fell inside a query: what follows
+    // it is still query.
+    let mut in_query = false;
     if let Some(at) = rest.rfind('@') {
         let userinfo = &rest[..at];
-        match userinfo.find(':') {
-            Some(colon) => {
-                out.push_str(&userinfo[..colon]);
+        let user = userinfo
+            .split_once(':')
+            .map(|(user, _)| user)
+            .filter(|user| !user.contains(['/', '?', '#']));
+        match user {
+            Some(user) => {
+                out.push_str(user);
                 out.push_str(":***");
             }
-            None => out.push_str(userinfo),
+            None => out.push_str("***"),
         }
         out.push('@');
+        in_query = userinfo.contains('?') && !userinfo.contains('#');
         rest = &rest[at + 1..];
     }
-    let Some(q) = rest.find('?') else {
-        out.push_str(rest);
-        return out;
+    let query_start = match rest.find('?') {
+        Some(q) => q + 1,
+        None if in_query && !rest.starts_with('#') => 0,
+        None => {
+            out.push_str(rest);
+            return out;
+        }
     };
-    out.push_str(&rest[..=q]);
-    let (query, fragment) = match rest[q + 1..].find('#') {
-        Some(h) => (&rest[q + 1..q + 1 + h], &rest[q + 1 + h..]),
-        None => (&rest[q + 1..], ""),
+    out.push_str(&rest[..query_start]);
+    let (query, fragment) = match rest[query_start..].find('#') {
+        Some(h) => (
+            &rest[query_start..query_start + h],
+            &rest[query_start + h..],
+        ),
+        None => (&rest[query_start..], ""),
     };
     let params: Vec<String> = query
         .split('&')
@@ -550,7 +569,32 @@ mod tests {
             mask_url_password("redis://localhost:6379"),
             "redis://localhost:6379"
         );
-        assert_eq!(mask_url_password("http://h/p@x"), "http://h/p@x");
+        // An `@` in the path: masked more than needed, never less.
+        assert_eq!(mask_url_password("http://h/p@x"), "http://***@x");
+        // A userinfo that is only a token.
+        assert_eq!(
+            mask_url_password("https://ghp_MARKER@github.com/o/r.git"),
+            "https://***@github.com/o/r.git"
+        );
+        assert_eq!(
+            mask_url_password("redis://MARKER@cache:6379"),
+            "redis://***@cache:6379"
+        );
+        // An `@` in the query after (or before) a credential parameter.
+        for url in [
+            "postgres://h/db?password=MARKER&user=a@b",
+            "postgres://h/db?user=a@b&password=MARKER",
+            "postgres://h/db?user=a@b&password=MARKER#f",
+            "postgres://u:p@h/db?mail=a@b&token=MARKER",
+            "postgres://u@h/db?mail=a@b?password=MARKER",
+        ] {
+            let masked = mask_url_password(url);
+            assert!(!masked.contains("MARKER"), "{url} -> {masked}");
+        }
+        assert_eq!(
+            mask_url_password("postgres://h/db?user=a@b&password=MARKER"),
+            "postgres://***@b&password=***"
+        );
         // Passwords with delimiters: nothing of them is shown.
         for (url, shown) in [
             (

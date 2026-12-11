@@ -238,7 +238,10 @@ pub struct WsUpgrade {
     inner: WebSocketUpgrade,
     permit: OwnedSemaphorePermit,
     client: Option<ClientSlot>,
-    idle: Option<(Duration, crate::server::ConnectionActivity)>,
+    idle: Option<Duration>,
+    /// The upgraded HTTP/1.1 connection, to close it under every task
+    /// that holds the socket.
+    connection: Option<crate::server::ConnectionActivity>,
     expires_at: Option<std::time::SystemTime>,
 }
 
@@ -248,6 +251,8 @@ impl WsUpgrade {
     /// `max_connections_per_client`) until it returns. The handler is
     /// stopped and the socket closed when it was idle for
     /// `idle_timeout_secs` or the credential it was opened with expires.
+    /// The connection itself is closed then, so tasks the handler gave the
+    /// socket (or its halves) to cannot go on using it.
     pub fn on_upgrade<F, Fut>(self, handler: F) -> Response
     where
         F: FnOnce(WebSocket) -> Fut + Send + 'static,
@@ -256,9 +261,10 @@ impl WsUpgrade {
         let permit = self.permit;
         let client = self.client;
         let idle = self.idle;
+        let connection = self.connection;
         let expires_at = self.expires_at;
         self.inner.on_upgrade(move |socket| async move {
-            supervise(handler(socket), idle, expires_at).await;
+            supervise(handler(socket), idle, connection, expires_at).await;
             drop(permit);
             drop(client);
         })
@@ -277,14 +283,16 @@ impl WsUpgrade {
 }
 
 /// Runs a socket's handler until it returns, the socket was idle too long,
-/// or the credential it was opened with expired.
+/// or the credential it was opened with expired. In the last two cases the
+/// connection is closed as well (when the server's listener serves it).
 async fn supervise(
     handler: impl Future<Output = ()>,
-    idle: Option<(Duration, crate::server::ConnectionActivity)>,
+    idle: Option<Duration>,
+    connection: Option<crate::server::ConnectionActivity>,
     expires_at: Option<std::time::SystemTime>,
 ) {
     let idle = async {
-        match idle {
+        match idle.zip(connection.as_ref()) {
             Some((limit, activity)) => activity.idle(limit).await,
             None => std::future::pending().await,
         }
@@ -301,13 +309,17 @@ async fn supervise(
         }
     };
     tokio::select! {
-        () = handler => {}
+        () = handler => return,
         () = idle => {
             tracing::debug!("WebSocket closed: idle for http.websockets.idle_timeout_secs");
         }
         () = expired => {
             tracing::info!(target: "phurax::audit", action = "websocket.expired", "WebSocket closed: its credential expired");
         }
+    }
+    // Dropping the handler does not reach tasks it gave the socket to.
+    if let Some(connection) = connection {
+        connection.close();
     }
 }
 
@@ -344,18 +356,24 @@ impl<S: Send + Sync> FromRequestParts<S> for WsUpgrade {
             .clone()
             .try_acquire_owned()
             .map_err(|_| Error::unavailable("too many WebSocket connections").into_response())?;
-        let idle = policy.idle.zip(
-            parts
-                .extensions
-                .get::<crate::server::ConnectionActivity>()
-                .cloned(),
-        );
+        // An HTTP/1.1 connection carries only this socket after the
+        // upgrade, so closing it closes nothing else.
+        let connection = (parts.version == axum::http::Version::HTTP_11)
+            .then(|| {
+                parts
+                    .extensions
+                    .get::<crate::server::ConnectionActivity>()
+                    .cloned()
+            })
+            .flatten();
+        let idle = policy.idle;
         let max = policy.max_message_bytes;
         Ok(Self {
             inner: inner.max_message_size(max).max_frame_size(max),
             permit,
             client,
             idle,
+            connection,
             expires_at,
         })
     }
@@ -977,23 +995,43 @@ mod tests {
         let activity = crate::server::ConnectionActivity::for_tests();
         tokio::time::timeout(
             Duration::from_secs(301),
-            supervise(forever, Some((Duration::from_secs(300), activity)), None),
+            supervise(
+                forever,
+                Some(Duration::from_secs(300)),
+                Some(activity.clone()),
+                None,
+            ),
         )
         .await
         .expect("an idle socket is closed");
+        assert!(activity.is_closed(), "the connection itself is closed");
         // The credential expires in 5 s.
+        let activity = crate::server::ConnectionActivity::for_tests();
         let at = std::time::SystemTime::now() + Duration::from_secs(5);
         tokio::time::timeout(
             Duration::from_secs(6),
-            supervise(std::future::pending::<()>(), None, Some(at)),
+            supervise(
+                std::future::pending::<()>(),
+                None,
+                Some(activity.clone()),
+                Some(at),
+            ),
         )
         .await
         .expect("a socket is closed when its credential expires");
+        assert!(
+            activity.is_closed(),
+            "tasks holding the socket's halves lose it too"
+        );
+        // A handler that returns leaves the connection to whoever holds it.
+        let activity = crate::server::ConnectionActivity::for_tests();
+        supervise(async {}, None, Some(activity.clone()), Some(at)).await;
+        assert!(!activity.is_closed());
         // Neither: it runs as long as the handler.
         assert!(
             tokio::time::timeout(
                 Duration::from_secs(3600),
-                supervise(std::future::pending::<()>(), None, None)
+                supervise(std::future::pending::<()>(), None, None, None)
             )
             .await
             .is_err()

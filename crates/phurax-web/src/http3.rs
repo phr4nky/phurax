@@ -280,10 +280,12 @@ async fn connection(
             .max_webtransport_sessions(1);
     }
     let peer = peer_certificate(&conn);
+    #[cfg(feature = "webtransport")]
+    let quic = conn.clone();
     let mut h3 = builder.build(h3_quinn::Connection::new(conn)).await?;
     #[cfg(feature = "webtransport")]
     if cfg.webtransport() {
-        return crate::webtransport::connection(router, h3, remote, peer, cfg).await;
+        return crate::webtransport::connection(router, quic, h3, remote, peer, cfg).await;
     }
     while let Some(resolver) = h3.accept().await? {
         let router = router.clone();

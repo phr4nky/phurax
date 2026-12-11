@@ -36,7 +36,9 @@
 //! - **Cross-site sessions** are refused: a request with an `Origin` must come
 //!   from the same origin as `:authority` or from `allowed_origins` (`403`).
 //! - A session ends when the credential it was opened with expires (a
-//!   token's `exp`, see `Principal::expires_at`).
+//!   token's `exp`, see `Principal::expires_at`): its QUIC connection is
+//!   closed then, so streams and an `Arc<Session>` held by spawned tasks
+//!   stop working too.
 //! - One session per connection; streams waiting for the endpoint are bounded
 //!   (`max_pending_streams`), further ones are reset. Stream counts, idle
 //!   timeout and connection limits are those of `[server.http3]`.
@@ -193,27 +195,38 @@ impl WebTransport {
     {
         let expires_at = self.expires_at;
         *self.slot.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(move |s| {
-            Box::pin(until_expiry(handler(s), expires_at))
+            let quic = s.quic.clone();
+            Box::pin(async move {
+                if until_expiry(handler(s), expires_at).await {
+                    // Dropping the handler does not reach streams or an
+                    // `Arc<Session>` it gave to other tasks: close the
+                    // connection under all of them (one session each).
+                    quic.close(0u32.into(), b"credential expired");
+                }
+            })
         }));
         StatusCode::OK.into_response()
     }
 }
 
-/// Runs a session's handler until it returns or the credential expires.
+/// Runs a session's handler until it returns or the credential expires;
+/// `true` when it expired.
 async fn until_expiry(
     handler: impl Future<Output = ()>,
     expires_at: Option<std::time::SystemTime>,
-) {
+) -> bool {
     let Some(at) = expires_at else {
-        return handler.await;
+        handler.await;
+        return false;
     };
     let left = at
         .duration_since(std::time::SystemTime::now())
         .unwrap_or_default();
     tokio::select! {
-        () = handler => {}
+        () = handler => false,
         () = tokio::time::sleep(left) => {
             tracing::info!(target: "phurax::audit", action = "webtransport.expired", "WebTransport session closed: its credential expired");
+            true
         }
     }
 }
@@ -228,6 +241,8 @@ pub struct Session {
     datagrams: tokio::sync::Mutex<Reader>,
     sender: Mutex<Sender>,
     remote: SocketAddr,
+    /// The QUIC connection, closed when the credential expires.
+    quic: quinn::Connection,
 }
 
 impl Session {
@@ -359,6 +374,7 @@ fn is_session_request(req: &Request<()>) -> bool {
 /// session request an endpoint accepts takes the connection over.
 pub(crate) async fn connection(
     router: Router,
+    quic: quinn::Connection,
     mut h3: h3::server::Connection<Conn, Bytes>,
     remote: SocketAddr,
     peer: Option<PeerCertificate>,
@@ -397,6 +413,7 @@ pub(crate) async fn connection(
                         tracing::info!(target: "phurax::audit", action = "webtransport.session", %remote, path = uri.path(), "WebTransport session");
                         run(
                             router,
+                            quic,
                             Arc::new(wt),
                             handler,
                             remote,
@@ -467,6 +484,7 @@ async fn decide(
 /// other requests until the handler returns.
 async fn run(
     router: Router,
+    quic: quinn::Connection,
     wt: Arc<Wt>,
     handler: Handler,
     remote: SocketAddr,
@@ -483,6 +501,7 @@ async fn run(
         datagrams: tokio::sync::Mutex::new(wt.datagram_reader()),
         sender: Mutex::new(wt.datagram_sender()),
         remote,
+        quic,
     };
     let driver = async {
         loop {
@@ -541,12 +560,16 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_session_ends_when_its_credential_expires() {
         let at = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
-        tokio::time::timeout(
-            std::time::Duration::from_secs(61),
-            until_expiry(std::future::pending::<()>(), Some(at)),
-        )
-        .await
-        .expect("closed at expiry");
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_secs(61),
+                until_expiry(std::future::pending::<()>(), Some(at)),
+            )
+            .await
+            .expect("closed at expiry"),
+            "reported as expired, so the connection is closed"
+        );
+        assert!(!until_expiry(async {}, Some(at)).await);
         assert!(
             tokio::time::timeout(
                 std::time::Duration::from_secs(3600),
