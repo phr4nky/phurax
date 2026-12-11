@@ -82,6 +82,8 @@ pub const DROPPED_SOURCES: usize = 1000;
 /// How long a (source, action) pair counts as seen.
 const WINDOW: Duration = Duration::from_secs(60);
 /// Most pairs remembered per window (past that, none counts as first).
+/// Past half of it, new pairs count per network (an IPv6 `/48`, an IPv4
+/// `/24`) and action, so many addresses of one network cannot use it up.
 const SEEN: usize = 16_384;
 /// Most actions counted separately in a gap record.
 const DROPPED_ACTIONS: usize = 100;
@@ -101,11 +103,34 @@ struct Refusals {
 struct Tally {
     window: Option<Instant>,
     seen: HashSet<(String, String)>,
-    /// Dropped refusals per action, and per (source, action).
+    /// Dropped refusals per action, per (source, action), and once that is
+    /// full per (network, action).
     by_action: HashMap<String, u64>,
     by_source: HashMap<(String, String), u64>,
-    /// Dropped refusals of pairs (or actions) past the limits.
+    by_network: HashMap<(String, String), u64>,
+    /// Dropped refusals of pairs past the limits.
     other: u64,
+    /// Dropped refusals of actions past [`DROPPED_ACTIONS`].
+    other_actions: u64,
+}
+
+/// The network of a refusal's source (see [`source_of`]): an IPv6 `/64` by
+/// its `/48`, an IPv4 address by its `/24`; a subject (or nobody) is its
+/// own.
+fn network_of(source: &str) -> String {
+    use std::net::{Ipv4Addr, Ipv6Addr};
+    if let Some(net) = source
+        .strip_suffix("/64")
+        .and_then(|n| n.parse::<Ipv6Addr>().ok())
+    {
+        let net = Ipv6Addr::from(u128::from(net) & (u128::MAX << 80));
+        return format!("{net}/48");
+    }
+    if let Ok(v4) = source.parse::<Ipv4Addr>() {
+        let net = Ipv4Addr::from(u32::from(v4) & 0xffff_ff00);
+        return format!("{net}/24");
+    }
+    source.to_string()
 }
 
 impl Refusals {
@@ -122,8 +147,14 @@ impl Refusals {
         self.tally.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Whether `pair` is new in this window (and remembers it).
-    fn first(&self, pair: &(String, String)) -> bool {
+    /// Whether `pair` is new in this window (and remembers it), with
+    /// `waiting` refusals queued. Under pressure (half of [`SEEN`] used, or
+    /// half of the places kept for first refusals taken), a pair is new
+    /// only if its network and action are too, and those are remembered
+    /// instead: a flood from many addresses of one network gets one first
+    /// refusal per action, not thousands, and the reservation stays for
+    /// other networks.
+    fn first(&self, pair: &(String, String), waiting: usize) -> bool {
         let now = Instant::now();
         let mut t = self.tally();
         if t.window.is_none_or(|w| now.duration_since(w) >= WINDOW) {
@@ -132,6 +163,11 @@ impl Refusals {
         }
         if t.seen.contains(pair) || t.seen.len() >= SEEN {
             return false;
+        }
+        let reserved_half = self.max_repeated + (self.max - self.max_repeated) / 2;
+        if t.seen.len() >= SEEN / 2 || waiting >= reserved_half {
+            let network = (network_of(&pair.0), pair.1.clone());
+            return t.seen.insert(network);
         }
         t.seen.insert(pair.clone());
         true
@@ -143,9 +179,17 @@ impl Refusals {
         let action_known = t.by_action.contains_key(&pair.1) || t.by_action.len() < DROPPED_ACTIONS;
         if action_known {
             *t.by_action.entry(pair.1.clone()).or_default() += 1;
+        } else {
+            t.other_actions += 1;
         }
         if t.by_source.contains_key(&pair) || t.by_source.len() < DROPPED_SOURCES {
             *t.by_source.entry(pair).or_default() += 1;
+            return;
+        }
+        // Many sources: counted per network from now on.
+        let network = (network_of(&pair.0), pair.1);
+        if t.by_network.contains_key(&network) || t.by_network.len() < DROPPED_SOURCES {
+            *t.by_network.entry(network).or_default() += 1;
         } else {
             t.other += 1;
         }
@@ -155,25 +199,29 @@ impl Refusals {
     /// again.
     fn take(&self) -> Option<Value> {
         let mut t = self.tally();
-        if t.by_source.is_empty() && t.other == 0 {
+        if t.by_source.is_empty() && t.by_network.is_empty() && t.other == 0 {
             return None;
         }
         let by_action: Map<String, Value> = std::mem::take(&mut t.by_action)
             .into_iter()
             .map(|(a, n)| (a, n.into()))
             .collect();
-        let mut by_source: Vec<_> = std::mem::take(&mut t.by_source).into_iter().collect();
-        by_source.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        let by_source: Vec<Value> = by_source
-            .into_iter()
-            .map(|((source, action), n)| {
-                serde_json::json!({ "source": source, "action": action, "count": n })
-            })
-            .collect();
+        let sorted = |map: HashMap<(String, String), u64>, name: &str| -> Vec<Value> {
+            let mut list: Vec<_> = map.into_iter().collect();
+            list.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            list.into_iter()
+                .map(|((who, action), n)| serde_json::json!({ name: who, "action": action, "count": n }))
+                .collect()
+        };
+        let by_source = sorted(std::mem::take(&mut t.by_source), "source");
+        let by_network = sorted(std::mem::take(&mut t.by_network), "network");
         let other = std::mem::take(&mut t.other);
+        let other_actions = std::mem::take(&mut t.other_actions);
         Some(serde_json::json!({
             "by_action": by_action,
+            "other_actions": other_actions,
             "by_source": by_source,
+            "by_network": by_network,
             "other": other,
         }))
     }
@@ -473,8 +521,8 @@ fn queue_sink(
         });
         if let Some(pair) = &pair {
             let waiting = refusals.waiting.fetch_add(1, Ordering::Relaxed);
-            let room =
-                waiting < refusals.max_repeated || (waiting < refusals.max && refusals.first(pair));
+            let room = waiting < refusals.max_repeated
+                || (waiting < refusals.max && refusals.first(pair, waiting));
             if !room {
                 refusals.waiting.fetch_sub(1, Ordering::Relaxed);
                 refusals.dropped(pair.clone());
@@ -710,5 +758,74 @@ mod tests {
         assert_eq!(r["by_source"][0]["action"], "http.refused", "{record}");
         assert_eq!(r["by_source"][1]["action"], "login.refused", "{record}");
         assert_eq!(r["by_source"][1]["count"], 49, "{record}");
+    }
+
+    #[tokio::test]
+    async fn many_networks_cannot_use_up_the_first_refusal_places() {
+        let (tx, mut rx) = mpsc::channel::<Message>(1 << 16);
+        let dropped = Arc::new(AtomicU64::new(0));
+        let refusals = Arc::new(Refusals::new(64));
+        let sink = queue_sink(tx, dropped.clone(), refusals.clone());
+        let flood = |from: u32, to: u32| {
+            for i in from..to {
+                let ip = format!("2001:db8:1:{:x}::1", i + 3);
+                sink("WARN", event("http.refused", 401, Some(&ip)));
+            }
+        };
+        // While the writer keeps up, refusals from 20000 /64s of one /48
+        // (more than `SEEN`) are remembered per /64 only up to half of it,
+        // then per network.
+        for chunk in 0..400 {
+            flood(chunk * 50, chunk * 50 + 50);
+            drain(&mut rx, &refusals);
+        }
+        assert!(refusals.tally().seen.len() <= SEEN / 2 + 1);
+        // A new window: the writer stalls. Cheap 401s fill the repeated
+        // half, then refusals from 2000 more /64s of the /48: they take at
+        // most half of the places kept for first refusals, plus one for
+        // their network.
+        refusals.tally().window = None;
+        for _ in 0..100 {
+            sink("WARN", event("http.refused", 401, Some("2001:db8:1:2::1")));
+        }
+        flood(30_000, 32_000);
+        assert!(refusals.waiting.load(Ordering::Relaxed) <= 32 + 16 + 1);
+        // The victim's first refused login (another network) still gets a
+        // place, and so does one from the attacker's network (one per
+        // network and action).
+        sink(
+            "WARN",
+            event("login.refused", 401, Some("2001:db8:99:1::5")),
+        );
+        sink(
+            "WARN",
+            event("login.refused", 401, Some("2001:db8:1:ffff::5")),
+        );
+        sink(
+            "WARN",
+            event("login.refused", 401, Some("2001:db8:1:fffe::5")),
+        );
+        sink("WARN", event("api_key.refused", 401, Some("198.51.100.4")));
+        let kept = drain(&mut rx, &refusals);
+        assert_eq!(
+            kept.iter().filter(|a| *a == "login.refused").count(),
+            2,
+            "{kept:?}"
+        );
+        assert!(kept.iter().any(|a| a == "api_key.refused"));
+        // Past `DROPPED_SOURCES` the dropped refusals are counted per
+        // network, and every one per action.
+        let r = refusals.take().unwrap();
+        let total: u64 = r["by_action"]
+            .as_object()
+            .unwrap()
+            .values()
+            .map(|v| v.as_u64().unwrap())
+            .sum();
+        assert_eq!(total, dropped.load(Ordering::Relaxed));
+        assert_eq!(r["by_source"].as_array().unwrap().len(), DROPPED_SOURCES);
+        assert_eq!(r["by_network"][0]["network"], "2001:db8:1::/48", "{r}");
+        assert_eq!(r["by_network"][0]["action"], "http.refused", "{r}");
+        assert_eq!(r["other"], 0);
     }
 }
