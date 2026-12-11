@@ -16,13 +16,18 @@
 //! checkpoint_every = 1000
 //! ```
 //!
-//! Events wait for the writer in a queue of [`QUEUE`] events. A flood
-//! beyond that never blocks the request that logs an event: the event is
-//! dropped and counted (`audit_trail_dropped_total`), and the next record
-//! of the chain is an `audit_trail.dropped` event with the count, so the gap
-//! is in the signed trail itself.
+//! Events wait for the writer in a queue of [`QUEUE`] events. Refusals and
+//! failures (anything an anonymous client can provoke cheaply: refused
+//! requests and logins, rate limits, denied policies) take at most
+//! [`REFUSALS`] places of it, so a flood of them cannot crowd out the
+//! successful actions (`#[audited]` changes, approvals, key changes)
+//! logged meanwhile. A flood beyond that never blocks the request that
+//! logs an event: the event is dropped and counted
+//! (`audit_trail_dropped_total`), and the next record of the chain is an
+//! `audit_trail.dropped` event with the count, so the gap is in the signed
+//! trail itself.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -59,8 +64,13 @@ impl Default for TrailConfig {
 /// Most events waiting for the writer.
 pub const QUEUE: usize = 65_536;
 
+/// Most refusals and failures waiting for the writer: the rest of
+/// [`QUEUE`] stays free for other events.
+pub const REFUSALS: usize = QUEUE / 2;
+
 enum Message {
-    Event(String, Map<String, Value>, String),
+    /// Level, fields, time, and whether it counts against [`REFUSALS`].
+    Event(String, Map<String, Value>, String, bool),
     Stop(oneshot::Sender<()>),
 }
 
@@ -199,7 +209,8 @@ impl phurax_core::Extension for AuditTrailExtension {
 
         let (tx, mut rx) = mpsc::channel::<Message>(QUEUE);
         let dropped = Arc::new(AtomicU64::new(0));
-        let sink = queue_sink(tx.clone(), dropped.clone());
+        let refusals = Arc::new(AtomicUsize::new(0));
+        let sink = queue_sink(tx.clone(), dropped.clone(), refusals.clone(), REFUSALS);
         let every = cfg.checkpoint_every;
         let period = Duration::from_secs(cfg.checkpoint_secs);
         tokio::spawn(async move {
@@ -209,7 +220,10 @@ impl phurax_core::Extension for AuditTrailExtension {
             loop {
                 tokio::select! {
                     message = rx.recv() => match message {
-                        Some(Message::Event(level, mut fields, at)) => {
+                        Some(Message::Event(level, mut fields, at, refusal)) => {
+                            if refusal {
+                                refusals.fetch_sub(1, Ordering::Relaxed);
+                            }
                             if let Some(r) = note_dropped(&mut writer, &dropped) {
                                 match r {
                                     Ok(r) => emit(&r),
@@ -285,17 +299,52 @@ impl phurax_core::Extension for AuditTrailExtension {
     }
 }
 
+/// Whether an event is a refusal or failure: the kind an anonymous client
+/// can provoke in bulk.
+fn refusal(fields: &Map<String, Value>) -> bool {
+    let action = fields.get("action").and_then(Value::as_str).unwrap_or("");
+    matches!(
+        fields.get("outcome").and_then(Value::as_str),
+        Some("failure" | "denied" | "anonymous")
+    ) || fields
+        .get("status")
+        .and_then(Value::as_u64)
+        .is_some_and(|s| s >= 400)
+        || action.ends_with("refused")
+        || action.ends_with("failed")
+        || matches!(action, "rate_limit" | "policy.denied")
+}
+
 /// The sink of `phurax::audit`: queues an event for the writer without
-/// ever waiting; when the queue is full, the event is counted in `dropped`.
-fn queue_sink(tx: mpsc::Sender<Message>, dropped: Arc<AtomicU64>) -> phurax_core::audit::AuditSink {
+/// ever waiting. Refusals take at most `max_refusals` places (counted in
+/// `refusals` until the writer takes them); an event that finds no place
+/// is counted in `dropped`.
+fn queue_sink(
+    tx: mpsc::Sender<Message>,
+    dropped: Arc<AtomicU64>,
+    refusals: Arc<AtomicUsize>,
+    max_refusals: usize,
+) -> phurax_core::audit::AuditSink {
     Arc::new(move |level, fields| {
-        if let Err(mpsc::error::TrySendError::Full(_)) =
-            tx.try_send(Message::Event(level.to_string(), fields, now()))
-        {
-            // No logging here (inside the subscriber): the writer reports
-            // the gap with the next record.
+        // No logging here (inside the subscriber): the writer reports the
+        // gap with the next record.
+        let drop_one = || {
             dropped.fetch_add(1, Ordering::Relaxed);
             metrics::counter!("audit_trail_dropped_total").increment(1);
+        };
+        let is_refusal = refusal(&fields);
+        if is_refusal && refusals.fetch_add(1, Ordering::Relaxed) >= max_refusals {
+            refusals.fetch_sub(1, Ordering::Relaxed);
+            drop_one();
+            return;
+        }
+        if let Err(e) = tx.try_send(Message::Event(level.to_string(), fields, now(), is_refusal)) {
+            if is_refusal {
+                refusals.fetch_sub(1, Ordering::Relaxed);
+            }
+            if let mpsc::error::TrySendError::Full(_) = e {
+                drop_one();
+            }
         }
     })
 }
@@ -373,7 +422,7 @@ mod tests {
     async fn a_flood_is_bounded_counted_and_recorded() {
         let (tx, mut rx) = mpsc::channel::<Message>(4);
         let dropped = Arc::new(AtomicU64::new(0));
-        let sink = queue_sink(tx, dropped.clone());
+        let sink = queue_sink(tx, dropped.clone(), Arc::new(AtomicUsize::new(0)), 4);
         // Never blocks, never grows past the queue.
         for i in 0..1000 {
             let mut fields = Map::new();
@@ -394,5 +443,48 @@ mod tests {
         assert!(record.contains("audit_trail.dropped"), "{record}");
         assert!(record.contains("\"count\":996"), "{record}");
         assert!(note_dropped(&mut writer, &dropped).is_none());
+    }
+
+    #[tokio::test]
+    async fn a_flood_of_refusals_leaves_room_for_other_events() {
+        let (tx, mut rx) = mpsc::channel::<Message>(4);
+        let dropped = Arc::new(AtomicU64::new(0));
+        let refusals = Arc::new(AtomicUsize::new(0));
+        let sink = queue_sink(tx, dropped.clone(), refusals.clone(), 2);
+        let event = |action: &str, status: u64| {
+            let mut fields = Map::new();
+            fields.insert("action".into(), action.into());
+            fields.insert("status".into(), status.into());
+            fields
+        };
+        // An anonymous flood of refused requests takes only its share.
+        for _ in 0..1000 {
+            sink("WARN", event("http.refused", 401));
+        }
+        assert_eq!(refusals.load(Ordering::Relaxed), 2);
+        // A privileged action logged during the flood still gets a place.
+        sink("INFO", event("OrderController::delete", 204));
+        sink("INFO", event("api_key.created", 201));
+        assert_eq!(dropped.load(Ordering::Relaxed), 998);
+        let mut actions = Vec::new();
+        while let Ok(Message::Event(_, fields, _, is_refusal)) = rx.try_recv() {
+            if is_refusal {
+                refusals.fetch_sub(1, Ordering::Relaxed);
+            }
+            actions.push(fields["action"].as_str().unwrap().to_string());
+        }
+        assert_eq!(
+            actions,
+            [
+                "http.refused",
+                "http.refused",
+                "OrderController::delete",
+                "api_key.created"
+            ]
+        );
+        // Taken by the writer: refusals have their places again.
+        assert_eq!(refusals.load(Ordering::Relaxed), 0);
+        sink("WARN", event("login.refused", 401));
+        assert!(matches!(rx.try_recv(), Ok(Message::Event(_, _, _, true))));
     }
 }

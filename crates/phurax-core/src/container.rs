@@ -54,8 +54,11 @@ pub struct Container {
     health: Mutex<Vec<Arc<dyn HealthCheck>>>,
     names: Mutex<Vec<&'static str>>,
     /// The last readiness run, shared by every probe (see [`Container::readiness`]).
-    readiness: tokio::sync::Mutex<Option<(std::time::Instant, Arc<Vec<CheckOutcome>>)>>,
+    readiness: Arc<tokio::sync::Mutex<Option<CachedReadiness>>>,
 }
+
+/// The last readiness result and when it was taken.
+type CachedReadiness = (std::time::Instant, Arc<Vec<CheckOutcome>>);
 
 /// How long a readiness result is reused: public probes (`/q/health/ready`,
 /// gRPC `Health`) never run the checks (database round trips) more often.
@@ -86,7 +89,7 @@ impl Container {
             resolving: Mutex::new(Vec::new()),
             health: Mutex::new(Vec::new()),
             names: Mutex::new(Vec::new()),
-            readiness: tokio::sync::Mutex::new(None),
+            readiness: Arc::new(tokio::sync::Mutex::new(None)),
         }
     }
 
@@ -182,30 +185,59 @@ impl Container {
     /// reused for [`READINESS_CACHE`]: a flood of probes runs the checks
     /// (and their database round trips) at most about once a second.
     /// Failures are logged here, once per run.
+    ///
+    /// A run is a task of its own: a probe that goes away (its client
+    /// disconnected) does not abandon it, so the next probe gets its
+    /// result instead of starting the checks again.
     pub async fn readiness(&self) -> Arc<Vec<CheckOutcome>> {
-        let mut cached = self.readiness.lock().await;
-        if let Some((at, outcome)) = cached.as_ref()
+        if let Ok(cached) = self.readiness.try_lock()
+            && let Some((at, outcome)) = cached.as_ref()
             && at.elapsed() < READINESS_CACHE
         {
             return outcome.clone();
         }
-        let mut outcomes = Vec::new();
-        for check in self.health_checks() {
-            let result = tokio::time::timeout(CHECK_TIMEOUT, check.check())
-                .await
-                .unwrap_or_else(|_| Err("timed out".into()));
-            if let Err(error) = &result {
-                tracing::warn!(check = check.name(), %error, "health check failed");
+        let cache = Arc::clone(&self.readiness);
+        let checks = self.health_checks();
+        let run = tokio::spawn(async move {
+            let mut cached = cache.lock_owned().await;
+            if let Some((at, outcome)) = cached.as_ref()
+                && at.elapsed() < READINESS_CACHE
+            {
+                return outcome.clone();
             }
-            outcomes.push(CheckOutcome {
-                name: check.name().to_string(),
-                error: result.err(),
-            });
+            let outcome = Arc::new(run_checks(checks).await);
+            *cached = Some((std::time::Instant::now(), outcome.clone()));
+            outcome
+        });
+        match run.await {
+            Ok(outcome) => outcome,
+            Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+            // The runtime is shutting down.
+            Err(_) => Arc::new(vec![CheckOutcome {
+                name: "readiness".to_string(),
+                error: Some("cancelled".to_string()),
+            }]),
         }
-        let outcome = Arc::new(outcomes);
-        *cached = Some((std::time::Instant::now(), outcome.clone()));
-        outcome
     }
+}
+
+/// Runs `checks` in turn, each within [`CHECK_TIMEOUT`]; failures are
+/// logged.
+async fn run_checks(checks: Vec<Arc<dyn HealthCheck>>) -> Vec<CheckOutcome> {
+    let mut outcomes = Vec::new();
+    for check in checks {
+        let result = tokio::time::timeout(CHECK_TIMEOUT, check.check())
+            .await
+            .unwrap_or_else(|_| Err("timed out".into()));
+        if let Err(error) = &result {
+            tracing::warn!(check = check.name(), %error, "health check failed");
+        }
+        outcomes.push(CheckOutcome {
+            name: check.name().to_string(),
+            error: result.err(),
+        });
+    }
+    outcomes
 }
 
 #[cfg(test)]
@@ -244,6 +276,27 @@ mod tests {
             assert_eq!(r.len(), 1);
             assert_eq!(r[0].error, None);
         }
+        assert_eq!(check.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn an_abandoned_probe_does_not_rerun_the_checks() {
+        let c = Arc::new(Container::new(Config::empty(Profile::Test)));
+        let check = Arc::new(Counting(Default::default()));
+        c.add_health_check(check.clone());
+        // Probes whose clients disconnect while the checks run (their
+        // futures are dropped), one after the other.
+        for _ in 0..10 {
+            let probe = {
+                let c = c.clone();
+                tokio::spawn(async move { c.readiness().await })
+            };
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+            probe.abort();
+        }
+        let r = c.readiness().await;
+        assert_eq!(r[0].error, None);
+        // One run (the checks take 20 ms, the probes came within it).
         assert_eq!(check.0.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 

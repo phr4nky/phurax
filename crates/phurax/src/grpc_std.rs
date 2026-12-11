@@ -4,9 +4,14 @@
 //!   `/q/health/ready`, for Kubernetes gRPC probes, load balancers and
 //!   service meshes. Public, like `/q/health`; `[grpc] health = false`
 //!   turns it off. The checks run at most about once a second for all
-//!   callers together (the result is shared with `/q/health/ready`), and at
+//!   callers together (the result is shared with `/q/health/ready`). At
 //!   most `max_health_watchers` `Watch` streams are open at once (default
-//!   100; more get `RESOURCE_EXHAUSTED`).
+//!   100), and one client (address, IPv6 `/64`) holds at most
+//!   `max_health_watchers_per_client` of them (default a tenth): its oldest
+//!   stream ends when it opens one more. When all are taken, a new client's
+//!   stream ends the oldest stream of the client holding the most (if that
+//!   holds more than the new client); an ended stream gets `UNAVAILABLE`,
+//!   and the caller watches again. So one client cannot hold every slot.
 //! - `grpc.reflection.v1.ServerReflection` (and `v1alpha`): the services
 //!   and messages of the application, for grpcurl, Postman and other
 //!   tools. `[grpc] reflection = "off" | "public" | "authenticated"`; the
@@ -17,6 +22,7 @@
 //! [grpc]
 //! health = true                 # default
 //! max_health_watchers = 100     # default: open Health/Watch streams at most
+//! max_health_watchers_per_client = 10  # default: a tenth of max_health_watchers
 //! reflection = "authenticated"  # default: "public" in dev/test, "off" in prod
 //! ```
 
@@ -221,6 +227,7 @@ struct GrpcConfig {
     health: bool,
     reflection: Option<Reflection>,
     max_health_watchers: usize,
+    max_health_watchers_per_client: Option<usize>,
 }
 
 impl Default for GrpcConfig {
@@ -229,6 +236,7 @@ impl Default for GrpcConfig {
             health: true,
             reflection: None,
             max_health_watchers: 100,
+            max_health_watchers_per_client: None,
         }
     }
 }
@@ -291,7 +299,17 @@ pub(crate) fn router(container: &Arc<Container>, config: &Config) -> Result<Rout
     let cfg: GrpcConfig = config.get_section("grpc")?;
     let mut router = Router::new();
     if cfg.health {
-        router = router.merge(health_routes(container, cfg.max_health_watchers));
+        if cfg.max_health_watchers == 0 || cfg.max_health_watchers_per_client == Some(0) {
+            return Err(Error::config(
+                "grpc.max_health_watchers and max_health_watchers_per_client must be at least 1 \
+                 (defaults 100 and a tenth of it); turn Health off with [grpc] health = false",
+            ));
+        }
+        let per_client = cfg
+            .max_health_watchers_per_client
+            .unwrap_or(cfg.max_health_watchers / 10);
+        let watchers = Watchers::new(cfg.max_health_watchers, per_client);
+        router = router.merge(health_routes(container, watchers));
     }
     for rpc in reflection_rpcs_for(reflection(&cfg, config.profile()))? {
         router = router.merge(reflection_route(rpc));
@@ -299,8 +317,7 @@ pub(crate) fn router(container: &Arc<Container>, config: &Config) -> Result<Rout
     Ok(router)
 }
 
-fn health_routes(container: &Arc<Container>, max_watchers: usize) -> Router {
-    let watchers = Arc::new(tokio::sync::Semaphore::new(max_watchers));
+fn health_routes(container: &Arc<Container>, watchers: Arc<Watchers>) -> Router {
     let c = Arc::clone(container);
     let check = Router::new().route(
         CHECK.path,
@@ -315,7 +332,13 @@ fn health_routes(container: &Arc<Container>, max_watchers: usize) -> Router {
         post(move |req: Request| {
             let c = Arc::clone(&c);
             let watchers = Arc::clone(&watchers);
-            async move { __call(&WATCH, req, move |_, request| watch(c, watchers, request)).await }
+            async move {
+                __call(&WATCH, req, move |parts, request| {
+                    let client = watch_client(&parts);
+                    watch(c, watchers, client, request)
+                })
+                .await
+            }
         }),
     );
     layered(check, &CHECK).merge(layered(watch, &WATCH))
@@ -335,24 +358,159 @@ async fn check(
     })
 }
 
-/// `Health/Watch`: the status now, then every change. At most as many
-/// streams as `watchers` has permits are open at once.
+/// Who holds a `Health/Watch` stream: the client address (an IPv6 client
+/// by its `/64`, so one host cannot count as many clients).
+fn watch_client(parts: &axum::http::request::Parts) -> String {
+    use std::net::IpAddr;
+    match parts
+        .extensions
+        .get::<phurax_web::hardening::ClientIp>()
+        .map(|ip| ip.0.to_canonical())
+    {
+        Some(IpAddr::V4(v4)) => v4.to_string(),
+        Some(IpAddr::V6(v6)) => {
+            let net = std::net::Ipv6Addr::from(u128::from(v6) & (u128::MAX << 64));
+            format!("{net}/64")
+        }
+        None => String::new(),
+    }
+}
+
+/// The open `Health/Watch` streams: at most `max`, at most `per_client`
+/// of one client. A stream over a limit ends an older one (see
+/// [`Watchers::open`]) instead of refusing the new client.
+struct Watchers {
+    max: usize,
+    per_client: usize,
+    state: std::sync::Mutex<WatchState>,
+}
+
+#[derive(Default)]
+struct WatchState {
+    next: u64,
+    open: usize,
+    /// Per client: its streams, oldest first, each with the signal that
+    /// ends it.
+    clients: std::collections::HashMap<
+        String,
+        std::collections::BTreeMap<u64, tokio::sync::oneshot::Sender<()>>,
+    >,
+}
+
+/// A place among the open streams, given back when the stream ends.
+struct WatchSlot {
+    watchers: Arc<Watchers>,
+    client: String,
+    id: u64,
+}
+
+impl Drop for WatchSlot {
+    fn drop(&mut self) {
+        let mut state = self.watchers.lock();
+        let gone = state
+            .clients
+            .get_mut(&self.client)
+            .is_some_and(|streams| streams.remove(&self.id).is_some());
+        if gone {
+            state.open -= 1;
+        }
+        if state
+            .clients
+            .get(&self.client)
+            .is_some_and(|s| s.is_empty())
+        {
+            state.clients.remove(&self.client);
+        }
+    }
+}
+
+impl Watchers {
+    fn new(max: usize, per_client: usize) -> Arc<Self> {
+        let max = max.max(1);
+        Arc::new(Self {
+            max,
+            per_client: per_client.clamp(1, max),
+            state: std::sync::Mutex::new(WatchState::default()),
+        })
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, WatchState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// A place for one more stream of `client`, and the signal that ends
+    /// it early. Over the client's share its own oldest stream ends; when
+    /// all places are taken, the oldest stream of the client holding the
+    /// most ends (the client's own, when it holds as many as anyone).
+    fn open(self: &Arc<Self>, client: &str) -> (WatchSlot, tokio::sync::oneshot::Receiver<()>) {
+        let mut state = self.lock();
+        let own = state.clients.get(client).map_or(0, |s| s.len());
+        let evict = if own >= self.per_client {
+            Some(client.to_string())
+        } else if state.open >= self.max {
+            state
+                .clients
+                .iter()
+                .max_by_key(|(_, streams)| streams.len())
+                .filter(|(_, streams)| streams.len() > own)
+                .map(|(who, _)| who.clone())
+                .or_else(|| (own > 0).then(|| client.to_string()))
+        } else {
+            None
+        };
+        if let Some(who) = evict {
+            let state = &mut *state;
+            if let Some(streams) = state.clients.get_mut(&who)
+                && let Some((_, end)) = streams.pop_first()
+            {
+                // The stream ends at its next poll; its place is free now.
+                let _ = end.send(());
+                state.open -= 1;
+                if streams.is_empty() {
+                    state.clients.remove(&who);
+                }
+            }
+        }
+        state.next += 1;
+        let id = state.next;
+        let (end, ended) = tokio::sync::oneshot::channel();
+        state
+            .clients
+            .entry(client.to_string())
+            .or_default()
+            .insert(id, end);
+        state.open += 1;
+        (
+            WatchSlot {
+                watchers: Arc::clone(self),
+                client: client.to_string(),
+                id,
+            },
+            ended,
+        )
+    }
+}
+
+/// `Health/Watch`: the status now, then every change. At most
+/// `watchers.max` streams are open at once, `watchers.per_client` of one
+/// client; an older stream ended to make room gets `UNAVAILABLE`.
 async fn watch(
     container: Arc<Container>,
-    watchers: Arc<tokio::sync::Semaphore>,
+    watchers: Arc<Watchers>,
+    client: String,
     request: HealthCheckRequest,
 ) -> std::result::Result<ResponseStream<HealthCheckResponse>, Status> {
-    let Ok(permit) = watchers.try_acquire_owned() else {
-        return Err(Status::new(
-            Code::ResourceExhausted,
-            "too many Health/Watch streams are open: use Health/Check or retry later",
-        ));
-    };
+    let (slot, mut ended) = watchers.open(&client);
     Ok(ResponseStream::new(move |out| async move {
         // Held while the stream is open: dropped with it.
-        let _permit = permit;
+        let _slot = slot;
         let mut last = None;
         loop {
+            if ended.try_recv().is_ok() {
+                return Err(Error::unavailable(
+                    "Health/Watch stream closed to make room for other watchers: watch again",
+                ));
+            }
             let now = if known(&request.service) {
                 status(&container).await
             } else {
@@ -362,7 +520,14 @@ async fn watch(
                 out.send(HealthCheckResponse { status: now }).await?;
                 last = Some(now);
             }
-            tokio::time::sleep(WATCH_INTERVAL).await;
+            tokio::select! {
+                _ = tokio::time::sleep(WATCH_INTERVAL) => {}
+                _ = &mut ended => {
+                    return Err(Error::unavailable(
+                        "Health/Watch stream closed to make room for other watchers: watch again",
+                    ));
+                }
+            }
         }
     }))
 }
@@ -539,31 +704,64 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn health_watch_streams_are_capped() {
+    async fn health_watch_streams_are_shared_fairly() {
         let container = Arc::new(Container::new(
             Config::from_toml_str("", Profile::Test).unwrap(),
         ));
-        let watchers = Arc::new(tokio::sync::Semaphore::new(2));
+        let watchers = Watchers::new(4, 3);
         let request = || HealthCheckRequest {
             service: String::new(),
         };
-        let a = watch(container.clone(), watchers.clone(), request())
-            .await
-            .unwrap();
-        let b = watch(container.clone(), watchers.clone(), request())
-            .await
-            .unwrap();
-        let refused = watch(container.clone(), watchers.clone(), request())
-            .await
-            .unwrap_err();
-        assert_eq!(refused.code, Code::ResourceExhausted);
-        // A closed stream frees its place.
-        drop(a);
-        assert!(
-            watch(container.clone(), watchers.clone(), request())
-                .await
-                .is_ok()
+        let open = |who: &str| {
+            let (c, w, who) = (container.clone(), watchers.clone(), who.to_string());
+            async move { watch(c, w, who, request()).await.unwrap() }
+        };
+        let streams = |w: &Arc<Watchers>| {
+            let s = w.lock();
+            let mut v: Vec<(String, usize)> = s
+                .clients
+                .iter()
+                .map(|(k, v)| (k.clone(), v.len()))
+                .collect();
+            v.sort();
+            (s.open, v)
+        };
+        // One client takes its share (3); a fourth stream of its own ends
+        // its oldest instead of taking another place.
+        let (_m1, mut m1_ended) = watchers.open("mallory");
+        let _m2 = open("mallory").await;
+        let _m3 = open("mallory").await;
+        assert!(m1_ended.try_recv().is_err());
+        let _m4 = open("mallory").await;
+        assert_eq!(streams(&watchers), (3, vec![("mallory".into(), 3)]));
+        // The oldest stream was told to end (it answers UNAVAILABLE).
+        assert!(m1_ended.try_recv().is_ok());
+        // Other clients are never refused: when all places are taken, the
+        // heaviest client's oldest stream makes room.
+        let _a = open("alice").await;
+        assert_eq!(
+            streams(&watchers),
+            (4, vec![("alice".into(), 1), ("mallory".into(), 3)])
         );
-        drop(b);
+        let _b = open("bob").await;
+        assert_eq!(
+            streams(&watchers),
+            (
+                4,
+                vec![
+                    ("alice".into(), 1),
+                    ("bob".into(), 1),
+                    ("mallory".into(), 2)
+                ]
+            )
+        );
+        let _c = open("carol").await;
+        let (open_now, list) = streams(&watchers);
+        assert_eq!(open_now, 4);
+        assert!(list.contains(&("carol".into(), 1)), "{list:?}");
+        assert!(list.contains(&("alice".into(), 1)), "{list:?}");
+        // A closed stream frees its place.
+        drop(_a);
+        assert_eq!(streams(&watchers).0, 3);
     }
 }

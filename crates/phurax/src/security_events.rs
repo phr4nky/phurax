@@ -17,21 +17,25 @@
 //! request. 401, 403 and 429 responses no endpoint or layer reported become
 //! `http.refused` events, one per client and status a minute.
 //!
-//! While the collector is down, up to `queue` events wait for it. When the
-//! queue is full, the *newest* events are dropped, never the oldest: a flood
-//! of events an attacker provokes cannot push out the genuine ones logged
-//! before it. Dropped events are counted (`security_events_dropped_total`),
-//! and a `security_events.dropped` event with the count follows as soon as
-//! there is room again, so the SIEM sees the gap.
+//! While the collector is down, up to `queue` events wait for it. Each
+//! client address (an IPv6 client by its `/64`; events without one count
+//! as one source) gets a fair share: when the queue is full, the oldest
+//! event of the source with the most waiting events is dropped to make
+//! room (the new event's own oldest when its source holds the most). So
+//! a flood an attacker provokes pushes out only the attacker's own older
+//! events, never the genuine events of others, and the events of the
+//! attack that follows the flood still get through. Dropped events are
+//! counted (`security_events_dropped_total`), and a
+//! `security_events.dropped` event with the count follows as soon as there
+//! is room again, so the SIEM sees the gap.
 
-use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use phurax_core::{Config, Container, Error, Result};
 use serde_json::{Map, Value, json};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Notify, mpsc, oneshot};
 
 /// The OCSF schema version the events follow.
 pub const OCSF_VERSION: &str = "1.3.0";
@@ -311,25 +315,51 @@ pub fn to_ocsf(level: &str, mut fields: Map<String, Value>, time: i64, app: &str
     event
 }
 
-enum Message {
-    Event(Value),
-    Stop(oneshot::Sender<()>),
-}
+/// Asks the sender task to deliver what waits and stop.
+type Stop = oneshot::Sender<()>;
 
 /// Streams `phurax::audit` events as OCSF events while the application runs.
 #[derive(Default)]
 pub(crate) struct SecurityEventsExtension {
-    running: Mutex<Option<(phurax_core::audit::AuditSink, mpsc::Sender<Message>)>>,
+    running: Mutex<Option<(phurax_core::audit::AuditSink, mpsc::Sender<Stop>)>>,
 }
 
 fn emit_log(event: &Value) {
     tracing::info!(target: "phurax::security_events", ocsf = %event, "security event");
 }
 
-/// Events waiting for the collector: at most `cap`; when full, new events
-/// are dropped (and counted), the waiting ones are kept.
+/// The source of `security_events.dropped` events: never evicted.
+const GAP_SOURCE: &str = "\0gap";
+
+/// Who an event is counted against: its client address (an IPv6 client by
+/// its `/64`), or `""` for events without one.
+fn source_of(event: &Value) -> String {
+    use std::net::IpAddr;
+    match event["src_endpoint"]["ip"]
+        .as_str()
+        .and_then(|ip| ip.parse::<IpAddr>().ok())
+        .map(|ip| ip.to_canonical())
+    {
+        Some(IpAddr::V4(v4)) => v4.to_string(),
+        Some(IpAddr::V6(v6)) => {
+            let net = std::net::Ipv6Addr::from(u128::from(v6) & (u128::MAX << 64));
+            format!("{net}/64")
+        }
+        None => String::new(),
+    }
+}
+
+/// Events waiting for the collector: at most `cap`. When full, the oldest
+/// event of the source holding the most events is dropped (and counted)
+/// to make room, so one source can only push out its own events.
 struct Pending {
-    events: VecDeque<Value>,
+    /// By arrival: the source and the event.
+    events: BTreeMap<u64, (String, Value)>,
+    /// Per source: its events, oldest first.
+    sources: HashMap<String, VecDeque<u64>>,
+    /// Sources by number of waiting events; the last is the heaviest.
+    by_count: BTreeSet<(usize, String)>,
+    next: u64,
     cap: usize,
     /// Events dropped since the last `security_events.dropped` event.
     dropped: u64,
@@ -339,8 +369,11 @@ struct Pending {
 impl Pending {
     fn new(cap: usize, app: String) -> Self {
         Self {
-            events: VecDeque::new(),
-            cap,
+            events: BTreeMap::new(),
+            sources: HashMap::new(),
+            by_count: BTreeSet::new(),
+            next: 0,
+            cap: cap.max(1),
             dropped: 0,
             app,
         }
@@ -354,33 +387,128 @@ impl Pending {
         self.events.is_empty()
     }
 
-    fn iter(&self) -> std::collections::vec_deque::Iter<'_, Value> {
-        self.events.iter()
+    fn count_of(&self, source: &str) -> usize {
+        self.sources.get(source).map_or(0, VecDeque::len)
     }
 
-    fn drain(&mut self, range: std::ops::RangeTo<usize>) {
-        self.events.drain(range);
-    }
-
-    /// Queues `event` after the report of an earlier gap; drops it (and
-    /// counts it) when the queue is full.
-    fn push(&mut self, event: Value) {
-        self.note_gap();
-        if self.events.len() >= self.cap {
-            self.dropped += 1;
-            metrics::counter!("security_events_dropped_total").increment(1);
+    fn reindex(&mut self, source: &str, before: usize) {
+        if source == GAP_SOURCE {
             return;
         }
-        self.events.push_back(event);
+        if before > 0 {
+            self.by_count.remove(&(before, source.to_string()));
+        }
+        let now = self.count_of(source);
+        if now > 0 {
+            self.by_count.insert((now, source.to_string()));
+        }
+    }
+
+    fn insert(&mut self, source: String, event: Value) {
+        let before = self.count_of(&source);
+        self.next += 1;
+        let id = self.next;
+        self.sources
+            .entry(source.clone())
+            .or_default()
+            .push_back(id);
+        self.events.insert(id, (source.clone(), event));
+        self.reindex(&source, before);
+    }
+
+    fn remove(&mut self, id: u64) {
+        let Some((source, _)) = self.events.remove(&id) else {
+            return;
+        };
+        let before = self.count_of(&source);
+        if let Some(ids) = self.sources.get_mut(&source) {
+            if ids.front() == Some(&id) {
+                ids.pop_front();
+            } else {
+                ids.retain(|i| *i != id);
+            }
+            if ids.is_empty() {
+                self.sources.remove(&source);
+            }
+        }
+        self.reindex(&source, before);
+    }
+
+    /// Drops (and counts) the oldest event of the heaviest source, or of
+    /// `source` when it holds as many; `false` if there is none.
+    fn evict_for(&mut self, source: &str) -> bool {
+        let own = self.count_of(source);
+        let victim = match self.by_count.last() {
+            Some((held, other)) if other != source && *held > own => other.clone(),
+            _ if own > 0 && source != GAP_SOURCE => source.to_string(),
+            Some((_, other)) => other.clone(),
+            None => return false,
+        };
+        let Some(id) = self
+            .sources
+            .get(&victim)
+            .and_then(|ids| ids.front().copied())
+        else {
+            return false;
+        };
+        self.remove(id);
+        self.dropped += 1;
+        metrics::counter!("security_events_dropped_total").increment(1);
+        true
+    }
+
+    /// Queues `event` after the report of an earlier gap; when the queue
+    /// is full, the heaviest source's oldest event makes room.
+    fn push(&mut self, event: Value) {
+        self.note_gap();
+        let source = source_of(&event);
+        while self.len() >= self.cap {
+            if !self.evict_for(&source) {
+                self.dropped += 1;
+                metrics::counter!("security_events_dropped_total").increment(1);
+                return;
+            }
+        }
+        self.insert(source, event);
     }
 
     /// Queues the `security_events.dropped` event once there is room.
     fn note_gap(&mut self) {
-        if self.events.len() < self.cap
+        if self.len() < self.cap
             && let Some(gap) = self.gap_event()
         {
-            self.events.push_back(gap);
+            self.insert(GAP_SOURCE.to_string(), gap);
         }
+    }
+
+    /// The first `n` waiting events with their ids (for [`Self::delivered`]).
+    fn batch(&self, n: usize) -> (Vec<u64>, Vec<Value>) {
+        self.events
+            .iter()
+            .take(n)
+            .map(|(id, (_, e))| (*id, e.clone()))
+            .unzip()
+    }
+
+    /// Removes delivered events (those still waiting: some may have been
+    /// dropped meanwhile).
+    fn delivered(&mut self, ids: &[u64]) {
+        for id in ids {
+            self.remove(*id);
+        }
+    }
+
+    /// Every waiting event, oldest first, after the report of a gap.
+    fn take_all(&mut self) -> Vec<Value> {
+        let mut out: Vec<Value> = self.gap_event().into_iter().collect();
+        out.extend(
+            std::mem::take(&mut self.events)
+                .into_values()
+                .map(|(_, e)| e),
+        );
+        self.sources.clear();
+        self.by_count.clear();
+        out
     }
 
     /// The `security_events.dropped` event for the events dropped so far,
@@ -404,6 +532,10 @@ impl Pending {
             &self.app,
         ))
     }
+}
+
+fn lock(p: &Mutex<Pending>) -> std::sync::MutexGuard<'_, Pending> {
+    p.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Sends one batch; `Err` keeps it for the next attempt.
@@ -447,11 +579,15 @@ impl phurax_core::Extension for SecurityEventsExtension {
         let sink = sink(config, &cfg)?;
         let app: String = config.get_or("app.name", "phurax".to_string())?;
         let exclude = cfg.exclude.clone();
-        let (tx, mut rx) = mpsc::channel::<Message>(cfg.queue);
-        let sender = tx.clone();
+        let (tx, mut rx) = mpsc::channel::<Stop>(1);
         let name = app.clone();
-        let channel_dropped = Arc::new(AtomicU64::new(0));
-        let sink_dropped = channel_dropped.clone();
+        let (batch_size, queue) = (cfg.batch_size, cfg.queue);
+        // The sink queues events itself (fair eviction, never waiting), so
+        // a flood while a delivery is under way meets the same rules.
+        let pending = Arc::new(Mutex::new(Pending::new(queue, app.clone())));
+        let wake = Arc::new(Notify::new());
+        let log_sink = matches!(sink, Sink::Log);
+        let (queued, woken) = (pending.clone(), wake.clone());
         let audit: phurax_core::audit::AuditSink = Arc::new(move |level, fields| {
             let action = fields
                 .get("action")
@@ -462,54 +598,45 @@ impl phurax_core::Extension for SecurityEventsExtension {
             }
             let time = jiff::Timestamp::now().as_millisecond();
             let event = to_ocsf(level, fields, time, &name);
-            if sender.try_send(Message::Event(event)).is_err() {
-                sink_dropped.fetch_add(1, Ordering::Relaxed);
-                metrics::counter!("security_events_dropped_total").increment(1);
+            metrics::counter!("security_events_total").increment(1);
+            let ready = {
+                let mut p = queued.lock().unwrap_or_else(|e| e.into_inner());
+                p.push(event);
+                log_sink || p.len() >= batch_size
+            };
+            if ready {
+                woken.notify_one();
             }
         });
-        let (batch_size, queue) = (cfg.batch_size, cfg.queue);
         let period = Duration::from_secs(cfg.flush_secs);
         tokio::spawn(async move {
-            let mut pending = Pending::new(queue, app.clone());
             let mut tick = tokio::time::interval(period);
             tick.tick().await;
             let mut backoff = Duration::ZERO;
             let mut retry_at = tokio::time::Instant::now();
-            let mut stop: Option<oneshot::Sender<()>> = None;
+            let mut stop: Option<Stop> = None;
             loop {
                 let flush = tokio::select! {
+                    () = wake.notified(), if stop.is_none() => true,
                     message = rx.recv(), if stop.is_none() => match message {
-                        Some(Message::Event(event)) => {
-                            metrics::counter!("security_events_total").increment(1);
-                            pending.dropped += channel_dropped.swap(0, Ordering::Relaxed);
-                            if let Sink::Log = sink {
-                                if let Some(gap) = pending.gap_event() {
-                                    emit_log(&gap);
-                                }
-                                emit_log(&event);
-                                continue;
-                            }
-                            pending.push(event);
-                            pending.len() >= batch_size
-                        }
-                        Some(Message::Stop(done)) => {
+                        Some(done) => {
                             stop = Some(done);
                             true
                         }
                         None => return,
                     },
                     _ = tick.tick() => {
-                        pending.dropped += channel_dropped.swap(0, Ordering::Relaxed);
-                        if let Sink::Log = sink
-                            && let Some(gap) = pending.gap_event()
-                        {
-                            emit_log(&gap);
-                        }
-                        pending.note_gap();
-                        !pending.is_empty()
+                        let mut p = lock(&pending);
+                        p.note_gap();
+                        !p.is_empty()
                     }
                 };
                 let Sink::Http { client, url, token } = &sink else {
+                    // Emitted here, outside the subscriber that queued them.
+                    let events = lock(&pending).take_all();
+                    for event in &events {
+                        emit_log(event);
+                    }
                     if let Some(done) = stop.take() {
                         let _ = done.send(());
                         return;
@@ -518,12 +645,14 @@ impl phurax_core::Extension for SecurityEventsExtension {
                 };
                 // At shutdown: one last attempt, even while backing off.
                 if flush && (stop.is_some() || tokio::time::Instant::now() >= retry_at) {
-                    while !pending.is_empty() {
-                        let n = pending.len().min(batch_size);
-                        let batch: Vec<Value> = pending.iter().take(n).cloned().collect();
+                    loop {
+                        let (ids, batch) = lock(&pending).batch(batch_size);
+                        if batch.is_empty() {
+                            break;
+                        }
                         match send(client, url, token.as_deref(), &batch).await {
                             Ok(()) => {
-                                pending.drain(..n);
+                                lock(&pending).delivered(&ids);
                                 backoff = Duration::ZERO;
                             }
                             Err(why) => {
@@ -531,9 +660,10 @@ impl phurax_core::Extension for SecurityEventsExtension {
                                 backoff = (backoff * 2)
                                     .clamp(Duration::from_secs(1), Duration::from_secs(60));
                                 retry_at = tokio::time::Instant::now() + backoff;
+                                let waiting = lock(&pending).len();
                                 tracing::warn!(
                                     error = why,
-                                    pending = pending.len(),
+                                    pending = waiting,
                                     retry_in = ?backoff,
                                     "security events: delivery failed, kept for the next attempt"
                                 );
@@ -567,7 +697,7 @@ impl phurax_core::Extension for SecurityEventsExtension {
         if let Some((sink, tx)) = running {
             phurax_core::audit::clear_sink(&sink);
             let (done, wait) = oneshot::channel();
-            if tx.send(Message::Stop(done)).await.is_ok() {
+            if tx.send(done).await.is_ok() {
                 let _ = tokio::time::timeout(Duration::from_secs(5), wait).await;
             }
         }
@@ -580,29 +710,74 @@ mod tests {
     use phurax_core::Profile;
 
     #[test]
-    fn a_full_queue_keeps_the_oldest_events_and_reports_the_gap() {
-        let mut p = Pending::new(3, "shop".into());
-        let event = |a: &str| json!({ "unmapped": { "action": a } });
-        p.push(event("genuine.1"));
-        p.push(event("genuine.2"));
-        p.push(event("genuine.3"));
-        // An attacker's flood while the collector is down.
+    fn a_flood_pushes_out_only_the_flooding_sources_events() {
+        let mut p = Pending::new(6, "shop".into());
+        let event = |a: &str, ip: Option<&str>| match ip {
+            Some(ip) => json!({ "unmapped": { "action": a }, "src_endpoint": { "ip": ip } }),
+            None => json!({ "unmapped": { "action": a } }),
+        };
+        p.push(event("genuine.1", Some("198.51.100.1")));
+        p.push(event("genuine.2", None));
+        p.push(event("genuine.3", Some("2001:db8:1:2::1")));
+        // An attacker's flood while the collector is down, then the
+        // attack itself.
         for i in 0..100 {
-            p.push(event(&format!("flood.{i}")));
+            p.push(event(&format!("flood.{i}"), Some("203.0.113.9")));
         }
-        let kept: Vec<&Value> = p.iter().collect();
-        assert_eq!(kept.len(), 3);
-        assert_eq!(kept[0]["unmapped"]["action"], "genuine.1");
-        assert_eq!(kept[2]["unmapped"]["action"], "genuine.3");
-        assert_eq!(p.dropped, 100);
+        p.push(event("attack", Some("203.0.113.9")));
+        // A second address of the same IPv6 /64 counts as the same source.
+        p.push(event("v6.again", Some("2001:db8:1:2::2")));
+        let actions = |p: &Pending| -> Vec<String> {
+            p.events
+                .values()
+                .map(|(_, e)| {
+                    e["unmapped"]["action"]
+                        .as_str()
+                        .unwrap_or("gap")
+                        .to_string()
+                })
+                .collect()
+        };
+        assert_eq!(
+            actions(&p),
+            [
+                "genuine.1",
+                "genuine.2",
+                "genuine.3",
+                "flood.99",
+                "attack",
+                "v6.again"
+            ]
+        );
+        assert_eq!(p.dropped, 99);
         // Delivered: the gap is reported first, then new events follow.
-        p.drain(..3);
-        p.push(event("later"));
-        let gap = &p.events[0];
-        assert_eq!(gap["unmapped"]["count"], 100, "{gap}");
-        assert_eq!(gap["severity_id"], 4, "{gap}");
-        assert_eq!(p.events[1]["unmapped"]["action"], "later");
+        let (ids, batch) = p.batch(6);
+        assert_eq!(batch.len(), 6);
+        p.delivered(&ids);
+        assert!(p.is_empty() && p.by_count.is_empty() && p.sources.is_empty());
+        p.push(event("later", None));
+        let (_, batch) = p.batch(10);
+        assert_eq!(batch[0]["unmapped"]["count"], 99, "{}", batch[0]);
+        assert_eq!(batch[0]["severity_id"], 4);
+        assert_eq!(batch[1]["unmapped"]["action"], "later");
         assert_eq!(p.dropped, 0);
+    }
+
+    #[test]
+    fn events_dropped_during_a_delivery_are_not_delivered_twice() {
+        let mut p = Pending::new(2, "shop".into());
+        let event = |a: &str| json!({ "unmapped": { "action": a }, "src_endpoint": { "ip": "203.0.113.9" } });
+        p.push(event("a"));
+        p.push(event("b"));
+        let (ids, _) = p.batch(2);
+        // While the batch is on its way, a flood evicts `a`.
+        p.push(event("c"));
+        p.delivered(&ids);
+        let (_, left) = p.batch(10);
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0]["unmapped"]["action"], "c");
+        assert_eq!(p.take_all().len(), 2, "the gap and `c`");
+        assert!(p.is_empty());
     }
 
     fn fields(v: Value) -> Map<String, Value> {

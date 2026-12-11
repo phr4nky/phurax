@@ -46,8 +46,12 @@ impl Billing {
     #[post("/in")]
     #[permit_all]
     async fn incoming(&self, hook: IncomingWebhook) -> Result<String> {
-        let event: Value = self.webhooks.verify("loop", &hook)?.json()?;
-        Ok(event["data"]["amount"].to_string())
+        self.webhooks
+            .handle("loop", &hook, |hook| async move {
+                let event: Value = hook.json()?;
+                Ok(event["data"]["amount"].to_string())
+            })
+            .await
     }
 }
 

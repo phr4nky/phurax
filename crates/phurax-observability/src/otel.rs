@@ -33,8 +33,11 @@
 //! `"always"` for every caller (services that only other services of the
 //! same system reach), `"never"` for none. Behind a trusted proxy, only
 //! requests the proxy did not forward for an outside client continue the
-//! trace: when `X-Forwarded-For` names a client that is not itself a
-//! trusted proxy, the `traceparent` may be that client's. Any other request starts a new
+//! trace: the proxy must say whom it forwards for (`X-Forwarded-For` or
+//! `Forwarded: for=`), and every hop named must be a trusted proxy too.
+//! When a hop is an outside client, or the request names none (a proxy
+//! that does not add these headers could be forwarding anyone's
+//! `traceparent`), it is not continued. Any other request starts a new
 //! trace, sampled by `sample_ratio`, with a link to the trace it named – so
 //! an anonymous client can neither force its requests to be recorded (or
 //! not recorded) nor attach them to another trace.
@@ -125,23 +128,49 @@ impl IncomingContext {
     /// Whether a request from `peer` (the socket address, not a forwarded
     /// one: it is the hop that wrote the header) may continue its trace.
     /// Behind a trusted proxy only if the request did not come from an
-    /// outside client: every `X-Forwarded-For` entry must be a trusted
-    /// proxy too (a proxy passes the client's `traceparent` on).
+    /// outside client: it must name its hops (`X-Forwarded-For` or
+    /// `Forwarded: for=`; a proxy that adds neither could be passing on
+    /// anyone's `traceparent`), and every hop must be a trusted proxy too.
     pub(crate) fn trusts(&self, peer: Option<std::net::IpAddr>, headers: &HeaderMap) -> bool {
         match self {
             Self::Always => true,
             Self::Never => false,
             Self::TrustedProxies(trusted) => {
                 let is_trusted = |ip: std::net::IpAddr| trusted.contains(&ip.to_canonical());
-                peer.is_some_and(is_trusted)
-                    && headers.get_all("x-forwarded-for").iter().all(|value| {
-                        value.to_str().is_ok_and(|v| {
-                            v.split(',')
-                                .map(str::trim)
-                                .filter(|e| !e.is_empty())
-                                .all(|e| forwarded_ip(e).is_some_and(is_trusted))
-                        })
-                    })
+                if !peer.is_some_and(is_trusted) {
+                    return false;
+                }
+                let mut hops = 0usize;
+                let mut all_trusted = true;
+                let mut hop = |ip: Option<std::net::IpAddr>| {
+                    hops += 1;
+                    all_trusted &= ip.is_some_and(is_trusted);
+                };
+                for value in headers.get_all("x-forwarded-for") {
+                    let Ok(v) = value.to_str() else {
+                        return false;
+                    };
+                    v.split(',')
+                        .map(str::trim)
+                        .filter(|e| !e.is_empty())
+                        .for_each(|e| hop(forwarded_ip(e)));
+                }
+                for value in headers.get_all("forwarded") {
+                    let Ok(v) = value.to_str() else {
+                        return false;
+                    };
+                    for element in v.split(',') {
+                        for pair in element.split(';') {
+                            let Some((k, v)) = pair.trim().split_once('=') else {
+                                continue;
+                            };
+                            if k.trim().eq_ignore_ascii_case("for") {
+                                hop(forwarded_ip(v.trim().trim_matches('"')));
+                            }
+                        }
+                    }
+                }
+                hops > 0 && all_trusted
             }
         }
     }
@@ -615,10 +644,16 @@ mod tests {
             "[http.rate_limit]\ntrusted_proxies = [\"10.0.0.1\"]\n",
         ))
         .unwrap();
-        assert!(behind.trusts(Some(proxy), &none));
+        let inside = {
+            let mut h = HeaderMap::new();
+            h.insert("x-forwarded-for", "10.0.0.1".parse().unwrap());
+            h
+        };
+        assert!(behind.trusts(Some(proxy), &inside));
         // An IPv4-mapped peer is the same proxy.
-        assert!(behind.trusts(Some("::ffff:10.0.0.1".parse().unwrap()), &none));
+        assert!(behind.trusts(Some("::ffff:10.0.0.1".parse().unwrap()), &inside));
         assert!(!behind.trusts(Some(client), &none));
+        assert!(!behind.trusts(Some(client), &inside));
         let always =
             IncomingContext::load(&config("[otel]\ntrust_incoming_context = \"always\"\n"))
                 .unwrap();
@@ -657,7 +692,40 @@ mod tests {
         // Only trusted hops: the request started inside.
         assert!(behind.trusts(Some(proxy), &xff("10.0.0.2")));
         assert!(behind.trusts(Some(proxy), &xff("10.0.0.2:4711")));
-        assert!(behind.trusts(Some(proxy), &HeaderMap::new()));
+    }
+
+    #[test]
+    fn a_proxy_that_names_no_hop_is_not_trusted() {
+        let proxy: std::net::IpAddr = "10.0.0.1".parse().unwrap();
+        let behind = IncomingContext::load(&config(
+            "[http.rate_limit]\ntrusted_proxies = [\"10.0.0.1\", \"10.0.0.2\"]\n",
+        ))
+        .unwrap();
+        let headers = |name: &'static str, v: &str| {
+            let mut h = HeaderMap::new();
+            h.insert(name, v.parse().unwrap());
+            h
+        };
+        // No X-Forwarded-For: the proxy may be passing on an outside
+        // client's traceparent.
+        assert!(!behind.trusts(Some(proxy), &HeaderMap::new()));
+        assert!(!behind.trusts(Some(proxy), &headers("x-forwarded-for", " , ")));
+        // RFC 7239 `Forwarded` counts like X-Forwarded-For.
+        assert!(!behind.trusts(Some(proxy), &headers("forwarded", "for=203.0.113.9")));
+        assert!(!behind.trusts(
+            Some(proxy),
+            &headers("forwarded", "for=10.0.0.2, for=\"[2001:db8::1]:4711\"")
+        ));
+        assert!(!behind.trusts(Some(proxy), &headers("forwarded", "proto=https")));
+        assert!(behind.trusts(
+            Some(proxy),
+            &headers("forwarded", "for=10.0.0.2;proto=https")
+        ));
+        assert!(behind.trusts(Some(proxy), &headers("forwarded", "For=\"10.0.0.2:80\"")));
+        // Both headers: every hop of both must be trusted.
+        let mut both = headers("x-forwarded-for", "10.0.0.2");
+        both.insert("forwarded", "for=203.0.113.9".parse().unwrap());
+        assert!(!behind.trusts(Some(proxy), &both));
     }
 
     #[test]

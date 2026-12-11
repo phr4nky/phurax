@@ -25,9 +25,11 @@
 //! instances ([`RedisCache`]). Parameters must be `Serialize`, the value
 //! `Serialize + DeserializeOwned`.
 //!
-//! - Keys are `<prefix>:<cache name>:<SHA-256 of the parameters>`: parameter
-//!   values (e-mail addresses, tenant ids) never appear in Redis key names,
-//!   and tenants stay apart exactly as in memory.
+//! - Keys are `<prefix>:<length of the cache name>:<cache name>:<SHA-256 of
+//!   the parameters>`: parameter values (e-mail addresses, tenant ids) never
+//!   appear in Redis key names, and tenants stay apart exactly as in memory.
+//!   The length keeps caches apart whose names start the same (`Cards` and
+//!   `Cards::card`): invalidating one never touches the other's keys.
 //! - Values are JSON. A value that no longer decodes (the type changed in a
 //!   new release) counts as a miss and is replaced.
 //! - Values larger than `max_value_bytes` are returned but not stored.
@@ -37,7 +39,7 @@
 //! - Concurrent calls with the same key on one instance wait for one
 //!   computation; Redis evicts by its own `maxmemory` policy (no `max`).
 //! - [`invalidate`] first bumps the cache's generation
-//!   (`<prefix>:<cache name>#generation`), then deletes the entries. A value
+//!   (`<prefix>:<length>:<cache name>#generation`), then deletes the entries. A value
 //!   computed by a load that began before (on any instance) is returned to
 //!   its caller but not stored, so an old value never outlives the
 //!   invalidation.
@@ -352,14 +354,28 @@ mod redis_store {
         out
     }
 
-    /// The glob of a cache's entries (what an invalidation deletes).
-    pub(super) fn entries_pattern(prefix: &str, name: &str) -> String {
-        format!("{prefix}:{}:*", escape_glob(name))
+    /// The keys of one cache start with `<prefix>:<len>:<name>`: with the
+    /// length, no other cache's keys start with the same `<…>:<name>:`
+    /// (a name that is a `:`-prefix of another, such as `Cards` of
+    /// `Cards::card`, has another length).
+    fn scope(prefix: &str, name: &str) -> String {
+        format!("{prefix}:{}:{name}", name.len())
     }
 
-    /// The generation of a cache: never matched by [`entries_pattern`].
+    /// The key of one entry (`hex`: the hash of the parameters).
+    pub(super) fn entry_key(prefix: &str, name: &str, hex: &str) -> String {
+        format!("{}:{hex}", scope(prefix, name))
+    }
+
+    /// The glob of a cache's entries (what an invalidation deletes): no
+    /// other cache's entries and no generation key match it.
+    pub(super) fn entries_pattern(prefix: &str, name: &str) -> String {
+        format!("{}:*", escape_glob(&scope(prefix, name)))
+    }
+
+    /// The generation of a cache: never matched by any [`entries_pattern`].
     pub(super) fn generation_key(prefix: &str, name: &str) -> String {
-        format!("{prefix}:{name}#generation")
+        format!("{}#generation", scope(prefix, name))
     }
 
     /// Stores the value only while the cache's generation is the one read
@@ -503,7 +519,7 @@ mod redis_store {
             let bytes = serde_json::to_vec(key).ok()?;
             let hash = Sha256::digest(&bytes);
             let hex: String = hash.iter().map(|b| format!("{b:02x}")).collect();
-            Some(format!("{}:{}:{hex}", shared.prefix, self.name()))
+            Some(entry_key(&shared.prefix, self.name(), &hex))
         }
 
         /// The cached value for `key`, or the result of `compute` (stored
@@ -772,17 +788,49 @@ mod tests {
     #[cfg(feature = "redis")]
     #[test]
     fn the_generation_survives_an_invalidation() {
+        // Redis glob with `*` and `\` escapes only (what the patterns use).
         fn glob(pattern: &str, s: &str) -> bool {
-            // Enough for `<literal>*` with escapes.
-            let lit = pattern.strip_suffix('*').unwrap().replace('\\', "");
-            s.starts_with(&lit)
+            fn go(p: &[char], s: &[char]) -> bool {
+                match p.split_first() {
+                    None => s.is_empty(),
+                    Some(('*', rest)) => (0..=s.len()).any(|i| go(rest, &s[i..])),
+                    Some(('\\', rest)) => match (rest.split_first(), s.split_first()) {
+                        (Some((c, rest)), Some((d, s))) => c == d && go(rest, s),
+                        _ => false,
+                    },
+                    Some((c, rest)) => s.split_first().is_some_and(|(d, s)| c == d && go(rest, s)),
+                }
+            }
+            let p: Vec<char> = pattern.chars().collect();
+            let s: Vec<char> = s.chars().collect();
+            go(&p, &s)
         }
-        let pattern = redis_store::entries_pattern("phurax:shop:cache", "Cards::card");
-        let generation = redis_store::generation_key("phurax:shop:cache", "Cards::card");
-        assert!(glob(&pattern, "phurax:shop:cache:Cards::card:ab12"));
-        assert!(!glob(&pattern, &generation), "{generation}");
-        // Nor by the entries of another cache whose name starts the same.
-        let other = redis_store::entries_pattern("phurax:shop:cache", "Cards::card#generation");
-        assert!(!glob(&other, &generation));
+        let prefix = "phurax:shop:cache";
+        let names = [
+            "Cards",
+            "Cards::card",
+            "Cards::card#generation",
+            "C*",
+            "Cards:",
+        ];
+        for name in names {
+            let pattern = redis_store::entries_pattern(prefix, name);
+            assert!(glob(
+                &pattern,
+                &redis_store::entry_key(prefix, name, "ab12")
+            ));
+            for other in names {
+                // Never the generation of any cache: deleting it would make
+                // the generation read like an older one again.
+                let generation = redis_store::generation_key(prefix, other);
+                assert!(!glob(&pattern, &generation), "{pattern} {generation}");
+                // Nor the entries of another cache whose name starts the
+                // same (`Cards` and `Cards::card`).
+                if other != name {
+                    let entry = redis_store::entry_key(prefix, other, "ab12");
+                    assert!(!glob(&pattern, &entry), "{pattern} {entry}");
+                }
+            }
+        }
     }
 }

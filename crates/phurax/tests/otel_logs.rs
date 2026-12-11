@@ -66,6 +66,8 @@ async fn log_events_are_exported_with_the_trace() {
     let res = reqwest::Client::new()
         .post(format!("http://{addr}/orders/7/ship"))
         .header("traceparent", format!("00-{trace_id}-00f067aa0ba902b7-01"))
+        // The proxy names its hops (here only itself): the request started inside.
+        .header("x-forwarded-for", "127.0.0.1")
         .send()
         .await
         .unwrap();
