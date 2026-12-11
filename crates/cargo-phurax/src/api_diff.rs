@@ -18,6 +18,11 @@ use serde_json::{Map, Value, json};
 /// Marks a file as a snapshot and names its format version.
 const MARKER: &str = "phurax_api_snapshot";
 
+/// Bytes of SHA-256 in an accept key (128 bits). Keys written by older
+/// versions carried 4 bytes (8 hex digits); they are not honoured, since
+/// 2^32 hashes suffice to make another change match one.
+const KEY_DIGEST_BYTES: usize = 16;
+
 /// Nesting depth after which schemas are no longer followed.
 const MAX_DEPTH: usize = 64;
 
@@ -79,13 +84,18 @@ pub struct Change {
 impl Change {
     /// The key in `[api_diff.accept]`: the id plus a digest of what changed
     /// (old and new values, as in the message), e.g.
-    /// `security:widened:GET /x#1a2b3c4d`. An acceptance covers exactly the
-    /// reviewed change: a further widening of the same endpoint has another
-    /// key and fails `--check` again.
+    /// `security:widened:GET /x#1a2b…` with 128 bits of SHA-256 (32 hex
+    /// digits). An acceptance covers exactly the reviewed change: a further
+    /// widening of the same endpoint has another key and fails `--check`
+    /// again, and the digest is long enough that a later change cannot be
+    /// ground onto an accepted key by varying a role or path name.
     pub fn key(&self) -> String {
         use sha2::Digest as _;
         let digest = sha2::Sha256::digest(self.message.as_bytes());
-        let hex: String = digest[..4].iter().map(|b| format!("{b:02x}")).collect();
+        let hex: String = digest[..KEY_DIGEST_BYTES]
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
         format!("{}#{hex}", self.id)
     }
 }
@@ -1352,6 +1362,20 @@ impl Report {
     /// The note for an unused key: an id without the digest (written for an
     /// older cargo-phurax) names the key to use after review.
     fn unused_note(&self, key: &str) -> String {
+        if let Some((id, digest)) = key.rsplit_once('#')
+            && digest.len() == 8
+            && digest.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            let hint = match self.changes.iter().find(|c| c.id == id) {
+                Some(c) => format!("review the change, then accept it as \"{}\"", c.key()),
+                None => "no current change has this id: remove it".to_string(),
+            };
+            return format!(
+                "[api_diff.accept] \"{key}\" has the short 32-bit digest of an older \
+                 cargo-phurax, which is no longer honoured (a later change could be made to \
+                 match it): {hint}"
+            );
+        }
         match self.changes.iter().find(|c| c.id == key) {
             Some(c) => format!(
                 "[api_diff.accept] \"{key}\" names the change without its digest, so it \
@@ -2104,6 +2128,29 @@ mod tests {
             accept,
         };
         assert_eq!(again.failing(), 1);
+    }
+
+    /// R2-K01: the digest has 128 bits, and a key with the old 32-bit digest
+    /// accepts nothing and says so.
+    #[test]
+    fn accept_keys_carry_128_bits_and_old_short_keys_are_refused() {
+        let changes = one_route(
+            route("GET", "/a", roles(&["admin"])),
+            route("GET", "/a", public()),
+        );
+        let key = changes[0].key();
+        let (id, digest) = key.rsplit_once('#').unwrap();
+        assert_eq!(digest.len(), 32, "{key}");
+        let short = format!("{id}#{}", &digest[..8]);
+        let report = Report {
+            changes,
+            accept: [(short.clone(), "reviewed long ago".to_string())].into(),
+        };
+        assert_eq!(report.failing(), 1);
+        assert_eq!(report.unused(), [short.as_str()]);
+        let text = report.text("b");
+        assert!(text.contains("short 32-bit digest"), "{text}");
+        assert!(text.contains(&key), "{text}");
     }
 
     #[test]

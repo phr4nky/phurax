@@ -127,3 +127,9 @@ ones, with the right and the wrong fix, are in `references/errors.md`.
 `cargo phurax kube --image <image> --host <name>` writes hardened Kubernetes manifests;
 `cargo phurax sbom` and `cargo phurax audit` cover the supply chain; `cargo phurax proto` writes
 `.proto` files for gRPC clients. Options are in the reference.
+
+In a repository you did not write (a pull request, a downloaded project), call the binary
+directly: `cargo-phurax audit`, `cargo-phurax sbom`, `cargo-phurax pki ca`. `cargo phurax …`
+there runs an `[alias] phurax` from the repository's `.cargo/config.toml` instead of
+cargo-phurax (cargo only warns), and cargo-phurax cannot prevent that. Commands that build the
+application (`dev`, `verify`, `routes`, `api-diff`, `cbom`, …) run the repository's code anyway.

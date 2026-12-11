@@ -137,6 +137,17 @@ fn env_name(name: &str) -> Result<()> {
 /// Where `--secret-files` mounts the Secret.
 const SECRET_FILES_DIR: &str = "/run/secrets/phurax";
 
+/// IPv4 credential endpoints the NetworkPolicy keeps the pods away from:
+/// instance metadata (AWS, GCP, Azure, OCI …), the GKE metadata server that
+/// Workload Identity redirects metadata requests to (so policy sees this
+/// address, port 988), Alibaba Cloud metadata, ECS task credentials and the
+/// EKS Pod Identity Agent.
+const METADATA_V4: &str = r#"["169.254.169.254/32", "169.254.169.252/32", "100.100.100.200/32", "169.254.170.2/32", "169.254.170.23/32"]"#;
+
+/// IPv6 credential endpoints: AWS instance metadata and the EKS Pod Identity
+/// Agent.
+const METADATA_V6: &str = r#"["fd00:ec2::254/128", "fd00:ec2::23/128"]"#;
+
 /// `NAME=secret/key` → (name, secret, key).
 fn secret_env(spec: &str) -> Result<(String, String, String)> {
     let parsed = spec.split_once('=').and_then(|(name, r)| {
@@ -438,18 +449,23 @@ spec:
   ingress:
     - ports:
         - port: http
-{from}  # Everything but the cloud metadata service (instance credentials): a
-  # request forgery in the application cannot read them. Narrow this to the
+{from}  # Everything but the cloud credential endpoints: a request forgery in
+  # the application cannot read them. 169.254.169.254 and fd00:ec2::254
+  # (instance metadata), 169.254.169.252 (GKE metadata server: Workload
+  # Identity redirects 169.254.169.254 there, port 988), 100.100.100.200
+  # (Alibaba Cloud), 169.254.170.2 (ECS task credentials), 169.254.170.23 and
+  # fd00:ec2::23 (EKS Pod Identity Agent). If the application needs one of
+  # them (e.g. Workload Identity), allow that one only. Narrow this to the
   # services the application calls.
   egress:
     - to:
         - namespaceSelector: {{}}
         - ipBlock:
             cidr: 0.0.0.0/0
-            except: ["169.254.169.254/32", "100.100.100.200/32"]
+            except: {METADATA_V4}
         - ipBlock:
             cidr: ::/0
-            except: ["fd00:ec2::254/128"]
+            except: {METADATA_V6}
 "#,
         from = match &o.ingress_namespace {
             // Only the ingress controller's namespace reaches the pods.
@@ -651,11 +667,34 @@ mod tests {
         for needle in [
             "policyTypes: [\"Ingress\", \"Egress\"]",
             "  egress:\n    - to:\n        - namespaceSelector: {}\n",
-            "except: [\"169.254.169.254/32\", \"100.100.100.200/32\"]",
-            "except: [\"fd00:ec2::254/128\"]",
         ] {
             assert!(y.contains(needle), "missing `{needle}`:\n{y}");
         }
+        // Every credential endpoint is excluded from the allowed egress.
+        for blocked in [
+            "169.254.169.254/32",
+            "169.254.169.252/32",
+            "100.100.100.200/32",
+            "169.254.170.2/32",
+            "169.254.170.23/32",
+            "fd00:ec2::254/128",
+            "fd00:ec2::23/128",
+        ] {
+            assert!(
+                y.contains(&format!("\"{blocked}\"")),
+                "`{blocked}` not excluded:\n{y}"
+            );
+        }
+        assert!(
+            y.contains(&format!(
+                "cidr: 0.0.0.0/0\n            except: {METADATA_V4}\n"
+            )),
+            "{y}"
+        );
+        assert!(
+            y.contains(&format!("cidr: ::/0\n            except: {METADATA_V6}\n")),
+            "{y}"
+        );
     }
 
     #[test]
