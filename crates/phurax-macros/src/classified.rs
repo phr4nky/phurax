@@ -8,7 +8,7 @@ use quote::quote;
 use syn::spanned::Spanned;
 use syn::{Data, DeriveInput, Fields, LitStr};
 
-use crate::util::private;
+use crate::util::{private, written};
 use crate::validate::rename;
 
 const USAGE: &str = "use #[data(personal)], #[data(sensitive)] or #[data(secret)], with optional \
@@ -157,6 +157,28 @@ fn serde_name(attrs: &[syn::Attribute], key: &str) -> syn::Result<Option<String>
     Ok(found)
 }
 
+/// Whether serde never writes the field: `#[serde(skip)]` or
+/// `#[serde(skip_serializing)]` (not `skip_serializing_if`, which may write
+/// it).
+fn never_serialized(attrs: &[syn::Attribute]) -> bool {
+    let mut skip = false;
+    for attr in attrs.iter().filter(|a| a.path().is_ident("serde")) {
+        let _ = attr.parse_nested_meta(|meta| {
+            if meta.path.is_ident("skip") || meta.path.is_ident("skip_serializing") {
+                skip = true;
+            } else if meta.input.peek(syn::Token![=]) {
+                let _ = meta.value()?.parse::<syn::Expr>()?;
+            } else if meta.input.peek(syn::token::Paren) {
+                let content;
+                syn::parenthesized!(content in meta.input);
+                let _: TokenStream = content.parse()?;
+            }
+            Ok(())
+        });
+    }
+    skip
+}
+
 fn opt(s: &Option<String>) -> TokenStream {
     match s {
         Some(s) => quote!(::core::option::Option::Some(#s)),
@@ -204,6 +226,9 @@ pub fn expand(item: TokenStream) -> syn::Result<TokenStream> {
     let mut entries = Vec::new();
     let mut debug_fields = Vec::new();
     let mut bounds = Vec::new();
+    // The types of the unclassified fields, as written: classified types
+    // nested in them are returned with this one (data map).
+    let mut field_types: Vec<String> = Vec::new();
     for field in &fields.named {
         let fident = field.ident.as_ref().expect("named field");
         let raw = fident.to_string();
@@ -237,6 +262,9 @@ pub fn expand(item: TokenStream) -> syn::Result<TokenStream> {
             }
             None => {
                 let ty = &field.ty;
+                if !never_serialized(&field.attrs) {
+                    field_types.push(written(ty));
+                }
                 bounds.push(quote!(#ty: ::core::fmt::Debug));
                 debug_fields.push(quote!(.field(#raw, &self.#fident)));
             }
@@ -281,6 +309,14 @@ pub fn expand(item: TokenStream) -> syn::Result<TokenStream> {
                 name: #name,
                 module: ::core::module_path!(),
                 fields: &[#(#entries),*],
+            }
+        }
+
+        #p::inventory::submit! {
+            ::phurax::data::ClassifiedNesting {
+                name: #name,
+                module: ::core::module_path!(),
+                field_types: &[#(#field_types),*],
             }
         }
     })
@@ -335,6 +371,20 @@ mod tests {
             Some("y")
         );
         assert!(serde_name(&attrs(r#"#[serde(rename(other = "z"))]"#), "rename").is_err());
+    }
+
+    #[test]
+    fn fields_serde_never_writes() {
+        let skip = |a: &str| super::never_serialized(&attrs(a));
+        assert!(skip("#[serde(skip)]"));
+        assert!(skip(r#"#[serde(default, skip_serializing)]"#));
+        assert!(skip(r#"#[serde(rename = "x")] #[serde(skip)]"#));
+        assert!(!skip(
+            r#"#[serde(skip_serializing_if = "Option::is_none")]"#
+        ));
+        assert!(!skip(r#"#[serde(skip_deserializing)]"#));
+        assert!(!skip(r#"#[serde(with(x), rename = "skip")]"#));
+        assert!(!skip(""));
     }
 
     #[test]

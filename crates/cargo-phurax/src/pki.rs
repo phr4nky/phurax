@@ -218,77 +218,188 @@ fn is_dockerfile(name: &str) -> bool {
     })
 }
 
-/// Where a Docker build would put `key` into its context: the nearest
-/// directory (up to `top`) with a Dockerfile or an ignore file is taken as
-/// the context. BuildKit reads `<Dockerfile>.dockerignore` next to the
-/// Dockerfile in place of `.dockerignore`, so every ignore file there
-/// (`.dockerignore`, `Dockerfile.dockerignore`, `prod.Dockerfile.dockerignore`
-/// …) must leave the key out, and a Dockerfile without its own ignore file
-/// needs a `.dockerignore`. `None` when no such directory exists or every
-/// ignore file leaves the key out.
-fn docker_exposure(key: &Path, top: &Path) -> Option<String> {
-    for d in key.parent()?.ancestors() {
-        let rel = key.strip_prefix(d).ok()?;
-        let rel = rel
+/// `key` relative to the build context `ctx`, `/` separated.
+fn context_relative(key: &Path, ctx: &Path) -> Option<String> {
+    Some(
+        key.strip_prefix(ctx)
+            .ok()?
             .components()
             .map(|c| c.as_os_str().to_string_lossy().into_owned())
             .collect::<Vec<_>>()
-            .join("/");
-        let mut ignores = Vec::new();
-        let mut dockerfiles = Vec::new();
-        for entry in fs::read_dir(d).into_iter().flatten().flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if !entry.path().is_file() {
-                continue;
-            }
-            if name.ends_with(".dockerignore") {
-                ignores.push(name);
-            } else if is_dockerfile(&name) {
-                dockerfiles.push(name);
-            }
-        }
-        if ignores.is_empty() && dockerfiles.is_empty() {
-            if d == top {
-                break;
-            }
+            .join("/"),
+    )
+}
+
+/// Whether the ignore file at `path` leaves `rel` out. An unreadable ignore
+/// file protects nothing.
+fn ignore_file_excludes(path: &Path, rel: &str) -> bool {
+    fs::read_to_string(path).is_ok_and(|rules| docker_ignores(&rules, rel))
+}
+
+/// The problem with `d` as the build context of `key`, if `d` holds a
+/// Dockerfile or an ignore file. BuildKit reads `<Dockerfile>.dockerignore`
+/// next to the Dockerfile in place of `.dockerignore`, so every ignore file
+/// there (`.dockerignore`, `Dockerfile.dockerignore`,
+/// `prod.Dockerfile.dockerignore` …) must leave the key out, and a
+/// Dockerfile without its own ignore file needs a `.dockerignore`.
+fn context_problem(d: &Path, key: &Path) -> Option<String> {
+    let rel = context_relative(key, d)?;
+    let mut ignores = Vec::new();
+    let mut dockerfiles = Vec::new();
+    for entry in fs::read_dir(d).into_iter().flatten().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !entry.path().is_file() {
             continue;
         }
-        ignores.sort();
-        dockerfiles.sort();
-        let mut problems = Vec::new();
-        let leaking: Vec<String> = ignores
+        if name.ends_with(".dockerignore") {
+            ignores.push(name);
+        } else if is_dockerfile(&name) {
+            dockerfiles.push(name);
+        }
+    }
+    if ignores.is_empty() && dockerfiles.is_empty() {
+        return None;
+    }
+    ignores.sort();
+    dockerfiles.sort();
+    let mut problems = Vec::new();
+    let leaking: Vec<String> = ignores
+        .iter()
+        .filter(|name| !ignore_file_excludes(&d.join(name), &rel))
+        .map(|name| d.join(name).display().to_string())
+        .collect();
+    if !leaking.is_empty() {
+        problems.push(format!(
+            "{} does not exclude it, so `COPY . .` in a Docker build copies the private key \
+             into the image",
+            leaking.join(", ")
+        ));
+    }
+    if !ignores.iter().any(|n| n == ".dockerignore") {
+        let bare: Vec<&str> = dockerfiles
             .iter()
-            .filter(|name| {
-                // An unreadable ignore file protects nothing.
-                fs::read_to_string(d.join(name)).map_or(true, |rules| !docker_ignores(&rules, &rel))
-            })
-            .map(|name| d.join(name).display().to_string())
+            .filter(|f| !ignores.contains(&format!("{f}.dockerignore")))
+            .map(String::as_str)
             .collect();
-        if !leaking.is_empty() {
+        if !bare.is_empty() {
             problems.push(format!(
-                "{} does not exclude it, so `COPY . .` in a Docker build copies the private key \
-                 into the image",
-                leaking.join(", ")
+                "{} has a Dockerfile ({}) but no .dockerignore, so `COPY . .` copies the \
+                 private key into the image",
+                d.display(),
+                bare.join(", ")
             ));
         }
-        if !ignores.iter().any(|n| n == ".dockerignore") {
-            let bare: Vec<&str> = dockerfiles
-                .iter()
-                .filter(|f| !ignores.contains(&format!("{f}.dockerignore")))
-                .map(String::as_str)
-                .collect();
-            if !bare.is_empty() {
+    }
+    (!problems.is_empty()).then(|| problems.join("; "))
+}
+
+/// At most this many directories are searched for Dockerfiles.
+const MAX_DIRS: usize = 10_000;
+/// And at most this deep below the top.
+const MAX_DEPTH: usize = 8;
+
+/// The Dockerfiles below `top` (not following links; skipping `.git`,
+/// `target` and `node_modules`), sorted.
+fn dockerfiles_under(top: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut stack = vec![(top.to_path_buf(), 0usize)];
+    let mut visited = 0;
+    while let Some((dir, depth)) = stack.pop() {
+        visited += 1;
+        if visited > MAX_DIRS {
+            break;
+        }
+        for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if kind.is_dir() {
+                if depth < MAX_DEPTH && !matches!(name.as_str(), ".git" | "target" | "node_modules")
+                {
+                    stack.push((entry.path(), depth + 1));
+                }
+            } else if kind.is_file() && is_dockerfile(&name) {
+                found.push(entry.path());
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+/// Where a Docker build would put `key` into its context.
+///
+/// Every directory from the key's up to `top` that holds a Dockerfile or an
+/// ignore file is taken as a context (see [`context_problem`]).
+///
+/// With `search` (`top` is the project: a git work tree or a Cargo
+/// project), a Dockerfile elsewhere below it (e.g. `docker/Dockerfile`)
+/// reaches the
+/// key only when it is built with a directory above the key as context
+/// (`docker build -f docker/Dockerfile .`); the nearest such directory is
+/// taken. BuildKit then reads `docker/Dockerfile.dockerignore` (next to the
+/// Dockerfile) in place of the context's `.dockerignore`: that file must
+/// exclude the key (relative to the context); without it, the context needs
+/// a `.dockerignore`, which the first rule checks.
+///
+/// `None` when every ignore file a build would use leaves the key out.
+fn docker_exposure(key: &Path, top: &Path, search: bool) -> Option<String> {
+    let key_dir = key.parent()?;
+    let mut problems = Vec::new();
+    for d in key_dir.ancestors() {
+        problems.extend(context_problem(d, key));
+        if d == top {
+            break;
+        }
+    }
+    if search && key_dir.starts_with(top) {
+        for dockerfile in dockerfiles_under(top) {
+            let Some(dir) = dockerfile.parent() else {
+                continue;
+            };
+            if key_dir.starts_with(dir) {
+                // In a directory on the key's path: checked above.
+                continue;
+            }
+            let Some(ctx) = dir.ancestors().find(|a| key_dir.starts_with(a)) else {
+                continue;
+            };
+            let Some(rel) = context_relative(key, ctx) else {
+                continue;
+            };
+            let build = format!(
+                "`docker build -f {} {}`",
+                dockerfile
+                    .strip_prefix(ctx)
+                    .unwrap_or(&dockerfile)
+                    .display(),
+                ctx.display()
+            );
+            let mut own = dockerfile.clone().into_os_string();
+            own.push(".dockerignore");
+            let own = PathBuf::from(own);
+            if own.is_file() {
+                if !ignore_file_excludes(&own, &rel) {
+                    problems.push(format!(
+                        "{} does not exclude it (as {rel}), and BuildKit uses it in place of \
+                         .dockerignore for {build}, so `COPY . .` copies the private key into \
+                         the image",
+                        own.display()
+                    ));
+                }
+            } else if !ctx.join(".dockerignore").is_file() {
                 problems.push(format!(
-                    "{} has a Dockerfile ({}) but no .dockerignore, so `COPY . .` copies the \
-                     private key into the image",
-                    d.display(),
-                    bare.join(", ")
+                    "{build} would use {} as build context, which has no .dockerignore (nor \
+                     {}), so `COPY . .` copies the private key into the image",
+                    ctx.display(),
+                    own.display()
                 ));
             }
         }
-        return (!problems.is_empty()).then(|| problems.join("; "));
     }
-    None
+    problems.dedup();
+    (!problems.is_empty()).then(|| problems.join("; "))
 }
 
 /// Refuses to write a private key where it would leak: into a git work tree
@@ -317,14 +428,17 @@ fn not_committable(dir: &Path, key: &Path, allow: bool) -> Result<Option<String>
         );
     }
     // Docker: up to the work tree, else up to the Cargo project, else the
-    // directory above the key's.
-    let top = tree.map(|(root, _)| root).unwrap_or_else(|| {
+    // directory above the key's. Only a project (work tree or Cargo project)
+    // is searched for Dockerfiles in other directories.
+    let project = tree.map(|(root, _)| root).or_else(|| {
         dir.ancestors()
             .find(|d| d.join("Cargo.toml").is_file())
-            .unwrap_or_else(|| dir.parent().unwrap_or(&dir))
-            .to_path_buf()
+            .map(Path::to_path_buf)
     });
-    problems.extend(docker_exposure(&key_abs, &top));
+    let top = project
+        .clone()
+        .unwrap_or_else(|| dir.parent().unwrap_or(&dir).to_path_buf());
+    problems.extend(docker_exposure(&key_abs, &top, project.is_some()));
     if problems.is_empty() {
         return Ok(None);
     }
@@ -750,6 +864,85 @@ mod tests {
         );
         // Each Dockerfile covered by its own ignore file.
         fs::write(project.join("prod.Dockerfile.dockerignore"), "**/*.key\n").unwrap();
+        ca(&dir, "test CA", 30, false, false).unwrap();
+        fs::remove_dir_all(project).unwrap();
+    }
+
+    /// `docker build -f docker/Dockerfile .`: the Dockerfile sits in a
+    /// subdirectory, the context is the project. BuildKit takes
+    /// `docker/Dockerfile.dockerignore` in place of `./.dockerignore`.
+    #[test]
+    fn dockerfiles_in_subdirectories_built_from_the_project() {
+        let project = tmp();
+        fs::write(project.join("Cargo.toml"), "[package]\nname = \"x\"\n").unwrap();
+        fs::create_dir_all(project.join("docker")).unwrap();
+        fs::write(
+            project.join("docker/Dockerfile"),
+            "FROM scratch\nCOPY . .\n",
+        )
+        .unwrap();
+        let dir = project.join("pki");
+        // No ignore file anywhere: the project as context copies the key.
+        let err = ca(&dir, "test CA", 30, false, false)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("docker build -f docker/Dockerfile") && err.contains("no .dockerignore"),
+            "{err}"
+        );
+        assert!(!dir.join("ca.key").exists());
+        // The ignore file next to the Dockerfile wins over the project's.
+        fs::write(project.join(".dockerignore"), "/pki/\n").unwrap();
+        fs::write(project.join("docker/Dockerfile.dockerignore"), "/target\n").unwrap();
+        let err = ca(&dir, "test CA", 30, false, false)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("Dockerfile.dockerignore does not exclude it (as pki/ca.key)")
+                && err.contains("BuildKit"),
+            "{err}"
+        );
+        assert!(!dir.join("ca.key").exists());
+        // Its paths are relative to the context, not to docker/.
+        fs::write(project.join("docker/Dockerfile.dockerignore"), "/pki/\n").unwrap();
+        ca(&dir, "test CA", 30, false, false).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+        // Without its own ignore file the project's .dockerignore applies.
+        fs::remove_file(project.join("docker/Dockerfile.dockerignore")).unwrap();
+        ca(&dir, "test CA", 30, false, false).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+        // That one must exclude the key too.
+        fs::write(project.join(".dockerignore"), "/target\n").unwrap();
+        let err = ca(&dir, "test CA", 30, false, false)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(".dockerignore does not exclude"), "{err}");
+        // Dockerfiles under target/ or node_modules/ are not looked at.
+        fs::remove_dir_all(project.join("docker")).unwrap();
+        fs::remove_file(project.join(".dockerignore")).unwrap();
+        for d in ["target/x", "node_modules/y"] {
+            fs::create_dir_all(project.join(d)).unwrap();
+            fs::write(project.join(d).join("Dockerfile"), "FROM scratch\n").unwrap();
+        }
+        ca(&dir, "test CA", 30, false, false).unwrap();
+        fs::remove_dir_all(project).unwrap();
+    }
+
+    /// A Dockerfile in a directory on the key's path, above the nearest
+    /// one with an ignore file, is checked as well.
+    #[test]
+    fn every_context_on_the_keys_path_is_checked() {
+        let project = tmp();
+        fs::write(project.join("Cargo.toml"), "[package]\nname = \"x\"\n").unwrap();
+        fs::write(project.join("Dockerfile"), "FROM scratch\nCOPY . .\n").unwrap();
+        fs::create_dir_all(project.join("app")).unwrap();
+        fs::write(project.join("app/.dockerignore"), "/pki/\n").unwrap();
+        let dir = project.join("app/pki");
+        let err = ca(&dir, "test CA", 30, false, false)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("no .dockerignore"), "{err}");
+        fs::write(project.join(".dockerignore"), "**/*.key\n").unwrap();
         ca(&dir, "test CA", 30, false, false).unwrap();
         fs::remove_dir_all(project).unwrap();
     }

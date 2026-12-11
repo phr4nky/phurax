@@ -1051,7 +1051,8 @@ mod devservice {
             phurax_devservices::image(config, "keycloak", "quay.io/keycloak/keycloak:26.4")?;
         let spec = phurax_devservices::DevService::new("keycloak", image, 8080)
             .env("KC_BOOTSTRAP_ADMIN_USERNAME", "admin")
-            .env("KC_BOOTSTRAP_ADMIN_PASSWORD", "admin")
+            // `docker inspect` shows it, for the admin console.
+            .secret_env("KC_BOOTSTRAP_ADMIN_PASSWORD")
             .args(["start-dev", "--import-realm"])
             .mount(realm_file, "/opt/keycloak/data/import/phurax-realm.json");
         let running = phurax_devservices::start(config, &spec).await?;

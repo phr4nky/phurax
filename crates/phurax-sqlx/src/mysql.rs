@@ -210,14 +210,17 @@ impl Dialect for MySql {
             {
                 let image = phurax_devservices::image(config, "mysql", "mysql:8.4")?;
                 let spec = phurax_devservices::DevService::new("mysql", image, 3306)
-                    .env("MYSQL_ROOT_PASSWORD", "phurax")
+                    // Root gets a random password nobody needs.
+                    .env("MYSQL_RANDOM_ROOT_PASSWORD", "yes")
                     .env("MYSQL_DATABASE", "phurax")
                     .env("MYSQL_USER", "phurax")
-                    .env("MYSQL_PASSWORD", "phurax");
+                    .secret_env("MYSQL_PASSWORD");
                 if let Some(r) = crate::dialect::dev_container(config, spec).await? {
                     return Ok(Some(format!(
-                        "mysql://phurax:phurax@{}:{}/phurax",
-                        r.host, r.port
+                        "mysql://phurax:{}@{}:{}/phurax",
+                        r.require_secret("mysql")?,
+                        r.host,
+                        r.port
                     )));
                 }
             }

@@ -7,7 +7,9 @@
 //! read-only root filesystem, no privilege escalation, all capabilities
 //! dropped and the runtime's seccomp profile; probes use `/q/health/*`.
 //!
-//! Optional: an Ingress with TLS only (`--host`), a HorizontalPodAutoscaler
+//! Optional: an Ingress with TLS only (`--host`) that does not publish the
+//! management routes under `/q/` (they go to a Service without endpoints),
+//! a HorizontalPodAutoscaler
 //! (`--max-replicas`) and single environment variables from Secrets
 //! (`--secret-env NAME=secret/key`) or a Secret mounted as files that the
 //! application reloads (`--secret-files`). Secret values never appear in
@@ -95,6 +97,15 @@ fn k8s_name(name: &str) -> Result<String> {
         bail!("`{name}` cannot be a Kubernetes name (lowercase letters, digits, `-`, at most 63)");
     }
     Ok(n)
+}
+
+/// Name of the endpoint-less Service the Ingress sends `/q/*` to: `<app>-closed`,
+/// shortened to stay a valid Service name (63 characters).
+fn closed_service(app: &str) -> String {
+    const SUFFIX: &str = "-closed";
+    let mut base = &app[..app.len().min(63 - SUFFIX.len())];
+    base = base.trim_end_matches('-');
+    format!("{base}{SUFFIX}")
 }
 
 /// A DNS name for an Ingress host (no wildcard, no port, no scheme).
@@ -514,12 +525,29 @@ spec:
             Some(c) => format!("\n  ingressClassName: {}", k8s_name(c)?),
             None => String::new(),
         };
+        let closed = closed_service(&app);
         let _ = write!(
             y,
             r#"---
-# The Ingress publishes every route of the HTTP port, the management routes
-# too (/q/metrics, /q/openapi, /q/health): block the /q/ prefix at the
-# ingress controller if they must stay internal.
+# A Service without selector and without endpoints: the Ingress sends the
+# framework's management routes (/q/health, /q/metrics, /q/openapi, the Dev
+# UI) here, so they are not published; the controller answers 503. The
+# kubelet probes and in-cluster scrapers reach /q/* on the pod directly.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {closed}{ns}
+  labels:
+    {labels}
+spec:
+  ports:
+    - name: http
+      port: 80
+---
+# The Ingress publishes the application's routes only: the longest matching
+# path wins, so /q and everything below it (/q/...) goes to {closed}. If an
+# external monitor needs /q/health, add a path for it (Exact
+# /q/health/ready) to the {app} Service yourself.
 # Behind it every request comes from an ingress controller pod. In
 # phurax.toml under [http.rate_limit] list only the controller there:
 # trusted_proxies = ["<ingress controller pod IPs or CIDR>"] (its pod IPs,
@@ -548,6 +576,13 @@ spec:{class}
             backend:
               service:
                 name: {app}
+                port:
+                  name: http
+          - path: /q
+            pathType: Prefix
+            backend:
+              service:
+                name: {closed}
                 port:
                   name: http
 "#
@@ -790,7 +825,7 @@ mod tests {
         );
         // The autoscaler owns the replica count.
         assert!(!y.contains("  replicas: 2"), "{y}");
-        assert_eq!(y.matches("\n---\n").count(), 6);
+        assert_eq!(y.matches("\n---\n").count(), 7);
 
         let bad = |o: KubeOptions| render("shop", "1", 8080, &o).unwrap_err().to_string();
         for (o, msg) in [
@@ -855,6 +890,93 @@ mod tests {
             assert!(e.contains(msg), "{e}");
             assert!(!e.contains("u:p@h"), "secret value echoed: {e}");
         }
+    }
+
+    /// The paths of the Ingress document: `(path, pathType, service)`.
+    fn ingress_paths(y: &str) -> Vec<(String, String, String)> {
+        let doc = y
+            .split("\n---\n")
+            .find(|d| d.contains("\nkind: Ingress\n"))
+            .expect("an Ingress");
+        let mut out = Vec::new();
+        let mut lines = doc.lines().map(str::trim);
+        while let Some(l) = lines.next() {
+            if let Some(path) = l.strip_prefix("- path: ") {
+                let kind = lines.next().unwrap().strip_prefix("pathType: ").unwrap();
+                assert_eq!(lines.next(), Some("backend:"));
+                assert_eq!(lines.next(), Some("service:"));
+                let svc = lines.next().unwrap().strip_prefix("name: ").unwrap();
+                out.push((path.into(), kind.into(), svc.into()));
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn the_ingress_does_not_publish_management_routes() {
+        let y = render(
+            "shop",
+            "1.0.0",
+            8080,
+            &KubeOptions {
+                host: Some("shop.example.com".into()),
+                namespace: Some("prod".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let paths = ingress_paths(&y);
+        assert_eq!(
+            paths,
+            [
+                ("/".into(), "Prefix".into(), "shop".into()),
+                ("/q".into(), "Prefix".into(), "shop-closed".into()),
+            ],
+            "{y}"
+        );
+        // Longest-prefix match (Ingress spec): /q/... goes to the closed
+        // Service, application routes (also /qux, /query) to the app.
+        let route = |req: &str| {
+            paths
+                .iter()
+                .filter(|(p, _, _)| {
+                    let p = p.trim_end_matches('/');
+                    p.is_empty() || req == p || req.starts_with(&format!("{p}/"))
+                })
+                .max_by_key(|(p, _, _)| p.len())
+                .map(|(_, _, s)| s.clone())
+                .unwrap()
+        };
+        for closed in [
+            "/q",
+            "/q/",
+            "/q/health/ready",
+            "/q/metrics",
+            "/q/openapi",
+            "/q/dev/config.json",
+        ] {
+            assert_eq!(route(closed), "shop-closed", "{closed}");
+        }
+        for open in ["/", "/api/orders", "/qux", "/query/q/metrics"] {
+            assert_eq!(route(open), "shop", "{open}");
+        }
+        // The closed Service exists, selects no pod and so has no endpoints.
+        let closed = y
+            .split("\n---\n")
+            .find(|d| d.contains("kind: Service\nmetadata:\n  name: shop-closed\n"))
+            .expect("the closed Service");
+        assert!(closed.contains("namespace: prod"), "{closed}");
+        assert!(!closed.contains("selector:"), "{closed}");
+        // Probes still reach the pod directly.
+        assert!(y.contains("path: /q/health/ready\n              port: http"));
+        // The name stays a valid Service name for long application names.
+        let long = "a".repeat(60);
+        assert_eq!(closed_service(&long).len(), 63);
+        assert_eq!(closed_service("ab-c-"), "ab-c-closed");
+        assert_eq!(
+            closed_service(&format!("{}-x", "a".repeat(55))),
+            format!("{}-closed", "a".repeat(55))
+        );
     }
 
     #[test]

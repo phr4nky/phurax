@@ -126,6 +126,44 @@ fn metadata_follows_the_attributes() {
     assert_eq!(<Tagged<u8>>::DATA_FIELDS.len(), 1);
 }
 
+/// Credentials nested in other types.
+#[derive(Classified, Serialize, Deserialize, schemars::JsonSchema)]
+struct Credentials {
+    login: String,
+    #[data(secret)]
+    api_key: String,
+}
+
+/// A classified type with credentials in an unclassified field: the data
+/// map must see them, with or without a schema.
+#[derive(Classified, Serialize, Deserialize)]
+struct Holder {
+    #[data(personal)]
+    name: String,
+    credentials: Option<Vec<Credentials>>,
+}
+
+/// The same field, never serialized: not returned.
+#[derive(Classified, Serialize, Deserialize)]
+struct SkippedHolder {
+    #[data(personal)]
+    name: String,
+    #[serde(skip)]
+    credentials: Option<Credentials>,
+}
+
+/// An unclassified wrapper: only its schema shows what it carries.
+#[derive(Serialize, Deserialize, schemars::JsonSchema)]
+struct OrderView {
+    id: u64,
+    owner: Owner,
+}
+
+#[derive(Serialize, Deserialize, schemars::JsonSchema)]
+struct Owner {
+    credentials: Credentials,
+}
+
 #[service]
 struct Accounts;
 
@@ -141,6 +179,24 @@ impl Accounts {
     #[permit_all]
     async fn me(&self) -> Result<Vec<CustomerView>> {
         Ok(Vec::new())
+    }
+
+    #[get("/holder")]
+    #[permit_all]
+    async fn holder(&self) -> Result<Holder> {
+        Err(Error::not_found("no holder"))
+    }
+
+    #[get("/skipped")]
+    #[permit_all]
+    async fn skipped(&self) -> Result<SkippedHolder> {
+        Err(Error::not_found("no holder"))
+    }
+
+    #[get("/order")]
+    #[permit_all]
+    async fn order(&self) -> Result<OrderView> {
+        Err(Error::not_found("no order"))
     }
 
     #[get("/plain")]
@@ -183,6 +239,42 @@ fn the_report_lists_types_and_endpoints_without_values() {
     for value in [PASSWORD, EMAIL, DIAGNOSIS] {
         assert!(!text.contains(value), "{value}");
     }
+}
+
+fn returns(path: &str) -> serde_json::Value {
+    let report = phurax::data::report();
+    report["endpoints"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["path"] == path)
+        .map(|e| e["returns"].clone())
+        .unwrap_or_default()
+}
+
+#[test]
+fn nested_classified_types_are_returned_too() {
+    // In an unclassified field of a classified type, through Option/Vec.
+    assert_eq!(
+        returns("/accounts/holder"),
+        serde_json::json!(["Holder", "Credentials"])
+    );
+    // A field serde never writes is not returned.
+    assert_eq!(
+        returns("/accounts/skipped"),
+        serde_json::json!(["SkippedHolder"])
+    );
+}
+
+/// An unclassified wrapper is followed through its JSON schema, which needs
+/// the `openapi` feature.
+#[cfg(feature = "openapi")]
+#[test]
+fn nested_classified_types_are_found_through_the_schema() {
+    assert_eq!(
+        returns("/accounts/order"),
+        serde_json::json!(["Credentials"])
+    );
 }
 
 #[cfg(feature = "openapi")]
