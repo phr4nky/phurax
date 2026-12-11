@@ -798,6 +798,9 @@ fn list(state: &State, principal: Option<&Principal>) -> Vec<Value> {
         .collect()
 }
 
+/// Callers whose rate-limit window is kept.
+const RATE_ENTRIES: usize = 10_000;
+
 /// Fixed one-minute window per caller.
 fn within_rate_limit(state: &State, caller: &str) -> bool {
     let limit = state.config.max_calls_per_minute;
@@ -806,8 +809,19 @@ fn within_rate_limit(state: &State, caller: &str) -> bool {
     }
     let mut calls = state.calls.lock().unwrap_or_else(|e| e.into_inner());
     let now = Instant::now();
-    if calls.len() > 10_000 {
+    if calls.len() > RATE_ENTRIES {
         calls.retain(|_, (start, _)| now.duration_since(*start) < Duration::from_secs(60));
+        // Still full (many callers this minute, e.g. one per address):
+        // the oldest windows go, down to half, so the sweep runs rarely
+        // and the map stays bounded. A caller dropped here starts a new
+        // window, which only ever lets it make more calls.
+        if calls.len() > RATE_ENTRIES {
+            let mut starts: Vec<Instant> = calls.values().map(|(start, _)| *start).collect();
+            let keep = RATE_ENTRIES / 2;
+            let (_, cutoff, _) = starts.select_nth_unstable_by(calls.len() - keep, |a, b| a.cmp(b));
+            let cutoff = *cutoff;
+            calls.retain(|_, (start, _)| *start >= cutoff);
+        }
     }
     let entry = calls.entry(caller.to_string()).or_insert((now, 0));
     if now.duration_since(entry.0) >= Duration::from_secs(60) {
@@ -973,5 +987,24 @@ mod tests {
         assert!(!within_rate_limit(&s, &a));
         assert!(within_rate_limit(&s, &b), "another address is not affected");
         assert!(within_rate_limit(&s, &v6a));
+    }
+
+    /// K34: callers from many addresses keep the rate-limit map bounded,
+    /// and a caller over its limit stays limited.
+    #[test]
+    fn the_rate_limit_map_stays_bounded() {
+        let s = state(McpConfig {
+            max_calls_per_minute: 1,
+            ..McpConfig::default()
+        });
+        assert!(within_rate_limit(&s, "principal:heavy"));
+        assert!(!within_rate_limit(&s, "principal:heavy"));
+        for i in 0..3 * RATE_ENTRIES {
+            within_rate_limit(
+                &s,
+                &format!("anonymous:10.{}.{}.{}", i >> 16, (i >> 8) & 255, i & 255),
+            );
+            assert!(s.calls.lock().unwrap().len() <= RATE_ENTRIES + 1);
+        }
     }
 }

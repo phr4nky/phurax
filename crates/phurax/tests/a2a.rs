@@ -195,6 +195,42 @@ async fn unsupported_requests_get_a2a_errors() {
     assert_eq!(body["error"]["code"], -32602);
 }
 
+/// K68: polling (`tasks/get`) and other methods that run nothing do not
+/// use up the caller's runs.
+#[phurax::test]
+async fn only_message_send_counts_as_a_run() {
+    let app = TestApp::start_with(
+        Phurax::builder()
+            .set("llm.models.echo.provider", "mock")
+            .set("llm.models.echo.model", "echo-1")
+            .set(
+                "llm.purposes.order-support.description",
+                "Answers customer questions about their orders",
+            )
+            .set("llm.purposes.order-support.roles", vec!["support"])
+            .set(
+                "a2a.agents.OrderAgent.description",
+                "Answers questions about orders and their delivery.",
+            )
+            .set("a2a.max_runs_per_minute", 2)
+            .extension(TestIdentity),
+    )
+    .await;
+    let user = Some("sam@acme; support");
+    let rpc = |method: &str| json!({"jsonrpc": "2.0", "id": 2, "method": method, "params": {}});
+    for _ in 0..5 {
+        let (status, body) = post(&app, "/a2a/OrderAgent", user, &rpc("tasks/get")).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["error"]["code"], -32001);
+    }
+    for _ in 0..2 {
+        let (status, body) = post(&app, "/a2a/OrderAgent", user, &send("hi")).await;
+        assert_eq!(status, 200, "{body}");
+    }
+    let (status, _) = post(&app, "/a2a/OrderAgent", user, &send("hi")).await;
+    assert_eq!(status, 429);
+}
+
 #[phurax::test]
 async fn answers_disclose_that_a_model_wrote_them() {
     let app = app().await;
