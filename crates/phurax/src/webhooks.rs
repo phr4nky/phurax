@@ -57,10 +57,10 @@
 //!   released and the sender's retry is accepted. While it runs, the same id
 //!   is refused. With Redis unreachable, deliveries get `503` (the sender
 //!   retries).
-//! - [`Webhooks::verify`] checks the same, but remembers the id in this
-//!   instance's memory only and at once: a replay to another instance or
-//!   after a restart (within `tolerance_secs`) is accepted again. Prefer
-//!   `handle`, or keep such handlers idempotent across instances.
+//! - [`Webhooks::verify`] is deprecated: it checks the same, but remembers
+//!   the id in this instance's memory only, even with Redis configured, so
+//!   a replay to another instance or after a restart (within
+//!   `tolerance_secs`) is accepted again. Use `handle`.
 
 // Sending needs a database with transactions (the outbox).
 #![cfg_attr(not(phurax_db_tx), allow(dead_code))]
@@ -265,7 +265,7 @@ fn valid_id(id: &str) -> bool {
 // --------------------------------------------------------------- incoming
 
 /// An incoming webhook before verification: its body and its
-/// `webhook-*` headers. Read it with [`Webhooks::verify`].
+/// `webhook-*` headers. Read it with [`Webhooks::handle`].
 pub struct IncomingWebhook {
     id: Option<String>,
     timestamp: Option<String>,
@@ -428,13 +428,34 @@ impl Webhooks {
     /// seen before by this instance (remembered here at once; see
     /// [`handle`](Self::handle) for ids shared by all instances). Fails
     /// with `401` (the reason is logged, not sent).
+    ///
+    /// The id is remembered in this instance's memory only, even when a
+    /// shared replay store (Redis) is configured: a replay sent to another
+    /// instance, or after a restart, is accepted again.
+    #[deprecated(
+        note = "remembers webhook ids per instance only (replays to other instances are accepted); \
+                use `Webhooks::handle`, which uses the shared replay store (Redis when configured)"
+    )]
     pub fn verify(&self, name: &str, hook: &IncomingWebhook) -> Result<VerifiedWebhook> {
         let (verified, expires) = self.check(name, hook)?;
+        #[cfg(feature = "redis")]
+        if self.inner.shared.is_some() {
+            static WARNED: std::sync::Once = std::sync::Once::new();
+            WARNED.call_once(|| {
+                tracing::warn!(
+                    webhook = name,
+                    "Webhooks::verify remembers webhook ids in this instance only, although a \
+                     shared replay store (Redis) is configured: replays to other instances are \
+                     accepted; use Webhooks::handle"
+                );
+            });
+        }
         self.claim_local(name, &verified.id, expires)?;
         Ok(verified)
     }
 
-    /// Verifies an incoming webhook as [`verify`](Self::verify) does and
+    /// Verifies an incoming webhook (one valid signature, a timestamp
+    /// within `tolerance_secs`, an id not seen before; else `401`) and
     /// runs `handler` with it, once: the `webhook-id` is claimed in the
     /// replay store (Redis when configured, shared by all instances and
     /// kept across restarts; else this instance's memory) and counts as
@@ -860,6 +881,7 @@ impl Deliverer {
 }
 
 #[cfg(test)]
+#[allow(deprecated)] // `verify` stays covered while it exists.
 mod tests {
     use super::*;
 

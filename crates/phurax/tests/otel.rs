@@ -61,6 +61,8 @@ async fn spans_are_exported_and_continue_the_trace() {
     let body = reqwest::Client::new()
         .get(format!("http://{addr}/items/42?api_key=supersecret"))
         .header("traceparent", format!("00-{trace_id}-00f067aa0ba902b7-01"))
+        // The proxy names its hops (here only itself): the request started inside.
+        .header("x-forwarded-for", "127.0.0.1")
         .send()
         .await
         .unwrap()
@@ -69,6 +71,19 @@ async fn spans_are_exported_and_continue_the_trace() {
         .unwrap();
     // The handler sees the continued trace and can pass it on.
     assert!(body.starts_with(&format!("42 00-{trace_id}-")), "{body}");
+    // The same proxy without X-Forwarded-For may be passing on an outside
+    // client's traceparent: not continued.
+    let body = reqwest::Client::new()
+        .get(format!("http://{addr}/items/43"))
+        .header("traceparent", format!("00-{trace_id}-00f067aa0ba902b7-01"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(body.starts_with("43 00-"), "{body}");
+    assert!(!body.contains(trace_id), "not continued: {body}");
 
     // A client that is not a trusted proxy names a trace and asks for it not
     // to be sampled: the request starts its own trace, sampled by the server.
