@@ -425,7 +425,9 @@ pub(crate) async fn connection(
             let busy = idle.busy();
             tokio::spawn(async move {
                 let _busy = busy;
-                if let Err(e) = crate::http3::request(router, req, stream, remote, peer).await {
+                if let Err(e) =
+                    crate::http3::request(router, req, stream, remote, peer, limit).await
+                {
                     tracing::debug!(%remote, error = %e, "HTTP/3 request failed");
                 }
             });
@@ -445,6 +447,7 @@ pub(crate) async fn connection(
                             remote,
                             peer,
                             &cfg.webtransport,
+                            limit,
                         )
                         .await;
                     }
@@ -454,7 +457,7 @@ pub(crate) async fn connection(
             }
             Err(res) => {
                 let (mut send, _recv) = stream.split();
-                if let Err(e) = crate::http3::respond(&mut send, res).await {
+                if let Err(e) = crate::http3::respond(&mut send, res, limit).await {
                     tracing::debug!(%remote, error = %e, "HTTP/3 response failed");
                 }
             }
@@ -508,6 +511,7 @@ async fn decide(
 
 /// Feeds the session's streams to the handler and serves the connection's
 /// other requests until the handler returns.
+#[allow(clippy::too_many_arguments)]
 async fn run(
     router: Router,
     quic: quinn::Connection,
@@ -516,6 +520,7 @@ async fn run(
     remote: SocketAddr,
     peer: Option<PeerCertificate>,
     cfg: &WebTransportConfig,
+    stall: std::time::Duration,
 ) {
     let id = wt.session_id();
     let (bi_tx, bi) = mpsc::channel(cfg.max_pending_streams);
@@ -542,7 +547,7 @@ async fn run(
                         let router = router.clone();
                         let peer = peer.clone();
                         tokio::spawn(async move {
-                            let _ = other_request(router, req, stream, remote, peer).await;
+                            let _ = other_request(router, req, stream, remote, peer, stall).await;
                         });
                     }
                     Ok(None) | Err(_) => break,
@@ -571,13 +576,14 @@ async fn other_request(
     stream: Stream,
     remote: SocketAddr,
     peer: Option<PeerCertificate>,
+    stall: std::time::Duration,
 ) -> std::result::Result<(), h3::error::StreamError> {
     if is_session_request(&req) {
         let (mut send, _recv) = stream.split();
         let res = Error::conflict("one WebTransport session per connection").into_response();
-        return crate::http3::respond(&mut send, res).await;
+        return crate::http3::respond(&mut send, res, stall).await;
     }
-    crate::http3::request(router, req, stream, remote, peer).await
+    crate::http3::request(router, req, stream, remote, peer, stall).await
 }
 
 #[cfg(test)]
