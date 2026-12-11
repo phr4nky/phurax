@@ -317,10 +317,22 @@ impl PhuraxBuilder {
                 );
                 router = router.merge(dev_ui);
             } else {
-                router = router.merge(dev_ui.layer(axum::middleware::from_fn(local_peer_only)));
+                // A proxy listed in trusted_proxies forwards other clients,
+                // also when it adds no forwarding header.
+                let trusted: Arc<[phurax_core::IpNet]> =
+                    phurax_core::net::trusted_proxies(container.config())?.into();
+                router = router.merge(dev_ui.layer(axum::middleware::from_fn(
+                    move |req: axum::extract::Request, next: axum::middleware::Next| {
+                        local_peer_only(trusted.clone(), req, next)
+                    },
+                )));
             }
         }
         router = router.fallback(phurax_web::not_found);
+        // Inside authentication: event streams of every route (MCP, AG-UI,
+        // own routers) end when the caller's credential expires or must be
+        // checked again, as WebSockets do.
+        router = router.layer(axum::middleware::from_fn(phurax_web::sse::__end_at_expiry));
         // Role → permission mapping. Added before the extensions' layers, so it
         // runs after authentication and before the endpoints' access checks.
         let permissions: phurax_core::PermissionMap =
@@ -583,21 +595,24 @@ const FORWARDING_HEADERS: [&str; 9] = [
     "x-client-ip",
 ];
 
-/// `true` if the request comes from this machine: a loopback peer address,
+/// `true` if the request comes from this machine: a loopback peer address
+/// that is not one of `trusted` (`http.rate_limit.trusted_proxies`: a
+/// proxy there forwards other clients' requests, with or without headers),
 /// a `Host` naming localhost, no header a proxy adds when it forwards a
-/// request, and, from a browser, an `Origin` on this machine (another site
+/// request, not HTTP/1.0 (what nginx's `proxy_pass` sends by default, which
+/// adds none of those headers; browsers and current tools send HTTP/1.1 or
+/// newer), and, from a browser, an `Origin` on this machine (another site
 /// cannot read the Dev UI through the developer's browser). Without a known
 /// peer (no `ConnectInfo`) the answer is `false`.
-fn is_local_request(req: &axum::extract::Request) -> bool {
+fn is_local_request(req: &axum::extract::Request, trusted: &[phurax_core::IpNet]) -> bool {
     let peer_is_loopback = req
         .extensions()
         .get::<axum::extract::ConnectInfo<SocketAddr>>()
-        .is_some_and(|c| match c.0.ip() {
-            std::net::IpAddr::V6(v6) => v6
-                .to_ipv4_mapped()
-                .map_or(v6.is_loopback(), |v4| v4.is_loopback()),
-            ip => ip.is_loopback(),
+        .is_some_and(|c| {
+            let ip = c.0.ip().to_canonical();
+            ip.is_loopback() && !phurax_core::net::is_trusted_proxy(trusted, ip)
         });
+    let old_http = req.version() < axum::http::Version::HTTP_11;
     let host = req
         .headers()
         .get(axum::http::header::HOST)
@@ -616,20 +631,21 @@ fn is_local_request(req: &axum::extract::Request) -> bool {
                 .and_then(|o| o.split_once("://"))
                 .is_none_or(|(_, authority)| !is_local_host(authority))
         });
-    peer_is_loopback && is_local_host(host) && !forwarded && !foreign_origin
+    peer_is_loopback && is_local_host(host) && !forwarded && !old_http && !foreign_origin
 }
 
 /// Guards the Dev UI (`/q/dev/*`) in every profile and on every bind address.
 async fn local_peer_only(
+    trusted: Arc<[phurax_core::IpNet]>,
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
-    if is_local_request(&req) {
+    if is_local_request(&req, &trusted) {
         next.run(req).await
     } else {
         axum::response::IntoResponse::into_response(Error::forbidden(
-            "the Dev UI only answers clients on this machine (http://localhost:<port>/q/dev); \
-             to reach it from elsewhere, e.g. from outside a dev container, set \
+            "the Dev UI only answers clients on this machine (http://localhost:<port>/q/dev, \
+             HTTP/1.1 or newer, not through a proxy); to reach it from elsewhere, e.g. from outside a dev container, set \
              [devui] allow_remote = true (dev profile only, no authentication)",
         ))
     }
@@ -822,6 +838,10 @@ mod host_tests {
     use axum::extract::ConnectInfo;
     use std::net::SocketAddr;
 
+    fn local(req: &axum::extract::Request) -> bool {
+        is_local_request(req, &[])
+    }
+
     fn request(peer: Option<&str>, host: &str) -> axum::extract::Request {
         let mut req = axum::http::Request::get("/q/dev/config.json")
             .header("host", host)
@@ -836,31 +856,19 @@ mod host_tests {
 
     #[test]
     fn dev_ui_needs_a_loopback_peer_and_a_local_host() {
-        assert!(is_local_request(&request(
-            Some("127.0.0.1:5000"),
-            "localhost:8080"
-        )));
-        assert!(is_local_request(&request(Some("[::1]:5000"), "[::1]:8080")));
-        assert!(is_local_request(&request(
+        assert!(local(&request(Some("127.0.0.1:5000"), "localhost:8080")));
+        assert!(local(&request(Some("[::1]:5000"), "[::1]:8080")));
+        assert!(local(&request(
             Some("[::ffff:127.0.0.1]:5000"),
             "127.0.0.1:8080"
         )));
         // A client on the network, even one that sends `Host: localhost`.
-        assert!(!is_local_request(&request(
-            Some("192.0.2.7:5000"),
-            "localhost:8080"
-        )));
-        assert!(!is_local_request(&request(
-            Some("[2001:db8::1]:5000"),
-            "localhost"
-        )));
+        assert!(!local(&request(Some("192.0.2.7:5000"), "localhost:8080")));
+        assert!(!local(&request(Some("[2001:db8::1]:5000"), "localhost")));
         // DNS rebinding: a local peer, a foreign Host.
-        assert!(!is_local_request(&request(
-            Some("127.0.0.1:5000"),
-            "evil.test:8080"
-        )));
+        assert!(!local(&request(Some("127.0.0.1:5000"), "evil.test:8080")));
         // Unknown peer: refused.
-        assert!(!is_local_request(&request(None, "localhost:8080")));
+        assert!(!local(&request(None, "localhost:8080")));
     }
 
     #[test]
@@ -877,19 +885,36 @@ mod host_tests {
         ] {
             let mut req = request(Some("127.0.0.1:5000"), "localhost:8080");
             req.headers_mut().insert(name, value.parse().unwrap());
-            assert!(!is_local_request(&req), "{name}");
+            assert!(!local(&req), "{name}");
         }
         // A page of another site read through the developer's browser.
         for origin in ["https://evil.test", "null"] {
             let mut req = request(Some("127.0.0.1:5000"), "localhost:8080");
             req.headers_mut().insert("origin", origin.parse().unwrap());
-            assert!(!is_local_request(&req), "{origin}");
+            assert!(!local(&req), "{origin}");
         }
+        // A proxy that adds no forwarding header and rewrites Host to
+        // localhost: nginx's bare `proxy_pass` speaks HTTP/1.0 upstream.
+        let mut req = request(Some("127.0.0.1:5000"), "127.0.0.1:8080");
+        *req.version_mut() = axum::http::Version::HTTP_10;
+        assert!(!local(&req), "HTTP/1.0 from a proxy");
+        // One listed in trusted_proxies is never a local client, whatever
+        // it sends.
+        let trusted: Vec<phurax_core::IpNet> = vec!["127.0.0.1".parse().unwrap()];
+        let req = request(Some("127.0.0.1:5000"), "localhost:8080");
+        assert!(!is_local_request(&req, &trusted), "a trusted proxy");
+        let req = request(Some("[::ffff:127.0.0.1]:5000"), "localhost:8080");
+        assert!(
+            !is_local_request(&req, &trusted),
+            "a trusted proxy (mapped)"
+        );
+        let req = request(Some("[::1]:5000"), "localhost:8080");
+        assert!(is_local_request(&req, &trusted), "another local peer");
         // The Dev UI's own pages (same origin) still work.
         let mut req = request(Some("127.0.0.1:5000"), "localhost:8080");
         req.headers_mut()
             .insert("origin", "http://localhost:8080".parse().unwrap());
-        assert!(is_local_request(&req));
+        assert!(local(&req));
     }
 
     #[test]

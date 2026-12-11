@@ -43,11 +43,18 @@
 //! - One session per connection; streams waiting for the endpoint are bounded
 //!   (`max_pending_streams`), further ones are reset. Stream counts, idle
 //!   timeout and connection limits are those of `[server.http3]`.
+//! - A session that moved no data for `server.http3.idle_timeout_secs` (no
+//!   stream opened, no byte read or written on its streams, no datagram,
+//!   no other request open on the connection) is closed, even when the
+//!   client sends QUIC `PING`s and the handler never returns. Send a
+//!   datagram or stream data now and then to keep a quiet session open.
 
 use std::net::SocketAddr;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use axum::Router;
 use axum::body::Body;
@@ -188,7 +195,9 @@ impl WebTransport {
     /// Accepts the session: `handler` runs with it once the client is told.
     /// The session ends when `handler` returns, or when the credential it
     /// was opened with expires (a token's `exp`): the handler is stopped
-    /// then and the client must open a new session with a fresh one.
+    /// then and the client must open a new session with a fresh one. A
+    /// session that moved no data for `server.http3.idle_timeout_secs` is
+    /// closed as well.
     pub fn on_session<F, Fut>(self, handler: F) -> Response
     where
         F: FnOnce(Session) -> Fut + Send + 'static,
@@ -232,6 +241,72 @@ async fn until_expiry(
     }
 }
 
+/// When a session last moved data, and how many other requests of its
+/// connection are open: QUIC `PING`s keep the transport alive, so a session
+/// without either for the idle timeout is closed by this.
+struct SessionIdle {
+    start: tokio::time::Instant,
+    last_ms: AtomicU64,
+    open: AtomicUsize,
+}
+
+impl SessionIdle {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            start: tokio::time::Instant::now(),
+            last_ms: AtomicU64::new(0),
+            open: AtomicUsize::new(0),
+        })
+    }
+
+    /// Records data moving now.
+    fn touch(&self) {
+        let ms = u64::try_from(self.start.elapsed().as_millis()).unwrap_or(u64::MAX);
+        self.last_ms.fetch_max(ms, Ordering::Relaxed);
+    }
+
+    /// One open request; counts as activity until it is dropped.
+    fn busy(self: &Arc<Self>) -> SessionBusy {
+        self.open.fetch_add(1, Ordering::Relaxed);
+        self.touch();
+        SessionBusy(self.clone())
+    }
+
+    /// Resolves once nothing moved and no request was open for `limit`.
+    async fn idle(&self, limit: Duration) {
+        loop {
+            if self.open.load(Ordering::Relaxed) > 0 {
+                tokio::time::sleep(limit).await;
+                continue;
+            }
+            let last = self.start + Duration::from_millis(self.last_ms.load(Ordering::Relaxed));
+            let deadline = last + limit;
+            if tokio::time::Instant::now() >= deadline {
+                return;
+            }
+            tokio::time::sleep_until(deadline).await;
+        }
+    }
+}
+
+/// A request open on a session's connection.
+struct SessionBusy(Arc<SessionIdle>);
+
+impl Drop for SessionBusy {
+    fn drop(&mut self) {
+        self.0.open.fetch_sub(1, Ordering::Relaxed);
+        self.0.touch();
+    }
+}
+
+/// Records progress of a stream poll as session activity.
+fn moved<T>(activity: &SessionIdle, poll: Poll<std::io::Result<T>>) -> Poll<std::io::Result<T>> {
+    if matches!(poll, Poll::Ready(Ok(_))) {
+        activity.touch();
+    }
+    poll
+}
+
 /// A WebTransport session: streams and datagrams with one client. All
 /// methods take `&self`: wait for streams and datagrams in one `select!`, or
 /// share the session in an `Arc`.
@@ -244,6 +319,7 @@ pub struct Session {
     remote: SocketAddr,
     /// The QUIC connection, closed when the credential expires.
     quic: quinn::Connection,
+    activity: Arc<SessionIdle>,
 }
 
 impl Session {
@@ -265,7 +341,8 @@ impl Session {
             .open_bi(self.wt.session_id())
             .await
             .map_err(|e| Error::unavailable(format!("WebTransport stream: {e}")))?;
-        Ok(BiStream(Box::pin(s)))
+        self.activity.touch();
+        Ok(BiStream(Box::pin(s), self.activity.clone()))
     }
 
     /// Opens a stream towards the client.
@@ -275,7 +352,8 @@ impl Session {
             .open_uni(self.wt.session_id())
             .await
             .map_err(|e| Error::unavailable(format!("WebTransport stream: {e}")))?;
-        Ok(SendStream(Box::pin(s)))
+        self.activity.touch();
+        Ok(SendStream(Box::pin(s), self.activity.clone()))
     }
 
     /// Sends an unreliable datagram (it may be lost; it must fit in one
@@ -285,7 +363,9 @@ impl Session {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .send_datagram(data.into())
-            .map_err(|e| Error::bad_request(format!("datagram not sent: {e:?}")))
+            .map_err(|e| Error::bad_request(format!("datagram not sent: {e:?}")))?;
+        self.activity.touch();
+        Ok(())
     }
 
     /// The next datagram of this session; `None` once the session is over.
@@ -295,6 +375,7 @@ impl Session {
         loop {
             let d = reader.read_datagram().await.ok()?;
             if h3_webtransport::SessionId::from(d.stream_id()) == id {
+                self.activity.touch();
                 let mut payload = d.into_payload();
                 return Some(payload.copy_to_bytes(payload.remaining()));
             }
@@ -308,11 +389,11 @@ impl Session {
 }
 
 /// A stream in both directions ([`AsyncRead`] + [`AsyncWrite`]).
-pub struct BiStream(Pin<Box<WtBidi>>);
+pub struct BiStream(Pin<Box<WtBidi>>, Arc<SessionIdle>);
 /// A stream from the client ([`AsyncRead`]).
-pub struct RecvStream(Pin<Box<WtRecv>>);
+pub struct RecvStream(Pin<Box<WtRecv>>, Arc<SessionIdle>);
 /// A stream to the client ([`AsyncWrite`]).
-pub struct SendStream(Pin<Box<WtSend>>);
+pub struct SendStream(Pin<Box<WtSend>>, Arc<SessionIdle>);
 
 impl AsyncRead for BiStream {
     fn poll_read(
@@ -320,7 +401,8 @@ impl AsyncRead for BiStream {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
-        self.0.as_mut().poll_read(cx, buf)
+        let poll = self.0.as_mut().poll_read(cx, buf);
+        moved(&self.1, poll)
     }
 }
 
@@ -330,13 +412,16 @@ impl AsyncWrite for BiStream {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
-        self.0.as_mut().poll_write(cx, buf)
+        let poll = self.0.as_mut().poll_write(cx, buf);
+        moved(&self.1, poll)
     }
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        self.0.as_mut().poll_flush(cx)
+        let poll = self.0.as_mut().poll_flush(cx);
+        moved(&self.1, poll)
     }
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        self.0.as_mut().poll_shutdown(cx)
+        let poll = self.0.as_mut().poll_shutdown(cx);
+        moved(&self.1, poll)
     }
 }
 
@@ -346,7 +431,8 @@ impl AsyncRead for RecvStream {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
-        self.0.as_mut().poll_read(cx, buf)
+        let poll = self.0.as_mut().poll_read(cx, buf);
+        moved(&self.1, poll)
     }
 }
 
@@ -356,13 +442,16 @@ impl AsyncWrite for SendStream {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
-        self.0.as_mut().poll_write(cx, buf)
+        let poll = self.0.as_mut().poll_write(cx, buf);
+        moved(&self.1, poll)
     }
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        self.0.as_mut().poll_flush(cx)
+        let poll = self.0.as_mut().poll_flush(cx);
+        moved(&self.1, poll)
     }
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        self.0.as_mut().poll_shutdown(cx)
+        let poll = self.0.as_mut().poll_shutdown(cx);
+        moved(&self.1, poll)
     }
 }
 
@@ -510,7 +599,9 @@ async fn decide(
 }
 
 /// Feeds the session's streams to the handler and serves the connection's
-/// other requests until the handler returns.
+/// other requests until the handler returns, or closes the connection when
+/// the session moved nothing for `idle`. `idle` also bounds each stalled
+/// read or write of the connection's other requests.
 #[allow(clippy::too_many_arguments)]
 async fn run(
     router: Router,
@@ -520,9 +611,11 @@ async fn run(
     remote: SocketAddr,
     peer: Option<PeerCertificate>,
     cfg: &WebTransportConfig,
-    stall: std::time::Duration,
+    idle: Duration,
 ) {
     let id = wt.session_id();
+    let activity = SessionIdle::new();
+    activity.touch();
     let (bi_tx, bi) = mpsc::channel(cfg.max_pending_streams);
     let (uni_tx, uni) = mpsc::channel(cfg.max_pending_streams);
     let session = Session {
@@ -532,29 +625,34 @@ async fn run(
         datagrams: tokio::sync::Mutex::new(wt.datagram_reader()),
         sender: Mutex::new(wt.datagram_sender()),
         remote,
-        quic,
+        quic: quic.clone(),
+        activity: activity.clone(),
     };
     let driver = async {
         loop {
             tokio::select! {
                 accepted = wt.accept_bi() => match accepted {
                     Ok(Some(AcceptedBi::BidiStream(sid, s))) if sid == id => {
+                        activity.touch();
                         // Full: the stream is dropped, which resets it.
-                        let _ = bi_tx.try_send(BiStream(Box::pin(s)));
+                        let _ = bi_tx.try_send(BiStream(Box::pin(s), activity.clone()));
                     }
                     Ok(Some(AcceptedBi::BidiStream(..))) => {}
                     Ok(Some(AcceptedBi::Request(req, stream))) => {
                         let router = router.clone();
                         let peer = peer.clone();
+                        let busy = activity.busy();
                         tokio::spawn(async move {
-                            let _ = other_request(router, req, stream, remote, peer, stall).await;
+                            let _busy = busy;
+                            let _ = other_request(router, req, stream, remote, peer, idle).await;
                         });
                     }
                     Ok(None) | Err(_) => break,
                 },
                 accepted = wt.accept_uni() => match accepted {
                     Ok(Some((sid, s))) if sid == id => {
-                        let _ = uni_tx.try_send(RecvStream(Box::pin(s)));
+                        activity.touch();
+                        let _ = uni_tx.try_send(RecvStream(Box::pin(s), activity.clone()));
                     }
                     Ok(Some(_)) => {}
                     Ok(None) | Err(_) => break,
@@ -565,6 +663,12 @@ async fn run(
     tokio::select! {
         () = driver => {}
         () = handler(session) => {}
+        // A handler that never returns, on a connection the client keeps
+        // open with PINGs, does not hold the session forever.
+        () = activity.idle(idle) => {
+            tracing::debug!(%remote, "WebTransport session closed: no data for idle_timeout_secs");
+            crate::http3::close_idle(&quic, remote);
+        }
     }
 }
 
@@ -612,6 +716,47 @@ mod tests {
         );
     }
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_session_without_data_goes_idle() {
+        let limit = Duration::from_secs(30);
+        let activity = SessionIdle::new();
+        activity.touch();
+        let start = tokio::time::Instant::now();
+        activity.idle(limit).await;
+        assert_eq!(start.elapsed(), limit, "idle after the limit without data");
+
+        // Data moving now and then keeps it open; it goes idle a limit
+        // after the last of it.
+        let activity = SessionIdle::new();
+        let start = tokio::time::Instant::now();
+        let feeder = {
+            let activity = activity.clone();
+            tokio::spawn(async move {
+                for _ in 0..10 {
+                    tokio::time::sleep(Duration::from_secs(20)).await;
+                    activity.touch();
+                }
+            })
+        };
+        activity.idle(limit).await;
+        assert_eq!(start.elapsed(), Duration::from_secs(200) + limit);
+        feeder.await.unwrap();
+
+        // An open request on the connection holds it off; idle a limit
+        // after it ends.
+        let activity = SessionIdle::new();
+        let busy = activity.busy();
+        let start = tokio::time::Instant::now();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(600), activity.idle(limit))
+                .await
+                .is_err()
+        );
+        drop(busy);
+        activity.idle(limit).await;
+        assert!(start.elapsed() >= Duration::from_secs(600) + limit);
+    }
 
     fn parts(origin: Option<&str>) -> Parts {
         let mut b = Request::builder().uri("https://app.example.com:8443/live");

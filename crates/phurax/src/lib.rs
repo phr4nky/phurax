@@ -308,7 +308,10 @@ pub mod session;
 
 /// Server-sent events: an endpoint returns
 /// `Sse<impl Stream<Item = Result<Event, Infallible>>>`; its access rule is
-/// checked before the stream starts.
+/// checked before the stream starts. The stream ends when the caller's
+/// credential expires or must be checked again
+/// (`Principal::revalidate_at`: a token's `exp`, passkey sessions after 5
+/// minutes, API keys after 15); a browser's `EventSource` reconnects.
 pub mod sse {
     pub use axum::response::sse::{Event, KeepAlive, Sse};
 }
