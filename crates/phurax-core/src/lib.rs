@@ -30,8 +30,8 @@ pub use net::{IpNet, NetworkConfig, PostQuantum, tls_provider};
 pub use request::RequestId;
 pub use secrets::{Secret, SecretSource, Secrets};
 pub use security::{
-    Access, AccessToken, ClientCertThumbprint, PermissionMap, Policy, Principal, SignedUrlGrant,
-    Tenant,
+    Access, AccessToken, ClientCertThumbprint, CredentialCheck, CredentialChecks, PermissionMap,
+    Policy, Principal, SignedUrlGrant, Tenant,
 };
 
 #[doc(hidden)]

@@ -63,11 +63,14 @@ impl Extension for SessionExtension {
         // `#[middleware(global)]` runs around the login and passkey
         // endpoints too (resolved in `on_start`).
         container.insert(SessionMiddleware::default());
-        container.insert(
+        let sessions = container.insert(
             Sessions::new(cfg, &oidc.issuer, verifier, store, dev_or_test)
                 .with_network(&network)?
                 .with_passkeys(passkeys)?,
         );
+        // Work that runs as a session's principal later (an approved agent
+        // tool call) asks whether the session still holds.
+        phurax_core::CredentialChecks::of(container).add(sessions);
         Ok(())
     }
 

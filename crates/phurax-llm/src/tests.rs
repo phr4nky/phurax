@@ -2299,6 +2299,136 @@ mod agents {
         let err = Llm::from_config(&bad).err().unwrap();
         assert!(err.to_string().contains("requester_ttl_secs"), "{err}");
     }
+
+    /// Ended credentials, as an API-key or session extension reports them.
+    struct Ended(std::sync::Mutex<Vec<String>>);
+
+    impl phurax_core::CredentialCheck for Ended {
+        fn still_valid<'a>(
+            &'a self,
+            principal: &'a Principal,
+        ) -> phurax_core::BoxFuture<'a, phurax_core::Result<Option<bool>>> {
+            Box::pin(async move {
+                let id = principal.claims["api_key_id"]
+                    .as_str()
+                    .or_else(|| principal.claims["phurax_session"].as_str());
+                let ended = self.0.lock().unwrap();
+                Ok(match id {
+                    Some("unreachable") => {
+                        return Err(phurax_core::Error::unavailable("store down"));
+                    }
+                    Some(id) => Some(!ended.iter().any(|e| e == id)),
+                    None => None,
+                })
+            })
+        }
+    }
+
+    /// F-047: a paused call of an API key or a session is bounded by
+    /// `requester_ttl_secs` even when the key expires much later, and a key
+    /// revoked or a session logged out since ends it when the decision
+    /// comes.
+    #[tokio::test]
+    async fn a_paused_call_of_a_revoked_key_or_ended_session_is_not_run() {
+        let (fake, base) = fake().await;
+        let c = container(config(&base, HUMAN)).await;
+        let agent = Agent::build(&c, APPROVING).await.unwrap();
+        let ended = Arc::new(Ended(std::sync::Mutex::new(Vec::new())));
+        phurax_core::CredentialChecks::of(&c).add(ended.clone());
+        let now = crate::approval::now_secs();
+        let call = |order: u64| {
+            tool_use(
+                json!([{"type": "tool_use", "id": "tu_1", "name": "t_cancel", "input": {"order": order}}]),
+            )
+        };
+        let pause = |caller: Principal, order: u64| {
+            let agent = &agent;
+            let fake = &fake;
+            async move {
+                fake.queue(200, call(order));
+                agent
+                    .run(&caller, &format!("Cancel order {order}"))
+                    .await
+                    .unwrap()
+                    .pending
+                    .unwrap()
+            }
+        };
+
+        // A key that expires in 90 days: its call can be decided for
+        // `requester_ttl_secs`, not for the approvals' whole ttl.
+        let mut key = support("acme");
+        key.claims = json!({
+            "auth": "api_key",
+            "api_key_id": "k90",
+            "revalidate_at": now + 900,
+            "exp": now + 90 * 86_400,
+        });
+        let pending = pause(key.clone(), 120).await;
+        let exp = pending.requester_expires_at.expect("bounded");
+        assert!((now + 3600..=now + 3602).contains(&exp), "{exp}");
+        // Still valid: the approval runs the tool.
+        fake.queue(200, anthropic_text("Cancelled.", 30, 6));
+        agent.approve(&lead("acme"), &pending.id).await.unwrap();
+        assert_eq!(cancelled(120), 1);
+
+        // Revoked after the call: the decision discards the run.
+        let pending = pause(key.clone(), 121).await;
+        ended.0.lock().unwrap().push("k90".into());
+        let err = agent.approve(&lead("acme"), &pending.id).await.unwrap_err();
+        assert_eq!(err.status().as_u16(), 409, "{err}");
+        assert!(err.to_string().contains("revoked"), "{err}");
+        assert_eq!(cancelled(121), 0);
+        let err = agent.approve(&lead("acme"), &pending.id).await.unwrap_err();
+        assert_eq!(err.status().as_u16(), 404);
+
+        // A passkey session logged out after the call: the same.
+        let mut session = support("acme");
+        session.claims = json!({
+            "sub": "support",
+            "amr": ["passkey"],
+            "revalidate_at": now + 300,
+            "phurax_session": "s1",
+        });
+        let pending = pause(session.clone(), 122).await;
+        let exp = pending.requester_expires_at.expect("bounded");
+        assert!((now + 3600..=now + 3602).contains(&exp), "{exp}");
+        ended.0.lock().unwrap().push("s1".into());
+        let err = agent
+            .reject(&lead("acme"), &pending.id, "no")
+            .await
+            .unwrap_err();
+        assert_eq!(err.status().as_u16(), 409, "{err}");
+        assert_eq!(cancelled(122), 0);
+
+        // A browser session whose access token expires later than
+        // `requester_ttl_secs` is capped too.
+        let mut oidc = support("acme");
+        oidc.claims = json!({"exp": now + 7200, "phurax_session": "s2"});
+        let pending = pause(oidc, 123).await;
+        let exp = pending.requester_expires_at.expect("bounded");
+        assert!((now + 3600..=now + 3602).contains(&exp), "{exp}");
+        // A bearer token is not: its `exp` is its end.
+        let mut bearer = support("acme");
+        bearer.claims = json!({"exp": now + 7200});
+        let pending = pause(bearer, 124).await;
+        assert_eq!(pending.requester_expires_at, Some(now + 7200));
+
+        // A check that fails leaves the call waiting (fail closed), and it
+        // can be decided once the check answers again.
+        let mut flaky = support("acme");
+        flaky.claims = json!({"auth": "api_key", "api_key_id": "unreachable"});
+        let pending = pause(flaky, 125).await;
+        let err = agent.approve(&lead("acme"), &pending.id).await.unwrap_err();
+        assert_eq!(err.status().as_u16(), 503, "{err}");
+        assert_eq!(cancelled(125), 0);
+        assert!(
+            agent
+                .pending_approval(&lead("acme"), &pending.id)
+                .await
+                .is_ok()
+        );
+    }
 }
 
 mod eval {
