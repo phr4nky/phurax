@@ -208,6 +208,23 @@ impl Principal {
         }
     }
 
+    /// When the credential that authenticated the principal expires: the
+    /// token's `exp` claim (bearer tokens, browser sessions, WebSocket
+    /// tickets) or the expiry of a signed URL; `None` for credentials
+    /// without one (API keys, client certificates, test identities).
+    /// Long-lived connections (WebSockets, WebTransport) close then.
+    pub fn expires_at(&self) -> Option<std::time::SystemTime> {
+        let exp = self
+            .claims
+            .get("exp")
+            .or_else(|| self.claims.get("signed_url").and_then(|s| s.get("exp")))?;
+        let secs = exp
+            .as_u64()
+            .or_else(|| exp.as_f64().filter(|f| *f >= 0.0).map(|f| f as u64))
+            .or_else(|| exp.as_i64().map(|i| i.max(0) as u64))?;
+        std::time::UNIX_EPOCH.checked_add(std::time::Duration::from_secs(secs))
+    }
+
     /// `true` if the principal has the role.
     pub fn has_role(&self, role: &str) -> bool {
         self.roles.contains(role)
@@ -409,6 +426,25 @@ impl<S: Send + Sync> FromRequestParts<S> for Tenant {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn credential_expiry_comes_from_the_claims() {
+        let at = |v: serde_json::Value| {
+            let mut p = Principal::new("alice", ["user"]);
+            p.claims = v;
+            p.expires_at()
+        };
+        let t = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        assert_eq!(at(serde_json::json!({ "exp": 1_700_000_000u64 })), Some(t));
+        assert_eq!(at(serde_json::json!({ "exp": 1_700_000_000.5 })), Some(t));
+        assert_eq!(
+            at(serde_json::json!({ "signed_url": { "exp": 1_700_000_000u64 } })),
+            Some(t)
+        );
+        assert_eq!(at(serde_json::json!({ "auth": "api_key" })), None);
+        assert_eq!(at(serde_json::json!({ "exp": "soon" })), None);
+        assert_eq!(at(serde_json::Value::Null), None);
+    }
 
     #[test]
     fn deny_rules() {

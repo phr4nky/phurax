@@ -197,22 +197,189 @@ fn sniff(head: &[u8]) -> Option<Family> {
     if !valid || head.contains(&0) {
         return None;
     }
-    let text = String::from_utf8_lossy(head).to_ascii_lowercase();
-    let start = text.trim_start_matches('\u{feff}').trim_start();
-    let active = start.starts_with('<')
-        && [
-            "<html",
-            "<!doctype",
-            "<svg",
-            "<script",
-            "<?xml",
-            "<body",
-            "<iframe",
-        ]
-        .iter()
-        .any(|tag| text.contains(tag));
-    Some(if active { Family::Active } else { Family::Text })
+    Some(if has_markup(head) {
+        Family::Active
+    } else {
+        Family::Text
+    })
 }
+
+/// Element names a browser (HTML, SVG, MathML) acts on or that only occur
+/// in markup. Compared in lower case.
+const MARKUP_TAGS: &[&str] = &[
+    "a",
+    "abbr",
+    "address",
+    "animate",
+    "animatemotion",
+    "animatetransform",
+    "applet",
+    "area",
+    "article",
+    "aside",
+    "audio",
+    "b",
+    "base",
+    "basefont",
+    "bgsound",
+    "big",
+    "blink",
+    "blockquote",
+    "body",
+    "br",
+    "button",
+    "canvas",
+    "caption",
+    "center",
+    "code",
+    "col",
+    "colgroup",
+    "details",
+    "dialog",
+    "dir",
+    "div",
+    "dl",
+    "em",
+    "embed",
+    "feimage",
+    "fieldset",
+    "figure",
+    "font",
+    "footer",
+    "foreignobject",
+    "form",
+    "frame",
+    "frameset",
+    "g",
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "h5",
+    "h6",
+    "head",
+    "header",
+    "hr",
+    "html",
+    "i",
+    "iframe",
+    "ilayer",
+    "image",
+    "img",
+    "input",
+    "isindex",
+    "keygen",
+    "label",
+    "layer",
+    "legend",
+    "li",
+    "link",
+    "listing",
+    "main",
+    "map",
+    "marquee",
+    "math",
+    "menu",
+    "meta",
+    "mglyph",
+    "mtext",
+    "nav",
+    "nobr",
+    "noembed",
+    "noframes",
+    "noscript",
+    "object",
+    "ol",
+    "optgroup",
+    "option",
+    "output",
+    "p",
+    "param",
+    "path",
+    "picture",
+    "plaintext",
+    "portal",
+    "pre",
+    "rect",
+    "s",
+    "script",
+    "section",
+    "select",
+    "set",
+    "slot",
+    "small",
+    "source",
+    "span",
+    "strike",
+    "strong",
+    "style",
+    "sub",
+    "summary",
+    "sup",
+    "svg",
+    "table",
+    "tbody",
+    "td",
+    "template",
+    "textarea",
+    "tfoot",
+    "th",
+    "thead",
+    "title",
+    "tr",
+    "track",
+    "tt",
+    "u",
+    "ul",
+    "use",
+    "video",
+    "wbr",
+    "xml",
+    "xmp",
+];
+
+/// Whether text holds markup a browser would act on: a doctype, comment,
+/// CDATA section or processing instruction (`<!`, `<?`), a namespaced
+/// element (`<svg:svg`, `<xsl:…`), or a known HTML/SVG/MathML element, open
+/// or closing, in any case, wherever it appears. `<name` counts only when
+/// the name ends (space, `>` or `/`), so `<ada@example.com>` is text.
+fn has_markup(text: &[u8]) -> bool {
+    let lower = text.to_ascii_lowercase();
+    let mut at = 0;
+    while let Some(i) = lower[at..].iter().position(|b| *b == b'<') {
+        let rest = &lower[at + i + 1..];
+        at += i + 1;
+        if matches!(rest.first(), Some(b'!' | b'?')) {
+            return true;
+        }
+        let rest = rest.strip_prefix(b"/").unwrap_or(rest);
+        let len = rest
+            .iter()
+            .position(|b| !(b.is_ascii_alphanumeric() || matches!(b, b'-' | b':' | b'_' | b'.')))
+            .unwrap_or(rest.len());
+        if len == 0 || len == rest.len() {
+            // No name, or the text ends inside it: no tag (yet).
+            continue;
+        }
+        let (name, next) = (&rest[..len], rest[len]);
+        if !(next.is_ascii_whitespace() || matches!(next, b'>' | b'/')) {
+            continue;
+        }
+        if !name[0].is_ascii_alphabetic() {
+            continue;
+        }
+        if name.contains(&b':') {
+            return true;
+        }
+        if MARKUP_TAGS.iter().any(|t| t.as_bytes() == name) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Bytes of the end of one chunk kept to find markup split across chunks.
+const MARKUP_CARRY: usize = 32;
 
 /// Bytes read before a file's type is decided.
 const SNIFF_BYTES: usize = 512;
@@ -300,6 +467,7 @@ impl Uploads {
                 read: 0,
                 limit: cfg.max_field_bytes,
                 config: cfg,
+                scan: None,
             }));
         };
         self.files += 1;
@@ -323,6 +491,10 @@ impl Uploads {
         }
         let content_type = self.decide(declared.as_deref(), &head)?;
         let read = head.len() as u64;
+        // Text stays text to its end: markup after the first bytes is
+        // refused while reading, like markup at the start.
+        let scan = (family(content_type) == Some(Family::Text))
+            .then(|| head[head.len().saturating_sub(MARKUP_CARRY)..].to_vec());
         Ok(Some(Upload {
             name,
             file_name: Some(clean_name(&raw_name)),
@@ -332,6 +504,7 @@ impl Uploads {
             read,
             limit: cfg.max_file_bytes,
             config: cfg,
+            scan,
         }))
     }
 
@@ -397,6 +570,9 @@ pub struct Upload {
     read: u64,
     limit: u64,
     config: Arc<UploadConfig>,
+    /// A text file checked for markup as it is read (the end of the
+    /// previous chunk, to see tags split across chunks); `None` when not.
+    scan: Option<Vec<u8>>,
 }
 
 /// A file [`Upload::save`] stored.
@@ -453,6 +629,16 @@ impl Upload {
                     "a form field"
                 };
                 return Err(too_large(what, self.limit));
+            }
+            if let Some(carry) = self.scan.as_mut() {
+                let mut window = std::mem::take(carry);
+                window.extend_from_slice(c);
+                if has_markup(&window) {
+                    return Err(unsupported(
+                        "the file holds markup (HTML, SVG or XML) and is not accepted as text",
+                    ));
+                }
+                *carry = window[window.len().saturating_sub(MARKUP_CARRY)..].to_vec();
             }
         }
         Ok(chunk)
@@ -601,8 +787,79 @@ mod tests {
         ] {
             assert_eq!(sniff(active), Some(Family::Active), "{active:?}");
         }
+        // Markup anywhere in the first bytes, any case, any tag a browser
+        // acts on: not text.
+        for active in [
+            &b"Hello,\n<img src=x onerror=alert(1)>"[..],
+            b"<IMG SRC=x OnError=alert(1)>",
+            b"  \t\r\n<ScRiPt>alert(1)</script>",
+            b"\xef\xbb\xbf  <a href='javascript:alert(1)'>x</a>",
+            b"note: <!-- comment -->",
+            b"<svg:svg xmlns:svg='http://www.w3.org/2000/svg'/>",
+            b"text then <iframe src=//evil.test></iframe>",
+            b"<details open ontoggle=alert(1)>",
+            b"</title><script>x</script>",
+        ] {
+            assert_eq!(sniff(active), Some(Family::Active), "{active:?}");
+        }
+        // Angle brackets in text are not markup.
+        for text in [
+            &b"From: Ada <ada@example.com>\n"[..],
+            b"if a < b and c > d then",
+            b"a<b2 and 3<4",
+            b"x <3 y",
+            b"<<<>>>",
+            b"ends with <scr",
+        ] {
+            assert_eq!(sniff(text), Some(Family::Text), "{text:?}");
+        }
         assert_eq!(sniff(b"MZ\x90\x00\x03\x00"), None, "an executable");
         assert_eq!(sniff(&[0xFF, 0xFE, 0x00]), None);
+    }
+
+    /// An upload of one file, delivered in `chunk`-byte pieces.
+    fn uploads(file: &[u8], chunk: usize) -> Uploads {
+        let mut body = b"--b\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a.txt\"\r\n\
+Content-Type: text/plain\r\n\r\n"
+            .to_vec();
+        body.extend_from_slice(file);
+        body.extend_from_slice(b"\r\n--b--\r\n");
+        let pieces: Vec<Result<Bytes, std::io::Error>> = body
+            .chunks(chunk)
+            .map(|c| Ok(Bytes::copy_from_slice(c)))
+            .collect();
+        Uploads {
+            // One piece per poll, as from a network.
+            multipart: multer::Multipart::new(
+                futures_util::StreamExt::then(futures_util::stream::iter(pieces), |p| async {
+                    tokio::task::yield_now().await;
+                    p
+                }),
+                "b",
+            ),
+            config: Arc::new(UploadConfig::default()),
+            accept: None,
+            files: 0,
+            fields: 0,
+        }
+    }
+
+    #[tokio::test]
+    async fn markup_later_in_a_text_file_is_refused_while_reading() {
+        let mut text = b"plain line\n".repeat(100);
+        text.extend_from_slice(b"<scr");
+        text.extend_from_slice(b"ipt>steal()</script>");
+        // Pieces of 7 bytes: the tag is split across them.
+        let mut u = uploads(&text, 7);
+        let mut file = u.next().await.unwrap().unwrap();
+        assert_eq!(file.content_type(), "text/plain");
+        let err = file.bytes().await.unwrap_err();
+        assert!(err.to_string().contains("markup"), "{err}");
+        // Plain text to the end is read.
+        let text = b"a < b <ada@example.com>\n".repeat(100);
+        let mut u = uploads(&text, 7);
+        let mut file = u.next().await.unwrap().unwrap();
+        assert_eq!(file.bytes().await.unwrap().len(), text.len());
     }
 
     #[test]

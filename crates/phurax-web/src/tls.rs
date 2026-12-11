@@ -19,13 +19,11 @@
 //!   request extension [`PeerCertificate`]; only this server and HTTP/3
 //!   (`[server.http3]`, which applies the same `client_auth`) set it.
 
-use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime};
 
 use axum::Router;
-use axum::extract::ConnectInfo;
 use phurax_core::{Config, Error, Result};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
@@ -313,12 +311,34 @@ fn load(
         .map_err(|e| Error::config(format!("server.tls: certificate and key: {e}")))
 }
 
-/// Serves the router over TLS until SIGINT/SIGTERM, then lets open
-/// connections finish (up to 30 s).
+/// Serves the router over TLS until SIGINT/SIGTERM with the default
+/// [`ConnectionLimits`](crate::ConnectionLimits), then lets open connections
+/// finish (up to 30 s).
 pub async fn serve(
     router: Router,
     listener: tokio::net::TcpListener,
     cfg: TlsConfig,
+) -> Result<()> {
+    serve_with_limits(router, listener, cfg, crate::ConnectionLimits::default()).await
+}
+
+/// Serves the router over TLS until SIGINT/SIGTERM with these connection
+/// limits (`[http]`), then lets open connections finish (up to 30 s).
+pub async fn serve_with_limits(
+    router: Router,
+    listener: tokio::net::TcpListener,
+    cfg: TlsConfig,
+    limits: crate::ConnectionLimits,
+) -> Result<()> {
+    serve_tls(router, listener, cfg, limits, crate::shutdown_signal()).await
+}
+
+async fn serve_tls(
+    router: Router,
+    listener: tokio::net::TcpListener,
+    cfg: TlsConfig,
+    limits: crate::ConnectionLimits,
+    shutdown: impl std::future::Future<Output = ()>,
 ) -> Result<()> {
     let (config, resolver) = cfg.rustls()?;
     let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
@@ -336,75 +356,39 @@ pub async fn serve(
         }
     });
     let handshake = Duration::from_secs(cfg.handshake_timeout_secs);
-    let graceful = hyper_util::server::graceful::GracefulShutdown::new();
-    let builder =
-        hyper_util::server::conn::auto::Builder::new(hyper_util::rt::TokioExecutor::new());
-    let shutdown = crate::shutdown_signal();
-    tokio::pin!(shutdown);
-    loop {
-        tokio::select! {
-            accepted = listener.accept() => {
-                let (tcp, addr) = match accepted {
-                    Ok(a) => a,
-                    Err(e) => {
-                        tracing::warn!(error = %e, "server.tls: accept failed");
-                        tokio::time::sleep(Duration::from_millis(50)).await;
-                        continue;
-                    }
-                };
-                let acceptor = acceptor.clone();
-                let router = router.clone();
-                let builder = builder.clone();
-                let watcher = graceful.watcher();
-                tokio::spawn(async move {
-                    let tls = match tokio::time::timeout(handshake, acceptor.accept(tcp)).await {
-                        Ok(Ok(tls)) => tls,
-                        Ok(Err(e)) => {
-                            tracing::debug!(%addr, error = %e, "TLS handshake failed");
-                            return;
-                        }
-                        Err(_) => return,
-                    };
-                    serve_connection(tls, addr, router, builder, watcher).await;
-                });
+    let result = crate::server::accept_loop(listener, limits, shutdown, move |tcp, addr, slot| {
+        let acceptor = acceptor.clone();
+        let router = router.clone();
+        async move {
+            // Within the handshake timeout and the connection's header
+            // deadline, whichever comes first.
+            let deadline = slot
+                .header_deadline()
+                .min(tokio::time::Instant::now() + handshake);
+            let tls = match tokio::time::timeout_at(deadline, acceptor.accept(tcp)).await {
+                Ok(Ok(tls)) => tls,
+                Ok(Err(e)) => {
+                    tracing::debug!(%addr, error = %e, "TLS handshake failed");
+                    return;
+                }
+                Err(_) => return,
+            };
+            let mut extensions = axum::http::Extensions::new();
+            extensions.insert(crate::server::SecureTransport);
+            if let Some(peer) = tls
+                .get_ref()
+                .1
+                .peer_certificates()
+                .and_then(PeerCertificate::from_chain)
+            {
+                extensions.insert(peer);
             }
-            _ = &mut shutdown => break,
+            slot.serve(tls, addr, router, extensions).await;
         }
-    }
-    drop(listener);
+    })
+    .await;
     reload.abort();
-    let _ = tokio::time::timeout(Duration::from_secs(30), graceful.shutdown()).await;
-    Ok(())
-}
-
-async fn serve_connection(
-    tls: tokio_rustls::server::TlsStream<tokio::net::TcpStream>,
-    addr: SocketAddr,
-    router: Router,
-    builder: hyper_util::server::conn::auto::Builder<hyper_util::rt::TokioExecutor>,
-    watcher: hyper_util::server::graceful::Watcher,
-) {
-    let peer = tls
-        .get_ref()
-        .1
-        .peer_certificates()
-        .and_then(PeerCertificate::from_chain);
-    let service = tower::ServiceExt::map_request(
-        router,
-        move |mut req: axum::http::Request<hyper::body::Incoming>| {
-            req.extensions_mut().insert(ConnectInfo(addr));
-            if let Some(peer) = &peer {
-                req.extensions_mut().insert(peer.clone());
-            }
-            req
-        },
-    );
-    let service = hyper_util::service::TowerToHyperService::new(service);
-    let connection =
-        builder.serve_connection_with_upgrades(hyper_util::rt::TokioIo::new(tls), service);
-    if let Err(e) = watcher.watch(connection.into_owned()).await {
-        tracing::debug!(%addr, error = %e, "connection ended with an error");
-    }
+    result
 }
 
 #[cfg(test)]

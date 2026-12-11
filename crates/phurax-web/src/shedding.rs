@@ -16,10 +16,11 @@
 //! `adaptive` follows the gradient algorithm of Netflix's concurrency-limits
 //! (Gradient2): it compares the recent latency with a long-term baseline,
 //! raises the limit while latency stays stable and lowers it when latency
-//! grows.
+//! grows. Time a request spends waiting for its client's body bytes does
+//! not count: clients that send slowly must not shrink everyone's limit.
 
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use axum::extract::Request;
@@ -363,10 +364,54 @@ impl Shedder {
         // Released also when the client goes away and the request is dropped.
         let slot = Slot(self);
         let started = Instant::now();
+        let waited = Arc::new(AtomicU64::new(0));
+        let req = req.map(|body| {
+            axum::body::Body::new(ClientPaced {
+                inner: body,
+                waited: waited.clone(),
+                pending_since: None,
+            })
+        });
         let res = next.run(req).await;
-        self.record(started.elapsed(), in_flight);
+        let client = Duration::from_nanos(waited.load(Ordering::Acquire));
+        self.record(started.elapsed().saturating_sub(client), in_flight);
         drop(slot);
         res
+    }
+}
+
+/// A request body that adds up how long reading it waited for the client.
+struct ClientPaced {
+    inner: axum::body::Body,
+    waited: Arc<AtomicU64>,
+    pending_since: Option<Instant>,
+}
+
+impl http_body::Body for ClientPaced {
+    type Data = axum::body::Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<std::result::Result<http_body::Frame<Self::Data>, Self::Error>>>
+    {
+        let res = std::pin::Pin::new(&mut self.inner).poll_frame(cx);
+        if res.is_pending() {
+            self.pending_since.get_or_insert_with(Instant::now);
+        } else if let Some(since) = self.pending_since.take() {
+            let ns = u64::try_from(since.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            self.waited.fetch_add(ns, Ordering::AcqRel);
+        }
+        res
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        self.inner.size_hint()
     }
 }
 
@@ -490,6 +535,46 @@ mod tests {
         Shedder::from_config(&cfg)
     }
 
+    #[tokio::test]
+    async fn a_slow_client_body_does_not_count_as_latency() {
+        let shedder = Arc::new(shedder("mode = \"adaptive\"").unwrap().unwrap());
+        let layer = shedder.clone();
+        let router = axum::Router::new()
+            .route(
+                "/",
+                axum::routing::post(
+                    |body: axum::body::Bytes| async move { body.len().to_string() },
+                ),
+            )
+            .layer(axum::middleware::from_fn(
+                move |req: Request, next: Next| {
+                    let shedder = layer.clone();
+                    async move { shedder.handle(req, next).await }
+                },
+            ));
+        // The client trickles its body: 3 pieces, 100 ms apart.
+        let pieces = futures_util::StreamExt::then(futures_util::stream::iter(0..3), |_| async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            Ok::<_, std::io::Error>(axum::body::Bytes::from_static(b"marker"))
+        });
+        let req = Request::builder()
+            .method("POST")
+            .uri("/")
+            .body(axum::body::Body::from_stream(pieces))
+            .unwrap();
+        let started = Instant::now();
+        let res = tower::ServiceExt::oneshot(router, req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert!(started.elapsed() >= ms(300));
+        let g = shedder.adaptive.as_ref().unwrap().lock().unwrap();
+        assert_eq!(g.window_len, 1);
+        assert!(
+            g.window_sum < 0.1,
+            "the sample must leave out the client's pace: {}s",
+            g.window_sum
+        );
+    }
+
     #[test]
     fn off_by_default() {
         assert!(shedder("").unwrap().is_none());
@@ -501,7 +586,12 @@ mod tests {
             Err(e) => e.to_string(),
             Ok(_) => panic!("expected an error for {t}"),
         };
-        assert!(err("mode = \"fast\"").contains("fast"));
+        // The allowed values, never the configured one (it may be a secret).
+        let mode = err("mode = \"fast\"");
+        assert!(
+            mode.contains("adaptive") && !mode.contains("fast"),
+            "{mode}"
+        );
         assert!(err("mode = \"fixed\"\nmax_in_flight = 0").contains("max_in_flight"));
         assert!(err("mode = \"fixed\"\nqueue_ms = 60000").contains("queue_ms"));
         assert!(err("mode = \"adaptive\"\nmin_limit = 0").contains("min_limit"));

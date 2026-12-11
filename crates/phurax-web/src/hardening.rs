@@ -6,6 +6,9 @@
 //! [http]
 //! max_body_bytes = 1048576          # larger requests get 413
 //! request_timeout_secs = 30         # slower handlers get 503 (0 = off)
+//! max_connections = 10000           # open connections (see `server`)
+//! header_read_timeout_secs = 30     # slow request headers are cut off
+//! idle_timeout_secs = 300           # silent connections close (0 = off)
 //!
 //! [http.headers]
 //! hsts = true                       # default: true in prod
@@ -77,6 +80,10 @@ struct HttpConfig {
     uploads: serde::de::IgnoredAny,
     /// `[http.deprecation]`, checked by the deprecation extension.
     deprecation: serde::de::IgnoredAny,
+    // The listener's limits: read and checked by `ConnectionLimits::load`.
+    max_connections: serde::de::IgnoredAny,
+    header_read_timeout_secs: serde::de::IgnoredAny,
+    idle_timeout_secs: serde::de::IgnoredAny,
 }
 
 impl Default for HttpConfig {
@@ -93,6 +100,9 @@ impl Default for HttpConfig {
             websockets: Default::default(),
             uploads: Default::default(),
             deprecation: Default::default(),
+            max_connections: Default::default(),
+            header_read_timeout_secs: Default::default(),
+            idle_timeout_secs: Default::default(),
         }
     }
 }
@@ -163,8 +173,26 @@ struct RateLimitConfig {
 
 /// Wraps the router with the hardening layers configured under `[http]`.
 /// Call it on the complete router (outermost layers).
-pub fn harden(mut router: Router, config: &Config) -> Result<Router> {
+pub fn harden(router: Router, config: &Config) -> Result<Router> {
+    #[cfg(feature = "uploads")]
+    let upload_routes = crate::routes()
+        .into_iter()
+        .filter(|r| r.inputs.contains(&"Uploads"))
+        .map(|r| (r.method.to_string(), r.path.to_string()))
+        .collect();
+    #[cfg(not(feature = "uploads"))]
+    let upload_routes = UploadRoutes::new();
+    harden_with(router, config, upload_routes)
+}
+
+/// The endpoints that take `Uploads`: `(method, route template)`.
+type UploadRoutes = std::collections::HashSet<(String, String)>;
+
+fn harden_with(mut router: Router, config: &Config, upload_routes: UploadRoutes) -> Result<Router> {
+    #[cfg(not(feature = "uploads"))]
+    let _ = upload_routes;
     let http: HttpConfig = config.get_section("http")?;
+    crate::ConnectionLimits::load(config)?;
     let profile = config.profile();
 
     // Innermost first: ETags, timeout, load shedding, body limit, headers,
@@ -197,28 +225,40 @@ pub fn harden(mut router: Router, config: &Config) -> Result<Router> {
     #[cfg(feature = "uploads")]
     let uploads = {
         http.uploads.check()?;
-        crate::upload::UploadLimits(Arc::new(http.uploads.clone()))
+        (
+            crate::upload::UploadLimits(Arc::new(http.uploads.clone())),
+            Arc::new(upload_routes),
+        )
     };
     router = router
         .layer(DefaultBodyLimit::max(max))
         .layer(axum::middleware::from_fn(
             move |req: Request, next: Next| {
                 #[cfg(feature = "uploads")]
-                let req = with_uploads(&uploads, req);
+                let req = with_uploads(&uploads.0, &uploads.1, req);
                 body_limit(max, req, next)
             },
         ));
-    if http.headers.enabled {
-        let mut headers = security_headers(&http.headers, profile)?;
-        let api_key_header: String = config.get_or("auth.api_keys.header", "x-api-key".into())?;
-        headers.api_key_header = HeaderName::from_bytes(
-            api_key_header.to_ascii_lowercase().as_bytes(),
-        )
+    let api_key_header: String = config.get_or("auth.api_keys.header", "x-api-key".into())?;
+    let api_key_header = HeaderName::from_bytes(api_key_header.to_ascii_lowercase().as_bytes())
         .map_err(|_| {
             Error::config(format!(
                 "auth.api_keys.header: `{api_key_header}` is not a header name, e.g. \"x-api-key\""
             ))
         })?;
+    // Not a header an ingress can set for the application: it depends on
+    // the request. So it stays when `[http.headers] enabled = false`.
+    {
+        let api_key_header = api_key_header.clone();
+        router = router.layer(axum::middleware::from_fn(
+            move |req: Request, next: Next| {
+                let api_key_header = api_key_header.clone();
+                async move { no_store_with_credentials(&api_key_header, req, next).await }
+            },
+        ));
+    }
+    if http.headers.enabled {
+        let headers = security_headers(&http.headers, profile)?;
         let headers = Arc::new(headers);
         router = router.layer(axum::middleware::from_fn(
             move |req: Request, next: Next| {
@@ -237,11 +277,20 @@ pub fn harden(mut router: Router, config: &Config) -> Result<Router> {
             }
         }
         http.websockets.validate()?;
-        let policy = crate::ws::WsPolicy::from_config(&http.websockets);
+        let ipv6_prefix = http
+            .rate_limit
+            .ipv6_prefix
+            .unwrap_or(IPV6_PREFIX)
+            .clamp(1, 128);
+        let policy = crate::ws::WsPolicy::from_config(&http.websockets, ipv6_prefix);
         router = router.layer(axum::Extension(policy));
     }
     if let Some(cors) = cors_layer(&http.cors, profile)? {
         router = router.layer(cors);
+        // The Dev UI (configuration, captured mails) is for the developer's
+        // own browser tab only: no other site may read it through CORS,
+        // whatever `allowed_origins` says.
+        router = router.layer(axum::middleware::from_fn(no_cors_for_dev_ui));
     }
     let trusted: Arc<[IpAddr]> = http.rate_limit.trusted_proxies.clone().into();
     if http.rate_limit.requests_per_minute > 0 {
@@ -255,7 +304,7 @@ pub fn harden(mut router: Router, config: &Config) -> Result<Router> {
             limit: http.rate_limit.requests_per_minute,
             trusted: http.rate_limit.trusted_proxies.clone(),
             ipv6_prefix,
-            windows: Mutex::new(HashMap::new()),
+            windows: Mutex::new(Windows::new()),
         });
         router = router.layer(axum::middleware::from_fn(
             move |req: Request, next: Next| {
@@ -394,13 +443,29 @@ impl MaxBodyBytes {
 
 /// Uploads (`multipart/form-data`) may be as large as
 /// `http.uploads.max_request_bytes`; the extractor limits them as they are
-/// read. Other extractors keep `http.max_body_bytes` (`DefaultBodyLimit`).
+/// read. Only on endpoints that take `Uploads`: anywhere else a multipart
+/// body keeps `http.max_body_bytes` like any other, so code that buffers a
+/// body (`#[idempotent]`, gRPC, GraphQL) never reads more because a client
+/// claimed to upload.
 #[cfg(feature = "uploads")]
-fn with_uploads(limits: &crate::upload::UploadLimits, mut req: Request) -> Request {
-    if crate::upload::is_multipart(&req) {
+fn with_uploads(
+    limits: &crate::upload::UploadLimits,
+    routes: &UploadRoutes,
+    mut req: Request,
+) -> Request {
+    if crate::upload::is_multipart(&req) && takes_uploads(routes, &req) {
         req.extensions_mut().insert(limits.clone());
     }
     req
+}
+
+/// Whether the request was routed to an endpoint that takes `Uploads`.
+#[cfg(feature = "uploads")]
+fn takes_uploads(routes: &UploadRoutes, req: &Request) -> bool {
+    let Some(path) = req.extensions().get::<axum::extract::MatchedPath>() else {
+        return false;
+    };
+    routes.contains(&(req.method().as_str().to_string(), path.as_str().to_string()))
 }
 
 async fn body_limit(max: usize, mut req: Request, next: Next) -> Response {
@@ -428,8 +493,6 @@ async fn body_limit(max: usize, mut req: Request, next: Next) -> Response {
 struct SecurityHeaders {
     fixed: Vec<(HeaderName, HeaderValue)>,
     csp: HeaderValue,
-    /// `auth.api_keys.header`: a credential like `Authorization`.
-    api_key_header: HeaderName,
 }
 
 /// Whether the request carries credentials, so that its response may hold
@@ -497,12 +560,10 @@ fn security_headers(cfg: &HeadersConfig, profile: Profile) -> Result<SecurityHea
     Ok(SecurityHeaders {
         fixed,
         csp: header_value("content_security_policy", &cfg.content_security_policy)?,
-        api_key_header: HeaderName::from_static("x-api-key"),
     })
 }
 
 async fn apply_headers(headers: &SecurityHeaders, req: Request, next: Next) -> Response {
-    let authenticated = carries_credentials(&req, &headers.api_key_header);
     let mut res = next.run(req).await;
     let h = res.headers_mut();
     for (name, value) in &headers.fixed {
@@ -522,11 +583,43 @@ async fn apply_headers(headers: &SecurityHeaders, req: Request, next: Next) -> R
         };
         h.insert(header::CONTENT_SECURITY_POLICY, csp);
     }
-    // Responses to requests with credentials (any kind, not only
-    // `Authorization`) carry personal data: keep them out of shared and
-    // browser caches unless the handler decided otherwise.
-    if authenticated && !h.contains_key(header::CACHE_CONTROL) {
-        h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    res
+}
+
+/// Responses to requests with credentials (any kind, not only
+/// `Authorization`) carry personal data: keep them out of shared and
+/// browser caches unless the handler decided otherwise.
+async fn no_store_with_credentials(
+    api_key_header: &HeaderName,
+    req: Request,
+    next: Next,
+) -> Response {
+    let authenticated = carries_credentials(&req, api_key_header);
+    let mut res = next.run(req).await;
+    if authenticated && !res.headers().contains_key(header::CACHE_CONTROL) {
+        res.headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
+    res
+}
+
+/// Removes CORS headers from Dev UI responses (and so fails preflights).
+async fn no_cors_for_dev_ui(req: Request, next: Next) -> Response {
+    let dev_ui = {
+        let path = req.uri().path();
+        path == "/q/dev" || path.starts_with("/q/dev/") || path.starts_with("/q/dev.")
+    };
+    let mut res = next.run(req).await;
+    if dev_ui {
+        let names: Vec<HeaderName> = res
+            .headers()
+            .keys()
+            .filter(|n| n.as_str().starts_with("access-control-"))
+            .cloned()
+            .collect();
+        for name in names {
+            res.headers_mut().remove(name);
+        }
     }
     res
 }
@@ -666,7 +759,7 @@ const IPV6_PREFIX: u8 = 64;
 
 /// The per-IP limiter's key: IPv4 as is, IPv6 as its `/prefix` network, so
 /// a client cannot get a fresh budget from each address of its network.
-fn rate_key(ip: IpAddr, ipv6_prefix: u8) -> IpAddr {
+pub(crate) fn rate_key(ip: IpAddr, ipv6_prefix: u8) -> IpAddr {
     match ip.to_canonical() {
         IpAddr::V4(v4) => IpAddr::V4(v4),
         IpAddr::V6(v6) => {
@@ -677,11 +770,66 @@ fn rate_key(ip: IpAddr, ipv6_prefix: u8) -> IpAddr {
     }
 }
 
+/// Clients the per-IP limiter tracks at most. Past it (after dropping the
+/// windows that ended), a client it does not know yet is refused until
+/// windows end: the map never grows past it, and a flood from many
+/// addresses cannot slip through untracked.
+const RATE_CLIENTS: usize = 100_000;
+
+/// Windows of the per-IP limiter, with the last sweep of ended ones.
+struct Windows {
+    map: HashMap<IpAddr, (Instant, u32)>,
+    swept: Instant,
+}
+
+impl Windows {
+    fn new() -> Self {
+        Self {
+            map: HashMap::new(),
+            swept: Instant::now(),
+        }
+    }
+
+    /// Counts a request of `key` at `now`: `Some(secs)` to wait when over
+    /// `limit` (or when the table is full and `key` is new).
+    fn hit(&mut self, key: IpAddr, limit: u32, max: usize, now: Instant) -> Option<u64> {
+        const WINDOW: Duration = Duration::from_secs(60);
+        // Ended windows go once a minute, or when the table is full (at
+        // most once a second, so a full table does not cost a scan per
+        // request).
+        let full = self.map.len() >= max && !self.map.contains_key(&key);
+        if now.duration_since(self.swept) >= WINDOW
+            || (full && now.duration_since(self.swept) >= Duration::from_secs(1))
+        {
+            self.map
+                .retain(|_, (start, _)| now.duration_since(*start) < WINDOW);
+            self.swept = now;
+        }
+        if self.map.len() >= max && !self.map.contains_key(&key) {
+            let oldest = self.map.values().map(|(start, _)| *start).min();
+            let wait = oldest.map_or(60, |start| {
+                60u64.saturating_sub(now.duration_since(start).as_secs())
+            });
+            return Some(wait.max(1));
+        }
+        let entry = self.map.entry(key).or_insert((now, 0));
+        if now.duration_since(entry.0) >= WINDOW {
+            *entry = (now, 0);
+        }
+        entry.1 = entry.1.saturating_add(1);
+        (entry.1 > limit).then(|| {
+            60u64
+                .saturating_sub(now.duration_since(entry.0).as_secs())
+                .max(1)
+        })
+    }
+}
+
 struct RateLimiter {
     limit: u32,
     trusted: Vec<IpAddr>,
     ipv6_prefix: u8,
-    windows: Mutex<HashMap<IpAddr, (Instant, u32)>>,
+    windows: Mutex<Windows>,
 }
 
 impl RateLimiter {
@@ -699,25 +847,12 @@ impl RateLimiter {
         let Some(client) = self.client(&req) else {
             return next.run(req).await;
         };
-        let retry_after = {
-            let mut windows = self.windows.lock().unwrap_or_else(|e| e.into_inner());
-            let now = Instant::now();
-            if windows.len() > 100_000 {
-                windows
-                    .retain(|_, (start, _)| now.duration_since(*start) < Duration::from_secs(60));
-            }
-            let key = rate_key(client, self.ipv6_prefix);
-            let entry = windows.entry(key).or_insert((now, 0));
-            if now.duration_since(entry.0) >= Duration::from_secs(60) {
-                *entry = (now, 0);
-            }
-            entry.1 = entry.1.saturating_add(1);
-            (entry.1 > self.limit).then(|| {
-                60u64
-                    .saturating_sub(now.duration_since(entry.0).as_secs())
-                    .max(1)
-            })
-        };
+        let retry_after = self.windows.lock().unwrap_or_else(|e| e.into_inner()).hit(
+            rate_key(client, self.ipv6_prefix),
+            self.limit,
+            RATE_CLIENTS,
+            Instant::now(),
+        );
         if let Some(secs) = retry_after {
             let mut res = Problem::new(
                 StatusCode::TOO_MANY_REQUESTS,
@@ -779,6 +914,44 @@ mod tests {
             Instant::now(),
         );
         assert!(r.seen.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn cors_never_covers_the_dev_ui() {
+        let config =
+            Config::from_toml_str("[http.cors]\nallowed_origins = [\"*\"]\n", Profile::Dev)
+                .unwrap();
+        let router = harden(
+            Router::new()
+                .route("/q/dev/mail.json", axum::routing::get(|| async { "mail" }))
+                .route("/api/x", axum::routing::get(|| async { "x" })),
+            &config,
+        )
+        .unwrap();
+        let get = |path: &'static str, method: &'static str| {
+            let router = router.clone();
+            async move {
+                let mut b = Request::builder()
+                    .method(method)
+                    .uri(path)
+                    .header("origin", "https://evil.test");
+                if method == "OPTIONS" {
+                    b = b.header("access-control-request-method", "GET");
+                }
+                tower::ServiceExt::oneshot(router, b.body(axum::body::Body::empty()).unwrap())
+                    .await
+                    .unwrap()
+            }
+        };
+        let api = get("/api/x", "GET").await;
+        assert_eq!(api.headers()["access-control-allow-origin"], "*");
+        for method in ["GET", "OPTIONS"] {
+            let dev = get("/q/dev/mail.json", method).await;
+            assert!(
+                dev.headers().get("access-control-allow-origin").is_none(),
+                "{method}"
+            );
+        }
     }
 
     #[test]
@@ -869,6 +1042,39 @@ mod tests {
     }
 
     #[test]
+    fn the_per_ip_table_is_bounded() {
+        let mut w = Windows::new();
+        let t = w.swept;
+        let ip = |i: u32| IpAddr::from(std::net::Ipv4Addr::from(0x0a00_0000 + i));
+        for i in 0..100 {
+            assert_eq!(w.hit(ip(i), 10, 100, t), None);
+        }
+        // Full: a new client waits, known ones go on.
+        assert!(
+            w.hit(ip(1000), 10, 100, t + Duration::from_secs(2))
+                .is_some()
+        );
+        assert_eq!(w.hit(ip(5), 10, 100, t + Duration::from_secs(2)), None);
+        assert_eq!(w.map.len(), 100);
+        // Once their windows ended, the table makes room.
+        assert_eq!(w.hit(ip(1000), 10, 100, t + Duration::from_secs(61)), None);
+        assert!(w.map.len() <= 100);
+        // Ended windows are dropped once a minute also below the cap.
+        let mut w = Windows::new();
+        let t = w.swept;
+        w.hit(ip(1), 10, 100, t);
+        w.hit(ip(2), 10, 100, t + Duration::from_secs(121));
+        assert_eq!(w.map.len(), 1);
+        // The limit itself.
+        let mut w = Windows::new();
+        let t = w.swept;
+        for _ in 0..3 {
+            assert_eq!(w.hit(ip(1), 3, 100, t), None);
+        }
+        assert_eq!(w.hit(ip(1), 3, 100, t), Some(60));
+    }
+
+    #[test]
     fn ipv6_clients_share_their_network_budget() {
         let ip = |s: &str| s.parse::<IpAddr>().unwrap();
         assert_eq!(
@@ -912,6 +1118,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn no_store_stays_when_security_headers_are_off() {
+        // An ingress sets CSP and HSTS; personal responses must still not be
+        // stored by caches.
+        let config =
+            Config::from_toml_str("[http.headers]\nenabled = false\n", Profile::Prod).unwrap();
+        let router = harden(
+            Router::new().route("/me", axum::routing::get(|| async { "personal" })),
+            &config,
+        )
+        .unwrap();
+        let req = Request::builder()
+            .uri("/me")
+            .header("authorization", "Bearer marker")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let res = tower::ServiceExt::oneshot(router, req).await.unwrap();
+        assert_eq!(res.headers()[header::CACHE_CONTROL], "no-store");
+        assert!(res.headers().get(header::CONTENT_SECURITY_POLICY).is_none());
+    }
+
+    #[tokio::test]
     async fn no_store_reaches_the_response() {
         let config = Config::from_toml_str("", Profile::Test).unwrap();
         let router = harden(
@@ -949,6 +1176,53 @@ mod tests {
         assert_eq!(MaxBodyBytes::limit(&ext, 4096), 1024);
         ext.insert(MaxBodyBytes(1 << 20));
         assert_eq!(MaxBodyBytes::limit(&ext, 4096), 4096);
+    }
+
+    #[cfg(feature = "uploads")]
+    #[tokio::test]
+    async fn only_upload_endpoints_raise_the_body_limit() {
+        let config = Config::from_toml_str(
+            "[http]\nmax_body_bytes = 1024\n[http.uploads]\nmax_file_bytes = 4096\nmax_request_bytes = 65536\n",
+            Profile::Test,
+        )
+        .unwrap();
+        let seen = |req: Request| async move {
+            let max = req.extensions().get::<MaxBodyBytes>().map(|m| m.0);
+            format!("{max:?}")
+        };
+        let router = Router::new()
+            .route("/files/{bucket}", axum::routing::post(seen))
+            .route("/json", axum::routing::post(seen));
+        let uploads: UploadRoutes = [("POST".to_string(), "/files/{bucket}".to_string())].into();
+        let router = harden_with(router, &config, uploads).unwrap();
+        let call = |path: &'static str, length: usize| {
+            let router = router.clone();
+            async move {
+                let req = Request::builder()
+                    .method("POST")
+                    .uri(path)
+                    .header("content-type", "multipart/form-data; boundary=x")
+                    .header("content-length", length.to_string())
+                    .body(axum::body::Body::from(vec![b'a'; length]))
+                    .unwrap();
+                let res = tower::ServiceExt::oneshot(router, req).await.unwrap();
+                let status = res.status();
+                let body = axum::body::to_bytes(res.into_body(), 4096).await.unwrap();
+                (status, String::from_utf8_lossy(&body).to_string())
+            }
+        };
+        // The upload endpoint gets the upload limit.
+        assert_eq!(
+            call("/files/a", 4096).await,
+            (StatusCode::OK, "Some(65536)".into())
+        );
+        // Anywhere else a multipart claim changes nothing: 413 at its length,
+        // and readers that buffer the body keep http.max_body_bytes.
+        assert_eq!(call("/json", 4096).await.0, StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(
+            call("/json", 10).await,
+            (StatusCode::OK, "Some(1024)".into())
+        );
     }
 
     #[test]

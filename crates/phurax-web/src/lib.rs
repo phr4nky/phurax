@@ -10,6 +10,7 @@ pub mod hardening;
 #[cfg(feature = "http3")]
 pub mod http3;
 pub mod middleware;
+pub mod server;
 mod shedding;
 #[cfg(feature = "tls")]
 pub mod tls;
@@ -23,11 +24,11 @@ pub mod ws;
 pub use conditional::{ETag, IfMatch, Tagged};
 pub use deprecation::Deprecation;
 pub use disclosure::{AiGenerated, AiMode, Discloses, Disclosure};
+pub use server::ConnectionLimits;
 #[cfg(feature = "uploads")]
 pub use upload::{Saved, Upload, Uploads};
 
 use std::collections::BTreeMap;
-use std::net::SocketAddr;
 use std::sync::Arc;
 
 use axum::Router;
@@ -400,15 +401,20 @@ pub async fn not_found() -> Response {
     .into_response()
 }
 
-/// Binds the listener and serves until SIGINT/SIGTERM.
+/// Serves until SIGINT/SIGTERM with the default [`ConnectionLimits`].
 pub async fn serve(router: Router, listener: tokio::net::TcpListener) -> Result<()> {
-    axum::serve(
-        listener,
-        router.into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .with_graceful_shutdown(shutdown_signal())
-    .await
-    .map_err(Error::internal)
+    serve_with_limits(router, listener, ConnectionLimits::default()).await
+}
+
+/// Serves until SIGINT/SIGTERM with these connection limits (load them
+/// from `[http]` with [`ConnectionLimits::load`]), then lets open
+/// connections finish (up to 30 s).
+pub async fn serve_with_limits(
+    router: Router,
+    listener: tokio::net::TcpListener,
+    limits: ConnectionLimits,
+) -> Result<()> {
+    server::serve_with(router, listener, limits, shutdown_signal()).await
 }
 
 /// Resolves on Ctrl+C or SIGTERM.

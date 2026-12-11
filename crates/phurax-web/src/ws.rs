@@ -22,7 +22,17 @@
 //!   send no `Origin` (servers, CLI tools) are not browsers and pass.
 //! - Messages larger than `max_message_bytes` (default 64 KiB) close the
 //!   connection; at most `max_connections` (default 10 000) are open at once,
-//!   further handshakes get `503`.
+//!   further handshakes get `503`, and at most `max_connections_per_client`
+//!   (default 50) from one client address (IPv6 per
+//!   `http.rate_limit.ipv6_prefix` network, behind `trusted_proxies` the
+//!   forwarded address), further ones get `429`.
+//! - A socket on which nothing was sent or received for `idle_timeout_secs`
+//!   (default 300, `0` = never) is closed: send pings to keep a quiet one
+//!   open. A socket opened with a credential that expires (a token's `exp`,
+//!   also through a ticket or a session) is closed when it expires; the
+//!   client reconnects with a fresh one.
+//! - When the server terminates TLS itself (`[server.tls]`), a browser
+//!   handshake from the `http://` origin of the same host is refused.
 //!
 //! - **Browsers** cannot send an `Authorization` header on a WebSocket
 //!   handshake. They fetch a short-lived, single-use ticket from an
@@ -35,6 +45,8 @@
 //! allowed_origins = ["https://app.example.com"]
 //! max_message_bytes = 65536
 //! max_connections = 10000
+//! max_connections_per_client = 50
+//! idle_timeout_secs = 300     # 0 = never
 //! ticket_ttl_secs = 30        # how long an unused ticket stays valid (1..=300)
 //! max_tickets = 10000         # unused tickets held at once (memory store)
 //! max_tickets_per_subject = 20  # unused tickets one principal may hold (429 beyond)
@@ -43,6 +55,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::future::Future;
+use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -68,6 +81,8 @@ pub(crate) struct WsConfig {
     pub(crate) allowed_origins: Vec<String>,
     pub(crate) max_message_bytes: usize,
     pub(crate) max_connections: usize,
+    pub(crate) max_connections_per_client: usize,
+    pub(crate) idle_timeout_secs: u64,
     pub(crate) ticket_ttl_secs: u64,
     pub(crate) max_tickets: usize,
     pub(crate) max_tickets_per_subject: u64,
@@ -80,6 +95,8 @@ impl Default for WsConfig {
             allowed_origins: Vec::new(),
             max_message_bytes: 64 * 1024,
             max_connections: 10_000,
+            max_connections_per_client: 50,
+            idle_timeout_secs: 300,
             ticket_ttl_secs: 30,
             max_tickets: 10_000,
             max_tickets_per_subject: 20,
@@ -95,16 +112,62 @@ pub struct WsPolicy {
     allowed_origins: Arc<[String]>,
     max_message_bytes: usize,
     connections: Arc<Semaphore>,
+    per_client: usize,
+    clients: Arc<Mutex<HashMap<IpAddr, usize>>>,
+    ipv6_prefix: u8,
+    idle: Option<Duration>,
 }
 
 impl Default for WsPolicy {
     fn default() -> Self {
-        Self::from_config(&WsConfig::default())
+        Self::from_config(&WsConfig::default(), 64)
+    }
+}
+
+/// One client's place among its open sockets; given back on drop.
+struct ClientSlot {
+    clients: Arc<Mutex<HashMap<IpAddr, usize>>>,
+    key: IpAddr,
+}
+
+impl Drop for ClientSlot {
+    fn drop(&mut self) {
+        let mut clients = self.clients.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(n) = clients.get_mut(&self.key) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                clients.remove(&self.key);
+            }
+        }
     }
 }
 
 impl WsPolicy {
-    pub(crate) fn from_config(cfg: &WsConfig) -> Self {
+    /// A slot for one more socket of the request's client, `None` when it
+    /// has `max_connections_per_client` open. Requests without a known
+    /// client address are counted by the global limit only.
+    fn client_slot(&self, parts: &Parts) -> std::result::Result<Option<ClientSlot>, ()> {
+        let Some(ip) = parts
+            .extensions
+            .get::<crate::hardening::ClientIp>()
+            .map(|c| c.0)
+        else {
+            return Ok(None);
+        };
+        let key = crate::hardening::rate_key(ip, self.ipv6_prefix);
+        let mut clients = self.clients.lock().unwrap_or_else(|e| e.into_inner());
+        let n = clients.entry(key).or_insert(0);
+        if *n >= self.per_client {
+            return Err(());
+        }
+        *n += 1;
+        Ok(Some(ClientSlot {
+            clients: self.clients.clone(),
+            key,
+        }))
+    }
+
+    pub(crate) fn from_config(cfg: &WsConfig, ipv6_prefix: u8) -> Self {
         Self {
             allowed_origins: cfg
                 .allowed_origins
@@ -113,6 +176,10 @@ impl WsPolicy {
                 .collect(),
             max_message_bytes: cfg.max_message_bytes,
             connections: Arc::new(Semaphore::new(cfg.max_connections)),
+            per_client: cfg.max_connections_per_client,
+            clients: Arc::new(Mutex::new(HashMap::new())),
+            ipv6_prefix,
+            idle: (cfg.idle_timeout_secs > 0).then(|| Duration::from_secs(cfg.idle_timeout_secs)),
         }
     }
 
@@ -137,6 +204,16 @@ impl WsPolicy {
             .and_then(|h| h.to_str().ok())
             .or_else(|| parts.uri.authority().map(|a| a.as_str()))
             .map(str::to_ascii_lowercase);
+        // Over TLS the page must be https as well: a script on the plain
+        // http origin of the same host (which a network attacker can write)
+        // is another origin.
+        let secure = parts
+            .extensions
+            .get::<crate::server::SecureTransport>()
+            .is_some();
+        if secure && !matches!(scheme, "https" | "wss") {
+            return Some("insecure origin for a TLS endpoint");
+        }
         match host {
             Some(host) if same_authority(scheme, authority, &host) => None,
             _ => Some("cross-origin handshake"),
@@ -160,20 +237,30 @@ fn same_authority(scheme: &str, origin: &str, host: &str) -> bool {
 pub struct WsUpgrade {
     inner: WebSocketUpgrade,
     permit: OwnedSemaphorePermit,
+    client: Option<ClientSlot>,
+    idle: Option<(Duration, crate::server::ConnectionActivity)>,
+    expires_at: Option<std::time::SystemTime>,
 }
 
 impl WsUpgrade {
     /// Finishes the handshake and runs `handler` with the socket; the
-    /// connection counts against `max_connections` until it returns.
+    /// connection counts against `max_connections` (and the client's
+    /// `max_connections_per_client`) until it returns. The handler is
+    /// stopped and the socket closed when it was idle for
+    /// `idle_timeout_secs` or the credential it was opened with expires.
     pub fn on_upgrade<F, Fut>(self, handler: F) -> Response
     where
         F: FnOnce(WebSocket) -> Fut + Send + 'static,
         Fut: Future<Output = ()> + Send + 'static,
     {
         let permit = self.permit;
+        let client = self.client;
+        let idle = self.idle;
+        let expires_at = self.expires_at;
         self.inner.on_upgrade(move |socket| async move {
-            handler(socket).await;
+            supervise(handler(socket), idle, expires_at).await;
             drop(permit);
+            drop(client);
         })
     }
 
@@ -186,6 +273,41 @@ impl WsUpgrade {
     {
         self.inner = self.inner.protocols(protocols);
         self
+    }
+}
+
+/// Runs a socket's handler until it returns, the socket was idle too long,
+/// or the credential it was opened with expired.
+async fn supervise(
+    handler: impl Future<Output = ()>,
+    idle: Option<(Duration, crate::server::ConnectionActivity)>,
+    expires_at: Option<std::time::SystemTime>,
+) {
+    let idle = async {
+        match idle {
+            Some((limit, activity)) => activity.idle(limit).await,
+            None => std::future::pending().await,
+        }
+    };
+    let expired = async {
+        match expires_at {
+            Some(at) => {
+                let left = at
+                    .duration_since(std::time::SystemTime::now())
+                    .unwrap_or_default();
+                tokio::time::sleep(left).await;
+            }
+            None => std::future::pending().await,
+        }
+    };
+    tokio::select! {
+        () = handler => {}
+        () = idle => {
+            tracing::debug!("WebSocket closed: idle for http.websockets.idle_timeout_secs");
+        }
+        () = expired => {
+            tracing::info!(target: "phurax::audit", action = "websocket.expired", "WebSocket closed: its credential expired");
+        }
     }
 }
 
@@ -205,15 +327,36 @@ impl<S: Send + Sync> FromRequestParts<S> for WsUpgrade {
         let inner = WebSocketUpgrade::from_request_parts(parts, state)
             .await
             .map_err(|_| Error::bad_request("expected a WebSocket handshake").into_response())?;
+        let expires_at = parts
+            .extensions
+            .get::<Principal>()
+            .and_then(Principal::expires_at);
+        if expires_at.is_some_and(|at| at <= std::time::SystemTime::now()) {
+            return Err(Error::unauthorized("the credential has expired").into_response());
+        }
+        let client = policy.client_slot(parts).map_err(|()| {
+            tracing::warn!(target: "phurax::audit", action = "websocket.refused", limit = policy.per_client, "WebSocket handshake refused: too many connections from this client");
+            Error::too_many_requests("too many WebSocket connections from this client")
+                .into_response()
+        })?;
         let permit = policy
             .connections
             .clone()
             .try_acquire_owned()
             .map_err(|_| Error::unavailable("too many WebSocket connections").into_response())?;
+        let idle = policy.idle.zip(
+            parts
+                .extensions
+                .get::<crate::server::ConnectionActivity>()
+                .cloned(),
+        );
         let max = policy.max_message_bytes;
         Ok(Self {
             inner: inner.max_message_size(max).max_frame_size(max),
             permit,
+            client,
+            idle,
+            expires_at,
         })
     }
 }
@@ -222,11 +365,12 @@ impl WsConfig {
     pub(crate) fn validate(&self) -> Result<()> {
         if self.max_message_bytes == 0
             || self.max_connections == 0
+            || self.max_connections_per_client == 0
             || self.max_tickets == 0
             || self.max_tickets_per_subject == 0
         {
             return Err(Error::config(
-                "http.websockets: max_message_bytes, max_connections, max_tickets and max_tickets_per_subject must be at least 1",
+                "http.websockets: max_message_bytes, max_connections, max_connections_per_client, max_tickets and max_tickets_per_subject must be at least 1",
             ));
         }
         if !(1..=300).contains(&self.ticket_ttl_secs) {
@@ -722,10 +866,13 @@ mod tests {
 
     #[test]
     fn origins() {
-        let p = WsPolicy::from_config(&WsConfig {
-            allowed_origins: vec!["https://app.example.com".into()],
-            ..Default::default()
-        });
+        let p = WsPolicy::from_config(
+            &WsConfig {
+                allowed_origins: vec!["https://app.example.com".into()],
+                ..Default::default()
+            },
+            64,
+        );
         assert_eq!(p.refuse_origin(&parts(None, "api.example.com")), None);
         assert_eq!(
             p.refuse_origin(&parts(Some("https://api.example.com"), "api.example.com")),
@@ -775,5 +922,81 @@ mod tests {
                 "{evil}"
             );
         }
+    }
+
+    #[test]
+    fn an_http_origin_is_refused_over_tls() {
+        let p = WsPolicy::default();
+        let mut tls = parts(Some("http://api.example.com"), "api.example.com");
+        tls.extensions.insert(crate::server::SecureTransport);
+        assert!(p.refuse_origin(&tls).is_some());
+        let mut ok = parts(Some("https://api.example.com"), "api.example.com");
+        ok.extensions.insert(crate::server::SecureTransport);
+        assert_eq!(p.refuse_origin(&ok), None);
+        // Plain HTTP (e.g. behind a TLS proxy): the scheme is unknown here.
+        assert_eq!(
+            p.refuse_origin(&parts(Some("http://api.example.com"), "api.example.com")),
+            None
+        );
+    }
+
+    #[test]
+    fn one_client_cannot_take_every_socket() {
+        let p = WsPolicy::from_config(
+            &WsConfig {
+                max_connections_per_client: 2,
+                ..Default::default()
+            },
+            64,
+        );
+        let from = |ip: &str| {
+            let mut parts = parts(None, "api.example.com");
+            parts
+                .extensions
+                .insert(crate::hardening::ClientIp(ip.parse().unwrap()));
+            parts
+        };
+        let a = p.client_slot(&from("2001:db8:1:2::1")).unwrap();
+        // Another address of the same /64 is the same client.
+        let b = p.client_slot(&from("2001:db8:1:2::ffff")).unwrap();
+        assert!(p.client_slot(&from("2001:db8:1:2::7")).is_err());
+        // Others are not affected.
+        assert!(p.client_slot(&from("198.51.100.1")).unwrap().is_some());
+        // A closed socket gives its place back.
+        drop(a);
+        assert!(p.client_slot(&from("2001:db8:1:2::7")).is_ok());
+        drop(b);
+        // Without a known address only the global limit counts.
+        assert!(p.client_slot(&parts(None, "x")).unwrap().is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_and_expired_sockets_are_closed() {
+        let forever = std::future::pending::<()>();
+        // Idle: nothing moved for the limit.
+        let activity = crate::server::ConnectionActivity::for_tests();
+        tokio::time::timeout(
+            Duration::from_secs(301),
+            supervise(forever, Some((Duration::from_secs(300), activity)), None),
+        )
+        .await
+        .expect("an idle socket is closed");
+        // The credential expires in 5 s.
+        let at = std::time::SystemTime::now() + Duration::from_secs(5);
+        tokio::time::timeout(
+            Duration::from_secs(6),
+            supervise(std::future::pending::<()>(), None, Some(at)),
+        )
+        .await
+        .expect("a socket is closed when its credential expires");
+        // Neither: it runs as long as the handler.
+        assert!(
+            tokio::time::timeout(
+                Duration::from_secs(3600),
+                supervise(std::future::pending::<()>(), None, None)
+            )
+            .await
+            .is_err()
+        );
     }
 }

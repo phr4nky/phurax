@@ -38,8 +38,9 @@ use serde::Deserialize;
 
 use crate::{Config, Error, Result};
 
-/// The `[network]` section.
-#[derive(Clone, Debug, Default, Deserialize)]
+/// The `[network]` section. `Debug` shows the proxy without its
+/// credentials.
+#[derive(Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct NetworkConfig {
     /// PEM files with certificate authorities to trust in addition to the
@@ -52,6 +53,17 @@ pub struct NetworkConfig {
     pub no_proxy: Vec<String>,
     /// Post-quantum key exchange in TLS: `prefer` (default) or `require`.
     pub post_quantum: PostQuantum,
+}
+
+impl std::fmt::Debug for NetworkConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NetworkConfig")
+            .field("ca_certs", &self.ca_certs)
+            .field("proxy", &self.proxy_for_logs())
+            .field("no_proxy", &self.no_proxy)
+            .field("post_quantum", &self.post_quantum)
+            .finish()
+    }
 }
 
 /// `[network] post_quantum`.
@@ -324,5 +336,12 @@ mod tests {
             Some("http://proxy.corp:3128")
         );
         assert!(!format!("{:?}", net.proxy_for_logs()).contains("s3cr3t"));
+        // Also when the whole section is printed with `{:?}`.
+        let debug = format!("{net:?}");
+        assert!(
+            !debug.contains("s3cr3t") && !debug.contains("svc:"),
+            "{debug}"
+        );
+        assert!(debug.contains("proxy.corp:3128"), "{debug}");
     }
 }

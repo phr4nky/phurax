@@ -84,6 +84,20 @@ impl Users {
         Ok(query.0.amount.to_string())
     }
 
+    /// A list body: every item is validated.
+    #[post("/addresses")]
+    #[permit_all]
+    async fn addresses(&self, list: Json<Vec<Address>>) -> Result<String> {
+        Ok(list.len().to_string())
+    }
+
+    /// An optional body: validated when present.
+    #[post("/maybe")]
+    #[permit_all]
+    async fn maybe(&self, address: Json<Option<Address>>) -> Result<String> {
+        Ok(address.is_some().to_string())
+    }
+
     #[post("/plain")]
     #[permit_all]
     async fn plain(&self, Json(body): Json<Plain>) -> Result<Plain> {
@@ -342,4 +356,26 @@ async fn nan_query_parameter_is_rejected() {
         .await
         .unwrap();
     assert_eq!(res.status().as_u16(), 200);
+}
+
+#[tokio::test]
+async fn list_and_optional_bodies_are_validated() {
+    let base = serve().await;
+    let (status, body) = post(&base, "/v/addresses", &json!([{ "city": "Paris" }])).await;
+    assert_eq!((status, body), (200, json!(1)));
+    let (status, problem) = post(
+        &base,
+        "/v/addresses",
+        &json!([{ "city": "Paris" }, { "city": "X" }]),
+    )
+    .await;
+    assert_eq!(status, 422, "{problem}");
+    assert_eq!(
+        fields(&problem),
+        [("[1].city".to_string(), "length".to_string())]
+    );
+    let (status, _) = post(&base, "/v/maybe", &json!({ "city": "X" })).await;
+    assert_eq!(status, 422);
+    let (status, body) = post(&base, "/v/maybe", &Value::Null).await;
+    assert_eq!((status, body), (200, json!(false)));
 }
