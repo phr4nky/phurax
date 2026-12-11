@@ -1,8 +1,9 @@
-//! `cargo phurax` – the Phurax command line.
+//! `cargo-phurax` – the Phurax command line.
 
 mod api_diff;
 mod data_map;
 mod fsx;
+mod isolate;
 mod kube;
 mod pki;
 mod shadow;
@@ -38,12 +39,18 @@ enum CargoCli {
 #[command(
     version,
     about = "The Phurax command line",
-    after_help = "In a checkout you did not write, run the binary directly: `cargo-phurax \
-                  <command>` (e.g. `cargo-phurax audit`, `cargo-phurax pki ca`). `cargo phurax` \
-                  runs an [alias] phurax from the checkout's .cargo/config.toml instead of \
-                  cargo-phurax, and nothing in cargo-phurax can prevent that."
+    after_help = "Run the binary directly: `cargo-phurax <command>` (e.g. `cargo-phurax \
+                  audit`, `cargo-phurax pki ca`). Typed inside a checkout, `cargo phurax` runs \
+                  an [alias] phurax from the checkout's .cargo/config.toml instead of \
+                  cargo-phurax (cargo only warns), and nothing in cargo-phurax can prevent \
+                  that. From outside the checkout: `cargo-phurax --project DIR <command>`."
 )]
 struct Cli {
+    /// Work on the project in DIR, as if started there. Start from a
+    /// directory you trust: cargo looks for `[alias] phurax` (and the rest
+    /// of its configuration) where it is started, not in DIR.
+    #[arg(long, global = true, value_name = "DIR")]
+    project: Option<PathBuf>,
     #[command(subcommand)]
     command: Cmd,
 }
@@ -223,6 +230,13 @@ enum Cmd {
         /// x86_64-unknown-linux-gnu.
         #[arg(long)]
         target: Option<String>,
+        /// Let cargo read the project's `.cargo/config.toml` and
+        /// `rust-toolchain.toml` (needed for registries, source replacement
+        /// or `[patch]` defined there). Only in repositories you trust: they
+        /// can name programs cargo runs. By default cargo starts outside the
+        /// project and reads none of it.
+        #[arg(long)]
+        checkout_config: bool,
     },
     /// Write the crypto inventory (CycloneDX 1.6 CBOM): every algorithm and
     /// protocol the framework uses in this application, what for, and
@@ -330,8 +344,15 @@ enum Cmd {
         #[arg(long)]
         check: bool,
     },
-    /// Check dependencies for known vulnerabilities and license issues.
-    Audit,
+    /// Check dependencies for known vulnerabilities and license issues
+    /// (with cargo-deny, else cargo-audit).
+    Audit {
+        /// Let cargo read the project's `.cargo/config.toml` and
+        /// `rust-toolchain.toml` (see `sbom --checkout-config`). Only in
+        /// repositories you trust.
+        #[arg(long)]
+        checkout_config: bool,
+    },
     /// Create an API key for a machine client: prints the key (once) and the
     /// configuration entry, which holds only its hash.
     ApiKey {
@@ -530,7 +551,7 @@ const EXTENSIONS: &[Extension] = &[
         name: "audit-trail",
         features: &["audit-trail"],
         deps: &[],
-        about: "Tamper-evident audit log: phurax::audit events hash-chained, checkpoints signed with ML-DSA-65 (cargo phurax audit-trail verify)",
+        about: "Tamper-evident audit log: phurax::audit events hash-chained, checkpoints signed with ML-DSA-65 (cargo-phurax audit-trail verify)",
     },
     Extension {
         name: "security-events",
@@ -542,13 +563,13 @@ const EXTENSIONS: &[Extension] = &[
         name: "encryption",
         features: &["encryption"],
         deps: &[],
-        about: "Field encryption: Encryption::seal/open with AES-256 or hybrid ML-KEM-768 + X25519 keys (cargo phurax encryption-key)",
+        about: "Field encryption: Encryption::seal/open with AES-256 or hybrid ML-KEM-768 + X25519 keys (cargo-phurax encryption-key)",
     },
     Extension {
         name: "signed-urls",
         features: &["signed-urls"],
         deps: &[],
-        about: "Signed URLs: time-limited links to #[signed_url] GET endpoints without a token, HMAC-SHA256 with key rotation (cargo phurax signed-url-key)",
+        about: "Signed URLs: time-limited links to #[signed_url] GET endpoints without a token, HMAC-SHA256 with key rotation (cargo-phurax signed-url-key)",
     },
     Extension {
         name: "pagination",
@@ -807,7 +828,7 @@ fn encryption_key(id: Option<&str>, hybrid: bool, index: bool) -> anyhow::Result
         ));
     }
     let Some(id) = id else {
-        anyhow::bail!("name the key: `cargo phurax encryption-key k1` (or --index)");
+        anyhow::bail!("name the key: `cargo-phurax encryption-key k1` (or --index)");
     };
     let valid = (1..=32).contains(&id.len())
         && id
@@ -867,7 +888,7 @@ fn signed_url_key(id: &str) -> anyhow::Result<String> {
     ))
 }
 
-/// The command line as clap expects it: `cargo phurax …` passes `phurax` as
+/// The command line as clap expects it: `cargo-phurax …` passes `phurax` as
 /// the first argument; a direct `cargo-phurax …` does not, so it is added.
 /// `true` with the arguments when cargo started this process.
 fn cargo_args(args: Vec<std::ffi::OsString>, cargo_env: bool) -> (Vec<std::ffi::OsString>, bool) {
@@ -889,9 +910,7 @@ fn check_shadowing_alias(via_cargo: bool) -> Result<()> {
     let Ok(cwd) = std::env::current_dir() else {
         return Ok(());
     };
-    let home = std::env::var_os("CARGO_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cargo")));
+    let home = isolate::cargo_home();
     let env = std::env::var("CARGO_ALIAS_PHURAX").ok();
     let sources = shadow::alias_sources(&cwd, home.as_deref(), env.as_deref());
     if sources.is_empty() {
@@ -904,6 +923,35 @@ fn check_shadowing_alias(via_cargo: bool) -> Result<()> {
     Ok(())
 }
 
+/// `--project DIR`: continue as if started in DIR. Cargo chose what to run
+/// from the directory it was started in, so an alias there was checked
+/// already; an alias in DIR only means that `cargo phurax` must not be
+/// typed there, which the user is told.
+fn enter_project(dir: &Path) -> Result<()> {
+    let dir = dir
+        .canonicalize()
+        .with_context(|| format!("--project: cannot read {}", dir.display()))?;
+    if !dir.is_dir() {
+        bail!("--project: {} is not a directory", dir.display());
+    }
+    let home = isolate::cargo_home();
+    let sources = shadow::alias_sources(&dir, home.as_deref(), None);
+    let start = std::env::current_dir().ok();
+    let outside: Vec<String> = start
+        .as_deref()
+        .map(|s| shadow::alias_sources(s, home.as_deref(), None))
+        .unwrap_or_default();
+    let new: Vec<String> = sources
+        .into_iter()
+        .filter(|s| !outside.contains(s))
+        .collect();
+    if !new.is_empty() {
+        eprint!("{}", shadow::project_message(&new));
+    }
+    std::env::set_current_dir(&dir)
+        .with_context(|| format!("--project: cannot change to {}", dir.display()))
+}
+
 fn main() {
     let (args, via_cargo) = cargo_args(
         std::env::args_os().collect(),
@@ -914,6 +962,12 @@ fn main() {
         std::process::exit(1);
     }
     let CargoCli::Phurax(cli) = CargoCli::parse_from(args);
+    if let Some(dir) = &cli.project
+        && let Err(e) = enter_project(dir)
+    {
+        eprintln!("error: {e:#}");
+        std::process::exit(1);
+    }
     let result = match cli.command {
         Cmd::New {
             name,
@@ -958,7 +1012,13 @@ fn main() {
             output,
             package,
             target,
-        } => sbom(&output, package.as_deref(), target.as_deref()),
+            checkout_config,
+        } => sbom(
+            &output,
+            package.as_deref(),
+            target.as_deref(),
+            checkout_config,
+        ),
         Cmd::Cbom {
             output,
             profile,
@@ -997,7 +1057,7 @@ fn main() {
             format,
             check,
         } => data_map(output, &profile, &format, check),
-        Cmd::Audit => audit(),
+        Cmd::Audit { checkout_config } => audit(checkout_config),
         Cmd::AuditTrail {
             action: TrailCmd::Key { id },
         } => trail_key(&id).map(|out| print!("{out}")),
@@ -1307,7 +1367,7 @@ serde_json = "1"
         dir.join(".gitignore"),
         include_str!("../templates/gitignore"),
     )?;
-    // Keeps target/, .env and the private keys of `cargo phurax pki` out of
+    // Keeps target/, .env and the private keys of `cargo-phurax pki` out of
     // Docker build contexts (`COPY . .`).
     fsx::write(
         dir.join(".dockerignore"),
@@ -1317,9 +1377,9 @@ serde_json = "1"
         add(dir, ext)?;
     }
     println!(
-        "Created {name}.\n\n  cd {name}\n  cargo phurax dev\n\nThen open http://127.0.0.1:8080/hello/world\n\n\
+        "Created {name}.\n\n  cd {name}\n  cargo-phurax dev\n\nThen open http://127.0.0.1:8080/hello/world\n\n\
          Coding agents: AGENTS.md and the Phurax skill (.claude/skills/phurax) are in the project;\n\
-         `cargo phurax verify` checks their work."
+         `cargo-phurax verify` checks their work."
     );
     Ok(())
 }
@@ -1381,7 +1441,7 @@ fn add(dir: &Path, names: &[String]) -> Result<()> {
         let ext = EXTENSIONS
             .iter()
             .find(|e| e.name == name)
-            .with_context(|| format!("unknown extension `{name}` (see `cargo phurax list`)"))?;
+            .with_context(|| format!("unknown extension `{name}` (see `cargo-phurax list`)"))?;
         let mut replaced = BTreeSet::new();
         for section in ["dependencies", "dev-dependencies"] {
             if let Some(item) = doc.get_mut(section).and_then(|d| d.get_mut("phurax")) {
@@ -1582,7 +1642,7 @@ fn proto(output: &Path) -> Result<()> {
     let files = all["proto"].as_object().cloned().unwrap_or_default();
     if files.is_empty() {
         bail!(
-            "the application has no gRPC services: add the extension (`cargo phurax add grpc`) and a \
+            "the application has no gRPC services: add the extension (`cargo-phurax add grpc`) and a \
              #[grpc(\"package.Service\")] impl block with #[rpc] methods"
         );
     }
@@ -1741,7 +1801,7 @@ fn cbom_text(
     }
     table.push_str(&format!(
         "{} assets, {broken} not quantum-safe (FIX: this application can replace it; WAIT: no \
-         post-quantum replacement yet; EXT: others decide). `cargo phurax verify --quantum` \
+         post-quantum replacement yet; EXT: others decide). `cargo-phurax verify --quantum` \
          fails on FIX.\n",
         components.len()
     ));
@@ -1957,7 +2017,7 @@ fn threat_model(output: Option<PathBuf>, profile: &str, format: &str, check: boo
     Ok(())
 }
 
-/// How `cargo phurax api-diff` prints its report.
+/// How `cargo-phurax api-diff` prints its report.
 #[derive(Clone, Copy, clap::ValueEnum)]
 enum DiffFormat {
     /// Grouped by category, for people.
@@ -1973,7 +2033,7 @@ fn check_profile(profile: &str) -> Result<()> {
     Ok(())
 }
 
-/// `cargo phurax api-diff --save FILE`.
+/// `cargo-phurax api-diff --save FILE`.
 fn api_snapshot(file: &Path, profile: &str) -> Result<()> {
     check_profile(profile)?;
     let report = app_report(profile)?;
@@ -1996,13 +2056,13 @@ fn api_snapshot(file: &Path, profile: &str) -> Result<()> {
     Ok(())
 }
 
-/// `cargo phurax api-diff --base FILE`.
+/// `cargo-phurax api-diff --base FILE`.
 fn api_diff(base: &Path, profile: &str, check: bool, format: DiffFormat) -> Result<()> {
     check_profile(profile)?;
     let name = base.display().to_string();
     let text = fs::read_to_string(base).with_context(|| {
         format!(
-            "cannot read {name}: write a baseline first with `cargo phurax api-diff --save {name}`"
+            "cannot read {name}: write a baseline first with `cargo-phurax api-diff --save {name}`"
         )
     })?;
     let old: serde_json::Value =
@@ -2032,7 +2092,7 @@ fn api_diff(base: &Path, profile: &str, check: bool, format: DiffFormat) -> Resu
              a reason under [api_diff.accept] in phurax.toml (key: the id with its #digest, as \
              printed above), e.g.\n\n  \
              [api_diff.accept]\n  \"{}\" = \"why it is intended\"\n\nand save a new baseline \
-             once it is released (`cargo phurax api-diff --save {name}`)",
+             once it is released (`cargo-phurax api-diff --save {name}`)",
             result
                 .changes
                 .iter()
@@ -2243,7 +2303,7 @@ fn verify(quantum: bool) -> Result<()> {
     Ok(())
 }
 
-/// `  [deprecated since …, sunset …]` for `cargo phurax routes`.
+/// `  [deprecated since …, sunset …]` for `cargo-phurax routes`.
 fn deprecation_note(dep: &serde_json::Value) -> String {
     let Some(since) = dep["since"].as_str() else {
         return String::new();
@@ -2408,25 +2468,44 @@ fn routes(json: bool) -> Result<()> {
     Ok(())
 }
 
-/// `cargo` with settings of the checkout that run other programs switched
-/// off where cargo allows it: `--config` on the command line wins over the
-/// checkout's `.cargo/config.toml` for the rustc wrappers. What it cannot
-/// switch off: `[build] rustc`, build scripts and proc macros of commands
-/// that build, and a `rust-toolchain.toml` that picks the toolchain.
-fn cargo_in_checkout() -> Command {
-    let mut cmd = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()));
-    cmd.args([
-        "--config",
-        "build.rustc-wrapper=\"\"",
-        "--config",
-        "build.rustc-workspace-wrapper=\"\"",
-    ]);
-    cmd
+/// `cargo metadata --format-version 1 <args>` for the project in the
+/// current directory: started outside the project, so that nothing in its
+/// cargo configuration runs (see `isolate`), or with `checkout_config` in
+/// the project as cargo would by itself. Returns the JSON.
+fn cargo_metadata(args: &[&str], checkout_config: bool) -> Result<Vec<u8>> {
+    let cwd = std::env::current_dir().context("cannot read the current directory")?;
+    let home = isolate::cargo_home();
+    let mut all = vec!["metadata", "--format-version", "1"];
+    all.extend_from_slice(args);
+    let (mut cmd, hint) = if checkout_config {
+        let mut cmd = isolate::cargo_in_checkout();
+        cmd.args(&all);
+        (cmd, String::new())
+    } else {
+        let dir = isolate::manifest_dir(&cwd)?;
+        let hint = isolate::config_hint(&isolate::project_configs(&dir, home.as_deref()));
+        (isolate::cargo_outside(&dir, home.as_deref(), &all), hint)
+    };
+    let out = cmd
+        .stderr(Stdio::piped())
+        .output()
+        .context("cannot run cargo metadata")?;
+    if !out.status.success() {
+        bail!(
+            "cargo metadata failed: {}{hint}",
+            String::from_utf8_lossy(&out.stderr).trim_end()
+        );
+    }
+    Ok(out.stdout)
 }
 
-fn sbom(output: &Path, package: Option<&str>, target: Option<&str>) -> Result<()> {
-    let mut cmd = cargo_in_checkout();
-    cmd.args(["metadata", "--format-version", "1", "--locked"]);
+fn sbom(
+    output: &Path,
+    package: Option<&str>,
+    target: Option<&str>,
+    checkout_config: bool,
+) -> Result<()> {
+    let mut args = vec!["--locked"];
     if let Some(t) = target {
         if t.is_empty()
             || !t
@@ -2435,16 +2514,10 @@ fn sbom(output: &Path, package: Option<&str>, target: Option<&str>) -> Result<()
         {
             bail!("--target: `{t}` is not a target triple");
         }
-        cmd.args(["--filter-platform", t]);
+        args.extend(["--filter-platform", t]);
     }
-    let out = cmd.output().context("cannot run cargo metadata")?;
-    if !out.status.success() {
-        bail!(
-            "cargo metadata failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-    }
-    let meta: serde_json::Value = serde_json::from_slice(&out.stdout)?;
+    let out = cargo_metadata(&args, checkout_config)?;
+    let meta: serde_json::Value = serde_json::from_slice(&out)?;
     let bom = sbom_document(&meta, package)?;
     fsx::write(output, serde_json::to_string_pretty(&bom)?)?;
     println!(
@@ -2582,25 +2655,122 @@ fn installed_tool(name: &str) -> Option<PathBuf> {
         .find(|f| f.is_file())
 }
 
-fn audit() -> Result<()> {
-    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+/// A file in the temporary directory, created new (never through an
+/// existing file or link) and removed when dropped.
+struct TempFile(PathBuf);
+
+impl TempFile {
+    fn create(prefix: &str, contents: &[u8]) -> Result<Self> {
+        use std::io::Write as _;
+        let mut b = [0u8; 8];
+        getrandom::fill(&mut b).map_err(|e| anyhow::anyhow!("no randomness: {e}"))?;
+        let name: String = b.iter().map(|x| format!("{x:02x}")).collect();
+        let path = std::env::temp_dir().join(format!("{prefix}-{name}.json"));
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .with_context(|| format!("cannot create {}", path.display()))?;
+        let guard = TempFile(path);
+        file.write_all(contents)
+            .with_context(|| format!("cannot write {}", guard.0.display()))?;
+        Ok(guard)
+    }
+}
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+/// The command line of `audit` for the installed tool `tool` (`deny` or
+/// `audit` its subcommand name) and the project whose manifest is in `dir`.
+/// cargo-deny runs `cargo metadata` in the manifest's directory by itself,
+/// where cargo reads the project's configuration: unless the project's
+/// configuration is wanted (`metadata` is `None`), it gets the metadata
+/// cargo-phurax produced outside the project and starts outside it too.
+/// cargo-audit reads only `Cargo.lock` (given explicitly, so it never runs
+/// cargo to create one) and the project's `.cargo/audit.toml`.
+fn audit_command(
+    tool: &Path,
+    name: &str,
+    dir: &Path,
+    metadata: Option<&Path>,
+    lockfile: Option<&Path>,
+    home: Option<&Path>,
+) -> Command {
+    let mut cmd = Command::new(tool);
+    cmd.env("CARGO", isolate::cargo_program());
+    if name == "deny" {
+        cmd.arg("deny");
+        if let Some(meta) = metadata {
+            cmd.arg("--manifest-path")
+                .arg(dir.join("Cargo.toml"))
+                .arg("--metadata-path")
+                .arg(meta);
+            if dir.join("deny.toml").is_file() {
+                cmd.arg("--config").arg(dir.join("deny.toml"));
+            }
+            cmd.current_dir(isolate::neutral_dir(dir, home));
+        }
+        cmd.arg("check");
+    } else {
+        cmd.arg("audit");
+        if let Some(lock) = lockfile {
+            cmd.arg("--file").arg(lock);
+            if let Some(root) = lock.parent() {
+                cmd.current_dir(root);
+            }
+        }
+    }
+    cmd
+}
+
+fn audit(checkout_config: bool) -> Result<()> {
+    let cwd = std::env::current_dir().context("cannot read the current directory")?;
+    let dir = isolate::manifest_dir(&cwd)?;
+    let home = isolate::cargo_home();
     // The tools themselves, run as cargo runs a subcommand (first argument
     // its name), not `cargo deny`: the checkout's aliases cannot redirect
-    // them. They still read the checkout through `cargo metadata`.
-    let run = |tool: &Path, args: &[&str]| -> Result<bool> {
-        Ok(Command::new(tool)
-            .args(args)
-            .env("CARGO", &cargo)
+    // them.
+    let run = |mut cmd: Command, tool: &Path| -> Result<bool> {
+        Ok(cmd
             .status()
             .with_context(|| format!("cannot run {}", tool.display()))?
             .success())
     };
     if let Some(deny) = installed_tool("cargo-deny") {
-        if !run(&deny, &["deny", "check"])? {
+        let meta = if checkout_config {
+            None
+        } else {
+            Some(TempFile::create(
+                "cargo-phurax-metadata",
+                &cargo_metadata(&[], false)?,
+            )?)
+        };
+        let cmd = audit_command(
+            &deny,
+            "deny",
+            &dir,
+            meta.as_ref().map(|m| m.0.as_path()),
+            None,
+            home.as_deref(),
+        );
+        if !run(cmd, &deny)? {
             bail!("cargo deny found problems");
         }
     } else if let Some(audit) = installed_tool("cargo-audit") {
-        if !run(&audit, &["audit"])? {
+        let lock = dir
+            .ancestors()
+            .map(|d| d.join("Cargo.lock"))
+            .find(|f| f.is_file())
+            .context(
+                "no Cargo.lock: create it with `cargo generate-lockfile` (cargo-audit would \
+                 otherwise run cargo in the project)",
+            )?;
+        let cmd = audit_command(&audit, "audit", &dir, None, Some(&lock), home.as_deref());
+        if !run(cmd, &audit)? {
             bail!("cargo audit found problems");
         }
     } else {
@@ -2613,6 +2783,39 @@ fn audit() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    /// cargo-phurax never starts `cargo-phurax …` (or `cargo <subcommand>`
+    /// with `phurax` as an argument) itself: that would go through cargo's
+    /// alias lookup in the checkout again. No program it starts gets the
+    /// argument `phurax`.
+    #[test]
+    fn never_starts_cargo_phurax_itself() {
+        let sources = [
+            include_str!("main.rs"),
+            include_str!("api_diff.rs"),
+            include_str!("data_map.rs"),
+            include_str!("fsx.rs"),
+            include_str!("isolate.rs"),
+            include_str!("kube.rs"),
+            include_str!("pki.rs"),
+            include_str!("shadow.rs"),
+            include_str!("skill.rs"),
+            include_str!("threat_model.rs"),
+        ];
+        // Built here so that these lines do not match themselves.
+        let word = ["\"phu", "rax\""].concat();
+        let list = format!("[{word},");
+        for src in sources {
+            for (i, line) in src.lines().enumerate() {
+                let spawn = line.contains(".arg(") || line.contains(".args(");
+                assert!(
+                    !(spawn && line.contains(&word) || line.contains(&list)),
+                    "line {}: {line}",
+                    i + 1
+                );
+            }
+        }
+    }
+
     #[test]
     fn direct_invocation_needs_no_phurax_argument() {
         let os = |v: &[&str]| v.iter().map(std::ffi::OsString::from).collect::<Vec<_>>();
