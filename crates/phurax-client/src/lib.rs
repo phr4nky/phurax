@@ -318,6 +318,38 @@ fn has_dot_segment(path: &str) -> bool {
     })
 }
 
+/// Why a relative path cannot be sent as written, if so: control
+/// characters (URL parsing drops tab, CR and LF, so `.<TAB>.` would become
+/// `..`) and leading or trailing spaces (trimmed the same way).
+fn unsendable(path: &str) -> Option<&'static str> {
+    if path.chars().any(char::is_control) {
+        return Some(
+            "the path has a control character (tab, line break …), which URL parsing would drop",
+        );
+    }
+    if path != path.trim_matches(' ') {
+        return Some("the path starts or ends with a space, which URL parsing would drop");
+    }
+    None
+}
+
+/// Whether URL parsing removed a segment of `rel` (a dot segment it
+/// recognised, however written): joined below a probe base, the path must
+/// keep every segment.
+fn loses_segments(rel: &str) -> bool {
+    let Ok(base) = Url::parse("http://probe.invalid/p/") else {
+        return true;
+    };
+    let Ok(probe) = base.join(rel) else {
+        return true;
+    };
+    let path = rel.split(['?', '#']).next().unwrap_or("");
+    let expected = 1 + path.split('/').count();
+    probe.host_str() != Some("probe.invalid")
+        || !probe.path().starts_with("/p/")
+        || probe.path_segments().map_or(0, |s| s.count()) != expected
+}
+
 /// An HTTP client with SSRF protection. Cheap to clone.
 #[derive(Clone)]
 pub struct RestClient {
@@ -522,7 +554,10 @@ impl RestClient {
                 if path_or_url.starts_with("//") || path_or_url.contains('\\') {
                     return Err(refuse("the path would leave the base URL".into()));
                 }
-                if has_dot_segment(rel) {
+                if let Some(why) = unsendable(path_or_url) {
+                    return Err(refuse(why.into()));
+                }
+                if has_dot_segment(rel) || loses_segments(rel) {
                     return Err(refuse(
                         "the path has a `.` or `..` segment, which would change where it goes \
                          (a value from a caller belongs in encode_segment, and a segment that \
@@ -1237,6 +1272,36 @@ mod tests {
         );
         assert!(c.url("users/1?next=../x").is_ok());
         assert!(c.url("users/.../x").is_ok());
+    }
+
+    /// K11: tab, CR, LF (dropped by URL parsing) and leading or trailing
+    /// spaces cannot hide a dot segment from the check.
+    #[test]
+    fn hidden_dot_segments_are_refused() {
+        let c = client(Some("https://api.example.com/api/"), Profile::Prod);
+        for bad in [
+            "users/.\t./admin/profile",
+            "users/.\n./admin",
+            "users/.\r./admin",
+            "x/.\t./.\t./admin/profile",
+            "users/..\t",
+            "users/\t..",
+            "users/.. ",
+            " ../admin",
+            "users/a\u{0}b",
+            "users/a\u{85}b",
+        ] {
+            let err = c.url(bad).unwrap_err();
+            assert_eq!(err.status(), 400, "{bad:?}");
+        }
+        // Spaces inside a segment are encoded and stay.
+        assert_eq!(
+            c.url("users/a b/orders").unwrap().as_str(),
+            "https://api.example.com/api/users/a%20b/orders"
+        );
+        assert!(!loses_segments("users/1/orders?x=../y"));
+        assert!(!loses_segments("a//b/"));
+        assert!(loses_segments("a/%2e%2e/b"));
     }
 
     /// F-022 variant: absolute same-origin URLs stay inside the base path.
