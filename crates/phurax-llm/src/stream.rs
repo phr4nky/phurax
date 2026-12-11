@@ -48,8 +48,8 @@ struct Held {
 
 /// Where a provider writes text while it arrives. Withholds leaks (holding
 /// back text that may still become one), puts personal data back (holding
-/// text back while a placeholder may be cut in two) and tells the provider
-/// when nobody listens any more.
+/// text back while a placeholder may be cut in two or glued to what comes
+/// next) and tells the provider when nobody listens any more.
 pub(crate) struct Deltas {
     tx: mpsc::UnboundedSender<Item>,
     restore: Option<pii::Redaction>,
@@ -83,7 +83,8 @@ impl Deltas {
 
     /// `held[..cut]` as it may go out: leaks withheld, personal data put
     /// back. `None` when a leak blocks the answer.
-    fn release(&self, held: &str, cut: usize) -> Option<String> {
+    /// `complete`: nothing follows (the end of the answer).
+    fn release(&self, held: &str, cut: usize, complete: bool) -> Option<String> {
         let mut out = held[..cut].to_string();
         if let Some((leaks, personal)) = &self.guard {
             let found = leaks.find(held, personal.as_ref());
@@ -110,7 +111,7 @@ impl Deltas {
         Some(match &self.restore {
             Some(r) => {
                 let mut before = self.before.lock().unwrap_or_else(|e| e.into_inner());
-                let restored = r.restore_after(&before, &out);
+                let restored = r.restore_piece(&before, &out, complete);
                 remember_last_word(&mut before, &out);
                 restored
             }
@@ -177,6 +178,13 @@ impl Deltas {
             {
                 cut = i;
             }
+            // A placeholder whose next characters may still glue onto its
+            // value (`[EMAIL_1]` then `.evil.example`): wait for them.
+            if let Some(r) = &self.restore
+                && let Some(i) = r.undecided(&text[..cut])
+            {
+                cut = i;
+            }
             // Never cut through a leak, a link or a tag, nor after one the
             // text ends in (it may go on). Ranges overlap: from the last,
             // so a cut moved into an earlier one moves again.
@@ -201,7 +209,7 @@ impl Deltas {
         if cut == 0 {
             return;
         }
-        match self.release(text, cut) {
+        match self.release(text, cut, false) {
             Some(out) => {
                 held.text.drain(..cut);
                 let _ = self.tx.send(Item::Text(out));
@@ -271,7 +279,7 @@ impl Deltas {
             return;
         }
         let all = std::mem::take(&mut held.text);
-        if let Some(out) = self.release(&all, all.len()) {
+        if let Some(out) = self.release(&all, all.len(), true) {
             let _ = self.tx.send(Item::Text(out));
         }
     }
@@ -710,6 +718,64 @@ mod tests {
                     .replace("bye [EMAIL_1]", "bye ann@example.com")
             );
         }
+    }
+
+    /// Round 8: a placeholder is held back until the characters after it
+    /// show whether they glue onto its value (`[EMAIL_1]` then
+    /// `.evil.example`), or the answer ends.
+    #[test]
+    fn placeholders_glued_into_other_addresses_stay_in_streams() {
+        let redactor = pii::Redactor::standard();
+        let mut redaction = pii::Redaction::default();
+        let placeholder = redactor.redact("ann@example.com", &mut redaction);
+        for (answer, want) in [
+            (
+                format!("Mail {placeholder}.evil.example now"),
+                format!("Mail {placeholder}.evil.example now"),
+            ),
+            (
+                format!("x {placeholder}@evil.example"),
+                format!("x {placeholder}@evil.example"),
+            ),
+            (
+                format!("x {placeholder};;;q@evil.example"),
+                format!("x {placeholder};;;q@evil.example"),
+            ),
+            (
+                format!("Mail {placeholder}."),
+                "Mail ann@example.com.".to_string(),
+            ),
+            (
+                format!("Mail {placeholder}"),
+                "Mail ann@example.com".to_string(),
+            ),
+            (
+                format!("Mail {placeholder}, then {placeholder}x"),
+                format!("Mail ann@example.com, then {placeholder}x"),
+            ),
+        ] {
+            for step in 1..4 {
+                for guard in [None, guarded(AnswerGuard::Redact)] {
+                    // The answer guard withholds the other address first:
+                    // nothing is glued on then.
+                    let want = if guard.is_some() && answer.contains(";;;") {
+                        "x ann@example.com;;;[WITHHELD_EMAIL]".to_string()
+                    } else {
+                        want.clone()
+                    };
+                    let (tx, mut rx) = mpsc::unbounded_channel();
+                    let deltas = Deltas::new(tx, Some(redaction.clone()), guard);
+                    stream(&answer, &deltas, step);
+                    assert_eq!(collect(&mut rx).concat(), want, "{answer} by {step}");
+                }
+            }
+        }
+        // Nothing is held longer than the span: a placeholder followed by
+        // a long run goes out (kept), the run with it.
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let deltas = Deltas::new(tx, Some(redaction.clone()), None);
+        deltas.push(&format!("{placeholder}{}", ";".repeat(400)));
+        assert!(collect(&mut rx).concat().starts_with(&placeholder));
     }
 
     fn stream(answer: &str, deltas: &Deltas, step: usize) {
