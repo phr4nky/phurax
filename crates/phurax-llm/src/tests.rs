@@ -2429,6 +2429,63 @@ mod agents {
                 .is_ok()
         );
     }
+
+    /// r8: with no credential check registered (an `Llm` built without the
+    /// API-key or session extension), a paused call of an API key or a
+    /// session is not run (`409`, it keeps waiting); bearer tokens are
+    /// decided as before.
+    #[tokio::test]
+    async fn without_a_credential_check_keys_and_sessions_are_not_run() {
+        let (fake, base) = fake().await;
+        let c = container(config(&base, HUMAN)).await;
+        let agent = Agent::build(&c, APPROVING).await.unwrap();
+        assert!(c.try_get::<phurax_core::CredentialChecks>().is_none());
+        let now = crate::approval::now_secs();
+        let pause = |caller: Principal, order: u64| {
+            let agent = &agent;
+            let fake = &fake;
+            async move {
+                fake.queue(
+                    200,
+                    tool_use(
+                        json!([{"type": "tool_use", "id": "tu_1", "name": "t_cancel", "input": {"order": order}}]),
+                    ),
+                );
+                agent
+                    .run(&caller, &format!("Cancel order {order}"))
+                    .await
+                    .unwrap()
+                    .pending
+                    .unwrap()
+            }
+        };
+        let mut key = support("acme");
+        key.claims = json!({"auth": "api_key", "api_key_id": "k1", "exp": now + 3600});
+        let pending = pause(key, 130).await;
+        let err = agent.approve(&lead("acme"), &pending.id).await.unwrap_err();
+        assert_eq!(err.status().as_u16(), 409, "{err}");
+        assert!(err.to_string().contains("cannot check"), "{err}");
+        assert_eq!(cancelled(130), 0);
+        assert!(
+            agent
+                .pending_approval(&lead("acme"), &pending.id)
+                .await
+                .is_ok()
+        );
+        let mut session = support("acme");
+        session.claims = json!({"phurax_session": "s9", "exp": now + 3600});
+        let pending = pause(session, 131).await;
+        let err = agent.approve(&lead("acme"), &pending.id).await.unwrap_err();
+        assert_eq!(err.status().as_u16(), 409, "{err}");
+        assert_eq!(cancelled(131), 0);
+        // A bearer token: unchanged.
+        let mut bearer = support("acme");
+        bearer.claims = json!({"exp": now + 7200});
+        let pending = pause(bearer, 132).await;
+        fake.queue(200, anthropic_text("Cancelled.", 30, 6));
+        agent.approve(&lead("acme"), &pending.id).await.unwrap();
+        assert_eq!(cancelled(132), 1);
+    }
 }
 
 mod eval {
