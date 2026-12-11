@@ -54,11 +54,38 @@ pub struct Container {
     health: Mutex<Vec<Arc<dyn HealthCheck>>>,
     names: Mutex<Vec<&'static str>>,
     /// The last readiness run, shared by every probe (see [`Container::readiness`]).
-    readiness: Arc<tokio::sync::Mutex<Option<CachedReadiness>>>,
+    readiness: Arc<Mutex<Readiness>>,
 }
 
 /// The last readiness result and when it was taken.
 type CachedReadiness = (std::time::Instant, Arc<Vec<CheckOutcome>>);
+
+/// The result of a running readiness run, once it is there.
+type RunningReadiness = tokio::sync::watch::Receiver<Option<Arc<Vec<CheckOutcome>>>>;
+
+/// The readiness cache and the run under way, if any (at most one).
+#[derive(Default)]
+struct Readiness {
+    cached: Option<CachedReadiness>,
+    running: Option<RunningReadiness>,
+}
+
+/// Clears `running` when the run task ends (also by a panic), if it is
+/// still this run's.
+struct RunEnds(Arc<Mutex<Readiness>>, RunningReadiness);
+
+impl Drop for RunEnds {
+    fn drop(&mut self) {
+        let mut state = lock(&self.0);
+        if state
+            .running
+            .as_ref()
+            .is_some_and(|r| r.same_channel(&self.1))
+        {
+            state.running = None;
+        }
+    }
+}
 
 /// How long a readiness result is reused: public probes (`/q/health/ready`,
 /// gRPC `Health`) never run the checks (database round trips) more often.
@@ -89,7 +116,7 @@ impl Container {
             resolving: Mutex::new(Vec::new()),
             health: Mutex::new(Vec::new()),
             names: Mutex::new(Vec::new()),
-            readiness: Arc::new(tokio::sync::Mutex::new(None)),
+            readiness: Arc::new(Mutex::new(Readiness::default())),
         }
     }
 
@@ -186,36 +213,44 @@ impl Container {
     /// (and their database round trips) at most about once a second.
     /// Failures are logged here, once per run.
     ///
-    /// A run is a task of its own: a probe that goes away (its client
-    /// disconnected) does not abandon it, so the next probe gets its
-    /// result instead of starting the checks again.
+    /// A run is a task of its own, and at most one runs at a time: every
+    /// probe waits for the same run. A probe that goes away (its client
+    /// disconnected) leaves nothing behind and does not abandon the run, so
+    /// the next probe gets its result instead of starting the checks again.
     pub async fn readiness(&self) -> Arc<Vec<CheckOutcome>> {
-        if let Ok(cached) = self.readiness.try_lock()
-            && let Some((at, outcome)) = cached.as_ref()
-            && at.elapsed() < READINESS_CACHE
-        {
-            return outcome.clone();
-        }
-        let cache = Arc::clone(&self.readiness);
-        let checks = self.health_checks();
-        let run = tokio::spawn(async move {
-            let mut cached = cache.lock_owned().await;
-            if let Some((at, outcome)) = cached.as_ref()
+        let mut running = {
+            let mut state = lock(&self.readiness);
+            if let Some((at, outcome)) = state.cached.as_ref()
                 && at.elapsed() < READINESS_CACHE
             {
                 return outcome.clone();
             }
-            let outcome = Arc::new(run_checks(checks).await);
-            *cached = Some((std::time::Instant::now(), outcome.clone()));
-            outcome
-        });
-        match run.await {
-            Ok(outcome) => outcome,
-            Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
-            // The runtime is shutting down.
+            match &state.running {
+                Some(running) => running.clone(),
+                None => {
+                    let (done, running) = tokio::sync::watch::channel(None);
+                    state.running = Some(running.clone());
+                    let ends = RunEnds(Arc::clone(&self.readiness), running.clone());
+                    let checks = self.health_checks();
+                    tokio::spawn(async move {
+                        let outcome = Arc::new(run_checks(checks).await);
+                        {
+                            let mut state = lock(&ends.0);
+                            state.cached = Some((std::time::Instant::now(), outcome.clone()));
+                        }
+                        drop(ends);
+                        let _ = done.send(Some(outcome));
+                    });
+                    running
+                }
+            }
+        };
+        match running.wait_for(Option::is_some).await {
+            Ok(outcome) => outcome.clone().unwrap_or_default(),
+            // The run panicked, or the runtime is shutting down.
             Err(_) => Arc::new(vec![CheckOutcome {
                 name: "readiness".to_string(),
-                error: Some("cancelled".to_string()),
+                error: Some("the readiness checks did not complete".to_string()),
             }]),
         }
     }
@@ -298,6 +333,69 @@ mod tests {
         assert_eq!(r[0].error, None);
         // One run (the checks take 20 ms, the probes came within it).
         assert_eq!(check.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn abandoned_probes_leave_no_tasks_behind() {
+        struct Slow;
+        #[async_trait::async_trait]
+        impl HealthCheck for Slow {
+            fn name(&self) -> &str {
+                "slow"
+            }
+            async fn check(&self) -> std::result::Result<(), String> {
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                Ok(())
+            }
+        }
+        let c = Arc::new(Container::new(Config::empty(Profile::Test)));
+        c.add_health_check(Arc::new(Slow));
+        // 200 probes whose clients disconnect while the slow check runs.
+        let probes: Vec<_> = (0..200)
+            .map(|_| {
+                let c = c.clone();
+                tokio::spawn(async move { c.readiness().await })
+            })
+            .collect();
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        for p in &probes {
+            p.abort();
+        }
+        for p in probes {
+            let _ = p.await;
+        }
+        // Only the one run is left, no task per probe.
+        let alive = tokio::runtime::Handle::current()
+            .metrics()
+            .num_alive_tasks();
+        assert!(alive <= 1, "{alive} tasks left");
+        let r = c.readiness().await;
+        assert_eq!(r[0].error, None);
+    }
+
+    #[tokio::test]
+    async fn a_panicking_check_fails_readiness_and_the_next_probe_runs_again() {
+        struct Panics(std::sync::atomic::AtomicUsize);
+        #[async_trait::async_trait]
+        impl HealthCheck for Panics {
+            fn name(&self) -> &str {
+                "panics"
+            }
+            async fn check(&self) -> std::result::Result<(), String> {
+                if self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                    panic!("check panicked");
+                }
+                Ok(())
+            }
+        }
+        let c = Container::new(Config::empty(Profile::Test));
+        let check = Arc::new(Panics(Default::default()));
+        c.add_health_check(check.clone());
+        let r = c.readiness().await;
+        assert!(r[0].error.is_some());
+        let r = c.readiness().await;
+        assert_eq!(r[0].error, None);
+        assert_eq!(check.0.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 
     struct Leaf(u32);

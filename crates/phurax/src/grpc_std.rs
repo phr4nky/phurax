@@ -9,9 +9,13 @@
 //!   100), and one client (address, IPv6 `/64`) holds at most
 //!   `max_health_watchers_per_client` of them (default a tenth): its oldest
 //!   stream ends when it opens one more. When all are taken, a new client's
-//!   stream ends the oldest stream of the client holding the most (if that
-//!   holds more than the new client); an ended stream gets `UNAVAILABLE`,
-//!   and the caller watches again. So one client cannot hold every slot.
+//!   stream ends the oldest stream of the client holding the most only if
+//!   that client holds at least two more than the new one and the stream
+//!   has been open for a minute; otherwise the new
+//!   stream is refused with `RESOURCE_EXHAUSTED` and established streams
+//!   keep running. An ended stream gets `UNAVAILABLE`, and the caller
+//!   watches again. So one client cannot hold every slot, and many clients
+//!   with one stream each cannot keep ending other clients' streams.
 //! - `grpc.reflection.v1.ServerReflection` (and `v1alpha`): the services
 //!   and messages of the application, for grpcurl, Postman and other
 //!   tools. `[grpc] reflection = "off" | "public" | "authenticated"`; the
@@ -377,23 +381,28 @@ fn watch_client(parts: &axum::http::request::Parts) -> String {
 }
 
 /// The open `Health/Watch` streams: at most `max`, at most `per_client`
-/// of one client. A stream over a limit ends an older one (see
-/// [`Watchers::open`]) instead of refusing the new client.
+/// of one client. See [`Watchers::open`] for what a stream over a limit
+/// does.
 struct Watchers {
     max: usize,
     per_client: usize,
+    /// How long a stream runs before another client may end it.
+    min_lifetime: Duration,
     state: std::sync::Mutex<WatchState>,
 }
+
+/// A stream another client may end once it has run this long.
+const WATCH_MIN_LIFETIME: Duration = Duration::from_secs(60);
 
 #[derive(Default)]
 struct WatchState {
     next: u64,
     open: usize,
-    /// Per client: its streams, oldest first, each with the signal that
-    /// ends it.
+    /// Per client: its streams, oldest first, each with when it opened and
+    /// the signal that ends it.
     clients: std::collections::HashMap<
         String,
-        std::collections::BTreeMap<u64, tokio::sync::oneshot::Sender<()>>,
+        std::collections::BTreeMap<u64, (std::time::Instant, tokio::sync::oneshot::Sender<()>)>,
     >,
 }
 
@@ -426,10 +435,15 @@ impl Drop for WatchSlot {
 
 impl Watchers {
     fn new(max: usize, per_client: usize) -> Arc<Self> {
+        Self::with_min_lifetime(max, per_client, WATCH_MIN_LIFETIME)
+    }
+
+    fn with_min_lifetime(max: usize, per_client: usize, min_lifetime: Duration) -> Arc<Self> {
         let max = max.max(1);
         Arc::new(Self {
             max,
             per_client: per_client.clamp(1, max),
+            min_lifetime,
             state: std::sync::Mutex::new(WatchState::default()),
         })
     }
@@ -439,29 +453,45 @@ impl Watchers {
     }
 
     /// A place for one more stream of `client`, and the signal that ends
-    /// it early. Over the client's share its own oldest stream ends; when
-    /// all places are taken, the oldest stream of the client holding the
-    /// most ends (the client's own, when it holds as many as anyone).
-    fn open(self: &Arc<Self>, client: &str) -> (WatchSlot, tokio::sync::oneshot::Receiver<()>) {
+    /// it early. Over the client's share its own oldest stream ends. When
+    /// all places are taken: the oldest stream of the client holding the
+    /// most ends if that client holds at least two more than `client` and
+    /// the stream has run for `min_lifetime`; else `client`'s own oldest
+    /// ends if it has one; else the new stream is refused (`None`).
+    fn open(
+        self: &Arc<Self>,
+        client: &str,
+    ) -> Option<(WatchSlot, tokio::sync::oneshot::Receiver<()>)> {
+        let now = std::time::Instant::now();
         let mut state = self.lock();
         let own = state.clients.get(client).map_or(0, |s| s.len());
         let evict = if own >= self.per_client {
             Some(client.to_string())
         } else if state.open >= self.max {
-            state
+            let heavier = state
                 .clients
                 .iter()
+                .filter(|(who, streams)| {
+                    who.as_str() != client
+                        && streams.len() > own + 1
+                        && streams.first_key_value().is_some_and(|(_, (opened, _))| {
+                            now.duration_since(*opened) >= self.min_lifetime
+                        })
+                })
                 .max_by_key(|(_, streams)| streams.len())
-                .filter(|(_, streams)| streams.len() > own)
-                .map(|(who, _)| who.clone())
-                .or_else(|| (own > 0).then(|| client.to_string()))
+                .map(|(who, _)| who.clone());
+            match heavier {
+                Some(who) => Some(who),
+                None if own > 0 => Some(client.to_string()),
+                None => return None,
+            }
         } else {
             None
         };
         if let Some(who) = evict {
             let state = &mut *state;
             if let Some(streams) = state.clients.get_mut(&who)
-                && let Some((_, end)) = streams.pop_first()
+                && let Some((_, (_, end))) = streams.pop_first()
             {
                 // The stream ends at its next poll; its place is free now.
                 let _ = end.send(());
@@ -478,29 +508,40 @@ impl Watchers {
             .clients
             .entry(client.to_string())
             .or_default()
-            .insert(id, end);
+            .insert(id, (now, end));
         state.open += 1;
-        (
+        Some((
             WatchSlot {
                 watchers: Arc::clone(self),
                 client: client.to_string(),
                 id,
             },
             ended,
-        )
+        ))
     }
 }
 
 /// `Health/Watch`: the status now, then every change. At most
 /// `watchers.max` streams are open at once, `watchers.per_client` of one
-/// client; an older stream ended to make room gets `UNAVAILABLE`.
+/// client; an older stream ended to make room gets `UNAVAILABLE`, a new
+/// stream that finds no place `RESOURCE_EXHAUSTED`.
 async fn watch(
     container: Arc<Container>,
     watchers: Arc<Watchers>,
     client: String,
     request: HealthCheckRequest,
 ) -> std::result::Result<ResponseStream<HealthCheckResponse>, Status> {
-    let (slot, mut ended) = watchers.open(&client);
+    let Some((slot, mut ended)) = watchers.open(&client) else {
+        metrics::counter!("grpc_health_watch_refused_total").increment(1);
+        tracing::debug!(
+            max = watchers.max,
+            "Health/Watch refused: every place is taken by established streams"
+        );
+        return Err(Status::new(
+            Code::ResourceExhausted,
+            "too many Health/Watch streams are open: retry later, or use Health/Check",
+        ));
+    };
     Ok(ResponseStream::new(move |out| async move {
         // Held while the stream is open: dropped with it.
         let _slot = slot;
@@ -708,7 +749,8 @@ mod tests {
         let container = Arc::new(Container::new(
             Config::from_toml_str("", Profile::Test).unwrap(),
         ));
-        let watchers = Watchers::new(4, 3);
+        // Without a minimum lifetime here; see the next test for it.
+        let watchers = Watchers::with_min_lifetime(4, 3, Duration::ZERO);
         let request = || HealthCheckRequest {
             service: String::new(),
         };
@@ -728,7 +770,7 @@ mod tests {
         };
         // One client takes its share (3); a fourth stream of its own ends
         // its oldest instead of taking another place.
-        let (_m1, mut m1_ended) = watchers.open("mallory");
+        let (_m1, mut m1_ended) = watchers.open("mallory").unwrap();
         let _m2 = open("mallory").await;
         let _m3 = open("mallory").await;
         assert!(m1_ended.try_recv().is_err());
@@ -760,8 +802,42 @@ mod tests {
         assert_eq!(open_now, 4);
         assert!(list.contains(&("carol".into(), 1)), "{list:?}");
         assert!(list.contains(&("alice".into(), 1)), "{list:?}");
+        // Everyone holds one: a new client is refused, nobody's stream ends.
+        let refused = watch(
+            container.clone(),
+            watchers.clone(),
+            "dave".into(),
+            request(),
+        )
+        .await;
+        assert_eq!(refused.err().map(|s| s.code), Some(Code::ResourceExhausted));
+        assert_eq!(streams(&watchers).0, 4);
         // A closed stream frees its place.
         drop(_a);
         assert_eq!(streams(&watchers).0, 3);
+    }
+
+    #[test]
+    fn many_clients_cannot_keep_ending_established_watchers() {
+        let watchers = Watchers::new(4, 2);
+        let (_lb, mut lb_ended) = watchers.open("load-balancer").unwrap();
+        let (_mesh1, mut mesh1_ended) = watchers.open("mesh").unwrap();
+        let (_mesh2, mut mesh2_ended) = watchers.open("mesh").unwrap();
+        // Streams from 1000 IPv6 /64s: one more place, then refusals.
+        let mut kept = Vec::new();
+        let mut refused = 0;
+        for i in 0..1000 {
+            match watchers.open(&format!("2001:db8:{i:x}::/64")) {
+                Some(slot) => kept.push(slot),
+                None => refused += 1,
+            }
+        }
+        assert_eq!((kept.len(), refused), (1, 999));
+        // The established streams keep running (`mesh` holds two, but its
+        // streams have not run for the minimum lifetime yet).
+        assert!(lb_ended.try_recv().is_err());
+        assert!(mesh1_ended.try_recv().is_err());
+        assert!(mesh2_ended.try_recv().is_err());
+        assert_eq!(watchers.lock().open, 4);
     }
 }
