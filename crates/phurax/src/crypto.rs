@@ -1,6 +1,6 @@
 //! The crypto inventory: every cryptographic algorithm and protocol the
 //! framework uses in this application, what for, and whether it withstands a
-//! quantum computer. `cargo phurax cbom` writes it as a CycloneDX 1.6
+//! quantum computer. `cargo-phurax cbom` writes it as a CycloneDX 1.6
 //! cryptography bill of materials (CBOM), the list regulators ask for before a
 //! migration to post-quantum cryptography.
 //!
@@ -107,7 +107,7 @@ impl CryptoAsset {
         self
     }
 
-    /// Whether `cargo phurax verify --quantum` fails on it: this application
+    /// Whether `cargo-phurax verify --quantum` fails on it: this application
     /// could replace it now and has not accepted keeping it.
     pub fn blocks_migration(&self) -> bool {
         matches!(self.migration, Migration::Fix(_)) && self.accepted.is_none()
@@ -229,7 +229,7 @@ pub fn inventory(config: Option<&Config>) -> Vec<CryptoAsset> {
                 "audit_trail",
                 3,
             )
-            .detail("FIPS 204, keys from a 32-byte seed (`cargo phurax audit-trail key`)"),
+            .detail("FIPS 204, keys from a 32-byte seed (`cargo-phurax audit-trail key`)"),
         );
         out.push(sha256(
             "chaining the audit trail records (each names the hash of the one before)",
@@ -476,8 +476,8 @@ fn server_tls(config: Option<&Config>, policy: PostQuantum) -> Vec<CryptoAsset> 
         )
         .detail("read from the PEM file; classical, or not readable here")
         .fix(
-            "issue ML-DSA-65 certificates from an internal CA (`cargo phurax pki ca`, \
-                 `cargo phurax pki issue`); for clients that cannot verify them yet (browsers) \
+            "issue ML-DSA-65 certificates from an internal CA (`cargo-phurax pki ca`, \
+                 `cargo-phurax pki issue`); for clients that cannot verify them yet (browsers) \
                  accept it in [crypto.accept] with the reason",
         ),
     };

@@ -108,13 +108,13 @@ impl TlsConfig {
         if cfg.cert_file.is_none() || cfg.key_file.is_none() {
             return Err(Error::config(
                 "server.tls needs cert_file and key_file (PEM); create an internal certificate \
-                 with `cargo phurax pki issue <name>`",
+                 with `cargo-phurax pki issue <name>`",
             ));
         }
         if cfg.client_auth != ClientAuth::None && cfg.client_ca_file.is_none() {
             return Err(Error::config(
                 "server.tls.client_auth needs client_ca_file: the roots that issue client \
-                 certificates (`cargo phurax pki ca` writes one)",
+                 certificates (`cargo-phurax pki ca` writes one)",
             ));
         }
         if !cfg.client_crl_files.is_empty() && cfg.client_auth == ClientAuth::None {

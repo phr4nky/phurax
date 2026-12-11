@@ -3,7 +3,7 @@
 //! When an extension needs infrastructure (a database, Redis, Keycloak) and the
 //! application runs in the `dev` or `test` profile without a configured URL,
 //! the extension asks this crate for a container. Containers are labelled per
-//! project and service and **reused** across restarts, so `cargo phurax dev`
+//! project and service and **reused** across restarts, so `cargo-phurax dev`
 //! restarts in seconds. Ports are bound to 127.0.0.1 only.
 //!
 //! Database passwords are not fixed: a service that declares one with

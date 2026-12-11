@@ -17,10 +17,10 @@ What sets it apart is security. Rust's memory safety is the foundation, not the 
 - **Hardened authentication out of the box.** OIDC/JWT with algorithm pinning, issuer and expiry
   checks; DPoP, passkeys, API keys, mTLS, and [signed URLs](#links-without-a-token-signed-urls)
   for links that must work without a token.
-- **Visible attack surface.** A Security Dev UI and `cargo phurax routes` list every endpoint and who may call it.
-- **Security reviews from the code, not a wiki.** `cargo phurax threat-model` writes a STRIDE
-  [threat model](#threat-model-from-the-code), `cargo phurax data-map` a
-  [record of personal data](#data-classification-and-the-data-map), and `cargo phurax api-diff`
+- **Visible attack surface.** A Security Dev UI and `cargo-phurax routes` list every endpoint and who may call it.
+- **Security reviews from the code, not a wiki.** `cargo-phurax threat-model` writes a STRIDE
+  [threat model](#threat-model-from-the-code), `cargo-phurax data-map` a
+  [record of personal data](#data-classification-and-the-data-map), and `cargo-phurax api-diff`
   [fails a merge request](#api-changes-in-review) that opens an endpoint or breaks clients.
 - **Production behaviour built in.** [Idempotency keys](#idempotent-requests) for safe retries,
   [ETags](#conditional-requests-etags-304-and-lost-updates) against lost updates,
@@ -39,9 +39,9 @@ What sets it apart is security. Rust's memory safety is the foundation, not the 
 
 ```sh
 cargo install --locked --git https://github.com/phr4nky/phurax cargo-phurax
-cargo phurax new hello
+cargo-phurax new hello
 cd hello
-cargo phurax dev          # http://127.0.0.1:8080/hello/world
+cargo-phurax dev          # http://127.0.0.1:8080/hello/world
 ```
 
 `--locked` builds with the reviewed `Cargo.lock`; once releases are tagged, add `--tag v<version>`
@@ -49,10 +49,14 @@ to install a release instead of the moving default branch. New projects are pinn
 the CLI was built from (`rev = "…"`, or `tag = "v<version>"` without one); pass `--phurax-git`,
 `--phurax-path` or `--phurax-registry` to take Phurax from elsewhere.
 
-`cargo phurax dev` rebuilds and restarts on every change. Add capabilities as you need them:
+Call the CLI as the binary, `cargo-phurax <command>`, as everything here does: typed inside a
+checkout someone else wrote, `cargo phurax <command>` runs the checkout's `[alias] phurax` instead
+(see [Audit, attack surface, supply chain](#audit-attack-surface-supply-chain)).
+
+`cargo-phurax dev` rebuilds and restarts on every change. Add capabilities as you need them:
 
 ```sh
-cargo phurax add postgres oidc openapi
+cargo-phurax add postgres oidc openapi
 ```
 
 In dev and test, Postgres and Keycloak now start automatically in Docker (Dev Services). No
@@ -405,7 +409,7 @@ async fn book(&self, args: Flight, ask: Ask) -> Result<String> {
 
 ### Calling language models: the LLM gateway
 
-`cargo phurax add llm` gives you `Llm`: one client for Anthropic and every OpenAI-compatible API
+`cargo-phurax add llm` gives you `Llm`: one client for Anthropic and every OpenAI-compatible API
 (OpenAI, Azure OpenAI, Ollama, vLLM …), with the controls a company needs before its data reaches
 a model.
 
@@ -638,7 +642,7 @@ self.llm.chat(Chat::new().user(ticket).purpose("ticket-triage").on_behalf_of(&pr
 - `Llm::register()` returns the AI register (models with host and fallbacks, declared uses with
   owner, risk, callers, data rules and budgets, personal data and budget settings; never keys)
   for reviews and records. In dev it is at `/q/dev/ai` (JSON: `/q/dev/ai.json`).
-- `cargo phurax aibom` writes it as an AI bill of materials (`aibom.cdx.json`, CycloneDX 1.6):
+- `cargo-phurax aibom` writes it as an AI bill of materials (`aibom.cdx.json`, CycloneDX 1.6):
   models as `machine-learning-model` components with provider and host, each declared use with
   risk class, owner, callers and data rules, agents with their tools, and which depends on what.
   It lists what an AI governance review asks first; `--check` fails on the errors:
@@ -647,7 +651,7 @@ self.llm.chat(Chat::new().user(ticket).purpose("ticket-triage").on_behalf_of(&pr
     model    claude                   claude-opus-5-5 (anthropic)
     purpose  credit                   risk high
     ERROR    purpose:chat: no risk class: set [llm.purposes.chat] risk = "minimal", "limited" or "high" …
-    ERROR    purpose:credit: a high-risk use needs records that cannot be altered unnoticed: `cargo phurax add audit-trail` …
+    ERROR    purpose:credit: a high-risk use needs records that cannot be altered unnoticed: `cargo-phurax add audit-trail` …
   ```
 
   Errors: calls that may name no declared use, a use without risk class, a high-risk use without
@@ -769,7 +773,7 @@ let reply = self.agent.reject(&lead, &id, "already shipped").await?; // the mode
   `agent.approval_requested <tool>`, `agent.approval <tool>` (200 approved, 403 rejected), metric
   `llm_agent_approvals_total` (`auto_approved`, `auto_rejected`, `requested`, `approved`,
   `rejected`); AG-UI streams emit a `CUSTOM` event
-  `phurax.approval_required` (with `requesterRoles` and `requesterExpiresAt`). The AI-BOM lists `phurax:approval-required`, and `cargo phurax aibom`
+  `phurax.approval_required` (with `requesterRoles` and `requesterExpiresAt`). The AI-BOM lists `phurax:approval-required`, and `cargo-phurax aibom`
   notes high-risk uses whose agents call tools unreviewed.
 
 ##### Tools of other MCP servers
@@ -970,7 +974,7 @@ alike (so they still match), kill switches, audit `llm.rerank`, spans `rerank <m
 
 ### Knowledge: answers from your documents
 
-`cargo phurax add knowledge`. Documents are split into passages, embedded and stored; questions
+`cargo-phurax add knowledge`. Documents are split into passages, embedded and stored; questions
 are answered from the passages the caller may read, with their sources (retrieval-augmented
 generation).
 
@@ -1169,7 +1173,7 @@ async fn order_agent_meets_its_test_set() {
 
 ### GraphQL
 
-`cargo phurax add graphql` serves a GraphQL API at `/graphql`. The schema follows the Rust types,
+`cargo-phurax add graphql` serves a GraphQL API at `/graphql`. The schema follows the Rust types,
 and every root field declares its access rule like an endpoint:
 
 ```rust
@@ -1214,7 +1218,7 @@ mutation { addBook(input: { title: "Dune", pageCount: 412 }) { id title author {
   guess secrets (codes, tokens) out of GraphQL or rate-limit them in the service.
 - Only `POST` with `Content-Type: application/json`: a cross-site form cannot reach a mutation
   with a user's session cookie.
-- `cargo phurax routes` lists the fields with their rules, `cargo phurax verify` counts public
+- `cargo-phurax routes` lists the fields with their rules, `cargo-phurax verify` counts public
   ones, and the Dev UI shows the schema at `/q/dev/graphql`.
 - Fields of returned objects come from the serialized value: there are no per-field resolvers, so
   load what a query may select in the root method. Subscriptions are not supported.
@@ -1261,7 +1265,7 @@ struct NewUser {
 
 Lists are paged by position (keyset), not by offset: a page continues after the last item of the
 one before, so inserts and deletes do not shift items between pages, and deep pages cost no more
-than the first. `cargo phurax add pagination`, then:
+than the first. `cargo-phurax add pagination`, then:
 
 ```rust
 #[get("/")]
@@ -1349,7 +1353,7 @@ impl Orders { /* … */ }
 - Every request has an id: the caller's `X-Request-Id` if it is a plain token (at most 64 letters,
   digits, `-_.:`), otherwise a random one. It is in the request's log span (`request.id`), in the
   response header and, as `RequestId`, in the request extensions.
-- `cargo phurax routes --json` lists the middleware of each endpoint and the global ones.
+- `cargo-phurax routes --json` lists the middleware of each endpoint and the global ones.
 
 ### Idempotent requests
 
@@ -1417,7 +1421,7 @@ max_request_bytes = 1048576      # read to fingerprint a request (default http.m
   timeout plus 30 seconds (10 minutes without a timeout).
 - Only `POST`, `PUT`, `PATCH` and `DELETE` endpoints may be idempotent. On a `GET` the attribute
   is a compile error. OpenAPI documents the header and the `409`/`422` answers, and
-  `cargo phurax routes --json` shows `idempotent`. Outcomes are counted in
+  `cargo-phurax routes --json` shows `idempotent`. Outcomes are counted in
   `http_server_idempotency_total{outcome}`.
 ### Retiring endpoints
 
@@ -1451,8 +1455,8 @@ enforce_sunset = true   # default false: answer 410 Gone from the sunset day on
   the first request of each caller (subject and OAuth client, or address) per endpoint and day is
   logged at `info` under the target `phurax::deprecation` (at most 10 000 callers a day).
 - OpenAPI marks the operation `deprecated: true` with `x-sunset`, `x-deprecated-since`, the link as
-  `externalDocs` and a `410` response. `cargo phurax routes` shows the dates, and
-  `cargo phurax verify` warns (without failing) when a sunset is less than 30 days away or past
+  `externalDocs` and a `410` response. `cargo-phurax routes` shows the dates, and
+  `cargo-phurax verify` warns (without failing) when a sunset is less than 30 days away or past
   while the endpoint still exists.
 
 ### Errors that do not leak
@@ -1554,7 +1558,7 @@ async fn login(&self, Json(form): Json<Login>) -> Result<Session> { … }
   up the budget too and a brute-force attempt is limited whether it succeeds or not.
 - **Same store and answer as the global limits:** memory or Redis, `429` with `Retry-After`, an
   audit entry and `http_server_rate_limited_total{scope="endpoint"}`.
-- **Visible:** `cargo phurax routes` shows the limit, and OpenAPI documents the `429` and
+- **Visible:** `cargo-phurax routes` shows the limit, and OpenAPI documents the `429` and
   `x-phurax-rate-limit`.
 
 Header values can be changed under `[http.headers]` (`hsts`, `content_security_policy`,
@@ -1655,7 +1659,7 @@ The request runs as the key's principal, so `#[permissions_allowed]`, `#[roles_a
 tenancy and rate limits apply as for tokens.
 
 ```bash
-cargo phurax api-key billing --permissions invoices:write   # prints the key once and the entry below
+cargo-phurax api-key billing --permissions invoices:write   # prints the key once and the entry below
 ```
 
 ```toml
@@ -1690,7 +1694,7 @@ them the same `subject`. Configured key names may contain only letters, digits, 
 
 A download link in a mail, an `<img src>` in a browser, a file handed to a partner: none of these
 can send a token, and a token in a URL ends up in browser histories and logs. A signed URL is a
-time-limited link to one endpoint, and nothing more. `cargo phurax add signed-urls`:
+time-limited link to one endpoint, and nothing more. `cargo-phurax add signed-urls`:
 
 ```rust
 #[service]
@@ -1719,13 +1723,13 @@ impl Files {
 [signed_urls]
 current = "k1"               # signs new links
 max_ttl_secs = 86400         # the longest lifetime of a link (default one day)
-# keys from the environment: PHURAX_SIGNED_URLS__KEYS__K1, made by `cargo phurax signed-url-key k1`
+# keys from the environment: PHURAX_SIGNED_URLS__KEYS__K1, made by `cargo-phurax signed-url-key k1`
 ```
 
 - **An access rule like the others:** `#[signed_url]` takes the place of `#[permit_all]` or
   `#[roles_allowed]`, so deny-by-default still holds. It works on `#[get]` endpoints only (a
   compile error elsewhere, and links open with GET or HEAD); it cannot be combined with another
-  rule. The Security Dev UI, `cargo phurax routes` and OpenAPI (`signedUrl` scheme) show it.
+  rule. The Security Dev UI, `cargo-phurax routes` and OpenAPI (`signedUrl` scheme) show it.
 - **Signed exactly:** `sig` is an HMAC-SHA256 over the path as the router sees it, byte for byte,
   and every other query parameter, sorted. Another path or endpoint, a changed, added, removed or
   repeated parameter, another spelling (`%37` for `7`, `//`, `..`) breaks the link. Signatures are
@@ -1863,7 +1867,7 @@ sessions started with that passkey end with it.
 
 ### File uploads
 
-`cargo phurax add uploads`, then take `Uploads` as a parameter:
+`cargo-phurax add uploads`, then take `Uploads` as a parameter:
 
 ```rust
 #[post("/documents")]
@@ -2015,13 +2019,13 @@ ticket_store = "memory"  # or "redis"
 
 ### TLS and mTLS between services
 
-`cargo phurax add tls`. The application terminates TLS itself, for traffic that must stay
+`cargo-phurax add tls`. The application terminates TLS itself, for traffic that must stay
 encrypted inside the cluster (no sidecar, no plaintext hop after the ingress), and verified client
 certificates become principals, so services pass the same access rules as users:
 
 ```sh
-cargo phurax pki ca                              # pki/ca.crt, pki/ca.key: ML-DSA-65 root
-cargo phurax pki issue billing.shop.internal     # pki/billing.shop.internal.{crt,key}
+cargo-phurax pki ca                              # pki/ca.crt, pki/ca.key: ML-DSA-65 root
+cargo-phurax pki issue billing.shop.internal     # pki/billing.shop.internal.{crt,key}
 ```
 
 New projects ignore `/pki/` and `*.key` in git and Docker (`.gitignore`, `.dockerignore`). Keys are
@@ -2062,7 +2066,7 @@ permissions = ["invoices:read"]
 async fn list(&self, principal: Principal) -> Result<Vec<Invoice>> { … }   // subject "mtls:billing"
 ```
 
-- **Post-quantum end to end:** certificates from `cargo phurax pki` are signed with ML-DSA-65
+- **Post-quantum end to end:** certificates from `cargo-phurax pki` are signed with ML-DSA-65
   (FIPS 204), and key exchange follows `[network] post_quantum` (X25519MLKEM768), so neither the
   handshake signatures nor the session keys fall to a quantum computer. `--classic` creates an
   ECDSA P-256 CA for clients that cannot verify ML-DSA yet (browsers); keep those behind an
@@ -2098,7 +2102,7 @@ async fn list(&self, principal: Principal) -> Result<Vec<Invoice>> { … }   // 
 
 ### HTTP/3
 
-`cargo phurax add http3`. The same router is also served over QUIC on a UDP port:
+`cargo-phurax add http3`. The same router is also served over QUIC on a UDP port:
 
 ```toml
 [server.http3]
@@ -2142,7 +2146,7 @@ trailers are forwarded.
 
 #### WebTransport
 
-`cargo phurax add webtransport` (includes `http3`). Browsers open a session with
+`cargo-phurax add webtransport` (includes `http3`). Browsers open a session with
 `new WebTransport("https://app.example.com/live")`:
 
 ```toml
@@ -2191,7 +2195,7 @@ async fn live(&self, wt: WebTransport, principal: Principal) -> Result<axum::res
 
 ### gRPC services
 
-Feature `grpc` (`cargo phurax add grpc`). A gRPC method is a method of a service, with the same
+Feature `grpc` (`cargo-phurax add grpc`). A gRPC method is a method of a service, with the same
 attributes as a REST endpoint. Messages are Rust structs; there is no build script and no `protoc`:
 
 ```rust
@@ -2330,8 +2334,8 @@ wins, and a number used by both the message and its oneof does not compile.
 
   The bytes on the wire are the same as those of code that `protoc` generates, so clients in any
   language read and write them.
-- **Clients in any language:** `cargo phurax proto` writes `proto/shop.v1.proto` from the code,
-  with doc comments and the access rule of every method. `cargo phurax routes` and the Security
+- **Clients in any language:** `cargo-phurax proto` writes `proto/shop.v1.proto` from the code,
+  with doc comments and the access rule of every method. `cargo-phurax routes` and the Security
   Dev UI list gRPC methods with the REST endpoints.
 - **Observability:** every call runs in a `grpc.request` span (`rpc.service`, `rpc.method`,
   `rpc.grpc.status_code`) inside the request span, and counts in `rpc_server_requests_total` and
@@ -2575,12 +2579,12 @@ pub struct Customer {
 - Works on entities and on request and response types (DTOs). With `openapi`, the properties of
   classified types carry `x-data-classification` in `/q/openapi`. `T::DATA_FIELDS` holds the
   metadata.
-- `cargo phurax data-map [--profile prod] [--format md|json] [--check]` writes `data-map.md` (or
+- `cargo-phurax data-map [--profile prod] [--format md|json] [--check]` writes `data-map.md` (or
   `.json`): every classified type with its fields, classes, purposes, retention and table; the
   endpoints that receive or return them (matched by type name, including classified types nested
   in them: in fields of a classified type, and anywhere the JSON schema reaches, for types with
   `schemars::JsonSchema` and feature `openapi`) with their access rule; and the
-  recipients: LLM uses from `[llm.purposes]` and third parties from `cargo phurax third-parties`.
+  recipients: LLM uses from `[llm.purposes]` and third parties from `cargo-phurax third-parties`.
   Names and classes only, never values. `--check` fails on an endpoint that returns a `secret`
   field and warns on stored personal data without `retention`, `sensitive` fields of an entity not
   marked `encrypted`, and LLM uses with `personal_data = "allow"`.
@@ -2589,14 +2593,14 @@ pub struct Customer {
 
 - `#[audited]` writes one structured event per request (who, what, outcome) to the tracing target
   `phurax::audit`.
-- `cargo phurax add audit-trail` chains those events and signs checkpoints with ML-DSA-65;
-  `cargo phurax audit-trail verify` proves that no record of an exported log was altered,
+- `cargo-phurax add audit-trail` chains those events and signs checkpoints with ML-DSA-65;
+  `cargo-phurax audit-trail verify` proves that no record of an exported log was altered,
   removed, inserted or reordered up to its last signed record; a log cut after that or a chain
   left out is only found with `--complete`, `--expect-until` or `--expect-seq` (see
   [Audit trail](#audit-trail)).
-- `cargo phurax add security-events` streams them, with refused logins and requests and rate
+- `cargo-phurax add security-events` streams them, with refused logins and requests and rate
   limits, to a SIEM as OCSF events (see [Security events](#security-events)).
-- `/q/dev/security` (dev profile) and `cargo phurax routes [--json]` show every endpoint with its rule,
+- `/q/dev/security` (dev profile) and `cargo-phurax routes [--json]` show every endpoint with its rule,
   every MCP tool with its rule and every message consumer.
 - The Dev UI at `/q/dev` (dev profile; answers only a loopback client with a localhost `Host`,
   whatever `server.host` binds; `[devui] allow_remote = true` opens it, e.g. for a dev container)
@@ -2613,17 +2617,41 @@ pub struct Customer {
   HTTP/1.1, adds none of these headers, rewrites `Host` to localhost and is not listed in
   `trusted_proxies` cannot be told apart from a local client: list it there, or do not put a dev
   server behind it.
-- `cargo phurax sbom` writes a CycloneDX SBOM (`--package <name> [--target <triple>]` limits it to
-  one binary and what it is built from); `cargo phurax audit` runs the installed `cargo-deny` and
+- `cargo-phurax sbom` writes a CycloneDX SBOM (`--package <name> [--target <triple>]` limits it to
+  one binary and what it is built from); `cargo-phurax audit` runs the installed `cargo-deny` and
   `cargo-audit` directly, so an `[alias]` in the checkout's `.cargo/config.toml` cannot redirect
   them. The CLI writes no output through a symbolic link and replaces files atomically.
-- **Repositories you did not write.** Cargo runs an `[alias] phurax` from a repository's
-  `.cargo/config.toml` instead of the installed cargo-phurax, and only warns about it. In a pull
-  request or a downloaded project, call the binary directly: `cargo-phurax audit`, `cargo-phurax
-  sbom`, `cargo-phurax pki ca`. cargo-phurax warns when it finds such an alias, and refuses to run
-  when cargo started it while one is visible. Commands that build the application (`dev`, `verify`,
-  `routes`, `api-diff`, `cbom`, …) run the repository's code anyway.
-- `cargo phurax cbom` writes the crypto inventory (CycloneDX 1.6 CBOM, `cbom.cdx.json`): every
+- **Call the binary, `cargo-phurax <command>`.** This README, the agent skill, the files
+  `cargo-phurax new` writes and the CLI's own messages all do. Typed inside a checkout, `cargo
+  phurax …` runs an `[alias] phurax` from the checkout's `.cargo/config.toml` (or one in a parent
+  directory) instead of the installed cargo-phurax, and cargo only warns about it, so in a pull
+  request or a downloaded project that would run the project's command. `cargo-phurax …` cannot
+  be redirected by a checkout. cargo-phurax warns when it finds such an alias, and refuses to run
+  when cargo started it while one is visible. Commands that build the application (`dev`,
+  `verify`, `routes`, `api-diff`, `cbom`, …) run the repository's code anyway.
+- `--project DIR` works on the project in DIR from the directory you are in, e.g.
+  `cargo-phurax --project ../shop sbom`: cargo looks for aliases and its configuration where it is
+  started, not in DIR.
+- `sbom` and `audit` start cargo (and cargo-deny with the metadata cargo-phurax made) outside the
+  project with `--manifest-path`, so the project's `.cargo/config.toml` and `rust-toolchain.toml`
+  are not read: a checkout cannot make them run its programs (`[build] rustc`, a credential
+  provider, a toolchain of its own). A project that needs its own configuration to resolve its
+  dependencies (a registry, source replacement or `[patch]` defined there) gets an error that
+  names the file; pass `--checkout-config` for repositories you trust. cargo-audit gets the
+  project's `Cargo.lock` explicitly and needs one to exist.
+- To make a typed `cargo phurax` safe in every checkout, catch it in your shell before cargo sees
+  it (sh, bash, zsh; cargo-phurax prints this line when it finds a shadowing alias):
+
+  ```sh
+  cargo() { if [ "${1-}" = phurax ]; then shift; command cargo-phurax "$@"; else command cargo "$@"; fi; }
+  ```
+
+  An alias of your own does not help: for a checkout alias in list form (`phurax = ["run",
+  "--"]`) cargo appends `CARGO_ALIAS_PHURAX` to the checkout's list instead of replacing it, and
+  it does not expand aliases given with `--config`. Cargo has announced that an alias shadowing an
+  installed subcommand will become a hard error (rust-lang/cargo#10049); until then, nothing in
+  cargo-phurax can stop a hand-typed `cargo phurax` inside a hostile checkout.
+- `cargo-phurax cbom` writes the crypto inventory (CycloneDX 1.6 CBOM, `cbom.cdx.json`): every
   algorithm and protocol the framework uses in the application (TLS groups and suites, token
   signatures, session encryption, hashes, randomness), what for, and its NIST quantum security
   level; the summary marks what a quantum computer breaks. `phurax::crypto::inventory(config)`
@@ -2632,16 +2660,16 @@ pub struct Customer {
   `FIX` (this application can, and how: `[network] post_quantum = "require"`, `whsec_` instead of
   `whsk_` webhook keys), `WAIT` (no post-quantum replacement yet: JWT and DPoP signatures, passkeys)
   or `EXT` (others decide: certificates of the servers it calls, Ed25519 webhooks from a sender).
-  Its own `[server.tls]` certificates count by their algorithm: ML-DSA from `cargo phurax pki` is
+  Its own `[server.tls]` certificates count by their algorithm: ML-DSA from `cargo-phurax pki` is
   quantum-safe, classical ones are `FIX`.
-  `cargo phurax verify --quantum` (or `cargo phurax cbom --check` alone, for CI) fails on `FIX`
+  `cargo-phurax verify --quantum` (or `cargo-phurax cbom --check` alone, for CI) fails on `FIX`
   with the prod configuration. Keeping one for now takes a written reason, recorded in the CBOM:
 
   ```toml
   [crypto.accept]
   "network.post_quantum" = "the payment provider offers ML-KEM from Q3"
   ```
-- `cargo phurax third-parties` writes the register of third-party providers
+- `cargo-phurax third-parties` writes the register of third-party providers
   (`third-parties.cdx.json`, CycloneDX 1.6 services) for outsourcing, vendor and supply-chain
   reviews: every service outside the application that the prod configuration (or `--profile`)
   connects to, from REST clients and their token endpoints, LLM providers, the database, Redis,
@@ -2674,17 +2702,17 @@ pub struct Customer {
   `exit_plan`, and unencrypted connections to other machines; descriptions of hosts the profile no
   longer uses are noted. URLs set through `PHURAX_*` variables count, so run it with the
   deployment's environment. `phurax::third_parties::inventory(config)` returns the same list.
-- `cargo phurax threat-model` writes a STRIDE threat model derived from the application itself
+- `cargo-phurax threat-model` writes a STRIDE threat model derived from the application itself
   (`threat-model.md`, or `--format json`): what Phurax already mitigates and what is still open,
   with the fix. See [Threat model from the code](#threat-model-from-the-code).
-- `cargo phurax api-diff --base api-baseline.json --check` compares the API with a committed
+- `cargo-phurax api-diff --base api-baseline.json --check` compares the API with a committed
   snapshot and fails a merge request that widens access (an endpoint made public, a role added,
   a rate limit or `#[audited]` dropped) or breaks clients, unless the change is accepted with a
   reason (see [API changes in review](#api-changes-in-review)).
-- `cargo phurax data-map` lists where personal, sensitive and secret data lives and flows
+- `cargo-phurax data-map` lists where personal, sensitive and secret data lives and flows
   (types, tables, endpoints, LLM uses, third parties) from `#[derive(Classified)]`; `--check` fails
   on endpoints that return secrets (see [Data classification](#data-classification-and-the-data-map)).
-- Field encryption (`cargo phurax add encryption`) seals personal data before it is stored, with
+- Field encryption (`cargo-phurax add encryption`) seals personal data before it is stored, with
   AES-256 or hybrid post-quantum keys; see [Field encryption](#field-encryption). `Erasure` deletes
   a data subject's data everywhere, backups included, by deleting its key.
 - Released `cargo-phurax` binaries come with an SBOM and a signed SLSA build provenance
@@ -2697,14 +2725,14 @@ See [SECURITY.md](SECURITY.md) for reporting vulnerabilities.
 
 ### Threat model from the code
 
-`cargo phurax threat-model` builds the application, asks it what it exposes and how the prod
+`cargo-phurax threat-model` builds the application, asks it what it exposes and how the prod
 configuration (or `--profile`) hardens it, and writes a STRIDE threat model: no wiki page that
 drifts from the code, but one regenerated on every run.
 
 ```sh
-cargo phurax threat-model                       # threat-model.md
-cargo phurax threat-model --format json         # threat-model.json, for tools
-cargo phurax threat-model --check               # CI: fail on OPEN threats rated high
+cargo-phurax threat-model                       # threat-model.md
+cargo-phurax threat-model --format json         # threat-model.json, for tools
+cargo-phurax threat-model --check               # CI: fail on OPEN threats rated high
 ```
 
 - **Elements and boundaries:** anonymous and authenticated clients, service clients, MCP agents,
@@ -2745,17 +2773,17 @@ infrastructure around the application still need their own review. The report it
 application's own (`PHURAX_PRINT_ROUTES=1`): settings, limits, counts and origins, never secrets.
 ### API changes in review
 
-`cargo phurax api-diff` tells a reviewer, before the merge, what a change does to the API contract
+`cargo-phurax api-diff` tells a reviewer, before the merge, what a change does to the API contract
 and to its security surface. Save a snapshot once and commit it:
 
 ```bash
-cargo phurax api-diff --save api-baseline.json        # [--profile prod]
+cargo-phurax api-diff --save api-baseline.json        # [--profile prod]
 ```
 
 In CI, compare the application with it:
 
 ```bash
-cargo phurax api-diff --base api-baseline.json --check   # [--format json]
+cargo-phurax api-diff --base api-baseline.json --check   # [--format json]
 ```
 
 ```text
@@ -2809,7 +2837,7 @@ Phurax is deliberately easy for coding agents to get right:
 - **One way to do things.** Services, controllers, config, persistence – each has a single idiom.
 - **Errors explain the fix.** Compile and startup errors name the attribute, property or environment
   variable to add.
-- **Machine-readable introspection.** `cargo phurax routes --json`, `/q/openapi`, and a JSON twin
+- **Machine-readable introspection.** `cargo-phurax routes --json`, `/q/openapi`, and a JSON twin
   of every Dev UI page (`/q/dev/index.json`, `config.json`, `components.json`, `devservices.json`,
   `health.json`, `security.json`, `outbox.json`, `otel.json`).
 - **Guard rails instead of guidelines.** An agent cannot forget authorization or a tenant filter;
@@ -2824,9 +2852,9 @@ A [skill](https://agentskills.io) is a folder of instructions an agent loads whe
 for it. The Phurax skill teaches an agent the whole loop, from a new project to a deployed one:
 
 ```sh
-cargo phurax skill              # into .claude/skills/phurax of this project (new projects have it)
-cargo phurax skill --global     # for all your projects: ~/.claude/skills/phurax
-cargo phurax skill --dir .agents/skills   # any other skills directory
+cargo-phurax skill              # into .claude/skills/phurax of this project (new projects have it)
+cargo-phurax skill --global     # for all your projects: ~/.claude/skills/phurax
+cargo-phurax skill --dir .agents/skills   # any other skills directory
 ```
 
 - **A short guide** (`SKILL.md`): the workflow, which access rule to choose, the rules the build
@@ -2839,13 +2867,13 @@ cargo phurax skill --dir .agents/skills   # any other skills directory
 - **Errors and their fixes** (`references/errors.md`): for each build and start error the right
   fix, and the wrong one that only silences it (such as `#[permit_all]` to get past the compiler).
 
-The skill is embedded in `cargo phurax`, so it always describes the version that is installed;
-run `cargo phurax skill` again after an update.
+The skill is embedded in `cargo-phurax`, so it always describes the version that is installed;
+run `cargo-phurax skill` again after an update.
 
 ### One gate for "done"
 
 ```sh
-cargo phurax verify
+cargo-phurax verify
 ```
 
 runs the format check, clippy with `-D warnings` and the tests, then asks the application what
@@ -2867,7 +2895,7 @@ agents to run it before they call work done; it is just as useful in CI.
 
 ## Extensions
 
-Enable with `cargo phurax add <name>` (or Cargo features of `phurax`):
+Enable with `cargo-phurax add <name>` (or Cargo features of `phurax`):
 
 | Name            | Gives you                                                                 |
 |-----------------|---------------------------------------------------------------------------|
@@ -2891,8 +2919,8 @@ Enable with `cargo phurax add <name>` (or Cargo features of `phurax`):
 | `websockets`    | `WsUpgrade` endpoints with origin check, limits and browser tickets       |
 | `tasks`         | `#[tasks]`/`#[task]`, `Tasks::enqueue`: durable background tasks run after the commit, retried, delayed |
 | `graphql`       | `#[graphql]` with `#[query]`/`#[mutation]`: a schema from the Rust types, access rules per field, depth and complexity limits |
-| `tls`           | TLS in the application (`[server.tls]`), ML-DSA certificates from `cargo phurax pki`, client certificates as principals (`[auth.mtls]`) |
-| `audit-trail`   | `phurax::audit` events as a hash chain with ML-DSA-65 signed checkpoints; `cargo phurax audit-trail verify` |
+| `tls`           | TLS in the application (`[server.tls]`), ML-DSA certificates from `cargo-phurax pki`, client certificates as principals (`[auth.mtls]`) |
+| `audit-trail`   | `phurax::audit` events as a hash chain with ML-DSA-65 signed checkpoints; `cargo-phurax audit-trail verify` |
 | `security-events` | `phurax::audit` events (logins, refusals, rate limits, approvals) as OCSF 1.3 for SIEMs, to the log or a collector |
 | `signed-urls`   | `SignedUrls`, `#[signed_url]`: time-limited links to GET endpoints without a token, key rotation |
 | `encryption`    | `Encryption`: field encryption, AES-256-GCM or hybrid ML-KEM-768 + X25519 keys, context-bound, rotation, blind indexes; `Erasure`: crypto-shredding per data subject |
@@ -2902,7 +2930,7 @@ Enable with `cargo phurax add <name>` (or Cargo features of `phurax`):
 
 ### Databases
 
-An application uses one database. Enable its feature (`cargo phurax add mysql` replaces another
+An application uses one database. Enable its feature (`cargo-phurax add mysql` replaces another
 database feature); `phurax::db` and the prelude's `Db` and `Repository<T>` then belong to it.
 Entities, repositories, tenant scoping, migrations at startup, Dev Services, health checks,
 credential rotation, cluster-wide jobs and runtime API keys work the same on all of them:
@@ -3000,7 +3028,7 @@ impl Housekeeping {
 - `[scheduler.jobs.<name>]` switches a job off (`enabled = false`) or replaces its schedule
   (`every`/`cron`) per environment; unknown job names and invalid schedules stop the startup.
   Periods and the shape of cron expressions are checked at compile time.
-- `/q/dev/jobs` shows runs, failures, last outcome and next run; `cargo phurax routes` lists the jobs.
+- `/q/dev/jobs` shows runs, failures, last outcome and next run; `cargo-phurax routes` lists the jobs.
 - Tests: `scheduler.enabled = false` and `Scheduler::trigger("name").await` run a job on demand.
 - `cluster` (`#[every("5m", cluster)]`, `#[cron("0 3 * * *", cluster)]` or
   `[scheduler.jobs.<name>] cluster = true`) runs a job on one instance per tick. With a database
@@ -3158,7 +3186,7 @@ tx.commit().await?; // the order and its message, or neither
 
 ### Background tasks
 
-`cargo phurax add tasks` runs work after the request, durably: a task is recorded in the same
+`cargo-phurax add tasks` runs work after the request, durably: a task is recorded in the same
 transaction as the data and runs after the commit, retried until it succeeds. It needs a database
 with transactions, no broker.
 
@@ -3200,7 +3228,7 @@ tx.commit().await.map_err(Error::internal)?;
 
 ### Webhooks
 
-`cargo phurax add webhooks` sends and receives webhooks after the
+`cargo-phurax add webhooks` sends and receives webhooks after the
 [Standard Webhooks](https://www.standardwebhooks.com) specification, so receivers can use its
 libraries in any language:
 
@@ -3275,7 +3303,7 @@ impl Invoices {
 
 ### Field encryption
 
-`cargo phurax add encryption` seals values in the application before they reach the database, so
+`cargo-phurax add encryption` seals values in the application before they reach the database, so
 backups, replicas, logs of the database and its administrators see only ciphertext.
 
 ```rust
@@ -3301,9 +3329,9 @@ impl Patients {
 ```
 
 ```bash
-cargo phurax encryption-key k2026            # AES-256 key, printed once
-cargo phurax encryption-key pq1 --hybrid     # ML-KEM-768 + X25519 key pair
-cargo phurax encryption-key --index          # key for blind indexes
+cargo-phurax encryption-key k2026            # AES-256 key, printed once
+cargo-phurax encryption-key pq1 --hybrid     # ML-KEM-768 + X25519 key pair
+cargo-phurax encryption-key --index          # key for blind indexes
 ```
 
 - **Keys** come from the environment or `[secrets]`, never from `phurax.toml`:
@@ -3326,7 +3354,7 @@ cargo phurax encryption-key --index          # key for blind indexes
   key, or from both shared secrets of the hybrid key exchange). It is Phurax's own versioned
   format, not HPKE. Values up to 1 MiB.
 - Dev and test work without keys: a key for this run only (values do not survive a restart).
-  Prod refuses to start without `[encryption.keys]`. `cargo phurax cbom` lists the algorithms of the
+  Prod refuses to start without `[encryption.keys]`. `cargo-phurax cbom` lists the algorithms of the
   configured keys.
 
 #### Erasure (crypto-shredding)
@@ -3360,15 +3388,15 @@ self.erasure.erase(&customer.id).await?;   // `open` returns None from now on
 
 ### Audit trail
 
-`cargo phurax add audit-trail` makes the audit log tamper-evident. Every `phurax::audit` event
+`cargo-phurax add audit-trail` makes the audit log tamper-evident. Every `phurax::audit` event
 (`#[audited]` endpoints, denied policies, MCP tool calls, LLM switches, and your own
 `tracing::info!(target: "phurax::audit", …)`) is also logged as a record of a hash chain, and
 checkpoints are signed with ML-DSA-65 (FIPS 204, post-quantum).
 
 ```bash
-cargo phurax audit-trail key a2026     # the signing key (secret) and its public key
+cargo-phurax audit-trail key a2026     # the signing key (secret) and its public key
 # … export the logs (JSON lines) from your log store, then:
-cargo phurax audit-trail verify logs/*.json --public-key a2026=@audit-a2026.pub
+cargo-phurax audit-trail verify logs/*.json --public-key a2026=@audit-a2026.pub
 ```
 
 ```text
@@ -3382,7 +3410,7 @@ verified: complete and unaltered up to the last signed record
   The start of a chain, a checkpoint every `checkpoint_secs` (60) or `checkpoint_every` (1000)
   records, and the stop at shutdown are signed, so the chain cannot be computed again without the
   signing key. Records of format v2 sign their whole content (chain, sequence, previous hash,
-  time, kind, key and the start record's public key); `cargo phurax audit-trail verify` checks v1
+  time, kind, key and the start record's public key); `cargo-phurax audit-trail verify` checks v1
   and v2 trails. The verifier reads the `audit_trail` field at the top level of a log line, under
   `fields`, under `jsonPayload` or under `jsonPayload.fields`; extract records wrapped elsewhere
   first.
@@ -3415,7 +3443,7 @@ verified: complete and unaltered up to the last signed record
 
 ### Security events
 
-`cargo phurax add security-events` streams security events to a SIEM in
+`cargo-phurax add security-events` streams security events to a SIEM in
 [OCSF](https://schema.ocsf.io) 1.3, an open schema for security events (AWS Security Lake stores
 it as it is; collectors map it for other SIEMs). Every `phurax::audit` event becomes one OCSF event, with the client
 address when it came from a request:
@@ -3467,7 +3495,7 @@ exclude = ["llm"]                          # leave out actions (`llm` covers `ll
 
 ### Mail
 
-`cargo phurax add mailer` sends mail over SMTP. A mail that belongs to a change in the database
+`cargo-phurax add mailer` sends mail over SMTP. A mail that belongs to a change in the database
 is recorded in the same transaction and sent after the commit:
 
 ```toml
@@ -3828,7 +3856,7 @@ registry = "registry.corp.example/mirror"  # Dev Service images from the interna
   `[auth.oidc.issuers.<name>.role_mapping]`. Only when you trust that provider's administrators
   with this application's roles, set `trust_roles = true` under it; `permissions_claim` on a
   further provider needs it too (the start fails otherwise).
-- **Mirrors:** `cargo phurax new shop --phurax-git <mirror>` or `--phurax-registry <name>` (or
+- **Mirrors:** `cargo-phurax new shop --phurax-git <mirror>` or `--phurax-registry <name>` (or
   `PHURAX_GIT` / `PHURAX_REGISTRY` once per workstation) keeps new projects off the public
   repository.
 
@@ -3995,10 +4023,10 @@ arm64, signed with Sigstore (keyless) and with SBOM and SLSA provenance attestat
 
 ## Kubernetes
 
-`cargo phurax kube` writes `kubernetes.yaml` for the application in the current directory:
+`cargo-phurax kube` writes `kubernetes.yaml` for the application in the current directory:
 
 ```sh
-cargo phurax kube --image ghcr.io/acme/orders:1.4.0 --namespace shop --replicas 3 \
+cargo-phurax kube --image ghcr.io/acme/orders:1.4.0 --namespace shop --replicas 3 \
   --env-from-secret orders-secrets
 kubectl apply -f kubernetes.yaml
 ```
@@ -4023,7 +4051,7 @@ kubectl apply -f kubernetes.yaml
 For production traffic, add an Ingress and an autoscaler, and map single secrets:
 
 ```sh
-cargo phurax kube --image ghcr.io/acme/orders:1.4.0 --namespace shop \
+cargo-phurax kube --image ghcr.io/acme/orders:1.4.0 --namespace shop \
   --host orders.example.com --ingress-class nginx --cert-manager-issuer letsencrypt \
   --ingress-namespace ingress-nginx \
   --replicas 2 --max-replicas 10 --cpu-target 70 \

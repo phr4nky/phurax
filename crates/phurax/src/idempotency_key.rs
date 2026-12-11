@@ -1392,7 +1392,7 @@ impl Extension for IdempotencyKeyExtension {
 #[cfg(not(feature = "redis"))]
 fn redis_store(_: &Container) -> Result<Arc<dyn IdempotencyStore>> {
     Err(Error::config(
-        "http.idempotency.store = \"redis\" needs the `redis` feature of phurax (`cargo phurax add redis`)",
+        "http.idempotency.store = \"redis\" needs the `redis` feature of phurax (`cargo-phurax add redis`)",
     ))
 }
 

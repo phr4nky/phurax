@@ -1,6 +1,6 @@
-//! Recipe: gRPC, unary and streaming. `cargo phurax add grpc`.
+//! Recipe: gRPC, unary and streaming. `cargo-phurax add grpc`.
 //!
-//! Messages are structs; there is no build script. `cargo phurax proto`
+//! Messages are structs; there is no build script. `cargo-phurax proto`
 //! writes the `.proto` files for clients in other languages. Methods are
 //! served on the application's port over HTTP/2, under the same access
 //! rules, validation and limits as REST endpoints.

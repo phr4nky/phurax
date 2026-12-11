@@ -1,4 +1,4 @@
-error: #[agent] needs the `llm` feature of phurax (`cargo phurax add llm`)
+error: #[agent] needs the `llm` feature of phurax (`cargo-phurax add llm`)
  --> tests/ui/agent_without_llm.rs:4:1
   |
 4 | #[agent(purpose = "orders", tools = ["order_status"])]

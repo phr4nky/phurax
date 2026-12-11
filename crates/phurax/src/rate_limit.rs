@@ -917,7 +917,7 @@ impl Extension for RateLimitExtension {
 #[cfg(not(feature = "redis"))]
 fn redis_store(_: &Container) -> Result<Arc<dyn RateStore>> {
     Err(Error::config(
-        "http.rate_limit.store = \"redis\" needs the `redis` feature of phurax (`cargo phurax add redis`)",
+        "http.rate_limit.store = \"redis\" needs the `redis` feature of phurax (`cargo-phurax add redis`)",
     ))
 }
 

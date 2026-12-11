@@ -11,7 +11,7 @@
 //! enabled = true
 //! cache_secs = 30                 # how long a verified key is trusted without a lookup
 //!
-//! # Keys without a database: `cargo phurax api-key billing` prints the key
+//! # Keys without a database: `cargo-phurax api-key billing` prints the key
 //! # (give it to the client) and this entry (it holds only a hash).
 //! [auth.api_keys.keys.billing]
 //! id = "3f9c0a7d5e2b4c18"
@@ -557,7 +557,7 @@ impl Extension for ApiKeyExtension {
                 .is_some_and(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()));
             if k.id.len() != 16 || !k.id.bytes().all(|b| b.is_ascii_hexdigit()) || !hex_ok {
                 return Err(Error::config(format!(
-                    "auth.api_keys.keys.{name}: id must be 16 hex digits and hash `sha256:<64 hex>` (create both with `cargo phurax api-key {name}`)"
+                    "auth.api_keys.keys.{name}: id must be 16 hex digits and hash `sha256:<64 hex>` (create both with `cargo-phurax api-key {name}`)"
                 )));
             }
             let stored = StoredKey {

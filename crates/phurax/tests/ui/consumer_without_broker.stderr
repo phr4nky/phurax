@@ -1,4 +1,4 @@
-error: #[consumer] needs a message broker: enable the `nats` or `kafka` feature of phurax (`cargo phurax add nats`)
+error: #[consumer] needs a message broker: enable the `nats` or `kafka` feature of phurax (`cargo-phurax add nats`)
  --> tests/ui/consumer_without_broker.rs:6:1
   |
 6 | #[consumer]

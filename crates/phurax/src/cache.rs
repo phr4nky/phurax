@@ -649,7 +649,7 @@ macro_rules! __redis_cache_required {
 macro_rules! __redis_cache_required {
     () => {
         ::core::compile_error!(
-            "#[cached(store = \"redis\")] needs the `redis` feature of phurax (`cargo phurax add redis`)"
+            "#[cached(store = \"redis\")] needs the `redis` feature of phurax (`cargo-phurax add redis`)"
         );
     };
 }

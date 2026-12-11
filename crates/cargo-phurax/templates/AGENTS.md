@@ -5,15 +5,18 @@ This is a [Phurax](https://github.com/phr4nky/phurax) application. Notes for AI 
 **Read the Phurax skill first:** `.claude/skills/phurax/SKILL.md`. It has the workflow, recipes
 that are compiled and tested with the framework (`recipes/`), every feature with its exact
 attribute and config key (`references/reference.md`) and the fixes for build errors
-(`references/errors.md`). `cargo phurax skill` updates it.
+(`references/errors.md`). `cargo-phurax skill` updates it.
 
 ## Commands
-- `cargo phurax verify` – format, lints, tests and the access rule of every endpoint. **Run it
+Call the CLI as `cargo-phurax <command>`, never `cargo phurax <command>`: in a checkout someone
+else changed, `cargo phurax` runs an `[alias] phurax` from `.cargo/config.toml` instead.
+
+- `cargo-phurax verify` – format, lints, tests and the access rule of every endpoint. **Run it
   before calling work done**, and read its list of public endpoints.
-- `cargo phurax dev` – run with hot restart (profile `dev`, Dev Services in Docker)
+- `cargo-phurax dev` – run with hot restart (profile `dev`, Dev Services in Docker)
 - `cargo test` – tests (profile `test`)
-- `cargo phurax routes --json` – every endpoint, RPC, tool, consumer and job with its access rule
-- `cargo phurax list` / `cargo phurax add <extension>` – show and enable extensions (one database:
+- `cargo-phurax routes --json` – every endpoint, RPC, tool, consumer and job with its access rule
+- `cargo-phurax list` / `cargo-phurax add <extension>` – show and enable extensions (one database:
   postgres, mysql, sqlite, mssql, oracle, mongodb or cassandra; redis, oidc, openapi, nats, kafka,
   grpc, websockets, rest-client, ai, vault)
 

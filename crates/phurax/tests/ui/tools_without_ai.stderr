@@ -1,4 +1,4 @@
-error: #[tools] needs the `ai` feature of phurax (`cargo phurax add ai`)
+error: #[tools] needs the `ai` feature of phurax (`cargo-phurax add ai`)
  --> tests/ui/tools_without_ai.rs:6:1
   |
 6 | #[tools]

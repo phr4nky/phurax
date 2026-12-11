@@ -1,4 +1,4 @@
-//! Recipe: an agent that calls your code. `cargo phurax add llm`.
+//! Recipe: an agent that calls your code. `cargo-phurax add llm`.
 //!
 //! An agent is a model that calls `#[tool]` methods until it can answer. Its
 //! doc comment is its instructions. It acts with the caller's rights: it is

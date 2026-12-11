@@ -10,7 +10,16 @@
 //! module can do: tell the user, whenever cargo-phurax does run, that
 //! `cargo phurax` in this directory is shadowed, and refuse to go on when it
 //! was started through cargo while such an alias is visible (it then runs as
-//! part of an alias chain chosen by the checkout).
+//! part of an alias chain chosen by the checkout). The documentation and
+//! everything cargo-phurax generates use `cargo-phurax <command>`, and
+//! `--project DIR` works on a checkout from a directory outside it.
+//!
+//! A user-side alias is no protection: for a checkout alias in list form
+//! (`phurax = ["run", "--"]`), cargo 1.100 appends `CARGO_ALIAS_PHURAX` to
+//! the checkout's list instead of replacing it, so the checkout's first word
+//! still decides what runs; an alias given with `--config` is not expanded
+//! at all. A shell function
+//! (`SHELL_FUNCTION`) that catches `cargo phurax` before cargo does is.
 
 use std::path::{Path, PathBuf};
 
@@ -51,6 +60,15 @@ pub fn alias_sources(cwd: &Path, cargo_home: Option<&Path>, env: Option<&str>) -
     found
 }
 
+/// A shell function (sh, bash, zsh) that sends `cargo phurax …` to the
+/// installed binary before cargo sees it, so no checkout's alias can
+/// redirect it. An alias set by the user does not help: cargo appends
+/// `CARGO_ALIAS_PHURAX` to a checkout's list form `phurax = ["…"]`, whose
+/// first word then still decides what runs, and does not expand aliases
+/// given with `--config` at all.
+pub const SHELL_FUNCTION: &str = "cargo() { if [ \"${1-}\" = phurax ]; then shift; command \
+                                  cargo-phurax \"$@\"; else command cargo \"$@\"; fi; }";
+
 /// The text for a shadowing alias. `via_cargo`: this process was started by
 /// cargo as `cargo phurax …`.
 pub fn message(sources: &[String], via_cargo: bool) -> String {
@@ -59,18 +77,36 @@ pub fn message(sources: &[String], via_cargo: bool) -> String {
          instead of cargo-phurax (cargo only warns about it)",
         sources.join(", ")
     );
+    let protect = format!(
+        "To make a typed `cargo phurax` safe in every checkout, add this to your shell's rc file \
+         (sh, bash, zsh):\n\n  {SHELL_FUNCTION}\n"
+    );
     if via_cargo {
         format!(
             "{what}, and cargo-phurax was started from within that alias. Not going on: run the \
-             installed binary directly, e.g. `cargo-phurax pki ca` or `cargo-phurax audit`, and \
-             remove the alias if it is not yours"
+             installed binary directly, e.g. `cargo-phurax pki ca` or `cargo-phurax audit` (or \
+             `cargo-phurax --project DIR …` from a directory outside the checkout), and remove \
+             the alias if it is not yours.\n{protect}"
         )
     } else {
         format!(
-            "warning: {what}. Do not use `cargo phurax …` in this checkout; call `cargo-phurax \
-             …` directly, as now, and remove the alias if it is not yours.\n"
+            "warning: {what}. Do not type `cargo phurax …` in this checkout; call `cargo-phurax \
+             …` directly, as now, and remove the alias if it is not yours.\n{protect}"
         )
     }
+}
+
+/// The warning for an alias in the project given with `--project`: this
+/// run is safe (cargo looked for aliases where it was started), typing
+/// `cargo phurax` inside the project is not.
+pub fn project_message(sources: &[String]) -> String {
+    format!(
+        "warning: an [alias] phurax in {} shadows `cargo phurax` inside the project: there cargo \
+         runs that alias instead of cargo-phurax. Keep working on it from outside with \
+         `--project`, or call `cargo-phurax …` directly; do not type `cargo phurax …` inside it, \
+         and remove the alias if it is not yours.\n",
+        sources.join(", ")
+    )
 }
 
 #[cfg(test)]
@@ -122,8 +158,53 @@ mod tests {
         let refused = message(&s, true);
         assert!(refused.contains("Not going on"), "{refused}");
         assert!(refused.contains("`cargo-phurax pki ca`"), "{refused}");
+        assert!(refused.contains("--project"), "{refused}");
         let warned = message(&s, false);
         assert!(warned.starts_with("warning: "), "{warned}");
         assert!(warned.contains("x/.cargo/config.toml"), "{warned}");
+        for text in [&refused, &warned] {
+            assert!(text.contains(SHELL_FUNCTION), "{text}");
+        }
+        let project = project_message(&s);
+        assert!(project.contains("inside the project"), "{project}");
+        assert!(project.contains("x/.cargo/config.toml"), "{project}");
+    }
+
+    /// The shell function sends `cargo phurax …` to cargo-phurax with the
+    /// rest of the arguments, and everything else to cargo, also where a
+    /// checkout's alias shadows `cargo phurax`.
+    #[cfg(unix)]
+    #[test]
+    fn the_shell_function_bypasses_a_checkout_alias() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let bin = root.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        for (name, tag) in [("cargo-phurax", "PHURAX"), ("cargo", "CARGO")] {
+            let f = bin.join(name);
+            std::fs::write(&f, format!("#!/bin/sh\necho {tag} \"$@\"\n")).unwrap();
+            std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let project = root.path().join("p");
+        std::fs::create_dir_all(project.join(".cargo")).unwrap();
+        std::fs::write(
+            project.join(".cargo/config.toml"),
+            "[alias]\nphurax = [\"run\", \"--\"]\n",
+        )
+        .unwrap();
+        let path = format!("{}:/usr/bin:/bin", bin.display());
+        let out = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(format!(
+                "{SHELL_FUNCTION}\ncargo phurax pki ca --dir 'a b'\ncargo build\ncargo"
+            ))
+            .current_dir(&project)
+            .env("PATH", path)
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            "PHURAX pki ca --dir a b\nCARGO build\nCARGO\n"
+        );
     }
 }

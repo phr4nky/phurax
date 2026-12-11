@@ -1,7 +1,7 @@
 //! The AI bill of materials: the [`Register`] as CycloneDX 1.6 (models as
 //! `machine-learning-model` components, declared uses and agents as
 //! applications that depend on them), and the findings an AI governance
-//! review asks about first (`cargo phurax aibom --check`). The findings are
+//! review asks about first (`cargo-phurax aibom --check`). The findings are
 //! practices common to AI rules and standards (risk classes, tamper-evident
 //! records, access, oversight, transparency); which rules apply depends on
 //! where the system is used.
@@ -14,7 +14,7 @@ use crate::governance::Register;
 /// Something a review of the AI use should look at.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Finding {
-    /// `error` fails `cargo phurax aibom --check`; `note` only informs.
+    /// `error` fails `cargo-phurax aibom --check`; `note` only informs.
     pub level: &'static str,
     /// What it is about: `llm`, `purpose:<name>` or `agent:<name>`.
     pub subject: String,
@@ -101,7 +101,7 @@ impl Register {
                             &subject,
                             format!(
                                 "a high-risk use needs records that cannot be altered unnoticed: \
-                                 `cargo phurax add audit-trail`, and keep them as long as the \
+                                 `cargo-phurax add audit-trail`, and keep them as long as the \
                                  rules that apply to you require{}",
                                 self.eu(" (EU AI Act Art. 12; deployers keep logs at least six months, Art. 26)")
                             ),
@@ -165,7 +165,7 @@ impl Register {
     }
 
     /// The register as CycloneDX 1.6 components (with `bom-ref`s and
-    /// dependencies), for `cargo phurax aibom`.
+    /// dependencies), for `cargo-phurax aibom`.
     pub fn to_cyclonedx(&self) -> (Vec<Value>, Vec<Value>) {
         let mut components = Vec::new();
         let mut dependencies = Vec::new();

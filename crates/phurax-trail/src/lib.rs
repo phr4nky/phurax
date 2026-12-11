@@ -14,7 +14,7 @@
 //! stay verifiable.
 //!
 //! [`Writer`] produces records; [`verify`] checks exported logs
-//! (`cargo phurax audit-trail verify`).
+//! (`cargo-phurax audit-trail verify`).
 
 use std::collections::BTreeMap;
 
@@ -418,7 +418,7 @@ pub fn verify_with<'a>(
             );
         } else {
             report.errors.push(
-                "no trusted public key given: pass the public key printed by `cargo phurax \
+                "no trusted public key given: pass the public key printed by `cargo-phurax \
                  audit-trail key`, kept where the application cannot change it, with \
                  --public-key ID=KEY or ID=@FILE (the key named in the trail proves nothing \
                  against someone who rewrote the whole trail; --unpinned checks consistency \

@@ -1,6 +1,6 @@
 //! Data classification: declare on the struct which fields hold personal,
 //! sensitive or secret data; Phurax keeps them out of `Debug` output (and so
-//! out of logs) and lists where they live and flow (`cargo phurax data-map`).
+//! out of logs) and lists where they live and flow (`cargo-phurax data-map`).
 //!
 //! ```ignore
 //! #[derive(Entity, Classified, Serialize, Deserialize)]
@@ -97,7 +97,7 @@ fn carried(
 
 /// The classified types (with their table, if an entity) and the endpoints
 /// that receive or return them: the `data` section of the application's
-/// self-report, read by `cargo phurax data-map`. An endpoint lists a
+/// self-report, read by `cargo-phurax data-map`. An endpoint lists a
 /// classified type also when it is nested in the request or response (in a
 /// field of a classified type, or anywhere the JSON schema reaches).
 /// Metadata only: no value of any field.

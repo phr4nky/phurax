@@ -16,7 +16,7 @@ one only silences the message.
 | `only one of #[permit_all], #[authenticated], …` | Keep one rule. Two conditions: use a permission that both roles are granted, or check the resource with a `Policy`. | — |
 | `#[signed_url] works on #[get] endpoints only` | Let the link open a page or a `GET` that shows what will happen; the change itself is a `POST` with `#[authenticated]` (or a permission). | Making the change on `GET` so a link can trigger it. |
 | `#[signed_url] is for #[get] endpoints of a #[controller]` | Tools, GraphQL fields and RPCs need a caller identity: use `#[authenticated]`, `#[roles_allowed]` or `#[permissions_allowed]`. | — |
-| `#[authenticated], #[roles_allowed] and #[permissions_allowed] need an authentication mechanism` | `cargo phurax add oidc`, once per project. Tests then leave it out with `.without("oidc")` and use `TestIdentity` (recipe `api_test.rs`). | Changing the rule to `#[permit_all]`. |
+| `#[authenticated], #[roles_allowed] and #[permissions_allowed] need an authentication mechanism` | `cargo-phurax add oidc`, once per project. Tests then leave it out with `.without("oidc")` and use `TestIdentity` (recipe `api_test.rs`). | Changing the rule to `#[permit_all]`. |
 | `a required permission is a concrete name` | Require `documents:read`; grant `documents:*` in `[auth.permissions]`. | — |
 | `` `X` cannot be injected `` | Put `#[service]` (or `#[config("section")]`) on `X`, or remove `#[inject]` so the field uses `Default`. | — |
 | `path … has the placeholder {id}, but … has no parameter named id` | Name the parameter like the placeholder. | — |
@@ -25,17 +25,17 @@ one only silences the message.
 | `link = "…" must be an https:// URL or a path starting with /` | Point to the migration notes over `https://`, or a path of this API (`/docs/migrate-v2`). | `http://` links or a `//host` link. |
 | `#[api_deprecated] needs since = "YYYY-MM-DD"` | Add the day the endpoint is (or will be) deprecated. | — |
 | `endpoint methods take &self` | Keep state in an injected service behind a lock, or in the database. | — |
-| `… needs the X feature of phurax (cargo phurax add X)` | Run the command it names. | Adding the crate behind the feature as a dependency of your own. |
-| `#[consumer] needs a message broker` | `cargo phurax add nats` (or `kafka`). | — |
+| `… needs the X feature of phurax (cargo-phurax add X)` | Run the command it names. | Adding the crate behind the feature as a dependency of your own. |
+| `#[consumer] needs a message broker` | `cargo-phurax add nats` (or `kafka`). | — |
 | `invalid topic` | Letters, digits, `.`, `_`, `-`; one topic per `#[incoming]`. No wildcards. | — |
 | `#[agent] needs a doc comment` / `#[agent] goes on a unit struct` | Write the instructions as the doc comment. Inject what the tools need into their `#[tools]` service, not into the agent. | — |
-| `#[agent] needs the llm feature` | `cargo phurax add llm`. | — |
+| `#[agent] needs the llm feature` | `cargo-phurax add llm`. | — |
 | `approve lists \`x\`, which is not in tools` | Add the tool to `tools = [...]`: only an agent's own tools can wait for approval. | — |
 | `approvers without approve` | List the tools whose calls are reviewed (`approve = ["cancel_order"]`); approvers only decide what the reviewer leaves to a person. | — |
 | `mode = "human" needs approvers` / `reviewer = "x" is not a key of [llm.models]` | Name approver roles, or use `[llm.approvals] mode = "auto"`; set `reviewer` to a configured model. | Giving the caller's own role as approver: the caller can never approve its own call. |
 | `field … has no field number: add #[tag(N)]` | Give every field of a `#[grpc_message]` its number. Never change or reuse a number once clients exist. | — |
 | `protobuf has no such integer` | `i32`, `i64`, `u32` or `u64`. | — |
-| `this version of phurax reports no crypto inventory` (`cargo phurax cbom`) | Update the `phurax` dependency of the application to the version of `cargo-phurax`. | — |
+| `this version of phurax reports no crypto inventory` (`cargo-phurax cbom`) | Update the `phurax` dependency of the application to the version of `cargo-phurax`. | — |
 | `network.post_quantum = "…": this process already uses another TLS policy` | Use the same `[network] post_quantum` for every application started in one process (tests included), or start them in separate processes. | Calling `rustls::crypto::CryptoProvider::install_default` yourself. |
 | A TLS handshake fails with `post_quantum = "require"` | The server offers no hybrid post-quantum group (X25519MLKEM768, SECP256R1MLKEM768): upgrade it (OpenSSL 3.5+, BoringSSL, rustls, Go 1.24+) or use `"prefer"` for now. | Turning off certificate checks. |
 | `` `X` is not a gRPC message `` | `#[grpc_message]` on the struct, above `#[derive(…)]`. | — |
@@ -56,32 +56,32 @@ one only silences the message.
 | `` `handle` must be `async fn handle(&self, req: Request, next: Next) -> Result<Response>` `` | Use exactly that signature; to answer without the endpoint return a response or an `Err` without calling `next.run`. | — |
 | A middleware sets a different `Principal` and the endpoint does not see it | On purpose: the endpoint gets the principal its access rule checked. Put derived data in a request extension of your own type instead. | — |
 | A method of `repo` does not exist on an entity with `#[tenant]` | Call it on `repo.tenant(&tenant)`. | Removing `#[tenant]`. |
-| `#[incoming(…, idempotent)] records handled messages in a database` | Enable the project's database feature (`cargo phurax add postgres`, or `mysql`, `sqlite`, `mssql`, `oracle`, `mongodb`). | Dropping `idempotent` when duplicates matter. |
+| `#[incoming(…, idempotent)] records handled messages in a database` | Enable the project's database feature (`cargo-phurax add postgres`, or `mysql`, `sqlite`, `mssql`, `oracle`, `mongodb`). | Dropping `idempotent` when duplicates matter. |
 | `#[incoming(…, idempotent)] needs a database with transactions; Cassandra has none` | Keep Cassandra for the data and make the handler idempotent itself (an upsert keyed by the message id), or move the data that must change exactly once to a database with transactions. | Recording the id in a second statement after the handler: a crash in between handles the message twice. |
 | `find clause … is refused` / `order_by … is refused` (500, in the log) | Write a plain condition with placeholders: no `;`, comments, backslashes, unbalanced parentheses or quotes. Put values in `bind`, LIKE patterns too. | Splitting the clause to get past the check. |
 | `` cannot find `Outbox` in `outbox` `` / `phurax::outbox` missing | The outbox needs a database with transactions and a broker; on Cassandra it does not exist. | Publishing directly after the write (the message is lost or sent for data that was rolled back). |
 | `no function or associated item named find` with a `&str` on MongoDB / mismatched types in `find` | MongoDB filters are BSON documents: `find(doc! { "email": email })`; SQL databases take a literal clause with placeholders (`$1`, `?`, `@P1`, `:1`). | Building the clause with `format!`. |
-| `audit_trail: set key_id and signing_key` | `cargo phurax audit-trail key a1`, secret into `PHURAX_AUDIT_TRAIL__SIGNING_KEY`, `[audit_trail] key_id = "a1"`. | A key in `phurax.toml`; removing the feature in prod. |
+| `audit_trail: set key_id and signing_key` | `cargo-phurax audit-trail key a1`, secret into `PHURAX_AUDIT_TRAIL__SIGNING_KEY`, `[audit_trail] key_id = "a1"`. | A key in `phurax.toml`; removing the feature in prod. |
 | `security_events: sink = "http" needs url` / `url is set but sink = "log"` | Set both: `[security_events] sink = "http"`, `url = "https://…"` of the collector. | Dropping the feature to start. |
 | `security_events: url must use https` | An HTTPS endpoint of the collector (plain `http` only in dev and test). | `http://` in prod. |
 | `security_events: url must not carry credentials` | `token` from `PHURAX_SECURITY_EVENTS__TOKEN` (sent as Bearer). | `https://user:pass@…`. |
 | `the audit trail does not verify` (`audit-trail verify`) | Read the ERROR lines: missing or altered records, or a key that is not trusted. Pass every rotated key with `--public-key`. | Verifying without `--public-key`. |
 | `N quantum-vulnerable asset(s) this application can replace` (`verify --quantum`, `cbom --check`) | Do what each `FIX` line says (usually `[network] post_quantum = "require"`), or keep it with a reason: `[crypto.accept] "<source>" = "why, until when"`. | An empty reason; turning the check off. |
-| `encryption: no keys: run \`cargo phurax encryption-key k1\`` | Create a key, put it in the environment (`PHURAX_ENCRYPTION__KEYS__K1__KEY`), set `[encryption] primary`. | A key in `phurax.toml`; turning the feature off in prod. |
-| `signed_urls: no keys: run \`cargo phurax signed-url-key k1\`` | Create a key, put it in the environment (`PHURAX_SIGNED_URLS__KEYS__K1`), set `[signed_urls] current`. | A key in `phurax.toml`; turning the feature off in prod. |
-| `signed_urls: … is not at least 32 bytes of base64url` / `several keys: set [signed_urls] current` | The value was cut or is not from `cargo phurax signed-url-key`; with several keys name the one that signs. | — |
-| `encryption: … is not base64url` / `has N bytes, not 32` | The value was cut or is not from `cargo phurax encryption-key`; create it again. | — |
-| `encryption: … private_key does not belong to its public_key` | Both halves come from one `cargo phurax encryption-key <id> --hybrid` run. | — |
+| `encryption: no keys: run \`cargo-phurax encryption-key k1\`` | Create a key, put it in the environment (`PHURAX_ENCRYPTION__KEYS__K1__KEY`), set `[encryption] primary`. | A key in `phurax.toml`; turning the feature off in prod. |
+| `signed_urls: no keys: run \`cargo-phurax signed-url-key k1\`` | Create a key, put it in the environment (`PHURAX_SIGNED_URLS__KEYS__K1`), set `[signed_urls] current`. | A key in `phurax.toml`; turning the feature off in prod. |
+| `signed_urls: … is not at least 32 bytes of base64url` / `several keys: set [signed_urls] current` | The value was cut or is not from `cargo-phurax signed-url-key`; with several keys name the one that signs. | — |
+| `encryption: … is not base64url` / `has N bytes, not 32` | The value was cut or is not from `cargo-phurax encryption-key`; create it again. | — |
+| `encryption: … private_key does not belong to its public_key` | Both halves come from one `cargo-phurax encryption-key <id> --hybrid` run. | — |
 | `encryption: key \`x\` has no private_key on this instance` | This instance only seals (public key only): open on an instance with `…__PRIVATE_KEY`. | Copying the private key to every instance. |
 | `pagination: endpoints take a \`PageRequest\`, but no key seals their cursors` | `openssl rand -base64 32` into `PHURAX_PAGINATION__KEYS__P1` (secret store), the same value on every instance. | A key in `phurax.toml`; one key per instance (cursors then fail on the others). |
 | `pagination: pagination.keys.<id> … is not 32 bytes of base64` | Create the key again with `openssl rand -base64 32`; the value was cut or is a password. | Padding a short password to 32 characters. |
 | `pagination: several keys: set [pagination] current` / `current = "x" has no key` | Set `current` to the newest key and keep the older ones until `ttl_secs` passed. | Deleting the old key at once: every open cursor turns into a 400. |
 | `invalid or expired cursor` (400) | The client starts again without `cursor`. Cursors only work on the endpoint and for the user and tenant that got them, until `ttl_secs`. | Raising `ttl_secs` to hours or days to hide it; building cursors yourself. |
 | `a sealed value does not open` (500, reason in the log) | Open with the same context as `seal`; keep old keys configured until values are resealed. | — |
-| `#[tasks] needs the \`tasks\` feature of phurax and a database with transactions` | `cargo phurax add tasks` and a database feature other than `cassandra`. | `tokio::spawn` after the commit (lost on a restart, never retried). |
+| `#[tasks] needs the \`tasks\` feature of phurax and a database with transactions` | `cargo-phurax add tasks` and a database feature other than `cassandra`. | `tokio::spawn` after the commit (lost on a restart, never retried). |
 | `a #[task] takes one argument` / `only traits defined in the current crate can be implemented` for a `#[task]` | Wrap the data in a struct of your crate with `#[derive(Serialize, Deserialize)]`; it names the task. | — |
 | `the trait bound \`X: Task\` is not satisfied` on `enqueue` | `X` has no `#[task]` method: add one in a `#[tasks]` block, or enqueue the right type. | — |
-| `#[graphql] needs the \`graphql\` feature` | `cargo phurax add graphql`. | Removing `#[graphql]` and writing a hand-made `/graphql` endpoint. |
+| `#[graphql] needs the \`graphql\` feature` | `cargo-phurax add graphql`. | Removing `#[graphql]` and writing a hand-made `/graphql` endpoint. |
 
 ## Start errors
 
@@ -168,7 +168,7 @@ A start error is a `configuration error:` line that names the key or environment
 | `409` from `approve`/`reject`: `cannot check whether the API key (or session) of … still holds` | The `Llm` was built outside the application, or without the API-key or session extension, so nothing can check the caller's credential; the call keeps waiting. Build it through the application with those extensions. |
 | `404` from `approve`/`reject`: `no tool call waits for approval` | It was decided already, expired (`[llm.approvals] ttl_secs`), or another agent's; with several instances use `[llm.approvals] store = "redis"`. |
 | Agent says `an automatic review refused this call` | The reviewer found the call does not follow from the request or breaks the policy. Sharpen `[llm.approvals.policies]`, or name `approvers` so unclear cases go to a person; check the audit event `agent.auto_approval`. |
-| `llm.approvals.store = "redis" needs …` | `cargo phurax add redis` and `[redis] url`, or `store = "memory"` on a single instance. |
+| `llm.approvals.store = "redis" needs …` | `cargo-phurax add redis` and `[redis] url`, or `store = "memory"` on a single instance. |
 | `document … says nobody may read it` | Say who may: `.roles([..])`, `.permissions([..])` or `.public()`, and `.tenant(&t)` for tenant documents. | `.public()` for internal documents. |
 | `eval: … unknown field` / `eval: case … no checks, so it would always pass` | Use the check names of the test set (`contains`, `not_contains`, `matches`, `tools`, `not_tools`, `max_tool_calls`, `cites`, `not_cites`, `status`, `judge`); give every case at least one. | A check that is always true, such as `not_contains = ["zzz"]`. |
 | `PHURAX_EVAL_BASELINE: eval: … is not a report written by PHURAX_EVAL_DIR` | Point `PHURAX_EVAL_BASELINE` at a directory of reports from an earlier run (`<set>.json`, unchanged), or restore them again. | Deleting the variable to hide the failure. |
@@ -178,10 +178,10 @@ A start error is a `configuration error:` line that names the key or environment
 | `Knowledge` answers "I found nothing …" | No passage the caller may read is similar enough: check the document's readers and tenant, or lower `min_score`. | Making documents public. |
 | `503 calls to language models are switched off` / `… is out of service` | The kill switch (`Llm::set_enabled`, `[llm] enabled`) or every allowed model is off. |
 | `grpc.reflection = "authenticated" needs authentication` | Enable `oidc` (or `security` with API keys), or set `reflection = "off"`. | `reflection = "public"` in prod. |
-| grpcurl: `server does not support the reflection API` | Reflection is off in prod by default: `[grpc] reflection = "authenticated"` (send a token with `-H "authorization: Bearer …"`), or use the `.proto` files from `cargo phurax proto`. | `reflection = "public"` in prod. |
+| grpcurl: `server does not support the reflection API` | Reflection is off in prod by default: `[grpc] reflection = "authenticated"` (send a token with `-H "authorization: Bearer …"`), or use the `.proto` files from `cargo-phurax proto`. | `reflection = "public"` in prod. |
 | `415` or `505` on a gRPC method | The call was not `application/grpc` over HTTP/2. |
-| `server.tls needs cert_file and key_file (PEM)` | Point both at the PEM files (a Kubernetes TLS secret, or `cargo phurax pki issue <name>`). | — |
-| `server.tls.client_auth needs client_ca_file` / `auth.mtls needs [server.tls] with client_ca_file and client_auth` | Add the CA that issues client certificates (`pki/ca.crt` from `cargo phurax pki ca`) and `client_auth = "require"`. | `client_auth = "none"` with `[auth.mtls]`. |
+| `server.tls needs cert_file and key_file (PEM)` | Point both at the PEM files (a Kubernetes TLS secret, or `cargo-phurax pki issue <name>`). | — |
+| `server.tls.client_auth needs client_ca_file` / `auth.mtls needs [server.tls] with client_ca_file and client_auth` | Add the CA that issues client certificates (`pki/ca.crt` from `cargo-phurax pki ca`) and `client_auth = "require"`. | `client_auth = "none"` with `[auth.mtls]`. |
 | `auth.mtls.clients.<key>.name: a DNS name or IP address …` | Use the DNS name in the client certificate's subject alternative names, no wildcard. | — |
 | `401` for a service calling with a client certificate | The certificate names no `[auth.mtls.clients]` entry (see the `phurax::audit` warning), or the request also carries a token or API key, which wins. Add the client with its roles. | `#[permit_all]` on the endpoint. |
 | TLS handshake fails: `certificate unknown` / `UnknownIssuer` | The client certificate is not from `client_ca_file`, or the client does not trust the server's CA (`[rest_clients.<name>.tls] ca_cert`). | Turning off certificate verification. |
@@ -190,7 +190,7 @@ A start error is a `configuration error:` line that names the key or environment
 | `erasure: the subject id has 1 to 200 bytes …` | Use an opaque id (customer number, UUID). | E-mail addresses as subject ids. |
 | `Erasure::open` returns `None` | The subject was erased; show the data as deleted. | Recreating the old data. |
 | `aibom`: `no risk class: set [llm.purposes.<name>] risk = …` | Classify the use: `minimal`, `limited` (people talk to it or see its output) or `high` (decisions about people: credit, hiring, education, essential services …); ask the owner when unsure. | Setting `minimal` to pass the check. |
-| `aibom`: `a high-risk use needs records that cannot be altered unnoticed` | `cargo phurax add audit-trail` and keep the logs at least six months. | Lowering the risk class. |
+| `aibom`: `a high-risk use needs records that cannot be altered unnoticed` | `cargo-phurax add audit-trail` and keep the logs at least six months. | Lowering the risk class. |
 | `aibom`: `calls may name no declared use` | Declare every use in `[llm.purposes]` and pass `.purpose("…")` on each call. | `require_purpose = false`. |
 | `aibom`: `an agent with tools runs under no declared use` | `#[agent(purpose = "…", …)]`. | — |
 | `third-parties`: `who provides it? add [third_parties."host"]` | Describe the host: `provider`, and `critical = true` with `contract` and `exit_plan` if the application cannot work without it. | Leaving it out of the configuration to pass the check. |
@@ -203,4 +203,4 @@ A start error is a `configuration error:` line that names the key or environment
 | `api-diff`: `N change(s) widen access or break clients` | Undo what was not intended (a `#[permit_all]`, an added role, a dropped `#[rate_limit]` or `#[audited]`, a new required field). If it is intended, ask the owner and add `[api_diff.accept] "<id>#<digest>" = "reason"` (the key exactly as the report prints it). | Accepting a `security:` change without the owner; saving a new baseline to make the check pass. |
 | `api-diff`: `[api_diff.accept] "…" has the short 32-bit digest of an older cargo-phurax` | Review the change again, then accept it under the 32-digit key the message prints. | Copying the new key without looking at the change. |
 | `` an [alias] phurax in … shadows `cargo phurax` `` | The checkout's `.cargo/config.toml` redirects `cargo phurax`. Run the installed binary directly (`cargo-phurax audit`, `cargo-phurax pki ca`) and remove the alias if it is not yours. | Running `cargo phurax …` in that checkout anyway. |
-| `api-diff`: `… is not an api-diff snapshot` / `cannot read …` | `cargo phurax api-diff --save api-baseline.json` on the released version, commit the file. | — |
+| `api-diff`: `… is not an api-diff snapshot` / `cannot read …` | `cargo-phurax api-diff --save api-baseline.json` on the released version, commit the file. | — |

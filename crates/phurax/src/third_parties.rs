@@ -2,7 +2,7 @@
 //! application it connects to (APIs, LLM providers, databases, caches,
 //! brokers, identity providers, secret stores, mail and telemetry servers,
 //! webhook targets), read from the configuration of a profile, for
-//! outsourcing, supply-chain and vendor reviews (`cargo phurax third-parties`).
+//! outsourcing, supply-chain and vendor reviews (`cargo-phurax third-parties`).
 //!
 //! Endpoints are reduced to scheme, host and port: never credentials, paths
 //! or query strings. What the configuration cannot know is described per host
@@ -92,7 +92,7 @@ pub struct Provider {
     pub data: Vec<String>,
 }
 
-/// A finding of [`findings`]: `error` fails `cargo phurax third-parties
+/// A finding of [`findings`]: `error` fails `cargo-phurax third-parties
 /// --check`.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct Finding {
@@ -418,7 +418,7 @@ pub fn to_cyclonedx(parties: &[ThirdParty], described: &BTreeMap<String, Provide
 }
 
 /// The register of the configuration in `PHURAX_PROFILE`, for
-/// `cargo phurax third-parties`.
+/// `cargo-phurax third-parties`.
 pub(crate) fn report(config: Option<&Config>) -> Value {
     let Some(config) = config else {
         return json!({"error": "the configuration does not load"});

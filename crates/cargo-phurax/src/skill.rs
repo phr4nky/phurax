@@ -1,7 +1,7 @@
 //! The Phurax skill for coding agents: a guide, a reference, and recipes
 //! that are compiled and tested with the framework
 //! (`crates/phurax/tests/skill_recipes*.rs`). Embedded here, so the skill an
-//! agent reads always matches the installed `cargo phurax`.
+//! agent reads always matches the installed `cargo-phurax`.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -163,6 +163,74 @@ mod tests {
         );
     }
 
+    /// Every command the documentation, the agent skill, the generated files
+    /// and the messages of the workspace tell someone to run calls the
+    /// binary (`cargo-phurax <command>`): typed in a checkout someone else
+    /// wrote, `cargo phurax <command>` runs the checkout's `[alias] phurax`.
+    /// Only text about that alias may name `cargo phurax` (followed by
+    /// `…`, `<command>` or a backtick, never by a command).
+    #[test]
+    fn every_invocation_calls_the_binary() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let mut files: Vec<std::path::PathBuf> =
+            ["README.md", "llms.txt", "ENTERPRISE.md", "AGENTS.md"]
+                .iter()
+                .map(|f| root.join(f))
+                .collect();
+        let mut dirs = vec![
+            root.join("crates"),
+            root.join("examples"),
+            root.join(".github"),
+        ];
+        while let Some(dir) = dirs.pop() {
+            for entry in fs::read_dir(&dir).unwrap().flatten() {
+                let path = entry.path();
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if path.is_dir() {
+                    if name != "target" && !name.starts_with('.') || name == ".github" {
+                        dirs.push(path);
+                    }
+                } else if [".rs", ".md", ".txt", ".toml", ".stderr", ".yml", "ignore"]
+                    .iter()
+                    .any(|e| name.ends_with(e))
+                    // Explains the alias, with examples of what not to type.
+                    && name != "shadow.rs"
+                {
+                    files.push(path);
+                }
+            }
+        }
+        let needle = ["cargo", " phurax "].concat();
+        let mut found = Vec::new();
+        for file in &files {
+            let Ok(text) = fs::read_to_string(file) else {
+                continue;
+            };
+            // Words joined by single spaces, comment markers dropped, so a
+            // command broken over two lines is found as well.
+            let flat = text
+                .split_whitespace()
+                .filter(|w| !["//", "///", "//!", "#", "*", ">"].contains(w))
+                .collect::<Vec<_>>()
+                .join(" ");
+            for (at, _) in flat.match_indices(&needle) {
+                let next = flat[at + needle.len()..].chars().next();
+                if next.is_some_and(|c| c.is_ascii_lowercase() || c == '-') {
+                    found.push(format!(
+                        "{}: {}",
+                        file.display(),
+                        &flat[at..(at + 40).min(flat.len())]
+                    ));
+                }
+            }
+        }
+        assert!(
+            found.is_empty(),
+            "say `cargo-phurax …`:\n{}",
+            found.join("\n")
+        );
+    }
+
     /// The guide names only commands and extensions that exist.
     #[test]
     fn the_guide_names_real_commands() {
@@ -184,7 +252,7 @@ mod tests {
             "aibom",
         ] {
             assert!(
-                skill.contains(&format!("cargo phurax {command}")),
+                skill.contains(&format!("cargo-phurax {command}")),
                 "{command}"
             );
         }

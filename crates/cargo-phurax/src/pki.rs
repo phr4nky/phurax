@@ -1,4 +1,4 @@
-//! `cargo phurax pki`: an internal certificate authority for service-to-
+//! `cargo-phurax pki`: an internal certificate authority for service-to-
 //! service TLS and mTLS, with ML-DSA-65 (FIPS 204) signatures by default.
 
 use std::fs;
@@ -482,7 +482,7 @@ fn serial(params: &mut rcgen::CertificateParams) -> Result<()> {
     Ok(())
 }
 
-/// `cargo phurax pki ca`: a new root in `dir` (ca.crt, ca.key).
+/// `cargo-phurax pki ca`: a new root in `dir` (ca.crt, ca.key).
 pub fn ca(
     dir: &Path,
     name: &str,
@@ -521,7 +521,7 @@ pub fn ca(
     Ok(format!(
         "{}Internal CA `{name}` ({algorithm}, {days} days):\n\n  {}  trust it: [server.tls] \
          client_ca_file, [rest_clients.<name>.tls] ca_cert\n  {}  keep it offline or in your \
-         secret store; it signs every certificate\n\nIssue certificates with `cargo phurax pki \
+         secret store; it signs every certificate\n\nIssue certificates with `cargo-phurax pki \
          issue <dns-name>`.\n",
         warning.unwrap_or_default(),
         crt.display(),
@@ -529,7 +529,7 @@ pub fn ca(
     ))
 }
 
-/// `cargo phurax pki issue`: a certificate for `name`, signed by the CA in
+/// `cargo-phurax pki issue`: a certificate for `name`, signed by the CA in
 /// `dir`.
 pub fn issue(
     dir: &Path,
@@ -566,7 +566,7 @@ pub fn issue(
         let path = dir.join(f);
         fs::read_to_string(&path).with_context(|| {
             format!(
-                "cannot read {}: create the CA first with `cargo phurax pki ca`",
+                "cannot read {}: create the CA first with `cargo-phurax pki ca`",
                 path.display()
             )
         })

@@ -1,6 +1,6 @@
 /target
 .env
 sbom.cdx.json
-# Private keys from `cargo phurax pki`: never commit them.
+# Private keys from `cargo-phurax pki`: never commit them.
 /pki/
 *.key
