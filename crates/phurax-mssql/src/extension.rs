@@ -16,9 +16,6 @@ use crate::{Db, KIND};
 /// The database the Dev Service creates.
 #[cfg(feature = "devservices")]
 const DEV_DATABASE: &str = "phurax";
-/// The `sa` password of the Dev Service container (local, throwaway).
-#[cfg(feature = "devservices")]
-const DEV_PASSWORD: &str = "Phurax-dev-2026";
 
 /// Starts the pool, runs migrations and registers the health check `mssql`.
 /// In dev and test without `db.url`, it starts a SQL Server Dev Service.
@@ -58,14 +55,16 @@ async fn dev_url(config: &Config) -> Result<Option<String>> {
         )?;
         let spec = phurax_devservices::DevService::new("mssql", image, 1433)
             .env("ACCEPT_EULA", "Y")
-            .env("MSSQL_SA_PASSWORD", DEV_PASSWORD)
+            .secret_env("MSSQL_SA_PASSWORD")
             .env("MSSQL_PID", "Developer")
             .platform("linux/amd64");
         let r = phurax_devservices::start(config, &spec).await?;
         // The container's certificate is self-signed.
         return Ok(Some(format!(
-            "mssql://sa:{DEV_PASSWORD}@{}:{}/{DEV_DATABASE}?trust_server_certificate=true",
-            r.host, r.port
+            "mssql://sa:{}@{}:{}/{DEV_DATABASE}?trust_server_certificate=true",
+            r.require_secret("mssql")?,
+            r.host,
+            r.port
         )));
     }
     #[allow(unreachable_code)]

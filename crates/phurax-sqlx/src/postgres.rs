@@ -106,12 +106,14 @@ impl Dialect for Postgres {
                 let image = phurax_devservices::image(config, "postgres", "postgres:17-alpine")?;
                 let spec = phurax_devservices::DevService::new("postgres", image, 5432)
                     .env("POSTGRES_USER", "phurax")
-                    .env("POSTGRES_PASSWORD", "phurax")
+                    .secret_env("POSTGRES_PASSWORD")
                     .env("POSTGRES_DB", "phurax");
                 if let Some(r) = crate::dialect::dev_container(config, spec).await? {
                     return Ok(Some(format!(
-                        "postgres://phurax:phurax@{}:{}/phurax",
-                        r.host, r.port
+                        "postgres://phurax:{}@{}:{}/phurax",
+                        r.require_secret("postgres")?,
+                        r.host,
+                        r.port
                     )));
                 }
             }

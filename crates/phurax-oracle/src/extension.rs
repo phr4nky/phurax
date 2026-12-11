@@ -296,13 +296,16 @@ async fn dev_url(config: &Config) -> Result<Option<String>> {
     }
     let image = phurax_devservices::image(config, "oracle", DEV_IMAGE)?;
     let spec = phurax_devservices::DevService::new("oracle", image, 1521)
-        .env("ORACLE_PASSWORD", "phurax")
+        // SYS/SYSTEM and the application user share the generated password.
+        .secret_env("ORACLE_PASSWORD")
         .env("APP_USER", "phurax")
-        .env("APP_USER_PASSWORD", "phurax");
+        .secret_env("APP_USER_PASSWORD");
     let r = phurax_devservices::start(config, &spec).await?;
     Ok(Some(format!(
-        "oracle://phurax:phurax@{}:{}/FREEPDB1",
-        r.host, r.port
+        "oracle://phurax:{}@{}:{}/FREEPDB1",
+        r.require_secret("oracle")?,
+        r.host,
+        r.port
     )))
 }
 
