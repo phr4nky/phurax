@@ -1,5 +1,5 @@
 //! Records the commit cargo-phurax is built from (`PHURAX_GIT_REV`), so
-//! `cargo phurax new` pins new projects to the same Phurax source.
+//! `cargo-phurax new` pins new projects to the same Phurax source.
 //!
 //! Reads the git files of the Phurax checkout directly; runs no git. Only a
 //! checkout of Phurax itself counts: `crates/phurax/Cargo.toml` next to this

@@ -8,7 +8,7 @@
 //! max_ttl_secs = 86400    # the longest lifetime of a link (default 1 day)
 //!
 //! [signed_urls.keys]
-//! k1 = "…"                # PHURAX_SIGNED_URLS__KEYS__K1, from `cargo phurax signed-url-key k1`
+//! k1 = "…"                # PHURAX_SIGNED_URLS__KEYS__K1, from `cargo-phurax signed-url-key k1`
 //! ```
 //!
 //! A link is the path and query of the endpoint plus `exp` (expiry, Unix
@@ -209,7 +209,7 @@ impl SignedUrls {
         if cfg.keys.is_empty() {
             if !config.profile().is_dev_or_test() {
                 return Err(config_error(
-                    "no keys: run `cargo phurax signed-url-key k1`, put the key in the \
+                    "no keys: run `cargo-phurax signed-url-key k1`, put the key in the \
                      environment (PHURAX_SIGNED_URLS__KEYS__K1) and set [signed_urls] \
                      current = \"k1\"",
                 ));
@@ -247,7 +247,7 @@ impl SignedUrls {
                 .ok_or_else(|| {
                     config_error(format!(
                         "signed_urls.keys.{id} ({env}) is not at least {MIN_KEY_LEN} bytes of \
-                         base64url; create a key with `cargo phurax signed-url-key {id}`"
+                         base64url; create a key with `cargo-phurax signed-url-key {id}`"
                     ))
                 })?;
             keys.insert(id.clone(), hmac::Key::new(hmac::HMAC_SHA256, &bytes));
@@ -718,7 +718,7 @@ mod tests {
             .err()
             .unwrap()
             .to_string();
-        assert!(err.contains("cargo phurax signed-url-key k1"), "{err}");
+        assert!(err.contains("cargo-phurax signed-url-key k1"), "{err}");
         let two = format!("[signed_urls.keys]\na = \"{0}\"\nb = \"{0}\"\n", key());
         assert!(with(&two, Profile::Prod).is_err());
         let missing = format!(

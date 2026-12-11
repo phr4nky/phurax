@@ -787,7 +787,7 @@ impl Llm {
             if !aibom::REGULATIONS.contains(&r.as_str()) {
                 return Err(Error::config(format!(
                     "llm.regulations: `{r}` is unknown (known: {:?}); leave it out unless you \
-                     want its references in `cargo phurax aibom`",
+                     want its references in `cargo-phurax aibom`",
                     aibom::REGULATIONS
                 )));
             }
@@ -2146,7 +2146,7 @@ impl Extension for LlmExtension {
 #[cfg(not(feature = "redis"))]
 fn redis_approvals(_: &Container) -> Result<Arc<dyn ApprovalStore>> {
     Err(Error::config(
-        "llm.approvals.store = \"redis\" needs the `redis` feature of phurax (`cargo phurax add redis`)",
+        "llm.approvals.store = \"redis\" needs the `redis` feature of phurax (`cargo-phurax add redis`)",
     ))
 }
 
@@ -2164,7 +2164,7 @@ fn redis_approvals(container: &Container) -> Result<Arc<dyn ApprovalStore>> {
 #[cfg(not(feature = "redis"))]
 fn redis_store(_: &Container) -> Result<Arc<dyn BudgetStore>> {
     Err(Error::config(
-        "llm.budget.store = \"redis\" needs the `redis` feature of phurax (`cargo phurax add redis`)",
+        "llm.budget.store = \"redis\" needs the `redis` feature of phurax (`cargo-phurax add redis`)",
     ))
 }
 

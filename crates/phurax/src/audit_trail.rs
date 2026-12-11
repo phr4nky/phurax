@@ -2,7 +2,7 @@
 //! denied policies, MCP tools, LLM switches, your own
 //! `tracing::info!(target: "phurax::audit", …)`) is also logged as a
 //! hash-chained record, and checkpoints are signed with ML-DSA-65.
-//! `cargo phurax audit-trail verify` proves that no record of an exported log
+//! `cargo-phurax audit-trail verify` proves that no record of an exported log
 //! was altered, removed, inserted or reordered up to its last signed record;
 //! records cut after that and whole chains left out are only found against
 //! expectations from outside the log ([`Expect`]). See [`phurax_trail`] for
@@ -11,7 +11,7 @@
 //! ```toml
 //! [audit_trail]
 //! key_id = "a2026"
-//! # signing_key from PHURAX_AUDIT_TRAIL__SIGNING_KEY (`cargo phurax audit-trail key a2026`)
+//! # signing_key from PHURAX_AUDIT_TRAIL__SIGNING_KEY (`cargo-phurax audit-trail key a2026`)
 //! checkpoint_secs = 60
 //! checkpoint_every = 1000
 //! ```
@@ -42,7 +42,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use phurax_core::{Config, Container, Error, Result};
 use phurax_trail::{FIELD, SigningKey, Writer};
 
-/// Checks exported trails (what `cargo phurax audit-trail verify` runs).
+/// Checks exported trails (what `cargo-phurax audit-trail verify` runs).
 pub use phurax_trail::{Expect, Report, verify, verify_with};
 use serde_json::{Map, Value};
 use tokio::sync::{mpsc, oneshot};
@@ -285,12 +285,12 @@ fn signing_key(config: &Config, cfg: &TrailConfig) -> Result<(SigningKey, bool)>
             let seed = B64.decode(seed.trim()).map_err(|_| {
                 config_error(
                     "signing_key (PHURAX_AUDIT_TRAIL__SIGNING_KEY) is not base64url; create one \
-                     with `cargo phurax audit-trail key <id>`",
+                     with `cargo-phurax audit-trail key <id>`",
                 )
             })?;
             let key = SigningKey::from_seed(id, &seed).map_err(|e| {
                 config_error(format!(
-                    "{e}; create the key with `cargo phurax audit-trail key <id>`"
+                    "{e}; create the key with `cargo-phurax audit-trail key <id>`"
                 ))
             })?;
             Ok((key, false))
@@ -304,7 +304,7 @@ fn signing_key(config: &Config, cfg: &TrailConfig) -> Result<(SigningKey, bool)>
         }
         _ => Err(config_error(
             "set key_id and signing_key (PHURAX_AUDIT_TRAIL__SIGNING_KEY, from the environment or \
-             [secrets]): `cargo phurax audit-trail key a1` prints both",
+             [secrets]): `cargo-phurax audit-trail key a1` prints both",
         )),
     }
 }
@@ -615,7 +615,7 @@ mod tests {
             Ok(_) => panic!("accepted {toml}"),
             Err(e) => e.to_string(),
         };
-        assert!(err("").contains("cargo phurax audit-trail key"));
+        assert!(err("").contains("cargo-phurax audit-trail key"));
         assert!(err("[audit_trail]\nkey_id = \"a1\"\n").contains("signing_key"));
         assert!(
             err("[audit_trail]\nkey_id = \"a1\"\nsigning_key = \"%%\"\n").contains("base64url")

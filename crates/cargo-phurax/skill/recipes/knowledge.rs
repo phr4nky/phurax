@@ -1,4 +1,4 @@
-//! Recipe: answers from your documents (RAG). `cargo phurax add knowledge`.
+//! Recipe: answers from your documents (RAG). `cargo-phurax add knowledge`.
 //!
 //! ```toml
 //! [llm]

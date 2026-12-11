@@ -1,7 +1,7 @@
 //! Recipe: REST endpoints with configuration, validation, errors, access
 //! rules and a policy.
 //!
-//! Protected endpoints need a way to log in: run `cargo phurax add oidc`
+//! Protected endpoints need a way to log in: run `cargo-phurax add oidc`
 //! once (without it `#[authenticated]` and the other rules do not build).
 //! Tests need no login server, see `api_test.rs`.
 //!

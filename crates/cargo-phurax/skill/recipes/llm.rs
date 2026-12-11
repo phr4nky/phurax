@@ -1,4 +1,4 @@
-//! Recipe: calling a language model. `cargo phurax add llm`.
+//! Recipe: calling a language model. `cargo-phurax add llm`.
 //!
 //! ```toml
 //! [llm.models.claude]

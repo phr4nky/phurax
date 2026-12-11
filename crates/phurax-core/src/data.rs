@@ -2,7 +2,7 @@
 //! data, declared on the struct with `#[derive(Classified)]` and
 //! `#[data(…)]`. The derive writes a `Debug` that never prints those values
 //! and registers the metadata here, for the OpenAPI document
-//! (`x-data-classification`) and the data map (`cargo phurax data-map`).
+//! (`x-data-classification`) and the data map (`cargo-phurax data-map`).
 //!
 //! Only metadata is kept: type and field names, classes, purposes and
 //! retention periods. Never values.

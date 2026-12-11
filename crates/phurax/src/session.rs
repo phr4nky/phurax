@@ -115,7 +115,7 @@ struct SessionMiddleware(phurax_web::middleware::GlobalChain);
 #[cfg(not(feature = "redis"))]
 fn redis_store(_: &Container, _: usize, _: usize) -> Result<Arc<dyn SessionStore>> {
     Err(Error::config(
-        "auth.session.store = \"redis\" needs the `redis` feature of phurax (`cargo phurax add redis`)",
+        "auth.session.store = \"redis\" needs the `redis` feature of phurax (`cargo-phurax add redis`)",
     ))
 }
 

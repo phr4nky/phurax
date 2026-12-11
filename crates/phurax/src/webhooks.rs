@@ -395,7 +395,7 @@ impl Component for Webhooks {
                 Some("redis") => {
                     return Err(Error::config(
                         "webhooks.replay_store = \"redis\" needs the `redis` feature of phurax \
-                         (`cargo phurax add redis`)",
+                         (`cargo-phurax add redis`)",
                     ));
                 }
                 Some(other) => return Err(unknown_store(other)),

@@ -1,4 +1,4 @@
-//! `cargo phurax api-diff`: what a change does to the API contract and to its
+//! `cargo-phurax api-diff`: what a change does to the API contract and to its
 //! security surface, compared with a snapshot saved earlier.
 //!
 //! The snapshot holds every endpoint with its access rule, rate limit and
@@ -171,11 +171,11 @@ pub fn check_snapshot(v: &Value, file: &str) -> Result<()> {
         Some(1) => Ok(()),
         Some(n) => bail!(
             "{file} is an api-diff snapshot of format {n}, this cargo-phurax reads format 1: \
-             update cargo-phurax (or save the baseline again with `cargo phurax api-diff --save \
+             update cargo-phurax (or save the baseline again with `cargo-phurax api-diff --save \
              {file}`)"
         ),
         None => bail!(
-            "{file} is not an api-diff snapshot: write one with `cargo phurax api-diff --save {file}`"
+            "{file} is not an api-diff snapshot: write one with `cargo-phurax api-diff --save {file}`"
         ),
     }
 }

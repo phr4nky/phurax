@@ -1,4 +1,4 @@
-//! The REST recipe of the Phurax skill (`cargo phurax skill`) and its test
+//! The REST recipe of the Phurax skill (`cargo-phurax skill`) and its test
 //! recipe, run as they are shipped: what agents copy is known to work.
 
 #[allow(dead_code)]

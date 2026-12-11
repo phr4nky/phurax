@@ -1,4 +1,4 @@
-error: #[tasks] needs the `tasks` feature of phurax and a database with transactions (`cargo phurax add tasks` and postgres, mysql, sqlite, mssql, oracle or mongodb)
+error: #[tasks] needs the `tasks` feature of phurax and a database with transactions (`cargo-phurax add tasks` and postgres, mysql, sqlite, mssql, oracle or mongodb)
   --> tests/ui/tasks_without_feature.rs:11:1
    |
 11 | #[tasks]

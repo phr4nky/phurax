@@ -747,7 +747,7 @@ fn build_schema(cfg: &GraphqlConfig, prod: bool, state: &Arc<State>) -> Result<S
         .map_err(|e| Error::config(format!("graphql: {e}")))
 }
 
-/// The schema in SDL, for `cargo phurax` and the Dev UI.
+/// The schema in SDL, for `cargo-phurax` and the Dev UI.
 pub fn sdl(container: &Container) -> Option<String> {
     container.try_get::<GraphqlSdl>().map(|s| s.0.clone())
 }

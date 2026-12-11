@@ -7,7 +7,7 @@
 //! primary = "k2026"
 //!
 //! [encryption.keys.k2026]
-//! key = "…"          # PHURAX_ENCRYPTION__KEYS__K2026__KEY, from `cargo phurax encryption-key k2026`
+//! key = "…"          # PHURAX_ENCRYPTION__KEYS__K2026__KEY, from `cargo-phurax encryption-key k2026`
 //! ```
 //!
 //! Two kinds of keys:
@@ -120,13 +120,13 @@ fn decode_key(id: &str, field: &str, value: &str, len: usize) -> Result<Vec<u8>>
     let bytes = B64.decode(value.trim()).map_err(|_| {
         config_error(format!(
             "encryption.keys.{id}.{field} ({env}) is not base64url; create keys with \
-             `cargo phurax encryption-key {id}`"
+             `cargo-phurax encryption-key {id}`"
         ))
     })?;
     if bytes.len() != len {
         return Err(config_error(format!(
             "encryption.keys.{id}.{field} ({env}) has {} bytes, not {len}; create keys with \
-             `cargo phurax encryption-key {id}`",
+             `cargo-phurax encryption-key {id}`",
             bytes.len()
         )));
     }
@@ -218,7 +218,7 @@ impl Encryption {
         if cfg.keys.is_empty() {
             if !config.profile().is_dev_or_test() {
                 return Err(config_error(
-                    "no keys: run `cargo phurax encryption-key k1`, put the key in the \
+                    "no keys: run `cargo-phurax encryption-key k1`, put the key in the \
                      environment (PHURAX_ENCRYPTION__KEYS__K1__KEY) and set \
                      [encryption] primary = \"k1\"",
                 ));
@@ -307,7 +307,7 @@ impl Encryption {
                     .ok_or_else(|| {
                         config_error(
                             "index_key (PHURAX_ENCRYPTION__INDEX_KEY) is not 32 bytes of \
-                             base64url; create one with `cargo phurax encryption-key --index`",
+                             base64url; create one with `cargo-phurax encryption-key --index`",
                         )
                     })?;
                 Some(hkdf::Prk::new_less_safe(hkdf::HKDF_SHA256, &bytes))
@@ -510,7 +510,7 @@ impl Encryption {
         let Some(index) = &self.inner.index else {
             return Err(config_error(
                 "blind_index needs [encryption] index_key (PHURAX_ENCRYPTION__INDEX_KEY): \
-                 `cargo phurax encryption-key --index`",
+                 `cargo-phurax encryption-key --index`",
             ));
         };
         let key = expand(
@@ -572,7 +572,7 @@ fn hybrid_private(
 }
 
 /// A new key, base64url: 32 random bytes for `key`, or a hybrid
-/// `(public_key, private_key)` pair. `cargo phurax encryption-key` prints the
+/// `(public_key, private_key)` pair. `cargo-phurax encryption-key` prints the
 /// same.
 pub fn generate_key() -> Result<String> {
     Ok(B64.encode(random::<32>()?))
@@ -799,7 +799,7 @@ mod tests {
             Ok(_) => panic!("accepted: {toml}"),
             Err(e) => e.to_string(),
         };
-        assert!(err("").contains("cargo phurax encryption-key"));
+        assert!(err("").contains("cargo-phurax encryption-key"));
         assert!(err("[encryption.keys.k1]\nkey = \"abc\"\n").contains("not 32"));
         assert!(err("[encryption.keys.K1]\nkey = \"abc\"\n").contains("lowercase"));
         assert!(err("[encryption.keys.k1]\n").contains("either"));

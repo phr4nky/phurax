@@ -452,7 +452,7 @@ impl RpcMethod {
         }
     }
 
-    /// The route as the Dev UI and `cargo phurax routes` list it.
+    /// The route as the Dev UI and `cargo-phurax routes` list it.
     fn route_info(&self, service: &str, type_name: &str) -> TokenStream {
         let (path, action) = (self.path(service), self.action(type_name));
         let access = self.access.tokens();

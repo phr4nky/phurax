@@ -651,7 +651,7 @@ async fn local_peer_only(
     }
 }
 
-/// The `.proto` files of the `#[grpc]` services (`cargo phurax proto`).
+/// The `.proto` files of the `#[grpc]` services (`cargo-phurax proto`).
 fn proto_files() -> std::collections::BTreeMap<String, String> {
     #[cfg(feature = "grpc")]
     return phurax_web::grpc::proto_files();
@@ -659,7 +659,7 @@ fn proto_files() -> std::collections::BTreeMap<String, String> {
     Default::default()
 }
 
-/// Prints all endpoints as JSON and exits (used by `cargo phurax routes`).
+/// Prints all endpoints as JSON and exits (used by `cargo-phurax routes`).
 fn print_routes() {
     let profile_config = phurax_core::Profile::from_env().and_then(Config::load).ok();
     let all = self_report(profile_config.as_ref());
@@ -667,7 +667,7 @@ fn print_routes() {
 }
 
 /// What the application reports about itself: endpoints with their access
-/// rules, MCP tools, the crypto inventory, … (`cargo phurax routes`, `cbom`,
+/// rules, MCP tools, the crypto inventory, … (`cargo-phurax routes`, `cbom`,
 /// `api-diff`, …). `config` is the configuration of the profile in
 /// PHURAX_PROFILE (default prod); without a readable one the defaults apply.
 fn self_report(profile_config: Option<&Config>) -> serde_json::Value {
@@ -721,12 +721,12 @@ fn self_report(profile_config: Option<&Config>) -> serde_json::Value {
         .map(crate::crypto::CryptoAsset::to_cyclonedx)
         .collect::<Vec<_>>(),
         "third_parties": crate::third_parties::report(profile_config),
-        // What `cargo phurax threat-model` reads besides the entry points.
+        // What `cargo-phurax threat-model` reads besides the entry points.
         "features": crate::introspect::features(),
         "hardening": crate::introspect::hardening(profile_config),
         "api_diff": api_diff_report(profile_config),
         // Classified types and the endpoints that receive or return them
-        // (`cargo phurax data-map`): names and classes, never values.
+        // (`cargo-phurax data-map`): names and classes, never values.
         "data": crate::data::report(),
     });
     #[cfg(feature = "openapi")]
@@ -740,7 +740,7 @@ fn self_report(profile_config: Option<&Config>) -> serde_json::Value {
     all
 }
 
-/// The changes `cargo phurax api-diff --check` lets pass: `[api_diff.accept]`
+/// The changes `cargo-phurax api-diff --check` lets pass: `[api_diff.accept]`
 /// maps a change id to the reason; an empty reason accepts nothing.
 fn api_diff_report(config: Option<&Config>) -> serde_json::Value {
     let Some(config) = config else {
@@ -774,7 +774,7 @@ fn openapi_report(config: Option<&Config>) -> serde_json::Value {
 }
 
 /// The AI register of the profile in PHURAX_PROFILE as CycloneDX components
-/// with the review findings, for `cargo phurax aibom`.
+/// with the review findings, for `cargo-phurax aibom`.
 #[cfg(feature = "llm")]
 fn ai_report() -> serde_json::Value {
     let config = match phurax_core::Profile::from_env().and_then(Config::load) {

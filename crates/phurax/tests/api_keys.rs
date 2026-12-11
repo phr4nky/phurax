@@ -128,7 +128,7 @@ async fn invalid_configuration_stops_the_startup() {
     .await
     .err()
     .unwrap();
-    assert!(err.to_string().contains("cargo phurax api-key"), "{err}");
+    assert!(err.to_string().contains("cargo-phurax api-key"), "{err}");
 }
 
 #[cfg(feature = "postgres")]

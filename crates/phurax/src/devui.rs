@@ -629,7 +629,7 @@ fn render_devservices(d: &Json) -> (String, String) {
     let services = d["services"].as_array().cloned().unwrap_or_default();
     if d["enabled"] != true {
         b.push_str(
-            "<p>Dev Services are not compiled in: <code>cargo phurax add devservices</code>.</p>",
+            "<p>Dev Services are not compiled in: <code>cargo-phurax add devservices</code>.</p>",
         );
     } else if services.is_empty() {
         b.push_str("<p>No Dev Service was needed: every service is configured explicitly.</p>");
@@ -662,7 +662,7 @@ fn render_messaging(d: &Json) -> (String, String) {
     let mut b = String::new();
     let brokers = d["brokers"].as_array().cloned().unwrap_or_default();
     if brokers.is_empty() {
-        b.push_str("<p>No broker compiled in: <code>cargo phurax add nats</code> or <code>cargo phurax add kafka</code>.</p>");
+        b.push_str("<p>No broker compiled in: <code>cargo-phurax add nats</code> or <code>cargo-phurax add kafka</code>.</p>");
         b.push_str(&json_link("/q/dev/messaging.json"));
         return ("Messaging".into(), b);
     }
@@ -696,7 +696,7 @@ fn render_messaging(d: &Json) -> (String, String) {
 fn render_ai(d: &Json) -> (String, String) {
     let mut b = String::new();
     if d["compiled"] != true {
-        b.push_str("<p>The LLM gateway is not compiled in: <code>cargo phurax add llm</code>.</p>");
+        b.push_str("<p>The LLM gateway is not compiled in: <code>cargo-phurax add llm</code>.</p>");
         b.push_str(&json_link("/q/dev/ai.json"));
         return ("AI Register".into(), b);
     }
@@ -812,7 +812,7 @@ fn render_ai(d: &Json) -> (String, String) {
 fn render_tools(d: &Json) -> (String, String) {
     let mut b = String::new();
     if d["enabled"] != true {
-        b.push_str("<p>The MCP server is not compiled in: <code>cargo phurax add ai</code>.</p>");
+        b.push_str("<p>The MCP server is not compiled in: <code>cargo-phurax add ai</code>.</p>");
         b.push_str(&json_link("/q/dev/tools.json"));
         return ("MCP Tools".into(), b);
     }
@@ -1031,7 +1031,7 @@ fn render_outbox(d: &Json) -> (String, String) {
 fn render_otel(d: &Json) -> (String, String) {
     let mut b = String::new();
     if d["compiled"] != true {
-        b.push_str("<p class=muted>OpenTelemetry is not compiled in: enable the <code>otel</code> feature (<code>cargo phurax add otel</code>) and set <code>[otel] endpoint</code>.</p>");
+        b.push_str("<p class=muted>OpenTelemetry is not compiled in: enable the <code>otel</code> feature (<code>cargo-phurax add otel</code>) and set <code>[otel] endpoint</code>.</p>");
         b.push_str(&json_link("/q/dev/otel.json"));
         return ("OpenTelemetry".into(), b);
     }

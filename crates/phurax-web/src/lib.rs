@@ -178,7 +178,7 @@ fn verify_signed_url(
         None => {
             tracing::error!(
                 "a #[signed_url] endpoint without signed URL keys: enable the `signed-urls` \
-                 feature of phurax (`cargo phurax add signed-urls`)"
+                 feature of phurax (`cargo-phurax add signed-urls`)"
             );
             Err("signed URLs are not configured")
         }
@@ -276,7 +276,7 @@ pub struct RouteInfo {
     pub middleware: Vec<&'static str>,
     /// The type names of the handler's other parameters (`Json`, `Query`,
     /// `Uploads`, `WsUpgrade`, `Principal`, …): what the endpoint accepts,
-    /// for the threat model (`cargo phurax threat-model`).
+    /// for the threat model (`cargo-phurax threat-model`).
     pub inputs: Vec<&'static str>,
     /// Whether the `Json<T>` body and `Query<T>` types check themselves
     /// (`#[derive(Validate)]`); `false` without either.
