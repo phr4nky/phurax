@@ -61,11 +61,17 @@ post_quantum = "require"                   # default "prefer"
   `prod`). Cryptography in your own code and in drivers with their own TLS (Kafka, SQL Server,
   Oracle, MongoDB) is not part of it.
 - Phurax serves plain HTTP; TLS towards clients ends at the ingress or the service mesh
-  (`cargo phurax kube` writes the Ingress).
+  (`cargo phurax kube` writes the Ingress). The generated Ingress does not publish `/q` (health,
+  metrics, OpenAPI): probes and in-cluster scrapers reach the pod directly.
+- Behind an ingress, list only the ingress controller in `[http.rate_limit] trusted_proxies` (its
+  pod IPs, or a CIDR range only its pods use), never the whole pod network: every host in a listed
+  range can set the client address in `X-Forwarded-For`. Unlisted, all clients share the proxy's
+  connection share (`http.max_connections_per_client`) and rate limit; the log names the proxy the
+  first time it reaches the share.
 - The NetworkPolicy of `cargo phurax kube` blocks egress to the cloud credential endpoints
-  (instance metadata, GKE metadata server, ECS task credentials, EKS Pod Identity Agent). An
-  application that uses Workload Identity or Pod Identity needs an explicit allow rule for its
-  endpoint.
+  (instance metadata, including the IPv6 addresses of AWS, GCP and OCI, GKE metadata server, ECS
+  task credentials, EKS Pod Identity Agent). An application that uses Workload Identity or Pod
+  Identity needs an explicit allow rule for its endpoint.
 
 ## Identity providers
 
@@ -164,7 +170,7 @@ What the framework enforces, and what stays with the application team.
 | Error handling | Problem-details responses without internal messages; details go to the log. | — |
 | Availability | Rate limits per IP, principal, tenant and endpoint; timeouts, retries, circuit breakers; health and readiness endpoints. | Limits that fit your load. |
 | Supply chain | `cargo deny` policy for licenses, advisories and sources; `cargo phurax sbom` (CycloneDX); `cargo phurax cbom` (crypto inventory with quantum security levels); `cargo phurax audit`; signed provenance for released binaries and images. | Running them in your pipeline; your own dependencies. |
-| Development tools | Dev Services, the Dev UI and test identities exist in the `dev` and `test` profiles only and bind to `127.0.0.1`. | Running `prod` in production. |
+| Development tools | Dev Services, the Dev UI and test identities exist in the `dev` and `test` profiles only and bind to `127.0.0.1`; database and Keycloak admin passwords are random per container. | Running `prod` in production; switching Dev Services off on shared machines. |
 | Outgoing calls | REST clients refuse internal addresses, foreign hosts and downgrade redirects by default. | Naming the destinations a service may reach. |
 
 Phurax is not certified against any standard, and its cryptography (rustls with aws-lc-rs) is not
