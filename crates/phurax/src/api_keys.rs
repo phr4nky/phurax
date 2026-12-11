@@ -417,6 +417,27 @@ impl ApiKeys {
         Ok(Some(p))
     }
 
+    /// Whether the key a principal of [`verify`](Self::verify) was made
+    /// from still holds: known, not revoked, not expired, the same subject.
+    /// `None` for other principals.
+    pub async fn principal_still_valid(&self, principal: &Principal) -> Result<Option<bool>> {
+        if principal.claims["auth"].as_str() != Some("api_key") {
+            return Ok(None);
+        }
+        let Some(id) = principal.claims["api_key_id"].as_str() else {
+            return Ok(Some(false));
+        };
+        let valid = self
+            .lookup(&id.to_ascii_lowercase())
+            .await?
+            .is_some_and(|k| {
+                !k.revoked
+                    && k.expires_at.is_none_or(|t| t > now())
+                    && k.subject == principal.subject
+            });
+        Ok(Some(valid))
+    }
+
     /// Records the last use (at most once a minute per key and instance).
     fn touch(&self, id: &str) {
         let Some(store) = self.inner.store.clone() else {
@@ -562,7 +583,7 @@ impl Extension for ApiKeyExtension {
         };
         #[cfg(not(phurax_has_db))]
         let store: Option<Arc<dyn ApiKeyStore>> = None;
-        container.insert(ApiKeys {
+        let keys = container.insert(ApiKeys {
             inner: Arc::new(Inner {
                 configured,
                 store,
@@ -571,6 +592,9 @@ impl Extension for ApiKeyExtension {
                 touched: Mutex::new(HashMap::new()),
             }),
         });
+        // Work that runs as a key's principal later (an approved agent tool
+        // call) asks whether the key still holds.
+        phurax_core::CredentialChecks::of(container).add(keys);
         Ok(())
     }
 
@@ -591,9 +615,19 @@ impl Extension for ApiKeyExtension {
     }
 }
 
+impl phurax_core::CredentialCheck for ApiKeys {
+    fn still_valid<'a>(&'a self, principal: &'a Principal) -> BoxFuture<'a, Result<Option<bool>>> {
+        Box::pin(self.principal_still_valid(principal))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn keys_of(configured: &[(&str, &str)]) -> ApiKeys {
+        keys(configured)
+    }
 
     fn keys(configured: &[(&str, &str)]) -> ApiKeys {
         ApiKeys {
@@ -697,6 +731,43 @@ mod tests {
         let p = keys.verify(&key).await.unwrap().unwrap();
         assert_eq!(p.claims["exp"], serde_json::json!(later));
         assert!(p.revalidate_at().unwrap() < p.expires_at().unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_revoked_or_expired_key_no_longer_holds() {
+        let (id, key, h) = generate();
+        let keys = keys(&[(&id, &h)]);
+        let p = keys.verify(&key).await.unwrap().unwrap();
+        assert_eq!(keys.principal_still_valid(&p).await.unwrap(), Some(true));
+        // Other principals are not this check's.
+        let other = Principal::new("alice", ["admin"]);
+        assert_eq!(keys.principal_still_valid(&other).await.unwrap(), None);
+        // Another subject with this key's id does not pass.
+        let mut forged = p.clone();
+        forged.subject = "mallory".into();
+        assert_eq!(
+            keys.principal_still_valid(&forged).await.unwrap(),
+            Some(false)
+        );
+        // Revoked, expired or gone: ended.
+        let changes: [fn(&mut StoredKey); 2] =
+            [|k| k.revoked = true, |k| k.expires_at = Some(now() - 1)];
+        for change in changes {
+            let mut stored = keys.inner.configured.get(&id).unwrap().clone();
+            change(&mut stored);
+            let ended = ApiKeys {
+                inner: Arc::new(Inner {
+                    configured: HashMap::from([(id.clone(), stored)]),
+                    store: None,
+                    cache_ttl: Duration::from_secs(30),
+                    cache: Mutex::new(HashMap::new()),
+                    touched: Mutex::new(HashMap::new()),
+                }),
+            };
+            assert_eq!(ended.principal_still_valid(&p).await.unwrap(), Some(false));
+        }
+        let gone = keys_of(&[]);
+        assert_eq!(gone.principal_still_valid(&p).await.unwrap(), Some(false));
     }
 
     #[test]

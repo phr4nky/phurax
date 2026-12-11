@@ -21,8 +21,9 @@
 //! Failures below high severity (refused requests and logins, rate limits:
 //! what an anonymous client provokes cheaply) hold at most half of the
 //! queue, so the other half stays for the rest (successful logins, account
-//! changes, high-severity events), and such an event takes the place of a
-//! cheap one when the queue is full. Within each half, each source gets a
+//! changes, high-severity events). Each half only makes room within
+//! itself: those other events never push out queued failures, not even
+//! the failures of their own source. Within each half, each source gets a
 //! fair share: its client address (an IPv6 client by its `/64`), without
 //! one its user, without either its action. When a half is full, a source
 //! holding at least two more events than the new event's source loses its
@@ -418,8 +419,10 @@ fn source_of(event: &Value, part: Part) -> String {
 /// many as it does is dropped itself. So a flood from one source pushes
 /// out only its own older events, and a flood from many sources (one event
 /// each) cannot push out the events queued before it: it is dropped and
-/// counted. An event of the reserved part takes the place of a cheap one
-/// before any other.
+/// counted. The rule is the same for both parts, and a part only ever makes
+/// room within itself: a flood of successes or audited actions (reserved)
+/// never pushes out queued failures, even of its own source, and cheap
+/// failures never take more than half of the queue.
 struct Pending {
     /// By arrival: the source and the event.
     events: BTreeMap<u64, (String, Value)>,
@@ -562,18 +565,11 @@ impl Pending {
             let room = if part == Part::Cheap && self.held[Part::Cheap as usize] >= self.cheap_cap {
                 self.evict_fair(Part::Cheap, &source)
             } else if self.len() >= self.cap {
-                match part {
-                    // A cheap event (its part has room, so the other part
-                    // holds more than half): only its own part makes room.
-                    Part::Cheap => self.evict_fair(Part::Cheap, &source),
-                    Part::Reserved => match self.by_count[Part::Cheap as usize].last() {
-                        Some((_, cheap)) => {
-                            let cheap = cheap.clone();
-                            self.drop_oldest(&cheap)
-                        }
-                        None => self.evict_fair(Part::Reserved, &source),
-                    },
-                }
+                // Only the event's own part makes room, by the same fairness
+                // rule for every kind: a success or an audited action never
+                // pushes out a queued failure (the cheap part is capped at
+                // half, so the reserved part always has the other half).
+                self.evict_fair(part, &source)
             } else {
                 break;
             };
@@ -927,8 +923,9 @@ mod tests {
         assert_eq!(p.dropped as usize + p.len(), 1003);
         // One gap report waits, not one per drop.
         assert_eq!(p.count_of(GAP_SOURCE), 1);
-        // Successful logins (reserved) still get in, in place of cheap
-        // refusals once the queue is full.
+        // Successful logins (reserved) still get in, into the reserved
+        // half; once that is full, by the fairness rule within it (here
+        // their source's own oldest), never in place of queued refusals.
         for i in 0..3 {
             p.push(audit(
                 "INFO",
@@ -938,9 +935,50 @@ mod tests {
             ));
         }
         let logins = actions(&p).iter().filter(|a| *a == "login").count();
-        assert_eq!(logins, 4, "{:?}", actions(&p));
+        assert_eq!(logins, 3, "{:?}", actions(&p));
         assert_eq!(p.len(), 8);
-        assert_eq!(p.held, [3, 4]);
+        assert_eq!(p.held, [4, 3]);
+        for a in ["login.refused", "api_key.refused"] {
+            assert!(actions(&p).iter().any(|k| k == a), "{a}");
+        }
+    }
+
+    #[test]
+    fn successes_never_push_out_queued_failures() {
+        let mut p = Pending::new(10, "shop".into());
+        // A brute force while the collector is down: its refused logins
+        // fill the cheap half (5); the rest is dropped and counted.
+        for _ in 0..20 {
+            p.push(audit(
+                "WARN",
+                "login.refused",
+                Some("2001:db8:1:2::9"),
+                None,
+            ));
+        }
+        let refused = |p: &Pending| actions(p).iter().filter(|a| *a == "login.refused").count();
+        assert_eq!(refused(&p), 5);
+        // Then 5000 successful logins and audited actions from the same
+        // /64, and one each from 1000 other networks: none of them takes
+        // the place of a queued refusal.
+        for i in 0..5000 {
+            let action = if i % 2 == 0 { "login" } else { "orders.create" };
+            p.push(audit(
+                "INFO",
+                action,
+                Some("2001:db8:1:2::7"),
+                Some(&format!("u{i}")),
+            ));
+        }
+        assert_eq!(refused(&p), 5, "{:?}", actions(&p));
+        for i in 0..1000 {
+            let ip = format!("2001:db8:{:x}:{:x}::1", 100 + i / 256, i % 256);
+            p.push(audit("INFO", "login", Some(&ip), Some("x")));
+        }
+        assert_eq!(refused(&p), 5, "{:?}", actions(&p));
+        assert_eq!(p.held[Part::Cheap as usize], 5);
+        assert_eq!(p.len(), 10);
+        assert_eq!(p.count_of(GAP_SOURCE), 1);
     }
 
     #[test]

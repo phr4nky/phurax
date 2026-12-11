@@ -47,8 +47,11 @@ pub struct PendingApproval {
     /// When the caller's login ends (Unix seconds): the `exp` claim of its
     /// token, or for a credential without one (API key without an expiry,
     /// passkey session, client certificate) `[llm.approvals]
-    /// requester_ttl_secs` after the call. The shorter bound on open
-    /// connections (`revalidate_at`) does not count here.
+    /// requester_ttl_secs` after the call; for a credential the server can
+    /// revoke (API key, browser or passkey session) the earlier of both.
+    /// The shorter bound on open connections (`revalidate_at`) does not
+    /// count here. When a decision comes, a revoked key or a logged-out
+    /// session also ends it (checked again then).
     /// After that the call can no longer be decided: the run is discarded
     /// and the caller has to ask again.
     #[serde(default)]
@@ -461,6 +464,11 @@ impl Paused {
         }
     }
 
+    /// The saved caller, if any.
+    pub(crate) fn principal(&self) -> Option<Principal> {
+        self.principal.clone().map(Principal::from)
+    }
+
     /// When the saved caller's login ends (its `exp` claim), if it has one.
     pub(crate) fn requester_expires_at(&self) -> Option<u64> {
         self.principal
@@ -472,6 +480,16 @@ impl Paused {
     pub(crate) fn chat(&self) -> Result<Chat> {
         chat_from_json(&self.chat, self.principal.clone().map(Principal::from))
     }
+}
+
+/// Whether the caller's credential is one the server can revoke or end
+/// before its `exp` (API keys, browser and passkey sessions: they carry
+/// `revalidate_at`, `auth = "api_key"` or a session reference): its paused
+/// calls are trusted for `requester_ttl_secs` at most.
+pub(crate) fn revocable(claims: &Value) -> bool {
+    claims.get("revalidate_at").is_some()
+        || claims.get("phurax_session").is_some()
+        || claims["auth"].as_str() == Some("api_key")
 }
 
 /// The `exp` claim (Unix seconds) of a caller's token, if it has one.

@@ -51,11 +51,36 @@ impl Reports {
         ))
     }
 
+    /// Keeps the principal, as a paused agent run does.
+    #[get("/keep")]
+    #[authenticated]
+    async fn keep(&self, principal: Principal) -> Result<String> {
+        *KEPT.lock().unwrap() = Some(principal);
+        Ok("kept".into())
+    }
+
     #[post("/")]
     #[authenticated]
     async fn create(&self, principal: Principal) -> Result<String> {
         Ok(format!("created by {}", principal.subject))
     }
+}
+
+/// The principal kept by `/reports/keep` (only one test asks for it).
+static KEPT: Mutex<Option<Principal>> = Mutex::new(None);
+
+/// Keeps the principal of `cookie`'s session, and tells whether its
+/// session still holds, as an approval of a paused agent run asks.
+async fn kept(app: &TestApp, cookie: &str) -> Principal {
+    assert_eq!(get(app, "/reports/keep", cookie).await.0, 200);
+    KEPT.lock().unwrap().take().expect("kept")
+}
+
+async fn holds(app: &TestApp, principal: &Principal) -> Option<bool> {
+    phurax::core::CredentialChecks::of(app.container())
+        .still_valid(principal)
+        .await
+        .unwrap()
 }
 
 fn now() -> u64 {
@@ -564,6 +589,12 @@ async fn register_a_passkey_and_log_in_with_it() {
         get(&app, "/reports/mine", &passkey_session).await,
         (200, "alice".into())
     );
+    // Work that runs as it later (an approved agent tool call) can ask
+    // whether the session still holds: it does, as does the IdP session.
+    let by_passkey = kept(&app, &passkey_session).await;
+    assert_eq!(holds(&app, &by_passkey).await, Some(true));
+    let by_idp = kept(&app, &session).await;
+    assert_eq!(holds(&app, &by_idp).await, Some(true));
     // WebSockets opened with it close within minutes (`revalidate_at`), so
     // a logout or a removed passkey reaches them. That is no `exp`: paused
     // agent runs of the caller are not cut to minutes.
@@ -605,10 +636,30 @@ async fn register_a_passkey_and_log_in_with_it() {
         .unwrap();
     assert_eq!(res.status(), 204);
     assert_eq!(passkey_login(&app, &mut a).await.status(), 401);
-    // ... and the session it started has ended.
+    // ... and the session it started has ended, also for work kept from
+    // it (F-047).
     assert_eq!(get(&app, "/reports/mine", &passkey_session).await.0, 401);
-    // The IdP session is not affected.
+    assert_eq!(holds(&app, &by_passkey).await, Some(false));
+    // The IdP session is not affected ...
     assert_eq!(get(&app, "/reports/mine", &session).await.0, 200);
+    assert_eq!(holds(&app, &by_idp).await, Some(true));
+    // ... until its logout.
+    let res = client()
+        .post(app.url("/auth/logout"))
+        .header("cookie", &session)
+        .header("x-csrf-token", &token)
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        res.status().is_success() || res.status().is_redirection(),
+        "{}",
+        res.status()
+    );
+    assert_eq!(holds(&app, &by_idp).await, Some(false));
+    // Principals of other credentials are not the session's to judge.
+    let bearer = Principal::new("alice", ["user"]);
+    assert_eq!(holds(&app, &bearer).await, None);
 }
 
 /// A stolen session cookie cannot add a passkey once the user's

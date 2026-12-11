@@ -195,6 +195,9 @@ struct Run {
     usage: Usage,
     steps: Vec<AgentStep>,
     turns_left: u32,
+    /// For a run continued after an approval: when the caller's login ends
+    /// as decided at its first pause, so a later pause cannot extend it.
+    requester_until: Option<u64>,
 }
 
 /// What a tool call did, in order.
@@ -510,6 +513,7 @@ impl Agent {
                 usage: Usage::default(),
                 steps: Vec::new(),
                 turns_left: spec.max_steps,
+                requester_until: None,
             },
             None,
             events,
@@ -1050,12 +1054,21 @@ impl Agent {
                 .unwrap_or_default(),
             // A credential without an end of its own (API key without an
             // expiry, passkey session, client certificate) is trusted for
-            // `requester_ttl_secs` only. Its `revalidate_at` (minutes, for
-            // open connections) is not its end and does not count here.
+            // `requester_ttl_secs` only, and so is one the server can revoke
+            // (API key, browser session) even when it has a later end of
+            // its own: a revoked key's call must not stay approvable for
+            // days. Its `revalidate_at` (minutes, for open connections) is
+            // not its end and does not count here. A run continued after an
+            // approval keeps the bound of its first pause.
             requester_expires_at: principal.map(|p| {
-                crate::approval::login_expires_at(&p.claims).unwrap_or_else(|| {
-                    crate::approval::now_secs() + self.llm.inner.approval_requester_ttl.as_secs()
-                })
+                let ttl_end =
+                    crate::approval::now_secs() + self.llm.inner.approval_requester_ttl.as_secs();
+                let end = match crate::approval::login_expires_at(&p.claims) {
+                    Some(exp) if crate::approval::revocable(&p.claims) => exp.min(ttl_end),
+                    Some(exp) => exp,
+                    None => ttl_end,
+                };
+                run.requester_until.map_or(end, |until| end.min(until))
             }),
             tenant: principal
                 .and_then(|p| p.tenant.clone())
@@ -1107,8 +1120,9 @@ impl Agent {
     /// on: an answer, or the next call that waits. A run is continued once;
     /// a second decision gets `404`. Once the caller's login has ended (the
     /// `exp` claim of its token, or `[llm.approvals] requester_ttl_secs`
-    /// after the call for credentials without one;
-    /// [`PendingApproval::requester_expires_at`]) the run is discarded
+    /// after the call for credentials without one or that the server can
+    /// revoke; [`PendingApproval::requester_expires_at`]), or its API key
+    /// was revoked or its session logged out since, the run is discarded
     /// instead: `409`, the caller asks again.
     pub async fn approve(&self, approver: &Principal, id: &str) -> Result<AgentReply> {
         self.decide(approver, id, Decision::Approve).await
@@ -1147,22 +1161,32 @@ impl Agent {
         let peek = self.load(id).await?;
         check_approver(&peek.pending, approver)?;
         // The run continues as the saved caller, with the rights it had
-        // then: never after the caller's login has ended.
-        if peek
+        // then: never after the caller's login has ended, and never after
+        // its credential was revoked or logged out (asked again now, where
+        // the application can tell: API keys, browser sessions). A check
+        // that fails leaves the call waiting (fail closed).
+        let expired = peek
             .pending
             .requester_expires_at
             .or_else(|| peek.requester_expires_at())
-            .is_some_and(|exp| exp <= crate::approval::now_secs())
-        {
+            .is_some_and(|exp| exp <= crate::approval::now_secs());
+        let revoked = !expired && !self.credential_holds(&peek).await?;
+        if expired || revoked {
             self.llm.inner.approvals.take(id).await?;
             let action = format!("agent.approval {}", peek.pending.tool);
             phurax_core::audit::record(self.spec.name, "agent", &action, Some(approver), 409);
             metrics::counter!("llm_agent_approvals_total", "agent" => self.spec.name, "outcome" => "expired")
                 .increment(1);
             return Err(Error::conflict(format!(
-                "the login of `{}` has ended since the call of `{}` was requested, so it can no \
+                "the login of `{}` has ended{} since the call of `{}` was requested, so it can no \
                  longer run as them: the paused run is discarded, they have to ask again",
-                peek.pending.requested_by, peek.pending.tool
+                peek.pending.requested_by,
+                if revoked {
+                    " (credential revoked or logged out)"
+                } else {
+                    ""
+                },
+                peek.pending.tool
             )));
         }
         // Taken once: of two concurrent decisions only one continues.
@@ -1192,9 +1216,31 @@ impl Agent {
                 })
                 .collect(),
             turns_left: paused.turns_left,
+            requester_until: paused.pending.requester_expires_at,
         };
         self.drive(run, Some((paused, decision, approver.clone())), None)
             .await
+    }
+
+    /// Whether the saved caller's credential still holds, by the
+    /// [`CredentialChecks`](phurax_core::CredentialChecks) of the
+    /// application (API keys, browser sessions); `true` when none knows it
+    /// (bearer tokens end at their `exp`, which is checked separately).
+    async fn credential_holds(&self, paused: &Paused) -> Result<bool> {
+        let Some(principal) = paused.principal() else {
+            return Ok(true);
+        };
+        let checks = self
+            .llm
+            .inner
+            .container
+            .get()
+            .and_then(std::sync::Weak::upgrade)
+            .and_then(|c| c.try_get::<phurax_core::CredentialChecks>());
+        let Some(checks) = checks else {
+            return Ok(true);
+        };
+        Ok(checks.still_valid(&principal).await? != Some(false))
     }
 
     /// Checks the arguments of a call to a remote tool or agent with

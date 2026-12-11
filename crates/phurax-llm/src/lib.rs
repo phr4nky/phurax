@@ -591,9 +591,11 @@ pub struct ApprovalsConfig {
     pub ttl_secs: Option<u64>,
     /// How long after the call a run of a caller whose credential has no
     /// end of its own (no `exp` claim: API keys without an expiry, passkey
-    /// sessions, client certificates) can
+    /// sessions, client certificates), or one the server can revoke (API
+    /// keys, browser sessions: the earlier of this and their `exp`), can
     /// still be approved (default 3600, at most `ttl_secs`). Approved later,
-    /// it could run with rights the caller has lost since.
+    /// it could run with rights the caller has lost since. A revoked API
+    /// key or a logged-out session ends it when the decision comes.
     pub requester_ttl_secs: Option<u64>,
 }
 

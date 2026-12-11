@@ -502,11 +502,24 @@ fn hex(bytes: &[u8]) -> String {
 /// The store key for a secret (cookie value or login state): a hash, so the
 /// store never holds the secret.
 fn store_key(kind: &str, secret: &str) -> String {
+    format!("{kind}:{}", session_ref(secret))
+}
+
+/// The hash of a session id the store keys it by: what a principal of the
+/// session carries (claim [`SESSION_CLAIM`]) so that work running as it
+/// later can ask whether the session still holds. It is not the cookie and
+/// does not lead to it.
+fn session_ref(secret: &str) -> String {
     let mut h = Sha256::new();
     h.update(b"phurax-session-id:");
     h.update(secret.as_bytes());
-    format!("{kind}:{}", hex(&h.finalize()))
+    hex(&h.finalize())
 }
+
+/// Claim of a session's principal: its [`session_ref`].
+const SESSION_CLAIM: &str = "phurax_session";
+/// Claim of a passkey session's principal: the passkey's credential id.
+const PASSKEY_CLAIM: &str = "phurax_passkey";
 
 fn cipher(secret: &str) -> LessSafeKey {
     let mut h = Sha256::new();
@@ -627,6 +640,40 @@ pub struct Sessions {
 }
 
 impl Sessions {
+    /// Whether the session a principal of this session middleware was made
+    /// from still holds: not logged out, not past its idle or maximum
+    /// lifetime (the store drops it then), and for a passkey session its
+    /// passkey not removed. `None` for principals of other credentials.
+    pub async fn principal_still_valid(&self, principal: &Principal) -> Result<Option<bool>> {
+        let Some(reference) = principal.claims.get(SESSION_CLAIM) else {
+            return Ok(None);
+        };
+        let Some(reference) = reference
+            .as_str()
+            .filter(|r| r.len() == 64 && r.bytes().all(|b| b.is_ascii_hexdigit()))
+        else {
+            return Ok(Some(false));
+        };
+        if self
+            .store
+            .get(&format!("session:{reference}"))
+            .await?
+            .is_none()
+        {
+            return Ok(Some(false));
+        }
+        if let Some(credential) = principal.claims.get(PASSKEY_CLAIM) {
+            let active = match (&self.passkeys, credential.as_str()) {
+                (Some(passkeys), Some(credential)) => {
+                    passkeys.is_active(&principal.subject, credential).await?
+                }
+                _ => false,
+            };
+            return Ok(Some(active));
+        }
+        Ok(Some(true))
+    }
+
     /// Reaches the identity provider as `[network]` says (egress proxy,
     /// internal certificate authorities).
     pub fn with_network(mut self, network: &phurax_core::NetworkConfig) -> Result<Self> {
@@ -854,6 +901,10 @@ impl Sessions {
                 .min(record.last_seen + self.cfg.idle_timeout_secs)
                 .min(t + PASSKEY_PRINCIPAL_SECS);
             principal.claims["revalidate_at"] = serde_json::json!(check);
+            principal.claims[SESSION_CLAIM] = serde_json::json!(session_ref(id));
+            if let Some(credential) = &record.passkey_credential {
+                principal.claims[PASSKEY_CLAIM] = serde_json::json!(credential);
+            }
             let info = SessionInfo {
                 csrf_token: record.csrf.clone(),
                 expires_in_secs: (record.created + self.cfg.max_age_secs).saturating_sub(t),
@@ -868,7 +919,7 @@ impl Sessions {
             };
             record = r;
         }
-        let principal = match self.verifier.verify(&record.access_token).await {
+        let mut principal = match self.verifier.verify(&record.access_token).await {
             Ok(p) => p,
             Err(crate::Rejected(reason)) => {
                 tracing::debug!(%reason, "session token rejected");
@@ -879,6 +930,9 @@ impl Sessions {
         if t >= record.last_seen + TOUCH_INTERVAL {
             record.last_seen = t;
             self.save(id, &record).await?;
+        }
+        if principal.claims.is_object() {
+            principal.claims[SESSION_CLAIM] = serde_json::json!(session_ref(id));
         }
         let info = SessionInfo {
             csrf_token: record.csrf.clone(),
@@ -1364,6 +1418,12 @@ async fn passkey_login(
 
 fn forbidden(why: &str) -> Response {
     Problem::new(StatusCode::FORBIDDEN, Some(why.to_string())).into_response()
+}
+
+impl phurax_core::CredentialCheck for Sessions {
+    fn still_valid<'a>(&'a self, principal: &'a Principal) -> BoxFuture<'a, Result<Option<bool>>> {
+        Box::pin(self.principal_still_valid(principal))
+    }
 }
 
 /// The middleware: runs requests that carry the session cookie (and no

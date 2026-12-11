@@ -452,6 +452,68 @@ fn unix_time(v: &serde_json::Value) -> Option<std::time::SystemTime> {
     std::time::UNIX_EPOCH.checked_add(std::time::Duration::from_secs(secs))
 }
 
+/// Checks whether the credential a [`Principal`] was made from still holds
+/// (an API key not revoked, a session not logged out): for work that runs
+/// as the principal long after its request, such as an agent's tool call
+/// that waited for an approval. Registered by the extension that issues
+/// the credential (see [`CredentialChecks`]).
+pub trait CredentialCheck: Send + Sync {
+    /// `Some(true)` if the credential still holds, `Some(false)` if it has
+    /// ended (revoked, expired, logged out, removed), `None` if the
+    /// principal's credential is not one this check knows.
+    fn still_valid<'a>(
+        &'a self,
+        principal: &'a Principal,
+    ) -> crate::BoxFuture<'a, Result<Option<bool>>>;
+}
+
+/// The [`CredentialCheck`]s of an application, in its [`Container`](crate::Container):
+/// extensions add theirs with [`CredentialChecks::of`], consumers ask with
+/// [`CredentialChecks::still_valid`].
+#[derive(Default)]
+pub struct CredentialChecks {
+    checks: std::sync::RwLock<Vec<std::sync::Arc<dyn CredentialCheck>>>,
+}
+
+impl CredentialChecks {
+    /// The checks of `container` (created on first use).
+    pub fn of(container: &crate::Container) -> std::sync::Arc<Self> {
+        match container.try_get::<Self>() {
+            Some(checks) => checks,
+            None => container.insert(Self::default()),
+        }
+    }
+
+    /// Adds a check.
+    pub fn add(&self, check: std::sync::Arc<dyn CredentialCheck>) {
+        self.checks
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(check);
+    }
+
+    /// `Some(false)` if a check says the principal's credential has ended,
+    /// `Some(true)` if one says it holds and none that it ended, `None` if
+    /// no check knows it. An error of a check is returned (fail closed: the
+    /// caller does not go on as the principal).
+    pub async fn still_valid(&self, principal: &Principal) -> Result<Option<bool>> {
+        let checks = self
+            .checks
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let mut known = None;
+        for check in checks {
+            match check.still_valid(principal).await? {
+                Some(false) => return Ok(Some(false)),
+                Some(true) => known = Some(true),
+                None => {}
+            }
+        }
+        Ok(known)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
