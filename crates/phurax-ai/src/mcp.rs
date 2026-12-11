@@ -90,6 +90,9 @@ struct State {
     resources: OnceLock<Vec<(&'static ResourceRegistration, ToolFn)>>,
     prompts: OnceLock<Vec<(&'static PromptRegistration, ToolFn)>>,
     calls: Mutex<HashMap<String, (Instant, u32)>>,
+    /// The size of `calls` at which it is swept next (see
+    /// [`within_rate_limit`]).
+    sweep_at: std::sync::atomic::AtomicUsize,
     /// Requests to clients (elicitation, sampling) awaiting an answer.
     pending: Arc<crate::ask::Pending>,
 }
@@ -178,6 +181,7 @@ impl Extension for McpExtension {
             resources: OnceLock::new(),
             prompts: OnceLock::new(),
             calls: Mutex::new(HashMap::new()),
+            sweep_at: std::sync::atomic::AtomicUsize::new(RATE_ENTRIES),
             pending: Arc::default(),
         });
         let _ = self.state.set(state.clone());
@@ -798,8 +802,13 @@ fn list(state: &State, principal: Option<&Principal>) -> Vec<Value> {
         .collect()
 }
 
-/// Callers whose rate-limit window is kept.
+/// Callers whose rate-limit window is kept (callers over their limit are
+/// kept beyond that, up to [`LIMITED_ENTRIES`]).
 const RATE_ENTRIES: usize = 10_000;
+
+/// Callers over their limit that are kept at most: past that (more callers
+/// limited within one minute), those whose window ends first are dropped.
+const LIMITED_ENTRIES: usize = 10 * RATE_ENTRIES;
 
 /// Fixed one-minute window per caller.
 fn within_rate_limit(state: &State, caller: &str) -> bool {
@@ -809,19 +818,53 @@ fn within_rate_limit(state: &State, caller: &str) -> bool {
     }
     let mut calls = state.calls.lock().unwrap_or_else(|e| e.into_inner());
     let now = Instant::now();
-    if calls.len() > RATE_ENTRIES {
+    let sweep_at = state.sweep_at.load(std::sync::atomic::Ordering::Relaxed);
+    if calls.len() > sweep_at.max(RATE_ENTRIES) {
         calls.retain(|_, (start, _)| now.duration_since(*start) < Duration::from_secs(60));
         // Still full (many callers this minute, e.g. one per address):
-        // the oldest windows go, down to half, so the sweep runs rarely
-        // and the map stays bounded. A caller dropped here starts a new
-        // window, which only ever lets it make more calls.
+        // callers under their limit go, those with the fewest calls first
+        // (a dropped caller starts a new window, which gives it back the
+        // calls it made), down to half, so the sweep runs rarely. Callers
+        // over their limit stay: dropping one would let it start again.
         if calls.len() > RATE_ENTRIES {
-            let mut starts: Vec<Instant> = calls.values().map(|(start, _)| *start).collect();
-            let keep = RATE_ENTRIES / 2;
-            let (_, cutoff, _) = starts.select_nth_unstable_by(calls.len() - keep, |a, b| a.cmp(b));
-            let cutoff = *cutoff;
-            calls.retain(|_, (start, _)| *start >= cutoff);
+            let mut order: Vec<(bool, bool, u32, Instant, String)> = calls
+                .iter()
+                .map(|(k, (start, n))| {
+                    (
+                        *n >= limit,
+                        k.starts_with("principal:"),
+                        *n,
+                        *start,
+                        k.clone(),
+                    )
+                })
+                .collect();
+            order.sort_unstable();
+            let limited = order.iter().filter(|o| o.0).count();
+            let keep = (RATE_ENTRIES / 2).max(limited.min(LIMITED_ENTRIES));
+            let drop = calls.len().saturating_sub(keep);
+            if limited > LIMITED_ENTRIES {
+                // Too many limited callers: also those whose window ends
+                // first (oldest start) go.
+                order[..order.len() - limited].iter().for_each(|o| {
+                    calls.remove(&o.4);
+                });
+                let mut over: Vec<_> = order.split_off(order.len() - limited);
+                over.sort_unstable_by_key(|o| o.3);
+                for o in &over[..limited - LIMITED_ENTRIES / 2] {
+                    calls.remove(&o.4);
+                }
+            } else {
+                for o in &order[..drop] {
+                    calls.remove(&o.4);
+                }
+            }
         }
+        // The next sweep once the map has doubled: sorting stays rare,
+        // also while many limited callers are kept.
+        state
+            .sweep_at
+            .store(2 * calls.len(), std::sync::atomic::Ordering::Relaxed);
     }
     let entry = calls.entry(caller.to_string()).or_insert((now, 0));
     if now.duration_since(entry.0) >= Duration::from_secs(60) {
@@ -943,6 +986,7 @@ mod tests {
             resources: OnceLock::new(),
             prompts: OnceLock::new(),
             calls: Mutex::new(HashMap::new()),
+            sweep_at: std::sync::atomic::AtomicUsize::new(RATE_ENTRIES),
             pending: Arc::default(),
         }
     }
@@ -1004,7 +1048,44 @@ mod tests {
                 &s,
                 &format!("anonymous:10.{}.{}.{}", i >> 16, (i >> 8) & 255, i & 255),
             );
+            assert!(s.calls.lock().unwrap().len() <= 2 * LIMITED_ENTRIES + 1);
+        }
+        assert!(
+            !within_rate_limit(&s, "principal:heavy"),
+            "a caller over its limit is never reset by the sweep"
+        );
+    }
+
+    /// Callers under their limit are dropped first (fewest calls first);
+    /// callers at or over it stay, also when another 10k callers come.
+    #[test]
+    fn the_rate_limit_sweep_keeps_limited_callers() {
+        let s = state(McpConfig {
+            max_calls_per_minute: 3,
+            ..McpConfig::default()
+        });
+        for _ in 0..3 {
+            assert!(within_rate_limit(&s, "principal:heavy"));
+        }
+        assert!(within_rate_limit(&s, "principal:light"));
+        for i in 0..4 * RATE_ENTRIES {
+            within_rate_limit(
+                &s,
+                &format!("anonymous:10.{}.{}.{}", i >> 16, (i >> 8) & 255, i & 255),
+            );
             assert!(s.calls.lock().unwrap().len() <= RATE_ENTRIES + 1);
         }
+        assert!(!within_rate_limit(&s, "principal:heavy"));
+        // Ten times as many limited callers as callers kept: the map stays
+        // bounded and the sweep rare.
+        let started = std::time::Instant::now();
+        for i in 0..3 * LIMITED_ENTRIES {
+            let who = format!("anonymous:10.{}.{}.{}", i >> 16, (i >> 8) & 255, i & 255);
+            for _ in 0..3 {
+                within_rate_limit(&s, &who);
+            }
+            assert!(s.calls.lock().unwrap().len() <= 2 * LIMITED_ENTRIES + 1);
+        }
+        assert!(started.elapsed().as_secs() < 60);
     }
 }
