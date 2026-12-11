@@ -12,6 +12,7 @@ use phurax_core::{Error, Result};
 use phurax_llm::Image;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
+mod fonts;
 mod load;
 
 /// What a document holds.
@@ -92,6 +93,18 @@ async fn pdf_slot(tenant: Option<&str>) -> Result<Vec<OwnedSemaphorePermit>> {
 /// How long reading one PDF may take, waiting for a slot included.
 const PDF_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// The stack of the parser's thread. Every recursion of the parsers is
+/// bounded before they run (Form XObjects by `MAX_FORM_DEPTH`, the page
+/// tree by `MAX_PAGE_TREE_DEPTH`, objects and strings by lopdf's own limit
+/// of 100, font streams by `fonts::MAX_NESTING`). With all of them at
+/// their limits at once the parse needs about 200 KiB of stack in a
+/// release build and 1.9 MiB in a debug build (measured), more than a
+/// blocking thread's 2 MiB leaves to spare; the parser gets eight times
+/// that, so that a recursion these checks miss is less likely to abort the
+/// process (a stack overflow cannot be caught). The memory is reserved, and
+/// only used as deep as the parse goes.
+const PDF_STACK: usize = 16 << 20;
+
 /// How deep Form XObjects may draw each other. The parser follows them by
 /// recursion, so a deeper (or circular) chain would overflow the stack and
 /// abort the process.
@@ -142,6 +155,9 @@ enum Refused {
     /// Encrypted, with object streams (decompressed while it is loaded,
     /// before any limit can be checked).
     EncryptedObjectStreams,
+    /// A CMap or Type1 font program is nested deeper than
+    /// `fonts::MAX_NESTING` (its parser would overflow the stack).
+    FontNesting,
     /// The parser could not read it.
     Unreadable(String),
 }
@@ -185,6 +201,11 @@ impl Refused {
             Refused::EncryptedObjectStreams => {
                 "it is encrypted and has object streams; save it without encryption".into()
             }
+            Refused::FontNesting => format!(
+                "a CMap or font program of one of its fonts is nested more than {} deep (a \
+                 hostile or broken file)",
+                fonts::MAX_NESTING
+            ),
             Refused::Unreadable(e) => {
                 tracing::warn!(doc = %id, error = %e, "a PDF could not be read");
                 return Error::bad_request(format!("document `{id}`: the PDF could not be read"));
@@ -195,12 +216,13 @@ impl Refused {
     }
 }
 
-/// The text of a PDF. Parsed on a blocking thread (a panic of the parser
-/// is an error, not a crash), at most `PARALLEL_PDFS` at once, within
-/// `PDF_TIMEOUT`. Before the parser runs, the file's decompressed size,
-/// its pages, its Form XObjects, its page tree and the work the parser
-/// will do are checked against `limits`, so a small hostile file cannot
-/// exhaust memory, overflow the stack or keep a thread busy for long.
+/// The text of a PDF. Parsed on a thread of its own with a large stack
+/// (`PDF_STACK`; a panic of the parser is an error, not a crash), at most
+/// `PARALLEL_PDFS` at once, within `PDF_TIMEOUT`. Before the parser runs,
+/// the file's decompressed size, its pages, its Form XObjects, its page
+/// tree, the nesting of its font streams and the work the parser will do
+/// are checked against `limits`, so a small hostile file cannot exhaust
+/// memory, overflow the stack or keep a thread busy for long.
 /// After a timeout the parser's thread cannot be stopped: it keeps its
 /// slot (see `PARALLEL_PDFS`) until it ends, which the work limit bounds.
 /// The PDFs of one `tenant` hold at most `PARALLEL_PDFS_PER_TENANT` slots.
@@ -223,19 +245,24 @@ pub(crate) async fn pdf_text(
     let read = async {
         let slot = pdf_slot(tenant).await?;
         let doc = id.to_string();
-        tokio::task::spawn_blocking(move || {
-            // Held until the parse ends, also after a timeout.
-            let _slot = slot;
-            let (text, problems) = quietly(|| extract(&bytes, limits));
-            if problems > 0 {
-                tracing::debug!(doc = %doc, problems,
-                    "the PDF parser reported problems with the file (not logged one by one)");
-            }
-            text
-        })
-        .await
-        .map_err(|e| {
-            tracing::warn!(error = %e, "the PDF parser stopped");
+        let (sent, text) = tokio::sync::oneshot::channel();
+        std::thread::Builder::new()
+            .name("phurax-pdf".into())
+            .stack_size(PDF_STACK)
+            .spawn(move || {
+                // Held until the parse ends, also after a timeout.
+                let _slot = slot;
+                let (text, problems) = quietly(|| extract(&bytes, limits));
+                if problems > 0 {
+                    tracing::debug!(doc = %doc, problems,
+                        "the PDF parser reported problems with the file (not logged one by one)");
+                }
+                let _ = sent.send(text);
+            })
+            .map_err(|e| Error::internal(anyhow::anyhow!("no thread for the PDF parser: {e}")))?;
+        // A panic drops the sender.
+        text.await.map_err(|_| {
+            tracing::warn!("the PDF parser stopped (it panicked)");
             Error::bad_request("the PDF could not be read")
         })
     };
@@ -313,7 +340,8 @@ fn extract(bytes: &[u8], limits: PdfLimits) -> std::result::Result<String, Refus
             .map_err(|e| Refused::Unreadable(e.to_string()))?;
     }
     let costs = check_streams(&doc, limits.decompressed_bytes)?;
-    check_pages(&doc, &costs, limits, budget.work())?;
+    let fonts = check_fonts(&doc)?;
+    check_pages(&doc, &costs, &fonts, limits, budget.work())?;
     let mut text = Bounded {
         out: Vec::new(),
         max: limits.text_bytes,
@@ -351,6 +379,65 @@ fn check_streams(doc: &pdf_extract::Document, max: usize) -> std::result::Result
         }
     }
     Ok(costs)
+}
+
+/// What parsing each font stream costs, by stream and parser.
+type Fonts = HashMap<(pdf_extract::ObjectId, fonts::Grammar), fonts::Parse>;
+
+/// Every stream pdf-extract may read with its font parsers: the
+/// `/ToUnicode` and `/Encoding` CMaps and `/FontFile` programs of every
+/// dictionary in the document (wherever it is, whether a page uses it or
+/// not), scanned as those parsers read them (see `fonts`). One nested
+/// deeper than their stack allows refuses the file, before any of them
+/// runs; the others' costs are charged where a page loads the font.
+fn check_fonts(doc: &pdf_extract::Document) -> std::result::Result<Fonts, Refused> {
+    use pdf_extract::Object;
+
+    let mut found = Fonts::new();
+    for object in doc.objects.values() {
+        let mut todo = vec![object];
+        while let Some(object) = todo.pop() {
+            let dict = match object {
+                Object::Dictionary(d) => d,
+                Object::Stream(s) => &s.dict,
+                Object::Array(items) => {
+                    todo.extend(items);
+                    continue;
+                }
+                _ => continue,
+            };
+            for (key, value) in dict.iter() {
+                todo.push(value);
+                let grammar = match key.as_slice() {
+                    b"ToUnicode" | b"Encoding" => fonts::Grammar::CMap,
+                    b"FontFile" => fonts::Grammar::Type1,
+                    _ => continue,
+                };
+                let Ok((Some(id), Object::Stream(stream))) = doc.dereference(value) else {
+                    continue;
+                };
+                if found.contains_key(&(id, grammar)) {
+                    continue;
+                }
+                let parse = fonts::scan(&font_data(stream), grammar);
+                if parse.too_deep() {
+                    return Err(Refused::FontNesting);
+                }
+                found.insert((id, grammar), parse);
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// A font stream's data as pdf-extract reads it (its `get_contents`).
+fn font_data(stream: &pdf_extract::Stream) -> Cow<'_, [u8]> {
+    if stream.filters().is_ok()
+        && let Ok(data) = stream.decompressed_content()
+    {
+        return Cow::Owned(data);
+    }
+    Cow::Borrowed(&stream.content)
 }
 
 /// A stream decoded as lopdf's `Stream::decompressed_content` decodes it.
@@ -545,7 +632,10 @@ fn unlzw(input: &[u8], max: usize, early_change: bool) -> Option<Vec<u8>> {
 /// and an XObject without its own resources uses the caller's.
 ///
 /// The parser decodes each drawn XObject again at every draw, loads each
-/// font again on every page that selects it, decodes a colour profile at
+/// font again on every page that selects it (parsing its CMaps and Type1
+/// program and filling a map entry for every code of its `/ToUnicode`,
+/// held until the next page; see `fonts`), walks every code range of a
+/// Type0 `/Encoding` for every byte of text shown, decodes a colour profile at
 /// every `cs`/`CS` and copies the whole graphics state (profiles, colours,
 /// soft mask) at every `q`. All of that is counted in bytes against
 /// `max_pdf_work_bytes` before the parser starts, so its CPU time and
@@ -553,6 +643,7 @@ fn unlzw(input: &[u8], max: usize, early_change: bool) -> Option<Vec<u8>> {
 fn check_pages(
     doc: &pdf_extract::Document,
     costs: &Costs,
+    fonts: &Fonts,
     limits: PdfLimits,
     loaded: usize,
 ) -> std::result::Result<(), Refused> {
@@ -563,6 +654,7 @@ fn check_pages(
     let mut work = Work {
         doc,
         costs,
+        fonts,
         max: limits.work_bytes,
         // What loading the file cost.
         used: loaded,
@@ -574,6 +666,10 @@ fn check_pages(
         measured: HashMap::new(),
         page_fonts: HashSet::new(),
         page_streams: HashSet::new(),
+        loads: HashMap::new(),
+        page_maps: 0,
+        page_text: 0,
+        page_lookup: 0,
     };
     for page_id in doc.page_iter() {
         let Ok(page) = doc.get_dictionary(page_id) else {
@@ -593,6 +689,8 @@ fn check_pages(
         // The parser's font cache lives for one page.
         work.page_fonts.clear();
         work.page_streams.clear();
+        work.page_text = 0;
+        work.page_lookup = 0;
         // Parsing the content builds far more than its bytes: what it
         // builds must fit before it is parsed (here and by the parser).
         let size = load::parsed_size(&content, true);
@@ -601,6 +699,12 @@ fn check_pages(
         work.charge(steps.kept)?;
         work.stream(None, &steps, resources, &mut Vec::new())?;
         work.release(size);
+        // Every character shown on the page walks the code ranges of the
+        // font that shows it.
+        work.charge(work.page_text.saturating_mul(work.page_lookup))?;
+        // The fonts' maps live until the next page clears them.
+        work.release(work.page_maps);
+        work.page_maps = 0;
     }
     Ok(())
 }
@@ -643,6 +747,8 @@ struct Steps {
     size: usize,
     /// The bytes these steps take.
     kept: usize,
+    /// The bytes of the strings it shows (`Tj`, `TJ`, `'`, `"`).
+    text: usize,
     /// `/Name Do` (an XObject drawn) and the first `/Name size Tf` of each
     /// font name (a font loaded unless the page loaded it already).
     draws_and_fonts: Vec<Step>,
@@ -700,6 +806,12 @@ fn steps_of(content: &[u8], size: usize) -> Steps {
             ("sc" | "scn", _) => steps.state.push(Change::FillColor(op.operands.len())),
             ("SC" | "SCN", _) => steps.state.push(Change::StrokeColor(op.operands.len())),
             ("gs", Some(name)) => steps.state.push(Change::ExtGState(name)),
+            ("Tj" | "TJ" | "'" | "\"", _) => {
+                steps.text = op
+                    .operands
+                    .iter()
+                    .fold(steps.text, |sum, o| sum.saturating_add(shown(o)));
+            }
             _ => {}
         }
     }
@@ -718,6 +830,15 @@ fn steps_of(content: &[u8], size: usize) -> Steps {
         .saturating_add(steps.state.capacity() * std::mem::size_of::<Change>())
         .saturating_add(names);
     steps
+}
+
+/// The bytes of the strings in a text operand (a string, or a `TJ` array).
+fn shown(operand: &pdf_extract::Object) -> usize {
+    match operand {
+        pdf_extract::Object::String(s, _) => s.len(),
+        pdf_extract::Object::Array(items) => items.iter().map(shown).fold(0, usize::saturating_add),
+        _ => 0,
+    }
 }
 
 /// Bytes a copy of the graphics state costs besides what it holds.
@@ -753,8 +874,32 @@ struct Work<'a> {
     measured: HashMap<(usize, &'static [u8], Vec<u8>), usize>,
     /// Font names the current page has loaded.
     page_fonts: HashSet<Vec<u8>>,
+    /// What parsing each font stream costs (`check_fonts`).
+    fonts: &'a Fonts,
+    /// What loading a named font costs (see `FontLoad`): (resources, name).
+    loads: HashMap<(usize, Vec<u8>), FontLoad>,
+    /// The memory the maps of the page's fonts hold (in `held`).
+    page_maps: usize,
+    /// The bytes of the strings the page shows (its XObjects' at each draw).
+    page_text: usize,
+    /// The most work one byte of text costs with a font of the page.
+    page_lookup: usize,
     /// XObjects (with their resources) whose fonts the page has loaded.
     page_streams: HashSet<(pdf_extract::ObjectId, usize)>,
+}
+
+/// What pdf-extract's font parsers cost when a page loads a font (see
+/// `fonts`).
+#[derive(Clone, Copy, Default)]
+struct FontLoad {
+    /// Parsing its CMaps and Type1 program and filling the maps.
+    work: usize,
+    /// The memory its maps hold while the page is read.
+    maps: usize,
+    /// The work for each byte of text it shows: pdf-extract looks for a
+    /// character's code in every range of a Type0 `/Encoding` CMap (the
+    /// code spaces once for each byte of the code, then the CID ranges).
+    lookup: usize,
 }
 
 /// A key for resources (the document is not changed while it is checked).
@@ -809,6 +954,7 @@ impl<'a> Work<'a> {
             }
         };
         self.charge(state)?;
+        self.page_text = self.page_text.saturating_add(steps.text);
         // Its fonts were loaded by an earlier draw on this page already.
         let fonts_loaded = key.is_some_and(|k| !self.page_streams.insert(k));
         let doc = self.doc;
@@ -823,6 +969,11 @@ impl<'a> Work<'a> {
                     if !fonts_loaded && self.page_fonts.insert(name.clone()) {
                         let cost = self.measure(resources, b"Font", name);
                         self.charge(cost)?;
+                        let load = self.font_load(resources, name);
+                        self.charge(load.work)?;
+                        self.hold(load.maps)?;
+                        self.page_maps = self.page_maps.saturating_add(load.maps);
+                        self.page_lookup = self.page_lookup.max(load.lookup);
                     }
                     continue;
                 }
@@ -977,6 +1128,62 @@ impl<'a> Work<'a> {
             .map_or(0, |o| self.size(o, true));
         self.measured.insert(key, cost);
         cost
+    }
+
+    /// What pdf-extract's font parsers cost when the named font is loaded:
+    /// every scanned font stream the font refers to (directly or through
+    /// other objects).
+    fn font_load(&mut self, resources: &'a pdf_extract::Dictionary, name: &[u8]) -> FontLoad {
+        use pdf_extract::Object;
+
+        let key = (key_of(resources), name.to_vec());
+        if let Some(&load) = self.loads.get(&key) {
+            return load;
+        }
+        let doc = self.doc;
+        let font = resources
+            .get(b"Font")
+            .ok()
+            .and_then(|x| doc.dereference(x).ok())
+            .and_then(|(_, x)| x.as_dict().ok())
+            .and_then(|x| x.get(name).ok());
+        let mut load = FontLoad::default();
+        let mut seen = HashSet::new();
+        let mut todo: Vec<&Object> = font.into_iter().collect();
+        while let Some(object) = todo.pop() {
+            match object {
+                Object::Reference(r) => {
+                    if seen.insert(*r)
+                        && let Ok(o) = doc.get_object(*r)
+                    {
+                        for grammar in [fonts::Grammar::CMap, fonts::Grammar::Type1] {
+                            let Some(parse) = self.fonts.get(&(*r, grammar)) else {
+                                continue;
+                            };
+                            let codes = usize::try_from(parse.codes).unwrap_or(usize::MAX);
+                            load.work = load
+                                .work
+                                .saturating_add(parse.work)
+                                .saturating_add(codes.saturating_mul(fonts::CODE_WORK));
+                            load.maps = load
+                                .maps
+                                .saturating_add(codes.saturating_mul(fonts::CODE_BYTES));
+                            load.lookup = load.lookup.saturating_add(parse.ranges);
+                        }
+                        todo.push(o);
+                    }
+                }
+                Object::Array(items) => todo.extend(items),
+                Object::Dictionary(dict) => todo.extend(dict.iter().map(|(_, o)| o)),
+                Object::Stream(stream) => todo.extend(stream.dict.iter().map(|(_, o)| o)),
+                _ => {}
+            }
+            if load.work > self.max || load.maps > self.max {
+                break;
+            }
+        }
+        self.loads.insert(key, load);
+        load
     }
 
     /// The bytes of an object and (with `follow`) of all objects it refers
@@ -1915,5 +2122,196 @@ mod tests {
         assert!(b.is_ok());
         drop(held);
         assert!(tenant_slots("tenant-a").try_acquire_owned().is_ok());
+    }
+
+    // ---- pdf-extract's font parsers (F-044, F-045) ------------------------
+
+    const TO_UNICODE: &str =
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /ToUnicode 6 0 R >>";
+    const TYPE0: &str =
+        "<< /Type /Font /Subtype /Type0 /BaseFont /Foo /Encoding 6 0 R /DescendantFonts [7 0 R] >>";
+    const TYPE1_FILE: &str =
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Foo /FontDescriptor 8 0 R >>";
+
+    /// A page that shows `content` with the font `font` (object 5), object
+    /// 6 the stream `data`, 7 and 8 a CIDFont and a descriptor with
+    /// `/FontFile 6 0 R`; and `pages` pages in all, the same each.
+    fn font_page(font: &str, data: &[u8], content: &[u8], pages: usize) -> Vec<u8> {
+        font_pdf(font, data, content, pages).table("/Root 1 0 R")
+    }
+
+    /// `font_page` before its cross-reference table.
+    fn font_pdf(font: &str, data: &[u8], content: &[u8], pages: usize) -> Pdf {
+        let kids: Vec<String> = (0..pages).map(|i| format!("{} 0 R", 100 + i)).collect();
+        let mut pdf = Pdf::new();
+        pdf.obj(1, b"<< /Type /Catalog /Pages 2 0 R >>")
+            .obj(
+                2,
+                format!("<< /Type /Pages /Kids [{}] /Count {pages} >>", kids.join(" ")).as_bytes(),
+            )
+            .stream(4, "/Filter /FlateDecode", &zlib(content))
+            .obj(5, font.as_bytes())
+            .stream(6, "/Filter /FlateDecode", &zlib(data))
+            .obj(
+                7,
+                b"<< /Type /Font /Subtype /CIDFontType2 /BaseFont /Foo /CIDSystemInfo \
+                  << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /FontDescriptor 8 0 R >>",
+            )
+            .obj(
+                8,
+                b"<< /Type /FontDescriptor /FontName /Foo /Flags 32 /FontFile 6 0 R >>",
+            );
+        for i in 0..pages {
+            let n = u32::try_from(100 + i).unwrap();
+            pdf.obj(n, PAGE.as_bytes());
+        }
+        pdf
+    }
+
+    /// `refused` on a thread whose stack the font parsers could not
+    /// overflow with these files even unchecked: a missing check fails the
+    /// test instead of aborting the test process.
+    fn refused_on_a_large_stack(bytes: Vec<u8>, limits: PdfLimits) -> Refused {
+        std::thread::Builder::new()
+            .stack_size(512 * MIB)
+            .spawn(move || refused(&bytes, limits))
+            .unwrap()
+            .join()
+            .unwrap()
+    }
+
+    /// F-044: a font stream nested deeper than the parsers' stack allows
+    /// (each level one recursion) is refused before they run, wherever it
+    /// is: a `/ToUnicode` CMap, a Type0 `/Encoding` CMap, a Type1
+    /// `/FontFile`, or a font no page uses.
+    #[test]
+    fn deeply_nested_font_streams_are_refused() {
+        let cases = [
+            (TO_UNICODE, repeat("[", 10_000)),
+            (TO_UNICODE, repeat("(", 3_000)),
+            (TO_UNICODE, repeat("<</a ", 3_000)),
+            (TO_UNICODE, repeat("[<</a ", 40)),
+            (TYPE0, repeat("[", 10_000)),
+            (TYPE1_FILE, repeat("{", 10_000)),
+            (TYPE1_FILE, repeat("(", 3_000)),
+        ];
+        for (font, data) in cases {
+            let bytes = font_page(font, &data, TEXT, 1);
+            let err = refused_on_a_large_stack(bytes, limits());
+            assert!(matches!(err, Refused::FontNesting), "{font}: {err:?}");
+        }
+        // A font no page uses.
+        let unused = font_pdf(FONT, &repeat("[", 10_000), TEXT, 1)
+            .obj(9, TO_UNICODE.as_bytes())
+            .table("/Root 1 0 R");
+        let err = refused_on_a_large_stack(unused, limits());
+        assert!(matches!(err, Refused::FontNesting), "{err:?}");
+        // Nesting up to the limit is read.
+        let n = fonts::MAX_NESTING;
+        for data in [
+            [repeat("[", n), repeat("]", n)].concat(),
+            [repeat("(", n), repeat(")", n)].concat(),
+        ] {
+            let bytes = font_page(TO_UNICODE, &data, TEXT, 1);
+            assert!(extract(&bytes, limits()).unwrap().contains("Hello"));
+        }
+    }
+
+    /// Through `pdf_text` (the parser's own thread): a nested font stream is
+    /// a `400` naming the cause, and a panic of the font parser (a CMap it
+    /// cannot read) is a `400` too, not a crash.
+    #[tokio::test]
+    async fn font_stream_errors_are_bad_requests() {
+        let nested = font_page(TO_UNICODE, &repeat("[", 1_000), TEXT, 1);
+        let err = pdf_text("x", nested.into(), limits(), None)
+            .await
+            .unwrap_err();
+        assert_eq!(err.status(), 400);
+        assert!(
+            err.to_string().contains("nested more than 64 deep"),
+            "{err}"
+        );
+        let broken = font_page(TO_UNICODE, b"]", TEXT, 1);
+        let err = pdf_text("x", broken.into(), limits(), None)
+            .await
+            .unwrap_err();
+        assert_eq!(err.status(), 400);
+        assert!(err.to_string().contains("could not be read"), "{err}");
+    }
+
+    /// A ToUnicode CMap whose one `beginbfrange` maps `lo..=hi` to `<0041>`.
+    fn bfrange(lo: &str, hi: &str) -> Vec<u8> {
+        format!(
+            "/CIDInit /ProcSet findresource begin 12 dict begin begincmap\n\
+             1 begincodespacerange <{lo}> <{hi}> endcodespacerange\n\
+             1 beginbfrange <{lo}> <{hi}> <0041> endbfrange\n\
+             endcmap CMapName currentdict /CMap defineresource pop end end\n"
+        )
+        .into_bytes()
+    }
+
+    /// F-045: every code of a ToUnicode range is a map entry (twice), held
+    /// while the page is read and charged before the parser runs.
+    #[test]
+    fn cmap_codes_are_charged_before_the_maps_are_built() {
+        assert_eq!(
+            fonts::scan(&bfrange("000000", "FFFFFF"), fonts::Grammar::CMap).codes,
+            1 << 24
+        );
+        for (lo, hi) in [("000000", "FFFFFF"), ("00000000", "FFFFFFFF")] {
+            let bytes = font_page(TO_UNICODE, &bfrange(lo, hi), TEXT, 1);
+            let err = refused(&bytes, limits());
+            assert!(matches!(err, Refused::Work(_)), "{err:?}");
+        }
+        let small = PdfLimits {
+            work_bytes: 64 * MIB,
+            ..limits()
+        };
+        // 2^18 codes hold 64 MiB.
+        let bytes = font_page(TO_UNICODE, &bfrange("000000", "03FFFF"), TEXT, 1);
+        let err = refused(&bytes, small);
+        assert!(matches!(err, Refused::Work(_)), "{err:?}");
+        let bytes = font_page(TO_UNICODE, &bfrange("0000", "03FF"), TEXT, 1);
+        assert!(extract(&bytes, small).is_ok());
+        // The maps are freed with the page: 32 pages of 2^14 codes (4 MiB
+        // each, 128 MiB together) are read with 64 MiB; their work
+        // (pdf-extract parses the CMap again on every page) is charged.
+        let bytes = font_page(TO_UNICODE, &bfrange("0000", "3FFF"), TEXT, 32);
+        assert!(extract(&bytes, small).is_ok());
+        let bytes = font_page(TO_UNICODE, &bfrange("0000", "3FFF"), TEXT, 256);
+        let err = refused(&bytes, small);
+        assert!(matches!(err, Refused::Work(_)), "{err:?}");
+    }
+
+    /// A Type0 `/Encoding` CMap with `n` code spaces that match nothing and
+    /// one that matches every byte.
+    fn code_spaces(n: usize) -> Vec<u8> {
+        format!(
+            "begincmap\n{} begincodespacerange\n{}<0000> <00FF>\nendcodespacerange\n\
+             1 begincidrange <0000> <FFFF> 0 endcidrange\nendcmap\n",
+            n + 1,
+            "<FFFF> <FFFF>\n".repeat(n)
+        )
+        .into_bytes()
+    }
+
+    /// pdf-extract looks for every character's code in every range of a
+    /// Type0 `/Encoding` CMap: a page of `n` characters with `n` ranges is
+    /// n² comparisons (300,000 of each, in a 12 KB file, kept the parser
+    /// busy for 45 s), charged before it runs.
+    #[test]
+    fn code_range_lookups_are_charged() {
+        assert_eq!(
+            fonts::scan(&code_spaces(1000), fonts::Grammar::CMap).ranges,
+            1002
+        );
+        let shows = |n: usize| format!("BT /F1 12 Tf 72 720 Td <{}> Tj ET", "41".repeat(n));
+        let n = 100_000;
+        let bytes = font_page(TYPE0, &code_spaces(n), shows(n).as_bytes(), 1);
+        let err = refused(&bytes, limits());
+        assert!(matches!(err, Refused::Work(_)), "{err:?}");
+        let n = 100;
+        let bytes = font_page(TYPE0, &code_spaces(n), shows(n).as_bytes(), 1);
+        assert!(extract(&bytes, limits()).is_ok());
     }
 }

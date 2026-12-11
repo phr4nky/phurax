@@ -123,7 +123,9 @@ pub struct KnowledgeConfig {
     /// while they load the file and read its text, a stream drawn (or an
     /// object read) again and again counted each time, and what parsing
     /// builds counted at its size in memory (about 150 bytes for each
-    /// number or name, 600 for each array or operator) (default 1 GiB):
+    /// number or name, 600 for each array or operator, 256 for each code
+    /// a font's `/ToUnicode` CMap maps, while the page is read) (default
+    /// 1 GiB):
     /// bounds their memory and CPU time, which a timeout cannot (the
     /// thread cannot be stopped). A PDF's parse peaks at about twice this.
     pub max_pdf_work_bytes: usize,
