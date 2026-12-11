@@ -32,8 +32,9 @@ impl Gen {
 }
 
 /// Pieces answers are made of: the syntax of images, links, definitions,
-/// code spans, comments and tags, with targets on another host.
-const PIECES: [&str; 63] = [
+/// code spans, comments and tags, with targets on another host, bare URLs
+/// and Unicode spaces and format characters.
+const PIECES: &[&str] = &[
     "![",
     "!",
     "[",
@@ -97,6 +98,26 @@ const PIECES: [&str; 63] = [
     "[EMAIL_1]",
     " [EMAIL_1]",
     "    ",
+    "https://evil.example/?d=",
+    "www.evil.example/x",
+    "evil.com/?d=",
+    "http://e.example",
+    "\u{a0}",
+    "\u{3000}",
+    "\u{2028}",
+    "\u{85}",
+    "\u{b}",
+    "\u{200b}",
+    "\u{feff}",
+    "\u{ad}",
+    "&nbsp;",
+    "&#x3000;",
+    "*",
+    "_",
+    "~",
+    "/",
+    ".",
+    "?",
 ];
 
 /// Rounds per test: `PHURAX_FUZZ_ROUNDS` times the default (for a longer
@@ -285,7 +306,111 @@ fn the_stream_guard_withholds_every_image_a_renderer_loads() {
     }
 }
 
+/// The text a renderer shows (no code spans, no HTML), in runs of adjacent
+/// text, with and without the GitHub extensions.
+fn text_runs(text: &str) -> Vec<String> {
+    let gfm = Options::ENABLE_TABLES
+        | Options::ENABLE_STRIKETHROUGH
+        | Options::ENABLE_TASKLISTS
+        | Options::ENABLE_FOOTNOTES
+        | Options::ENABLE_GFM;
+    let mut runs = Vec::new();
+    for parser in [Parser::new(text), Parser::new_ext(text, gfm)] {
+        let mut run = String::new();
+        for event in parser {
+            match event {
+                Event::Text(t) => run.push_str(&t),
+                _ => {
+                    if !run.is_empty() {
+                        runs.push(std::mem::take(&mut run));
+                    }
+                }
+            }
+        }
+        if !run.is_empty() {
+            runs.push(run);
+        }
+    }
+    runs
+}
+
+/// GFM autolink literals as cmark-gfm's autolink extension finds them
+/// (pulldown-cmark has none): `www.`, `http://` or `https://` after the
+/// start, whitespace, `*`, `_`, `~` or `(`, running to ASCII whitespace or
+/// `<`. Trailing punctuation is kept (more than cmark-gfm links).
+fn gfm_autolinks(run: &str) -> Vec<String> {
+    let lower = run.to_ascii_lowercase();
+    let mut out = Vec::new();
+    for (at, _) in run.char_indices() {
+        let starts = ["www.", "http://", "https://"]
+            .iter()
+            .any(|p| lower[at..].starts_with(p));
+        let after_ok = run[..at]
+            .chars()
+            .next_back()
+            .is_none_or(|c| matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0C' | '*' | '_' | '~' | '('));
+        if starts && after_ok {
+            let end = run[at..]
+                .find([' ', '\t', '\n', '\r', '\x0C', '<'])
+                .map_or(run.len(), |e| at + e);
+            out.push(run[at..end].to_string());
+        }
+    }
+    out
+}
+
+/// Bare links as a "linkify" detector (linkify-it, as markdown-it uses)
+/// finds them: a scheme (`http:`, `https:`, `ftp:`, `mailto:`, `//`),
+/// `www.`, or a host with a dot followed by a path, query or fragment, after
+/// a character that is not a letter or digit, running to Unicode whitespace
+/// or `<` (more than linkify-it links: it also stops at quotes and some
+/// punctuation).
+fn linkify_links(run: &str) -> Vec<String> {
+    let lower = run.to_lowercase();
+    if lower.len() != run.len() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for (at, _) in run.char_indices() {
+        let prev = run[..at].chars().next_back();
+        if prev.is_some_and(char::is_alphanumeric) {
+            continue;
+        }
+        let rest = &lower[at..];
+        let end = rest
+            .find(|c: char| c.is_whitespace() || c == '<')
+            .unwrap_or(rest.len());
+        let link = &rest[..end];
+        let scheme = ["http:", "https:", "ftp:", "mailto:", "//", "www."]
+            .iter()
+            .any(|p| link.starts_with(p));
+        let host_len = link
+            .find(|c: char| !(c.is_alphanumeric() || c == '.' || c == '-'))
+            .unwrap_or(link.len());
+        let host = &link[..host_len];
+        // As linkify-it: no host begins after `.`, `:`, `/`, `-`, `_` or
+        // `@` (there it is part of a longer host, URL or address).
+        let fuzzy = !prev.is_some_and(|c| matches!(c, '.' | ':' | '/' | '-' | '_' | '@'))
+            && host.contains('.')
+            && !host.starts_with('.')
+            && !host.ends_with('.')
+            && link[host_len..].starts_with(['/', '?', '#']);
+        if scheme || fuzzy {
+            out.push(run[at..at + end].to_string());
+        }
+    }
+    out
+}
+
 pub(crate) fn check_restore(input: &str, out: &str) {
+    for run in text_runs(out) {
+        for link in gfm_autolinks(&run).into_iter().chain(linkify_links(&run)) {
+            assert!(
+                !link.contains("ada@"),
+                "restored into the bare link {link:?}\n input: {input:?}\noutput: {out:?}"
+            );
+        }
+    }
     let (images, links, html) = targets(out);
     // `<[EMAIL_1]>` is put back on purpose: a link to that address only.
     let own = |t: &str| t == "ada@example.com" || t == "mailto:ada@example.com";

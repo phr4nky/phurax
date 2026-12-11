@@ -320,11 +320,8 @@ fn skip_key(held: &mut Held) -> bool {
 /// it continues a link. A very long word is kept as a short stand-in that
 /// says the same.
 fn remember_last_word(before: &mut String, out: &str) {
-    match out.rfind(char::is_whitespace) {
-        Some(i) => {
-            let start = i + out[i..].chars().next().map_or(1, char::len_utf8);
-            *before = out[start..].to_string();
-        }
+    match out.rfind(pii::ends_word) {
+        Some(i) => *before = out[i + 1..].to_string(),
         None => before.push_str(out),
     }
     if before.len() > 4096 {
