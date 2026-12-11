@@ -107,9 +107,17 @@ pub struct Finding {
 /// `scheme://host:port` and the host, from a URL or `host[:port]`.
 fn endpoint(raw: &str, default_scheme: &str) -> Option<(String, String)> {
     let raw = raw.trim();
+    // Only a valid scheme (RFC 3986: a letter, then letters, digits, `+`,
+    // `-`, `.`) counts: in `app:1234,nats://u@host` the `://` is part of a
+    // password, and the text before it must not become the scheme.
+    let valid = |s: &str| {
+        s.starts_with(|c: char| c.is_ascii_alphabetic())
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+    };
     let (scheme, rest) = match raw.split_once("://") {
-        Some((s, r)) => (s.to_ascii_lowercase(), r),
-        None => (default_scheme.to_string(), raw),
+        Some((s, r)) if valid(s) => (s.to_ascii_lowercase(), r),
+        _ => (default_scheme.to_string(), raw),
     };
     // Credentials go first, up to the last `@`: a password may contain `/`,
     // `?` or `#`, so cutting at those first would leak its beginning. An `@`
@@ -131,62 +139,28 @@ fn endpoint(raw: &str, default_scheme: &str) -> Option<(String, String)> {
 }
 
 /// The servers of a comma-separated list (`messaging.url`). A password may
-/// contain `,` (and after it `/`, `?`, `#` or even `://`), so no part of a
-/// password may become an entry of its own:
-/// - a piece that is neither a plain server (`[scheme://]host[:port]`, the
-///   port a number) nor holds credentials (an `@` anywhere, as
-///   [`endpoint`] cuts credentials at the last `@`) is the start of a
-///   password: it is joined with the following pieces;
-/// - the following pieces up to the next URL that hold credentials belong
-///   to it too.
+/// contain `,` and after it anything, even `<scheme>://…@`, so a list such
+/// as `nats://app:1234,nats://x@host:4222` may be one URL whose password is
+/// `1234,nats://x`: no piece before the last `@` of the list can be told
+/// apart from a part of a password. Fail closed:
+/// - every piece up to the last piece that holds an `@` (after its scheme)
+///   is one entry, which [`endpoint`] cuts at its last `@`;
+/// - every piece after it is a server of its own (it cannot belong to a
+///   password, as no `@` follows it).
 ///
-/// In a list without schemes that can merge servers (one entry instead of
-/// several), never leak.
+/// A list in which several servers carry credentials
+/// (`nats://u:p@a:4222,nats://u:p@b:4222`) therefore lists only the last
+/// of them; put the credentials into `[messaging.nats]` (`token`, `user`
+/// and `password`) or `[messaging.kafka]` (`sasl.*`) to have every server
+/// listed.
 fn servers(list: &str) -> Vec<String> {
     let pieces: Vec<&str> = list.split(',').collect();
-    let after_scheme =
-        |p: &'_ str| -> String { p.split_once("://").map_or(p, |(_, r)| r).to_string() };
-    let has_credentials = |p: &str| after_scheme(p).contains('@');
-    let plain_server = |p: &str| {
-        let rest = after_scheme(p);
-        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-        if authority.starts_with('[') {
-            return match authority.split_once(']') {
-                Some((_, "")) => true,
-                Some((_, port)) => port
-                    .strip_prefix(':')
-                    .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())),
-                None => false,
-            };
-        }
-        match authority.split_once(':') {
-            None => !authority.is_empty(),
-            Some((host, port)) => {
-                !host.is_empty() && !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit())
-            }
-        }
+    let has_credentials = |p: &str| p.split_once("://").map_or(p, |(_, r)| r).contains('@');
+    let Some(last) = pieces.iter().rposition(|p| has_credentials(p)) else {
+        return pieces.into_iter().map(str::to_string).collect();
     };
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < pieces.len() {
-        let mut end = i;
-        while end + 1 < pieces.len() && !has_credentials(pieces[end]) && !plain_server(pieces[end])
-        {
-            end += 1;
-        }
-        // The last piece up to the next URL that still holds credentials.
-        let mut last = end;
-        for (j, piece) in pieces.iter().enumerate().skip(end + 1) {
-            if piece.contains("://") {
-                break;
-            }
-            if has_credentials(piece) {
-                last = j;
-            }
-        }
-        out.push(pieces[i..=last].join(","));
-        i = last + 1;
-    }
+    let mut out = vec![pieces[..=last].join(",")];
+    out.extend(pieces[last + 1..].iter().map(|p| p.to_string()));
     out
 }
 
@@ -490,6 +464,9 @@ mod tests {
         assert!(endpoint("", "https").is_none());
         assert!(endpoint("https://", "https").is_none());
         assert!(endpoint("https://user:pw@", "https").is_none());
+        // `://` inside a password is no scheme.
+        let (e, _) = endpoint("app:12,34://x@db.example.com:5432", "tcp").unwrap();
+        assert_eq!(e, "tcp://db.example.com:5432");
     }
 
     #[test]
@@ -516,11 +493,22 @@ mod tests {
             "nats://app:MA,RK/E,R@nats.internal:4222",
             "nats://app:MARK,ER://XX@nats.internal:4222",
             "nats://app:MARK,ER/XX@nats.internal:4222,nats://other.internal:4222",
+            // A password that starts like `host:port` and continues with a
+            // URL holding credentials.
+            "nats://app:1234MA,nats://ER@nats.internal:4222",
+            "nats://app:1234,nats://MAER@nats.internal:4222",
+            "app:1234,nats://MA:ER@nats.internal:4222",
+            "nats://app:1234,MA:ER@nats.internal:4222",
+            "nats://app:1234,nats://MA,ER@x:1,nats://y@nats.internal:4222",
+            "nats://other.internal:4222,nats://app:1234,nats://MAER@nats.internal:4222",
         ] {
             let found = hosts(url);
             let text = format!("{found:?}");
             assert!(
-                !text.contains("MA") && !text.contains("ER") && !text.contains("app"),
+                !text.contains("MA")
+                    && !text.contains("ER")
+                    && !text.contains("app")
+                    && !text.contains("1234"),
                 "{url}: {text}"
             );
             assert!(
@@ -536,6 +524,10 @@ mod tests {
         assert_eq!(
             servers("nats://u:p@a:4222,b:4222"),
             vec!["nats://u:p@a:4222", "b:4222"]
+        );
+        assert_eq!(
+            servers("nats://a:4222,nats://u:p@b:4222,nats://c:4222"),
+            vec!["nats://a:4222,nats://u:p@b:4222", "nats://c:4222"]
         );
     }
 

@@ -202,7 +202,9 @@ impl Db {
     }
 
     /// Rows of a query on a pooled connection:
-    /// `db.query("SELECT … WHERE id = @P1", &[&id])`.
+    /// `db.query("SELECT … WHERE id = @P1", &[&id])`. A statement that may
+    /// leave session state behind closes the connection afterwards, as for
+    /// [`Connection::query`].
     pub async fn query(&self, sql: &'static str, params: &[&dyn ToSql]) -> Result<Vec<Row>> {
         self.connection().await?.fetch(sql, params).await
     }
