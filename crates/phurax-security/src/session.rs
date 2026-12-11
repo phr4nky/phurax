@@ -103,7 +103,8 @@ const REFRESH_MARGIN: u64 = 30;
 /// `last_seen` is written at most this often (fewer store writes).
 const TOUCH_INTERVAL: u64 = 60;
 /// How long the principal of a passkey session is valid for long-lived
-/// connections (its `exp`): they close then, as with a short access token.
+/// connections (its `revalidate_at`): they close then, as with a short
+/// access token.
 const PASSKEY_PRINCIPAL_SECS: u64 = 300;
 
 /// `[auth.session]`.
@@ -843,14 +844,16 @@ impl Sessions {
                 record.last_seen = t;
                 self.save(id, &record).await?;
             }
-            // Like an access token, the principal expires soon: WebSockets
-            // and WebTransport sessions opened with it close then, so a
-            // logout or a removed passkey reaches them within minutes (the
-            // client reconnects with the session if it still holds).
-            let exp = (record.created + self.cfg.max_age_secs)
+            // Like an access token, the principal must be checked again
+            // soon: WebSockets and WebTransport sessions opened with it close
+            // then, so a logout or a removed passkey reaches them within
+            // minutes (the client reconnects with the session if it still
+            // holds). It is not an `exp`: the session itself lasts longer,
+            // and a paused agent run of this caller is not cut to minutes.
+            let check = (record.created + self.cfg.max_age_secs)
                 .min(record.last_seen + self.cfg.idle_timeout_secs)
                 .min(t + PASSKEY_PRINCIPAL_SECS);
-            principal.claims["exp"] = serde_json::json!(exp);
+            principal.claims["revalidate_at"] = serde_json::json!(check);
             let info = SessionInfo {
                 csrf_token: record.csrf.clone(),
                 expires_in_secs: (record.created + self.cfg.max_age_secs).saturating_sub(t),

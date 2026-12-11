@@ -218,21 +218,31 @@ impl Principal {
 
     /// When the credential that authenticated the principal expires: the
     /// token's `exp` claim (bearer tokens, browser sessions, WebSocket
-    /// tickets; passkey sessions and API keys get one minutes ahead, so a
-    /// logout or revocation reaches open connections) or the expiry of a
-    /// signed URL; `None` for credentials without one (client
-    /// certificates, test identities). Long-lived connections (WebSockets,
-    /// WebTransport) close then.
+    /// tickets, API keys with an expiry) or the expiry of a signed URL;
+    /// `None` for credentials without one (API keys without an expiry,
+    /// passkey sessions, client certificates, test identities). Paused
+    /// agent runs (`[llm.approvals]`) are not continued past it.
     pub fn expires_at(&self) -> Option<std::time::SystemTime> {
         let exp = self
             .claims
             .get("exp")
             .or_else(|| self.claims.get("signed_url").and_then(|s| s.get("exp")))?;
-        let secs = exp
-            .as_u64()
-            .or_else(|| exp.as_f64().filter(|f| *f >= 0.0).map(|f| f as u64))
-            .or_else(|| exp.as_i64().map(|i| i.max(0) as u64))?;
-        std::time::UNIX_EPOCH.checked_add(std::time::Duration::from_secs(secs))
+        unix_time(exp)
+    }
+
+    /// When a long-lived connection opened with this principal (WebSocket,
+    /// WebTransport) closes: [`expires_at`](Self::expires_at), or earlier
+    /// for credentials that must be checked again while in use (claim
+    /// `revalidate_at`: passkey sessions after 5 minutes and API keys after
+    /// 15, so a logout, a removed passkey or a revoked key reaches open
+    /// connections; the client reconnects if the credential still holds).
+    /// It does not end the credential itself.
+    pub fn revalidate_at(&self) -> Option<std::time::SystemTime> {
+        let check = self.claims.get("revalidate_at").and_then(unix_time);
+        match (self.expires_at(), check) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
     }
 
     /// `true` if the principal has the role.
@@ -433,6 +443,15 @@ impl<S: Send + Sync> FromRequestParts<S> for Tenant {
     }
 }
 
+/// A Unix time in seconds from a JSON claim (integer or number).
+fn unix_time(v: &serde_json::Value) -> Option<std::time::SystemTime> {
+    let secs = v
+        .as_u64()
+        .or_else(|| v.as_f64().filter(|f| *f >= 0.0).map(|f| f as u64))
+        .or_else(|| v.as_i64().map(|i| i.max(0) as u64))?;
+    std::time::UNIX_EPOCH.checked_add(std::time::Duration::from_secs(secs))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -454,6 +473,24 @@ mod tests {
         assert_eq!(at(serde_json::json!({ "auth": "api_key" })), None);
         assert_eq!(at(serde_json::json!({ "exp": "soon" })), None);
         assert_eq!(at(serde_json::Value::Null), None);
+
+        // A bound for open connections is not the credential's end.
+        let mut p = Principal::new("alice", ["user"]);
+        let soon = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000);
+        p.claims = serde_json::json!({ "auth": "api_key", "revalidate_at": 1_600_000_000u64 });
+        assert_eq!(p.expires_at(), None);
+        assert_eq!(p.revalidate_at(), Some(soon));
+        p.claims["exp"] = serde_json::json!(1_700_000_000u64);
+        assert_eq!(p.expires_at(), Some(t));
+        assert_eq!(p.revalidate_at(), Some(soon), "the earlier of both");
+        p.claims["revalidate_at"] = serde_json::json!(1_800_000_000u64);
+        assert_eq!(
+            p.revalidate_at(),
+            Some(t),
+            "never past the credential's end"
+        );
+        p.claims = serde_json::json!({ "exp": 1_700_000_000u64 });
+        assert_eq!(p.revalidate_at(), Some(t));
     }
 
     #[test]

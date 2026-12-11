@@ -29,8 +29,9 @@
 //! - A socket on which nothing was sent or received for `idle_timeout_secs`
 //!   (default 300, `0` = never) is closed: send pings to keep a quiet one
 //!   open. A socket opened with a credential that expires (a token's `exp`,
-//!   also through a ticket or a session) is closed when it expires; the
-//!   client reconnects with a fresh one.
+//!   also through a ticket or a session) is closed when it expires, one
+//!   opened with a passkey session or an API key after 5 or 15 minutes (see
+//!   `Principal::revalidate_at`); the client reconnects with a fresh one.
 //! - When the server terminates TLS itself (`[server.tls]`), a browser
 //!   handshake from the `http://` origin of the same host is refused.
 //!
@@ -342,7 +343,7 @@ impl<S: Send + Sync> FromRequestParts<S> for WsUpgrade {
         let expires_at = parts
             .extensions
             .get::<Principal>()
-            .and_then(Principal::expires_at);
+            .and_then(Principal::revalidate_at);
         if expires_at.is_some_and(|at| at <= std::time::SystemTime::now()) {
             return Err(Error::unauthorized("the credential has expired").into_response());
         }

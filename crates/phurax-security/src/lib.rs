@@ -13,6 +13,9 @@
 //! - outside `dev`/`test` an `audience` is mandatory and the `aud` claim is
 //!   required, so tokens issued to other clients of the same IdP are rejected,
 //! - ID tokens and other non-access tokens (`typ` header or claim) are rejected,
+//!   as are untyped tokens with ID-token claims (`nonce`, `at_hash`, …); a
+//!   minimal ID token (code flow, no `nonce`) is told apart only for the
+//!   clients in `id_token_clients`,
 //! - outside `dev`/`test` the issuer, JWKS URL and discovered `jwks_uri` must be
 //!   `https`, redirects are not followed, and the discovery document's
 //!   `issuer` must match the configured one,
@@ -29,7 +32,17 @@
 //! permissions_claim = "scope"                     # optional, fills Principal::permissions
 //! permissions_claim_wildcards = false             # default: `x:*` / `*` from tokens are ignored
 //! jwks_url = "…"                                  # optional, default from discovery
+//! id_token_clients = ["my-spa"]                   # clients whose ID tokens could reach the API
 //! ```
+//!
+//! `id_token_clients` defaults to the `[auth.session] client_id` when
+//! sessions are on, and to none otherwise. Without sessions, list the client
+//! ids of single-page or mobile apps whose ID tokens carry the API's
+//! audience (an app registered with the same client id as the API): their
+//! ID tokens are then refused as access tokens unless they carry an
+//! access-token claim (`scope`, `scp`, `client_id`, …). It is not on by
+//! default without sessions because identity providers that issue access
+//! tokens without any of those claims would see them refused.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -138,8 +151,10 @@ pub struct OidcConfig {
     /// taken as an ID token, and refused, unless it carries a claim only
     /// access tokens have (`scope`, `scp`, `client_id`, `cid`, `azpacr`,
     /// `appidacr`, or `token_use = "access"`). Unset: the
-    /// `[auth.session] client_id` when sessions are on; `[]` turns the
-    /// check off.
+    /// `[auth.session] client_id` when sessions are on, otherwise none;
+    /// `[]` turns the check off. Set it explicitly when an app's client id
+    /// is the API's audience and sessions are off (each provider under
+    /// `[auth.oidc.issuers.<name>]` has its own list, none by default).
     #[serde(default)]
     pub id_token_clients: Option<Vec<String>>,
 }
@@ -925,6 +940,21 @@ async fn check_request(verifier: &Verifier, dpop: &Dpop, mut req: Request, next:
     next.run(req).await
 }
 
+/// `auth.oidc.id_token_clients`, or by default the application's own login
+/// client (`[auth.session] client_id`, when sessions are on).
+fn id_token_clients(oidc: &OidcConfig, config: &Config) -> Result<Vec<String>> {
+    if let Some(explicit) = &oidc.id_token_clients {
+        return Ok(explicit.clone());
+    }
+    // The application's own login receives ID tokens for its client.
+    let session: session::SessionConfig = config.get_section("auth.session")?;
+    Ok(session
+        .client_id
+        .filter(|c| session.enabled && !c.is_empty())
+        .into_iter()
+        .collect())
+}
+
 /// The OIDC extension.
 #[derive(Default)]
 pub struct OidcExtension;
@@ -952,17 +982,7 @@ impl Extension for OidcExtension {
             ));
         }
         let mut oidc: OidcConfig = config.get_section("auth.oidc")?;
-        if oidc.id_token_clients.is_none() {
-            // The application's own login receives ID tokens for its client.
-            let session: session::SessionConfig = config.get_section("auth.session")?;
-            oidc.id_token_clients = Some(
-                session
-                    .client_id
-                    .filter(|c| session.enabled && !c.is_empty())
-                    .into_iter()
-                    .collect(),
-            );
-        }
+        oidc.id_token_clients = Some(id_token_clients(&oidc, config)?);
         let network = phurax_core::NetworkConfig::load(config)?;
         let dev = config.profile().is_dev_or_test();
         let dpop: DpopConfig = config.get_section("auth.dpop")?;
@@ -1619,6 +1639,28 @@ mod tests {
         .unwrap();
         let typed = jsonwebtoken::encode(&header, &claims, &key).unwrap();
         assert!(v.verify(&typed).await.is_ok());
+    }
+
+    /// `id_token_clients` can be set without `[auth.session]`; unset, it is
+    /// the session's login client, or none without sessions.
+    #[test]
+    fn id_token_clients_default_and_explicit() {
+        let clients = |toml: &str| {
+            let config = Config::from_toml_str(toml, phurax_core::Profile::Prod).unwrap();
+            let oidc: OidcConfig = config.get_section("auth.oidc").unwrap();
+            id_token_clients(&oidc, &config).unwrap()
+        };
+        let base = "[auth.oidc]\nissuer = \"https://idp.example\"\naudience = \"orders\"\n";
+        assert!(clients(base).is_empty());
+        assert_eq!(
+            clients(&format!("{base}id_token_clients = [\"orders\", \"spa\"]\n")),
+            ["orders", "spa"]
+        );
+        let session = "[auth.session]\nenabled = true\nclient_id = \"web\"\n";
+        assert_eq!(clients(&format!("{base}{session}")), ["web"]);
+        assert!(clients(&format!("{base}id_token_clients = []\n{session}")).is_empty());
+        let off = "[auth.session]\nenabled = false\nclient_id = \"web\"\n";
+        assert!(clients(&format!("{base}{off}")).is_empty());
     }
 
     /// An ID token without `nonce` for a client that receives ID tokens is

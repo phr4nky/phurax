@@ -57,7 +57,8 @@ pub const KEY_PREFIX: &str = "phx_";
 /// Most key ids kept in the lookup cache.
 const MAX_CACHED: usize = 10_000;
 /// How long a WebSocket or WebTransport session opened with an API key may
-/// stay open (the principal's `exp`), so a revoked key does not keep one.
+/// stay open (the principal's `revalidate_at`), so a revoked key does not
+/// keep one.
 const CONNECTION_SECS: i64 = 15 * 60;
 
 /// `[auth.api_keys]`.
@@ -399,14 +400,20 @@ impl ApiKeys {
         p.name = Some(stored.name.clone());
         p.permissions = stored.permissions.iter().cloned().collect();
         p.tenant = stored.tenant.clone();
-        // `exp` bounds long-lived connections (WebSockets, WebTransport):
-        // they close then, so a revoked or expired key does not keep one
+        // `revalidate_at` bounds long-lived connections (WebSockets,
+        // WebTransport): they close then, so a revoked key does not keep one
         // open; the client reconnects with the key if it is still valid.
-        let exp = stored
-            .expires_at
-            .unwrap_or(i64::MAX)
-            .min(now().saturating_add(CONNECTION_SECS));
-        p.claims = serde_json::json!({ "auth": "api_key", "api_key_id": stored.id, "exp": exp });
+        // `exp` is the key's own expiry (if it has one): a paused agent run
+        // waiting for approval is bounded by it, not by the connection limit.
+        let mut claims = serde_json::json!({
+            "auth": "api_key",
+            "api_key_id": stored.id,
+            "revalidate_at": now().saturating_add(CONNECTION_SECS),
+        });
+        if let Some(exp) = stored.expires_at {
+            claims["exp"] = serde_json::json!(exp);
+        }
+        p.claims = claims;
         Ok(Some(p))
     }
 
@@ -659,18 +666,37 @@ mod tests {
     }
 
     /// Long-lived connections opened with a key close within minutes, so
-    /// a revoked key does not keep one open.
+    /// a revoked key does not keep one open. That bound is not the key's
+    /// expiry: a key without one has no `exp` (paused agent runs of its
+    /// caller keep `[llm.approvals] requester_ttl_secs`).
     #[tokio::test]
     async fn key_principals_expire_for_long_lived_connections() {
         let (id, key, h) = generate();
         let keys = keys(&[(&id, &h)]);
         let p = keys.verify(&key).await.unwrap().unwrap();
-        let at = p.expires_at().expect("an expiry");
+        assert_eq!(p.expires_at(), None, "the key has no expiry");
+        assert!(p.claims.get("exp").is_none());
+        let at = p.revalidate_at().expect("a bound for connections");
         let left = at
             .duration_since(std::time::SystemTime::now())
             .unwrap_or_default();
         assert!(left <= Duration::from_secs(CONNECTION_SECS as u64));
         assert!(left >= Duration::from_secs(CONNECTION_SECS as u64 - 5));
+
+        // A key with an expiry: that is the principal's `exp`, the
+        // connection bound stays the earlier one.
+        let later = now() + 7 * 86_400;
+        let keys = {
+            let mut inner = Arc::try_unwrap(keys.inner).ok().expect("one owner");
+            inner.cache.lock().unwrap().clear();
+            inner.configured.get_mut(&id).unwrap().expires_at = Some(later);
+            ApiKeys {
+                inner: Arc::new(inner),
+            }
+        };
+        let p = keys.verify(&key).await.unwrap().unwrap();
+        assert_eq!(p.claims["exp"], serde_json::json!(later));
+        assert!(p.revalidate_at().unwrap() < p.expires_at().unwrap());
     }
 
     #[test]

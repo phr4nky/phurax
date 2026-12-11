@@ -588,7 +588,8 @@ pub struct ApprovalsConfig {
     /// How long a run waits for a person (default 86400, 60 to 2592000).
     pub ttl_secs: Option<u64>,
     /// How long after the call a run of a caller whose credential has no
-    /// end of its own (no `exp` claim: API keys, client certificates) can
+    /// end of its own (no `exp` claim: API keys without an expiry, passkey
+    /// sessions, client certificates) can
     /// still be approved (default 3600, at most `ttl_secs`). Approved later,
     /// it could run with rights the caller has lost since.
     pub requester_ttl_secs: Option<u64>,
