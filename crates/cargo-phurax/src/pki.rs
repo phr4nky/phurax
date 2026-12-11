@@ -206,10 +206,26 @@ fn docker_ignores(rules: &str, rel: &str) -> bool {
     ignored
 }
 
+/// Whether a file name is a Dockerfile: `Dockerfile`, `Containerfile`,
+/// `Dockerfile.prod`, `prod.Dockerfile`, `app.dockerfile`, … (any case).
+fn is_dockerfile(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if lower.ends_with(".dockerignore") {
+        return false;
+    }
+    ["dockerfile", "containerfile"].iter().any(|f| {
+        lower == *f || lower.starts_with(&format!("{f}.")) || lower.ends_with(&format!(".{f}"))
+    })
+}
+
 /// Where a Docker build would put `key` into its context: the nearest
-/// directory (up to `top`) with a `.dockerignore` or a Dockerfile is taken
-/// as the context. `None` when no such directory exists or its
-/// `.dockerignore` leaves the key out.
+/// directory (up to `top`) with a Dockerfile or an ignore file is taken as
+/// the context. BuildKit reads `<Dockerfile>.dockerignore` next to the
+/// Dockerfile in place of `.dockerignore`, so every ignore file there
+/// (`.dockerignore`, `Dockerfile.dockerignore`, `prod.Dockerfile.dockerignore`
+/// …) must leave the key out, and a Dockerfile without its own ignore file
+/// needs a `.dockerignore`. `None` when no such directory exists or every
+/// ignore file leaves the key out.
 fn docker_exposure(key: &Path, top: &Path) -> Option<String> {
     for d in key.parent()?.ancestors() {
         let rel = key.strip_prefix(d).ok()?;
@@ -218,28 +234,59 @@ fn docker_exposure(key: &Path, top: &Path) -> Option<String> {
             .map(|c| c.as_os_str().to_string_lossy().into_owned())
             .collect::<Vec<_>>()
             .join("/");
-        if let Ok(rules) = fs::read_to_string(d.join(".dockerignore")) {
-            return (!docker_ignores(&rules, &rel)).then(|| {
-                format!(
-                    "{} does not exclude it, so `COPY . .` in a Docker build copies the private \
-                     key into the image",
-                    d.join(".dockerignore").display()
-                )
-            });
+        let mut ignores = Vec::new();
+        let mut dockerfiles = Vec::new();
+        for entry in fs::read_dir(d).into_iter().flatten().flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !entry.path().is_file() {
+                continue;
+            }
+            if name.ends_with(".dockerignore") {
+                ignores.push(name);
+            } else if is_dockerfile(&name) {
+                dockerfiles.push(name);
+            }
         }
-        if ["Dockerfile", "Containerfile"]
+        if ignores.is_empty() && dockerfiles.is_empty() {
+            if d == top {
+                break;
+            }
+            continue;
+        }
+        ignores.sort();
+        dockerfiles.sort();
+        let mut problems = Vec::new();
+        let leaking: Vec<String> = ignores
             .iter()
-            .any(|f| d.join(f).exists())
-        {
-            return Some(format!(
-                "{} has a Dockerfile but no .dockerignore, so `COPY . .` copies the private key \
+            .filter(|name| {
+                // An unreadable ignore file protects nothing.
+                fs::read_to_string(d.join(name)).map_or(true, |rules| !docker_ignores(&rules, &rel))
+            })
+            .map(|name| d.join(name).display().to_string())
+            .collect();
+        if !leaking.is_empty() {
+            problems.push(format!(
+                "{} does not exclude it, so `COPY . .` in a Docker build copies the private key \
                  into the image",
-                d.display()
+                leaking.join(", ")
             ));
         }
-        if d == top {
-            break;
+        if !ignores.iter().any(|n| n == ".dockerignore") {
+            let bare: Vec<&str> = dockerfiles
+                .iter()
+                .filter(|f| !ignores.contains(&format!("{f}.dockerignore")))
+                .map(String::as_str)
+                .collect();
+            if !bare.is_empty() {
+                problems.push(format!(
+                    "{} has a Dockerfile ({}) but no .dockerignore, so `COPY . .` copies the \
+                     private key into the image",
+                    d.display(),
+                    bare.join(", ")
+                ));
+            }
         }
+        return (!problems.is_empty()).then(|| problems.join("; "));
     }
     None
 }
@@ -669,6 +716,63 @@ mod tests {
         ca(&dir, "test CA", 30, false, false).unwrap();
         issue(&dir, "api.internal", &[], Usage::Both, 30, false).unwrap();
         fs::remove_dir_all(project).unwrap();
+    }
+
+    /// BuildKit uses `<Dockerfile>.dockerignore` in place of `.dockerignore`:
+    /// a good `.dockerignore` does not help when that file misses the key.
+    #[test]
+    fn dockerfile_specific_ignore_files_are_checked_too() {
+        let project = tmp();
+        fs::write(project.join("Cargo.toml"), "[package]\nname = \"x\"\n").unwrap();
+        fs::write(project.join("Dockerfile"), "FROM scratch\nCOPY . .\n").unwrap();
+        fs::write(project.join(".dockerignore"), "/pki/\n").unwrap();
+        fs::write(project.join("Dockerfile.dockerignore"), "/target\n").unwrap();
+        let dir = project.join("pki");
+        let err = ca(&dir, "test CA", 30, false, false)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("Dockerfile.dockerignore does not exclude"),
+            "{err}"
+        );
+        assert!(!dir.join("ca.key").exists());
+        // A second Dockerfile with no ignore file of its own and no
+        // .dockerignore to fall back on.
+        fs::write(project.join("Dockerfile.dockerignore"), "/pki/\n").unwrap();
+        fs::remove_file(project.join(".dockerignore")).unwrap();
+        fs::write(project.join("prod.Dockerfile"), "FROM scratch\nCOPY . .\n").unwrap();
+        let err = ca(&dir, "test CA", 30, false, false)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("prod.Dockerfile") && err.contains("no .dockerignore"),
+            "{err}"
+        );
+        // Each Dockerfile covered by its own ignore file.
+        fs::write(project.join("prod.Dockerfile.dockerignore"), "**/*.key\n").unwrap();
+        ca(&dir, "test CA", 30, false, false).unwrap();
+        fs::remove_dir_all(project).unwrap();
+    }
+
+    #[test]
+    fn dockerfile_names() {
+        for yes in [
+            "Dockerfile",
+            "Containerfile",
+            "Dockerfile.prod",
+            "prod.Dockerfile",
+            "a.dockerfile",
+        ] {
+            assert!(is_dockerfile(yes), "{yes}");
+        }
+        for no in [
+            "Dockerfile.dockerignore",
+            ".dockerignore",
+            "Cargo.toml",
+            "dockerfiles.md",
+        ] {
+            assert!(!is_dockerfile(no), "{no}");
+        }
     }
 
     #[test]

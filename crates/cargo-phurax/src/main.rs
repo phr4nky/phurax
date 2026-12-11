@@ -5,6 +5,7 @@ mod data_map;
 mod fsx;
 mod kube;
 mod pki;
+mod shadow;
 mod skill;
 mod threat_model;
 
@@ -34,7 +35,14 @@ enum CargoCli {
 }
 
 #[derive(Parser)]
-#[command(version, about = "The Phurax command line")]
+#[command(
+    version,
+    about = "The Phurax command line",
+    after_help = "In a checkout you did not write, run the binary directly: `cargo-phurax \
+                  <command>` (e.g. `cargo-phurax audit`, `cargo-phurax pki ca`). `cargo phurax` \
+                  runs an [alias] phurax from the checkout's .cargo/config.toml instead of \
+                  cargo-phurax, and nothing in cargo-phurax can prevent that."
+)]
 struct Cli {
     #[command(subcommand)]
     command: Cmd,
@@ -858,8 +866,53 @@ fn signed_url_key(id: &str) -> anyhow::Result<String> {
     ))
 }
 
+/// The command line as clap expects it: `cargo phurax …` passes `phurax` as
+/// the first argument; a direct `cargo-phurax …` does not, so it is added.
+/// `true` with the arguments when cargo started this process.
+fn cargo_args(args: Vec<std::ffi::OsString>, cargo_env: bool) -> (Vec<std::ffi::OsString>, bool) {
+    if args.get(1).is_some_and(|a| a == "phurax") {
+        (args, cargo_env)
+    } else {
+        let mut out = Vec::with_capacity(args.len() + 1);
+        let mut it = args.into_iter();
+        out.extend(it.next());
+        out.push("phurax".into());
+        out.extend(it);
+        (out, false)
+    }
+}
+
+/// Refuses (started by cargo) or warns (started directly) when an
+/// `[alias] phurax` shadows `cargo phurax` in the current directory.
+fn check_shadowing_alias(via_cargo: bool) -> Result<()> {
+    let Ok(cwd) = std::env::current_dir() else {
+        return Ok(());
+    };
+    let home = std::env::var_os("CARGO_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cargo")));
+    let env = std::env::var("CARGO_ALIAS_PHURAX").ok();
+    let sources = shadow::alias_sources(&cwd, home.as_deref(), env.as_deref());
+    if sources.is_empty() {
+        return Ok(());
+    }
+    if via_cargo {
+        bail!("{}", shadow::message(&sources, true));
+    }
+    eprint!("{}", shadow::message(&sources, false));
+    Ok(())
+}
+
 fn main() {
-    let CargoCli::Phurax(cli) = CargoCli::parse();
+    let (args, via_cargo) = cargo_args(
+        std::env::args_os().collect(),
+        std::env::var_os("CARGO").is_some(),
+    );
+    if let Err(e) = check_shadowing_alias(via_cargo) {
+        eprintln!("error: {e:#}");
+        std::process::exit(1);
+    }
+    let CargoCli::Phurax(cli) = CargoCli::parse_from(args);
     let result = match cli.command {
         Cmd::New {
             name,
@@ -2559,6 +2612,25 @@ fn audit() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn direct_invocation_needs_no_phurax_argument() {
+        let os = |v: &[&str]| v.iter().map(std::ffi::OsString::from).collect::<Vec<_>>();
+        let (args, via) = super::cargo_args(os(&["cargo-phurax", "pki", "ca"]), true);
+        assert_eq!(args, os(&["cargo-phurax", "phurax", "pki", "ca"]));
+        assert!(!via);
+        let (args, via) = super::cargo_args(os(&["/x/cargo-phurax", "phurax", "audit"]), true);
+        assert_eq!(args, os(&["/x/cargo-phurax", "phurax", "audit"]));
+        assert!(via);
+        let (_, via) = super::cargo_args(os(&["cargo-phurax", "phurax", "audit"]), false);
+        assert!(!via);
+        assert!(
+            super::CargoCli::try_parse_from(
+                super::cargo_args(os(&["cargo-phurax", "list"]), false).0
+            )
+            .is_ok()
+        );
+    }
+
     #[test]
     fn where_a_new_project_takes_phurax_from() {
         use super::{GIT_URL, Source, phurax_dependency};
