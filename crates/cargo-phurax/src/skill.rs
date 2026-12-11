@@ -79,6 +79,8 @@ pub fn skills_dir(global: bool, dir: Option<&Path>) -> Result<PathBuf> {
 pub fn install(skills: &Path) -> Result<PathBuf> {
     let target = skills.join(NAME);
     let existing = target.join("SKILL.md");
+    // A checkout may commit links here: never read or write through them.
+    crate::fsx::check(&existing)?;
     if existing.exists() {
         let text = fs::read_to_string(&existing)
             .with_context(|| format!("cannot read {}", existing.display()))?;
@@ -92,10 +94,9 @@ pub fn install(skills: &Path) -> Result<PathBuf> {
     for (path, content) in FILES {
         let file = target.join(path);
         if let Some(parent) = file.parent() {
-            fs::create_dir_all(parent)
-                .with_context(|| format!("cannot create {}", parent.display()))?;
+            crate::fsx::create_dir_all(parent)?;
         }
-        fs::write(&file, content).with_context(|| format!("cannot write {}", file.display()))?;
+        crate::fsx::write(&file, content)?;
     }
     Ok(target)
 }
@@ -212,6 +213,34 @@ mod tests {
             fs::read_to_string(target.join("SKILL.md")).unwrap(),
             "---\nname: other\n---\n"
         );
+    }
+
+    /// A cloned repository ships `.claude/skills/phurax` with its own
+    /// SKILL.md (`name: phurax`) and links to files of the developer.
+    #[cfg(unix)]
+    #[test]
+    fn never_writes_through_links_a_checkout_planted() {
+        use std::os::unix::fs::symlink;
+        crate::fsx::tests::in_dir(|root| {
+            let victim = root.join("victim");
+            fs::write(&victim, "keep").unwrap();
+            let skills = Path::new(".claude/skills");
+            fs::create_dir_all(skills.join("phurax/recipes")).unwrap();
+            fs::write(skills.join("phurax/SKILL.md"), "---\nname: phurax\n---\n").unwrap();
+            symlink(&victim, skills.join("phurax/recipes/rest.rs")).unwrap();
+            let err = install(skills).unwrap_err().to_string();
+            assert!(err.contains("symbolic link"), "{err}");
+            assert_eq!(fs::read_to_string(&victim).unwrap(), "keep");
+
+            // The skill directory itself is a link.
+            fs::remove_dir_all(".claude").unwrap();
+            let elsewhere = root.join("elsewhere");
+            fs::create_dir_all(&elsewhere).unwrap();
+            fs::create_dir_all(skills).unwrap();
+            symlink(&elsewhere, skills.join("phurax")).unwrap();
+            assert!(install(skills).is_err());
+            assert!(fs::read_dir(&elsewhere).unwrap().next().is_none());
+        });
     }
 
     #[test]

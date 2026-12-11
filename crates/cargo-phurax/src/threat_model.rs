@@ -156,6 +156,8 @@ pub struct Guarded {
     pub access: String,
     pub access_text: String,
     pub destructive: bool,
+    /// MCP tools: declared read-only (`false` when the report has no flag).
+    pub read_only: bool,
     /// `query` or `mutation` for GraphQL fields.
     pub operation: String,
 }
@@ -258,6 +260,7 @@ fn guarded(list: &Value, name_key: &str) -> Vec<Guarded> {
             access: text(&t["access"]["kind"]),
             access_text: text(&t["access_text"]),
             destructive: t["destructive"].as_bool().unwrap_or(false),
+            read_only: t["read_only"].as_bool().unwrap_or(false),
             operation: text(&t["operation"]),
         })
         .collect()
@@ -1418,6 +1421,16 @@ fn access_rules(f: &Facts) -> Vec<Finding> {
                 .filter(|g| g.access == "public" && g.operation == "mutation")
                 .map(|g| format!("mutation {}", g.name)),
         )
+        // A gRPC method does not say whether it changes state: every public
+        // one counts.
+        .chain(f.grpc_routes().filter(|r| r.public()).map(Route::label))
+        // A tool that is not read-only may change state, destructive or not.
+        .chain(
+            f.tools
+                .iter()
+                .filter(|t| t.access == "public" && !t.read_only)
+                .map(|t| format!("tool:{}", t.name)),
+        )
         .collect();
     if !public_changes.is_empty() {
         out.push(found(
@@ -2129,6 +2142,44 @@ mod tests {
         let mut r = report();
         r["routes"][0]["rate_limit"] = json!("10/60s");
         assert_eq!(find(&model(&r), "D-PUBLIC")[0].status, Status::Mitigated);
+    }
+
+    /// Public gRPC methods and public tools that are not read-only change
+    /// state without a login, as a public POST does.
+    #[test]
+    fn public_grpc_methods_and_writing_tools_are_state_changes() {
+        let mut r = report();
+        r["routes"] = json!([
+            route(
+                "GRPC",
+                "/shop.Orders/Cancel",
+                json!({"kind": "public"}),
+                &[]
+            ),
+            route(
+                "GRPC",
+                "/shop.Orders/Get",
+                json!({"kind": "roles", "values": ["a"]}),
+                &[]
+            ),
+        ]);
+        r["tools"] = json!([
+            {"name": "add_note", "access": {"kind": "public"}, "access_text": "public",
+             "destructive": false, "read_only": false},
+            {"name": "search", "access": {"kind": "public"}, "access_text": "public",
+             "destructive": false, "read_only": true},
+        ]);
+        let t = model(&r);
+        let access = find(&t, "E-ACCESS");
+        let changes = access
+            .iter()
+            .find(|e| e.threat.contains("changes state"))
+            .expect("public state changes listed");
+        assert_eq!(
+            changes.subjects,
+            ["GRPC /shop.Orders/Cancel, tool:add_note"],
+            "{changes:?}"
+        );
     }
 
     #[test]

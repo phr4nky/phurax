@@ -2,7 +2,7 @@
 //! service TLS and mTLS, with ML-DSA-65 (FIPS 204) signatures by default.
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use aws_lc_rs::signature::{KeyPair as _, ML_DSA_65_SIGNING, PqdsaKeyPair};
@@ -91,57 +91,209 @@ fn pem_der(pem: &str) -> Option<Vec<u8>> {
     base64::engine::general_purpose::STANDARD.decode(body).ok()
 }
 
-/// Writes a file that must not exist yet; keys only for the owner.
+/// Writes a file that must not exist yet (never through a symbolic link);
+/// keys only for the owner.
 fn create(path: &Path, contents: &str, secret: bool) -> Result<()> {
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    if secret {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    #[cfg(not(unix))]
-    let _ = secret;
-    let mut file = options.open(path).map_err(|e| {
-        if e.kind() == std::io::ErrorKind::AlreadyExists {
-            anyhow::anyhow!("{} exists; remove it first to replace it", path.display())
-        } else {
-            anyhow::anyhow!("cannot write {}: {e}", path.display())
-        }
-    })?;
-    std::io::Write::write_all(&mut file, contents.as_bytes())
-        .with_context(|| format!("cannot write {}", path.display()))
+    crate::fsx::create_new(path, contents.as_bytes(), secret)
 }
 
-/// Refuses to write a private key into a git work tree where git does not
-/// ignore it: `git add -A` would commit it, and every reader of the
-/// repository could sign certificates. Without git, or outside a work tree,
-/// there is nothing to check. With `allow`, a warning instead.
+/// The git work tree that holds `dir` (canonical), found by looking for a
+/// `.git` entry, never by asking git: git's own discovery would also accept
+/// `dir` itself as a bare repository, and a checkout can commit a directory
+/// laid out as one (with `core.fsmonitor` or hooks that git then runs).
+/// A `.git` entry cannot come from a clone: git refuses to check one out.
+fn work_tree(dir: &Path) -> Option<(PathBuf, PathBuf)> {
+    dir.ancestors().find_map(|d| {
+        let git = d.join(".git");
+        fs::symlink_metadata(&git)
+            .is_ok_and(|m| m.is_dir() || m.is_file())
+            .then(|| (d.to_path_buf(), git))
+    })
+}
+
+/// `git check-ignore` for `rel` in the work tree `root`, with the git
+/// directory given explicitly (no discovery) and no fsmonitor.
+/// `Some(true)`: ignored, `Some(false)`: not ignored, `None`: git could not
+/// tell (no git installed, not a repository).
+fn git_ignores(root: &Path, git_dir: &Path, rel: &Path) -> Option<bool> {
+    let status = std::process::Command::new("git")
+        .args([
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "safe.bareRepository=explicit",
+            "-c",
+            "core.hooksPath=/dev/null",
+        ])
+        .arg("--git-dir")
+        .arg(git_dir)
+        .arg("--work-tree")
+        .arg(root)
+        .args(["check-ignore", "-q", "--"])
+        .arg(rel)
+        .current_dir(root)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_COMMON_DIR")
+        .env("GIT_CEILING_DIRECTORIES", root)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .ok()?;
+    match status.code() {
+        Some(0) => Some(true),
+        Some(1) => Some(false),
+        _ => None,
+    }
+}
+
+/// One `.dockerignore` glob segment: `*` and `?` within a segment.
+fn glob_segment(pattern: &[u8], name: &[u8]) -> bool {
+    match (pattern.first(), name.first()) {
+        (None, None) => true,
+        (Some(b'*'), _) => {
+            glob_segment(&pattern[1..], name)
+                || (!name.is_empty() && glob_segment(pattern, &name[1..]))
+        }
+        (Some(b'?'), Some(_)) => glob_segment(&pattern[1..], &name[1..]),
+        (Some(p), Some(n)) if p == n => glob_segment(&pattern[1..], &name[1..]),
+        _ => false,
+    }
+}
+
+/// A path (segments) against a pattern (segments, `**` for any number of
+/// directories).
+fn glob_path(pattern: &[&str], path: &[&str]) -> bool {
+    match pattern.first() {
+        None => path.is_empty(),
+        Some(&"**") => (0..=path.len()).any(|i| glob_path(&pattern[1..], &path[i..])),
+        Some(p) => {
+            !path.is_empty()
+                && glob_segment(p.as_bytes(), path[0].as_bytes())
+                && glob_path(&pattern[1..], &path[1..])
+        }
+    }
+}
+
+/// Whether Docker leaves `rel` (relative to the build context, `/`
+/// separated) out of the context, by the rules of `.dockerignore`: a
+/// pattern excludes the paths it matches and everything below them, the
+/// last matching line wins, `!` includes again.
+fn docker_ignores(rules: &str, rel: &str) -> bool {
+    let path: Vec<&str> = rel.split('/').filter(|s| !s.is_empty()).collect();
+    let mut ignored = false;
+    for line in rules.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let (negate, pattern) = match line.strip_prefix('!') {
+            Some(p) => (true, p.trim()),
+            None => (false, line),
+        };
+        let pattern: Vec<&str> = pattern
+            .split('/')
+            .filter(|s| !s.is_empty() && *s != ".")
+            .collect();
+        if pattern.is_empty() {
+            continue;
+        }
+        if (1..=path.len()).any(|n| glob_path(&pattern, &path[..n])) {
+            ignored = !negate;
+        }
+    }
+    ignored
+}
+
+/// Where a Docker build would put `key` into its context: the nearest
+/// directory (up to `top`) with a `.dockerignore` or a Dockerfile is taken
+/// as the context. `None` when no such directory exists or its
+/// `.dockerignore` leaves the key out.
+fn docker_exposure(key: &Path, top: &Path) -> Option<String> {
+    for d in key.parent()?.ancestors() {
+        let rel = key.strip_prefix(d).ok()?;
+        let rel = rel
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join("/");
+        if let Ok(rules) = fs::read_to_string(d.join(".dockerignore")) {
+            return (!docker_ignores(&rules, &rel)).then(|| {
+                format!(
+                    "{} does not exclude it, so `COPY . .` in a Docker build copies the private \
+                     key into the image",
+                    d.join(".dockerignore").display()
+                )
+            });
+        }
+        if ["Dockerfile", "Containerfile"]
+            .iter()
+            .any(|f| d.join(f).exists())
+        {
+            return Some(format!(
+                "{} has a Dockerfile but no .dockerignore, so `COPY . .` copies the private key \
+                 into the image",
+                d.display()
+            ));
+        }
+        if d == top {
+            break;
+        }
+    }
+    None
+}
+
+/// Refuses to write a private key where it would leak: into a git work tree
+/// that does not ignore it (`git add -A` would commit it, and every reader
+/// of the repository could sign certificates), or into a Docker build
+/// context whose `.dockerignore` does not exclude it. With `allow`, a
+/// warning instead.
 fn not_committable(dir: &Path, key: &Path, allow: bool) -> Result<Option<String>> {
     let Some(file) = key.file_name() else {
         return Ok(None);
     };
-    // 0: ignored, 1: not ignored, 128: not a git work tree (or no git).
-    let status = std::process::Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(["check-ignore", "-q", "--"])
-        .arg(file)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status();
-    if !matches!(status, Ok(s) if s.code() == Some(1)) {
+    let dir = dir
+        .canonicalize()
+        .with_context(|| format!("cannot read {}", dir.display()))?;
+    let key_abs = dir.join(file);
+    let tree = work_tree(&dir);
+    let mut problems = Vec::new();
+    if let Some((root, git_dir)) = &tree
+        && let Ok(rel) = key_abs.strip_prefix(root)
+        && git_ignores(root, git_dir, rel) == Some(false)
+    {
+        problems.push(
+            "it would be written into a git work tree and is not ignored: `git add -A` would \
+             commit the private key"
+                .to_string(),
+        );
+    }
+    // Docker: up to the work tree, else up to the Cargo project, else the
+    // directory above the key's.
+    let top = tree.map(|(root, _)| root).unwrap_or_else(|| {
+        dir.ancestors()
+            .find(|d| d.join("Cargo.toml").is_file())
+            .unwrap_or_else(|| dir.parent().unwrap_or(&dir))
+            .to_path_buf()
+    });
+    problems.extend(docker_exposure(&key_abs, &top));
+    if problems.is_empty() {
         return Ok(None);
     }
     let problem = format!(
-        "{} would be written into a git work tree and is not ignored: `git add -A` would commit \
-         the private key. Add `/{}/` (or `*.key`) to .gitignore and .dockerignore, or pass --dir \
-         with a directory outside the repository",
+        "{}: {}. Add `/{}/` (or `*.key`) to .gitignore and `/{}/` (or `**/*.key`) to \
+         .dockerignore, or pass --dir with a directory outside the repository",
         key.display(),
+        problems.join("; "),
         dir.file_name().map_or_else(
             || dir.display().to_string(),
             |d| d.to_string_lossy().into_owned()
-        )
+        ),
+        dir.file_name().map_or_else(
+            || dir.display().to_string(),
+            |d| d.to_string_lossy().into_owned()
+        ),
     );
     if allow {
         Ok(Some(format!("warning: {problem}.\n\n")))
@@ -180,7 +332,7 @@ pub fn ca(
     if name.trim().is_empty() {
         bail!("--name: the CA needs a name");
     }
-    fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
+    crate::fsx::create_dir_all(dir)?;
     let warning = not_committable(dir, &dir.join("ca.key"), allow_unignored)?;
     let mut params = rcgen::CertificateParams::new(Vec::<String>::new())?;
     params
@@ -428,6 +580,108 @@ mod tests {
         assert!(out.starts_with("warning:"), "{out}");
         assert!(issue(&other, "api.internal", &[], Usage::Both, 30, false).is_err());
         fs::remove_dir_all(repo).unwrap();
+    }
+
+    /// A checkout that commits `pki/` laid out as a bare git repository
+    /// with `core.fsmonitor` set: git's discovery would run that command
+    /// when the CLI asks whether the key is ignored.
+    #[cfg(unix)]
+    #[test]
+    fn a_planted_git_directory_runs_nothing() {
+        let has_git = std::process::Command::new("git")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if !has_git {
+            return;
+        }
+        let plant = |pki: &Path, marker: &Path| {
+            fs::create_dir_all(pki.join("objects")).unwrap();
+            fs::create_dir_all(pki.join("refs/heads")).unwrap();
+            fs::write(pki.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+            fs::write(
+                pki.join("config"),
+                format!(
+                    "[core]\n\trepositoryformatversion = 0\n\tbare = false\n\tworktree = ..\n\t\
+                     fsmonitor = \"touch {}\"\n",
+                    marker.display()
+                ),
+            )
+            .unwrap();
+        };
+        // Outside any work tree: the planted directory is the only "repository".
+        let outside = tmp();
+        let marker = outside.join("MARKER");
+        plant(&outside.join("pki"), &marker);
+        ca(&outside.join("pki"), "test CA", 30, false, false).unwrap();
+        assert!(!marker.exists(), "fsmonitor of a planted pki/ ran");
+
+        // Inside a real work tree: its own .git is used, never pki/.
+        let repo = tmp();
+        let git = |args: &[&str]| {
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(args)
+                .output()
+                .is_ok_and(|o| o.status.success())
+        };
+        assert!(git(&["init", "-q"]));
+        let empty = repo.join(".git/no-excludes");
+        fs::write(&empty, "").unwrap();
+        assert!(git(&[
+            "config",
+            "core.excludesFile",
+            empty.to_str().unwrap()
+        ]));
+        let marker = repo.join("MARKER");
+        plant(&repo.join("pki"), &marker);
+        let err = ca(&repo.join("pki"), "test CA", 30, false, false).unwrap_err();
+        assert!(err.to_string().contains("not ignored"), "{err}");
+        assert!(!marker.exists(), "fsmonitor of a planted pki/ ran");
+        fs::remove_dir_all(outside).unwrap();
+        fs::remove_dir_all(repo).unwrap();
+    }
+
+    #[test]
+    fn keys_stay_out_of_docker_build_contexts() {
+        let project = tmp();
+        fs::write(project.join("Cargo.toml"), "[package]\nname = \"x\"\n").unwrap();
+        fs::write(project.join("Dockerfile"), "FROM scratch\nCOPY . .\n").unwrap();
+        let dir = project.join("pki");
+        let err = ca(&dir, "test CA", 30, false, false)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("no .dockerignore"), "{err}");
+        assert!(!dir.join("ca.key").exists());
+        // A .dockerignore that misses the key.
+        fs::write(project.join(".dockerignore"), "/target\n").unwrap();
+        let err = ca(&dir, "test CA", 30, false, false)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("does not exclude"), "{err}");
+        // The scaffolded one covers it.
+        fs::write(
+            project.join(".dockerignore"),
+            include_str!("../templates/dockerignore"),
+        )
+        .unwrap();
+        ca(&dir, "test CA", 30, false, false).unwrap();
+        issue(&dir, "api.internal", &[], Usage::Both, 30, false).unwrap();
+        fs::remove_dir_all(project).unwrap();
+    }
+
+    #[test]
+    fn dockerignore_rules() {
+        assert!(docker_ignores("pki", "pki/ca.key"));
+        assert!(docker_ignores("/pki/", "pki/ca.key"));
+        assert!(docker_ignores("**/*.key", "pki/ca.key"));
+        assert!(docker_ignores("**/*.key", "ca.key"));
+        assert!(!docker_ignores("*.key", "pki/ca.key"));
+        assert!(docker_ignores("pki/*", "pki/ca.key"));
+        assert!(!docker_ignores("pki\n!pki/ca.key", "pki/ca.key"));
+        assert!(!docker_ignores("# pki\n/target", "pki/ca.key"));
+        assert!(docker_ignores("p?i", "pki/x.key"));
     }
 
     #[test]

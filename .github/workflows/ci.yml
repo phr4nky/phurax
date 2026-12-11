@@ -82,9 +82,17 @@ jobs:
         run: |
           sudo apt-get update && sudo apt-get install -y libaio1t64 unzip
           sudo ln -sf /usr/lib/x86_64-linux-gnu/libaio.so.1t64 /usr/lib/x86_64-linux-gnu/libaio.so.1
-          curl -fsSLo /tmp/ic.zip https://download.oracle.com/otn_software/linux/instantclient/instantclient-basiclite-linuxx64.zip
+          # A fixed version with its SHA-256: never whatever "latest" is today.
+          # To update: download the new versioned zip, compute its sha256sum
+          # and change all three values.
+          IC_URL=https://download.oracle.com/otn_software/linux/instantclient/2326200/instantclient-basiclite-linux.x64-23.26.2.0.0.zip
+          IC_SHA256=c5e97765e633ad02597b8274c35efe5c10bd249a3285e34ee58fa7b318243225
+          IC_DIR=instantclient_23_26
+          curl -fsSLo /tmp/ic.zip "$IC_URL"
+          echo "$IC_SHA256  /tmp/ic.zip" | sha256sum --strict -c -
           sudo unzip -q /tmp/ic.zip -d /opt/oracle
-          echo "LD_LIBRARY_PATH=$(ls -d /opt/oracle/instantclient_*)" >> "$GITHUB_ENV"
+          test -d "/opt/oracle/$IC_DIR"
+          echo "LD_LIBRARY_PATH=/opt/oracle/$IC_DIR" >> "$GITHUB_ENV"
       - name: Clippy with ${{ matrix.db }}
         env:
           DB: ${{ matrix.db }}

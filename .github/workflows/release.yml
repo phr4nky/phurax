@@ -3,9 +3,9 @@ name: Release
 # After a release/* (or hotfix/*) branch is merged into main: tag the version
 # from Cargo.toml, publish a GitHub release with the CHANGELOG section and
 # open the back-merge pull request main -> develop. The `binaries` job then
-# builds cargo-phurax per platform and attaches it with an SBOM and a signed
-# SLSA build provenance attestation (verify: `gh attestation verify <file>
-# --repo phr4nky/phurax`). The `images` job publishes signed container images
+# builds cargo-phurax per platform (no signing identity), and `publish`
+# attaches it with its SBOM and a signed SLSA build provenance attestation
+# (verify: `gh attestation verify <file> --repo phr4nky/phurax`). The `images` job publishes signed container images
 # of the examples to GHCR.
 
 on:
@@ -73,6 +73,9 @@ jobs:
             --title "chore: merge $TAG back into develop" \
             --body "Back-merge after release $TAG." || echo "back-merge PR already open"
 
+  # Build without any token that could sign: the job that compiles third-
+  # party code (build scripts, proc macros) has no id-token and no write
+  # access. It hands the files and their SHA-256 sums to `publish`.
   binaries:
     needs: tag
     if: needs.tag.outputs.released == 'true'
@@ -85,11 +88,10 @@ jobs:
           - { os: macos-15, target: aarch64-apple-darwin }
     runs-on: ${{ matrix.os }}
     permissions:
-      contents: write
-      id-token: write
-      attestations: write
+      contents: read
     env:
       TAG: ${{ needs.tag.outputs.tag }}
+      TARGET: ${{ matrix.target }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -98,28 +100,64 @@ jobs:
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
       - name: Build
         # --locked: exactly the reviewed Cargo.lock, no resolution at build time.
-        run: cargo build --release --locked -p cargo-phurax --target ${{ matrix.target }}
+        run: cargo build --release --locked -p cargo-phurax --target "$TARGET"
       - name: Package
-        id: package
         run: |
-          name="cargo-phurax-$TAG-${{ matrix.target }}"
-          mkdir "$name"
-          cp "target/${{ matrix.target }}/release/cargo-phurax" LICENSE-MIT LICENSE-APACHE README.md "$name/"
-          tar -czf "$name.tar.gz" "$name"
-          "target/${{ matrix.target }}/release/cargo-phurax" phurax sbom --output "$name.cdx.json"
-          shasum -a 256 "$name.tar.gz" "$name.cdx.json" > "$name.sha256"
-          echo "name=$name" >> "$GITHUB_OUTPUT"
+          name="cargo-phurax-$TAG-$TARGET"
+          mkdir -p "dist/$name"
+          cp "target/$TARGET/release/cargo-phurax" LICENSE-MIT LICENSE-APACHE README.md "dist/$name/"
+          tar -C dist -czf "dist/$name.tar.gz" "$name"
+          rm -r "dist/$name"
+          # The SBOM of the shipped binary: cargo-phurax and what it is built
+          # from on this target, not the whole workspace.
+          "target/$TARGET/release/cargo-phurax" phurax sbom --package cargo-phurax --target "$TARGET" --output "dist/$name.cdx.json"
+          (cd dist && shasum -a 256 "$name.tar.gz" "$name.cdx.json" > "$name.sha256")
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cargo-phurax-${{ matrix.target }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 1
+
+  # Attest and publish: holds the signing identity, runs no code of the
+  # build. Checks the files against the sums the build wrote.
+  publish:
+    needs: [tag, binaries]
+    if: needs.tag.outputs.released == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [x86_64-unknown-linux-gnu, aarch64-unknown-linux-gnu, aarch64-apple-darwin]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    env:
+      TAG: ${{ needs.tag.outputs.tag }}
+      NAME: cargo-phurax-${{ needs.tag.outputs.tag }}-${{ matrix.target }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: cargo-phurax-${{ matrix.target }}
+          path: dist
+      - name: Verify checksums
+        working-directory: dist
+        run: |
+          test -f "$NAME.tar.gz" && test -f "$NAME.cdx.json" && test -f "$NAME.sha256"
+          # Exactly the two files, nothing else listed.
+          test "$(wc -l < "$NAME.sha256")" -eq 2
+          sha256sum --strict -c "$NAME.sha256"
       - name: Attest build provenance
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: |
-            ${{ steps.package.outputs.name }}.tar.gz
-            ${{ steps.package.outputs.name }}.cdx.json
+            dist/${{ env.NAME }}.tar.gz
+            dist/${{ env.NAME }}.cdx.json
       - name: Upload to the release
         env:
           GH_TOKEN: ${{ github.token }}
-          NAME: ${{ steps.package.outputs.name }}
-        run: gh release upload "$TAG" "$NAME.tar.gz" "$NAME.cdx.json" "$NAME.sha256" --clobber --repo "$GITHUB_REPOSITORY"
+        run: gh release upload "$TAG" "dist/$NAME.tar.gz" "dist/$NAME.cdx.json" "dist/$NAME.sha256" --clobber --repo "$GITHUB_REPOSITORY"
 
   images:
     needs: tag
