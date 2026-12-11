@@ -19,6 +19,12 @@
 //! it nests, what parsing it costs and how many codes its ranges map, so
 //! that a stream nested deeper than `MAX_NESTING` is refused before any
 //! parser sees it and the rest is charged to `max_pdf_work_bytes`.
+//!
+//! The scan is never more lenient than the parsers: where it reads a
+//! stream differently, it reads further than they do, and where it cannot
+//! tell what they insert (after a place where it expects them to fail) it
+//! counts an upper bound of what any reading could insert. Tests check this
+//! against the real parsers on random streams, well-formed and broken.
 
 /// How deep a font stream may nest arrays, dictionaries, procedures and
 /// strings (each level is one recursion of the parser: about 1–2 KiB of
@@ -26,17 +32,47 @@
 /// and Type1 programs nest a few levels.
 pub(super) const MAX_NESTING: usize = 64;
 
-/// What a value at the top level of a stream costs to parse (the parser's
-/// value of about 80 bytes and its time, in bytes of work).
-const VALUE_WORK: usize = 256;
+// What parsing costs, in bytes of work: about one per nanosecond of the
+// parser's time (measured on pdf-extract's parsers, release build, the
+// slowest shape of each kind; `parsing_work_covers_the_measured_cost`).
+// pdf-extract parses a font's streams again on every page that loads it.
 
-/// What a value inside an array, dictionary or procedure costs to parse:
-/// the parser is built again for each (about 2 µs and 100 bytes).
-const NESTED_VALUE_WORK: usize = 2048;
+/// A value at the top level of a stream: the parser tries its kinds of
+/// value one after the other and allocates the result (measured up to
+/// 1.05 µs, for a short hexadecimal string; 3.3 µs for `[]` with its
+/// closing bracket, charged as a nested value).
+const VALUE_WORK: usize = 1024;
 
-/// What a byte of a literal string costs besides its nesting: each escape
-/// is a vector of its own, each nested string is copied into its parent.
+/// A value inside an array, dictionary or procedure, or the end of one:
+/// the parser is built again for each (measured 2.0–2.7 µs).
+const NESTED_VALUE_WORK: usize = 3072;
+
+/// A byte of a hexadecimal string: each pair of digits is a vector and a
+/// string of its own (measured 50 ns per byte).
+const HEX_BYTE_WORK: usize = 64;
+
+/// A byte of a name, an operator or a number (measured up to 4 ns).
+const TOKEN_BYTE_WORK: usize = 8;
+
+/// A `#xx` escape in a name (measured 64 ns).
+const NAME_ESCAPE_WORK: usize = 64;
+
+/// A byte of space or of a comment between values (measured up to 4 ns).
+const SPACE_BYTE_WORK: usize = 8;
+
+/// A comment (measured 68 ns).
+const COMMENT_WORK: usize = 128;
+
+/// What a byte of a literal string costs besides its nesting (each nested
+/// string is copied into its parent: one more per level).
 const STRING_BYTE_WORK: usize = 8;
+
+/// A piece of a literal string: an escape, or a run of plain bytes after
+/// one (each is a vector of its own; measured up to 260 ns).
+const STRING_PIECE_WORK: usize = 512;
+
+/// A string nested in a literal string (measured 630 ns).
+const NESTED_STRING_WORK: usize = 1024;
 
 /// The memory one code of a `/ToUnicode` CMap takes while its font is
 /// loaded: an entry of adobe-cmap-parser's map and one of pdf-extract's
@@ -70,6 +106,9 @@ pub(super) struct Parse {
     /// `begincidrange`) if it is a Type0 `/Encoding`: pdf-extract walks
     /// all of them for every character it decodes with the font.
     pub(super) ranges: usize,
+    /// The values read, at every level.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) values: usize,
 }
 
 impl Parse {
@@ -135,10 +174,12 @@ pub(super) fn scan(data: &[u8], grammar: Grammar) -> Parse {
     let mut at = 0;
     loop {
         // Between values: spaces, and comments at the top level only.
+        let from = at;
         while at < data.len() {
             if is_space(data[at]) {
                 at += 1;
             } else if data[at] == b'%' && stack.is_empty() {
+                out.work = out.work.saturating_add(COMMENT_WORK);
                 while at < data.len() && data[at] != b'\n' && data[at] != b'\r' {
                     at += 1;
                 }
@@ -146,6 +187,9 @@ pub(super) fn scan(data: &[u8], grammar: Grammar) -> Parse {
                 break;
             }
         }
+        out.work = out
+            .work
+            .saturating_add((at - from).saturating_mul(SPACE_BYTE_WORK));
         let Some(&b) = data.get(at) else {
             break;
         };
@@ -156,6 +200,7 @@ pub(super) fn scan(data: &[u8], grammar: Grammar) -> Parse {
             VALUE_WORK
         };
         out.work = out.work.saturating_add(value_work);
+        out.values += 1;
         let opens = match b {
             b'[' => Some((Frame::Array(0), 1)),
             b'<' if data.get(at + 1) == Some(&b'<') => Some((Frame::Dict, 2)),
@@ -221,15 +266,26 @@ fn value<'a>(
         return Some((Token::Other, at + 5));
     }
     match b {
-        b'0'..=b'9' | b'+' | b'-' | b'.' => number(data, at),
+        b'0'..=b'9' | b'+' | b'-' | b'.' => {
+            let (token, next) = number(data, at)?;
+            out.work = out
+                .work
+                .saturating_add((next - at).saturating_mul(TOKEN_BYTE_WORK));
+            Some((token, next))
+        }
         b'/' => {
+            // `#` and two hexadecimal digits, or a byte that ends no name;
+            // a `#` without them ends the name (and fails the next value).
             let mut i = at + 1;
             while i < data.len() {
                 if data[i] == b'#' {
-                    let hex = data.get(i + 1..i + 3)?;
+                    let Some(hex) = data.get(i + 1..i + 3) else {
+                        break;
+                    };
                     if !hex.iter().all(u8::is_ascii_hexdigit) {
                         break;
                     }
+                    out.work = out.work.saturating_add(NAME_ESCAPE_WORK);
                     i += 3;
                 } else if ends_name(data[i]) {
                     break;
@@ -237,6 +293,9 @@ fn value<'a>(
                     i += 1;
                 }
             }
+            out.work = out
+                .work
+                .saturating_add((i - at).saturating_mul(TOKEN_BYTE_WORK));
             Some((Token::Other, i))
         }
         b'a'..=b'z' | b'A'..=b'Z' | b'*' | b'\'' | b'"' => {
@@ -246,6 +305,9 @@ fn value<'a>(
             {
                 i += 1;
             }
+            out.work = out
+                .work
+                .saturating_add((i - at).saturating_mul(TOKEN_BYTE_WORK));
             Some((Token::Op(&data[at..i]), i))
         }
         b'(' => literal(data, at, depth, out),
@@ -258,6 +320,7 @@ fn value<'a>(
             let mut i = at + 1;
             loop {
                 let c = *data.get(i)?;
+                out.work = out.work.saturating_add(HEX_BYTE_WORK);
                 i += 1;
                 if c == b'>' {
                     break;
@@ -328,11 +391,18 @@ fn literal(
         return Some((Token::Other, at + 1));
     }
     let mut i = at + 1;
+    // Inside a run of plain bytes (one piece of the string).
+    let mut run = false;
     loop {
         let c = *data.get(i)?;
         out.work = out
             .work
             .saturating_add(STRING_BYTE_WORK.saturating_add(open));
+        let plain = !matches!(c, b'\\' | b'(' | b')');
+        if !plain || !run {
+            out.work = out.work.saturating_add(STRING_PIECE_WORK);
+        }
+        run = plain;
         match c {
             b'\\' => {
                 let next = data.get(i + 1).copied();
@@ -375,6 +445,7 @@ fn literal(
             b'(' => {
                 push(c);
                 open += 1;
+                out.work = out.work.saturating_add(NESTED_STRING_WORK);
                 out.depth = out.depth.max(depth + open);
                 if out.too_deep() {
                     return Some((Token::Other, i + 1));
@@ -403,18 +474,65 @@ fn literal(
 /// `get_byte_mapping` (ranges). Both walk the values, and at a `begin…`
 /// operator take the count from the value before it, then read that many
 /// groups of values and skip one more.
+///
+/// Where a function fails (it returns an error, which pdf-extract unwraps,
+/// or panics) the font cannot be loaded, and nothing more is inserted. The
+/// scan does not rely on that: from there on it counts a group at every
+/// value where one could start (`Reader::Bound`), more than any reading of
+/// the rest can insert. Only a file whose font fails to load anyway pays
+/// for that.
 #[derive(Default)]
 struct Maps {
-    /// The value before the current one.
-    last: Option<Count>,
+    /// The two values before the current one, the last one second.
+    before: [Seen; 2],
     unicode: Reader,
     bytes: Reader,
 }
 
-#[derive(Clone, Copy)]
-enum Count {
-    Int(i64),
+/// A value the readers look back at.
+#[derive(Clone, Copy, Default)]
+enum Seen {
+    /// Nothing (before the first value), or a value no group starts with.
+    #[default]
     Other,
+    Int(i64),
+    /// A string: its code and length.
+    Str(u32, usize),
+    /// An array and the number of values in it.
+    Array(usize),
+}
+
+impl Seen {
+    fn of(token: Token<'_>) -> Self {
+        match token {
+            Token::Int(n) => Seen::Int(n),
+            Token::Str(code, len) => Seen::Str(code, len),
+            Token::Array(len) => Seen::Array(len),
+            Token::Op(_) | Token::Other => Seen::Other,
+        }
+    }
+}
+
+/// Which function a reader follows.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Function {
+    /// `get_unicode_map`: `beginbfchar` and `beginbfrange`, codes.
+    Unicode,
+    /// `get_byte_mapping`: `begincodespacerange` and `begincidrange`,
+    /// ranges.
+    Bytes,
+}
+
+impl Function {
+    fn op(self, name: &[u8]) -> Option<Op> {
+        match (self, name) {
+            (Function::Unicode, b"beginbfchar") => Some(Op::BfChar),
+            (Function::Unicode, b"beginbfrange") => Some(Op::BfRange),
+            (Function::Bytes, b"begincodespacerange") => Some(Op::CodeSpace),
+            (Function::Bytes, b"begincidrange") => Some(Op::CidRange),
+            _ => None,
+        }
+    }
 }
 
 /// One reader's state.
@@ -433,8 +551,9 @@ enum Reader {
     },
     /// Skipping one value after the groups.
     Skip,
-    /// The function failed (pdf-extract then panics): no more entries.
-    Failed,
+    /// The function failed: every place a group could start is counted
+    /// (see `Maps`).
+    Bound,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -449,66 +568,72 @@ enum Op {
     CidRange,
 }
 
+/// The codes `get_unicode_map` inserts for a `beginbfrange` group
+/// `lo hi dest`; `None` where it fails (an error or a panic).
+fn range_codes(lo: u32, hi: u32, dest: Seen) -> Option<u64> {
+    // `for c in lo..=hi`: no codes when hi < lo, and the function goes on.
+    let codes = if hi >= lo { u64::from(hi - lo) + 1 } else { 0 };
+    match dest {
+        // A destination of another length panics.
+        Seen::Str(_, 2 | 4) => Some(codes),
+        // `(hi - lo + 1) as usize` values: in a release build this wraps,
+        // so `hi = lo - 1` takes `[]` and goes on (a debug build panics).
+        Seen::Array(len) => (usize::try_from(hi.wrapping_sub(lo).wrapping_add(1)).ok()
+            == Some(len))
+        .then_some(codes),
+        Seen::Str(..) | Seen::Int(_) | Seen::Other => None,
+    }
+}
+
 impl Maps {
     fn next(&mut self, token: Token<'_>, out: &mut Parse) {
-        let last = self.last;
-        let unicode = |op: &[u8]| match op {
-            b"beginbfchar" => Some(Op::BfChar),
-            b"beginbfrange" => Some(Op::BfRange),
-            _ => None,
-        };
-        let bytes = |op: &[u8]| match op {
-            b"begincodespacerange" => Some(Op::CodeSpace),
-            b"begincidrange" => Some(Op::CidRange),
-            _ => None,
-        };
-        self.unicode.next(token, last, unicode, out);
-        self.bytes.next(token, last, bytes, out);
-        self.last = Some(match token {
-            Token::Int(n) => Count::Int(n),
-            _ => Count::Other,
-        });
+        let seen = Seen::of(token);
+        self.unicode
+            .next(Function::Unicode, token, seen, self.before, out);
+        self.bytes
+            .next(Function::Bytes, token, seen, self.before, out);
+        self.before = [self.before[1], seen];
     }
 }
 
 impl Reader {
     fn next(
         &mut self,
+        function: Function,
         token: Token<'_>,
-        last: Option<Count>,
-        ops: impl Fn(&[u8]) -> Option<Op>,
+        seen: Seen,
+        before: [Seen; 2],
         out: &mut Parse,
     ) {
         match self {
-            Reader::Failed => {}
+            Reader::Bound => Self::bound(function, before, seen, out),
             Reader::Skip => *self = Reader::Scan,
             Reader::Scan => {
                 let Token::Op(name) = token else {
                     return;
                 };
-                let Some(op) = ops(name) else {
+                let Some(op) = function.op(name) else {
                     return;
                 };
-                *self = match last {
-                    Some(Count::Int(n)) if n > 0 => Reader::Groups {
+                *self = match before[1] {
+                    Seen::Int(n) if n > 0 => Reader::Groups {
                         op,
                         left: n,
                         got: [0; 2],
                         n: 0,
                     },
                     // No groups: the value after it is skipped.
-                    Some(Count::Int(_)) => Reader::Skip,
+                    Seen::Int(_) => Reader::Skip,
                     // No count before it: an error (or an index panic).
-                    _ => Reader::Failed,
+                    _ => return self.fail(function, before, seen, out),
                 };
             }
             Reader::Groups { op, left, got, n } => {
                 let size = if *op == Op::BfRange { 3 } else { 2 };
                 if *n < 2 {
                     // The first two values of a group are strings.
-                    let Token::Str(code, _) = token else {
-                        *self = Reader::Failed;
-                        return;
+                    let Seen::Str(code, _) = seen else {
+                        return self.fail(function, before, seen, out);
                     };
                     got[*n] = code;
                     *n += 1;
@@ -521,16 +646,8 @@ impl Reader {
                     Op::BfChar => out.codes = out.codes.saturating_add(1),
                     Op::CodeSpace | Op::CidRange => out.ranges = out.ranges.saturating_add(1),
                     Op::BfRange => {
-                        // `lo..=hi`, each code an entry; an array must have
-                        // one value per code.
-                        let span = u64::from(hi.wrapping_sub(lo)) + 1;
-                        let codes = match token {
-                            Token::Str(_, 2 | 4) if hi >= lo => span,
-                            Token::Array(len) if hi >= lo && span == len as u64 => span,
-                            _ => {
-                                *self = Reader::Failed;
-                                return;
-                            }
+                        let Some(codes) = range_codes(lo, hi, seen) else {
+                            return self.fail(function, before, seen, out);
                         };
                         out.codes = out.codes.saturating_add(codes);
                     }
@@ -539,6 +656,37 @@ impl Reader {
                 *n = 0;
                 if *left == 0 {
                     *self = Reader::Skip;
+                }
+            }
+        }
+    }
+
+    /// The function fails at the value `seen`: from here on, `Bound`.
+    fn fail(&mut self, function: Function, before: [Seen; 2], seen: Seen, out: &mut Parse) {
+        *self = Reader::Bound;
+        Self::bound(function, before, seen, out);
+    }
+
+    /// Counts the groups that could end at the value `seen`: a
+    /// `beginbfchar` pair or a code range (two strings), a `beginbfrange`
+    /// group (two strings and a destination).
+    fn bound(function: Function, before: [Seen; 2], seen: Seen, out: &mut Parse) {
+        let Seen::Str(..) = before[1] else {
+            return;
+        };
+        match function {
+            Function::Bytes => {
+                if let Seen::Str(..) = seen {
+                    out.ranges = out.ranges.saturating_add(1);
+                }
+            }
+            Function::Unicode => {
+                if let Seen::Str(..) = seen {
+                    out.codes = out.codes.saturating_add(1);
+                }
+                if let (Seen::Str(lo, _), Seen::Str(hi, _)) = (before[0], before[1]) {
+                    let codes = range_codes(lo, hi, seen).unwrap_or(0);
+                    out.codes = out.codes.saturating_add(codes);
                 }
             }
         }
@@ -616,9 +764,493 @@ mod tests {
         // Four billion codes from one range.
         let huge = "1 beginbfrange <00000000> <FFFFFFFF> <0041> endbfrange";
         assert_eq!(cmap(huge).codes, 1 << 32);
-        // A range the function refuses inserts nothing after it.
+        // After a group the function fails at (pdf-extract panics), every
+        // group that could follow is counted all the same.
         let bad = "2 beginbfrange <00> <01> /x <00> <FF> <0041> endbfrange";
-        assert_eq!(cmap(bad).codes, 0);
+        assert!(cmap(bad).codes >= 256);
+    }
+
+    /// F-045 bypass: a group with hi < lo inserts nothing, and the
+    /// function goes on with the next group (in a release build also with
+    /// `[]` for hi = lo - 1); the codes after it are counted.
+    #[test]
+    fn reversed_ranges_do_not_stop_the_count() {
+        let after = "2 beginbfrange <0001> <0000> <0041> <000000> <FFFFFF> <0041> endbfrange";
+        assert_eq!(cmap(after).codes, 1 << 24);
+        let array = "2 beginbfrange <0001> <0000> [] <000000> <FFFFFF> <0041> endbfrange";
+        assert_eq!(cmap(array).codes, 1 << 24);
+        // A reversed group alone inserts nothing.
+        let alone = "1 beginbfrange <0001> <0000> <0041> endbfrange";
+        assert_eq!(cmap(alone).codes, 0);
+        // As the real function does (checked where it returns).
+        for text in [
+            "2 beginbfrange <0001> <0000> <0041> <0000> <00FF> <0041> endbfrange",
+            "3 beginbfrange <FF> <00> <0041> <05> <04> <00000041> <10> <1F> <0041> endbfrange",
+        ] {
+            let real = adobe_cmap_parser::get_unicode_map(text.as_bytes()).unwrap();
+            assert_eq!(cmap(text).codes, real.len() as u64, "{text}");
+        }
+        // Ranges of code spaces after a group that fails are counted too.
+        let ranges = "2 begincodespacerange <00> /x <00> <FF> <0000> <FFFF> endcodespacerange";
+        assert!(cmap(ranges).ranges >= 2);
+    }
+
+    /// The calibration of the work constants: for the costliest shapes of
+    /// each kind of value, the work the scan charges against the time the
+    /// real parsers take (about one byte of work per nanosecond). Timing
+    /// depends on the machine and its load, so this is not run by default:
+    /// `cargo test --release -p phurax-knowledge --lib parsing_work_covers
+    /// -- --ignored --nocapture` (a debug build of the parsers is several
+    /// times slower than the release build the costs are measured on).
+    #[test]
+    #[ignore = "timing; run with --release"]
+    fn parsing_work_covers_the_measured_cost() {
+        use std::time::Instant;
+        fn repeat(unit: &str, n: usize) -> String {
+            unit.repeat(n / unit.len())
+        }
+        let n = 1 << 20;
+        let shapes = [
+            format!("<{}>", repeat("41", n)),
+            format!("<{}>", repeat("41 ", n)),
+            repeat("<41>", n),
+            repeat("<0041> ", n),
+            format!("/{}", repeat("#41", n)),
+            repeat("/a", n),
+            repeat("a ", n),
+            format!("({})", repeat("\\x", n)),
+            format!("({})", repeat("\\101", n)),
+            format!("({})", repeat("()", n)),
+            repeat("()", n),
+            repeat("1 ", n),
+            repeat("11111111111111111111 ", n),
+            repeat("1.5 ", n),
+            repeat("%\n", n) + "1",
+            format!("[{}]", repeat("1 ", n)),
+            format!("[{}]", repeat("<41>", n)),
+            repeat("[]", n),
+            repeat("[1]", n),
+            format!("<<{}>>", repeat("/a 1 ", n)),
+            repeat("<<>>", n),
+            format!(
+                "{} beginbfchar {} endbfchar",
+                n / 12,
+                repeat("<01> <0041> ", n)
+            ),
+        ];
+        let time = |f: &dyn Fn()| {
+            (0..5)
+                .map(|_| {
+                    let started = Instant::now();
+                    f();
+                    started.elapsed().as_nanos()
+                })
+                .min()
+                .unwrap_or(0)
+        };
+        let mut worst = f64::MAX;
+        for shape in &shapes {
+            let data = shape.as_bytes();
+            let cmap = time(&|| {
+                let _ = std::panic::catch_unwind(|| {
+                    adobe_cmap_parser::get_unicode_map(data).map(|m| m.len())
+                });
+            });
+            let type1 = time(&|| {
+                let _ = std::panic::catch_unwind(|| {
+                    type1_encoding_parser::get_encoding_map(data).map(|m| m.len())
+                });
+            });
+            for (grammar, nanos) in [(Grammar::CMap, cmap), (Grammar::Type1, type1)] {
+                let work = scan(data, grammar).work;
+                let ratio = work as f64 / nanos.max(1) as f64;
+                worst = worst.min(ratio);
+                println!(
+                    "{grammar:?} {:>24} {:>6.1} ns/byte, {ratio:>5.2} work/ns",
+                    String::from_utf8_lossy(&data[..data.len().min(24)]),
+                    nanos as f64 / data.len() as f64
+                );
+            }
+        }
+        println!("lowest: {worst:.2} work bytes per ns");
+        assert!(worst >= 0.5, "{worst}");
+    }
+
+    /// What adobe-cmap-parser 0.4.1 inserts, replayed on the values its own
+    /// parser returns, line by line of its source with a release build's
+    /// arithmetic (which inserts the most): the codes `get_unicode_map`
+    /// inserts and the ranges `get_byte_mapping` pushes, up to where each
+    /// fails, and whether each returns.
+    fn replay(lexed: &[adobe_cmap_parser::Value]) -> ((u64, bool), (usize, bool)) {
+        use adobe_cmap_parser::Value;
+        let string = |i: usize| match lexed.get(i) {
+            Some(Value::LiteralString(s)) => Some(s.as_slice()),
+            _ => None,
+        };
+        let code = |s: &[u8]| s.iter().fold(0u32, |c, b| (c << 8) | u32::from(*b));
+        let count = |i: usize| match i.checked_sub(1).and_then(|j| lexed.get(j)) {
+            Some(Value::Integer(n)) => Some(*n),
+            _ => None,
+        };
+        let unicode = 'f: {
+            let (mut i, mut codes) = (0, 0u64);
+            while i < lexed.len() {
+                let op = match &lexed[i] {
+                    Value::Operator(o) if o == "beginbfchar" || o == "beginbfrange" => o,
+                    _ => {
+                        i += 1;
+                        continue;
+                    }
+                };
+                let Some(n) = count(i) else {
+                    break 'f (codes, false);
+                };
+                i += 1;
+                for _ in 0..n {
+                    let (Some(lo), Some(hi)) = (string(i), string(i + 1)) else {
+                        break 'f (codes, false);
+                    };
+                    if op == "beginbfchar" {
+                        codes += 1;
+                        i += 2;
+                        continue;
+                    }
+                    let (lo, hi) = (code(lo), code(hi));
+                    let span = if hi >= lo { u64::from(hi - lo) + 1 } else { 0 };
+                    match lexed.get(i + 2) {
+                        Some(Value::LiteralString(d)) if d.len() == 2 || d.len() == 4 => {
+                            codes += span;
+                        }
+                        Some(Value::Array(values)) => {
+                            if hi.wrapping_sub(lo).wrapping_add(1) as usize != values.len() {
+                                break 'f (codes, false);
+                            }
+                            for k in 0..span {
+                                match values.get(k as usize) {
+                                    Some(Value::LiteralString(_)) => codes += 1,
+                                    _ => break 'f (codes, false),
+                                }
+                            }
+                        }
+                        _ => break 'f (codes, false),
+                    }
+                    i += 3;
+                }
+                i += 1;
+            }
+            (codes, true)
+        };
+        let bytes = 'f: {
+            let (mut i, mut ranges) = (0, 0usize);
+            while i < lexed.len() {
+                let op = match &lexed[i] {
+                    Value::Operator(o) if o == "begincodespacerange" || o == "begincidrange" => o,
+                    _ => {
+                        i += 1;
+                        continue;
+                    }
+                };
+                let Some(n) = count(i) else {
+                    break 'f (ranges, false);
+                };
+                i += 1;
+                for _ in 0..n {
+                    let (Some(start), Some(end)) = (string(i), string(i + 1)) else {
+                        break 'f (ranges, false);
+                    };
+                    let fails = if op == "begincodespacerange" {
+                        start.len() != end.len()
+                    } else {
+                        !matches!(lexed.get(i + 2), Some(Value::Integer(_)))
+                    };
+                    if fails {
+                        break 'f (ranges, false);
+                    }
+                    ranges += 1;
+                    i += 2;
+                }
+                i += 1;
+            }
+            (ranges, true)
+        };
+        (unicode, bytes)
+    }
+
+    /// All values, nested ones included, and how deep arrays and
+    /// dictionaries nest.
+    fn values_and_depth(lexed: &[adobe_cmap_parser::Value]) -> (usize, usize) {
+        use adobe_cmap_parser::Value;
+        lexed.iter().fold((0, 0), |(n, d), v| {
+            let (inner, depth) = match v {
+                Value::Array(a) => {
+                    let (i, e) = values_and_depth(a);
+                    (i, e + 1)
+                }
+                Value::Dictionary(m) => m.values().fold((0, 1), |(n, d), v| {
+                    let (i, e) = values_and_depth(std::slice::from_ref(v));
+                    (n + i, d.max(e + 1))
+                }),
+                _ => (0, 0),
+            };
+            (n + 1 + inner, d.max(depth))
+        })
+    }
+
+    /// Small random CMaps, well-formed and broken: counts, ranges in
+    /// groups (reversed ones often), destinations of every length, arrays
+    /// of the right and wrong size, operand counts too small, too large
+    /// and missing, nested and unclosed `begin…`/`end…`, comments, odd and
+    /// spaced hexadecimal strings, literal strings, dictionaries, stray
+    /// bytes.
+    fn random_cmap(rng: &mut Rng) -> Vec<u8> {
+        let mut out = Vec::new();
+        let hex = |rng: &mut Rng, out: &mut Vec<u8>| {
+            let len = [0, 1, 1, 2, 2, 2, 3, 4, 5][rng.below(9)];
+            let wide = rng.below(8) == 0;
+            out.push(b'<');
+            for k in 0..len {
+                // Mostly small codes, so ranges stay small.
+                let byte = if k + 1 < len && !wide {
+                    [0u8, 0, 0, 1, 0xFF][rng.below(5)]
+                } else {
+                    rng.below(256) as u8
+                };
+                out.extend_from_slice(format!("{byte:02X}").as_bytes());
+                match rng.below(12) {
+                    0 => out.push(b' '),
+                    1 => out.push(b'0'),
+                    _ => {}
+                }
+            }
+            if rng.below(16) == 0 {
+                out.push(b'A');
+            }
+            out.push(b'>');
+        };
+        let words: &[&[u8]] = &[
+            b"beginbfchar",
+            b"endbfchar",
+            b"beginbfrange",
+            b"endbfrange",
+            b"begincodespacerange",
+            b"endcodespacerange",
+            b"begincidrange",
+            b"endcidrange",
+            b"begincmap",
+            b"endcmap",
+            b"def",
+            b"true",
+            b"false",
+            b"0",
+            b"1",
+            b"2",
+            b"3",
+            b"-1",
+            b"+2",
+            b"1.5",
+            b".5",
+            b"99999999999999999999",
+            b"[",
+            b"]",
+            b"[]",
+            b"<<",
+            b">>",
+            b"/a",
+            b"/a#41",
+            b"/a#4",
+            b"%c\n",
+            b"%c",
+            b"(a)",
+            b"(\\001)",
+            b"()",
+            b"(\\()",
+            b"(()",
+            b")",
+            b"{",
+            b"x",
+            b"\0",
+            b"\r",
+            b"<",
+            b">",
+        ];
+        for _ in 0..1 + rng.below(12) {
+            match rng.below(10) {
+                // A group of operands as the functions read them.
+                0..=3 => {
+                    let op: &[u8] = [
+                        b"beginbfrange" as &[u8],
+                        b"beginbfchar",
+                        b"begincodespacerange",
+                        b"begincidrange",
+                    ][rng.below(4)];
+                    let n = rng.below(4);
+                    out.extend_from_slice(format!("{} ", n + rng.below(2)).as_bytes());
+                    out.extend_from_slice(op);
+                    for _ in 0..n {
+                        out.push(b' ');
+                        hex(rng, &mut out);
+                        out.push(b' ');
+                        hex(rng, &mut out);
+                        out.push(b' ');
+                        match rng.below(5) {
+                            0 => {
+                                out.push(b'[');
+                                for _ in 0..rng.below(4) {
+                                    hex(rng, &mut out);
+                                }
+                                out.push(b']');
+                            }
+                            1 => out.extend_from_slice(b"7"),
+                            _ => hex(rng, &mut out),
+                        }
+                    }
+                    if rng.below(3) != 0 {
+                        out.extend_from_slice(b" end");
+                    }
+                }
+                4..=5 => hex(rng, &mut out),
+                6 => out.push(rng.below(256) as u8),
+                _ => out.extend_from_slice(words[rng.below(words.len())]),
+            }
+            out.extend_from_slice([b" " as &[u8], b"\n", b"", b"\t", b"\0", b"%x\n"][rng.below(6)]);
+        }
+        out
+    }
+
+    /// A small deterministic generator (xorshift).
+    struct Rng(u64);
+
+    impl Rng {
+        fn below(&mut self, n: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 % n as u64) as usize
+        }
+    }
+
+    /// The root-cause check of F-045: for random CMaps, well-formed and
+    /// broken, the scan counts at least the codes and ranges that
+    /// adobe-cmap-parser inserts, reads at least the values its parser
+    /// reads and nests at least as deep. The replay of its functions is
+    /// checked against the real ones wherever they return. More cases:
+    /// `PHURAX_FONT_CASES`, another seed: `PHURAX_FONT_SEED`.
+    #[test]
+    fn the_scan_never_counts_less_than_the_parser() {
+        let var = |name: &str, default: u64| {
+            std::env::var(name)
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(default)
+        };
+        let cases = var("PHURAX_FONT_CASES", 20_000);
+        let mut rng = Rng(var("PHURAX_FONT_SEED", 0x5eed_f045) | 1);
+        let mut checked = 0;
+        for _ in 0..cases {
+            let data = random_cmap(&mut rng);
+            let text = String::from_utf8_lossy(&data);
+            let parse = scan(&data, Grammar::CMap);
+            if parse.too_deep() {
+                continue;
+            }
+            // The parser panics on some names (not UTF-8): nothing inserted.
+            let lexed = match std::panic::catch_unwind(|| adobe_cmap_parser::parse(&data)) {
+                Ok(Ok(lexed)) => lexed,
+                _ => continue,
+            };
+            let ((codes, unicode_ok), (ranges, bytes_ok)) = replay(&lexed);
+            assert!(
+                parse.codes >= codes,
+                "codes {} < {codes}: {text:?}",
+                parse.codes
+            );
+            assert!(
+                parse.ranges >= ranges,
+                "ranges {} < {ranges}: {text:?}",
+                parse.ranges
+            );
+            let (values, depth) = values_and_depth(&lexed);
+            assert!(
+                parse.values >= values,
+                "values {} < {values}: {text:?}",
+                parse.values
+            );
+            assert!(
+                parse.depth >= depth,
+                "depth {} < {depth}: {text:?}",
+                parse.depth
+            );
+            // The replay against the real functions (a debug build panics
+            // on overflows a release build wraps, so it may fail earlier).
+            if codes <= 1 << 20 {
+                let real = std::panic::catch_unwind(|| adobe_cmap_parser::get_unicode_map(&data));
+                if let Ok(Ok(map)) = real {
+                    assert!(unicode_ok, "replay fails, real returns: {text:?}");
+                    assert!(
+                        map.len() as u64 <= codes,
+                        "{} > {codes}: {text:?}",
+                        map.len()
+                    );
+                    checked += 1;
+                }
+            }
+            let real = std::panic::catch_unwind(|| adobe_cmap_parser::get_byte_mapping(&data));
+            if let Ok(Ok(map)) = real {
+                assert!(bytes_ok, "replay fails, real returns: {text:?}");
+                assert_eq!(map.codespace.len() + map.cid.len(), ranges, "{text:?}");
+            }
+        }
+        assert!(checked > cases / 10, "{checked} of {cases} returned");
+    }
+
+    /// The Type1 parser: the scan reads at least the values it reads and
+    /// nests at least as deep.
+    #[test]
+    fn the_type1_scan_reads_at_least_what_the_parser_reads() {
+        use type1_encoding_parser::Value;
+        fn count(values: &[Value]) -> (usize, usize) {
+            values.iter().fold((0, 0), |(n, d), v| {
+                let (inner, depth) = match v {
+                    Value::Array(a) | Value::Procedure(a) => {
+                        let (i, e) = count(a);
+                        (i, e + 1)
+                    }
+                    Value::Dictionary(m) => m.values().fold((0, 1), |(n, d), v| {
+                        let (i, e) = count(std::slice::from_ref(v));
+                        (n + i, d.max(e + 1))
+                    }),
+                    _ => (0, 0),
+                };
+                (n + 1 + inner, d.max(depth))
+            })
+        }
+        let mut rng = Rng(0x7e1 | 1);
+        for _ in 0..20_000 {
+            let mut data = random_cmap(&mut rng);
+            if rng.below(3) == 0 {
+                data.extend_from_slice(b" {1 {/a} [2]} dup 0 /a put");
+            }
+            let parse = scan(&data, Grammar::Type1);
+            if parse.too_deep() {
+                continue;
+            }
+            let Ok(Ok(lexed)) = std::panic::catch_unwind(|| type1_encoding_parser::parse(&data))
+            else {
+                continue;
+            };
+            let (values, depth) = count(&lexed);
+            let text = String::from_utf8_lossy(&data);
+            assert!(
+                parse.values >= values,
+                "values {} < {values}: {text:?}",
+                parse.values
+            );
+            assert!(
+                parse.depth >= depth,
+                "depth {} < {depth}: {text:?}",
+                parse.depth
+            );
+        }
     }
 
     /// Values inside arrays and dictionaries build the parser again: they

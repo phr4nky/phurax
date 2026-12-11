@@ -37,6 +37,8 @@ tokio = { workspace = true, features = ["test-util"] }
 tracing-log = "0.2"
 # The CMap parser pdf-extract uses, to check `media::fonts` against it.
 adobe-cmap-parser = "=0.4.1"
+# The Type1 parser pdf-extract uses, likewise.
+type1-encoding-parser = "=0.1.1"
 
 [lints]
 workspace = true
