@@ -121,9 +121,11 @@ pub struct KnowledgeConfig {
     pub max_pdf_pages: usize,
     /// The most bytes the PDF loader and parser may decode, copy or parse
     /// while they load the file and read its text, a stream drawn (or an
-    /// object read) again and again counted each time (default 1 GiB):
+    /// object read) again and again counted each time, and what parsing
+    /// builds counted at its size in memory (about 150 bytes for each
+    /// number or name, 600 for each array or operator) (default 1 GiB):
     /// bounds their memory and CPU time, which a timeout cannot (the
-    /// thread cannot be stopped).
+    /// thread cannot be stopped). A PDF's parse peaks at about twice this.
     pub max_pdf_work_bytes: usize,
     /// The model that reads image documents (default `model`, else the
     /// gateway's); it must see images.

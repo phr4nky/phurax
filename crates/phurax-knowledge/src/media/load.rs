@@ -41,6 +41,32 @@ const MAX_XREF_SECTIONS: usize = 1024;
 /// map entry it becomes).
 const OBJECT_BYTES: usize = 64;
 
+/// What lopdf's parser builds is much larger than the text it reads: an
+/// `Object` (`size_of` 120 bytes in lopdf 0.42) for each number or name of
+/// two bytes, and nom's `many0` reserves room for four of them for every
+/// array and every content stream operation. The sizes below were measured
+/// against lopdf 0.42 (peak memory per parsed item, `parsed_size`).
+const PARSED_OBJECT: usize = std::mem::size_of::<Object>();
+
+/// A number, name, string or keyword: its `Object` and a small allocation.
+const TOKEN_BYTES: usize = PARSED_OBJECT + 32;
+
+/// An array (`[`: its `Object` plus room for four) or a dictionary (`<<`:
+/// its map, which also starts with room for a few entries).
+const CONTAINER_BYTES: usize = 6 * PARSED_OBJECT;
+
+/// A content stream operation: its operator, its operand vector (room for
+/// four) and its place in the list of operations.
+const OPERATION_BYTES: usize = 5 * PARSED_OBJECT;
+
+/// Bytes counted for each cross-reference entry (the loader's map and the
+/// copies the preflight and the loader make of it).
+const XREF_ENTRY_BYTES: usize = 64;
+
+/// Cross-reference entries that may point at no object. lopdf logs an
+/// error for each one at every load; a file with more is refused.
+pub(super) const MAX_BROKEN_ENTRIES: usize = 4096;
+
 /// How many references the loader follows to find a stream's length after
 /// the load (`Document::dereference`).
 const DEREF_LIMIT: usize = 128;
@@ -52,6 +78,8 @@ pub(super) struct Budget {
     max_decompressed: usize,
     work: usize,
     max_work: usize,
+    /// Cross-reference entries the loader will fail to read.
+    broken: usize,
 }
 
 impl Budget {
@@ -61,7 +89,19 @@ impl Budget {
             max_decompressed,
             work: 0,
             max_work,
+            broken: 0,
         }
+    }
+
+    /// One more entry the loader fails to read (and logs).
+    fn broken(&mut self) -> Result<(), Refused> {
+        self.broken += 1;
+        if self.broken > MAX_BROKEN_ENTRIES {
+            return Err(unreadable(
+                "too many cross-reference entries point at no object",
+            ));
+        }
+        Ok(())
     }
 
     /// The work charged so far.
@@ -139,6 +179,7 @@ pub(super) fn preflight(bytes: &[u8], budget: &mut Budget) -> Result<(), Refused
         buf,
         xref: Xref::new(0, XrefType::CrossReferenceTable),
         parsed: HashMap::new(),
+        broken: HashMap::new(),
         extents: HashMap::new(),
         streams: HashMap::new(),
         containers: HashSet::new(),
@@ -449,6 +490,8 @@ struct Walk<'a> {
     xref: Xref,
     /// Objects by offset (`None`: the parser fails there).
     parsed: HashMap<usize, Option<Parsed>>,
+    /// What trying to parse an object costs where the parser fails.
+    broken: HashMap<usize, usize>,
     /// Raw object extents by offset (encrypted files).
     extents: HashMap<usize, Option<(ObjectId, usize)>>,
     /// Object streams by offset.
@@ -468,7 +511,7 @@ impl Walk<'_> {
         // stream with an indirect `/Length` has no data.
         let (_, object, _) = self
             .parse(at, budget)?
-            .ok_or_else(|| unreadable("no cross-reference section at startxref"))?;
+            .map_err(|_| unreadable("no cross-reference section at startxref"))?;
         let Object::Stream(stream) = object else {
             return Err(unreadable("the cross-reference section is not a stream"));
         };
@@ -493,7 +536,13 @@ impl Walk<'_> {
         let mut dict = stream.dict.clone();
         dict.remove(b"Filter");
         dict.remove(b"DecodeParms");
+        // Each entry reads `W` bytes (one at least) and becomes a map entry
+        // here and in the loader.
+        let width = usize::try_from(widths[..3].iter().sum::<i64>())
+            .unwrap_or(1)
+            .max(1);
         budget.charge(data.len())?;
+        budget.charge((data.len() / width).saturating_mul(XREF_ENTRY_BYTES))?;
         pdf_extract::xref::decode_xref_stream(Stream::new(dict, data.into_owned()))
             .map_err(|e| Refused::Unreadable(e.to_string()))
     }
@@ -551,6 +600,7 @@ impl Walk<'_> {
                     && let Ok(generation) = u16::try_from(generation)
                 {
                     let id = first.wrapping_add(index) as u32;
+                    budget.charge(XREF_ENTRY_BYTES)?;
                     xref.insert(id, XrefEntry::Normal { offset, generation });
                 }
                 index += 1;
@@ -568,6 +618,7 @@ impl Walk<'_> {
         let d = skip_space(buf, i + b"trailer".len());
         let end = object_end(buf, d);
         budget.charge(end.saturating_sub(at))?;
+        budget.charge(object_size(buf, d, end))?;
         // The trailer parsed by lopdf's own parser (names decoded as the
         // loader decodes them).
         let mut text = b"1 0 obj\n".to_vec();
@@ -585,34 +636,49 @@ impl Walk<'_> {
         Ok(Some((xref, trailer)))
     }
 
-    /// The object at `at` parsed by lopdf without resolving references
-    /// (`None`: no object there) and the bytes the parser read, charged.
+    /// The object at `at` parsed by lopdf without resolving references,
+    /// and what parsing it costs (its text, what the parser builds of it,
+    /// its data), charged before lopdf parses it. `Err`: no object there,
+    /// with what the attempt costs.
     fn parse(
         &self,
         at: usize,
         budget: &mut Budget,
-    ) -> Result<Option<(ObjectId, Object, usize)>, Refused> {
+    ) -> Result<Result<(ObjectId, Object, usize), usize>, Refused> {
         let Some((id, body)) = header(self.buf, at) else {
             budget.charge(OBJECT_BYTES)?;
-            return Ok(None);
+            return Ok(Err(OBJECT_BYTES));
         };
-        let object = parse_alone(self.buf, id, at);
+        let body = skip_space(self.buf, body);
+        let end = object_end(self.buf, body);
+        let text = end
+            .saturating_sub(at)
+            .saturating_add(OBJECT_BYTES)
+            .saturating_add(object_size(self.buf, body, end));
+        budget.charge(text)?;
+        let Some(object) = parse_alone(self.buf, id, at) else {
+            return Ok(Err(text));
+        };
         let data = match &object {
-            Some(Object::Stream(s)) => s.content.len(),
+            Object::Stream(s) => s.content.len(),
             _ => 0,
         };
-        let text = object_end(self.buf, skip_space(self.buf, body))
-            .saturating_sub(at)
-            .saturating_add(data)
-            .saturating_add(OBJECT_BYTES);
-        budget.charge(text)?;
-        Ok(object.map(|o| (id, o, text)))
+        budget.charge(data)?;
+        Ok(Ok((id, object, text.saturating_add(data))))
     }
 
-    /// The object at `at`, parsed once.
+    /// The object at `at`, parsed once (`None`: no object there; what the
+    /// attempt costs is in `broken`).
     fn parsed(&mut self, at: usize, budget: &mut Budget) -> Result<Option<&Parsed>, Refused> {
         if !self.parsed.contains_key(&at) {
-            let parsed = self.parse(at, budget)?.map(|(id, object, text)| {
+            let parsed = match self.parse(at, budget)? {
+                Ok(parsed) => Some(parsed),
+                Err(cost) => {
+                    self.broken.insert(at, cost);
+                    None
+                }
+            };
+            let parsed = parsed.map(|(id, object, text)| {
                 let value = Value::of(&object);
                 let stream = match object {
                     Object::Stream(s) => {
@@ -884,6 +950,9 @@ impl Walk<'_> {
                 .parsed(at, budget)?
                 .map(|p| (p.id, p.value, p.text, p.stream.is_some()))
             else {
+                // The loader tries (and logs) it for every entry.
+                budget.charge(self.broken.get(&at).copied().unwrap_or(OBJECT_BYTES))?;
+                budget.broken()?;
                 continue;
             };
             budget.charge(text)?;
@@ -974,9 +1043,12 @@ impl Walk<'_> {
                 .entry(at)
                 .or_insert_with(|| raw_extent(self.buf, at));
             budget.charge(OBJECT_BYTES)?;
-            if let Some((id, len)) = extent {
-                budget.charge(len)?;
-                raw.insert(id, at);
+            match extent {
+                Some((id, len)) => {
+                    budget.charge(len)?;
+                    raw.insert(id, at);
+                }
+                None => budget.broken()?,
             }
         }
         for (_, at) in raw {
@@ -1019,6 +1091,183 @@ fn raw_extent(buf: &[u8], at: usize) -> Option<(ObjectId, usize)> {
         .position(|w| w == b"endobj")
         .map_or(slice.len(), |p| body + p + 6);
     Some(((num, generation), end))
+}
+
+/// At most what lopdf's parser builds of the direct object at `start` that
+/// ends at `end` (see `object_end`): an array or a dictionary is all it
+/// holds; anything else is one object (`N G R` included).
+fn object_size(buf: &[u8], start: usize, end: usize) -> usize {
+    match buf.get(start..end) {
+        Some(text @ ([b'[', ..] | [b'<', b'<', ..])) => parsed_size(text, false),
+        _ => TOKEN_BYTES,
+    }
+}
+
+/// At most the bytes lopdf's parser allocates for the objects it builds
+/// from `text` (`content`: a content stream, whose operators become
+/// operations).
+///
+/// Every place an object can start is counted: digits, signs and dots,
+/// `/`, `(`, `<`, `[` and letters (operators, `true`, `false`, `null`,
+/// `R`). Object text (bounded by `object_end`) is counted whole, inside
+/// strings and comments too, where the parser builds nothing. A content
+/// stream is parsed until the first byte no operation can start with (the
+/// data of an image XObject, which the parser also reads as content, ends
+/// it at once): strings and comments are skipped as the parser skips them
+/// and the count stops there. After an inline image (`BI`), whose data the
+/// parser skips by a length the count does not know, everything is
+/// counted, so the count is never lower than what the parser builds,
+/// whichever way it reads the text.
+pub(super) fn parsed_size(text: &[u8], content: bool) -> usize {
+    let len = text.len();
+    let mut size = 0usize;
+    // Count everything (no string, comment or end is trusted).
+    let mut whole = !content;
+    let mut i = 0;
+    while i < len {
+        match text[i] {
+            b'[' => {
+                size = size.saturating_add(CONTAINER_BYTES);
+                i += 1;
+            }
+            b'<' if text.get(i + 1) == Some(&b'<') => {
+                size = size.saturating_add(CONTAINER_BYTES);
+                i += 2;
+            }
+            b'<' => {
+                // A hex string: the parser stops at anything but hex
+                // digits and white space.
+                size = size.saturating_add(TOKEN_BYTES);
+                i += 1;
+                while i < len && (text[i].is_ascii_hexdigit() || is_space(text[i])) {
+                    i += 1;
+                }
+            }
+            b'(' => {
+                size = size.saturating_add(TOKEN_BYTES);
+                i = if whole { i + 1 } else { string_end(text, i) };
+            }
+            b'%' if !whole => {
+                while i < len && !b"\r\n".contains(&text[i]) {
+                    i += 1;
+                }
+            }
+            b'/' => {
+                // A name takes all regular characters (or stops the parser).
+                size = size.saturating_add(TOKEN_BYTES);
+                i += 1;
+                while i < len && is_regular(text[i]) {
+                    i += 1;
+                }
+            }
+            c if starts_token(c) => {
+                let run = i;
+                while i < len && starts_token(text[i]) {
+                    i += 1;
+                }
+                let run = &text[run..i];
+                if content && run.starts_with(b"BI") {
+                    whole = true;
+                }
+                size = size.saturating_add(run_size(run, content));
+            }
+            // White space and closing delimiters (the parser may stop at
+            // them: counting on is never less).
+            c if is_space(c) || b")]>{}%".contains(&c) => i += 1,
+            // No object starts here: the content parser stops.
+            _ if !whole => break,
+            _ => i += 1,
+        }
+    }
+    size
+}
+
+/// Bytes a number, keyword or operator can be made of.
+fn starts_token(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || b"+-.*'\"".contains(&c)
+}
+
+/// The end of the literal string at `start` (`(`), as the parser reads
+/// it: nested parentheses, a backslash escaping the next byte; unterminated:
+/// the end of `text`.
+fn string_end(text: &[u8], start: usize) -> usize {
+    let mut depth = 0usize;
+    let mut i = start;
+    while i < text.len() {
+        match text[i] {
+            b'\\' => i += 1,
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return i + 1;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    text.len()
+}
+
+/// The objects lopdf reads from number and keyword characters without a
+/// separator: `null`, `true`, `false`, numbers (`1-1.5.5` is three) and
+/// operators (in content: operations).
+fn run_size(run: &[u8], content: bool) -> usize {
+    let operator = if content {
+        OPERATION_BYTES
+    } else {
+        TOKEN_BYTES
+    };
+    let digits = |from: usize| {
+        run[from.min(run.len())..]
+            .iter()
+            .take_while(|c| c.is_ascii_digit())
+            .count()
+    };
+    let mut size = 0usize;
+    let mut i = 0;
+    while i < run.len() {
+        let rest = &run[i..];
+        if rest.starts_with(b"null") || rest.starts_with(b"true") {
+            size = size.saturating_add(TOKEN_BYTES);
+            i += 4;
+            continue;
+        }
+        if rest.starts_with(b"false") {
+            size = size.saturating_add(TOKEN_BYTES);
+            i += 5;
+            continue;
+        }
+        // sign? (digits ('.' digits*)? | '.' digits+), as lopdf's `real`
+        // and `integer`.
+        let sign = usize::from(matches!(rest[0], b'+' | b'-'));
+        let whole = digits(i + sign);
+        let number = if whole > 0 {
+            let mut n = sign + whole;
+            if rest.get(n) == Some(&b'.') {
+                n += 1 + digits(i + n + 1);
+            }
+            n
+        } else if rest.get(sign) == Some(&b'.') && digits(i + sign + 1) > 0 {
+            sign + 1 + digits(i + sign + 1)
+        } else {
+            0
+        };
+        if number > 0 {
+            size = size.saturating_add(TOKEN_BYTES);
+            i += number;
+            continue;
+        }
+        // An operator (or a lone sign or dot, where the parser stops).
+        let word = rest
+            .iter()
+            .take_while(|c| c.is_ascii_alphabetic() || b"*'\"".contains(c))
+            .count();
+        size = size.saturating_add(operator);
+        i += word.max(1);
+    }
+    size
 }
 
 /// The object at `at` in `buf` with header `id`, parsed by lopdf's parser
@@ -1071,25 +1320,34 @@ fn index_cost(
     }
     let numbers: Vec<Option<u32>> = index.split_whitespace().map(|n| n.parse().ok()).collect();
     budget.charge(numbers.len().saturating_mul(8))?;
-    let mut ends: HashMap<usize, usize> = HashMap::new();
+    // By start: the end of the object there and what lopdf builds of it.
+    let mut ends: HashMap<usize, (usize, usize)> = HashMap::new();
     let mut total = 0usize;
     for [num, off] in numbers.as_chunks::<2>().0 {
         let (Some(_), Some(off)) = (num, *off) else {
             continue;
         };
         let offset = first.saturating_add(off as usize);
-        if offset >= data.len() {
-            continue;
-        }
-        let mut start = offset;
+        let mut start = offset.min(data.len());
         while start < data.len() && data[start].is_ascii_whitespace() {
             start += 1;
         }
         if start >= data.len() {
+            // Skipped (and logged) at every parse of the stream.
+            total = total.saturating_add(OBJECT_BYTES);
+            budget.charge(OBJECT_BYTES)?;
             continue;
         }
-        let end = *ends.entry(start).or_insert_with(|| object_end(data, start));
-        let cost = end.saturating_sub(start).saturating_add(OBJECT_BYTES);
+        // Every entry is parsed into an object of its own, entries at the
+        // same offset included.
+        let (end, size) = *ends.entry(start).or_insert_with(|| {
+            let end = object_end(data, start);
+            (end, object_size(data, start, end))
+        });
+        let cost = end
+            .saturating_sub(start)
+            .saturating_add(OBJECT_BYTES)
+            .saturating_add(size);
         total = total.saturating_add(cost);
         budget.charge(cost)?;
     }

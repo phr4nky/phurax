@@ -4,6 +4,7 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, Weak};
 use std::time::Duration;
 
@@ -175,9 +176,10 @@ impl Refused {
                  into smaller ones or raise the limit"
             ),
             Refused::Work(max) => format!(
-                "reading its text would decode more than knowledge.max_pdf_work_bytes = {max} \
-                 bytes (its streams, fonts or colour profiles are drawn or copied again and \
-                 again: a hostile or unusual file); split the document, or raise the limit \
+                "reading its text would decode, copy or build more than \
+                 knowledge.max_pdf_work_bytes = {max} bytes (its streams, fonts or colour \
+                 profiles are drawn or copied again and again, or it holds very many small \
+                 objects: a hostile or unusual file); split the document, or raise the limit \
                  if the file is trusted"
             ),
             Refused::EncryptedObjectStreams => {
@@ -220,10 +222,16 @@ pub(crate) async fn pdf_text(
     }
     let read = async {
         let slot = pdf_slot(tenant).await?;
+        let doc = id.to_string();
         tokio::task::spawn_blocking(move || {
             // Held until the parse ends, also after a timeout.
             let _slot = slot;
-            extract(&bytes, limits)
+            let (text, problems) = quietly(|| extract(&bytes, limits));
+            if problems > 0 {
+                tracing::debug!(doc = %doc, problems,
+                    "the PDF parser reported problems with the file (not logged one by one)");
+            }
+            text
         })
         .await
         .map_err(|e| {
@@ -250,6 +258,45 @@ pub(crate) async fn pdf_text(
         )));
     }
     Ok(text)
+}
+
+/// lopdf and pdf-extract log through `log`, one line for every broken
+/// cross-reference entry, object stream entry or stream, at every load: a
+/// small hostile file could write gigabytes of log and keep the parser's
+/// thread busy writing them. On that thread their events (which reach
+/// `tracing` through the `log` bridge of the thread's subscriber) go to
+/// this subscriber, which only counts warnings and errors.
+struct Quiet(Arc<AtomicUsize>);
+
+impl tracing::Subscriber for Quiet {
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        *metadata.level() <= tracing::Level::WARN
+    }
+
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+    fn event(&self, _: &tracing::Event<'_>) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn enter(&self, _: &tracing::span::Id) {}
+
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+/// Runs `f` with the events of this thread counted (see `Quiet`), not
+/// logged; returns its result and the count.
+fn quietly<T>(f: impl FnOnce() -> T) -> (T, usize) {
+    let count = Arc::new(AtomicUsize::new(0));
+    let quiet = tracing::Dispatch::new(Quiet(count.clone()));
+    let out = tracing::dispatcher::with_default(&quiet, f);
+    (out, count.load(Ordering::Relaxed))
 }
 
 /// Checks the PDF, then extracts its text (on a blocking thread).
@@ -519,6 +566,8 @@ fn check_pages(
         max: limits.work_bytes,
         // What loading the file cost.
         used: loaded,
+        loaded,
+        held: 0,
         draws: 0,
         steps: HashMap::new(),
         state: HashMap::new(),
@@ -544,8 +593,14 @@ fn check_pages(
         // The parser's font cache lives for one page.
         work.page_fonts.clear();
         work.page_streams.clear();
-        let steps = Rc::new(steps_of(&content));
+        // Parsing the content builds far more than its bytes: what it
+        // builds must fit before it is parsed (here and by the parser).
+        let size = load::parsed_size(&content, true);
+        work.hold(size)?;
+        let steps = Rc::new(steps_of(&content, size));
+        work.charge(steps.kept)?;
         work.stream(None, &steps, resources, &mut Vec::new())?;
+        work.release(size);
     }
     Ok(())
 }
@@ -584,6 +639,10 @@ fn inherited_resources<'a>(
 /// What a content stream does that costs the parser work, in order.
 #[derive(Default)]
 struct Steps {
+    /// What parsing the stream builds (`load::parsed_size`).
+    size: usize,
+    /// The bytes these steps take.
+    kept: usize,
     /// `/Name Do` (an XObject drawn) and the first `/Name size Tf` of each
     /// font name (a font loaded unless the page loaded it already).
     draws_and_fonts: Vec<Step>,
@@ -612,12 +671,16 @@ enum Change {
 }
 
 /// The steps of a decoded content stream (none if it does not parse: the
-/// parser then stops).
-fn steps_of(content: &[u8]) -> Steps {
-    let Ok(content) = pdf_extract::content::Content::decode(content) else {
-        return Steps::default();
+/// parser then stops); `size`: what parsing it builds, which must have been
+/// found to fit (`Work::hold`).
+fn steps_of(content: &[u8], size: usize) -> Steps {
+    let mut steps = Steps {
+        size,
+        ..Steps::default()
     };
-    let mut steps = Steps::default();
+    let Ok(content) = pdf_extract::content::Content::decode(content) else {
+        return steps;
+    };
     let mut fonts = HashSet::new();
     for op in content.operations {
         let name = op
@@ -640,6 +703,20 @@ fn steps_of(content: &[u8]) -> Steps {
             _ => {}
         }
     }
+    let names = steps
+        .draws_and_fonts
+        .iter()
+        .map(|s| match s {
+            Step::Draw(n) | Step::Font(n) => n.len(),
+        })
+        .chain(steps.state.iter().map(|c| match c {
+            Change::FillSpace(n) | Change::StrokeSpace(n) | Change::ExtGState(n) => n.len(),
+            _ => 0,
+        }))
+        .fold(0usize, usize::saturating_add);
+    steps.kept = (steps.draws_and_fonts.capacity() * std::mem::size_of::<Step>())
+        .saturating_add(steps.state.capacity() * std::mem::size_of::<Change>())
+        .saturating_add(names);
     steps
 }
 
@@ -662,6 +739,11 @@ struct Work<'a> {
     costs: &'a Costs,
     max: usize,
     used: usize,
+    /// What loading the file cost (the loaded document is in memory).
+    loaded: usize,
+    /// What parsing the content streams being drawn builds (the page and
+    /// the Form XObjects it is drawing: all in memory at once).
+    held: usize,
     draws: usize,
     /// The steps of each XObject, by object id.
     steps: HashMap<pdf_extract::ObjectId, Rc<Steps>>,
@@ -687,6 +769,22 @@ impl<'a> Work<'a> {
             return Err(Refused::Work(self.max));
         }
         Ok(())
+    }
+
+    /// Parsing one more content stream that builds `size` bytes, while the
+    /// loaded document and the streams being drawn are held: all of it
+    /// must fit in the limit.
+    fn hold(&mut self, size: usize) -> std::result::Result<(), Refused> {
+        let held = self.held.saturating_add(size);
+        if self.loaded.saturating_add(held) > self.max {
+            return Err(Refused::Work(self.max));
+        }
+        self.held = held;
+        Ok(())
+    }
+
+    fn release(&mut self, size: usize) {
+        self.held -= size;
     }
 
     /// What the parser pays for a content stream with `resources`, the
@@ -759,17 +857,29 @@ impl<'a> Work<'a> {
                 .and_then(|r| doc.dereference(r).ok())
                 .and_then(|(_, r)| r.as_dict().ok())
                 .unwrap_or(resources);
-            let drawn = match id {
-                Some(id) => self
-                    .steps
-                    .entry(id)
-                    .or_insert_with(|| Rc::new(steps_of(&contents(stream))))
-                    .clone(),
-                None => Rc::new(steps_of(&contents(stream))),
+            // Parsed again at every draw, while its callers are held.
+            let drawn = match id.and_then(|id| self.steps.get(&id)) {
+                Some(steps) => {
+                    let steps = steps.clone();
+                    self.hold(steps.size)?;
+                    steps
+                }
+                None => {
+                    let content = contents(stream);
+                    let size = load::parsed_size(&content, true);
+                    self.hold(size)?;
+                    let steps = Rc::new(steps_of(&content, size));
+                    self.charge(steps.kept)?;
+                    if let Some(id) = id {
+                        self.steps.insert(id, steps.clone());
+                    }
+                    steps
+                }
             };
             path.push(id);
             self.stream(id, &drawn, inner, path)?;
             path.pop();
+            self.release(drawn.size);
         }
         Ok(())
     }
@@ -1489,6 +1599,309 @@ mod tests {
         }
         let err = refused(&pdf.table("/Root 1 0 R"), limits());
         assert!(matches!(err, Refused::Unreadable(_)), "{err:?}");
+    }
+
+    // ---- What the parser builds, broken entries and their logs ----------
+
+    /// The catalog, page tree, one page with text and its font (objects 1
+    /// to 5) as plain objects.
+    fn page_with_text(pdf: &mut Pdf, content: &[u8]) {
+        pdf.obj(1, b"<< /Type /Catalog /Pages 2 0 R >>")
+            .obj(2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>")
+            .obj(3, PAGE.as_bytes())
+            .stream(4, "/Filter /FlateDecode", &zlib(content))
+            .obj(5, FONT.as_bytes());
+    }
+
+    /// `text` repeated `n` times.
+    fn repeat(text: &str, n: usize) -> Vec<u8> {
+        text.as_bytes().repeat(n)
+    }
+
+    /// What the preflight charges for `bytes` (no limit).
+    fn preflight_work(bytes: &[u8]) -> usize {
+        let mut budget = load::Budget::new(usize::MAX, usize::MAX);
+        load::preflight(bytes, &mut budget).unwrap();
+        budget.work()
+    }
+
+    /// An object stream holding one array (`items`, objects 100 and up,
+    /// `entries` index entries all naming it) behind a readable page.
+    fn objstm_array(items: &[u8], entries: usize) -> Vec<u8> {
+        let mut index = String::new();
+        for i in 0..entries {
+            index.push_str(&format!("{} 0 ", 100 + i));
+        }
+        let mut data = index.clone().into_bytes();
+        data.push(b'[');
+        data.extend_from_slice(items);
+        data.push(b']');
+        let mut pdf = Pdf::new();
+        page_with_text(&mut pdf, TEXT);
+        pdf.stream(
+            6,
+            &format!(
+                "/Type /ObjStm /N {entries} /First {} /Filter /FlateDecode",
+                index.len()
+            ),
+            &zlib(&data),
+        );
+        pdf.table("/Root 1 0 R")
+    }
+
+    /// lopdf builds a 120-byte `Object` for each two-byte number (and room
+    /// for four more for each `[`): a 2 MiB array of zeros is ~130 MB once
+    /// loaded, more with entries naming it again. The preflight charges
+    /// that, not the text's length, before anything parses it.
+    #[test]
+    fn parsed_objects_are_charged_at_what_the_loader_builds() {
+        let object = std::mem::size_of::<pdf_extract::Object>();
+        let n = 1 << 20;
+        let zeros = repeat("0 ", n);
+        let once = preflight_work(&objstm_array(&zeros, 1));
+        assert!(once >= n * object, "charged {once}");
+        // Each index entry is an object of its own.
+        let four = preflight_work(&objstm_array(&zeros, 4));
+        assert!(four >= once + 3 * n * object, "charged {four}");
+        // Empty arrays: an `Object` and room for four.
+        let arrays = preflight_work(&objstm_array(&repeat("[]", n / 4), 1));
+        assert!(arrays >= n / 4 * 5 * object, "charged {arrays}");
+        // A plain object.
+        let mut pdf = Pdf::new();
+        page_with_text(&mut pdf, TEXT);
+        pdf.obj(6, &[b"[".as_slice(), &zeros, b"]"].concat());
+        let plain = pdf.table("/Root 1 0 R");
+        assert!(preflight_work(&plain) >= n * object);
+
+        let small = PdfLimits {
+            work_bytes: 64 * MIB,
+            ..limits()
+        };
+        for bytes in [objstm_array(&zeros, 1), plain] {
+            let err = refused(&bytes, small);
+            assert!(matches!(err, Refused::Work(_)), "{err:?}");
+        }
+        // A few objects still fit.
+        let text = extract(&objstm_array(&repeat("0 ", 1000), 1), small).unwrap();
+        assert!(text.contains("Hello"));
+    }
+
+    /// Parsing a page's content (in the check and again in the parser)
+    /// builds an `Object` for each operand and an operation with room for
+    /// four for each operator: it must fit in the limit, together with the
+    /// loaded document and the content streams being drawn, before it is
+    /// parsed.
+    #[test]
+    fn page_contents_are_charged_at_what_parsing_builds() {
+        let small = PdfLimits {
+            work_bytes: 64 * MIB,
+            ..limits()
+        };
+        for body in [repeat("0 ", 1 << 20), repeat("q ", 1 << 18)] {
+            let mut content = TEXT.to_vec();
+            content.extend_from_slice(&body);
+            let mut pdf = Pdf::new();
+            page_with_text(&mut pdf, &content);
+            let err = refused(&pdf.table("/Root 1 0 R"), small);
+            assert!(matches!(err, Refused::Work(_)), "{err:?}");
+        }
+        // The same in a Form XObject the page draws.
+        let mut pdf = Pdf::new();
+        pdf.obj(1, b"<< /Type /Catalog /Pages 2 0 R >>")
+            .obj(2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>")
+            .obj(
+                3,
+                b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R \
+                  /Resources << /Font << /F1 5 0 R >> /XObject << /X 6 0 R >> >> >>",
+            )
+            .stream(4, "", &[TEXT, b" /X Do".as_slice()].concat())
+            .obj(5, FONT.as_bytes())
+            .stream(
+                6,
+                "/Type /XObject /Subtype /Form /BBox [0 0 1 1] /Filter /FlateDecode",
+                &zlib(&repeat("q ", 1 << 18)),
+            );
+        let err = refused(&pdf.table("/Root 1 0 R"), small);
+        assert!(matches!(err, Refused::Work(_)), "{err:?}");
+        // An ordinary page fits.
+        let mut pdf = Pdf::new();
+        page_with_text(&mut pdf, &TEXT.repeat(1000));
+        assert!(
+            extract(&pdf.table("/Root 1 0 R"), small)
+                .unwrap()
+                .contains("Hello")
+        );
+    }
+
+    /// The content count stops where the parser stops (an image's data,
+    /// which the parser also reads as content), skips strings as the
+    /// parser does, and counts everything after an inline image.
+    #[test]
+    fn content_counts_stop_where_the_parser_stops() {
+        let ops = load::parsed_size(&repeat("q ", 1000), true);
+        assert!(ops >= 1000 * 5 * std::mem::size_of::<pdf_extract::Object>());
+        // Binary data ends the parse.
+        let binary = [b"q \xFF".as_slice(), &repeat("q ", 1000)].concat();
+        assert!(load::parsed_size(&binary, true) < ops / 100);
+        // Inside a string it does not.
+        let string = [b"(\xFF) Tj ".as_slice(), &repeat("q ", 1000)].concat();
+        assert!(load::parsed_size(&string, true) >= ops);
+        // An inline image's data is skipped by a length: all after it is
+        // counted.
+        let inline = [
+            b"BI /W 1 /H 1 /BPC 8 /CS /G ID \xFF EI ".as_slice(),
+            &repeat("q ", 1000),
+        ]
+        .concat();
+        assert!(load::parsed_size(&inline, true) >= ops);
+        // Numbers run together are several objects.
+        assert!(
+            load::parsed_size(b"1-1-1.5.5", false)
+                >= 4 * std::mem::size_of::<pdf_extract::Object>()
+        );
+
+        // A page drawing a large image (its data read as content, which
+        // ends at once) is read within a small limit.
+        let mut image = Vec::with_capacity(8 * MIB);
+        let mut x = 0x2545_F491_u32;
+        while image.len() < 8 * MIB {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            image.extend_from_slice(&x.to_le_bytes());
+        }
+        image[0] = 0xFF;
+        let mut pdf = Pdf::new();
+        pdf.obj(1, b"<< /Type /Catalog /Pages 2 0 R >>")
+            .obj(2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>")
+            .obj(
+                3,
+                b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R \
+                  /Resources << /Font << /F1 5 0 R >> /XObject << /I 6 0 R >> >> >>",
+            )
+            .stream(4, "", &[TEXT, b" /I Do".as_slice()].concat())
+            .obj(5, FONT.as_bytes())
+            .stream(
+                6,
+                "/Type /XObject /Subtype /Image /Width 2048 /Height 1024 /ColorSpace /DeviceRGB \
+                 /BitsPerComponent 8 /Filter /FlateDecode",
+                &zlib(&image),
+            );
+        let small = PdfLimits {
+            work_bytes: 64 * MIB,
+            ..limits()
+        };
+        assert!(
+            extract(&pdf.table("/Root 1 0 R"), small)
+                .unwrap()
+                .contains("Hello")
+        );
+    }
+
+    /// The loader keeps a map entry for every cross-reference entry, also
+    /// for compressed objects it never reads: two bytes of a cross-reference
+    /// stream each.
+    #[test]
+    fn cross_reference_entries_are_charged() {
+        let mut pdf = Pdf::new();
+        page_with_text(&mut pdf, TEXT);
+        let start = pdf.out.len();
+        let size = 6u32;
+        let n = 1 << 20;
+        let mut rows = Vec::new();
+        for id in 0..size {
+            match pdf.at.get(&id) {
+                Some(&o) => {
+                    rows.extend_from_slice(&[[1u8].as_slice(), &(o as u32).to_be_bytes()].concat())
+                }
+                None => rows.extend_from_slice(&[0; 5]),
+            }
+        }
+        // Entries for objects 1000 and up, compressed in object 3 (never
+        // read: it is not an object stream).
+        for _ in 0..n {
+            rows.extend_from_slice(&[2, 0, 0, 0, 3]);
+        }
+        let data = zlib(&rows);
+        let mut body = format!(
+            "<< /Type /XRef /Size {} /W [1 4 0] /Index [0 {size} 1000 {n}] /Root 1 0 R \
+             /Filter /FlateDecode /Length {} >>\nstream\n",
+            1000 + n,
+            data.len()
+        )
+        .into_bytes();
+        body.extend_from_slice(&data);
+        body.extend_from_slice(b"\nendstream");
+        pdf.obj(6, &body);
+        pdf.out
+            .extend_from_slice(format!("startxref\n{start}\n%%EOF\n").as_bytes());
+        let bytes = pdf.out.clone();
+        let small = PdfLimits {
+            work_bytes: 32 * MIB,
+            ..limits()
+        };
+        assert!(preflight_work(&bytes) >= n * 32);
+        let err = refused(&bytes, small);
+        assert!(matches!(err, Refused::Work(_)), "{err:?}");
+    }
+
+    /// A readable page plus `entries` cross-reference entries (objects
+    /// 1000 and up) pointing at offset `at`.
+    fn broken_entries(pdf: &mut Pdf, at: usize, entries: u32) -> Vec<u8> {
+        for id in 1000..1000 + entries {
+            pdf.at.insert(id, at);
+        }
+        pdf.table("/Root 1 0 R")
+    }
+
+    /// An entry pointing at an object the parser fails on is tried again
+    /// (and logged) for every entry: each is charged, and a file with very
+    /// many is refused.
+    #[test]
+    fn broken_cross_reference_entries_are_charged_each_time() {
+        // Unterminated: the parser builds 8k objects, then fails.
+        let mut pdf = Pdf::new();
+        page_with_text(&mut pdf, TEXT);
+        let at = pdf.out.len();
+        pdf.obj(6, &[b"[".as_slice(), &repeat("0 ", 8192)].concat());
+        let bytes = broken_entries(&mut pdf, at, 2000);
+        let err = refused(&bytes, limits());
+        assert!(matches!(err, Refused::Work(_)), "{err:?}");
+
+        // No object at all (offset 1 is inside the header): cheap, but
+        // logged.
+        let mut pdf = Pdf::new();
+        page_with_text(&mut pdf, TEXT);
+        let bytes = broken_entries(&mut pdf, 1, load::MAX_BROKEN_ENTRIES as u32 + 1);
+        let err = refused(&bytes, limits());
+        assert!(matches!(err, Refused::Unreadable(_)), "{err:?}");
+        let mut pdf = Pdf::new();
+        page_with_text(&mut pdf, TEXT);
+        let bytes = broken_entries(&mut pdf, 1, 100);
+        assert!(extract(&bytes, limits()).unwrap().contains("Hello"));
+    }
+
+    /// What lopdf logs on the parser's thread (one line per broken entry)
+    /// is counted, not written to the application's log.
+    #[test]
+    fn parser_logs_are_counted_not_written() {
+        // `log` records reach `tracing` (as with the subscriber of
+        // phurax-observability).
+        let _ = tracing_log::LogTracer::init();
+        let mut pdf = Pdf::new();
+        page_with_text(&mut pdf, TEXT);
+        let bytes = broken_entries(&mut pdf, 1, 100);
+        let logged = Arc::new(AtomicUsize::new(0));
+        let app = tracing::Dispatch::new(Quiet(logged.clone()));
+        // Without `quietly` the application sees every line.
+        tracing::dispatcher::with_default(&app, || extract(&bytes, limits()).unwrap());
+        assert!(logged.load(Ordering::Relaxed) >= 100);
+        logged.store(0, Ordering::Relaxed);
+        let (text, counted) =
+            tracing::dispatcher::with_default(&app, || quietly(|| extract(&bytes, limits())));
+        assert!(text.unwrap().contains("Hello"));
+        assert!(counted >= 100, "{counted}");
+        assert_eq!(logged.load(Ordering::Relaxed), 0);
     }
 
     /// K67: one tenant's PDFs hold at most one slot; another tenant's get
