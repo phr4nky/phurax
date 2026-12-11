@@ -128,7 +128,9 @@ pub struct KnowledgeConfig {
     /// a font's `/ToUnicode` CMap maps, while the page is read), and the
     /// parse of a font's CMaps and Type1 program on every page that loads
     /// the font (about one byte for each nanosecond the parser takes: 1
-    /// KiB for each value, 64 for each byte of a hexadecimal string)
+    /// KiB for each value, 64 for each byte of a hexadecimal string), and
+    /// the check's own walk over all a font or colour space refers to
+    /// (once for each such object: about 1 KiB for each reference)
     /// (default 1 GiB):
     /// bounds their memory and CPU time, which a timeout cannot (the
     /// thread cannot be stopped). A PDF's parse peaks at about twice this.
