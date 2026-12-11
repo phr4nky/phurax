@@ -246,14 +246,32 @@ impl TlsConfig {
         let builder = rustls::ServerConfig::builder_with_provider(provider.clone())
             .with_safe_default_protocol_versions()
             .map_err(|e| Error::config(format!("server.tls: {e}")))?;
-        let builder = match self.client_verifier(provider)? {
+        let verifier = self.client_verifier(provider)?;
+        let client_auth = verifier.is_some();
+        let builder = match verifier {
             None => builder.with_no_client_auth(),
             Some(verifier) => builder.with_client_cert_verifier(verifier),
         };
         let mut config = builder.with_cert_resolver(resolver.clone());
+        if client_auth {
+            without_resumption(&mut config);
+        }
         config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
         Ok((config, resolver))
     }
+}
+
+/// Turns off session resumption (TLS 1.2 session ids and TLS 1.3 tickets)
+/// for a server that checks client certificates.
+///
+/// A resumed session takes the client certificate from the stored session
+/// without asking the verifier again, so a certificate revoked by a reloaded
+/// revocation list, or one that expired, would keep authenticating for as
+/// long as the client keeps resuming. Every listener that verifies client
+/// certificates calls this, so each connection does a full handshake.
+pub(crate) fn without_resumption(config: &mut rustls::ServerConfig) {
+    config.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
+    config.send_tls13_tickets = 0;
 }
 
 /// The signature algorithm of the first certificate in a PEM file:
