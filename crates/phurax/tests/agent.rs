@@ -51,7 +51,12 @@ impl Orders {
 pub struct OrderAgent;
 
 /// You handle cancellations. Cancel only orders the customer names.
-#[agent(tools = ["order_status", "cancel_order"], approve = ["cancel_order"], approvers = ["lead"])]
+#[agent(
+    purpose = "order-support",
+    tools = ["order_status", "cancel_order"],
+    approve = ["cancel_order"],
+    approvers = ["lead"]
+)]
 pub struct CancelAgent;
 
 #[service]
@@ -118,7 +123,11 @@ async fn the_agent_calls_tools_as_the_caller() {
 
     let llm = app.container().get::<Llm>().await.unwrap();
     let register = llm.register();
-    let agent = &register.agents[0];
+    let agent = register
+        .agents
+        .iter()
+        .find(|a| a.name == "OrderAgent")
+        .unwrap();
     assert_eq!(agent.name, "OrderAgent");
     assert_eq!(agent.purpose.as_deref(), Some("order-support"));
     assert_eq!(agent.tools, ["order_status", "cancel_order"]);
