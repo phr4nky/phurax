@@ -23,7 +23,12 @@
 //!   them alive with QUIC `PING`s but has no request open for that long. A
 //!   stream counts as an open request only once its headers arrived; one
 //!   without complete headers within `http.header_read_timeout_secs` is
-//!   reset (`H3_REQUEST_INCOMPLETE`).
+//!   reset (`H3_REQUEST_INCOMPLETE`). After the headers, every wait on the
+//!   client is bounded by `idle_timeout_secs` too: a request body that
+//!   sends nothing for that long fails (`H3_REQUEST_INCOMPLETE`), and a
+//!   response the client takes nothing of for that long (no flow-control
+//!   credit) is reset (`H3_REQUEST_CANCELLED`); the request then ends and
+//!   no longer keeps the connection open.
 //! - Handshakes: one that is not done within `handshake_timeout_secs`
 //!   (default 10) is dropped, whatever the client sends meanwhile (QUIC
 //!   `PING`s do not extend it). New addresses must prove they can receive
@@ -32,11 +37,16 @@
 //! - One client address (IPv6: its `http.rate_limit.ipv6_prefix` network)
 //!   holds at most `http.max_connections_per_client` connections, together
 //!   with its connections over TCP; peers in
-//!   `http.rate_limit.trusted_proxies` are exempt. A connection counts from
-//!   its first packet, handshakes under way included. An address that
-//!   already holds one must first prove it (QUIC retry), so a spoofed
-//!   address takes at most one place of the client it names, for at most
-//!   the handshake timeout; past its share, a proven address is refused.
+//!   `http.rate_limit.trusted_proxies` are exempt. A connection counts once
+//!   its address is proven: from its first packet after a QUIC retry,
+//!   otherwise once its handshake is done (a client at its share is then
+//!   closed with `H3_EXCESSIVE_LOAD`). An address may have one unproven
+//!   handshake under way; it takes no place of the share, so a spoofed
+//!   packet cannot keep the real client off TCP. Further connections of
+//!   that address must prove it first, and the unproven handshake counts
+//!   against their share (except for the address's first proven
+//!   connection), so unfinished handshakes stay within the share. Past its
+//!   share, a proven address is refused.
 //! - 0-RTT is off: no replayable early data reaches the endpoints.
 //! - Client certificates: `[server.tls] client_auth` and `client_ca_file`
 //!   apply here too (and to WebTransport), with the same verifier as over
@@ -85,7 +95,8 @@ pub struct Http3Config {
     pub max_streams: u32,
     /// Size of a request's headers at most.
     pub max_header_bytes: u64,
-    /// Idle connections close after this.
+    /// Idle connections close after this, and a request whose body or
+    /// response makes no progress for this long ends.
     pub idle_timeout_secs: u64,
     /// A QUIC handshake (and the HTTP/3 setup after it) not done within
     /// this is dropped.
@@ -264,11 +275,21 @@ impl Http3Config {
 /// `H3_NO_ERROR`: closed without a fault (idle).
 const NO_ERROR: u32 = 0x0100;
 
+/// `H3_EXCESSIVE_LOAD`: the client holds its share of the connections.
+const EXCESSIVE_LOAD: u32 = 0x0107;
+
 /// What happens to a new QUIC connection.
 #[derive(Debug, PartialEq, Eq)]
 enum Admit<S> {
-    /// Handshake now, counted against the client's share by this slot.
+    /// Handshake now, counted against the client's share by this slot
+    /// (`None`: not limited, a trusted proxy).
     Accept(Option<S>),
+    /// Handshake now with an address not proven yet (its source may be
+    /// spoofed): not counted against the client's share, which it would
+    /// take from the real client's TCP connections too, but as the one
+    /// unproven handshake of its address. It takes a place of the share
+    /// once the handshake is done (that proves the address).
+    Unproven,
     /// The address must prove it can receive first (QUIC retry).
     Retry,
     /// Refused: the proven address holds its share.
@@ -277,8 +298,10 @@ enum Admit<S> {
 
 /// Decides on a new connection from `share`'s client while `open`
 /// connections (handshakes included) and `pending` handshakes are under
-/// way. `take` claims a place of the client's share, `held` says how many it
-/// holds.
+/// way. `held` says how many places of its share the client holds (over
+/// TCP and HTTP/3), `unproven` how many unproven handshakes it has under
+/// way, and `take` claims a place of its share.
+#[allow(clippy::too_many_arguments)]
 fn admit<S>(
     cfg: &Http3Config,
     validated: bool,
@@ -286,26 +309,39 @@ fn admit<S>(
     pending: usize,
     share: Option<(std::net::IpAddr, usize)>,
     held: impl Fn(std::net::IpAddr) -> usize,
+    unproven: impl Fn(std::net::IpAddr) -> usize,
     take: impl FnOnce(std::net::IpAddr, usize) -> Option<S>,
 ) -> Admit<S> {
     if !validated {
         // Proof first when the server is busy, when many handshakes are
-        // under way, or when the address already holds a connection or a
-        // handshake: a spoofed source then takes at most one place of the
-        // client it names (until the handshake timeout), and a real one
-        // proves itself before it holds more.
+        // under way, or when the address already holds a connection or an
+        // unproven handshake: a spoofed source then holds at most one
+        // unproven handshake per address, and none of its share.
         let busy = open >= cfg.max_connections / 4 || pending >= (cfg.max_connections / 16).max(16);
-        if busy || share.is_some_and(|(key, _)| held(key) > 0) {
+        if busy || share.is_some_and(|(key, _)| held(key) > 0 || unproven(key) > 0) {
             return Admit::Retry;
         }
+        return match share {
+            None => Admit::Accept(None),
+            Some(_) => Admit::Unproven,
+        };
     }
     match share {
         None => Admit::Accept(None),
-        Some((key, max)) => match take(key, max) {
-            Some(slot) => Admit::Accept(Some(slot)),
-            None if validated => Admit::Refuse,
-            None => Admit::Retry,
-        },
+        Some((key, max)) => {
+            let held = held(key);
+            // The address's unproven handshake (possibly a spoofed one)
+            // counts here, so unfinished handshakes stay within the share,
+            // but never against its first proven connection, and never
+            // over TCP.
+            if held > 0 && held + unproven(key) >= max {
+                return Admit::Refuse;
+            }
+            match take(key, max) {
+                Some(slot) => Admit::Accept(Some(slot)),
+                None => Admit::Refuse,
+            }
+        }
     }
 }
 
@@ -319,6 +355,9 @@ pub async fn serve(
     let open = Arc::new(AtomicUsize::new(0));
     let pending = Arc::new(AtomicUsize::new(0));
     let shares = cfg.limits.shares.clone();
+    // Unproven handshakes per client address: at most one each, and not
+    // counted against the share (which TCP uses too).
+    let unproven = Arc::new(crate::server::Clients::default());
     let cfg = Arc::new(cfg);
     tokio::pin!(shutdown);
     loop {
@@ -341,10 +380,20 @@ pub async fn serve(
             pending.load(Ordering::Relaxed),
             share,
             |key| shares.clients.open(key),
+            |key| unproven.open(key),
             |key, max| shares.clients.take(key, max),
         );
-        let slot = match admitted {
-            Admit::Accept(slot) => slot,
+        let (slot, unproven_slot) = match admitted {
+            Admit::Accept(slot) => (slot, None),
+            Admit::Unproven => match share.and_then(|(key, _)| unproven.take(key, 1)) {
+                Some(u) => (None, Some(u)),
+                None => {
+                    if let Err(e) = incoming.retry() {
+                        tracing::debug!(error = %e, "QUIC retry failed");
+                    }
+                    continue;
+                }
+            },
             Admit::Retry => {
                 if let Err(e) = incoming.retry() {
                     tracing::debug!(error = %e, "QUIC retry failed");
@@ -363,6 +412,7 @@ pub async fn serve(
         let cfg = cfg.clone();
         let open = open.clone();
         let pending = pending.clone();
+        let shares = shares.clone();
         open.fetch_add(1, Ordering::Relaxed);
         pending.fetch_add(1, Ordering::Relaxed);
         tokio::spawn(async move {
@@ -370,9 +420,23 @@ pub async fn serve(
             // reset by every packet, PINGs included.
             let handshake = tokio::time::timeout(cfg.handshake_timeout(), incoming).await;
             pending.fetch_sub(1, Ordering::Relaxed);
+            let mut slot = slot;
             match handshake {
                 Ok(Ok(conn)) => {
-                    if let Err(e) = connection(router, conn, remote, &cfg).await {
+                    // A finished handshake proves the address: only now
+                    // does an unproven one take a place of its share.
+                    let proven = unproven_slot.is_some();
+                    drop(unproven_slot);
+                    if proven && let Some((key, max)) = share {
+                        slot = shares.clients.take(key, max);
+                        if slot.is_none() {
+                            shares.at_limit(key, remote.ip().to_canonical(), max, "http3");
+                            conn.close(EXCESSIVE_LOAD.into(), b"too many connections");
+                        }
+                    }
+                    if (!proven || slot.is_some())
+                        && let Err(e) = connection(router, conn, remote, &cfg).await
+                    {
                         tracing::debug!(%remote, error = %e, "HTTP/3 connection ended");
                     }
                 }
@@ -517,7 +581,7 @@ async fn connection(
             match request_head(resolver, headers, remote).await {
                 Ok(Some((req, stream))) => {
                     let _busy = idle.busy();
-                    if let Err(e) = request(router, req, stream, remote, peer).await {
+                    if let Err(e) = request(router, req, stream, remote, peer, limit).await {
                         tracing::debug!(%remote, error = %e, "HTTP/3 request failed");
                     }
                 }
@@ -599,24 +663,38 @@ pub(crate) fn prepare(
     }
 }
 
+/// Serves one request. `stall` (`idle_timeout_secs`) bounds every wait on
+/// the client: a request body that sends nothing for that long fails (the
+/// stream is stopped with `H3_REQUEST_INCOMPLETE`), and a response the
+/// client takes nothing of for that long is reset (`H3_REQUEST_CANCELLED`),
+/// so a stalled request does not keep its connection busy (QUIC `PING`s
+/// keep the transport open). Waits on the handler are not bounded here
+/// (`http.request_timeout_secs` does that).
 pub(crate) async fn request(
     router: Router,
     req: Request<()>,
     stream: Stream,
     remote: SocketAddr,
     peer: Option<PeerCertificate>,
+    stall: Duration,
 ) -> std::result::Result<(), h3::error::StreamError> {
     let (mut send, recv) = stream.split();
     let (mut parts, ()) = req.into_parts();
     prepare(&mut parts, remote, peer.as_ref());
-    let body = futures_util::stream::unfold(recv, |mut recv| async move {
-        match recv.recv_data().await {
-            Ok(Some(mut chunk)) => {
+    let body = futures_util::stream::unfold(Some(recv), move |recv| async move {
+        let mut recv = recv?;
+        match tokio::time::timeout(stall, recv.recv_data()).await {
+            Ok(Ok(Some(mut chunk))) => {
                 let bytes = chunk.copy_to_bytes(chunk.remaining());
-                Some((Ok::<_, h3::error::StreamError>(bytes), recv))
+                Some((Ok::<_, BodyError>(bytes), Some(recv)))
             }
-            Ok(None) => None,
-            Err(e) => Some((Err(e), recv)),
+            Ok(Ok(None)) => None,
+            Ok(Err(e)) => Some((Err(e.into()), None)),
+            Err(_) => {
+                tracing::debug!(%remote, "HTTP/3 request body stalled for idle_timeout_secs");
+                recv.stop_sending(h3::error::Code::H3_REQUEST_INCOMPLETE);
+                Some((Err("request body stalled".into()), None))
+            }
         }
     });
     let req = Request::from_parts(parts, Body::from_stream(body));
@@ -624,17 +702,33 @@ pub(crate) async fn request(
         Ok(res) => res,
         Err(never) => match never {},
     };
-    respond(&mut send, res).await
+    respond(&mut send, res, stall).await
 }
 
-/// Sends `res` (head, body, trailers) on `send`.
+type BodyError = Box<dyn std::error::Error + Send + Sync>;
+
+/// Sends `res` (head, body, trailers) on `send`; a write the client takes
+/// nothing of for `stall` resets the stream (`H3_REQUEST_CANCELLED`).
 pub(crate) async fn respond(
     send: &mut SendHalf,
     res: axum::response::Response,
+    stall: Duration,
 ) -> std::result::Result<(), h3::error::StreamError> {
+    /// Resets the stream when the client did not take a write in time.
+    macro_rules! within {
+        ($write:expr) => {
+            match tokio::time::timeout(stall, $write).await {
+                Ok(r) => r?,
+                Err(_) => {
+                    tracing::debug!("HTTP/3 response stalled for idle_timeout_secs");
+                    send.stop_stream(h3::error::Code::H3_REQUEST_CANCELLED);
+                    return Ok(());
+                }
+            }
+        };
+    }
     let (parts, mut body) = res.into_parts();
-    send.send_response(axum::http::Response::from_parts(parts, ()))
-        .await?;
+    within!(send.send_response(axum::http::Response::from_parts(parts, ())));
     while let Some(frame) = body.frame().await {
         let Ok(frame) = frame else {
             // The body failed midway: end the stream with an error.
@@ -642,16 +736,17 @@ pub(crate) async fn respond(
             return Ok(());
         };
         match frame.into_data() {
-            Ok(data) => send.send_data(data).await?,
+            Ok(data) => within!(send.send_data(data)),
             Err(frame) => {
                 if let Ok(trailers) = frame.into_trailers() {
-                    send.send_trailers(trailers).await?;
+                    within!(send.send_trailers(trailers));
                     return Ok(());
                 }
             }
         }
     }
-    send.finish().await
+    within!(send.finish());
+    Ok(())
 }
 
 #[cfg(test)]
@@ -692,13 +787,16 @@ mod tests {
         assert!(Http3Config::load(&off).unwrap().is_none());
     }
 
-    /// A connection counts against its client's share from its first
-    /// packet, so handshakes that are never finished cannot exceed it; an
-    /// address that already holds a place must prove itself first.
+    /// An unproven address (its source may be spoofed) handshakes without
+    /// a place of its client's share, which TCP uses too: at most one such
+    /// handshake per address, a second one proves itself first. Proven
+    /// connections take a place at once, and the unproven handshake counts
+    /// against the share for them (not for the first one).
     #[test]
-    fn handshakes_count_against_the_share_from_the_first_packet() {
+    fn unproven_handshakes_take_no_place_of_the_share() {
         let cfg = Http3Config::default();
         let shares = crate::ClientShares::default();
+        let unproven = Arc::new(crate::server::Clients::default());
         let key: std::net::IpAddr = "192.0.2.7".parse().unwrap();
         let share = Some((key, 2));
         let decide = |validated: bool, open: usize, pending: usize| {
@@ -709,28 +807,35 @@ mod tests {
                 pending,
                 share,
                 |k| shares.clients.open(k),
+                |k| unproven.open(k),
                 |k, max| shares.clients.take(k, max),
             )
         };
-        // First packet of an unproven address: a place at once.
-        let first = match decide(false, 0, 0) {
-            Admit::Accept(Some(slot)) => slot,
-            other => panic!("{:?}", other.map_debug()),
-        };
-        assert_eq!(shares.clients.open(key), 1);
-        // The next one from there proves its address first (a spoofed
-        // source cannot take more than one place of the client it names).
+        // First packet of an unproven address: a handshake, no place.
+        assert_eq!(decide(false, 0, 0).map_debug(), Admit::Unproven);
+        let first = unproven.take(key, 1).unwrap();
+        assert_eq!(shares.clients.open(key), 0, "the share is untouched");
+        // The next one from there proves its address first.
         assert_eq!(decide(false, 1, 1).map_debug(), Admit::Retry);
+        // A proven one takes a place, also beside the unproven handshake
+        // when it is the address's first (a spoofed packet cannot keep the
+        // real client out)...
         let second = match decide(true, 1, 1) {
             Admit::Accept(Some(slot)) => slot,
             other => panic!("{:?}", other.map_debug()),
         };
-        // Its share is held, also by handshakes still under way.
+        assert_eq!(shares.clients.open(key), 1);
+        // ... and unfinished handshakes stay within the share.
         assert_eq!(decide(true, 2, 2).map_debug(), Admit::Refuse);
-        assert_eq!(decide(false, 2, 2).map_debug(), Admit::Retry);
         drop(first);
-        assert!(matches!(decide(true, 1, 1), Admit::Accept(Some(_))));
-        drop(second);
+        let third = match decide(true, 1, 1) {
+            Admit::Accept(Some(slot)) => slot,
+            other => panic!("{:?}", other.map_debug()),
+        };
+        assert_eq!(decide(true, 2, 2).map_debug(), Admit::Refuse);
+        // An address that holds a place proves itself before a handshake.
+        assert_eq!(decide(false, 2, 2).map_debug(), Admit::Retry);
+        drop((second, third));
         // Many connections or handshakes: every unproven address proves
         // itself first; a proven one is let in.
         let other: std::net::IpAddr = "192.0.2.8".parse().unwrap();
@@ -742,6 +847,7 @@ mod tests {
                 pending,
                 Some((other, 2)),
                 |k| shares.clients.open(k),
+                |k| unproven.open(k),
                 |k, max| shares.clients.take(k, max),
             )
             .map_debug()
@@ -754,7 +860,7 @@ mod tests {
         );
         // Trusted proxies (no share) are not counted.
         assert_eq!(
-            admit(&cfg, false, 0, 0, None, |_| 0, |_, _| None::<()>),
+            admit(&cfg, false, 0, 0, None, |_| 0, |_| 0, |_, _| None::<()>),
             Admit::Accept(None)
         );
     }
@@ -763,6 +869,7 @@ mod tests {
         fn map_debug(self) -> Admit<()> {
             match self {
                 Admit::Accept(s) => Admit::Accept(s.map(|_| ())),
+                Admit::Unproven => Admit::Unproven,
                 Admit::Retry => Admit::Retry,
                 Admit::Refuse => Admit::Refuse,
             }

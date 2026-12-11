@@ -25,6 +25,13 @@ impl Echo {
     async fn echo(&self, body: String) -> Result<String> {
         Ok(format!("{} bytes", body.len()))
     }
+
+    /// More than a client's flow-control window takes at once.
+    #[get("/big")]
+    #[permit_all]
+    async fn big(&self) -> Result<String> {
+        Ok("x".repeat(8 << 20))
+    }
 }
 
 struct Tls {
@@ -484,6 +491,90 @@ async fn tcp_and_http3_share_one_per_client_count() {
         "no response: {}",
         String::from_utf8_lossy(&out)
     );
+}
+
+/// A spoofed Initial (here: a handshake that never gets past the server's
+/// first flight) takes no place of its address's share, which TCP uses
+/// too: with a share of one, a TCP connection of that address is served.
+#[phurax::test]
+async fn an_unproven_handshake_takes_no_tcp_place() {
+    let tls = tls();
+    let app = app(
+        &tls,
+        &[
+            ("http.max_connections_per_client", 1.into()),
+            ("server.http3.handshake_timeout_secs", 10.into()),
+        ],
+    )
+    .await;
+    let port = h3_port(&app).await;
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let gate = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+    let stalled = stalled_handshake(port, gate.clone());
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let res = reqwest::get(app.url("/echo/hello"))
+        .await
+        .expect("TCP is served while an unproven QUIC handshake is under way");
+    assert_eq!(res.status(), 200);
+    // QUIC too: the address's first proven connection gets in.
+    let mut h3 = client(&tls, port, false).await.unwrap();
+    assert_eq!(call(&mut h3, "GET", "/echo/hello", b"").await.0, 200);
+    {
+        let (open, cv) = &*gate;
+        *open.lock().unwrap() = true;
+        cv.notify_all();
+    }
+    stalled.join().unwrap();
+}
+
+/// A request whose body stops arriving does not keep its connection open:
+/// the body read fails after `idle_timeout_secs` without data, the
+/// request ends, and the connection closes as idle, PINGs or not.
+#[phurax::test]
+async fn a_stalled_request_body_does_not_keep_a_connection_open() {
+    let tls = tls();
+    let app = app(&tls, &[("server.http3.idle_timeout_secs", 2.into())]).await;
+    let port = h3_port(&app).await;
+    let (conn, mut send) = pinging(&tls, port).await.unwrap();
+    let req = axum::http::Request::builder()
+        .method("POST")
+        .uri("https://localhost/echo")
+        .body(())
+        .unwrap();
+    let mut stream = send.send_request(req).await.unwrap();
+    stream.send_data(Bytes::from_static(b"part")).await.unwrap();
+    // Never finished.
+    assert_eq!(
+        closed_with(&conn, std::time::Duration::from_secs(8)).await,
+        Some(0x0100)
+    );
+    drop(stream);
+}
+
+/// A response the client takes nothing of (it grants no flow-control
+/// credit) does not keep its connection open: the stream is reset after
+/// `idle_timeout_secs` without progress, and the connection closes as
+/// idle, PINGs or not.
+#[phurax::test]
+async fn a_stalled_response_does_not_keep_a_connection_open() {
+    let tls = tls();
+    let app = app(&tls, &[("server.http3.idle_timeout_secs", 2.into())]).await;
+    let port = h3_port(&app).await;
+    let (conn, mut send) = pinging(&tls, port).await.unwrap();
+    let req = axum::http::Request::builder()
+        .uri("https://localhost/echo/big")
+        .body(())
+        .unwrap();
+    let mut stream = send.send_request(req).await.unwrap();
+    stream.finish().await.unwrap();
+    let res = stream.recv_response().await.unwrap();
+    assert_eq!(res.status(), 200);
+    // The body is never read.
+    assert_eq!(
+        closed_with(&conn, std::time::Duration::from_secs(8)).await,
+        Some(0x0100)
+    );
+    drop(stream);
 }
 
 #[test]
