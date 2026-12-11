@@ -376,6 +376,55 @@ async fn too_large_responses_are_sent_but_not_kept() {
 }
 
 #[phurax::test]
+async fn a_full_memory_store_refuses_new_keys_and_never_drops_kept_ones() {
+    let app = TestApp::start_with(
+        Phurax::builder()
+            .set("http.idempotency.max_entries", 4i64)
+            .set("http.idempotency.max_entries_per_caller", 2i64)
+            .extension(TestIdentity),
+    )
+    .await;
+    let (alice, bob, carol) = (unique("alice"), unique("bob"), unique("carol"));
+    let kept = unique("key");
+    let p = payment(&unique("order"));
+    let first = pay(&app, "/payments", Some(&alice), Some(&kept), &p).await;
+    assert_eq!(first.status(), 201);
+    let first: Receipt = first.json().await.unwrap();
+    let k = unique("key");
+    assert_eq!(
+        pay(&app, "/payments", Some(&alice), Some(&k), &payment("a2"))
+            .await
+            .status(),
+        201
+    );
+    // Alice is at her share: her new key waits (429), nothing is evicted.
+    let over = pay(&app, "/payments", Some(&alice), Some(&unique("key")), &p).await;
+    assert_eq!(over.status(), 429);
+    let after: u64 = over.headers()["retry-after"]
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!((1..=86_400).contains(&after), "{after}");
+    for _ in 0..2 {
+        let k = unique("key");
+        let r = pay(&app, "/payments", Some(&bob), Some(&k), &payment("b")).await;
+        assert_eq!(r.status(), 201);
+    }
+    // The store is full: a new key of anyone gets 503 with Retry-After.
+    let full = pay(&app, "/payments", Some(&carol), Some(&unique("key")), &p).await;
+    assert_eq!(full.status(), 503);
+    assert!(full.headers().contains_key("retry-after"));
+    // Requests without a key are not affected.
+    let plain = pay(&app, "/payments", Some(&carol), None, &payment("c")).await;
+    assert_eq!(plain.status(), 201);
+    // Alice's retry is replayed, not run again.
+    let retry = pay(&app, "/payments", Some(&alice), Some(&kept), &p).await;
+    assert_eq!(retry.headers()["idempotent-replayed"], "true");
+    assert_eq!(retry.json::<Receipt>().await.unwrap(), first);
+}
+
+#[phurax::test]
 async fn bad_configuration_is_refused() {
     let err = TestApp::try_start_with(Phurax::builder().set("http.idempotency.store", "disk"))
         .await

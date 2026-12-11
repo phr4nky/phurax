@@ -17,14 +17,19 @@
 //! request. 401, 403 and 429 responses no endpoint or layer reported become
 //! `http.refused` events, one per client and status a minute.
 //!
-//! While the collector is down, up to `queue` events wait for it. Each
-//! client address (an IPv6 client by its `/64`; events without one count
-//! as one source) gets a fair share: when the queue is full, the oldest
-//! event of the source with the most waiting events is dropped to make
-//! room (the new event's own oldest when its source holds the most). So
-//! a flood an attacker provokes pushes out only the attacker's own older
-//! events, never the genuine events of others, and the events of the
-//! attack that follows the flood still get through. Dropped events are
+//! While the collector is down, up to `queue` events wait for it.
+//! Failures below high severity (refused requests and logins, rate limits:
+//! what an anonymous client provokes cheaply) hold at most half of the
+//! queue, so the other half stays for the rest (successful logins, account
+//! changes, high-severity events), and such an event takes the place of a
+//! cheap one when the queue is full. Within each half, each source gets a
+//! fair share: its client address (an IPv6 client by its `/64`), without
+//! one its user, without either its action. When a half is full, a source
+//! holding at least two more events than the new event's source loses its
+//! oldest one, else the new event's source loses its own oldest, and a new
+//! source when all hold about as many is dropped itself. So a flood from
+//! one source pushes out only its own older events, and a flood from many
+//! sources cannot push out the events queued before it. Dropped events are
 //! counted (`security_events_dropped_total`), and a
 //! `security_events.dropped` event with the count follows as soon as there
 //! is room again, so the SIEM sees the gap.
@@ -331,36 +336,104 @@ fn emit_log(event: &Value) {
 /// The source of `security_events.dropped` events: never evicted.
 const GAP_SOURCE: &str = "\0gap";
 
-/// Who an event is counted against: its client address (an IPv6 client by
-/// its `/64`), or `""` for events without one.
-fn source_of(event: &Value) -> String {
+/// The two parts of the queue. Failures (refused requests, logins, rate
+/// limits) below high severity are what an anonymous client provokes
+/// cheaply: they hold at most half of the queue, so they never push out
+/// the rest (successful logins, account changes, high-severity events).
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Part {
+    Cheap = 0,
+    Reserved = 1,
+}
+
+impl Part {
+    fn of(event: &Value) -> Part {
+        let failure = event["status_id"].as_u64() == Some(2);
+        let high = event["severity_id"].as_u64().is_some_and(|s| s >= 4);
+        if failure && !high {
+            Part::Cheap
+        } else {
+            Part::Reserved
+        }
+    }
+
+    fn tag(self) -> char {
+        match self {
+            Part::Cheap => 'c',
+            Part::Reserved => 'r',
+        }
+    }
+
+    /// The part a source (tagged by [`source_of`]) is in.
+    fn of_source(source: &str) -> Option<Part> {
+        match source.as_bytes().first() {
+            Some(b'c') => Some(Part::Cheap),
+            Some(b'r') => Some(Part::Reserved),
+            _ => None,
+        }
+    }
+}
+
+/// Who an event is counted against, within its part: its client address
+/// (an IPv6 client by its `/64`); without one, its user; without either,
+/// its action. So events from background tasks or of other users never
+/// share one source with an attacker's address-less events.
+fn source_of(event: &Value, part: Part) -> String {
     use std::net::IpAddr;
-    match event["src_endpoint"]["ip"]
+    let who = match event["src_endpoint"]["ip"]
         .as_str()
         .and_then(|ip| ip.parse::<IpAddr>().ok())
         .map(|ip| ip.to_canonical())
     {
-        Some(IpAddr::V4(v4)) => v4.to_string(),
+        Some(IpAddr::V4(v4)) => format!("ip:{v4}"),
         Some(IpAddr::V6(v6)) => {
             let net = std::net::Ipv6Addr::from(u128::from(v6) & (u128::MAX << 64));
-            format!("{net}/64")
+            format!("ip:{net}/64")
         }
-        None => String::new(),
-    }
+        None => {
+            let user = event["user"]["uid"]
+                .as_str()
+                .or_else(|| event["actor"]["user"]["uid"].as_str());
+            match user {
+                Some(u) => format!("user:{u}"),
+                None => {
+                    let action = event["api"]["operation"]
+                        .as_str()
+                        .or_else(|| event["unmapped"]["action"].as_str())
+                        .unwrap_or("");
+                    format!("action:{action}")
+                }
+            }
+        }
+    };
+    format!("{}{who}", part.tag())
 }
 
-/// Events waiting for the collector: at most `cap`. When full, the oldest
-/// event of the source holding the most events is dropped (and counted)
-/// to make room, so one source can only push out its own events.
+/// Events waiting for the collector: at most `cap`, of which cheap failures
+/// (see [`Part`]) hold at most half.
+///
+/// When a part is full, a source holding at least two more events than the
+/// new event's source loses its oldest one; else the new event's source
+/// loses its own oldest; a new source when every source holds about as
+/// many as it does is dropped itself. So a flood from one source pushes
+/// out only its own older events, and a flood from many sources (one event
+/// each) cannot push out the events queued before it: it is dropped and
+/// counted. An event of the reserved part takes the place of a cheap one
+/// before any other.
 struct Pending {
     /// By arrival: the source and the event.
     events: BTreeMap<u64, (String, Value)>,
     /// Per source: its events, oldest first.
     sources: HashMap<String, VecDeque<u64>>,
-    /// Sources by number of waiting events; the last is the heaviest.
-    by_count: BTreeSet<(usize, String)>,
+    /// Sources by number of waiting events, per part; the last is the
+    /// heaviest.
+    by_count: [BTreeSet<(usize, String)>; 2],
+    /// Waiting events per part.
+    held: [usize; 2],
     next: u64,
     cap: usize,
+    /// Most cheap events.
+    cheap_cap: usize,
     /// Events dropped since the last `security_events.dropped` event.
     dropped: u64,
     app: String,
@@ -368,12 +441,15 @@ struct Pending {
 
 impl Pending {
     fn new(cap: usize, app: String) -> Self {
+        let cap = cap.max(1);
         Self {
             events: BTreeMap::new(),
             sources: HashMap::new(),
-            by_count: BTreeSet::new(),
+            by_count: [BTreeSet::new(), BTreeSet::new()],
+            held: [0, 0],
             next: 0,
-            cap: cap.max(1),
+            cap,
+            cheap_cap: (cap / 2).max(1),
             dropped: 0,
             app,
         }
@@ -392,15 +468,16 @@ impl Pending {
     }
 
     fn reindex(&mut self, source: &str, before: usize) {
-        if source == GAP_SOURCE {
+        let Some(part) = Part::of_source(source) else {
             return;
-        }
+        };
+        let index = &mut self.by_count[part as usize];
         if before > 0 {
-            self.by_count.remove(&(before, source.to_string()));
+            index.remove(&(before, source.to_string()));
         }
-        let now = self.count_of(source);
+        let now = self.sources.get(source).map_or(0, VecDeque::len);
         if now > 0 {
-            self.by_count.insert((now, source.to_string()));
+            index.insert((now, source.to_string()));
         }
     }
 
@@ -412,6 +489,9 @@ impl Pending {
             .entry(source.clone())
             .or_default()
             .push_back(id);
+        if let Some(part) = Part::of_source(&source) {
+            self.held[part as usize] += 1;
+        }
         self.events.insert(id, (source.clone(), event));
         self.reindex(&source, before);
     }
@@ -431,50 +511,85 @@ impl Pending {
                 self.sources.remove(&source);
             }
         }
+        if let Some(part) = Part::of_source(&source) {
+            self.held[part as usize] -= 1;
+        }
         self.reindex(&source, before);
     }
 
-    /// Drops (and counts) the oldest event of the heaviest source, or of
-    /// `source` when it holds as many; `false` if there is none.
-    fn evict_for(&mut self, source: &str) -> bool {
-        let own = self.count_of(source);
-        let victim = match self.by_count.last() {
-            Some((held, other)) if other != source && *held > own => other.clone(),
-            _ if own > 0 && source != GAP_SOURCE => source.to_string(),
-            Some((_, other)) => other.clone(),
-            None => return false,
-        };
+    /// Drops (and counts) the oldest event of `source`.
+    fn drop_oldest(&mut self, source: &str) -> bool {
         let Some(id) = self
             .sources
-            .get(&victim)
+            .get(source)
             .and_then(|ids| ids.front().copied())
         else {
             return false;
         };
         self.remove(id);
-        self.dropped += 1;
-        metrics::counter!("security_events_dropped_total").increment(1);
+        self.count_drop();
         true
     }
 
+    fn count_drop(&mut self) {
+        self.dropped += 1;
+        metrics::counter!("security_events_dropped_total").increment(1);
+    }
+
+    /// Makes room in `part` for an event of `source` (of that part): the
+    /// oldest event of a source holding at least two more goes, else
+    /// `source`'s own oldest; `false` when neither (drop the new event).
+    fn evict_fair(&mut self, part: Part, source: &str) -> bool {
+        let own = self.count_of(source);
+        let heavier = match self.by_count[part as usize].last() {
+            Some((held, other)) if other != source && *held > own + 1 => Some(other.clone()),
+            _ => None,
+        };
+        match heavier {
+            Some(other) => self.drop_oldest(&other),
+            None if own > 0 => self.drop_oldest(source),
+            None => false,
+        }
+    }
+
     /// Queues `event` after the report of an earlier gap; when the queue
-    /// is full, the heaviest source's oldest event makes room.
+    /// (or the cheap part) is full, see [`Pending`] for what makes room.
     fn push(&mut self, event: Value) {
         self.note_gap();
-        let source = source_of(&event);
-        while self.len() >= self.cap {
-            if !self.evict_for(&source) {
-                self.dropped += 1;
-                metrics::counter!("security_events_dropped_total").increment(1);
+        let part = Part::of(&event);
+        let source = source_of(&event, part);
+        loop {
+            let room = if part == Part::Cheap && self.held[Part::Cheap as usize] >= self.cheap_cap {
+                self.evict_fair(Part::Cheap, &source)
+            } else if self.len() >= self.cap {
+                match part {
+                    // A cheap event (its part has room, so the other part
+                    // holds more than half): only its own part makes room.
+                    Part::Cheap => self.evict_fair(Part::Cheap, &source),
+                    Part::Reserved => match self.by_count[Part::Cheap as usize].last() {
+                        Some((_, cheap)) => {
+                            let cheap = cheap.clone();
+                            self.drop_oldest(&cheap)
+                        }
+                        None => self.evict_fair(Part::Reserved, &source),
+                    },
+                }
+            } else {
+                break;
+            };
+            if !room {
+                self.count_drop();
                 return;
             }
         }
         self.insert(source, event);
     }
 
-    /// Queues the `security_events.dropped` event once there is room.
+    /// Queues the `security_events.dropped` event once there is room (one
+    /// at a time: the count goes on until the waiting one is delivered).
     fn note_gap(&mut self) {
         if self.len() < self.cap
+            && self.count_of(GAP_SOURCE) == 0
             && let Some(gap) = self.gap_event()
         {
             self.insert(GAP_SOURCE.to_string(), gap);
@@ -507,7 +622,8 @@ impl Pending {
                 .map(|(_, e)| e),
         );
         self.sources.clear();
-        self.by_count.clear();
+        self.by_count = [BTreeSet::new(), BTreeSet::new()];
+        self.held = [0, 0];
         out
     }
 
@@ -754,13 +870,95 @@ mod tests {
         let (ids, batch) = p.batch(6);
         assert_eq!(batch.len(), 6);
         p.delivered(&ids);
-        assert!(p.is_empty() && p.by_count.is_empty() && p.sources.is_empty());
+        assert!(p.is_empty() && p.by_count.iter().all(BTreeSet::is_empty) && p.sources.is_empty());
+        assert_eq!(p.held, [0, 0]);
         p.push(event("later", None));
         let (_, batch) = p.batch(10);
         assert_eq!(batch[0]["unmapped"]["count"], 99, "{}", batch[0]);
         assert_eq!(batch[0]["severity_id"], 4);
         assert_eq!(batch[1]["unmapped"]["action"], "later");
         assert_eq!(p.dropped, 0);
+    }
+
+    fn actions(p: &Pending) -> Vec<String> {
+        p.events
+            .values()
+            .map(|(_, e)| {
+                e["unmapped"]["action"]
+                    .as_str()
+                    .or_else(|| e["api"]["operation"].as_str())
+                    .unwrap_or("gap")
+                    .to_string()
+            })
+            .collect()
+    }
+
+    /// An audit event as the sink gets it.
+    fn audit(level: &str, action: &str, ip: Option<&str>, subject: Option<&str>) -> Value {
+        let mut f = Map::new();
+        f.insert("action".into(), action.into());
+        if let Some(ip) = ip {
+            f.insert("client_ip".into(), ip.into());
+        }
+        if let Some(s) = subject {
+            f.insert("subject".into(), s.into());
+        }
+        to_ocsf(level, f, 0, "shop")
+    }
+
+    #[test]
+    fn a_flood_from_many_networks_keeps_the_events_queued_before_it() {
+        let mut p = Pending::new(8, "shop".into());
+        p.push(audit("WARN", "login.refused", Some("198.51.100.1"), None));
+        p.push(audit("INFO", "login", Some("198.51.100.2"), Some("alice")));
+        p.push(audit("WARN", "api_key.refused", None, Some("bob")));
+        // Refusals from 1000 IPv6 /64s, one each.
+        for i in 0..1000 {
+            let ip = format!("2001:db8:{:x}:{:x}::1", i / 256, i % 256);
+            p.push(audit("WARN", "http.refused", Some(&ip), None));
+        }
+        let kept = actions(&p);
+        // The genuine events are all still there; the flood holds at most
+        // the cheap half.
+        for a in ["login.refused", "login", "api_key.refused"] {
+            assert!(kept.iter().any(|k| k == a), "{a}: {kept:?}");
+        }
+        assert!(p.held[Part::Cheap as usize] <= 4);
+        assert_eq!(p.dropped as usize + p.len(), 1003);
+        // One gap report waits, not one per drop.
+        assert_eq!(p.count_of(GAP_SOURCE), 1);
+        // Successful logins (reserved) still get in, in place of cheap
+        // refusals once the queue is full.
+        for i in 0..3 {
+            p.push(audit(
+                "INFO",
+                "login",
+                Some("192.0.2.7"),
+                Some(&format!("u{i}")),
+            ));
+        }
+        let logins = actions(&p).iter().filter(|a| *a == "login").count();
+        assert_eq!(logins, 4, "{:?}", actions(&p));
+        assert_eq!(p.len(), 8);
+        assert_eq!(p.held, [3, 4]);
+    }
+
+    #[test]
+    fn events_without_an_address_are_counted_per_user_or_action() {
+        let mut p = Pending::new(6, "shop".into());
+        p.push(audit("WARN", "credentials.rotated", None, None));
+        p.push(audit("WARN", "secret.changed", None, Some("ops")));
+        // A flood of address-less events of one user (a background task's
+        // `websocket.expired`): only its own older events go.
+        for _ in 0..100 {
+            p.push(audit("INFO", "websocket.expired", None, Some("mallory")));
+        }
+        let kept = actions(&p);
+        assert_eq!(kept[0], "credentials.rotated");
+        assert_eq!(kept[1], "secret.changed");
+        assert_eq!(p.count_of("raction:credentials.rotated"), 1);
+        assert_eq!(p.count_of("ruser:ops"), 1);
+        assert_eq!(p.count_of("ruser:mallory"), 4);
     }
 
     #[test]

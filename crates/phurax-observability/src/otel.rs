@@ -41,6 +41,15 @@
 //! trace, sampled by `sample_ratio`, with a link to the trace it named – so
 //! an anonymous client can neither force its requests to be recorded (or
 //! not recorded) nor attach them to another trace.
+//!
+//! This relies on the trusted proxy writing these headers itself: it must
+//! append the address it received the request from (or replace what the
+//! client sent). A proxy that passes a client's `X-Forwarded-For`,
+//! `Forwarded` and `traceparent` on unchanged lets that client name trusted
+//! hops itself and so continue its own trace; the server cannot tell such
+//! a request from one the proxy forwarded for a trusted service. Fix it at
+//! the proxy (append or overwrite `X-Forwarded-For`, or drop `traceparent`
+//! and `tracestate` from outside requests), or use `"never"`.
 
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
