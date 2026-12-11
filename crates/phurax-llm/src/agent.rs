@@ -61,8 +61,13 @@ use crate::{Chat, Llm, Part, Role, Stop, ToolSpec, Turn, Usage};
 /// Agent runs per caller and minute, by default, over A2A and AG-UI.
 pub(crate) const RUNS_PER_MINUTE: u32 = 30;
 
+/// Callers a [`RunLimit`] keeps at most.
+const MAX_CALLERS: usize = 10_000;
+
 /// A fixed one-minute window of runs per caller (its tenant and subject),
 /// for the transports that start agent runs (A2A, AG-UI). `0`: no limit.
+/// At most [`MAX_CALLERS`] callers are kept: with more within a minute, the
+/// one whose window began first is forgotten.
 pub(crate) struct RunLimit {
     per_minute: u32,
     runs: std::sync::Mutex<std::collections::HashMap<String, (std::time::Instant, u32)>>,
@@ -86,8 +91,17 @@ impl RunLimit {
         let minute = std::time::Duration::from_secs(60);
         let now = std::time::Instant::now();
         let mut runs = self.runs.lock().unwrap_or_else(|e| e.into_inner());
-        if runs.len() > 10_000 {
+        if runs.len() >= MAX_CALLERS && !runs.contains_key(&who) {
             runs.retain(|_, (start, _)| now.duration_since(*start) < minute);
+            // Still full within the minute: the oldest window goes.
+            if runs.len() >= MAX_CALLERS
+                && let Some(oldest) = runs
+                    .iter()
+                    .min_by_key(|(_, (start, _))| *start)
+                    .map(|(k, _)| k.clone())
+            {
+                runs.remove(&oldest);
+            }
         }
         let entry = runs.entry(who).or_insert((now, 0));
         if now.duration_since(entry.0) >= minute {
@@ -1111,7 +1125,7 @@ impl Agent {
         id: &str,
     ) -> Result<PendingApproval> {
         let paused = self.load(id).await?;
-        check_approver(&paused.pending, approver)?;
+        check_approver(&paused.pending, self.spec.approvers, approver)?;
         Ok(paused.pending)
     }
 
@@ -1159,7 +1173,7 @@ impl Agent {
         decision: Decision,
     ) -> Result<AgentReply> {
         let peek = self.load(id).await?;
-        check_approver(&peek.pending, approver)?;
+        check_approver(&peek.pending, self.spec.approvers, approver)?;
         // The run continues as the saved caller, with the rights it had
         // then: never after the caller's login has ended, and never after
         // its credential was revoked or logged out (asked again now, where
@@ -1493,5 +1507,22 @@ mod tests {
         assert!(limit.allow(&sam_globex));
         let off = RunLimit::new(0);
         assert!((0..100).all(|_| off.allow(&sam)));
+    }
+
+    /// Callers are kept up to a bound within a minute too; the caller
+    /// whose window is oldest goes first.
+    #[test]
+    fn run_limits_keep_a_bounded_number_of_callers() {
+        let limit = RunLimit::new(1);
+        let sam = Principal::new("sam", ["support"]);
+        assert!(limit.allow(&sam));
+        for i in 0..MAX_CALLERS + 50 {
+            limit.allow(&Principal::new(format!("caller-{i}"), ["user"]));
+        }
+        let runs = limit.runs.lock().unwrap().len();
+        assert!(runs <= MAX_CALLERS, "{runs}");
+        // The newest callers are still counted.
+        let last = Principal::new(format!("caller-{}", MAX_CALLERS + 49), ["user"]);
+        assert!(!limit.allow(&last));
     }
 }

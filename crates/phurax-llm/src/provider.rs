@@ -606,9 +606,10 @@ fn anthropic_reply(route: &str, reply: AnthropicReply) -> Result<ProviderReply> 
         text,
         model: reply.model,
         usage: Usage {
-            input_tokens: u.input_tokens
-                + u.cache_creation_input_tokens
-                + u.cache_read_input_tokens,
+            input_tokens: u
+                .input_tokens
+                .saturating_add(u.cache_creation_input_tokens)
+                .saturating_add(u.cache_read_input_tokens),
             output_tokens: u.output_tokens,
             cache_read_tokens: u.cache_read_input_tokens,
             cache_write_tokens: u.cache_creation_input_tokens,
@@ -802,8 +803,11 @@ impl AnthropicStream {
                 let u = &m["usage"];
                 self.cache_read = u["cache_read_input_tokens"].as_u64().unwrap_or(0);
                 self.cache_write = u["cache_creation_input_tokens"].as_u64().unwrap_or(0);
-                self.input =
-                    u["input_tokens"].as_u64().unwrap_or(0) + self.cache_read + self.cache_write;
+                self.input = u["input_tokens"]
+                    .as_u64()
+                    .unwrap_or(0)
+                    .saturating_add(self.cache_read)
+                    .saturating_add(self.cache_write);
                 self.output = u["output_tokens"].as_u64().unwrap_or(0);
             }
             "content_block_start" if event["content_block"]["type"] == "tool_use" => {

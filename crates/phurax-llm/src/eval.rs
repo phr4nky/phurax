@@ -727,10 +727,10 @@ impl EvalSet {
             )));
         }
         let mut reports = Vec::new();
-        let mut judge_tokens = 0;
+        let mut judge_tokens: u64 = 0;
         for case in &self.cases {
             let (report, judged) = self.run_case(case, &run).await;
-            judge_tokens += judged;
+            judge_tokens = judge_tokens.saturating_add(judged);
             reports.push(report);
         }
         let passed = reports.iter().filter(|c| c.passed).count();

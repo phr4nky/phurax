@@ -536,7 +536,9 @@ pub(crate) fn link_ranges(text: &str) -> Vec<Range<usize>> {
                 // In a block quote the tag may go on after this end.
                 Parse::Done(t) if quote_marker_inside(text, i..t.end) => out.push(i..b.len()),
                 Parse::Done(t) => out.push(i..t.end),
-                Parse::Open => {}
+                // A tag the text ends in: a renderer closes it with its own
+                // markup, everything up to the end is in it.
+                Parse::Open => out.push(i..b.len()),
                 Parse::Unread => {
                     out.push(i..b.len());
                     break;

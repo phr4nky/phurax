@@ -50,7 +50,10 @@ impl Rerank {
     /// The caller (audit, budget, the use's callers); see
     /// [`Chat::on_behalf_of`](crate::Chat::on_behalf_of).
     pub fn on_behalf_of(mut self, principal: &Principal) -> Self {
-        self.tenant = principal.tenant.clone();
+        // A caller without a tenant keeps the tenant set with `tenant`.
+        if principal.tenant.is_some() {
+            self.tenant = principal.tenant.clone();
+        }
         self.principal = Some(principal.clone());
         self
     }

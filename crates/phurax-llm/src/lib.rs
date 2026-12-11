@@ -288,10 +288,14 @@ impl Chat {
     }
 
     /// The caller: its subject goes into the audit event, its tenant pays
-    /// from its budget, and a purpose's `roles` and `permissions` are
-    /// checked against it.
+    /// from its budget (a caller without a tenant leaves the one set with
+    /// [`tenant`](Self::tenant)), and a purpose's `roles` and `permissions`
+    /// are checked against it.
     pub fn on_behalf_of(mut self, principal: &Principal) -> Self {
-        self.tenant = principal.tenant.clone();
+        // A caller without a tenant keeps the tenant set with `tenant`.
+        if principal.tenant.is_some() {
+            self.tenant = principal.tenant.clone();
+        }
         self.principal = Some(principal.clone());
         self
     }
@@ -359,7 +363,10 @@ impl Embed {
 
     /// The caller (audit, budget, the use's callers); see [`Chat::on_behalf_of`].
     pub fn on_behalf_of(mut self, principal: &Principal) -> Self {
-        self.tenant = principal.tenant.clone();
+        // A caller without a tenant keeps the tenant set with `tenant`.
+        if principal.tenant.is_some() {
+            self.tenant = principal.tenant.clone();
+        }
         self.principal = Some(principal.clone());
         self
     }
@@ -427,7 +434,7 @@ pub struct Usage {
 impl Usage {
     /// Input plus output.
     pub fn total(&self) -> u64 {
-        self.input_tokens + self.output_tokens
+        self.input_tokens.saturating_add(self.output_tokens)
     }
 
     /// Input and output tokens (no cache use).
@@ -435,7 +442,7 @@ impl Usage {
         Self {
             input_tokens,
             output_tokens,
-            counted_tokens: input_tokens + output_tokens,
+            counted_tokens: input_tokens.saturating_add(output_tokens),
             ..Self::default()
         }
     }
@@ -443,11 +450,16 @@ impl Usage {
 
 impl std::ops::AddAssign for Usage {
     fn add_assign(&mut self, other: Self) {
-        self.input_tokens += other.input_tokens;
-        self.output_tokens += other.output_tokens;
-        self.cache_read_tokens += other.cache_read_tokens;
-        self.cache_write_tokens += other.cache_write_tokens;
-        self.counted_tokens += other.counted_tokens;
+        // Counts the provider reports: never overflowing.
+        self.input_tokens = self.input_tokens.saturating_add(other.input_tokens);
+        self.output_tokens = self.output_tokens.saturating_add(other.output_tokens);
+        self.cache_read_tokens = self
+            .cache_read_tokens
+            .saturating_add(other.cache_read_tokens);
+        self.cache_write_tokens = self
+            .cache_write_tokens
+            .saturating_add(other.cache_write_tokens);
+        self.counted_tokens = self.counted_tokens.saturating_add(other.counted_tokens);
     }
 }
 
@@ -478,18 +490,22 @@ impl CacheTtl {
 /// discounts differ by model), a cache write a quarter more (5 minutes) or
 /// double (1 hour). Rounded up.
 pub(crate) fn counted(kind: &str, ttl: CacheTtl, u: &Usage) -> u64 {
-    let cached = u.cache_read_tokens + u.cache_write_tokens;
-    let plain = u.input_tokens.saturating_sub(cached) + u.output_tokens;
+    // The counts come from the provider: saturating, never overflowing.
+    let cached = u.cache_read_tokens.saturating_add(u.cache_write_tokens);
+    let plain = u
+        .input_tokens
+        .saturating_sub(cached)
+        .saturating_add(u.output_tokens);
     let read = if kind == "anthropic" {
         u.cache_read_tokens.div_ceil(10)
     } else {
         u.cache_read_tokens.div_ceil(2)
     };
     let write = match ttl {
-        CacheTtl::OneHour => u.cache_write_tokens * 2,
-        _ => (u.cache_write_tokens * 5).div_ceil(4),
+        CacheTtl::OneHour => u.cache_write_tokens.saturating_mul(2),
+        _ => u.cache_write_tokens.saturating_mul(5).div_ceil(4),
     };
-    plain + read + write
+    plain.saturating_add(read).saturating_add(write)
 }
 
 /// A model's answer.
@@ -1512,7 +1528,16 @@ impl Llm {
             match v {
                 Value::String(s) => *s = clean(s),
                 Value::Array(items) => items.iter_mut().for_each(|v| clean_json(v, clean)),
-                Value::Object(map) => map.values_mut().for_each(|v| clean_json(v, clean)),
+                // Keys go to the model too: the object is built anew.
+                Value::Object(map) => {
+                    *map = std::mem::take(map)
+                        .into_iter()
+                        .map(|(k, mut v)| {
+                            clean_json(&mut v, clean);
+                            (clean(&k), v)
+                        })
+                        .collect();
+                }
                 _ => {}
             }
         }
@@ -2157,7 +2182,7 @@ fn redis_approvals(container: &Container) -> Result<Arc<dyn ApprovalStore>> {
     })?;
     Ok(Arc::new(approval::redis_store::RedisApprovalStore {
         connection: redis.connection(),
-        namespace: phurax_core::namespace::app_namespace(container.config())?,
+        binding: approval::redis_store::Binding::load(container.config())?,
     }))
 }
 

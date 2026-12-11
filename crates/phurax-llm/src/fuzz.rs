@@ -85,6 +85,9 @@ const PIECES: &[&str] = &[
     "<![CDATA[",
     "]]>",
     "<div>\n",
+    "<iframe src=",
+    "<div style=\"background:url(",
+    "\n<td background=",
     " \"t\"",
     "|",
     "\n|-|\n|",
@@ -194,15 +197,30 @@ fn targets(text: &str) -> (Vec<String>, Vec<String>, Vec<String>) {
     (images, links, html)
 }
 
-/// The HTML tags in a piece of raw HTML: name and attributes.
+/// The HTML tags in a piece of raw HTML: name and attributes. A tag the
+/// piece ends in without its `>` is read as a browser reads it: closed by
+/// the markup the renderer writes next (`<p>`); one with a quote still
+/// open is read with its value running to the end.
 fn tags(html: &str) -> Vec<markup::Tag> {
     let mut out = Vec::new();
     for (i, _) in html.match_indices('<') {
-        if markup::tag_start(html, i)
-            && let markup::Parse::Done(t) =
-                markup::tag(html, i, &mut markup::Budget::for_text(html))
-        {
-            out.push(t);
+        if !markup::tag_start(html, i) {
+            continue;
+        }
+        let mut budget = markup::Budget::for_text(html);
+        match markup::tag(html, i, &mut budget) {
+            markup::Parse::Done(t) => out.push(t),
+            markup::Parse::Open => {
+                for close in [">", "\">", "'>"] {
+                    let closed = format!("{}{close}", &html[i..]);
+                    let mut budget = markup::Budget::for_text(&closed);
+                    if let markup::Parse::Done(t) = markup::tag(&closed, 0, &mut budget) {
+                        out.push(t);
+                        break;
+                    }
+                }
+            }
+            markup::Parse::Unread => {}
         }
     }
     out

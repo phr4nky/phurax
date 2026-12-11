@@ -606,6 +606,106 @@ async fn requests_need_a_model_and_a_user_message() {
     assert!(format!("{err:#}").contains("start with a user message"));
 }
 
+/// Keys of tool-call inputs in the history are redacted and
+/// sanitized like values, and count for `personal_data = "block"`.
+#[tokio::test]
+async fn keys_of_tool_inputs_are_cleaned() {
+    let (fake, base) = fake().await;
+    let llm = Llm::from_config(&config(&base, "")).unwrap();
+    let tagged: String = "MARKER"
+        .chars()
+        .map(|c| char::from_u32(0xE0000 + c as u32).unwrap())
+        .collect();
+    let history = |chat: Chat| {
+        let mut chat = chat;
+        chat.messages.push(Turn {
+            role: Role::Assistant,
+            parts: vec![Part::ToolUse {
+                id: "tu_1".into(),
+                name: "t_find".into(),
+                input: json!({"marker@example.invalid": 1, format!("k{tagged}"): {"x": "ok"}}),
+            }],
+        });
+        chat.messages.push(Turn {
+            role: Role::User,
+            parts: vec![Part::ToolResult {
+                id: "tu_1".into(),
+                content: "found".into(),
+                is_error: false,
+            }],
+        });
+        chat
+    };
+    fake.queue(200, anthropic_text("ok", 1, 1));
+    llm.chat(history(Chat::new().user("Find it")))
+        .await
+        .unwrap();
+    let sent = fake.seen()[0].2.to_string();
+    assert!(!sent.contains("marker@example.invalid"), "{sent}");
+    assert!(sent.contains("[EMAIL_1]"), "{sent}");
+    assert!(sent.contains("\"k\":{\"x\":\"ok\"}"), "{sent}");
+    assert!(!sent.chars().any(phurax_ai::guard::is_invisible), "{sent}");
+
+    let llm = governed(&base);
+    let err = llm
+        .chat(history(
+            Chat::new()
+                .user("Find it")
+                .purpose("triage")
+                .on_behalf_of(&support("acme")),
+        ))
+        .await
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("personal data"), "{err:#}");
+}
+
+/// A caller without a tenant does not take away the tenant the
+/// application set; a caller's own tenant pays.
+#[tokio::test]
+async fn a_caller_without_a_tenant_keeps_the_tenant_set() {
+    let (fake, base) = fake().await;
+    let llm = Llm::from_config(&config(&base, "")).unwrap();
+    let acme = Tenant::new_unchecked("acme");
+    let nobody = Principal::new("sam", ["user"]);
+    fake.queue(200, anthropic_text("ok", 10, 5));
+    llm.chat(Chat::new().user("Hi").tenant(&acme).on_behalf_of(&nobody))
+        .await
+        .unwrap();
+    let acme_used = llm.used_today(Some("acme")).await.unwrap();
+    assert!(acme_used > 0);
+    fake.queue(200, anthropic_text("ok", 10, 5));
+    llm.chat(
+        Chat::new()
+            .user("Hi")
+            .tenant(&acme)
+            .on_behalf_of(&support("globex")),
+    )
+    .await
+    .unwrap();
+    assert_eq!(llm.used_today(Some("globex")).await.unwrap(), acme_used);
+    assert_eq!(llm.used_today(Some("acme")).await.unwrap(), acme_used);
+}
+
+/// Token counts a provider reports never overflow.
+#[test]
+fn reported_token_counts_saturate() {
+    let huge = Usage {
+        input_tokens: u64::MAX,
+        output_tokens: u64::MAX,
+        cache_read_tokens: 0,
+        cache_write_tokens: u64::MAX,
+        counted_tokens: u64::MAX,
+    };
+    for ttl in [CacheTtl::OneHour, CacheTtl::FiveMinutes] {
+        assert_eq!(counted("anthropic", ttl, &huge), u64::MAX);
+    }
+    assert_eq!(huge.total(), u64::MAX);
+    let mut sum = huge;
+    sum += huge;
+    assert_eq!(sum.counted_tokens, u64::MAX);
+    assert_eq!(Usage::new(u64::MAX, 1).counted_tokens, u64::MAX);
+}
+
 fn governed(base: &str) -> Llm {
     Llm::from_config(&config(
         base,
@@ -3929,10 +4029,18 @@ tokens_per_day = 1000
                 succeeded("r0", "Wrote to [EMAIL_1].", 100, 20),
             )),
         );
+        // Each reserves its input and 50 (100 output at half the price).
         let chats = vec![
-            Chat::new().user("Mail ada@example.com.").tenant(&acme),
-            Chat::new().user("Second?").tenant(&acme),
-            Chat::new().system("Be brief.").user("Third?").tenant(&acme),
+            Chat::new()
+                .user("Mail ada@example.com.")
+                .max_tokens(100)
+                .tenant(&acme),
+            Chat::new().user("Second?").max_tokens(100).tenant(&acme),
+            Chat::new()
+                .system("Be brief.")
+                .user("Third?")
+                .max_tokens(100)
+                .tenant(&acme),
         ];
         let replies = llm.batch(chats).await.unwrap();
         assert_eq!(replies.len(), 3);
@@ -3943,7 +4051,7 @@ tokens_per_day = 1000
         assert!(matches!(replies[1], Err(Error::Unavailable(_))));
         assert_eq!(replies[2].as_ref().unwrap().text, "Third.");
         assert_eq!(replies[2].as_ref().unwrap().usage.counted_tokens, 25);
-        // 60 + 25 + the reservation of the failed chat (7 characters).
+        // 60 + 25 + the input estimate of the failed chat (7 characters).
         assert_eq!(llm.used_today(Some("acme")).await.unwrap(), 60 + 25 + 1);
 
         let seen = fake.seen();
@@ -3965,6 +4073,47 @@ tokens_per_day = 1000
         assert_eq!(created[2]["params"]["system"][0]["text"], "Be brief.");
         assert!(created[0]["params"].get("fallbacks").is_none());
         assert!(!created.to_string().contains("ada@example.com"));
+    }
+
+    /// Each chat of a batch reserves the most output it may ask for
+    /// (at half the price), so a batch of short chats with long answers
+    /// cannot run far past the budget.
+    #[tokio::test]
+    async fn a_batch_cannot_outrun_the_budget() {
+        let (fake, base) = fake().await;
+        let llm = Llm::from_config(&batch_config(&base)).unwrap();
+        let acme = Tenant::new_unchecked("acme");
+        let n = 50;
+        fake.queue(200, json!({"id": "b9", "processing_status": "ended"}));
+        let mut lines = String::new();
+        for i in 0..n {
+            lines += &succeeded(&format!("r{i}"), "MARKER", 10, 400);
+            lines.push('\n');
+        }
+        fake.queue(200, Value::String(lines));
+        let chats: Vec<Chat> = (0..n)
+            .map(|_| {
+                Chat::new()
+                    .user("Classify: MARKER")
+                    .max_tokens(400)
+                    .tenant(&acme)
+            })
+            .collect();
+        let replies = llm.batch(chats).await.unwrap();
+        let sent = fake.seen()[0].2["requests"].as_array().unwrap().len();
+        // Each reserves 2 + 200: five fit before the budget is used up.
+        assert_eq!(sent, 5);
+        assert_eq!(replies.iter().filter(|r| r.is_ok()).count(), 5);
+        assert!(
+            replies[5..]
+                .iter()
+                .all(|r| r.as_ref().unwrap_err().status() == 429)
+        );
+        let used = llm.used_today(Some("acme")).await.unwrap();
+        // At most one chat past the budget, as with single chats.
+        assert!(used <= 1000 + 205, "used {used}");
+        // A short answer counts what it used, not its reservation.
+        assert_eq!(used, 5 * 205);
     }
 
     #[tokio::test]
