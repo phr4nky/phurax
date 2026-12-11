@@ -26,6 +26,25 @@ const CLIENT_BASIC: &str = "Basic d2ViOnMzY3JldA==";
 #[service]
 struct Reports;
 
+/// A global middleware: it must run around the session endpoints too.
+#[derive(Default)]
+#[service]
+struct Stamp;
+
+#[middleware(global)]
+impl phurax::middleware::Middleware for Stamp {
+    async fn handle(
+        &self,
+        req: phurax::middleware::Request,
+        next: phurax::middleware::Next,
+    ) -> Result<axum::response::Response> {
+        let mut res = next.run(req).await;
+        res.headers_mut()
+            .insert("x-global-middleware", "1".parse().expect("header"));
+        Ok(res)
+    }
+}
+
 #[controller("/reports")]
 impl Reports {
     #[get("/mine")]
@@ -382,7 +401,9 @@ async fn login_session_csrf_and_logout() {
     let body: serde_json::Value = res.json().await.unwrap();
     let url = body["logout_url"].as_str().unwrap();
     assert!(url.starts_with(&format!("{issuer}/logout?")), "{url}");
-    assert!(url.contains("id_token_hint=id-token-for-logout"), "{url}");
+    // The browser never sees a token, not even the ID token as a hint.
+    assert!(!url.contains("id_token_hint"), "{url}");
+    assert!(!url.contains("id-token-for-logout"), "{url}");
     assert!(url.contains("post_logout_redirect_uri="), "{url}");
     let after = client()
         .get(app.url("/reports/mine"))
@@ -501,4 +522,60 @@ async fn redis_sessions_are_shared() {
             "token in clear text"
         );
     }
+}
+
+/// The ID token goes into the logout URL only when the operator asks.
+#[phurax::test]
+async fn id_token_hint_only_on_request() {
+    let (issuer, _idp) = mock_idp().await;
+    let app = TestApp::start_with(
+        Phurax::builder_bare()
+            .set("auth.oidc.issuer", issuer.as_str())
+            .set("devservices.enabled", false)
+            .set("auth.session.enabled", true)
+            .set("auth.session.client_id", "web")
+            .set("auth.session.client_secret", "s3cret")
+            .set("auth.session.logout_id_token_hint", true)
+            .extension(OidcExtension)
+            .extension(SessionExtension),
+    )
+    .await;
+    let session = login(&app).await;
+    let (_, info) = get(&app, "/auth/session", &session).await;
+    let info: serde_json::Value = serde_json::from_str(&info).unwrap();
+    let res = client()
+        .post(app.url("/auth/logout"))
+        .header("cookie", &session)
+        .header("x-csrf-token", info["csrf_token"].as_str().unwrap())
+        .send()
+        .await
+        .unwrap();
+    let body: serde_json::Value = res.json().await.unwrap();
+    let url = body["logout_url"].as_str().unwrap();
+    assert!(url.contains("id_token_hint=id-token-for-logout"), "{url}");
+}
+
+/// `#[middleware(global)]` runs around the login endpoints as well, and a
+/// re-authentication is asked of the identity provider on request.
+#[phurax::test]
+async fn global_middleware_and_reauthentication_on_login_routes() {
+    let (issuer, _idp) = mock_idp().await;
+    let app = app(&issuer, &[]).await;
+    let res = client()
+        .get(app.url("/auth/login?reauth=true"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 302);
+    assert_eq!(res.headers()["x-global-middleware"], "1");
+    let to = location(&res);
+    assert!(
+        to.contains("max_age=0") && to.contains("prompt=login"),
+        "{to}"
+    );
+    let res = client().get(app.url("/auth/login")).send().await.unwrap();
+    assert!(!location(&res).contains("max_age"));
+    let (_, _) = get(&app, "/auth/session", "").await;
+    let res = client().get(app.url("/auth/session")).send().await.unwrap();
+    assert_eq!(res.headers()["x-global-middleware"], "1");
 }

@@ -26,6 +26,12 @@ impl Invoices {
     async fn health(&self) -> Result<String> {
         Ok("ok".into())
     }
+
+    #[post("/")]
+    #[roles_allowed("service")]
+    async fn create(&self, principal: Principal) -> Result<String> {
+        Ok(format!("created by {}", principal.subject))
+    }
 }
 
 struct Ca {
@@ -52,8 +58,13 @@ fn ca(name: &str) -> Ca {
 
 /// A leaf certificate and its key (PEM) for `name`.
 fn leaf(ca: &Ca, name: &str, client: bool) -> (String, String) {
+    leaf_with_serial(ca, name, client, None)
+}
+
+fn leaf_with_serial(ca: &Ca, name: &str, client: bool, serial: Option<u64>) -> (String, String) {
     let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ML_DSA_65).unwrap();
     let mut params = rcgen::CertificateParams::new(vec![name.to_string()]).unwrap();
+    params.serial_number = serial.map(rcgen::SerialNumber::from);
     params.extended_key_usages = vec![if client {
         rcgen::ExtendedKeyUsagePurpose::ClientAuth
     } else {
@@ -77,6 +88,14 @@ struct Setup {
 }
 
 async fn start(client_auth: &str) -> Setup {
+    start_with(client_auth, |_, _| Vec::new()).await
+}
+
+/// Like [`start`], with further settings made from the CA and a directory.
+async fn start_with(
+    client_auth: &str,
+    extra: impl FnOnce(&Ca, &std::path::Path) -> Vec<(&'static str, String)>,
+) -> Setup {
     let ca = ca("phurax test CA");
     let (cert, key) = leaf(&ca, "localhost", false);
     let dir = dir();
@@ -84,7 +103,11 @@ async fn start(client_auth: &str) -> Setup {
     std::fs::write(dir.join("tls.crt"), &cert).unwrap();
     std::fs::write(dir.join("tls.key"), &key).unwrap();
     std::fs::write(dir.join("ca.crt"), &ca.pem).unwrap();
-    let b = Phurax::builder()
+    let mut b = Phurax::builder();
+    for (k, v) in extra(&ca, &dir) {
+        b = b.set(k, vec![v]);
+    }
+    let b = b
         .set("server.tls.cert_file", path("tls.crt"))
         .set("server.tls.key_file", path("tls.key"))
         .set("server.tls.client_ca_file", path("ca.crt"))
@@ -208,4 +231,84 @@ async fn rest_client_identities_work_with_ml_dsa_keys() {
         .unwrap();
     let res = client.get(url(&s, "/invoices")).send().await.unwrap();
     assert_eq!(res.text().await.unwrap(), "mtls:billing");
+}
+
+/// A revoked client certificate fails the handshake; others still work.
+#[tokio::test]
+async fn revoked_client_certificates_are_refused() {
+    let s = start_with("require", |ca, dir| {
+        let crl = rcgen::CertificateRevocationListParams {
+            this_update: rcgen::date_time_ymd(2024, 1, 1),
+            next_update: rcgen::date_time_ymd(2099, 1, 1),
+            crl_number: rcgen::SerialNumber::from(1u64),
+            issuing_distribution_point: None,
+            revoked_certs: vec![rcgen::RevokedCertParams {
+                serial_number: rcgen::SerialNumber::from(666u64),
+                revocation_time: rcgen::date_time_ymd(2024, 1, 1),
+                reason_code: Some(rcgen::RevocationReason::KeyCompromise),
+                invalidity_date: None,
+            }],
+            key_identifier_method: rcgen::KeyIdMethod::Sha256,
+        }
+        .signed_by(&ca.issuer)
+        .unwrap();
+        std::fs::write(dir.join("ca.crl"), crl.pem().unwrap()).unwrap();
+        vec![(
+            "server.tls.client_crl_files",
+            dir.join("ca.crl").to_str().unwrap().to_string(),
+        )]
+    })
+    .await;
+    let revoked = client(
+        &s,
+        Some(leaf_with_serial(
+            &s.ca,
+            "billing.shop.internal",
+            true,
+            Some(666),
+        )),
+    );
+    assert!(revoked.get(url(&s, "/invoices")).send().await.is_err());
+    let valid = client(
+        &s,
+        Some(leaf_with_serial(
+            &s.ca,
+            "billing.shop.internal",
+            true,
+            Some(7),
+        )),
+    );
+    let res = valid.get(url(&s, "/invoices")).send().await.unwrap();
+    assert_eq!(res.text().await.unwrap(), "mtls:billing");
+}
+
+/// A browser holding a client certificate cannot be made to change things
+/// from another site; services (no browser headers) can.
+#[tokio::test]
+async fn cross_site_requests_with_a_client_certificate_are_refused() {
+    let s = start("require").await;
+    let billing = client(&s, Some(leaf(&s.ca, "billing.shop.internal", true)));
+    let res = billing
+        .post(url(&s, "/invoices"))
+        .header("sec-fetch-site", "cross-site")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 403);
+    let res = billing
+        .post(url(&s, "/invoices"))
+        .header("origin", "https://evil.example")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 403);
+    let res = billing.post(url(&s, "/invoices")).send().await.unwrap();
+    assert_eq!(res.text().await.unwrap(), "created by mtls:billing");
+    let res = billing
+        .post(url(&s, "/invoices"))
+        .header("sec-fetch-site", "same-origin")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200);
 }

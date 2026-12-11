@@ -65,7 +65,7 @@ fn redis_store(container: &Container) -> Result<Arc<dyn TicketStore>> {
     })?;
     Ok(Arc::new(redis_store::RedisTicketStore {
         conn: redis.connection(),
-        namespace: crate::namespace::app_namespace(container.config())?,
+        binding: crate::namespace::Binding::load(container.config())?,
     }))
 }
 
@@ -78,7 +78,7 @@ mod redis_store {
     use phurax_web::ws::TicketStore;
     use sha2::{Digest, Sha256};
 
-    use crate::namespace::{open, seal};
+    use crate::namespace::Binding;
 
     /// Tickets in Redis, shared by all instances. Keys are SHA-256 hashes, so
     /// a copy of the Redis data contains no usable tickets. Keys and values
@@ -86,7 +86,7 @@ mod redis_store {
     /// Redis neither finds nor accepts this one's tickets.
     pub(super) struct RedisTicketStore {
         pub(super) conn: ConnectionManager,
-        pub(super) namespace: String,
+        pub(super) binding: Binding,
     }
 
     fn hex(value: &str) -> String {
@@ -105,9 +105,9 @@ mod redis_store {
         format!("phurax:{namespace}:ws-ticket-held:{}", hex(subject))
     }
 
-    /// A stored ticket's value if it belongs to `namespace`.
-    pub(super) fn unseal(namespace: &str, stored: Option<Vec<u8>>) -> Option<Vec<u8>> {
-        let value = open(namespace, &stored?);
+    /// A ticket's value stored under `key` if this application sealed it.
+    pub(super) fn unseal(binding: &Binding, key: &str, stored: Option<Vec<u8>>) -> Option<Vec<u8>> {
+        let value = binding.open(key, &stored?);
         if value.is_none() {
             tracing::warn!(target: "phurax::audit", action = "ws_ticket.foreign", "WebSocket ticket of another application refused");
         }
@@ -132,9 +132,10 @@ mod redis_store {
         ) -> BoxFuture<'a, Result<()>> {
             Box::pin(async move {
                 let mut c = self.conn.clone();
+                let k = key(&self.binding.namespace, ticket);
                 redis::cmd("SET")
-                    .arg(key(&self.namespace, ticket))
-                    .arg(seal(&self.namespace, &value))
+                    .arg(&k)
+                    .arg(self.binding.seal(&k, &value))
                     .arg("PX")
                     .arg(ttl.as_millis() as u64)
                     .arg("NX")
@@ -149,19 +150,20 @@ mod redis_store {
                 let mut c = self.conn.clone();
                 // GETDEL: read and remove in one step, so a ticket works once
                 // even if two instances redeem it at the same moment.
+                let k = key(&self.binding.namespace, ticket);
                 let stored = redis::cmd("GETDEL")
-                    .arg(key(&self.namespace, ticket))
+                    .arg(&k)
                     .query_async::<Option<Vec<u8>>>(&mut c)
                     .await
                     .map_err(unavailable)?;
-                Ok(unseal(&self.namespace, stored))
+                Ok(unseal(&self.binding, &k, stored))
             })
         }
 
         fn hold<'a>(&'a self, subject: &'a str, ttl: Duration) -> BoxFuture<'a, Result<u64>> {
             Box::pin(async move {
                 let mut c = self.conn.clone();
-                let k = held_key(&self.namespace, subject);
+                let k = held_key(&self.binding.namespace, subject);
                 let (n,): (u64,) = redis::pipe()
                     .atomic()
                     .incr(&k, 1u64)
@@ -178,7 +180,7 @@ mod redis_store {
             Box::pin(async move {
                 let mut c = self.conn.clone();
                 redis::Script::new(RELEASE)
-                    .key(held_key(&self.namespace, subject))
+                    .key(held_key(&self.binding.namespace, subject))
                     .invoke_async::<i64>(&mut c)
                     .await
                     .map_err(unavailable)?;
@@ -191,7 +193,7 @@ mod redis_store {
 #[cfg(all(test, feature = "redis"))]
 mod tests {
     use super::redis_store::{held_key, key, unseal};
-    use crate::namespace::seal;
+    use crate::namespace::{Binding, seal};
 
     #[test]
     fn applications_do_not_share_tickets() {
@@ -201,13 +203,20 @@ mod tests {
         assert!(!key("shop", "t").contains(":t"));
         assert_ne!(held_key("shop", "alice"), held_key("admin", "alice"));
         // And a value of app A under app B's key is refused.
+        let shop = Binding::new("shop".into(), None);
+        let admin = Binding::new("admin".into(), None);
         let stored = seal("shop", b"{\"subject\":\"alice\"}");
-        assert_eq!(unseal("admin", Some(stored.clone())), None);
+        assert_eq!(unseal(&admin, "k", Some(stored.clone())), None);
         assert_eq!(
-            unseal("shop", Some(stored)).as_deref(),
+            unseal(&shop, "k", Some(stored)).as_deref(),
             Some(&b"{\"subject\":\"alice\"}"[..])
         );
-        assert_eq!(unseal("shop", Some(b"{}".to_vec())), None);
-        assert_eq!(unseal("shop", None), None);
+        assert_eq!(unseal(&shop, "k", Some(b"{}".to_vec())), None);
+        assert_eq!(unseal(&shop, "k", None), None);
+        // With app.store_secret a Redis writer cannot plant a ticket.
+        let secret = Binding::new("shop".into(), Some("0123456789abcdef0123456789abcdef"));
+        let k = key("shop", "t");
+        let forged = shop.seal(&k, b"{\"subject\":\"admin\",\"roles\":[\"admin\"]}");
+        assert_eq!(unseal(&secret, &k, Some(forged)), None);
     }
 }

@@ -62,6 +62,8 @@ struct Idp {
     token_calls: Mutex<Vec<String>>,
     /// Lifetime of the next access token.
     lifetime: Mutex<u64>,
+    /// `auth_time` of the next access token.
+    auth_time: Mutex<Option<u64>>,
 }
 
 impl Idp {
@@ -70,11 +72,17 @@ impl Idp {
         header.kid = Some("test-key".into());
         jsonwebtoken::encode(
             &header,
-            &json!({
-                "iss": *self.issuer.lock().unwrap(), "sub": sub,
-                "exp": now() + *self.lifetime.lock().unwrap(),
-                "realm_access": { "roles": ["user"] }
-            }),
+            &{
+                let mut claims = json!({
+                    "iss": *self.issuer.lock().unwrap(), "sub": sub,
+                    "exp": now() + *self.lifetime.lock().unwrap(),
+                    "realm_access": { "roles": ["user"] }
+                });
+                if let Some(at) = *self.auth_time.lock().unwrap() {
+                    claims["auth_time"] = at.into();
+                }
+                claims
+            },
             &EncodingKey::from_rsa_pem(PRIVATE_KEY).unwrap(),
         )
         .unwrap()
@@ -572,6 +580,55 @@ async fn register_a_passkey_and_log_in_with_it() {
         .unwrap();
     assert_eq!(res.status(), 204);
     assert_eq!(passkey_login(&app, &mut a).await.status(), 401);
+    // ... and the session it started has ended.
+    assert_eq!(get(&app, "/reports/mine", &passkey_session).await.0, 401);
+    // The IdP session is not affected.
+    assert_eq!(get(&app, "/reports/mine", &session).await.0, 200);
+}
+
+/// A stolen session cookie cannot add a passkey once the user's
+/// authentication at the identity provider is old: re-authenticate first.
+#[phurax::test]
+async fn adding_a_passkey_needs_a_recent_authentication() {
+    let (issuer, idp) = mock_idp().await;
+    let app = app(&issuer, &[]).await;
+    // An SSO login: the user authenticated at the IdP an hour ago.
+    *idp.auth_time.lock().unwrap() = Some(now() - 3600);
+    let session = login(&app).await;
+    let token = csrf(&app, &session).await;
+    let res = post(
+        &app,
+        "/auth/passkeys/register/options",
+        &session,
+        Some(&token),
+        &json!({}),
+    )
+    .await;
+    assert_eq!(res.status(), 403);
+    let text = res.text().await.unwrap();
+    assert!(text.contains("reauth=true"), "{text}");
+    let res = post(
+        &app,
+        "/auth/passkeys/register",
+        &session,
+        Some(&token),
+        &json!({}),
+    )
+    .await;
+    assert_eq!(res.status(), 403);
+    // Authenticated again just now: allowed.
+    *idp.auth_time.lock().unwrap() = Some(now());
+    let session = login(&app).await;
+    let token = csrf(&app, &session).await;
+    let res = post(
+        &app,
+        "/auth/passkeys/register/options",
+        &session,
+        Some(&token),
+        &json!({}),
+    )
+    .await;
+    assert_eq!(res.status(), 200);
 }
 
 #[phurax::test]
