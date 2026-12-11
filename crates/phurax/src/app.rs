@@ -454,18 +454,24 @@ impl App {
             env!("CARGO_PKG_VERSION"),
             self.started.elapsed()
         );
+        // Connection cap and time limits for slow or silent clients.
+        let limits = phurax_web::ConnectionLimits::load(self.container.config())?;
         #[cfg(feature = "tls")]
         let serve_tcp = |router: axum::Router, listener: tokio::net::TcpListener| {
             let tls = tls.clone();
             async move {
                 match tls {
-                    Some(cfg) => phurax_web::tls::serve(router, listener, cfg).await,
-                    None => phurax_web::serve(router, listener).await,
+                    Some(cfg) => {
+                        phurax_web::tls::serve_with_limits(router, listener, cfg, limits).await
+                    }
+                    None => phurax_web::serve_with_limits(router, listener, limits).await,
                 }
             }
         };
         #[cfg(not(feature = "tls"))]
-        let serve_tcp = phurax_web::serve;
+        let serve_tcp = |router: axum::Router, listener: tokio::net::TcpListener| {
+            phurax_web::serve_with_limits(router, listener, limits)
+        };
         if profile == Profile::Dev {
             tracing::info!("security overview: {scheme}://{addr}/q/dev/security");
         }
@@ -559,9 +565,25 @@ async fn local_host_only(
     }
 }
 
-/// `true` if the request comes from this machine: a loopback peer address
-/// and a `Host` naming localhost. Without a known peer (no `ConnectInfo`) the
-/// answer is `false`.
+/// Headers a reverse proxy or tunnel adds: a request that carries one was
+/// forwarded, so its loopback peer says nothing about the client.
+const FORWARDING_HEADERS: [&str; 9] = [
+    "forwarded",
+    "x-forwarded-for",
+    "x-forwarded-host",
+    "x-forwarded-proto",
+    "x-real-ip",
+    "via",
+    "cf-connecting-ip",
+    "true-client-ip",
+    "x-client-ip",
+];
+
+/// `true` if the request comes from this machine: a loopback peer address,
+/// a `Host` naming localhost, no header a proxy adds when it forwards a
+/// request, and, from a browser, an `Origin` on this machine (another site
+/// cannot read the Dev UI through the developer's browser). Without a known
+/// peer (no `ConnectInfo`) the answer is `false`.
 fn is_local_request(req: &axum::extract::Request) -> bool {
     let peer_is_loopback = req
         .extensions()
@@ -578,7 +600,19 @@ fn is_local_request(req: &axum::extract::Request) -> bool {
         .and_then(|v| v.to_str().ok())
         .or_else(|| req.uri().authority().map(|a| a.as_str()))
         .unwrap_or("");
-    peer_is_loopback && is_local_host(host)
+    let forwarded = FORWARDING_HEADERS
+        .iter()
+        .any(|h| req.headers().contains_key(*h));
+    let foreign_origin = req
+        .headers()
+        .get(axum::http::header::ORIGIN)
+        .is_some_and(|o| {
+            o.to_str()
+                .ok()
+                .and_then(|o| o.split_once("://"))
+                .is_none_or(|(_, authority)| !is_local_host(authority))
+        });
+    peer_is_loopback && is_local_host(host) && !forwarded && !foreign_origin
 }
 
 /// Guards the Dev UI (`/q/dev/*`) in every profile and on every bind address.
@@ -823,6 +857,35 @@ mod host_tests {
         )));
         // Unknown peer: refused.
         assert!(!is_local_request(&request(None, "localhost:8080")));
+    }
+
+    #[test]
+    fn dev_ui_refuses_forwarded_and_cross_site_requests() {
+        // A reverse proxy or tunnel on this machine: loopback peer and a
+        // localhost Host, but it says that it forwarded the request.
+        for (name, value) in [
+            ("x-forwarded-for", "203.0.113.9"),
+            ("forwarded", "for=203.0.113.9"),
+            ("x-real-ip", "203.0.113.9"),
+            ("via", "1.1 proxy"),
+            ("x-forwarded-host", "dev.example.com"),
+            ("cf-connecting-ip", "203.0.113.9"),
+        ] {
+            let mut req = request(Some("127.0.0.1:5000"), "localhost:8080");
+            req.headers_mut().insert(name, value.parse().unwrap());
+            assert!(!is_local_request(&req), "{name}");
+        }
+        // A page of another site read through the developer's browser.
+        for origin in ["https://evil.test", "null"] {
+            let mut req = request(Some("127.0.0.1:5000"), "localhost:8080");
+            req.headers_mut().insert("origin", origin.parse().unwrap());
+            assert!(!is_local_request(&req), "{origin}");
+        }
+        // The Dev UI's own pages (same origin) still work.
+        let mut req = request(Some("127.0.0.1:5000"), "localhost:8080");
+        req.headers_mut()
+            .insert("origin", "http://localhost:8080".parse().unwrap());
+        assert!(is_local_request(&req));
     }
 
     #[test]

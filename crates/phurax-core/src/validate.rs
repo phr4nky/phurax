@@ -67,6 +67,53 @@ impl<T: Validate + ?Sized> Validate for Box<T> {
     }
 }
 
+/// Every item, with its index in the field path (`[0].name` for a body
+/// that is a list, `items[0].name` below a field `items`).
+fn validate_items<'a, T: Validate + 'a>(
+    items: impl IntoIterator<Item = &'a T>,
+    prefix: &str,
+    errors: &mut Vec<FieldError>,
+) {
+    let base = prefix.strip_suffix('.').unwrap_or(prefix);
+    for (i, item) in items.into_iter().enumerate() {
+        item.validate_into(&format!("{base}[{i}]."), errors);
+    }
+}
+
+/// A list body (`Json<Vec<T>>`) validates each of its items.
+impl<T: Validate> Validate for [T] {
+    fn validate_into(&self, prefix: &str, errors: &mut Vec<FieldError>) {
+        validate_items(self, prefix, errors);
+    }
+}
+
+impl<T: Validate> Validate for Vec<T> {
+    fn validate_into(&self, prefix: &str, errors: &mut Vec<FieldError>) {
+        validate_items(self, prefix, errors);
+    }
+}
+
+impl<T: Validate> Validate for VecDeque<T> {
+    fn validate_into(&self, prefix: &str, errors: &mut Vec<FieldError>) {
+        validate_items(self, prefix, errors);
+    }
+}
+
+impl<T: Validate, const N: usize> Validate for [T; N] {
+    fn validate_into(&self, prefix: &str, errors: &mut Vec<FieldError>) {
+        validate_items(self, prefix, errors);
+    }
+}
+
+/// An optional body (`Json<Option<T>>`) validates its value when present.
+impl<T: Validate> Validate for Option<T> {
+    fn validate_into(&self, prefix: &str, errors: &mut Vec<FieldError>) {
+        if let Some(v) = self {
+            v.validate_into(prefix, errors);
+        }
+    }
+}
+
 pub(crate) fn summary(errors: &[FieldError]) -> String {
     errors
         .iter()
@@ -187,9 +234,12 @@ pub fn is_blank<S: AsRef<str> + ?Sized>(s: &S) -> bool {
     s.as_ref().trim().is_empty()
 }
 
-/// A pragmatic email check: one `@`, a non-empty local part (≤ 64), a domain
-/// with a dot and no empty labels, no whitespace or control characters,
-/// at most 254 characters.
+/// A pragmatic email check: one `@`, a non-empty local part (≤ 64) of
+/// letters, digits and the RFC 5322 `atext` symbols in dot-separated atoms
+/// (no quoted local parts, so no `<`, `>`, `"`, `,`, `;`, `:`, `(`, `)`,
+/// `[`, `]` or `\` that markup or mail headers give meaning to), a domain
+/// with a dot and no empty labels, no whitespace or control characters, at
+/// most 254 characters.
 pub fn is_email<S: AsRef<str> + ?Sized>(s: &S) -> bool {
     let s = s.as_ref();
     if s.len() > 254 || s.chars().any(|c| c.is_whitespace() || c.is_control()) {
@@ -200,6 +250,12 @@ pub fn is_email<S: AsRef<str> + ?Sized>(s: &S) -> bool {
     };
     !local.is_empty()
         && local.len() <= 64
+        && local.split('.').all(|atom| {
+            !atom.is_empty()
+                && atom
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || "!#$%&'*+-/=?^_`{|}~".contains(c))
+        })
         && !domain.contains('@')
         && domain.contains('.')
         && domain.split('.').all(|label| {
@@ -313,7 +369,30 @@ mod tests {
             assert!(is_email(ok), "{ok}");
         }
         for bad in [
-            "", "a", "a@b", "@b.co", "a@@b.co", "a b@c.de", "a@-b.co", "a@b..co", "a@b.co\n",
+            "",
+            "a",
+            "a@b",
+            "@b.co",
+            "a@@b.co",
+            "a b@c.de",
+            "a@-b.co",
+            "a@b..co",
+            "a@b.co\n",
+            // Markup and header-significant characters in the local part.
+            "<img>@b.co",
+            "a<b@c.de",
+            "x>y@c.de",
+            "\"q\"@b.co",
+            "a,b@c.de",
+            "a;b@c.de",
+            "a:b@c.de",
+            "(a)@b.co",
+            "[a]@b.co",
+            "a\\b@c.de",
+            // Dots only between atoms.
+            ".a@b.co",
+            "a.@b.co",
+            "a..b@c.de",
         ] {
             assert!(!is_email(bad), "{bad}");
         }
@@ -327,6 +406,40 @@ mod tests {
         assert!(!is_url("javascript:alert(1)"));
         assert!(!is_url("https://"));
         assert!(!is_url("https:// example.com"));
+    }
+
+    #[test]
+    fn collections_and_options_validate_their_items() {
+        struct Item(bool);
+        impl Validate for Item {
+            fn validate_into(&self, prefix: &str, errors: &mut Vec<FieldError>) {
+                if !self.0 {
+                    push(errors, prefix, "name", "length", "too long".into());
+                }
+            }
+        }
+        let fields = |v: &dyn Fn(&mut Vec<FieldError>)| {
+            let mut e = Vec::new();
+            v(&mut e);
+            e.into_iter().map(|e| e.field).collect::<Vec<_>>()
+        };
+        let list = vec![Item(true), Item(false)];
+        assert_eq!(fields(&|e| list.validate_into("", e)), ["[1].name"]);
+        assert_eq!(
+            fields(&|e| list.validate_into("items.", e)),
+            ["items[1].name"]
+        );
+        assert!(list.validate().is_err());
+        let some = Some(Item(false));
+        assert_eq!(fields(&|e| some.validate_into("", e)), ["name"]);
+        assert!(None::<Item>.validate().is_ok());
+        let deque: VecDeque<Item> = [Item(false)].into();
+        assert!(deque.validate().is_err());
+        assert!([Item(true), Item(false)].validate().is_err());
+        // The generated endpoint code sees them as validating types.
+        assert!((&&Probe(&list)).__phurax_validate().is_err());
+        assert!((&&TypeProbe::<Vec<Item>>(core::marker::PhantomData)).__phurax_validated());
+        assert!((&&TypeProbe::<Option<Item>>(core::marker::PhantomData)).__phurax_validated());
     }
 
     #[test]

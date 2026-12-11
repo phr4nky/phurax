@@ -35,6 +35,8 @@
 //!   or without the HTTP/3 handshake cannot produce a session (`400`).
 //! - **Cross-site sessions** are refused: a request with an `Origin` must come
 //!   from the same origin as `:authority` or from `allowed_origins` (`403`).
+//! - A session ends when the credential it was opened with expires (a
+//!   token's `exp`, see `Principal::expires_at`).
 //! - One session per connection; streams waiting for the endpoint are bounded
 //!   (`max_pending_streams`), further ones are reset. Stream counts, idle
 //!   timeout and connection limits are those of `[server.http3]`.
@@ -152,17 +154,23 @@ struct Slot(Arc<Mutex<Option<Handler>>>);
 /// rule. Answer with [`WebTransport::on_session`].
 pub struct WebTransport {
     slot: Slot,
+    /// When the credential the session is opened with expires.
+    expires_at: Option<std::time::SystemTime>,
 }
 
 impl<S: Send + Sync> FromRequestParts<S> for WebTransport {
     type Rejection = Response;
 
     async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, Response> {
+        let expires_at = parts
+            .extensions
+            .get::<phurax_core::Principal>()
+            .and_then(phurax_core::Principal::expires_at);
         parts
             .extensions
             .get::<Slot>()
             .cloned()
-            .map(|slot| Self { slot })
+            .map(|slot| Self { slot, expires_at })
             .ok_or_else(|| {
                 Error::bad_request(
                     "expected a WebTransport session request over HTTP/3 \
@@ -175,15 +183,38 @@ impl<S: Send + Sync> FromRequestParts<S> for WebTransport {
 
 impl WebTransport {
     /// Accepts the session: `handler` runs with it once the client is told.
-    /// The session ends when `handler` returns.
+    /// The session ends when `handler` returns, or when the credential it
+    /// was opened with expires (a token's `exp`): the handler is stopped
+    /// then and the client must open a new session with a fresh one.
     pub fn on_session<F, Fut>(self, handler: F) -> Response
     where
         F: FnOnce(Session) -> Fut + Send + 'static,
         Fut: Future<Output = ()> + Send + 'static,
     {
-        *self.slot.0.lock().unwrap_or_else(|e| e.into_inner()) =
-            Some(Box::new(move |s| Box::pin(handler(s))));
+        let expires_at = self.expires_at;
+        *self.slot.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(move |s| {
+            Box::pin(until_expiry(handler(s), expires_at))
+        }));
         StatusCode::OK.into_response()
+    }
+}
+
+/// Runs a session's handler until it returns or the credential expires.
+async fn until_expiry(
+    handler: impl Future<Output = ()>,
+    expires_at: Option<std::time::SystemTime>,
+) {
+    let Some(at) = expires_at else {
+        return handler.await;
+    };
+    let left = at
+        .duration_since(std::time::SystemTime::now())
+        .unwrap_or_default();
+    tokio::select! {
+        () = handler => {}
+        () = tokio::time::sleep(left) => {
+            tracing::info!(target: "phurax::audit", action = "webtransport.expired", "WebTransport session closed: its credential expired");
+        }
     }
 }
 
@@ -506,6 +537,25 @@ async fn other_request(
 
 #[cfg(test)]
 mod tests {
+
+    #[tokio::test(start_paused = true)]
+    async fn a_session_ends_when_its_credential_expires() {
+        let at = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
+        tokio::time::timeout(
+            std::time::Duration::from_secs(61),
+            until_expiry(std::future::pending::<()>(), Some(at)),
+        )
+        .await
+        .expect("closed at expiry");
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_secs(3600),
+                until_expiry(std::future::pending::<()>(), None)
+            )
+            .await
+            .is_err()
+        );
+    }
     use super::*;
 
     fn parts(origin: Option<&str>) -> Parts {
