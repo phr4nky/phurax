@@ -20,16 +20,23 @@
 //! - Bounded: concurrent connections (`max_connections`), streams per
 //!   connection (`max_streams`), header size (`max_header_bytes`), idle
 //!   connections close (`idle_timeout_secs`), also when the client keeps
-//!   them alive with QUIC `PING`s but has no request open for that long.
-//!   New addresses must prove they can receive (QUIC retry) once a quarter
-//!   of the connections are in use, so a spoofed flood cannot fill the
-//!   server.
+//!   them alive with QUIC `PING`s but has no request open for that long. A
+//!   stream counts as an open request only once its headers arrived; one
+//!   without complete headers within `http.header_read_timeout_secs` is
+//!   reset (`H3_REQUEST_INCOMPLETE`).
+//! - Handshakes: one that is not done within `handshake_timeout_secs`
+//!   (default 10) is dropped, whatever the client sends meanwhile (QUIC
+//!   `PING`s do not extend it). New addresses must prove they can receive
+//!   (QUIC retry) once a quarter of the connections are in use or many
+//!   handshakes are under way, so a spoofed flood cannot fill the server.
 //! - One client address (IPv6: its `http.rate_limit.ipv6_prefix` network)
-//!   holds at most `http.max_connections_per_client` connections, as over
-//!   TCP; peers in `http.rate_limit.trusted_proxies` are exempt. A client
-//!   is counted once its handshake is done (its address is proven then, so
-//!   a spoofed address cannot use up another client's share); past its
-//!   share, new connections are closed (`H3_EXCESSIVE_LOAD`).
+//!   holds at most `http.max_connections_per_client` connections, together
+//!   with its connections over TCP; peers in
+//!   `http.rate_limit.trusted_proxies` are exempt. A connection counts from
+//!   its first packet, handshakes under way included. An address that
+//!   already holds one must first prove it (QUIC retry), so a spoofed
+//!   address takes at most one place of the client it names, for at most
+//!   the handshake timeout; past its share, a proven address is refused.
 //! - 0-RTT is off: no replayable early data reaches the endpoints.
 //! - Client certificates: `[server.tls] client_auth` and `client_ca_file`
 //!   apply here too (and to WebTransport), with the same verifier as over
@@ -80,6 +87,9 @@ pub struct Http3Config {
     pub max_header_bytes: u64,
     /// Idle connections close after this.
     pub idle_timeout_secs: u64,
+    /// A QUIC handshake (and the HTTP/3 setup after it) not done within
+    /// this is dropped.
+    pub handshake_timeout_secs: u64,
     /// `[server.http3.webtransport]`.
     #[cfg(feature = "webtransport")]
     pub webtransport: crate::webtransport::WebTransportConfig,
@@ -104,6 +114,7 @@ impl Default for Http3Config {
             max_streams: 100,
             max_header_bytes: 64 * 1024,
             idle_timeout_secs: 30,
+            handshake_timeout_secs: 10,
             #[cfg(feature = "webtransport")]
             webtransport: Default::default(),
             tls: None,
@@ -135,6 +146,11 @@ impl Http3Config {
                 "server.http3.idle_timeout_secs must be 1 to 600",
             ));
         }
+        if !(1..=60).contains(&cfg.handshake_timeout_secs) {
+            return Err(Error::config(
+                "server.http3.handshake_timeout_secs must be 1 to 60",
+            ));
+        }
         #[cfg(feature = "webtransport")]
         cfg.webtransport.validate()?;
         // The client certificate requirement of `[server.tls]` holds on the
@@ -142,6 +158,23 @@ impl Http3Config {
         cfg.tls = crate::tls::TlsConfig::load(config)?;
         cfg.limits = crate::ConnectionLimits::load(config)?;
         Ok(Some(cfg))
+    }
+
+    /// Uses `limits` (those of the TCP listener) for the per-client share,
+    /// so one client address holds its share over TCP and HTTP/3 together
+    /// instead of once on each.
+    pub fn with_connection_limits(mut self, limits: crate::ConnectionLimits) -> Self {
+        self.limits = limits;
+        self
+    }
+
+    /// How long a request stream may take to send its headers.
+    pub(crate) fn header_timeout(&self) -> Duration {
+        self.limits.header_read_timeout
+    }
+
+    fn handshake_timeout(&self) -> Duration {
+        Duration::from_secs(self.handshake_timeout_secs)
     }
 
     #[cfg(feature = "webtransport")]
@@ -228,10 +261,53 @@ impl Http3Config {
     }
 }
 
-/// `H3_EXCESSIVE_LOAD`: the client has too many connections open.
-const EXCESSIVE_LOAD: u32 = 0x0107;
 /// `H3_NO_ERROR`: closed without a fault (idle).
 const NO_ERROR: u32 = 0x0100;
+
+/// What happens to a new QUIC connection.
+#[derive(Debug, PartialEq, Eq)]
+enum Admit<S> {
+    /// Handshake now, counted against the client's share by this slot.
+    Accept(Option<S>),
+    /// The address must prove it can receive first (QUIC retry).
+    Retry,
+    /// Refused: the proven address holds its share.
+    Refuse,
+}
+
+/// Decides on a new connection from `share`'s client while `open`
+/// connections (handshakes included) and `pending` handshakes are under
+/// way. `take` claims a place of the client's share, `held` says how many it
+/// holds.
+fn admit<S>(
+    cfg: &Http3Config,
+    validated: bool,
+    open: usize,
+    pending: usize,
+    share: Option<(std::net::IpAddr, usize)>,
+    held: impl Fn(std::net::IpAddr) -> usize,
+    take: impl FnOnce(std::net::IpAddr, usize) -> Option<S>,
+) -> Admit<S> {
+    if !validated {
+        // Proof first when the server is busy, when many handshakes are
+        // under way, or when the address already holds a connection or a
+        // handshake: a spoofed source then takes at most one place of the
+        // client it names (until the handshake timeout), and a real one
+        // proves itself before it holds more.
+        let busy = open >= cfg.max_connections / 4 || pending >= (cfg.max_connections / 16).max(16);
+        if busy || share.is_some_and(|(key, _)| held(key) > 0) {
+            return Admit::Retry;
+        }
+    }
+    match share {
+        None => Admit::Accept(None),
+        Some((key, max)) => match take(key, max) {
+            Some(slot) => Admit::Accept(Some(slot)),
+            None if validated => Admit::Refuse,
+            None => Admit::Retry,
+        },
+    }
+}
 
 /// Serves `router` over HTTP/3 on `endpoint` until `shutdown` resolves.
 pub async fn serve(
@@ -241,8 +317,8 @@ pub async fn serve(
     shutdown: impl std::future::Future<Output = ()>,
 ) -> Result<()> {
     let open = Arc::new(AtomicUsize::new(0));
-    let clients = Arc::new(crate::server::Clients::default());
-    let warned = Arc::new(Mutex::new(crate::server::WarnedClients::default()));
+    let pending = Arc::new(AtomicUsize::new(0));
+    let shares = cfg.limits.shares.clone();
     let cfg = Arc::new(cfg);
     tokio::pin!(shutdown);
     loop {
@@ -258,58 +334,53 @@ pub async fn serve(
         }
         let remote = incoming.remote_address();
         let share = cfg.client_share(remote);
-        if let Some((key, max)) = share
-            && clients.open(key) >= max
-        {
-            if incoming.remote_address_validated() {
-                // A proven address past its share: refused before the
-                // handshake costs anything.
-                at_share(&warned, key, remote, max);
+        let admitted = admit(
+            &cfg,
+            incoming.remote_address_validated(),
+            n,
+            pending.load(Ordering::Relaxed),
+            share,
+            |key| shares.clients.open(key),
+            |key, max| shares.clients.take(key, max),
+        );
+        let slot = match admitted {
+            Admit::Accept(slot) => slot,
+            Admit::Retry => {
+                if let Err(e) = incoming.retry() {
+                    tracing::debug!(error = %e, "QUIC retry failed");
+                }
+                continue;
+            }
+            Admit::Refuse => {
+                if let Some((key, max)) = share {
+                    shares.at_limit(key, remote.ip().to_canonical(), max, "http3");
+                }
                 incoming.refuse();
-            } else if let Err(e) = incoming.retry() {
-                // Unproven: it may be spoofed, so it must prove it first.
-                tracing::debug!(error = %e, "QUIC retry failed");
+                continue;
             }
-            continue;
-        }
-        if n >= cfg.max_connections / 4 && !incoming.remote_address_validated() {
-            if let Err(e) = incoming.retry() {
-                tracing::debug!(error = %e, "QUIC retry failed");
-            }
-            continue;
-        }
+        };
         let router = router.clone();
         let cfg = cfg.clone();
         let open = open.clone();
-        let clients = clients.clone();
-        let warned = warned.clone();
+        let pending = pending.clone();
         open.fetch_add(1, Ordering::Relaxed);
+        pending.fetch_add(1, Ordering::Relaxed);
         tokio::spawn(async move {
-            match incoming.await {
-                Ok(conn) => {
-                    // Counted once the handshake proved the address.
-                    let slot = match share {
-                        Some((key, max)) => match clients.take(key, max) {
-                            Some(slot) => Some(slot),
-                            None => {
-                                at_share(&warned, key, remote, max);
-                                conn.close(
-                                    EXCESSIVE_LOAD.into(),
-                                    b"too many connections from this client",
-                                );
-                                open.fetch_sub(1, Ordering::Relaxed);
-                                return;
-                            }
-                        },
-                        None => None,
-                    };
+            // The handshake has its own deadline: QUIC's idle timer is
+            // reset by every packet, PINGs included.
+            let handshake = tokio::time::timeout(cfg.handshake_timeout(), incoming).await;
+            pending.fetch_sub(1, Ordering::Relaxed);
+            match handshake {
+                Ok(Ok(conn)) => {
                     if let Err(e) = connection(router, conn, remote, &cfg).await {
                         tracing::debug!(%remote, error = %e, "HTTP/3 connection ended");
                     }
-                    drop(slot);
                 }
-                Err(e) => tracing::debug!(%remote, error = %e, "QUIC handshake failed"),
+                Ok(Err(e)) => tracing::debug!(%remote, error = %e, "QUIC handshake failed"),
+                // Dropping the handshake closes it.
+                Err(_) => tracing::debug!(%remote, "QUIC handshake not done in time"),
             }
+            drop(slot);
             open.fetch_sub(1, Ordering::Relaxed);
         });
     }
@@ -332,16 +403,6 @@ impl Http3Config {
             max,
         ))
     }
-}
-
-fn at_share(
-    warned: &Mutex<crate::server::WarnedClients>,
-    key: std::net::IpAddr,
-    remote: SocketAddr,
-    max: usize,
-) {
-    let mut warned = warned.lock().unwrap_or_else(|e| e.into_inner());
-    crate::server::at_client_limit(&mut warned, key, remote.ip().to_canonical(), max, "http3");
 }
 
 /// Whether an HTTP/3 connection has a request open, and since when it has
@@ -415,42 +476,92 @@ async fn connection(
     }
     let peer = peer_certificate(&conn);
     let quic = conn.clone();
-    let mut h3 = builder.build(h3_quinn::Connection::new(conn)).await?;
+    // The HTTP/3 setup is part of the handshake's time.
+    let Ok(h3) = tokio::time::timeout(
+        cfg.handshake_timeout(),
+        builder.build(h3_quinn::Connection::new(conn)),
+    )
+    .await
+    else {
+        quic.close(NO_ERROR.into(), b"setup not done in time");
+        return Ok(());
+    };
+    let mut h3 = h3?;
     #[cfg(feature = "webtransport")]
     if cfg.webtransport() {
         return crate::webtransport::connection(router, quic, h3, remote, peer, cfg).await;
     }
     let limit = Duration::from_secs(cfg.idle_timeout_secs);
+    let headers = cfg.header_timeout();
     let idle = RequestIdle::new();
     loop {
         let resolver = tokio::select! {
-            accepted = h3.accept() => match accepted? {
-                Some(resolver) => resolver,
-                None => break,
-            },
+            // Idle first: a client that keeps opening streams cannot hold
+            // the close off.
+            biased;
             () = idle.idle(limit) => {
                 close_idle(&quic, remote);
                 return Ok(());
             }
+            accepted = h3.accept() => match accepted? {
+                Some(resolver) => resolver,
+                None => break,
+            },
         };
         let router = router.clone();
         let peer = peer.clone();
-        let busy = idle.busy();
+        let idle = idle.clone();
         tokio::spawn(async move {
-            let _busy = busy;
-            // Request headers arrive within the idle timeout or not at all.
-            match tokio::time::timeout(limit, resolver.resolve_request()).await {
-                Ok(Ok((req, stream))) => {
+            // A request is open once its headers arrived: a stream that
+            // never sends them does not keep the connection from idling.
+            match request_head(resolver, headers, remote).await {
+                Ok(Some((req, stream))) => {
+                    let _busy = idle.busy();
                     if let Err(e) = request(router, req, stream, remote, peer).await {
                         tracing::debug!(%remote, error = %e, "HTTP/3 request failed");
                     }
                 }
-                Ok(Err(e)) => tracing::debug!(%remote, error = %e, "invalid HTTP/3 request"),
-                Err(_) => tracing::debug!(%remote, "HTTP/3 request headers did not arrive in time"),
+                Ok(None) => {}
+                Err(e) => tracing::debug!(%remote, error = %e, "invalid HTTP/3 request"),
             }
         });
     }
     Ok(())
+}
+
+pub(crate) type Resolver = h3::server::RequestResolver<h3_quinn::Connection, Bytes>;
+
+/// `H3_REQUEST_INCOMPLETE`: the stream ended (or stalled) before its headers.
+const REQUEST_INCOMPLETE: u64 = 0x010d;
+
+/// The request headers of a new stream, or `None` when they did not arrive
+/// within `within` (`http.header_read_timeout_secs`): the stream is then
+/// reset (`H3_REQUEST_INCOMPLETE`).
+pub(crate) async fn request_head(
+    mut resolver: Resolver,
+    within: Duration,
+    remote: SocketAddr,
+) -> std::result::Result<Option<(Request<()>, Stream)>, h3::error::StreamError> {
+    use h3::quic::SendStream as _;
+    let deadline = tokio::time::Instant::now() + within;
+    let first = tokio::time::timeout_at(
+        deadline,
+        std::future::poll_fn(|cx| resolver.frame_stream.poll_next(cx)),
+    )
+    .await;
+    let Ok(first) = first else {
+        tracing::debug!(%remote, "HTTP/3 request headers did not arrive in time");
+        resolver.frame_stream.reset(REQUEST_INCOMPLETE);
+        return Ok(None);
+    };
+    let resolved = resolver.accept_with_frame(first)?;
+    match tokio::time::timeout_at(deadline, resolved.resolve()).await {
+        Ok(r) => r.map(Some),
+        Err(_) => {
+            tracing::debug!(%remote, "HTTP/3 request headers did not arrive in time");
+            Ok(None)
+        }
+    }
 }
 
 /// The verified client certificate of a QUIC connection, if it sent one.
@@ -563,6 +674,12 @@ mod tests {
         assert!(
             Http3Config::load(&on("cert_file = \"a\"\nkey_file = \"b\"\nmax_streams = 0")).is_err()
         );
+        assert!(
+            Http3Config::load(&on(
+                "cert_file = \"a\"\nkey_file = \"b\"\nhandshake_timeout_secs = 0"
+            ))
+            .is_err()
+        );
         let cfg = Http3Config::load(&on("cert_file = \"a\"\nkey_file = \"b\""))
             .unwrap()
             .unwrap();
@@ -573,6 +690,83 @@ mod tests {
         assert_eq!(cfg.alt_svc(8443).unwrap(), "h3=\":8443\"; ma=86400");
         let off = Config::from_toml_str("", phurax_core::Profile::Test).unwrap();
         assert!(Http3Config::load(&off).unwrap().is_none());
+    }
+
+    /// A connection counts against its client's share from its first
+    /// packet, so handshakes that are never finished cannot exceed it; an
+    /// address that already holds a place must prove itself first.
+    #[test]
+    fn handshakes_count_against_the_share_from_the_first_packet() {
+        let cfg = Http3Config::default();
+        let shares = crate::ClientShares::default();
+        let key: std::net::IpAddr = "192.0.2.7".parse().unwrap();
+        let share = Some((key, 2));
+        let decide = |validated: bool, open: usize, pending: usize| {
+            admit(
+                &cfg,
+                validated,
+                open,
+                pending,
+                share,
+                |k| shares.clients.open(k),
+                |k, max| shares.clients.take(k, max),
+            )
+        };
+        // First packet of an unproven address: a place at once.
+        let first = match decide(false, 0, 0) {
+            Admit::Accept(Some(slot)) => slot,
+            other => panic!("{:?}", other.map_debug()),
+        };
+        assert_eq!(shares.clients.open(key), 1);
+        // The next one from there proves its address first (a spoofed
+        // source cannot take more than one place of the client it names).
+        assert_eq!(decide(false, 1, 1).map_debug(), Admit::Retry);
+        let second = match decide(true, 1, 1) {
+            Admit::Accept(Some(slot)) => slot,
+            other => panic!("{:?}", other.map_debug()),
+        };
+        // Its share is held, also by handshakes still under way.
+        assert_eq!(decide(true, 2, 2).map_debug(), Admit::Refuse);
+        assert_eq!(decide(false, 2, 2).map_debug(), Admit::Retry);
+        drop(first);
+        assert!(matches!(decide(true, 1, 1), Admit::Accept(Some(_))));
+        drop(second);
+        // Many connections or handshakes: every unproven address proves
+        // itself first; a proven one is let in.
+        let other: std::net::IpAddr = "192.0.2.8".parse().unwrap();
+        let fresh = |validated: bool, open: usize, pending: usize| {
+            admit(
+                &cfg,
+                validated,
+                open,
+                pending,
+                Some((other, 2)),
+                |k| shares.clients.open(k),
+                |k, max| shares.clients.take(k, max),
+            )
+            .map_debug()
+        };
+        assert_eq!(fresh(false, cfg.max_connections / 4, 0), Admit::Retry);
+        assert_eq!(fresh(false, 100, cfg.max_connections / 16), Admit::Retry);
+        assert_eq!(
+            fresh(true, 100, cfg.max_connections / 16),
+            Admit::Accept(Some(()))
+        );
+        // Trusted proxies (no share) are not counted.
+        assert_eq!(
+            admit(&cfg, false, 0, 0, None, |_| 0, |_, _| None::<()>),
+            Admit::Accept(None)
+        );
+    }
+
+    impl<S> Admit<S> {
+        fn map_debug(self) -> Admit<()> {
+            match self {
+                Admit::Accept(s) => Admit::Accept(s.map(|_| ())),
+                Admit::Retry => Admit::Retry,
+                Admit::Refuse => Admit::Refuse,
+            }
+        }
     }
 
     /// `[server.tls] client_auth` holds on the QUIC listener too: the client

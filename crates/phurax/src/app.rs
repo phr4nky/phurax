@@ -456,6 +456,9 @@ impl App {
         );
         // Connection cap and time limits for slow or silent clients.
         let limits = phurax_web::ConnectionLimits::load(self.container.config())?;
+        // HTTP/3 counts against the same per-client share as TCP.
+        #[cfg(feature = "http3")]
+        let shared_limits = limits.clone();
         #[cfg(feature = "tls")]
         let serve_tcp = |router: axum::Router, listener: tokio::net::TcpListener| {
             let tls = tls.clone();
@@ -481,6 +484,7 @@ impl App {
             match phurax_web::http3::Http3Config::load(config)? {
                 None => serve_tcp(self.router, listener).await,
                 Some(cfg) => {
+                    let cfg = cfg.with_connection_limits(shared_limits);
                     let endpoint = cfg.bind(addr)?;
                     let udp = endpoint.local_addr().map_err(Error::internal)?;
                     tracing::info!("HTTP/3 on udp {udp}");

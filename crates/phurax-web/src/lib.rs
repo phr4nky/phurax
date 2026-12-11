@@ -24,7 +24,7 @@ pub mod ws;
 pub use conditional::{ETag, IfMatch, Tagged};
 pub use deprecation::Deprecation;
 pub use disclosure::{AiGenerated, AiMode, Discloses, Disclosure};
-pub use server::ConnectionLimits;
+pub use server::{ClientShares, ConnectionLimits};
 #[cfg(feature = "uploads")]
 pub use upload::{Saved, Upload, Uploads};
 

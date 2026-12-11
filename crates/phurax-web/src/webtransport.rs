@@ -385,31 +385,44 @@ pub(crate) async fn connection(
     // QUIC `PING`s keep the transport open: without a request (or a
     // session) for `idle_timeout_secs` the connection is closed here.
     let idle = crate::http3::RequestIdle::new();
+    let headers = cfg.header_timeout();
     loop {
         let resolver = tokio::select! {
-            accepted = h3.accept() => match accepted? {
-                Some(resolver) => resolver,
-                None => break,
-            },
+            // Idle first: a client that keeps opening streams cannot hold
+            // the close off.
+            biased;
             () = idle.idle(limit) => {
                 crate::http3::close_idle(&quic, remote);
                 return Ok(());
             }
+            accepted = h3.accept() => match accepted? {
+                Some(resolver) => resolver,
+                None => break,
+            },
         };
-        let busy = idle.busy();
-        // Request headers arrive within the idle timeout or not at all.
-        let resolved = tokio::time::timeout(limit, resolver.resolve_request()).await;
+        // A request is open once its headers arrived (within
+        // `http.header_read_timeout_secs`, else the stream is reset): a
+        // stream that never sends them does not hold the idle close off.
+        let resolved = tokio::select! {
+            biased;
+            () = idle.idle(limit) => {
+                crate::http3::close_idle(&quic, remote);
+                return Ok(());
+            }
+            resolved = crate::http3::request_head(resolver, headers, remote) => resolved,
+        };
         let (req, stream) = match resolved {
-            Ok(Ok(r)) => r,
-            Ok(Err(e)) => {
+            Ok(Some(r)) => r,
+            Ok(None) => continue,
+            Err(e) => {
                 tracing::debug!(%remote, error = %e, "invalid HTTP/3 request");
                 continue;
             }
-            Err(_) => continue,
         };
         if !is_session_request(&req) {
             let router = router.clone();
             let peer = peer.clone();
+            let busy = idle.busy();
             tokio::spawn(async move {
                 let _busy = busy;
                 if let Err(e) = crate::http3::request(router, req, stream, remote, peer).await {

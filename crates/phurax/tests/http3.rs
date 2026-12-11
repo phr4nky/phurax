@@ -281,6 +281,211 @@ async fn a_client_gets_its_share_and_idle_connections_close() {
     assert_eq!(call(&mut sc, "GET", "/echo/hello", b"").await.0, 200);
 }
 
+/// Opens a QUIC connection on its own thread whose handshake never
+/// finishes: the client's certificate check blocks until `gate` opens (the
+/// client neither finishes nor gives up, as an attacker's would not).
+fn stalled_handshake(
+    port: u16,
+    gate: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+) -> std::thread::JoinHandle<()> {
+    #[derive(Debug)]
+    struct Stall(Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>);
+    impl rustls::client::danger::ServerCertVerifier for Stall {
+        fn verify_server_cert(
+            &self,
+            _: &rustls::pki_types::CertificateDer<'_>,
+            _: &[rustls::pki_types::CertificateDer<'_>],
+            _: &rustls::pki_types::ServerName<'_>,
+            _: &[u8],
+            _: rustls::pki_types::UnixTime,
+        ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+            let (open, cv) = &*self.0;
+            let mut open = open.lock().unwrap();
+            while !*open {
+                open = cv.wait(open).unwrap();
+            }
+            Err(rustls::Error::General("released".into()))
+        }
+        fn verify_tls12_signature(
+            &self,
+            _: &[u8],
+            _: &rustls::pki_types::CertificateDer<'_>,
+            _: &rustls::DigitallySignedStruct,
+        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+            Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+        }
+        fn verify_tls13_signature(
+            &self,
+            _: &[u8],
+            _: &rustls::pki_types::CertificateDer<'_>,
+            _: &rustls::DigitallySignedStruct,
+        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+            Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+        }
+        fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+            rustls::crypto::aws_lc_rs::default_provider()
+                .signature_verification_algorithms
+                .supported_schemes()
+        }
+    }
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let mut crypto = rustls::ClientConfig::builder_with_provider(Arc::new(
+                rustls::crypto::aws_lc_rs::default_provider(),
+            ))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(Stall(gate)))
+            .with_no_client_auth();
+            crypto.alpn_protocols = vec![b"h3".to_vec()];
+            let quic = quinn::crypto::rustls::QuicClientConfig::try_from(crypto).unwrap();
+            let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+            endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(quic)));
+            let addr: SocketAddr = ([127, 0, 0, 1], port).into();
+            let connecting = endpoint.connect(addr, "localhost").unwrap();
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(30), connecting).await;
+        });
+    })
+}
+
+/// Handshakes that are never finished count against the client's share
+/// from their first packet, and are dropped after `handshake_timeout_secs`
+/// (QUIC's own idle timer would keep them for `idle_timeout_secs`, and
+/// longer if the client sends PINGs).
+#[phurax::test]
+async fn unfinished_handshakes_hold_only_their_share_and_only_briefly() {
+    let tls = tls();
+    let app = app(
+        &tls,
+        &[
+            ("http.max_connections_per_client", 2.into()),
+            ("server.http3.idle_timeout_secs", 30.into()),
+            ("server.http3.handshake_timeout_secs", 2.into()),
+        ],
+    )
+    .await;
+    let port = h3_port(&app).await;
+    let gate = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+    let stalled: Vec<_> = (0..2)
+        .map(|_| stalled_handshake(port, gate.clone()))
+        .collect();
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    // The share is held by the two unfinished handshakes.
+    assert!(
+        client(&tls, port, false).await.is_err(),
+        "a third connection while two handshakes of this address are under way"
+    );
+    // The handshake timeout frees it, whatever the stalled clients do.
+    tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
+    let mut h3 = client(&tls, port, false)
+        .await
+        .expect("the stalled handshakes were dropped");
+    assert_eq!(call(&mut h3, "GET", "/echo/hello", b"").await.0, 200);
+    {
+        let (open, cv) = &*gate;
+        *open.lock().unwrap() = true;
+        cv.notify_all();
+    }
+    for t in stalled {
+        t.join().unwrap();
+    }
+}
+
+/// A stream that never sends its request headers is no open request: it
+/// is reset after `http.header_read_timeout_secs` (`H3_REQUEST_INCOMPLETE`)
+/// and does not keep the connection from closing when idle.
+#[phurax::test]
+async fn streams_without_headers_do_not_keep_a_connection_open() {
+    let tls = tls();
+    let app = app(
+        &tls,
+        &[
+            ("server.http3.idle_timeout_secs", 2.into()),
+            ("http.header_read_timeout_secs", 1.into()),
+        ],
+    )
+    .await;
+    let port = h3_port(&app).await;
+    let (conn, _send) = pinging(&tls, port).await.unwrap();
+    // The start of a HEADERS frame (type 1, 32 bytes), and nothing more.
+    let stall = |conn: quinn::Connection| async move {
+        let (mut send, recv) = conn.open_bi().await.ok()?;
+        send.write_all(&[0x01, 0x20]).await.ok()?;
+        Some((send, recv))
+    };
+    let (_s, mut recv) = stall(conn.clone()).await.unwrap();
+    let mut buf = [0u8; 16];
+    let read = tokio::time::timeout(std::time::Duration::from_millis(1800), recv.read(&mut buf))
+        .await
+        .expect("the stream is ended within header_read_timeout_secs");
+    match read {
+        Err(quinn::ReadError::Reset(code)) => assert_eq!(code.into_inner(), 0x010d),
+        other => panic!("reset with H3_REQUEST_INCOMPLETE expected: {other:?}"),
+    }
+    // A new header-less stream before each idle period ends: the
+    // connection is closed anyway.
+    let keep = tokio::spawn({
+        let conn = conn.clone();
+        async move {
+            let mut held = Vec::new();
+            loop {
+                match stall(conn.clone()).await {
+                    Some(s) => held.push(s),
+                    None => return,
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            }
+        }
+    });
+    assert_eq!(
+        closed_with(&conn, std::time::Duration::from_secs(5)).await,
+        Some(0x0100)
+    );
+    keep.abort();
+}
+
+/// One client address holds `http.max_connections_per_client` connections
+/// over TCP and HTTP/3 together, not that many on each.
+#[phurax::test]
+async fn tcp_and_http3_share_one_per_client_count() {
+    let tls = tls();
+    let app = app(&tls, &[("http.max_connections_per_client", 2.into())]).await;
+    let port = h3_port(&app).await;
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let tcp_a = tokio::net::TcpStream::connect(app.addr()).await.unwrap();
+    let tcp_b = tokio::net::TcpStream::connect(app.addr()).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert!(
+        client(&tls, port, false).await.is_err(),
+        "two TCP connections hold the address's share"
+    );
+    drop((tcp_a, tcp_b));
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let (_a, mut sa) = pinging(&tls, port).await.unwrap();
+    let (_b, _sb) = pinging(&tls, port).await.unwrap();
+    assert_eq!(call(&mut sa, "GET", "/echo/hello", b"").await.0, 200);
+    // Now the QUIC connections hold it: a TCP connection is closed at once.
+    let mut tcp = tokio::net::TcpStream::connect(app.addr()).await.unwrap();
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let _ = tcp
+        .write_all(b"GET /echo/hello HTTP/1.1\r\nhost: localhost\r\n\r\n")
+        .await;
+    let mut out = Vec::new();
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(3), tcp.read_to_end(&mut out))
+        .await
+        .expect("closed at once");
+    assert!(
+        out.is_empty(),
+        "no response: {}",
+        String::from_utf8_lossy(&out)
+    );
+}
+
 #[test]
 fn startup_errors_name_the_key() {
     let config =
