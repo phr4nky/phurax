@@ -83,6 +83,7 @@ pub mod eval;
 pub mod governance;
 mod image;
 pub mod leak;
+mod markup;
 pub mod mcp_client;
 pub mod pii;
 mod provider;

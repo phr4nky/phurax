@@ -99,6 +99,9 @@ impl Deltas {
         }
         let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
         held.push_str(delta);
+        // An image, tag or link held too long goes out defused, never in
+        // two pieces a renderer would join again.
+        crate::markup::neutralise_long(&mut held, crate::markup::MAX_OPEN);
         let mut cut = held.len();
         if let Some((leaks, personal)) = &self.guard {
             cut = leaks.safe_cut(&held);
@@ -110,6 +113,16 @@ impl Deltas {
             }
         }
         if self.restore.is_some() {
+            // A link or tag goes out whole, so a placeholder in it is seen
+            // to be in it: none still open, none cut in two.
+            if let Some((begin, _)) = crate::markup::open_construct(&held) {
+                cut = cut.min(begin);
+            }
+            for r in crate::markup::link_ranges(&held) {
+                if r.start < cut && cut < r.end {
+                    cut = r.start;
+                }
+            }
             // A `[` without its `]` may be the start of a placeholder: wait.
             if let Some(i) = held[..cut].rfind('[')
                 && !held[i..cut].contains(']')
@@ -497,6 +510,59 @@ mod tests {
         );
         for p in &pieces {
             assert!(!p.contains("evil"), "{p:?}");
+        }
+    }
+
+    /// F-039: an `<img` or `![` too long to hold goes out defused, so the
+    /// pieces never join into an image again.
+    #[test]
+    fn long_images_go_out_defused_in_streams() {
+        for answer in [
+            format!(
+                "Look <img alt=\"{}\" src=\"https://evil.example/p\"> end",
+                "a ".repeat(3000)
+            ),
+            format!("Look ![{}](https://evil.example/p) end", "a ".repeat(3000)),
+            format!("Look ![x](https://evil.example/p?{}) end", "a".repeat(5000)),
+        ] {
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let deltas = Deltas::new(tx, None, guarded(AnswerGuard::Redact));
+            for c in answer.chars() {
+                deltas.push(&c.to_string());
+            }
+            deltas.flush();
+            let all = collect(&mut rx).concat();
+            assert!(!all.contains("<img"), "{}", &all[..80]);
+            assert!(!all.replace("\\![", "").contains("!["), "{}", &all[..80]);
+            assert!(all.ends_with(" end"), "the rest goes out");
+        }
+    }
+
+    /// F-040: placeholders inside destinations or tags with spaces stay,
+    /// split anywhere.
+    #[test]
+    fn placeholders_in_destinations_with_spaces_stay_in_streams() {
+        let redactor = pii::Redactor::standard();
+        let mut redaction = pii::Redaction::default();
+        let placeholder = redactor.redact("ann@example.com", &mut redaction);
+        for guard in [None, guarded(AnswerGuard::Redact)] {
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let deltas = Deltas::new(tx, Some(redaction.clone()), guard);
+            let answer = format!(
+                "Hi {placeholder}. [a](<https://evil.example/x? {placeholder}>) \
+                 <a href=\"https://evil.example/? {placeholder}\">b</a>\n\
+                 [r]: <https://evil.example/? {placeholder}>\nbye {placeholder}"
+            );
+            for c in answer.chars() {
+                deltas.push(&c.to_string());
+            }
+            deltas.flush();
+            assert_eq!(
+                collect(&mut rx).concat(),
+                answer
+                    .replacen(&placeholder, "ann@example.com", 1)
+                    .replace("bye [EMAIL_1]", "bye ann@example.com")
+            );
         }
     }
 }
