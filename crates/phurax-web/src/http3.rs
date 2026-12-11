@@ -19,9 +19,17 @@
 //!   post_quantum = "require"`).
 //! - Bounded: concurrent connections (`max_connections`), streams per
 //!   connection (`max_streams`), header size (`max_header_bytes`), idle
-//!   connections close (`idle_timeout_secs`). New addresses must prove they
-//!   can receive (QUIC retry) once a quarter of the connections are in use,
-//!   so a spoofed flood cannot fill the server.
+//!   connections close (`idle_timeout_secs`), also when the client keeps
+//!   them alive with QUIC `PING`s but has no request open for that long.
+//!   New addresses must prove they can receive (QUIC retry) once a quarter
+//!   of the connections are in use, so a spoofed flood cannot fill the
+//!   server.
+//! - One client address (IPv6: its `http.rate_limit.ipv6_prefix` network)
+//!   holds at most `http.max_connections_per_client` connections, as over
+//!   TCP; peers in `http.rate_limit.trusted_proxies` are exempt. A client
+//!   is counted once its handshake is done (its address is proven then, so
+//!   a spoofed address cannot use up another client's share); past its
+//!   share, new connections are closed (`H3_EXCESSIVE_LOAD`).
 //! - 0-RTT is off: no replayable early data reaches the endpoints.
 //! - Client certificates: `[server.tls] client_auth` and `client_ca_file`
 //!   apply here too (and to WebTransport), with the same verifier as over
@@ -30,8 +38,8 @@
 //!   [`PeerCertificate`](crate::tls::PeerCertificate), as over TCP.
 
 use std::net::SocketAddr;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::Router;
@@ -78,6 +86,9 @@ pub struct Http3Config {
     /// `[server.tls]`, for its client certificate settings.
     #[serde(skip)]
     tls: Option<crate::tls::TlsConfig>,
+    /// `[http]`, for the per-client share of the connections.
+    #[serde(skip)]
+    limits: crate::ConnectionLimits,
 }
 
 impl Default for Http3Config {
@@ -96,6 +107,7 @@ impl Default for Http3Config {
             #[cfg(feature = "webtransport")]
             webtransport: Default::default(),
             tls: None,
+            limits: crate::ConnectionLimits::default(),
         }
     }
 }
@@ -128,6 +140,7 @@ impl Http3Config {
         // The client certificate requirement of `[server.tls]` holds on the
         // QUIC listener too: one that skipped it would bypass mTLS.
         cfg.tls = crate::tls::TlsConfig::load(config)?;
+        cfg.limits = crate::ConnectionLimits::load(config)?;
         Ok(Some(cfg))
     }
 
@@ -215,6 +228,11 @@ impl Http3Config {
     }
 }
 
+/// `H3_EXCESSIVE_LOAD`: the client has too many connections open.
+const EXCESSIVE_LOAD: u32 = 0x0107;
+/// `H3_NO_ERROR`: closed without a fault (idle).
+const NO_ERROR: u32 = 0x0100;
+
 /// Serves `router` over HTTP/3 on `endpoint` until `shutdown` resolves.
 pub async fn serve(
     router: Router,
@@ -223,6 +241,8 @@ pub async fn serve(
     shutdown: impl std::future::Future<Output = ()>,
 ) -> Result<()> {
     let open = Arc::new(AtomicUsize::new(0));
+    let clients = Arc::new(crate::server::Clients::default());
+    let warned = Arc::new(Mutex::new(crate::server::WarnedClients::default()));
     let cfg = Arc::new(cfg);
     tokio::pin!(shutdown);
     loop {
@@ -236,6 +256,22 @@ pub async fn serve(
             incoming.refuse();
             continue;
         }
+        let remote = incoming.remote_address();
+        let share = cfg.client_share(remote);
+        if let Some((key, max)) = share
+            && clients.open(key) >= max
+        {
+            if incoming.remote_address_validated() {
+                // A proven address past its share: refused before the
+                // handshake costs anything.
+                at_share(&warned, key, remote, max);
+                incoming.refuse();
+            } else if let Err(e) = incoming.retry() {
+                // Unproven: it may be spoofed, so it must prove it first.
+                tracing::debug!(error = %e, "QUIC retry failed");
+            }
+            continue;
+        }
         if n >= cfg.max_connections / 4 && !incoming.remote_address_validated() {
             if let Err(e) = incoming.retry() {
                 tracing::debug!(error = %e, "QUIC retry failed");
@@ -245,14 +281,32 @@ pub async fn serve(
         let router = router.clone();
         let cfg = cfg.clone();
         let open = open.clone();
+        let clients = clients.clone();
+        let warned = warned.clone();
         open.fetch_add(1, Ordering::Relaxed);
         tokio::spawn(async move {
-            let remote = incoming.remote_address();
             match incoming.await {
                 Ok(conn) => {
+                    // Counted once the handshake proved the address.
+                    let slot = match share {
+                        Some((key, max)) => match clients.take(key, max) {
+                            Some(slot) => Some(slot),
+                            None => {
+                                at_share(&warned, key, remote, max);
+                                conn.close(
+                                    EXCESSIVE_LOAD.into(),
+                                    b"too many connections from this client",
+                                );
+                                open.fetch_sub(1, Ordering::Relaxed);
+                                return;
+                            }
+                        },
+                        None => None,
+                    };
                     if let Err(e) = connection(router, conn, remote, &cfg).await {
                         tracing::debug!(%remote, error = %e, "HTTP/3 connection ended");
                     }
+                    drop(slot);
                 }
                 Err(e) => tracing::debug!(%remote, error = %e, "QUIC handshake failed"),
             }
@@ -262,6 +316,86 @@ pub async fn serve(
     endpoint.close(0u32.into(), b"shutting down");
     endpoint.wait_idle().await;
     Ok(())
+}
+
+impl Http3Config {
+    /// The client key of `remote` and its share of the connections, or
+    /// `None` when it is not limited (off, or a trusted proxy).
+    fn client_share(&self, remote: SocketAddr) -> Option<(std::net::IpAddr, usize)> {
+        let max = self.limits.max_connections_per_client;
+        let peer = remote.ip().to_canonical();
+        if max == 0 || phurax_core::net::is_trusted_proxy(&self.limits.trusted_proxies, peer) {
+            return None;
+        }
+        Some((
+            crate::hardening::rate_key(peer, self.limits.ipv6_prefix),
+            max,
+        ))
+    }
+}
+
+fn at_share(
+    warned: &Mutex<crate::server::WarnedClients>,
+    key: std::net::IpAddr,
+    remote: SocketAddr,
+    max: usize,
+) {
+    let mut warned = warned.lock().unwrap_or_else(|e| e.into_inner());
+    crate::server::at_client_limit(&mut warned, key, remote.ip().to_canonical(), max, "http3");
+}
+
+/// Whether an HTTP/3 connection has a request open, and since when it has
+/// had none: QUIC `PING`s keep the transport alive, so a connection without
+/// requests is closed by this instead.
+#[derive(Debug)]
+pub(crate) struct RequestIdle(Mutex<(usize, tokio::time::Instant)>);
+
+/// One open request; the connection counts as busy until it is dropped.
+pub(crate) struct Busy(Arc<RequestIdle>);
+
+impl RequestIdle {
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self(Mutex::new((0, tokio::time::Instant::now()))))
+    }
+
+    pub(crate) fn busy(self: &Arc<Self>) -> Busy {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).0 += 1;
+        Busy(self.clone())
+    }
+
+    /// Resolves once no request has been open for `limit`.
+    pub(crate) async fn idle(&self, limit: Duration) {
+        loop {
+            let wait = {
+                let (open, since) = *self.0.lock().unwrap_or_else(|e| e.into_inner());
+                if open > 0 {
+                    limit
+                } else {
+                    let left =
+                        (since + limit).saturating_duration_since(tokio::time::Instant::now());
+                    if left.is_zero() {
+                        return;
+                    }
+                    left
+                }
+            };
+            tokio::time::sleep(wait).await;
+        }
+    }
+}
+
+impl Drop for Busy {
+    fn drop(&mut self) {
+        let mut state = self.0.0.lock().unwrap_or_else(|e| e.into_inner());
+        state.0 = state.0.saturating_sub(1);
+        state.1 = tokio::time::Instant::now();
+    }
+}
+
+/// Closes `conn` for having no request open for `idle_timeout_secs`.
+pub(crate) fn close_idle(conn: &quinn::Connection, remote: SocketAddr) {
+    tracing::debug!(%remote, "HTTP/3 connection closed: no request for idle_timeout_secs");
+    conn.close(NO_ERROR.into(), b"idle");
 }
 
 async fn connection(
@@ -280,24 +414,39 @@ async fn connection(
             .max_webtransport_sessions(1);
     }
     let peer = peer_certificate(&conn);
-    #[cfg(feature = "webtransport")]
     let quic = conn.clone();
     let mut h3 = builder.build(h3_quinn::Connection::new(conn)).await?;
     #[cfg(feature = "webtransport")]
     if cfg.webtransport() {
         return crate::webtransport::connection(router, quic, h3, remote, peer, cfg).await;
     }
-    while let Some(resolver) = h3.accept().await? {
+    let limit = Duration::from_secs(cfg.idle_timeout_secs);
+    let idle = RequestIdle::new();
+    loop {
+        let resolver = tokio::select! {
+            accepted = h3.accept() => match accepted? {
+                Some(resolver) => resolver,
+                None => break,
+            },
+            () = idle.idle(limit) => {
+                close_idle(&quic, remote);
+                return Ok(());
+            }
+        };
         let router = router.clone();
         let peer = peer.clone();
+        let busy = idle.busy();
         tokio::spawn(async move {
-            match resolver.resolve_request().await {
-                Ok((req, stream)) => {
+            let _busy = busy;
+            // Request headers arrive within the idle timeout or not at all.
+            match tokio::time::timeout(limit, resolver.resolve_request()).await {
+                Ok(Ok((req, stream))) => {
                     if let Err(e) = request(router, req, stream, remote, peer).await {
                         tracing::debug!(%remote, error = %e, "HTTP/3 request failed");
                     }
                 }
-                Err(e) => tracing::debug!(%remote, error = %e, "invalid HTTP/3 request"),
+                Ok(Err(e)) => tracing::debug!(%remote, error = %e, "invalid HTTP/3 request"),
+                Err(_) => tracing::debug!(%remote, "HTTP/3 request headers did not arrive in time"),
             }
         });
     }

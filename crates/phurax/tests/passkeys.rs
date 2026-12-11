@@ -35,14 +35,20 @@ impl Reports {
         Ok(principal.subject)
     }
 
-    /// Seconds until the principal expires for long-lived connections.
+    /// Seconds until long-lived connections of the principal close, and
+    /// until its credential expires: `<close> <expiry>`.
     #[get("/expiry")]
     #[authenticated]
     async fn expiry(&self, principal: Principal) -> Result<String> {
-        Ok(principal
-            .expires_at()
-            .and_then(|at| at.duration_since(std::time::SystemTime::now()).ok())
-            .map_or("none".into(), |left| left.as_secs().to_string()))
+        let left = |at: Option<SystemTime>| {
+            at.and_then(|at| at.duration_since(SystemTime::now()).ok())
+                .map_or("none".into(), |left| left.as_secs().to_string())
+        };
+        Ok(format!(
+            "{} {}",
+            left(principal.revalidate_at()),
+            left(principal.expires_at())
+        ))
     }
 
     #[post("/")]
@@ -558,12 +564,15 @@ async fn register_a_passkey_and_log_in_with_it() {
         get(&app, "/reports/mine", &passkey_session).await,
         (200, "alice".into())
     );
-    // WebSockets opened with it close within minutes (`exp`), so a logout
-    // or a removed passkey reaches them.
+    // WebSockets opened with it close within minutes (`revalidate_at`), so
+    // a logout or a removed passkey reaches them. That is no `exp`: paused
+    // agent runs of the caller are not cut to minutes.
     let (status, left) = get(&app, "/reports/expiry", &passkey_session).await;
     assert_eq!(status, 200);
-    let left: u64 = left.parse().expect("the passkey principal has an expiry");
+    let (left, exp) = left.split_once(' ').unwrap();
+    let left: u64 = left.parse().expect("the passkey principal has a bound");
     assert!((1..=300).contains(&left), "{left}");
+    assert_eq!(exp, "none");
     let token2 = csrf(&app, &passkey_session).await;
     let res = client()
         .post(app.url("/reports"))

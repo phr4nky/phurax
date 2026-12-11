@@ -192,6 +192,95 @@ async fn advertising_can_be_turned_off_or_redirected() {
     assert!(res.headers().get("alt-svc").is_none());
 }
 
+/// A raw QUIC connection that sends `PING`s every 100 ms (keeps the
+/// transport alive), with an HTTP/3 sender on it.
+async fn pinging(tls: &Tls, port: u16) -> Result<(quinn::Connection, Sender), String> {
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(tls.cert_der.clone().into()).unwrap();
+    let mut crypto = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_protocol_versions(&[&rustls::version::TLS13])
+    .unwrap()
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    crypto.alpn_protocols = vec![b"h3".to_vec()];
+    let quic = quinn::crypto::rustls::QuicClientConfig::try_from(crypto).unwrap();
+    let mut transport = quinn::TransportConfig::default();
+    transport.keep_alive_interval(Some(std::time::Duration::from_millis(100)));
+    let mut config = quinn::ClientConfig::new(Arc::new(quic));
+    config.transport_config(Arc::new(transport));
+    let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    endpoint.set_default_client_config(config);
+    let addr: SocketAddr = ([127, 0, 0, 1], port).into();
+    let conn = endpoint
+        .connect(addr, "localhost")
+        .unwrap()
+        .await
+        .map_err(|e| e.to_string())?;
+    let (mut driver, send) = h3::client::new(h3_quinn::Connection::new(conn.clone()))
+        .await
+        .map_err(|e| e.to_string())?;
+    tokio::spawn(async move {
+        let _ = std::future::poll_fn(|cx| driver.poll_close(cx)).await;
+        drop(endpoint);
+    });
+    Ok((conn, send))
+}
+
+/// The application error code a connection was closed with, if the server
+/// closed it within `within`.
+async fn closed_with(conn: &quinn::Connection, within: std::time::Duration) -> Option<u64> {
+    match tokio::time::timeout(within, conn.closed()).await {
+        Ok(quinn::ConnectionError::ApplicationClosed(close)) => Some(close.error_code.into_inner()),
+        Ok(other) => panic!("closed otherwise: {other}"),
+        Err(_) => None,
+    }
+}
+
+/// One client address holds at most `http.max_connections_per_client`
+/// QUIC connections, as over TCP; and a connection kept alive with QUIC
+/// `PING`s but without requests is closed after `idle_timeout_secs`.
+#[phurax::test]
+async fn a_client_gets_its_share_and_idle_connections_close() {
+    let tls = tls();
+    let app = app(
+        &tls,
+        &[
+            ("http.max_connections_per_client", 2.into()),
+            ("server.http3.idle_timeout_secs", 2.into()),
+        ],
+    )
+    .await;
+    let port = h3_port(&app).await;
+    let (a, mut sa) = pinging(&tls, port).await.unwrap();
+    let (b, mut sb) = pinging(&tls, port).await.unwrap();
+    assert_eq!(call(&mut sa, "GET", "/echo/hello", b"").await.0, 200);
+    assert_eq!(call(&mut sb, "GET", "/echo/hello", b"").await.0, 200);
+    // The third of the same address: refused before or right after its
+    // handshake, with H3_EXCESSIVE_LOAD.
+    match pinging(&tls, port).await {
+        Err(_) => {}
+        Ok((c, _)) => assert_eq!(
+            closed_with(&c, std::time::Duration::from_secs(3)).await,
+            Some(0x0107)
+        ),
+    }
+    // PINGs keep the transport alive, yet without a request the server
+    // closes both (H3_NO_ERROR), and the share is free again.
+    assert_eq!(
+        closed_with(&a, std::time::Duration::from_secs(6)).await,
+        Some(0x0100)
+    );
+    assert_eq!(
+        closed_with(&b, std::time::Duration::from_secs(6)).await,
+        Some(0x0100)
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let (_c, mut sc) = pinging(&tls, port).await.unwrap();
+    assert_eq!(call(&mut sc, "GET", "/echo/hello", b"").await.0, 200);
+}
+
 #[test]
 fn startup_errors_name_the_key() {
     let config =

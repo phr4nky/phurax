@@ -18,10 +18,13 @@
 //!   `http.rate_limit.ipv6_prefix` network, /64 by default) holds at most
 //!   that many connections; more are closed right after the accept, so one
 //!   host cannot take every slot. Peers listed in
-//!   `http.rate_limit.trusted_proxies` are not limited: behind a proxy the
-//!   peer is the proxy, which carries many clients (limit connections per
-//!   client on the proxy itself). Behind a proxy that is not listed, every
-//!   client shares the proxy's share, so list it or raise the limit.
+//!   `http.rate_limit.trusted_proxies` (addresses or CIDR ranges, e.g. the
+//!   pod network of a Kubernetes ingress controller) are not limited:
+//!   behind a proxy the peer is the proxy, which carries many clients (limit
+//!   connections per client on the proxy itself). Behind a proxy that is
+//!   not listed, every client shares the proxy's share, so list it or raise
+//!   the limit; the first time a client address reaches the limit, the log
+//!   says so with the address.
 //! - `header_read_timeout_secs` applies to every HTTP/1.1 request, also
 //!   while a kept-alive connection waits for its next one, and to the first
 //!   request of any connection (HTTP/2 included), counted from the accept.
@@ -57,8 +60,8 @@ pub struct ConnectionLimits {
     /// further ones are closed after the accept.
     pub max_connections_per_client: usize,
     /// Peers not limited per client: proxies that carry many clients
-    /// (`http.rate_limit.trusted_proxies`).
-    pub trusted_proxies: Vec<IpAddr>,
+    /// (`http.rate_limit.trusted_proxies`, addresses or CIDR ranges).
+    pub trusted_proxies: Vec<phurax_core::IpNet>,
     /// IPv6 clients are counted per network of this prefix length
     /// (`http.rate_limit.ipv6_prefix`).
     pub ipv6_prefix: u8,
@@ -112,8 +115,7 @@ impl ConnectionLimits {
             "http.max_connections_per_client",
             d.max_connections_per_client,
         )?;
-        let trusted_proxies: Vec<IpAddr> =
-            config.get_or("http.rate_limit.trusted_proxies", Vec::new())?;
+        let trusted_proxies = phurax_core::net::trusted_proxies(config)?;
         let ipv6_prefix: u8 = config.get_or("http.rate_limit.ipv6_prefix", d.ipv6_prefix)?;
         if !(1..=128).contains(&ipv6_prefix) {
             return Err(Error::config(format!(
@@ -123,7 +125,7 @@ impl ConnectionLimits {
         Ok(Self {
             max_connections,
             max_connections_per_client,
-            trusted_proxies: trusted_proxies.iter().map(IpAddr::to_canonical).collect(),
+            trusted_proxies,
             ipv6_prefix,
             header_read_timeout: Duration::from_secs(header),
             idle_timeout: (idle > 0).then(|| Duration::from_secs(idle)),
@@ -358,17 +360,24 @@ struct Hold {
 
 /// Open connections per client address.
 #[derive(Default)]
-struct Clients(Mutex<HashMap<IpAddr, usize>>);
+pub(crate) struct Clients(Mutex<HashMap<IpAddr, usize>>);
 
 /// One connection of a client, counted until dropped.
-struct ClientSlot {
+pub(crate) struct ClientSlot {
     clients: Arc<Clients>,
     key: IpAddr,
 }
 
 impl Clients {
+    /// How many connections `key` has open.
+    #[cfg(feature = "http3")]
+    pub(crate) fn open(&self, key: IpAddr) -> usize {
+        let map = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        map.get(&key).copied().unwrap_or(0)
+    }
+
     /// A slot for `key`, or `None` when it already has `max` open.
-    fn take(self: &Arc<Self>, key: IpAddr, max: usize) -> Option<ClientSlot> {
+    pub(crate) fn take(self: &Arc<Self>, key: IpAddr, max: usize) -> Option<ClientSlot> {
         let mut map = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let n = map.entry(key).or_insert(0);
         if *n >= max {
@@ -550,6 +559,54 @@ impl Slot {
     }
 }
 
+/// Client addresses already named in a "per-client limit reached"
+/// warning: each once (a proxy that is not in `trusted_proxies` shows up at
+/// once, a client that keeps hitting the limit does not flood the log).
+/// Bounded: past `WARNED_CLIENTS` addresses, at most one warning a minute.
+#[derive(Default)]
+pub(crate) struct WarnedClients {
+    seen: std::collections::HashSet<IpAddr>,
+    last_overflow: Option<Instant>,
+}
+
+const WARNED_CLIENTS: usize = 1024;
+
+/// Logs that `key` (the address `peer`, IPv6 as its network) reached the
+/// per-client connection limit of `listener` (`http` or `http3`), once per
+/// address.
+pub(crate) fn at_client_limit(
+    warned: &mut WarnedClients,
+    key: IpAddr,
+    peer: IpAddr,
+    max: usize,
+    listener: &str,
+) {
+    if warned.seen.contains(&key) {
+        return;
+    }
+    if warned.seen.len() >= WARNED_CLIENTS {
+        if warned
+            .last_overflow
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(60))
+        {
+            return;
+        }
+        warned.last_overflow = Some(Instant::now());
+    } else {
+        warned.seen.insert(key);
+    }
+    tracing::warn!(
+        client = %key,
+        %peer,
+        max,
+        listener,
+        "http.max_connections_per_client reached by {peer}: its further connections are closed. \
+         If {peer} is a proxy or load balancer that carries many clients, list it (or its \
+         network, e.g. \"10.0.0.0/8\") in http.rate_limit.trusted_proxies; otherwise raise \
+         http.max_connections_per_client (0 = off) if one host legitimately needs more"
+    );
+}
+
 /// Accepts connections until `shutdown` resolves, at most
 /// `limits.max_connections` at a time, and hands each to `handle` in its own
 /// task. Then lets open connections finish (up to 30 s).
@@ -568,7 +625,7 @@ where
     let slots = Arc::new(tokio::sync::Semaphore::new(limits.max_connections));
     let clients = Arc::new(Clients::default());
     let mut warned = false;
-    let mut warned_client = None::<Instant>;
+    let mut warned_clients = WarnedClients::default();
     tokio::pin!(shutdown);
     loop {
         // A free slot first, then the next client: past the cap, clients
@@ -604,7 +661,7 @@ where
         // them; a proxy that carries many clients is not limited here.
         let peer = addr.ip().to_canonical();
         let client = if limits.max_connections_per_client == 0
-            || limits.trusted_proxies.contains(&peer)
+            || phurax_core::net::is_trusted_proxy(&limits.trusted_proxies, peer)
         {
             None
         } else {
@@ -612,14 +669,13 @@ where
             match clients.take(key, limits.max_connections_per_client) {
                 Some(c) => Some(c),
                 None => {
-                    if warned_client.is_none_or(|t| t.elapsed() >= Duration::from_secs(60)) {
-                        warned_client = Some(Instant::now());
-                        tracing::warn!(
-                            client = %key,
-                            max = limits.max_connections_per_client,
-                            "http.max_connections_per_client reached: further connections of this client are closed"
-                        );
-                    }
+                    at_client_limit(
+                        &mut warned_clients,
+                        key,
+                        peer,
+                        limits.max_connections_per_client,
+                        "http",
+                    );
                     // Closed at once; the slot is free again.
                     drop(tcp);
                     continue;
@@ -965,7 +1021,7 @@ mod tests {
         // A trusted proxy carries many clients: not limited per client.
         let mut l = limits(100, 60_000, None);
         l.max_connections_per_client = 1;
-        l.trusted_proxies = vec!["127.0.0.1".parse().unwrap()];
+        l.trusted_proxies = vec!["127.0.0.0/8".parse().unwrap()];
         let (addr, task) = start(l).await;
         let _a = tokio::net::TcpStream::connect(addr).await.unwrap();
         let mut b = tokio::net::TcpStream::connect(addr).await.unwrap();
@@ -1059,6 +1115,22 @@ mod tests {
     }
 
     #[test]
+    fn a_client_at_its_limit_is_named_once() {
+        let mut warned = WarnedClients::default();
+        let ip = |i: u32| IpAddr::from(std::net::Ipv4Addr::from(0x0a00_0000 + i));
+        at_client_limit(&mut warned, ip(1), ip(1), 256, "http");
+        at_client_limit(&mut warned, ip(1), ip(1), 256, "http");
+        assert_eq!(warned.seen.len(), 1);
+        assert!(warned.last_overflow.is_none());
+        // Bounded: past the cap, at most one warning a minute.
+        for i in 2..=(WARNED_CLIENTS as u32 + 10) {
+            at_client_limit(&mut warned, ip(i), ip(i), 256, "http");
+        }
+        assert_eq!(warned.seen.len(), WARNED_CLIENTS);
+        assert!(warned.last_overflow.is_some());
+    }
+
+    #[test]
     fn configuration() {
         let load = |toml: &str| {
             ConnectionLimits::load(&Config::from_toml_str(toml, Profile::Prod).unwrap())
@@ -1070,14 +1142,18 @@ mod tests {
         .unwrap();
         assert_eq!(l, limits(5, 7_000, None));
         let l = load(
-            "[http]\nmax_connections_per_client = 3\n[http.rate_limit]\ntrusted_proxies = [\"::ffff:10.0.0.1\"]\nipv6_prefix = 48\n",
+            "[http]\nmax_connections_per_client = 3\n[http.rate_limit]\ntrusted_proxies = [\"::ffff:10.0.0.1\", \"10.244.0.0/16\"]\nipv6_prefix = 48\n",
         )
         .unwrap();
         assert_eq!(l.max_connections_per_client, 3);
         assert_eq!(
             l.trusted_proxies,
-            vec!["10.0.0.1".parse::<IpAddr>().unwrap()]
+            vec![
+                "10.0.0.1".parse::<phurax_core::IpNet>().unwrap(),
+                "10.244.0.0/16".parse().unwrap()
+            ]
         );
+        assert!(load("[http.rate_limit]\ntrusted_proxies = [\"::/0\"]\n").is_err());
         assert_eq!(l.ipv6_prefix, 48);
         assert!(load("[http.rate_limit]\nipv6_prefix = 0\n").is_err());
         assert!(load("[http]\nmax_connections = 0\n").is_err());

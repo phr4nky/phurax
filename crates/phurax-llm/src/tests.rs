@@ -2256,6 +2256,41 @@ mod agents {
         assert_eq!(err.status().as_u16(), 409, "{err}");
         assert_eq!(cancelled(110), 0);
 
+        // The bound an API key or a passkey session puts on open
+        // connections (`revalidate_at`, minutes) is no end of the login: the
+        // call can still be decided for `requester_ttl_secs`.
+        let mut caller = support("acme");
+        caller.claims = json!({"auth": "api_key", "api_key_id": "k1", "revalidate_at": now + 900});
+        fake.queue(
+            200,
+            tool_use(
+                json!([{"type": "tool_use", "id": "tu_1", "name": "t_cancel", "input": {"order": 111}}]),
+            ),
+        );
+        let pending = agent
+            .run(&caller, "Cancel order 111")
+            .await
+            .unwrap()
+            .pending
+            .unwrap();
+        let exp = pending.requester_expires_at.expect("bounded");
+        assert!((now + 3600..=now + 3602).contains(&exp), "{exp}");
+        // A key with an expiry of its own bounds it (`exp`).
+        caller.claims["exp"] = json!(now + 600);
+        fake.queue(
+            200,
+            tool_use(
+                json!([{"type": "tool_use", "id": "tu_1", "name": "t_cancel", "input": {"order": 112}}]),
+            ),
+        );
+        let pending = agent
+            .run(&caller, "Cancel order 112")
+            .await
+            .unwrap()
+            .pending
+            .unwrap();
+        assert_eq!(pending.requester_expires_at, Some(now + 600));
+
         // The window is configurable, within ttl_secs.
         let bad = config(
             &base,

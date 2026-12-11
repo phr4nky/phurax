@@ -109,7 +109,7 @@ pub(crate) enum IncomingContext {
     /// Every caller (the behaviour of plain OpenTelemetry).
     Always,
     /// Only a peer in `http.rate_limit.trusted_proxies`.
-    TrustedProxies(Vec<std::net::IpAddr>),
+    TrustedProxies(Vec<phurax_core::IpNet>),
     /// No caller: every request starts a new trace.
     Never,
 }
@@ -118,13 +118,9 @@ impl IncomingContext {
     pub(crate) fn load(config: &Config) -> Result<Self> {
         let cfg: OtelConfig = config.get_section("otel")?;
         match cfg.trust_incoming_context.as_deref() {
-            None | Some("trusted_proxies") => {
-                let trusted: Vec<std::net::IpAddr> =
-                    config.get_or("http.rate_limit.trusted_proxies", Vec::new())?;
-                Ok(Self::TrustedProxies(
-                    trusted.into_iter().map(|ip| ip.to_canonical()).collect(),
-                ))
-            }
+            None | Some("trusted_proxies") => Ok(Self::TrustedProxies(
+                phurax_core::net::trusted_proxies(config)?,
+            )),
             Some("always") => Ok(Self::Always),
             Some("never") => Ok(Self::Never),
             Some(other) => Err(Error::config(format!(
@@ -145,7 +141,8 @@ impl IncomingContext {
             Self::Always => true,
             Self::Never => false,
             Self::TrustedProxies(trusted) => {
-                let is_trusted = |ip: std::net::IpAddr| trusted.contains(&ip.to_canonical());
+                let is_trusted =
+                    |ip: std::net::IpAddr| phurax_core::net::is_trusted_proxy(trusted, ip);
                 if !peer.is_some_and(is_trusted) {
                     return false;
                 }
@@ -701,6 +698,15 @@ mod tests {
         // Only trusted hops: the request started inside.
         assert!(behind.trusts(Some(proxy), &xff("10.0.0.2")));
         assert!(behind.trusts(Some(proxy), &xff("10.0.0.2:4711")));
+        // Trusted proxies may be networks.
+        let pods = IncomingContext::load(&config(
+            "[http.rate_limit]\ntrusted_proxies = [\"10.244.0.0/16\"]\n",
+        ))
+        .unwrap();
+        let pod: std::net::IpAddr = "10.244.7.1".parse().unwrap();
+        assert!(pods.trusts(Some(pod), &xff("10.244.3.2")));
+        assert!(!pods.trusts(Some(pod), &xff("203.0.113.9, 10.244.3.2")));
+        assert!(!pods.trusts(Some("10.245.0.1".parse().unwrap()), &xff("10.244.3.2")));
     }
 
     #[test]

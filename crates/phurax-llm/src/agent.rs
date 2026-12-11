@@ -1048,8 +1048,10 @@ impl Agent {
             requester_roles: principal
                 .map(|p| p.roles.iter().cloned().collect())
                 .unwrap_or_default(),
-            // A credential without an end of its own (API key, client
-            // certificate) is trusted for `requester_ttl_secs` only.
+            // A credential without an end of its own (API key without an
+            // expiry, passkey session, client certificate) is trusted for
+            // `requester_ttl_secs` only. Its `revalidate_at` (minutes, for
+            // open connections) is not its end and does not count here.
             requester_expires_at: principal.map(|p| {
                 crate::approval::login_expires_at(&p.claims).unwrap_or_else(|| {
                     crate::approval::now_secs() + self.llm.inner.approval_requester_ttl.as_secs()

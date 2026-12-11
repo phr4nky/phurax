@@ -45,8 +45,10 @@ pub struct PendingApproval {
     #[serde(default)]
     pub requester_roles: Vec<String>,
     /// When the caller's login ends (Unix seconds): the `exp` claim of its
-    /// token, or for a credential without one (API key, client
-    /// certificate) `[llm.approvals] requester_ttl_secs` after the call.
+    /// token, or for a credential without one (API key without an expiry,
+    /// passkey session, client certificate) `[llm.approvals]
+    /// requester_ttl_secs` after the call. The shorter bound on open
+    /// connections (`revalidate_at`) does not count here.
     /// After that the call can no longer be decided: the run is discarded
     /// and the caller has to ask again.
     #[serde(default)]

@@ -26,7 +26,7 @@ pub use container::{
 };
 pub use error::{Error, Result};
 pub use extension::{Extension, HealthCheck, HealthStatus};
-pub use net::{NetworkConfig, PostQuantum, tls_provider};
+pub use net::{IpNet, NetworkConfig, PostQuantum, tls_provider};
 pub use request::RequestId;
 pub use secrets::{Secret, SecretSource, Secrets};
 pub use security::{
