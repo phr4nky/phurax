@@ -26,7 +26,9 @@
 //! - **Tool descriptions are untrusted.** A description or schema that looks
 //!   like a prompt injection (tool poisoning) drops the tool, with a warning.
 //!   The definitions are read once and kept, so a server cannot change them
-//!   later (no rug pull).
+//!   later (no rug pull). With `as_user = true` they are read and kept per
+//!   caller (tenant and subject): what one user is shown never decides what
+//!   another is offered.
 //! - **The same guards as local tools.** Who may use them (`roles`, default
 //!   any logged-in caller), the output guard on results, the audit log
 //!   (`agent.tool tickets__search_tickets`) and the metrics.
@@ -52,6 +54,60 @@ const PROTOCOL_VERSION: &str = "2025-06-18";
 const MAX_PAGES: usize = 10;
 /// The longest model-facing tool name providers accept.
 const MAX_TOOL_NAME: usize = 64;
+/// Callers whose tool definitions or agent card a client keeps at most;
+/// with more, one is forgotten (and read again on its next use).
+const MAX_CALLERS: usize = 4096;
+
+/// Whose view of a remote (tool list, agent card, session) a call uses:
+/// the application's, or with `as_user` the caller's, by tenant and
+/// subject (JSON-encoded, so no two callers share a key).
+pub(crate) fn caller_key(as_user: bool, principal: Option<&Principal>) -> String {
+    match (as_user, principal) {
+        (false, _) => "application".into(),
+        (true, Some(p)) => format!(
+            "user:{}",
+            serde_json::to_string(&(p.tenant.as_deref(), p.subject.as_str())).unwrap_or_default()
+        ),
+        (true, None) => "nobody".into(),
+    }
+}
+
+/// What a client reads from a remote once per caller (see [`caller_key`])
+/// and keeps: a failed read is not kept, at most [`MAX_CALLERS`] are.
+pub(crate) struct PerCaller<T> {
+    cells: Mutex<HashMap<String, Arc<tokio::sync::OnceCell<Arc<T>>>>>,
+}
+
+impl<T> Default for PerCaller<T> {
+    fn default() -> Self {
+        Self {
+            cells: Mutex::new(HashMap::new()),
+        }
+    }
+}
+
+impl<T> PerCaller<T> {
+    /// The value kept for `key`, read with `read` on first use.
+    pub(crate) async fn get_or_try_init<F, Fut>(&self, key: String, read: F) -> Result<Arc<T>>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<T>>,
+    {
+        let cell = {
+            let mut cells = self.cells.lock().unwrap_or_else(|e| e.into_inner());
+            if cells.len() >= MAX_CALLERS
+                && !cells.contains_key(&key)
+                && let Some(any) = cells.keys().next().cloned()
+            {
+                cells.remove(&any);
+            }
+            cells.entry(key).or_default().clone()
+        };
+        cell.get_or_try_init(|| async { read().await.map(Arc::new) })
+            .await
+            .cloned()
+    }
+}
 
 /// `[mcp_clients.<name>]`.
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -92,8 +148,8 @@ pub struct McpClient {
     name: String,
     rest: RestClient,
     config: McpClientConfig,
-    /// Tool definitions, read once.
-    tools: tokio::sync::OnceCell<Vec<RemoteTool>>,
+    /// Tool definitions, read once (per caller with `as_user`).
+    tools: PerCaller<Vec<RemoteTool>>,
     /// `Mcp-Session-Id` per caller (or the application), with the
     /// negotiated protocol version.
     sessions: Mutex<HashMap<String, Session>>,
@@ -143,7 +199,7 @@ impl McpClient {
             name: name.to_string(),
             rest,
             config,
-            tools: tokio::sync::OnceCell::new(),
+            tools: PerCaller::default(),
             sessions: Mutex::new(HashMap::new()),
         })
     }
@@ -169,13 +225,14 @@ impl McpClient {
         }
     }
 
-    /// The allowed tools the server offers; read on first use, as
-    /// `principal`, and kept.
-    pub async fn tools(&self, principal: Option<&Principal>) -> Result<&[RemoteTool]> {
+    /// The allowed tools the server offers; read on first use and kept, as
+    /// the application, or with `as_user` as `principal` and for it alone.
+    pub async fn tools(&self, principal: Option<&Principal>) -> Result<Arc<Vec<RemoteTool>>> {
         self.tools
-            .get_or_try_init(|| self.list(principal))
+            .get_or_try_init(caller_key(self.config.as_user, principal), || {
+                self.list(principal)
+            })
             .await
-            .map(Vec::as_slice)
     }
 
     async fn list(&self, principal: Option<&Principal>) -> Result<Vec<RemoteTool>> {
@@ -266,14 +323,7 @@ impl McpClient {
 
     /// Whose session a call uses.
     fn session_key(&self, principal: Option<&Principal>) -> String {
-        match principal.filter(|_| self.config.as_user) {
-            Some(p) => format!(
-                "user:{}:{}",
-                p.tenant.as_deref().unwrap_or_default(),
-                p.subject
-            ),
-            None => "application".into(),
-        }
+        caller_key(self.config.as_user, principal)
     }
 
     /// A JSON-RPC request in a session; a session the server forgot (`404`)

@@ -1061,6 +1061,10 @@ impl Llm {
         mut chat: Chat,
     ) -> Result<(T, Usage)> {
         chat.schema = Some(strict_schema(schemars::schema_for!(T).to_value()));
+        let purpose = chat
+            .purpose
+            .as_deref()
+            .and_then(|name| self.inner.purposes.get(name));
         let (reply, redaction) = self.run(chat).await?;
         if reply.stop != Stop::End {
             return Err(Error::internal(anyhow::anyhow!(
@@ -1075,6 +1079,16 @@ impl Llm {
                 reply.model
             ))
         })?;
+        // The answer guard on what the application reads: the decoded
+        // strings, keys and numbers (the JSON text was checked as well, but
+        // its escapes hide tags, images and split secrets). Before personal
+        // data is put back, as for text answers.
+        let personal = self.redactor_for(purpose).1;
+        let (checked, _) = self
+            .inner
+            .leaks
+            .check_json(&mut value, personal.as_ref(), &reply.model);
+        checked?;
         if self.inner.restore {
             redaction.restore_json(&mut value);
         }
@@ -1527,6 +1541,15 @@ impl Llm {
         fn clean_json(v: &mut Value, clean: &mut dyn FnMut(&str) -> String) {
             match v {
                 Value::String(s) => *s = clean(s),
+                // A card or phone number written as a JSON number: its
+                // digits are read, and replaced as a string.
+                Value::Number(n) => {
+                    let digits = n.to_string();
+                    let cleaned = clean(&digits);
+                    if cleaned != digits {
+                        *v = Value::String(cleaned);
+                    }
+                }
                 Value::Array(items) => items.iter_mut().for_each(|v| clean_json(v, clean)),
                 // Keys go to the model too: the object is built anew.
                 Value::Object(map) => {
