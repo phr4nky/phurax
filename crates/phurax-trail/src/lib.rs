@@ -339,6 +339,59 @@ fn sortable_time(t: &str) -> Option<String> {
     ok.then(|| format!("{}T{}.{frac:0<9}", &main[..10], &main[11..]))
 }
 
+/// Whether a JSON text has an object with the same key twice, at any depth
+/// (keys compared after unescaping). `serde_json` keeps the last of
+/// duplicate keys, other readers the first: a record must mean one thing.
+fn has_duplicate_keys(text: &str) -> bool {
+    use serde::de::{Deserialize, Deserializer, Error, MapAccess, SeqAccess, Visitor};
+
+    struct Unique;
+    impl<'de> Deserialize<'de> for Unique {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            d.deserialize_any(Unique)
+        }
+    }
+    impl<'de> Visitor<'de> for Unique {
+        type Value = Unique;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("JSON")
+        }
+        fn visit_bool<E>(self, _: bool) -> Result<Unique, E> {
+            Ok(Unique)
+        }
+        fn visit_i64<E>(self, _: i64) -> Result<Unique, E> {
+            Ok(Unique)
+        }
+        fn visit_u64<E>(self, _: u64) -> Result<Unique, E> {
+            Ok(Unique)
+        }
+        fn visit_f64<E>(self, _: f64) -> Result<Unique, E> {
+            Ok(Unique)
+        }
+        fn visit_str<E>(self, _: &str) -> Result<Unique, E> {
+            Ok(Unique)
+        }
+        fn visit_unit<E>(self) -> Result<Unique, E> {
+            Ok(Unique)
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Unique, A::Error> {
+            while seq.next_element::<Unique>()?.is_some() {}
+            Ok(Unique)
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Unique, A::Error> {
+            let mut seen = std::collections::HashSet::new();
+            while let Some(key) = map.next_key::<String>()? {
+                if !seen.insert(key) {
+                    return Err(A::Error::custom("duplicate key"));
+                }
+                map.next_value::<Unique>()?;
+            }
+            Ok(Unique)
+        }
+    }
+    serde_json::from_str::<Unique>(text).is_err()
+}
+
 /// Where a JSON log line may carry the record: the field [`FIELD`] at the
 /// top level (Phurax's JSON logs), under `fields` (tracing's JSON format
 /// without flattening), or under `jsonPayload` (Google Cloud Logging).
@@ -420,6 +473,17 @@ pub fn verify_from<'a>(
             report.errors.push("a record is not JSON".into());
             continue;
         };
+        // The record, or the log line that carries it, says one thing
+        // to this verifier and another to a reader that keeps the first of
+        // duplicate keys.
+        if has_duplicate_keys(&text) || has_duplicate_keys(line.trim()) {
+            report.errors.push(format!(
+                "a record (chain {}, seq {}) or its log line has a duplicate key: it reads \
+                 differently in other JSON readers",
+                value["chain"], value["seq"]
+            ));
+            continue;
+        }
         if value["v"] != json!(1) && value["v"] != json!(VERSION) {
             report
                 .errors
@@ -595,6 +659,9 @@ fn verify_chain(
                         .verify(&message, &sig)
                         .is_ok()
             });
+            if value["v"] == json!(1) {
+                check_v1_fields(chain, seq, kind, value, seq == last, report);
+            }
             if ok {
                 signed += 1;
                 last_signed = Some(seq);
@@ -654,6 +721,46 @@ fn verify_chain(
         report.heads.push((chain.to_string(), head));
     }
     report.chains.push((chain.to_string(), first, last, signed));
+}
+
+/// A version 1 signature covers only chain, seq, kind, prev and at; the
+/// rest of a record is covered only by the next record's `prev`. Fields
+/// that version 1 writers never wrote are refused; the `info` of a start
+/// record that ends its chain is reported as unverified.
+fn check_v1_fields(
+    chain: &str,
+    seq: u64,
+    kind: &str,
+    value: &Value,
+    is_last: bool,
+    report: &mut Report,
+) {
+    const SIGNED: [&str; 9] = [
+        "v", "chain", "seq", "prev", "at", "kind", "key", "alg", "sig",
+    ];
+    let Some(fields) = value.as_object() else {
+        return;
+    };
+    let extra: Vec<&str> = fields
+        .keys()
+        .map(String::as_str)
+        .filter(|k| {
+            !SIGNED.contains(k) && !(kind == "start" && matches!(*k, "public_key" | "info"))
+        })
+        .collect();
+    if !extra.is_empty() {
+        report.errors.push(format!(
+            "{chain}: record {seq} (format v1) has fields not covered by its signature, which \
+             version 1 writers never wrote: {}",
+            extra.join(", ")
+        ));
+    }
+    if is_last && kind == "start" && value["info"].as_object().is_some_and(|i| !i.is_empty()) {
+        report.warnings.push(format!(
+            "{chain}: the info of start record {seq} (format v1) is not covered by its signature \
+             and no later record follows it: unverified"
+        ));
+    }
 }
 
 #[cfg(test)]
@@ -843,6 +950,106 @@ mod tests {
         let r = check(&[start], &trusted);
         assert!(r.ok(), "{r:?}");
         assert_eq!(r.chains, vec![("old/1".into(), 0, 0, 1)]);
+    }
+
+    /// The verifier keeps the last of duplicate keys; a reader that keeps
+    /// the first would see values no signature covers. Records (and the log
+    /// lines around them) with duplicate keys are refused.
+    #[test]
+    fn duplicate_keys_are_refused() {
+        let (lines, trusted) = trail();
+        let last = lines.len() - 1;
+        let mut forged = lines.clone();
+        forged[last] =
+            lines[last].replacen('{', r#"{"kind":"event","at":"2030-01-01T00:00:00Z","#, 1);
+        let r = check(&forged, &trusted);
+        assert!(
+            r.errors.iter().any(|e| e.contains("duplicate key")),
+            "{r:?}"
+        );
+        // Nested, in an event bound by the next record's hash.
+        let mut forged = lines.clone();
+        forged[1] = lines[1].replacen(r#""action":"#, r#""action":"MARKER","action":"#, 1);
+        let r = check(&forged, &trusted);
+        assert!(
+            r.errors.iter().any(|e| e.contains("duplicate key")),
+            "{r:?}"
+        );
+        // Two record fields in one log line.
+        let mut forged = lines.clone();
+        forged[last] = format!(
+            r#"{{{}:{},{}:{}}}"#,
+            json!(FIELD),
+            json!(lines[1]),
+            json!(FIELD),
+            json!(lines[last])
+        );
+        let r = check(&forged, &trusted);
+        assert!(
+            r.errors.iter().any(|e| e.contains("duplicate key")),
+            "{r:?}"
+        );
+        // Escaped and plain spellings of one key are the same key.
+        let mut forged = lines.clone();
+        forged[last] = lines[last].replacen('{', r#"{"\u006bind":"event","#, 1);
+        assert!(!check(&forged, &trusted).ok());
+        // Keys that only look alike are fine (the intact trail verifies).
+        assert!(check(&lines, &trusted).ok());
+    }
+
+    /// A version 1 signature covers only chain, seq, kind, prev and at:
+    /// fields its writer never put there are not covered, and on the last
+    /// record no later hash covers them either.
+    #[test]
+    fn version_1_records_with_fields_outside_the_signature_are_refused() {
+        let k = key("t1");
+        let trusted = BTreeMap::from([("t1".to_string(), k.public_key())]);
+        let v1 = |seq: u64, kind: &str, prev: &str, extra: Value| {
+            let at = "2026-12-09T10:00:00Z";
+            let sig = k
+                .sign(&signed_message("old/1", seq, kind, prev, at))
+                .unwrap();
+            let mut r = json!({
+                "v": 1, "chain": "old/1", "seq": seq, "prev": prev, "at": at, "kind": kind,
+                "key": "t1", "alg": ALGORITHM, "sig": sig,
+            });
+            for (key, value) in extra.as_object().unwrap() {
+                r[key] = value.clone();
+            }
+            r.to_string()
+        };
+        let start = v1(
+            0,
+            "start",
+            "",
+            json!({"public_key": k.public_key(), "info": {}}),
+        );
+        let stop = v1(1, "stop", &hash(&start), json!({}));
+        let r = check(&[start.clone(), stop], &trusted);
+        assert!(r.ok(), "{r:?}");
+        let forged = v1(
+            1,
+            "stop",
+            &hash(&start),
+            json!({"event": {"action": "MARKER"}}),
+        );
+        let r = check(&[start.clone(), forged], &trusted);
+        assert!(
+            r.errors
+                .iter()
+                .any(|e| e.contains("not covered by its signature") && e.contains("event")),
+            "{r:?}"
+        );
+        // The info of a version 1 start record that ends the chain is not
+        // covered by anything: reported.
+        let alone = v1(
+            0,
+            "start",
+            "",
+            json!({"public_key": k.public_key(), "info": {"app": "MARKER"}}),
+        );
+        let r = check(&[alone], &trusted);
+        assert!(r.warnings.iter().any(|w| w.contains("info")), "{r:?}");
     }
 
     #[test]

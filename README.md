@@ -3572,7 +3572,10 @@ characters escaped (`\u{1b}`), so a tampered log cannot hide its errors on the t
   records, and the stop at shutdown are signed, so the chain cannot be computed again without the
   signing key. Records of format v2 sign their whole content (chain, sequence, previous hash,
   time, kind, key and the start record's public key); `cargo-phurax audit-trail verify` checks v1
-  and v2 trails. The verifier reads the `audit_trail` field at the top level of a log line, under
+  and v2 trails. A v1 signature covers only chain, sequence, kind, previous hash and time: a v1
+  signed record with fields its writer never wrote fails, and the `info` of a v1 start record that
+  ends its chain is reported as unverified. A record or log line with a duplicate JSON key fails
+  (readers disagree on which value counts). The verifier reads the `audit_trail` field at the top level of a log line, under
   `fields`, under `jsonPayload` or under `jsonPayload.fields`; extract records wrapped elsewhere
   first.
 - The writer queue holds 65,536 events. When it is full, events are dropped (never blocking a
