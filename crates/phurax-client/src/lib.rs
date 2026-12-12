@@ -292,7 +292,9 @@ fn target_allowed(url: &Url, base: Option<&Url>, allowed_hosts: &[String]) -> Re
     let host = url.host_str().unwrap_or("");
     match base {
         Some(b) => {
-            let inside = b.origin() == url.origin() && url.path().starts_with(b.path());
+            let inside = b.origin() == url.origin()
+                && url.path().starts_with(b.path())
+                && !url.path().split('/').any(decodes_to_dot_segment);
             if !inside && !host_allowed(allowed_hosts, host) {
                 return Err(if b.origin() == url.origin() {
                     format!(
@@ -324,6 +326,31 @@ fn has_dot_segment(path: &str) -> bool {
         let seg = seg.to_ascii_lowercase().replace("%2e", ".");
         seg == "." || seg == ".."
     })
+}
+
+/// Whether one path segment, percent-decoded once, holds a `.` or `..`
+/// step between `/` or `\`: a backend or proxy that decodes `%2F` / `%5C`
+/// before routing would move `..%2Fx` out of the base path.
+fn decodes_to_dot_segment(seg: &str) -> bool {
+    let b = seg.as_bytes();
+    let mut decoded = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        let hex = |c: u8| (c as char).to_digit(16);
+        if b[i] == b'%'
+            && i + 2 < b.len()
+            && let (Some(h), Some(l)) = (hex(b[i + 1]), hex(b[i + 2]))
+        {
+            decoded.push((h * 16 + l) as u8);
+            i += 3;
+            continue;
+        }
+        decoded.push(b[i]);
+        i += 1;
+    }
+    decoded
+        .split(|&c| c == b'/' || c == b'\\')
+        .any(|part| part == b"." || part == b"..")
 }
 
 /// Why a relative path cannot be sent as written, if so: control
@@ -565,7 +592,15 @@ impl RestClient {
                 if let Some(why) = unsendable(path_or_url) {
                     return Err(refuse(why.into()));
                 }
-                if has_dot_segment(rel) || loses_segments(rel) {
+                if has_dot_segment(rel)
+                    || loses_segments(rel)
+                    || rel
+                        .split(['?', '#'])
+                        .next()
+                        .unwrap_or("")
+                        .split('/')
+                        .any(decodes_to_dot_segment)
+                {
                     return Err(refuse(
                         "the path has a `.` or `..` segment, which would change where it goes \
                          (a value from a caller belongs in encode_segment, and a segment that \
@@ -656,14 +691,22 @@ impl Component for RestClient {
 /// segments, also percent-encoded. It comes out as `%2E` / `%2E%2E`, and
 /// [`RestClient::url`] refuses a path with such a segment (`400`), so the
 /// request never goes to another endpoint.
+///
+/// A value with a `.` or `..` part between `/` or `\` (`../x`) gets those
+/// separators encoded twice (`..%252Fx`): a backend or proxy that decodes
+/// `%2F` before routing sees `..%2Fx`, one segment, not a step out of the
+/// base path. Other values keep the plain encoding (`a/b` → `a%2Fb`).
 pub fn encode_segment(s: &str) -> String {
     if s == "." || s == ".." {
         return "%2E".repeat(s.len());
     }
+    let dot_part = s.split(['/', '\\']).any(|p| p == "." || p == "..");
     let mut out = String::with_capacity(s.len());
     for b in s.bytes() {
         if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
             out.push(b as char);
+        } else if dot_part && (b == b'/' || b == b'\\') {
+            out.push_str(&format!("%25{b:02X}"));
         } else {
             out.push_str(&format!("%{b:02X}"));
         }
@@ -1350,7 +1393,8 @@ mod tests {
 
     #[test]
     fn segments_are_encoded() {
-        assert_eq!(encode_segment("a b/../c?d"), "a%20b%2F..%2Fc%3Fd");
+        assert_eq!(encode_segment("a b/../c?d"), "a%20b%252F..%252Fc%3Fd");
+        assert_eq!(encode_segment("a b/c?d"), "a%20b%2Fc%3Fd");
         assert_eq!(encode_segment("ok-1_2.3~"), "ok-1_2.3~");
         assert_eq!(encode_segment("..."), "...");
         assert_eq!(encode_segment(".a"), ".a");
@@ -1386,6 +1430,59 @@ mod tests {
         );
         assert!(c.url("users/1?next=../x").is_ok());
         assert!(c.url("users/.../x").is_ok());
+    }
+
+    /// K05: a backend or proxy that decodes `%2F` / `%5C` before routing
+    /// must not see a `..` step: `encode_segment` double-encodes the
+    /// separators of a value with dot-only parts, and a path whose segment
+    /// decodes to a dot segment is refused, also for absolute URLs.
+    #[test]
+    fn dot_segments_behind_encoded_separators_are_refused() {
+        let c = client(Some("https://api.example.com/api/v1/"), Profile::Prod);
+        for id in [
+            "../../x",
+            "..\\..\\x",
+            "a/../b",
+            "./x",
+            "x/..",
+            "..\\x",
+            "../",
+        ] {
+            let seg = encode_segment(id);
+            let url = c
+                .url(&format!("/users/{seg}"))
+                .unwrap_or_else(|e| panic!("{id}: {e}"));
+            let last = url.path_segments().unwrap().next_back().unwrap();
+            assert!(!decodes_to_dot_segment(last), "{id} -> {url}");
+            assert!(
+                !seg.contains("%2F") && !seg.contains("%5C"),
+                "{id} -> {seg}"
+            );
+        }
+        assert_eq!(encode_segment("../x"), "..%252Fx");
+        // Values without a dot-only part keep the plain encoding.
+        assert_eq!(encode_segment("a/b"), "a%2Fb");
+        assert_eq!(encode_segment("a.b/..c"), "a.b%2F..c");
+        for bad in [
+            "users/..%2F..%2Fx",
+            "users/..%2f..%2fx",
+            "users/..%5C..%5Cx",
+            "users/x%2F..",
+            "users/%2E%2E%2Fx",
+            "users/%2e%2e%5cx",
+            "users/.%2Fx",
+            "https://api.example.com/api/v1/users/..%2F..%2Fx",
+            "https://api.example.com/api/v1/..%5Cadmin",
+        ] {
+            assert!(c.url(bad).is_err(), "{bad}");
+        }
+        assert!(c.url("users/a%2Fb").is_ok());
+        assert!(c.url("users/...%2Fx").is_ok());
+        assert!(c.url("https://api.example.com/api/v1/users/a%2Fb").is_ok());
+        // A redirect inside the base path is checked the same way.
+        let base = Url::parse("https://api.example.com/api/v1/").unwrap();
+        let hop = Url::parse("https://api.example.com/api/v1/..%2Fadmin").unwrap();
+        assert!(target_allowed(&hop, Some(&base), &[]).is_err());
     }
 
     /// K11: tab, CR, LF (dropped by URL parsing) and leading or trailing

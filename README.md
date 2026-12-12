@@ -2512,6 +2512,9 @@ Server-side request forgery is refused by default:
 - The `base_url` host of a named client is trusted (an operator wrote it). Paths cannot leave
   it (`//evil.example`, `../`, `.` and `..` segments also as `%2e`; `encode_segment` encodes
   them), and absolute URLs to other hosts, or outside the base path, need `allowed_hosts`.
+  A segment that holds a `.` or `..` step once percent-decoded (`..%2F`, `..%5C`) is refused
+  too, in case the backend decodes `%2F` before routing; `encode_segment` encodes the `/` and
+  `\` of a value with such a step twice (`../x` → `..%252Fx`).
   Relative paths with control characters or leading or trailing spaces are refused (`400`), and
   so is any path that loses a segment when the URL parser normalises it.
 - Redirects: at most 5, each checked like the first request (base path and `allowed_hosts`, also
