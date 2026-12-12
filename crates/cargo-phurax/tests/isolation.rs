@@ -150,7 +150,87 @@ fn audit_hands_cargo_deny_metadata_made_outside_the_checkout() {
         "{deny}"
     );
     assert!(deny.contains("--metadata-path"), "{deny}");
-    assert!(deny.ends_with(" check"), "{deny}");
+    assert!(deny.ends_with(" --locked check"), "{deny}");
+}
+
+/// cargo and cargo-deny run with `--locked`: neither may write the
+/// checkout's `Cargo.lock` (cargo-deny runs its own `cargo fetch` before
+/// checking, also when it gets the metadata).
+#[test]
+fn audit_runs_cargo_and_cargo_deny_locked() {
+    for extra in [&[][..], &["--checkout-config"][..]] {
+        let s = setup();
+        let mut args = vec!["audit"];
+        args.extend_from_slice(extra);
+        let out = run(&s, &s.checkout, &args);
+        assert!(out.status.success(), "{extra:?}: {out:?}");
+        let runs = started(&s);
+        for (_, cmd) in &runs {
+            assert!(
+                cmd.contains(" --locked"),
+                "{extra:?}: `{cmd}` is not locked"
+            );
+        }
+        let deny = runs.last().unwrap();
+        let (flags, _) = deny.1.split_once(" check").unwrap();
+        assert!(flags.contains("--locked"), "{extra:?}: {deny:?}");
+    }
+}
+
+/// A `Cargo.lock` that is a symbolic link (dangling, or to a file outside
+/// the checkout) or that is missing stops `audit` before any program runs:
+/// cargo would create or rewrite the link's target, outside the checkout.
+#[test]
+fn audit_refuses_a_lockfile_that_is_a_link_or_missing() {
+    for extra in [&[][..], &["--checkout-config"][..]] {
+        for case in ["dangling", "outside", "missing", "workspace-root"] {
+            let s = setup();
+            let lock = s.checkout.join("Cargo.lock");
+            std::fs::remove_file(&lock).unwrap();
+            let target = s.outside.join("MARKER");
+            match case {
+                "dangling" => std::os::unix::fs::symlink(&target, &lock).unwrap(),
+                "outside" => {
+                    std::fs::write(&target, "version = 4\n").unwrap();
+                    std::os::unix::fs::symlink(&target, &lock).unwrap();
+                }
+                // A member with its own (stale) lockfile below a workspace
+                // root whose lockfile is a link: cargo uses the root's.
+                "workspace-root" => {
+                    std::os::unix::fs::symlink(&target, &lock).unwrap();
+                    let member = s.checkout.join("member");
+                    std::fs::create_dir(&member).unwrap();
+                    std::fs::copy(s.checkout.join("Cargo.toml"), member.join("Cargo.toml"))
+                        .unwrap();
+                    std::fs::write(member.join("Cargo.lock"), "version = 4\n").unwrap();
+                }
+                _ => {}
+            }
+            let mut args = vec!["audit"];
+            args.extend_from_slice(extra);
+            let cwd = if case == "workspace-root" {
+                s.checkout.join("member")
+            } else {
+                s.checkout.clone()
+            };
+            let out = run(&s, &cwd, &args);
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(!out.status.success(), "{case} {extra:?}: {err}");
+            assert!(err.contains("Cargo.lock"), "{case} {extra:?}: {err}");
+            assert!(
+                started(&s).is_empty(),
+                "{case} {extra:?}: {:?}",
+                started(&s)
+            );
+            match case {
+                "dangling" | "workspace-root" => {
+                    assert!(!target.exists(), "{case}: target created")
+                }
+                "outside" => assert_eq!(std::fs::read_to_string(&target).unwrap(), "version = 4\n"),
+                _ => {}
+            }
+        }
+    }
 }
 
 #[test]
@@ -339,7 +419,7 @@ fn audit_with_checkout_config_reads_the_projects_tool_config() {
     let runs = started(&s);
     assert_eq!(runs.len(), 1, "{runs:?}");
     assert_eq!(Path::new(&runs[0].0), s.checkout);
-    assert_eq!(runs[0].1, "cargo-deny deny check");
+    assert_eq!(runs[0].1, "cargo-deny deny --locked check");
 }
 
 /// End to end with the installed cargo-deny (skipped without it): a

@@ -802,6 +802,12 @@ All notable changes to this project are documented here. The format follows
 - `cargo-phurax` runs as `cargo-phurax <command>` as well as `cargo phurax <command>`.
 
 ### Security
+- `cargo-phurax audit` no longer lets cargo or cargo-deny write `Cargo.lock`: `cargo metadata`
+  and cargo-deny (whose `cargo fetch` ran also with `--metadata-path`) run with `--locked`. Before,
+  a checkout whose `Cargo.lock` was a symbolic link (also a dangling one) got the file it pointed
+  to created or rewritten outside the checkout. `audit` now refuses a `Cargo.lock` that is a
+  symbolic link or not a regular file (also the workspace root's) and a missing one (create it
+  with `cargo generate-lockfile`) before any tool starts.
 - Approvals: the answer of a run continued after an approval (the requester's rights, its personal
   data put back) went to the approver. It is now kept for the requester only (see Changed).
 - Client certificates are checked again on open connections: a request on a TLS (HTTP/1.1,

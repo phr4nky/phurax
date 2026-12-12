@@ -2951,7 +2951,9 @@ fn deny_command(
             .env_remove("OLDPWD")
             .current_dir(neutral);
     }
-    cmd.arg("check");
+    // cargo-deny runs `cargo fetch` before checking (also with
+    // `--metadata-path`); `--locked` keeps it from writing `Cargo.lock`.
+    cmd.arg("--locked").arg("check");
     cmd
 }
 
@@ -3007,10 +3009,50 @@ fn note_dropped(path: &Path, dropped: &[String]) {
     }
 }
 
+/// The project's `Cargo.lock`: the first one in `dir` or above it, which
+/// must be a regular file. cargo follows a symbolic link there both when it
+/// reads the lockfile and when it writes it, so a link (also a dangling
+/// one) would let the checkout point cargo, cargo-deny or cargo-audit at a
+/// file outside of it; a missing lockfile would be created by the tools.
+/// cargo uses the lockfile of the workspace root, which may be further up
+/// than the first one found: every `Cargo.lock` next to a `Cargo.toml` above
+/// `dir` must be a regular file as well.
+fn project_lockfile(dir: &Path) -> Result<PathBuf> {
+    let mut found = None;
+    for d in dir.ancestors() {
+        let lock = d.join("Cargo.lock");
+        if found.is_some() && !d.join("Cargo.toml").exists() {
+            continue;
+        }
+        match fs::symlink_metadata(&lock) {
+            Ok(m) if m.file_type().is_file() => {
+                found.get_or_insert(lock);
+            }
+            Ok(m) if m.file_type().is_symlink() => bail!(
+                "{} is a symbolic link: cargo would read and write the file it points to; \
+                 replace it with the lockfile itself",
+                lock.display()
+            ),
+            Ok(_) => bail!("{} is not a file", lock.display()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(e).with_context(|| format!("cannot read {}", lock.display()));
+            }
+        }
+    }
+    found.context(
+        "no Cargo.lock: create it with `cargo generate-lockfile` (audit runs the tools with \
+         `--locked`, so they never create or change it)",
+    )
+}
+
 fn audit(checkout_config: bool) -> Result<()> {
     let cwd = std::env::current_dir().context("cannot read the current directory")?;
     let dir = isolate::manifest_dir(&cwd)?;
     let home = isolate::cargo_home();
+    // Checked before any tool starts; every tool then runs with the
+    // lockfile as it is (`--locked`).
+    let lock = project_lockfile(&dir)?;
     // The tools themselves, run as cargo runs a subcommand (first argument
     // its name), not `cargo deny`: the checkout's aliases cannot redirect
     // them.
@@ -3050,7 +3092,7 @@ fn audit(checkout_config: bool) -> Result<()> {
             let meta = TempFile::create(
                 "cargo-phurax-metadata",
                 "json",
-                &cargo_metadata(&[], false)?,
+                &cargo_metadata(&["--locked"], false)?,
             )?;
             let config = TempFile::create("cargo-phurax-deny", "toml", config.as_bytes())?;
             Some((meta, config))
@@ -3064,14 +3106,6 @@ fn audit(checkout_config: bool) -> Result<()> {
             bail!("cargo deny found problems");
         }
     } else if let Some(audit) = installed_tool("cargo-audit") {
-        let lock = dir
-            .ancestors()
-            .map(|d| d.join("Cargo.lock"))
-            .find(|f| f.is_file())
-            .context(
-                "no Cargo.lock: create it with `cargo generate-lockfile` (cargo-audit would \
-                 otherwise run cargo in the project)",
-            )?;
         let ignore = if checkout_config {
             None
         } else {
