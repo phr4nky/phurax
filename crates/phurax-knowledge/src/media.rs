@@ -52,6 +52,49 @@ impl std::fmt::Debug for Content {
 /// time out waiting, instead).
 const PARALLEL_PDFS: usize = 2;
 
+/// A PDF's parse peaks at about this many times its work budget
+/// (measured: 1.1 to 1.65 times for files just under it).
+const PEAK_PER_WORK: usize = 2;
+
+/// The work budget that fits the memory the process may use: all
+/// `PARALLEL_PDFS` parses at their peak in at most half of
+/// `memory_limit` (the rest is the application's). `work` when there is
+/// no limit or it already fits. Under `cargo-phurax kube`'s 512Mi that is
+/// 64 MiB.
+pub(crate) fn fit_work_budget(work: usize, memory_limit: Option<u64>) -> usize {
+    let Some(limit) = memory_limit else {
+        return work;
+    };
+    let fits = limit / 2 / (PARALLEL_PDFS * PEAK_PER_WORK) as u64;
+    work.min(usize::try_from(fits).unwrap_or(usize::MAX)).max(1)
+}
+
+/// The memory limit of the container the process runs in (cgroup v2
+/// `memory.max`, else cgroup v1 `memory.limit_in_bytes`); `None` when
+/// there is none or it cannot be read.
+pub(crate) fn container_memory_limit() -> Option<u64> {
+    let read = |p: &str| std::fs::read_to_string(p).ok();
+    memory_limit_of(
+        read("/sys/fs/cgroup/memory.max").as_deref(),
+        read("/sys/fs/cgroup/memory/memory.limit_in_bytes").as_deref(),
+    )
+}
+
+/// [`container_memory_limit`] from the two files' contents. cgroup v1
+/// writes a value near `i64::MAX` for no limit.
+fn memory_limit_of(v2: Option<&str>, v1: Option<&str>) -> Option<u64> {
+    let parse = |t: &str| {
+        t.trim()
+            .parse::<u64>()
+            .ok()
+            .filter(|&n| n > 0 && n < 1 << 62)
+    };
+    match v2 {
+        Some(t) => parse(t),
+        None => v1.and_then(parse),
+    }
+}
+
 static PDF_SLOTS: LazyLock<Arc<Semaphore>> =
     LazyLock::new(|| Arc::new(Semaphore::new(PARALLEL_PDFS)));
 
@@ -2981,5 +3024,41 @@ mod tests {
                 "{k}: {text:?}"
             );
         }
+    }
+
+    /// F-016: two parses at the default budget (1 GiB each, peaking at
+    /// about 2 GiB) do not fit the 512Mi `cargo-phurax kube` gives a pod;
+    /// the budget is lowered to what fits half the container's memory.
+    #[test]
+    fn work_budget_fits_the_container() {
+        const GIB: u64 = 1 << 30;
+        let work = crate::KnowledgeConfig::default().max_pdf_work_bytes;
+        assert_eq!(fit_work_budget(work, Some(512 * MIB as u64)), 64 * MIB);
+        assert_eq!(fit_work_budget(work, Some(2 * GIB)), 256 * MIB);
+        // Two parses at their peak stay within half the limit.
+        for limit in [128 * MIB as u64, 512 * MIB as u64, 3 * GIB, 64 * GIB] {
+            let fitted = fit_work_budget(work, Some(limit)) as u64;
+            assert!(
+                fitted * (PARALLEL_PDFS * PEAK_PER_WORK) as u64 <= limit / 2,
+                "{limit}"
+            );
+        }
+        // A budget that fits, or no limit: unchanged.
+        assert_eq!(fit_work_budget(work, Some(64 * GIB)), work);
+        assert_eq!(fit_work_budget(work, None), work);
+        assert_eq!(fit_work_budget(16 * MIB, Some(512 * MIB as u64)), 16 * MIB);
+        assert_eq!(fit_work_budget(work, Some(1)), 1);
+        // cgroup v2, v1, and no limit in either.
+        assert_eq!(
+            memory_limit_of(Some("536870912\n"), None),
+            Some(512 * MIB as u64)
+        );
+        assert_eq!(memory_limit_of(Some("max\n"), Some("536870912")), None);
+        assert_eq!(
+            memory_limit_of(None, Some("536870912\n")),
+            Some(512 * MIB as u64)
+        );
+        assert_eq!(memory_limit_of(None, Some("9223372036854771712\n")), None);
+        assert_eq!(memory_limit_of(None, None), None);
     }
 }

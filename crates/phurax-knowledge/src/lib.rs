@@ -133,7 +133,9 @@ pub struct KnowledgeConfig {
     /// (once for each such object: about 1 KiB for each reference)
     /// (default 1 GiB):
     /// bounds their memory and CPU time, which a timeout cannot (the
-    /// thread cannot be stopped). A PDF's parse peaks at about twice this.
+    /// thread cannot be stopped). A PDF's parse peaks at about twice this;
+    /// in a container with a memory limit (cgroup) it is lowered so that
+    /// two parses fit in half of it (64 MiB under 512Mi), with a warning.
     pub max_pdf_work_bytes: usize,
     /// The model that reads image documents (default `model`, else the
     /// gateway's); it must see images.
@@ -344,6 +346,19 @@ impl Knowledge {
                 "knowledge.rerank = true needs a rerank model: set [llm] rerank = \"<model>\" \
                  (provider \"voyage\", \"openai\" for a self-hosted /rerank server, or \"mock\")",
             ));
+        }
+        let mut config = config;
+        let fitted =
+            media::fit_work_budget(config.max_pdf_work_bytes, media::container_memory_limit());
+        if fitted < config.max_pdf_work_bytes {
+            tracing::warn!(
+                configured = config.max_pdf_work_bytes,
+                used = fitted,
+                "knowledge.max_pdf_work_bytes lowered to fit the container's memory limit (two \
+                 PDF parses at about twice their work budget in half of it); give the container \
+                 more memory to read larger PDFs"
+            );
+            config.max_pdf_work_bytes = fitted;
         }
         Ok(Self {
             inner: Arc::new(Inner { llm, store, config }),
