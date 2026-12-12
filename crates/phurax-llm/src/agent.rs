@@ -212,6 +212,10 @@ struct Run {
     /// For a run continued after an approval: when the caller's login ends
     /// as decided at its first pause, so a later pause cannot extend it.
     requester_until: Option<u64>,
+    /// For a streamed run: when the caller's credential is due to be
+    /// checked again ([`Principal::revalidate_at`]); no tool is called
+    /// after that, also none the model asked for in the same turn.
+    calls_until: Option<std::time::SystemTime>,
 }
 
 /// What a tool call did, in order.
@@ -521,6 +525,11 @@ impl Agent {
         if chat.model.is_none() {
             chat.model = spec.model.map(str::to_string);
         }
+        // A streamed run is an open connection: it ends where the stream
+        // does (the stream itself is cut there, phurax::sse).
+        let calls_until = events
+            .and(chat.principal.as_ref())
+            .and_then(Principal::revalidate_at);
         self.drive(
             Run {
                 chat,
@@ -528,6 +537,7 @@ impl Agent {
                 steps: Vec::new(),
                 turns_left: spec.max_steps,
                 requester_until: None,
+                calls_until,
             },
             None,
             events,
@@ -788,6 +798,16 @@ impl Agent {
         let principal = run.chat.principal.clone();
         let mut calls = std::collections::VecDeque::from(calls);
         while let Some(call) = calls.pop_front() {
+            if run
+                .calls_until
+                .is_some_and(|until| until <= std::time::SystemTime::now())
+            {
+                return Err(Error::unauthorized(format!(
+                    "#[agent] {}: the caller's credential has to be checked again, so `{}` and \
+                     the rest of the run do not run (start a new run)",
+                    self.spec.name, call.name
+                )));
+            }
             emit(AgentEvent::ToolCall {
                 id: call.id.clone(),
                 name: call.name.clone(),
@@ -1275,6 +1295,8 @@ impl Agent {
                 .collect(),
             turns_left: paused.turns_left,
             requester_until: paused.pending.requester_expires_at,
+            // Its credential was checked again just now (credential_holds).
+            calls_until: None,
         };
         let requester = paused.principal();
         let reply = self

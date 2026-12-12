@@ -920,14 +920,16 @@ tool_calls = true         # also stream tool calls and their results (default)
   - `state` and `context`.
 - **Bounded.** At most 100 messages and 64 KiB of text, and `[ag_ui] max_runs_per_minute` runs
   per caller (default 30, `0`: no limit; `429` beyond). The run stops when the browser
-  disconnects.
+  disconnects, and calls no tool after `principal.revalidate_at()` (also none the model asked for
+  in the same turn: the run ends with `401`, the client starts a new one).
 - Tool results are streamed as the model saw them: after the output guard, with error ids for
   server errors. `tool_calls = false` streams text only.
 - Text arrives as the model writes it: one `TEXT_MESSAGE_CONTENT` per piece.
 
 In your own code, `agent.chat_streamed(chat, sender)` sends the same steps as `AgentEvent`s
 (`TextDelta` pieces, the turn's `Text`, `ToolCall`, `ToolResult`). When the receiver is dropped,
-the run stops and the tokens used are still counted. Tool-call arguments, tool results and
+the run stops and the tokens used are still counted; after `principal.revalidate_at()` it calls
+no further tool (`401`). Tool-call arguments, tool results and
 approval events streamed this way (and over AG-UI) pass `[llm] answer_guard` like the answer
 (structured tool results on their decoded value); the tool itself gets the real arguments.
 
