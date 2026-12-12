@@ -1909,6 +1909,42 @@ mod agents {
             .unwrap()
     }
 
+    /// K51: one caller cannot fill the memory approval store: beyond 100
+    /// waiting calls its runs no longer pause (`429`), another caller's do.
+    #[tokio::test]
+    async fn one_caller_cannot_fill_the_approval_store() {
+        let (fake, base) = fake().await;
+        let c = container(config(&base, HUMAN)).await;
+        let agent = Agent::build(&c, APPROVING).await.unwrap();
+        for order in 0..100 {
+            assert!(paused(&fake, &agent, order).await.pending.is_some());
+        }
+        fake.queue(
+            200,
+            tool_use(json!([
+                {"type": "tool_use", "id": "tu_2", "name": "t_cancel", "input": {"order": 1}},
+            ])),
+        );
+        let err = agent
+            .run(&support("acme"), "Cancel the order")
+            .await
+            .unwrap_err();
+        assert_eq!(err.status().as_u16(), 429, "{err}");
+        let other = {
+            let mut p = Principal::new("ola", ["support"]);
+            p.tenant = Some("acme".into());
+            p
+        };
+        fake.queue(
+            200,
+            tool_use(json!([
+                {"type": "tool_use", "id": "tu_2", "name": "t_cancel", "input": {"order": 2}},
+            ])),
+        );
+        let reply = agent.run(&other, "Cancel the order").await.unwrap();
+        assert!(reply.pending.is_some(), "another caller still pauses");
+    }
+
     /// Human oversight: a sensitive call waits for one decision by someone
     /// else with the approver role, then runs as the caller.
     #[tokio::test]

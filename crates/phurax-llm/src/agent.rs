@@ -1104,10 +1104,16 @@ impl Agent {
             remaining,
         );
         let value = serde_json::to_string(&paused).map_err(Error::internal)?;
+        // Bounded per caller (subject and tenant) in a store with bounds.
+        let owner = format!(
+            "{}\0{}",
+            pending.tenant.as_deref().unwrap_or_default(),
+            pending.requested_by
+        );
         self.llm
             .inner
             .approvals
-            .put(&pending.id, value, ttl)
+            .put_paused(&pending.id, &owner, value, ttl)
             .await?;
         let action = format!("agent.approval_requested {}", pending.tool);
         phurax_core::audit::record(self.spec.name, "agent", &action, principal, 202);

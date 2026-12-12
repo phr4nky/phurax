@@ -772,7 +772,9 @@ let reply = self.agent.approval_reply(&principal, &id).await?;
 - **Once.** A paused run is handed out a single time: a second decision, an expired or unknown id
   get `404`, so a replayed approval never runs a tool twice. The approved tool runs as the
   original caller, with its access rule checked again.
-- Paused runs wait in `[llm.approvals] store = "memory"` (one instance) or `"redis"` (shared,
+- Paused runs wait in `[llm.approvals] store = "memory"` (one instance; at most 100 waiting
+  calls and 16 MiB per caller, 10 000 and 256 MiB in all: beyond that a run that would pause
+  ends with `429`) or `"redis"` (shared,
   feature `redis`, keys under `phurax:<app.namespace>:llm:approval:`) for `ttl_secs` (default
   86400); with `app.store_secret` the runs carry an HMAC like sessions, so a Redis writer without
   the secret cannot plant one, and the approver roles are always the agent's declared `approvers`. The caller's access token is not kept. A run whose caller's token expires can no longer

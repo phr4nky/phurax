@@ -109,33 +109,136 @@ as JSON: nothing inside them is a policy, ends a block or confirms anything for 
 pub trait ApprovalStore: Send + Sync {
     /// Stores a paused run for `ttl`.
     fn put<'a>(&'a self, id: &'a str, value: String, ttl: Duration) -> BoxFuture<'a, Result<()>>;
+    /// Stores a new paused run of `owner` (the caller it runs for) for
+    /// `ttl`. A store with bounds refuses it (`429`) when it holds too many
+    /// runs or bytes, of this caller or in all; by default the same as
+    /// [`put`](Self::put).
+    fn put_paused<'a>(
+        &'a self,
+        id: &'a str,
+        owner: &'a str,
+        value: String,
+        ttl: Duration,
+    ) -> BoxFuture<'a, Result<()>> {
+        let _ = owner;
+        self.put(id, value, ttl)
+    }
     /// Reads it without taking it.
     fn get<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<Option<String>>>;
     /// Takes it: of two concurrent calls, only one gets it.
     fn take<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<Option<String>>>;
 }
 
-/// Paused runs in this instance's memory.
-#[derive(Default)]
+/// How many paused runs (and answers kept for their callers) the memory
+/// store holds at most, and how many bytes.
+const MEMORY_RUNS: usize = 10_000;
+const MEMORY_BYTES: usize = 256 * 1024 * 1024;
+/// The same for one caller.
+const MEMORY_RUNS_PER_CALLER: usize = 100;
+const MEMORY_BYTES_PER_CALLER: usize = 16 * 1024 * 1024;
+
+/// Paused runs in this instance's memory: at most 10 000 runs and 256 MiB,
+/// 100 runs and 16 MiB of one caller; a run that would pause beyond that
+/// is refused (`429`).
 pub struct MemoryApprovalStore {
-    runs: Mutex<HashMap<String, (String, Instant)>>,
+    runs: Mutex<HashMap<String, Stored>>,
+    limits: [usize; 4],
+}
+
+/// A value of the memory store: until when, and whose (paused runs).
+struct Stored {
+    value: String,
+    until: Instant,
+    owner: Option<String>,
+}
+
+impl Default for MemoryApprovalStore {
+    fn default() -> Self {
+        Self::with_limits([
+            MEMORY_RUNS,
+            MEMORY_BYTES,
+            MEMORY_RUNS_PER_CALLER,
+            MEMORY_BYTES_PER_CALLER,
+        ])
+    }
+}
+
+impl MemoryApprovalStore {
+    /// Runs and bytes in all, runs and bytes of one caller.
+    fn with_limits(limits: [usize; 4]) -> Self {
+        Self {
+            runs: Mutex::new(HashMap::new()),
+            limits,
+        }
+    }
+
+    fn store(&self, id: &str, owner: Option<&str>, value: String, ttl: Duration) -> Result<()> {
+        let mut runs = self.runs.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        runs.retain(|_, s| s.until > now);
+        if let Some(owner) = owner {
+            let [all, all_bytes, mine, mine_bytes] = self.limits;
+            let (mut n, mut bytes, mut n_mine, mut bytes_mine) = (1, value.len(), 1, value.len());
+            for (key, s) in runs.iter() {
+                if key == id {
+                    continue;
+                }
+                n += 1;
+                bytes += s.value.len();
+                if s.owner.as_deref() == Some(owner) {
+                    n_mine += 1;
+                    bytes_mine += s.value.len();
+                }
+            }
+            if n_mine > mine || bytes_mine > mine_bytes {
+                return Err(Error::too_many_requests(
+                    "too many tool calls of this caller wait for approval: wait for decisions \
+                     on them (or for them to expire) before asking again",
+                ));
+            }
+            if n > all || bytes > all_bytes {
+                return Err(Error::too_many_requests(
+                    "too many tool calls wait for approval on this instance: try again later",
+                ));
+            }
+        }
+        runs.insert(
+            id.to_string(),
+            Stored {
+                value,
+                until: now + ttl,
+                owner: owner.map(str::to_string),
+            },
+        );
+        Ok(())
+    }
 }
 
 impl ApprovalStore for MemoryApprovalStore {
+    /// Not bounded: an answer kept for its caller follows a decision on
+    /// one of its paused runs, which it replaces.
     fn put<'a>(&'a self, id: &'a str, value: String, ttl: Duration) -> BoxFuture<'a, Result<()>> {
-        let mut runs = self.runs.lock().unwrap_or_else(|e| e.into_inner());
-        let now = Instant::now();
-        runs.retain(|_, (_, until)| *until > now);
-        runs.insert(id.to_string(), (value, now + ttl));
-        Box::pin(async { Ok(()) })
+        let stored = self.store(id, None, value, ttl);
+        Box::pin(async { stored })
+    }
+
+    fn put_paused<'a>(
+        &'a self,
+        id: &'a str,
+        owner: &'a str,
+        value: String,
+        ttl: Duration,
+    ) -> BoxFuture<'a, Result<()>> {
+        let stored = self.store(id, Some(owner), value, ttl);
+        Box::pin(async { stored })
     }
 
     fn get<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<Option<String>>> {
         let runs = self.runs.lock().unwrap_or_else(|e| e.into_inner());
         let found = runs
             .get(id)
-            .filter(|(_, until)| *until > Instant::now())
-            .map(|(v, _)| v.clone());
+            .filter(|s| s.until > Instant::now())
+            .map(|s| s.value.clone());
         Box::pin(async move { Ok(found) })
     }
 
@@ -143,8 +246,8 @@ impl ApprovalStore for MemoryApprovalStore {
         let mut runs = self.runs.lock().unwrap_or_else(|e| e.into_inner());
         let found = runs
             .remove(id)
-            .filter(|(_, until)| *until > Instant::now())
-            .map(|(v, _)| v);
+            .filter(|s| s.until > Instant::now())
+            .map(|s| s.value);
         Box::pin(async move { Ok(found) })
     }
 }
@@ -654,6 +757,55 @@ mod tests {
         assert_eq!(s.take("a").await.unwrap(), None);
         s.put("b", "y".into(), Duration::ZERO).await.unwrap();
         assert_eq!(s.get("b").await.unwrap(), None, "expired");
+    }
+
+    /// K51: paused runs are bounded in number and bytes, of one caller and
+    /// in all; a run beyond that is refused, others still pause.
+    #[tokio::test]
+    async fn the_memory_store_bounds_paused_runs() {
+        let ttl = Duration::from_secs(60);
+        let s = MemoryApprovalStore::with_limits([4, 1000, 2, 100]);
+        s.put_paused("a1", "ann", "x".repeat(10), ttl)
+            .await
+            .unwrap();
+        s.put_paused("a2", "ann", "x".repeat(10), ttl)
+            .await
+            .unwrap();
+        let err = s
+            .put_paused("a3", "ann", "x".into(), ttl)
+            .await
+            .unwrap_err();
+        assert_eq!(err.status(), axum::http::StatusCode::TOO_MANY_REQUESTS);
+        // Bytes of one caller.
+        let err = s
+            .put_paused("b1", "bob", "x".repeat(101), ttl)
+            .await
+            .unwrap_err();
+        assert_eq!(err.status(), axum::http::StatusCode::TOO_MANY_REQUESTS);
+        s.put_paused("b1", "bob", "x".repeat(10), ttl)
+            .await
+            .unwrap();
+        s.put_paused("c1", "cy", "x".repeat(10), ttl).await.unwrap();
+        // In all.
+        let err = s
+            .put_paused("d1", "dee", "x".into(), ttl)
+            .await
+            .unwrap_err();
+        assert_eq!(err.status(), axum::http::StatusCode::TOO_MANY_REQUESTS);
+        // A decision frees its place; its answer is kept regardless.
+        assert!(s.take("a1").await.unwrap().is_some());
+        s.put("reply:a1", "y".repeat(10), ttl).await.unwrap();
+        s.put_paused("a3", "ann", "x".into(), ttl)
+            .await
+            .unwrap_err();
+        assert!(s.take("reply:a1").await.unwrap().is_some());
+        s.put_paused("a3", "ann", "x".into(), ttl).await.unwrap();
+        // Expired runs do not count.
+        let s = MemoryApprovalStore::with_limits([4, 1000, 1, 100]);
+        s.put_paused("e1", "eve", "x".into(), Duration::ZERO)
+            .await
+            .unwrap();
+        s.put_paused("e2", "eve", "x".into(), ttl).await.unwrap();
     }
 
     #[test]
