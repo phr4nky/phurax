@@ -286,7 +286,8 @@ pub struct ApprovalTools(pub Vec<String>);
 
 /// Matches `uri` against a template like `docs://{space}/pages/{id}`.
 /// Variables match one non-empty path segment: no `/`, `?`, `#`, `\`,
-/// control characters or malformed `%` escapes, not only dots (`.`, `..`),
+/// `:` (a Windows drive or stream: `C:x` joined to a base path on Windows
+/// replaces it), control characters or malformed `%` escapes, not only dots (`.`, `..`),
 /// and none of these percent-encoded either (also twice), so a handler
 /// that decodes the value or uses it in a path cannot be led elsewhere.
 pub fn match_template(template: &str, uri: &str) -> Option<serde_json::Map<String, Value>> {
@@ -334,7 +335,7 @@ fn safe_segment(value: &str) -> bool {
             || bytes.iter().all(|b| matches!(b, b'.' | b' '))
             || bytes
                 .iter()
-                .any(|b| matches!(b, b'/' | b'?' | b'#' | b'\\') || b.is_ascii_control())
+                .any(|b| matches!(b, b'/' | b'?' | b'#' | b'\\' | b':') || b.is_ascii_control())
             || String::from_utf8_lossy(&bytes)
                 .chars()
                 .any(char::is_control)
@@ -647,6 +648,12 @@ mod tests {
             "%zz",
             "a%2",
             "a\u{85}b",
+            // Windows drive-relative paths and streams, also encoded.
+            "C:x.txt",
+            "C:",
+            "C%3Ax",
+            "C%253Ax",
+            "name::$DATA",
         ] {
             assert!(
                 match_template(

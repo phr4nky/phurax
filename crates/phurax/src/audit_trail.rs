@@ -16,12 +16,14 @@
 //! checkpoint_every = 1000
 //! ```
 //!
-//! Events wait for the writer in a queue of [`QUEUE`] events. Refusals and
-//! failures (anything an anonymous client can provoke cheaply: refused
-//! requests and logins, rate limits, denied policies) take at most
-//! [`REFUSALS`] places of it, so a flood of them cannot crowd out the
-//! successful actions (`#[audited]` changes, approvals, key changes)
-//! logged meanwhile. Half of those places are kept for the first refusal
+//! Events wait for the writer in a queue of [`QUEUE`] events. Refusals,
+//! failures and events that name no caller (no `subject`: anything an
+//! anonymous client can provoke cheaply: refused requests and logins, rate
+//! limits, denied policies, anonymous calls) take at most [`REFUSALS`]
+//! places of it, so a flood of them cannot crowd out the successful actions
+//! of authenticated callers (`#[audited]` changes, approvals) logged
+//! meanwhile. Log your own events with a `subject` to keep them out of
+//! that quota. Half of those places are kept for the first refusal
 //! of each source (client address, an IPv6 client by its `/64`; else the
 //! subject) and action in a minute, so a flood of cheap `401`s does not
 //! hide the first refused login or API key of the same or another client.
@@ -496,21 +498,38 @@ impl phurax_core::Extension for AuditTrailExtension {
     }
 }
 
-/// Whether an event is a refusal or failure: the kind an anonymous client
-/// can provoke in bulk. The outcomes are those `security_events` maps to
-/// OCSF `Failure` (keep the two lists the same).
+/// Whether an event counts against [`REFUSALS`]: a refusal or failure, or
+/// any event that names no caller: the kinds an anonymous client can
+/// provoke in bulk (a logout or a public `#[audited]` endpoint called
+/// anonymously would otherwise take places kept for authenticated
+/// actions). The outcomes are those `security_events` maps to OCSF
+/// `Failure` (keep the two lists the same; the caller rule is this queue's
+/// own).
 fn refusal(fields: &Map<String, Value>) -> bool {
     let action = fields.get("action").and_then(Value::as_str).unwrap_or("");
-    matches!(
-        fields.get("outcome").and_then(Value::as_str),
-        Some("failure" | "denied" | "anonymous" | "refused" | "cancelled")
-    ) || fields
-        .get("status")
-        .and_then(Value::as_u64)
-        .is_some_and(|s| s >= 400)
+    anonymous(fields)
+        || matches!(
+            fields.get("outcome").and_then(Value::as_str),
+            Some("failure" | "denied" | "anonymous" | "refused" | "cancelled")
+        )
+        || fields
+            .get("status")
+            .and_then(Value::as_u64)
+            .is_some_and(|s| s >= 400)
         || action.ends_with("refused")
         || action.ends_with("failed")
         || matches!(action, "rate_limit" | "policy.denied")
+}
+
+/// Whether an event names no caller: no `subject` or `principal`, or an
+/// empty one, or `anonymous` (what `#[audited]` records without one).
+fn anonymous(fields: &Map<String, Value>) -> bool {
+    !["subject", "principal"].iter().any(|k| {
+        fields
+            .get(*k)
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty() && s != "anonymous")
+    })
 }
 
 /// The sink of `phurax::audit`: queues an event for the writer without
@@ -654,6 +673,7 @@ mod tests {
         for i in 0..1000 {
             let mut fields = Map::new();
             fields.insert("action".into(), format!("flood.{i}").into());
+            fields.insert("subject".into(), "TEST-user".into());
             sink("INFO", fields);
         }
         assert_eq!(dropped.load(Ordering::Relaxed), 996);
@@ -685,6 +705,11 @@ mod tests {
         fields
     }
 
+    fn by(subject: &str, mut fields: Map<String, Value>) -> Map<String, Value> {
+        fields.insert("subject".into(), subject.into());
+        fields
+    }
+
     /// Takes what waits, as the writer does.
     fn drain(rx: &mut mpsc::Receiver<Message>, refusals: &Refusals) -> Vec<String> {
         let mut actions = Vec::new();
@@ -711,8 +736,14 @@ mod tests {
         }
         assert_eq!(refusals.waiting.load(Ordering::Relaxed), 3);
         // A privileged action logged during the flood still gets a place.
-        sink("INFO", event("OrderController::delete", 204, None));
-        sink("INFO", event("api_key.created", 201, None));
+        sink(
+            "INFO",
+            by("TEST-admin", event("OrderController::delete", 204, None)),
+        );
+        sink(
+            "INFO",
+            by("TEST-admin", event("api_key.created", 201, None)),
+        );
         assert_eq!(dropped.load(Ordering::Relaxed), 997);
         assert_eq!(
             drain(&mut rx, &refusals),
@@ -739,6 +770,7 @@ mod tests {
             fields.insert("action".into(), action.into());
             fields.insert("outcome".into(), outcome.into());
             fields.insert("client_ip".into(), "203.0.113.9".into());
+            fields.insert("subject".into(), "TEST-user".into());
             fields
         };
         assert!(refusal(&outcome("llm", "refused")));
@@ -757,6 +789,54 @@ mod tests {
         sink("INFO", outcome("llm", "success"));
         let kept = drain(&mut rx, &refusals);
         assert_eq!(kept.len(), 4);
+    }
+
+    /// Events that name no caller (an anonymous logout, a public
+    /// `#[audited]` endpoint called anonymously) count as refusals: a flood
+    /// of them cannot crowd out authenticated actions.
+    #[tokio::test]
+    async fn events_without_a_caller_count_toward_the_refusal_cap() {
+        let logout = || event("logout", 200, Some("203.0.113.9"));
+        assert!(refusal(&logout()));
+        assert!(refusal(&by("anonymous", logout())));
+        assert!(refusal(&by(" ", logout())));
+        let mut null_subject = logout();
+        null_subject.insert("subject".into(), Value::Null);
+        assert!(refusal(&null_subject));
+        assert!(!refusal(&by("alice", logout())));
+        let mut principal = logout();
+        principal.insert("principal".into(), "svc:billing".into());
+        assert!(!refusal(&principal));
+        // An authenticated failure is still a refusal.
+        assert!(refusal(&by("alice", event("login.refused", 401, None))));
+
+        let (tx, mut rx) = mpsc::channel::<Message>(16);
+        let dropped = Arc::new(AtomicU64::new(0));
+        let refusals = Arc::new(Refusals::new(4));
+        let sink = queue_sink(tx, dropped.clone(), refusals.clone());
+        for _ in 0..1000 {
+            sink("INFO", logout());
+            sink(
+                "INFO",
+                by("anonymous", event("Shop::order", 200, Some("203.0.113.9"))),
+            );
+        }
+        assert_eq!(refusals.waiting.load(Ordering::Relaxed), 4);
+        assert_eq!(dropped.load(Ordering::Relaxed), 1996);
+        // Authenticated actions logged during the flood keep their places.
+        for _ in 0..10 {
+            sink(
+                "INFO",
+                by("alice", event("Orders::ship", 200, Some("192.0.2.5"))),
+            );
+        }
+        assert_eq!(dropped.load(Ordering::Relaxed), 1996);
+        let kept = drain(&mut rx, &refusals);
+        assert_eq!(kept.iter().filter(|a| *a == "Orders::ship").count(), 10);
+        assert_eq!(kept.len(), 14);
+        // The dropped anonymous events are named in the signed gap record.
+        let tally = refusals.take().unwrap().to_string();
+        assert!(tally.contains("logout"), "{tally}");
     }
 
     #[tokio::test]

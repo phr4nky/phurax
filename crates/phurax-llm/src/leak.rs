@@ -575,10 +575,38 @@ impl Leaks {
             return (Ok(text.to_string()), 0);
         }
         let (clean, kinds) = self.redact(text, personal);
-        if kinds.is_empty() {
-            return (Ok(clean), 0);
+        let (verdict, n) = self.judge(&kinds, model);
+        (verdict.map(|()| clean), n)
+    }
+
+    /// Checks a whole answer given as JSON (structured output) the way the
+    /// application reads it: every string, object key and number of the
+    /// decoded value. The JSON text hides what its decoding gives back
+    /// (`\u003c` is `<`, an escaped quote ends no attribute value), so the
+    /// text check alone does not hold for it. Leaks are replaced in place;
+    /// with `block` the answer is refused. Logs and counts like
+    /// [`check`](Self::check).
+    pub(crate) fn check_json(
+        &self,
+        value: &mut Value,
+        personal: Option<&Redactor>,
+        model: &str,
+    ) -> (Result<()>, usize) {
+        if !self.on() {
+            return (Ok(()), 0);
         }
-        for kind in &kinds {
+        let mut kinds = Vec::new();
+        self.redact_json(value, personal, &mut kinds);
+        self.judge(&kinds, model)
+    }
+
+    /// Logs and counts the leaks of an answer; with `block` the error that
+    /// refuses it.
+    fn judge(&self, kinds: &[String], model: &str) -> (Result<()>, usize) {
+        if kinds.is_empty() {
+            return (Ok(()), 0);
+        }
+        for kind in kinds {
             metrics::counter!("llm_answer_leaks_total", "kind" => kind.clone(), "model" => model.to_string())
                 .increment(1);
         }
@@ -593,12 +621,12 @@ impl Leaks {
                 ))),
                 n,
             ),
-            _ => (Ok(clean), n),
+            _ => (Ok(()), n),
         }
     }
 
     /// Checks the arguments of a tool call that leaves the application
-    /// (`tool`: its model-facing name). Leaks in string values and keys are
+    /// (`tool`: its model-facing name). Leaks in string values, keys and numbers are
     /// replaced in place; with `block` the call is refused: `Err` with the
     /// kinds found. Logs and counts the kinds, never the values.
     pub(crate) fn check_args(
@@ -665,6 +693,16 @@ impl Leaks {
                     let (key, found) = self.redact(&key, personal);
                     kinds.extend(found);
                     map.insert(key, item);
+                }
+            }
+            // A card or phone number may be written as a JSON number: it
+            // is read as its digits, and withheld as a string.
+            Value::Number(n) => {
+                let digits = n.to_string();
+                let (clean, found) = self.redact(&digits, personal);
+                if !found.is_empty() {
+                    *value = Value::String(clean);
+                    kinds.extend(found);
                 }
             }
             _ => {}
@@ -803,6 +841,34 @@ mod tests {
         let mut args = serde_json::json!({"q": "AKIAIOSFODNN7EXAMPLE"});
         assert!(off.check_args(&mut args, None, "t__x").is_ok());
         assert_eq!(args["q"], "AKIAIOSFODNN7EXAMPLE");
+    }
+
+    /// Personal data written as a JSON number (a card or phone number)
+    /// is read as its digits: withheld in arguments that leave, refused
+    /// with `block`. Other numbers stay numbers.
+    #[test]
+    fn numbers_in_arguments_are_checked() {
+        let l = leaks();
+        let mut args = serde_json::json!({"card": 4111111111111111u64, "qty": 3, "price": 9.5});
+        assert!(
+            l.check_args(&mut args, Some(&Redactor::standard()), "t__x")
+                .is_ok()
+        );
+        assert!(!args.to_string().contains("4111111111111111"), "{args}");
+        assert_eq!(args["card"], "[WITHHELD_CARD]");
+        assert_eq!(args["qty"], 3);
+        assert_eq!(args["price"], 9.5);
+
+        let block = Leaks::new(AnswerGuard::Block, vec![]);
+        let mut args = serde_json::json!({"n": [4111111111111111u64]});
+        assert!(
+            block
+                .check_args(&mut args, Some(&Redactor::standard()), "t__x")
+                .is_err()
+        );
+        let mut value = serde_json::json!({"n": 4111111111111111u64});
+        let (verdict, n) = block.check_json(&mut value, Some(&Redactor::standard()), "m");
+        assert!(verdict.is_err() && n == 1);
     }
 
     #[test]

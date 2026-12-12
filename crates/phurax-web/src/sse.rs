@@ -44,6 +44,26 @@ pub fn end_at_expiry(res: Response, principal: Option<&Principal>) -> Response {
     end_at(res, principal.and_then(Principal::revalidate_at))
 }
 
+/// When a long-lived connection or stream a request opens ends: the
+/// [`Principal::revalidate_at`] of its principal, or the expiry of the
+/// signed link it came with (a link without a subject leaves no principal),
+/// whichever comes first. WebSockets and WebTransport sessions close then.
+#[cfg(any(feature = "ws", feature = "webtransport"))]
+pub(crate) fn credential_end(extensions: &axum::http::Extensions) -> Option<SystemTime> {
+    let principal = extensions
+        .get::<Principal>()
+        .and_then(Principal::revalidate_at);
+    let link = extensions
+        .get::<phurax_core::SignedUrlGrant>()
+        .and_then(|g| {
+            std::time::UNIX_EPOCH.checked_add(std::time::Duration::from_secs(g.expires_at))
+        });
+    match (principal, link) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
+}
+
 /// Ends `res` at `at` if it is streamed (no known length).
 pub fn end_at(res: Response, at: Option<SystemTime>) -> Response {
     let Some(at) = at else {
@@ -325,5 +345,29 @@ mod tests {
                 .is_ok(),
             "ended at revalidate_at"
         );
+    }
+
+    /// WebSockets and WebTransport sessions end with the principal's
+    /// credential, or with a signed link's expiry when the link left no
+    /// principal; the earlier of both when there are both.
+    #[cfg(any(feature = "ws", feature = "webtransport"))]
+    #[test]
+    fn connections_end_with_the_credential_or_the_signed_link() {
+        let at = |secs: u64| std::time::UNIX_EPOCH + Duration::from_secs(secs);
+        let mut ext = axum::http::Extensions::new();
+        assert_eq!(super::credential_end(&ext), None);
+        ext.insert(phurax_core::SignedUrlGrant::__verified(
+            None,
+            "k1".into(),
+            2_000_000_000,
+        ));
+        assert_eq!(super::credential_end(&ext), Some(at(2_000_000_000)));
+        let mut p = phurax_core::Principal::new("u", Vec::<String>::new());
+        p.claims = serde_json::json!({"revalidate_at": 1_900_000_000u64});
+        ext.insert(p.clone());
+        assert_eq!(super::credential_end(&ext), Some(at(1_900_000_000)));
+        p.claims = serde_json::json!({"revalidate_at": 2_100_000_000u64});
+        ext.insert(p);
+        assert_eq!(super::credential_end(&ext), Some(at(2_000_000_000)));
     }
 }

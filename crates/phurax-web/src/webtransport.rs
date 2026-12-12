@@ -36,10 +36,14 @@
 //! - **Cross-site sessions** are refused: a request with an `Origin` must come
 //!   from the same origin as `:authority` or from `allowed_origins` (`403`).
 //! - A session ends when the credential it was opened with expires or must
-//!   be checked again (a token's `exp`; passkey sessions after 5 minutes,
-//!   API keys after 15; see `Principal::revalidate_at`): its QUIC connection is
-//!   closed then, so streams and an `Arc<Session>` held by spawned tasks
-//!   stop working too.
+//!   be checked again (a token's `exp`, a signed link's expiry; passkey
+//!   sessions after 5 minutes, API keys and client certificates after 15;
+//!   see `Principal::revalidate_at`): its QUIC connection is closed then, so
+//!   streams and an `Arc<Session>` held by spawned tasks stop working too,
+//!   also after the handler returned.
+//! - When the handler returned and no spawned task holds the session or one
+//!   of its streams any more, the connection is closed. Until then it counts
+//!   against the connection limits.
 //! - One session per connection; streams waiting for the endpoint are bounded
 //!   (`max_pending_streams`), further ones are reset. Stream counts, idle
 //!   timeout and connection limits are those of `[server.http3]`.
@@ -154,17 +158,25 @@ impl WebTransportConfig {
 
 type Handler = Box<dyn FnOnce(Session) -> BoxFuture<'static, ()> + Send>;
 
+/// An endpoint's answer to a session request: the handler, and when the
+/// credential the session is opened with ends.
+struct Accepted {
+    handler: Handler,
+    expires_at: Option<std::time::SystemTime>,
+}
+
 /// The session slot of a WebTransport request: only the HTTP/3 listener puts
 /// one into a request.
 #[derive(Clone)]
-struct Slot(Arc<Mutex<Option<Handler>>>);
+struct Slot(Arc<Mutex<Option<Accepted>>>);
 
 /// An extractor for endpoints that take WebTransport sessions: the request
 /// was a WebTransport `CONNECT` over HTTP/3 and passed the endpoint's access
 /// rule. Answer with [`WebTransport::on_session`].
 pub struct WebTransport {
     slot: Slot,
-    /// When the credential the session is opened with expires.
+    /// When the credential the session is opened with expires (a signed
+    /// link's expiry for a link without a subject).
     expires_at: Option<std::time::SystemTime>,
 }
 
@@ -172,10 +184,7 @@ impl<S: Send + Sync> FromRequestParts<S> for WebTransport {
     type Rejection = Response;
 
     async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, Response> {
-        let expires_at = parts
-            .extensions
-            .get::<phurax_core::Principal>()
-            .and_then(phurax_core::Principal::revalidate_at);
+        let expires_at = crate::sse::credential_end(&parts.extensions);
         parts
             .extensions
             .get::<Slot>()
@@ -193,9 +202,11 @@ impl<S: Send + Sync> FromRequestParts<S> for WebTransport {
 
 impl WebTransport {
     /// Accepts the session: `handler` runs with it once the client is told.
-    /// The session ends when `handler` returns, or when the credential it
-    /// was opened with expires (a token's `exp`): the handler is stopped
-    /// then and the client must open a new session with a fresh one. A
+    /// The session ends when `handler` returns and no task it gave the
+    /// session or a stream to holds one any more, or when the credential it
+    /// was opened with expires (a token's `exp`, a signed link's expiry):
+    /// its QUIC connection is closed then, under the handler and every such
+    /// task, and the client must open a new session with a fresh one. A
     /// session that moved no data for `server.http3.idle_timeout_secs` is
     /// closed as well.
     pub fn on_session<F, Fut>(self, handler: F) -> Response
@@ -203,42 +214,32 @@ impl WebTransport {
         F: FnOnce(Session) -> Fut + Send + 'static,
         Fut: Future<Output = ()> + Send + 'static,
     {
-        let expires_at = self.expires_at;
-        *self.slot.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(move |s| {
-            let quic = s.quic.clone();
-            Box::pin(async move {
-                if until_expiry(handler(s), expires_at).await {
-                    // Dropping the handler does not reach streams or an
-                    // `Arc<Session>` it gave to other tasks: close the
-                    // connection under all of them (one session each).
-                    quic.close(0u32.into(), b"credential expired");
-                }
-            })
-        }));
+        *self.slot.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(Accepted {
+            handler: Box::new(move |s| Box::pin(handler(s))),
+            expires_at: self.expires_at,
+        });
         StatusCode::OK.into_response()
     }
 }
 
-/// Runs a session's handler until it returns or the credential expires;
-/// `true` when it expired.
-async fn until_expiry(
-    handler: impl Future<Output = ()>,
-    expires_at: Option<std::time::SystemTime>,
-) -> bool {
+/// Resolves when the credential a session was opened with expires; never
+/// for one without an expiry.
+async fn expiry(expires_at: Option<std::time::SystemTime>) {
     let Some(at) = expires_at else {
-        handler.await;
-        return false;
+        return std::future::pending().await;
     };
     let left = at
         .duration_since(std::time::SystemTime::now())
         .unwrap_or_default();
-    tokio::select! {
-        () = handler => false,
-        () = tokio::time::sleep(left) => {
-            tracing::info!(target: "phurax::audit", action = "webtransport.expired", "WebTransport session closed: its credential expired");
-            true
-        }
-    }
+    tokio::time::sleep(left).await;
+}
+
+/// Closes a session's connection at its credential's expiry: dropping the
+/// handler does not reach streams or an `Arc<Session>` it gave to other
+/// tasks, closing the connection does (one session each).
+fn close_expired(quic: &quinn::Connection, remote: SocketAddr) {
+    tracing::info!(target: "phurax::audit", action = "webtransport.expired", %remote, "WebTransport session closed: its credential expired");
+    quic.close(0u32.into(), b"credential expired");
 }
 
 /// When a session last moved data, and how many other requests of its
@@ -317,10 +318,14 @@ pub struct Session {
     datagrams: tokio::sync::Mutex<Reader>,
     sender: Mutex<Sender>,
     remote: SocketAddr,
-    /// The QUIC connection, closed when the credential expires.
-    quic: quinn::Connection,
     activity: Arc<SessionIdle>,
+    /// Held by the session and its streams: the connection is closed once
+    /// the handler returned and none of them is left.
+    alive: Alive,
 }
+
+/// Dropped with the last holder of a session or one of its streams.
+type Alive = mpsc::Sender<()>;
 
 impl Session {
     /// The next stream the client opened in both directions; `None` once the
@@ -342,7 +347,11 @@ impl Session {
             .await
             .map_err(|e| Error::unavailable(format!("WebTransport stream: {e}")))?;
         self.activity.touch();
-        Ok(BiStream(Box::pin(s), self.activity.clone()))
+        Ok(BiStream(
+            Box::pin(s),
+            self.activity.clone(),
+            self.alive.clone(),
+        ))
     }
 
     /// Opens a stream towards the client.
@@ -353,7 +362,11 @@ impl Session {
             .await
             .map_err(|e| Error::unavailable(format!("WebTransport stream: {e}")))?;
         self.activity.touch();
-        Ok(SendStream(Box::pin(s), self.activity.clone()))
+        Ok(SendStream(
+            Box::pin(s),
+            self.activity.clone(),
+            self.alive.clone(),
+        ))
     }
 
     /// Sends an unreliable datagram (it may be lost; it must fit in one
@@ -388,12 +401,26 @@ impl Session {
     }
 }
 
+// The `Alive` of a stream is only held: the session's connection stays open
+// while a task has one of its streams.
 /// A stream in both directions ([`AsyncRead`] + [`AsyncWrite`]).
-pub struct BiStream(Pin<Box<WtBidi>>, Arc<SessionIdle>);
+pub struct BiStream(
+    Pin<Box<WtBidi>>,
+    Arc<SessionIdle>,
+    #[allow(dead_code)] Alive,
+);
 /// A stream from the client ([`AsyncRead`]).
-pub struct RecvStream(Pin<Box<WtRecv>>, Arc<SessionIdle>);
+pub struct RecvStream(
+    Pin<Box<WtRecv>>,
+    Arc<SessionIdle>,
+    #[allow(dead_code)] Alive,
+);
 /// A stream to the client ([`AsyncWrite`]).
-pub struct SendStream(Pin<Box<WtSend>>, Arc<SessionIdle>);
+pub struct SendStream(
+    Pin<Box<WtSend>>,
+    Arc<SessionIdle>,
+    #[allow(dead_code)] Alive,
+);
 
 impl AsyncRead for BiStream {
     fn poll_read(
@@ -523,7 +550,7 @@ pub(crate) async fn connection(
             continue;
         }
         match decide(&router, &req, remote, peer.as_ref(), &cfg.webtransport).await {
-            Ok(handler) => {
+            Ok(accepted) => {
                 let uri = req.uri().clone();
                 match Wt::accept(req, stream, h3).await {
                     Ok(wt) => {
@@ -532,7 +559,7 @@ pub(crate) async fn connection(
                             router,
                             quic,
                             Arc::new(wt),
-                            handler,
+                            accepted,
                             remote,
                             peer,
                             &cfg.webtransport,
@@ -563,7 +590,7 @@ async fn decide(
     remote: SocketAddr,
     peer: Option<&PeerCertificate>,
     cfg: &WebTransportConfig,
-) -> std::result::Result<Handler, Response> {
+) -> std::result::Result<Accepted, Response> {
     let mut parts = Request::builder()
         .method(Method::GET)
         .uri(req.uri().clone())
@@ -587,8 +614,8 @@ async fn decide(
         Ok(res) => res,
         Err(never) => match never {},
     };
-    let handler = slot.0.lock().unwrap_or_else(|e| e.into_inner()).take();
-    match handler {
+    let accepted = slot.0.lock().unwrap_or_else(|e| e.into_inner()).take();
+    match accepted {
         Some(h) if res.status().is_success() => Ok(h),
         _ if !res.status().is_success() => Err(res),
         // A plain endpoint answered: it does not take sessions.
@@ -599,15 +626,18 @@ async fn decide(
 }
 
 /// Feeds the session's streams to the handler and serves the connection's
-/// other requests until the handler returns, or closes the connection when
-/// the session moved nothing for `idle`. `idle` also bounds each stalled
-/// read or write of the connection's other requests.
+/// other requests until the handler returns. The connection stays counted
+/// (connection limits) until it is closed: when the handler returned and no
+/// task holds the session or one of its streams any more, at the
+/// credential's expiry, or when the session moved nothing for `idle`, also
+/// while tasks the handler gave the session to keep using it. `idle` also
+/// bounds each stalled read or write of the connection's other requests.
 #[allow(clippy::too_many_arguments)]
 async fn run(
     router: Router,
     quic: quinn::Connection,
     wt: Arc<Wt>,
-    handler: Handler,
+    accepted: Accepted,
     remote: SocketAddr,
     peer: Option<PeerCertificate>,
     cfg: &WebTransportConfig,
@@ -616,6 +646,7 @@ async fn run(
     let id = wt.session_id();
     let activity = SessionIdle::new();
     activity.touch();
+    let (alive, mut held) = mpsc::channel::<()>(1);
     let (bi_tx, bi) = mpsc::channel(cfg.max_pending_streams);
     let (uni_tx, uni) = mpsc::channel(cfg.max_pending_streams);
     let session = Session {
@@ -625,9 +656,11 @@ async fn run(
         datagrams: tokio::sync::Mutex::new(wt.datagram_reader()),
         sender: Mutex::new(wt.datagram_sender()),
         remote,
-        quic: quic.clone(),
         activity: activity.clone(),
+        alive: alive.clone(),
     };
+    let expired = expiry(accepted.expires_at);
+    tokio::pin!(expired);
     let driver = async {
         loop {
             tokio::select! {
@@ -635,15 +668,17 @@ async fn run(
                     Ok(Some(AcceptedBi::BidiStream(sid, s))) if sid == id => {
                         activity.touch();
                         // Full: the stream is dropped, which resets it.
-                        let _ = bi_tx.try_send(BiStream(Box::pin(s), activity.clone()));
+                        let _ = bi_tx.try_send(BiStream(Box::pin(s), activity.clone(), alive.clone()));
                     }
                     Ok(Some(AcceptedBi::BidiStream(..))) => {}
                     Ok(Some(AcceptedBi::Request(req, stream))) => {
                         let router = router.clone();
                         let peer = peer.clone();
                         let busy = activity.busy();
+                        let alive = alive.clone();
                         tokio::spawn(async move {
                             let _busy = busy;
+                            let _alive = alive;
                             let _ = other_request(router, req, stream, remote, peer, idle).await;
                         });
                     }
@@ -652,7 +687,7 @@ async fn run(
                 accepted = wt.accept_uni() => match accepted {
                     Ok(Some((sid, s))) if sid == id => {
                         activity.touch();
-                        let _ = uni_tx.try_send(RecvStream(Box::pin(s), activity.clone()));
+                        let _ = uni_tx.try_send(RecvStream(Box::pin(s), activity.clone(), alive.clone()));
                     }
                     Ok(Some(_)) => {}
                     Ok(None) | Err(_) => break,
@@ -661,14 +696,34 @@ async fn run(
         }
     };
     tokio::select! {
+        () = &mut expired => {
+            close_expired(&quic, remote);
+            return;
+        }
         () = driver => {}
-        () = handler(session) => {}
+        () = (accepted.handler)(session) => {}
         // A handler that never returns, on a connection the client keeps
         // open with PINGs, does not hold the session forever.
         () = activity.idle(idle) => {
             tracing::debug!(%remote, "WebTransport session closed: no data for idle_timeout_secs");
             crate::http3::close_idle(&quic, remote);
+            return;
         }
+    }
+    // The handler returned (or the client stopped the session). Tasks it
+    // gave the session or a stream to may still use the connection: the
+    // credential's expiry and the idle close hold for them too, and the
+    // connection stays counted until it is closed.
+    drop((alive, bi_tx, uni_tx));
+    tokio::select! {
+        () = &mut expired => close_expired(&quic, remote),
+        () = activity.idle(idle) => {
+            tracing::debug!(%remote, "WebTransport session closed: no data for idle_timeout_secs");
+            crate::http3::close_idle(&quic, remote);
+        }
+        // Nothing holds the session any more.
+        None = held.recv() => quic.close(crate::http3::NO_ERROR.into(), b"session ended"),
+        _ = quic.closed() => {}
     }
 }
 
@@ -696,23 +751,14 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_session_ends_when_its_credential_expires() {
         let at = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
-        assert!(
-            tokio::time::timeout(
-                std::time::Duration::from_secs(61),
-                until_expiry(std::future::pending::<()>(), Some(at)),
-            )
+        tokio::time::timeout(std::time::Duration::from_secs(61), super::expiry(Some(at)))
             .await
-            .expect("closed at expiry"),
-            "reported as expired, so the connection is closed"
-        );
-        assert!(!until_expiry(async {}, Some(at)).await);
+            .expect("closed at expiry");
         assert!(
-            tokio::time::timeout(
-                std::time::Duration::from_secs(3600),
-                until_expiry(std::future::pending::<()>(), None)
-            )
-            .await
-            .is_err()
+            tokio::time::timeout(std::time::Duration::from_secs(3600), super::expiry(None))
+                .await
+                .is_err(),
+            "no expiry without a credential that ends"
         );
     }
     use super::*;

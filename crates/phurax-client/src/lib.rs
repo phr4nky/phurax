@@ -235,8 +235,16 @@ fn check_url(
         Some(url::Host::Ipv4(v4)) => IpAddr::V4(v4),
         Some(url::Host::Ipv6(v6)) => IpAddr::V6(v6),
         Some(url::Host::Domain(d)) => {
+            let name = d.trim_end_matches('.').to_ascii_lowercase();
             return if d.is_empty() {
                 Err("no host".into())
+            } else if (name == "localhost" || name.ends_with(".localhost"))
+                && !policy.allow_private_networks
+                && !policy.is_trusted(d)
+            {
+                // RFC 6761: always loopback. Refused from the name alone,
+                // before any lookup.
+                Err("loopback (localhost) addresses are not reachable".into())
             } else {
                 Ok(())
             };
@@ -778,7 +786,27 @@ impl Request {
         mut each: Option<&mut OnChunk<'_>>,
     ) -> Result<Response> {
         let inner = &self.client.inner;
-        let mut url = self.url?;
+        let server_address = match &inner.base {
+            // Named clients reach one host; the default client reaches any,
+            // which would make the label unbounded.
+            Some(base) => base.host_str().unwrap_or("other").to_string(),
+            None => "other".to_string(),
+        };
+        let mut url = match self.url {
+            Ok(url) => url,
+            Err(e) => {
+                // Refused before it is sent (SSRF protection): still measured.
+                let labels = [
+                    ("client", inner.name.clone()),
+                    ("method", method_label(&self.method)),
+                    ("server_address", server_address),
+                    ("status", "none".to_string()),
+                    ("error_type", "refused".to_string()),
+                ];
+                metrics::histogram!("http_client_request_duration_seconds", &labels).record(0.0);
+                return Err(e);
+            }
+        };
         if !self.query.is_empty() {
             url.query_pairs_mut().extend_pairs(self.query.iter());
         }
@@ -815,12 +843,6 @@ impl Request {
             url.host_str().unwrap_or(""),
             url.path()
         );
-        let server_address = match &inner.base {
-            // Named clients reach one host; the default client reaches any,
-            // which would make the label unbounded.
-            Some(base) => base.host_str().unwrap_or("other").to_string(),
-            None => "other".to_string(),
-        };
         let record = |status: Option<u16>, error: &'static str| {
             let labels = [
                 ("client", inner.name.clone()),
@@ -978,10 +1000,7 @@ fn error_type(e: &reqwest::Error) -> &'static str {
         detail = format!("{detail}: {s}");
         src = s.source();
     }
-    if detail.contains("not reachable")
-        || detail.contains("resolves to a")
-        || detail.contains("redirect")
-    {
+    if e.is_redirect() || detail.contains("resolves to a") {
         return "refused";
     }
     if e.is_timeout() {
@@ -1001,14 +1020,27 @@ fn transport_error(client: &str, target: &str, e: &reqwest::Error) -> Error {
         detail = format!("{detail}: {s}");
         src = s.source();
     }
-    if detail.contains("not reachable")
-        || detail.contains("resolves to a")
-        || detail.contains("redirect")
-    {
+    // A name refused for the address it resolves to answers like a name
+    // that does not resolve (or a host that does not answer): a different
+    // answer would tell the caller which names exist inside the network.
+    // The log keeps the reason.
+    if detail.contains("resolves to a") {
+        tracing::warn!(client, target, error = %detail, "request refused (SSRF protection)");
+        return unreachable_target(client, target);
+    }
+    // Redirects are refused by the policy from the Location URL alone.
+    // (Matched by kind, not by text: the text holds the URL.)
+    if e.is_redirect() {
         tracing::warn!(client, target, error = %detail, "request refused");
         return Error::bad_request("the request target is not allowed");
     }
     tracing::warn!(client, target, error = %detail, timeout = e.is_timeout(), "rest call failed");
+    unreachable_target(client, target)
+}
+
+/// The error of a call that reached no answer: a failed connection or
+/// lookup, a timeout, or a name refused for its internal address.
+fn unreachable_target(client: &str, target: &str) -> Error {
     Error::unavailable(format!("REST client `{client}`: {target} failed"))
 }
 
@@ -1179,6 +1211,88 @@ mod tests {
             ..Default::default()
         };
         RestClient::new("t", &cfg, profile).unwrap()
+    }
+
+    /// A resolver that fails every lookup with `message`.
+    struct FailingResolver(String);
+
+    impl Resolve for FailingResolver {
+        fn resolve(&self, _name: Name) -> Resolving {
+            let message = self.0.clone();
+            Box::pin(async move { Err(message.into()) })
+        }
+    }
+
+    /// The error `transport_error` makes of a lookup failing with `message`.
+    async fn lookup_failure(message: &str, host: &str) -> Error {
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .dns_resolver(Arc::new(FailingResolver(message.to_string())))
+            .build()
+            .unwrap();
+        let target = format!("http://{host}/x");
+        let e = http.get(&target).send().await.unwrap_err();
+        transport_error("t", &target, &e)
+    }
+
+    /// A name refused for resolving to an internal address answers exactly
+    /// like a name that does not resolve: no oracle for internal DNS names,
+    /// also when the name holds words the classifier looks for.
+    #[tokio::test]
+    async fn internal_names_and_unknown_names_answer_alike() {
+        for host in ["intranet.corp.example", "redirect.corp.example"] {
+            let refused = lookup_failure(
+                &format!("`{host}` resolves to a private (10.0.0.0/8) address"),
+                host,
+            )
+            .await;
+            let unknown = lookup_failure(
+                "failed to lookup address information: nodename nor servname provided",
+                host,
+            )
+            .await;
+            assert_eq!(
+                refused.status(),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "{refused}"
+            );
+            assert_eq!(refused.status(), unknown.status());
+            assert_eq!(refused.to_string(), unknown.to_string());
+            assert!(!refused.to_string().contains("private"), "{refused}");
+        }
+    }
+
+    /// Names that are loopback by definition (RFC 6761) are refused before
+    /// any lookup; other names go to the guarded resolver.
+    #[test]
+    fn localhost_names_are_refused_up_front() {
+        let policy = AddressPolicy::default();
+        for url in [
+            "http://localhost/",
+            "http://LOCALHOST./x",
+            "http://api.localhost:8080/",
+        ] {
+            let err = check_url(&Url::parse(url).unwrap(), &policy, true).unwrap_err();
+            assert!(err.contains("not reachable"), "{url}: {err}");
+        }
+        assert!(
+            check_url(
+                &Url::parse("http://localhost.example/").unwrap(),
+                &policy,
+                true
+            )
+            .is_ok()
+        );
+        let open = AddressPolicy {
+            allow_private_networks: true,
+            ..Default::default()
+        };
+        assert!(check_url(&Url::parse("http://localhost/").unwrap(), &open, true).is_ok());
+        let trusted = AddressPolicy {
+            trusted_hosts: vec!["localhost".into()],
+            ..Default::default()
+        };
+        assert!(check_url(&Url::parse("http://localhost/").unwrap(), &trusted, true).is_ok());
     }
 
     #[test]

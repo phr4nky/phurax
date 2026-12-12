@@ -25,6 +25,13 @@
 //!   publish the next list in time. The files are read again when they
 //!   change (every `reload_secs`), so a newly revoked certificate is refused
 //!   without a restart; a list that does not load keeps the old one.
+//! - The client certificate is checked again on open connections: a request
+//!   on a connection whose certificate has expired since the handshake, or
+//!   that a reloaded list revokes, is refused with `401` (an HTTP/1.1
+//!   connection is closed then). Sessions are not resumed when client
+//!   certificates are checked, so every new connection does a full
+//!   handshake. WebSockets and streams of an mTLS principal end at its
+//!   `revalidate_at` (see `phurax::mtls`).
 //! - A change is a change of a file's content: a file replaced with a copy
 //!   that keeps an older modification time (`cp -p`, `rsync -t`, unpacked
 //!   archives) is picked up too.
@@ -33,9 +40,9 @@
 //!   (`[server.http3]`, which applies the same `client_auth`) set it.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use axum::Router;
 use phurax_core::{Config, Error, Result};
@@ -140,15 +147,18 @@ impl TlsConfig {
     ///
     /// With `client_crl_files`, the lists are read again when their files
     /// change (checked every `reload_secs` while a Tokio runtime runs).
-    pub(crate) fn client_verifier(
+    ///
+    /// With it comes the [`Revocation`] that checks the certificates of open
+    /// connections against lists loaded since their handshake.
+    pub(crate) fn client_verifier_with_revocation(
         &self,
         provider: Arc<rustls::crypto::CryptoProvider>,
-    ) -> Result<Option<Arc<dyn ClientCertVerifier>>> {
+    ) -> Result<(Option<Arc<dyn ClientCertVerifier>>, Revocation)> {
         let Some(inner) = self.build_client_verifier(provider.clone())? else {
-            return Ok(None);
+            return Ok((None, Revocation::default()));
         };
         if self.client_crl_files.is_empty() {
-            return Ok(Some(inner));
+            return Ok((Some(inner), Revocation::default()));
         }
         let reloading = Arc::new(CrlReloading::new(self.clone(), provider, inner));
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
@@ -165,7 +175,8 @@ impl TlsConfig {
                 }
             });
         }
-        Ok(Some(reloading))
+        let revocation = Revocation(Some(reloading.clone()));
+        Ok((Some(reloading), revocation))
     }
 
     fn build_client_verifier(
@@ -236,7 +247,7 @@ impl TlsConfig {
             .map_err(|e| Error::config(format!("server.tls.client_ca_file: {e}")))
     }
 
-    fn rustls(&self) -> Result<(rustls::ServerConfig, Arc<Reloading>)> {
+    fn rustls(&self) -> Result<(rustls::ServerConfig, Arc<Reloading>, Revocation)> {
         let provider = phurax_core::tls_provider();
         let resolver = Arc::new(Reloading::new(
             self.cert_file.clone().unwrap_or_default().into(),
@@ -246,7 +257,7 @@ impl TlsConfig {
         let builder = rustls::ServerConfig::builder_with_provider(provider.clone())
             .with_safe_default_protocol_versions()
             .map_err(|e| Error::config(format!("server.tls: {e}")))?;
-        let verifier = self.client_verifier(provider)?;
+        let (verifier, revocation) = self.client_verifier_with_revocation(provider)?;
         let client_auth = verifier.is_some();
         let builder = match verifier {
             None => builder.with_no_client_auth(),
@@ -257,7 +268,7 @@ impl TlsConfig {
             without_resumption(&mut config);
         }
         config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-        Ok((config, resolver))
+        Ok((config, resolver, revocation))
     }
 }
 
@@ -293,21 +304,75 @@ pub fn ml_dsa_variant(path: &str) -> Option<&'static str> {
 }
 
 /// The verified client certificate of the connection (its leaf, DER).
+///
+/// It was verified in the TLS handshake; [`is_current`](Self::is_current)
+/// tells whether it still holds (not expired, not revoked by a revocation
+/// list loaded since). The listeners refuse requests of a connection whose
+/// certificate no longer holds.
 #[derive(Clone, Debug)]
-pub struct PeerCertificate(
-    Arc<CertificateDer<'static>>,
-    phurax_core::ClientCertThumbprint,
-);
+pub struct PeerCertificate {
+    der: Arc<CertificateDer<'static>>,
+    thumbprint: phurax_core::ClientCertThumbprint,
+    not_after: Option<SystemTime>,
+    recheck: Option<Arc<Recheck>>,
+}
+
+/// What a connection's certificate is checked against again: the reloading
+/// verifier, and the revocation lists it was last verified with.
+#[derive(Debug)]
+struct Recheck {
+    crls: Arc<CrlReloading>,
+    intermediates: Vec<CertificateDer<'static>>,
+    /// The generation of the lists the certificate was last verified with.
+    verified: AtomicU64,
+    /// Set once a check failed: the connection's certificate stays refused.
+    refused: AtomicBool,
+}
 
 impl PeerCertificate {
     /// The certificate, DER.
     pub fn der(&self) -> &[u8] {
-        self.0.as_ref()
+        self.der.as_ref()
     }
 
     /// Its SHA-256 thumbprint (RFC 8705 `x5t#S256`).
     pub fn thumbprint(&self) -> &phurax_core::ClientCertThumbprint {
-        &self.1
+        &self.thumbprint
+    }
+
+    /// When the certificate expires (its `notAfter`).
+    pub fn not_after(&self) -> Option<SystemTime> {
+        self.not_after
+    }
+
+    /// Whether the certificate still holds: not past its `notAfter`, and
+    /// (with `client_crl_files`) not revoked by the revocation lists loaded
+    /// since the connection was verified. Once `false`, it stays `false` for
+    /// this connection.
+    pub fn is_current(&self) -> bool {
+        if self.not_after.is_some_and(|t| t <= SystemTime::now()) {
+            return false;
+        }
+        let Some(r) = &self.recheck else {
+            return true;
+        };
+        if r.refused.load(Ordering::Relaxed) {
+            return false;
+        }
+        let generation = r.crls.generation();
+        if r.verified.load(Ordering::Acquire) == generation {
+            return true;
+        }
+        let ok = r
+            .crls
+            .verify_client_cert(&self.der, &r.intermediates, UnixTime::now())
+            .is_ok();
+        if ok {
+            r.verified.store(generation, Ordering::Release);
+        } else {
+            r.refused.store(true, Ordering::Relaxed);
+        }
+        ok
     }
 
     fn new(der: CertificateDer<'static>) -> Self {
@@ -315,7 +380,13 @@ impl PeerCertificate {
         use sha2::Digest;
         let thumbprint = base64::engine::general_purpose::URL_SAFE_NO_PAD
             .encode(sha2::Sha256::digest(der.as_ref()));
-        Self(Arc::new(der), phurax_core::ClientCertThumbprint(thumbprint))
+        let not_after = not_after(der.as_ref());
+        Self {
+            der: Arc::new(der),
+            thumbprint: phurax_core::ClientCertThumbprint(thumbprint),
+            not_after,
+            recheck: None,
+        }
     }
 
     /// Whether the certificate is valid for a DNS name or IP address (its
@@ -324,7 +395,7 @@ impl PeerCertificate {
         let Ok(server_name) = ServerName::try_from(name) else {
             return false;
         };
-        webpki::EndEntityCert::try_from(&*self.0)
+        webpki::EndEntityCert::try_from(&*self.der)
             .is_ok_and(|cert| cert.verify_is_valid_for_subject_name(&server_name).is_ok())
     }
 
@@ -333,15 +404,166 @@ impl PeerCertificate {
         ServerName::try_from(name).is_ok()
     }
 
-    /// The leaf of a verified peer chain.
-    pub(crate) fn from_chain(chain: &[CertificateDer<'_>]) -> Option<Self> {
-        chain.first().map(|c| Self::new(c.clone().into_owned()))
+    /// The leaf of a chain verified in a handshake that began at revocation
+    /// list generation `verified_at` ([`Revocation::generation`]).
+    pub(crate) fn from_chain(
+        chain: &[CertificateDer<'_>],
+        revocation: &Revocation,
+        verified_at: u64,
+    ) -> Option<Self> {
+        let (leaf, intermediates) = chain.split_first()?;
+        let mut peer = Self::new(leaf.clone().into_owned());
+        peer.recheck = revocation.0.as_ref().map(|crls| {
+            Arc::new(Recheck {
+                crls: crls.clone(),
+                intermediates: intermediates
+                    .iter()
+                    .map(|c| c.clone().into_owned())
+                    .collect(),
+                verified: AtomicU64::new(verified_at),
+                refused: AtomicBool::new(false),
+            })
+        });
+        Some(peer)
     }
 
     #[doc(hidden)]
     pub fn for_tests(der: Vec<u8>) -> Self {
         Self::new(CertificateDer::from(der))
     }
+}
+
+/// The revocation lists a listener's handshakes check client certificates
+/// against (none without `client_crl_files`): requests on open connections
+/// check their certificate against newer ones.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Revocation(Option<Arc<CrlReloading>>);
+
+impl Revocation {
+    /// The generation of the loaded lists: take it before a handshake, so a
+    /// reload during it is checked again on the first request.
+    pub(crate) fn generation(&self) -> u64 {
+        self.0.as_ref().map_or(0, |c| c.generation())
+    }
+}
+
+/// Refuses (`401`) a request whose connection's client certificate no longer
+/// holds ([`PeerCertificate::is_current`]: expired, or revoked by a list
+/// loaded since the handshake), as a new handshake would. An HTTP/1.1
+/// connection is closed after the answer.
+pub(crate) async fn refuse_ended_certificate(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let ended = req
+        .extensions()
+        .get::<PeerCertificate>()
+        .is_some_and(|peer| !peer.is_current());
+    if !ended {
+        return next.run(req).await;
+    }
+    tracing::warn!(
+        target: "phurax::audit",
+        action = "tls.client_certificate_ended",
+        path = %req.uri().path(),
+        outcome = "refused",
+        "request refused: the connection's client certificate expired or was revoked"
+    );
+    let mut res = Error::unauthorized("the client certificate is no longer valid").into_response();
+    if req.version() <= axum::http::Version::HTTP_11 {
+        res.headers_mut().insert(
+            axum::http::header::CONNECTION,
+            axum::http::HeaderValue::from_static("close"),
+        );
+    }
+    res
+}
+
+/// The `notAfter` of a DER X.509 certificate (RFC 5280: `Certificate` →
+/// `TBSCertificate` → `validity`), `None` if it cannot be read.
+fn not_after(der: &[u8]) -> Option<SystemTime> {
+    let (cert, _) = der_sequence(der)?;
+    let (tbs, _) = der_sequence(cert)?;
+    let mut rest = tbs;
+    // `version` is `[0] EXPLICIT`, left out for v1.
+    let (tag, _, after) = der_element(rest)?;
+    if tag == 0xa0 {
+        rest = after;
+    }
+    // serialNumber, signature, issuer.
+    for _ in 0..3 {
+        rest = der_element(rest)?.2;
+    }
+    let (validity, _) = der_sequence(rest)?;
+    let not_before = der_element(validity)?.2;
+    let (tag, time, _) = der_element(not_before)?;
+    der_time(tag, time)
+}
+
+/// One DER element: its tag, its content and what follows it.
+fn der_element(input: &[u8]) -> Option<(u8, &[u8], &[u8])> {
+    let (&tag, rest) = input.split_first()?;
+    let (&first, mut rest) = rest.split_first()?;
+    let len = if first < 0x80 {
+        usize::from(first)
+    } else {
+        let n = usize::from(first & 0x7f);
+        if n == 0 || n > 4 || rest.len() < n {
+            return None;
+        }
+        let len = rest[..n]
+            .iter()
+            .fold(0usize, |len, &b| (len << 8) | usize::from(b));
+        rest = &rest[n..];
+        len
+    };
+    (rest.len() >= len).then(|| (tag, &rest[..len], &rest[len..]))
+}
+
+fn der_sequence(input: &[u8]) -> Option<(&[u8], &[u8])> {
+    match der_element(input)? {
+        (0x30, content, rest) => Some((content, rest)),
+        _ => None,
+    }
+}
+
+/// `UTCTime` (`YYMMDDHHMMSSZ`) or `GeneralizedTime` (`YYYYMMDDHHMMSSZ`), the
+/// forms RFC 5280 allows in certificates.
+fn der_time(tag: u8, time: &[u8]) -> Option<SystemTime> {
+    let digits = time.strip_suffix(b"Z")?;
+    if !digits.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let num = |s: &[u8]| s.iter().fold(0i64, |n, d| n * 10 + i64::from(d - b'0'));
+    let (year, rest) = match (tag, digits.len()) {
+        (0x17, 12) => {
+            let yy = num(&digits[..2]);
+            (if yy < 50 { 2000 + yy } else { 1900 + yy }, &digits[2..])
+        }
+        (0x18, 14) => (num(&digits[..4]), &digits[4..]),
+        _ => return None,
+    };
+    let [month, day, hour, minute, second] = [0, 2, 4, 6, 8].map(|i| num(&rest[i..i + 2]));
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || hour > 23
+        || minute > 59
+        || second > 59
+    {
+        return None;
+    }
+    // Days since 1970-01-01 (Howard Hinnant's days_from_civil).
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (month + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    let secs = days * 86_400 + hour * 3600 + minute * 60 + second;
+    let secs = u64::try_from(secs).ok()?;
+    std::time::UNIX_EPOCH.checked_add(Duration::from_secs(secs))
 }
 
 /// The client certificate verifier, built again when the revocation lists
@@ -355,6 +577,9 @@ struct CrlReloading {
     current: RwLock<(Arc<dyn ClientCertVerifier>, Stamp)>,
     /// Whether an expired list was logged since the last (re)load.
     expired_logged: AtomicBool,
+    /// Counts the reloads: open connections check their certificate again
+    /// when it changed.
+    generation: AtomicU64,
 }
 
 impl CrlReloading {
@@ -370,7 +595,12 @@ impl CrlReloading {
             provider,
             current: RwLock::new((inner, stamp)),
             expired_logged: AtomicBool::new(false),
+            generation: AtomicU64::new(0),
         }
+    }
+
+    fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
     }
 
     fn inner(&self) -> Arc<dyn ClientCertVerifier> {
@@ -389,6 +619,7 @@ impl CrlReloading {
         match self.cfg.build_client_verifier(self.provider.clone()) {
             Ok(Some(verifier)) => {
                 *self.current.write().unwrap_or_else(|e| e.into_inner()) = (verifier, stamp);
+                self.generation.fetch_add(1, Ordering::AcqRel);
                 self.expired_logged.store(false, Ordering::Relaxed);
                 tracing::info!("server.tls: client certificate revocation lists reloaded");
             }
@@ -602,8 +833,11 @@ async fn serve_tls(
     limits: crate::ConnectionLimits,
     shutdown: impl std::future::Future<Output = ()>,
 ) -> Result<()> {
-    let (config, resolver) = cfg.rustls()?;
+    let (config, resolver, revocation) = cfg.rustls()?;
     let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+    // Every request checks its connection's certificate again: one that
+    // expired or was revoked since the handshake is refused.
+    let router = router.layer(axum::middleware::from_fn(refuse_ended_certificate));
     let reload = tokio::spawn({
         let resolver = resolver.clone();
         let every = Duration::from_secs(cfg.reload_secs);
@@ -621,7 +855,9 @@ async fn serve_tls(
     let result = crate::server::accept_loop(listener, limits, shutdown, move |tcp, addr, slot| {
         let acceptor = acceptor.clone();
         let router = router.clone();
+        let revocation = revocation.clone();
         async move {
+            let verified_at = revocation.generation();
             // Within the handshake timeout and the connection's header
             // deadline, whichever comes first.
             let deadline = slot
@@ -641,7 +877,7 @@ async fn serve_tls(
                 .get_ref()
                 .1
                 .peer_certificates()
-                .and_then(PeerCertificate::from_chain)
+                .and_then(|chain| PeerCertificate::from_chain(chain, &revocation, verified_at))
             {
                 extensions.insert(peer.thumbprint().clone());
                 extensions.insert(peer);
@@ -692,5 +928,125 @@ mod tests {
                 .contains("client_crl_files"),
             "{crl_without_client_auth}"
         );
+    }
+
+    /// A DER element with `content`.
+    fn tlv(tag: u8, content: &[u8]) -> Vec<u8> {
+        let mut out = vec![tag];
+        match content.len() {
+            n @ 0..=0x7f => out.push(n as u8),
+            n @ 0x80..=0xff => out.extend([0x81, n as u8]),
+            n => out.extend([0x82, (n >> 8) as u8, n as u8]),
+        }
+        out.extend(content);
+        out
+    }
+
+    /// The outline of a certificate up to its validity (what `not_after`
+    /// reads), with a long issuer so lengths take the long form.
+    fn outline(tag: u8, not_after: &str, version: bool) -> Vec<u8> {
+        let mut tbs = Vec::new();
+        if version {
+            tbs.extend(tlv(0xa0, &tlv(0x02, &[2])));
+        }
+        tbs.extend(tlv(0x02, &[1]));
+        tbs.extend(tlv(0x30, &tlv(0x06, &[1, 2, 3])));
+        tbs.extend(tlv(0x30, &[0u8; 300]));
+        let validity = [tlv(0x17, b"240101000000Z"), tlv(tag, not_after.as_bytes())].concat();
+        tbs.extend(tlv(0x30, &validity));
+        tbs.extend(tlv(0x30, &[]));
+        tlv(
+            0x30,
+            &[tlv(0x30, &tbs), tlv(0x30, &[]), tlv(0x03, &[0])].concat(),
+        )
+    }
+
+    fn secs(der: &[u8]) -> Option<u64> {
+        not_after(der).map(|t| t.duration_since(std::time::UNIX_EPOCH).unwrap().as_secs())
+    }
+
+    #[test]
+    fn not_after_is_read_from_certificates() {
+        assert_eq!(
+            secs(&outline(0x17, "491231235959Z", true)),
+            Some(2_524_607_999)
+        );
+        assert_eq!(
+            secs(&outline(0x17, "000229120000Z", false)),
+            Some(951_825_600)
+        );
+        assert_eq!(
+            secs(&outline(0x18, "20510101000000Z", true)),
+            Some(2_556_144_000)
+        );
+        for bad in [
+            outline(0x17, "4912312359Z", true),
+            outline(0x17, "491231235959", true),
+            outline(0x17, "4912312359a9Z", true),
+            outline(0x18, "491231235959Z", true),
+            outline(0x17, "491331235959Z", true),
+            outline(0x04, "491231235959Z", true),
+        ] {
+            assert_eq!(secs(&bad), None);
+        }
+        let full = outline(0x17, "491231235959Z", true);
+        for cut in [0, 1, 2, 10, full.len() / 2, full.len() - 1] {
+            // Truncated input never panics.
+            let _ = not_after(&full[..cut]);
+        }
+        assert_eq!(secs(&[0x30, 0x84, 0xff, 0xff, 0xff, 0xff]), None);
+    }
+
+    #[test]
+    fn an_expired_certificate_is_no_longer_current() {
+        let expired = PeerCertificate::for_tests(outline(0x17, "200101000000Z", true));
+        assert!(!expired.is_current());
+        let valid = PeerCertificate::for_tests(outline(0x18, "20510101000000Z", true));
+        assert!(valid.is_current());
+        assert_eq!(
+            valid.not_after(),
+            std::time::UNIX_EPOCH.checked_add(Duration::from_secs(2_556_144_000))
+        );
+    }
+
+    /// Requests of a connection whose certificate ended are refused, on
+    /// every HTTP version; HTTP/1.1 connections are closed after the answer.
+    #[tokio::test]
+    async fn requests_with_an_ended_certificate_are_refused() {
+        use tower::ServiceExt;
+        let router = Router::new()
+            .route("/", axum::routing::get(|| async { "ok" }))
+            .layer(axum::middleware::from_fn(refuse_ended_certificate));
+        let send = |peer: Option<PeerCertificate>, version: axum::http::Version| {
+            let router = router.clone();
+            async move {
+                let mut req = axum::http::Request::builder()
+                    .uri("/")
+                    .version(version)
+                    .body(axum::body::Body::empty())
+                    .unwrap();
+                if let Some(peer) = peer {
+                    req.extensions_mut().insert(peer);
+                }
+                router.oneshot(req).await.unwrap()
+            }
+        };
+        let expired = PeerCertificate::for_tests(outline(0x17, "200101000000Z", true));
+        let valid = PeerCertificate::for_tests(outline(0x18, "20510101000000Z", true));
+        let res = send(Some(expired.clone()), axum::http::Version::HTTP_11).await;
+        assert_eq!(res.status(), 401);
+        assert_eq!(res.headers()["connection"], "close");
+        for version in [axum::http::Version::HTTP_2, axum::http::Version::HTTP_3] {
+            let res = send(Some(expired.clone()), version).await;
+            assert_eq!(res.status(), 401);
+            assert!(res.headers().get("connection").is_none());
+        }
+        assert_eq!(
+            send(Some(valid), axum::http::Version::HTTP_2)
+                .await
+                .status(),
+            200
+        );
+        assert_eq!(send(None, axum::http::Version::HTTP_11).await.status(), 200);
     }
 }

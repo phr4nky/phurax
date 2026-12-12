@@ -48,6 +48,12 @@
 //!   the consumer until the message is settled.
 //! - Core NATS has no redelivery: the message is lost and logged.
 //!
+//! A dead letter the broker refuses as too large (a permanent error; Kafka
+//! reports it as such) is published again without body and key, with a `phurax-dead-letter-dropped`
+//! header; if even that is refused, the message is acknowledged with an
+//! error log. Kafka's producer `message.max.bytes` is raised to fit every
+//! payload `max_payload_bytes` accepts (unless `[messaging.kafka]` sets it).
+//!
 //! Consumers start a new trace for each message and link to the trace named
 //! in its `traceparent` header, as anyone who can publish to the topic sets
 //! it. `messaging.trust_incoming_context = true` continues that trace
@@ -839,6 +845,46 @@ struct DeadLetter {
     body: Vec<u8>,
 }
 
+/// Header of a dead letter whose body (and key) the dead-letter topic
+/// refused as too large: the dead letter records the message without them.
+pub const DEAD_LETTER_DROPPED_HEADER: &str = "phurax-dead-letter-dropped";
+
+impl DeadLetter {
+    /// The same dead letter without body and key, for a dead-letter topic
+    /// that refuses the full record as too large (a permanent error that no
+    /// retry fixes). `None` if there is nothing left to drop.
+    fn without_body(&self) -> Option<DeadLetter> {
+        if self.body.is_empty() && self.key.is_none() {
+            return None;
+        }
+        let mut headers = self.headers.clone();
+        headers.retain(|(k, _)| k != DEAD_LETTER_DROPPED_HEADER);
+        headers.push((
+            DEAD_LETTER_DROPPED_HEADER.to_string(),
+            format!(
+                "body of {} bytes and key of {} bytes refused as too large",
+                self.body.len(),
+                self.key.as_ref().map_or(0, Vec::len)
+            ),
+        ));
+        Some(DeadLetter {
+            topic: self.topic.clone(),
+            key: None,
+            headers,
+            body: Vec::new(),
+        })
+    }
+}
+
+/// Whether a publish failed because the broker or the client refuses the
+/// record's size: permanent, so retrying the same record never succeeds.
+fn too_large(e: &Error) -> bool {
+    matches!(e, Error::PayloadTooLarge(_))
+}
+
+/// Default of `messaging.max_payload_bytes`.
+pub(crate) const DEFAULT_MAX_PAYLOAD: usize = 1024 * 1024;
+
 /// How long a broker loop waits before handling a message again whose
 /// dead-letter publish failed: doubling from one second up to 30 seconds.
 fn retry_delay(attempt: u32) -> std::time::Duration {
@@ -930,6 +976,46 @@ impl Dispatch {
         sent
     }
 
+    /// Publishes a dead letter. A record the dead-letter topic refuses as
+    /// too large is never accepted on a retry, so it is published again
+    /// without body and key ([`DeadLetter::without_body`]); if even that is
+    /// too large, the message is given up with an error log rather than
+    /// blocking the consumer for good. `Err` carries the dead letter to
+    /// publish again after a transient failure.
+    async fn deliver_dead_letter(&self, letter: DeadLetter) -> std::result::Result<(), DeadLetter> {
+        let mut letter = letter;
+        loop {
+            match self.publish_dead_letter(&letter).await {
+                Ok(()) => return Ok(()),
+                Err(e) if too_large(&e) => match letter.without_body() {
+                    Some(smaller) => {
+                        tracing::error!(
+                            topic = %self.topic,
+                            handler = self.handler_name,
+                            dead_letter_topic = %letter.topic,
+                            body_bytes = letter.body.len(),
+                            "the dead-letter topic refuses the message as too large; \
+                             dead-lettering it without body and key"
+                        );
+                        letter = smaller;
+                    }
+                    None => {
+                        tracing::error!(
+                            topic = %self.topic,
+                            handler = self.handler_name,
+                            dead_letter_topic = %letter.topic,
+                            error = %e,
+                            "the dead-letter topic refuses even the message's headers as too \
+                             large; the message is acknowledged without a dead letter"
+                        );
+                        return Ok(());
+                    }
+                },
+                Err(_) => return Err(letter),
+            }
+        }
+    }
+
     /// Kafka: a partition is consumed in order, so a message whose dead
     /// letter cannot be published is settled in place. The dead letter (not
     /// the handler) is published again with backoff, at most
@@ -948,10 +1034,12 @@ impl Dispatch {
         let Delivery::Retry(letter) = delivery else {
             return true;
         };
+        let mut letter = letter;
         for attempt in 0..self.dead_letter_retries {
             tokio::time::sleep(delay(attempt)).await;
-            if self.publish_dead_letter(&letter).await.is_ok() {
-                return true;
+            match self.deliver_dead_letter(letter).await {
+                Ok(()) => return true,
+                Err(again) => letter = again,
             }
         }
         let problem = format!(
@@ -1096,7 +1184,7 @@ impl Dispatch {
                     payload
                 },
             };
-            if self.publish_dead_letter(&letter).await.is_err() {
+            if let Err(letter) = self.deliver_dead_letter(letter).await {
                 return Delivery::Retry(letter);
             }
         }
@@ -1218,7 +1306,8 @@ impl Extension for MessagingExtension {
         }
         let kind = broker_kind(config)?;
         let url: String = config.get("messaging.url")?;
-        let max_payload: usize = config.get_or("messaging.max_payload_bytes", 1024 * 1024)?;
+        let max_payload: usize =
+            config.get_or("messaging.max_payload_bytes", DEFAULT_MAX_PAYLOAD)?;
         let broker: Arc<dyn Broker> = match kind {
             #[cfg(feature = "nats")]
             "nats" => Arc::new(nats::NatsBroker::connect(config, &url).await?),
@@ -1679,6 +1768,170 @@ mod delivery_tests {
         );
         d.note_redelivery(&Delivery::Done, "nats:S:9", 5);
         assert!(health.check().await.is_ok());
+    }
+
+    type Record = (String, Option<Vec<u8>>, TraceHeaders, Vec<u8>);
+
+    /// A broker whose dead-letter topic refuses records larger than `limit`
+    /// bytes (key + headers + body) as too large, after `transient`
+    /// unavailable errors; records what it accepted.
+    #[derive(Default)]
+    struct SizeLimitedDeadLetters {
+        limit: usize,
+        transient: std::sync::atomic::AtomicU32,
+        accepted: Mutex<Vec<Record>>,
+    }
+
+    #[async_trait]
+    impl Broker for SizeLimitedDeadLetters {
+        async fn publish(
+            &self,
+            topic: &str,
+            key: Option<&[u8]>,
+            headers: &[(String, String)],
+            payload: Vec<u8>,
+        ) -> Result<()> {
+            use std::sync::atomic::Ordering::SeqCst;
+            let left = self.transient.load(SeqCst);
+            if left > 0 {
+                self.transient.store(left - 1, SeqCst);
+                return Err(Error::unavailable("dead-letter topic not writable"));
+            }
+            let size = key.map_or(0, <[u8]>::len)
+                + headers
+                    .iter()
+                    .map(|(k, v)| k.len() + v.len())
+                    .sum::<usize>()
+                + payload.len();
+            if size > self.limit {
+                return Err(Error::too_large("MSG_SIZE_TOO_LARGE"));
+            }
+            self.accepted.lock().unwrap().push((
+                topic.to_string(),
+                key.map(<[u8]>::to_vec),
+                headers.to_vec(),
+                payload,
+            ));
+            Ok(())
+        }
+        async fn consume(
+            &self,
+            _topic: &str,
+            _group: &str,
+            _dispatch: Arc<Dispatch>,
+        ) -> Result<tokio::task::JoinHandle<()>> {
+            unreachable!()
+        }
+        async fn health(&self) -> std::result::Result<(), String> {
+            Ok(())
+        }
+    }
+
+    /// A message within `max_payload_bytes` that the dead-letter topic
+    /// refuses as too large (a permanent error) never stalls the consumer:
+    /// it is dead-lettered without body and key, and given up with an
+    /// error log if even that is refused. Transient errors still retry.
+    #[test]
+    fn a_dead_letter_too_large_for_the_topic_does_not_stall_the_consumer() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(too_large_dead_letters());
+    }
+
+    async fn too_large_dead_letters() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let failing = Handler::json(|_: serde_json::Value| async { Err(Error::conflict("no")) });
+        let no_wait = |_| std::time::Duration::ZERO;
+        // 900 bytes: within max_payload (1024), above the topic's limit.
+        let big = format!("\"{}\"", "x".repeat(898)).into_bytes();
+        let headers = vec![(MESSAGE_ID_HEADER.to_string(), "m-1".to_string())];
+
+        // Positive: a dead letter that fits keeps its body and key.
+        let broker = Arc::new(SizeLimitedDeadLetters {
+            limit: 2048,
+            ..Default::default()
+        });
+        let mut d = dispatch(failing.clone(), true);
+        d.messaging.broker = broker.clone();
+        let delivery = d
+            .handle(Some(b"k".to_vec()), headers.clone(), big.clone(), None)
+            .await;
+        assert_eq!(delivery, Delivery::Done);
+        let accepted = broker.accepted.lock().unwrap().clone();
+        assert_eq!(accepted.len(), 1);
+        assert_eq!(accepted[0].0, "orders.dlq");
+        assert_eq!(accepted[0].1.as_deref(), Some(&b"k"[..]));
+        assert_eq!(accepted[0].3, big);
+        assert!(
+            !accepted[0]
+                .2
+                .iter()
+                .any(|(k, _)| k == DEAD_LETTER_DROPPED_HEADER)
+        );
+
+        // The topic refuses the full record: dead-lettered without body
+        // and key, with the original headers and the reason.
+        let broker = Arc::new(SizeLimitedDeadLetters {
+            limit: 500,
+            ..Default::default()
+        });
+        let mut d = dispatch(failing.clone(), true);
+        d.messaging.broker = broker.clone();
+        let delivery = d
+            .handle(Some(vec![b'k'; 200]), headers.clone(), big.clone(), None)
+            .await;
+        assert_eq!(delivery, Delivery::Done, "committed, not stalled");
+        let accepted = broker.accepted.lock().unwrap().clone();
+        assert_eq!(accepted.len(), 1);
+        let (topic, key, sent_headers, body) = &accepted[0];
+        assert_eq!(topic, "orders.dlq");
+        assert!(key.is_none() && body.is_empty());
+        assert!(
+            sent_headers
+                .iter()
+                .any(|(k, v)| k == MESSAGE_ID_HEADER && v == "m-1")
+        );
+        let reason = sent_headers
+            .iter()
+            .find(|(k, _)| k == DEAD_LETTER_DROPPED_HEADER)
+            .map(|(_, v)| v.clone())
+            .unwrap();
+        assert!(reason.contains("900 bytes"), "{reason}");
+
+        // A transient failure first (Kafka settles in place), then the size
+        // error: the retry falls back to the smaller dead letter and the
+        // offset may be committed.
+        let broker = Arc::new(SizeLimitedDeadLetters {
+            limit: 500,
+            ..Default::default()
+        });
+        broker.transient.store(2, SeqCst);
+        let mut d = dispatch(failing.clone(), true);
+        d.messaging.broker = broker.clone();
+        let delivery = d.handle(None, headers.clone(), big.clone(), None).await;
+        assert!(matches!(delivery, Delivery::Retry(_)));
+        assert!(
+            d.settle_in_place(delivery, "kafka:orders:0:7", no_wait)
+                .await
+        );
+        assert_eq!(broker.accepted.lock().unwrap().len(), 1);
+        assert!(MessagingHealth(d.messaging.clone()).check().await.is_ok());
+
+        // Even the headers are refused: acknowledged without a dead letter
+        // (logged), instead of stopping the partition on every restart.
+        let broker = Arc::new(SizeLimitedDeadLetters {
+            limit: 1,
+            ..Default::default()
+        });
+        let mut d = dispatch(failing, true);
+        d.messaging.broker = broker.clone();
+        let delivery = d.handle(None, headers, big, None).await;
+        assert_eq!(delivery, Delivery::Done);
+        assert!(broker.accepted.lock().unwrap().is_empty());
+        assert!(MessagingHealth(d.messaging.clone()).check().await.is_ok());
     }
 }
 

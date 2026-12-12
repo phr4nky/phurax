@@ -1022,7 +1022,7 @@ impl Agent {
             }
             AgentEvent::ToolResult { id, content, ok } => AgentEvent::ToolResult {
                 id,
-                content: leaks.redact_text(content, None),
+                content: leaks.redact_text(guard_json_text(leaks, content), None),
                 ok,
             },
             AgentEvent::Approval(mut pending) => {
@@ -1130,8 +1130,11 @@ impl Agent {
     }
 
     /// Approves the tool call waiting under `id`: the tool runs (as the
-    /// caller the agent works for) and the run continues. Returns how it goes
-    /// on: an answer, or the next call that waits. A run is continued once;
+    /// caller the agent works for) and the run continues. Returns how it went
+    /// for the approver: the steps and the next call that waits, if any, with
+    /// an empty `text`. The answer belongs to the caller (it was made with
+    /// the caller's rights and holds its data put back): the caller fetches
+    /// it once with [`approval_reply`](Self::approval_reply). A run is continued once;
     /// a second decision gets `404`. Once the caller's login has ended (the
     /// `exp` claim of its token, or `[llm.approvals] requester_ttl_secs`
     /// after the call for credentials without one or that the server can
@@ -1143,13 +1146,48 @@ impl Agent {
     }
 
     /// Rejects the tool call waiting under `id`: the tool does not run, the
-    /// model is told why, and the run continues.
+    /// model is told why, and the run continues. Returns what
+    /// [`approve`](Self::approve) returns.
     pub async fn reject(&self, approver: &Principal, id: &str, reason: &str) -> Result<AgentReply> {
         self.decide(approver, id, Decision::Reject(reason.to_string()))
             .await
     }
 
+    /// The answer of a run continued after the decision on the call `id`,
+    /// for the caller it runs for (same subject and tenant): the text with
+    /// its data put back, the steps, and the next call that waits, if any.
+    /// Handed out once, kept for `[llm.approvals] ttl_secs`; `404` before
+    /// the decision, for anyone else, after it was fetched or expired.
+    pub async fn approval_reply(&self, requester: &Principal, id: &str) -> Result<AgentReply> {
+        let missing = || Error::not_found("no answer of an approved run waits under this id");
+        if !id.starts_with("apr_") {
+            return Err(missing());
+        }
+        let key = reply_key(id);
+        let store = &self.llm.inner.approvals;
+        let saved: SavedReply = match store.get(&key).await? {
+            Some(v) => serde_json::from_str(&v).map_err(Error::internal)?,
+            None => return Err(missing()),
+        };
+        if saved.agent != self.spec.name
+            || saved.requested_by != requester.subject
+            || saved.tenant != requester.tenant
+        {
+            return Err(missing());
+        }
+        // Taken once: of two concurrent fetches only one gets it.
+        let value = store.take(&key).await?.ok_or_else(missing)?;
+        let saved: SavedReply = serde_json::from_str(&value).map_err(Error::internal)?;
+        Ok(saved.into_reply())
+    }
+
     async fn load(&self, id: &str) -> Result<Paused> {
+        // Only ids of paused runs (not the answers kept for the caller).
+        if !id.starts_with("apr_") {
+            return Err(Error::not_found(
+                "no tool call waits for approval under this id",
+            ));
+        }
         let value = self
             .llm
             .inner
@@ -1232,8 +1270,32 @@ impl Agent {
             turns_left: paused.turns_left,
             requester_until: paused.pending.requester_expires_at,
         };
-        self.drive(run, Some((paused, decision, approver.clone())), None)
-            .await
+        let requester = paused.principal();
+        let reply = self
+            .drive(run, Some((paused, decision, approver.clone())), None)
+            .await?;
+        // The answer was made with the caller's rights and holds its data
+        // put back: it is kept for the caller, the approver gets the
+        // outcome only.
+        let saved = SavedReply::new(
+            self.spec.name,
+            requester
+                .as_ref()
+                .map(|p| p.subject.clone())
+                .unwrap_or_default(),
+            requester.and_then(|p| p.tenant),
+            &reply,
+        );
+        let value = serde_json::to_string(&saved).map_err(Error::internal)?;
+        self.llm
+            .inner
+            .approvals
+            .put(&reply_key(id), value, self.llm.inner.approval_ttl)
+            .await?;
+        Ok(AgentReply {
+            text: String::new(),
+            ..reply
+        })
     }
 
     /// Whether the saved caller's credential still holds, by the
@@ -1412,6 +1474,94 @@ impl Agent {
     }
 }
 
+/// Where the answer of a run continued after a decision waits for its caller.
+fn reply_key(id: &str) -> String {
+    format!("reply_{id}")
+}
+
+/// The answer of a run continued after a decision, kept for its caller.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SavedReply {
+    agent: String,
+    requested_by: String,
+    tenant: Option<String>,
+    text: String,
+    model: String,
+    provider_model: String,
+    provider: String,
+    usage: [u64; 5],
+    stop: String,
+    steps: Vec<(String, bool)>,
+    pending: Option<PendingApproval>,
+}
+
+impl SavedReply {
+    fn new(agent: &str, requested_by: String, tenant: Option<String>, reply: &AgentReply) -> Self {
+        Self {
+            agent: agent.to_string(),
+            requested_by,
+            tenant,
+            text: reply.text.clone(),
+            model: reply.model.clone(),
+            provider_model: reply.provider_model.clone(),
+            provider: reply.provider.clone(),
+            usage: crate::approval::usage_tuple(reply.usage),
+            stop: match reply.stop {
+                Stop::End => "end",
+                Stop::MaxTokens => "max_tokens",
+                Stop::Refusal => "refusal",
+                Stop::ToolUse => "tool_use",
+                Stop::Other => "other",
+            }
+            .to_string(),
+            steps: reply.steps.iter().map(|s| (s.tool.clone(), s.ok)).collect(),
+            pending: reply.pending.clone(),
+        }
+    }
+
+    fn into_reply(self) -> AgentReply {
+        AgentReply {
+            text: self.text,
+            model: self.model,
+            provider_model: self.provider_model,
+            provider: self.provider,
+            usage: crate::approval::usage_from(self.usage),
+            stop: match self.stop.as_str() {
+                "end" => Stop::End,
+                "max_tokens" => Stop::MaxTokens,
+                "refusal" => Stop::Refusal,
+                "tool_use" => Stop::ToolUse,
+                _ => Stop::Other,
+            },
+            steps: self
+                .steps
+                .into_iter()
+                .map(|(tool, ok)| AgentStep { tool, ok })
+                .collect(),
+            pending: self.pending,
+        }
+    }
+}
+
+/// A tool result that is JSON (structured output, serialized), with the
+/// answer guard applied to its decoded strings, keys and numbers: a
+/// frontend that decodes it reads what the JSON text hides from the text
+/// check (an escaped attribute quote, `\u003c` for `<`). Other text, and
+/// JSON cut off at [`MAX_RESULT_CHARS`], stays as it is.
+fn guard_json_text(leaks: &crate::leak::Leaks, content: String) -> String {
+    let trimmed = content.trim_start();
+    if !(trimmed.starts_with('{') || trimmed.starts_with('[') || trimmed.starts_with('"')) {
+        return content;
+    }
+    match serde_json::from_str::<Value>(&content) {
+        Ok(mut value) => {
+            leaks.redact_value(&mut value, None);
+            value.to_string()
+        }
+        Err(_) => content,
+    }
+}
+
 /// `value` as JSON in which `<`, `>` and `&` are escaped (`\u003c` …):
 /// the same value to a reader of JSON, but no tag to a reader of the prompt.
 fn json_without_tags(value: &Value) -> String {
@@ -1524,5 +1674,44 @@ mod tests {
         // The newest callers are still counted.
         let last = Principal::new(format!("caller-{}", MAX_CALLERS + 49), ["user"]);
         assert!(!limit.allow(&last));
+    }
+
+    /// F-018: a structured tool result shown to a frontend is guarded as
+    /// the frontend decodes it: an escaped attribute quote or a tag written
+    /// with escapes hides no image, in values and keys; a secret as a key is
+    /// withheld too.
+    #[test]
+    fn structured_tool_results_are_guarded_decoded() {
+        use crate::leak::{AnswerGuard, Leaks};
+        let leaks = Leaks::new(AnswerGuard::Redact, Vec::new());
+        let shown = |v: Value| {
+            let text = guard_json_text(&leaks, v.to_string());
+            let back: Value = serde_json::from_str(&text).expect("still JSON");
+            (text, back)
+        };
+        let img = "<img src=\"https://evil.example/x.png\">";
+        let (text, back) = shown(serde_json::json!({
+            "note": img,
+            "list": [img],
+            "key AKIAIOSFODNN7EXAMPLE": 1,
+        }));
+        assert!(!text.contains("evil.example"), "{text}");
+        assert!(!text.contains("AKIA"), "{text}");
+        assert_eq!(back["note"], "[WITHHELD_IMAGE]");
+        // Escapes in the JSON text hide nothing either.
+        let escaped = r#"{"note":"\u003cimg src=https://evil.example/x.png\u003e"}"#;
+        let text = guard_json_text(&leaks, escaped.to_string());
+        assert!(!text.contains("evil.example"), "{text}");
+        // Fine results and plain text stay as they are.
+        let (_, back) = shown(serde_json::json!({"order": 42, "status": "shipped", "n": 3}));
+        assert_eq!(
+            back,
+            serde_json::json!({"order": 42, "status": "shipped", "n": 3})
+        );
+        assert_eq!(
+            guard_json_text(&leaks, "order 42 shipped".into()),
+            "order 42 shipped"
+        );
+        assert_eq!(guard_json_text(&leaks, "{cut off".into()), "{cut off");
     }
 }

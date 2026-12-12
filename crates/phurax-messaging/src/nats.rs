@@ -234,6 +234,40 @@ fn nats_trace_context(headers: Option<&async_nats::HeaderMap>) -> super::TraceHe
     )
 }
 
+/// A message NATS refuses for its size: `Error::PayloadTooLarge`, which is
+/// permanent (see `Dispatch::deliver_dead_letter`), as for Kafka.
+fn too_large(e: &dyn std::fmt::Display) -> Error {
+    Error::too_large(format!("NATS refused the message as too large: {e}"))
+}
+
+/// A core NATS publish error; a payload above the server's `max_payload`
+/// is refused by the client before sending.
+fn publish_error(e: async_nats::client::PublishError) -> Error {
+    if e.kind() == async_nats::client::PublishErrorKind::MaxPayloadExceeded {
+        too_large(&e)
+    } else {
+        Error::internal(e)
+    }
+}
+
+/// A JetStream publish error: `Ok` with `Error::PayloadTooLarge` if the
+/// client (server `max_payload`) or the stream (`max_msg_size`) refused the
+/// message for its size; any other error is handed back.
+fn jetstream_publish_error(
+    e: jetstream::context::PublishError,
+) -> std::result::Result<Error, jetstream::context::PublishError> {
+    let stream_refused = || {
+        std::error::Error::source(&e)
+            .and_then(|s| s.downcast_ref::<jetstream::Error>())
+            .is_some_and(|s| s.error_code() == jetstream::ErrorCode::STREAM_MESSAGE_EXCEEDS_MAXIMUM)
+    };
+    match e.kind() {
+        jetstream::context::PublishErrorKind::MaxPayloadExceeded => Ok(too_large(&e)),
+        jetstream::context::PublishErrorKind::Other if stream_refused() => Ok(too_large(&e)),
+        _ => Err(e),
+    }
+}
+
 #[async_trait]
 impl Broker for NatsBroker {
     async fn publish(
@@ -253,19 +287,21 @@ impl Broker for NatsBroker {
                 .context
                 .publish_with_headers(topic.to_string(), map, payload.into())
                 .await
-                .map_err(Error::internal)?
+                .map_err(|e| jetstream_publish_error(e).unwrap_or_else(Error::internal))?
                 .await;
             return stored.map(|_| ()).map_err(|e| {
-                Error::internal(std::io::Error::other(format!(
-                    "JetStream did not store the message on `{topic}` (is it covered by stream `{}`?): {e}",
-                    js.stream
-                )))
+                jetstream_publish_error(e).unwrap_or_else(|e| {
+                    Error::internal(std::io::Error::other(format!(
+                        "JetStream did not store the message on `{topic}` (is it covered by stream `{}`?): {e}",
+                        js.stream
+                    )))
+                })
             });
         }
         self.client
             .publish_with_headers(topic.to_string(), map, payload.into())
             .await
-            .map_err(Error::internal)?;
+            .map_err(publish_error)?;
         // Wait until the server has the message, so a returned Ok means sent.
         self.client.flush().await.map_err(Error::internal)
     }
@@ -381,6 +417,55 @@ pub(crate) async fn dev_service(config: &phurax_core::Config) -> Result<String> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Size refusals are `PayloadTooLarge` (so a dead letter falls back to
+    /// one without body, as for Kafka); other errors stay internal.
+    #[test]
+    fn size_refusals_are_payload_too_large() {
+        use jetstream::context::{PublishError, PublishErrorKind};
+        let size = |r: std::result::Result<Error, PublishError>| {
+            matches!(r, Ok(Error::PayloadTooLarge(_)))
+        };
+        // The client's check against the server's `max_payload`.
+        assert!(size(jetstream_publish_error(PublishError::new(
+            PublishErrorKind::MaxPayloadExceeded
+        ))));
+        // The stream's `max_msg_size`, in the server's acknowledgement.
+        let server = |err_code: u64| -> jetstream::Error {
+            serde_json::from_value(serde_json::json!({
+                "code": 400, "err_code": err_code, "description": "refused"
+            }))
+            .unwrap()
+        };
+        assert!(size(jetstream_publish_error(PublishError::with_source(
+            PublishErrorKind::Other,
+            server(10054)
+        ))));
+        // Not size errors: handed back.
+        for e in [
+            PublishError::with_source(PublishErrorKind::Other, server(10059)),
+            PublishError::new(PublishErrorKind::Other),
+            PublishError::new(PublishErrorKind::TimedOut),
+            PublishError::new(PublishErrorKind::StreamNotFound),
+        ] {
+            assert!(jetstream_publish_error(e).is_err());
+        }
+    }
+
+    /// Core NATS: a payload above the server's `max_payload` is refused
+    /// locally with `MaxPayloadExceeded`, mapped like JetStream's.
+    #[test]
+    fn core_size_refusal_is_payload_too_large() {
+        use async_nats::client::{PublishError, PublishErrorKind};
+        assert!(matches!(
+            publish_error(PublishError::new(PublishErrorKind::MaxPayloadExceeded)),
+            Error::PayloadTooLarge(_)
+        ));
+        assert!(!matches!(
+            publish_error(PublishError::new(PublishErrorKind::Send)),
+            Error::PayloadTooLarge(_)
+        ));
+    }
 
     #[test]
     fn prod_needs_tls() {

@@ -161,3 +161,39 @@ async fn redis_cache() {
     assert_eq!(s.store, "redis");
     assert!(s.hits >= 2, "{s:?}");
 }
+
+/// An instance that has never used a Redis cache (it only writes, e.g.
+/// revokes a role) still invalidates the entries other instances stored.
+#[tokio::test]
+async fn invalidation_reaches_redis_from_an_instance_that_never_used_the_cache() {
+    let app = Phurax::builder()
+        .config(Config::from_toml_str("", Profile::Test).unwrap())
+        .set("server.port", 0i64)
+        .build()
+        .await
+        .unwrap();
+    let redis = app.container().get::<Redis>().await.unwrap();
+    let mut c = redis.connection();
+    let ns = format!("unused{}", std::process::id());
+    // What another instance stored for caches this process never calls.
+    let name = format!("test.{ns}.roles");
+    let other = format!("test.{ns}.other");
+    // The application's default prefix, `phurax:<namespace>:cache`.
+    let app_ns = phurax::core::namespace::app_namespace(app.container().config()).unwrap();
+    let prefix = format!("phurax:{app_ns}:cache");
+    let entry = |name: &str| format!("{prefix}:{}:{name}:00ff", name.len());
+    let generation = |name: &str| format!("{prefix}:{}:{name}#generation", name.len());
+    let _: () = c.set(entry(&name), "\"stale-admin\"").await.unwrap();
+    let _: () = c.set(entry(&other), "\"stale\"").await.unwrap();
+
+    assert!(phurax::cache::invalidate(&name).await, "reached Redis");
+    let left: Option<String> = c.get(entry(&name)).await.unwrap();
+    assert_eq!(left, None, "the stale entry is gone");
+    let g: Option<i64> = c.get(generation(&name)).await.unwrap();
+    assert!(g.is_some_and(|g| g >= 1), "the generation was bumped");
+    // Another cache is untouched by it. (`invalidate_all` would reach it
+    // too, but would race the other test of this file.)
+    let kept: Option<String> = c.get(entry(&other)).await.unwrap();
+    assert_eq!(kept.as_deref(), Some("\"stale\""));
+    let _: () = c.del(&[entry(&other), generation(&name)]).await.unwrap();
+}

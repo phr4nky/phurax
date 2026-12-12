@@ -29,8 +29,15 @@
 //!   one another site makes it send (CSRF). A changing request (`POST`,
 //!   `PUT`, `PATCH`, `DELETE`, …) that a browser marks as not same-origin
 //!   (`Sec-Fetch-Site` other than `same-origin` or `none`, or an `Origin`
-//!   of another host) is refused with `403` when the certificate names a
-//!   client. Services do not send these headers and are not affected.
+//!   other than this server's own `https` origin, same host and port) is
+//!   refused with `403` when the certificate names a client. Services do not
+//!   send these headers and are not affected.
+//! - The certificate is checked again on every request of an open
+//!   connection: once it expires, or a reloaded revocation list revokes it,
+//!   its requests are refused with `401`. WebSockets, streamed responses and
+//!   WebSocket tickets opened with its principal end within 15 minutes (as
+//!   for API keys) or at the certificate's `notAfter`, whichever comes
+//!   first (`Principal::revalidate_at`); the client reconnects.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -185,7 +192,9 @@ fn identify_client<'a>(clients: &'a [Client], cert: &PeerCertificate) -> Identif
 }
 
 /// Whether a browser says a changing request comes from another site.
-fn cross_site_change(method: &Method, headers: &HeaderMap) -> bool {
+/// `authority` is the request's `:authority` (HTTP/2 and HTTP/3 requests
+/// may carry it instead of `Host`).
+fn cross_site_change(method: &Method, headers: &HeaderMap, authority: Option<&str>) -> bool {
     if matches!(
         *method,
         Method::GET | Method::HEAD | Method::OPTIONS | Method::TRACE
@@ -196,17 +205,81 @@ fn cross_site_change(method: &Method, headers: &HeaderMap) -> bool {
     if let Some(site) = text("sec-fetch-site") {
         return !(site.eq_ignore_ascii_case("same-origin") || site.eq_ignore_ascii_case("none"));
     }
-    // Older browsers: an Origin header whose host is not this one.
+    // Older browsers: an Origin header that is not this server's own.
     match text("origin") {
         None => false,
         Some(origin) => {
-            let host = text("host").unwrap_or_default();
-            let origin_host = origin
-                .split_once("://")
-                .map_or("", |(_, rest)| rest.split('/').next().unwrap_or_default());
-            origin == "null" || !origin_host.eq_ignore_ascii_case(host)
+            let host = text("host").or(authority).unwrap_or_default();
+            !same_origin(origin, host)
         }
     }
+}
+
+/// Whether `origin` is the origin of this server at `host` (its `Host`). A
+/// client certificate means the request came over TLS, so the origin must be
+/// `https`, with the same host and port (443 when left out).
+fn same_origin(origin: &str, host: &str) -> bool {
+    let Some((scheme, rest)) = origin.split_once("://") else {
+        return false;
+    };
+    if !scheme.eq_ignore_ascii_case("https") || rest.contains(['/', '@', '?', '#', '\\']) {
+        return false;
+    }
+    match (authority_key(rest), authority_key(host)) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    }
+}
+
+/// Host (lowercase) and port (443 when left out) of an authority.
+fn authority_key(authority: &str) -> Option<(String, u16)> {
+    let (host, port) = match authority.strip_prefix('[') {
+        Some(v6) => {
+            let (host, rest) = v6.split_once(']')?;
+            let port = match rest {
+                "" => None,
+                r => Some(r.strip_prefix(':')?),
+            };
+            (host, port)
+        }
+        None => match authority.split_once(':') {
+            Some((host, port)) => (host, Some(port)),
+            None => (authority, None),
+        },
+    };
+    if host.is_empty() {
+        return None;
+    }
+    let port = match port {
+        None => 443,
+        Some(p) if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) => p.parse().ok()?,
+        Some(_) => return None,
+    };
+    Some((host.to_ascii_lowercase(), port))
+}
+
+/// How long open connections and streams of a client certificate's
+/// principal last before it must authenticate again (its `revalidate_at`),
+/// as for API keys: a revoked certificate does not keep a WebSocket, a
+/// stream or a WebSocket ticket going for longer.
+const CONNECTION_SECS: u64 = 15 * 60;
+
+/// The principal a request with `cert` runs as: the client's, bound for
+/// open connections to [`CONNECTION_SECS`] and the certificate's `notAfter`.
+fn principal_for(client: &Client, cert: &PeerCertificate, now: std::time::SystemTime) -> Principal {
+    let mut at = now + std::time::Duration::from_secs(CONNECTION_SECS);
+    if let Some(not_after) = cert.not_after() {
+        at = at.min(not_after);
+    }
+    let secs = at
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let mut p = client.principal.clone();
+    if !p.claims.is_object() {
+        p.claims = serde_json::json!({});
+    }
+    p.claims["revalidate_at"] = serde_json::json!(secs);
+    p
 }
 
 async fn identify(
@@ -219,9 +292,26 @@ async fn identify(
         || req.headers().contains_key(&*api_key_header)
         || req.extensions().get::<Principal>().is_some();
     if !other_credentials && let Some(cert) = req.extensions().get::<PeerCertificate>().cloned() {
+        if !cert.is_current() {
+            // The listeners refuse such requests already; this holds for
+            // routers served otherwise too.
+            tracing::warn!(
+                target: "phurax::audit",
+                action = "mtls.certificate_ended",
+                path = %req.uri().path(),
+                outcome = "refused",
+                "client certificate expired or revoked since the connection was opened"
+            );
+            return phurax_core::error::Problem::new(
+                axum::http::StatusCode::UNAUTHORIZED,
+                Some("client certificate no longer valid".into()),
+            )
+            .into_response();
+        }
         match identify_client(&clients, &cert) {
             Identified::Client(client) => {
-                if cross_site_change(req.method(), req.headers()) {
+                let authority = req.uri().authority().map(|a| a.as_str().to_owned());
+                if cross_site_change(req.method(), req.headers(), authority.as_deref()) {
                     tracing::warn!(
                         target: "phurax::audit",
                         action = "mtls.cross_site",
@@ -237,7 +327,8 @@ async fn identify(
                     )
                     .into_response();
                 }
-                req.extensions_mut().insert(client.principal.clone());
+                let principal = principal_for(client, &cert, std::time::SystemTime::now());
+                req.extensions_mut().insert(principal);
             }
             Identified::Unknown => tracing::warn!(
                 target: "phurax::audit",
@@ -334,13 +425,18 @@ mod tests {
             }
             h
         };
-        let refused =
-            |m: Method, h: &[(&'static str, &'static str)]| cross_site_change(&m, &headers(h));
+        let refused = |m: Method, h: &[(&'static str, &'static str)]| {
+            cross_site_change(&m, &headers(h), None)
+        };
         // Cross-site and same-site (another subdomain) changes: refused.
         assert!(refused(Method::POST, &[("sec-fetch-site", "cross-site")]));
         assert!(refused(Method::DELETE, &[("sec-fetch-site", "same-site")]));
         assert!(refused(Method::POST, &[("origin", "https://evil.example")]));
         assert!(refused(Method::POST, &[("origin", "null")]));
+        assert!(refused(
+            Method::POST,
+            &[("origin", "http://api.shop.internal")]
+        ));
         // Same origin, typed URLs and services without browser headers pass.
         assert!(!refused(Method::POST, &[("sec-fetch-site", "same-origin")]));
         assert!(!refused(Method::POST, &[("sec-fetch-site", "none")]));
@@ -351,6 +447,97 @@ mod tests {
         assert!(!refused(Method::POST, &[]));
         // Reading is not changing.
         assert!(!refused(Method::GET, &[("sec-fetch-site", "cross-site")]));
+    }
+
+    /// Without `Sec-Fetch-Site`, the `Origin` must be this server's own:
+    /// `https` (a client certificate means TLS) and the same port, with 443
+    /// for one left out.
+    #[test]
+    fn the_origin_fallback_compares_scheme_and_port() {
+        let refused = |host: &'static str, origin: &'static str| {
+            let mut h = HeaderMap::new();
+            h.insert("host", host.parse().unwrap());
+            h.insert("origin", origin.parse().unwrap());
+            cross_site_change(&Method::POST, &h, None)
+        };
+        // A plain-http page on the same host is another origin.
+        assert!(refused("api.shop.internal", "http://api.shop.internal"));
+        assert!(refused("api.shop.internal:443", "http://api.shop.internal"));
+        assert!(refused(
+            "api.shop.internal:8443",
+            "http://api.shop.internal:8443"
+        ));
+        // Another port is another origin.
+        assert!(refused(
+            "api.shop.internal",
+            "https://api.shop.internal:8443"
+        ));
+        assert!(refused(
+            "api.shop.internal:8443",
+            "https://api.shop.internal"
+        ));
+        // Malformed or partial origins.
+        assert!(refused("api.shop.internal", "https://"));
+        assert!(refused("api.shop.internal", "api.shop.internal"));
+        assert!(refused(
+            "api.shop.internal",
+            "https://api.shop.internal.evil.example"
+        ));
+        assert!(refused(
+            "api.shop.internal",
+            "https://api.shop.internal@evil.example"
+        ));
+        // The same origin, written with or without the default port.
+        assert!(!refused("api.shop.internal", "https://api.shop.internal"));
+        assert!(!refused(
+            "api.shop.internal",
+            "https://API.shop.internal:443"
+        ));
+        assert!(!refused(
+            "api.shop.internal:443",
+            "https://api.shop.internal"
+        ));
+        assert!(!refused(
+            "api.shop.internal:8443",
+            "https://api.shop.internal:8443"
+        ));
+        assert!(!refused("[::1]:8443", "https://[::1]:8443"));
+    }
+
+    /// The principal of a client certificate ends on open connections
+    /// (WebSockets, streams, tickets) within the bound API keys use, and no
+    /// later than the certificate itself.
+    #[test]
+    fn the_principal_is_bound_by_the_certificate_and_a_short_window() {
+        let client = client("billing", "billing.shop.internal");
+        let now = std::time::SystemTime::now();
+        let far = cert(&["billing.shop.internal"]);
+        let p = principal_for(&client, &far, now);
+        let at = p.revalidate_at().expect("a bound for open connections");
+        let left = at.duration_since(now).unwrap_or_default();
+        assert!(
+            left <= std::time::Duration::from_secs(CONNECTION_SECS) && left.as_secs() >= 60,
+            "{left:?}"
+        );
+        assert_eq!(p.subject, "mtls:billing");
+
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let mut params =
+            rcgen::CertificateParams::new(vec!["billing.shop.internal".to_string()]).unwrap();
+        let unix = now.duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        params.not_after =
+            rcgen::date_time_ymd(1970, 1, 1) + std::time::Duration::from_secs(unix + 120);
+        let soon = PeerCertificate::for_tests(params.self_signed(&key).unwrap().der().to_vec());
+        let p = principal_for(&client, &soon, now);
+        assert_eq!(
+            p.revalidate_at()
+                .unwrap()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs(),
+            unix + 120,
+            "the certificate's notAfter comes first"
+        );
     }
 
     #[test]

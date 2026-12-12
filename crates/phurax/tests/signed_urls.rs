@@ -292,3 +292,66 @@ async fn production_needs_a_key() {
         .to_string();
     assert!(err.contains("PHURAX_SIGNED_URLS__KEYS__K1"), "{err}");
 }
+
+/// A WebSocket opened through a signed link without a subject closes when
+/// the link expires, although the client keeps it busy.
+#[cfg(feature = "websockets")]
+mod websockets {
+    use super::*;
+    use futures_util::{SinkExt, StreamExt};
+    use phurax::ws::{Message, Response, WsUpgrade};
+
+    #[service]
+    struct Feeds;
+
+    #[controller("/feeds")]
+    impl Feeds {
+        #[get("/live")]
+        #[signed_url]
+        async fn live(&self, ws: WsUpgrade) -> Response {
+            ws.on_upgrade(|mut socket| async move {
+                while let Some(Ok(msg)) = socket.recv().await {
+                    if let Message::Text(t) = msg
+                        && socket.send(Message::text(t.as_str())).await.is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+        }
+    }
+
+    #[phurax::test]
+    async fn a_websocket_closes_when_its_signed_link_expires() {
+        let app = start().await;
+        let link = links(&app)
+            .sign("/feeds/live", Duration::from_secs(2))
+            .unwrap();
+        let url = format!("{}{link}", app.url("")).replacen("http://", "ws://", 1);
+        let (mut ws, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+        ws.send(tokio_tungstenite::tungstenite::Message::text("hi"))
+            .await
+            .unwrap();
+        assert!(matches!(ws.next().await, Some(Ok(m)) if m.to_text().unwrap() == "hi"));
+        let started = std::time::Instant::now();
+        let closed = tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                if ws
+                    .send(tokio_tungstenite::tungstenite::Message::text("ping"))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                match tokio::time::timeout(Duration::from_millis(300), ws.next()).await {
+                    Ok(None | Some(Err(_))) => return,
+                    Ok(Some(Ok(m))) if m.is_close() => return,
+                    _ => {}
+                }
+            }
+        })
+        .await;
+        assert!(closed.is_ok(), "the socket outlived its signed link");
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+}

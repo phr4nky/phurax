@@ -636,8 +636,18 @@ mod client_certificates {
     }
 
     fn leaf(ca: &Ca, name: &str, client: bool) -> (String, String) {
+        leaf_with_serial(ca, name, client, None)
+    }
+
+    fn leaf_with_serial(
+        ca: &Ca,
+        name: &str,
+        client: bool,
+        serial: Option<u64>,
+    ) -> (String, String) {
         let key = rcgen::KeyPair::generate().unwrap();
         let mut params = rcgen::CertificateParams::new(vec![name.to_string()]).unwrap();
+        params.serial_number = serial.map(rcgen::SerialNumber::from);
         params.extended_key_usages = vec![if client {
             rcgen::ExtendedKeyUsagePurpose::ClientAuth
         } else {
@@ -651,6 +661,16 @@ mod client_certificates {
         ca: &Ca,
         port: u16,
         identity: Option<(String, String)>,
+    ) -> Result<Sender, String> {
+        connect_with(ca, port, identity, None).await
+    }
+
+    /// Like [`connect`], with the client's session store.
+    async fn connect_with(
+        ca: &Ca,
+        port: u16,
+        identity: Option<(String, String)>,
+        store: Option<Arc<Tickets>>,
     ) -> Result<Sender, String> {
         let mut roots = rustls::RootCertStore::empty();
         for c in rustls::pki_types::CertificateDer::pem_slice_iter(ca.pem.as_bytes()) {
@@ -673,6 +693,9 @@ mod client_certificates {
             }
         };
         crypto.alpn_protocols = vec![b"h3".to_vec()];
+        if let Some(store) = store {
+            crypto.resumption = rustls::client::Resumption::store(store);
+        }
         let quic = quinn::crypto::rustls::QuicClientConfig::try_from(crypto).unwrap();
         let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
         endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(quic)));
@@ -692,7 +715,224 @@ mod client_certificates {
         Ok(send)
     }
 
-    /// A GET whose failures are values, not panics.
+    /// A client session store that counts the TLS 1.3 tickets the server
+    /// sent (each one would let the client resume without a certificate
+    /// check).
+    #[derive(Debug)]
+    struct Tickets {
+        inner: rustls::client::ClientSessionMemoryCache,
+        received: std::sync::atomic::AtomicUsize,
+    }
+
+    impl Tickets {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                inner: rustls::client::ClientSessionMemoryCache::new(32),
+                received: std::sync::atomic::AtomicUsize::new(0),
+            })
+        }
+
+        fn received(&self) -> usize {
+            self.received.load(std::sync::atomic::Ordering::Relaxed)
+        }
+    }
+
+    impl rustls::client::ClientSessionStore for Tickets {
+        fn set_kx_hint(
+            &self,
+            name: rustls::pki_types::ServerName<'static>,
+            group: rustls::NamedGroup,
+        ) {
+            self.inner.set_kx_hint(name, group);
+        }
+        fn kx_hint(&self, name: &rustls::pki_types::ServerName<'_>) -> Option<rustls::NamedGroup> {
+            self.inner.kx_hint(name)
+        }
+        fn set_tls12_session(
+            &self,
+            name: rustls::pki_types::ServerName<'static>,
+            value: rustls::client::Tls12ClientSessionValue,
+        ) {
+            self.inner.set_tls12_session(name, value);
+        }
+        fn tls12_session(
+            &self,
+            name: &rustls::pki_types::ServerName<'_>,
+        ) -> Option<rustls::client::Tls12ClientSessionValue> {
+            self.inner.tls12_session(name)
+        }
+        fn remove_tls12_session(&self, name: &rustls::pki_types::ServerName<'static>) {
+            self.inner.remove_tls12_session(name);
+        }
+        fn insert_tls13_ticket(
+            &self,
+            name: rustls::pki_types::ServerName<'static>,
+            value: rustls::client::Tls13ClientSessionValue,
+        ) {
+            self.received
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.inner.insert_tls13_ticket(name, value);
+        }
+        fn take_tls13_ticket(
+            &self,
+            name: &rustls::pki_types::ServerName<'static>,
+        ) -> Option<rustls::client::Tls13ClientSessionValue> {
+            self.inner.take_tls13_ticket(name)
+        }
+    }
+
+    fn crl_pem(ca: &Ca, revoked: &[u64]) -> String {
+        rcgen::CertificateRevocationListParams {
+            this_update: rcgen::date_time_ymd(2024, 1, 1),
+            next_update: rcgen::date_time_ymd(2099, 1, 1),
+            crl_number: rcgen::SerialNumber::from(1u64),
+            issuing_distribution_point: None,
+            revoked_certs: revoked
+                .iter()
+                .map(|serial| rcgen::RevokedCertParams {
+                    serial_number: rcgen::SerialNumber::from(*serial),
+                    revocation_time: rcgen::date_time_ymd(2024, 1, 1),
+                    reason_code: Some(rcgen::RevocationReason::KeyCompromise),
+                    invalidity_date: None,
+                })
+                .collect(),
+            key_identifier_method: rcgen::KeyIdMethod::Sha256,
+        }
+        .signed_by(&ca.issuer)
+        .unwrap()
+        .pem()
+        .unwrap()
+    }
+
+    /// An mTLS app on HTTP/3 (and TCP) with a revocation list read every
+    /// second; returns the app, the UDP port and the directory of the list.
+    async fn mtls_app(ca: &Ca, crl: bool) -> (TestApp, u16, std::path::PathBuf) {
+        let (cert, key) = leaf(ca, "localhost", false);
+        let dir = super::tls().dir;
+        std::fs::write(dir.join("srv.crt"), &cert).unwrap();
+        std::fs::write(dir.join("srv.key"), &key).unwrap();
+        std::fs::write(dir.join("ca.crt"), &ca.pem).unwrap();
+        std::fs::write(dir.join("ca.crl"), crl_pem(ca, &[])).unwrap();
+        let path = |f: &str| dir.join(f).to_str().unwrap().to_string();
+        let port = std::net::UdpSocket::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let mut b = Phurax::builder()
+            .set("server.tls.cert_file", path("srv.crt"))
+            .set("server.tls.key_file", path("srv.key"))
+            .set("server.tls.client_ca_file", path("ca.crt"))
+            .set("server.tls.client_auth", "require")
+            .set("server.tls.reload_secs", 1)
+            .set("auth.mtls.clients.billing.name", "billing.shop.internal")
+            .set("auth.mtls.clients.billing.roles", vec!["service"])
+            .set("server.http3.enabled", true)
+            .set("server.http3.port", i64::from(port))
+            .set("server.http3.cert_file", path("srv.crt"))
+            .set("server.http3.key_file", path("srv.key"));
+        if crl {
+            b = b.set("server.tls.client_crl_files", vec![path("ca.crl")]);
+        }
+        (TestApp::start_with(b).await, port, dir)
+    }
+
+    /// The QUIC listener checks client certificates, so it hands out no TLS
+    /// 1.3 tickets: a client cannot resume a session (skipping the
+    /// certificate and revocation check) later. Without client certificates
+    /// tickets are sent as usual.
+    #[phurax::test]
+    async fn http3_resumes_no_sessions_when_it_checks_client_certificates() {
+        let ca = ca("phurax h3 test CA");
+        let (_app, port, _dir) = mtls_app(&ca, true).await;
+        let tickets = Tickets::new();
+        for _ in 0..2 {
+            let mut billing = connect_with(
+                &ca,
+                port,
+                Some(leaf(&ca, "billing.shop.internal", true)),
+                Some(tickets.clone()),
+            )
+            .await
+            .unwrap();
+            assert_eq!(get(&mut billing, "/h3-mtls").await.unwrap().0, 200);
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+        assert_eq!(tickets.received(), 0, "session tickets were issued");
+
+        // The control: a listener without client certificates sends them.
+        let tls = super::tls();
+        let plain = super::app(&tls, &[]).await;
+        let port = super::h3_port(&plain).await;
+        let tickets = Tickets::new();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(tls.cert_der.clone().into()).unwrap();
+        let mut crypto = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+        crypto.alpn_protocols = vec![b"h3".to_vec()];
+        crypto.resumption = rustls::client::Resumption::store(tickets.clone());
+        let quic = quinn::crypto::rustls::QuicClientConfig::try_from(crypto).unwrap();
+        let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+        endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(quic)));
+        let conn = endpoint
+            .connect(([127, 0, 0, 1], port).into(), "localhost")
+            .unwrap()
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(tickets.received() > 0, "the control received no tickets");
+        drop(conn);
+    }
+
+    /// A certificate revoked while its QUIC connection is open: once the
+    /// new list is loaded, further requests on that connection are refused
+    /// (`401`); another client's open connection keeps working.
+    #[phurax::test]
+    async fn a_revoked_certificate_ends_requests_on_an_open_http3_connection() {
+        let ca = ca("phurax h3 test CA");
+        let (_app, port, dir) = mtls_app(&ca, true).await;
+        let revoked = leaf_with_serial(&ca, "billing.shop.internal", true, Some(666));
+        let kept = leaf_with_serial(&ca, "billing.shop.internal", true, Some(7));
+        let mut open = connect(&ca, port, Some(revoked.clone())).await.unwrap();
+        let mut other = connect(&ca, port, Some(kept)).await.unwrap();
+        assert_eq!(
+            get(&mut open, "/h3-mtls").await.unwrap(),
+            (200, "mtls:billing".to_string())
+        );
+        std::fs::write(dir.join("ca.crl"), crl_pem(&ca, &[666])).unwrap();
+        let mut loaded = false;
+        for _ in 0..50 {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            let fresh = match connect(&ca, port, Some(revoked.clone())).await {
+                Err(_) => true,
+                Ok(mut send) => tokio::time::timeout(
+                    std::time::Duration::from_secs(2),
+                    get(&mut send, "/h3-mtls/open"),
+                )
+                .await
+                .map_or(true, |r| r.is_err()),
+            };
+            if fresh {
+                loaded = true;
+                break;
+            }
+        }
+        assert!(loaded, "the new revocation list was not loaded");
+        for path in ["/h3-mtls", "/h3-mtls/open"] {
+            let (status, body) = get(&mut open, path).await.unwrap();
+            assert_eq!(status, 401, "{path}: {body}");
+        }
+        assert_eq!(
+            get(&mut other, "/h3-mtls").await.unwrap(),
+            (200, "mtls:billing".to_string()),
+            "a certificate the list does not name keeps working"
+        );
+    }
     async fn get(send: &mut Sender, path: &str) -> Result<(u16, String), String> {
         let req = axum::http::Request::builder()
             .uri(format!("https://localhost{path}"))
