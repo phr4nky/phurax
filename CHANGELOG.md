@@ -802,6 +802,12 @@ All notable changes to this project are documented here. The format follows
 - `cargo-phurax` runs as `cargo-phurax <command>` as well as `cargo phurax <command>`.
 
 ### Security
+- Metrics: in prod `/q/metrics` is no longer public. With `[metrics] token` (16 characters or more)
+  a scraper sends it as `Authorization: Bearer <token>`; without it only direct requests from
+  loopback or private addresses (in-cluster and same-network scrapers, no forwarding proxy) get the
+  metrics, others `404`. Before, anyone who could reach the port read the route inventory,
+  upstream hosts and the refusal and leak counters. **Breaking:** an external scraper needs the
+  token, or set `[metrics] public = true` for the old behaviour.
 - Load shedding: a request gives its slot back while it waits for its client's body bytes and
   takes it again when they arrive. Before, a few clients that sent their bodies one byte at a time
   held every slot, and every other request got `503` for as long as they kept sending.
