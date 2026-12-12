@@ -1093,7 +1093,10 @@ let hits = self.knowledge.search(Some(&principal), "refunds", 10).await?;   // p
   bytes per hexadecimal digit, 3 KiB per value inside an array or dictionary), fills a map entry for
   every code of its `/ToUnicode` ranges (256 bytes each, held while the page is read), and looks up
   every character shown in every code range of a Type0 encoding; all of this is charged before it
-  runs, with the count kept going past groups the CMap parser skips. Walking what a font or colour
+  runs, with the count kept going past groups the CMap parser skips. It also builds a simple font
+  again for every name a page selects it by (up to about 84 KiB of work for a core font matched
+  against an encoding), and a character without a width sorts the font's width map (8 bytes per
+  entry). A simple font with more than 256 `/Widths` is refused. Walking what a font or colour
   space refers to is counted too, once per object (about 1 KiB per reference). A font whose CMap or
   Type1 program is nested more than 64 levels deep is refused. Each page's content must fit together
   with the loaded document before it is parsed, and a PDF's parse peaks at about twice the limit.
