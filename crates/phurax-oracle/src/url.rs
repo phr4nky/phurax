@@ -30,14 +30,43 @@ fn bad(detail: &str) -> Error {
     Error::config(format!("{EXPECTED}: {detail}"))
 }
 
-/// The startup warning for a plaintext `db.url` (`oracle://`) in prod:
+/// Why `params` connect without verified TLS, if so: `oracle://` (no TLS:
 /// SQL and rows cross the network unencrypted unless the server enforces
-/// Oracle native network encryption. `None` for `oracles://` and in dev/test.
-pub(crate) fn plaintext_warning(params: &ConnectParams, prod: bool) -> Option<&'static str> {
-    (prod && !params.connect_string.starts_with("tcps://")).then_some(
-        "db.url uses oracle:// (no TLS): SQL, credentials exchange and rows travel unencrypted \
-         unless the server enforces native network encryption; use oracles:// (TCPS)",
+/// native network encryption), or `oracles://` with `ssl_server_dn_match`
+/// set to anything but true (the certificate may name any host).
+fn plaintext(params: &ConnectParams) -> Option<&'static str> {
+    let Some(rest) = params.connect_string.strip_prefix("tcps://") else {
+        return Some("db.url uses oracle:// (no TLS); use oracles:// (TCPS)");
+    };
+    let query = rest.split_once('?').map_or("", |(_, q)| q);
+    let unchecked = query.split('&').any(|p| {
+        let (k, v) = p.split_once('=').unwrap_or((p, ""));
+        k.eq_ignore_ascii_case("ssl_server_dn_match")
+            && !["true", "yes", "on"]
+                .iter()
+                .any(|t| v.eq_ignore_ascii_case(t))
+    });
+    unchecked.then_some(
+        "ssl_server_dn_match=false checks no host name (use ssl_server_cert_dn=… for a server \
+         whose certificate names another host)",
     )
+}
+
+/// The prod check of `params` (see [`plaintext`]): an error unless
+/// `db.allow_plaintext` (the network already encrypts, or the server
+/// enforces native network encryption), as for PostgreSQL and MySQL.
+pub(crate) fn check_transport(
+    params: &ConnectParams,
+    prod: bool,
+    allow_plaintext: bool,
+) -> Result<()> {
+    match plaintext(params) {
+        Some(why) if prod && !allow_plaintext => Err(Error::config(format!(
+            "Oracle connection without verified TLS in prod: {why}, or db.allow_plaintext = \
+             true if the network already encrypts (service mesh, native network encryption)"
+        ))),
+        _ => Ok(()),
+    }
 }
 
 /// Parses `oracle://user:password@host[:port]/service[?params]`. `password`
@@ -188,14 +217,36 @@ fn decode(s: &str) -> Result<String> {
 mod tests {
     use super::*;
 
-    /// `oracle://` connects without TLS: a warning at startup in prod.
+    /// K54: in prod, `oracle://` (no TLS) and `ssl_server_dn_match=false`
+    /// stop the start unless `db.allow_plaintext`, as for PostgreSQL and
+    /// MySQL.
     #[test]
-    fn plaintext_urls_are_reported_in_prod() {
-        let plain = parse("oracle://app:pw@db.example/ORCLPDB1", None).unwrap();
-        let tls = parse("oracles://app:pw@db.example/ORCLPDB1", None).unwrap();
-        assert!(plaintext_warning(&plain, true).is_some_and(|w| w.contains("oracles://")));
-        assert_eq!(plaintext_warning(&plain, false), None);
-        assert_eq!(plaintext_warning(&tls, true), None);
+    fn prod_refuses_plaintext_and_unchecked_tls() {
+        for url in [
+            "oracle://app:secret@db.example/ORCLPDB1",
+            "ORACLE://app:secret@db.example/ORCLPDB1",
+            "oracles://app:secret@db.example/ORCLPDB1?ssl_server_dn_match=false",
+            "oracles://app:secret@db.example/ORCLPDB1?SSL_SERVER_DN_MATCH=no",
+            "oracles://app:secret@db.example/ORCLPDB1?ssl_server_dn_match=off",
+            "oracles://app:secret@db.example/ORCLPDB1?ssl_server_dn_match=",
+            "oracles://app:secret@db.example/svc?ssl_server_dn_match=true&ssl_server_dn_match=false",
+        ] {
+            let p = parse(url, None).unwrap();
+            let e = check_transport(&p, true, false).expect_err(url).to_string();
+            assert!(e.contains("db.allow_plaintext"), "{e}");
+            assert!(!e.contains("secret"), "{e}");
+            assert!(check_transport(&p, true, true).is_ok(), "{url}");
+            assert!(check_transport(&p, false, false).is_ok(), "{url}");
+        }
+        for url in [
+            "oracles://app:secret@db.example/ORCLPDB1",
+            "oracles://app:secret@db.example/ORCLPDB1?ssl_server_dn_match=TRUE",
+            "oracles://app:secret@db.example/ORCLPDB1?ssl_server_dn_match=yes",
+            "oracles://app:secret@db.example/svc?ssl_server_cert_dn=CN=db,O=corp",
+        ] {
+            let p = parse(url, None).unwrap();
+            assert!(check_transport(&p, true, false).is_ok(), "{url}");
+        }
     }
 
     #[test]

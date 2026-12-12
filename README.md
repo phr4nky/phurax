@@ -3068,9 +3068,11 @@ tx.commit().await?;
   SQL runs in `db.with_connection(|c| …)` or `tx.with(|c| …)` (the driver is synchronous; Phurax
   runs it off the async threads). The framework's own lookups compare bytes
   (`NLSSORT(…, 'NLS_SORT=BINARY')`), whatever the NLS settings. In prod, `oracle://` (without TLS)
-  logs a warning at startup: use `oracles://`, which checks that the server certificate matches
-  the host (`ssl_server_dn_match=true` is added unless the URL sets it; set
-  `?ssl_server_dn_match=false` or `ssl_server_cert_dn=…` for a server whose certificate does not).
+  stops the start unless `db.allow_plaintext = true` (for example when the server enforces native
+  network encryption): use `oracles://`, which checks that the server certificate matches the host
+  (`ssl_server_dn_match=true` is added unless the URL sets it; set `ssl_server_cert_dn=…` for a
+  server whose certificate does not; `ssl_server_dn_match=false` needs `db.allow_plaintext` in
+  prod).
 - **SQL Server** encrypts and verifies the certificate by default (`db.url` options `encrypt`,
   `ca_cert`, `trust_server_certificate` for development only; in prod, `encrypt=false` and
   `trust_server_certificate=true` stop the start unless `db.allow_plaintext = true`). Migrations
@@ -3088,13 +3090,14 @@ tx.commit().await?;
   `PGSSLMODE` too; `require` checks no certificate and `verify-ca` no host name, so both are
   refused as well; `sslrootcert=` names a private CA), `mysql://` without
   `ssl-mode=VERIFY_IDENTITY` (likewise `REQUIRED` and `VERIFY_CA`; `ssl-ca=` for a private CA),
-  `mssql://` with `encrypt=false` or `trust_server_certificate=true`,
+  `mssql://` with `encrypt=false` or `trust_server_certificate=true`, `oracle://` or
+  `oracles://…?ssl_server_dn_match=false`,
   `mongodb://` without `tls=true` or with `tlsInsecure`/`tlsAllowInvalid*` (values are read
   percent-decoded, as the driver reads them), Cassandra without
   `db.tls = true`, `redis://`/`valkey://` and `rediss://…#insecure`. Unix sockets are exempt;
   loopback is not (a local proxy such as cloud-sql-proxy needs the opt-out). Set
   `db.allow_plaintext = true` or `redis.allow_plaintext = true` to accept it. A rotated `db.url`
-  without TLS is not applied. Oracle without TLS still logs a warning.
+  without TLS is not applied.
 - **SQLite** suits development, tests and single-instance services.
 - **Cassandra** has no multi-row transactions, so the outbox and idempotent consumers are not
   available. Tables use `PRIMARY KEY (id)` or, better for tenants, `PRIMARY KEY ((tenant), id)`;

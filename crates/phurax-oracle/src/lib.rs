@@ -37,12 +37,16 @@
 //! migrate_at_start = true       # default: true in dev/test, false in prod
 //! migrations = "migrations"     # <version>_<name>.sql files
 //! # oracle.lib_dir = "/opt/oracle/instantclient_23_9"   # where libclntsh is
+//! # allow_plaintext = true      # prod: accept oracle:// or ssl_server_dn_match=false
 //! ```
 //!
 //! `db.url` is `oracle://user:password@host[:port]/service_name` (Easy
 //! Connect; port 1521 by default). `oracles://` connects with TLS (`tcps`)
 //! and checks that the server certificate names the host
-//! (`ssl_server_dn_match=true` unless the URL sets it);
+//! (`ssl_server_dn_match=true` unless the URL sets it). In prod, `oracle://`
+//! and `ssl_server_dn_match=false` stop the start unless
+//! `db.allow_plaintext = true` (the network already encrypts, or the
+//! server enforces native network encryption);
 //! query parameters are passed on to Easy Connect Plus, e.g.
 //! `?connect_timeout=10&wallet_location=/etc/oracle/wallet`. Percent-encode
 //! `@`, `:` and `%` in the user and password.

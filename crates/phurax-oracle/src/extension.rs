@@ -10,7 +10,7 @@ use oracle::pool::{GetMode, PoolBuilder};
 use phurax_core::db::{Migration, read_migrations};
 use phurax_core::{Config, Container, Error, Extension, HealthCheck, Result};
 
-use crate::url::{ConnectParams, parse};
+use crate::url::{ConnectParams, check_transport, parse};
 use crate::{Db, blocking, db_error, sql};
 
 /// The start of the startup error when the Oracle Client library cannot be
@@ -248,11 +248,9 @@ impl Extension for DbExtension {
         let url: String = config.get("db.url")?;
         let password: Option<String> = config.get_opt("db.password")?;
         let params = parse(&url, password.as_deref())?;
-        if let Some(warning) =
-            crate::url::plaintext_warning(&params, !config.profile().is_dev_or_test())
-        {
-            tracing::warn!("{warning}");
-        }
+        let prod = config.profile() == phurax_core::Profile::Prod;
+        let allow_plaintext: bool = config.get_or("db.allow_plaintext", false)?;
+        check_transport(&params, prod, allow_plaintext)?;
         let max: u32 = config.get_or("db.max_connections", 10)?;
         if max == 0 {
             return Err(Error::config("db.max_connections must be at least 1"));
@@ -281,7 +279,15 @@ impl Extension for DbExtension {
         }
         container.add_health_check(Arc::new(Health(db.clone())));
         if let Some(secrets) = container.try_get::<phurax_core::Secrets>() {
-            rotate_credentials(db.clone(), (*secrets).clone(), url, password, max);
+            rotate_credentials(
+                db.clone(),
+                (*secrets).clone(),
+                url,
+                password,
+                max,
+                prod,
+                allow_plaintext,
+            );
         }
         tracing::info!(database = crate::KIND, "database connected");
         container.insert(db);
@@ -318,12 +324,16 @@ async fn dev_url(_config: &Config) -> Result<Option<String>> {
 /// a homogeneous Oracle pool keeps its credentials, so a new pool is built
 /// (and checked) with the new ones and replaces the old one; connections
 /// in use finish on the old pool, which closes when the last is returned.
+/// A rotated `db.url` without verified TLS is not applied in prod (see
+/// [`check_transport`]).
 fn rotate_credentials(
     db: Db,
     secrets: phurax_core::Secrets,
     url: String,
     password: Option<String>,
     max: u32,
+    prod: bool,
+    allow_plaintext: bool,
 ) {
     let mut changes = secrets.subscribe();
     let mut current = (url, password);
@@ -342,7 +352,11 @@ fn rotate_credentials(
             if next == current {
                 continue;
             }
-            let params = match parse(&next.0, next.1.as_deref()) {
+            let parsed = parse(&next.0, next.1.as_deref()).and_then(|p| {
+                check_transport(&p, prod, allow_plaintext)?;
+                Ok(p)
+            });
+            let params = match parsed {
                 Ok(p) => p,
                 Err(e) => {
                     tracing::warn!(error = %e, "rotated database credentials not applied");
