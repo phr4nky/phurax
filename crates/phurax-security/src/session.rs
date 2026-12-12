@@ -1491,11 +1491,22 @@ async fn passkey_register(
     State(s): State<Arc<Sessions>>,
     principal: Option<axum::Extension<Principal>>,
     info: Option<axum::Extension<SessionInfo>>,
+    unmapped: Option<axum::Extension<UnmappedPrincipal>>,
     axum::Json(body): axum::Json<serde_json::Value>,
 ) -> Result<Response> {
     let fresh = info.as_ref().map(|i| i.0.clone());
-    let p = session_user((principal, info), true)?;
+    let mut p = session_user((principal, info), true)?;
     recently_authenticated(&s, fresh.as_ref(), "registration")?;
+    // The snapshot keeps the session's own permissions, not those
+    // `[auth.permissions]` added: the mapping applies again on every use, so
+    // a reduced mapping also reduces passkey sessions (as `refresh` at each
+    // login stores the unmapped principal). Only ever fewer than `p`.
+    match unmapped {
+        Some(axum::Extension(UnmappedPrincipal(u))) if u.subject == p.subject => {
+            p.permissions.retain(|perm| u.permissions.contains(perm));
+        }
+        _ => {}
+    }
     let id = passkeys(&s)?.register(&p, &body).await?;
     Ok(json_no_store(serde_json::json!({ "id": id })))
 }
@@ -1642,10 +1653,20 @@ pub async fn authenticate_session(
             );
         }
     }
+    // The session layer runs outside the `[auth.permissions]` mapping, so
+    // this copy has only the session's own permissions.
+    req.extensions_mut()
+        .insert(UnmappedPrincipal(principal.clone()));
     req.extensions_mut().insert(principal);
     req.extensions_mut().insert(info);
     next.run(req).await
 }
+
+/// The session's principal before `[auth.permissions]` adds the mapped
+/// permissions (the mapping layer changes only [`Principal`]): what a passkey
+/// snapshot stores.
+#[derive(Clone)]
+struct UnmappedPrincipal(Principal);
 
 #[cfg(test)]
 pub(crate) mod tests {
