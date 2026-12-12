@@ -233,7 +233,7 @@ fn context_relative(key: &Path, ctx: &Path) -> Option<String> {
 /// Whether the ignore file at `path` leaves `rel` out. An unreadable ignore
 /// file protects nothing.
 fn ignore_file_excludes(path: &Path, rel: &str) -> bool {
-    fs::read_to_string(path).is_ok_and(|rules| docker_ignores(&rules, rel))
+    crate::fsx::read_checkout(path).is_ok_and(|rules| docker_ignores(&rules, rel))
 }
 
 /// The problem with `d` as the build context of `key`, if `d` holds a
@@ -442,7 +442,8 @@ fn not_committable(dir: &Path, key: &Path, allow: bool) -> Result<Option<String>
     if problems.is_empty() {
         return Ok(None);
     }
-    let problem = format!(
+    // File and directory names come from the checkout.
+    let problem = crate::term::safe(&format!(
         "{}: {}. Add `/{}/` (or `*.key`) to .gitignore and `/{}/` (or `**/*.key`) to \
          .dockerignore, or pass --dir with a directory outside the repository",
         key.display(),
@@ -455,7 +456,7 @@ fn not_committable(dir: &Path, key: &Path, allow: bool) -> Result<Option<String>
             || dir.display().to_string(),
             |d| d.to_string_lossy().into_owned()
         ),
-    );
+    ));
     if allow {
         Ok(Some(format!("warning: {problem}.\n\n")))
     } else {
@@ -829,6 +830,25 @@ mod tests {
         .unwrap();
         ca(&dir, "test CA", 30, false, false).unwrap();
         issue(&dir, "api.internal", &[], Usage::Both, 30, false).unwrap();
+        fs::remove_dir_all(project).unwrap();
+    }
+
+    /// File names in the error come from the checkout: control characters
+    /// in them are written as visible escapes.
+    #[cfg(unix)]
+    #[test]
+    fn file_names_in_problems_are_escaped() {
+        let project = tmp();
+        fs::write(project.join("Cargo.toml"), "[package]\nname = \"x\"\n").unwrap();
+        fs::write(project.join("Dockerfile.\u{1b}]0;T\u{7}"), "FROM scratch\n").unwrap();
+        let err = ca(&project.join("pki"), "test CA", 30, false, false)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("no .dockerignore"), "{err}");
+        assert!(!err.contains('\u{1b}') && !err.contains('\u{7}'), "{err}");
+        assert!(err.contains("Dockerfile.\\u{1b}]0;T\\u{7}"), "{err}");
+        let warning = ca(&project.join("pki"), "test CA", 30, false, true).unwrap();
+        assert!(!warning.contains('\u{1b}'), "{warning}");
         fs::remove_dir_all(project).unwrap();
     }
 

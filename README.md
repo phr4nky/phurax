@@ -2722,6 +2722,14 @@ pub struct Customer {
   project with the project's `Cargo.lock` (which must exist), `--db $CARGO_HOME/advisory-db` and
   the RustSec URL, and gets only `[advisories] ignore` of the project's `.cargo/audit.toml` (as
   `--ignore`). With `--checkout-config` both read the project's own configuration, as before.
+- `sbom`, `audit`, `kube`, `add` and `pki` read the checkout's files (`Cargo.toml`,
+  `phurax.toml`, `deny.toml`, `deny.exceptions.toml`, `.cargo/audit.toml`, `.dockerignore`) only
+  as regular files: a symbolic link there is refused (or, for an ignore file, protects nothing),
+  so a checkout cannot make them read a file outside of it and quote it in an error. A TOML error
+  in `deny.toml` or `.cargo/audit.toml` names the line and column, not the line's content. Names
+  from the checkout (keys, file names, `package.name`) and errors are printed with control
+  characters as visible escapes (`\u{1b}`), so a checkout cannot send escape sequences to your
+  terminal.
 - To make a typed `cargo phurax` safe in every checkout, catch it in your shell before cargo sees
   it (sh, bash, zsh; cargo-phurax prints this line when it finds a shadowing alias):
 
