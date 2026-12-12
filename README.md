@@ -3086,7 +3086,8 @@ tx.commit().await?;
   `PGSSLMODE` too; `require` checks no certificate and `verify-ca` no host name, so both are
   refused as well; `sslrootcert=` names a private CA), `mysql://` without
   `ssl-mode=VERIFY_IDENTITY` (likewise `REQUIRED` and `VERIFY_CA`; `ssl-ca=` for a private CA),
-  `mongodb://` without `tls=true` or with `tlsInsecure`/`tlsAllowInvalid*`, Cassandra without
+  `mongodb://` without `tls=true` or with `tlsInsecure`/`tlsAllowInvalid*` (values are read
+  percent-decoded, as the driver reads them), Cassandra without
   `db.tls = true`, `redis://`/`valkey://` and `rediss://…#insecure`. Unix sockets are exempt;
   loopback is not (a local proxy such as cloud-sql-proxy needs the opt-out). Set
   `db.allow_plaintext = true` or `redis.allow_plaintext = true` to accept it. A rotated `db.url`
