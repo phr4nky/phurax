@@ -1840,7 +1840,10 @@ if present, wins over the cookie.
   identity provider may ask the user to confirm the logout.
 - **Bounded per client and account:** `max_pending_per_client` caps pending logins and passkey
   challenges per client address (IPv6 per `/64`); a client over its share drops only its own
-  oldest entries. Configure `http.rate_limit.trusted_proxies` so the real client address is used.
+  oldest entries. When all clients together reach `max_sessions`, the oldest entry of the client
+  holding the most is dropped, so a flood from fewer than `max_sessions` addresses cannot drop
+  another client's single login. Configure `http.rate_limit.trusted_proxies` so the real client
+  address is used.
   `max_sessions_per_subject` ends a subject's oldest session when it logs in again over the
   limit, in the memory and the Redis store (in Redis atomically, with a per-subject index whose
   key holds a hash of the subject, not the subject itself).

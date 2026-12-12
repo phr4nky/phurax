@@ -74,7 +74,7 @@
 //!   in with a passkey and start a session (new id, new CSRF token); the
 //!   session ends when that passkey is removed.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -139,8 +139,9 @@ pub struct SessionConfig {
     /// `memory` or `redis` (read by `phurax`).
     pub store: String,
     /// Sessions held at once by the memory store; with either store also
-    /// the most pending logins and passkey challenges kept at once (the
-    /// oldest is dropped when a new one would exceed it).
+    /// the most pending logins and passkey challenges kept at once (when a
+    /// new one would exceed it, the oldest of the client address holding
+    /// the most is dropped).
     pub max_sessions: usize,
     /// Prefix of the endpoints.
     pub path: String,
@@ -343,9 +344,10 @@ type Entries = HashMap<String, (Instant, Vec<u8>)>;
 
 /// Sessions in the memory of this instance (one instance or sticky
 /// sessions). Holds at most `max` sessions, and apart from them at most
-/// `max` pending logins: when those are full the oldest pending login is
-/// dropped, so anonymous login requests can neither block sessions nor
-/// stop new logins. One client address holds at most `per_client` pending
+/// `max` pending logins: when those are full the oldest pending login of
+/// the client address holding the most is dropped, so anonymous login
+/// requests can neither block sessions, nor stop new logins, nor (from
+/// fewer than `max` addresses) drop another client's single login. One client address holds at most `per_client` pending
 /// logins (over it, its own oldest is dropped) and one subject at most
 /// `per_subject` sessions (a new login ends its oldest).
 pub struct MemorySessionStore {
@@ -362,10 +364,47 @@ struct Store {
     /// Pending keys in the order they were stored (with their expiry, to
     /// skip ones replaced or taken since).
     order: VecDeque<(Instant, String)>,
-    /// Pending keys per client bucket, oldest first.
+    /// Pending keys per client bucket, oldest first (`""`: no client
+    /// known). May hold keys taken or expired since.
     by_client: HashMap<String, VecDeque<(Instant, String)>>,
+    /// The client buckets by the length of their `by_client` list, to find
+    /// the client holding the most.
+    sizes: BTreeSet<(usize, String)>,
     /// Session keys per subject, oldest first.
     by_subject: HashMap<String, VecDeque<String>>,
+}
+
+impl Store {
+    /// Records that the list of `bucket` changed from `before` entries.
+    fn resized(&mut self, bucket: &str, before: usize) {
+        let now = self.by_client.get(bucket).map_or(0, VecDeque::len);
+        self.sizes.remove(&(before, bucket.to_string()));
+        if now == 0 {
+            self.by_client.remove(bucket);
+        } else {
+            self.sizes.insert((now, bucket.to_string()));
+        }
+    }
+
+    /// Drops the oldest pending entry of the client holding the most, so a
+    /// flood from many addresses drops its own entries before a client's
+    /// single login. One step: a key taken or expired since only leaves its
+    /// list. `false` if no client holds any.
+    fn drop_from_largest(&mut self) -> bool {
+        let Some((before, bucket)) = self.sizes.last().cloned() else {
+            return false;
+        };
+        if let Some((at, old)) = self
+            .by_client
+            .get_mut(&bucket)
+            .and_then(VecDeque::pop_front)
+            && self.pending.get(&old).is_some_and(|(e, _)| *e == at)
+        {
+            self.pending.remove(&old);
+        }
+        self.resized(&bucket, before);
+        true
+    }
 }
 
 impl MemorySessionStore {
@@ -426,31 +465,63 @@ impl SessionStore for MemorySessionStore {
             store.pending.insert(key.to_string(), (expires, value));
             store.order.push_back((expires, key.to_string()));
             // One client over its share drops its own oldest entries.
-            if let Some(bucket) = client_bucket() {
-                let pending = &mut store.pending;
-                let mine = store.by_client.entry(bucket).or_default();
-                mine.push_back((expires, key.to_string()));
-                if mine.len() > self.per_client {
-                    mine.retain(|(at, k)| pending.get(k).is_some_and(|(e, _)| e == at && *e > now));
-                }
-                while mine.len() > self.per_client {
-                    let Some((at, old)) = mine.pop_front() else {
-                        break;
-                    };
-                    if pending.get(&old).is_some_and(|(e, _)| *e == at) {
-                        pending.remove(&old);
-                    }
-                }
-                if store.by_client.len() > 2 * self.max + 16 {
-                    let pending = &store.pending;
-                    store.by_client.retain(|_, keys| {
-                        keys.retain(|(at, k)| pending.get(k).is_some_and(|(e, _)| e == at));
-                        !keys.is_empty()
-                    });
+            let bucket = client_bucket();
+            let cap = if bucket.is_some() {
+                self.per_client
+            } else {
+                // Not one client: only keys taken since are cleared.
+                2 * self.max + 16
+            };
+            let bucket = bucket.unwrap_or_default();
+            let pending = &mut store.pending;
+            let mine = store.by_client.entry(bucket.clone()).or_default();
+            let before = mine.len();
+            mine.push_back((expires, key.to_string()));
+            if mine.len() > cap {
+                mine.retain(|(at, k)| pending.get(k).is_some_and(|(e, _)| e == at && *e > now));
+            }
+            while !bucket.is_empty() && mine.len() > cap {
+                let Some((at, old)) = mine.pop_front() else {
+                    break;
+                };
+                if pending.get(&old).is_some_and(|(e, _)| *e == at) {
+                    pending.remove(&old);
                 }
             }
-            // Over the limit: drop expired, then the oldest pending logins.
+            store.resized(&bucket, before);
+            if store.by_client.len() > 2 * self.max + 16 {
+                let pending = &store.pending;
+                store.by_client.retain(|_, keys| {
+                    keys.retain(|(at, k)| pending.get(k).is_some_and(|(e, _)| e == at));
+                    !keys.is_empty()
+                });
+                store.sizes = store
+                    .by_client
+                    .iter()
+                    .map(|(bucket, keys)| (keys.len(), bucket.clone()))
+                    .collect();
+            }
+            // Over the limit: drop expired, then the oldest pending login of
+            // the client holding the most (never a lone login of a client
+            // while others hold more).
             while store.pending.len() > self.max {
+                let Some((at, old)) = store.order.front() else {
+                    break;
+                };
+                match store.pending.get(old) {
+                    Some((e, _)) if e == at && *e > now => break,
+                    Some((e, _)) if e == at => {
+                        let old = old.clone();
+                        store.pending.remove(&old);
+                    }
+                    _ => {}
+                }
+                store.order.pop_front();
+            }
+            while store.pending.len() > self.max {
+                if store.drop_from_largest() {
+                    continue;
+                }
                 let Some((at, old)) = store.order.pop_front() else {
                     break;
                 };
@@ -1932,6 +2003,59 @@ pub(crate) mod tests {
             });
         })
         .await;
+    }
+
+    /// A flood from many client addresses, together over the global cap,
+    /// drops pending logins of the clients holding the most: a victim's
+    /// single login from another address survives, and memory stays bounded.
+    #[tokio::test]
+    async fn many_clients_cannot_evict_another_clients_pending_login() {
+        let store = MemorySessionStore::new(100).with_limits(10, 100);
+        let ttl = Duration::from_secs(600);
+        let scope = |ip: String| Some(ip.parse::<std::net::IpAddr>().unwrap());
+        phurax_core::audit::request_scope(scope("192.0.2.1".into()), async {
+            store
+                .put_pending("login:victim", b"v".to_vec(), ttl)
+                .await
+                .unwrap();
+        })
+        .await;
+        // 50 addresses with 10 pending logins each: 500, five times the cap,
+        // over and over.
+        for round in 0..20 {
+            for client in 0..50 {
+                phurax_core::audit::request_scope(scope(format!("198.51.100.{client}")), async {
+                    for i in 0..10 {
+                        store
+                            .put_pending(
+                                &format!("login:TEST-{round}-{client}-{i}"),
+                                b"x".to_vec(),
+                                ttl,
+                            )
+                            .await
+                            .unwrap();
+                    }
+                })
+                .await;
+            }
+        }
+        assert_eq!(store.take("login:victim").await.unwrap().unwrap(), b"v");
+        // New logins still start, from a new client too.
+        phurax_core::audit::request_scope(scope("203.0.113.9".into()), async {
+            store
+                .put_pending("login:new", b"n".to_vec(), ttl)
+                .await
+                .unwrap();
+        })
+        .await;
+        assert_eq!(store.take("login:new").await.unwrap().unwrap(), b"n");
+        assert!(store.get("login:TEST-19-49-9").await.unwrap().is_some());
+        let s = store.lock();
+        assert!(s.pending.len() <= 100);
+        assert!(s.order.len() <= 2 * 100 + 16);
+        assert!(s.by_client.len() <= 2 * 100 + 16);
+        assert!(s.by_client.values().all(|keys| keys.len() <= 2 * 100 + 16));
+        assert_eq!(s.sizes.len(), s.by_client.len());
     }
 
     /// One account logging in again and again ends its own oldest sessions
