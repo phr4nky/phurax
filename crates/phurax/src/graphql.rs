@@ -916,17 +916,19 @@ fn too_deep(query: &str) -> bool {
                 }
                 continue;
             }
-            // A block string: `\"""` is its only escape.
+            // A block string: `\"""` is its only escape. Without its closing
+            // quotes the parser reads `""` and then a one-line string from
+            // the third quote, so this check does too.
             b'"' if b[i..].starts_with(b"\"\"\"") => {
-                i += 3;
-                while i < b.len() && !b[i..].starts_with(b"\"\"\"") {
-                    i += if b[i..].starts_with(b"\\\"\"\"") {
+                let mut end = i + 3;
+                while end < b.len() && !b[end..].starts_with(b"\"\"\"") {
+                    end += if b[end..].starts_with(b"\\\"\"\"") {
                         4
                     } else {
                         1
                     };
                 }
-                i += 3;
+                i = if end < b.len() { end + 3 } else { i + 2 };
                 continue;
             }
             // A string: one line, `\` escapes the next character.
@@ -1294,10 +1296,101 @@ mod tests {
         assert!(too_deep(&format!("{{ a(s: \"\" b: {text}) }}")));
         assert!(too_deep(&format!("{{ a(s: \"\"\"x\"\"\" b: {text}) }}")));
         assert!(too_deep(&format!("# x\n{{ a(b: {text}) }}")));
+        // A block string without its closing quotes is `""` followed by a
+        // one-line string to the parser, not text to the end of the query.
+        assert!(too_deep(&format!("{{ a(b: [\"\"\"x\" {text}]) }}")));
+        assert!(too_deep(&format!("{{ a(b: [\"\"\"x\" {text}")));
+        assert!(too_deep(&format!("{{ a(b: [\"\"\"\\\"\"\"x\" {text}")));
+        assert!(!too_deep(&format!("{{ a(b: [\"\"\"x {text}")));
         // An ordinary query is fine.
         assert!(!too_deep(
             "query Q($id: ID!) { book(id: $id, filter: {tags: [\"a\", \"b\"]}) { title author { name } } }"
         ));
+    }
+
+    /// The check reads strings where the parser does: for queries built from
+    /// quotes, escapes, comments and line breaks in front of deep brackets,
+    /// either the check refuses the query or the parser finds no list
+    /// deeper than the limit (it parses on a large stack here).
+    #[test]
+    fn too_deep_ends_strings_where_the_parser_does() {
+        use async_graphql::Value as GqlValue;
+        use async_graphql::parser::types::{Selection, SelectionSet};
+
+        fn value_depth(v: &GqlValue) -> usize {
+            match v {
+                GqlValue::List(items) => 1 + items.iter().map(value_depth).max().unwrap_or(0),
+                GqlValue::Object(fields) => 1 + fields.values().map(value_depth).max().unwrap_or(0),
+                _ => 0,
+            }
+        }
+        fn set_depth(set: &SelectionSet) -> usize {
+            set.items
+                .iter()
+                .map(|item| match &item.node {
+                    Selection::Field(f) => f
+                        .node
+                        .arguments
+                        .iter()
+                        .map(|(_, v)| {
+                            let constant = v
+                                .node
+                                .clone()
+                                .into_const_with(|_| Ok::<_, ()>(GqlValue::Null))
+                                .unwrap_or(GqlValue::Null);
+                            value_depth(&constant)
+                        })
+                        .chain(std::iter::once(set_depth(&f.node.selection_set.node)))
+                        .max()
+                        .unwrap_or(0),
+                    Selection::InlineFragment(i) => set_depth(&i.node.selection_set.node),
+                    Selection::FragmentSpread(_) => 0,
+                })
+                .max()
+                .unwrap_or(0)
+        }
+        fn parsed_depth(query: &str) -> Option<usize> {
+            let doc = async_graphql::parser::parse_query(query).ok()?;
+            let async_graphql::parser::types::DocumentOperations::Single(op) = &doc.operations
+            else {
+                return None;
+            };
+            Some(set_depth(&op.node.selection_set.node))
+        }
+
+        const PIECES: [&str; 9] = ["\"", "\"\"\"", "\\", "\\\"\"\"", "\n", "x", " ", "#", "]"];
+        let brackets = 200;
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let checker = std::thread::Builder::new()
+            .stack_size(256 << 20)
+            .spawn(move || {
+                for _ in 0..3000 {
+                    let mut prefix = String::new();
+                    for _ in 0..next() % 7 {
+                        prefix.push_str(PIECES[(next() % PIECES.len() as u64) as usize]);
+                    }
+                    let query = format!(
+                        "{{ a(b: [{prefix} {}1{}]) }}",
+                        "[".repeat(brackets),
+                        "]".repeat(brackets)
+                    );
+                    if !too_deep(&query) {
+                        let depth = parsed_depth(&query).unwrap_or(0);
+                        assert!(
+                            depth <= MAX_NESTING,
+                            "{depth} levels let through: {query:?}"
+                        );
+                    }
+                }
+            })
+            .unwrap();
+        checker.join().unwrap();
     }
 
     #[tokio::test]
@@ -1321,6 +1414,11 @@ mod tests {
             "]".repeat(4000)
         );
         let (status, body) = call(deep).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(body.contains("nests"), "{body}");
+        // An unterminated block string in a list does not hide the rest.
+        let (status, body) =
+            call(format!("{{ marker(arg: [\"\"\"x\" {}", "[".repeat(30_000))).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
         assert!(body.contains("nests"), "{body}");
         // A normal query passes the check (the schema is not built here).
