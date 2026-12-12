@@ -123,7 +123,7 @@ pub struct Threat {
 pub struct Route {
     pub method: String,
     pub path: String,
-    /// `public`, `authenticated`, `roles` or `permissions`.
+    /// `public`, `signed_url`, `authenticated`, `roles` or `permissions`.
     pub access: String,
     pub access_values: Vec<String>,
     pub audited: bool,
@@ -134,8 +134,10 @@ pub struct Route {
 }
 
 impl Route {
+    /// Reachable without logging in: `#[permit_all]`, and `#[signed_url]`,
+    /// whose link works for whoever holds it.
     fn public(&self) -> bool {
-        self.access == "public"
+        matches!(self.access.as_str(), "public" | "signed_url")
     }
     fn changes_state(&self) -> bool {
         matches!(self.method.as_str(), "POST" | "PUT" | "PATCH" | "DELETE")
@@ -1438,7 +1440,7 @@ fn access_rules(f: &Facts) -> Vec<Finding> {
             Status::Partial,
             Severity::Medium,
             "anyone changes state without logging in",
-            "`#[permit_all]` declared on purpose",
+            "`#[permit_all]` (or `#[signed_url]`) declared on purpose",
             "keep `#[permit_all]` only where it is meant (sign-up, signed webhooks), otherwise \
              `#[authenticated]` or `#[roles_allowed(\"…\")]`",
         ));
@@ -1611,7 +1613,7 @@ pub fn elements(app: &str, f: &Facts) -> Vec<Element> {
         add(
             "external",
             "Anonymous internet clients",
-            "reach every `#[permit_all]` entry point".into(),
+            "reach every `#[permit_all]` entry point (and `#[signed_url]` ones with a link)".into(),
         );
     }
     if f.protected_entries() {
@@ -1799,6 +1801,7 @@ fn entry_points(f: &Facts) -> Vec<[String; 5]> {
         };
         let access = match r.access.as_str() {
             "public" => "`#[permit_all]`".to_string(),
+            "signed_url" => "`#[signed_url]`".to_string(),
             "authenticated" => "`#[authenticated]`".to_string(),
             "roles" => format!("`#[roles_allowed({})]`", quoted(&r.access_values)),
             "permissions" => format!("`#[permissions_allowed({})]`", quoted(&r.access_values)),
@@ -2098,6 +2101,28 @@ mod tests {
     fn every_rule_has_a_unique_id() {
         let ids: BTreeSet<&str> = RULES.iter().map(|r| r.id).collect();
         assert_eq!(ids.len(), RULES.len());
+    }
+
+    /// Whoever holds a `#[signed_url]` link calls the endpoint without
+    /// logging in: it is a public entry point, not a protected one.
+    #[test]
+    fn signed_url_endpoints_are_public_entry_points() {
+        let mut r = report();
+        r["routes"] = json!([route(
+            "POST",
+            "/files/{id}",
+            json!({"kind": "signed_url"}),
+            &["Uploads"]
+        )]);
+        let t = model(&r);
+        let dos = find(&t, "D-PUBLIC");
+        assert_eq!(dos.len(), 1, "{t:?}");
+        assert_eq!(dos[0].subjects, ["POST /files/{id}"]);
+        assert_eq!(
+            (dos[0].status, dos[0].severity),
+            (Status::Open, Severity::High)
+        );
+        assert!(find(&t, "D-AUTHENTICATED").is_empty(), "{t:?}");
     }
 
     #[test]
