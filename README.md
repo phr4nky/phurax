@@ -3484,7 +3484,11 @@ cargo-phurax encryption-key --index          # key for blind indexes
   `verify_key` where values are opened. A value of that key then opens only with the sender's valid
   signature; unsigned values are refused. Without `verify_key`, signed and unsigned values open as
   before. Values sealed earlier keep opening only under keys without `verify_key`: rotate to a new
-  key id with a sender pair, `reseal`, then retire the old key. A `verify_key` without a
+  key id with a sender pair, move the old values, then retire the old key. `reseal` refuses to
+  move a value of a hybrid key without `verify_key` into an AES key or a key with `verify_key`
+  (a database writer may have sealed it, and the move would make it authentic);
+  `reseal_unverified(context, &sealed)` moves values you vouch for, for example from a copy taken
+  before writers could reach the table. A `verify_key` without a
   `signing_key` cannot seal, and a pair that does not belong together stops the start.
 - **Bound to its place.** The context (`"table.column"`, best with the row id) is authenticated
   with the value: a value copied to another row or column, altered, or relabelled with another

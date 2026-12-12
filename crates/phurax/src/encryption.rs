@@ -33,8 +33,11 @@
 //! a value of that key opens only with a valid signature; unsigned values
 //! of that key are refused. Values sealed before keep opening only under
 //! keys without `verify_key`: rotate to a new key id with a sender key
-//! pair, [`reseal`](Encryption::reseal) the old values, then retire the
-//! old key.
+//! pair, move the old values, then retire the old key.
+//! [`reseal`](Encryption::reseal) refuses to move unsigned values into an
+//! authenticated key (a database writer may have planted them);
+//! [`reseal_unverified`](Encryption::reseal_unverified) moves values you
+//! vouch for.
 //!
 //! ```toml
 //! [encryption.keys.pq2027]
@@ -635,12 +638,57 @@ impl Encryption {
 
     /// Opens a value and seals it with the primary key; `None` when it
     /// already uses the primary key.
+    ///
+    /// When the primary key authenticates its values (AES, or hybrid with
+    /// `verify_key`), a value of a hybrid key without `verify_key` is
+    /// refused: anyone with that public key (a database writer) could have
+    /// sealed it, and resealing would make it pass the new key's checks for
+    /// good. Use [`reseal_unverified`](Self::reseal_unverified) for values
+    /// you vouch for.
     pub fn reseal(&self, context: &str, sealed: &str) -> Result<Option<String>> {
+        if !self.needs_reseal(sealed) {
+            return Ok(None);
+        }
+        let plain = if self.primary_authenticates() {
+            self.open_checked(context, sealed, true).map_err(|e| {
+                if self.names_unverified_key(sealed) {
+                    Error::internal(std::io::Error::other(
+                        "encryption: reseal refuses a value of a hybrid key without verify_key \
+                         (anyone with its public key could have sealed it); call \
+                         reseal_unverified for values you know your services sealed",
+                    ))
+                } else {
+                    e
+                }
+            })?
+        } else {
+            self.open_bytes(context, sealed)?
+        };
+        self.seal_bytes(context, &plain).map(Some)
+    }
+
+    /// Like [`reseal`](Self::reseal), but also moves values of a hybrid key
+    /// without `verify_key` to an authenticated primary key. The new value
+    /// passes the new key's checks whoever sealed the old one: run it only
+    /// over values that nobody but your services could have written (for
+    /// example a copy of the table taken before writers could reach it).
+    pub fn reseal_unverified(&self, context: &str, sealed: &str) -> Result<Option<String>> {
         if !self.needs_reseal(sealed) {
             return Ok(None);
         }
         let plain = self.open_bytes(context, sealed)?;
         self.seal_bytes(context, &plain).map(Some)
+    }
+
+    /// Whether a sealed value names a configured hybrid key without
+    /// `verify_key`.
+    fn names_unverified_key(&self, sealed: &str) -> bool {
+        let mut parts = sealed.splitn(3, '.');
+        parts.next() == Some(PREFIX)
+            && parts
+                .next()
+                .and_then(|id| self.inner.keys.get(id))
+                .is_some_and(|k| matches!(k, Key::Hybrid { verify: None, .. }))
     }
 
     /// A keyed hash of a value for equality lookups on sealed columns
@@ -1059,6 +1107,54 @@ mod tests {
         assert!(fresh.starts_with("pxe1.k2.") && !both.needs_reseal(&fresh));
         assert_eq!(both.reseal("c", &fresh).unwrap(), None);
         assert_eq!(both.open::<i32>("c", &fresh).unwrap(), 42);
+    }
+
+    /// Rotating from a hybrid key without `verify_key` to an authenticated
+    /// key: `reseal` must not turn a value a database writer sealed with the
+    /// old public key into one that passes the new key's checks.
+    #[test]
+    fn reseal_does_not_authenticate_unverified_values() {
+        let (public, private) = generate_key_pair().unwrap();
+        let (signing, verify) = generate_signing_key().unwrap();
+        let (public2, private2) = generate_key_pair().unwrap();
+        let old = format!(
+            "[encryption.keys.old]\npublic_key = \"{public}\"\nprivate_key = \"{private}\"\n"
+        );
+        let writer = with(
+            &format!("[encryption.keys.old]\npublic_key = \"{public}\"\n"),
+            Profile::Prod,
+        )
+        .unwrap();
+        let planted = writer.seal("c", "MARKER").unwrap();
+        for target in [
+            format!(
+                "[encryption.keys.new]\npublic_key = \"{public2}\"\nprivate_key = \"{private2}\"\n\
+                 signing_key = \"{signing}\"\nverify_key = \"{verify}\"\n"
+            ),
+            symmetric("new"),
+        ] {
+            let both = with(
+                &format!("[encryption]\nprimary = \"new\"\n{old}{target}"),
+                Profile::Prod,
+            )
+            .unwrap();
+            let e = both.reseal("c", &planted).unwrap_err().to_string();
+            assert!(e.contains("reseal_unverified"), "{e}");
+            // The operator vouches for the old values: explicit opt-in.
+            let fresh = both.reseal_unverified("c", &planted).unwrap().unwrap();
+            assert!(fresh.starts_with("pxe1.new."));
+            assert_eq!(both.open::<String>("c", &fresh).unwrap(), "MARKER");
+        }
+        // Into another key without verify_key nothing is gained: allowed.
+        let unverified = with(
+            &format!(
+                "[encryption]\nprimary = \"new\"\n{old}[encryption.keys.new]\n\
+                 public_key = \"{public2}\"\nprivate_key = \"{private2}\"\n"
+            ),
+            Profile::Prod,
+        )
+        .unwrap();
+        assert!(unverified.reseal("c", &planted).unwrap().is_some());
     }
 
     #[test]
