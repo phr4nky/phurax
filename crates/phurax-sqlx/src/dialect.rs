@@ -61,8 +61,9 @@ pub trait Dialect: sqlx::Database + Sized {
     ) -> Result<<Self::Connection as sqlx::Connection>::Options>;
 
     /// How the connection described by `options` travels without TLS or
-    /// with an unverified one (e.g. `sslmode=prefer`), for the prod check
-    /// (`db.allow_plaintext`); `None` when TLS is required or there is no
+    /// with TLS whose certificate or host name is not verified (e.g.
+    /// `sslmode=prefer`, `require`, `verify-ca`), for the prod check
+    /// (`db.allow_plaintext`); `None` when both are verified or there is no
     /// network (a Unix socket, SQLite).
     fn plaintext(options: &<Self::Connection as sqlx::Connection>::Options) -> Option<String> {
         let _ = options;

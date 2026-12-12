@@ -37,12 +37,14 @@
 //! ```
 //!
 //! In prod a PostgreSQL or MySQL connection that accepts no TLS or an
-//! unchecked one is refused: PostgreSQL `sslmode` `disable`, `allow` or
-//! `prefer` (the default), MySQL `ssl-mode` `DISABLED` or `PREFERRED` (the
-//! default). Use `sslmode=verify-full` / `ssl-mode=VERIFY_IDENTITY` (or
-//! `require` / `REQUIRED`), or set `db.allow_plaintext = true` when the
-//! network already encrypts (a service mesh, a local proxy). Unix sockets
-//! are not checked.
+//! unchecked one is refused: every PostgreSQL `sslmode` but `verify-full`
+//! (`prefer` is the default; `require` accepts any certificate, `verify-ca`
+//! a certificate for any host name) and every MySQL `ssl-mode` but
+//! `VERIFY_IDENTITY` (`PREFERRED` is the default, likewise `REQUIRED` and
+//! `VERIFY_CA`). Use `sslmode=verify-full` / `ssl-mode=VERIFY_IDENTITY`
+//! (with `sslrootcert=` / `ssl-ca=` for a private CA), or set
+//! `db.allow_plaintext = true` when the network already encrypts (a service
+//! mesh, a local proxy). Unix sockets are not checked.
 
 // Without a dialect feature only the generic core is built.
 #![cfg_attr(
@@ -1244,38 +1246,41 @@ mod transport_tests {
             return;
         }
         let prod = transport("", Profile::Prod);
+        // No TLS, TLS without a certificate check (sqlx: `require` and
+        // `REQUIRED` accept any certificate), and TLS without a hostname
+        // check (`verify-ca` and `VERIFY_CA` accept any certificate of the
+        // given CA or of a public one, for any host): refused, and the
+        // message names only the verifying mode.
         for url in [
             "postgres://u@db.internal/app",
             "postgres://u@db.internal/app?sslmode=disable",
             "postgres://u@db.internal/app?sslmode=allow",
             "postgres://u@db.internal/app?sslmode=prefer",
+            "postgres://u@db.internal/app?sslmode=require",
+            "postgres://u@db.internal/app?sslmode=verify-ca",
+            "postgres://u@db.internal/app?sslmode=verify-ca&sslrootcert=/etc/ca.pem",
         ] {
             let e = check::<sqlx::Postgres>(prod, url)
                 .expect_err(url)
                 .to_string();
             assert!(e.contains("db.allow_plaintext"), "{e}");
+            assert!(e.contains("sslmode=verify-full"), "{e}");
+            assert!(!e.contains("require)") && !e.contains("or sslmode="), "{e}");
         }
         for url in [
             "mysql://u@db.internal/app",
             "mysql://u@db.internal/app?ssl-mode=DISABLED",
             "mysql://u@db.internal/app?ssl-mode=PREFERRED",
-        ] {
-            assert!(check::<sqlx::MySql>(prod, url).is_err(), "{url}");
-        }
-        // TLS required: accepted.
-        for url in [
-            "postgres://u@db.internal/app?sslmode=verify-full",
-            "postgres://u@db.internal/app?sslmode=verify-ca",
-            "postgres://u@db.internal/app?sslmode=require",
-        ] {
-            check::<sqlx::Postgres>(prod, url).unwrap();
-        }
-        for url in [
-            "mysql://u@db.internal/app?ssl-mode=VERIFY_IDENTITY",
             "mysql://u@db.internal/app?ssl-mode=REQUIRED",
+            "mysql://u@db.internal/app?ssl-mode=VERIFY_CA",
         ] {
-            check::<sqlx::MySql>(prod, url).unwrap();
+            let e = check::<sqlx::MySql>(prod, url).expect_err(url).to_string();
+            assert!(e.contains("ssl-mode=VERIFY_IDENTITY"), "{e}");
+            assert!(!e.contains("REQUIRED)"), "{e}");
         }
+        // TLS with the certificate and the hostname verified: accepted.
+        check::<sqlx::Postgres>(prod, "postgres://u@db.internal/app?sslmode=verify-full").unwrap();
+        check::<sqlx::MySql>(prod, "mysql://u@db.internal/app?ssl-mode=VERIFY_IDENTITY").unwrap();
         // No network: a Unix socket, SQLite.
         check::<sqlx::Postgres>(prod, "postgres://u@%2Fvar%2Frun%2Fpostgresql/app").unwrap();
         check::<sqlx::Postgres>(prod, "postgres:///app?host=/var/run/postgresql").unwrap();

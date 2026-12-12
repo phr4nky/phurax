@@ -814,6 +814,14 @@ All notable changes to this project are documented here. The format follows
   the Form XObject, font and work checks but read by the parser: a self-drawing form overflowed
   the parser thread's stack and aborted the whole process, and fonts escaped
   `max_pdf_work_bytes`.
+- Databases in prod: PostgreSQL `sslmode=require` and `verify-ca` and MySQL `ssl-mode=REQUIRED`
+  and `VERIFY_CA` no longer count as verified TLS. With sqlx, `require`/`REQUIRED` accept any
+  certificate and `verify-ca`/`VERIFY_CA` accept any certificate of the given CA or of a public
+  one for any host name, so anyone on the path could read or take over the connection. Only
+  `verify-full` / `VERIFY_IDENTITY` (with `sslrootcert=` / `ssl-ca=` for a private CA) are
+  accepted, and the startup error no longer recommends `require`. **Breaking:** prod apps that use
+  one of these modes stop at startup until the URL says `verify-full` / `VERIFY_IDENTITY` or
+  `db.allow_plaintext = true` is set.
 - Approvals: the answer of a run continued after an approval (the requester's rights, its personal
   data put back) went to the approver. It is now kept for the requester only (see Changed).
 - Client certificates are checked again on open connections: a request on a TLS (HTTP/1.1,

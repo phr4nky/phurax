@@ -3074,8 +3074,10 @@ tx.commit().await?;
   is not detected: do not set session context in triggers, or use `client()`, which always closes
   the connection.
 - **Encryption in prod:** a database or Redis connection without TLS is a startup error in
-  `prod`: `postgres://` without `sslmode=require|verify-ca|verify-full` (the default `prefer`
-  counts as plaintext, `PGSSLMODE` too), `mysql://` without `ssl-mode=REQUIRED|VERIFY_CA|VERIFY_IDENTITY`,
+  `prod`: `postgres://` without `sslmode=verify-full` (the default `prefer` counts as plaintext,
+  `PGSSLMODE` too; `require` checks no certificate and `verify-ca` no host name, so both are
+  refused as well; `sslrootcert=` names a private CA), `mysql://` without
+  `ssl-mode=VERIFY_IDENTITY` (likewise `REQUIRED` and `VERIFY_CA`; `ssl-ca=` for a private CA),
   `mongodb://` without `tls=true` or with `tlsInsecure`/`tlsAllowInvalid*`, Cassandra without
   `db.tls = true`, `redis://`/`valkey://` and `rediss://…#insecure`. Unix sockets are exempt;
   loopback is not (a local proxy such as cloud-sql-proxy needs the opt-out). Set
