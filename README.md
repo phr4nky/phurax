@@ -3072,7 +3072,9 @@ tx.commit().await?;
   the host (`ssl_server_dn_match=true` is added unless the URL sets it; set
   `?ssl_server_dn_match=false` or `ssl_server_cert_dn=…` for a server whose certificate does not).
 - **SQL Server** encrypts and verifies the certificate by default (`db.url` options `encrypt`,
-  `ca_cert`, `trust_server_certificate` for development only). Migrations cannot use `GO`.
+  `ca_cert`, `trust_server_certificate` for development only; in prod, `encrypt=false` and
+  `trust_server_certificate=true` stop the start unless `db.allow_plaintext = true`). Migrations
+  cannot use `GO`.
   A connection is not reused after a statement that may leave session state behind: `EXECUTE AS`,
   `sp_set_session_context`, `SET CONTEXT_INFO`, `SETUSER`, `sp_setapprole`, any procedure call or
   dynamic SQL (`EXEC …`, `sp_executesql`, a bare procedure name), temporary tables, a `SET` option
@@ -3086,12 +3088,13 @@ tx.commit().await?;
   `PGSSLMODE` too; `require` checks no certificate and `verify-ca` no host name, so both are
   refused as well; `sslrootcert=` names a private CA), `mysql://` without
   `ssl-mode=VERIFY_IDENTITY` (likewise `REQUIRED` and `VERIFY_CA`; `ssl-ca=` for a private CA),
+  `mssql://` with `encrypt=false` or `trust_server_certificate=true`,
   `mongodb://` without `tls=true` or with `tlsInsecure`/`tlsAllowInvalid*` (values are read
   percent-decoded, as the driver reads them), Cassandra without
   `db.tls = true`, `redis://`/`valkey://` and `rediss://…#insecure`. Unix sockets are exempt;
   loopback is not (a local proxy such as cloud-sql-proxy needs the opt-out). Set
   `db.allow_plaintext = true` or `redis.allow_plaintext = true` to accept it. A rotated `db.url`
-  without TLS is not applied. SQL Server and Oracle without TLS still log a warning.
+  without TLS is not applied. Oracle without TLS still logs a warning.
 - **SQLite** suits development, tests and single-instance services.
 - **Cassandra** has no multi-row transactions, so the outbox and idempotent consumers are not
   available. Tables use `PRIMARY KEY (id)` or, better for tenants, `PRIMARY KEY ((tenant), id)`;

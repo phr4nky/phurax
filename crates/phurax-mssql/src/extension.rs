@@ -123,6 +123,9 @@ impl Extension for DbExtension {
         })?;
         let password: Option<String> = config.get_opt("db.password")?;
         let options = url::parse(&url, password.as_deref())?;
+        let prod = config.profile() == phurax_core::Profile::Prod;
+        let allow_plaintext: bool = config.get_or("db.allow_plaintext", false)?;
+        url::check_transport(&options, prod, allow_plaintext)?;
         let max: u32 = config.get_or("db.max_connections", 10)?;
         if max == 0 {
             return Err(Error::config("db.max_connections must be at least 1"));
@@ -169,7 +172,14 @@ impl Extension for DbExtension {
         }
         container.add_health_check(Arc::new(Health(db.clone())));
         if let Some(secrets) = container.try_get::<phurax_core::Secrets>() {
-            rotate_credentials(Arc::downgrade(&shared), (*secrets).clone(), url, password);
+            rotate_credentials(
+                Arc::downgrade(&shared),
+                (*secrets).clone(),
+                url,
+                password,
+                prod,
+                allow_plaintext,
+            );
         }
         tracing::info!(database = KIND, target = %options.target, "database connected");
         container.insert(db);
@@ -179,11 +189,15 @@ impl Extension for DbExtension {
 
 /// Follows rotated `db.url` / `db.password` secrets: new connections use
 /// the new credentials, open ones are kept until the pool retires them.
+/// A rotated `db.url` without verified TLS is not applied in prod (see
+/// [`url::check_transport`]).
 fn rotate_credentials(
     options: Weak<RwLock<ConnectOptions>>,
     secrets: phurax_core::Secrets,
     url: String,
     password: Option<String>,
+    prod: bool,
+    allow_plaintext: bool,
 ) {
     let mut changes = secrets.subscribe();
     let mut current = (url, password);
@@ -206,7 +220,11 @@ fn rotate_credentials(
             if next == current {
                 continue;
             }
-            match url::parse(&next.0, next.1.as_deref()) {
+            let parsed = url::parse(&next.0, next.1.as_deref()).and_then(|o| {
+                url::check_transport(&o, prod, allow_plaintext)?;
+                Ok(o)
+            });
+            match parsed {
                 Ok(parsed) => {
                     *options.write().unwrap_or_else(|e| e.into_inner()) = parsed;
                     tracing::info!(target: "phurax::audit", action = "credentials.rotated", "database credentials rotated: new connections use them");

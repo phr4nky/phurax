@@ -33,6 +33,7 @@
 //! max_connections = 10
 //! migrate_at_start = true                             # default: true in dev/test, false in prod
 //! migrations = "migrations"
+//! # allow_plaintext = true                           # prod: accept encrypt=false / trust_server_certificate=true
 //! ```
 //!
 //! # `db.url`
@@ -46,9 +47,9 @@
 //! |---|---|
 //! | `encrypt=true` | default: TLS for everything, certificate verified against the system roots |
 //! | `encrypt=strict` | TDS 8.0: TLS before the first byte (SQL Server 2022, Azure SQL) |
-//! | `encrypt=false` | only the login is encrypted (logged as a warning) |
+//! | `encrypt=false` | only the login is encrypted (logged as a warning; refused in prod) |
 //! | `ca_cert=/etc/ssl/corp-ca.pem` | trust an internal CA in addition to the system roots |
-//! | `trust_server_certificate=true` | no certificate verification; for development servers only |
+//! | `trust_server_certificate=true` | no certificate verification; for development servers only (refused in prod) |
 //! | `hostname_in_certificate=name` | expected name in the certificate (connecting by IP or alias) |
 //! | `application_name=name` | shown in `sys.dm_exec_sessions` (default `phurax`) |
 //! | `command_timeout=60` | seconds a server round-trip may take (default 30, `0` = none) |
