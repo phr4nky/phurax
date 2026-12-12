@@ -55,7 +55,7 @@
 //! - The identity provider's answers never reach the browser.
 //! - Pending logins are capped per client address
 //!   (`max_pending_per_client`) and sessions per subject
-//!   (`max_sessions_per_subject`, memory store): one client or one account
+//!   (`max_sessions_per_subject`, memory and Redis store): one client or one account
 //!   cannot use up the limits everybody shares.
 //! - A session is written back (touched, renewed) only if it still exists:
 //!   a request in flight during the logout does not store it again.
@@ -148,8 +148,8 @@ pub struct SessionConfig {
     /// /64) may hold at once; a client over it drops its own oldest one,
     /// never another client's.
     pub max_pending_per_client: usize,
-    /// Sessions one subject may hold at once in the memory store; a new
-    /// login over it ends that subject's oldest session.
+    /// Sessions one subject may hold at once (memory and Redis store); a
+    /// new login over it ends that subject's oldest session.
     pub max_sessions_per_subject: usize,
     /// `true` sends the ID token as `id_token_hint` in the logout URL.
     /// Off by default: the logout URL goes through the browser, which
@@ -1364,14 +1364,27 @@ async fn session_info(
     res
 }
 
-async fn logout(State(s): State<Arc<Sessions>>, headers: HeaderMap) -> Result<Response> {
+async fn logout(
+    State(s): State<Arc<Sessions>>,
+    principal: Option<axum::Extension<Principal>>,
+    info: Option<axum::Extension<SessionInfo>>,
+    headers: HeaderMap,
+) -> Result<Response> {
     let mut hint = None;
     if let Some(id) = cookie(&headers, SESSION_COOKIE) {
-        if let Some(record) = s.load(id).await? {
-            hint = record.id_token;
-        }
+        let found = s.load(id).await?;
         s.store.delete(&store_key("session", id)).await?;
-        tracing::info!(target: "phurax::audit", action = "logout", "session logout");
+        // Only a session that existed is logged: an unknown cookie is
+        // anybody's, and logging it would let anonymous clients fill the
+        // audit trail with logouts. The subject only from the session
+        // itself (`SessionInfo` is set with it), not from a bearer token.
+        if let Some(record) = found {
+            hint = record.id_token;
+            let subject = principal
+                .filter(|_| info.is_some())
+                .map(|p| p.0.subject.clone());
+            tracing::info!(target: "phurax::audit", action = "logout", subject = subject.as_deref(), outcome = "success", "session logout");
+        }
     }
     let after = s
         .cfg
@@ -2196,5 +2209,114 @@ pub(crate) mod tests {
         };
         assert!(https_after_logout.validate(false).is_ok());
         assert!(!format!("{ok:?}").contains("\"s\""));
+    }
+
+    /// Collects the `phurax::audit` events (their fields as text) raised
+    /// while a future runs.
+    #[derive(Default, Clone)]
+    struct AuditEvents(Arc<Mutex<Vec<HashMap<String, String>>>>);
+
+    impl tracing::Subscriber for AuditEvents {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            struct Fields<'a>(&'a mut HashMap<String, String>);
+            impl tracing::field::Visit for Fields<'_> {
+                fn record_str(&mut self, f: &tracing::field::Field, v: &str) {
+                    self.0.insert(f.name().into(), v.into());
+                }
+                fn record_debug(&mut self, f: &tracing::field::Field, v: &dyn std::fmt::Debug) {
+                    self.0.insert(f.name().into(), format!("{v:?}"));
+                }
+            }
+            if event.metadata().target() == "phurax::audit" {
+                let mut fields = HashMap::new();
+                event.record(&mut Fields(&mut fields));
+                self.0.lock().unwrap().push(fields);
+            }
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    /// A logout with a session cookie nobody holds is not an audit event
+    /// (anonymous clients could fill the audit trail with them); the logout
+    /// of a real session is, with its subject.
+    #[tokio::test]
+    async fn only_real_sessions_log_a_logout() {
+        use tracing::instrument::WithSubscriber;
+        let store = Arc::new(Gated::new());
+        let s = passkey_sessions(store.clone());
+        let events = AuditEvents::default();
+        let logout_with = |cookie: &str, principal: Option<Principal>| {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                header::COOKIE,
+                format!("{SESSION_COOKIE}={cookie}").parse().unwrap(),
+            );
+            let info = principal.as_ref().map(|_| {
+                axum::Extension(SessionInfo {
+                    csrf_token: "TEST-csrf".into(),
+                    expires_in_secs: 60,
+                    via_passkey: true,
+                    authenticated_at: 0,
+                })
+            });
+            logout(
+                State(s.clone()),
+                principal.map(axum::Extension),
+                info,
+                headers,
+            )
+            .with_subscriber(events.clone())
+        };
+        for i in 0..50 {
+            let res = logout_with(&format!("TEST-unknown-{i}"), None)
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::OK);
+        }
+        let logged = |events: &AuditEvents| {
+            events
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|e| e.get("action").map(String::as_str) == Some("logout"))
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        assert!(logged(&events).is_empty(), "{:?}", logged(&events));
+
+        // Control: a session that exists is ended and logged with its subject.
+        let t = now();
+        let record = Record {
+            access_token: String::new(),
+            refresh_token: None,
+            id_token: None,
+            access_expires: u64::MAX,
+            created: t,
+            last_seen: t,
+            csrf: "TEST-csrf".into(),
+            passkey: Some(Snapshot::of(&crate::passkeys::tests::alice())),
+            passkey_credential: None,
+            auth_time: None,
+        };
+        let id = "TEST-real-session";
+        s.create(id, "alice", &record).await.unwrap();
+        let alice = crate::passkeys::tests::alice();
+        let res = logout_with(id, Some(alice.clone())).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert!(s.load(id).await.unwrap().is_none(), "the session is ended");
+        let logged = logged(&events);
+        assert_eq!(logged.len(), 1, "{logged:?}");
+        assert_eq!(logged[0]["subject"], alice.subject);
+        assert_eq!(logged[0]["outcome"], "success");
     }
 }
