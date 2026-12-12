@@ -453,9 +453,10 @@ async fn handle(state: Arc<State>, req: Request) -> Response {
                 .and_then(|a| a.to_str().ok())
                 .is_some_and(|a| a.contains("text/event-stream"));
             // Tools that ask the client need the stream for their requests.
-            let asks = tools()
-                .iter()
-                .any(|t| t.asks && params["name"].as_str() == Some(t.name));
+            // Only those the caller sees: a hidden one answers like an
+            // unknown one, in the same shape.
+            let asks = visible(state, principal.as_ref())
+                .any(|(t, _)| t.asks && params["name"].as_str() == Some(t.name));
             match token {
                 token if wants_stream && (token.is_some() || asks) => {
                     stream_call(state.clone(), id, params, principal, who, token)

@@ -245,3 +245,38 @@ async fn asking_needs_a_stream_and_never_asks_for_secrets() {
     assert_eq!(result["id"], 6, "no elicitation was sent: {result}");
     assert_eq!(result["result"]["isError"], true);
 }
+
+/// K38: a tool that asks but is hidden from the caller answers like an
+/// unknown one, also to a client that accepts a stream: the response shape
+/// tells nothing about which tools exist.
+#[phurax::test]
+async fn hidden_tools_that_ask_answer_like_unknown_ones() {
+    let app = app().await;
+    let shape = |tool: &'static str, user: &'static str| {
+        let app = &app;
+        async move {
+            let res = reqwest::Client::new()
+                .post(app.url("/mcp"))
+                .header(TEST_USER_HEADER, user)
+                .header("accept", "application/json, text/event-stream")
+                .json(&call(7, tool, json!({"flight": "X"})))
+                .send()
+                .await
+                .unwrap();
+            let kind = res.headers()["content-type"].to_str().unwrap().to_string();
+            (kind, res.text().await.unwrap())
+        }
+    };
+    let (hidden, hidden_body) = shape("book", "bob").await;
+    let (unknown, unknown_body) = shape("no_such_tool", "bob").await;
+    assert_eq!(hidden, unknown, "{hidden_body} / {unknown_body}");
+    assert!(hidden.starts_with("application/json"), "{hidden}");
+    assert_eq!(
+        hidden_body.replace("book", "no_such_tool"),
+        unknown_body,
+        "same answer"
+    );
+    // To a caller who may use it, it still streams.
+    let (allowed, _) = shape("summarize", "ann; agent").await;
+    assert!(allowed.starts_with("text/event-stream"), "{allowed}");
+}
