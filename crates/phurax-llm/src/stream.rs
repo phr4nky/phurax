@@ -964,6 +964,30 @@ mod tests {
         }
     }
 
+    /// r2-K15: one of the application's keys longer than `MAX_LEAK`, at
+    /// the end of a long run without spaces, is never cut in two pieces
+    /// that each do not match it.
+    #[test]
+    fn long_own_keys_are_not_cut_in_two() {
+        let key = format!("gsk_{}", "MARKERk3y".repeat(6));
+        assert!(key.len() > crate::leak::MAX_LEAK);
+        // The held text reaches 8 KiB without a space inside the key.
+        for (run, head) in [(8170, 55), (8150, key.len()), (8180, 50)] {
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let leaks = Leaks::new(AnswerGuard::Redact, vec![key.clone()]);
+            let deltas = Deltas::new(tx, None, Some((std::sync::Arc::new(leaks), None)));
+            deltas.push(&format!("{}{}", "a".repeat(run), &key[..head]));
+            deltas.push(&format!("{} end", &key[head..]));
+            deltas.flush();
+            let all = collect(&mut rx).concat();
+            assert!(
+                !all.contains("MARKERk3y"),
+                "{run}: part of the key went out"
+            );
+            assert!(all.ends_with("[WITHHELD_SECRET] end"), "{run}");
+        }
+    }
+
     /// A private key that has no end within the held text goes out
     /// withheld, and the rest of the key is dropped up to its end.
     #[test]

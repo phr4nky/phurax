@@ -710,10 +710,12 @@ impl Leaks {
     }
 
     /// Where text of a stream can go out: before anything that may still
-    /// become a leak (the last `MAX_LEAK` bytes, a word still being
-    /// written, a private key not yet ended).
+    /// become a leak (the last `MAX_LEAK` bytes, or as many as the longest
+    /// of the application's keys, a word still being written, a private
+    /// key not yet ended).
     pub(crate) fn safe_cut(&self, held: &str) -> usize {
-        let mut cut = held.len().saturating_sub(MAX_LEAK);
+        let longest = self.own_keys().iter().map(String::len).max().unwrap_or(0);
+        let mut cut = held.len().saturating_sub(MAX_LEAK.max(longest));
         if let Some(word) = held.rfind(char::is_whitespace) {
             // A word of up to 8 KiB waits whole (tokens have no spaces).
             if held.len() - word < 8192 {
