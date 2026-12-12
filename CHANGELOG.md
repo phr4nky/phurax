@@ -808,6 +808,12 @@ All notable changes to this project are documented here. The format follows
   to created or rewritten outside the checkout. `audit` now refuses a `Cargo.lock` that is a
   symbolic link or not a regular file (also the workspace root's) and a missing one (create it
   with `cargo generate-lockfile`) before any tool starts.
+- Knowledge: PDFs whose objects refer to each other in chains of more than 32 bare references, or
+  in a circle, are refused (`400`) before any other check. The checks resolved references with a
+  limit one lower than the parser's, so an object behind exactly 128 references was skipped by
+  the Form XObject, font and work checks but read by the parser: a self-drawing form overflowed
+  the parser thread's stack and aborted the whole process, and fonts escaped
+  `max_pdf_work_bytes`.
 - Approvals: the answer of a run continued after an approval (the requester's rights, its personal
   data put back) went to the approver. It is now kept for the requester only (see Changed).
 - Client certificates are checked again on open connections: a request on a TLS (HTTP/1.1,

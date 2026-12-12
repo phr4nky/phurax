@@ -117,6 +117,14 @@ const MAX_FORM_DRAWS: usize = 100_000;
 /// How many `/Parent` steps a page may have up the page tree.
 const MAX_PAGE_TREE_DEPTH: usize = 256;
 
+/// How many objects that are only a reference to another one may follow
+/// each other. The checks and the parser resolve references with lopdf
+/// functions whose limits differ by one (`dereference` follows 128,
+/// `get_object` 129): an object behind a chain at that limit was invisible
+/// to the checks and read by the parser. Writers do not produce such
+/// chains; well below both limits, every check sees what the parser reads.
+const MAX_REFERENCE_CHAIN: usize = 32;
+
 /// The limits of `[knowledge]` for one PDF.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct PdfLimits {
@@ -158,6 +166,9 @@ enum Refused {
     /// A CMap or Type1 font program is nested deeper than
     /// `fonts::MAX_NESTING` (its parser would overflow the stack).
     FontNesting,
+    /// Objects that are only a reference to another one follow each other
+    /// more than `MAX_REFERENCE_CHAIN` times, or in a circle.
+    References,
     /// The parser could not read it.
     Unreadable(String),
 }
@@ -205,6 +216,10 @@ impl Refused {
                 "a CMap or font program of one of its fonts is nested more than {} deep (a \
                  hostile or broken file)",
                 fonts::MAX_NESTING
+            ),
+            Refused::References => format!(
+                "its objects refer to each other in chains of more than \
+                 {MAX_REFERENCE_CHAIN} references or in a circle (a hostile or broken file)"
             ),
             Refused::Unreadable(e) => {
                 tracing::warn!(doc = %id, error = %e, "a PDF could not be read");
@@ -339,6 +354,7 @@ fn extract(bytes: &[u8], limits: PdfLimits) -> std::result::Result<String, Refus
         doc.decrypt("")
             .map_err(|e| Refused::Unreadable(e.to_string()))?;
     }
+    check_references(&doc)?;
     let costs = check_streams(&doc, limits.decompressed_bytes)?;
     let fonts = check_fonts(&doc)?;
     check_pages(&doc, &costs, &fonts, limits, budget.work())?;
@@ -356,6 +372,31 @@ fn extract(bytes: &[u8], limits: PdfLimits) -> std::result::Result<String, Refus
     }
     written.map_err(|e| Refused::Unreadable(e.to_string()))?;
     Ok(String::from_utf8_lossy(&text.out).into_owned())
+}
+
+/// No object of the document starts a chain of more than
+/// `MAX_REFERENCE_CHAIN` objects that are only references (see there), and
+/// none is a circle. Runs before the other checks, which then see every
+/// object the parser reads. At most `MAX_REFERENCE_CHAIN + 1` steps per
+/// object.
+fn check_references(doc: &pdf_extract::Document) -> std::result::Result<(), Refused> {
+    use pdf_extract::Object;
+
+    for object in doc.objects.values() {
+        let mut next = object;
+        let mut steps = 0;
+        while let Object::Reference(id) = next {
+            steps += 1;
+            if steps > MAX_REFERENCE_CHAIN {
+                return Err(Refused::References);
+            }
+            match doc.objects.get(id) {
+                Some(o) => next = o,
+                None => break,
+            }
+        }
+    }
+    Ok(())
 }
 
 /// What the parser pays to read a stream once (its raw bytes plus all its
@@ -2537,6 +2578,7 @@ mod tests {
         let mut budget = load::Budget::new(limits.decompressed_bytes, limits.work_bytes);
         load::preflight(bytes, &mut budget)?;
         let doc = pdf_extract::Document::load_mem(bytes).unwrap();
+        check_references(&doc)?;
         let costs = check_streams(&doc, limits.decompressed_bytes)?;
         let fonts = check_fonts(&doc)?;
         check_pages(&doc, &costs, &fonts, limits, budget.work())
@@ -2753,6 +2795,191 @@ mod tests {
                 eprintln!("refs={refs} shuffled={shuffled}: {best:.2} work/ns");
                 assert!(best >= 1.0, "{best}");
             }
+        }
+    }
+
+    // ---- Reference chains (F-017) ---------------------------------------
+
+    /// Objects `start..start + k`, each only a reference to the next, the
+    /// last to `target`.
+    fn ref_chain(pdf: &mut Pdf, start: u32, k: u32, target: u32) {
+        for i in 0..k {
+            let next = if i + 1 == k { target } else { start + i + 1 };
+            pdf.obj(start + i, format!("{next} 0 R").as_bytes());
+        }
+    }
+
+    /// A ToUnicode CMap of 16 ranges of 0xFF00 codes each.
+    fn big_cmap() -> Vec<u8> {
+        let mut s = String::from(
+            "/CIDInit /ProcSet findresource begin 12 dict begin begincmap\n1 \
+             begincodespacerange <000000> <FFFFFF> endcodespacerange\n16 beginbfrange\n",
+        );
+        for i in 0..16 {
+            s.push_str(&format!("<{i:02X}0000> <{i:02X}FEFF> <0000>\n"));
+        }
+        s.push_str("endbfrange\nendcmap CMapName currentdict /CMap defineresource pop end end\n");
+        s.into_bytes()
+    }
+
+    /// A one-page PDF in which the object at `where_` is reached through
+    /// `k` objects that are only references (none for `k = 0`).
+    fn chained_pdf(where_: &str, k: u32) -> Vec<u8> {
+        let mut pdf = Pdf::new();
+        pdf.obj(1, b"<< /Type /Catalog /Pages 2 0 R >>")
+            .obj(2, b"<< /Type /Pages /Kids [100 0 R] /Count 1 >>");
+        let page = |res: &str| {
+            format!(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R \
+                 /Resources {res} >>"
+            )
+        };
+        let form = "/Type /XObject /Subtype /Form /BBox [0 0 1 1]";
+        let r = |target: u32| {
+            if k == 0 {
+                format!("{target} 0 R")
+            } else {
+                "1000 0 R".into()
+            }
+        };
+        let target = match where_ {
+            // Form 7 draws itself; reached as the XObject entry, through
+            // the page's resources, the /XObject dictionary or the form's
+            // own resources.
+            "xobject" => {
+                let res = format!("<< /XObject << /X0 {} >> >>", r(7));
+                pdf.stream(4, "", b"/X0 Do")
+                    .obj(100, page(&res).as_bytes())
+                    .stream(7, form, b"/X0 Do");
+                7
+            }
+            "page-resources" => {
+                pdf.stream(4, "", b"/X0 Do")
+                    .obj(100, page(&r(9)).as_bytes())
+                    .obj(9, b"<< /XObject << /X0 7 0 R >> >>")
+                    .stream(7, form, b"/X0 Do");
+                9
+            }
+            "xobject-dict" => {
+                let res = format!("<< /XObject {} >>", r(9));
+                pdf.stream(4, "", b"/X0 Do")
+                    .obj(100, page(&res).as_bytes())
+                    .obj(9, b"<< /X0 7 0 R >>")
+                    .stream(7, form, b"/X0 Do");
+                9
+            }
+            "form-resources" => {
+                let dict = format!("{form} /Resources {}", r(9));
+                pdf.stream(4, "", b"/X0 Do")
+                    .obj(100, page("<< /XObject << /X0 7 0 R >> >>").as_bytes())
+                    .stream(7, &dict, b"/Y Do")
+                    .obj(9, b"<< /XObject << /Y 8 0 R >> >>")
+                    .stream(8, form, b"/Y Do");
+                9
+            }
+            // A font whose ToUnicode CMap has 2^20 codes, reached through
+            // the /Font dictionary or as the CMap stream itself.
+            "font-dict" => {
+                let res = format!("<< /Font {} >>", r(9));
+                pdf.stream(4, "", TEXT)
+                    .obj(100, page(&res).as_bytes())
+                    .obj(9, b"<< /F1 10 0 R >>")
+                    .obj(
+                        10,
+                        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /ToUnicode 11 0 R >>",
+                    )
+                    .stream(11, "/Filter /FlateDecode", &zlib(&big_cmap()));
+                9
+            }
+            "to-unicode" => {
+                let font = format!(
+                    "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /ToUnicode {} >>",
+                    r(11)
+                );
+                pdf.stream(4, "", TEXT)
+                    .obj(100, page("<< /Font << /F1 10 0 R >> >>").as_bytes())
+                    .obj(10, font.as_bytes())
+                    .stream(11, "/Filter /FlateDecode", &zlib(&big_cmap()));
+                11
+            }
+            // A plain page whose font sits behind the chain.
+            "plain" => {
+                let res = format!("<< /Font << /F1 {} >> >>", r(5));
+                pdf.stream(4, "", TEXT)
+                    .obj(100, page(&res).as_bytes())
+                    .obj(5, FONT.as_bytes());
+                5
+            }
+            _ => unreachable!("{where_}"),
+        };
+        if k > 0 {
+            ref_chain(&mut pdf, 1000, k, target);
+        }
+        pdf.table("/Root 1 0 R")
+    }
+
+    /// F-017: lopdf's `dereference`, which the checks used, follows 128
+    /// references, pdf-extract's `get_object` 129. An object behind exactly
+    /// 128 bare references was invisible to the checks and read by the
+    /// parser: a Form XObject that draws itself overflowed the stack (the
+    /// whole process aborted), and fonts escaped the work budget. Long
+    /// reference chains are refused before any check, so both agree on
+    /// every chain that is left. Only the checks run here: the parser would
+    /// abort the test process if they let the file through.
+    #[test]
+    fn long_reference_chains_are_refused() {
+        let small = PdfLimits {
+            work_bytes: 64 * MIB,
+            ..limits()
+        };
+        for where_ in [
+            "xobject",
+            "page-resources",
+            "xobject-dict",
+            "form-resources",
+            "font-dict",
+            "to-unicode",
+            "plain",
+        ] {
+            for k in [MAX_REFERENCE_CHAIN as u32 + 1, 127, 128, 129, 200] {
+                let err = checks(&chained_pdf(where_, k), small)
+                    .expect_err(&format!("{where_} behind {k} references passed the checks"));
+                assert!(matches!(err, Refused::References), "{where_} {k}: {err:?}");
+            }
+            // Without the chain the existing checks refuse the hostile
+            // files as before.
+            if where_ != "plain" {
+                let err = checks(&chained_pdf(where_, 0), small).unwrap_err();
+                assert!(
+                    matches!(err, Refused::FormCycle | Refused::Work(_)),
+                    "{where_}: {err:?}"
+                );
+            }
+        }
+        // A reference cycle is refused, not followed.
+        let mut pdf = Pdf::new();
+        pdf.obj(1, b"<< /Type /Catalog /Pages 2 0 R >>")
+            .obj(2, b"<< /Type /Pages /Kids [100 0 R] /Count 1 >>")
+            .stream(4, "", TEXT)
+            .obj(
+                100,
+                b"<< /Type /Page /Parent 2 0 R /Contents 4 0 R /Resources 1000 0 R >>",
+            )
+            .obj(1000, b"1001 0 R")
+            .obj(1001, b"1000 0 R");
+        let err = refused(&pdf.table("/Root 1 0 R"), limits());
+        assert!(matches!(err, Refused::References), "{err:?}");
+    }
+
+    /// Short reference chains, as some writers produce, are still read.
+    #[test]
+    fn short_reference_chains_are_read() {
+        for k in [0, 1, 3, MAX_REFERENCE_CHAIN as u32] {
+            let text = extract(&chained_pdf("plain", k), limits()).unwrap();
+            assert!(
+                text.contains("Hello from an object stream"),
+                "{k}: {text:?}"
+            );
         }
     }
 }
