@@ -97,14 +97,26 @@ impl Deltas {
                 // What was taken out may have held a tag or image shut
                 // (a `>` or `)` in it): nothing may stay open for the
                 // next piece to complete.
-                for _ in 0..64 {
+                let mut rounds = 0;
+                loop {
                     match crate::markup::open_construct(&out) {
+                        // More than a few: the rest goes out defused whole
+                        // (each round reads the text again).
+                        Some((
+                            start,
+                            crate::markup::Defuse::Escape(_) | crate::markup::Defuse::Lt(_),
+                        )) if rounds == 64 => {
+                            let rest = crate::markup::defuse_all(&out[start..]);
+                            out.replace_range(start.., &rest);
+                            break;
+                        }
                         Some((_, crate::markup::Defuse::Escape(at))) => out.insert(at, '\\'),
                         Some((_, crate::markup::Defuse::Lt(at))) => {
                             out.replace_range(at..at + 1, "&lt;");
                         }
                         _ => break,
                     }
+                    rounds += 1;
                 }
             }
         }
@@ -917,6 +929,63 @@ mod tests {
         let deltas = Deltas::new(tx, None, guarded(AnswerGuard::Redact));
         stream("so a < b and x<y", &deltas, 2);
         assert_eq!(collect(&mut rx).concat(), "so a < b and x<y");
+    }
+
+    /// r2-K20: a redaction that reopens more tags than the defusing loop
+    /// fixes per piece leaves none open: the next piece cannot complete
+    /// one into an image.
+    #[test]
+    fn tags_reopened_by_redaction_stay_defused() {
+        let words = "Some words first. ".repeat(6);
+        for opened in [1, 64, 65, 200] {
+            let answer = format!(
+                "{words}{}postgres://u:p@h> ok {words}poster=https://evil.example/MARKER.png> {words}",
+                "<video ".repeat(opened)
+            );
+            let at = answer.find("poster=").unwrap();
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let deltas = Deltas::new(tx, None, guarded(AnswerGuard::Redact));
+            deltas.push(&answer[..at]);
+            deltas.push(&answer[at..]);
+            deltas.flush();
+            let all = collect(&mut rx).concat();
+            assert!(!all.contains("u:p@h"), "{all}");
+            // No tag left open reaches the attribute of the next piece.
+            if let Some(at) = all.find("poster=https://evil") {
+                let before = &all[..at];
+                let open = before.rfind("<video").map(|i| i as isize);
+                let shut = before.rfind('>').map(|i| i as isize);
+                assert!(
+                    open.unwrap_or(-1) < shut.unwrap_or(-1).max(0),
+                    "{opened}: {all}"
+                );
+            }
+            crate::fuzz::check_guard(&answer, &all);
+        }
+    }
+
+    /// r2-K15: one of the application's keys longer than `MAX_LEAK`, at
+    /// the end of a long run without spaces, is never cut in two pieces
+    /// that each do not match it.
+    #[test]
+    fn long_own_keys_are_not_cut_in_two() {
+        let key = format!("gsk_{}", "MARKERk3y".repeat(6));
+        assert!(key.len() > crate::leak::MAX_LEAK);
+        // The held text reaches 8 KiB without a space inside the key.
+        for (run, head) in [(8170, 55), (8150, key.len()), (8180, 50)] {
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let leaks = Leaks::new(AnswerGuard::Redact, vec![key.clone()]);
+            let deltas = Deltas::new(tx, None, Some((std::sync::Arc::new(leaks), None)));
+            deltas.push(&format!("{}{}", "a".repeat(run), &key[..head]));
+            deltas.push(&format!("{} end", &key[head..]));
+            deltas.flush();
+            let all = collect(&mut rx).concat();
+            assert!(
+                !all.contains("MARKERk3y"),
+                "{run}: part of the key went out"
+            );
+            assert!(all.ends_with("[WITHHELD_SECRET] end"), "{run}");
+        }
     }
 
     /// A private key that has no end within the held text goes out

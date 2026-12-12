@@ -146,9 +146,10 @@ mod redis_store {
     /// the same Redis neither finds nor accepts this one's sessions and
     /// passkeys. Pending logins and passkey challenges, which anyone can
     /// create without logging in, are indexed in a sorted set and capped at
-    /// `max_pending` (`auth.session.max_sessions`): the oldest is dropped
-    /// first, so a flood of them neither grows Redis without bound nor
-    /// stops new logins. One subject holds at most `max_per_subject`
+    /// `max_pending` (`auth.session.max_sessions`): the oldest of the client
+    /// holding the most is dropped first, so a flood of them neither grows
+    /// Redis without bound, nor stops new logins, nor drops another
+    /// client's single login. One subject holds at most `max_per_subject`
     /// sessions (`auth.session.max_sessions_per_subject`, as in the memory
     /// store): a new login over it ends that subject's oldest session.
     /// Sessions as a whole are bounded by Redis' memory, not by
@@ -179,14 +180,25 @@ mod redis_store {
         key(namespace, &format!("pending-client:{client}"))
     }
 
+    /// The sorted set of the clients holding pending entries, scored by how
+    /// many their index holds (an upper bound: keys taken since still count
+    /// until they expire).
+    pub(super) fn clients_index(namespace: &str) -> String {
+        key(namespace, "pending-clients")
+    }
+
     /// Stores a pending entry and keeps at most `ARGV[3]` of them: drops
-    /// expired index entries, then the oldest pending entries (and their
-    /// values) over the limit. Atomic, so instances sharing the Redis
-    /// cannot overshoot the cap together. Uses the server's clock.
-    /// A client over `ARGV[4]` pending entries (its index in KEYS[3]; 0: no
-    /// client known) drops its own oldest first, never another client's.
-    /// KEYS[1] index, KEYS[2] entry, KEYS[3] client index; ARGV[1] value,
-    /// ARGV[2] ttl ms, ARGV[3] max, ARGV[4] max per client.
+    /// expired index entries, then, over the limit, the oldest pending
+    /// entry (and its value) of the client holding the most, so a flood
+    /// from many addresses drops its own entries before another client's
+    /// single login. Atomic, so instances sharing the Redis cannot
+    /// overshoot the cap together. Uses the server's clock.
+    /// A client over `ARGV[4]` pending entries (0: no client known, not
+    /// capped) drops its own oldest first, never another client's.
+    /// KEYS[1] index, KEYS[2] entry, KEYS[3] client index (`ARGV[6]` ..
+    /// `ARGV[5]`), KEYS[4] clients; ARGV[1] value, ARGV[2] ttl ms, ARGV[3]
+    /// max, ARGV[4] max per client, ARGV[5] client, ARGV[6] the prefix of
+    /// the client indexes (the script reaches other clients' indexes by it).
     pub(super) const PUT_PENDING: &str = r"
 local t = redis.call('TIME')
 local now = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
@@ -194,9 +206,9 @@ local ttl = tonumber(ARGV[2])
 redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', now)
 redis.call('SET', KEYS[2], ARGV[1], 'PX', ttl)
 redis.call('ZADD', KEYS[1], now + ttl, KEYS[2])
+redis.call('ZREMRANGEBYSCORE', KEYS[3], '-inf', now)
+redis.call('ZADD', KEYS[3], now + ttl, KEYS[2])
 if tonumber(ARGV[4]) > 0 then
-  redis.call('ZREMRANGEBYSCORE', KEYS[3], '-inf', now)
-  redis.call('ZADD', KEYS[3], now + ttl, KEYS[2])
   local own = redis.call('ZCARD', KEYS[3]) - tonumber(ARGV[4])
   if own > 0 then
     local old = redis.call('ZPOPMIN', KEYS[3], own)
@@ -205,14 +217,34 @@ if tonumber(ARGV[4]) > 0 then
       redis.call('ZREM', KEYS[1], old[i])
     end
   end
-  if redis.call('PTTL', KEYS[3]) < ttl then redis.call('PEXPIRE', KEYS[3], ttl) end
+end
+if redis.call('PTTL', KEYS[3]) < ttl then redis.call('PEXPIRE', KEYS[3], ttl) end
+redis.call('ZADD', KEYS[4], redis.call('ZCARD', KEYS[3]), ARGV[5])
+for _, c in ipairs(redis.call('ZRANDMEMBER', KEYS[4], 2)) do
+  if redis.call('EXISTS', ARGV[6] .. c) == 0 then redis.call('ZREM', KEYS[4], c) end
 end
 local over = redis.call('ZCARD', KEYS[1]) - tonumber(ARGV[3])
+local steps = 0
+while over > 0 and steps < 1000 do
+  steps = steps + 1
+  local top = redis.call('ZREVRANGE', KEYS[4], 0, 0)[1]
+  if not top then break end
+  local list = ARGV[6] .. top
+  redis.call('ZREMRANGEBYSCORE', list, '-inf', now)
+  local old = redis.call('ZPOPMIN', list)
+  if old[1] then
+    redis.call('DEL', old[1])
+    if redis.call('ZREM', KEYS[1], old[1]) == 1 then over = over - 1 end
+  end
+  local left = redis.call('ZCARD', list)
+  if left > 0 then redis.call('ZADD', KEYS[4], left, top) else redis.call('ZREM', KEYS[4], top) end
+end
 if over > 0 then
   local old = redis.call('ZPOPMIN', KEYS[1], over)
   for i = 1, #old, 2 do redis.call('DEL', old[i]) end
 end
 if redis.call('PTTL', KEYS[1]) < ttl then redis.call('PEXPIRE', KEYS[1], ttl) end
+if redis.call('PTTL', KEYS[4]) < ttl then redis.call('PEXPIRE', KEYS[4], ttl) end
 return 0
 ";
 
@@ -366,16 +398,20 @@ return 0
                 };
                 let ns = &self.binding.namespace;
                 let k = key(ns, k);
+                let client = client.as_deref().unwrap_or("none");
                 redis::cmd("EVAL")
                     .arg(PUT_PENDING)
-                    .arg(3)
+                    .arg(4)
                     .arg(pending_index(ns))
                     .arg(&k)
-                    .arg(client_index(ns, client.as_deref().unwrap_or("none")))
+                    .arg(client_index(ns, client))
+                    .arg(clients_index(ns))
                     .arg(self.binding.seal(&k, &value))
                     .arg((ttl.as_millis() as u64).max(1))
                     .arg(self.max_pending.max(1))
                     .arg(per_client)
+                    .arg(client)
+                    .arg(client_index(ns, ""))
                     .query_async::<()>(&mut c)
                     .await
                     .map_err(unavailable)
@@ -450,7 +486,8 @@ return 0
 #[cfg(all(test, feature = "redis"))]
 mod tests {
     use super::redis_store::{
-        PUT_PENDING, PUT_SESSION, REPLACE, client_index, key, pending_index, subject_index, unseal,
+        PUT_PENDING, PUT_SESSION, REPLACE, client_index, clients_index, key, pending_index,
+        subject_index, unseal,
     };
     use crate::namespace::{Binding, seal};
 
@@ -487,6 +524,12 @@ mod tests {
         assert_ne!(pending_index("shop"), pending_index("admin"));
         assert_ne!(client_index("shop", "a"), client_index("shop", "b"));
         assert!(PUT_PENDING.contains("KEYS[3]"));
+        // Other clients' indexes are reached by the prefix of `client_index`.
+        assert_eq!(
+            format!("{}a", client_index("shop", "")),
+            client_index("shop", "a")
+        );
+        assert_ne!(clients_index("shop"), client_index("shop", "s"));
         // Every pending entry is capped, expired ones are pruned and dropped
         // entries lose their value too.
         for part in ["ZREMRANGEBYSCORE", "ZPOPMIN", "'DEL'", "'PX'", "PEXPIRE"] {
@@ -753,7 +796,90 @@ mod tests {
         let _: () = phurax_redis::redis::cmd("DEL")
             .arg(key(&namespace, "session:a"))
             .arg(pending_index(&namespace))
+            .arg(clients_index(&namespace))
+            .arg(client_index(&namespace, "none"))
             .arg(&keys)
+            .query_async(&mut c)
+            .await
+            .unwrap();
+    }
+
+    /// A flood from many client addresses, together over the cap, drops
+    /// the pending logins of the clients holding the most in Redis too: a
+    /// victim's single login survives.
+    #[cfg(feature = "devservices")]
+    #[tokio::test]
+    async fn many_clients_cannot_evict_another_clients_pending_login_in_redis() {
+        use std::time::Duration;
+
+        use phurax_security::session::SessionStore;
+
+        use super::redis_store::RedisSessionStore;
+
+        let app = crate::Phurax::builder()
+            .config(phurax_core::Config::from_toml_str("", phurax_core::Profile::Test).unwrap())
+            .set("server.port", 0i64)
+            .build()
+            .await
+            .unwrap();
+        let redis = app.container().get::<phurax_redis::Redis>().await.unwrap();
+        let namespace = format!("fair-{}", std::process::id());
+        let store = RedisSessionStore {
+            conn: redis.connection(),
+            binding: Binding::new(namespace.clone(), None),
+            max_pending: 20,
+            max_pending_per_client: 5,
+            max_per_subject: 100,
+            max_age: Duration::from_secs(3600),
+        };
+        let ttl = Duration::from_secs(60);
+        let scope = |ip: String| Some(ip.parse::<std::net::IpAddr>().unwrap());
+        phurax_core::audit::request_scope(scope("192.0.2.1".into()), async {
+            store
+                .put_pending("login:victim", b"v".to_vec(), ttl)
+                .await
+                .unwrap();
+        })
+        .await;
+        // 10 addresses with 5 pending logins each: 50, over the cap of 20.
+        for round in 0..4 {
+            for client in 0..10 {
+                phurax_core::audit::request_scope(scope(format!("198.51.100.{client}")), async {
+                    for i in 0..5 {
+                        store
+                            .put_pending(
+                                &format!("login:flood-{round}-{client}-{i}"),
+                                b"x".to_vec(),
+                                ttl,
+                            )
+                            .await
+                            .unwrap();
+                    }
+                })
+                .await;
+            }
+        }
+        let mut c = redis.connection();
+        let keys: Vec<String> = phurax_redis::redis::cmd("KEYS")
+            .arg(format!("phurax:{namespace}:login:*"))
+            .query_async(&mut c)
+            .await
+            .unwrap();
+        assert!(keys.len() <= 20, "{keys:?}");
+        assert_eq!(
+            store.take("login:victim").await.unwrap().as_deref(),
+            Some(&b"v"[..])
+        );
+        assert!(store.get("login:flood-3-9-4").await.unwrap().is_some());
+        let mut all: Vec<String> = phurax_redis::redis::cmd("KEYS")
+            .arg(format!("phurax:{namespace}:*"))
+            .query_async(&mut c)
+            .await
+            .unwrap();
+        all.push(pending_index(&namespace));
+        all.push(clients_index(&namespace));
+        let _: () = phurax_redis::redis::cmd("DEL")
+            .arg(&all)
             .query_async(&mut c)
             .await
             .unwrap();

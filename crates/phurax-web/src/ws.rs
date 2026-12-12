@@ -553,8 +553,13 @@ impl TicketStore for MemoryTicketStore {
         Box::pin(async move {
             let now = Instant::now();
             let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
-            if held.len() >= self.max {
-                held.retain(|_, (expires, _)| *expires > now);
+            // At most `max` subjects, like the tickets: those whose count
+            // expired or whose tickets were all used make room first.
+            if held.len() >= self.max && !held.contains_key(subject) {
+                held.retain(|_, (expires, count)| *expires > now && *count > 0);
+                if held.len() >= self.max {
+                    return Err(Error::unavailable("too many unused WebSocket tickets"));
+                }
             }
             let entry = held.entry(subject.to_string()).or_insert((now, 0));
             if entry.0 <= now {
@@ -675,8 +680,19 @@ impl WsTickets {
     }
 
     /// Issues a ticket for `principal` (`429` when it holds too many unused
-    /// ones).
+    /// ones). A ticket for a certificate-bound token (`cnf.x5t#S256`) works
+    /// only on a connection with that client certificate; a token bound to a
+    /// DPoP key (`cnf.jkt`) gets none (`403`), as a browser cannot prove the
+    /// key on the handshake.
     pub async fn issue(&self, principal: &Principal) -> Result<WsTicket> {
+        if certificate_binding(&principal.claims).is_err() {
+            tracing::warn!(target: "phurax::audit", action = "websocket.refused", subject = %principal.subject, "WebSocket ticket refused: the token is bound to a key (cnf)");
+            return Err(Error::forbidden(
+                "a token bound to a key (DPoP, cnf.jkt) gets no WebSocket ticket: the ticket \
+                 could not keep the binding. Open the WebSocket with the token and a DPoP proof \
+                 instead",
+            ));
+        }
         let held = self.store.hold(&principal.subject, self.ttl).await?;
         if held > self.max_per_subject {
             self.store.release(&principal.subject).await?;
@@ -709,8 +725,21 @@ impl WsTickets {
     }
 
     /// Redeems a ticket (without the prefix): the principal it was issued
-    /// to, `None` if it is unknown, expired or used.
+    /// to, `None` if it is unknown, expired or used. A ticket issued for a
+    /// certificate-bound token (`cnf.x5t#S256`) is only redeemed by the
+    /// middleware on a connection that presents that certificate; here it is
+    /// used up and `None`.
     pub async fn redeem(&self, ticket: &str) -> Result<Option<Principal>> {
+        self.redeem_on(ticket, None).await
+    }
+
+    /// [`redeem`](Self::redeem) on a connection that presented the client
+    /// certificate `presented`.
+    async fn redeem_on(
+        &self,
+        ticket: &str,
+        presented: Option<&phurax_core::ClientCertThumbprint>,
+    ) -> Result<Option<Principal>> {
         if ticket.len() != 64 || !ticket.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Ok(None);
         }
@@ -723,8 +752,42 @@ impl WsTickets {
         if let Err(e) = self.store.release(&carried.subject).await {
             tracing::warn!(error = %e, "WebSocket ticket count not released");
         }
+        let bound = match certificate_binding(&carried.claims) {
+            Ok(None) => true,
+            Ok(Some(x5t)) => presented.is_some_and(|p| same_secret(x5t, &p.0)),
+            Err(()) => false,
+        };
+        if !bound {
+            tracing::warn!(target: "phurax::audit", action = "websocket.refused", subject = %carried.subject, with_certificate = presented.is_some(), "WebSocket ticket refused: the token's client certificate (cnf.x5t#S256) is not the connection's");
+            return Ok(None);
+        }
         Ok(Some(carried.into()))
     }
+}
+
+/// The client certificate a token is bound to (`cnf.x5t#S256`, RFC 8705),
+/// which a ticket keeps and checks on the handshake. `Err` for a binding a
+/// ticket cannot keep: a DPoP key (`cnf.jkt`; a browser cannot send a proof
+/// on a WebSocket handshake) or any other confirmation method.
+fn certificate_binding(claims: &serde_json::Value) -> std::result::Result<Option<&str>, ()> {
+    let Some(cnf) = claims.get("cnf") else {
+        return Ok(None);
+    };
+    let methods = cnf.as_object().ok_or(())?;
+    match methods.get("x5t#S256") {
+        _ if methods.is_empty() => Ok(None),
+        Some(serde_json::Value::String(x5t)) if methods.len() == 1 => Ok(Some(x5t)),
+        _ => Err(()),
+    }
+}
+
+/// Compares two strings in time independent of where they differ.
+fn same_secret(a: &str, b: &str) -> bool {
+    a.len() == b.len()
+        && a.bytes()
+            .zip(b.bytes())
+            .fold(0u8, |acc, (x, y)| acc | (x ^ y))
+            == 0
 }
 
 impl Component for WsTickets {
@@ -839,7 +902,11 @@ pub async fn redeem_tickets(tickets: Arc<WsTickets>, mut req: Request, next: Nex
     if req.extensions().get::<Principal>().is_some() {
         return next.run(req).await;
     }
-    match tickets.redeem(&ticket).await {
+    let presented = req
+        .extensions()
+        .get::<phurax_core::ClientCertThumbprint>()
+        .cloned();
+    match tickets.redeem_on(&ticket, presented.as_ref()).await {
         Ok(Some(principal)) => {
             req.extensions_mut().insert(TicketPrincipal(principal));
             next.run(req).await
@@ -867,6 +934,28 @@ mod tests {
             b = b.header(*n, *v);
         }
         is_handshake(&b.body(axum::body::Body::empty()).unwrap())
+    }
+
+    /// The per-subject counts of the memory store stay within its size: a
+    /// flood of distinct subjects within the ticket lifetime is refused
+    /// once it is full, and subjects without unused tickets make room.
+    #[tokio::test]
+    async fn the_memory_store_counts_at_most_max_subjects() {
+        let store = MemoryTicketStore::new(3);
+        let ttl = Duration::from_secs(300);
+        for i in 0..3 {
+            assert_eq!(store.hold(&format!("user-{i}"), ttl).await.unwrap(), 1);
+        }
+        for i in 3..100 {
+            assert!(store.hold(&format!("user-{i}"), ttl).await.is_err(), "{i}");
+        }
+        assert!(store.held.lock().unwrap().len() <= 3);
+        // Known subjects still count on.
+        assert_eq!(store.hold("user-0", ttl).await.unwrap(), 2);
+        // A subject whose tickets were all used makes room.
+        store.release("user-1").await.unwrap();
+        assert_eq!(store.hold("user-new", ttl).await.unwrap(), 1);
+        assert!(store.held.lock().unwrap().len() <= 3);
     }
 
     #[test]
@@ -1115,6 +1204,125 @@ mod tests {
             )
             .await
             .is_err()
+        );
+    }
+
+    fn tickets() -> WsTickets {
+        WsTickets::new(
+            Arc::new(MemoryTicketStore::new(100)),
+            Duration::from_secs(30),
+        )
+    }
+
+    fn bound(cnf: serde_json::Value) -> Principal {
+        let mut p = Principal::new("alice", BTreeSet::<String>::new());
+        p.claims = serde_json::json!({ "sub": "alice", "cnf": cnf });
+        p
+    }
+
+    fn ticket_of(t: &WsTicket) -> &str {
+        t.protocol.strip_prefix(TICKET_PROTOCOL_PREFIX).unwrap()
+    }
+
+    /// A ticket of a certificate-bound token keeps the binding: it is
+    /// redeemed only on a connection that presents the same certificate.
+    #[tokio::test]
+    async fn a_ticket_keeps_the_certificate_binding_of_its_token() {
+        let tickets = tickets();
+        let cert = phurax_core::ClientCertThumbprint("thumbprint-a".into());
+        let other = phurax_core::ClientCertThumbprint("thumbprint-b".into());
+        let p = bound(serde_json::json!({ "x5t#S256": "thumbprint-a" }));
+        for presented in [None, Some(&other)] {
+            let t = tickets.issue(&p).await.unwrap();
+            let redeemed = tickets.redeem_on(ticket_of(&t), presented).await.unwrap();
+            assert!(redeemed.is_none(), "redeemed with {presented:?}");
+        }
+        // Without a connection to compare, the public redeem refuses it.
+        let t = tickets.issue(&p).await.unwrap();
+        assert!(tickets.redeem(ticket_of(&t)).await.unwrap().is_none());
+        // The same certificate: redeemed as the token's principal.
+        let t = tickets.issue(&p).await.unwrap();
+        let redeemed = tickets.redeem_on(ticket_of(&t), Some(&cert)).await.unwrap();
+        assert_eq!(redeemed.unwrap().subject, "alice");
+    }
+
+    /// The middleware compares the ticket's certificate with the one the
+    /// connection presented.
+    #[tokio::test]
+    async fn the_middleware_checks_the_connection_certificate() {
+        use tower::ServiceExt as _;
+        let tickets = Arc::new(tickets());
+        let p = bound(serde_json::json!({ "x5t#S256": "thumbprint-a" }));
+        let open = |cert: Option<&'static str>| {
+            let tickets = tickets.clone();
+            let p = p.clone();
+            async move {
+                let t = tickets.issue(&p).await.unwrap();
+                let app = axum::Router::new()
+                    .route(
+                        "/x",
+                        axum::routing::get(|req: axum::extract::Request| async move {
+                            let who = req.extensions().get::<TicketPrincipal>();
+                            who.map_or("anonymous".to_string(), |p| p.0.subject.clone())
+                        }),
+                    )
+                    .layer(axum::middleware::from_fn(
+                        move |req: axum::extract::Request, next: Next| {
+                            redeem_tickets(tickets.clone(), req, next)
+                        },
+                    ));
+                let mut req = Request::builder()
+                    .uri("/x")
+                    .header("connection", "upgrade")
+                    .header("upgrade", "websocket")
+                    .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+                    .header("sec-websocket-version", "13")
+                    .header("sec-websocket-protocol", &t.protocol)
+                    .body(axum::body::Body::empty())
+                    .unwrap();
+                if let Some(c) = cert {
+                    req.extensions_mut()
+                        .insert(phurax_core::ClientCertThumbprint(c.into()));
+                }
+                app.oneshot(req).await.unwrap().status()
+            }
+        };
+        assert_eq!(open(Some("thumbprint-a")).await, 200);
+        assert_eq!(open(Some("thumbprint-b")).await, 401);
+        assert_eq!(open(None).await, 401);
+    }
+
+    /// A DPoP-bound token (or a binding not understood) gets no ticket: the
+    /// browser could not prove the key on the handshake, so the ticket would
+    /// be an unbound bearer credential.
+    #[tokio::test]
+    async fn a_dpop_bound_token_gets_no_ticket() {
+        let tickets = tickets();
+        for cnf in [
+            serde_json::json!({ "jkt": "0ZcOCORZNYy-DWpqq30jZyJGHTN0d2HglBV3uiguA4I" }),
+            serde_json::json!({ "x5t#S256": "a", "jkt": "b" }),
+            serde_json::json!({ "jwk": { "kty": "EC" } }),
+            serde_json::json!({ "x5t#S256": 1 }),
+            serde_json::json!("x"),
+        ] {
+            let err = tickets.issue(&bound(cnf.clone())).await.err();
+            assert_eq!(
+                err.map(|e| e.status()),
+                Some(axum::http::StatusCode::FORBIDDEN),
+                "{cnf}"
+            );
+        }
+        // Unbound tokens and other logins still get tickets.
+        let p = Principal::new("bob", BTreeSet::<String>::new());
+        let t = tickets.issue(&p).await.unwrap();
+        assert_eq!(
+            tickets
+                .redeem(ticket_of(&t))
+                .await
+                .unwrap()
+                .unwrap()
+                .subject,
+            "bob"
         );
     }
 }

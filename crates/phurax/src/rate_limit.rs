@@ -753,7 +753,7 @@ impl RateLimits {
 }
 
 async fn limit(limits: RateLimits, req: Request, next: Next) -> Response {
-    if req.uri().path().starts_with("/q/health") {
+    if phurax_web::hardening::is_health_probe(req.uri().path()) {
         return next.run(req).await;
     }
     let Some(principal) = req.extensions().get::<Principal>().cloned() else {
@@ -1022,6 +1022,40 @@ mod tests {
         let solo = principal("carol", None);
         for _ in 0..2 {
             assert_eq!(limits.exceeded(&solo, 1).await, None);
+        }
+    }
+
+    /// Only `/q/health` and the paths below it skip the per-principal
+    /// limit, not every path that starts with those letters.
+    #[tokio::test]
+    async fn only_health_probes_skip_the_principal_limit() {
+        let limits = RateLimits::new(1, 0, Arc::new(MemoryRateStore::default()));
+        let router =
+            axum::Router::new()
+                .fallback(|| async { "marker" })
+                .layer(axum::middleware::from_fn(
+                    move |req: Request, next: Next| limit(limits.clone(), req, next),
+                ));
+        let call = |path: &str| {
+            let mut req = Request::builder()
+                .uri(path)
+                .body(axum::body::Body::empty())
+                .unwrap();
+            req.extensions_mut().insert(principal("alice", None));
+            let router = router.clone();
+            async move {
+                tower::ServiceExt::oneshot(router, req)
+                    .await
+                    .unwrap()
+                    .status()
+            }
+        };
+        assert_eq!(call("/q/healthz").await, StatusCode::OK);
+        for path in ["/q/healthz", "/q/health-details", "/other"] {
+            assert_eq!(call(path).await, StatusCode::TOO_MANY_REQUESTS, "{path}");
+        }
+        for path in ["/q/health", "/q/health/ready"] {
+            assert_eq!(call(path).await, StatusCode::OK, "{path}");
         }
     }
 

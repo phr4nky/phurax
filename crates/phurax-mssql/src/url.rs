@@ -18,6 +18,9 @@ pub(crate) struct ConnectOptions {
     pub(crate) config: Config,
     /// `host:port/database`, for logs.
     pub(crate) target: String,
+    /// Why the connection has no verified TLS, if so (see
+    /// [`check_transport`]).
+    pub(crate) plaintext: Option<&'static str>,
 }
 
 impl std::fmt::Debug for ConnectOptions {
@@ -129,15 +132,23 @@ pub(crate) fn parse(url: &str, password: Option<&str>) -> Result<ConnectOptions>
     }
 
     let mut trust_server_certificate = false;
+    let mut unencrypted = false;
     let mut ca_cert = None;
     for pair in query.split('&').filter(|p| !p.is_empty()) {
         let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
         let value = decode(value)?;
         match key {
             "encrypt" => match value.to_ascii_lowercase().as_str() {
-                "true" | "yes" | "required" => config.encryption(EncryptionLevel::Required),
-                "strict" => config.encryption(EncryptionLevel::Strict),
+                "true" | "yes" | "required" => {
+                    unencrypted = false;
+                    config.encryption(EncryptionLevel::Required);
+                }
+                "strict" => {
+                    unencrypted = false;
+                    config.encryption(EncryptionLevel::Strict);
+                }
                 "false" | "no" | "off" => {
+                    unencrypted = true;
                     tracing::warn!(
                         "db.url has encrypt=false: only the login is encrypted, queries and data are not"
                     );
@@ -171,11 +182,40 @@ pub(crate) fn parse(url: &str, password: Option<&str>) -> Result<ConnectOptions>
         (false, None) => {}
     }
 
+    let plaintext = if unencrypted {
+        Some("encrypt=false (use encrypt=true)")
+    } else if trust_server_certificate {
+        Some("trust_server_certificate=true checks no certificate (use ca_cert= for a private CA)")
+    } else {
+        None
+    };
     let target = format!(
         "{host}:{port}/{}",
         database.as_deref().unwrap_or("(default database)")
     );
-    Ok(ConnectOptions { config, target })
+    Ok(ConnectOptions {
+        config,
+        target,
+        plaintext,
+    })
+}
+
+/// The prod check of `options`: an error for a connection without verified
+/// TLS (`encrypt=false`, `trust_server_certificate=true`) unless
+/// `db.allow_plaintext` (the network already encrypts), as for PostgreSQL
+/// and MySQL.
+pub(crate) fn check_transport(
+    options: &ConnectOptions,
+    prod: bool,
+    allow_plaintext: bool,
+) -> Result<()> {
+    match options.plaintext {
+        Some(why) if prod && !allow_plaintext => Err(Error::config(format!(
+            "SQL Server connection without verified TLS in prod: {why}, or \
+             db.allow_plaintext = true if the network already encrypts (service mesh)"
+        ))),
+        _ => Ok(()),
+    }
 }
 
 #[cfg(test)]
@@ -211,6 +251,38 @@ mod tests {
             let e = parse(url, None).unwrap_err().to_string();
             assert!(e.contains("mssql://user:password@host"), "{url}: {e}");
             assert!(!e.contains("secret"), "{url}: {e}");
+        }
+    }
+
+    /// K10 / r2-K03: in prod, `encrypt=false` and
+    /// `trust_server_certificate=true` are refused unless
+    /// `db.allow_plaintext`, as for PostgreSQL and MySQL.
+    #[test]
+    fn prod_refuses_unverified_tls() {
+        for url in [
+            "mssql://sa:secret@db.example/app?encrypt=false",
+            "mssql://sa:secret@db.example/app?encrypt=OFF",
+            "mssql://sa:secret@db.example/app?encrypt=n%6F",
+            "mssql://sa:secret@db.example/app?trust_server_certificate=true",
+            "mssql://sa:secret@db.example/app?trustServerCertificate=1",
+            "mssql://sa:secret@db.example/app?encrypt=strict&trust_server_certificate=yes",
+        ] {
+            let o = parse(url, None).unwrap();
+            let e = check_transport(&o, true, false).expect_err(url).to_string();
+            assert!(e.contains("db.allow_plaintext"), "{e}");
+            assert!(!e.contains("secret"), "{e}");
+            assert!(check_transport(&o, true, true).is_ok(), "{url}");
+            assert!(check_transport(&o, false, false).is_ok(), "{url}");
+        }
+        for url in [
+            "mssql://sa:secret@db.example/app",
+            "mssql://sa:secret@db.example/app?encrypt=true",
+            "mssql://sa:secret@db.example/app?encrypt=strict",
+            "mssql://sa:secret@db.example/app?ca_cert=/etc/ca.pem",
+            "mssql://sa:secret@db.example/app?trust_server_certificate=false",
+        ] {
+            let o = parse(url, None).unwrap();
+            assert!(check_transport(&o, true, false).is_ok(), "{url}");
         }
     }
 

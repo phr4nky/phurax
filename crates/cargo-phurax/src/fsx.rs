@@ -131,6 +131,69 @@ pub fn create_new(path: &Path, contents: &[u8], secret: bool) -> Result<()> {
         .with_context(|| format!("cannot write {}", path.display()))
 }
 
+/// The largest checkout file (configuration, manifest, ignore file) the
+/// CLI reads.
+pub const MAX_READ: u64 = 4 << 20;
+
+/// The file `rel` below `base` in a checkout, if it is there: a regular
+/// file, and neither it nor a directory between `base` and it is a symbolic
+/// link (a dangling one counts). A checkout can point a link anywhere, and
+/// what the CLI reads it may quote in an error. `None` if a component is
+/// missing or a directory on the way is not one.
+pub fn checkout_file(base: &Path, rel: &str) -> Result<Option<PathBuf>> {
+    let mut path = base.to_path_buf();
+    let parts: Vec<&str> = rel.split('/').filter(|p| !p.is_empty()).collect();
+    for (i, part) in parts.iter().enumerate() {
+        path.push(part);
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e).with_context(|| format!("cannot read {}", path.display())),
+        };
+        let last = i + 1 == parts.len();
+        if meta.file_type().is_symlink() {
+            bail!(
+                "{} is a symbolic link (a checkout can point it anywhere): replace it with the                  {} itself",
+                path.display(),
+                if last { "file" } else { "directory" }
+            );
+        }
+        if last && !meta.is_file() {
+            bail!("{} is not a file", path.display());
+        }
+        if !last && !meta.is_dir() {
+            return Ok(None);
+        }
+    }
+    Ok(Some(path))
+}
+
+/// Reads a checkout file as text: a regular file (not a link) of at most
+/// [`MAX_READ`] bytes.
+pub fn read_checkout(path: &Path) -> Result<String> {
+    use std::io::Read as _;
+    let meta =
+        fs::symlink_metadata(path).with_context(|| format!("cannot read {}", path.display()))?;
+    if meta.file_type().is_symlink() {
+        bail!(
+            "{} is a symbolic link (a checkout can point it anywhere): replace it with the file              itself",
+            path.display()
+        );
+    }
+    if !meta.is_file() {
+        bail!("{} is not a file", path.display());
+    }
+    let file = fs::File::open(path).with_context(|| format!("cannot read {}", path.display()))?;
+    let mut text = String::new();
+    file.take(MAX_READ + 1)
+        .read_to_string(&mut text)
+        .with_context(|| format!("cannot read {}", path.display()))?;
+    if text.len() as u64 > MAX_READ {
+        bail!("{} is larger than {} MiB", path.display(), MAX_READ >> 20);
+    }
+    Ok(text)
+}
+
 #[cfg(all(test, unix))]
 pub(crate) mod tests {
     use super::*;
@@ -171,6 +234,24 @@ pub(crate) mod tests {
             // An absolute path to a link is refused too.
             assert!(write(root.join("sbom.cdx.json"), "bom").is_err());
             assert_eq!(fs::read_to_string(&victim).unwrap(), "keep");
+        });
+    }
+
+    /// Checkout files are read only as regular files of a sane size: not
+    /// through a link (to a secret, or to `/dev/zero`), not a device.
+    #[test]
+    fn reads_checkout_files_only_as_regular_files() {
+        in_dir(|root| {
+            fs::write("a.toml", "x = 1\n").unwrap();
+            assert_eq!(read_checkout(Path::new("a.toml")).unwrap(), "x = 1\n");
+            symlink("/dev/zero", "zero.toml").unwrap();
+            assert!(read_checkout(Path::new("zero.toml")).is_err());
+            assert!(checkout_file(root, "zero.toml").is_err());
+            assert!(read_checkout(Path::new("/dev/zero")).is_err());
+            let big = vec![b'#'; MAX_READ as usize + 1];
+            fs::write("big.toml", big).unwrap();
+            let e = read_checkout(Path::new("big.toml")).unwrap_err();
+            assert!(e.to_string().contains("larger than"), "{e}");
         });
     }
 

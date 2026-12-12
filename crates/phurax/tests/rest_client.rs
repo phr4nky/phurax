@@ -143,11 +143,14 @@ async fn named_client_calls_its_upstream() {
         .unwrap()
         .text();
     assert_eq!(echo, "q=a+b%26c%3Dd");
+    // A `..` part keeps its separator encoded once more, so a backend
+    // that decodes `%2F` before routing still sees one segment.
     let seg = phurax::rest::encode_segment("../admin");
     assert_eq!(
         api.url(&format!("/users/{seg}")).unwrap().path(),
-        "/v1/users/..%2Fadmin"
+        "/v1/users/..%252Fadmin"
     );
+    assert!(api.url("/users/..%2Fadmin").is_err());
 
     // Error mapping.
     let status = |r: Result<User>| r.unwrap_err().status().as_u16();

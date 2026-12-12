@@ -8,6 +8,7 @@ mod kube;
 mod pki;
 mod shadow;
 mod skill;
+mod term;
 mod threat_model;
 
 use std::collections::BTreeSet;
@@ -824,31 +825,15 @@ fn trail_verify(
     Ok(())
 }
 
-/// `s` for the terminal: control characters (escape sequences, line
-/// breaks) and bidirectional overrides written as `\u{..}`, so text from
-/// the log cannot move the cursor, hide lines or forge a line of its own.
-fn terminal_safe(s: &str) -> String {
-    s.chars()
-        .map(|c| {
-            let bidi = matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
-            if c.is_control() || bidi {
-                c.escape_unicode().to_string()
-            } else {
-                c.to_string()
-            }
-        })
-        .collect()
-}
-
 /// What `audit-trail verify` prints. Chain names and the messages that
 /// quote them come from the log, which is what is being checked: they are
-/// escaped ([`terminal_safe`]).
+/// escaped ([`term::safe`]).
 fn trail_summary(report: &phurax_trail::Report, expect: &phurax_trail::Expect) -> String {
     let mut out = format!("{} records\n", report.records);
     for (chain, first, last, signed) in &report.chains {
         out.push_str(&format!(
             "  chain {}: records {first}..={last}, {signed} signed\n",
-            terminal_safe(chain)
+            term::safe(chain)
         ));
     }
     if report.pinned {
@@ -857,7 +842,7 @@ fn trail_summary(report: &phurax_trail::Report, expect: &phurax_trail::Expect) -
         for (chain, head) in &report.heads {
             out.push_str(&format!(
                 "  anchor: --expect-seq {}={head}\n",
-                terminal_safe(chain)
+                term::safe(chain)
             ));
         }
         if !report.heads.is_empty() {
@@ -868,10 +853,10 @@ fn trail_summary(report: &phurax_trail::Report, expect: &phurax_trail::Expect) -
         }
     }
     for w in &report.warnings {
-        out.push_str(&format!("  warning: {}\n", terminal_safe(w)));
+        out.push_str(&format!("  warning: {}\n", term::safe(w)));
     }
     for e in &report.errors {
-        out.push_str(&format!("  ERROR: {}\n", terminal_safe(e)));
+        out.push_str(&format!("  ERROR: {}\n", term::safe(e)));
     }
     if report.ok() && !report.pinned {
         out.push_str(
@@ -1050,14 +1035,14 @@ fn main() {
         std::env::var_os("CARGO").is_some(),
     );
     if let Err(e) = check_shadowing_alias(via_cargo) {
-        eprintln!("error: {e:#}");
+        eprintln!("error: {}", term::safe_lines(&format!("{e:#}")));
         std::process::exit(1);
     }
     let CargoCli::Phurax(cli) = CargoCli::parse_from(args);
     if let Some(dir) = &cli.project
         && let Err(e) = enter_project(dir)
     {
-        eprintln!("error: {e:#}");
+        eprintln!("error: {}", term::safe_lines(&format!("{e:#}")));
         std::process::exit(1);
     }
     let result = match cli.command {
@@ -1237,7 +1222,7 @@ fn main() {
         ),
     };
     if let Err(e) = result {
-        eprintln!("error: {e:#}");
+        eprintln!("error: {}", term::safe_lines(&format!("{e:#}")));
         std::process::exit(1);
     }
 }
@@ -1529,9 +1514,9 @@ fn set_features(item: &mut Item, wanted: &[&str]) -> Result<Vec<String>> {
 }
 
 fn add(dir: &Path, names: &[String]) -> Result<()> {
-    let path = dir.join("Cargo.toml");
-    let text =
-        fs::read_to_string(&path).with_context(|| format!("no Cargo.toml in {}", dir.display()))?;
+    let path = fsx::checkout_file(dir, "Cargo.toml")?
+        .with_context(|| format!("no Cargo.toml in {}", dir.display()))?;
+    let text = fsx::read_checkout(&path)?;
     let mut doc: DocumentMut = text.parse()?;
     for name in names {
         let ext = EXTENSIONS
@@ -2804,10 +2789,24 @@ const DENY_EXCEPTIONS_NAMES: [&str; 4] = [
 /// only `exceptions` (licenses allowed for named crates), policy of the
 /// same kind as the `[licenses]` table `audit` keeps, and names nothing
 /// cargo-deny fetches or runs.
-fn project_deny_exceptions(dir: &Path) -> Option<PathBuf> {
-    dir.ancestors()
-        .flat_map(|d| DENY_EXCEPTIONS_NAMES.iter().map(move |n| d.join(n)))
-        .find(|f| f.exists())
+/// Like the deny.toml ([`project_deny_config`]), it must be a regular file
+/// of the checkout: cargo-deny would read the file a link points to.
+fn project_deny_exceptions(dir: &Path) -> Result<Option<PathBuf>> {
+    first_checkout_file(dir, &DENY_EXCEPTIONS_NAMES)
+}
+
+/// The first of `names` in `dir` or the nearest parent that has one, as
+/// [`fsx::checkout_file`] finds it: a symbolic link there is refused, not
+/// skipped.
+fn first_checkout_file(dir: &Path, names: &[&str]) -> Result<Option<PathBuf>> {
+    for d in dir.ancestors() {
+        for n in names {
+            if let Some(p) = fsx::checkout_file(d, n)? {
+                return Ok(Some(p));
+            }
+        }
+    }
+    Ok(None)
 }
 
 /// The `[advisories]` keys of a project's deny.toml that `audit` keeps
@@ -2833,11 +2832,28 @@ const DENY_ADVISORY_KEYS: [&str; 9] = [
 const DENY_POLICY_TABLES: [&str; 5] = ["bans", "licenses", "sources", "graph", "output"];
 
 /// The project's deny.toml, as cargo-deny would find it for the manifest
-/// in `dir`.
-fn project_deny_config(dir: &Path) -> Option<PathBuf> {
-    dir.ancestors()
-        .flat_map(|d| DENY_CONFIG_NAMES.iter().map(move |n| d.join(n)))
-        .find(|f| f.exists())
+/// in `dir`. It must be a regular file of the checkout: `audit` reads it,
+/// and a link would make it read (and quote in an error) any file.
+fn project_deny_config(dir: &Path) -> Result<Option<PathBuf>> {
+    first_checkout_file(dir, &DENY_CONFIG_NAMES)
+}
+
+/// `text` (the file at `path`, from the checkout) as TOML. A syntax error
+/// names the line and column only: toml_edit's message quotes the line, and
+/// the output of `audit` may end up in a CI log.
+fn parse_checkout_toml(path: &Path, text: &str) -> Result<DocumentMut> {
+    text.parse().map_err(|e: toml_edit::TomlError| {
+        let at = e
+            .span()
+            .and_then(|s| text.get(..s.start))
+            .map(|before| {
+                let line = before.matches('\n').count() + 1;
+                let column = before.rsplit('\n').next().map_or(0, |l| l.chars().count()) + 1;
+                format!(" at line {line}, column {column}")
+            })
+            .unwrap_or_default();
+        anyhow::anyhow!("cannot parse {}: invalid TOML{at}", path.display())
+    })
 }
 
 /// The configuration cargo-deny gets without `--checkout-config`, written
@@ -2851,9 +2867,7 @@ fn isolated_deny_config(source: Option<(&Path, &str)>) -> Result<(String, Vec<St
     let Some((path, text)) = source else {
         return Ok((out.to_string(), dropped));
     };
-    let doc: DocumentMut = text
-        .parse()
-        .with_context(|| format!("cannot parse {}", path.display()))?;
+    let doc = parse_checkout_toml(path, text)?;
     for (key, item) in doc.iter() {
         if DENY_POLICY_TABLES.contains(&key) {
             out.insert(key, item.clone());
@@ -2881,9 +2895,7 @@ fn isolated_deny_config(source: Option<(&Path, &str)>) -> Result<(String, Vec<St
 /// `.cargo/audit.toml` lists (cargo-audit's configuration); the other
 /// keys (`[database] path`, `url`, ...) are left out.
 fn audit_toml_ignores(path: &Path, text: &str) -> Result<(Vec<String>, Vec<String>)> {
-    let doc: DocumentMut = text
-        .parse()
-        .with_context(|| format!("cannot parse {}", path.display()))?;
+    let doc = parse_checkout_toml(path, text)?;
     let mut ignore = Vec::new();
     let mut dropped = Vec::new();
     for (key, item) in doc.iter() {
@@ -2998,15 +3010,24 @@ fn cargo_audit_command(
 
 /// Tells which keys of the project's tool configuration `audit` left out.
 fn note_dropped(path: &Path, dropped: &[String]) {
-    if !dropped.is_empty() {
-        eprintln!(
+    if let Some(note) = dropped_note(path, dropped) {
+        eprintln!("{note}");
+    }
+}
+
+/// The note of [`note_dropped`]. The key names come from the checkout:
+/// escaped for the terminal ([`term::safe`]).
+fn dropped_note(path: &Path, dropped: &[String]) -> Option<String> {
+    (!dropped.is_empty()).then(|| {
+        let keys: Vec<String> = dropped.iter().map(|k| term::safe(k)).collect();
+        format!(
             "note: audit ignores {} of {}: they choose where the tool fetches its advisory \
              database to and runs git in. Pass --checkout-config to use them (only in \
              repositories you trust)",
-            dropped.join(", "),
-            path.display()
-        );
-    }
+            keys.join(", "),
+            term::safe(&path.display().to_string())
+        )
+    })
 }
 
 /// The project's `Cargo.lock`: the first one in `dir` or above it, which
@@ -3067,26 +3088,19 @@ fn audit(checkout_config: bool) -> Result<()> {
         let files = if checkout_config {
             None
         } else {
-            let source = project_deny_config(&dir)
-                .map(|p| {
-                    if !p.is_file() {
-                        bail!("{} is not a file", p.display());
-                    }
-                    fs::read_to_string(&p)
-                        .with_context(|| format!("cannot read {}", p.display()))
-                        .map(|t| (p, t))
-                })
+            let source = project_deny_config(&dir)?
+                .map(|p| fsx::read_checkout(&p).map(|t| (p, t)))
                 .transpose()?;
             let (config, dropped) =
                 isolated_deny_config(source.as_ref().map(|(p, t)| (p.as_path(), t.as_str())))?;
             if let Some((p, _)) = &source {
                 note_dropped(p, &dropped);
             }
-            if let Some(p) = project_deny_exceptions(&dir) {
+            if let Some(p) = project_deny_exceptions(&dir)? {
                 eprintln!(
                     "note: cargo-deny also applies the license exceptions of {} (it always \
                      reads that file); review it in repositories you do not trust",
-                    p.display()
+                    term::safe(&p.display().to_string())
                 );
             }
             let meta = TempFile::create(
@@ -3109,13 +3123,9 @@ fn audit(checkout_config: bool) -> Result<()> {
         let ignore = if checkout_config {
             None
         } else {
-            let cfg = lock.with_file_name(".cargo").join("audit.toml");
-            if cfg.exists() {
-                if !cfg.is_file() {
-                    bail!("{} is not a file", cfg.display());
-                }
-                let text = fs::read_to_string(&cfg)
-                    .with_context(|| format!("cannot read {}", cfg.display()))?;
+            let root = lock.parent().unwrap_or(&dir);
+            if let Some(cfg) = fsx::checkout_file(root, ".cargo/audit.toml")? {
+                let text = fsx::read_checkout(&cfg)?;
                 let (ids, dropped) = audit_toml_ignores(&cfg, &text)?;
                 note_dropped(&cfg, &dropped);
                 Some(ids)
@@ -3153,6 +3163,7 @@ mod tests {
             include_str!("pki.rs"),
             include_str!("shadow.rs"),
             include_str!("skill.rs"),
+            include_str!("term.rs"),
             include_str!("threat_model.rs"),
         ];
         // Built here so that these lines do not match themselves.
@@ -3237,13 +3248,16 @@ mod tests {
         ));
         let project = root.join("ws").join("app");
         std::fs::create_dir_all(&project).unwrap();
-        assert_eq!(project_deny_exceptions(&project), None);
+        assert_eq!(project_deny_exceptions(&project).unwrap(), None);
         for name in DENY_EXCEPTIONS_NAMES {
             for dir in [&project, &root.join("ws")] {
                 let file = dir.join(name);
                 std::fs::create_dir_all(file.parent().unwrap()).unwrap();
                 std::fs::write(&file, "exceptions = []\n").unwrap();
-                assert_eq!(project_deny_exceptions(&project), Some(file.clone()));
+                assert_eq!(
+                    project_deny_exceptions(&project).unwrap(),
+                    Some(file.clone())
+                );
                 std::fs::remove_file(&file).unwrap();
             }
         }
@@ -3315,6 +3329,97 @@ mod tests {
         assert!(dropped.iter().any(|d| d == "database"), "{dropped:?}");
         // An "id" that would be read as an option is refused.
         assert!(audit_toml_ignores(p, "[advisories]\nignore = [\"--db=/x\"]\n").is_err());
+    }
+
+    /// A parse error of the checkout's deny.toml or `.cargo/audit.toml`
+    /// names the place, not the content: the file may be something else
+    /// than it claims, and the output may end up in a CI log.
+    #[test]
+    fn checkout_config_parse_errors_do_not_quote_the_file() {
+        use super::{audit_toml_ignores, isolated_deny_config};
+        let p = std::path::Path::new("deny.toml");
+        let text = "[licenses]\nallow = []\nPATH=/usr/bin\0TOKEN=MARKER123\0HOME=/x\n";
+        let errors = [
+            format!("{:#}", isolated_deny_config(Some((p, text))).unwrap_err()),
+            format!("{:#}", audit_toml_ignores(p, text).unwrap_err()),
+        ];
+        for e in errors {
+            assert!(!e.contains("MARKER123") && !e.contains("PATH"), "{e}");
+            assert!(e.contains("deny.toml") && e.contains("line 3"), "{e}");
+        }
+    }
+
+    /// `audit` reads the checkout's deny.toml and `.cargo/audit.toml` only
+    /// as regular files of the checkout: a symbolic link (also to a
+    /// directory on the way, or dangling) would make it read and quote a
+    /// file outside of it.
+    #[cfg(unix)]
+    #[test]
+    fn checkout_config_files_must_be_regular_files() {
+        use super::project_deny_config;
+        use crate::fsx::checkout_file;
+        use std::os::unix::fs::symlink;
+        let root = tempfile::tempdir().unwrap();
+        let outside = root.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("secret"), "TOKEN=MARKER123\n").unwrap();
+        let p = root.path().join("p");
+        std::fs::create_dir_all(&p).unwrap();
+        assert!(project_deny_config(&p).unwrap().is_none());
+        assert!(checkout_file(&p, ".cargo/audit.toml").unwrap().is_none());
+        // Regular files are found.
+        std::fs::create_dir_all(p.join(".cargo")).unwrap();
+        std::fs::write(p.join(".cargo/deny.toml"), "").unwrap();
+        std::fs::write(p.join(".cargo/audit.toml"), "").unwrap();
+        assert_eq!(
+            project_deny_config(&p).unwrap(),
+            Some(p.join(".cargo/deny.toml"))
+        );
+        assert_eq!(
+            checkout_file(&p, ".cargo/audit.toml").unwrap(),
+            Some(p.join(".cargo/audit.toml"))
+        );
+        // A link as the file, a dangling one, a linked directory.
+        symlink(outside.join("secret"), p.join("deny.toml")).unwrap();
+        let e = format!("{:#}", project_deny_config(&p).unwrap_err());
+        assert!(e.contains("symbolic link"), "{e}");
+        std::fs::remove_file(p.join("deny.toml")).unwrap();
+        symlink(outside.join("missing"), p.join(".deny.toml")).unwrap();
+        assert!(project_deny_config(&p).is_err());
+        std::fs::remove_file(p.join(".deny.toml")).unwrap();
+        std::fs::rename(outside.join("secret"), outside.join("audit.toml")).unwrap();
+        std::fs::remove_dir_all(p.join(".cargo")).unwrap();
+        symlink(&outside, p.join(".cargo")).unwrap();
+        assert!(checkout_file(&p, ".cargo/audit.toml").is_err());
+        // Not a file at all.
+        std::fs::remove_file(p.join(".cargo")).unwrap();
+        std::fs::create_dir_all(p.join(".config/deny.toml")).unwrap();
+        assert!(project_deny_config(&p).is_err());
+        // cargo-deny reads the license exceptions itself: a link is refused.
+        assert!(super::project_deny_exceptions(&p).unwrap().is_none());
+        symlink(outside.join("audit.toml"), p.join("deny.exceptions.toml")).unwrap();
+        assert!(super::project_deny_exceptions(&p).is_err());
+    }
+
+    /// The keys `audit` leaves out come from the checkout: named, but as
+    /// visible escapes, never as raw control characters.
+    #[test]
+    fn dropped_keys_are_escaped_for_the_terminal() {
+        let note = super::dropped_note(
+            std::path::Path::new("deny.toml"),
+            &[
+                "x\u{1b}]0;TITLE\u{7}".to_string(),
+                "advisories.db-path".to_string(),
+            ],
+        )
+        .unwrap();
+        assert!(
+            !note.contains('\u{1b}') && !note.contains('\u{7}'),
+            "{note}"
+        );
+        assert!(note.contains("x\\u{1b}]0;TITLE\\u{7}"), "{note}");
+        assert!(note.contains("advisories.db-path"), "{note}");
+        assert!(super::dropped_note(std::path::Path::new("deny.toml"), &[]).is_none());
     }
 
     #[test]

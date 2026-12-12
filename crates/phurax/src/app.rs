@@ -581,20 +581,6 @@ async fn local_host_only(
     }
 }
 
-/// Headers a reverse proxy or tunnel adds: a request that carries one was
-/// forwarded, so its loopback peer says nothing about the client.
-const FORWARDING_HEADERS: [&str; 9] = [
-    "forwarded",
-    "x-forwarded-for",
-    "x-forwarded-host",
-    "x-forwarded-proto",
-    "x-real-ip",
-    "via",
-    "cf-connecting-ip",
-    "true-client-ip",
-    "x-client-ip",
-];
-
 /// `true` if the request comes from this machine: a loopback peer address
 /// that is not one of `trusted` (`http.rate_limit.trusted_proxies`: a
 /// proxy there forwards other clients' requests, with or without headers),
@@ -605,23 +591,15 @@ const FORWARDING_HEADERS: [&str; 9] = [
 /// cannot read the Dev UI through the developer's browser). Without a known
 /// peer (no `ConnectInfo`) the answer is `false`.
 fn is_local_request(req: &axum::extract::Request, trusted: &[phurax_core::IpNet]) -> bool {
-    let peer_is_loopback = req
-        .extensions()
-        .get::<axum::extract::ConnectInfo<SocketAddr>>()
-        .is_some_and(|c| {
-            let ip = c.0.ip().to_canonical();
-            ip.is_loopback() && !phurax_core::net::is_trusted_proxy(trusted, ip)
-        });
-    let old_http = req.version() < axum::http::Version::HTTP_11;
+    // Not a trusted proxy, no forwarding header, not HTTP/1.0.
+    let direct_loopback =
+        phurax_core::net::direct_peer(req, trusted).is_some_and(|ip| ip.is_loopback());
     let host = req
         .headers()
         .get(axum::http::header::HOST)
         .and_then(|v| v.to_str().ok())
         .or_else(|| req.uri().authority().map(|a| a.as_str()))
         .unwrap_or("");
-    let forwarded = FORWARDING_HEADERS
-        .iter()
-        .any(|h| req.headers().contains_key(*h));
     let foreign_origin = req
         .headers()
         .get(axum::http::header::ORIGIN)
@@ -631,7 +609,7 @@ fn is_local_request(req: &axum::extract::Request, trusted: &[phurax_core::IpNet]
                 .and_then(|o| o.split_once("://"))
                 .is_none_or(|(_, authority)| !is_local_host(authority))
         });
-    peer_is_loopback && is_local_host(host) && !forwarded && !old_http && !foreign_origin
+    direct_loopback && is_local_host(host) && !foreign_origin
 }
 
 /// Guards the Dev UI (`/q/dev/*`) in every profile and on every bind address.

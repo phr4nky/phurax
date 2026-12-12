@@ -95,17 +95,23 @@ impl<T> PerCaller<T> {
     {
         let cell = {
             let mut cells = self.cells.lock().unwrap_or_else(|e| e.into_inner());
-            if cells.len() >= MAX_CALLERS
-                && !cells.contains_key(&key)
-                && let Some(any) = cells.keys().next().cloned()
-            {
-                cells.remove(&any);
-            }
+            make_room(&mut cells, &key);
             cells.entry(key).or_default().clone()
         };
         cell.get_or_try_init(|| async { read().await.map(Arc::new) })
             .await
             .cloned()
+    }
+}
+
+/// Forgets one caller of `map` when it holds [`MAX_CALLERS`] and `key` is
+/// not among them (it is read or started again on its next use).
+fn make_room<V>(map: &mut HashMap<String, V>, key: &str) {
+    if map.len() >= MAX_CALLERS
+        && !map.contains_key(key)
+        && let Some(any) = map.keys().next().cloned()
+    {
+        map.remove(&any);
     }
 }
 
@@ -151,7 +157,7 @@ pub struct McpClient {
     /// Tool definitions, read once (per caller with `as_user`).
     tools: PerCaller<Vec<RemoteTool>>,
     /// `Mcp-Session-Id` per caller (or the application), with the
-    /// negotiated protocol version.
+    /// negotiated protocol version; at most [`MAX_CALLERS`].
     sessions: Mutex<HashMap<String, Session>>,
 }
 
@@ -398,7 +404,9 @@ impl McpClient {
             }),
         )
         .await?;
-        self.lock().insert(key.to_string(), session.clone());
+        let mut sessions = self.lock();
+        make_room(&mut sessions, key);
+        sessions.insert(key.to_string(), session.clone());
         Ok(session)
     }
 
@@ -549,6 +557,23 @@ impl Component for McpClients {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// V1: sessions (and definitions) are kept for at most `MAX_CALLERS`
+    /// callers; a known caller keeps its own.
+    #[test]
+    fn callers_kept_are_bounded() {
+        let mut map = HashMap::new();
+        for i in 0..MAX_CALLERS + 100 {
+            let key = format!("user:{i}");
+            make_room(&mut map, &key);
+            map.insert(key, i);
+        }
+        assert_eq!(map.len(), MAX_CALLERS);
+        let known = map.keys().next().cloned().unwrap();
+        make_room(&mut map, &known);
+        assert!(map.contains_key(&known));
+        assert_eq!(map.len(), MAX_CALLERS);
+    }
 
     #[test]
     fn sse_events() {

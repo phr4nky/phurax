@@ -802,6 +802,99 @@ All notable changes to this project are documented here. The format follows
 - `cargo-phurax` runs as `cargo-phurax <command>` as well as `cargo phurax <command>`.
 
 ### Security
+- GraphQL: a block string without its closing quotes no longer hides the brackets after it from
+  the nesting check. The parser reads it as `""` followed by a one-line string, so deep list
+  nesting behind it overflowed the worker's stack and ended the process; the check now ends
+  strings where the parser does.
+- Knowledge: the PDF work budget charges pdf-extract's simple-font builds (once per font name per
+  page) and its width-map sort for every character without a width, and refuses simple fonts with
+  more than 256 `/Widths`. It also charges a Form XObject's parse and every character it shows at
+  every draw. A small PDF could keep a parser thread and its PDF slot busy for minutes after the
+  timeout. Legitimate PDFs use somewhat more of the budget: under the 64 MiB budget of a 512Mi
+  container, long text documents may now be refused; give the container more memory.
+- LLM: a streamed answer whose redaction reopens more than 64 tags or images goes out with the rest
+  of that piece defused; before, the next piece could complete a tag left open into one that loads
+  from another host.
+- LLM: the memory approval store keeps at most 100 waiting calls and 16 MiB per caller, 10 000 and
+  256 MiB in all; a run that would pause beyond that ends with `429` (new
+  `ApprovalStore::put_paused`, default `put`). Before, one caller could fill the instance's memory
+  for 24 h.
+- LLM: in prod, `[llm.approvals] store = "redis"` needs `app.store_secret` (start error; was a
+  warning): without it, anyone who can write to the Redis could plant a paused run that runs a tool
+  as any caller once approved. Sessions keep the warning. **Breaking** for that combination.
+- LLM: a streamed agent run (AG-UI, `chat_streamed`) calls no tool after `principal.revalidate_at()`,
+  including calls the model queued in the same turn; it ends with `401`.
+- LLM: streams hold back as many bytes as the longest of the application's own keys, so a key
+  longer than 48 bytes is never released in two pieces that each slip past the guard.
+- LLM: remote MCP clients with `as_user = true` keep sessions for at most 4096 callers, like their
+  tool definitions.
+- AI: MCP `tools/call` answers a tool the caller cannot see in the same shape as an unknown one,
+  also when the tool asks the client (before: an event stream gave the hidden tool away).
+- AI: the prompt-injection guard removes every default-ignorable and bidi control character
+  (U+061C, U+2065, U+206A–206F, U+FFF0–FFF8, U+1BCA0–1BCA3, U+E0080 and up were left in).
+- Encryption: Erasure accepts only authenticated subject keys. With a hybrid key without
+  `verify_key`, a database writer could plant a subject key it knew and read everything sealed for
+  that subject later. **Breaking:** Erasure with a hybrid primary key needs `verify_key` (and
+  `signing_key` where keys are created), or it does not start.
+- Encryption: `reseal` refuses a value of a hybrid key without `verify_key` when the primary key
+  authenticates, so a rotation cannot turn a planted unsigned value into an authentic one; the new
+  `reseal_unverified` is the explicit opt-in for values the operator vouches for.
+- OIDC: at a further identity provider (`[auth.oidc.issuers.<name>]`) an empty or blank tenant
+  claim is no tenant (`403` on `Tenant`). Before, it became the tenant `oidc:<name>:`, shared by
+  every tenant-less user of that provider.
+- WebSockets: a ticket keeps the sender constraint of its token. For a certificate-bound token
+  (`cnf.x5t#S256`) it is redeemed only on a connection that presents the same client certificate,
+  and a DPoP-bound token (`cnf.jkt`) gets no ticket (`403`). Before, such a ticket was an unbound
+  bearer credential for one handshake. **Breaking:** apps that issued tickets to DPoP-bound tokens
+  get `403`; non-browser clients open the socket with the token and a DPoP proof.
+- WebSockets: the memory ticket store keeps per-principal counts for at most `max_tickets`
+  principals; beyond that, new principals get `503` like new tickets.
+- Sessions: when pending logins and passkey challenges reach `max_sessions`, the oldest entry of
+  the client address holding the most is dropped, in the memory and the Redis store. Before, the
+  globally oldest was, so a flood from about 100 addresses kept every other user's login from
+  completing.
+- Metrics: in prod without `metrics.token`, `/q/metrics` is served only to direct requests: not
+  HTTP/1.0 (nginx's default `proxy_pass`) and not from a peer in `http.rate_limit.trusted_proxies`,
+  as for the Dev UI. A proxy on a private address that adds no forwarding header no longer exposes
+  the metrics.
+- Load shedding: a request that gave its slot back while its client's body stalled takes it again
+  only within `max_in_flight`; its bytes wait for a free slot.
+- gRPC: the whole-stream limit of a request stream (1024 × `http.max_body_bytes`) also counts what
+  gzip messages decompress to. Calls refused for a missing token or missing rights
+  (`UNAUTHENTICATED`, `PERMISSION_DENIED`, sent as HTTP 200) are reported as `http.refused` audit
+  and security events like REST 401/403.
+- Rate limits: only `/q/health` and paths below it are exempt from the per-client and
+  per-principal limits; application routes such as `/q/healthz` are limited.
+- Security events: strings longer than 2048 bytes (request paths, messages) are cut, so the queue's
+  event limit also bounds its memory while the collector is down.
+- OpenTelemetry: the prod check that the collector uses TLS (or this host) also applies when only
+  `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` turns on export.
+- REST client: a path cannot leave `base_url` through a backend that decodes `%2F`. `encode_segment`
+  encodes the `/` and `\` of a value with a `..` part twice (`../x` → `..%252Fx`), and paths,
+  absolute URLs and redirects with a segment that decodes to `.` or `..` are refused (`400`). The
+  SSRF protection also refuses the Azure WireServer `168.63.129.16`.
+- Databases: in prod the TLS checks of MongoDB, SQL Server and Oracle match PostgreSQL and MySQL.
+  MongoDB reads `db.url` as the driver does (percent-encoded `tlsInsecure`/`tlsAllowInvalid*`/`tls`
+  values, only lower-case `.sock` is a Unix socket); SQL Server `encrypt=false` /
+  `trust_server_certificate=true` and Oracle `oracle://` / `ssl_server_dn_match=false` stop the
+  start, and a rotated `db.url` with them is not applied, unless `db.allow_plaintext = true`.
+  **Breaking** for prod apps with such URLs.
+- Audit trail: the verifier refuses records with duplicate JSON keys and v1 records with fields v1
+  writers never wrote. One caller takes at most 4096 places of the queue (`PER_PRINCIPAL`), and the
+  `audit_trail.dropped` record names the callers whose events were dropped.
+- Messaging: idempotent consumer records name the module and the topic, so two consumers with the
+  same `Type::method` on different topics no longer skip each other's messages. A message handled
+  before the upgrade and delivered again within `retention_hours` is handled once more.
+- CLI: `audit`, `sbom`, `kube`, `add` and `pki` read a checkout's `deny.toml`,
+  `deny.exceptions.toml`, `.cargo/audit.toml`, `Cargo.toml`, `phurax.toml` and `.dockerignore` only
+  as regular files and refuse symbolic links. A TOML error in the tool configuration names line
+  and column, not the line's content, so a checkout can no longer make them quote a local file into
+  a CI log. Names and errors from the checkout are printed with control characters as visible
+  escapes.
+- CLI: the warning about an `[alias] phurax` that shadows `cargo phurax` also finds one in a file
+  the cargo configuration pulls in with `include`. `pki` matches `.dockerignore` patterns in linear
+  time. `api-diff` no longer drops a change that shares an id with another one, and `threat-model`
+  treats `#[signed_url]` endpoints as public entry points.
 - Knowledge: a build with `panic = "abort"` refuses PDF documents (with a startup warning). The
   PDF parser runs with its panics caught, which needs `panic = "unwind"`; with `abort` one hostile
   PDF that made the parser panic ended the whole process.

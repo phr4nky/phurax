@@ -128,7 +128,11 @@ pub struct KnowledgeConfig {
     /// a font's `/ToUnicode` CMap maps, while the page is read), and the
     /// parse of a font's CMaps and Type1 program on every page that loads
     /// the font (about one byte for each nanosecond the parser takes: 1
-    /// KiB for each value, 64 for each byte of a hexadecimal string), and
+    /// KiB for each value, 64 for each byte of a hexadecimal string), the
+    /// build of a simple font for every name a page selects it by (up to
+    /// about 84 KiB), 32 for each character shown (at every draw of the stream
+    /// that shows it) and 8 for each width-map entry a character without a
+    /// width makes the parser sort, and
     /// the check's own walk over all a font or colour space refers to
     /// (once for each such object: about 1 KiB for each reference)
     /// (default 1 GiB):

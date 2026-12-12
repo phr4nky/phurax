@@ -772,10 +772,13 @@ let reply = self.agent.approval_reply(&principal, &id).await?;
 - **Once.** A paused run is handed out a single time: a second decision, an expired or unknown id
   get `404`, so a replayed approval never runs a tool twice. The approved tool runs as the
   original caller, with its access rule checked again.
-- Paused runs wait in `[llm.approvals] store = "memory"` (one instance) or `"redis"` (shared,
+- Paused runs wait in `[llm.approvals] store = "memory"` (one instance; at most 100 waiting
+  calls and 16 MiB per caller, 10 000 and 256 MiB in all: beyond that a run that would pause
+  ends with `429`) or `"redis"` (shared,
   feature `redis`, keys under `phurax:<app.namespace>:llm:approval:`) for `ttl_secs` (default
   86400); with `app.store_secret` the runs carry an HMAC like sessions, so a Redis writer without
-  the secret cannot plant one, and the approver roles are always the agent's declared `approvers`. The caller's access token is not kept. A run whose caller's token expires can no longer
+  the secret cannot plant one (in prod `store = "redis"` does not start without the secret: a
+  planted run would run a tool as any caller), and the approver roles are always the agent's declared `approvers`. The caller's access token is not kept. A run whose caller's token expires can no longer
   be decided (`409`). Callers without a token expiry (API keys without one, passkey sessions,
   client certificates), and callers whose credential the server can revoke (API keys, browser and
   passkey sessions, even with a later expiry), can be approved for `requester_ttl_secs` (default
@@ -917,14 +920,16 @@ tool_calls = true         # also stream tool calls and their results (default)
   - `state` and `context`.
 - **Bounded.** At most 100 messages and 64 KiB of text, and `[ag_ui] max_runs_per_minute` runs
   per caller (default 30, `0`: no limit; `429` beyond). The run stops when the browser
-  disconnects.
+  disconnects, and calls no tool after `principal.revalidate_at()` (also none the model asked for
+  in the same turn: the run ends with `401`, the client starts a new one).
 - Tool results are streamed as the model saw them: after the output guard, with error ids for
   server errors. `tool_calls = false` streams text only.
 - Text arrives as the model writes it: one `TEXT_MESSAGE_CONTENT` per piece.
 
 In your own code, `agent.chat_streamed(chat, sender)` sends the same steps as `AgentEvent`s
 (`TextDelta` pieces, the turn's `Text`, `ToolCall`, `ToolResult`). When the receiver is dropped,
-the run stops and the tokens used are still counted. Tool-call arguments, tool results and
+the run stops and the tokens used are still counted; after `principal.revalidate_at()` it calls
+no further tool (`401`). Tool-call arguments, tool results and
 approval events streamed this way (and over AG-UI) pass `[llm] answer_guard` like the answer
 (structured tool results on their decoded value); the tool itself gets the real arguments.
 
@@ -1093,9 +1098,13 @@ let hits = self.knowledge.search(Some(&principal), "refunds", 10).await?;   // p
   bytes per hexadecimal digit, 3 KiB per value inside an array or dictionary), fills a map entry for
   every code of its `/ToUnicode` ranges (256 bytes each, held while the page is read), and looks up
   every character shown in every code range of a Type0 encoding; all of this is charged before it
-  runs, with the count kept going past groups the CMap parser skips. Walking what a font or colour
-  space refers to is counted too, once per object (about 1 KiB per reference). A font whose CMap or
-  Type1 program is nested more than 64 levels deep is refused. Each page's content must fit together
+  runs, with the count kept going past groups the CMap parser skips. It also builds a simple font
+  again for every name a page selects it by (up to about 84 KiB of work for a core font matched
+  against an encoding), and processes every character shown at every draw of the stream that shows
+  it (32 bytes each, and a Form XObject's parse at every draw); a character without a width sorts
+  the font's width map (8 bytes per entry). A simple font with more than 256 `/Widths` is refused.
+  Walking what a font or colour space refers to is counted too, once per object (about 1 KiB per
+  reference). A font whose CMap or Type1 program is nested more than 64 levels deep is refused. Each page's content must fit together
   with the loaded document before it is parsed, and a PDF's parse peaks at about twice the limit.
   Files whose cross-reference table points at no object more than 4096 times are refused, and the
   PDF library's own log lines are counted rather than written to the log. PDFs are parsed two at a
@@ -1836,7 +1845,10 @@ if present, wins over the cookie.
   identity provider may ask the user to confirm the logout.
 - **Bounded per client and account:** `max_pending_per_client` caps pending logins and passkey
   challenges per client address (IPv6 per `/64`); a client over its share drops only its own
-  oldest entries. Configure `http.rate_limit.trusted_proxies` so the real client address is used.
+  oldest entries. When all clients together reach `max_sessions`, the oldest entry of the client
+  holding the most is dropped, so a flood from fewer than `max_sessions` addresses cannot drop
+  another client's single login. Configure `http.rate_limit.trusted_proxies` so the real client
+  address is used.
   `max_sessions_per_subject` ends a subject's oldest session when it logs in again over the
   limit, in the memory and the Redis store (in Redis atomically, with a per-subject index whose
   key holds a hash of the subject, not the subject itself).
@@ -2043,6 +2055,11 @@ unknown, used or expired tickets get `401`. The ticket is removed from the hands
 endpoint sees it and is never echoed as the selected subprotocol. With several instances, set
 `ticket_store = "redis"` (feature `redis`): a ticket issued by one instance works on any other, still
 only once, and Redis holds only SHA-256 hashes of the tickets.
+A ticket keeps the sender constraint of the token it was issued for: for a certificate-bound token
+(`cnf.x5t#S256`) it is redeemed only on a connection that presents the same client certificate
+(otherwise `401`), and a DPoP-bound token (`cnf.jkt`) gets no ticket (`403`), because a browser cannot
+send a DPoP proof on the handshake; a non-browser client sends the token and a proof on the handshake
+instead.
 
 ```toml
 [http.websockets]
@@ -2447,8 +2464,9 @@ stream into the closure of `ResponseStream::new`.
 - **Every message is guarded:** each message of a request stream is limited to
   `http.max_body_bytes` (refused at its header, before it is buffered) and checked against its
   `#[derive(Validate)]` rules. The first bad message ends the call with its status. A whole
-  request stream carries at most 1024 times `http.max_body_bytes` (1 GiB by default) and
-  1,048,576 messages; beyond that it ends with `RESOURCE_EXHAUSTED`.
+  request stream carries at most 1024 times `http.max_body_bytes` (1 GiB by default, counted
+  both as received and after gzip decompression) and 1,048,576 messages; beyond that it ends
+  with `RESOURCE_EXHAUSTED`.
 - **No background work:** the closure of `ResponseStream::new` runs while the caller reads.
   `out.send` waits for a slow caller, so the server does not buffer, and the closure is dropped
   when the caller goes away or its `grpc-timeout` passes.
@@ -2502,7 +2520,8 @@ let user: Option<User> = self.payments.get_json_opt(&format!("/users/{}", encode
 Server-side request forgery is refused by default:
 
 - Addresses are checked where the connection is made: a name that resolves to loopback, private,
-  link-local (cloud metadata `169.254.169.254`), CGNAT, multicast or reserved ranges is refused,
+  link-local (cloud metadata `169.254.169.254`), the Azure WireServer `168.63.129.16`, CGNAT
+  (also Alibaba's metadata `100.100.100.200`), multicast or reserved ranges is refused,
   also after DNS rebinding. IP literals are checked before the request, including IPv4 mapped
   into IPv6, NAT64 (also the local-use `64:ff9b:1::/48`), SIIT (`::ffff:0:a.b.c.d`), 6to4 and
   decimal forms like `http://2130706433/`, and so are `localhost` and `*.localhost` (`400`).
@@ -2511,6 +2530,9 @@ Server-side request forgery is refused by default:
 - The `base_url` host of a named client is trusted (an operator wrote it). Paths cannot leave
   it (`//evil.example`, `../`, `.` and `..` segments also as `%2e`; `encode_segment` encodes
   them), and absolute URLs to other hosts, or outside the base path, need `allowed_hosts`.
+  A segment that holds a `.` or `..` step once percent-decoded (`..%2F`, `..%5C`) is refused
+  too, in case the backend decodes `%2F` before routing; `encode_segment` encodes the `/` and
+  `\` of a value with such a step twice (`../x` → `..%252Fx`).
   Relative paths with control characters or leading or trailing spaces are refused (`400`), and
   so is any path that loses a segment when the URL parser normalises it.
 - Redirects: at most 5, each checked like the first request (base path and `allowed_hosts`, also
@@ -2688,8 +2710,9 @@ pub struct Customer {
   request or a downloaded project that would run the project's command. A `rust-toolchain.toml`
   with a `path =` toolchain does the same: rustup runs the checkout's own `cargo` before
   cargo-phurax ever starts, so cargo-phurax cannot even warn about it. `cargo-phurax …` cannot
-  be redirected by a checkout. cargo-phurax warns when it finds such an alias, and refuses to run
-  when cargo started it while one is visible.
+  be redirected by a checkout. cargo-phurax warns when it finds such an alias (also in a file
+  the configuration pulls in with `include`), and refuses to run when cargo started it while one
+  is visible.
 - **Commands that build the application run the repository's code**: `dev`, `verify`, `routes`,
   `proto`, `api-diff`, `cbom`, `aibom`, `third-parties`, `threat-model` and `data-map` build the
   project and run it (build scripts, proc macros, the application itself), whatever directory
@@ -2717,6 +2740,14 @@ pub struct Customer {
   project with the project's `Cargo.lock` (which must exist), `--db $CARGO_HOME/advisory-db` and
   the RustSec URL, and gets only `[advisories] ignore` of the project's `.cargo/audit.toml` (as
   `--ignore`). With `--checkout-config` both read the project's own configuration, as before.
+- `sbom`, `audit`, `kube`, `add` and `pki` read the checkout's files (`Cargo.toml`,
+  `phurax.toml`, `deny.toml`, `deny.exceptions.toml`, `.cargo/audit.toml`, `.dockerignore`) only
+  as regular files: a symbolic link there is refused (or, for an ignore file, protects nothing),
+  so a checkout cannot make them read a file outside of it and quote it in an error. A TOML error
+  in `deny.toml` or `.cargo/audit.toml` names the line and column, not the line's content. Names
+  from the checkout (keys, file names, `package.name`) and errors are printed with control
+  characters as visible escapes (`\u{1b}`), so a checkout cannot send escape sequences to your
+  terminal.
 - To make a typed `cargo phurax` safe in every checkout, catch it in your shell before cargo sees
   it (sh, bash, zsh; cargo-phurax prints this line when it finds a shadowing alias):
 
@@ -2977,7 +3008,7 @@ Enable with `cargo-phurax add <name>` (or Cargo features of `phurax`):
 
 | Name            | Gives you                                                                 |
 |-----------------|---------------------------------------------------------------------------|
-| `observability` | (default) logs (pretty in dev, JSON in prod), `/q/health/*`, `/q/metrics` (in prod: `[metrics] token` as Bearer, else private addresses only, or `public = true`) |
+| `observability` | (default) logs (pretty in dev, JSON in prod), `/q/health/*`, `/q/metrics` (in prod: `[metrics] token` as Bearer, else direct requests from private addresses only: not HTTP/1.0, no forwarding header, not from a `trusted_proxies` peer; or `public = true`) |
 | `otel`          | OpenTelemetry tracing: OTLP/HTTP export, W3C `traceparent`             |
 | `postgres`      | `Db`, `#[derive(Entity)]`, `Repository<T>`, migrations at startup          |
 | `mysql`, `sqlite`, `mssql`, `oracle` | the same on MySQL/MariaDB, SQLite, SQL Server, Oracle (one database per application, see [Databases](#databases)) |
@@ -3063,11 +3094,15 @@ tx.commit().await?;
   SQL runs in `db.with_connection(|c| …)` or `tx.with(|c| …)` (the driver is synchronous; Phurax
   runs it off the async threads). The framework's own lookups compare bytes
   (`NLSSORT(…, 'NLS_SORT=BINARY')`), whatever the NLS settings. In prod, `oracle://` (without TLS)
-  logs a warning at startup: use `oracles://`, which checks that the server certificate matches
-  the host (`ssl_server_dn_match=true` is added unless the URL sets it; set
-  `?ssl_server_dn_match=false` or `ssl_server_cert_dn=…` for a server whose certificate does not).
+  stops the start unless `db.allow_plaintext = true` (for example when the server enforces native
+  network encryption): use `oracles://`, which checks that the server certificate matches the host
+  (`ssl_server_dn_match=true` is added unless the URL sets it; set `ssl_server_cert_dn=…` for a
+  server whose certificate does not; `ssl_server_dn_match=false` needs `db.allow_plaintext` in
+  prod).
 - **SQL Server** encrypts and verifies the certificate by default (`db.url` options `encrypt`,
-  `ca_cert`, `trust_server_certificate` for development only). Migrations cannot use `GO`.
+  `ca_cert`, `trust_server_certificate` for development only; in prod, `encrypt=false` and
+  `trust_server_certificate=true` stop the start unless `db.allow_plaintext = true`). Migrations
+  cannot use `GO`.
   A connection is not reused after a statement that may leave session state behind: `EXECUTE AS`,
   `sp_set_session_context`, `SET CONTEXT_INFO`, `SETUSER`, `sp_setapprole`, any procedure call or
   dynamic SQL (`EXEC …`, `sp_executesql`, a bare procedure name), temporary tables, a `SET` option
@@ -3081,11 +3116,14 @@ tx.commit().await?;
   `PGSSLMODE` too; `require` checks no certificate and `verify-ca` no host name, so both are
   refused as well; `sslrootcert=` names a private CA), `mysql://` without
   `ssl-mode=VERIFY_IDENTITY` (likewise `REQUIRED` and `VERIFY_CA`; `ssl-ca=` for a private CA),
-  `mongodb://` without `tls=true` or with `tlsInsecure`/`tlsAllowInvalid*`, Cassandra without
+  `mssql://` with `encrypt=false` or `trust_server_certificate=true`, `oracle://` or
+  `oracles://…?ssl_server_dn_match=false`,
+  `mongodb://` without `tls=true` or with `tlsInsecure`/`tlsAllowInvalid*` (values are read
+  percent-decoded, as the driver reads them), Cassandra without
   `db.tls = true`, `redis://`/`valkey://` and `rediss://…#insecure`. Unix sockets are exempt;
   loopback is not (a local proxy such as cloud-sql-proxy needs the opt-out). Set
   `db.allow_plaintext = true` or `redis.allow_plaintext = true` to accept it. A rotated `db.url`
-  without TLS is not applied. SQL Server and Oracle without TLS still log a warning.
+  without TLS is not applied.
 - **SQLite** suits development, tests and single-instance services.
 - **Cassandra** has no multi-row transactions, so the outbox and idempotent consumers are not
   available. Tables use `PRIMARY KEY (id)` or, better for tenants, `PRIMARY KEY ((tenant), id)`;
@@ -3206,10 +3244,15 @@ async fn on_order(&self, order: OrderPlaced) -> Result<()> { … }
 - Every message carries a `phurax-message-id` header: a UUID, or your own id with
   `messaging.publish_with_id("orders.placed", &order_no, &event)`. Without one (other producers)
   the Kafka partition/offset or JetStream sequence serves as the id.
-- Ids are recorded per consumer method (and so per topic). CloudEvents ids are recorded per event
-  `source`, so the same id from another source does not suppress a message. A party that can
-  publish to the topic can still use an id before its producer does: assign ids nobody can guess
-  (the default UUID) rather than order numbers.
+- Ids are recorded per consumer method and topic, under `<module path>::Type::method@<topic>`
+  (e.g. `my_app::billing::Billing::on_order@orders.placed`, the name `Processed::contains` takes):
+  same-named consumers in other modules or on other topics keep their own records. Records written
+  by earlier builds under `Type::method` are not found under the new name: after the upgrade, a
+  message delivered again within `retention_hours` that was handled before is handled once more
+  (at-least-once). CloudEvents ids are recorded per event `source`, so the same id from another
+  source does not suppress a message. A party that can publish to the topic can still use an id
+  before its producer does: assign ids nobody can guess (the default UUID) rather than order
+  numbers.
 - The id is recorded per consumer in `phurax_processed_messages`, in a transaction that commits
   only when the handler succeeds: redeliveries are skipped, a failed handler records nothing (so a
   replay from the dead-letter topic works), and two deliveries at the same moment run once.
@@ -3451,7 +3494,11 @@ cargo-phurax encryption-key --index          # key for blind indexes
   `verify_key` where values are opened. A value of that key then opens only with the sender's valid
   signature; unsigned values are refused. Without `verify_key`, signed and unsigned values open as
   before. Values sealed earlier keep opening only under keys without `verify_key`: rotate to a new
-  key id with a sender pair, `reseal`, then retire the old key. A `verify_key` without a
+  key id with a sender pair, move the old values, then retire the old key. `reseal` refuses to
+  move a value of a hybrid key without `verify_key` into an AES key or a key with `verify_key`
+  (a database writer may have sealed it, and the move would make it authentic);
+  `reseal_unverified(context, &sealed)` moves values you vouch for, for example from a copy taken
+  before writers could reach the table. A `verify_key` without a
   `signing_key` cannot seal, and a pair that does not belong together stops the start.
 - **Bound to its place.** The context (`"table.column"`, best with the row id) is authenticated
   with the value: a value copied to another row or column, altered, or relabelled with another
@@ -3488,6 +3535,10 @@ self.erasure.erase(&customer.id).await?;   // `open` returns None from now on
 - Subject keys are random AES-256 keys in `phurax_subject_keys` (created with the first use, on
   every supported database), each wrapped by the `[encryption]` primary key: the table alone opens
   nothing. A value is bound to its subject and context like any sealed value.
+- Wrapped keys must be authenticated: with a hybrid primary key, `Erasure` needs its sender key
+  pair (`verify_key`, plus `signing_key` where keys are created) and does not start without it;
+  stored keys of a hybrid key without `verify_key` are refused. Otherwise anyone holding the
+  public key (a database writer) could plant a subject key and read what is sealed for it.
 - Erasing is logged on `phurax::audit` (with the audit trail: signed proof of when it happened).
 - Instances cache opened subject keys for `[erasure] cache_secs` (60, at most 3600): an erasure
   takes effect at once where it runs and within that time everywhere else. Do not reuse the id of
@@ -3531,7 +3582,10 @@ characters escaped (`\u{1b}`), so a tampered log cannot hide its errors on the t
   records, and the stop at shutdown are signed, so the chain cannot be computed again without the
   signing key. Records of format v2 sign their whole content (chain, sequence, previous hash,
   time, kind, key and the start record's public key); `cargo-phurax audit-trail verify` checks v1
-  and v2 trails. The verifier reads the `audit_trail` field at the top level of a log line, under
+  and v2 trails. A v1 signature covers only chain, sequence, kind, previous hash and time: a v1
+  signed record with fields its writer never wrote fails, and the `info` of a v1 start record that
+  ends its chain is reported as unverified. A record or log line with a duplicate JSON key fails
+  (readers disagree on which value counts). The verifier reads the `audit_trail` field at the top level of a log line, under
   `fields`, under `jsonPayload` or under `jsonPayload.fields`; extract records wrapped elsewhere
   first.
 - The writer queue holds 65,536 events. When it is full, events are dropped (never blocking a
@@ -3547,7 +3601,11 @@ characters escaped (`\u{1b}`), so a tampered log cannot hide its errors on the t
   actions, so many addresses of one network cannot use up the places. The `audit_trail.dropped`
   record counts every dropped refusal per action (`refusals.by_action`, and `refusals.other_actions`
   past 100 actions), per client and action (`refusals.by_source`, the most frequent 1000), and past
-  that per network and action (`refusals.by_network`).
+  that per network and action (`refusals.by_network`). Every other event (an authenticated
+  caller's successful action) takes at most a 16th of the queue per caller (`subject`, else
+  `principal`; `phurax::audit_trail::PER_PRINCIPAL`, 4096), so one caller flooding an `#[audited]`
+  endpoint cannot crowd out other callers' actions; events over that share are dropped and counted
+  per caller in the gap record (`principals.by_principal`, the most frequent 1000).
 - Keep the public key where the application and its operators cannot change it (the auditor, a
   repository, a ticket): verifying without `--public-key` fails (`--unpinned` checks consistency
   against the key in the trail and reports `UNVERIFIED: signer not pinned`). Each run prints an
@@ -3598,7 +3656,8 @@ exclude = ["llm"]                          # leave out actions (`llm` covers `ll
 ```
 
 - `401`, `403` and `429` responses no endpoint or layer reported (a missing token, the global rate
-  limit) become `http.refused` events: one per client address and status a minute, the next one
+  limit; gRPC answers with `UNAUTHENTICATED` or `PERMISSION_DENIED` count as 401 and 403) become
+  `http.refused` events: one per client address and status a minute, the next one
   counting what was left out (`left_out`), so a flood cannot flood the SIEM.
 - `sink = "http"` posts batches (JSON arrays, `batch_size` 100, at least every `flush_secs` 5) to a
   collector such as Vector, Fluent Bit, Logstash or the OpenTelemetry Collector. HTTPS only outside
@@ -3617,8 +3676,9 @@ exclude = ["llm"]                          # leave out actions (`llm` covers `ll
   count under `unmapped`) follows as soon as there is room.
 - `sink = "log"` writes each event as field `ocsf` on the log target `phurax::security_events`,
   for log shippers that already read the application's logs.
-- Fields OCSF has no place for stay under `unmapped`. Your own events take part as they are; give
-  them an `action` (`tracing::warn!(target: "phurax::audit", action = "refund.manual", …)`).
+- Fields OCSF has no place for stay under `unmapped`. Strings longer than 2048 bytes (a request
+  path, a message) are cut and end with `…`, so the queue's limit also bounds its memory. Your own
+  events take part as they are; give them an `action` (`tracing::warn!(target: "phurax::audit", action = "refund.manual", …)`).
 - With the [audit trail](#audit-trail) both run side by side: the SIEM gets the events at once, the
   trail proves later that none was altered or removed. Audit trail records carry `client_ip` too.
 
@@ -3780,7 +3840,8 @@ start fails otherwise, because the executable's name (often `server` in containe
 separate applications. The namespace only keeps honest applications apart: set `app.store_secret`
 to add an HMAC-SHA256 over the namespace, the key and the value, so a client that can write to the
 Redis but does not know the secret cannot plant or move these records. Without it, prod logs a
-warning at start; a secret shorter than 32 bytes stops the start. Setting or changing the secret
+warning at start, and with `[llm.approvals] store = "redis"` the start fails (a planted paused
+run would run a tool as any caller); a secret shorter than 32 bytes stops the start. Setting or changing the secret
 ends the stored sessions, tickets, passkeys and paused agent runs. The HMAC stops forged values but not replays:
 someone who can read and write the Redis can put back an older value under the same key, for
 example a passkey list from before a passkey was removed. Restrict Redis access as well.
@@ -3803,7 +3864,7 @@ with the name of the variable to set.
 | `server.host`          | `127.0.0.1` (dev/test), `0.0.0.0` (prod) |
 | `server.port`          | `8080` (random in test)                  |
 | `app.name` / `app.namespace` | required in prod when Redis is used |
-| `app.store_secret`     | unset (prod logs a warning when Redis is used) |
+| `app.store_secret`     | unset (prod logs a warning when Redis is used; required in prod with `llm.approvals.store = "redis"`) |
 | `log.level` / `log.format` | `info` / `pretty` (dev/test), `json` (prod) |
 | `db.url`               | Dev Service in dev/test                  |
 | `db.migrate_at_start`  | `true` in dev/test, `false` in prod      |

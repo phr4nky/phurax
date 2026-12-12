@@ -209,6 +209,8 @@ enum Refused {
     /// A CMap or Type1 font program is nested deeper than
     /// `fonts::MAX_NESTING` (its parser would overflow the stack).
     FontNesting,
+    /// A simple font has widths for more than the 256 codes it can show.
+    FontWidths,
     /// Objects that are only a reference to another one follow each other
     /// more than `MAX_REFERENCE_CHAIN` times, or in a circle.
     References,
@@ -260,6 +262,11 @@ impl Refused {
                  hostile or broken file)",
                 fonts::MAX_NESTING
             ),
+            Refused::FontWidths => {
+                "one of its simple fonts has more than 256 /Widths (a simple font shows at most \
+                 256 codes: a hostile or broken file)"
+                    .into()
+            }
             Refused::References => format!(
                 "its objects refer to each other in chains of more than \
                  {MAX_REFERENCE_CHAIN} references or in a circle (a hostile or broken file)"
@@ -728,11 +735,13 @@ fn unlzw(input: &[u8], max: usize, early_change: bool) -> Option<Vec<u8>> {
 /// in a content stream draws the named XObject of the current resources,
 /// and an XObject without its own resources uses the caller's.
 ///
-/// The parser decodes each drawn XObject again at every draw, loads each
-/// font again on every page that selects it (parsing its CMaps and Type1
-/// program and filling a map entry for every code of its `/ToUnicode`,
-/// held until the next page; see `fonts`), walks every code range of a
-/// Type0 `/Encoding` for every byte of text shown, decodes a colour profile at
+/// The parser decodes and parses each drawn XObject again at every draw,
+/// loads each font again for every name a page selects it by (parsing its
+/// CMaps and Type1 program, filling a map entry for every code of its
+/// `/ToUnicode`, held until the next page, and building a simple font's
+/// encoding and widths; see `fonts`), processes every byte of text shown,
+/// walks every code range of a Type0 `/Encoding` for it and sorts a
+/// simple font's width map when its code has no width, decodes a colour profile at
 /// every `cs`/`CS` and copies the whole graphics state (profiles, colours,
 /// soft mask) at every `q`. All of that is counted in bytes against
 /// `max_pdf_work_bytes` before the parser starts, so its CPU time and
@@ -769,6 +778,8 @@ fn check_pages(
         work.page_streams.clear();
         work.page_text = 0;
         work.page_lookup = 0;
+        work.page_codes = [0; 256];
+        work.page_misses = [0; 256];
         // Parsing the content builds far more than its bytes: what it
         // builds must fit before it is parsed (here and by the parser).
         let size = load::parsed_size(&content, true);
@@ -777,9 +788,21 @@ fn check_pages(
         work.charge(steps.kept)?;
         work.stream(None, &steps, resources, &mut Vec::new())?;
         work.release(size);
-        // Every character shown on the page walks the code ranges of the
-        // font that shows it.
-        work.charge(work.page_text.saturating_mul(work.page_lookup))?;
+        // Every character shown on the page is processed (`TEXT_WORK`) and
+        // walks the code ranges of the font that shows it; one without a
+        // width sorts the font's width map.
+        work.charge(
+            work.page_text
+                .saturating_mul(TEXT_WORK.saturating_add(work.page_lookup)),
+        )?;
+        let misses = work
+            .page_codes
+            .iter()
+            .zip(work.page_misses)
+            .fold(0usize, |sum, (&n, entries)| {
+                sum.saturating_add(n.saturating_mul(entries))
+            });
+        work.charge(misses.saturating_mul(fonts::WIDTH_WORK))?;
         // The fonts' maps live until the next page clears them.
         work.release(work.page_maps);
         work.page_maps = 0;
@@ -827,6 +850,8 @@ struct Steps {
     kept: usize,
     /// The bytes of the strings it shows (`Tj`, `TJ`, `'`, `"`).
     text: usize,
+    /// How often it shows each byte value (empty when it shows none).
+    codes: Vec<usize>,
     /// `/Name Do` (an XObject drawn) and the first `/Name size Tf` of each
     /// font name (a font loaded unless the page loaded it already).
     draws_and_fonts: Vec<Step>,
@@ -885,10 +910,12 @@ fn steps_of(content: &[u8], size: usize) -> Steps {
             ("SC" | "SCN", _) => steps.state.push(Change::StrokeColor(op.operands.len())),
             ("gs", Some(name)) => steps.state.push(Change::ExtGState(name)),
             ("Tj" | "TJ" | "'" | "\"", _) => {
-                steps.text = op
-                    .operands
-                    .iter()
-                    .fold(steps.text, |sum, o| sum.saturating_add(shown(o)));
+                if steps.codes.is_empty() {
+                    steps.codes = vec![0; 256];
+                }
+                for operand in &op.operands {
+                    steps.text = steps.text.saturating_add(shown(operand, &mut steps.codes));
+                }
             }
             _ => {}
         }
@@ -906,21 +933,41 @@ fn steps_of(content: &[u8], size: usize) -> Steps {
         .fold(0usize, usize::saturating_add);
     steps.kept = (steps.draws_and_fonts.capacity() * std::mem::size_of::<Step>())
         .saturating_add(steps.state.capacity() * std::mem::size_of::<Change>())
+        .saturating_add(steps.codes.capacity() * std::mem::size_of::<usize>())
         .saturating_add(names);
     steps
 }
 
-/// The bytes of the strings in a text operand (a string, or a `TJ` array).
-fn shown(operand: &pdf_extract::Object) -> usize {
+/// The bytes of the strings in a text operand (a string, or a `TJ` array),
+/// each byte value counted in `codes` (256 entries).
+fn shown(operand: &pdf_extract::Object, codes: &mut [usize]) -> usize {
     match operand {
-        pdf_extract::Object::String(s, _) => s.len(),
-        pdf_extract::Object::Array(items) => items.iter().map(shown).fold(0, usize::saturating_add),
+        pdf_extract::Object::String(s, _) => {
+            for &b in s {
+                codes[usize::from(b)] = codes[usize::from(b)].saturating_add(1);
+            }
+            s.len()
+        }
+        pdf_extract::Object::Array(items) => items
+            .iter()
+            .map(|o| shown(o, codes))
+            .fold(0, usize::saturating_add),
         _ => 0,
     }
 }
 
 /// Bytes a copy of the graphics state costs besides what it holds.
 const STATE_BYTES: usize = 256;
+
+/// The work of showing one byte of text, at every draw of the stream that
+/// shows it: pdf-extract transforms the position, looks up the width and
+/// the text of the code and writes it (about 40 to 130 ns measured, most
+/// characters about 65; characters mapped to no text cost as much and
+/// never reach `max_pdf_text_bytes`). Charged at about a third of its
+/// time, as ordinary text is the bulk of a normal file: the default
+/// budget then still bounds text processing to about 3 s
+/// (`text_and_font_builds_are_charged_at_what_they_cost`).
+const TEXT_WORK: usize = 32;
 
 /// The parts of the graphics state that the parser copies at `q`, in bytes.
 #[derive(Clone, Copy, Default)]
@@ -964,6 +1011,12 @@ struct Work<'a> {
     page_text: usize,
     /// The most work one byte of text costs with a font of the page.
     page_lookup: usize,
+    /// How often the page shows each byte value (its XObjects' at each
+    /// draw).
+    page_codes: [usize; 256],
+    /// The most width entries a character of each code makes pdf-extract
+    /// sort with a font of the page (`FontLoad::widths`).
+    page_misses: [usize; 256],
     /// XObjects (with their resources) whose fonts the page has loaded.
     page_streams: HashSet<(pdf_extract::ObjectId, usize)>,
 }
@@ -980,6 +1033,27 @@ struct FontLoad {
     /// character's code in every range of a Type0 `/Encoding` CMap (the
     /// code spaces once for each byte of the code, then the CID ranges).
     lookup: usize,
+    /// For a simple font: the entries of its width map, which pdf-extract
+    /// collects and sorts for every character whose code has no width.
+    widths: usize,
+    /// The codes (0 to 255) that surely have a width.
+    with_width: [u64; 4],
+    /// A simple font with more `/Widths` than codes.
+    too_many_widths: bool,
+}
+
+impl FontLoad {
+    fn has_width(&self, code: usize) -> bool {
+        code < 256 && self.with_width[code / 64] & (1 << (code % 64)) != 0
+    }
+
+    fn set_width(&mut self, code: i64) {
+        if let Ok(code) = usize::try_from(code)
+            && code < 256
+        {
+            self.with_width[code / 64] |= 1 << (code % 64);
+        }
+    }
 }
 
 /// A key for resources (the document is not changed while it is checked).
@@ -1024,6 +1098,8 @@ impl<'a> Work<'a> {
             page_maps: 0,
             page_text: 0,
             page_lookup: 0,
+            page_codes: [0; 256],
+            page_misses: [0; 256],
         }
     }
 
@@ -1074,6 +1150,9 @@ impl<'a> Work<'a> {
         };
         self.charge(state)?;
         self.page_text = self.page_text.saturating_add(steps.text);
+        for (sum, &n) in self.page_codes.iter_mut().zip(&steps.codes) {
+            *sum = sum.saturating_add(n);
+        }
         // Its fonts were loaded by an earlier draw on this page already.
         let fonts_loaded = key.is_some_and(|k| !self.page_streams.insert(k));
         let doc = self.doc;
@@ -1089,7 +1168,15 @@ impl<'a> Work<'a> {
                         let cost = self.measure(resources, b"Font", name);
                         self.charge(cost)?;
                         let load = self.font_load(resources, name);
+                        if load.too_many_widths {
+                            return Err(Refused::FontWidths);
+                        }
                         self.charge(load.work)?;
+                        for (code, most) in self.page_misses.iter_mut().enumerate() {
+                            if !load.has_width(code) {
+                                *most = (*most).max(load.widths);
+                            }
+                        }
                         self.hold(load.maps)?;
                         self.page_maps = self.page_maps.saturating_add(load.maps);
                         self.page_lookup = self.page_lookup.max(load.lookup);
@@ -1127,7 +1214,8 @@ impl<'a> Work<'a> {
                 .and_then(|r| doc.dereference(r).ok())
                 .and_then(|(_, r)| r.as_dict().ok())
                 .unwrap_or(resources);
-            // Parsed again at every draw, while its callers are held.
+            // Parsed again at every draw (charged at what parsing builds),
+            // while its callers are held.
             let drawn = match id.and_then(|id| self.steps.get(&id)) {
                 Some(steps) => {
                     let steps = steps.clone();
@@ -1146,6 +1234,7 @@ impl<'a> Work<'a> {
                     steps
                 }
             };
+            self.charge(drawn.size)?;
             path.push(id);
             self.stream(id, &drawn, inner, path)?;
             path.pop();
@@ -1286,6 +1375,9 @@ impl<'a> Work<'a> {
         }
         let doc = self.doc;
         let mut load = FontLoad::default();
+        if let Ok(dict) = doc.dereference(font).and_then(|(_, f)| f.as_dict()) {
+            self.simple_font(dict, &mut load);
+        }
         let mut seen = HashSet::new();
         let mut parsed = HashSet::new();
         let mut todo: Vec<&Object> = vec![font];
@@ -1349,6 +1441,108 @@ impl<'a> Work<'a> {
         }
         self.loads.insert(key, load);
         load
+    }
+
+    /// What pdf-extract does when it builds a simple font (`Type1`,
+    /// `TrueType`, `MMType1`: not `Type0` or `Type3`), into `load`: the
+    /// build's work (`fonts::simple_font_work`), and its width map, which
+    /// pdf-extract sorts for every character whose code has no width. With
+    /// `/FirstChar`, `/LastChar` and `/Widths` the map holds the widths
+    /// from `/FirstChar` on (more than 256 are refused: a simple font has
+    /// 256 codes); otherwise the widths of the core font it is (or stands
+    /// in for), some 256 codes at most, the printable ASCII codes surely
+    /// among them for a core font of Latin text whose `/Differences` do
+    /// not rename them.
+    fn simple_font(&mut self, font: &pdf_extract::Dictionary, load: &mut FontLoad) {
+        use pdf_extract::Object;
+
+        let doc = self.doc;
+        let get = |key: &[u8]| {
+            font.get(key)
+                .ok()
+                .map(|o| doc.dereference(o).map_or(o, |(_, o)| o))
+        };
+        let name = |key: &[u8]| match get(key) {
+            Some(Object::Name(n)) => Some(n.as_slice()),
+            _ => None,
+        };
+        let subtype = name(b"Subtype");
+        if matches!(subtype, Some(b"Type0" | b"Type3")) {
+            return;
+        }
+        let widths = match get(b"Widths") {
+            Some(Object::Array(widths)) => Some(widths.len()),
+            _ => None,
+        };
+        if widths.is_some_and(|n| n > 256) {
+            load.too_many_widths = true;
+            return;
+        }
+        let first = match get(b"FirstChar") {
+            Some(Object::Integer(i)) => Some(*i),
+            _ => None,
+        };
+        let last_set = matches!(get(b"LastChar"), Some(Object::Integer(_)));
+        let encoding = get(b"Encoding");
+        let encoding_dict = match encoding {
+            Some(Object::Dictionary(d)) => Some(d),
+            _ => None,
+        };
+        let differences = encoding_dict
+            .and_then(|d| d.get(b"Differences").ok())
+            .map(|o| doc.dereference(o).map_or(o, |(_, o)| o))
+            .and_then(|o| o.as_array().ok());
+        let named_table = match encoding {
+            Some(Object::Name(_)) => true,
+            Some(Object::Dictionary(d)) => d.get(b"BaseEncoding").is_ok(),
+            None => subtype == Some(b"TrueType"),
+            _ => false,
+        };
+        let core = match (first, last_set, widths) {
+            (Some(first), true, Some(n)) => {
+                load.widths = n;
+                for i in 0..n {
+                    load.set_width(first.saturating_add(i64::try_from(i).unwrap_or(i64::MAX)));
+                }
+                None
+            }
+            _ => {
+                load.widths = 256;
+                let base = name(b"BaseFont").unwrap_or_default();
+                let latin =
+                    fonts::LATIN_CORE_FONTS.contains(&base) && font.get(b"FontDescriptor").is_err();
+                if latin {
+                    for code in 32..=126 {
+                        load.set_width(code);
+                    }
+                }
+                // A table to match the metrics against: any encoding, a
+                // TrueType font's, or a Type1 program's.
+                Some(encoding.is_some() || subtype == Some(b"TrueType") || !latin)
+            }
+        };
+        let mut code = 0i64;
+        for item in differences.into_iter().flatten() {
+            match doc.dereference(item).map_or(item, |(_, o)| o) {
+                Object::Integer(i) => code = *i,
+                Object::Name(_) => {
+                    if core.is_some()
+                        && let Ok(c) = usize::try_from(code)
+                        && c < 256
+                    {
+                        load.with_width[c / 64] &= !(1 << (c % 64));
+                    }
+                    code = code.saturating_add(1);
+                }
+                _ => {}
+            }
+        }
+        load.work = load.work.saturating_add(fonts::simple_font_work(
+            named_table,
+            core,
+            differences.map_or(0, Vec::len),
+            widths.unwrap_or(0),
+        ));
     }
 
     /// The bytes of an object and (with `follow`) of all objects it refers
@@ -2720,6 +2914,247 @@ mod tests {
         let n = 100;
         let bytes = font_page(TYPE0, &code_spaces(n), shows(n).as_bytes(), 1);
         assert!(extract(&bytes, limits()).is_ok());
+    }
+
+    // ---- Per-character and per-font work of the parser (K08, r2-K01) ---
+
+    /// A simple font with `n` widths from code `first` on.
+    fn widths_font(first: usize, n: usize) -> String {
+        format!(
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Foo /FirstChar {first} /LastChar {} \
+             /Widths [{}] >>",
+            first + n - 1,
+            "500 ".repeat(n)
+        )
+    }
+
+    /// A page showing `n` characters of code `code` with font `F1`.
+    fn shows_code(code: u8, n: usize) -> Vec<u8> {
+        format!(
+            "BT /F1 12 Tf 72 720 Td <{}> Tj ET",
+            format!("{code:02X}").repeat(n)
+        )
+        .into_bytes()
+    }
+
+    /// K08: pdf-extract sorts a simple font's whole width map for every
+    /// character whose code is not in it. A simple font has at most 256
+    /// codes; widths for more (keyed from `/FirstChar`, which may be above
+    /// 255) are refused before the parser runs.
+    #[test]
+    fn simple_fonts_with_more_widths_than_codes_are_refused() {
+        for (first, n) in [(256, 4096), (0, 257), (100_000, 65_536)] {
+            let bytes = font_page(&widths_font(first, n), b"", &shows_code(1, 16 << 10), 1);
+            let err = refused(&bytes, limits());
+            assert!(matches!(err, Refused::FontWidths), "{err:?}");
+        }
+        // 256 widths (every code) are read.
+        let bytes = font_page(&widths_font(0, 256), b"", TEXT, 1);
+        assert!(extract(&bytes, limits()).unwrap().contains("Hello"));
+    }
+
+    /// K08: a character whose code has no width costs a sort of the width
+    /// map (up to 256 entries) and is charged at that; characters with a
+    /// width are not.
+    #[test]
+    fn missing_widths_are_charged_per_character() {
+        let small = PdfLimits {
+            work_bytes: 64 * MIB,
+            ..limits()
+        };
+        let font = widths_font(32, 95);
+        let n = 128 << 10;
+        let bytes = font_page(&font, b"", &shows_code(1, n), 1);
+        let err = checks(&bytes, small).unwrap_err();
+        assert!(matches!(err, Refused::Work(_)), "{err:?}");
+        let bytes = font_page(&font, b"", &shows_code(b'a', n), 1);
+        assert!(extract(&bytes, small).unwrap().contains("aaaa"));
+        // A core font without widths: its printable codes have one.
+        let bytes = font_page(FONT, b"", &shows_code(b'a', n), 1);
+        assert!(extract(&bytes, small).unwrap().contains("aaaa"));
+        let bytes = font_page(FONT, b"", &shows_code(1, n), 1);
+        let err = checks(&bytes, small).unwrap_err();
+        assert!(matches!(err, Refused::Work(_)), "{err:?}");
+    }
+
+    /// A page that draws form 10 `outer` times; form 10 draws form 11
+    /// `inner` times; form 11 is `content` with font `F1` (`FONT`).
+    fn nested_forms(outer: usize, inner: usize, content: &[u8]) -> Vec<u8> {
+        let mut pdf = Pdf::new();
+        pdf.obj(1, b"<< /Type /Catalog /Pages 2 0 R >>")
+            .obj(2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>")
+            .obj(
+                3,
+                b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R \
+                  /Resources << /XObject << /A 10 0 R >> >> >>",
+            )
+            .stream(4, "/Filter /FlateDecode", &zlib(&repeat("/A Do ", outer)))
+            .obj(5, FONT.as_bytes())
+            .stream(
+                10,
+                "/Type /XObject /Subtype /Form /BBox [0 0 1 1] /Filter /FlateDecode \
+                 /Resources << /XObject << /X 11 0 R >> >>",
+                &zlib(&repeat("/X Do ", inner)),
+            )
+            .stream(
+                11,
+                "/Type /XObject /Subtype /Form /BBox [0 0 1 1] /Filter /FlateDecode \
+                 /Resources << /Font << /F1 5 0 R >> >>",
+                &zlib(content),
+            );
+        pdf.table("/Root 1 0 R")
+    }
+
+    /// r2-K01: the parser parses a Form XObject again and processes each
+    /// of its characters at every draw (characters mapped to nothing never
+    /// reach the text limit). Both are charged per draw.
+    #[test]
+    fn form_draws_are_charged_for_parsing_and_text_each_time() {
+        let text = shows_code(b'a', 1024);
+        let ops = repeat("n\n", 1024);
+        for content in [&text, &ops] {
+            let bytes = nested_forms(300, 300, content);
+            let started = Instant::now();
+            let err = checks(&bytes, limits()).unwrap_err();
+            assert!(matches!(err, Refused::Work(_)), "{err:?}");
+            assert!(started.elapsed() < Duration::from_secs(10));
+        }
+        // A form drawn a few times is read.
+        let bytes = nested_forms(3, 3, &text);
+        assert!(extract(&bytes, limits()).unwrap().contains("aaaa"));
+    }
+
+    /// A page tree of `pages` pages sharing one content stream and
+    /// resources that name `font` (object 5) `names` times, each selected.
+    fn many_font_names(font: &str, names: usize, pages: usize) -> Vec<u8> {
+        let mut fonts = String::new();
+        let mut content = String::from("BT ");
+        for i in 0..names {
+            fonts.push_str(&format!("/F{i} 5 0 R "));
+            content.push_str(&format!("/F{i} 1 Tf "));
+        }
+        content.push_str("ET");
+        let kids: Vec<String> = (0..pages).map(|i| format!("{} 0 R", 100 + i)).collect();
+        let mut pdf = Pdf::new();
+        pdf.obj(1, b"<< /Type /Catalog /Pages 2 0 R >>")
+            .obj(
+                2,
+                format!(
+                    "<< /Type /Pages /Kids [{}] /Count {pages} >>",
+                    kids.join(" ")
+                )
+                .as_bytes(),
+            )
+            .stream(4, "/Filter /FlateDecode", &zlib(content.as_bytes()))
+            .obj(5, font.as_bytes())
+            .obj(6, format!("<< /Font << {fonts} >> >>").as_bytes());
+        for i in 0..pages {
+            let n = u32::try_from(100 + i).unwrap();
+            pdf.obj(
+                n,
+                b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R \
+                  /Resources 6 0 R >>",
+            );
+        }
+        pdf.table("/Root 1 0 R")
+    }
+
+    /// pdf-extract builds a simple font again for every name a page selects
+    /// it by: a core font with an encoding (its metrics matched against
+    /// every code, about 65 µs) far more than the font object's bytes. A
+    /// 30 KB file (100 pages selecting one font by 1000 names) kept the
+    /// parser busy for 6 s and 600 pages for 39 s; each build is charged.
+    #[test]
+    fn font_builds_are_charged_per_name_and_page() {
+        let core = "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica \
+                    /Encoding /WinAnsiEncoding >>";
+        let bytes = many_font_names(core, 1000, 100);
+        let started = Instant::now();
+        let err = checks(&bytes, limits()).unwrap_err();
+        assert!(matches!(err, Refused::Work(_)), "{err:?}");
+        assert!(started.elapsed() < Duration::from_secs(10));
+        // Long /Differences are looked up at every build too.
+        let diffs = format!(
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Foo /Encoding << /Differences [{}] >> >>",
+            "65 /A ".repeat(4096)
+        );
+        let bytes = many_font_names(&diffs, 1000, 10);
+        let err = checks(&bytes, limits()).unwrap_err();
+        assert!(matches!(err, Refused::Work(_)), "{err:?}");
+        // A few fonts on a hundred pages are read.
+        let bytes = many_font_names(core, 4, 100);
+        let small = PdfLimits {
+            work_bytes: 64 * MIB,
+            ..limits()
+        };
+        assert!(extract(&bytes, small).is_ok());
+    }
+
+    /// The work charged for text and font builds against the time of the
+    /// whole read on this machine (`cargo test --release -- --ignored`):
+    /// at least half a byte per nanosecond, a quarter for text (charged
+    /// low on purpose, `TEXT_WORK`; measured 0.31 to 0.38).
+    #[test]
+    #[ignore = "timing"]
+    fn text_and_font_builds_are_charged_at_what_they_cost() {
+        let core = "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica \
+                    /Encoding /WinAnsiEncoding >>";
+        let diffs = format!(
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Foo /Encoding << /Differences [{}] >> >>",
+            "65 /A ".repeat(500)
+        );
+        let literal = format!("BT /F1 12 Tf ({}) Tj ET", "a".repeat(1 << 18)).into_bytes();
+        let cases = [
+            ("text", font_page(FONT, b"", &shows_code(b'a', 1 << 18), 1)),
+            ("literal text", font_page(FONT, b"", &literal, 1)),
+            (
+                "width misses (95)",
+                font_page(&widths_font(32, 95), b"", &shows_code(1, 1 << 16), 1),
+            ),
+            (
+                "width misses (255)",
+                font_page(&widths_font(0, 255), b"", &shows_code(255, 1 << 16), 1),
+            ),
+            ("form text", nested_forms(100, 100, &shows_code(b'a', 1024))),
+            (
+                "form operators",
+                nested_forms(100, 100, &repeat("n\n", 1024)),
+            ),
+            ("core font builds", many_font_names(core, 1000, 20)),
+            ("differences", many_font_names(&diffs, 1000, 20)),
+        ];
+        for (name, bytes) in cases {
+            let passes = |work: usize| {
+                checks(
+                    &bytes,
+                    PdfLimits {
+                        work_bytes: work,
+                        ..limits()
+                    },
+                )
+                .is_ok()
+            };
+            let (mut lo, mut hi) = (1usize, 1usize << 40);
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                if passes(mid) { hi = mid } else { lo = mid + 1 }
+            }
+            let unlimited = PdfLimits {
+                work_bytes: usize::MAX,
+                text_bytes: usize::MAX,
+                ..limits()
+            };
+            let mut best = f64::MAX;
+            for _ in 0..3 {
+                let started = Instant::now();
+                extract(&bytes, unlimited).unwrap();
+                best = best.min(started.elapsed().as_nanos() as f64);
+            }
+            let ratio = lo as f64 / best;
+            eprintln!("{name}: {lo} work in {best:.0} ns: {ratio:.2} work/ns");
+            let least = if name.contains("text") { 0.25 } else { 0.5 };
+            assert!(ratio >= least, "{name}: {ratio}");
+        }
     }
 
     // ---- Walks over what a resource refers to (F-049) -------------------

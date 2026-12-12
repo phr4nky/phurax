@@ -105,7 +105,8 @@ pub struct OidcConfig {
     /// Dotted path to the roles array in the claims.
     #[serde(default = "default_roles_claim")]
     pub roles_claim: String,
-    /// Dotted path to the tenant claim.
+    /// Dotted path to the tenant claim. An empty (or blank) value counts
+    /// as no tenant.
     #[serde(default)]
     pub tenant_claim: Option<String>,
     /// Dotted path to granted permissions (array or space-separated string,
@@ -773,7 +774,11 @@ impl Verifier {
             .tenant_claim
             .as_deref()
             .and_then(|p| claim_path(&claims, p))
-            .and_then(|v| v.as_str().map(String::from));
+            .and_then(|v| v.as_str())
+            // An empty tenant claim is no tenant: namespaced below it would
+            // be the tenant `oidc:<name>:` shared by every such user.
+            .filter(|t| !t.trim().is_empty())
+            .map(String::from);
         let sub = claims
             .get("sub")
             .and_then(|v| v.as_str())
@@ -1573,6 +1578,53 @@ pub(crate) mod tests {
         let directory = v.additional[0].principal(claims);
         assert_eq!(directory.subject, "alice");
         assert_eq!(directory.tenant.as_deref(), Some("acme"));
+    }
+
+    /// An empty tenant claim is no tenant, also at a namespaced provider:
+    /// it never becomes the shared pseudo-tenant `oidc:<name>:`.
+    #[tokio::test]
+    async fn an_empty_tenant_claim_is_no_tenant() {
+        let config: OidcConfig = toml::from_str(&format!(
+            "issuer = \"{STAFF}\"\ntenant_claim = \"org\"\n\
+             [issuers.directory]\nissuer = \"{DIRECTORY}\"\ntenant_claim = \"org\"\n"
+        ))
+        .unwrap();
+        let v = Verifier::with_network(config, false, &Default::default()).unwrap();
+        for empty in ["", " ", "\t"] {
+            let claims = serde_json::json!({ "sub": "alice", "org": empty });
+            for p in [
+                v.principal(claims.clone()),
+                v.additional[0].principal(claims),
+            ] {
+                assert_eq!(p.tenant, None, "tenant claim {empty:?}");
+                assert!(phurax_core::security::Tenant::from_principal(&p).is_err());
+            }
+        }
+        // A real tenant still counts.
+        let claims = serde_json::json!({ "sub": "alice", "org": "acme" });
+        assert_eq!(
+            v.additional[0].principal(claims).tenant.as_deref(),
+            Some("oidc:directory:acme")
+        );
+    }
+
+    /// An empty `sub` is refused at a namespaced provider too: it would
+    /// otherwise be the subject `oidc:<name>:` shared by every such token.
+    #[tokio::test]
+    async fn an_empty_sub_is_refused_at_every_provider() {
+        let v = two_providers().await;
+        for sub in ["", " "] {
+            let token = sign(
+                Key::Directory,
+                serde_json::json!({ "iss": DIRECTORY, "sub": sub, "aud": "api://orders" }),
+            );
+            assert!(v.verify(&token).await.is_err(), "accepted sub {sub:?}");
+            let token = sign(
+                Key::Staff,
+                serde_json::json!({ "iss": STAFF, "sub": sub, "aud": "orders" }),
+            );
+            assert!(v.verify(&token).await.is_err(), "accepted sub {sub:?}");
+        }
     }
 
     #[tokio::test]

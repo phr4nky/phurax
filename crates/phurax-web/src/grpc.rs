@@ -35,8 +35,9 @@
 //!   stream; the caller calls again with a valid credential.
 //! - Every message of a request stream is limited to `http.max_body_bytes`
 //!   and validated. A whole request stream carries at most 1024 times
-//!   `http.max_body_bytes` (1 GiB by default) and at most 1,048,576
-//!   messages; past that the call ends with `RESOURCE_EXHAUSTED`.
+//!   `http.max_body_bytes` (1 GiB by default, received and after
+//!   decompression) and at most 1,048,576 messages; past that the call
+//!   ends with `RESOURCE_EXHAUSTED`.
 //! - `application/grpc` requests over HTTP/2, and gRPC-Web
 //!   (`application/grpc-web`, binary) from browsers over any HTTP version:
 //!   its trailers travel as the last message frame. `grpc-web-text` is
@@ -224,6 +225,17 @@ impl From<Error> for Status {
 /// The code of a gRPC response, for the layers around the handler.
 #[derive(Clone, Copy)]
 struct Outcome(Code);
+
+/// The HTTP status of a gRPC answer that refuses its caller (no or an
+/// invalid credential, access denied), for the refusal report of the
+/// hardening layer: gRPC sends it as HTTP 200. `None` for other answers.
+pub(crate) fn refusal(res: &Response) -> Option<StatusCode> {
+    match res.extensions().get::<Outcome>()? {
+        Outcome(Code::Unauthenticated) => Some(StatusCode::UNAUTHORIZED),
+        Outcome(Code::PermissionDenied) => Some(StatusCode::FORBIDDEN),
+        _ => None,
+    }
+}
 
 /// `grpc-message` is percent-encoded UTF-8.
 fn encode_message(message: &str) -> String {
@@ -705,15 +717,18 @@ async fn read_message<Req: prost::Message + Default>(
 ///
 /// Every message is limited to `http.max_body_bytes` and checked against its
 /// `#[derive(Validate)]` rules before the method sees it. The whole stream
-/// carries at most 1024 times `http.max_body_bytes` and 1,048,576 messages.
+/// carries at most 1024 times `http.max_body_bytes` (received and after
+/// decompression) and 1,048,576 messages.
 pub struct Streaming<T> {
     body: Body,
     /// Received bytes; those before `start` are already read.
     buf: Vec<u8>,
     start: usize,
     max: usize,
-    /// Bytes of the stream so far, and the most it may carry.
+    /// Bytes of the stream so far, and the most it may carry; both the
+    /// bytes received and what its messages decompress to count.
     received: usize,
+    decompressed: usize,
     max_stream: usize,
     /// Messages of the stream so far.
     messages: usize,
@@ -777,6 +792,13 @@ impl<T: prost::Message + Default> Streaming<T> {
                             _ => Error::bad_request(status.message),
                         },
                     )?;
+                    self.decompressed = self.decompressed.saturating_add(bytes.len());
+                    if self.decompressed > self.max_stream {
+                        return Err(Error::too_many_requests(format!(
+                            "the request stream decompresses to more than {} bytes",
+                            self.max_stream
+                        )));
+                    }
                     // Nothing of the message is echoed.
                     let message = T::decode(bytes.as_slice()).map_err(|_| {
                         Error::bad_request("a message of the request stream could not be decoded")
@@ -1142,6 +1164,7 @@ impl<T: prost::Message + Default> __Incoming for Streaming<T> {
             start: 0,
             max,
             received: 0,
+            decompressed: 0,
             max_stream: max.saturating_mul(STREAM_BYTES_FACTOR),
             messages: 0,
             gzip,
@@ -2504,6 +2527,60 @@ mod tests {
                 __status_of(res.headers()).unwrap().code,
                 Code::ResourceExhausted
             );
+        }
+
+        /// The total counts what the messages inflate to, not the gzip
+        /// bytes on the wire: small compressed frames cannot carry more than
+        /// the stream limit to the method.
+        #[tokio::test]
+        async fn request_stream_limit_counts_decompressed_bytes() {
+            use std::io::Write as _;
+            // `http.max_body_bytes` = 1024: the stream may carry 1 MiB.
+            let max = 1024;
+            let max_stream = max * STREAM_BYTES_FACTOR;
+            let message = "z".repeat(max - 8);
+            let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+            gz.write_all(&prost::Message::encode_to_vec(&message))
+                .unwrap();
+            let gz = gz.finish().unwrap();
+            let mut frame = vec![1u8];
+            frame.extend_from_slice(&u32::try_from(gz.len()).unwrap().to_be_bytes());
+            frame.extend_from_slice(&gz);
+            let count = 2 * STREAM_BYTES_FACTOR;
+            let bytes = frame.repeat(count);
+            assert!(
+                bytes.len() < max_stream,
+                "the wire bytes stay below the limit"
+            );
+
+            let gzip_parts = || {
+                let mut req = Request::new(());
+                req.extensions_mut()
+                    .insert(crate::hardening::MaxBodyBytes(max));
+                req.headers_mut()
+                    .insert("grpc-encoding", HeaderValue::from_static("gzip"));
+                req.into_parts().0
+            };
+            let s = <Streaming<String> as __Incoming>::read(&gzip_parts(), chunked(&bytes, 4096))
+                .await
+                .unwrap();
+            let (got, err) = read_all(s).await;
+            let err = err.expect("the stream is refused at the limit");
+            assert_eq!(err.code, Code::ResourceExhausted);
+            assert!(
+                got.len() * message.len() <= max_stream,
+                "{} messages",
+                got.len()
+            );
+
+            // Below the limit, all of it.
+            let small = frame.repeat(STREAM_BYTES_FACTOR / 2);
+            let s = <Streaming<String> as __Incoming>::read(&gzip_parts(), chunked(&small, 4096))
+                .await
+                .unwrap();
+            let (got, err) = read_all(s).await;
+            assert_eq!(err, None);
+            assert_eq!(got.len(), STREAM_BYTES_FACTOR / 2);
         }
 
         #[tokio::test]

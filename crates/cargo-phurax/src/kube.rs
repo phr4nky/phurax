@@ -16,7 +16,6 @@
 //! the manifests, only references.
 
 use std::fmt::Write as _;
-use std::fs;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
@@ -94,7 +93,10 @@ fn k8s_name(name: &str) -> Result<String> {
         && n.starts_with(|c: char| c.is_ascii_lowercase())
         && !n.ends_with('-');
     if !ok {
-        bail!("`{name}` cannot be a Kubernetes name (lowercase letters, digits, `-`, at most 63)");
+        bail!(
+            "`{}` cannot be a Kubernetes name (lowercase letters, digits, `-`, at most 63)",
+            crate::term::safe(name)
+        );
     }
     Ok(n)
 }
@@ -233,8 +235,9 @@ fn q(s: &str) -> String {
 /// Reads the package name and version from `Cargo.toml` and the port from
 /// `phurax.toml` (`[prod]` overrides the top level).
 pub fn project(dir: &Path) -> Result<(String, String, u16)> {
-    let text = fs::read_to_string(dir.join("Cargo.toml"))
+    let manifest = crate::fsx::checkout_file(dir, "Cargo.toml")?
         .with_context(|| format!("no Cargo.toml in {}", dir.display()))?;
+    let text = crate::fsx::read_checkout(&manifest)?;
     let doc: DocumentMut = text.parse()?;
     let pkg = doc
         .get("package")
@@ -250,7 +253,8 @@ pub fn project(dir: &Path) -> Result<(String, String, u16)> {
         .unwrap_or("latest")
         .to_string();
     let mut port = 8080u16;
-    if let Ok(cfg) = fs::read_to_string(dir.join("phurax.toml")) {
+    if let Some(cfg) = crate::fsx::checkout_file(dir, "phurax.toml")? {
+        let cfg = crate::fsx::read_checkout(&cfg)?;
         let cfg: DocumentMut = cfg.parse().context("phurax.toml is not valid TOML")?;
         let read = |t: Option<&toml_edit::Item>| {
             t.and_then(|s| s.get("server"))
@@ -306,7 +310,7 @@ pub fn render(name: &str, version: &str, port: u16, o: &KubeOptions) -> Result<S
         .clone()
         .unwrap_or_else(|| format!("{app}:{version}"));
     if image.contains(char::is_whitespace) {
-        bail!("invalid image `{image}`");
+        bail!("invalid image `{}`", crate::term::safe(&image));
     }
     let ns = match &o.namespace {
         Some(n) => format!("\n  namespace: {}", k8s_name(n)?),
@@ -663,6 +667,7 @@ spec:
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
     fn manifests_are_hardened() {
@@ -1058,6 +1063,42 @@ mod tests {
                 }
             )
             .is_err()
+        );
+    }
+
+    /// `package.name` comes from the checkout: an invalid one is named
+    /// with visible escapes, not raw control characters.
+    #[test]
+    fn invalid_names_are_escaped_in_the_error() {
+        let e = k8s_name("x\u{1b}]0;T\u{7}").unwrap_err().to_string();
+        assert!(!e.contains('\u{1b}') && !e.contains('\u{7}'), "{e}");
+        assert!(e.contains("x\\u{1b}]0;T\\u{7}"), "{e}");
+    }
+
+    /// `Cargo.toml` and `phurax.toml` are read only as regular files of the
+    /// checkout: a link could point at any file, whose lines a parse error
+    /// would quote.
+    #[cfg(unix)]
+    #[test]
+    fn linked_project_files_are_refused() {
+        let root = tempfile::tempdir().unwrap();
+        let secret = root.path().join("secret");
+        fs::write(&secret, "TOKEN=MARKER123\n").unwrap();
+        let dir = root.path().join("p");
+        fs::create_dir_all(&dir).unwrap();
+        std::os::unix::fs::symlink(&secret, dir.join("Cargo.toml")).unwrap();
+        let e = format!("{:#}", project(&dir).unwrap_err());
+        assert!(
+            e.contains("symbolic link") && !e.contains("MARKER123"),
+            "{e}"
+        );
+        fs::remove_file(dir.join("Cargo.toml")).unwrap();
+        fs::write(dir.join("Cargo.toml"), "[package]\nname = \"orders\"\n").unwrap();
+        std::os::unix::fs::symlink(&secret, dir.join("phurax.toml")).unwrap();
+        let e = format!("{:#}", project(&dir).unwrap_err());
+        assert!(
+            e.contains("symbolic link") && !e.contains("MARKER123"),
+            "{e}"
         );
     }
 

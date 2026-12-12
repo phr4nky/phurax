@@ -18,20 +18,22 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 
 /// The directory of the nearest `Cargo.toml` at or above `dir`, as cargo
-/// finds it without `--manifest-path`.
+/// finds it without `--manifest-path`. The manifest must be a regular file,
+/// not a symbolic link: cargo would read the file it points to and quote
+/// its lines in the error that `sbom` and `audit` pass on.
 pub fn manifest_dir(dir: &Path) -> Result<PathBuf> {
-    dir.ancestors()
-        .find(|d| d.join("Cargo.toml").is_file())
-        .map(Path::to_path_buf)
-        .with_context(|| {
-            format!(
-                "could not find Cargo.toml in {} or any parent directory",
-                dir.display()
-            )
-        })
+    for d in dir.ancestors() {
+        if crate::fsx::checkout_file(d, "Cargo.toml")?.is_some() {
+            return Ok(d.to_path_buf());
+        }
+    }
+    anyhow::bail!(
+        "could not find Cargo.toml in {} or any parent directory",
+        dir.display()
+    )
 }
 
 /// A directory to start cargo from in which it finds none of the project's
@@ -53,13 +55,24 @@ pub fn neutral_dir(project: &Path, cargo_home: Option<&Path>) -> PathBuf {
 
 /// The cargo configuration files of the project that cargo started in
 /// `dir` would read (`.cargo/config.toml`, `.cargo/config` in `dir` and its
-/// parents), without the user's own one in `cargo_home`.
+/// parents, and the files they `include`), without the user's own one in
+/// `cargo_home`.
 pub fn project_configs(dir: &Path, cargo_home: Option<&Path>) -> Vec<PathBuf> {
     dir.ancestors()
         .map(|d| d.join(".cargo"))
         .filter(|d| cargo_home.is_none_or(|h| d != h))
         .flat_map(|d| [d.join("config.toml"), d.join("config")])
         .filter(|f| f.is_file())
+        .flat_map(|f| {
+            let mut files = vec![f.clone()];
+            files.extend(
+                crate::shadow::with_includes(&f)
+                    .into_iter()
+                    .map(|(p, _)| p)
+                    .filter(|p| *p != f),
+            );
+            files
+        })
         .collect()
 }
 
@@ -133,6 +146,16 @@ mod tests {
         std::fs::write(project.join("Cargo.toml"), "[package]\n").unwrap();
         assert_eq!(manifest_dir(&project.join("src")).unwrap(), project);
         assert!(manifest_dir(root.path()).is_err());
+        // A linked manifest is refused, not followed.
+        #[cfg(unix)]
+        {
+            let other = root.path().join("q");
+            std::fs::create_dir_all(&other).unwrap();
+            std::os::unix::fs::symlink(project.join("Cargo.toml"), other.join("Cargo.toml"))
+                .unwrap();
+            let e = format!("{:#}", manifest_dir(&other).unwrap_err());
+            assert!(e.contains("symbolic link"), "{e}");
+        }
 
         // A cargo home inside the project is no way out.
         let inside = project.join(".cargo-home");
@@ -168,6 +191,20 @@ mod tests {
         let hint = config_hint(&found);
         assert!(hint.contains("--checkout-config"), "{hint}");
         assert!(hint.contains("config.toml"), "{hint}");
+        // Files it includes are part of it.
+        std::fs::write(
+            project.join(".cargo/config.toml"),
+            "include = [\"more.toml\"]\n",
+        )
+        .unwrap();
+        std::fs::write(project.join(".cargo/more.toml"), "[build]\n").unwrap();
+        assert_eq!(
+            project_configs(&project, Some(&home)),
+            vec![
+                project.join(".cargo/config.toml"),
+                project.join(".cargo/more.toml")
+            ]
+        );
     }
 
     /// End to end with the cargo running these tests: a `[build] rustc` in

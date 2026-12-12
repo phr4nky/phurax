@@ -299,6 +299,10 @@ async fn client_options(
 /// certificate or host name check (`tlsInsecure`,
 /// `tlsAllowInvalidCertificates`, `tlsAllowInvalidHostnames`). `None` for
 /// verified TLS and for Unix sockets only.
+///
+/// Read like the driver does: option values are percent-decoded (names
+/// too, which only makes the check stricter), and a host is a Unix socket
+/// only with a literal, lower-case `.sock` suffix.
 fn plaintext(url: &str) -> Option<&'static str> {
     let srv = url.starts_with("mongodb+srv://");
     let rest = url.split_once("://").map_or(url, |(_, r)| r);
@@ -308,19 +312,15 @@ fn plaintext(url: &str) -> Option<&'static str> {
     };
     let hosts = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
     let hosts = hosts.split('/').next().unwrap_or_default();
-    if !hosts.is_empty()
-        && hosts
-            .split(',')
-            .all(|h| h.to_ascii_lowercase().ends_with(".sock"))
-    {
+    if !hosts.is_empty() && hosts.split(',').all(|h| h.ends_with(".sock")) {
         return None;
     }
     let mut tls = srv;
     let mut unverified = false;
     for pair in query.split('&') {
         let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-        let on = v.eq_ignore_ascii_case("true");
-        match k.to_ascii_lowercase().as_str() {
+        let on = percent_decode(v).eq_ignore_ascii_case("true");
+        match percent_decode(k).to_ascii_lowercase().as_str() {
             "tls" | "ssl" => tls = on,
             "tlsinsecure" | "tlsallowinvalidcertificates" | "tlsallowinvalidhostnames" => {
                 unverified |= on;
@@ -337,6 +337,28 @@ fn plaintext(url: &str) -> Option<&'static str> {
     } else {
         None
     }
+}
+
+/// `s` with `%XX` escapes decoded (invalid UTF-8 replaced), as the driver
+/// decodes connection string option values.
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        let hex = |c: u8| (c as char).to_digit(16);
+        if b[i] == b'%'
+            && i + 2 < b.len()
+            && let (Some(h), Some(l)) = (hex(b[i + 1]), hex(b[i + 2]))
+        {
+            out.push((h * 16 + l) as u8);
+            i += 3;
+            continue;
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// The prod check of `url` (see [`plaintext`]): an error unless
@@ -384,6 +406,33 @@ mod transport_tests {
             "mongodb://db.internal/app?TLS=TRUE&tlsInsecure=false",
             "mongodb+srv://u:p@cluster.example/app",
             "mongodb://%2Ftmp%2Fmongodb-27017.sock/app",
+        ] {
+            assert!(check_transport(url, true, false).is_ok(), "{url}");
+        }
+    }
+
+    /// r2-K02 / r2-K23: the driver percent-decodes option values and takes
+    /// only a literal lower-case `.sock` host for a Unix socket; the prod
+    /// check reads the URL the same way.
+    #[test]
+    fn prod_check_reads_the_url_like_the_driver() {
+        for url in [
+            "mongodb://db.internal/app?tls=true&tlsInsecure=%74rue",
+            "mongodb://db.internal/app?tls=true&tlsInsecure=%54RUE",
+            "mongodb://db.internal/app?tls=true&tlsAllowInvalidCertificates=tru%65",
+            "mongodb://db.internal/app?tls=true&%74lsAllowInvalidHostnames=true",
+            "mongodb+srv://cluster.example/app?tls=fals%65",
+            "mongodb://db.internal/app?tls=%74rue&tls=false",
+            "mongodb://DB.SOCK/app",
+            "mongodb://db.Sock/app",
+            "mongodb://%2Ftmp%2Fm.sock,db.SOCK/app",
+        ] {
+            assert!(check_transport(url, true, false).is_err(), "{url}");
+        }
+        for url in [
+            "mongodb://db.internal/app?tls=%74rue",
+            "mongodb://db.internal/app?tls=true&tlsInsecure=fals%65",
+            "mongodb://%2Ftmp%2Fa.sock,%2Ftmp%2Fb.sock/app",
         ] {
             assert!(check_transport(url, true, false).is_ok(), "{url}");
         }

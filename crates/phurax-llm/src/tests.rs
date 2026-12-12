@@ -1848,6 +1848,86 @@ mod agents {
         );
     }
 
+    /// The SSE of a model turn that calls `t_cancel` for each order.
+    fn cancel_stream(orders: &[u64]) -> Value {
+        let mut sse = String::from(
+            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"model\":\"claude-opus-5-5\",\"usage\":{\"input_tokens\":12,\"output_tokens\":1}}}\n\n",
+        );
+        for (i, order) in orders.iter().enumerate() {
+            let start = json!({"type": "content_block_start", "index": i,
+                "content_block": {"type": "tool_use", "id": format!("tu_{i}"), "name": "t_cancel", "input": {}}});
+            let delta = json!({"type": "content_block_delta", "index": i,
+                "delta": {"type": "input_json_delta", "partial_json": json!({"order": order}).to_string()}});
+            sse.push_str(&format!(
+                "event: content_block_start\ndata: {start}\n\nevent: content_block_delta\ndata: {delta}\n\n"
+            ));
+        }
+        let end = json!({"type": "message_delta", "delta": {"stop_reason": "tool_use"},
+            "usage": {"output_tokens": 9}});
+        sse.push_str(&format!(
+            "event: message_delta\ndata: {end}\n\nevent: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n"
+        ));
+        Value::String(sse)
+    }
+
+    /// K47: a streamed run calls no tool once the caller's credential is
+    /// due to be checked again (`revalidate_at`), also those the model
+    /// asked for in the same turn; before that they run.
+    #[tokio::test]
+    async fn streamed_runs_call_no_tool_after_revalidate_at() {
+        const CANCELLING: AgentSpec = AgentSpec {
+            name: "CancellingAgent",
+            instructions: "You cancel orders.",
+            purpose: None,
+            model: None,
+            tools: &["t_cancel"],
+            mcp: &[],
+            agents: &[],
+            max_steps: 4,
+            approve: &[],
+            approvers: &[],
+        };
+        let (fake, base) = fake().await;
+        let c = container(config(&base, "")).await;
+        let agent = Agent::build(&c, CANCELLING).await.unwrap();
+        let now = crate::approval::now_secs();
+        let caller = |revalidate_at: u64| {
+            let mut p = support("acme");
+            p.claims =
+                json!({"auth": "api_key", "api_key_id": "k1", "revalidate_at": revalidate_at});
+            p
+        };
+
+        fake.queue(200, cancel_stream(&[4701, 4702]));
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let err = agent
+            .chat_streamed(
+                Chat::new()
+                    .user("Cancel 4701 and 4702")
+                    .on_behalf_of(&caller(now - 1)),
+                tx,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.status().as_u16(), 401, "{err}");
+        assert_eq!(cancelled(4701) + cancelled(4702), 0, "no queued call ran");
+
+        fake.queue(200, cancel_stream(&[4703, 4704]));
+        fake.queue(200, anthropic_stream(&["Both cancelled."], "end_turn"));
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let reply = agent
+            .chat_streamed(
+                Chat::new()
+                    .user("Cancel 4703 and 4704")
+                    .on_behalf_of(&caller(now + 900)),
+                tx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(reply.text, "Both cancelled.");
+        assert_eq!(cancelled(4703) + cancelled(4704), 2);
+    }
+
     /// Orders `t_cancel` cancelled (tests run in parallel: each uses its own).
     static CANCELLED: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 
@@ -1907,6 +1987,42 @@ mod agents {
             .run(&support("acme"), "Cancel the order")
             .await
             .unwrap()
+    }
+
+    /// K51: one caller cannot fill the memory approval store: beyond 100
+    /// waiting calls its runs no longer pause (`429`), another caller's do.
+    #[tokio::test]
+    async fn one_caller_cannot_fill_the_approval_store() {
+        let (fake, base) = fake().await;
+        let c = container(config(&base, HUMAN)).await;
+        let agent = Agent::build(&c, APPROVING).await.unwrap();
+        for order in 0..100 {
+            assert!(paused(&fake, &agent, order).await.pending.is_some());
+        }
+        fake.queue(
+            200,
+            tool_use(json!([
+                {"type": "tool_use", "id": "tu_2", "name": "t_cancel", "input": {"order": 1}},
+            ])),
+        );
+        let err = agent
+            .run(&support("acme"), "Cancel the order")
+            .await
+            .unwrap_err();
+        assert_eq!(err.status().as_u16(), 429, "{err}");
+        let other = {
+            let mut p = Principal::new("ola", ["support"]);
+            p.tenant = Some("acme".into());
+            p
+        };
+        fake.queue(
+            200,
+            tool_use(json!([
+                {"type": "tool_use", "id": "tu_2", "name": "t_cancel", "input": {"order": 2}},
+            ])),
+        );
+        let reply = agent.run(&other, "Cancel the order").await.unwrap();
+        assert!(reply.pending.is_some(), "another caller still pauses");
     }
 
     /// Human oversight: a sensitive call waits for one decision by someone

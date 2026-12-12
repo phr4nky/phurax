@@ -148,32 +148,51 @@ fn git_ignores(root: &Path, git_dir: &Path, rel: &Path) -> Option<bool> {
     }
 }
 
+/// Whether `text` matches `pattern`, where `is_star(p)` is an item that
+/// matches any run of items and `one(p, t)` decides a single item. Only the
+/// last star is retried on a mismatch (a match for it is also one for every
+/// earlier star), so the work is at most `pattern.len() * text.len()` steps
+/// however many stars the pattern has: the checkout writes the patterns.
+fn wildcard<P, T>(
+    pattern: &[P],
+    text: &[T],
+    is_star: impl Fn(&P) -> bool,
+    one: impl Fn(&P, &T) -> bool,
+) -> bool {
+    let (mut p, mut t) = (0, 0);
+    let mut retry: Option<(usize, usize)> = None;
+    while t < text.len() {
+        if p < pattern.len() && is_star(&pattern[p]) {
+            retry = Some((p, t));
+            p += 1;
+        } else if p < pattern.len() && one(&pattern[p], &text[t]) {
+            p += 1;
+            t += 1;
+        } else if let Some((sp, st)) = retry {
+            retry = Some((sp, st + 1));
+            p = sp + 1;
+            t = st + 1;
+        } else {
+            return false;
+        }
+    }
+    pattern[p..].iter().all(is_star)
+}
+
 /// One `.dockerignore` glob segment: `*` and `?` within a segment.
 fn glob_segment(pattern: &[u8], name: &[u8]) -> bool {
-    match (pattern.first(), name.first()) {
-        (None, None) => true,
-        (Some(b'*'), _) => {
-            glob_segment(&pattern[1..], name)
-                || (!name.is_empty() && glob_segment(pattern, &name[1..]))
-        }
-        (Some(b'?'), Some(_)) => glob_segment(&pattern[1..], &name[1..]),
-        (Some(p), Some(n)) if p == n => glob_segment(&pattern[1..], &name[1..]),
-        _ => false,
-    }
+    wildcard(pattern, name, |p| *p == b'*', |p, n| *p == b'?' || p == n)
 }
 
 /// A path (segments) against a pattern (segments, `**` for any number of
 /// directories).
 fn glob_path(pattern: &[&str], path: &[&str]) -> bool {
-    match pattern.first() {
-        None => path.is_empty(),
-        Some(&"**") => (0..=path.len()).any(|i| glob_path(&pattern[1..], &path[i..])),
-        Some(p) => {
-            !path.is_empty()
-                && glob_segment(p.as_bytes(), path[0].as_bytes())
-                && glob_path(&pattern[1..], &path[1..])
-        }
-    }
+    wildcard(
+        pattern,
+        path,
+        |p| *p == "**",
+        |p, seg| glob_segment(p.as_bytes(), seg.as_bytes()),
+    )
 }
 
 /// Whether Docker leaves `rel` (relative to the build context, `/`
@@ -233,7 +252,7 @@ fn context_relative(key: &Path, ctx: &Path) -> Option<String> {
 /// Whether the ignore file at `path` leaves `rel` out. An unreadable ignore
 /// file protects nothing.
 fn ignore_file_excludes(path: &Path, rel: &str) -> bool {
-    fs::read_to_string(path).is_ok_and(|rules| docker_ignores(&rules, rel))
+    crate::fsx::read_checkout(path).is_ok_and(|rules| docker_ignores(&rules, rel))
 }
 
 /// The problem with `d` as the build context of `key`, if `d` holds a
@@ -442,7 +461,8 @@ fn not_committable(dir: &Path, key: &Path, allow: bool) -> Result<Option<String>
     if problems.is_empty() {
         return Ok(None);
     }
-    let problem = format!(
+    // File and directory names come from the checkout.
+    let problem = crate::term::safe(&format!(
         "{}: {}. Add `/{}/` (or `*.key`) to .gitignore and `/{}/` (or `**/*.key`) to \
          .dockerignore, or pass --dir with a directory outside the repository",
         key.display(),
@@ -455,7 +475,7 @@ fn not_committable(dir: &Path, key: &Path, allow: bool) -> Result<Option<String>
             || dir.display().to_string(),
             |d| d.to_string_lossy().into_owned()
         ),
-    );
+    ));
     if allow {
         Ok(Some(format!("warning: {problem}.\n\n")))
     } else {
@@ -829,6 +849,57 @@ mod tests {
         .unwrap();
         ca(&dir, "test CA", 30, false, false).unwrap();
         issue(&dir, "api.internal", &[], Usage::Both, 30, false).unwrap();
+        fs::remove_dir_all(project).unwrap();
+    }
+
+    /// Patterns full of `*` or `**/` take time in proportion to their size,
+    /// not exponential in it, and still match as before.
+    #[test]
+    fn glob_matching_is_bounded_and_correct() {
+        let start = std::time::Instant::now();
+        let stars = format!("{}x", "*".repeat(2000));
+        assert!(!docker_ignores(&stars, "pki/ca.key"));
+        let deep = format!("{}nomatch", "**/".repeat(3000));
+        assert!(!docker_ignores(&deep, "pki/ca.key"));
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(2),
+            "{:?}",
+            start.elapsed()
+        );
+        for (rules, rel, want) in [
+            ("*.key", "ca.key", true),
+            ("**/*.key", "pki/ca.key", true),
+            ("pki", "pki/ca.key", true),
+            ("/pki/", "pki/ca.key", true),
+            ("p?i/*.k*y", "pki/ca.key", true),
+            ("a*b*c", "aXbYc", true),
+            ("a*b*c", "aXbY", false),
+            ("**/sub/**/c?.key", "x/sub/y/z/ca.key", true),
+            ("**/sub/**/c?.key", "x/sub/ca.key", true),
+            ("**/sub/**/c?.key", "x/other/ca.key", false),
+            ("*.key\n!ca.key", "ca.key", false),
+            ("*.pem", "pki/ca.key", false),
+        ] {
+            assert_eq!(docker_ignores(rules, rel), want, "{rules} {rel}");
+        }
+    }
+
+    /// File names in the error come from the checkout: control characters
+    /// in them are written as visible escapes.
+    #[cfg(unix)]
+    #[test]
+    fn file_names_in_problems_are_escaped() {
+        let project = tmp();
+        fs::write(project.join("Cargo.toml"), "[package]\nname = \"x\"\n").unwrap();
+        fs::write(project.join("Dockerfile.\u{1b}]0;T\u{7}"), "FROM scratch\n").unwrap();
+        let err = ca(&project.join("pki"), "test CA", 30, false, false)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("no .dockerignore"), "{err}");
+        assert!(!err.contains('\u{1b}') && !err.contains('\u{7}'), "{err}");
+        assert!(err.contains("Dockerfile.\\u{1b}]0;T\\u{7}"), "{err}");
+        let warning = ca(&project.join("pki"), "test CA", 30, false, true).unwrap();
+        assert!(!warning.contains('\u{1b}'), "{warning}");
         fs::remove_dir_all(project).unwrap();
     }
 

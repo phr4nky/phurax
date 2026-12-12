@@ -174,6 +174,10 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
                 (&&::phurax::core::validate::Probe(&__msg)).__phurax_validate()?;
             }
         };
+        // Dedupe records are kept per module, type, method and topic:
+        // same-named consumers elsewhere do not share them.
+        let record_suffix = format!("::{handler_name}@{}", topic.value());
+        let record_name = quote!(::core::concat!(::core::module_path!(), #record_suffix));
         let handler = if incoming.idempotent {
             // Expands to the handler only where `phurax::idempotency` exists;
             // elsewhere to one error that says what is missing.
@@ -186,7 +190,7 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
                             let __processed = ::std::sync::Arc::clone(&__processed);
                             async move {
                                 #validate
-                                __processed.run(#handler_name, &__id, #call).await
+                                __processed.run(#record_name, &__id, #call).await
                             }
                         },
                     ))
@@ -242,4 +246,36 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
             #(#registrations)*
         };
     })
+}
+
+#[cfg(test)]
+mod tests {
+    /// Dedupe records of `#[incoming(…, idempotent)]` are kept per module,
+    /// type, method and topic: same-named consumers in other modules or on
+    /// other topics do not share them.
+    #[test]
+    fn idempotency_records_name_the_module_and_the_topic() {
+        let consumer = quote::quote! {
+            impl Handler {
+                #[incoming("orders.a", idempotent)]
+                async fn on_event(&self, e: Event) -> Result<()> { Ok(()) }
+            }
+        };
+        let out = super::expand(Default::default(), consumer)
+            .unwrap()
+            .to_string()
+            .replace(' ', "");
+        let run = out
+            .split("__processed.run(")
+            .nth(1)
+            .expect("an idempotent handler")
+            .split(",&__id")
+            .next()
+            .unwrap()
+            .to_string();
+        assert!(run.contains("module_path!()"), "{run}");
+        assert!(run.contains("\"::Handler::on_event@orders.a\""), "{run}");
+        // Logs and the Dev UI keep the short name.
+        assert!(out.contains("handler:\"Handler::on_event\""), "{out}");
+    }
 }

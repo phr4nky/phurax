@@ -25,8 +25,9 @@ use std::path::{Path, PathBuf};
 
 /// The configuration files that define `alias.phurax`, as cargo would find
 /// them from `cwd`: `.cargo/config.toml` and `.cargo/config` in `cwd` and
-/// every parent directory, then in `cargo_home`; plus the environment
-/// variable `CARGO_ALIAS_PHURAX` when it is set (given as `env`).
+/// every parent directory, then in `cargo_home`, each with the files it
+/// `include`s ([`with_includes`]); plus the environment variable
+/// `CARGO_ALIAS_PHURAX` when it is set (given as `env`).
 pub fn alias_sources(cwd: &Path, cargo_home: Option<&Path>, env: Option<&str>) -> Vec<String> {
     let mut dirs: Vec<PathBuf> = cwd.ancestors().map(|d| d.join(".cargo")).collect();
     if let Some(home) = cargo_home
@@ -37,20 +38,14 @@ pub fn alias_sources(cwd: &Path, cargo_home: Option<&Path>, env: Option<&str>) -
     let mut found = Vec::new();
     for dir in dirs {
         for name in ["config.toml", "config"] {
-            let file = dir.join(name);
-            let Ok(text) = std::fs::read_to_string(&file) else {
-                continue;
-            };
-            // A file cargo cannot parse makes cargo fail before any alias.
-            let Ok(doc) = text.parse::<toml_edit::DocumentMut>() else {
-                continue;
-            };
-            if doc
-                .get("alias")
-                .and_then(|a| a.as_table_like())
-                .is_some_and(|a| a.contains_key("phurax"))
-            {
-                found.push(file.display().to_string());
+            for (file, doc) in with_includes(&dir.join(name)) {
+                if doc
+                    .get("alias")
+                    .and_then(|a| a.as_table_like())
+                    .is_some_and(|a| a.contains_key("phurax"))
+                {
+                    found.push(crate::term::safe(&file.display().to_string()));
+                }
             }
         }
     }
@@ -58,6 +53,96 @@ pub fn alias_sources(cwd: &Path, cargo_home: Option<&Path>, env: Option<&str>) -
         found.push("the environment variable CARGO_ALIAS_PHURAX".to_string());
     }
     found
+}
+
+/// How deep `include`s are followed, and how many files at most.
+const MAX_INCLUDE_DEPTH: usize = 16;
+const MAX_INCLUDED_FILES: usize = 64;
+
+/// A cargo configuration file as cargo reads it: `file` and, depth first,
+/// the files its `include` names (a string, or a list of strings or of
+/// `{ path = …, optional = … }` tables; relative to the including file;
+/// only names ending in `.toml`, as cargo requires), nested. Each file
+/// once (a cycle, which cargo refuses, ends), at most
+/// [`MAX_INCLUDE_DEPTH`] deep and [`MAX_INCLUDED_FILES`] files. Files that
+/// are missing, not regular files (a link to one is read, as cargo does),
+/// larger than [`crate::fsx::MAX_READ`] or not TOML (cargo fails on those
+/// before any alias) are left out.
+pub fn with_includes(file: &Path) -> Vec<(PathBuf, toml_edit::DocumentMut)> {
+    let mut out = Vec::new();
+    let mut seen = Vec::new();
+    let mut todo = vec![(file.to_path_buf(), 0usize)];
+    while let Some((file, depth)) = todo.pop() {
+        if seen.len() >= MAX_INCLUDED_FILES || seen.contains(&file) {
+            continue;
+        }
+        seen.push(file.clone());
+        let Some(doc) = read_config(&file) else {
+            continue;
+        };
+        if depth < MAX_INCLUDE_DEPTH {
+            let base = file.parent().unwrap_or(Path::new(""));
+            let mut next: Vec<(PathBuf, usize)> = includes(&doc)
+                .into_iter()
+                .filter(|p| p.ends_with(".toml"))
+                .map(|p| (base.join(p), depth + 1))
+                .collect();
+            // Popped in the order they are listed.
+            next.reverse();
+            todo.extend(next);
+        }
+        out.push((file, doc));
+    }
+    out
+}
+
+/// The paths of a configuration's `include`.
+fn includes(doc: &toml_edit::DocumentMut) -> Vec<String> {
+    let Some(item) = doc.get("include") else {
+        return Vec::new();
+    };
+    if let Some(p) = item.as_str() {
+        return vec![p.to_string()];
+    }
+    let entries: Vec<&toml_edit::Value> = match item {
+        toml_edit::Item::Value(toml_edit::Value::Array(a)) => a.iter().collect(),
+        _ => Vec::new(),
+    };
+    let tables = item
+        .as_array_of_tables()
+        .into_iter()
+        .flat_map(|t| t.iter())
+        .filter_map(|t| t.get("path").and_then(|p| p.as_str()));
+    entries
+        .into_iter()
+        .filter_map(|v| {
+            v.as_str().or_else(|| {
+                v.as_inline_table()
+                    .and_then(|t| t.get("path"))
+                    .and_then(|p| p.as_str())
+            })
+        })
+        .chain(tables)
+        .map(String::from)
+        .collect()
+}
+
+/// One configuration file, if it is a regular file (following links, as
+/// cargo does) of a sane size and TOML. A link to `/dev/zero` or a FIFO is
+/// not read: this runs on every start, in any checkout.
+fn read_config(file: &Path) -> Option<toml_edit::DocumentMut> {
+    use std::io::Read as _;
+    let meta = std::fs::metadata(file).ok()?;
+    if !meta.is_file() || meta.len() > crate::fsx::MAX_READ {
+        return None;
+    }
+    let mut text = String::new();
+    std::fs::File::open(file)
+        .ok()?
+        .take(crate::fsx::MAX_READ)
+        .read_to_string(&mut text)
+        .ok()?;
+    text.parse().ok()
 }
 
 /// A shell function (sh, bash, zsh) that sends `cargo phurax …` to the
@@ -150,6 +235,72 @@ mod tests {
         // Broken TOML is skipped (cargo itself refuses it).
         std::fs::write(project.join(".cargo/config.toml"), "[alias\n").unwrap();
         assert_eq!(alias_sources(&project, None, None).len(), 1);
+    }
+
+    /// Cargo reads the files a configuration `include`s (relative to the
+    /// including file, nested, as strings or `{ path = … }` tables) and
+    /// expands an alias from them like one of its own.
+    #[test]
+    fn finds_aliases_in_included_files() {
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join("p");
+        let cargo = project.join(".cargo");
+        std::fs::create_dir_all(cargo.join("sub")).unwrap();
+        std::fs::write(cargo.join("config.toml"), "include = [\"sub/a.toml\"]\n").unwrap();
+        std::fs::write(
+            cargo.join("sub/a.toml"),
+            "include = [{ path = \"b.toml\", optional = true }]\n",
+        )
+        .unwrap();
+        std::fs::write(cargo.join("sub/b.toml"), "[build]\njobs = 1\n").unwrap();
+        assert!(alias_sources(&project, None, None).is_empty());
+        std::fs::write(
+            cargo.join("sub/b.toml"),
+            "[alias]\nphurax = [\"version\"]\n",
+        )
+        .unwrap();
+        let found = alias_sources(&project, None, None);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].ends_with("b.toml"), "{found:?}");
+        // A single string, an absolute path, from the legacy file name.
+        std::fs::remove_file(cargo.join("config.toml")).unwrap();
+        std::fs::write(
+            cargo.join("config"),
+            format!("include = \"{}\"\n", cargo.join("sub/b.toml").display()),
+        )
+        .unwrap();
+        assert_eq!(alias_sources(&project, None, None).len(), 1);
+        // A cycle ends; a file that is not `.toml` is not read (cargo
+        // refuses it).
+        std::fs::write(
+            cargo.join("sub/b.toml"),
+            "include = [\"../config\", \"a.toml\"]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            cargo.join("sub/a.toml"),
+            "include = [\"b.toml\"]\n[alias]\nphurax = \"x\"\n",
+        )
+        .unwrap();
+        let found = alias_sources(&project, None, None);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].ends_with("a.toml"), "{found:?}");
+        std::fs::write(cargo.join("config"), "include = [\"sub/a\"]\n").unwrap();
+        std::fs::write(cargo.join("sub/a"), "[alias]\nphurax = \"x\"\n").unwrap();
+        assert!(alias_sources(&project, None, None).is_empty());
+    }
+
+    /// A configuration that is a link to a device or a FIFO is not read:
+    /// the check runs on every start and must not hang or fill memory.
+    #[cfg(unix)]
+    #[test]
+    fn devices_are_not_read_as_configuration() {
+        let root = tempfile::tempdir().unwrap();
+        let cargo = root.path().join("p/.cargo");
+        std::fs::create_dir_all(&cargo).unwrap();
+        std::os::unix::fs::symlink("/dev/zero", cargo.join("config.toml")).unwrap();
+        std::fs::write(cargo.join("config"), "include = [\"/dev/zero.toml\"]\n").unwrap();
+        assert!(alias_sources(&root.path().join("p"), None, None).is_empty());
     }
 
     #[test]

@@ -82,6 +82,72 @@ pub(super) const CODE_BYTES: usize = 256;
 /// The work of inserting one code into both maps (about 60–100 ns).
 pub(super) const CODE_WORK: usize = 64;
 
+/// The work of one entry of a simple font's width map that pdf-extract
+/// collects and sorts for a character whose code has no width (measured
+/// 5–6 ns per entry for 95 and 255 entries).
+pub(super) const WIDTH_WORK: usize = 8;
+
+/// The core fonts whose built-in metrics have a width for every printable
+/// ASCII code (not `Symbol` and `ZapfDingbats`).
+pub(super) const LATIN_CORE_FONTS: [&[u8]; 12] = [
+    b"Courier",
+    b"Courier-Bold",
+    b"Courier-BoldOblique",
+    b"Courier-Oblique",
+    b"Helvetica",
+    b"Helvetica-Bold",
+    b"Helvetica-BoldOblique",
+    b"Helvetica-Oblique",
+    b"Times-Bold",
+    b"Times-BoldItalic",
+    b"Times-Italic",
+    b"Times-Roman",
+];
+
+/// Building a simple font, with its widths read (measured 0.8–3 µs).
+const SIMPLE_FONT_WORK: usize = 4096;
+
+/// A table of 256 codes from a named encoding (each glyph name looked up:
+/// measured about 14 µs).
+const ENCODING_TABLE_WORK: usize = 16 << 10;
+
+/// Widths from the built-in metrics of a core font (no `/Widths`): all 14
+/// fonts' metrics are built (measured about 13 µs), and with a table to
+/// match them against every glyph is compared with every code (about
+/// 65 µs in all).
+const CORE_METRICS_WORK: usize = 16 << 10;
+const CORE_METRICS_MATCHED_WORK: usize = 64 << 10;
+
+/// An element of `/Differences` (a glyph name looked up and the maps
+/// updated: measured about 20 ns per element) or of `/Widths` (read again
+/// as a number: about 20 ns).
+const DIFFERENCE_WORK: usize = 32;
+const WIDTH_READ_WORK: usize = 32;
+
+/// What pdf-extract does each time it builds a simple font (once for every
+/// name a page selects it by): `named_table` when it makes a table from a
+/// named encoding; `core` when the widths come from the core metrics
+/// (`Some(true)`: matched against a table); `differences` and `widths`:
+/// the elements of those arrays.
+pub(super) fn simple_font_work(
+    named_table: bool,
+    core: Option<bool>,
+    differences: usize,
+    widths: usize,
+) -> usize {
+    let table = if named_table { ENCODING_TABLE_WORK } else { 0 };
+    let core = match core {
+        Some(true) => CORE_METRICS_MATCHED_WORK,
+        Some(false) => CORE_METRICS_WORK,
+        None => 0,
+    };
+    SIMPLE_FONT_WORK
+        .saturating_add(table)
+        .saturating_add(core)
+        .saturating_add(differences.saturating_mul(DIFFERENCE_WORK))
+        .saturating_add(widths.saturating_mul(WIDTH_READ_WORK))
+}
+
 /// Which parser reads the stream.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub(super) enum Grammar {
