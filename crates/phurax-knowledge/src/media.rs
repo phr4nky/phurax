@@ -735,12 +735,12 @@ fn unlzw(input: &[u8], max: usize, early_change: bool) -> Option<Vec<u8>> {
 /// in a content stream draws the named XObject of the current resources,
 /// and an XObject without its own resources uses the caller's.
 ///
-/// The parser decodes each drawn XObject again at every draw,
+/// The parser decodes and parses each drawn XObject again at every draw,
 /// loads each font again for every name a page selects it by (parsing its
 /// CMaps and Type1 program, filling a map entry for every code of its
 /// `/ToUnicode`, held until the next page, and building a simple font's
-/// encoding and widths; see `fonts`), walks every code range of a Type0
-/// `/Encoding` for every byte of text shown and sorts a
+/// encoding and widths; see `fonts`), processes every byte of text shown,
+/// walks every code range of a Type0 `/Encoding` for it and sorts a
 /// simple font's width map when its code has no width, decodes a colour profile at
 /// every `cs`/`CS` and copies the whole graphics state (profiles, colours,
 /// soft mask) at every `q`. All of that is counted in bytes against
@@ -788,10 +788,13 @@ fn check_pages(
         work.charge(steps.kept)?;
         work.stream(None, &steps, resources, &mut Vec::new())?;
         work.release(size);
-        // Every character shown on the page walks the code ranges of the
-        // font that shows it; one without a width sorts the font's width
-        // map.
-        work.charge(work.page_text.saturating_mul(work.page_lookup))?;
+        // Every character shown on the page is processed (`TEXT_WORK`) and
+        // walks the code ranges of the font that shows it; one without a
+        // width sorts the font's width map.
+        work.charge(
+            work.page_text
+                .saturating_mul(TEXT_WORK.saturating_add(work.page_lookup)),
+        )?;
         let misses = work
             .page_codes
             .iter()
@@ -955,6 +958,16 @@ fn shown(operand: &pdf_extract::Object, codes: &mut [usize]) -> usize {
 
 /// Bytes a copy of the graphics state costs besides what it holds.
 const STATE_BYTES: usize = 256;
+
+/// The work of showing one byte of text, at every draw of the stream that
+/// shows it: pdf-extract transforms the position, looks up the width and
+/// the text of the code and writes it (about 40 to 130 ns measured, most
+/// characters about 65; characters mapped to no text cost as much and
+/// never reach `max_pdf_text_bytes`). Charged at about a third of its
+/// time, as ordinary text is the bulk of a normal file: the default
+/// budget then still bounds text processing to about 3 s
+/// (`text_and_font_builds_are_charged_at_what_they_cost`).
+const TEXT_WORK: usize = 32;
 
 /// The parts of the graphics state that the parser copies at `q`, in bytes.
 #[derive(Clone, Copy, Default)]
@@ -1201,7 +1214,8 @@ impl<'a> Work<'a> {
                 .and_then(|r| doc.dereference(r).ok())
                 .and_then(|(_, r)| r.as_dict().ok())
                 .unwrap_or(resources);
-            // Parsed again at every draw, while its callers are held.
+            // Parsed again at every draw (charged at what parsing builds),
+            // while its callers are held.
             let drawn = match id.and_then(|id| self.steps.get(&id)) {
                 Some(steps) => {
                     let steps = steps.clone();
@@ -1220,6 +1234,7 @@ impl<'a> Work<'a> {
                     steps
                 }
             };
+            self.charge(drawn.size)?;
             path.push(id);
             self.stream(id, &drawn, inner, path)?;
             path.pop();
@@ -2962,6 +2977,53 @@ mod tests {
         assert!(matches!(err, Refused::Work(_)), "{err:?}");
     }
 
+    /// A page that draws form 10 `outer` times; form 10 draws form 11
+    /// `inner` times; form 11 is `content` with font `F1` (`FONT`).
+    fn nested_forms(outer: usize, inner: usize, content: &[u8]) -> Vec<u8> {
+        let mut pdf = Pdf::new();
+        pdf.obj(1, b"<< /Type /Catalog /Pages 2 0 R >>")
+            .obj(2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>")
+            .obj(
+                3,
+                b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R \
+                  /Resources << /XObject << /A 10 0 R >> >> >>",
+            )
+            .stream(4, "/Filter /FlateDecode", &zlib(&repeat("/A Do ", outer)))
+            .obj(5, FONT.as_bytes())
+            .stream(
+                10,
+                "/Type /XObject /Subtype /Form /BBox [0 0 1 1] /Filter /FlateDecode \
+                 /Resources << /XObject << /X 11 0 R >> >>",
+                &zlib(&repeat("/X Do ", inner)),
+            )
+            .stream(
+                11,
+                "/Type /XObject /Subtype /Form /BBox [0 0 1 1] /Filter /FlateDecode \
+                 /Resources << /Font << /F1 5 0 R >> >>",
+                &zlib(content),
+            );
+        pdf.table("/Root 1 0 R")
+    }
+
+    /// r2-K01: the parser parses a Form XObject again and processes each
+    /// of its characters at every draw (characters mapped to nothing never
+    /// reach the text limit). Both are charged per draw.
+    #[test]
+    fn form_draws_are_charged_for_parsing_and_text_each_time() {
+        let text = shows_code(b'a', 1024);
+        let ops = repeat("n\n", 1024);
+        for content in [&text, &ops] {
+            let bytes = nested_forms(300, 300, content);
+            let started = Instant::now();
+            let err = checks(&bytes, limits()).unwrap_err();
+            assert!(matches!(err, Refused::Work(_)), "{err:?}");
+            assert!(started.elapsed() < Duration::from_secs(10));
+        }
+        // A form drawn a few times is read.
+        let bytes = nested_forms(3, 3, &text);
+        assert!(extract(&bytes, limits()).unwrap().contains("aaaa"));
+    }
+
     /// A page tree of `pages` pages sharing one content stream and
     /// resources that name `font` (object 5) `names` times, each selected.
     fn many_font_names(font: &str, names: usize, pages: usize) -> Vec<u8> {
@@ -3028,19 +3090,23 @@ mod tests {
         assert!(extract(&bytes, small).is_ok());
     }
 
-    /// The work charged for width misses and font builds against the time
-    /// of the whole read on this machine (`cargo test --release --
-    /// --ignored`): at least half a byte per nanosecond.
+    /// The work charged for text and font builds against the time of the
+    /// whole read on this machine (`cargo test --release -- --ignored`):
+    /// at least half a byte per nanosecond, a quarter for text (charged
+    /// low on purpose, `TEXT_WORK`; measured 0.31 to 0.38).
     #[test]
     #[ignore = "timing"]
-    fn font_builds_and_width_misses_are_charged_at_what_they_cost() {
+    fn text_and_font_builds_are_charged_at_what_they_cost() {
         let core = "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica \
                     /Encoding /WinAnsiEncoding >>";
         let diffs = format!(
             "<< /Type /Font /Subtype /Type1 /BaseFont /Foo /Encoding << /Differences [{}] >> >>",
             "65 /A ".repeat(500)
         );
+        let literal = format!("BT /F1 12 Tf ({}) Tj ET", "a".repeat(1 << 18)).into_bytes();
         let cases = [
+            ("text", font_page(FONT, b"", &shows_code(b'a', 1 << 18), 1)),
+            ("literal text", font_page(FONT, b"", &literal, 1)),
             (
                 "width misses (95)",
                 font_page(&widths_font(32, 95), b"", &shows_code(1, 1 << 16), 1),
@@ -3048,6 +3114,11 @@ mod tests {
             (
                 "width misses (255)",
                 font_page(&widths_font(0, 255), b"", &shows_code(255, 1 << 16), 1),
+            ),
+            ("form text", nested_forms(100, 100, &shows_code(b'a', 1024))),
+            (
+                "form operators",
+                nested_forms(100, 100, &repeat("n\n", 1024)),
             ),
             ("core font builds", many_font_names(core, 1000, 20)),
             ("differences", many_font_names(&diffs, 1000, 20)),
@@ -3081,7 +3152,8 @@ mod tests {
             }
             let ratio = lo as f64 / best;
             eprintln!("{name}: {lo} work in {best:.0} ns: {ratio:.2} work/ns");
-            assert!(ratio >= 0.5, "{name}: {ratio}");
+            let least = if name.contains("text") { 0.25 } else { 0.5 };
+            assert!(ratio >= least, "{name}: {ratio}");
         }
     }
 
