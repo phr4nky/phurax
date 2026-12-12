@@ -395,8 +395,11 @@ pub fn diff(old: &Value, new: &Value) -> Vec<Change> {
         )),
         _ => {}
     }
+    // The same change reached twice (a schema used in several places) is
+    // listed once; a different change under the same id is kept, with its
+    // own key, so accepting one never hides the other.
     let mut seen = HashSet::new();
-    out.retain(|c| seen.insert(c.id.clone()));
+    out.retain(|c| seen.insert((c.id.clone(), c.message.clone())));
     out.sort_by(|a, b| a.category.cmp(&b.category).then_with(|| a.id.cmp(&b.id)));
     out
 }
@@ -855,8 +858,20 @@ fn required(v: &Value) -> BTreeSet<String> {
         .collect()
 }
 
+/// `loc.name`. A name that is not plain (letters, digits, `_`, `-`) is
+/// quoted as a JSON string, so a property named `x[]`, `a.b` or `*` gets
+/// another id than the array items of `x`, the property `b` of `a` or the
+/// additional properties.
 fn join(loc: &str, name: &str) -> String {
-    format!("{loc}.{name}")
+    let plain = !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+    if plain {
+        format!("{loc}.{name}")
+    } else {
+        format!("{loc}.{}", Value::from(name))
+    }
 }
 
 impl Contract<'_> {
@@ -922,14 +937,14 @@ impl Contract<'_> {
                 .collect()
         };
         for (o, n) in positional(&olds, old).iter().zip(&positional(&news, new)) {
-            let loc = format!("path.{}", text(n, "name"));
+            let loc = join("path", text(n, "name"));
             self.schema(&o["schema"], &n["schema"], &loc, Dir::Request);
         }
         for ((place, name), n) in &news {
             if place == "path" {
                 continue;
             }
-            let loc = format!("{place}.{name}");
+            let loc = join(place, name);
             let req = n["required"] == true;
             match olds.get(&(place.clone(), name.clone())) {
                 None if req => self.push(
@@ -962,7 +977,7 @@ impl Contract<'_> {
                 self.push(
                     Compatible,
                     "param",
-                    &format!("{place}.{name}"),
+                    &join(place, name),
                     format!("{place} parameter `{name}` removed: the application ignores it now"),
                 );
             }
@@ -1761,6 +1776,38 @@ mod tests {
                 "compatible:removed:POST /o:body.note",
             ]
         );
+    }
+
+    /// A property name that looks like a location (`x[]`, `a.b`, `*`) gets
+    /// its own id, and no change is dropped for sharing an id with another:
+    /// accepting one cannot hide the other under `--check`.
+    #[test]
+    fn property_names_cannot_make_two_changes_one() {
+        let s = |t: &str| {
+            json!({ "type": "object", "properties": {
+                "x[]": { "type": t },
+                "x": { "type": "array", "items": { "type": t } },
+                "a.b": { "type": t },
+                "a": { "type": "object", "properties": { "b": { "type": t } } },
+            }})
+        };
+        let c = contract(
+            op(Some(s("string")), None, json!([])),
+            json!({}),
+            op(Some(s("integer")), None, json!([])),
+            json!({}),
+        );
+        assert_eq!(
+            ids(&c),
+            [
+                "breaking:type:POST /o:body.\"a.b\"",
+                "breaking:type:POST /o:body.\"x[]\"",
+                "breaking:type:POST /o:body.a.b",
+                "breaking:type:POST /o:body.x[]",
+            ]
+        );
+        let keys: BTreeSet<String> = c.iter().map(Change::key).collect();
+        assert_eq!(keys.len(), c.len());
     }
 
     #[test]
