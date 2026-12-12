@@ -3599,7 +3599,8 @@ exclude = ["llm"]                          # leave out actions (`llm` covers `ll
 ```
 
 - `401`, `403` and `429` responses no endpoint or layer reported (a missing token, the global rate
-  limit) become `http.refused` events: one per client address and status a minute, the next one
+  limit; gRPC answers with `UNAUTHENTICATED` or `PERMISSION_DENIED` count as 401 and 403) become
+  `http.refused` events: one per client address and status a minute, the next one
   counting what was left out (`left_out`), so a flood cannot flood the SIEM.
 - `sink = "http"` posts batches (JSON arrays, `batch_size` 100, at least every `flush_secs` 5) to a
   collector such as Vector, Fluent Bit, Logstash or the OpenTelemetry Collector. HTTPS only outside

@@ -337,7 +337,7 @@ fn harden_with(mut router: Router, config: &Config, upload_routes: UploadRoutes)
             async move {
                 let (res, audited) = phurax_core::audit::request_scope(ip, next.run(req)).await;
                 if !audited {
-                    refusals.report(ip, &method, &path, res.status(), Instant::now());
+                    refusals.report(ip, &method, &path, refused_status(&res), Instant::now());
                 }
                 res
             }
@@ -346,13 +346,25 @@ fn harden_with(mut router: Router, config: &Config, upload_routes: UploadRoutes)
     Ok(router)
 }
 
+/// The status a response refuses with, for the refusal report: a gRPC
+/// answer is HTTP 200 with its code in `grpc-status`, so a missing or
+/// insufficient credential counts as the 401 or 403 it stands for.
+fn refused_status(res: &Response) -> StatusCode {
+    #[cfg(feature = "grpc")]
+    if let Some(status) = crate::grpc::refusal(res) {
+        return status;
+    }
+    res.status()
+}
+
 /// How long one client's repeated refusals (same status) are reported once.
 const REFUSAL_WINDOW: Duration = Duration::from_secs(60);
 /// Clients tracked at most; past it, refusals of new clients are counted
 /// only (a flood from many addresses must not flood the audit log).
 const REFUSAL_CLIENTS: usize = 10_000;
 
-/// 401, 403 and 429 responses no layer or endpoint reported: one
+/// 401, 403 and 429 responses (gRPC refusals included, see
+/// [`refused_status`]) no layer or endpoint reported: one
 /// `phurax::audit` event (`action = "http.refused"`) per client and status a
 /// minute; the next one says how many were left out.
 #[derive(Default)]
@@ -1277,6 +1289,68 @@ mod tests {
             w.hit(ip(1), 10, 100, t).is_some(),
             "the others stay limited"
         );
+    }
+
+    /// gRPC sends its refusals as HTTP 200 with the code in `grpc-status`:
+    /// the refusal report sees them as the 401 and 403 they are.
+    #[cfg(feature = "grpc")]
+    #[tokio::test]
+    async fn grpc_refusals_are_reported_as_refusals() {
+        static RPC: crate::grpc::Rpc = crate::grpc::Rpc {
+            service: "test.v1.Marker",
+            method: "Get",
+            path: "/test.v1.Marker/Get",
+            handler: "Marker::get",
+            access: phurax_core::Access::Roles(&["admin"]),
+        };
+        let router = axum::Router::new()
+            .route(
+                "/test.v1.Marker/Get",
+                axum::routing::post(|| async { "marker" }),
+            )
+            .route_layer(axum::middleware::from_fn(|req: Request, next: Next| {
+                crate::grpc::__guard(&RPC, false, req, next)
+            }))
+            .route_layer(axum::middleware::from_fn(crate::grpc::__gate));
+        let call = |principal: Option<phurax_core::Principal>, web: bool| {
+            let mut req = Request::builder()
+                .method("POST")
+                .uri("/test.v1.Marker/Get")
+                .version(if web {
+                    axum::http::Version::HTTP_11
+                } else {
+                    axum::http::Version::HTTP_2
+                })
+                .header(
+                    "content-type",
+                    if web {
+                        "application/grpc-web"
+                    } else {
+                        "application/grpc"
+                    },
+                )
+                .body(axum::body::Body::empty())
+                .unwrap();
+            if let Some(p) = principal {
+                req.extensions_mut().insert(p);
+            }
+            let router = router.clone();
+            async move { tower::ServiceExt::oneshot(router, req).await.unwrap() }
+        };
+        for web in [false, true] {
+            let res = call(None, web).await;
+            assert_eq!(res.status(), StatusCode::OK);
+            assert_eq!(refused_status(&res), StatusCode::UNAUTHORIZED, "web: {web}");
+            let user = phurax_core::Principal::new("marker-user", ["user"]);
+            let res = call(Some(user), web).await;
+            assert_eq!(refused_status(&res), StatusCode::FORBIDDEN, "web: {web}");
+            let admin = phurax_core::Principal::new("marker-admin", ["admin"]);
+            let res = call(Some(admin), web).await;
+            assert_eq!(refused_status(&res), StatusCode::OK, "web: {web}");
+        }
+        // REST answers keep their status.
+        let rest = (StatusCode::FORBIDDEN, "no").into_response();
+        assert_eq!(refused_status(&rest), StatusCode::FORBIDDEN);
     }
 
     /// Only `/q/health` and the paths below it skip the per-client limit,

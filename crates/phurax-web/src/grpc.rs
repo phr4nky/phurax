@@ -226,6 +226,17 @@ impl From<Error> for Status {
 #[derive(Clone, Copy)]
 struct Outcome(Code);
 
+/// The HTTP status of a gRPC answer that refuses its caller (no or an
+/// invalid credential, access denied), for the refusal report of the
+/// hardening layer: gRPC sends it as HTTP 200. `None` for other answers.
+pub(crate) fn refusal(res: &Response) -> Option<StatusCode> {
+    match res.extensions().get::<Outcome>()? {
+        Outcome(Code::Unauthenticated) => Some(StatusCode::UNAUTHORIZED),
+        Outcome(Code::PermissionDenied) => Some(StatusCode::FORBIDDEN),
+        _ => None,
+    }
+}
+
 /// `grpc-message` is percent-encoded UTF-8.
 fn encode_message(message: &str) -> String {
     let mut out = String::with_capacity(message.len());
