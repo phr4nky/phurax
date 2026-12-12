@@ -2447,8 +2447,9 @@ stream into the closure of `ResponseStream::new`.
 - **Every message is guarded:** each message of a request stream is limited to
   `http.max_body_bytes` (refused at its header, before it is buffered) and checked against its
   `#[derive(Validate)]` rules. The first bad message ends the call with its status. A whole
-  request stream carries at most 1024 times `http.max_body_bytes` (1 GiB by default) and
-  1,048,576 messages; beyond that it ends with `RESOURCE_EXHAUSTED`.
+  request stream carries at most 1024 times `http.max_body_bytes` (1 GiB by default, counted
+  both as received and after gzip decompression) and 1,048,576 messages; beyond that it ends
+  with `RESOURCE_EXHAUSTED`.
 - **No background work:** the closure of `ResponseStream::new` runs while the caller reads.
   `out.send` waits for a slow caller, so the server does not buffer, and the closure is dropped
   when the caller goes away or its `grpc-timeout` passes.
