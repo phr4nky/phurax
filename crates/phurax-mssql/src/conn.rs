@@ -49,7 +49,14 @@ fn strip_comments(sql: &str) -> String {
         if let Some(q) = quote {
             out.push(c);
             if c == q {
-                quote = None;
+                // A doubled closing character (`]]`, `''`, `""`) is an
+                // escape: still inside.
+                if chars.peek() == Some(&q) {
+                    out.push(q);
+                    chars.next();
+                } else {
+                    quote = None;
+                }
             }
             continue;
         }
@@ -88,6 +95,8 @@ fn strip_comments(sql: &str) -> String {
 ///   a bare procedure name), as a procedure may set any of the above: the
 ///   usual row-level-security wrapper `EXEC dbo.set_tenant @P1`;
 /// - temporary tables and procedures (`#name`);
+/// - keys opened for the session (`OPEN SYMMETRIC KEY`, `OPEN MASTER KEY`),
+///   anywhere in the text;
 /// - a `SET` option anywhere in the text (`SET LANGUAGE …`, also after
 ///   another statement: `SELECT 1; SET ANSI_NULLS OFF`). Only `SET @v …`
 ///   (a variable) and `SET <column> =` (an `UPDATE`/`MERGE` assignment,
@@ -173,9 +182,9 @@ fn tokens(sql: &str) -> Vec<Token<'_>> {
     out
 }
 
-/// `SET` options, transactions and cursors anywhere in the text (see
-/// [`changes_session`]). Fails closed: a `SET` not followed by a variable
-/// or by `<column> =` counts.
+/// `SET` options, transactions, cursors and opened keys anywhere in the
+/// text (see [`changes_session`]). Fails closed: a `SET` not followed by a
+/// variable or by `<column> =` counts.
 fn sets_session_state(tokens: &[Token<'_>]) -> bool {
     for (i, t) in tokens.iter().enumerate() {
         let Token::Word(w) = t else { continue };
@@ -186,6 +195,13 @@ fn sets_session_state(tokens: &[Token<'_>]) -> bool {
             // `SET TRANSACTION ISOLATION LEVEL`, `BEGIN TRAN`, `SAVE TRAN`,
             // `COMMIT TRAN`, `DECLARE c CURSOR`: all leave state or end
             // one the pool tracks.
+            return true;
+        }
+        if w.eq_ignore_ascii_case("OPEN")
+            && matches!(tokens.get(i + 1), Some(Token::Word(k))
+                if k.eq_ignore_ascii_case("SYMMETRIC") || k.eq_ignore_ascii_case("MASTER"))
+        {
+            // `OPEN SYMMETRIC KEY` / `OPEN MASTER KEY`: open for the session.
             return true;
         }
         if !w.eq_ignore_ascii_case("SET") {
@@ -643,5 +659,43 @@ mod tests {
         ] {
             assert!(!changes_session(sql), "{sql}");
         }
+    }
+
+    /// An opened key stays open for the session, also after a
+    /// plain first statement.
+    #[test]
+    fn opening_a_key_changes_the_session() {
+        for sql in [
+            "OPEN SYMMETRIC KEY k DECRYPTION BY CERTIFICATE c",
+            "SELECT 1; OPEN SYMMETRIC KEY k DECRYPTION BY CERTIFICATE c",
+            "SELECT 1\nopen master key decryption by password = @P1",
+            "UPDATE t SET a = 1; /* x */ OPEN /* y */ SYMMETRIC KEY k DECRYPTION BY PASSWORD = @P1",
+        ] {
+            assert!(changes_session(sql), "{sql}");
+        }
+        assert!(!changes_session("SELECT [open], [master] FROM t"));
+    }
+
+    /// `]]` inside a bracketed identifier is an escaped `]`, not its
+    /// end: what follows it is still inside the identifier, and a statement
+    /// after it is not hidden as a comment.
+    #[test]
+    fn escaped_brackets_do_not_hide_statements() {
+        assert_eq!(
+            strip_comments("SELECT [a]]--b] FROM t"),
+            "SELECT [a]]--b] FROM t"
+        );
+        assert_eq!(
+            strip_comments("SELECT [a]]/*b] FROM t"),
+            "SELECT [a]]/*b] FROM t"
+        );
+        for sql in [
+            "SELECT [a]]--] FROM t; EXEC dbo.set_tenant @P1",
+            "SELECT [a]]/*] FROM t; EXEC dbo.set_tenant @P1 /* x */",
+            "SELECT 'it''s' AS [x]]--]; SET LANGUAGE us_english",
+        ] {
+            assert!(changes_session(sql), "{sql}");
+        }
+        assert!(!changes_session("SELECT [a]]b] FROM t -- EXEC x"));
     }
 }

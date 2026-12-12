@@ -203,6 +203,23 @@ impl Dialect for MySql {
         })
     }
 
+    /// `ssl-mode` `DISABLED` and `PREFERRED` (the default) accept a
+    /// connection without TLS, which anyone on the path can force.
+    fn plaintext(options: &MySqlConnectOptions) -> Option<String> {
+        use sqlx::mysql::MySqlSslMode;
+        if options.get_socket().is_some() {
+            return None;
+        }
+        let mode = match options.get_ssl_mode() {
+            MySqlSslMode::Disabled => "DISABLED",
+            MySqlSslMode::Preferred => "PREFERRED",
+            _ => return None,
+        };
+        Some(format!(
+            "ssl-mode={mode} (add ?ssl-mode=VERIFY_IDENTITY to db.url, or REQUIRED)"
+        ))
+    }
+
     #[allow(unused_variables)]
     fn dev_url(config: &Config) -> BoxFuture<'_, Result<Option<String>>> {
         Box::pin(async move {
@@ -423,7 +440,11 @@ pub async fn claim_message(
     consumer: &str,
     message_id: &str,
 ) -> Result<bool> {
-    // Lengths are checked by the caller, so IGNORE only skips the duplicate.
+    // IGNORE also turns a value too long for its column into a truncated
+    // one (a warning): two ids alike in their first 200 characters would be
+    // one record. `phurax::idempotency` keeps both within the columns
+    // (long broker positions are hashed); refuse anything else here.
+    check_processed_lengths(consumer, message_id)?;
     let done = sqlx::query(
         "INSERT IGNORE INTO phurax_processed_messages (consumer, message_id, processed_at)
          VALUES (?, ?, UTC_TIMESTAMP(6))",
@@ -434,6 +455,21 @@ pub async fn claim_message(
     .await
     .map_err(Error::internal)?;
     Ok(done.rows_affected() == 1)
+}
+
+/// The longest consumer name and message id `phurax_processed_messages`
+/// holds (characters).
+const PROCESSED_MAX_CHARS: usize = 200;
+
+fn check_processed_lengths(consumer: &str, message_id: &str) -> Result<()> {
+    if consumer.chars().count() > PROCESSED_MAX_CHARS
+        || message_id.chars().count() > PROCESSED_MAX_CHARS
+    {
+        return Err(Error::internal(anyhow::anyhow!(
+            "consumer name or message id longer than 200 characters: not recorded (it would be truncated)"
+        )));
+    }
+    Ok(())
 }
 
 #[async_trait]
@@ -651,6 +687,15 @@ impl ApiKeyStore for Db {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn processed_ids_longer_than_the_column_are_refused() {
+        let max = "é".repeat(PROCESSED_MAX_CHARS);
+        assert!(check_processed_lengths(&max, &max).is_ok());
+        let long = format!("kafka:{}:0:1", "t".repeat(200));
+        assert!(check_processed_lengths("billing", &long).is_err());
+        assert!(check_processed_lengths(&long, "order-1").is_err());
+    }
 
     #[test]
     fn quotes_identifiers() {

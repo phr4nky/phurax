@@ -144,13 +144,20 @@ pub(crate) struct Settings {
     tls: Option<Arc<rustls::ClientConfig>>,
 }
 
-/// The startup warning for a connection without TLS (`db.tls` is off, the
-/// default) in prod. `None` with TLS and in dev/test.
-pub(crate) fn plaintext_warning(tls: bool, prod: bool) -> Option<&'static str> {
-    (prod && !tls).then_some(
-        "db.tls is off: CQL statements, credentials and rows travel unencrypted; add \
-         `tls = true` (and `tls_ca` for a private CA) to [db]",
-    )
+/// The prod check of a connection without TLS (`db.tls` is off, the
+/// default): an error unless `db.allow_plaintext` (the network already
+/// encrypts), as `messaging.allow_plaintext` for Kafka and NATS. Nothing
+/// with TLS and in dev/test.
+pub(crate) fn check_plaintext(tls: bool, prod: bool, allow_plaintext: bool) -> Result<()> {
+    if prod && !tls && !allow_plaintext {
+        return Err(Error::config(
+            "Cassandra connection without TLS in prod (db.tls is off): CQL statements, \
+             credentials and rows would travel unencrypted; add `tls = true` (and `tls_ca` for a \
+             private CA) to [db], or db.allow_plaintext = true if the network already encrypts \
+             (service mesh)",
+        ));
+    }
+    Ok(())
 }
 
 impl Connector {
@@ -328,12 +335,18 @@ pub(crate) async fn use_keyspace(
 mod tests {
     use super::*;
 
-    /// Cassandra connects without TLS by default: a warning in prod.
+    /// Cassandra connects without TLS by default: refused in prod
+    /// unless `db.allow_plaintext`.
     #[test]
-    fn plaintext_is_reported_in_prod() {
-        assert!(plaintext_warning(false, true).is_some_and(|w| w.contains("tls = true")));
-        assert_eq!(plaintext_warning(true, true), None);
-        assert_eq!(plaintext_warning(false, false), None);
+    fn plaintext_is_refused_in_prod() {
+        let e = check_plaintext(false, true, false).unwrap_err().to_string();
+        assert!(
+            e.contains("tls = true") && e.contains("db.allow_plaintext"),
+            "{e}"
+        );
+        assert!(check_plaintext(true, true, false).is_ok());
+        assert!(check_plaintext(false, true, true).is_ok());
+        assert!(check_plaintext(false, false, false).is_ok());
     }
 
     #[test]

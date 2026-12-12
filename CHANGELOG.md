@@ -485,6 +485,14 @@ All notable changes to this project are documented here. The format follows
   them and the routes' JSON schemas to nested classified types.
 
 ### Changed
+- `cargo-phurax audit-trail verify` says "complete" only with `--complete`; otherwise
+  `verified: unaltered up to the last signed record`.
+- The help of `dev`, `verify`, `routes`, `proto`, `cbom`, `aibom`, `third-parties`,
+  `threat-model`, `api-diff` and `data-map` warns that they build and run the project's code.
+- Batch LLM requests reserve each chat's input and `max_tokens` against the budget when sent;
+  chats that no longer fit are refused before the batch goes out.
+- `part.save(dir)` on a text field returns `400`; `Uploads` without the hardening layer answers
+  `500`.
 - `phurax_core::audit::set_sink` is now `add_sink`: several sinks (the audit trail and the
   security event stream) receive every `phurax::audit` event.
 - Knowledge searches are hybrid by default (meaning and words); set `[knowledge] search =
@@ -760,7 +768,8 @@ All notable changes to this project are documented here. The format follows
 - `cargo-phurax threat-model` lists public gRPC methods and public MCP tools that are not read-only
   as unauthenticated state changes. The skill's REST recipe gives out ids from a counter and checks
   the order policy on `PATCH` too.
-- In prod, Oracle `oracle://` URLs and Cassandra without `db.tls = true` log a warning at startup.
+- In prod, Oracle `oracle://` URLs log a warning at startup (Cassandra without `db.tls = true`
+  now stops the start, see Security).
 - `OidcConfig` has a new field `id_token_clients`; code that builds it with a struct literal needs
   `id_token_clients: None`.
 - `Webhooks::verify` is deprecated: it remembers webhook ids in this instance only, even with Redis
@@ -770,6 +779,29 @@ All notable changes to this project are documented here. The format follows
 - `cargo-phurax` runs as `cargo-phurax <command>` as well as `cargo phurax <command>`.
 
 ### Security
+- `cargo-phurax audit` no longer lets cargo-deny or cargo-audit read their configuration from
+  the project: cargo-deny gets a configuration cargo-phurax writes from the project's policy
+  (bans, licenses, sources, ignored advisories) without `db-path`, `db-urls` and
+  `git-fetch-with-cli`; cargo-audit starts outside the project with the default advisory
+  database and only the ignored advisories of `.cargo/audit.toml`. `--checkout-config` restores
+  the project's own configuration for trusted repositories.
+- `cargo-phurax audit-trail verify` fails on a chain that does not begin with its signed start
+  record (before: a warning). New `--expect-from CHAIN=SEQ` for rotated logs and
+  `--allow-partial` (warning); library `phurax::audit_trail::verify_from` with `Start`. Log
+  text (chain names, messages) is printed with control characters escaped.
+- In `prod`, database and Redis connections without TLS stop the start (PostgreSQL, MySQL,
+  MongoDB, Cassandra, Redis) unless `db.allow_plaintext` / `redis.allow_plaintext` is set;
+  `oracles://` checks that the server certificate matches the host.
+- Paused agent runs in Redis carry an HMAC with `app.store_secret`, and approvers are checked
+  against the agent's declared `approvers` roles.
+- Adding or removing a passkey needs a recent `auth_time` from the identity provider (access
+  token or the login's verified ID token); the session's login time no longer counts.
+- Streamed responses of authenticated requests (not only server-sent events), gRPC streams
+  (`UNAUTHENTICATED`) and streamed MCP tool calls end at `Principal::revalidate_at`: a token's
+  `exp`, passkey sessions after 5 minutes, API keys after 15. Clients request again.
+- `http.idempotency.store = "redis"` enforces the per-caller and per-network key shares (`429`).
+- `Uploads` on routes the macros did not tag use `[http.uploads]` and stay within
+  `http.max_body_bytes`.
 - `lettre` 0.11.26 (feature `mailer`): fixes RUSTSEC-2026-0665 to -0669 (header and SMTP
   command injection through line breaks, quadratic line-ending conversion, path traversal in the
   file transport). `ecdsa` moved off a yanked release.

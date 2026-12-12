@@ -214,6 +214,17 @@ if redis.call('PTTL', KEYS[1]) < ttl then redis.call('PEXPIRE', KEYS[1], ttl) en
 return 0
 ";
 
+    /// Compare-and-set: replaces KEYS[1] with ARGV[2] for ARGV[3] ms only
+    /// if it still holds ARGV[1]; 1 if replaced. Sealing is deterministic
+    /// (see `Binding::seal`), so the sealed form of the value read compares.
+    pub(super) const REPLACE: &str = r"
+if redis.call('GET', KEYS[1]) == ARGV[1] then
+  redis.call('SET', KEYS[1], ARGV[2], 'PX', ARGV[3])
+  return 1
+end
+return 0
+";
+
     /// A value stored under `key` if this application sealed it there.
     pub(super) fn unseal(binding: &Binding, key: &str, stored: Option<Vec<u8>>) -> Option<Vec<u8>> {
         let value = binding.open(key, &stored?);
@@ -246,6 +257,53 @@ return 0
                     .query_async::<()>(&mut c)
                     .await
                     .map_err(unavailable)
+            })
+        }
+
+        /// `SET … XX`: a session logged out meanwhile is not stored again.
+        fn put_if_exists<'a>(
+            &'a self,
+            k: &'a str,
+            value: Vec<u8>,
+            ttl: Duration,
+        ) -> BoxFuture<'a, Result<bool>> {
+            Box::pin(async move {
+                let mut c = self.conn.clone();
+                let k = key(&self.binding.namespace, k);
+                let set = redis::cmd("SET")
+                    .arg(&k)
+                    .arg(self.binding.seal(&k, &value))
+                    .arg("XX")
+                    .arg("PX")
+                    .arg((ttl.as_millis() as u64).max(1))
+                    .query_async::<Option<String>>(&mut c)
+                    .await
+                    .map_err(unavailable)?;
+                Ok(set.is_some())
+            })
+        }
+
+        fn replace<'a>(
+            &'a self,
+            k: &'a str,
+            current: &'a [u8],
+            value: Vec<u8>,
+            ttl: Duration,
+        ) -> BoxFuture<'a, Result<bool>> {
+            Box::pin(async move {
+                let mut c = self.conn.clone();
+                let k = key(&self.binding.namespace, k);
+                let replaced = redis::cmd("EVAL")
+                    .arg(REPLACE)
+                    .arg(1)
+                    .arg(&k)
+                    .arg(self.binding.seal(&k, current))
+                    .arg(self.binding.seal(&k, &value))
+                    .arg((ttl.as_millis() as u64).max(1))
+                    .query_async::<i64>(&mut c)
+                    .await
+                    .map_err(unavailable)?;
+                Ok(replaced == 1)
             })
         }
 
@@ -322,7 +380,7 @@ return 0
 
 #[cfg(all(test, feature = "redis"))]
 mod tests {
-    use super::redis_store::{PUT_PENDING, client_index, key, pending_index, unseal};
+    use super::redis_store::{PUT_PENDING, REPLACE, client_index, key, pending_index, unseal};
     use crate::namespace::{Binding, seal};
 
     #[test]
@@ -363,6 +421,81 @@ mod tests {
         for part in ["ZREMRANGEBYSCORE", "ZPOPMIN", "'DEL'", "'PX'", "PEXPIRE"] {
             assert!(PUT_PENDING.contains(part), "{part}");
         }
+    }
+
+    #[test]
+    fn write_backs_never_recreate_a_record() {
+        // Compare-and-set in one script: no other client runs in between.
+        for part in [
+            "'GET', KEYS[1]) == ARGV[1]",
+            "'SET', KEYS[1], ARGV[2], 'PX', ARGV[3]",
+        ] {
+            assert!(REPLACE.contains(part), "{part}");
+        }
+        // The value read compares in its sealed form.
+        let b = Binding::new("shop".into(), Some("0123456789abcdef0123456789abcdef"));
+        assert_eq!(b.seal("k", b"v"), b.seal("k", b"v"));
+    }
+
+    /// A write-back after a removal (logout, removed passkey) does not
+    /// store the record again; with the record unchanged it does.
+    #[cfg(feature = "devservices")]
+    #[tokio::test]
+    async fn conditional_writes_in_redis() {
+        use std::time::Duration;
+
+        use phurax_security::session::SessionStore;
+
+        use super::redis_store::RedisSessionStore;
+
+        let app = crate::Phurax::builder()
+            .config(phurax_core::Config::from_toml_str("", phurax_core::Profile::Test).unwrap())
+            .set("server.port", 0i64)
+            .build()
+            .await
+            .unwrap();
+        let redis = app.container().get::<phurax_redis::Redis>().await.unwrap();
+        let namespace = format!("conditional-{}", std::process::id());
+        let store = RedisSessionStore {
+            conn: redis.connection(),
+            binding: Binding::new(namespace, None),
+            max_pending: 5,
+            max_pending_per_client: 5,
+        };
+        let ttl = Duration::from_secs(60);
+        store.put("session:a", b"1".to_vec(), ttl).await.unwrap();
+        assert!(
+            store
+                .put_if_exists("session:a", b"2".to_vec(), ttl)
+                .await
+                .unwrap()
+        );
+        assert!(
+            store
+                .replace("session:a", b"2", b"3".to_vec(), ttl)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !store
+                .replace("session:a", b"2", b"4".to_vec(), ttl)
+                .await
+                .unwrap()
+        );
+        store.delete("session:a").await.unwrap();
+        assert!(
+            !store
+                .put_if_exists("session:a", b"5".to_vec(), ttl)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !store
+                .replace("session:a", b"3", b"6".to_vec(), ttl)
+                .await
+                .unwrap()
+        );
+        assert_eq!(store.get("session:a").await.unwrap(), None);
     }
 
     /// An anonymous flood of login options keeps at most `max_pending`

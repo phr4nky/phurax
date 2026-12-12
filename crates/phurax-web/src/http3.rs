@@ -233,6 +233,7 @@ impl Http3Config {
             Some(tls) => tls.client_verifier(provider)?,
             None => None,
         };
+        let client_auth = verifier.is_some();
         let builder = match verifier {
             Some(verifier) => builder.with_client_cert_verifier(verifier),
             None => builder.with_no_client_auth(),
@@ -240,6 +241,9 @@ impl Http3Config {
         let mut tls = builder
             .with_single_cert(certs, key)
             .map_err(|e| Error::config(format!("server.http3: certificate and key: {e}")))?;
+        if client_auth {
+            crate::tls::without_resumption(&mut tls);
+        }
         tls.alpn_protocols = vec![b"h3".to_vec()];
         tls.max_early_data_size = 0;
         Ok(tls)

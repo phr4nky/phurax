@@ -527,3 +527,62 @@ async fn redis_keys_are_shared_between_instances() {
     let mismatch = pay(&b, "/payments", Some(&alice), Some(&key), &payment("x")).await;
     assert_eq!(mismatch.status(), 422);
 }
+
+/// The Redis store bounds the keys of one caller as the memory
+/// store does: past its share its new keys get 429, other callers and the
+/// caller's kept keys are not affected.
+#[cfg(all(feature = "redis", feature = "devservices"))]
+#[phurax::test]
+async fn redis_keys_are_bounded_per_caller() {
+    let docker = std::process::Command::new("docker")
+        .args(["info", "--format", "{{.ServerVersion}}"])
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !docker {
+        eprintln!("skipped: Docker is not available");
+        return;
+    }
+    let app = TestApp::start_with(
+        Phurax::builder()
+            .set("http.idempotency.store", "redis")
+            .set("http.idempotency.max_entries_per_caller", 2i64)
+            .extension(TestIdentity),
+    )
+    .await;
+    let alice = unique("alice");
+    let (k1, p1) = (unique("key"), payment(&unique("r")));
+    assert_eq!(
+        pay(&app, "/payments", Some(&alice), Some(&k1), &p1)
+            .await
+            .status(),
+        201
+    );
+    let (k2, p2) = (unique("key"), payment(&unique("r")));
+    assert_eq!(
+        pay(&app, "/payments", Some(&alice), Some(&k2), &p2)
+            .await
+            .status(),
+        201
+    );
+    let refused = pay(
+        &app,
+        "/payments",
+        Some(&alice),
+        Some(&unique("key")),
+        &payment("x"),
+    )
+    .await;
+    assert_eq!(refused.status(), 429);
+    // A kept key is still replayed, another caller still gets a key.
+    let replay = pay(&app, "/payments", Some(&alice), Some(&k1), &p1).await;
+    assert_eq!(replay.headers()["idempotent-replayed"], "true");
+    let bob = pay(
+        &app,
+        "/payments",
+        Some(&unique("bob")),
+        Some(&unique("key")),
+        &payment("y"),
+    )
+    .await;
+    assert_eq!(bob.status(), 201);
+}

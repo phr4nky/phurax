@@ -10,8 +10,10 @@
 //! such call waits for a person.
 //!
 //! A waiting run is kept in the approval store
-//! (`[llm.approvals] store = "memory" | "redis"`, `ttl_secs`) and the reply
-//! carries a [`PendingApproval`]. [`Agent::approve`](crate::agent::Agent::approve)
+//! (`[llm.approvals] store = "memory" | "redis"`, `ttl_secs`; in Redis bound
+//! to `app.namespace` and, with `app.store_secret`, to an HMAC as sessions
+//! are) and the reply carries a [`PendingApproval`]. Who may decide is the
+//! agent's `approvers`, not the list kept with the run. [`Agent::approve`](crate::agent::Agent::approve)
 //! or [`reject`](crate::agent::Agent::reject) continues it, once: the store
 //! hands a paused run out a single time, so two approvals never run a tool
 //! twice.
@@ -151,23 +153,29 @@ impl ApprovalStore for MemoryApprovalStore {
 pub(crate) mod redis_store {
     use std::time::Duration;
 
-    use phurax_core::{BoxFuture, Error, Result};
+    use phurax_core::{BoxFuture, Config, Error, Result};
     use phurax_redis::redis::{self, AsyncCommands, aio::ConnectionManager};
+    use sha2::{Digest, Sha256};
 
     use super::ApprovalStore;
+
+    /// Smallest `app.store_secret`, in bytes (as for sessions).
+    const MIN_SECRET: usize = 32;
 
     /// Paused runs in Redis under `phurax:<app namespace>:llm:approval:<id>`,
     /// shared by all instances; `GETDEL` hands each out once. Values carry
     /// the namespace too: a run copied under another application's key is
-    /// refused.
+    /// refused. With `app.store_secret` they also carry an HMAC-SHA256 over
+    /// the namespace, the key and the run (as sessions do): a client that can
+    /// write to the Redis but does not know the secret cannot plant a run.
     pub(crate) struct RedisApprovalStore {
         pub(crate) connection: ConnectionManager,
-        pub(crate) namespace: String,
+        pub(crate) binding: Binding,
     }
 
     impl RedisApprovalStore {
         fn key(&self, id: &str) -> String {
-            key(&self.namespace, id)
+            key(&self.binding.namespace, id)
         }
     }
 
@@ -175,23 +183,121 @@ pub(crate) mod redis_store {
         format!("phurax:{namespace}:llm:approval:{id}")
     }
 
-    /// `value` bound to `namespace`: `<len>:<namespace>:<value>`.
-    pub(crate) fn seal(namespace: &str, value: &str) -> String {
-        format!("{}:{namespace}:{value}", namespace.len())
+    /// How paused runs are bound to this application: its namespace, and
+    /// with `app.store_secret` an HMAC.
+    pub(crate) struct Binding {
+        pub(crate) namespace: String,
+        secret: Option<Vec<u8>>,
     }
 
-    /// The value of [`seal`] if it was bound to `namespace`.
-    pub(crate) fn open(namespace: &str, sealed: &str) -> Option<String> {
-        let rest = sealed.strip_prefix(&format!("{}:{namespace}:", namespace.len()))?;
-        Some(rest.to_string())
+    impl Binding {
+        /// The namespace and `app.store_secret` of the configuration.
+        pub(crate) fn load(config: &Config) -> Result<Self> {
+            let namespace = phurax_core::namespace::app_namespace(config)?;
+            let secret = config.get_opt::<String>("app.store_secret")?;
+            if let Some(secret) = &secret
+                && secret.len() < MIN_SECRET
+            {
+                return Err(Error::config(format!(
+                    "app.store_secret must be at least {MIN_SECRET} bytes \
+                     (PHURAX_APP__STORE_SECRET; e.g. `openssl rand -base64 48`)"
+                )));
+            }
+            if secret.is_none() && !config.profile().is_dev_or_test() {
+                tracing::warn!(
+                    "app.store_secret is not set: paused agent runs in Redis are bound to the \
+                     namespace only, so anyone who can write to that Redis can plant one that \
+                     runs a tool as any caller; set PHURAX_APP__STORE_SECRET (32+ bytes, the \
+                     same on every instance)"
+                );
+            }
+            Ok(Self::new(namespace, secret.as_deref()))
+        }
+
+        pub(crate) fn new(namespace: String, secret: Option<&str>) -> Self {
+            Self {
+                namespace,
+                secret: secret.map(|s| s.as_bytes().to_vec()),
+            }
+        }
+
+        fn tag(&self, secret: &[u8], key: &str, value: &str) -> String {
+            let mut input = Vec::with_capacity(32 + self.namespace.len() + key.len() + value.len());
+            input.extend_from_slice(b"phurax-store-v1\0");
+            for part in [self.namespace.as_bytes(), key.as_bytes()] {
+                input.extend_from_slice(&(part.len() as u32).to_be_bytes());
+                input.extend_from_slice(part);
+            }
+            input.extend_from_slice(value.as_bytes());
+            hmac_sha256(secret, &input)
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect()
+        }
+
+        /// `value`, stored under `key`, bound to this application:
+        /// `<len>:<namespace>:<value>`, with a secret
+        /// `<len>:<namespace>:<hex HMAC>:<value>`.
+        pub(crate) fn seal(&self, key: &str, value: &str) -> String {
+            let ns = &self.namespace;
+            match &self.secret {
+                Some(secret) => {
+                    format!("{}:{ns}:{}:{value}", ns.len(), self.tag(secret, key, value))
+                }
+                None => format!("{}:{ns}:{value}", ns.len()),
+            }
+        }
+
+        /// The value of [`seal`](Self::seal) read from `key`, `None` if it
+        /// was not sealed by this application (for this key).
+        pub(crate) fn open(&self, key: &str, sealed: &str) -> Option<String> {
+            let ns = &self.namespace;
+            let rest = sealed.strip_prefix(&format!("{}:{ns}:", ns.len()))?;
+            let Some(secret) = &self.secret else {
+                return Some(rest.to_string());
+            };
+            let (tag, value) = rest.split_once(':')?;
+            let expected = self.tag(secret, key, value);
+            // Compared in constant time.
+            let same = tag.len() == expected.len()
+                && tag
+                    .bytes()
+                    .zip(expected.bytes())
+                    .fold(0u8, |acc, (a, b)| acc | (a ^ b))
+                    == 0;
+            same.then(|| value.to_string())
+        }
     }
 
-    fn opened(namespace: &str, value: Option<String>) -> Option<String> {
+    /// HMAC-SHA256 (RFC 2104).
+    pub(crate) fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
+        let mut block = [0u8; 64];
+        if key.len() > block.len() {
+            block[..32].copy_from_slice(&Sha256::digest(key));
+        } else {
+            block[..key.len()].copy_from_slice(key);
+        }
+        let pad = |byte: u8| block.map(|b| b ^ byte);
+        let inner = Sha256::new()
+            .chain_update(pad(0x36))
+            .chain_update(message)
+            .finalize();
+        let outer = Sha256::new()
+            .chain_update(pad(0x5c))
+            .chain_update(inner)
+            .finalize();
+        let mut out = [0u8; 32];
+        out.copy_from_slice(&outer);
+        out
+    }
+
+    fn opened(binding: &Binding, key: &str, value: Option<String>) -> Option<String> {
         let value = value?;
-        let opened = open(namespace, &value);
+        let opened = binding.open(key, &value);
         if opened.is_none() {
             tracing::warn!(
-                "a paused agent run in Redis belongs to another application (app.namespace) \
+                "a paused agent run in Redis was not sealed by this application (another \
+                 app.namespace, another or no app.store_secret, or written by someone else) \
                  and is ignored"
             );
         }
@@ -207,12 +313,10 @@ pub(crate) mod redis_store {
         ) -> BoxFuture<'a, Result<()>> {
             Box::pin(async move {
                 let mut c = self.connection.clone();
+                let key = self.key(id);
+                let sealed = self.binding.seal(&key, &value);
                 let _: () = c
-                    .set_ex(
-                        self.key(id),
-                        seal(&self.namespace, &value),
-                        ttl.as_secs().max(1),
-                    )
+                    .set_ex(key, sealed, ttl.as_secs().max(1))
                     .await
                     .map_err(Error::internal)?;
                 Ok(())
@@ -222,20 +326,22 @@ pub(crate) mod redis_store {
         fn get<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<Option<String>>> {
             Box::pin(async move {
                 let mut c = self.connection.clone();
-                let value: Option<String> = c.get(self.key(id)).await.map_err(Error::internal)?;
-                Ok(opened(&self.namespace, value))
+                let key = self.key(id);
+                let value: Option<String> = c.get(&key).await.map_err(Error::internal)?;
+                Ok(opened(&self.binding, &key, value))
             })
         }
 
         fn take<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<Option<String>>> {
             Box::pin(async move {
                 let mut c = self.connection.clone();
+                let key = self.key(id);
                 let value: Option<String> = redis::cmd("GETDEL")
-                    .arg(self.key(id))
+                    .arg(&key)
                     .query_async(&mut c)
                     .await
                     .map_err(Error::internal)?;
-                Ok(opened(&self.namespace, value))
+                Ok(opened(&self.binding, &key, value))
             })
         }
     }
@@ -505,7 +611,11 @@ pub(crate) fn login_expires_at(claims: &Value) -> Option<u64> {
 /// Whether `approver` may decide on `pending`: one of its roles, the same
 /// tenant (a call without a tenant only by an approver without one), and
 /// never the caller itself (four eyes).
-pub(crate) fn check_approver(pending: &PendingApproval, approver: &Principal) -> Result<()> {
+pub(crate) fn check_approver(
+    pending: &PendingApproval,
+    roles: &[&str],
+    approver: &Principal,
+) -> Result<()> {
     if approver.subject == pending.requested_by {
         return Err(Error::forbidden(
             "a tool call waiting for approval cannot be approved by the caller it runs for",
@@ -519,10 +629,11 @@ pub(crate) fn check_approver(pending: &PendingApproval, approver: &Principal) ->
              tenant decides on it"
         }));
     }
-    if !pending.approvers.iter().any(|r| approver.roles.contains(r)) {
+    // The agent's roles, not those stored with the run.
+    if !roles.iter().any(|r| approver.roles.contains(*r)) {
         return Err(Error::forbidden(format!(
-            "approving `{}` needs one of the roles {:?}",
-            pending.tool, pending.approvers
+            "approving `{}` needs one of the roles {roles:?}",
+            pending.tool
         )));
     }
     Ok(())
@@ -587,30 +698,46 @@ mod tests {
         p
     }
 
+    const LEAD: &[&str] = &["lead"];
+
+    /// The approver roles are the agent's, not those stored with the
+    /// paused run.
+    #[test]
+    fn approver_roles_come_from_the_agent() {
+        let mut planted = pending(None);
+        planted.approvers = vec!["user".into()];
+        let user = Principal::new("mallory", ["user"]);
+        assert_eq!(
+            check_approver(&planted, LEAD, &user).unwrap_err().status(),
+            403
+        );
+        assert!(check_approver(&planted, LEAD, &approver("lee", None)).is_ok());
+    }
+
     /// K49: a call of a caller without a tenant is not decided by an
     /// approver of some tenant; with a tenant, only by its own.
     #[test]
     fn approvers_of_other_tenants_are_refused() {
         let none = pending(None);
-        assert!(check_approver(&none, &approver("lee", None)).is_ok());
-        let err = check_approver(&none, &approver("lee", Some("globex"))).unwrap_err();
+        assert!(check_approver(&none, LEAD, &approver("lee", None)).is_ok());
+        let err = check_approver(&none, LEAD, &approver("lee", Some("globex"))).unwrap_err();
         assert_eq!(err.status(), 403);
         let acme = pending(Some("acme"));
-        assert!(check_approver(&acme, &approver("lee", Some("acme"))).is_ok());
+        assert!(check_approver(&acme, LEAD, &approver("lee", Some("acme"))).is_ok());
         assert_eq!(
-            check_approver(&acme, &approver("lee", Some("globex")))
+            check_approver(&acme, LEAD, &approver("lee", Some("globex")))
                 .unwrap_err()
                 .status(),
             403
         );
         assert_eq!(
-            check_approver(&acme, &approver("lee", None))
+            check_approver(&acme, LEAD, &approver("lee", None))
                 .unwrap_err()
                 .status(),
             403
         );
         assert_eq!(
-            check_approver(&acme, &approver("sam", Some("acme")))
+            check_approver(&acme, LEAD, &approver("sam", Some("acme")))
                 .unwrap_err()
                 .status(),
             403
@@ -622,13 +749,64 @@ mod tests {
     #[cfg(feature = "redis")]
     #[test]
     fn redis_runs_are_bound_to_the_namespace() {
-        use redis_store::{key, open, seal};
+        use redis_store::{Binding, key};
         assert_eq!(key("shop", "apr_1"), "phurax:shop:llm:approval:apr_1");
         assert_ne!(key("shop", "apr_1"), key("admin", "apr_1"));
-        let sealed = seal("shop", "{\"run\":1}");
-        assert_eq!(open("shop", &sealed).as_deref(), Some("{\"run\":1}"));
-        assert_eq!(open("admin", &sealed), None);
-        assert_eq!(open("sho", &sealed), None);
-        assert_eq!(open("shop", "{\"run\":1}"), None);
+        let shop = Binding::new("shop".into(), None);
+        let sealed = shop.seal("k", "{\"run\":1}");
+        assert_eq!(sealed, "4:shop:{\"run\":1}", "unchanged without a secret");
+        assert_eq!(shop.open("k", &sealed).as_deref(), Some("{\"run\":1}"));
+        assert_eq!(Binding::new("admin".into(), None).open("k", &sealed), None);
+        assert_eq!(Binding::new("sho".into(), None).open("k", &sealed), None);
+        assert_eq!(shop.open("k", "{\"run\":1}"), None);
+    }
+
+    /// With `app.store_secret`, a paused run someone wrote to Redis
+    /// without the secret is refused.
+    #[cfg(feature = "redis")]
+    #[test]
+    fn redis_runs_need_the_store_secret() {
+        use redis_store::Binding;
+        let secret = "MARKER-store-secret-0123456789abcdef";
+        let app = Binding::new("shop".into(), Some(secret));
+        let run = "{\"pending\":{\"requested_by\":\"sam\"}}";
+        let sealed = app.seal("phurax:shop:llm:approval:apr_1", run);
+        assert_eq!(
+            app.open("phurax:shop:llm:approval:apr_1", &sealed)
+                .as_deref(),
+            Some(run)
+        );
+        // Planted without the secret, with another secret, under another
+        // key, or changed after sealing.
+        let plain = Binding::new("shop".into(), None).seal("phurax:shop:llm:approval:apr_1", run);
+        assert_eq!(app.open("phurax:shop:llm:approval:apr_1", &plain), None);
+        let other = Binding::new("shop".into(), Some("another-secret-another-secret-xx"));
+        let forged = other.seal("phurax:shop:llm:approval:apr_1", run);
+        assert_eq!(app.open("phurax:shop:llm:approval:apr_1", &forged), None);
+        assert_eq!(app.open("phurax:shop:llm:approval:apr_2", &sealed), None);
+        let changed = sealed.replace("sam", "eve");
+        assert_eq!(app.open("phurax:shop:llm:approval:apr_1", &changed), None);
+        assert_eq!(app.open("phurax:shop:llm:approval:apr_1", "4:shop:"), None);
+    }
+
+    /// The HMAC is HMAC-SHA256 (RFC 4231, test cases 2 and 6).
+    #[cfg(feature = "redis")]
+    #[test]
+    fn hmac_sha256_matches_rfc_4231() {
+        let hex = |b: &[u8]| b.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        assert_eq!(
+            hex(&redis_store::hmac_sha256(
+                b"Jefe",
+                b"what do ya want for nothing?"
+            )),
+            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+        );
+        assert_eq!(
+            hex(&redis_store::hmac_sha256(
+                &[0xaa; 131],
+                b"Test Using Larger Than Block-Size Key - Hash Key First"
+            )),
+            "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"
+        );
     }
 }

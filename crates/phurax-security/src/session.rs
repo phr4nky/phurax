@@ -29,8 +29,11 @@
 //!   provider's logout URL (without the ID token: `id_token_hint` is sent
 //!   only with `logout_id_token_hint = true`).
 //! - `GET /auth/login?reauth=true` asks the identity provider to
-//!   authenticate the user again (`max_age=0`, `prompt=login`), as adding a
-//!   passkey needs a recent authentication.
+//!   authenticate the user again (`max_age=0`, `prompt=login`), as adding or
+//!   removing a passkey needs a recent authentication. How recent is told
+//!   by `auth_time` in the access token or in the login's ID token
+//!   (verified: this issuer, `aud` the client id, the same `sub`); a session
+//!   whose tokens carry no `auth_time` never counts as recent.
 //!
 //! Every request with the session cookie (and without a bearer token) runs
 //! as the session's principal, so the endpoints' access rules apply as for
@@ -54,6 +57,10 @@
 //!   (`max_pending_per_client`) and sessions per subject
 //!   (`max_sessions_per_subject`, memory store): one client or one account
 //!   cannot use up the limits everybody shares.
+//! - A session is written back (touched, renewed) only if it still exists:
+//!   a request in flight during the logout does not store it again.
+//! - A cookie name sent more than once (a cookie tossed in by a sibling
+//!   subdomain next to the real one) counts as no cookie.
 //!
 //! With `[auth.passkeys]` (see [`crate::passkeys`]) users log in with a
 //! passkey as well:
@@ -61,7 +68,8 @@
 //!   add a passkey for the logged-in user (only in a session from the
 //!   identity provider whose authentication is at most
 //!   `[auth.passkeys] register_max_auth_age_secs` old, with the CSRF token);
-//! - `GET /auth/passkeys` lists them, `DELETE /auth/passkeys/{id}` removes one;
+//! - `GET /auth/passkeys` lists them, `DELETE /auth/passkeys/{id}` removes one
+//!   (with the same recent authentication as adding one);
 //! - `POST /auth/passkeys/login/options` and `POST /auth/passkeys/login` log
 //!   in with a passkey and start a session (new id, new CSRF token); the
 //!   session ends when that passkey is removed.
@@ -270,6 +278,50 @@ pub trait SessionStore: Send + Sync + 'static {
         let _ = subject;
         self.put(key, value, ttl)
     }
+    /// Stores `value` under `key` for `ttl` only if `key` holds a value
+    /// (not removed or expired meanwhile); `false` if it does not. Writes
+    /// back a record read before (a touched session), so a record removed
+    /// concurrently (a logout) is never stored again.
+    ///
+    /// The provided method reads, then writes: it is not atomic, and a
+    /// removal between the two is still undone. Stores shared by
+    /// concurrent requests must override it (Redis: `SET … XX`).
+    fn put_if_exists<'a>(
+        &'a self,
+        key: &'a str,
+        value: Vec<u8>,
+        ttl: Duration,
+    ) -> BoxFuture<'a, Result<bool>> {
+        Box::pin(async move {
+            if self.get(key).await?.is_none() {
+                return Ok(false);
+            }
+            self.put(key, value, ttl).await?;
+            Ok(true)
+        })
+    }
+    /// Stores `value` under `key` for `ttl` only if `key` still holds
+    /// `current` (compare-and-set); `false` if it was changed, removed or
+    /// expired meanwhile. Writes back a record read and changed (a passkey
+    /// and its user), so a concurrent change or removal is never lost.
+    ///
+    /// The provided method reads, compares, then writes: it is not atomic,
+    /// and stores shared by concurrent requests must override it.
+    fn replace<'a>(
+        &'a self,
+        key: &'a str,
+        current: &'a [u8],
+        value: Vec<u8>,
+        ttl: Duration,
+    ) -> BoxFuture<'a, Result<bool>> {
+        Box::pin(async move {
+            if self.get(key).await?.as_deref() != Some(current) {
+                return Ok(false);
+            }
+            self.put(key, value, ttl).await?;
+            Ok(true)
+        })
+    }
 }
 
 /// The client a pending login is counted for: a hash of the request's
@@ -452,6 +504,45 @@ impl SessionStore for MemorySessionStore {
         })
     }
 
+    fn put_if_exists<'a>(
+        &'a self,
+        key: &'a str,
+        value: Vec<u8>,
+        ttl: Duration,
+    ) -> BoxFuture<'a, Result<bool>> {
+        Box::pin(async move {
+            let now = Instant::now();
+            let mut store = self.lock();
+            match store.sessions.get_mut(key) {
+                Some(entry) if entry.0 > now => {
+                    *entry = (now + ttl, value);
+                    Ok(true)
+                }
+                _ => Ok(false),
+            }
+        })
+    }
+
+    fn replace<'a>(
+        &'a self,
+        key: &'a str,
+        current: &'a [u8],
+        value: Vec<u8>,
+        ttl: Duration,
+    ) -> BoxFuture<'a, Result<bool>> {
+        Box::pin(async move {
+            let now = Instant::now();
+            let mut store = self.lock();
+            match store.sessions.get_mut(key) {
+                Some(entry) if entry.0 > now && entry.1 == current => {
+                    *entry = (now + ttl, value);
+                    Ok(true)
+                }
+                _ => Ok(false),
+            }
+        })
+    }
+
     fn get<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<Vec<u8>>>> {
         Box::pin(async move {
             let store = self.lock();
@@ -583,6 +674,10 @@ struct Record {
     /// the session.
     #[serde(default)]
     passkey_credential: Option<String>,
+    /// When the user authenticated at the identity provider, as the login's
+    /// tokens said (`auth_time` of the access or the verified ID token).
+    #[serde(default)]
+    auth_time: Option<u64>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -620,8 +715,9 @@ pub struct SessionInfo {
     /// The session started with a passkey, not at the identity provider.
     pub via_passkey: bool,
     /// When the user last authenticated at the identity provider (Unix
-    /// seconds): the token's `auth_time`, else the login that started the
-    /// session, whichever is older.
+    /// seconds): the `auth_time` of the access token or of the ID token of
+    /// the login, not later than the login; 0 when no token said (never
+    /// recent: a single sign-on without a password does not count).
     pub authenticated_at: u64,
 }
 
@@ -790,12 +886,14 @@ impl Sessions {
         Ok(open(id, &sealed).and_then(|plain| serde_json::from_slice(&plain).ok()))
     }
 
-    async fn save(&self, id: &str, record: &Record) -> Result<()> {
+    /// Writes back a session read before; `false` if it was ended (logged
+    /// out, expired) meanwhile: it is not stored again then.
+    async fn save(&self, id: &str, record: &Record) -> Result<bool> {
         let plain = serde_json::to_vec(record).map_err(Error::internal)?;
         let left = (record.created + self.cfg.max_age_secs).saturating_sub(now());
         let ttl = left.min(self.cfg.idle_timeout_secs).max(1);
         self.store
-            .put(
+            .put_if_exists(
                 &store_key("session", id),
                 seal(id, &plain),
                 Duration::from_secs(ttl),
@@ -815,6 +913,34 @@ impl Sessions {
                 Duration::from_secs(ttl),
             )
             .await
+    }
+
+    /// When the user authenticated at the identity provider, as the tokens
+    /// of a login say: `auth_time` of the access token, or of the ID token
+    /// once verified (this issuer, this client, the same subject; with
+    /// `?reauth=true` the identity provider must send it, as `max_age` is
+    /// asked). `None` if neither says.
+    async fn login_auth_time(&self, access: &Principal, id_token: Option<&str>) -> Option<u64> {
+        let from_access = access
+            .claims
+            .get("auth_time")
+            .and_then(serde_json::Value::as_u64);
+        let mut from_id = None;
+        if let Some(token) = id_token {
+            let client_id = self.cfg.client_id.as_deref().unwrap_or_default();
+            match self.verifier.verify_id_token(token, client_id).await {
+                Ok(claims) if claims.get("sub") == access.claims.get("sub") => {
+                    from_id = claims.get("auth_time").and_then(serde_json::Value::as_u64);
+                }
+                Ok(_) => {
+                    tracing::warn!(target: "phurax::audit", action = "login.id_token_refused", "ID token of another subject than the access token ignored");
+                }
+                Err(crate::Rejected(reason)) => {
+                    tracing::warn!(target: "phurax::audit", action = "login.id_token_refused", %reason, "ID token not accepted: its auth_time is ignored");
+                }
+            }
+        }
+        from_access.into_iter().chain(from_id).max()
     }
 
     async fn token_request(&self, form: &[(&str, &str)]) -> Result<TokenResponse> {
@@ -889,7 +1015,9 @@ impl Sessions {
             let mut principal = snapshot.principal();
             if t >= record.last_seen + TOUCH_INTERVAL {
                 record.last_seen = t;
-                self.save(id, &record).await?;
+                if !self.save(id, &record).await? {
+                    return Ok(None);
+                }
             }
             // Like an access token, the principal must be checked again
             // soon: WebSockets and WebTransport sessions opened with it close
@@ -929,7 +1057,9 @@ impl Sessions {
         };
         if t >= record.last_seen + TOUCH_INTERVAL {
             record.last_seen = t;
-            self.save(id, &record).await?;
+            if !self.save(id, &record).await? {
+                return Ok(None);
+            }
         }
         if principal.claims.is_object() {
             principal.claims[SESSION_CLAIM] = serde_json::json!(session_ref(id));
@@ -942,7 +1072,10 @@ impl Sessions {
                 .claims
                 .get("auth_time")
                 .and_then(serde_json::Value::as_u64)
-                .map_or(record.created, |a| a.min(record.created)),
+                .into_iter()
+                .chain(record.auth_time)
+                .max()
+                .map_or(0, |a| a.min(record.created)),
         };
         Ok(Some((principal, info)))
     }
@@ -981,7 +1114,9 @@ impl Sessions {
                 if t.id_token.is_some() {
                     record.id_token = t.id_token;
                 }
-                self.save(id, &record).await?;
+                if !self.save(id, &record).await? {
+                    return Ok(None);
+                }
                 Ok(Some(record))
             }
             Err(e) if e.status() == StatusCode::UNAUTHORIZED => {
@@ -1016,16 +1151,25 @@ fn absolute(configured: &str, headers: &HeaderMap) -> Result<String> {
     Ok(format!("http://{host}{configured}"))
 }
 
+/// The cookie `name`; `None` if absent or sent more than once. A `__Host-`
+/// cookie has one place in a browser, so a second one was tossed in (by a
+/// sibling subdomain, or as a nameless cookie whose value spells the name,
+/// which older browsers send the same way): which is real is unknown.
 fn cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
-    headers
+    let mut found = headers
         .get_all(header::COOKIE)
         .iter()
         .filter_map(|v| v.to_str().ok())
         .flat_map(|v| v.split(';'))
         .filter_map(|c| c.trim().split_once('='))
-        .find(|(k, _)| *k == name)
-        .map(|(_, v)| v.trim())
-        .filter(|v| !v.is_empty() && v.len() <= 128)
+        .filter(|(k, _)| *k == name)
+        .map(|(_, v)| v.trim());
+    let value = found.next()?;
+    if found.next().is_some() {
+        tracing::warn!(target: "phurax::audit", action = "cookie.ambiguous", cookie = name, "cookie sent more than once: ignored");
+        return None;
+    }
+    Some(value).filter(|v| !v.is_empty() && v.len() <= 128)
 }
 
 fn set_cookie(res: &mut Response, name: &str, value: &str, max_age: u64) {
@@ -1173,6 +1317,7 @@ async fn callback(
     if let Some(old) = cookie(&headers, SESSION_COOKIE) {
         s.store.delete(&store_key("session", old)).await?;
     }
+    let auth_time = s.login_auth_time(&principal, t.id_token.as_deref()).await;
     let id = random(32);
     let created = now();
     let record = Record {
@@ -1185,6 +1330,7 @@ async fn callback(
         csrf: random(32),
         passkey: None,
         passkey_credential: None,
+        auth_time,
     };
     s.create(&id, &principal.subject, &record).await?;
     if let Some(passkeys) = &s.passkeys {
@@ -1295,15 +1441,22 @@ fn json_no_store(body: serde_json::Value) -> Response {
     res
 }
 
-/// Adding a passkey needs a recent authentication at the identity
-/// provider: a stolen session cookie must not become a lasting login.
-fn recently_authenticated(s: &Sessions, info: Option<&SessionInfo>) -> Result<()> {
+/// Adding or removing a passkey needs a recent authentication at the
+/// identity provider: a stolen session cookie must neither become a lasting
+/// login nor remove the user's passkeys. `ceremony`: `registration` or
+/// `removal`.
+fn recently_authenticated(s: &Sessions, info: Option<&SessionInfo>, ceremony: &str) -> Result<()> {
     let max_age = passkeys(s)?.register_max_auth_age_secs();
     let at = info.map_or(0, |i| i.authenticated_at);
-    if now().saturating_sub(at) > max_age {
-        tracing::info!(target: "phurax::audit", action = "passkey.refused", ceremony = "registration", reason = "authentication too old", "passkey refused");
+    if at == 0 || now().saturating_sub(at) > max_age {
+        tracing::info!(target: "phurax::audit", action = "passkey.refused", ceremony, reason = "authentication too old", "passkey refused");
+        let what = if ceremony == "removal" {
+            "remove"
+        } else {
+            "add"
+        };
         return Err(Error::forbidden(format!(
-            "log in again to add a passkey: {}/login?reauth=true",
+            "log in again to {what} a passkey: {}/login?reauth=true",
             s.cfg.path
         )));
     }
@@ -1317,7 +1470,7 @@ async fn passkey_register_options(
 ) -> Result<Response> {
     let fresh = info.as_ref().map(|i| i.0.clone());
     let p = session_user((principal, info), true)?;
-    recently_authenticated(&s, fresh.as_ref())?;
+    recently_authenticated(&s, fresh.as_ref(), "registration")?;
     Ok(json_no_store(passkeys(&s)?.registration_options(&p).await?))
 }
 
@@ -1329,7 +1482,7 @@ async fn passkey_register(
 ) -> Result<Response> {
     let fresh = info.as_ref().map(|i| i.0.clone());
     let p = session_user((principal, info), true)?;
-    recently_authenticated(&s, fresh.as_ref())?;
+    recently_authenticated(&s, fresh.as_ref(), "registration")?;
     let id = passkeys(&s)?.register(&p, &body).await?;
     Ok(json_no_store(serde_json::json!({ "id": id })))
 }
@@ -1350,7 +1503,9 @@ async fn passkey_remove(
     info: Option<axum::Extension<SessionInfo>>,
     axum::extract::Path(id): axum::extract::Path<String>,
 ) -> Result<Response> {
+    let fresh = info.as_ref().map(|i| i.0.clone());
     let p = session_user((principal, info), false)?;
+    recently_authenticated(&s, fresh.as_ref(), "removal")?;
     if !passkeys(&s)?.remove(&p.subject, &id).await? {
         return Err(Error::not_found("no such passkey"));
     }
@@ -1403,6 +1558,7 @@ async fn passkey_login(
         csrf: random(32),
         passkey: Some(Snapshot::of(&principal)),
         passkey_credential: Some(credential),
+        auth_time: None,
     };
     s.create(&id, &principal.subject, &record).await?;
     tracing::info!(target: "phurax::audit", action = "login", subject = %principal.subject, "session login with a passkey");
@@ -1479,8 +1635,182 @@ pub async fn authenticate_session(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// A memory store that pauses the first write of a key starting with
+    /// the armed prefix until released: forces a write-back to happen after
+    /// a concurrent change.
+    pub(crate) struct Gated {
+        pub(crate) inner: MemorySessionStore,
+        gate: Mutex<Option<String>>,
+        pub(crate) reached: tokio::sync::Notify,
+        pub(crate) release: tokio::sync::Notify,
+    }
+
+    impl Gated {
+        pub(crate) fn new() -> Self {
+            Self {
+                inner: MemorySessionStore::new(1000),
+                gate: Mutex::new(None),
+                reached: tokio::sync::Notify::new(),
+                release: tokio::sync::Notify::new(),
+            }
+        }
+
+        /// Pauses the next write of a key starting with `prefix`.
+        pub(crate) fn arm(&self, prefix: &str) {
+            *self.gate.lock().unwrap() = Some(prefix.to_string());
+        }
+
+        async fn pause(&self, key: &str) {
+            let hit = {
+                let mut gate = self.gate.lock().unwrap();
+                let hit = gate.as_deref().is_some_and(|p| key.starts_with(p));
+                if hit {
+                    gate.take();
+                }
+                hit
+            };
+            if hit {
+                self.reached.notify_one();
+                self.release.notified().await;
+            }
+        }
+    }
+
+    impl SessionStore for Gated {
+        fn put<'a>(&'a self, k: &'a str, v: Vec<u8>, t: Duration) -> BoxFuture<'a, Result<()>> {
+            Box::pin(async move {
+                self.pause(k).await;
+                self.inner.put(k, v, t).await
+            })
+        }
+        fn put_if_exists<'a>(
+            &'a self,
+            k: &'a str,
+            v: Vec<u8>,
+            t: Duration,
+        ) -> BoxFuture<'a, Result<bool>> {
+            Box::pin(async move {
+                self.pause(k).await;
+                self.inner.put_if_exists(k, v, t).await
+            })
+        }
+        fn replace<'a>(
+            &'a self,
+            k: &'a str,
+            current: &'a [u8],
+            v: Vec<u8>,
+            t: Duration,
+        ) -> BoxFuture<'a, Result<bool>> {
+            Box::pin(async move {
+                self.pause(k).await;
+                self.inner.replace(k, current, v, t).await
+            })
+        }
+        fn get<'a>(&'a self, k: &'a str) -> BoxFuture<'a, Result<Option<Vec<u8>>>> {
+            self.inner.get(k)
+        }
+        fn take<'a>(&'a self, k: &'a str) -> BoxFuture<'a, Result<Option<Vec<u8>>>> {
+            self.inner.take(k)
+        }
+        fn delete<'a>(&'a self, k: &'a str) -> BoxFuture<'a, Result<()>> {
+            self.inner.delete(k)
+        }
+        fn put_pending<'a>(
+            &'a self,
+            k: &'a str,
+            v: Vec<u8>,
+            t: Duration,
+        ) -> BoxFuture<'a, Result<()>> {
+            self.inner.put_pending(k, v, t)
+        }
+        fn put_new_session<'a>(
+            &'a self,
+            k: &'a str,
+            subject: &'a str,
+            v: Vec<u8>,
+            t: Duration,
+        ) -> BoxFuture<'a, Result<()>> {
+            self.inner.put_new_session(k, subject, v, t)
+        }
+    }
+
+    fn passkey_sessions(store: Arc<Gated>) -> Arc<Sessions> {
+        let oidc: crate::OidcConfig = toml::from_str("issuer = \"https://idp.invalid\"").unwrap();
+        Arc::new(
+            Sessions::new(
+                SessionConfig {
+                    enabled: true,
+                    ..Default::default()
+                },
+                "https://idp.invalid",
+                Arc::new(Verifier::new(oidc)),
+                store,
+                true,
+            )
+            .with_passkeys(PasskeyConfig {
+                enabled: true,
+                rp_id: Some("example.com".into()),
+                origins: vec![crate::passkeys::tests::ORIGIN.into()],
+                ..Default::default()
+            })
+            .unwrap(),
+        )
+    }
+
+    /// A request touching its session while the session is logged out must
+    /// not store the session again.
+    #[tokio::test]
+    async fn a_request_in_flight_does_not_undo_a_logout() {
+        for logout in [false, true] {
+            let store = Arc::new(Gated::new());
+            let s = passkey_sessions(store.clone());
+            let a = crate::passkeys::tests::registered(s.passkeys.as_ref().unwrap()).await;
+            let t = now();
+            let record = Record {
+                access_token: String::new(),
+                refresh_token: None,
+                id_token: None,
+                access_expires: u64::MAX,
+                created: t - 200,
+                last_seen: t - 2 * TOUCH_INTERVAL,
+                csrf: "TEST-csrf".into(),
+                passkey: Some(Snapshot::of(&crate::passkeys::tests::alice())),
+                passkey_credential: Some(crate::webauthn::b64(&a.id)),
+                auth_time: None,
+            };
+            let id = "TEST-session-cookie-value";
+            s.create(id, "alice", &record).await.unwrap();
+            // The request pauses right before it stores the touched session.
+            store.arm("session:");
+            let request = {
+                let s = s.clone();
+                tokio::spawn(async move { s.principal(id).await.unwrap().is_some() })
+            };
+            store.reached.notified().await;
+            if logout {
+                store.delete(&store_key("session", id)).await.unwrap();
+            }
+            store.release.notify_one();
+            let served = request.await.unwrap();
+            let usable = s.principal(id).await.unwrap().is_some();
+            if logout {
+                assert!(!served, "served after the logout");
+                assert!(!usable, "the logout was undone");
+                assert!(
+                    store
+                        .get(&store_key("session", id))
+                        .await
+                        .unwrap()
+                        .is_none()
+                );
+            } else {
+                assert!(served && usable, "control: the session works");
+            }
+        }
+    }
 
     #[test]
     fn sealed_data_needs_the_cookie_value() {
@@ -1597,6 +1927,150 @@ mod tests {
             .unwrap();
     }
 
+    async fn oidc_sessions() -> Sessions {
+        let verifier = crate::tests::two_providers().await;
+        Sessions::new(
+            SessionConfig {
+                enabled: true,
+                client_id: Some("web".into()),
+                ..Default::default()
+            },
+            crate::tests::STAFF,
+            Arc::new(verifier),
+            Arc::new(MemorySessionStore::new(100)),
+            true,
+        )
+    }
+
+    fn access_token(claims: serde_json::Value) -> String {
+        let mut base = serde_json::json!({
+            "iss": crate::tests::STAFF, "sub": "alice", "aud": "orders", "scope": "openid"
+        });
+        base.as_object_mut()
+            .unwrap()
+            .extend(claims.as_object().unwrap().clone());
+        crate::tests::sign(crate::tests::Key::Staff, base)
+    }
+
+    fn oidc_record(access_token: String) -> Record {
+        let t = now();
+        Record {
+            access_token,
+            refresh_token: None,
+            id_token: None,
+            access_expires: t + 3600,
+            created: t - 10,
+            last_seen: t - 10,
+            csrf: "TEST-csrf".into(),
+            passkey: None,
+            passkey_credential: None,
+            auth_time: None,
+        }
+    }
+
+    /// A session counts as recently authenticated only when a token says
+    /// when the user authenticated (before: a session without `auth_time`
+    /// counted from its login, so a silent single sign-on was "recent").
+    #[tokio::test]
+    async fn recent_authentication_needs_auth_time() {
+        let s = oidc_sessions().await;
+        let t = now();
+        // Neither token says when: not recent.
+        s.create(
+            "TEST-a",
+            "alice",
+            &oidc_record(access_token(serde_json::json!({}))),
+        )
+        .await
+        .unwrap();
+        let (_, info) = s.principal("TEST-a").await.unwrap().unwrap();
+        assert_eq!(info.authenticated_at, 0);
+        // The access token's auth_time, old and recent.
+        for (auth_time, expected) in [(t - 3600, t - 3600), (t - 20, t - 20)] {
+            let token = access_token(serde_json::json!({ "auth_time": auth_time }));
+            s.create("TEST-b", "alice", &oidc_record(token))
+                .await
+                .unwrap();
+            let (_, info) = s.principal("TEST-b").await.unwrap().unwrap();
+            assert_eq!(info.authenticated_at, expected);
+        }
+        // The auth_time of the login's ID token (what `?reauth=true` gets).
+        let mut record = oidc_record(access_token(serde_json::json!({})));
+        record.auth_time = Some(t - 15);
+        s.create("TEST-c", "alice", &record).await.unwrap();
+        let (_, info) = s.principal("TEST-c").await.unwrap().unwrap();
+        assert_eq!(info.authenticated_at, t - 15);
+    }
+
+    /// The ID token of a login counts only when it is verified: signed by
+    /// the issuer, for this client, about the same user.
+    #[tokio::test]
+    async fn auth_time_of_the_id_token_is_verified() {
+        use crate::tests::{Key, STAFF, sign};
+        let s = oidc_sessions().await;
+        let t = now();
+        let access = s
+            .verifier
+            .verify(&access_token(serde_json::json!({})))
+            .await
+            .unwrap();
+        let id_token = |key, claims: serde_json::Value| {
+            let mut base = serde_json::json!({
+                "iss": STAFF, "sub": "alice", "aud": "web", "auth_time": t - 5
+            });
+            base.as_object_mut()
+                .unwrap()
+                .extend(claims.as_object().unwrap().clone());
+            sign(key, base)
+        };
+        assert_eq!(s.login_auth_time(&access, None).await, None);
+        let good = id_token(Key::Staff, serde_json::json!({}));
+        assert_eq!(s.login_auth_time(&access, Some(&good)).await, Some(t - 5));
+        for (what, token) in [
+            (
+                "another client",
+                id_token(Key::Staff, serde_json::json!({ "aud": "other" })),
+            ),
+            (
+                "another user",
+                id_token(Key::Staff, serde_json::json!({ "sub": "bob" })),
+            ),
+            (
+                "another key",
+                id_token(Key::Directory, serde_json::json!({})),
+            ),
+            (
+                "another issuer",
+                id_token(
+                    Key::Staff,
+                    serde_json::json!({ "iss": "https://idp.invalid" }),
+                ),
+            ),
+            (
+                "azp of another client",
+                id_token(
+                    Key::Staff,
+                    serde_json::json!({ "aud": ["web", "x"], "azp": "x" }),
+                ),
+            ),
+            ("not a token", "TEST.not.atoken".to_string()),
+        ] {
+            assert_eq!(
+                s.login_auth_time(&access, Some(&token)).await,
+                None,
+                "{what}"
+            );
+        }
+        // The access token's own auth_time still counts.
+        let with = s
+            .verifier
+            .verify(&access_token(serde_json::json!({ "auth_time": t - 50 })))
+            .await
+            .unwrap();
+        assert_eq!(s.login_auth_time(&with, None).await, Some(t - 50));
+        assert_eq!(s.login_auth_time(&with, Some(&good)).await, Some(t - 5));
+    }
+
     #[test]
     fn return_to_stays_local() {
         assert_eq!(safe_return_to(None).unwrap(), "/");
@@ -1622,6 +2096,62 @@ mod tests {
         );
         assert_eq!(cookie(&h, SESSION_COOKIE), Some("abc"));
         assert_eq!(cookie(&h, "missing"), None);
+        // A second cookie of the name (tossed in by a sibling subdomain, or
+        // a nameless one spelling the name): ambiguous, so none.
+        for tossed in [
+            "__Host-phurax-session=TEST-tossed; __Host-phurax-session=abc",
+            "__Host-phurax-session=abc; a=1; __Host-phurax-session=TEST-tossed",
+        ] {
+            let mut h = HeaderMap::new();
+            h.insert(header::COOKIE, HeaderValue::from_str(tossed).unwrap());
+            assert_eq!(cookie(&h, SESSION_COOKIE), None, "{tossed}");
+        }
+        let mut h = HeaderMap::new();
+        h.append(
+            header::COOKIE,
+            HeaderValue::from_static("__Host-phurax-session=abc"),
+        );
+        h.append(
+            header::COOKIE,
+            HeaderValue::from_static("__Host-phurax-session=TEST-x"),
+        );
+        assert_eq!(cookie(&h, SESSION_COOKIE), None);
+    }
+
+    /// Removing a passkey needs a recent authentication at the identity
+    /// provider, like adding one: a stolen session cannot remove them.
+    #[tokio::test]
+    async fn removing_a_passkey_needs_a_recent_authentication() {
+        let s = passkey_sessions(Arc::new(Gated::new()));
+        let pk = s.passkeys.as_ref().unwrap();
+        let a = crate::passkeys::tests::registered(pk).await;
+        let id = crate::webauthn::b64(&a.id);
+        let info = |authenticated_at, via_passkey| SessionInfo {
+            csrf_token: "TEST-csrf".into(),
+            expires_in_secs: 600,
+            via_passkey,
+            authenticated_at,
+        };
+        let remove = |info: SessionInfo| {
+            passkey_remove(
+                State(s.clone()),
+                Some(axum::Extension(crate::passkeys::tests::alice())),
+                Some(axum::Extension(info)),
+                axum::extract::Path(id.clone()),
+            )
+        };
+        for (what, i) in [
+            ("an old authentication", info(now() - 3600, false)),
+            ("no auth_time", info(0, false)),
+            ("a passkey session", info(0, true)),
+        ] {
+            let err = remove(i).await.unwrap_err();
+            assert_eq!(err.status(), StatusCode::FORBIDDEN, "{what}");
+            assert!(pk.is_active("alice", &id).await.unwrap(), "{what}");
+        }
+        let done = remove(info(now() - 10, false)).await.unwrap();
+        assert_eq!(done.status(), StatusCode::NO_CONTENT);
+        assert!(!pk.is_active("alice", &id).await.unwrap());
     }
 
     #[test]

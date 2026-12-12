@@ -377,6 +377,93 @@ async fn a_changed_revocation_list_is_read_again() {
     assert!(refused, "the new revocation list was not loaded");
 }
 
+/// A client that keeps its TLS session and reconnects does not keep a
+/// certificate the reloaded revocation list revoked: the server does not
+/// resume sessions when it checks client certificates, so every connection
+/// is verified again.
+#[tokio::test]
+async fn a_resumed_session_does_not_outlive_a_revocation() {
+    let ca = ca("phurax test CA");
+    let (cert, key) = leaf(&ca, "localhost", false);
+    let dir = dir();
+    let path = |f: &str| dir.join(f).to_str().unwrap().to_string();
+    std::fs::write(dir.join("tls.crt"), &cert).unwrap();
+    std::fs::write(dir.join("tls.key"), &key).unwrap();
+    std::fs::write(dir.join("ca.crt"), &ca.pem).unwrap();
+    std::fs::write(dir.join("ca.crl"), crl_pem(&ca, (2099, 1, 1), &[])).unwrap();
+    let b = Phurax::builder()
+        .set("server.tls.cert_file", path("tls.crt"))
+        .set("server.tls.key_file", path("tls.key"))
+        .set("server.tls.client_ca_file", path("ca.crt"))
+        .set("server.tls.client_auth", "require")
+        .set("server.tls.client_crl_files", vec![path("ca.crl")])
+        .set("server.tls.reload_secs", 1)
+        .set("auth.mtls.clients.billing.name", "billing.shop.internal")
+        .set("auth.mtls.clients.billing.roles", vec!["service"]);
+    let s = Setup {
+        app: TestApp::start_with(b).await,
+        ca,
+    };
+    let identity = leaf_with_serial(&s.ca, "billing.shop.internal", true, Some(666));
+    // One client for the whole test (it keeps its session cache), but a new
+    // connection per request.
+    let mut roots = rustls::RootCertStore::empty();
+    for c in rustls::pki_types::CertificateDer::pem_slice_iter(s.ca.pem.as_bytes()) {
+        roots.add(c.unwrap()).unwrap();
+    }
+    let chain = rustls::pki_types::CertificateDer::pem_slice_iter(identity.0.as_bytes())
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .unwrap();
+    let key = rustls::pki_types::PrivateKeyDer::from_pem_slice(identity.1.as_bytes()).unwrap();
+    let config = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_protocol_versions(&[&rustls::version::TLS13])
+    .unwrap()
+    .with_root_certificates(roots)
+    .with_client_auth_cert(chain, key)
+    .unwrap();
+    let client = reqwest::Client::builder()
+        .tls_backend_preconfigured(config)
+        .pool_max_idle_per_host(0)
+        .build()
+        .unwrap();
+    for _ in 0..2 {
+        let res = client.get(url(&s, "/invoices")).send().await.unwrap();
+        assert_eq!(res.text().await.unwrap(), "mtls:billing");
+    }
+    std::fs::write(dir.join("ca.crl"), crl_pem(&s.ca, (2099, 1, 1), &[666])).unwrap();
+    // A fresh client sees the new list once it is loaded.
+    let mut loaded = false;
+    for _ in 0..50 {
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        if client_fresh_refused(&s, &identity).await {
+            loaded = true;
+            break;
+        }
+    }
+    assert!(loaded, "the new revocation list was not loaded");
+    // The client with the old session must be refused too.
+    for _ in 0..3 {
+        let res = client.get(url(&s, "/invoices")).send().await;
+        match res {
+            Err(_) => {}
+            Ok(res) => panic!(
+                "a revoked certificate still authenticated through a resumed session: {}",
+                res.text().await.unwrap_or_default()
+            ),
+        }
+    }
+}
+
+async fn client_fresh_refused(s: &Setup, identity: &(String, String)) -> bool {
+    client(s, Some(identity.clone()))
+        .get(url(s, "/invoices"))
+        .send()
+        .await
+        .is_err()
+}
+
 /// A list replaced with a copy that keeps an older modification time
 /// (`cp -p`, `rsync -t`), next to a CA file with a newer one, is read again
 /// too: changes are told by content, not by the newest mtime.

@@ -329,9 +329,9 @@ impl PhuraxBuilder {
             }
         }
         router = router.fallback(phurax_web::not_found);
-        // Inside authentication: event streams of every route (MCP, AG-UI,
-        // own routers) end when the caller's credential expires or must be
-        // checked again, as WebSockets do.
+        // Inside authentication: streamed responses of every route (event
+        // streams, MCP, AG-UI, gRPC, own routers) end when the caller's
+        // credential expires or must be checked again, as WebSockets do.
         router = router.layer(axum::middleware::from_fn(phurax_web::sse::__end_at_expiry));
         // Role → permission mapping. Added before the extensions' layers, so it
         // runs after authentication and before the endpoints' access checks.

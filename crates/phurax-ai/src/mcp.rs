@@ -502,8 +502,12 @@ fn stream_call(
 ) -> Response {
     let (tx, rx) = tokio::sync::mpsc::channel::<Value>(64);
     let progress = Progress::streaming(token, tx.clone(), who.clone(), state.pending.clone());
+    let until = principal.as_ref().and_then(Principal::revalidate_at);
     tokio::spawn(async move {
-        let response = call(&state, &id, params, principal, &who, progress).await;
+        let running = call(&state, &id, params, principal, &who, progress);
+        let Some(response) = while_credential_holds(until, running).await else {
+            return;
+        };
         // Waits for room: the final response must not be dropped.
         let _ = tx.send(response).await;
     });
@@ -515,6 +519,27 @@ fn stream_call(
     Sse::new(events)
         .keep_alive(KeepAlive::default())
         .into_response()
+}
+
+/// Runs a streamed tool call only until `until`, the caller's
+/// [`Principal::revalidate_at`]: its event stream ends then, and the call
+/// must not go on acting as the principal after that. `None` if it was
+/// stopped.
+async fn while_credential_holds<F: std::future::Future>(
+    until: Option<std::time::SystemTime>,
+    call: F,
+) -> Option<F::Output> {
+    let Some(at) = until else {
+        return Some(call.await);
+    };
+    let left = at
+        .duration_since(std::time::SystemTime::now())
+        .unwrap_or_default();
+    let done = tokio::time::timeout(left, call).await.ok();
+    if done.is_none() {
+        tracing::info!(target: "phurax::audit", action = "mcp.call_expired", "streamed tool call stopped: its credential expired");
+    }
+    done
 }
 
 /// Whose rate limit and open requests a request counts against: the
@@ -1138,6 +1163,32 @@ async fn call(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A streamed tool call stops when the caller's credential ends; without
+    /// an end, or when it finishes in time, it runs to its result.
+    #[tokio::test]
+    async fn streamed_calls_stop_with_the_credential() {
+        let soon = std::time::SystemTime::now() + Duration::from_secs(1);
+        let started = Instant::now();
+        let stopped = while_credential_holds(Some(soon), std::future::pending::<()>()).await;
+        assert!(stopped.is_none());
+        assert!(started.elapsed() < Duration::from_secs(5));
+        let later = std::time::SystemTime::now() + Duration::from_secs(60);
+        assert_eq!(
+            while_credential_holds(Some(later), async { "marker" }).await,
+            Some("marker")
+        );
+        assert_eq!(
+            while_credential_holds(None, async { "marker" }).await,
+            Some("marker")
+        );
+        let past = std::time::SystemTime::now() - Duration::from_secs(10);
+        assert!(
+            while_credential_holds(Some(past), std::future::pending::<()>())
+                .await
+                .is_none()
+        );
+    }
 
     fn container(toml: &str, profile: phurax_core::Profile) -> Arc<Container> {
         Arc::new(Container::new(

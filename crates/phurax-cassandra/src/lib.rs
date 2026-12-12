@@ -83,7 +83,9 @@
 //!   of locks nobody released expire by TTL.
 //! - **TLS.** The driver checks the certificate against the IP address of
 //!   each node it connects to: node certificates need IP subject
-//!   alternative names.
+//!   alternative names. Outside dev and test a connection without TLS is
+//!   refused unless `db.allow_plaintext = true` (the network already
+//!   encrypts, e.g. a service mesh).
 //!
 //! Values bind with the driver's [`SerializeValue`] and read with its
 //! `DeserializeValue`: `String`, `i64` (`bigint`), `i32` (`int`), `bool`,
@@ -1292,9 +1294,11 @@ impl Extension for DbExtension {
         let connector = connect::Connector::from_config(config)?;
         let settings = connector.settings(&url, password.as_deref())?;
         let dev = config.profile().is_dev_or_test();
-        if let Some(warning) = connect::plaintext_warning(config.get_or("db.tls", false)?, !dev) {
-            tracing::warn!("{warning}");
-        }
+        connect::check_plaintext(
+            config.get_or("db.tls", false)?,
+            !dev,
+            config.get_or("db.allow_plaintext", false)?,
+        )?;
         // Cassandra takes a minute to start: wait longer for a Dev Service.
         let wait = Duration::from_secs(if dev { 180 } else { 10 });
         let session = retry(wait, || connect::open(&settings)).await?;

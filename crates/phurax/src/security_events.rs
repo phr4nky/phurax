@@ -190,13 +190,17 @@ fn classify(action: &str, fields: &Map<String, Value>) -> (u64, u64, &'static st
     }
 }
 
+/// Whether an event is a failure (OCSF `Failure`). The outcomes are those
+/// the audit trail counts as refusals (keep the two lists the same).
 fn failed(action: &str, fields: &Map<String, Value>) -> bool {
     let outcome = fields.get("outcome").and_then(Value::as_str);
-    matches!(outcome, Some("failure" | "denied" | "anonymous"))
-        || fields
-            .get("status")
-            .and_then(Value::as_u64)
-            .is_some_and(|s| s >= 400)
+    matches!(
+        outcome,
+        Some("failure" | "denied" | "anonymous" | "refused" | "cancelled")
+    ) || fields
+        .get("status")
+        .and_then(Value::as_u64)
+        .is_some_and(|s| s >= 400)
         || action.ends_with("refused")
         || matches!(action, "rate_limit" | "policy.denied" | "passkey.cloned")
 }
@@ -1105,6 +1109,32 @@ mod tests {
         assert_eq!(e["http_request"]["http_method"], "DELETE");
         assert_eq!(e["http_request"]["url"]["path"], "/api/orders/{id}");
         assert_eq!(e["unmapped"]["outcome"], "failure");
+    }
+
+    /// An event with outcome `refused` or `cancelled` is not a
+    /// success.
+    #[test]
+    fn refused_and_cancelled_outcomes_are_failures() {
+        for outcome in ["refused", "cancelled"] {
+            for action in ["llm", "mtls.cross_site"] {
+                let e = to_ocsf(
+                    "WARN",
+                    fields(json!({ "action": action, "outcome": outcome })),
+                    0,
+                    "shop",
+                );
+                assert_eq!(e["status_id"], 2, "{action} {outcome}: {e}");
+                assert_eq!(e["status"], "Failure", "{action} {outcome}: {e}");
+                assert_eq!(Part::of(&e), Part::Cheap, "{action} {outcome}");
+            }
+        }
+        let ok = to_ocsf(
+            "INFO",
+            fields(json!({ "action": "llm", "outcome": "success" })),
+            0,
+            "shop",
+        );
+        assert_eq!(ok["status_id"], 1);
     }
 
     #[test]

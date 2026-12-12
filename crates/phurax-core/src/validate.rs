@@ -23,6 +23,14 @@
 //! never the submitted value. The `length`, `range`, `email`, `url` and
 //! `required` rules use the syntax `schemars` understands, so they also
 //! appear in the OpenAPI schema.
+//!
+//! `pattern = "…"` passes when the regex matches *somewhere* in the value
+//! (like `Regex::is_match` and JSON Schema's `pattern`), not the whole
+//! value: `pattern = "[a-z]+"` accepts `"ABC-x-123"`. Anchor it with `^…$`
+//! to check the whole value.
+//!
+//! `#[validate(nested)]` on a list stops at [`MAX_FIELD_ERRORS`] errors,
+//! like a list body: the rest of the list is not looked at.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
@@ -296,6 +304,8 @@ pub fn is_url<S: AsRef<str> + ?Sized>(s: &S) -> bool {
         && !s.chars().any(|c| c.is_whitespace() || c.is_control())
 }
 
+/// `pattern = "…"`: a match anywhere in the value (unanchored); a rule
+/// for the whole value is written `^…$`.
 #[doc(hidden)]
 pub fn matches<S: AsRef<str> + ?Sized>(re: &Regex, s: &S) -> bool {
     re.is_match(s.as_ref())

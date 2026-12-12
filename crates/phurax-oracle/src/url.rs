@@ -99,10 +99,26 @@ pub(crate) fn parse(url: &str, password: Option<&str>) -> Result<ConnectParams> 
             "query parameters may only contain letters, digits and `_=&.-/:~,`",
         ));
     }
+    let mut params: Vec<&str> = query
+        .into_iter()
+        .flat_map(|q| q.split('&'))
+        .filter(|p| !p.is_empty())
+        .collect();
+    // Over TLS, the server certificate's name must match the host: Instant
+    // Client 19c/21c check only the chain by default.
+    if protocol == "tcps://"
+        && !params.iter().any(|p| {
+            p.split_once('=')
+                .map_or(*p, |(k, _)| k)
+                .eq_ignore_ascii_case("ssl_server_dn_match")
+        })
+    {
+        params.push("ssl_server_dn_match=true");
+    }
     let mut connect_string = format!("{protocol}{host}:{port}/{service}");
-    if let Some(q) = query.filter(|q| !q.is_empty()) {
+    if !params.is_empty() {
         connect_string.push('?');
-        connect_string.push_str(q);
+        connect_string.push_str(&params.join("&"));
     }
     Ok(ConnectParams {
         user,
@@ -201,8 +217,37 @@ mod tests {
         .unwrap();
         assert_eq!(
             p.connect_string,
-            "tcps://[::1]:2484/svc?wallet_location=/etc/w&connect_timeout=10"
+            "tcps://[::1]:2484/svc?wallet_location=/etc/w&connect_timeout=10&ssl_server_dn_match=true"
         );
+    }
+
+    /// `oracles://` checks the server certificate's name against
+    /// the host (Instant Client 19c/21c do not by default), unless the URL
+    /// says otherwise.
+    #[test]
+    fn tls_matches_the_server_name() {
+        let p = parse("oracles://app:x@db.example/svc", None).unwrap();
+        assert_eq!(
+            p.connect_string,
+            "tcps://db.example:1521/svc?ssl_server_dn_match=true"
+        );
+        let p = parse("oracles://app:x@db.example/svc?connect_timeout=10", None).unwrap();
+        assert_eq!(
+            p.connect_string,
+            "tcps://db.example:1521/svc?connect_timeout=10&ssl_server_dn_match=true"
+        );
+        // Set explicitly: kept as it is.
+        for q in [
+            "ssl_server_dn_match=false",
+            "SSL_SERVER_DN_MATCH=on",
+            "ssl_server_dn_match=true",
+        ] {
+            let p = parse(&format!("oracles://app:x@db.example/svc?{q}"), None).unwrap();
+            assert_eq!(p.connect_string, format!("tcps://db.example:1521/svc?{q}"));
+        }
+        // Not for oracle:// (no TLS).
+        let p = parse("oracle://app:x@db.example/svc", None).unwrap();
+        assert_eq!(p.connect_string, "//db.example:1521/svc");
     }
 
     #[test]

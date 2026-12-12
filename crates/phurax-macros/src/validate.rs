@@ -6,7 +6,7 @@ use quote::{format_ident, quote};
 use syn::spanned::Spanned;
 use syn::{Data, DeriveInput, Expr, Fields, LitStr, Type};
 
-use crate::util::{first_generic, last_ident};
+use crate::util::last_ident;
 
 const RULES: &str = "length(min, max, equal), range(min, max), email, url, \
                      pattern = \"regex\", not_blank, required, nested, custom = \"path::to::fn\"";
@@ -186,13 +186,6 @@ pub fn expand(item: TokenStream) -> syn::Result<TokenStream> {
             None => raw.clone(),
         });
         let optional = is(&field.ty, "Option");
-        let inner_ty = if optional {
-            first_generic(&field.ty)
-                .cloned()
-                .unwrap_or(field.ty.clone())
-        } else {
-            field.ty.clone()
-        };
         if rules.required && !optional {
             return Err(syn::Error::new(
                 field.ty.span(),
@@ -277,25 +270,17 @@ pub fn expand(item: TokenStream) -> syn::Result<TokenStream> {
             });
         }
         if rules.nested {
-            if is(&inner_ty, "Vec") || is(&inner_ty, "VecDeque") {
-                body.push(quote! {
-                    for (__i, __item) in __v.iter().enumerate() {
-                        #v::Validate::validate_into(
-                            __item,
-                            &::std::format!("{}{}[{}].", __prefix, #json_name, __i),
-                            __errors,
-                        );
-                    }
-                });
-            } else {
-                body.push(quote! {
-                    #v::Validate::validate_into(
-                        __v,
-                        &::std::format!("{}{}.", __prefix, #json_name),
-                        __errors,
-                    );
-                });
-            }
+            // Lists (`Vec`, `VecDeque`, arrays, slices) go through their own
+            // `Validate` impl: items as `field[i].`, and the walk stops at
+            // `MAX_FIELD_ERRORS`, so a long list of invalid items costs no
+            // more than that many errors.
+            body.push(quote! {
+                #v::Validate::validate_into(
+                    __v,
+                    &::std::format!("{}{}.", __prefix, #json_name),
+                    __errors,
+                );
+            });
         }
         if body.is_empty() && !rules.required {
             continue;

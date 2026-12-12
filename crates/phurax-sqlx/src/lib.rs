@@ -33,7 +33,16 @@
 //! max_connections = 10                          # omitted url in dev/test: a Dev Service
 //! migrate_at_start = true                       # default: true in dev/test, false in prod
 //! migrations = "migrations"
+//! # allow_plaintext = true                      # prod: accept a connection without verified TLS
 //! ```
+//!
+//! In prod a PostgreSQL or MySQL connection that accepts no TLS or an
+//! unchecked one is refused: PostgreSQL `sslmode` `disable`, `allow` or
+//! `prefer` (the default), MySQL `ssl-mode` `DISABLED` or `PREFERRED` (the
+//! default). Use `sslmode=verify-full` / `ssl-mode=VERIFY_IDENTITY` (or
+//! `require` / `REQUIRED`), or set `db.allow_plaintext = true` when the
+//! network already encrypts (a service mesh, a local proxy). Unix sockets
+//! are not checked.
 
 // Without a dialect feature only the generic core is built.
 #![cfg_attr(
@@ -845,6 +854,8 @@ impl<D: Dialect> Extension for DbExtension<D> {
         let url: String = config.get("db.url")?;
         let password: Option<String> = config.get_opt("db.password")?;
         let connect = D::connect_options(&url, password.as_deref())?;
+        let transport = Transport::from_config(config)?;
+        transport.check::<D>(&connect)?;
         let max: u32 = config.get_or("db.max_connections", 10)?;
         let options = PoolOptions::<D>::new()
             .max_connections(max)
@@ -880,7 +891,7 @@ impl<D: Dialect> Extension for DbExtension<D> {
         }
         container.add_health_check(Arc::new(Health(pool.clone())));
         if let Some(secrets) = container.try_get::<phurax_core::Secrets>() {
-            rotate_credentials::<D>(pool.clone(), (*secrets).clone(), url, password);
+            rotate_credentials::<D>(pool.clone(), (*secrets).clone(), url, password, transport);
         }
         tracing::info!(database = D::KIND, "database connected");
         container.insert(Db(pool));
@@ -888,13 +899,48 @@ impl<D: Dialect> Extension for DbExtension<D> {
     }
 }
 
+/// Whether connections without (verified) TLS are refused: in prod,
+/// unless `db.allow_plaintext = true` (the network already encrypts, e.g.
+/// a service mesh or a local proxy), as `messaging.allow_plaintext` for
+/// Kafka and NATS.
+#[derive(Clone, Copy)]
+struct Transport {
+    refuse_plaintext: bool,
+}
+
+impl Transport {
+    fn from_config(config: &Config) -> Result<Self> {
+        let allow: bool = config.get_or("db.allow_plaintext", false)?;
+        Ok(Self {
+            refuse_plaintext: config.profile() == phurax_core::Profile::Prod && !allow,
+        })
+    }
+
+    fn check<D: Dialect>(
+        self,
+        options: &<D::Connection as sqlx::Connection>::Options,
+    ) -> Result<()> {
+        match D::plaintext(options) {
+            Some(how) if self.refuse_plaintext => Err(Error::config(format!(
+                "{} connection without verified TLS in prod: {how}, or db.allow_plaintext = true \
+                 if the network already encrypts (service mesh)",
+                D::KIND
+            ))),
+            _ => Ok(()),
+        }
+    }
+}
+
 /// Follows rotated `db.url` / `db.password` secrets: new connections use
 /// the new credentials, open ones are kept until the pool retires them.
+/// A rotated `db.url` without TLS is not applied in prod (see
+/// [`Transport`]).
 fn rotate_credentials<D: Dialect>(
     pool: Pool<D>,
     secrets: phurax_core::Secrets,
     url: String,
     password: Option<String>,
+    transport: Transport,
 ) {
     let mut changes = secrets.subscribe();
     let mut current = (url, password);
@@ -916,7 +962,9 @@ fn rotate_credentials<D: Dialect>(
             if next == current {
                 continue;
             }
-            match D::connect_options(&next.0, next.1.as_deref()) {
+            match D::connect_options(&next.0, next.1.as_deref())
+                .and_then(|o| transport.check::<D>(&o).map(|()| o))
+            {
                 Ok(options) => {
                     pool.set_connect_options(options);
                     tracing::info!(target: "phurax::audit", action = "credentials.rotated", "database credentials rotated: new connections use them");
@@ -1170,5 +1218,74 @@ mod tenant_tests {
         let mine = repo.tenant(&acme);
         assert_eq!(mine.list_all().await.unwrap(), vec![plan.clone()]);
         assert_eq!(mine.count().await.unwrap(), 1);
+    }
+}
+
+/// In prod a database connection that accepts no TLS, or TLS
+/// without a check, is refused unless `db.allow_plaintext` says the
+/// network encrypts.
+#[cfg(all(test, feature = "postgres", feature = "mysql", feature = "sqlite"))]
+mod transport_tests {
+    use super::*;
+    use phurax_core::Profile;
+
+    fn transport(toml: &str, profile: Profile) -> Transport {
+        Transport::from_config(&Config::from_toml_str(toml, profile).unwrap()).unwrap()
+    }
+
+    fn check<D: Dialect>(t: Transport, url: &str) -> Result<()> {
+        t.check::<D>(&D::connect_options(url, None).unwrap())
+    }
+
+    #[test]
+    fn prod_refuses_plaintext_database_connections() {
+        // sqlx takes PGSSLMODE as the default: not this test then.
+        if std::env::var_os("PGSSLMODE").is_some() {
+            return;
+        }
+        let prod = transport("", Profile::Prod);
+        for url in [
+            "postgres://u@db.internal/app",
+            "postgres://u@db.internal/app?sslmode=disable",
+            "postgres://u@db.internal/app?sslmode=allow",
+            "postgres://u@db.internal/app?sslmode=prefer",
+        ] {
+            let e = check::<sqlx::Postgres>(prod, url)
+                .expect_err(url)
+                .to_string();
+            assert!(e.contains("db.allow_plaintext"), "{e}");
+        }
+        for url in [
+            "mysql://u@db.internal/app",
+            "mysql://u@db.internal/app?ssl-mode=DISABLED",
+            "mysql://u@db.internal/app?ssl-mode=PREFERRED",
+        ] {
+            assert!(check::<sqlx::MySql>(prod, url).is_err(), "{url}");
+        }
+        // TLS required: accepted.
+        for url in [
+            "postgres://u@db.internal/app?sslmode=verify-full",
+            "postgres://u@db.internal/app?sslmode=verify-ca",
+            "postgres://u@db.internal/app?sslmode=require",
+        ] {
+            check::<sqlx::Postgres>(prod, url).unwrap();
+        }
+        for url in [
+            "mysql://u@db.internal/app?ssl-mode=VERIFY_IDENTITY",
+            "mysql://u@db.internal/app?ssl-mode=REQUIRED",
+        ] {
+            check::<sqlx::MySql>(prod, url).unwrap();
+        }
+        // No network: a Unix socket, SQLite.
+        check::<sqlx::Postgres>(prod, "postgres://u@%2Fvar%2Frun%2Fpostgresql/app").unwrap();
+        check::<sqlx::Postgres>(prod, "postgres:///app?host=/var/run/postgresql").unwrap();
+        check::<sqlx::MySql>(prod, "mysql://u@localhost/app?socket=/run/mysqld.sock").unwrap();
+        check::<sqlx::Sqlite>(prod, "sqlite::memory:").unwrap();
+        // The explicit opt-out, and dev/test, as before.
+        let mesh = transport("[db]\nallow_plaintext = true\n", Profile::Prod);
+        check::<sqlx::Postgres>(mesh, "postgres://u@db.internal/app").unwrap();
+        check::<sqlx::MySql>(mesh, "mysql://u@db.internal/app").unwrap();
+        let dev = transport("", Profile::Dev);
+        check::<sqlx::Postgres>(dev, "postgres://u@localhost/app").unwrap();
     }
 }

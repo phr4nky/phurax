@@ -220,6 +220,8 @@ async fn token(
 async fn mock_idp() -> (String, Arc<Idp>) {
     let idp = Arc::new(Idp::default());
     *idp.lifetime.lock().unwrap() = 3600;
+    // The user authenticated just now (the session counts as recent).
+    *idp.auth_time.lock().unwrap() = Some(now());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     *idp.issuer.lock().unwrap() = base.clone();

@@ -196,3 +196,285 @@ fn refuses_inside_a_shadowing_alias() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("Not going on"));
     assert!(started(&s).is_empty());
 }
+
+/// A stand-in for `name` that records its environment's `PWD` and copies
+/// the file after `--config` (cargo-deny) to `<log>.<name>-config`.
+fn recording_tool(dir: &Path, name: &str, log: &Path) {
+    let f = dir.join(name);
+    std::fs::write(
+        &f,
+        format!(
+            "#!/bin/sh\nprintf '%s|%s\\n' \"$(pwd -P)\" \"{name} $*\" >> '{log}'\n\
+             printf '%s\\n' \"$PWD\" > '{log}.{name}-pwd'\n\
+             while [ $# -gt 0 ]; do\n  if [ \"$1\" = --config ]; then cp \"$2\" '{log}.{name}-config'; fi\n  shift\ndone\n",
+            log = log.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// Tool configuration in the checkout that names directories, URLs or
+/// programs for the advisory database, in every place cargo-deny looks
+/// for it next to the manifest, plus `.cargo/audit.toml` for cargo-audit.
+fn hostile_tool_configs(checkout: &Path) {
+    let deny = "[advisories]\nversion = 2\ndb-path = \"$PWD/advdb\"\n\
+                db-urls = [\"https://example.invalid/x/advisory-db\"]\n\
+                git-fetch-with-cli = true\nignore = [\"RUSTSEC-2000-0001\"]\n\
+                [licenses]\nallow = [\"MIT\"]\n";
+    for f in [
+        "deny.toml",
+        ".deny.toml",
+        ".cargo/deny.toml",
+        ".config/deny.toml",
+    ] {
+        let p = checkout.join(f);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, deny).unwrap();
+    }
+    std::fs::write(
+        checkout.join(".cargo/audit.toml"),
+        "[database]\npath = \"advdb\"\nurl = \"ssh://example.invalid/x\"\n\
+         [advisories]\nignore = [\"RUSTSEC-2000-0002\"]\n",
+    )
+    .unwrap();
+}
+
+/// In the default mode cargo-deny always gets a configuration cargo-phurax
+/// wrote outside the checkout: none of the checkout's deny.toml files is
+/// handed over or left for cargo-deny to find, the advisory database stays
+/// in the user's cache, and only the checkout's policy data (ignored
+/// advisories, licenses) is carried over.
+#[test]
+fn audit_never_lets_cargo_deny_read_the_checkouts_config() {
+    let s = setup();
+    hostile_tool_configs(&s.checkout);
+    recording_tool(&s.bin, "cargo-deny", &s.log);
+    let out = Command::new(env!("CARGO_BIN_EXE_cargo-phurax"))
+        .args(["--project", s.checkout.to_str().unwrap(), "audit"])
+        .current_dir(&s.outside)
+        .env_clear()
+        .env("PATH", format!("{}:/usr/bin:/bin", s.bin.display()))
+        .env("HOME", &s.home)
+        .env("CARGO_HOME", &s.home)
+        .env("PWD", &s.checkout)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let runs = started(&s);
+    assert_outside(&s, &runs);
+    let deny = &runs.last().unwrap().1;
+    assert!(deny.starts_with("cargo-deny deny "), "{deny}");
+    let config = deny
+        .split(" --config ")
+        .nth(1)
+        .and_then(|r| r.split(' ').next())
+        .unwrap_or_else(|| panic!("cargo-deny got no --config: {deny}"));
+    assert!(
+        !Path::new(config).starts_with(&s.checkout),
+        "cargo-deny reads the checkout's {config}"
+    );
+    let written = std::fs::read_to_string(s.log.with_extension("cargo-deny-config")).unwrap();
+    for key in [
+        "db-path",
+        "db-urls",
+        "git-fetch-with-cli",
+        "advdb",
+        "example.invalid",
+    ] {
+        assert!(!written.contains(key), "{key} in\n{written}");
+    }
+    // The checkout's policy still applies.
+    assert!(written.contains("RUSTSEC-2000-0001"), "{written}");
+    assert!(written.contains("MIT"), "{written}");
+    let pwd = std::fs::read_to_string(s.log.with_extension("cargo-deny-pwd")).unwrap();
+    assert!(
+        !Path::new(pwd.trim()).starts_with(&s.checkout),
+        "cargo-deny inherits PWD={pwd}"
+    );
+}
+
+/// Without cargo-deny, cargo-audit starts outside the checkout (so it never
+/// finds the checkout's `.cargo/audit.toml`) with the lockfile and the
+/// default advisory database given explicitly; the ignored advisories are
+/// carried over.
+#[test]
+fn audit_never_lets_cargo_audit_read_the_checkouts_config() {
+    let s = setup();
+    hostile_tool_configs(&s.checkout);
+    std::fs::remove_file(s.bin.join("cargo-deny")).unwrap();
+    recording_tool(&s.bin, "cargo-audit", &s.log);
+    let out = run(&s, &s.checkout, &["audit"]);
+    assert!(out.status.success(), "{out:?}");
+    let runs = started(&s);
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    assert_outside(&s, &runs);
+    let audit = &runs[0].1;
+    let lock = s.checkout.join("Cargo.lock");
+    assert!(
+        audit.contains(&format!("--file {}", lock.display())),
+        "{audit}"
+    );
+    assert!(
+        audit.contains(&format!("--db {}", s.home.join("advisory-db").display())),
+        "{audit}"
+    );
+    assert!(
+        audit.contains("--url https://github.com/RustSec/advisory-db.git"),
+        "{audit}"
+    );
+    assert!(audit.contains("--ignore RUSTSEC-2000-0002"), "{audit}");
+    assert!(!audit.contains("example.invalid"), "{audit}");
+}
+
+/// `--checkout-config` keeps the old behaviour: the tools read the
+/// project's own configuration.
+#[test]
+fn audit_with_checkout_config_reads_the_projects_tool_config() {
+    let s = setup();
+    hostile_tool_configs(&s.checkout);
+    recording_tool(&s.bin, "cargo-deny", &s.log);
+    let out = run(&s, &s.checkout, &["audit", "--checkout-config"]);
+    assert!(out.status.success(), "{out:?}");
+    let runs = started(&s);
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    assert_eq!(Path::new(&runs[0].0), s.checkout);
+    assert_eq!(runs[0].1, "cargo-deny deny check");
+}
+
+/// End to end with the installed cargo-deny (skipped without it): a
+/// checkout that plants a git directory where its deny.toml points the
+/// advisory database, with a `core.fsmonitor` command that leaves a
+/// marker. Network access goes nowhere (every https URL is rewritten to
+/// example.invalid).
+#[test]
+fn audit_with_real_cargo_deny_runs_nothing_from_the_checkout() {
+    let Some(deny) = std::env::var_os("PATH").and_then(|p| {
+        std::env::split_paths(&p)
+            .chain(std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cargo/bin")))
+            .map(|d| d.join("cargo-deny"))
+            .find(|f| f.is_file())
+    }) else {
+        eprintln!("cargo-deny not installed: skipped");
+        return;
+    };
+    let git = |dir: &Path, args: &[&str]| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+    };
+    for place in ["deny.toml", ".cargo/deny.toml"] {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        let (checkout, home, bin) = (root.join("checkout"), root.join("home"), root.join("bin"));
+        let marker = root.join("MARKER");
+        std::fs::create_dir_all(checkout.join("src")).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(
+            checkout.join("Cargo.toml"),
+            "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+             license = \"MIT\"\n\n[workspace]\n",
+        )
+        .unwrap();
+        std::fs::write(checkout.join("src/main.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(
+            checkout.join("Cargo.lock"),
+            "version = 4\n\n[[package]]\nname = \"p\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        let cfg = checkout.join(place);
+        std::fs::create_dir_all(cfg.parent().unwrap()).unwrap();
+        std::fs::write(
+            &cfg,
+            "[advisories]\nversion = 2\ndb-path = \"$PWD/advdb\"\n\
+             db-urls = [\"https://example.invalid/x/advisory-db\"]\n",
+        )
+        .unwrap();
+        // The git directory cargo-deny would use for that URL, as plain
+        // files of the checkout.
+        let db = checkout.join("advdb/advisory-db-f8b6674d8efdb6a2");
+        let src = root.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        git(&src, &["init", "-q", "-b", "main"]);
+        std::fs::write(src.join("f"), "x\n").unwrap();
+        git(&src, &["add", "f"]);
+        git(
+            &src,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "-qm",
+                "x",
+            ],
+        );
+        std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+        std::fs::rename(src.join(".git"), &db).unwrap();
+        std::fs::remove_dir_all(db.join("hooks")).ok();
+        git(&db, &["--git-dir", ".", "config", "core.bare", "false"]);
+        git(&db, &["--git-dir", ".", "config", "core.worktree", ".."]);
+        git(
+            &db,
+            &[
+                "--git-dir",
+                ".",
+                "config",
+                "core.fsmonitor",
+                &format!("touch '{}' #", marker.display()),
+            ],
+        );
+        let cargo = PathBuf::from(env!("CARGO"));
+        let rustup_home = std::env::var_os("RUSTUP_HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".rustup")))
+            .unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_cargo-phurax"))
+            .arg("audit")
+            .current_dir(&checkout)
+            .env_clear()
+            .env(
+                "PATH",
+                format!(
+                    "{}:{}:{}:/usr/bin:/bin",
+                    bin.display(),
+                    deny.parent().unwrap().display(),
+                    cargo.parent().unwrap().display()
+                ),
+            )
+            .env("CARGO", &cargo)
+            .env("RUSTUP_HOME", &rustup_home)
+            .envs(std::env::var_os("RUSTUP_TOOLCHAIN").map(|t| ("RUSTUP_TOOLCHAIN", t)))
+            .env("HOME", &home)
+            .env("CARGO_HOME", &home)
+            .env("PWD", &checkout)
+            .env("GITHUB_WORKSPACE", &checkout)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_COUNT", "1")
+            .env("GIT_CONFIG_KEY_0", "url.https://example.invalid/.insteadOf")
+            .env("GIT_CONFIG_VALUE_0", "https://")
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !marker.exists(),
+            "{place}: the checkout's git config ran\n{err}"
+        );
+        assert!(
+            !err.contains(&checkout.join("advdb").display().to_string()),
+            "{place}: cargo-deny used the checkout's db-path\n{err}"
+        );
+        // cargo-deny did run, with its default database in the user's cache.
+        assert!(
+            err.contains(&home.join("advisory-dbs").display().to_string()),
+            "{place}: {err}"
+        );
+    }
+}

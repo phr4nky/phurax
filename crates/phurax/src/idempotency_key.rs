@@ -14,7 +14,7 @@
 //! store = "redis"                 # "memory" (per instance, default) or "redis" (shared)
 //! max_response_bytes = 1048576    # larger responses are not kept
 //! max_entries = 100000            # memory store: most keys held
-//! max_entries_per_caller = 1000   # memory store: most keys of one caller (default max_entries / 100, at least 100)
+//! max_entries_per_caller = 1000   # both stores: most keys of one caller (default max_entries / 100, at least 100)
 //! max_memory_bytes = 67108864     # memory store: most bytes held (keys, responses, 256 per key)
 //! max_memory_bytes_per_caller = 671088 # memory store: most bytes of one caller (default max_memory_bytes / 100,
 //!                                 # at least 64 KiB; larger responses are sent, not kept)
@@ -74,6 +74,13 @@
 //!   many clients or more than one instance (in prod the memory store logs
 //!   a warning at startup), or size `max_entries` and `max_memory_bytes`
 //!   for the keys of one `ttl_secs`.
+//! - The Redis store bounds the keys of one caller the same way
+//!   (`max_entries_per_caller`; the anonymous callers of one network a
+//!   tenth of `max_entries`): past that their new keys get `429` (without
+//!   `Retry-After`). It has no total bound besides Redis' own memory, and
+//!   needs Redis 5 or later (scripts that read the clock).
+//! - A replay sends only the kept headers above, whatever a stored record
+//!   holds.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::poll_fn;
@@ -154,6 +161,35 @@ pub trait IdempotencyStore: Send + Sync + 'static {
 
     /// Removes `key` if it still holds `current`.
     fn remove<'a>(&'a self, key: &'a str, current: &'a [u8]) -> BoxFuture<'a, Result<()>>;
+
+    /// [`replace`](Self::replace) for a key stored with
+    /// [`put_new_for`](Self::put_new_for) by `caller`, so a store that
+    /// counts the keys per caller outside the key (Redis) keeps the count
+    /// for the new ttl. The default ignores the caller.
+    fn replace_for<'a>(
+        &'a self,
+        caller: &'a str,
+        key: &'a str,
+        current: &'a [u8],
+        value: &'a [u8],
+        ttl: Duration,
+    ) -> BoxFuture<'a, Result<()>> {
+        let _ = caller;
+        self.replace(key, current, value, ttl)
+    }
+
+    /// [`remove`](Self::remove) for a key stored with
+    /// [`put_new_for`](Self::put_new_for) by `caller`. The default ignores
+    /// the caller.
+    fn remove_for<'a>(
+        &'a self,
+        caller: &'a str,
+        key: &'a str,
+        current: &'a [u8],
+    ) -> BoxFuture<'a, Result<()>> {
+        let _ = caller;
+        self.remove(key, current)
+    }
 
     /// After [`put_new_for`](Self::put_new_for) refused a new key
     /// (`Error::TooManyRequests`: `caller` holds its share;
@@ -933,6 +969,8 @@ fn retry_after(res: &mut Response, after: Option<Duration>) {
 /// response was stored (cancelled or panicked requests free their key).
 struct Held {
     store: Arc<dyn IdempotencyStore>,
+    /// The quota the key was stored for (`put_new_for`).
+    caller: String,
     key: String,
     value: Vec<u8>,
     armed: bool,
@@ -941,7 +979,11 @@ struct Held {
 impl Held {
     async fn release(mut self) {
         self.armed = false;
-        if let Err(e) = self.store.remove(&self.key, &self.value).await {
+        if let Err(e) = self
+            .store
+            .remove_for(&self.caller, &self.key, &self.value)
+            .await
+        {
             tracing::warn!(error = %e, "idempotency: releasing a key failed; it expires on its own");
         }
     }
@@ -951,7 +993,7 @@ impl Held {
         let value = record.encode();
         if let Err(e) = self
             .store
-            .replace(&self.key, &self.value, &value, ttl)
+            .replace_for(&self.caller, &self.key, &self.value, &value, ttl)
             .await
         {
             // Too large for the store: keep the key used, without response.
@@ -961,7 +1003,7 @@ impl Held {
             .encode();
             if let Err(e2) = self
                 .store
-                .replace(&self.key, &self.value, &unkept, ttl)
+                .replace_for(&self.caller, &self.key, &self.value, &unkept, ttl)
                 .await
             {
                 tracing::warn!(error = %e, error2 = %e2, "idempotency: storing a response failed; the key is released when it expires");
@@ -976,13 +1018,14 @@ impl Drop for Held {
             return;
         }
         if let Ok(rt) = tokio::runtime::Handle::try_current() {
-            let (store, key, value) = (
+            let (store, caller, key, value) = (
                 self.store.clone(),
+                std::mem::take(&mut self.caller),
                 std::mem::take(&mut self.key),
                 std::mem::take(&mut self.value),
             );
             rt.spawn(async move {
-                let _ = store.remove(&key, &value).await;
+                let _ = store.remove_for(&caller, &key, &value).await;
             });
         }
     }
@@ -1032,6 +1075,9 @@ async fn buffer(mut body: Body, max: usize) -> std::result::Result<Buffered, axu
     Ok(Buffered::Complete(Bytes::from(buf)))
 }
 
+/// The stored response. Only the [`KEPT_HEADERS`] are sent: a record
+/// written to a shared store by someone else (Redis records are not
+/// authenticated) never sets a cookie or any other header.
 fn replay(status: u16, headers: Vec<(String, Vec<u8>)>, body: Vec<u8>) -> Response {
     let mut res = Response::new(Body::from(body));
     *res.status_mut() = StatusCode::from_u16(status).unwrap_or(StatusCode::OK);
@@ -1039,7 +1085,8 @@ fn replay(status: u16, headers: Vec<(String, Vec<u8>)>, body: Vec<u8>) -> Respon
         if let (Ok(n), Ok(v)) = (
             HeaderName::from_bytes(name.as_bytes()),
             HeaderValue::from_bytes(&value),
-        ) {
+        ) && KEPT_HEADERS.contains(&n)
+        {
             res.headers_mut().append(n, v);
         }
     }
@@ -1194,6 +1241,7 @@ pub async fn __endpoint(
         }
         Ok(None) => Held {
             store: keys.store.clone(),
+            caller: quota,
             key: store_key,
             value: running,
             armed: true,
@@ -1403,10 +1451,34 @@ fn redis_store(container: &Container) -> Result<Arc<dyn IdempotencyStore>> {
             "http.idempotency.store = \"redis\" needs the redis extension (`[redis] url`)",
         )
     })?;
+    let (max_per_caller, max_per_network) = redis_shares(container.config())?;
     Ok(Arc::new(redis_store::RedisIdempotencyStore {
         conn: redis.connection(),
         namespace: crate::namespace::app_namespace(container.config())?,
+        max_per_caller,
+        max_per_network,
     }))
+}
+
+/// The keys one caller and the anonymous callers of one network may hold
+/// in the Redis store: the shares of the memory store
+/// (`max_entries_per_caller`, by default a hundredth of `max_entries`, at
+/// least 100; a network a tenth of `max_entries`, at least a caller's
+/// share). The Redis store has no total bound besides Redis' own memory.
+#[cfg(feature = "redis")]
+fn redis_shares(config: &phurax_core::Config) -> Result<(usize, usize)> {
+    let cfg: IdempotencyConfig = config.get_section("http.idempotency")?;
+    let max_entries = cfg.max_entries.max(1);
+    let per_caller = match cfg.max_entries_per_caller {
+        Some(0) => {
+            return Err(Error::config(
+                "http.idempotency.max_entries_per_caller must be at least 1 (default: a hundredth of max_entries, at least 100)",
+            ));
+        }
+        Some(max) => max.min(max_entries),
+        None => default_share(max_entries, MIN_ENTRIES_PER_CALLER),
+    };
+    Ok((per_caller, (max_entries / 10).max(per_caller)))
 }
 
 #[cfg(feature = "redis")]
@@ -1422,13 +1494,74 @@ mod redis_store {
     /// names are SHA-256 hashes (of caller, endpoint and client key), never
     /// the ids, in the application's namespace: another application on the
     /// same Redis never replays this one's responses.
+    ///
+    /// As in the memory store, one caller holds at most `max_per_caller`
+    /// keys and the anonymous callers of one network (see
+    /// [`network_of`](super::network_of)) `max_per_network`: past that their
+    /// new keys get `429` until their keys expire. The keys of a caller are
+    /// counted in a sorted set (key name by expiry, the same ttl as the
+    /// key), updated in the same script as the key.
     pub(super) struct RedisIdempotencyStore {
         pub(super) conn: ConnectionManager,
         pub(super) namespace: String,
+        pub(super) max_per_caller: usize,
+        pub(super) max_per_network: usize,
     }
 
     pub(super) fn redis_key(namespace: &str, key: &str) -> String {
         format!("phurax:{namespace}:idem:{key}")
+    }
+
+    /// The sorted sets that count the keys of `caller` (none for `""`):
+    /// the caller's (a hash, never the caller), and its network's for an
+    /// anonymous caller, each with its share.
+    pub(super) fn quota_keys(
+        namespace: &str,
+        caller: &str,
+        max_per_caller: usize,
+        max_per_network: usize,
+    ) -> Vec<(String, usize)> {
+        if caller.is_empty() {
+            return Vec::new();
+        }
+        let mut keys = vec![(
+            format!(
+                "phurax:{namespace}:idem-caller:{}",
+                super::hex(&super::hash_fields(&[caller.as_bytes()]))
+            ),
+            max_per_caller,
+        )];
+        if let Some(net) = super::network_of(caller) {
+            keys.push((
+                format!(
+                    "phurax:{namespace}:idem-network:{}",
+                    super::hex(&super::hash_fields(&[net.as_bytes()]))
+                ),
+                max_per_network,
+            ));
+        }
+        keys
+    }
+
+    /// What the [`PUT_NEW_FOR`] script answered.
+    #[derive(Debug, PartialEq)]
+    pub(super) enum PutNew {
+        Stored,
+        Exists(Vec<u8>),
+        /// Over the share of the quota key at this index (0: the caller,
+        /// 1: its network).
+        Refused(i64),
+    }
+
+    pub(super) fn put_new_reply(v: redis::Value) -> Result<PutNew> {
+        match v {
+            redis::Value::Nil => Ok(PutNew::Stored),
+            redis::Value::BulkString(b) => Ok(PutNew::Exists(b)),
+            redis::Value::Int(i) => Ok(PutNew::Refused(i)),
+            other => Err(Error::unavailable(format!(
+                "unexpected reply of the idempotency store: {other:?}"
+            ))),
+        }
     }
 
     const PUT_NEW: &str = "local v = redis.call('GET', KEYS[1]) if v then return v end \
@@ -1437,6 +1570,45 @@ mod redis_store {
          redis.call('SET', KEYS[1], ARGV[2], 'PX', ARGV[3]) return 1 end return 0";
     const REMOVE: &str = "if redis.call('GET', KEYS[1]) == ARGV[1] then \
          return redis.call('DEL', KEYS[1]) end return 0";
+
+    /// The Redis clock in milliseconds (the same for every instance).
+    const NOW: &str = "local t = redis.call('TIME') \
+         local now = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000) ";
+    /// Counts KEYS[1] (expiring at ARGV ttl) in the quota sets KEYS[2..],
+    /// whose ttl is the longest of their members'.
+    const COUNT: &str = "for i = 2, #KEYS do \
+         redis.call('ZADD', KEYS[i], now + ttl, KEYS[1]) \
+         if redis.call('PTTL', KEYS[i]) < ttl then redis.call('PEXPIRE', KEYS[i], ttl) end end ";
+
+    /// KEYS[1]: the key; KEYS[2..]: its quota sets. ARGV[1]: the value,
+    /// ARGV[2]: the ttl in ms, ARGV[3..]: the share of each quota set.
+    /// Returns the value held, nil when stored, or the index (0-based) of
+    /// the quota set that is full.
+    pub(super) fn put_new_for_script() -> String {
+        format!(
+            "local v = redis.call('GET', KEYS[1]) if v then return v end \
+             {NOW} local ttl = tonumber(ARGV[2]) \
+             for i = 2, #KEYS do \
+               redis.call('ZREMRANGEBYSCORE', KEYS[i], '-inf', now) \
+               if redis.call('ZCARD', KEYS[i]) >= tonumber(ARGV[i + 1]) then return i - 2 end end \
+             redis.call('SET', KEYS[1], ARGV[1], 'PX', ttl) {COUNT} return false"
+        )
+    }
+
+    /// KEYS as [`put_new_for_script`]; ARGV[1]: current, ARGV[2]: value,
+    /// ARGV[3]: ttl in ms.
+    pub(super) fn replace_for_script() -> String {
+        format!(
+            "if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end \
+             local ttl = tonumber(ARGV[3]) redis.call('SET', KEYS[1], ARGV[2], 'PX', ttl) \
+             {NOW} {COUNT} return 1"
+        )
+    }
+
+    /// KEYS as [`put_new_for_script`]; ARGV[1]: current.
+    pub(super) const REMOVE_FOR: &str = "if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end \
+         redis.call('DEL', KEYS[1]) \
+         for i = 2, #KEYS do redis.call('ZREM', KEYS[i], KEYS[1]) end return 1";
 
     fn unavailable(e: redis::RedisError) -> Error {
         tracing::warn!(error = %e, "idempotency store (Redis) unavailable");
@@ -1498,6 +1670,130 @@ mod redis_store {
                     .map_err(unavailable)?;
                 Ok(())
             })
+        }
+
+        fn put_new_for<'a>(
+            &'a self,
+            caller: &'a str,
+            key: &'a str,
+            value: &'a [u8],
+            ttl: Duration,
+        ) -> BoxFuture<'a, Result<Option<Vec<u8>>>> {
+            Box::pin(async move {
+                let quotas = quota_keys(
+                    &self.namespace,
+                    caller,
+                    self.max_per_caller,
+                    self.max_per_network,
+                );
+                let script = redis::Script::new(&put_new_for_script());
+                let mut call = script.key(redis_key(&self.namespace, key));
+                for (k, _) in &quotas {
+                    call.key(k);
+                }
+                call.arg(value).arg(millis(ttl));
+                for (_, max) in &quotas {
+                    call.arg(*max as u64);
+                }
+                let mut c = self.conn.clone();
+                let reply = call
+                    .invoke_async::<redis::Value>(&mut c)
+                    .await
+                    .map_err(unavailable)?;
+                match put_new_reply(reply)? {
+                    PutNew::Stored => Ok(None),
+                    PutNew::Exists(v) => Ok(Some(v)),
+                    PutNew::Refused(i) => Err(refused(i, caller, &quotas)),
+                }
+            })
+        }
+
+        fn replace_for<'a>(
+            &'a self,
+            caller: &'a str,
+            key: &'a str,
+            current: &'a [u8],
+            value: &'a [u8],
+            ttl: Duration,
+        ) -> BoxFuture<'a, Result<()>> {
+            Box::pin(async move {
+                let quotas = quota_keys(
+                    &self.namespace,
+                    caller,
+                    self.max_per_caller,
+                    self.max_per_network,
+                );
+                let script = redis::Script::new(&replace_for_script());
+                let mut call = script.key(redis_key(&self.namespace, key));
+                for (k, _) in &quotas {
+                    call.key(k);
+                }
+                call.arg(current).arg(value).arg(millis(ttl));
+                let mut c = self.conn.clone();
+                call.invoke_async::<i64>(&mut c)
+                    .await
+                    .map_err(unavailable)?;
+                Ok(())
+            })
+        }
+
+        fn remove_for<'a>(
+            &'a self,
+            caller: &'a str,
+            key: &'a str,
+            current: &'a [u8],
+        ) -> BoxFuture<'a, Result<()>> {
+            Box::pin(async move {
+                let quotas = quota_keys(
+                    &self.namespace,
+                    caller,
+                    self.max_per_caller,
+                    self.max_per_network,
+                );
+                let script = redis::Script::new(REMOVE_FOR);
+                let mut call = script.key(redis_key(&self.namespace, key));
+                for (k, _) in &quotas {
+                    call.key(k);
+                }
+                call.arg(current);
+                let mut c = self.conn.clone();
+                call.invoke_async::<i64>(&mut c)
+                    .await
+                    .map_err(unavailable)?;
+                Ok(())
+            })
+        }
+    }
+
+    /// The `429` for a key refused because the quota set at `index` is
+    /// full; counted as the memory store's refusals are.
+    pub(super) fn refused(index: i64, caller: &str, quotas: &[(String, usize)]) -> Error {
+        let network = index == 1;
+        let reason = if network {
+            "network_share"
+        } else {
+            "caller_share"
+        };
+        metrics::counter!("http_server_idempotency_store_full_total", "reason" => reason)
+            .increment(1);
+        let max = usize::try_from(index)
+            .ok()
+            .and_then(|i| quotas.get(i))
+            .map_or(0, |(_, max)| *max);
+        tracing::debug!(
+            caller,
+            reason,
+            max,
+            "idempotency: new key refused, the Redis store holds the share of keys of this caller"
+        );
+        if network {
+            Error::too_many_requests(
+                "the clients of this network hold too many Idempotency-Keys at the moment: retry later with the same key",
+            )
+        } else {
+            Error::too_many_requests(
+                "this caller holds too many Idempotency-Keys at the moment: retry later with the same key",
+            )
         }
     }
 }
@@ -2037,6 +2333,198 @@ mod tests {
             address_caller(ip("2001:db8::1"), 128).1,
             "network:2001:db8::1/128"
         );
+    }
+
+    /// A record from a shared store (Redis, not authenticated) may carry
+    /// any header: a replay sends only the kept ones, never `Set-Cookie`.
+    #[test]
+    fn a_replay_sends_only_kept_headers() {
+        let res = replay(
+            201,
+            vec![
+                ("content-type".into(), b"application/json".to_vec()),
+                ("location".into(), b"/orders/1".to_vec()),
+                ("set-cookie".into(), b"session=marker".to_vec()),
+                ("Set-Cookie".into(), b"other=marker".to_vec()),
+                ("x-injected".into(), b"marker".to_vec()),
+                ("strict-transport-security".into(), b"max-age=0".to_vec()),
+            ],
+            b"{}".to_vec(),
+        );
+        assert_eq!(res.status(), StatusCode::CREATED);
+        let h = res.headers();
+        assert!(h.get(header::SET_COOKIE).is_none(), "{h:?}");
+        assert!(h.get("x-injected").is_none(), "{h:?}");
+        assert!(h.get(header::STRICT_TRANSPORT_SECURITY).is_none(), "{h:?}");
+        assert_eq!(h[header::CONTENT_TYPE], "application/json");
+        assert_eq!(h[header::LOCATION], "/orders/1");
+        assert_eq!(h[IDEMPOTENT_REPLAYED], "true");
+    }
+
+    /// Records the caller a store is told for each write.
+    #[derive(Default)]
+    struct Recording {
+        inner: MemoryIdempotencyStore,
+        calls: Mutex<Vec<String>>,
+    }
+
+    impl IdempotencyStore for Recording {
+        fn put_new<'a>(
+            &'a self,
+            key: &'a str,
+            value: &'a [u8],
+            ttl: Duration,
+        ) -> BoxFuture<'a, Result<Option<Vec<u8>>>> {
+            self.inner.put_new(key, value, ttl)
+        }
+        fn replace<'a>(
+            &'a self,
+            key: &'a str,
+            current: &'a [u8],
+            value: &'a [u8],
+            ttl: Duration,
+        ) -> BoxFuture<'a, Result<()>> {
+            self.calls.lock().unwrap().push("replace".into());
+            self.inner.replace(key, current, value, ttl)
+        }
+        fn remove<'a>(&'a self, key: &'a str, current: &'a [u8]) -> BoxFuture<'a, Result<()>> {
+            self.calls.lock().unwrap().push("remove".into());
+            self.inner.remove(key, current)
+        }
+        fn replace_for<'a>(
+            &'a self,
+            caller: &'a str,
+            key: &'a str,
+            current: &'a [u8],
+            value: &'a [u8],
+            ttl: Duration,
+        ) -> BoxFuture<'a, Result<()>> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("replace_for {caller}"));
+            self.inner.replace(key, current, value, ttl)
+        }
+        fn remove_for<'a>(
+            &'a self,
+            caller: &'a str,
+            key: &'a str,
+            current: &'a [u8],
+        ) -> BoxFuture<'a, Result<()>> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("remove_for {caller}"));
+            self.inner.remove(key, current)
+        }
+    }
+
+    /// Completing, releasing and dropping a held key tell the store
+    /// whose key it is, so a store counting keys per caller outside the
+    /// key (Redis) keeps the count right.
+    #[tokio::test]
+    async fn held_keys_are_completed_and_released_for_their_caller() {
+        let store = Arc::new(Recording::default());
+        let held = |key: &str| Held {
+            store: store.clone(),
+            caller: "principal:alice".into(),
+            key: key.into(),
+            value: b"run".to_vec(),
+            armed: true,
+        };
+        let done = Record::Unkept {
+            fingerprint: [0; 32],
+        };
+        held("a").complete(&done, Duration::from_secs(60)).await;
+        held("b").release().await;
+        drop(held("c"));
+        tokio::task::yield_now().await;
+        for _ in 0..100 {
+            if store.calls.lock().unwrap().len() >= 3 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            *store.calls.lock().unwrap(),
+            [
+                "replace_for principal:alice",
+                "remove_for principal:alice",
+                "remove_for principal:alice"
+            ]
+        );
+    }
+
+    #[cfg(feature = "redis")]
+    #[test]
+    fn redis_quotas_count_per_caller_and_network() {
+        use redis_store::{PutNew, put_new_reply, quota_keys};
+        // Unscoped keys (`put_new`) count nowhere.
+        assert!(quota_keys("shop", "", 10, 100).is_empty());
+        // A principal: its own set, a hash, never the caller.
+        let p = quota_keys("shop", "principal:alice", 10, 100);
+        assert_eq!(p.len(), 1);
+        assert!(p[0].0.starts_with("phurax:shop:idem-caller:"));
+        assert!(!p[0].0.contains("alice"));
+        assert_eq!(p[0].1, 10);
+        assert_ne!(p, quota_keys("shop", "principal:bob", 10, 100));
+        assert_ne!(p, quota_keys("admin", "principal:alice", 10, 100));
+        // Anonymous IPv6 callers of one /48 share the network set.
+        let a = quota_keys("shop", "network:2001:db8:1:2::/64", 10, 100);
+        let b = quota_keys("shop", "network:2001:db8:1:3::/64", 10, 100);
+        assert_eq!(a.len(), 2);
+        assert_ne!(a[0], b[0]);
+        assert_eq!(a[1], b[1]);
+        assert!(a[1].0.starts_with("phurax:shop:idem-network:"));
+        assert_eq!(a[1].1, 100);
+        let v4 = quota_keys("shop", "address:192.0.2.7", 10, 100);
+        assert_eq!(v4[1], quota_keys("shop", "address:192.0.2.200", 10, 100)[1]);
+        // Replies of the script.
+        use phurax_redis::redis::Value;
+        assert_eq!(put_new_reply(Value::Nil).unwrap(), PutNew::Stored);
+        assert_eq!(
+            put_new_reply(Value::BulkString(b"held".to_vec())).unwrap(),
+            PutNew::Exists(b"held".to_vec())
+        );
+        assert_eq!(put_new_reply(Value::Int(1)).unwrap(), PutNew::Refused(1));
+        assert!(put_new_reply(Value::Okay).is_err());
+        // Refusals are 429s, which the middleware answers as such.
+        assert_eq!(
+            redis_store::refused(0, "principal:alice", &p).status(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        assert_eq!(
+            redis_store::refused(1, "network:2001:db8:1:2::/64", &a).status(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        // Every key the scripts touch is declared (KEYS), none built.
+        for script in [
+            redis_store::put_new_for_script(),
+            redis_store::replace_for_script(),
+            redis_store::REMOVE_FOR.to_string(),
+        ] {
+            assert!(!script.contains(".."), "{script}");
+        }
+    }
+
+    #[cfg(feature = "redis")]
+    #[test]
+    fn redis_shares_follow_the_memory_store() {
+        let shares = |toml: &str| {
+            redis_shares(
+                &phurax_core::Config::from_toml_str(toml, phurax_core::Profile::Test).unwrap(),
+            )
+        };
+        assert_eq!(shares("").unwrap(), (1000, 10_000));
+        assert_eq!(
+            shares("[http.idempotency]\nmax_entries_per_caller = 2\n").unwrap(),
+            (2, 10_000)
+        );
+        assert_eq!(
+            shares("[http.idempotency]\nmax_entries = 1000\n").unwrap(),
+            (100, 100)
+        );
+        assert!(shares("[http.idempotency]\nmax_entries_per_caller = 0\n").is_err());
     }
 
     #[cfg(feature = "redis")]

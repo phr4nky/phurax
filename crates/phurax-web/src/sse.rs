@@ -1,15 +1,26 @@
-//! Server-Sent Events end with the credential they were opened with.
+//! Streamed responses end with the credential they were opened with.
 //!
-//! An SSE response (`Content-Type: text/event-stream`) of a request with a
-//! principal whose credential expires or must be checked again
-//! ([`Principal::revalidate_at`]: a token's `exp`, passkey sessions after 5
-//! minutes, API keys after 15) ends at that time, as WebSockets and
-//! WebTransport sessions close then. The stream (and everything it holds)
-//! is dropped and the response ends normally; a browser's `EventSource`
-//! reconnects, and the new request is authenticated again.
+//! A streamed response (one whose length is not known up front: Server-Sent
+//! Events, NDJSON, chunked downloads, …) of a request with a principal whose
+//! credential expires or must be checked again ([`Principal::revalidate_at`]:
+//! a token's `exp`, passkey sessions after 5 minutes, API keys after 15)
+//! ends at that time, as WebSockets and WebTransport sessions close then.
+//! The stream (and everything it holds) is dropped then.
+//!
+//! - An event stream (`Content-Type: text/event-stream`) ends normally; a
+//!   browser's `EventSource` reconnects, and the new request is
+//!   authenticated again.
+//! - Any other streamed body ends with an error: the connection (HTTP/1.1)
+//!   or the stream (HTTP/2, HTTP/3) is reset, so a client cannot take the
+//!   cut body for a complete one.
+//! - Responses of a known length are left as they are: they are complete
+//!   when they are sent. So are responses that end at the credential on
+//!   their own ([`CredentialBound`]: gRPC streams, which end with the status
+//!   `UNAUTHENTICATED`).
 //!
 //! The controller guard applies it to every endpoint, and the application
-//! router to every route after authentication (MCP, AG-UI, own routes).
+//! router to every route after authentication (MCP, AG-UI, gRPC, own
+//! routes).
 
 use std::pin::Pin;
 use std::task::{Context, Poll};
@@ -20,25 +31,36 @@ use axum::http::header;
 use axum::response::Response;
 use phurax_core::Principal;
 
-/// Ends `res` at `principal`'s [`Principal::revalidate_at`] if it is an
-/// event stream; other responses are returned as they are.
+/// Response extension: the body itself ends when the credential of its
+/// request ends (gRPC streams, with their own status), so [`end_at`] leaves
+/// it alone. Set it only on bodies that really do.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug)]
+pub struct CredentialBound;
+
+/// Ends `res` at `principal`'s [`Principal::revalidate_at`] if it is
+/// streamed; other responses are returned as they are.
 pub fn end_at_expiry(res: Response, principal: Option<&Principal>) -> Response {
     end_at(res, principal.and_then(Principal::revalidate_at))
 }
 
-/// Ends `res` at `at` if it is an event stream.
+/// Ends `res` at `at` if it is streamed (no known length).
 pub fn end_at(res: Response, at: Option<SystemTime>) -> Response {
     let Some(at) = at else {
         return res;
     };
-    if !is_event_stream(&res) {
+    if res.extensions().get::<CredentialBound>().is_some() {
         return res;
     }
-    res.map(|inner| Body::new(UntilExpiry::new(inner, at)))
+    let event_stream = is_event_stream(&res);
+    if !event_stream && http_body::Body::size_hint(res.body()).exact().is_some() {
+        return res;
+    }
+    res.map(|inner| Body::new(UntilExpiry::new(inner, at, event_stream)))
 }
 
 /// Middleware for a router whose requests are authenticated already: ends
-/// their event streams when the credential expires.
+/// their streamed responses when the credential expires.
 #[doc(hidden)]
 pub async fn __end_at_expiry(
     req: axum::extract::Request,
@@ -64,15 +86,18 @@ fn is_event_stream(res: &Response) -> bool {
 struct UntilExpiry {
     inner: Body,
     deadline: Pin<Box<tokio::time::Sleep>>,
+    /// An event stream ends normally; other bodies with an error.
+    event_stream: bool,
     ended: bool,
 }
 
 impl UntilExpiry {
-    fn new(inner: Body, at: SystemTime) -> Self {
+    fn new(inner: Body, at: SystemTime, event_stream: bool) -> Self {
         let left = at.duration_since(SystemTime::now()).unwrap_or_default();
         Self {
             inner,
             deadline: Box::pin(tokio::time::sleep(left)),
+            event_stream,
             ended: false,
         }
     }
@@ -93,8 +118,16 @@ impl http_body::Body for UntilExpiry {
             self.ended = true;
             // The stream is dropped now, not when the connection goes.
             self.inner = Body::empty();
-            tracing::info!(target: "phurax::audit", action = "sse.expired", "event stream ended: its credential expired");
-            return Poll::Ready(None);
+            if self.event_stream {
+                tracing::info!(target: "phurax::audit", action = "sse.expired", "event stream ended: its credential expired");
+                return Poll::Ready(None);
+            }
+            tracing::info!(target: "phurax::audit", action = "stream.expired", "streamed response cut: its credential expired");
+            // Not a normal end: the client must not take the cut body for a
+            // complete one.
+            return Poll::Ready(Some(Err(axum::Error::new(std::io::Error::other(
+                "the credential of the streamed response expired",
+            )))));
         }
         Pin::new(&mut self.inner).poll_frame(cx)
     }
@@ -210,6 +243,64 @@ mod tests {
             "Text/Event-Stream; charset=utf-8".parse().unwrap(),
         );
         assert!(is_event_stream(&res));
+    }
+
+    /// An endless NDJSON stream (one line every second).
+    fn endless_lines() -> Response {
+        let lines = futures_util::stream::unfold(0u64, |n| async move {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            Some((
+                Ok::<_, std::convert::Infallible>(Bytes::from(format!("{{\"marker\":{n}}}\n"))),
+                n + 1,
+            ))
+        });
+        let mut res = Body::from_stream(lines).into_response();
+        res.headers_mut().insert(
+            header::CONTENT_TYPE,
+            "application/x-ndjson".parse().unwrap(),
+        );
+        res
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn other_streamed_bodies_are_cut_with_an_error() {
+        let p = principal(serde_json::json!({"exp": unix(Duration::from_secs(60))}));
+        let mut body = end_at_expiry(endless_lines(), Some(&p))
+            .into_body()
+            .into_data_stream();
+        let (lines, last) = tokio::time::timeout(Duration::from_secs(62), async {
+            let mut lines = 0;
+            while let Some(chunk) = body.next().await {
+                match chunk {
+                    Ok(_) => lines += 1,
+                    Err(e) => return (lines, Some(e)),
+                }
+            }
+            (lines, None)
+        })
+        .await
+        .expect("the stream ends at exp");
+        assert!(lines > 50, "lines flowed until then: {lines}");
+        assert!(last.is_some(), "cut with an error, not a normal end");
+
+        // Control: without expiry it keeps streaming.
+        let body =
+            end_at_expiry(endless_lines(), Some(&principal(serde_json::json!({})))).into_body();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(3600), body.collect())
+                .await
+                .is_err()
+        );
+
+        // A body that ends at the credential on its own is left to it.
+        let mut res = endless_lines();
+        res.extensions_mut().insert(CredentialBound);
+        let body = end_at_expiry(res, Some(&p)).into_body();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(120), body.collect())
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test(start_paused = true)]

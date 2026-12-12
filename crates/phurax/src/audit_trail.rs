@@ -43,7 +43,7 @@ use phurax_core::{Config, Container, Error, Result};
 use phurax_trail::{FIELD, SigningKey, Writer};
 
 /// Checks exported trails (what `cargo-phurax audit-trail verify` runs).
-pub use phurax_trail::{Expect, Report, verify, verify_with};
+pub use phurax_trail::{Expect, Report, Start, verify, verify_from, verify_with};
 use serde_json::{Map, Value};
 use tokio::sync::{mpsc, oneshot};
 
@@ -330,7 +330,9 @@ static KEEP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(
 const KEPT: usize = 1000;
 
 /// The last 1000 records written in this process, oldest first; only in dev
-/// and test (empty in prod: the log is the trail).
+/// and test (empty in prod: the log is the trail). Past 1000 records the
+/// chain's start record is no longer among them: verify those with
+/// [`verify_from`] and [`Start::allow_partial`].
 pub fn recent() -> Vec<String> {
     RECENT
         .lock()
@@ -495,12 +497,13 @@ impl phurax_core::Extension for AuditTrailExtension {
 }
 
 /// Whether an event is a refusal or failure: the kind an anonymous client
-/// can provoke in bulk.
+/// can provoke in bulk. The outcomes are those `security_events` maps to
+/// OCSF `Failure` (keep the two lists the same).
 fn refusal(fields: &Map<String, Value>) -> bool {
     let action = fields.get("action").and_then(Value::as_str).unwrap_or("");
     matches!(
         fields.get("outcome").and_then(Value::as_str),
-        Some("failure" | "denied" | "anonymous")
+        Some("failure" | "denied" | "anonymous" | "refused" | "cancelled")
     ) || fields
         .get("status")
         .and_then(Value::as_u64)
@@ -725,6 +728,35 @@ mod tests {
         assert_eq!(refusals.waiting.load(Ordering::Relaxed), 0);
         sink("WARN", event("login.refused", 401, None));
         assert!(matches!(rx.try_recv(), Ok(Message::Event(_, _, _, true))));
+    }
+
+    /// Refused and cancelled outcomes (LLM refusals, mTLS
+    /// cross-site refusals, cancelled streams) are refusals, not successes.
+    #[tokio::test]
+    async fn refused_and_cancelled_outcomes_count_toward_the_refusal_cap() {
+        let outcome = |action: &str, outcome: &str| {
+            let mut fields = Map::new();
+            fields.insert("action".into(), action.into());
+            fields.insert("outcome".into(), outcome.into());
+            fields.insert("client_ip".into(), "203.0.113.9".into());
+            fields
+        };
+        assert!(refusal(&outcome("llm", "refused")));
+        assert!(refusal(&outcome("mtls.cross_site", "refused")));
+        assert!(refusal(&outcome("llm", "cancelled")));
+        assert!(!refusal(&outcome("llm", "success")));
+        let (tx, mut rx) = mpsc::channel::<Message>(64);
+        let dropped = Arc::new(AtomicU64::new(0));
+        let refusals = Arc::new(Refusals::new(4));
+        let sink = queue_sink(tx, dropped.clone(), refusals.clone());
+        for _ in 0..1000 {
+            sink("WARN", outcome("llm", "refused"));
+        }
+        assert_eq!(refusals.waiting.load(Ordering::Relaxed), 3);
+        assert_eq!(dropped.load(Ordering::Relaxed), 997);
+        sink("INFO", outcome("llm", "success"));
+        let kept = drain(&mut rx, &refusals);
+        assert_eq!(kept.len(), 4);
     }
 
     #[tokio::test]
