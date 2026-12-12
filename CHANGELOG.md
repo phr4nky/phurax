@@ -802,6 +802,9 @@ All notable changes to this project are documented here. The format follows
 - `cargo-phurax` runs as `cargo-phurax <command>` as well as `cargo phurax <command>`.
 
 ### Security
+- Load shedding: a request gives its slot back while it waits for its client's body bytes and
+  takes it again when they arrive. Before, a few clients that sent their bodies one byte at a time
+  held every slot, and every other request got `503` for as long as they kept sending.
 - Knowledge: in a container with a memory limit, `max_pdf_work_bytes` is lowered at startup (with a
   warning) so that two PDF parses at their peak (about twice the budget) fit in half of it. With
   the default 1 GiB, a 14 KB PDF could make one parse peak at about 1.7 GiB, far over the 512Mi
