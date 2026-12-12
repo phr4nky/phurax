@@ -1083,7 +1083,10 @@ let hits = self.knowledge.search(Some(&principal), "refunds", 10).await?;   // p
   `max_pdf_text_bytes` (8 MiB). The work of loading and the work the parser will repeat (each
   XObject draw, each `/Contents` reference of a page, fonts per page, colour profiles) count
   together against `max_pdf_work_bytes` (1 GiB); more than that or `max_pdf_pages` (2000) is refused
-  with `400`. The work limit also counts what the PDF library builds while it parses: about 150
+  with `400`. A parse peaks at about twice its work budget and two run at once: in a container with
+  a memory limit (cgroup v2 or v1) the budget is lowered at startup, with a warning, so that both
+  fit in half of it (64 MiB under the 512Mi of `cargo-phurax kube`); give the container more
+  memory to read larger PDFs. The work limit also counts what the PDF library builds while it parses: about 150
   bytes for each number or name and 600 for each array or content operator, which is far more than
   their text. Fonts count too: pdf-extract parses a font's CMaps and Type1 program again on every
   page that uses it (charged at about a byte of work per nanosecond it takes: 1 KiB per value, 64
@@ -2974,7 +2977,7 @@ Enable with `cargo-phurax add <name>` (or Cargo features of `phurax`):
 
 | Name            | Gives you                                                                 |
 |-----------------|---------------------------------------------------------------------------|
-| `observability` | (default) logs (pretty in dev, JSON in prod), `/q/health/*`, `/q/metrics` |
+| `observability` | (default) logs (pretty in dev, JSON in prod), `/q/health/*`, `/q/metrics` (in prod: `[metrics] token` as Bearer, else private addresses only, or `public = true`) |
 | `otel`          | OpenTelemetry tracing: OTLP/HTTP export, W3C `traceparent`             |
 | `postgres`      | `Db`, `#[derive(Entity)]`, `Repository<T>`, migrations at startup          |
 | `mysql`, `sqlite`, `mssql`, `oracle` | the same on MySQL/MariaDB, SQLite, SQL Server, Oracle (one database per application, see [Databases](#databases)) |
@@ -3074,8 +3077,10 @@ tx.commit().await?;
   is not detected: do not set session context in triggers, or use `client()`, which always closes
   the connection.
 - **Encryption in prod:** a database or Redis connection without TLS is a startup error in
-  `prod`: `postgres://` without `sslmode=require|verify-ca|verify-full` (the default `prefer`
-  counts as plaintext, `PGSSLMODE` too), `mysql://` without `ssl-mode=REQUIRED|VERIFY_CA|VERIFY_IDENTITY`,
+  `prod`: `postgres://` without `sslmode=verify-full` (the default `prefer` counts as plaintext,
+  `PGSSLMODE` too; `require` checks no certificate and `verify-ca` no host name, so both are
+  refused as well; `sslrootcert=` names a private CA), `mysql://` without
+  `ssl-mode=VERIFY_IDENTITY` (likewise `REQUIRED` and `VERIFY_CA`; `ssl-ca=` for a private CA),
   `mongodb://` without `tls=true` or with `tlsInsecure`/`tlsAllowInvalid*`, Cassandra without
   `db.tls = true`, `redis://`/`valkey://` and `rediss://…#insecure`. Unix sockets are exempt;
   loopback is not (a local proxy such as cloud-sql-proxy needs the opt-out). Set

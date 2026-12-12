@@ -802,6 +802,54 @@ All notable changes to this project are documented here. The format follows
 - `cargo-phurax` runs as `cargo-phurax <command>` as well as `cargo phurax <command>`.
 
 ### Security
+- Knowledge: a build with `panic = "abort"` refuses PDF documents (with a startup warning). The
+  PDF parser runs with its panics caught, which needs `panic = "unwind"`; with `abort` one hostile
+  PDF that made the parser panic ended the whole process.
+- Connections: while a request is open, only its request or response body moving counts against
+  `http.idle_timeout_secs`. Before, any byte did, so HTTP/2 PING frames kept a connection whose
+  response the client never accepted (flow-control window 0) open for as long as the client liked.
+- Metrics: in prod `/q/metrics` is no longer public. With `[metrics] token` (16 characters or more)
+  a scraper sends it as `Authorization: Bearer <token>`; without it only direct requests from
+  loopback or private addresses (in-cluster and same-network scrapers, no forwarding proxy) get the
+  metrics, others `404`. Before, anyone who could reach the port read the route inventory,
+  upstream hosts and the refusal and leak counters. **Breaking:** an external scraper needs the
+  token, or set `[metrics] public = true` for the old behaviour.
+- Load shedding: a request gives its slot back while it waits for its client's body bytes and
+  takes it again when they arrive. Before, a few clients that sent their bodies one byte at a time
+  held every slot, and every other request got `503` for as long as they kept sending.
+- Knowledge: in a container with a memory limit, `max_pdf_work_bytes` is lowered at startup (with a
+  warning) so that two PDF parses at their peak (about twice the budget) fit in half of it. With
+  the default 1 GiB, a 14 KB PDF could make one parse peak at about 1.7 GiB, far over the 512Mi
+  that `cargo-phurax kube` gives a pod, so one upload could get the pod OOM-killed. Under 512Mi
+  the budget is now 64 MiB; give the container more memory to read larger PDFs.
+- LLM personal data: a placeholder is put back only where the redactor finds exactly that value
+  again (`restore`, the agent conversation, tool arguments, streamed answers). Digits or letters
+  next to a placeholder that a pattern takes in (`[CARD_1] 9`, `9 [CARD_1]`, `[IBAN_1] 12`,
+  `[CARD_1]9`) made the value longer, failed its check digit and sent it to the provider in clear
+  on the next turn, to the auto-approval reviewer, or with history an application or AG-UI client
+  sends again; such placeholders now stay. Values already replaced in a request are also replaced
+  wherever they are written (a tool result `ref4111…`), and the built-in patterns use ASCII word
+  boundaries, so a value glued to text of another script (`请联系ada@example.com`) is found.
+- `cargo-phurax audit` no longer lets cargo or cargo-deny write `Cargo.lock`: `cargo metadata`
+  and cargo-deny (whose `cargo fetch` ran also with `--metadata-path`) run with `--locked`. Before,
+  a checkout whose `Cargo.lock` was a symbolic link (also a dangling one) got the file it pointed
+  to created or rewritten outside the checkout. `audit` now refuses a `Cargo.lock` that is a
+  symbolic link or not a regular file (also the workspace root's) and a missing one (create it
+  with `cargo generate-lockfile`) before any tool starts.
+- Knowledge: PDFs whose objects refer to each other in chains of more than 32 bare references, or
+  in a circle, are refused (`400`) before any other check. The checks resolved references with a
+  limit one lower than the parser's, so an object behind exactly 128 references was skipped by
+  the Form XObject, font and work checks but read by the parser: a self-drawing form overflowed
+  the parser thread's stack and aborted the whole process, and fonts escaped
+  `max_pdf_work_bytes`.
+- Databases in prod: PostgreSQL `sslmode=require` and `verify-ca` and MySQL `ssl-mode=REQUIRED`
+  and `VERIFY_CA` no longer count as verified TLS. With sqlx, `require`/`REQUIRED` accept any
+  certificate and `verify-ca`/`VERIFY_CA` accept any certificate of the given CA or of a public
+  one for any host name, so anyone on the path could read or take over the connection. Only
+  `verify-full` / `VERIFY_IDENTITY` (with `sslrootcert=` / `ssl-ca=` for a private CA) are
+  accepted, and the startup error no longer recommends `require`. **Breaking:** prod apps that use
+  one of these modes stop at startup until the URL says `verify-full` / `VERIFY_IDENTITY` or
+  `db.allow_plaintext = true` is set.
 - Approvals: the answer of a run continued after an approval (the requester's rights, its personal
   data put back) went to the approver. It is now kept for the requester only (see Changed).
 - Client certificates are checked again on open connections: a request on a TLS (HTTP/1.1,

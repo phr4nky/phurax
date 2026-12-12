@@ -203,20 +203,26 @@ impl Dialect for MySql {
         })
     }
 
-    /// `ssl-mode` `DISABLED` and `PREFERRED` (the default) accept a
-    /// connection without TLS, which anyone on the path can force.
+    /// Every `ssl-mode` but `VERIFY_IDENTITY` accepts a connection anyone
+    /// on the path can read or take over: `DISABLED` and `PREFERRED` (the
+    /// default) one without TLS, `REQUIRED` one with any certificate (sqlx
+    /// does not check it), `VERIFY_CA` one with a certificate of the given
+    /// CA or of a public one, for any host name.
     fn plaintext(options: &MySqlConnectOptions) -> Option<String> {
         use sqlx::mysql::MySqlSslMode;
         if options.get_socket().is_some() {
             return None;
         }
         let mode = match options.get_ssl_mode() {
+            MySqlSslMode::VerifyIdentity => return None,
             MySqlSslMode::Disabled => "DISABLED",
             MySqlSslMode::Preferred => "PREFERRED",
-            _ => return None,
+            MySqlSslMode::Required => "REQUIRED",
+            MySqlSslMode::VerifyCa => "VERIFY_CA",
         };
         Some(format!(
-            "ssl-mode={mode} (add ?ssl-mode=VERIFY_IDENTITY to db.url, or REQUIRED)"
+            "ssl-mode={mode} (use ?ssl-mode=VERIFY_IDENTITY in db.url, with ssl-ca= for a \
+             private CA)"
         ))
     }
 

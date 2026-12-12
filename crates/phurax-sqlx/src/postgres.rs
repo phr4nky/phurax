@@ -98,21 +98,27 @@ impl Dialect for Postgres {
         })
     }
 
-    /// `sslmode` `disable`, `allow` and `prefer` (the default) accept a
-    /// connection without TLS, which anyone on the path can force.
+    /// Every `sslmode` but `verify-full` accepts a connection anyone on the
+    /// path can read or take over: `disable`, `allow` and `prefer` (the
+    /// default) one without TLS, `require` one with any certificate (sqlx
+    /// does not check it), `verify-ca` one with a certificate of the given
+    /// CA or of a public one, for any host name.
     fn plaintext(options: &PgConnectOptions) -> Option<String> {
         use sqlx::postgres::PgSslMode;
         if options.get_socket().is_some() || options.get_host().starts_with('/') {
             return None;
         }
         let mode = match options.get_ssl_mode() {
+            PgSslMode::VerifyFull => return None,
             PgSslMode::Disable => "disable",
             PgSslMode::Allow => "allow",
             PgSslMode::Prefer => "prefer",
-            _ => return None,
+            PgSslMode::Require => "require",
+            PgSslMode::VerifyCa => "verify-ca",
         };
         Some(format!(
-            "sslmode={mode} (add ?sslmode=verify-full to db.url, or sslmode=require)"
+            "sslmode={mode} (use ?sslmode=verify-full in db.url, with sslrootcert= for a \
+             private CA)"
         ))
     }
 

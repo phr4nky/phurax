@@ -18,8 +18,11 @@
 //! raises the limit while latency stays stable and lowers it when latency
 //! grows. Time a request spends waiting for its client's body bytes does
 //! not count: clients that send slowly must not shrink everyone's limit.
+//! Nor does such a request hold its slot while it waits: it gives it back
+//! and takes it again when bytes arrive, so slow clients cannot take every
+//! slot.
 
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -353,8 +356,16 @@ impl Shedder {
         res
     }
 
+    /// A slot taken again by a request that had given it back while its
+    /// client was slow (see [`Slot`]): counted without waiting, as the
+    /// request was admitted already.
+    fn retake(&self) {
+        let n = self.in_flight.fetch_add(1, Ordering::AcqRel) + 1;
+        metrics::gauge!("http_server_requests_in_flight").set(n as f64);
+    }
+
     /// The middleware: admits the request, waits for a slot or sheds it.
-    pub(crate) async fn handle(&self, req: Request, next: Next) -> Response {
+    pub(crate) async fn handle(self: Arc<Self>, req: Request, next: Next) -> Response {
         if self.is_exempt(req.uri().path()) {
             return next.run(req).await;
         }
@@ -362,7 +373,11 @@ impl Shedder {
             return self.shed();
         };
         // Released also when the client goes away and the request is dropped.
-        let slot = Slot(self);
+        let slot = Arc::new(Slot {
+            shedder: self.clone(),
+            state: AtomicU8::new(HELD),
+        });
+        let _done = Done(slot.clone());
         let started = Instant::now();
         let waited = Arc::new(AtomicU64::new(0));
         let req = req.map(|body| {
@@ -370,21 +385,23 @@ impl Shedder {
                 inner: body,
                 waited: waited.clone(),
                 pending_since: None,
+                slot: slot.clone(),
             })
         });
         let res = next.run(req).await;
         let client = Duration::from_nanos(waited.load(Ordering::Acquire));
         self.record(started.elapsed().saturating_sub(client), in_flight);
-        drop(slot);
         res
     }
 }
 
-/// A request body that adds up how long reading it waited for the client.
+/// A request body that adds up how long reading it waited for the client,
+/// and gives the request's slot back while it does.
 struct ClientPaced {
     inner: axum::body::Body,
     waited: Arc<AtomicU64>,
     pending_since: Option<Instant>,
+    slot: Arc<Slot>,
 }
 
 impl http_body::Body for ClientPaced {
@@ -399,9 +416,13 @@ impl http_body::Body for ClientPaced {
         let res = std::pin::Pin::new(&mut self.inner).poll_frame(cx);
         if res.is_pending() {
             self.pending_since.get_or_insert_with(Instant::now);
-        } else if let Some(since) = self.pending_since.take() {
-            let ns = u64::try_from(since.elapsed().as_nanos()).unwrap_or(u64::MAX);
-            self.waited.fetch_add(ns, Ordering::AcqRel);
+            self.slot.pause();
+        } else {
+            self.slot.resume();
+            if let Some(since) = self.pending_since.take() {
+                let ns = u64::try_from(since.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                self.waited.fetch_add(ns, Ordering::AcqRel);
+            }
         }
         res
     }
@@ -415,11 +436,53 @@ impl http_body::Body for ClientPaced {
     }
 }
 
-struct Slot<'a>(&'a Shedder);
+/// A request's slot: held, given back while the request waits for its
+/// client's body, or done (the handler has answered, or the request was
+/// dropped: a body read later, by a task the handler started, takes no
+/// slot).
+struct Slot {
+    shedder: Arc<Shedder>,
+    state: AtomicU8,
+}
 
-impl Drop for Slot<'_> {
+const HELD: u8 = 0;
+const PAUSED: u8 = 1;
+const DONE: u8 = 2;
+
+impl Slot {
+    fn pause(&self) {
+        if self
+            .state
+            .compare_exchange(HELD, PAUSED, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            self.shedder.release();
+        }
+    }
+
+    fn resume(&self) {
+        if self
+            .state
+            .compare_exchange(PAUSED, HELD, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            self.shedder.retake();
+        }
+    }
+
+    fn finish(&self) {
+        if self.state.swap(DONE, Ordering::AcqRel) == HELD {
+            self.shedder.release();
+        }
+    }
+}
+
+/// Ends the slot when the middleware returns or its future is dropped.
+struct Done(Arc<Slot>);
+
+impl Drop for Done {
     fn drop(&mut self) {
-        self.0.release();
+        self.0.finish();
     }
 }
 
@@ -573,6 +636,67 @@ mod tests {
             "the sample must leave out the client's pace: {}s",
             g.window_sum
         );
+    }
+
+    /// F-020: a client that sends its body slowly holds no slot while the
+    /// handler waits for its bytes; other requests are served meanwhile,
+    /// and the slot count is right afterwards.
+    #[tokio::test]
+    async fn a_slow_client_body_holds_no_slot() {
+        let shedder = Arc::new(
+            shedder("mode = \"fixed\"\nmax_in_flight = 1\nqueue_ms = 50")
+                .unwrap()
+                .unwrap(),
+        );
+        let layer = shedder.clone();
+        let router = axum::Router::new()
+            .route(
+                "/",
+                axum::routing::post(
+                    |body: axum::body::Bytes| async move { body.len().to_string() },
+                ),
+            )
+            .route("/fast", axum::routing::get(|| async { "fast" }))
+            .layer(axum::middleware::from_fn(
+                move |req: Request, next: Next| {
+                    let shedder = layer.clone();
+                    async move { shedder.handle(req, next).await }
+                },
+            ));
+        // The slow client: one piece now, the next after 400 ms.
+        let pieces =
+            futures_util::StreamExt::then(futures_util::stream::iter(0..2), |i| async move {
+                if i == 1 {
+                    tokio::time::sleep(Duration::from_millis(400)).await;
+                }
+                Ok::<_, std::io::Error>(axum::body::Bytes::from_static(b"marker"))
+            });
+        let slow = Request::builder()
+            .method("POST")
+            .uri("/")
+            .body(axum::body::Body::from_stream(pieces))
+            .unwrap();
+        let slow = tokio::spawn(tower::ServiceExt::oneshot(router.clone(), slow));
+        tokio::time::sleep(ms(100)).await;
+        for _ in 0..3 {
+            let fast = Request::builder()
+                .uri("/fast")
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let res = tower::ServiceExt::oneshot(router.clone(), fast)
+                .await
+                .unwrap();
+            assert_eq!(
+                res.status(),
+                StatusCode::OK,
+                "shed while a slow body was read"
+            );
+        }
+        let res = slow.await.unwrap().unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(res.into_body(), 64).await.unwrap();
+        assert_eq!(&body[..], b"12");
+        assert_eq!(shedder.in_flight.load(Ordering::Acquire), 0);
     }
 
     #[test]

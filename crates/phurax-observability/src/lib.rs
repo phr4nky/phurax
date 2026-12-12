@@ -15,7 +15,14 @@
 //!
 //! [metrics]
 //! enabled = true
+//! # token = "…"     # prod: scrapers send `Authorization: Bearer <token>`
+//! # public = true   # prod: serve /q/metrics to everyone
 //! ```
+//!
+//! In prod `/q/metrics` is not public: with `metrics.token` a request
+//! needs it as a Bearer token; without one only direct requests from
+//! loopback or private addresses (a scraper in the same cluster or network,
+//! no proxy in between) get the metrics; others get `404`.
 //!
 //! With the feature `otel`, spans are exported via OTLP (see [`otel`]).
 //! Request spans carry method, route template and status – never the URL
@@ -84,6 +91,98 @@ fn traced_request_span(req: &Request, incoming: &otel::IncomingContext) -> traci
         .map(|c| c.0.ip());
     otel::set_parent_from(&span, req.headers(), peer, incoming);
     span
+}
+
+/// Who may read `/q/metrics`. In prod the metrics (routes, upstream hosts,
+/// counters of refusals and leaks) are not public by default: with
+/// `metrics.token` a request needs `Authorization: Bearer <token>`; without
+/// it only a direct request from a loopback or private address (a scraper
+/// in the same cluster or network; no header a proxy adds when it forwards)
+/// gets them; `metrics.public = true` serves everyone. Others get `404`.
+/// Dev and test serve everyone.
+#[derive(Debug)]
+enum MetricsAccess {
+    Everyone,
+    Token(String),
+    PrivateNetwork,
+}
+
+/// Headers a reverse proxy adds when it forwards a request: its peer
+/// address then says nothing about the client.
+const FORWARDING_HEADERS: [&str; 9] = [
+    "forwarded",
+    "x-forwarded-for",
+    "x-forwarded-host",
+    "x-forwarded-proto",
+    "x-real-ip",
+    "via",
+    "cf-connecting-ip",
+    "true-client-ip",
+    "x-client-ip",
+];
+
+impl MetricsAccess {
+    fn from_config(config: &Config) -> Result<Self> {
+        let token: Option<String> = config.get_opt("metrics.token")?;
+        if let Some(t) = token {
+            if t.len() < 16 {
+                return Err(phurax_core::Error::config(
+                    "metrics.token must be at least 16 characters",
+                ));
+            }
+            return Ok(Self::Token(t));
+        }
+        if config.profile() != phurax_core::Profile::Prod
+            || config.get_or("metrics.public", false)?
+        {
+            return Ok(Self::Everyone);
+        }
+        Ok(Self::PrivateNetwork)
+    }
+
+    fn allows(&self, req: &Request) -> bool {
+        match self {
+            Self::Everyone => true,
+            Self::Token(token) => req
+                .headers()
+                .get(axum::http::header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.strip_prefix("Bearer "))
+                .is_some_and(|given| constant_time_eq(given.as_bytes(), token.as_bytes())),
+            Self::PrivateNetwork => {
+                let private = req
+                    .extensions()
+                    .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+                    .is_some_and(|c| is_private(c.0.ip().to_canonical()));
+                private
+                    && !FORWARDING_HEADERS
+                        .iter()
+                        .any(|h| req.headers().contains_key(*h))
+            }
+        }
+    }
+}
+
+/// Loopback, RFC 1918, link-local, carrier-grade NAT (RFC 6598) and IPv6
+/// unique local addresses.
+fn is_private(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || (v4.octets()[0] == 100 && (v4.octets()[1] & 0xC0) == 64)
+        }
+        std::net::IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || (v6.segments()[0] & 0xFE00) == 0xFC00
+                || (v6.segments()[0] & 0xFFC0) == 0xFE80
+        }
+    }
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
 /// Takes the caller's `X-Request-Id` if it is a plain token, or makes one;
@@ -305,11 +404,19 @@ impl Extension for ObservabilityExtension {
         if container.config().get_or("metrics.enabled", true)?
             && let Some(handle) = prometheus()
         {
+            let access = Arc::new(MetricsAccess::from_config(container.config())?);
             router = router.route(
                 "/q/metrics",
-                axum::routing::get(move || {
+                axum::routing::get(move |req: Request| {
                     let handle = handle.clone();
-                    async move { handle.render() }
+                    let access = access.clone();
+                    async move {
+                        if access.allows(&req) {
+                            handle.render().into_response()
+                        } else {
+                            StatusCode::NOT_FOUND.into_response()
+                        }
+                    }
                 }),
             );
         }
@@ -414,6 +521,87 @@ async fn track_metrics(req: Request, next: Next) -> Response {
     metrics::histogram!("http_server_request_duration_seconds", &labels)
         .record(start.elapsed().as_secs_f64());
     response
+}
+
+#[cfg(test)]
+mod metrics_access_tests {
+    use super::*;
+    use phurax_core::Profile;
+
+    fn access(toml: &str, profile: Profile) -> Result<MetricsAccess> {
+        MetricsAccess::from_config(&Config::from_toml_str(toml, profile).unwrap())
+    }
+
+    fn req(peer: &str, headers: &[(&str, &str)]) -> Request {
+        let mut b = axum::http::Request::builder().uri("/q/metrics");
+        for (k, v) in headers {
+            b = b.header(*k, *v);
+        }
+        let mut r = b.body(axum::body::Body::empty()).unwrap();
+        r.extensions_mut()
+            .insert(axum::extract::ConnectInfo(std::net::SocketAddr::new(
+                peer.parse().unwrap(),
+                4711,
+            )));
+        r
+    }
+
+    /// F-004: in prod `/q/metrics` is not served to the internet by
+    /// default; in-cluster scrapers (private addresses, direct) still get
+    /// it, a token or `metrics.public` say otherwise.
+    #[test]
+    fn prod_metrics_are_not_public() {
+        let prod = access("", Profile::Prod).unwrap();
+        for peer in ["203.0.113.7", "2001:db8::1", "8.8.8.8"] {
+            assert!(!prod.allows(&req(peer, &[])), "{peer}");
+        }
+        for peer in [
+            "127.0.0.1",
+            "10.1.2.3",
+            "172.16.0.9",
+            "192.168.1.1",
+            "100.64.0.1",
+            "fd00::1",
+            "::1",
+            "::ffff:10.0.0.1",
+        ] {
+            assert!(prod.allows(&req(peer, &[])), "{peer}");
+        }
+        // Forwarded by a proxy on the private network: the client is not.
+        for h in ["x-forwarded-for", "forwarded", "x-real-ip", "via"] {
+            assert!(!prod.allows(&req("10.0.0.5", &[(h, "203.0.113.7")])), "{h}");
+        }
+        // Without a known peer: refused.
+        let mut no_peer = req("10.0.0.5", &[]);
+        no_peer
+            .extensions_mut()
+            .remove::<axum::extract::ConnectInfo<std::net::SocketAddr>>();
+        assert!(!prod.allows(&no_peer));
+
+        let token = access(
+            "[metrics]\ntoken = \"0123456789abcdef-scrape\"\n",
+            Profile::Prod,
+        )
+        .unwrap();
+        let bearer = [("authorization", "Bearer 0123456789abcdef-scrape")];
+        assert!(token.allows(&req("203.0.113.7", &bearer)));
+        assert!(!token.allows(&req("203.0.113.7", &[])));
+        assert!(!token.allows(&req("10.0.0.5", &[])));
+        assert!(!token.allows(&req(
+            "203.0.113.7",
+            &[("authorization", "Bearer 0123456789abcdef-scrapX")]
+        )));
+        assert!(access("[metrics]\ntoken = \"short\"\n", Profile::Prod).is_err());
+
+        let public = access("[metrics]\npublic = true\n", Profile::Prod).unwrap();
+        assert!(public.allows(&req("203.0.113.7", &[])));
+        // Dev and test, as before.
+        assert!(
+            access("", Profile::Dev)
+                .unwrap()
+                .allows(&req("203.0.113.7", &[]))
+        );
+    }
 }
 
 #[cfg(test)]
