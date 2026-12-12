@@ -347,6 +347,9 @@ impl Knowledge {
                  (provider \"voyage\", \"openai\" for a self-hosted /rerank server, or \"mock\")",
             ));
         }
+        if !media::PANICS_ARE_CAUGHT {
+            tracing::warn!("{}", media::PANIC_ABORT);
+        }
         let mut config = config;
         let fitted =
             media::fit_work_budget(config.max_pdf_work_bytes, media::container_memory_limit());

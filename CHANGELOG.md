@@ -802,6 +802,9 @@ All notable changes to this project are documented here. The format follows
 - `cargo-phurax` runs as `cargo-phurax <command>` as well as `cargo phurax <command>`.
 
 ### Security
+- Knowledge: a build with `panic = "abort"` refuses PDF documents (with a startup warning). The
+  PDF parser runs with its panics caught, which needs `panic = "unwind"`; with `abort` one hostile
+  PDF that made the parser panic ended the whole process.
 - Connections: while a request is open, only its request or response body moving counts against
   `http.idle_timeout_secs`. Before, any byte did, so HTTP/2 PING frames kept a connection whose
   response the client never accepted (flow-control window 0) open for as long as the client liked.

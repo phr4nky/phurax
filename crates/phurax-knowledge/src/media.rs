@@ -274,6 +274,16 @@ impl Refused {
     }
 }
 
+/// Whether a panic of the PDF parser can be caught: not in a build with
+/// `panic = "abort"`, where it would end the whole process (one hostile
+/// upload stops the service). PDFs are refused in such a build.
+pub(crate) const PANICS_ARE_CAUGHT: bool = !cfg!(panic = "abort");
+
+/// Why PDFs are refused when [`PANICS_ARE_CAUGHT`] is `false`.
+pub(crate) const PANIC_ABORT: &str = "PDF documents need a build with panic = \"unwind\" (the \
+     default): with panic = \"abort\" in [profile.*] a panic of the PDF parser would end the \
+     whole process; remove it, or add PDFs as text or images";
+
 /// The text of a PDF. Parsed on a thread of its own with a large stack
 /// (`PDF_STACK`; a panic of the parser is an error, not a crash), at most
 /// `PARALLEL_PDFS` at once, within `PDF_TIMEOUT`. Before the parser runs,
@@ -290,6 +300,9 @@ pub(crate) async fn pdf_text(
     limits: PdfLimits,
     tenant: Option<&str>,
 ) -> Result<String> {
+    if !PANICS_ARE_CAUGHT {
+        return Err(Error::config(PANIC_ABORT));
+    }
     if bytes.len() > limits.bytes {
         return Err(Error::bad_request(format!(
             "document `{id}`: the PDF has {} bytes, more than knowledge.max_pdf_bytes = {}",
