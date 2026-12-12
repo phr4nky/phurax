@@ -485,6 +485,29 @@ All notable changes to this project are documented here. The format follows
   them and the routes' JSON schemas to nested classified types.
 
 ### Changed
+- **Breaking:** `Agent::approve` and `Agent::reject` no longer hand the requester's answer to the
+  approver: the returned `AgentReply` has an empty `text` (steps, usage, stop and the next waiting
+  call stay). The requester fetches the answer once with the new `Agent::approval_reply(&requester,
+  id)` (same subject and tenant, within `[llm.approvals] ttl_secs`; `404` for anyone else and on a
+  second fetch). Applications that showed `approve(..).text` must fetch it for the requester.
+- `McpClient::tools` returns `Result<Arc<Vec<RemoteTool>>>` and `A2aClient::card`
+  `Result<Arc<RemoteAgent>>` (were references); with `as_user = true` both are read and kept per
+  caller.
+- `[messaging.kafka]`: unless `message.max.bytes` is set, the producer now takes records up to
+  `messaging.max_payload_bytes` + 64 KiB (about 1.11 MB by default) instead of librdkafka's
+  1,000,000 bytes, which was below the 1 MiB payload limit. Topics need a broker-side
+  `max.message.bytes` at least that large. Kafka and NATS size errors on publish are `413`
+  (before: `500`).
+- REST client: a name refused for resolving to an internal address fails with `503` like an
+  unreachable host (before: `400`); `localhost` and `*.localhost` are refused with `400` before
+  any lookup. URL-check refusals are counted in `http_client_request_duration_seconds` with
+  `error_type="refused"`.
+- With Redis caches configured, `phurax::cache::invalidate(name)` returns `true` also for a name
+  this instance never used (and leaves a generation key for it); `invalidate_all` also clears
+  caches under the prefix that this instance never used.
+- `POST /auth/logout` writes an audit event only for a session that existed, with its subject and
+  `outcome = "success"`.
+- `cargo-phurax audit` notes the project's `deny.exceptions.toml`, which cargo-deny always reads.
 - `cargo-phurax audit-trail verify` says "complete" only with `--complete`; otherwise
   `verified: unaltered up to the last signed record`.
 - The help of `dev`, `verify`, `routes`, `proto`, `cbom`, `aibom`, `third-parties`,
@@ -779,6 +802,76 @@ All notable changes to this project are documented here. The format follows
 - `cargo-phurax` runs as `cargo-phurax <command>` as well as `cargo phurax <command>`.
 
 ### Security
+- Approvals: the answer of a run continued after an approval (the requester's rights, its personal
+  data put back) went to the approver. It is now kept for the requester only (see Changed).
+- Client certificates are checked again on open connections: a request on a TLS (HTTP/1.1,
+  HTTP/2) or HTTP/3 connection whose certificate is past its `notAfter`, or no longer verifies
+  after a revocation list or `client_ca_file` was reloaded, gets `401`, and HTTP/1.1 connections
+  are closed. Before, a revoked or expired certificate kept authenticating its open connections.
+  mTLS principals carry `revalidate_at` (15 minutes, or `notAfter` if earlier), so their
+  WebSockets, streams, gRPC streams, WebTransport sessions and WebSocket tickets end within 15
+  minutes and clients reconnect; paused agent runs of mTLS callers are bounded by
+  `requester_ttl_secs`.
+- WebTransport sessions handed to spawned tasks stay counted against the connection limits and are
+  closed at credential expiry or idle also after the handler returned. WebSockets and WebTransport
+  sessions opened through a signed link without a subject close when the link expires.
+- The mTLS cross-site check's `Origin` fallback accepts only this server's `https` origin (same
+  host and port).
+- gRPC request streams are parsed in linear time; a body chunk full of tiny or empty frames cost
+  quadratic CPU. A client-streaming or bidirectional request stream now carries at most 1024 times
+  `http.max_body_bytes` (1 GiB by default) and 1,048,576 messages and ends with
+  `RESOURCE_EXHAUSTED` beyond that (not configurable yet).
+- Kafka: a failed message whose dead letter was too large for the producer or the `.dlq` topic
+  stopped its partition again after every restart. Such a dead letter is now published without
+  body and key, with a `phurax-dead-letter-dropped` header; if even that is refused, the message is
+  committed with an error log. NATS does the same for server `max_payload` and JetStream
+  `max_msg_size` refusals instead of redelivering for ever.
+- `cargo-phurax kube`: the NetworkPolicy blocks all of `169.254.0.0/16` (Tencent Cloud
+  `169.254.0.23` and other link-local endpoints included) and the Azure WireServer
+  `168.63.129.16`, as the REST client's SSRF guard does; DNS on port 53 stays open to NodeLocal
+  DNSCache (`169.254.20.10`) and Azure DNS. Pods can no longer reach other link-local addresses.
+- REST client: the status of a refused request revealed which host names exist inside the network
+  (see Changed). Redirect refusals are recognised by error kind instead of message text.
+- OIDC: while the JWKS endpoint is unreachable, cached keys of the last successful fetch stay
+  usable for at most 1 hour (was 24 hours); after that token logins fail until it is reachable.
+- Audit trail: events that name no caller (no `subject`, or `anonymous`) count against the
+  refusal share of the queue, so a flood of anonymous events (for example logouts with unknown
+  cookies) cannot crowd out authenticated records. Framework events that log no subject today
+  (`api_key.issued`, `flags.set`, `knowledge.add` and others) and anonymous `#[audited]` calls
+  share that cap; under a flood only the first per source and action per minute is guaranteed.
+- `auth.session.max_sessions_per_subject` is enforced in the Redis session store too (atomically;
+  a new login over the limit ends the subject's oldest session). Before, Redis sessions per
+  subject were unbounded.
+- `phurax::cache::invalidate` and `invalidate_all` reach Redis also from an instance that has not
+  used the cache yet; before, such a call left stale entries for every instance.
+- Field encryption: a hybrid value authenticated no sender, so anyone with the public key (a
+  database writer, a replica) could seal a value that opens. Hybrid keys accept an optional
+  ML-DSA-65 sender key pair: `signing_key` where values are sealed, `verify_key` where they are
+  opened; with `verify_key` only values the sender signed open, unsigned ones are refused.
+  `phurax::encryption::generate_signing_key()` makes a pair. Existing values and keys without
+  `verify_key` behave as before.
+- Passkeys store the identity provider's permissions, not those added by `[auth.permissions]`; the
+  mapping is applied on every request, so reducing it also reduces passkey sessions. Snapshots
+  stored earlier are corrected at the user's next identity-provider login.
+- `Llm::extract` applies `[llm] answer_guard` to the decoded JSON (every string, key and number)
+  before personal data is put back, so JSON escapes no longer hide images, tags, secrets or
+  e-mail addresses. Agent `ToolResult` events (AG-UI `TOOL_CALL_RESULT`) with structured output
+  are guarded on the decoded value. The leak guard and the outbound personal-data redaction also
+  read JSON numbers: a flagged number becomes the withheld string.
+- With `as_user = true`, remote MCP tool lists and A2A agent cards were read once and shared by
+  every caller; they are now read and kept per caller (tenant and subject). MCP sessions of
+  different callers can no longer share a key.
+- MCP resource template variables containing `:` (Windows drive or stream names) are refused,
+  also percent-encoded.
+- Knowledge `answer()` checks the hits it gives the model together and, with `injection =
+  "reject"`, leaves out a hit that completes a prompt injection split across documents (fewer
+  sources in that case).
+- PDF preflight: lopdf parses an object again at every cross-reference entry, `/Length` lookup and
+  object-stream entry that points at it, and re-read white space, comments and failing headers the
+  work budget did not count, so a small PDF could keep a parser thread busy for a long time. That
+  work is now charged, and such files are refused with the `max_pdf_work_bytes` error (`400`).
+- Validation: `phurax_core::validate::push` stops at `MAX_FIELD_ERRORS`, so one nested item or a
+  custom validator cannot collect more field errors.
 - `cargo-phurax audit` no longer lets cargo-deny or cargo-audit read their configuration from
   the project: cargo-deny gets a configuration cargo-phurax writes from the project's policy
   (bans, licenses, sources, ignored advisories) without `db-path`, `db-urls` and
@@ -1294,6 +1387,9 @@ All notable changes to this project are documented here. The format follows
   against its SHA-256.
 
 ### Fixed
+- Audited server-streaming and bidirectional gRPC methods are audited with the status the stream
+  ends with (`499` if the caller goes away), not with `200` when it starts; the event carries
+  `client_ip`.
 - Two `cargo-phurax` messages (`skill`, `verify` lint hint) printed stray line breaks and spaces.
 - AG-UI: a client that disconnects no longer aborts the run before its tokens are counted; the
   run stops at the next piece and pays for what it used.

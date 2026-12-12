@@ -64,6 +64,13 @@ impl Reports {
     async fn create(&self, principal: Principal) -> Result<String> {
         Ok(format!("created by {}", principal.subject))
     }
+
+    /// Needs a permission that only `[auth.permissions]` grants.
+    #[get("/approve")]
+    #[permissions_allowed("reports:approve")]
+    async fn approve(&self, principal: Principal) -> Result<String> {
+        Ok(format!("approved by {}", principal.subject))
+    }
 }
 
 /// The principal kept by `/reports/keep` (only one test asks for it).
@@ -796,4 +803,111 @@ async fn attacks_on_passkey_logins_fail() {
         .await
         .unwrap();
     assert_eq!(res.status(), 404);
+}
+
+/// The permissions of the session's principal as the session layer sets
+/// it, before `[auth.permissions]` adds the mapped ones (for a passkey
+/// session: the stored snapshot). Only `register_with_mapping` adds it.
+static UNMAPPED: Mutex<Option<std::collections::BTreeSet<String>>> = Mutex::new(None);
+
+struct UnmappedProbe;
+
+#[async_trait::async_trait]
+impl phurax::core::Extension for UnmappedProbe {
+    fn name(&self) -> &'static str {
+        "unmapped-probe"
+    }
+
+    // Not an identity extension: wrapped inside the session layer, outside
+    // the role -> permission mapping.
+    fn wrap(
+        &self,
+        router: axum::Router,
+        _: &std::sync::Arc<phurax::core::Container>,
+    ) -> Result<axum::Router> {
+        Ok(router.layer(axum::middleware::from_fn(
+            |req: axum::extract::Request, next: axum::middleware::Next| async move {
+                if req.uri().path() == "/reports/approve" {
+                    *UNMAPPED.lock().unwrap() = req
+                        .extensions()
+                        .get::<Principal>()
+                        .map(|p| p.permissions.clone());
+                }
+                next.run(req).await
+            },
+        )))
+    }
+}
+
+/// A passkey stores the identity provider's principal, not the permissions
+/// `[auth.permissions]` added to it: they are applied again on every use,
+/// so removing a mapping also takes it from passkey sessions (as from IdP
+/// sessions, whose snapshot each login refreshes unmapped).
+#[phurax::test]
+async fn a_passkey_stores_the_principal_without_mapped_permissions() {
+    let (issuer, _idp) = mock_idp().await;
+    let app = TestApp::start_with(
+        Phurax::builder_bare()
+            .set("auth.oidc.issuer", issuer.as_str())
+            .set("devservices.enabled", false)
+            .set("auth.session.enabled", true)
+            .set("auth.session.client_id", "web")
+            .set("auth.session.client_secret", "s3cret")
+            .set("auth.passkeys.enabled", true)
+            .set("auth.passkeys.rp_id", "localhost")
+            .set("auth.passkeys.origins", vec![ORIGIN.to_string()])
+            .set("auth.permissions.user", vec!["reports:approve".to_string()])
+            .extension(OidcExtension)
+            .extension(SessionExtension)
+            .extension(UnmappedProbe),
+    )
+    .await;
+    let session = login(&app).await;
+    let token = csrf(&app, &session).await;
+
+    // The IdP session gets the mapped permission; its own principal has it
+    // only through the mapping.
+    assert_eq!(
+        get(&app, "/reports/approve", &session).await,
+        (200, "approved by alice".into())
+    );
+    let unmapped = UNMAPPED.lock().unwrap().take().expect("probe ran");
+    assert!(!unmapped.contains("reports:approve"), "{unmapped:?}");
+
+    let res = post(
+        &app,
+        "/auth/passkeys/register/options",
+        &session,
+        Some(&token),
+        &json!({}),
+    )
+    .await;
+    assert_eq!(res.status(), 200);
+    let options: serde_json::Value = res.json().await.unwrap();
+    let mut a = Authenticator::new();
+    let res = post(
+        &app,
+        "/auth/passkeys/register",
+        &session,
+        Some(&token),
+        &a.create(&options),
+    )
+    .await;
+    assert_eq!(res.status(), 200, "{}", res.text().await.unwrap());
+
+    let res = passkey_login(&app, &mut a).await;
+    assert_eq!(res.status(), 200);
+    let passkey_session = set_cookie(&res, "__Host-phurax-session").unwrap();
+    // Positive: the mapping still applies to the passkey session on use.
+    assert_eq!(
+        get(&app, "/reports/approve", &passkey_session).await,
+        (200, "approved by alice".into())
+    );
+    // ... but the snapshot it runs from does not carry it: without the
+    // mapping, the passkey session would not have the permission.
+    let snapshot = UNMAPPED.lock().unwrap().take().expect("probe ran");
+    assert!(
+        !snapshot.contains("reports:approve"),
+        "the passkey snapshot kept a mapped permission: {snapshot:?}"
+    );
 }

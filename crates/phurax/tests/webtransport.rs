@@ -47,6 +47,22 @@ impl Live {
         }))
     }
 
+    /// Hands the session to a task that echoes datagrams, and returns.
+    #[get("/spawn")]
+    #[permit_all]
+    async fn spawn(&self, wt: WebTransport) -> Result<axum::response::Response> {
+        Ok(wt.on_session(spawn_echo))
+    }
+
+    /// Ends the session at once.
+    #[get("/done")]
+    #[permit_all]
+    async fn done(&self, wt: WebTransport) -> Result<axum::response::Response> {
+        Ok(wt.on_session(|_session| async {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        }))
+    }
+
     /// Holds the session and never returns.
     #[get("/hold")]
     #[permit_all]
@@ -60,6 +76,17 @@ impl Live {
     async fn plain(&self) -> Result<String> {
         Ok("plain".into())
     }
+}
+
+/// A handler that gives the session to a task (echoing datagrams) and
+/// returns at once.
+async fn spawn_echo(session: phurax::webtransport::Session) {
+    let session = Arc::new(session);
+    tokio::spawn(async move {
+        while let Some(d) = session.read_datagram().await {
+            let _ = session.send_datagram(d);
+        }
+    });
 }
 
 // ------------------------------------------------------------ wire format
@@ -139,6 +166,10 @@ async fn connect(tls: &Tls, port: u16) -> Client {
 
 /// `ping`: the client sends a QUIC PING every 100 ms.
 async fn connect_with(tls: &Tls, port: u16, ping: bool) -> Client {
+    try_connect(tls, port, ping).await.unwrap()
+}
+
+async fn try_connect(tls: &Tls, port: u16, ping: bool) -> Result<Client, String> {
     let mut roots = rustls::RootCertStore::empty();
     roots.add(tls.cert_der.clone().into()).unwrap();
     let mut crypto = rustls::ClientConfig::builder_with_provider(Arc::new(
@@ -159,9 +190,13 @@ async fn connect_with(tls: &Tls, port: u16, ping: bool) -> Client {
     }
     endpoint.set_default_client_config(config);
     let addr: SocketAddr = ([127, 0, 0, 1], port).into();
-    let conn = endpoint.connect(addr, "localhost").unwrap().await.unwrap();
+    let conn = endpoint
+        .connect(addr, "localhost")
+        .unwrap()
+        .await
+        .map_err(|e| e.to_string())?;
     // Control stream with SETTINGS: extended CONNECT, datagrams, WebTransport.
-    let mut control = conn.open_uni().await.unwrap();
+    let mut control = conn.open_uni().await.map_err(|e| e.to_string())?;
     let mut settings = Vec::new();
     for (id, value) in [(0x08, 1), (0x33, 1), (0x2b60_3742, 1)] {
         varint(id, &mut settings);
@@ -172,13 +207,13 @@ async fn connect_with(tls: &Tls, port: u16, ping: bool) -> Client {
     varint(0x04, &mut out); // SETTINGS
     varint(settings.len() as u64, &mut out);
     out.extend(settings);
-    control.write_all(&out).await.unwrap();
+    control.write_all(&out).await.map_err(|e| e.to_string())?;
     std::mem::forget(control); // the control stream stays open
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    Client {
+    Ok(Client {
         conn,
         _endpoint: endpoint,
-    }
+    })
 }
 
 impl Client {
@@ -480,4 +515,149 @@ async fn sessions_without_data_are_closed_despite_pings() {
         "a session with data was closed: {:?}",
         client.conn.close_reason()
     );
+}
+
+/// Sends a datagram on `session` and waits for its echo.
+async fn echoes(client: &Client, session: u64, payload: &[u8]) -> bool {
+    let mut d = Vec::new();
+    varint(session / 4, &mut d);
+    d.extend(payload);
+    if client.conn.send_datagram(d.clone().into()).is_err() {
+        return false;
+    }
+    matches!(
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            client.conn.read_datagram(),
+        )
+        .await,
+        Ok(Ok(back)) if back[..] == d[..]
+    )
+}
+
+/// A handler that gives the session to a task and returns: the session
+/// keeps working for that task, and its connection keeps counting against
+/// `max_connections` while it is open (it used to be released when the
+/// handler returned, with the connection still usable).
+#[phurax::test]
+async fn a_session_handed_to_a_task_keeps_working_and_counting() {
+    let tls = tls();
+    let (_app, port) = app_with(&tls, &[("server.http3.max_connections", 1.into())]).await;
+    let client = connect(&tls, port).await;
+    let (status, session, _connect) = client.session("/live/spawn", None).await;
+    assert_eq!(status, 200);
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(
+        echoes(&client, session, b"after return").await,
+        "the task holding the session serves it"
+    );
+    let second = match try_connect(&tls, port, false).await {
+        Err(_) => true,
+        Ok(c) => tokio::time::timeout(std::time::Duration::from_secs(3), c.conn.closed())
+            .await
+            .is_ok(),
+    };
+    assert!(
+        second,
+        "a second connection was let in: the session's was no longer counted"
+    );
+    drop(client);
+}
+
+/// A handler that returns without giving the session away ends it: the
+/// connection is closed.
+#[phurax::test]
+async fn a_session_whose_handler_returns_is_closed() {
+    let tls = tls();
+    let (_app, port) = app(&tls).await;
+    let client = connect(&tls, port).await;
+    let (status, _, _connect) = client.session("/live/done", None).await;
+    assert_eq!(status, 200);
+    let closed = tokio::time::timeout(std::time::Duration::from_secs(5), client.conn.closed())
+        .await
+        .expect("the connection of an ended session stays open");
+    match closed {
+        quinn::ConnectionError::ApplicationClosed(c) => {
+            assert_eq!(c.error_code.into_inner(), 0x0100)
+        }
+        other => panic!("closed otherwise: {other}"),
+    }
+}
+
+/// A session opened through a signed link without a subject ends when the
+/// link expires, also when the handler gave it to a task and returned.
+#[cfg(feature = "signed-urls")]
+mod signed_links {
+    use super::*;
+    use base64::Engine;
+
+    #[service]
+    struct Links;
+
+    #[controller("/link")]
+    impl Links {
+        #[get("/spawn")]
+        #[signed_url]
+        async fn spawn(&self, wt: WebTransport) -> Result<axum::response::Response> {
+            Ok(wt.on_session(spawn_echo))
+        }
+    }
+
+    #[phurax::test]
+    async fn a_session_ends_with_its_signed_link() {
+        let tls = tls();
+        let key = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([7u8; 32]);
+        let mut builder = Phurax::builder_bare()
+            .set("signed_urls.current", "k1")
+            .set("signed_urls.keys.k1", key.as_str())
+            .extension(phurax::signed_urls::SignedUrlsExtension);
+        builder = builder
+            .set("server.http3.enabled", true)
+            .set("server.http3.port", 0)
+            .set(
+                "server.http3.cert_file",
+                tls.dir.join("tls.crt").to_str().unwrap(),
+            )
+            .set(
+                "server.http3.key_file",
+                tls.dir.join("tls.key").to_str().unwrap(),
+            )
+            .set("server.http3.idle_timeout_secs", 60)
+            .set("server.http3.webtransport.enabled", true);
+        let app = TestApp::start_with(builder).await;
+        let res = reqwest::get(app.url("/live/plain")).await.unwrap();
+        let alt = res.headers()["alt-svc"].to_str().unwrap().to_string();
+        let port: u16 = alt[5..alt.find("\";").unwrap()].parse().unwrap();
+        let links = app.container().try_get::<SignedUrls>().unwrap();
+        let link = links
+            .sign("/link/spawn", std::time::Duration::from_secs(3))
+            .unwrap();
+
+        let client = connect_with(&tls, port, true).await;
+        let (status, session, _connect) = client.session(&link, None).await;
+        assert_eq!(status, 200);
+        assert!(echoes(&client, session, b"before expiry").await);
+        // Kept busy past the link's expiry: closed then.
+        let keep = tokio::spawn({
+            let conn = client.conn.clone();
+            async move {
+                let mut d = Vec::new();
+                varint(session / 4, &mut d);
+                d.extend(b"keep");
+                while conn.send_datagram(d.clone().into()).is_ok() {
+                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                }
+            }
+        });
+        let closed = tokio::time::timeout(std::time::Duration::from_secs(8), client.conn.closed())
+            .await
+            .expect("the session outlived its signed link");
+        match closed {
+            quinn::ConnectionError::ApplicationClosed(c) => {
+                assert_eq!(&c.reason[..], b"credential expired")
+            }
+            other => panic!("closed otherwise: {other}"),
+        }
+        keep.abort();
+    }
 }

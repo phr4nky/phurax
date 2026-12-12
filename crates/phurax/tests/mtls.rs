@@ -32,6 +32,36 @@ impl Invoices {
     async fn create(&self, principal: Principal) -> Result<String> {
         Ok(format!("created by {}", principal.subject))
     }
+
+    /// When open connections of the caller end (`revalidate_at`, Unix
+    /// seconds).
+    #[get("/bound")]
+    #[roles_allowed("service")]
+    async fn bound(&self, principal: Principal) -> Result<String> {
+        let at = principal.revalidate_at().map_or(0, |t| {
+            t.duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()
+        });
+        Ok(at.to_string())
+    }
+
+    /// Server-sent events without an end: one every 200 ms.
+    #[get("/events")]
+    #[roles_allowed("service")]
+    async fn events(
+        &self,
+    ) -> phurax::sse::Sse<
+        impl futures_util::Stream<
+            Item = std::result::Result<phurax::sse::Event, std::convert::Infallible>,
+        > + use<>,
+    > {
+        phurax::sse::Sse::new(futures_util::stream::unfold(0u32, |n| async move {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            Some((
+                Ok(phurax::sse::Event::default().data(format!("tick {n}"))),
+                n + 1,
+            ))
+        }))
+    }
 }
 
 struct Ca {
@@ -62,9 +92,23 @@ fn leaf(ca: &Ca, name: &str, client: bool) -> (String, String) {
 }
 
 fn leaf_with_serial(ca: &Ca, name: &str, client: bool, serial: Option<u64>) -> (String, String) {
+    leaf_with(ca, name, client, serial, None)
+}
+
+/// A leaf certificate; `not_after` in Unix seconds.
+fn leaf_with(
+    ca: &Ca,
+    name: &str,
+    client: bool,
+    serial: Option<u64>,
+    not_after: Option<u64>,
+) -> (String, String) {
     let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ML_DSA_65).unwrap();
     let mut params = rcgen::CertificateParams::new(vec![name.to_string()]).unwrap();
     params.serial_number = serial.map(rcgen::SerialNumber::from);
+    if let Some(at) = not_after {
+        params.not_after = rcgen::date_time_ymd(1970, 1, 1) + std::time::Duration::from_secs(at);
+    }
     params.extended_key_usages = vec![if client {
         rcgen::ExtendedKeyUsagePurpose::ClientAuth
     } else {
@@ -606,4 +650,160 @@ async fn cross_site_requests_with_a_client_certificate_are_refused() {
         .await
         .unwrap();
     assert_eq!(res.status(), 200);
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+/// A certificate revoked while its connection is open (HTTP/1.1
+/// keep-alive): once the new list is loaded, the next request on that
+/// connection is refused with `401` (a new connection cannot even finish
+/// its handshake, so a `401` comes from the open one). Another client's
+/// open connection keeps working.
+#[tokio::test]
+async fn a_revoked_certificate_ends_requests_on_an_open_connection() {
+    let ca = ca("phurax test CA");
+    let (cert, key) = leaf(&ca, "localhost", false);
+    let dir = dir();
+    let path = |f: &str| dir.join(f).to_str().unwrap().to_string();
+    std::fs::write(dir.join("tls.crt"), &cert).unwrap();
+    std::fs::write(dir.join("tls.key"), &key).unwrap();
+    std::fs::write(dir.join("ca.crt"), &ca.pem).unwrap();
+    std::fs::write(dir.join("ca.crl"), crl_pem(&ca, (2099, 1, 1), &[])).unwrap();
+    let b = Phurax::builder()
+        .set("server.tls.cert_file", path("tls.crt"))
+        .set("server.tls.key_file", path("tls.key"))
+        .set("server.tls.client_ca_file", path("ca.crt"))
+        .set("server.tls.client_auth", "require")
+        .set("server.tls.client_crl_files", vec![path("ca.crl")])
+        .set("server.tls.reload_secs", 1)
+        .set("auth.mtls.clients.billing.name", "billing.shop.internal")
+        .set("auth.mtls.clients.billing.roles", vec!["service"]);
+    let s = Setup {
+        app: TestApp::start_with(b).await,
+        ca,
+    };
+    let crl = dir.join("ca.crl");
+    let identity = leaf_with_serial(&s.ca, "billing.shop.internal", true, Some(666));
+    let open = client(&s, Some(identity.clone()));
+    let other = client(
+        &s,
+        Some(leaf_with_serial(
+            &s.ca,
+            "billing.shop.internal",
+            true,
+            Some(7),
+        )),
+    );
+    for c in [&open, &other] {
+        let res = c.get(url(&s, "/invoices")).send().await.unwrap();
+        assert_eq!(res.text().await.unwrap(), "mtls:billing");
+    }
+    std::fs::write(&crl, crl_pem(&s.ca, (2099, 1, 1), &[666])).unwrap();
+    let mut refused = None;
+    for _ in 0..50 {
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        // Keeps the connection busy, so it is the same one throughout.
+        let res = open.get(url(&s, "/invoices")).send().await.unwrap();
+        let status = res.status().as_u16();
+        let body = res.text().await.unwrap();
+        if status != 200 {
+            refused = Some((status, body));
+            break;
+        }
+        assert_eq!(body, "mtls:billing");
+        let res = other.get(url(&s, "/invoices/health")).send().await.unwrap();
+        assert_eq!(res.status(), 200);
+    }
+    let (status, body) = refused.expect("the revoked certificate kept its open connection");
+    assert_eq!(status, 401, "{body}");
+    assert!(client_fresh_refused(&s, &identity).await);
+    let res = other.get(url(&s, "/invoices")).send().await.unwrap();
+    assert_eq!(
+        res.text().await.unwrap(),
+        "mtls:billing",
+        "a certificate the list does not name keeps working"
+    );
+}
+
+/// A certificate that expires while its connection is open: its principal's
+/// `revalidate_at` is the certificate's `notAfter`, and requests after it on
+/// the open connection are refused with `401`.
+#[tokio::test]
+async fn an_expired_certificate_ends_requests_on_an_open_connection() {
+    let s = start("require").await;
+    let not_after = unix_now() + 3;
+    let open = client(
+        &s,
+        Some(leaf_with(
+            &s.ca,
+            "billing.shop.internal",
+            true,
+            None,
+            Some(not_after),
+        )),
+    );
+    let res = open.get(url(&s, "/invoices/bound")).send().await.unwrap();
+    assert_eq!(res.text().await.unwrap(), not_after.to_string());
+    let mut refused = None;
+    for _ in 0..40 {
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let res = open.get(url(&s, "/invoices")).send().await.unwrap();
+        if res.status() != 200 {
+            refused = Some(res.status().as_u16());
+            break;
+        }
+    }
+    assert_eq!(
+        refused,
+        Some(401),
+        "requests after notAfter on the open connection"
+    );
+    assert!(unix_now() >= not_after);
+
+    // A long-lived certificate: open connections end within 15 minutes.
+    let long = client(&s, Some(leaf(&s.ca, "billing.shop.internal", true)));
+    let res = long.get(url(&s, "/invoices/bound")).send().await.unwrap();
+    let at: u64 = res.text().await.unwrap().parse().unwrap();
+    let now = unix_now();
+    assert!(at > now && at <= now + 15 * 60, "{at} vs {now}");
+}
+
+/// An event stream opened with a client certificate ends at the
+/// certificate's `notAfter`.
+#[tokio::test]
+async fn an_event_stream_ends_with_its_client_certificate() {
+    let s = start("require").await;
+    let not_after = unix_now() + 3;
+    let c = client(
+        &s,
+        Some(leaf_with(
+            &s.ca,
+            "billing.shop.internal",
+            true,
+            None,
+            Some(not_after),
+        )),
+    );
+    let mut res = c.get(url(&s, "/invoices/events")).send().await.unwrap();
+    assert_eq!(res.status(), 200);
+    let started = std::time::Instant::now();
+    let mut ticks = 0;
+    let ended = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while let Ok(Some(chunk)) = res.chunk().await {
+            ticks += chunk.windows(4).filter(|w| w == b"tick").count();
+        }
+    })
+    .await;
+    assert!(ended.is_ok(), "the event stream outlived the certificate");
+    assert!(ticks > 0);
+    assert!(
+        started.elapsed() <= std::time::Duration::from_secs(6),
+        "{:?}",
+        started.elapsed()
+    );
 }

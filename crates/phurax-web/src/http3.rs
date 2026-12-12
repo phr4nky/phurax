@@ -110,6 +110,11 @@ pub struct Http3Config {
     /// `[http]`, for the per-client share of the connections.
     #[serde(skip)]
     limits: crate::ConnectionLimits,
+    /// The revocation lists of the endpoint's client certificate verifier
+    /// (set by [`bind`](Self::bind)): requests check their connection's
+    /// certificate against newer ones.
+    #[serde(skip)]
+    revocation: Arc<Mutex<crate::tls::Revocation>>,
 }
 
 impl Default for Http3Config {
@@ -130,6 +135,7 @@ impl Default for Http3Config {
             webtransport: Default::default(),
             tls: None,
             limits: crate::ConnectionLimits::default(),
+            revocation: Arc::default(),
         }
     }
 }
@@ -229,10 +235,11 @@ impl Http3Config {
         let builder = rustls::ServerConfig::builder_with_provider(provider.clone())
             .with_protocol_versions(&[&rustls::version::TLS13])
             .map_err(|e| Error::config(format!("server.http3: {e}")))?;
-        let verifier = match &self.tls {
-            Some(tls) => tls.client_verifier(provider)?,
-            None => None,
+        let (verifier, revocation) = match &self.tls {
+            Some(tls) => tls.client_verifier_with_revocation(provider)?,
+            None => (None, crate::tls::Revocation::default()),
         };
+        *self.revocation.lock().unwrap_or_else(|e| e.into_inner()) = revocation;
         let client_auth = verifier.is_some();
         let builder = match verifier {
             Some(verifier) => builder.with_client_cert_verifier(verifier),
@@ -277,7 +284,7 @@ impl Http3Config {
 }
 
 /// `H3_NO_ERROR`: closed without a fault (idle).
-const NO_ERROR: u32 = 0x0100;
+pub(crate) const NO_ERROR: u32 = 0x0100;
 
 /// `H3_EXCESSIVE_LOAD`: the client holds its share of the connections.
 const EXCESSIVE_LOAD: u32 = 0x0107;
@@ -363,6 +370,11 @@ pub async fn serve(
     // counted against the share (which TCP uses too).
     let unproven = Arc::new(crate::server::Clients::default());
     let cfg = Arc::new(cfg);
+    // Every request checks its connection's certificate again: one that
+    // expired or was revoked since the handshake is refused.
+    let router = router.layer(axum::middleware::from_fn(
+        crate::tls::refuse_ended_certificate,
+    ));
     tokio::pin!(shutdown);
     loop {
         let incoming = tokio::select! {
@@ -420,6 +432,9 @@ pub async fn serve(
         open.fetch_add(1, Ordering::Relaxed);
         pending.fetch_add(1, Ordering::Relaxed);
         tokio::spawn(async move {
+            // Taken before the handshake: a reload during it is checked
+            // again on the first request.
+            let verified_at = cfg.revocation().generation();
             // The handshake has its own deadline: QUIC's idle timer is
             // reset by every packet, PINGs included.
             let handshake = tokio::time::timeout(cfg.handshake_timeout(), incoming).await;
@@ -439,7 +454,7 @@ pub async fn serve(
                         }
                     }
                     if (!proven || slot.is_some())
-                        && let Err(e) = connection(router, conn, remote, &cfg).await
+                        && let Err(e) = connection(router, conn, remote, &cfg, verified_at).await
                     {
                         tracing::debug!(%remote, error = %e, "HTTP/3 connection ended");
                     }
@@ -458,6 +473,13 @@ pub async fn serve(
 }
 
 impl Http3Config {
+    fn revocation(&self) -> crate::tls::Revocation {
+        self.revocation
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
     /// The client key of `remote` and its share of the connections, or
     /// `None` when it is not limited (off, or a trusted proxy).
     fn client_share(&self, remote: SocketAddr) -> Option<(std::net::IpAddr, usize)> {
@@ -532,6 +554,7 @@ async fn connection(
     conn: quinn::Connection,
     remote: SocketAddr,
     cfg: &Http3Config,
+    verified_at: u64,
 ) -> std::result::Result<(), h3::error::ConnectionError> {
     let mut builder = h3::server::builder();
     builder.max_field_section_size(cfg.max_header_bytes);
@@ -542,7 +565,7 @@ async fn connection(
             .enable_datagram(true)
             .max_webtransport_sessions(1);
     }
-    let peer = peer_certificate(&conn);
+    let peer = peer_certificate(&conn, &cfg.revocation(), verified_at);
     let quic = conn.clone();
     // The HTTP/3 setup is part of the handshake's time.
     let Ok(h3) = tokio::time::timeout(
@@ -633,10 +656,14 @@ pub(crate) async fn request_head(
 }
 
 /// The verified client certificate of a QUIC connection, if it sent one.
-fn peer_certificate(conn: &quinn::Connection) -> Option<PeerCertificate> {
+fn peer_certificate(
+    conn: &quinn::Connection,
+    revocation: &crate::tls::Revocation,
+    verified_at: u64,
+) -> Option<PeerCertificate> {
     let identity = conn.peer_identity()?;
     let chain = identity.downcast_ref::<Vec<CertificateDer<'static>>>()?;
-    PeerCertificate::from_chain(chain)
+    PeerCertificate::from_chain(chain, revocation, verified_at)
 }
 
 pub(crate) type Stream = h3::server::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>;
@@ -899,7 +926,7 @@ mod tests {
         let tls = cfg.tls.as_ref().expect("server.tls is read for HTTP/3");
         assert_eq!(tls.client_auth, crate::tls::ClientAuth::Require);
         let e = tls
-            .client_verifier(phurax_core::net::tls_provider())
+            .client_verifier_with_revocation(phurax_core::net::tls_provider())
             .expect_err("the client CA is loaded for HTTP/3");
         assert!(e.to_string().contains("client_ca_file"), "{e}");
 

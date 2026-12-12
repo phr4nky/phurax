@@ -148,12 +148,18 @@ fn env_name(name: &str) -> Result<()> {
 /// Where `--secret-files` mounts the Secret.
 const SECRET_FILES_DIR: &str = "/run/secrets/phurax";
 
-/// IPv4 credential endpoints the NetworkPolicy keeps the pods away from:
-/// instance metadata (AWS, GCP, Azure, OCI …), the GKE metadata server that
-/// Workload Identity redirects metadata requests to (so policy sees this
-/// address, port 988), Alibaba Cloud metadata, ECS task credentials and the
-/// EKS Pod Identity Agent.
-const METADATA_V4: &str = r#"["169.254.169.254/32", "169.254.169.252/32", "100.100.100.200/32", "169.254.170.2/32", "169.254.170.23/32"]"#;
+/// IPv4 credential endpoints the NetworkPolicy keeps the pods away from,
+/// as the framework's SSRF guard does: all of link-local 169.254.0.0/16
+/// (instance metadata of AWS, GCP, Azure, OCI, Tencent Cloud at
+/// 169.254.0.23 …, the GKE metadata server, ECS task credentials, the EKS
+/// Pod Identity Agent), the Azure WireServer 168.63.129.16 and Alibaba
+/// Cloud metadata 100.100.100.200.
+const METADATA_V4: &str = r#"["169.254.0.0/16", "168.63.129.16/32", "100.100.100.200/32"]"#;
+
+/// DNS servers on blocked addresses that pods may still query (port 53
+/// only): NodeLocal DNSCache's default 169.254.20.10 and Azure DNS on the
+/// WireServer address.
+const DNS_V4: [&str; 2] = ["169.254.20.10/32", "168.63.129.16/32"];
 
 /// IPv6 credential endpoints: AWS instance metadata, the EKS Pod Identity
 /// Agent, GCP instance metadata (IPv6-only instances) and OCI instance
@@ -463,14 +469,17 @@ spec:
     - ports:
         - port: http
 {from}  # Everything but the cloud credential endpoints: a request forgery in
-  # the application cannot read them. 169.254.169.254 and fd00:ec2::254
-  # (instance metadata), 169.254.169.252 (GKE metadata server: Workload
-  # Identity redirects 169.254.169.254 there, port 988), 100.100.100.200
-  # (Alibaba Cloud), 169.254.170.2 (ECS task credentials), 169.254.170.23 and
-  # fd00:ec2::23 (EKS Pod Identity Agent), fd20:ce::254 (GCP) and
-  # fd00:c1::a9fe:a9fe (OCI) instance metadata on IPv6-only nodes. If the
-  # application needs one of them (e.g. Workload Identity), allow that one
-  # only. Narrow this to the services the application calls.
+  # the application cannot read them. 169.254.0.0/16 (link-local: instance
+  # metadata 169.254.169.254, GKE metadata server 169.254.169.252, Tencent
+  # Cloud 169.254.0.23, ECS task credentials 169.254.170.2, EKS Pod Identity
+  # Agent 169.254.170.23 …), 168.63.129.16 (Azure WireServer),
+  # 100.100.100.200 (Alibaba Cloud), fd00:ec2::254 and fd00:ec2::23 (AWS
+  # instance metadata, EKS Pod Identity Agent), fd20:ce::254 (GCP) and
+  # fd00:c1::a9fe:a9fe (OCI) instance metadata on IPv6-only nodes. DNS (port
+  # 53) stays open to NodeLocal DNSCache (169.254.20.10) and Azure DNS
+  # (168.63.129.16). If the application needs one of them (e.g. Workload
+  # Identity), allow that one only. Narrow this to the services the
+  # application calls.
   egress:
     - to:
         - namespaceSelector: {{}}
@@ -480,7 +489,17 @@ spec:
         - ipBlock:
             cidr: ::/0
             except: {METADATA_V6}
+    - to:
+{dns_to}      ports:
+        - port: 53
+          protocol: UDP
+        - port: 53
+          protocol: TCP
 "#,
+        dns_to = DNS_V4
+            .iter()
+            .map(|c| format!("        - ipBlock:\n            cidr: {c}\n"))
+            .collect::<String>(),
         from = match &o.ingress_namespace {
             // Only the ingress controller's namespace reaches the pods.
             Some(ns) => format!(
@@ -718,11 +737,9 @@ mod tests {
         }
         // Every credential endpoint is excluded from the allowed egress.
         for blocked in [
-            "169.254.169.254/32",
-            "169.254.169.252/32",
+            "169.254.0.0/16",
+            "168.63.129.16/32",
             "100.100.100.200/32",
-            "169.254.170.2/32",
-            "169.254.170.23/32",
             "fd00:ec2::254/128",
             "fd00:ec2::23/128",
             "fd20:ce::254/128",
@@ -741,6 +758,46 @@ mod tests {
         );
         assert!(
             y.contains(&format!("cidr: ::/0\n            except: {METADATA_V6}\n")),
+            "{y}"
+        );
+        // Every metadata address the framework's SSRF guard refuses is
+        // excluded (Tencent 169.254.0.23, the EKS agent, Azure WireServer),
+        // and the only way back to them is DNS on port 53.
+        let except: Vec<&str> = serde_json::from_str(METADATA_V4).unwrap();
+        let nets: Vec<(u32, u32)> = except
+            .iter()
+            .map(|c| {
+                let (addr, prefix) = c.split_once('/').unwrap();
+                let addr: std::net::Ipv4Addr = addr.parse().unwrap();
+                let mask = u32::MAX << (32 - prefix.parse::<u32>().unwrap());
+                (u32::from(addr) & mask, mask)
+            })
+            .collect();
+        let blocked =
+            |ip: std::net::Ipv4Addr| nets.iter().any(|(net, mask)| u32::from(ip) & mask == *net);
+        for ip in [
+            "169.254.169.254",
+            "169.254.169.252",
+            "169.254.170.2",
+            "169.254.170.23",
+            "169.254.0.23",
+            "169.254.42.1",
+            "168.63.129.16",
+            "100.100.100.200",
+        ] {
+            let ip: std::net::Ipv4Addr = ip.parse().unwrap();
+            assert!(blocked(ip), "{ip} is reachable");
+        }
+        for public in ["8.8.8.8", "10.0.0.1", "168.63.129.17"] {
+            let ip: std::net::Ipv4Addr = public.parse().unwrap();
+            assert!(!blocked(ip), "{ip} is blocked");
+        }
+        assert!(
+            y.contains(
+                "    - to:\n        - ipBlock:\n            cidr: 169.254.20.10/32\n        \
+                 - ipBlock:\n            cidr: 168.63.129.16/32\n      ports:\n        \
+                 - port: 53\n          protocol: UDP\n        - port: 53\n          protocol: TCP\n"
+            ),
             "{y}"
         );
     }

@@ -211,6 +211,8 @@ impl<T> Length for BTreeSet<T> {
     }
 }
 
+/// Adds a field error, unless [`MAX_FIELD_ERRORS`] are collected already:
+/// one value never holds more, however many of its fields or items fail.
 #[doc(hidden)]
 pub fn push(
     errors: &mut Vec<FieldError>,
@@ -219,6 +221,9 @@ pub fn push(
     code: &'static str,
     message: String,
 ) {
+    if errors.len() >= MAX_FIELD_ERRORS {
+        return;
+    }
     errors.push(FieldError {
         field: format!("{prefix}{field}"),
         code,

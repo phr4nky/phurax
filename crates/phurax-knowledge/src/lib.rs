@@ -663,6 +663,7 @@ impl Knowledge {
     pub async fn answer(&self, principal: &Principal, question: &str) -> Result<Answer> {
         let cfg = &self.inner.config;
         let (hits, mut usage) = self.find(Some(principal), question, cfg.top_k).await?;
+        let hits = self.checked_together(hits);
         let mut sources: Vec<Source> = hits
             .iter()
             .enumerate()
@@ -715,6 +716,58 @@ impl Knowledge {
             model: Some(reply.model),
             usage,
         })
+    }
+
+    /// The hits one answer gives the model, checked together for prompt
+    /// injections: each passage was checked alone (and with its neighbours
+    /// in its document) when it was added, but one answer puts passages of
+    /// several documents, or far apart in one, side by side. A phrase split
+    /// across them shows only in their texts read in a row (the markup
+    /// between the blocks left out), with or without their titles. A hit
+    /// that completes one is left out with `[knowledge] injection =
+    /// "reject"`, and logged either way.
+    fn checked_together(&self, hits: Vec<Hit>) -> Vec<Hit> {
+        use phurax_ai::guard::{Finding, scan};
+        let reject = self.inner.config.injection == "reject";
+        // Invisible characters alone are removed when a passage is added.
+        let found = |texts: &[String; 2]| -> Vec<Finding> {
+            texts
+                .iter()
+                .flat_map(|t| scan(t).findings)
+                .filter(|f| !matches!(f, Finding::InvisibleCharacters { .. }))
+                .collect()
+        };
+        // The row read with the titles, and without them.
+        let mut read = [String::new(), String::new()];
+        let mut before = Vec::new();
+        let mut kept = Vec::with_capacity(hits.len());
+        for hit in hits {
+            let passage = [
+                format!("Title: {}\n\n{}\n\n", hit.title, hit.text),
+                format!("{}\n\n", hit.text),
+            ];
+            let together = [
+                format!("{}{}", read[0], passage[0]),
+                format!("{}{}", read[1], passage[1]),
+            ];
+            let alone = found(&passage);
+            let now = found(&together);
+            // Found only in the row: made by this hit and those before it.
+            if now
+                .iter()
+                .any(|f| !before.contains(f) && !alone.contains(f))
+            {
+                tracing::warn!(doc = %hit.doc_id,
+                    "possible prompt injection across the passages of an answer");
+                if reject {
+                    continue;
+                }
+            }
+            read = together;
+            before = now;
+            kept.push(hit);
+        }
+        kept
     }
 
     /// The number of passages stored.

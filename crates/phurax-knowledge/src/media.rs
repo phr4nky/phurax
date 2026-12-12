@@ -2160,6 +2160,183 @@ mod tests {
         assert!(extract(&bytes, limits()).unwrap().contains("Hello"));
     }
 
+    // ---- Runs lopdf reads again at every parse (F-014, F-015, F-017) ---
+
+    const RUN: usize = 256 * 1024;
+
+    /// `n` bytes of `fill` repeated.
+    fn run(fill: &[u8], n: usize) -> Vec<u8> {
+        fill.iter().copied().cycle().take(n).collect()
+    }
+
+    /// A readable page and object 6 (`body`), named by `entries` more
+    /// cross-reference entries: the loader parses it once per entry.
+    fn named_often(body: &[u8], entries: u32) -> Vec<u8> {
+        let mut pdf = Pdf::new();
+        page_with_text(&mut pdf, TEXT);
+        let at = pdf.out.len();
+        pdf.obj(6, body);
+        broken_entries(&mut pdf, at, entries)
+    }
+
+    /// F-014: the white space, comments or `N G R` tail after an object is
+    /// read again at every parse of it (once per entry naming it), so it is
+    /// charged at every parse, not once.
+    #[test]
+    fn space_after_objects_is_charged_at_every_parse() {
+        let entries = 4000u32;
+        let spaces = run(b" ", RUN);
+        let comments = run(b"%\n", RUN);
+        let long_comment = [b"%".as_slice(), &run(b"x", RUN)].concat();
+        let shapes: Vec<(&str, Vec<u8>)> = vec![
+            ("spaces", [b"1".as_slice(), &spaces].concat()),
+            ("comment lines", [b"1".as_slice(), &comments].concat()),
+            ("a long comment", [b"1 ".as_slice(), &long_comment].concat()),
+            ("a reference", [b"1 0 R".as_slice(), &spaces].concat()),
+            (
+                "between reference numbers",
+                [b"1".as_slice(), &spaces, b"0", &spaces].concat(),
+            ),
+            (
+                "after a stream",
+                [
+                    b"<< /Length 3 >>\nstream\nabc\nendstream".as_slice(),
+                    &spaces,
+                ]
+                .concat(),
+            ),
+        ];
+        for (shape, body) in shapes {
+            let bytes = named_often(&body, entries);
+            let work = preflight_work(&bytes);
+            assert!(
+                work >= entries as usize * RUN,
+                "{shape}: {work} charged for {entries} parses of a {RUN}-byte run"
+            );
+            let err = refused(&bytes, limits());
+            assert!(matches!(err, Refused::Work(_)), "{shape}: {err:?}");
+        }
+    }
+
+    /// F-014 in an object stream: every index entry is parsed on its own,
+    /// the white space before the object (skipped by `ObjectStream::new`)
+    /// and after it (read by the parser) included, by the loader and by
+    /// the preflight's own `ObjectStream::new`, which must not run.
+    #[test]
+    fn space_around_object_stream_entries_is_charged_per_entry() {
+        let n = 6000;
+        let mut index = String::new();
+        for i in 0..n {
+            index.push_str(&format!("{} 0 ", 100 + i));
+        }
+        let spaces = run(b" ", RUN);
+        for (shape, object) in [
+            ("after", [b"1".as_slice(), &spaces, b"x"].concat()),
+            ("before", [spaces.as_slice(), b"1"].concat()),
+        ] {
+            let data = [index.as_bytes(), &object].concat();
+            let mut pdf = Pdf::new();
+            page_with_text(&mut pdf, TEXT);
+            pdf.stream(
+                6,
+                &format!(
+                    "/Type /ObjStm /N {n} /First {} /Filter /FlateDecode",
+                    index.len()
+                ),
+                &zlib(&data),
+            );
+            let err = refused(&pdf.table("/Root 1 0 R"), limits());
+            assert!(matches!(err, Refused::Work(_)), "{shape}: {err:?}");
+        }
+    }
+
+    /// F-015: a `/Length` target the parser fails on (an array that never
+    /// closes, or a header naming another object after a long run) is
+    /// parsed again for every stream naming it: each lookup is charged
+    /// what that parse costs.
+    #[test]
+    fn failed_length_targets_are_charged_at_every_lookup() {
+        let streams = 2000u32;
+        // Unterminated: 8k numbers built, then the parse fails.
+        let mut pdf = Pdf::new();
+        page_with_text(&mut pdf, TEXT);
+        pdf.obj(6, &[b"[".as_slice(), &repeat("0 ", 8192)].concat());
+        for i in 0..streams {
+            pdf.obj(10 + i, b"<< /Length 6 0 R >>\nstream\nX\nendstream");
+        }
+        let bytes = pdf.table("/Root 1 0 R");
+        assert!(preflight_work(&bytes) >= streams as usize * 8192 * 120);
+        let err = refused(&bytes, limits());
+        assert!(matches!(err, Refused::Work(_)), "{err:?}");
+
+        // The entry of object 6 points at a long run, then `7 0 obj`: the
+        // lookup reads the run and stops at the other id, every time.
+        let streams = 6000u32;
+        let mut pdf = Pdf::new();
+        page_with_text(&mut pdf, TEXT);
+        pdf.at.insert(6, pdf.out.len());
+        pdf.out.extend_from_slice(&run(b" ", RUN));
+        pdf.out.extend_from_slice(b"7 0 obj\n1\nendobj\n");
+        for i in 0..streams {
+            pdf.obj(10 + i, b"<< /Length 6 0 R >>\nstream\nX\nendstream");
+        }
+        let bytes = pdf.table("/Root 1 0 R");
+        assert!(preflight_work(&bytes) >= streams as usize * RUN);
+        let err = refused(&bytes, limits());
+        assert!(matches!(err, Refused::Work(_)), "{err:?}");
+    }
+
+    /// F-017: an entry pointing into a long run of white space, comments
+    /// or digits with no header after it: the parser reads the whole run
+    /// at every try (up to `MAX_BROKEN_ENTRIES` entries), so each try is
+    /// charged the run.
+    #[test]
+    fn failed_headers_after_long_runs_are_charged_each_try() {
+        let entries = load::MAX_BROKEN_ENTRIES as u32;
+        for (shape, fill, len) in [
+            ("spaces", b" ".as_slice(), RUN),
+            ("digits", b"1".as_slice(), RUN),
+            ("comment lines", b"%\n".as_slice(), RUN / 4),
+        ] {
+            let mut pdf = Pdf::new();
+            page_with_text(&mut pdf, TEXT);
+            let at = pdf.out.len();
+            pdf.out.extend_from_slice(&run(fill, len));
+            pdf.out.extend_from_slice(b"x\n");
+            let bytes = broken_entries(&mut pdf, at, entries);
+            assert!(preflight_work(&bytes) >= entries as usize * len, "{shape}");
+            let err = refused(&bytes, limits());
+            assert!(matches!(err, Refused::Work(_)), "{shape}: {err:?}");
+        }
+    }
+
+    /// Ordinary files (white space, comments between objects, streams
+    /// whose `/Length` is a shared object, a few entries pointing at no
+    /// object) are still read, and charged about what they are.
+    #[test]
+    fn ordinary_space_comments_and_shared_lengths_are_read() {
+        let mut pdf = Pdf::new();
+        page_with_text(&mut pdf, TEXT);
+        pdf.out
+            .extend_from_slice(b"% a comment between objects\r\n\r\n");
+        pdf.obj(9, b"1  ");
+        for i in 0..500 {
+            pdf.obj(
+                10 + i,
+                b"<< /Length 9 0 R >>\r\nstream\r\nX\r\nendstream  \r\n% done",
+            );
+        }
+        pdf.obj(600, b"  << /A 1 0 R  /B [1 0 R 2 0 R] >>  % trailing\n  ");
+        let bytes = pdf.table("/Root 1 0 R");
+        let work = preflight_work(&bytes);
+        assert!(work < 2 * MIB, "{work} charged for {} bytes", bytes.len());
+        assert!(extract(&bytes, limits()).unwrap().contains("Hello"));
+        // The same object named by a few entries more.
+        let bytes = named_often(&[b"1".as_slice(), &run(b" ", 1024)].concat(), 50);
+        assert!(preflight_work(&bytes) < MIB);
+        assert!(extract(&bytes, limits()).unwrap().contains("Hello"));
+    }
+
     /// What lopdf logs on the parser's thread (one line per broken entry)
     /// is counted, not written to the application's log.
     #[test]

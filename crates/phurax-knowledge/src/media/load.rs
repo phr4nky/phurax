@@ -41,6 +41,11 @@ const MAX_XREF_SECTIONS: usize = 1024;
 /// map entry it becomes).
 const OBJECT_BYTES: usize = 64;
 
+/// Bytes counted for each comment the parser reads besides its text: a
+/// run of `%` lines costs lopdf's `space` about 15 times as much as the
+/// same number of bytes of white space (measured against lopdf 0.42).
+const COMMENT_BYTES: usize = 32;
+
 /// What lopdf's parser builds is much larger than the text it reads: an
 /// `Object` (`size_of` 120 bytes in lopdf 0.42) for each number or name of
 /// two bytes, and nom's `many0` reserves room for four of them for every
@@ -337,9 +342,127 @@ fn header(buf: &[u8], at: usize) -> Option<(ObjectId, usize)> {
         .then_some(((num, generation), i + 3))
 }
 
+/// Where the digits at `i` end.
+fn digits_end(buf: &[u8], i: usize) -> usize {
+    i + buf
+        .get(i..)
+        .map_or(0, |b| b.iter().take_while(|c| c.is_ascii_digit()).count())
+}
+
+/// Where lopdf's `space` at `i` stops, and how far it reads: a comment
+/// without an end of line ends it, but only after it was read to the end
+/// of `buf`.
+fn space_reach(buf: &[u8], i: usize) -> (usize, usize) {
+    let stop = skip_space(buf, i);
+    let reach = if buf.get(stop) == Some(&b'%') {
+        buf.len()
+    } else {
+        stop
+    };
+    (stop, reach)
+}
+
+/// What lopdf's parser pays to read `buf[from..to]` once: every byte, each
+/// comment more (`COMMENT_BYTES`).
+fn scan_cost(buf: &[u8], from: usize, to: usize) -> usize {
+    let span = buf.get(from..to.min(buf.len())).unwrap_or(&[]);
+    let comments = span.iter().filter(|&&c| c == b'%').count();
+    span.len()
+        .saturating_add(comments.saturating_mul(COMMENT_BYTES))
+}
+
+/// How far lopdf's parser reads trying the `N G obj` header at `at`
+/// (`space`, a number, `space`, a number, `space`, `obj`), whether it
+/// succeeds or not: runs of white space, comments or digits before it
+/// fails are read at every try.
+fn header_reach(buf: &[u8], at: usize) -> usize {
+    let (i, reach) = space_reach(buf, at);
+    let d = digits_end(buf, i);
+    if d == i {
+        return reach.max(i + 1).min(buf.len());
+    }
+    let (j, reach) = space_reach(buf, d);
+    let e = digits_end(buf, j);
+    if e == j {
+        return reach.max(j + 1).min(buf.len());
+    }
+    let (k, reach) = space_reach(buf, e);
+    reach.max(k + 3).min(buf.len())
+}
+
+/// What one try of the header at `at` costs the parser.
+fn header_cost(buf: &[u8], at: usize) -> usize {
+    scan_cost(buf, at, header_reach(buf, at)).saturating_add(OBJECT_BYTES)
+}
+
+/// What lopdf's parser pays after an object that ends at `end`, at every
+/// parse: the white space and comments after it (read twice: an integer is
+/// first tried as `N G R`, which also reads on over a second number and the
+/// space after it), then `endobj` and the space after that.
+fn tail_cost(buf: &[u8], end: usize) -> usize {
+    let (e, mut reach) = space_reach(buf, end);
+    let mut ends = vec![e];
+    let d = digits_end(buf, e);
+    if d > e {
+        let (f, r) = space_reach(buf, d);
+        reach = reach.max(r);
+        if buf.get(f) == Some(&b'R') {
+            let (g, r) = space_reach(buf, f + 1);
+            reach = reach.max(r);
+            ends.push(g);
+        }
+    }
+    for e in ends {
+        if buf.get(e..).is_some_and(|b| b.starts_with(b"endobj")) {
+            reach = reach.max(space_reach(buf, e + b"endobj".len()).1);
+        }
+    }
+    scan_cost(buf, end, reach).saturating_mul(2)
+}
+
+/// Where the data of the stream whose dictionary starts at `body` starts
+/// (`dictionary`, `space`, `stream`, spaces or tabs, an end of line).
+fn stream_start(buf: &[u8], body: usize) -> Option<usize> {
+    let (end, _) = object_span(buf, body);
+    let i = skip_space(buf, end);
+    if !buf.get(i..)?.starts_with(b"stream") {
+        return None;
+    }
+    let mut i = i + b"stream".len();
+    while matches!(buf.get(i), Some(b' ' | b'\t')) {
+        i += 1;
+    }
+    eol(buf, i)
+}
+
+/// What lopdf's parser pays after a stream's data of `len` bytes at
+/// `start` (an end of line, `endstream`, then as after any object).
+fn stream_tail_cost(buf: &[u8], start: usize, len: usize) -> usize {
+    let end = start.saturating_add(len);
+    let e = eol(buf, end).unwrap_or(end);
+    if buf.get(e..).is_some_and(|b| b.starts_with(b"endstream")) {
+        tail_cost(buf, e + b"endstream".len())
+    } else {
+        // Not where the parser ends it: whatever it reads, never more
+        // than the rest of the file.
+        scan_cost(buf, end, buf.len()).saturating_mul(2)
+    }
+}
+
 /// The end of the direct object at `start`, never before where lopdf's
 /// parser stops reading it (unterminated: the end of `buf`).
 pub(super) fn object_end(buf: &[u8], start: usize) -> usize {
+    match object_span(buf, start) {
+        // A name, number or keyword; `N G R` spans three tokens.
+        (end, true) => (end + 32).min(buf.len()),
+        (end, false) => end,
+    }
+}
+
+/// Where the direct object at `start` ends (its first token for a number,
+/// name or keyword: `true`), never before where lopdf's parser stops
+/// reading it (unterminated: the end of `buf`).
+fn object_span(buf: &[u8], start: usize) -> (usize, bool) {
     let len = buf.len();
     let mut depth = 0usize;
     let mut i = start;
@@ -368,7 +491,7 @@ pub(super) fn object_end(buf: &[u8], start: usize) -> usize {
                 }
                 i = (i + 1).min(len);
                 if depth == 0 {
-                    return i;
+                    return (i, false);
                 }
             }
             b'<' if buf.get(i + 1) == Some(&b'<') => {
@@ -381,14 +504,14 @@ pub(super) fn object_end(buf: &[u8], start: usize) -> usize {
                     .position(|&c| c == b'>')
                     .map_or(len, |p| i + p + 1);
                 if depth == 0 {
-                    return i;
+                    return (i, false);
                 }
             }
             b'>' if buf.get(i + 1) == Some(&b'>') && depth > 0 => {
                 depth -= 1;
                 i += 2;
                 if depth == 0 {
-                    return i;
+                    return (i, false);
                 }
             }
             b'[' => {
@@ -399,23 +522,22 @@ pub(super) fn object_end(buf: &[u8], start: usize) -> usize {
                 depth -= 1;
                 i += 1;
                 if depth == 0 {
-                    return i;
+                    return (i, false);
                 }
             }
             c if is_space(c) => i += 1,
             _ => {
-                // A name, number or keyword; `N G R` spans three tokens.
                 i += 1;
                 while i < len && is_regular(buf[i]) {
                     i += 1;
                 }
                 if depth == 0 {
-                    return (i + 32).min(len);
+                    return (i, true);
                 }
             }
         }
     }
-    len
+    (len, false)
 }
 
 /// What the loader keeps of an object, for `/Length` lookups.
@@ -455,9 +577,13 @@ struct Parsed {
     id: ObjectId,
     value: Value,
     stream: Option<StreamInfo>,
-    /// The bytes of its text the parser reads (its data excluded when the
-    /// length is a reference).
+    /// What parsing it costs the parser, at every parse: the bytes of its
+    /// text it reads (its data excluded when the length is a reference),
+    /// the white space and comments around it, what it builds.
     text: usize,
+    /// What reading only its header costs (a lookup that expects another
+    /// id stops there).
+    head: usize,
 }
 
 /// A stream's data as the loader parses it.
@@ -492,8 +618,9 @@ struct Walk<'a> {
     parsed: HashMap<usize, Option<Parsed>>,
     /// What trying to parse an object costs where the parser fails.
     broken: HashMap<usize, usize>,
-    /// Raw object extents by offset (encrypted files).
-    extents: HashMap<usize, Option<(ObjectId, usize)>>,
+    /// Raw object extents by offset (encrypted files; `Err`: what the
+    /// loader reads before it fails there).
+    extents: HashMap<usize, Result<(ObjectId, usize), usize>>,
     /// Object streams by offset.
     streams: HashMap<usize, Objects>,
     /// Object numbers named as containers by compressed entries.
@@ -640,31 +767,51 @@ impl Walk<'_> {
     /// and what parsing it costs (its text, what the parser builds of it,
     /// its data), charged before lopdf parses it. `Err`: no object there,
     /// with what the attempt costs.
+    ///
+    /// Everything lopdf reads at each parse is in the cost, the runs of
+    /// white space, comments or digits before a header that fails and
+    /// after an object included: the loader parses an offset again for
+    /// every entry and every `/Length` lookup that names it, and reads
+    /// those runs again each time.
     fn parse(
         &self,
         at: usize,
         budget: &mut Budget,
     ) -> Result<Result<(ObjectId, Object, usize), usize>, Refused> {
+        let head = header_cost(self.buf, at);
         let Some((id, body)) = header(self.buf, at) else {
-            budget.charge(OBJECT_BYTES)?;
-            return Ok(Err(OBJECT_BYTES));
+            budget.charge(head)?;
+            return Ok(Err(head));
         };
         let body = skip_space(self.buf, body);
         let end = object_end(self.buf, body);
-        let text = end
-            .saturating_sub(at)
+        let text = scan_cost(self.buf, at, end)
             .saturating_add(OBJECT_BYTES)
             .saturating_add(object_size(self.buf, body, end));
         budget.charge(text)?;
         let Some(object) = parse_alone(self.buf, id, at) else {
             return Ok(Err(text));
         };
-        let data = match &object {
-            Object::Stream(s) => s.content.len(),
-            _ => 0,
+        let (data, tail) = match &object {
+            // Its data, then what follows `endstream`.
+            Object::Stream(s) if s.start_position.is_none() => (
+                s.content.len(),
+                stream_start(self.buf, body).map_or_else(
+                    || scan_cost(self.buf, body, self.buf.len()).saturating_mul(2),
+                    |start| stream_tail_cost(self.buf, start, s.content.len()),
+                ),
+            ),
+            // Its /Length found only by the loader: `stream_data`.
+            Object::Stream(_) => (0, 0),
+            _ => (0, tail_cost(self.buf, object_span(self.buf, body).0)),
         };
         budget.charge(data)?;
-        Ok(Ok((id, object, text.saturating_add(data))))
+        budget.charge(tail)?;
+        Ok(Ok((
+            id,
+            object,
+            text.saturating_add(data).saturating_add(tail),
+        )))
     }
 
     /// The object at `at`, parsed once (`None`: no object there; what the
@@ -709,11 +856,17 @@ impl Walk<'_> {
                     value,
                     stream,
                     text,
+                    head: header_cost(self.buf, at),
                 }
             });
             self.parsed.insert(at, parsed);
         }
         Ok(self.parsed[&at].as_ref())
+    }
+
+    /// What the parser pays to fail on the object at `at` (parsed before).
+    fn broken_cost(&self, at: usize) -> usize {
+        self.broken.get(&at).copied().unwrap_or(OBJECT_BYTES)
     }
 
     /// What the loader pays to look up object `id` while it parses (a
@@ -730,12 +883,15 @@ impl Walk<'_> {
         match self.xref.get(id.0).cloned() {
             Some(XrefEntry::Normal { offset, generation }) if generation == id.1 => {
                 let at = offset as usize;
-                let (pid, value, text) = match self.parsed(at, budget)? {
-                    Some(p) => (p.id, p.value, p.text),
-                    None => return Ok((OBJECT_BYTES, None)),
+                // A target the parser fails on, or whose header names
+                // another object, is parsed again (as far as it fails) at
+                // every lookup.
+                let (pid, value, text, head) = match self.parsed(at, budget)? {
+                    Some(p) => (p.id, p.value, p.text, p.head),
+                    None => return Ok((self.broken_cost(at), None)),
                 };
                 if pid != id {
-                    return Ok((OBJECT_BYTES, None));
+                    return Ok((head, None));
                 }
                 let data = self.stream_data(at, hops + 1, budget)?;
                 // Parsed, and decrypted in an encrypted file.
@@ -766,7 +922,9 @@ impl Walk<'_> {
                 };
                 let text = match self.parsed(at, budget)? {
                     Some(p) if p.id == (container, 0) && p.stream.is_some() => p.text,
-                    _ => return Ok((OBJECT_BYTES, None)),
+                    Some(p) if p.id != (container, 0) => return Ok((p.head, None)),
+                    Some(p) => return Ok((p.text, None)),
+                    None => return Ok((self.broken_cost(at), None)),
                 };
                 let data = self.stream_data(at, hops + 1, budget)?;
                 if data.state != State::Stream {
@@ -817,8 +975,9 @@ impl Walk<'_> {
         };
         let (cost, value) = self.lookup(target, hops, budget)?;
         let Some(n) = value else {
+            // The parser goes on reading space where the data starts.
             return Ok(Data {
-                cost,
+                cost: cost.saturating_add(tail_cost(self.buf, start)),
                 len: 0,
                 state: State::Unresolved,
             });
@@ -834,7 +993,7 @@ impl Walk<'_> {
         });
         Ok(match fits {
             Some(len) => Data {
-                cost,
+                cost: cost.saturating_add(stream_tail_cost(self.buf, start, len)),
                 len,
                 state: State::Stream,
             },
@@ -951,7 +1110,7 @@ impl Walk<'_> {
                 .map(|p| (p.id, p.value, p.text, p.stream.is_some()))
             else {
                 // The loader tries (and logs) it for every entry.
-                budget.charge(self.broken.get(&at).copied().unwrap_or(OBJECT_BYTES))?;
+                budget.charge(self.broken_cost(at))?;
                 budget.broken()?;
                 continue;
             };
@@ -1044,11 +1203,14 @@ impl Walk<'_> {
                 .or_insert_with(|| raw_extent(self.buf, at));
             budget.charge(OBJECT_BYTES)?;
             match extent {
-                Some((id, len)) => {
+                Ok((id, len)) => {
                     budget.charge(len)?;
                     raw.insert(id, at);
                 }
-                None => budget.broken()?,
+                Err(read) => {
+                    budget.charge(read)?;
+                    budget.broken()?;
+                }
             }
         }
         for (_, at) in raw {
@@ -1065,9 +1227,12 @@ impl Walk<'_> {
 }
 
 /// `Reader::extract_raw_object`: the header's id and the bytes up to the
-/// first `endobj` after it.
-fn raw_extent(buf: &[u8], at: usize) -> Option<(ObjectId, usize)> {
-    let slice = buf.get(at..)?;
+/// first `endobj` after it; `Err`: no header, with the bytes read before
+/// the loader gives up (read again for every entry).
+fn raw_extent(buf: &[u8], at: usize) -> Result<(ObjectId, usize), usize> {
+    let Some(slice) = buf.get(at..) else {
+        return Err(0);
+    };
     let skip = |mut i: usize| {
         while i < slice.len() && slice[i].is_ascii_whitespace() {
             i += 1;
@@ -1075,22 +1240,25 @@ fn raw_extent(buf: &[u8], at: usize) -> Option<(ObjectId, usize)> {
         i
     };
     let digits = |i: usize| i + slice[i..].iter().take_while(|c| c.is_ascii_digit()).count();
+    fn parse<T: std::str::FromStr>(digits: &[u8]) -> Option<T> {
+        std::str::from_utf8(digits).ok()?.parse().ok()
+    }
     let i = skip(0);
     let j = digits(i);
-    let num: u32 = std::str::from_utf8(&slice[i..j]).ok()?.parse().ok()?;
+    let num: u32 = parse(&slice[i..j]).ok_or(j)?;
     let i = skip(j);
     let j = digits(i);
-    let generation: u16 = std::str::from_utf8(&slice[i..j]).ok()?.parse().ok()?;
+    let generation: u16 = parse(&slice[i..j]).ok_or(j)?;
     let i = skip(j);
     if !slice[i..].starts_with(b"obj") {
-        return None;
+        return Err(i);
     }
     let body = i + 3;
     let end = slice[body..]
         .windows(6)
         .position(|w| w == b"endobj")
         .map_or(slice.len(), |p| body + p + 6);
-    Some(((num, generation), end))
+    Ok(((num, generation), end))
 }
 
 /// At most what lopdf's parser builds of the direct object at `start` that
@@ -1320,34 +1488,44 @@ fn index_cost(
     }
     let numbers: Vec<Option<u32>> = index.split_whitespace().map(|n| n.parse().ok()).collect();
     budget.charge(numbers.len().saturating_mul(8))?;
-    // By start: the end of the object there and what lopdf builds of it.
-    let mut ends: HashMap<usize, (usize, usize)> = HashMap::new();
+    // By offset: where the white space before the object there ends.
+    let mut starts: HashMap<usize, usize> = HashMap::new();
+    // By start: what parsing the object there costs (its text, the space
+    // after it, what lopdf builds of it).
+    let mut costs: HashMap<usize, usize> = HashMap::new();
     let mut total = 0usize;
     for [num, off] in numbers.as_chunks::<2>().0 {
         let (Some(_), Some(off)) = (num, *off) else {
             continue;
         };
-        let offset = first.saturating_add(off as usize);
-        let mut start = offset.min(data.len());
-        while start < data.len() && data[start].is_ascii_whitespace() {
-            start += 1;
-        }
+        let offset = first.saturating_add(off as usize).min(data.len());
+        let start = *starts.entry(offset).or_insert_with(|| {
+            offset
+                + data[offset..]
+                    .iter()
+                    .take_while(|c| c.is_ascii_whitespace())
+                    .count()
+        });
+        // The white space before it is skipped again for every entry.
+        let skipped = start - offset;
         if start >= data.len() {
             // Skipped (and logged) at every parse of the stream.
-            total = total.saturating_add(OBJECT_BYTES);
-            budget.charge(OBJECT_BYTES)?;
+            let cost = skipped.saturating_add(OBJECT_BYTES);
+            total = total.saturating_add(cost);
+            budget.charge(cost)?;
             continue;
         }
         // Every entry is parsed into an object of its own, entries at the
-        // same offset included.
-        let (end, size) = *ends.entry(start).or_insert_with(|| {
+        // same offset included, and the space after it read each time.
+        let cost = *costs.entry(start).or_insert_with(|| {
+            let (span, _) = object_span(data, start);
             let end = object_end(data, start);
-            (end, object_size(data, start, end))
+            scan_cost(data, start, end)
+                .saturating_add(OBJECT_BYTES)
+                .saturating_add(object_size(data, start, end))
+                .saturating_add(tail_cost(data, span))
         });
-        let cost = end
-            .saturating_sub(start)
-            .saturating_add(OBJECT_BYTES)
-            .saturating_add(size);
+        let cost = cost.saturating_add(skipped);
         total = total.saturating_add(cost);
         budget.charge(cost)?;
     }

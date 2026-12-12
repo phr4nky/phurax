@@ -29,8 +29,9 @@
 //! - A socket on which nothing was sent or received for `idle_timeout_secs`
 //!   (default 300, `0` = never) is closed: send pings to keep a quiet one
 //!   open. A socket opened with a credential that expires (a token's `exp`,
-//!   also through a ticket or a session) is closed when it expires, one
-//!   opened with a passkey session or an API key after 5 or 15 minutes (see
+//!   also through a ticket or a session, or a signed link's expiry) is
+//!   closed when it expires, one opened with a passkey session, an API key
+//!   or a client certificate after 5 or 15 minutes (see
 //!   `Principal::revalidate_at`); the client reconnects with a fresh one.
 //! - Closing the connection on idle or expiry needs phurax's listener
 //!   (`App::serve`, `phurax_web::serve`) and HTTP/1.1. Under another server
@@ -391,10 +392,9 @@ impl<S: Send + Sync> FromRequestParts<S> for WsUpgrade {
         let inner = WebSocketUpgrade::from_request_parts(parts, state)
             .await
             .map_err(|_| Error::bad_request("expected a WebSocket handshake").into_response())?;
-        let expires_at = parts
-            .extensions
-            .get::<Principal>()
-            .and_then(Principal::revalidate_at);
+        // The principal's credential, or a signed link's own expiry (a link
+        // without a subject leaves no principal).
+        let expires_at = crate::sse::credential_end(&parts.extensions);
         if expires_at.is_some_and(|at| at <= std::time::SystemTime::now()) {
             return Err(Error::unauthorized("the credential has expired").into_response());
         }

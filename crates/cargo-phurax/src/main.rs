@@ -2790,6 +2790,26 @@ const DENY_CONFIG_NAMES: [&str; 4] = [
     ".config/deny.toml",
 ];
 
+/// The license exception files cargo-deny reads next to the manifest (or
+/// in the nearest parent that has one) even when it gets `--config`.
+const DENY_EXCEPTIONS_NAMES: [&str; 4] = [
+    "deny.exceptions.toml",
+    ".deny.exceptions.toml",
+    ".cargo/deny.exceptions.toml",
+    ".config/deny.exceptions.toml",
+];
+
+/// The project's license exception file, as cargo-deny finds it for the
+/// manifest in `dir`. cargo-deny 0.22 has no option to skip it; it holds
+/// only `exceptions` (licenses allowed for named crates), policy of the
+/// same kind as the `[licenses]` table `audit` keeps, and names nothing
+/// cargo-deny fetches or runs.
+fn project_deny_exceptions(dir: &Path) -> Option<PathBuf> {
+    dir.ancestors()
+        .flat_map(|d| DENY_EXCEPTIONS_NAMES.iter().map(move |n| d.join(n)))
+        .find(|f| f.exists())
+}
+
 /// The `[advisories]` keys of a project's deny.toml that `audit` keeps
 /// without `--checkout-config`: policy only. The others (`db-path`,
 /// `db-urls`, `git-fetch-with-cli`) choose where cargo-deny clones to and
@@ -3020,6 +3040,13 @@ fn audit(checkout_config: bool) -> Result<()> {
             if let Some((p, _)) = &source {
                 note_dropped(p, &dropped);
             }
+            if let Some(p) = project_deny_exceptions(&dir) {
+                eprintln!(
+                    "note: cargo-deny also applies the license exceptions of {} (it always \
+                     reads that file); review it in repositories you do not trust",
+                    p.display()
+                );
+            }
             let meta = TempFile::create(
                 "cargo-phurax-metadata",
                 "json",
@@ -3158,6 +3185,35 @@ mod tests {
         for name in ["sbom", "audit"] {
             assert!(!help(name).contains("untrusted"), "{name}");
         }
+    }
+
+    /// `audit` finds the license exception file wherever cargo-deny would
+    /// (every name, in the manifest's directory or a parent), to tell the
+    /// user that cargo-deny applies it.
+    #[test]
+    fn deny_exceptions_are_found_where_cargo_deny_looks() {
+        use super::{DENY_EXCEPTIONS_NAMES, project_deny_exceptions};
+        let root = std::env::temp_dir().join(format!(
+            "cargo-phurax-exceptions-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let project = root.join("ws").join("app");
+        std::fs::create_dir_all(&project).unwrap();
+        assert_eq!(project_deny_exceptions(&project), None);
+        for name in DENY_EXCEPTIONS_NAMES {
+            for dir in [&project, &root.join("ws")] {
+                let file = dir.join(name);
+                std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                std::fs::write(&file, "exceptions = []\n").unwrap();
+                assert_eq!(project_deny_exceptions(&project), Some(file.clone()));
+                std::fs::remove_file(&file).unwrap();
+            }
+        }
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     /// The deny.toml cargo-deny gets without `--checkout-config` keeps the

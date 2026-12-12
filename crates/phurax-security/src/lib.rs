@@ -83,8 +83,14 @@ const ALLOWED: &[Algorithm] = &[
 
 const JWKS_TTL: Duration = Duration::from_secs(600);
 const REFRESH_COOLDOWN: Duration = Duration::from_secs(30);
-/// How long cached keys stay usable while the IdP cannot be reached.
-const MAX_STALE: Duration = Duration::from_secs(24 * 60 * 60);
+/// How long cached keys stay usable, counted from the last successful JWKS
+/// fetch, while the IdP cannot be reached. Only keys of that last good set
+/// qualify: a successful fetch replaces the whole set, so a key the IdP
+/// has withdrawn (rotated out after a compromise) is never used again.
+/// Short, because whoever can keep the IdP unreachable (a network attacker
+/// between the application and the IdP) also keeps a withdrawn key alive
+/// until the application learns of the withdrawal.
+const MAX_STALE: Duration = Duration::from_secs(60 * 60);
 /// Minimum time between two JWKS/discovery fetches, successful or not.
 const MIN_FETCH_INTERVAL: Duration = Duration::from_secs(5);
 
@@ -1417,6 +1423,47 @@ pub(crate) mod tests {
             });
         }
         v
+    }
+
+    /// While the IdP cannot be reached, a key of the last good JWKS stays
+    /// usable for MAX_STALE after that fetch, no longer; a key that is not
+    /// in the last good set (withdrawn by the IdP) is never used.
+    #[tokio::test]
+    async fn stale_keys_are_bounded_to_the_last_good_set() {
+        let Some(old) = Instant::now().checked_sub(JWKS_TTL + Duration::from_secs(60)) else {
+            return;
+        };
+        let Some(too_old) = Instant::now().checked_sub(MAX_STALE + Duration::from_secs(60)) else {
+            return;
+        };
+        assert!(MAX_STALE <= Duration::from_secs(60 * 60));
+        let staff = include_str!("../tests/fixtures/test-only-jwks.json");
+        let other = include_str!("../tests/fixtures/test-only-jwks-2.json");
+        let verifier = |jwks: &'static str, fetched: Instant| async move {
+            let v = Verifier::with_network(
+                toml::from_str("issuer = \"https://login.unreachable.invalid\"").unwrap(),
+                false,
+                &Default::default(),
+            )
+            .unwrap();
+            // The JWKS URL does not resolve: every refresh fails.
+            *v.jwks_url.write().await = Some("https://jwks.unreachable.invalid/certs".into());
+            *v.keys.write().await = Some(Keys {
+                set: serde_json::from_str(jwks).unwrap(),
+                fetched,
+            });
+            v
+        };
+        // Positive: past the TTL, within MAX_STALE, the cached key is used.
+        let v = verifier(staff, old).await;
+        assert!(v.key_for(Some("test-key"), Algorithm::RS256).await.is_ok());
+        // Past MAX_STALE: refused.
+        let v = verifier(staff, too_old).await;
+        assert!(v.key_for(Some("test-key"), Algorithm::RS256).await.is_err());
+        // The last good set no longer has the key (the IdP withdrew it):
+        // refused, however recent that fetch.
+        let v = verifier(other, old).await;
+        assert!(v.key_for(Some("test-key"), Algorithm::RS256).await.is_err());
     }
 
     pub(crate) enum Key {

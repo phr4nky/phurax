@@ -34,7 +34,9 @@
 //!   with `UNAUTHENTICATED`, and so does a call still reading its request
 //!   stream; the caller calls again with a valid credential.
 //! - Every message of a request stream is limited to `http.max_body_bytes`
-//!   and validated.
+//!   and validated. A whole request stream carries at most 1024 times
+//!   `http.max_body_bytes` (1 GiB by default) and at most 1,048,576
+//!   messages; past that the call ends with `RESOURCE_EXHAUSTED`.
 //! - `application/grpc` requests over HTTP/2, and gRPC-Web
 //!   (`application/grpc-web`, binary) from browsers over any HTTP version:
 //!   its trailers travel as the last message frame. `grpc-web-text` is
@@ -72,6 +74,12 @@ pub use prost as __prost;
 
 /// Largest message of a request stream when `[http]` sets no limit.
 const DEFAULT_MAX_MESSAGE: usize = 1024 * 1024;
+/// How many times the message limit a whole request stream may carry
+/// (1 GiB with the default `http.max_body_bytes` of 1 MiB).
+const STREAM_BYTES_FACTOR: usize = 1024;
+/// Most messages of one request stream (empty messages cost a 5-byte
+/// header each, so the byte limit alone does not bound them).
+const MAX_STREAM_MESSAGES: usize = 1 << 20;
 /// Longest deadline a caller can ask for.
 const MAX_DEADLINE: Duration = Duration::from_secs(365 * 24 * 3600);
 
@@ -517,11 +525,15 @@ fn gate_answer(res: Response) -> Response {
 }
 
 /// The access rule and audit event of an RPC: runs before the request
-/// message is read, like [`crate::__guard`] for REST endpoints.
+/// message is read, like [`crate::__guard`] for REST endpoints. The event of
+/// a streamed response is written when the stream ends, with its final
+/// status.
 #[doc(hidden)]
 pub async fn __guard(rpc: &'static Rpc, audited: bool, req: Request, next: Next) -> Response {
     let principal = req.extensions().get::<Principal>().cloned();
-    let mut pending = audited.then(|| crate::PendingAudit {
+    // The body of a stream is sent after the request scope has ended.
+    let client_ip = phurax_core::audit::client_ip();
+    let pending = audited.then(|| crate::PendingAudit {
         action: rpc.handler,
         route: rpc.path,
         method: "GRPC".to_string(),
@@ -532,14 +544,98 @@ pub async fn __guard(rpc: &'static Rpc, audited: bool, req: Request, next: Next)
         Ok(()) => next.run(req).await,
         Err(err) => Status::from(err).response(),
     };
-    if let Some(p) = pending.as_mut() {
-        let status = match response.extensions().get::<Outcome>() {
-            Some(Outcome(code)) => code.http_status(),
-            None => response.status().as_u16(),
-        };
-        p.finish(status);
+    let Some(mut p) = pending else {
+        return response;
+    };
+    if response.extensions().get::<Streamed>().is_some() {
+        // `OK` in the headers says only that the stream started.
+        return response.map(|inner| {
+            Body::new(AuditedBody {
+                inner,
+                pending: Some(p),
+                client_ip,
+            })
+        });
     }
+    let status = match response.extensions().get::<Outcome>() {
+        Some(Outcome(code)) => code.http_status(),
+        None => response.status().as_u16(),
+    };
+    p.finish(status);
     response
+}
+
+/// Marks a streamed response: its outcome is in its trailers.
+#[derive(Clone, Copy)]
+struct Streamed;
+
+/// The body of an audited streamed response: writes the audit event with
+/// the status of the trailers, or `499` when the caller goes away first.
+struct AuditedBody {
+    inner: Body,
+    pending: Option<crate::PendingAudit>,
+    client_ip: Option<std::net::IpAddr>,
+}
+
+impl AuditedBody {
+    fn record(&mut self, code: Code) {
+        let Some(mut p) = self.pending.take() else {
+            return;
+        };
+        // Written here, with the client address the request scope had.
+        p.done = true;
+        let status = code.http_status();
+        tracing::info!(
+            target: "phurax::audit",
+            action = p.action,
+            method = p.method.as_str(),
+            route = p.route,
+            subject = p.principal.as_ref().map_or("anonymous", |p| p.subject.as_str()),
+            tenant = p.principal.as_ref().and_then(|p| p.tenant.as_deref()),
+            status,
+            outcome = if status < 400 { "success" } else { "failure" },
+            client_ip = self.client_ip.map(tracing::field::display),
+            "audit"
+        );
+    }
+}
+
+impl http_body::Body for AuditedBody {
+    type Data = Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<http_body::Frame<Bytes>, Self::Error>>> {
+        let polled = Pin::new(&mut self.inner).poll_frame(cx);
+        match &polled {
+            Poll::Ready(Some(Ok(frame))) => {
+                if let Some(trailers) = frame.trailers_ref() {
+                    let code = __status_of(trailers).map_or(Code::Unknown, |s| s.code);
+                    self.record(code);
+                }
+            }
+            Poll::Ready(Some(Err(_)) | None) => self.record(Code::Unknown),
+            Poll::Pending => {}
+        }
+        polled
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+impl Drop for AuditedBody {
+    fn drop(&mut self) {
+        // The caller went away before the stream ended.
+        self.record(Code::Cancelled);
+    }
 }
 
 /// Runs an extractor (`Principal`, `Tenant`, …) of an RPC method.
@@ -608,11 +704,19 @@ async fn read_message<Req: prost::Message + Default>(
 /// ```
 ///
 /// Every message is limited to `http.max_body_bytes` and checked against its
-/// `#[derive(Validate)]` rules before the method sees it.
+/// `#[derive(Validate)]` rules before the method sees it. The whole stream
+/// carries at most 1024 times `http.max_body_bytes` and 1,048,576 messages.
 pub struct Streaming<T> {
     body: Body,
+    /// Received bytes; those before `start` are already read.
     buf: Vec<u8>,
+    start: usize,
     max: usize,
+    /// Bytes of the stream so far, and the most it may carry.
+    received: usize,
+    max_stream: usize,
+    /// Messages of the stream so far.
+    messages: usize,
     gzip: bool,
     done: bool,
     validate: fn(&T) -> Result<(), Error>,
@@ -640,15 +744,19 @@ impl<T: prost::Message + Default> Streaming<T> {
         if !matches!(next, Ok(Some(_))) {
             self.done = true;
             self.buf = Vec::new();
+            self.start = 0;
         }
         next
     }
 
     async fn read(&mut self) -> Result<Option<T>, Error> {
         loop {
-            if self.buf.len() >= 5 {
-                let len = u32::from_be_bytes([self.buf[1], self.buf[2], self.buf[3], self.buf[4]])
-                    as usize;
+            // Each message moves `start` on; the read bytes are dropped only
+            // before more are appended, so a chunk of many messages is read
+            // in time linear in its size.
+            let rest = &self.buf[self.start..];
+            if rest.len() >= 5 {
+                let len = u32::from_be_bytes([rest[1], rest[2], rest[3], rest[4]]) as usize;
                 // Refused before the message is buffered.
                 if len > self.max {
                     return Err(Error::too_many_requests(format!(
@@ -656,17 +764,24 @@ impl<T: prost::Message + Default> Streaming<T> {
                         self.max
                     )));
                 }
-                if self.buf.len() - 5 >= len {
-                    let bytes = payload(self.buf[0], &self.buf[5..5 + len], self.gzip, self.max)
-                        .map_err(|status| match status.code {
+                if rest.len() - 5 >= len {
+                    self.messages += 1;
+                    if self.messages > MAX_STREAM_MESSAGES {
+                        return Err(Error::too_many_requests(format!(
+                            "the request stream has more than {MAX_STREAM_MESSAGES} messages"
+                        )));
+                    }
+                    let bytes = payload(rest[0], &rest[5..5 + len], self.gzip, self.max).map_err(
+                        |status| match status.code {
                             Code::ResourceExhausted => Error::too_many_requests(status.message),
                             _ => Error::bad_request(status.message),
-                        })?;
+                        },
+                    )?;
                     // Nothing of the message is echoed.
                     let message = T::decode(bytes.as_slice()).map_err(|_| {
                         Error::bad_request("a message of the request stream could not be decoded")
                     })?;
-                    self.buf.drain(..5 + len);
+                    self.start += 5 + len;
                     (self.validate)(&message)?;
                     return Ok(Some(message));
                 }
@@ -674,13 +789,23 @@ impl<T: prost::Message + Default> Streaming<T> {
             match self.body.frame().await {
                 Some(Ok(frame)) => {
                     if let Ok(data) = frame.into_data() {
+                        self.received = self.received.saturating_add(data.len());
+                        if self.received > self.max_stream {
+                            return Err(Error::too_many_requests(format!(
+                                "the request stream is larger than {} bytes",
+                                self.max_stream
+                            )));
+                        }
+                        // Less than one message is left to move.
+                        self.buf.drain(..self.start);
+                        self.start = 0;
                         self.buf.extend_from_slice(&data);
                     }
                 }
                 Some(Err(_)) => {
                     return Err(Error::bad_request("the request stream could not be read"));
                 }
-                None if self.buf.is_empty() => return Ok(None),
+                None if self.start == self.buf.len() => return Ok(None),
                 None => {
                     return Err(Error::bad_request(
                         "the request stream ended inside a message",
@@ -1014,7 +1139,11 @@ impl<T: prost::Message + Default> __Incoming for Streaming<T> {
         std::future::ready(gzip.map(|gzip| Self {
             body,
             buf: Vec::new(),
+            start: 0,
             max,
+            received: 0,
+            max_stream: max.saturating_mul(STREAM_BYTES_FACTOR),
+            messages: 0,
             gzip,
             done: false,
             validate: |_| Ok(()),
@@ -1064,7 +1193,9 @@ impl<T: prost::Message + 'static> __Outgoing for ResponseStream<T> {
                 .map(|at| Box::pin(tokio::time::sleep_until(at))),
             recorder: Some(call.recorder),
         };
-        finish(Response::new(Body::new(body)), Code::Ok)
+        let mut res = finish(Response::new(Body::new(body)), Code::Ok);
+        res.extensions_mut().insert(Streamed);
+        res
     }
 }
 
@@ -2238,6 +2369,264 @@ mod tests {
                     .await
                     .is_err()
             );
+        }
+    }
+
+    mod request_streams {
+        use super::*;
+
+        static RPC: Rpc = Rpc {
+            service: "test.v1.Marker",
+            method: "Upload",
+            path: "/test.v1.Marker/Upload",
+            handler: "Marker::upload",
+            access: Access::Public,
+        };
+
+        /// The frames of these messages, one after the other.
+        fn frames<'a>(messages: impl IntoIterator<Item = &'a str>) -> Vec<u8> {
+            let mut out = Vec::new();
+            for m in messages {
+                out.extend_from_slice(&frame_of(&m.to_string()).unwrap());
+            }
+            out
+        }
+
+        /// A body that delivers `bytes` in chunks of `size`.
+        fn chunked(bytes: &[u8], size: usize) -> Body {
+            let chunks: Vec<Result<Bytes, std::io::Error>> = bytes
+                .chunks(size)
+                .map(|c| Ok(Bytes::copy_from_slice(c)))
+                .collect();
+            Body::from_stream(futures_util::stream::iter(chunks))
+        }
+
+        /// A request whose body limit (`http.max_body_bytes`) is `max`.
+        fn parts(max: Option<usize>) -> Parts {
+            let mut req = Request::new(());
+            if let Some(max) = max {
+                req.extensions_mut()
+                    .insert(crate::hardening::MaxBodyBytes(max));
+            }
+            req.into_parts().0
+        }
+
+        async fn stream(max: Option<usize>, body: Body) -> Streaming<String> {
+            <Streaming<String> as __Incoming>::read(&parts(max), body)
+                .await
+                .unwrap()
+        }
+
+        /// Reads to the end: the messages, and the error that ended the
+        /// stream, if any.
+        async fn read_all(mut s: Streaming<String>) -> (Vec<String>, Option<Status>) {
+            let mut out = Vec::new();
+            loop {
+                match s.message().await {
+                    Ok(Some(m)) => out.push(m),
+                    Ok(None) => return (out, None),
+                    Err(err) => return (out, Some(Status::from(err))),
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn messages_split_across_chunks_arrive_whole() {
+            let long = "x".repeat(1000);
+            let sent = ["alpha", "", "beta", long.as_str(), ""];
+            let bytes = frames(sent);
+            for size in [1, 3, 5, 7, 64, bytes.len()] {
+                let (got, err) = read_all(stream(None, chunked(&bytes, size)).await).await;
+                assert_eq!(err, None, "chunks of {size}");
+                assert_eq!(got, sent, "chunks of {size}");
+            }
+            // A stream that ends inside a message is an error.
+            let (got, err) =
+                read_all(stream(None, chunked(&bytes[..bytes.len() - 3], 7)).await).await;
+            assert_eq!(got.len(), 4);
+            assert_eq!(err.unwrap().code, Code::InvalidArgument);
+        }
+
+        #[tokio::test]
+        async fn many_empty_messages_in_one_chunk_are_read_in_linear_time() {
+            // 800,000 empty messages (5-byte headers) in one 4 MB chunk.
+            // Moving the rest of the chunk for every message takes about
+            // half a minute here; reading on from an offset well under a
+            // second.
+            let n = 800_000;
+            let bytes = vec![0u8; 5 * n];
+            let started = Instant::now();
+            let mut s = stream(None, chunked(&bytes, bytes.len())).await;
+            let mut count = 0;
+            while s.message().await.unwrap().is_some() {
+                count += 1;
+            }
+            let took = started.elapsed();
+            assert_eq!(count, n);
+            assert!(took < Duration::from_secs(8), "took {took:?}");
+        }
+
+        #[tokio::test]
+        async fn request_streams_have_a_total_byte_limit() {
+            // `http.max_body_bytes` = 64: the stream may carry 64 KiB.
+            let max_stream = 64 * STREAM_BYTES_FACTOR;
+            let message = "m".repeat(50);
+            let bytes = frames(std::iter::repeat_n(message.as_str(), 2 * max_stream / 55));
+            assert!(bytes.len() > max_stream);
+            let (got, err) = read_all(stream(Some(64), chunked(&bytes, 4096)).await).await;
+            let err = err.expect("the stream is refused at the limit");
+            assert_eq!(err.code, Code::ResourceExhausted);
+            assert!(
+                !got.is_empty() && got.len() * 55 <= max_stream,
+                "{}",
+                got.len()
+            );
+
+            // Below the limit, all of it.
+            let small = frames(std::iter::repeat_n(message.as_str(), max_stream / 2 / 55));
+            let (got, err) = read_all(stream(Some(64), chunked(&small, 4096)).await).await;
+            assert_eq!(err, None);
+            assert_eq!(got.len(), max_stream / 2 / 55);
+
+            // The caller sees RESOURCE_EXHAUSTED.
+            let mut req = Request::new(chunked(&bytes, 4096));
+            req.extensions_mut()
+                .insert(crate::hardening::MaxBodyBytes(64));
+            let res = __call::<Streaming<String>, String, _, _>(&RPC, req, |_, mut s| async move {
+                let mut n = 0;
+                while s.message().await?.is_some() {
+                    n += 1;
+                }
+                Ok(format!("marker-{n}"))
+            })
+            .await;
+            assert_eq!(
+                __status_of(res.headers()).unwrap().code,
+                Code::ResourceExhausted
+            );
+        }
+
+        #[tokio::test]
+        async fn request_streams_have_a_message_limit() {
+            let bytes = vec![0u8; 5 * (MAX_STREAM_MESSAGES + 1)];
+            let mut s = stream(None, chunked(&bytes, 64 * 1024)).await;
+            let mut count = 0;
+            let err = loop {
+                match s.message().await {
+                    Ok(Some(_)) => count += 1,
+                    Ok(None) => panic!("all {count} messages were read"),
+                    Err(err) => break Status::from(err),
+                }
+            };
+            assert_eq!(count, MAX_STREAM_MESSAGES);
+            assert_eq!(err.code, Code::ResourceExhausted);
+            // The stream is over.
+            assert!(s.message().await.unwrap().is_none());
+        }
+    }
+
+    mod stream_audit {
+        use std::sync::{Arc, Mutex};
+
+        use tower::ServiceExt as _;
+
+        use super::*;
+
+        static RPC: Rpc = Rpc {
+            service: "test.v1.Marker",
+            method: "Watch",
+            path: "/test.v1.Marker/Watch",
+            handler: "Marker::watch",
+            access: Access::Public,
+        };
+
+        /// The `status` of every `phurax::audit` event.
+        struct Capture(Arc<Mutex<Vec<u64>>>);
+
+        struct StatusField<'a>(&'a mut Option<u64>);
+
+        impl tracing::field::Visit for StatusField<'_> {
+            fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+                if field.name() == "status" {
+                    *self.0 = Some(value);
+                }
+            }
+            fn record_debug(&mut self, _: &tracing::field::Field, _: &dyn std::fmt::Debug) {}
+        }
+
+        impl tracing::Subscriber for Capture {
+            fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+                true
+            }
+            fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+                tracing::span::Id::from_u64(1)
+            }
+            fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+            fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+            fn event(&self, event: &tracing::Event<'_>) {
+                if event.metadata().target() == "phurax::audit" {
+                    let mut status = None;
+                    event.record(&mut StatusField(&mut status));
+                    if let Some(status) = status {
+                        self.0.lock().unwrap().push(status);
+                    }
+                }
+            }
+            fn enter(&self, _: &tracing::span::Id) {}
+            fn exit(&self, _: &tracing::span::Id) {}
+        }
+
+        /// The audit statuses of one audited server-streaming call whose
+        /// stream yields `items`, read to its end (or dropped after the
+        /// headers when `read` is false).
+        async fn audited(items: fn() -> Vec<Result<String, Error>>, read: bool) -> Vec<u64> {
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let _guard = tracing::subscriber::set_default(Capture(seen.clone()));
+            let app = axum::Router::new()
+                .route(
+                    RPC.path,
+                    axum::routing::post(move |req: Request| async move {
+                        __call::<String, ResponseStream<String>, _, _>(
+                            &RPC,
+                            req,
+                            |_, _| async move {
+                                Ok(ResponseStream::from_stream(futures_util::stream::iter(
+                                    items(),
+                                )))
+                            },
+                        )
+                        .await
+                    }),
+                )
+                .route_layer(axum::middleware::from_fn(|req, next| {
+                    __guard(&RPC, true, req, next)
+                }));
+            let frame = frame_of(&"marker".to_string()).unwrap();
+            let req = axum::http::Request::post(RPC.path)
+                .body(Body::from(frame))
+                .unwrap();
+            let res = app.oneshot(req).await.unwrap();
+            assert_eq!(res.status(), StatusCode::OK);
+            assert!(seen.lock().unwrap().is_empty(), "not before the end");
+            if read {
+                let _ = res.into_body().collect().await.unwrap();
+            } else {
+                drop(res);
+            }
+            seen.lock().unwrap().clone()
+        }
+
+        #[tokio::test]
+        async fn streamed_responses_are_audited_with_their_final_status() {
+            let refused = || vec![Ok("marker".to_string()), Err(Error::forbidden("marker"))];
+            assert_eq!(audited(refused, true).await, [403]);
+            let failed = || vec![Err(Error::internal(std::io::Error::other("marker")))];
+            assert_eq!(audited(failed, true).await, [500]);
+            let ok = || vec![Ok("marker".to_string())];
+            // The caller went away.
+            assert_eq!(audited(ok, false).await, [499]);
+            // Positive: a stream that ends well is a success.
+            assert_eq!(audited(ok, true).await, [200]);
         }
     }
 

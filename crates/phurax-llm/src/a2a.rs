@@ -473,7 +473,8 @@ pub struct A2aClient {
     name: String,
     rest: phurax_client::RestClient,
     config: A2aClientConfig,
-    card: tokio::sync::OnceCell<RemoteAgent>,
+    /// The card, read once (per caller with `as_user`).
+    card: crate::mcp_client::PerCaller<RemoteAgent>,
 }
 
 impl std::fmt::Debug for A2aClient {
@@ -508,7 +509,7 @@ impl A2aClient {
             name: name.to_string(),
             rest,
             config,
-            card: tokio::sync::OnceCell::new(),
+            card: crate::mcp_client::PerCaller::default(),
         })
     }
 
@@ -530,10 +531,14 @@ impl A2aClient {
         })
     }
 
-    /// The remote agent's card, read once.
-    pub async fn card(&self, principal: Option<&Principal>) -> Result<&RemoteAgent> {
+    /// The remote agent's card, read once and kept: as the application, or
+    /// with `as_user` as `principal` and for it alone.
+    pub async fn card(&self, principal: Option<&Principal>) -> Result<std::sync::Arc<RemoteAgent>> {
         self.card
-            .get_or_try_init(|| self.read_card(principal))
+            .get_or_try_init(
+                crate::mcp_client::caller_key(self.config.as_user, principal),
+                || self.read_card(principal),
+            )
             .await
     }
 
