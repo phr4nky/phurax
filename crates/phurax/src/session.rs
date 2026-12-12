@@ -41,11 +41,7 @@ impl Extension for SessionExtension {
         })?;
         let oidc: OidcConfig = config.get_section("auth.oidc")?;
         let store: Arc<dyn SessionStore> = match cfg.store.as_str() {
-            "redis" => redis_store(
-                container,
-                cfg.max_sessions.max(1),
-                cfg.max_pending_per_client,
-            )?,
+            "redis" => redis_store(container, &cfg)?,
             _ => Arc::new(
                 MemorySessionStore::new(cfg.max_sessions.max(1))
                     .with_limits(cfg.max_pending_per_client, cfg.max_sessions_per_subject),
@@ -113,26 +109,24 @@ impl Extension for SessionExtension {
 struct SessionMiddleware(phurax_web::middleware::GlobalChain);
 
 #[cfg(not(feature = "redis"))]
-fn redis_store(_: &Container, _: usize, _: usize) -> Result<Arc<dyn SessionStore>> {
+fn redis_store(_: &Container, _: &SessionConfig) -> Result<Arc<dyn SessionStore>> {
     Err(Error::config(
         "auth.session.store = \"redis\" needs the `redis` feature of phurax (`cargo-phurax add redis`)",
     ))
 }
 
 #[cfg(feature = "redis")]
-fn redis_store(
-    container: &Container,
-    max_pending: usize,
-    max_pending_per_client: usize,
-) -> Result<Arc<dyn SessionStore>> {
+fn redis_store(container: &Container, cfg: &SessionConfig) -> Result<Arc<dyn SessionStore>> {
     let redis = container.try_get::<phurax_redis::Redis>().ok_or_else(|| {
         Error::config("auth.session.store = \"redis\" needs the redis extension (`[redis] url`)")
     })?;
     Ok(Arc::new(redis_store::RedisSessionStore {
         conn: redis.connection(),
         binding: crate::namespace::Binding::load(container.config())?,
-        max_pending,
-        max_pending_per_client,
+        max_pending: cfg.max_sessions.max(1),
+        max_pending_per_client: cfg.max_pending_per_client,
+        max_per_subject: cfg.max_sessions_per_subject.max(1),
+        max_age: std::time::Duration::from_secs(cfg.max_age_secs),
     }))
 }
 
@@ -154,12 +148,20 @@ mod redis_store {
     /// create without logging in, are indexed in a sorted set and capped at
     /// `max_pending` (`auth.session.max_sessions`): the oldest is dropped
     /// first, so a flood of them neither grows Redis without bound nor
-    /// stops new logins.
+    /// stops new logins. One subject holds at most `max_per_subject`
+    /// sessions (`auth.session.max_sessions_per_subject`, as in the memory
+    /// store): a new login over it ends that subject's oldest session.
+    /// Sessions as a whole are bounded by Redis' memory, not by
+    /// `max_sessions`.
     pub(super) struct RedisSessionStore {
         pub(super) conn: ConnectionManager,
         pub(super) binding: Binding,
         pub(super) max_pending: usize,
         pub(super) max_pending_per_client: usize,
+        pub(super) max_per_subject: usize,
+        /// The longest a session lives (`auth.session.max_age_secs`): how
+        /// long a subject's index has to outlive its newest session.
+        pub(super) max_age: Duration,
     }
 
     pub(super) fn key(namespace: &str, k: &str) -> String {
@@ -211,6 +213,47 @@ if over > 0 then
   for i = 1, #old, 2 do redis.call('DEL', old[i]) end
 end
 if redis.call('PTTL', KEYS[1]) < ttl then redis.call('PEXPIRE', KEYS[1], ttl) end
+return 0
+";
+
+    /// The sorted set of one subject's session keys, scored by when they
+    /// were created (ms). The subject is hashed: Redis key names do not
+    /// show who is logged in.
+    pub(super) fn subject_index(namespace: &str, subject: &str) -> String {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        h.update(b"phurax-session-subject:");
+        h.update(subject.as_bytes());
+        let hash: String = h.finalize()[..16]
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        key(namespace, &format!("session-subject:{hash}"))
+    }
+
+    /// Stores a new session and keeps at most `ARGV[3]` per subject:
+    /// forgets index entries of sessions that ended (logged out, expired),
+    /// then ends the subject's oldest sessions to make room. Atomic, so
+    /// logins on several instances cannot overshoot the cap together.
+    /// Uses the server's clock. KEYS[1] session, KEYS[2] subject index;
+    /// ARGV[1] value, ARGV[2] ttl ms, ARGV[3] max per subject, ARGV[4] the
+    /// longest a session lives (ms).
+    pub(super) const PUT_SESSION: &str = r"
+local t = redis.call('TIME')
+local now = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
+for _, k in ipairs(redis.call('ZRANGE', KEYS[2], 0, -1)) do
+  if k ~= KEYS[1] and redis.call('EXISTS', k) == 0 then redis.call('ZREM', KEYS[2], k) end
+end
+redis.call('ZREM', KEYS[2], KEYS[1])
+local over = redis.call('ZCARD', KEYS[2]) - tonumber(ARGV[3]) + 1
+if over > 0 then
+  local old = redis.call('ZPOPMIN', KEYS[2], over)
+  for i = 1, #old, 2 do redis.call('DEL', old[i]) end
+end
+redis.call('SET', KEYS[1], ARGV[1], 'PX', ARGV[2])
+redis.call('ZADD', KEYS[2], now, KEYS[1])
+local keep = math.max(tonumber(ARGV[2]), tonumber(ARGV[4]))
+if redis.call('PTTL', KEYS[2]) < keep then redis.call('PEXPIRE', KEYS[2], keep) end
 return 0
 ";
 
@@ -339,6 +382,32 @@ return 0
             })
         }
 
+        fn put_new_session<'a>(
+            &'a self,
+            k: &'a str,
+            subject: &'a str,
+            value: Vec<u8>,
+            ttl: Duration,
+        ) -> BoxFuture<'a, Result<()>> {
+            Box::pin(async move {
+                let mut c = self.conn.clone();
+                let ns = &self.binding.namespace;
+                let k = key(ns, k);
+                redis::cmd("EVAL")
+                    .arg(PUT_SESSION)
+                    .arg(2)
+                    .arg(&k)
+                    .arg(subject_index(ns, subject))
+                    .arg(self.binding.seal(&k, &value))
+                    .arg((ttl.as_millis() as u64).max(1))
+                    .arg(self.max_per_subject.max(1))
+                    .arg((self.max_age.as_millis() as u64).max(1))
+                    .query_async::<()>(&mut c)
+                    .await
+                    .map_err(unavailable)
+            })
+        }
+
         fn get<'a>(&'a self, k: &'a str) -> BoxFuture<'a, Result<Option<Vec<u8>>>> {
             Box::pin(async move {
                 let mut c = self.conn.clone();
@@ -380,7 +449,9 @@ return 0
 
 #[cfg(all(test, feature = "redis"))]
 mod tests {
-    use super::redis_store::{PUT_PENDING, REPLACE, client_index, key, pending_index, unseal};
+    use super::redis_store::{
+        PUT_PENDING, PUT_SESSION, REPLACE, client_index, key, pending_index, subject_index, unseal,
+    };
     use crate::namespace::{Binding, seal};
 
     #[test]
@@ -424,6 +495,30 @@ mod tests {
     }
 
     #[test]
+    fn sessions_are_indexed_per_subject_and_application() {
+        assert_ne!(subject_index("shop", "alice"), subject_index("shop", "bob"));
+        assert_ne!(
+            subject_index("shop", "alice"),
+            subject_index("admin", "alice")
+        );
+        // The key name does not show the subject.
+        assert!(!subject_index("shop", "alice@example.com").contains("alice"));
+        assert!(subject_index("shop", "alice").starts_with("phurax:shop:session-subject:"));
+        // Ended sessions are forgotten, the oldest over the cap is ended
+        // with its value, and the index outlives the newest session.
+        for part in [
+            "'EXISTS', k) == 0",
+            "'ZPOPMIN', KEYS[2], over",
+            "'DEL', old[i]",
+            "'SET', KEYS[1], ARGV[1], 'PX', ARGV[2]",
+            "'ZADD', KEYS[2], now, KEYS[1]",
+            "'PEXPIRE', KEYS[2], keep",
+        ] {
+            assert!(PUT_SESSION.contains(part), "{part}");
+        }
+    }
+
+    #[test]
     fn write_backs_never_recreate_a_record() {
         // Compare-and-set in one script: no other client runs in between.
         for part in [
@@ -461,6 +556,8 @@ mod tests {
             binding: Binding::new(namespace, None),
             max_pending: 5,
             max_pending_per_client: 5,
+            max_per_subject: 100,
+            max_age: Duration::from_secs(3600),
         };
         let ttl = Duration::from_secs(60);
         store.put("session:a", b"1".to_vec(), ttl).await.unwrap();
@@ -498,6 +595,99 @@ mod tests {
         assert_eq!(store.get("session:a").await.unwrap(), None);
     }
 
+    /// One subject logging in again and again ends its own oldest sessions
+    /// in Redis too; other subjects' sessions and ended sessions do not
+    /// count.
+    #[cfg(feature = "devservices")]
+    #[tokio::test]
+    async fn sessions_per_subject_in_redis_are_bounded() {
+        use std::time::Duration;
+
+        use phurax_security::session::SessionStore;
+
+        use super::redis_store::RedisSessionStore;
+
+        let app = crate::Phurax::builder()
+            .config(phurax_core::Config::from_toml_str("", phurax_core::Profile::Test).unwrap())
+            .set("server.port", 0i64)
+            .build()
+            .await
+            .unwrap();
+        let redis = app.container().get::<phurax_redis::Redis>().await.unwrap();
+        let namespace = format!("per-subject-{}", std::process::id());
+        let store = RedisSessionStore {
+            conn: redis.connection(),
+            binding: Binding::new(namespace.clone(), None),
+            max_pending: 5,
+            max_pending_per_client: 5,
+            max_per_subject: 3,
+            max_age: Duration::from_secs(3600),
+        };
+        let ttl = Duration::from_secs(600);
+        store
+            .put_new_session("session:bob", "bob", b"b".to_vec(), ttl)
+            .await
+            .unwrap();
+        for i in 0..20 {
+            store
+                .put_new_session(&format!("session:alice-{i}"), "alice", b"a".to_vec(), ttl)
+                .await
+                .unwrap();
+        }
+        let mut c = redis.connection();
+        let alive: Vec<String> = phurax_redis::redis::cmd("KEYS")
+            .arg(format!("phurax:{namespace}:session:alice-*"))
+            .query_async(&mut c)
+            .await
+            .unwrap();
+        assert_eq!(alive.len(), 3, "{alive:?}");
+        // The newest stay, the oldest went; another subject is untouched.
+        for i in 17..20 {
+            assert!(
+                store
+                    .get(&format!("session:alice-{i}"))
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
+        }
+        assert_eq!(store.get("session:alice-16").await.unwrap(), None);
+        assert!(store.get("session:bob").await.unwrap().is_some());
+        // A logout frees its place: the next login ends no other session.
+        store.delete("session:alice-19").await.unwrap();
+        store
+            .put_new_session("session:alice-20", "alice", b"a".to_vec(), ttl)
+            .await
+            .unwrap();
+        assert!(store.get("session:alice-17").await.unwrap().is_some());
+        let indexed: usize = phurax_redis::redis::cmd("ZCARD")
+            .arg(subject_index(&namespace, "alice"))
+            .query_async(&mut c)
+            .await
+            .unwrap();
+        assert_eq!(indexed, 3);
+        let ttl_ms: i64 = phurax_redis::redis::cmd("PTTL")
+            .arg(subject_index(&namespace, "alice"))
+            .query_async(&mut c)
+            .await
+            .unwrap();
+        assert!(
+            ttl_ms > 600_000,
+            "the index outlives the sessions: {ttl_ms}"
+        );
+        let mut keys: Vec<String> = phurax_redis::redis::cmd("KEYS")
+            .arg(format!("phurax:{namespace}:*"))
+            .query_async(&mut c)
+            .await
+            .unwrap();
+        keys.push(subject_index(&namespace, "alice"));
+        let _: () = phurax_redis::redis::cmd("DEL")
+            .arg(&keys)
+            .query_async(&mut c)
+            .await
+            .unwrap();
+    }
+
     /// An anonymous flood of login options keeps at most `max_pending`
     /// challenges in Redis and never touches sessions.
     #[cfg(feature = "devservices")]
@@ -522,6 +712,8 @@ mod tests {
             binding: Binding::new(namespace.clone(), None),
             max_pending: 5,
             max_pending_per_client: 1000,
+            max_per_subject: 100,
+            max_age: Duration::from_secs(3600),
         };
         let ttl = Duration::from_secs(60);
         store.put("session:a", b"a".to_vec(), ttl).await.unwrap();

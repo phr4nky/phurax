@@ -42,7 +42,9 @@
 //!   (`<prefix>:<length>:<cache name>#generation`), then deletes the entries. A value
 //!   computed by a load that began before (on any instance) is returned to
 //!   its caller but not stored, so an old value never outlives the
-//!   invalidation.
+//!   invalidation. It reaches Redis also on an instance that has not used
+//!   the cache yet (one that only writes, e.g. revokes a role), and
+//!   [`invalidate_all`] also invalidates every cache found under the prefix.
 //!
 //! ```toml
 //! [cache.redis]
@@ -95,8 +97,10 @@ pub struct CacheStats {
     pub misses: u64,
 }
 
-/// Empties the cache with this name (in Redis for every instance); `false`
-/// if it has not been used yet on this instance.
+/// Empties the cache with this name. With a Redis for caches, its Redis
+/// entries are invalidated for every instance even if this instance has
+/// not used the cache yet. `false` if nothing was invalidated: no cache of
+/// that name used on this instance, and no Redis for caches.
 pub async fn invalidate(name: &str) -> bool {
     let caches: Vec<&'static dyn Clear> = registry()
         .iter()
@@ -106,14 +110,33 @@ pub async fn invalidate(name: &str) -> bool {
     for c in &caches {
         c.clear().await;
     }
+    // Not used here yet: it may be a Redis cache other instances fill.
+    #[cfg(feature = "redis")]
+    if caches.is_empty() {
+        return redis_store::clear_name(name).await;
+    }
     !caches.is_empty()
 }
 
-/// Empties every cache used on this instance.
+/// Empties every cache used on this instance, and with a Redis for caches
+/// every cache in it (also those this instance has not used).
 pub async fn invalidate_all() {
     let caches: Vec<&'static dyn Clear> = registry().clone();
+    #[cfg(feature = "redis")]
+    let cleared: std::collections::HashSet<&'static str> = caches
+        .iter()
+        .map(|c| c.stats())
+        .filter(|s| s.store == "redis")
+        .map(|s| s.name)
+        .collect();
     for c in caches {
         c.clear().await;
+    }
+    #[cfg(feature = "redis")]
+    for name in redis_store::names_in_redis().await {
+        if !cleared.contains(name.as_str()) {
+            redis_store::clear_name(&name).await;
+        }
     }
 }
 
@@ -383,6 +406,104 @@ mod redis_store {
     const SET_IF_GENERATION: &str = "if (redis.call('GET', KEYS[2]) or '') == ARGV[2] then \
          redis.call('SET', KEYS[1], ARGV[1], 'PX', ARGV[3]) return 1 end return 0";
 
+    /// Invalidates the Redis cache `name` for every instance, whether or
+    /// not this instance has used it: bumps its generation, then deletes
+    /// its entries. `false` without a Redis for caches.
+    pub(super) async fn clear_name(name: &str) -> bool {
+        let Some(shared) = shared() else {
+            return false;
+        };
+        let pattern = entries_pattern(&shared.prefix, name);
+        let mut conn = shared.conn.clone();
+        // Generation first: a load that read the old one does not store
+        // its value after the entries are gone.
+        if let Err(e) = redis::cmd("INCR")
+            .arg(generation_key(&shared.prefix, name))
+            .query_async::<i64>(&mut conn)
+            .await
+        {
+            tracing::warn!(cache = name, error = %e, "Redis cache could not be invalidated");
+            return true;
+        }
+        let mut cursor = 0u64;
+        loop {
+            let res: redis::RedisResult<(u64, Vec<String>)> = redis::cmd("SCAN")
+                .arg(cursor)
+                .arg("MATCH")
+                .arg(&pattern)
+                .arg("COUNT")
+                .arg(1000)
+                .query_async(&mut conn)
+                .await;
+            let (next, keys) = match res {
+                Ok(r) => r,
+                Err(e) => {
+                    tracing::warn!(cache = name, error = %e, "Redis cache could not be invalidated");
+                    return true;
+                }
+            };
+            if !keys.is_empty()
+                && let Err(e) = redis::cmd("UNLINK")
+                    .arg(&keys)
+                    .query_async::<()>(&mut conn)
+                    .await
+            {
+                tracing::warn!(cache = name, error = %e, "Redis cache could not be invalidated");
+                return true;
+            }
+            if next == 0 {
+                return true;
+            }
+            cursor = next;
+        }
+    }
+
+    /// The names of the caches with entries or a generation in Redis
+    /// (also ones this instance has not used).
+    pub(super) async fn names_in_redis() -> Vec<String> {
+        let Some(shared) = shared() else {
+            return Vec::new();
+        };
+        let mut conn = shared.conn.clone();
+        let pattern = format!("{}:*", escape_glob(&shared.prefix));
+        let mut names = std::collections::BTreeSet::new();
+        let mut cursor = 0u64;
+        loop {
+            let res: redis::RedisResult<(u64, Vec<String>)> = redis::cmd("SCAN")
+                .arg(cursor)
+                .arg("MATCH")
+                .arg(&pattern)
+                .arg("COUNT")
+                .arg(1000)
+                .query_async(&mut conn)
+                .await;
+            let (next, keys) = match res {
+                Ok(r) => r,
+                Err(e) => {
+                    tracing::warn!(error = %e, "Redis caches could not be listed for invalidation");
+                    break;
+                }
+            };
+            names.extend(keys.iter().filter_map(|k| name_of(&shared.prefix, k)));
+            if next == 0 {
+                break;
+            }
+            cursor = next;
+        }
+        names.into_iter().collect()
+    }
+
+    /// The cache name in an entry or generation key
+    /// (`<prefix>:<len>:<name>:<hex>`, `<prefix>:<len>:<name>#generation`).
+    pub(super) fn name_of(prefix: &str, key: &str) -> Option<String> {
+        let rest = key.strip_prefix(prefix)?.strip_prefix(':')?;
+        let (len, rest) = rest.split_once(':')?;
+        let len: usize = len.parse().ok()?;
+        let name = rest.get(..len)?;
+        let tail = &rest[len..];
+        (tail.starts_with(':') || tail == "#generation").then(|| name.to_string())
+    }
+
     /// Runs its closure when dropped.
     struct OnDrop<F: FnMut()>(F);
 
@@ -452,50 +573,7 @@ mod redis_store {
                 // Loads on this instance that are still running are not
                 // joined by later calls.
                 *self.inflight.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                let Some(shared) = shared() else { return };
-                let pattern = entries_pattern(&shared.prefix, self.name());
-                let mut conn = shared.conn.clone();
-                // Generation first: a load that read the old one does not
-                // store its value after the entries are gone.
-                if let Err(e) = redis::cmd("INCR")
-                    .arg(self.generation_key(&shared))
-                    .query_async::<i64>(&mut conn)
-                    .await
-                {
-                    tracing::warn!(cache = self.name(), error = %e, "Redis cache could not be invalidated");
-                    return;
-                }
-                let mut cursor = 0u64;
-                loop {
-                    let res: redis::RedisResult<(u64, Vec<String>)> = redis::cmd("SCAN")
-                        .arg(cursor)
-                        .arg("MATCH")
-                        .arg(&pattern)
-                        .arg("COUNT")
-                        .arg(1000)
-                        .query_async(&mut conn)
-                        .await;
-                    let (next, keys) = match res {
-                        Ok(r) => r,
-                        Err(e) => {
-                            tracing::warn!(cache = self.name(), error = %e, "Redis cache could not be invalidated");
-                            return;
-                        }
-                    };
-                    if !keys.is_empty()
-                        && let Err(e) = redis::cmd("UNLINK")
-                            .arg(&keys)
-                            .query_async::<()>(&mut conn)
-                            .await
-                    {
-                        tracing::warn!(cache = self.name(), error = %e, "Redis cache could not be invalidated");
-                        return;
-                    }
-                    if next == 0 {
-                        return;
-                    }
-                    cursor = next;
-                }
+                clear_name(self.name()).await;
             })
         }
 
@@ -781,6 +859,31 @@ mod tests {
         let shop = redis_store::default_prefix("shop");
         assert_eq!(shop, "phurax:shop:cache");
         assert_ne!(shop, redis_store::default_prefix("admin"));
+    }
+
+    /// `invalidate_all` finds the caches in Redis by their keys: the name
+    /// read back is exactly the cache's, never a prefix of another one.
+    #[cfg(feature = "redis")]
+    #[test]
+    fn cache_names_are_read_back_from_redis_keys() {
+        use redis_store::{entry_key, generation_key, name_of};
+        let p = "phurax:shop:cache";
+        for name in ["Cards", "Cards::card", "a:b:c", "x#generation"] {
+            assert_eq!(
+                name_of(p, &entry_key(p, name, "ab12")).as_deref(),
+                Some(name)
+            );
+            assert_eq!(name_of(p, &generation_key(p, name)).as_deref(), Some(name));
+        }
+        // Keys of another prefix or of another shape name no cache.
+        assert_eq!(
+            name_of(p, &entry_key("phurax:other:cache", "Cards", "ab")),
+            None
+        );
+        assert_eq!(name_of(p, "phurax:shop:cache:9:Cards:ab"), None);
+        assert_eq!(name_of(p, "phurax:shop:cache:x:Cards:ab"), None);
+        assert_eq!(name_of(p, "phurax:shop:cache:5:Cardsab"), None);
+        assert_eq!(name_of(p, "phurax:shop:cacheX:5:Cards:ab"), None);
     }
 
     /// An invalidation deletes the entries but must keep the generation it
