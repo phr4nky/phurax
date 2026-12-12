@@ -22,7 +22,8 @@
 //! In prod `/q/metrics` is not public: with `metrics.token` a request
 //! needs it as a Bearer token; without one only direct requests from
 //! loopback or private addresses (a scraper in the same cluster or network,
-//! no proxy in between) get the metrics; others get `404`.
+//! no proxy in between: no forwarding header, not HTTP/1.0, not a peer in
+//! `http.rate_limit.trusted_proxies`) get the metrics; others get `404`.
 //!
 //! With the feature `otel`, spans are exported via OTLP (see [`otel`]).
 //! Request spans carry method, route template and status – never the URL
@@ -97,29 +98,17 @@ fn traced_request_span(req: &Request, incoming: &otel::IncomingContext) -> traci
 /// counters of refusals and leaks) are not public by default: with
 /// `metrics.token` a request needs `Authorization: Bearer <token>`; without
 /// it only a direct request from a loopback or private address (a scraper
-/// in the same cluster or network; no header a proxy adds when it forwards)
-/// gets them; `metrics.public = true` serves everyone. Others get `404`.
+/// in the same cluster or network; see [`phurax_core::net::direct_peer`]:
+/// no header a proxy adds when it forwards, not HTTP/1.0, not a peer in
+/// `http.rate_limit.trusted_proxies`) gets them; `metrics.public = true` serves everyone. Others get `404`.
 /// Dev and test serve everyone.
 #[derive(Debug)]
 enum MetricsAccess {
     Everyone,
     Token(String),
-    PrivateNetwork,
+    /// With `http.rate_limit.trusted_proxies`.
+    PrivateNetwork(Vec<phurax_core::IpNet>),
 }
-
-/// Headers a reverse proxy adds when it forwards a request: its peer
-/// address then says nothing about the client.
-const FORWARDING_HEADERS: [&str; 9] = [
-    "forwarded",
-    "x-forwarded-for",
-    "x-forwarded-host",
-    "x-forwarded-proto",
-    "x-real-ip",
-    "via",
-    "cf-connecting-ip",
-    "true-client-ip",
-    "x-client-ip",
-];
 
 impl MetricsAccess {
     fn from_config(config: &Config) -> Result<Self> {
@@ -137,7 +126,9 @@ impl MetricsAccess {
         {
             return Ok(Self::Everyone);
         }
-        Ok(Self::PrivateNetwork)
+        Ok(Self::PrivateNetwork(phurax_core::net::trusted_proxies(
+            config,
+        )?))
     }
 
     fn allows(&self, req: &Request) -> bool {
@@ -149,15 +140,8 @@ impl MetricsAccess {
                 .and_then(|v| v.to_str().ok())
                 .and_then(|v| v.strip_prefix("Bearer "))
                 .is_some_and(|given| constant_time_eq(given.as_bytes(), token.as_bytes())),
-            Self::PrivateNetwork => {
-                let private = req
-                    .extensions()
-                    .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
-                    .is_some_and(|c| is_private(c.0.ip().to_canonical()));
-                private
-                    && !FORWARDING_HEADERS
-                        .iter()
-                        .any(|h| req.headers().contains_key(*h))
+            Self::PrivateNetwork(trusted) => {
+                phurax_core::net::direct_peer(req, trusted).is_some_and(is_private)
             }
         }
     }
@@ -571,6 +555,20 @@ mod metrics_access_tests {
         for h in ["x-forwarded-for", "forwarded", "x-real-ip", "via"] {
             assert!(!prod.allows(&req("10.0.0.5", &[(h, "203.0.113.7")])), "{h}");
         }
+        // HTTP/1.0 is what nginx's `proxy_pass` sends, without any header.
+        let mut old_http = req("10.0.0.5", &[]);
+        *old_http.version_mut() = axum::http::Version::HTTP_10;
+        assert!(!prod.allows(&old_http));
+        // A peer listed as a proxy forwards others' requests, headers or not.
+        let behind = access(
+            "[http.rate_limit]\ntrusted_proxies = [\"10.0.0.5\", \"fd00::/64\"]\n",
+            Profile::Prod,
+        )
+        .unwrap();
+        for peer in ["10.0.0.5", "::ffff:10.0.0.5", "fd00::7"] {
+            assert!(!behind.allows(&req(peer, &[])), "{peer}");
+        }
+        assert!(behind.allows(&req("10.0.0.6", &[])));
         // Without a known peer: refused.
         let mut no_peer = req("10.0.0.5", &[]);
         no_peer

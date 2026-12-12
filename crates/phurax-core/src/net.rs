@@ -391,6 +391,43 @@ pub fn is_trusted_proxy(list: &[IpNet], ip: std::net::IpAddr) -> bool {
     list.iter().any(|n| n.contains(ip))
 }
 
+/// Headers a reverse proxy or tunnel adds when it forwards a request: a
+/// request that carries one was forwarded, so its peer address says nothing
+/// about the client.
+pub const FORWARDING_HEADERS: [&str; 9] = [
+    "forwarded",
+    "x-forwarded-for",
+    "x-forwarded-host",
+    "x-forwarded-proto",
+    "x-real-ip",
+    "via",
+    "cf-connecting-ip",
+    "true-client-ip",
+    "x-client-ip",
+];
+
+/// The peer address of a request that came without a proxy in between, as
+/// far as the server can tell: a known peer (`ConnectInfo`) that is not one
+/// of `trusted` (`http.rate_limit.trusted_proxies`: a proxy there forwards
+/// other clients' requests, with or without headers), none of
+/// [`FORWARDING_HEADERS`], and not HTTP/1.0 (what nginx's `proxy_pass`
+/// sends by default, which adds none of those headers; browsers, scrapers
+/// and current tools send HTTP/1.1 or newer). `None` otherwise. Whether the
+/// address itself is acceptable (loopback, private) is the caller's check.
+pub fn direct_peer<B>(req: &axum::http::Request<B>, trusted: &[IpNet]) -> Option<std::net::IpAddr> {
+    let ip = req
+        .extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()?
+        .0
+        .ip()
+        .to_canonical();
+    let forwarded = FORWARDING_HEADERS
+        .iter()
+        .any(|h| req.headers().contains_key(*h));
+    let old_http = req.version() < axum::http::Version::HTTP_11;
+    (!is_trusted_proxy(trusted, ip) && !forwarded && !old_http).then_some(ip)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
