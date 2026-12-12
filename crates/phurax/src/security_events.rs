@@ -205,10 +205,33 @@ fn failed(action: &str, fields: &Map<String, Value>) -> bool {
         || matches!(action, "rate_limit" | "policy.denied" | "passkey.cloned")
 }
 
+/// Longest string of an event in bytes: longer ones (a request path, a
+/// message: chosen by whoever sends the request) are cut and end with `…`,
+/// so the queue's cap on events also bounds its memory.
+const MAX_FIELD_BYTES: usize = 2048;
+
+/// Cuts every string in `value` to [`MAX_FIELD_BYTES`].
+fn cut_long_strings(value: &mut Value) {
+    match value {
+        Value::String(s) if s.len() > MAX_FIELD_BYTES => {
+            let mut end = MAX_FIELD_BYTES;
+            while !s.is_char_boundary(end) {
+                end -= 1;
+            }
+            s.truncate(end);
+            s.push('…');
+        }
+        Value::Array(items) => items.iter_mut().for_each(cut_long_strings),
+        Value::Object(map) => map.values_mut().for_each(cut_long_strings),
+        _ => {}
+    }
+}
+
 /// One `phurax::audit` event as an OCSF event. `time` is in milliseconds
 /// since the epoch; fields the schema has no place for stay under
-/// `unmapped`.
+/// `unmapped`. Strings longer than 2048 bytes are cut.
 pub fn to_ocsf(level: &str, mut fields: Map<String, Value>, time: i64, app: &str) -> Value {
+    fields.values_mut().for_each(cut_long_strings);
     let action = match fields.remove("action") {
         Some(Value::String(a)) => a,
         Some(other) => other.to_string(),
@@ -1154,6 +1177,34 @@ mod tests {
         assert_eq!(limited["class_uid"], 6003);
         assert_eq!(limited["status_id"], 2);
         assert_eq!(limited["api"]["operation"], "http.refused");
+    }
+
+    /// Strings an attacker chooses (a request path of 64 KB) are cut, so
+    /// the queue's cap on events also bounds its memory.
+    #[test]
+    fn long_fields_are_cut() {
+        let refused = |path: &str, extra: &str| {
+            to_ocsf(
+                "WARN",
+                fields(json!({
+                    "action": "http.refused", "method": "GET", "path": path, "status": 401,
+                    "outcome": "failure", "note": extra, "list": [extra], "nested": { "x": extra },
+                })),
+                0,
+                "shop",
+            )
+        };
+        let long = format!("/api/{}", "ä".repeat(32 * 1024));
+        let event = refused(&long, &long);
+        let size = serde_json::to_vec(&event).unwrap().len();
+        assert!(size < 16 * 1024, "{size} bytes");
+        let path = event["http_request"]["url"]["path"].as_str().unwrap();
+        assert!(path.starts_with("/api/ää") && path.ends_with('…'), "{path}");
+        assert!(path.len() <= MAX_FIELD_BYTES + '…'.len_utf8());
+        // Ordinary values stay as they are.
+        let event = refused("/api/orders/7", "marker");
+        assert_eq!(event["http_request"]["url"]["path"], "/api/orders/7");
+        assert_eq!(event["unmapped"]["note"], "marker");
     }
 
     #[test]

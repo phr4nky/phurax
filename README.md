@@ -3619,8 +3619,9 @@ exclude = ["llm"]                          # leave out actions (`llm` covers `ll
   count under `unmapped`) follows as soon as there is room.
 - `sink = "log"` writes each event as field `ocsf` on the log target `phurax::security_events`,
   for log shippers that already read the application's logs.
-- Fields OCSF has no place for stay under `unmapped`. Your own events take part as they are; give
-  them an `action` (`tracing::warn!(target: "phurax::audit", action = "refund.manual", …)`).
+- Fields OCSF has no place for stay under `unmapped`. Strings longer than 2048 bytes (a request
+  path, a message) are cut and end with `…`, so the queue's limit also bounds its memory. Your own
+  events take part as they are; give them an `action` (`tracing::warn!(target: "phurax::audit", action = "refund.manual", …)`).
 - With the [audit trail](#audit-trail) both run side by side: the SIEM gets the events at once, the
   trail proves later that none was altered or removed. Audit trail records carry `client_ip` too.
 
