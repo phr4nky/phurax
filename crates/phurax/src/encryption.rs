@@ -23,12 +23,34 @@
 //! A sealed value is `pxe1.<key id>.<base64url>`. The *context* (say
 //! `"patients.diagnosis"` plus the row id) is bound into it: a value copied
 //! to another column or row does not open there.
+//!
+//! A hybrid value by itself does not say who sealed it: the public key is
+//! no secret, so anyone holding it (a database writer, a compromised
+//! replica) can seal a new value that opens. To make the back office open
+//! only values its intake services sealed, give the key a sender key pair
+//! (ML-DSA-65, FIPS 204): `signing_key` (secret, where values are sealed)
+//! signs every new value, and with `verify_key` (where values are opened)
+//! a value of that key opens only with a valid signature; unsigned values
+//! of that key are refused. Values sealed before keep opening only under
+//! keys without `verify_key`: rotate to a new key id with a sender key
+//! pair, [`reseal`](Encryption::reseal) the old values, then retire the
+//! old key.
+//!
+//! ```toml
+//! [encryption.keys.pq2027]
+//! public_key = "…"
+//! signing_key = "…"   # intake: PHURAX_ENCRYPTION__KEYS__PQ2027__SIGNING_KEY
+//! verify_key = "…"    # back office (with private_key)
+//! ```
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use aws_lc_rs::agreement;
 use aws_lc_rs::encoding::{AsBigEndian, Curve25519SeedBin};
+use aws_lc_rs::signature::{
+    KeyPair as _, ML_DSA_65, ML_DSA_65_SIGNING, PqdsaKeyPair, UnparsedPublicKey,
+};
 use aws_lc_rs::{aead, hkdf, hmac, kem};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
@@ -39,6 +61,13 @@ use serde::de::DeserializeOwned;
 const PREFIX: &str = "pxe1";
 const SYMMETRIC: u8 = 1;
 const HYBRID: u8 = 2;
+/// A hybrid value with the sender's ML-DSA-65 signature appended.
+const HYBRID_SIGNED: u8 = 3;
+/// ML-DSA-65 seed (`signing_key`).
+const SIGNING_SEED_LEN: usize = 32;
+/// ML-DSA-65 public key (`verify_key`).
+pub const VERIFY_KEY_LEN: usize = 1952;
+const SIGNATURE_LEN: usize = 3309;
 const SALT_LEN: usize = 32;
 const TAG_LEN: usize = 16;
 const X25519_LEN: usize = 32;
@@ -67,6 +96,13 @@ struct KeyConfig {
     key: Option<String>,
     public_key: Option<String>,
     private_key: Option<String>,
+    /// Hybrid keys: the sender's ML-DSA-65 seed; new values are signed.
+    #[serde(default)]
+    signing_key: Option<String>,
+    /// Hybrid keys: the sender's ML-DSA-65 public key; only values with
+    /// its valid signature open.
+    #[serde(default)]
+    verify_key: Option<String>,
 }
 
 enum Key {
@@ -75,6 +111,10 @@ enum Key {
         encapsulation: kem::EncapsulationKey,
         x25519_public: [u8; X25519_LEN],
         private: Option<(kem::DecapsulationKey, agreement::PrivateKey)>,
+        /// Signs new values (`signing_key`).
+        signing: Option<PqdsaKeyPair>,
+        /// Values must carry its signature (`verify_key`).
+        verify: Option<Vec<u8>>,
     },
 }
 
@@ -247,6 +287,12 @@ impl Encryption {
                      sealed value)"
                 )));
             }
+            if k.public_key.is_none() && (k.signing_key.is_some() || k.verify_key.is_some()) {
+                return Err(config_error(format!(
+                    "encryption.keys.{id}: signing_key and verify_key are for hybrid keys \
+                     (public_key); AES keys already authenticate their values"
+                )));
+            }
             let key = match (&k.key, &k.public_key, &k.private_key) {
                 (Some(key), None, None) => {
                     let bytes = decode_key(id, "key", key, 32)?;
@@ -268,10 +314,13 @@ impl Encryption {
                             Some(hybrid_private(id, &private, &public)?)
                         }
                     };
+                    let (signing, verify) = sender_keys(id, k)?;
                     Key::Hybrid {
                         encapsulation,
                         x25519_public,
                         private,
+                        signing,
+                        verify,
                     }
                 }
                 _ => {
@@ -384,8 +433,16 @@ impl Encryption {
             Key::Hybrid {
                 encapsulation,
                 x25519_public,
+                signing,
+                verify,
                 ..
             } => {
+                if signing.is_none() && verify.is_some() {
+                    return Err(config_error(format!(
+                        "key `{id}` opens only signed values (verify_key): set its signing_key \
+                         to seal with it"
+                    )));
+                }
                 let (ciphertext, mlkem) = encapsulation
                     .encapsulate()
                     .map_err(|_| sealed_error("ML-KEM encapsulation failed"))?;
@@ -401,7 +458,11 @@ impl Encryption {
                     ephemeral_public.as_ref(),
                     x25519_public,
                 )?;
-                let mut header = vec![HYBRID];
+                let mut header = vec![if signing.is_some() {
+                    HYBRID_SIGNED
+                } else {
+                    HYBRID
+                }];
                 header.extend_from_slice(ephemeral_public.as_ref());
                 header.extend_from_slice(ciphertext.as_ref());
                 (header, key)
@@ -417,8 +478,28 @@ impl Encryption {
                 &mut body,
             )
             .map_err(|_| sealed_error("AES-GCM sealing failed"))?;
+        // The sender's signature covers everything the AEAD covers and the
+        // ciphertext: only the holder of signing_key can make a value that
+        // passes verify_key.
+        let signature = match &self.inner.keys[id] {
+            Key::Hybrid {
+                signing: Some(pair),
+                ..
+            } => {
+                let mut sig = vec![0u8; SIGNATURE_LEN];
+                let n = pair
+                    .sign(&signed_message(&aad, &body), &mut sig)
+                    .map_err(|_| sealed_error("ML-DSA signing failed"))?;
+                sig.truncate(n);
+                Some(sig)
+            }
+            _ => None,
+        };
         let mut out = header;
         out.extend_from_slice(&body);
+        if let Some(sig) = signature {
+            out.extend_from_slice(&sig);
+        }
         Ok(format!("{PREFIX}.{id}.{}", B64.encode(out)))
     }
 
@@ -439,6 +520,7 @@ impl Encryption {
         let data = B64
             .decode(data)
             .map_err(|_| sealed_error("not base64url"))?;
+        let mut signature = None;
         let (header_len, key) = match (key, data.first()) {
             (Key::Symmetric(prk), Some(&SYMMETRIC)) if data.len() >= 1 + SALT_LEN + TAG_LEN => {
                 let salt = &data[1..1 + SALT_LEN];
@@ -449,10 +531,31 @@ impl Encryption {
                 Key::Hybrid {
                     x25519_public,
                     private,
+                    verify,
                     ..
                 },
-                Some(&HYBRID),
-            ) if data.len() >= 1 + X25519_LEN + MLKEM_CT_LEN + TAG_LEN => {
+                Some(&mode @ (HYBRID | HYBRID_SIGNED)),
+            ) if data.len()
+                >= 1 + X25519_LEN
+                    + MLKEM_CT_LEN
+                    + TAG_LEN
+                    + if mode == HYBRID_SIGNED {
+                        SIGNATURE_LEN
+                    } else {
+                        0
+                    } =>
+            {
+                // With verify_key only the sender's signed values open: a
+                // value anyone with the public key could seal does not.
+                if let Some(public) = verify {
+                    if mode != HYBRID_SIGNED {
+                        return Err(sealed_error("not signed by the sender (verify_key)"));
+                    }
+                    signature = Some((Some(public), data.len() - SIGNATURE_LEN));
+                } else if mode == HYBRID_SIGNED {
+                    // Signed, but this instance has nothing to check it with.
+                    signature = Some((None, data.len() - SIGNATURE_LEN));
+                }
                 let Some((decapsulation, x25519_private)) = private else {
                     return Err(Error::config(format!(
                         "encryption: key `{id}` has no private_key on this instance; it can \
@@ -470,8 +573,22 @@ impl Encryption {
             }
             _ => return Err(sealed_error("mode does not match the key, or too short")),
         };
-        let (header, body) = data.split_at(header_len);
+        let (header, rest) = data.split_at(header_len);
         let aad = associated_data(id, header, context);
+        let body = match signature {
+            Some((public, at)) => {
+                let (body, sig) = rest.split_at(at - header_len);
+                if let Some(public) = public
+                    && UnparsedPublicKey::new(&ML_DSA_65, public)
+                        .verify(&signed_message(&aad, body), sig)
+                        .is_err()
+                {
+                    return Err(sealed_error("the sender's signature does not verify"));
+                }
+                body
+            }
+            None => rest,
+        };
         let mut body = body.to_vec();
         let plain = aes(&key)?
             .open_in_place(
@@ -569,6 +686,54 @@ fn hybrid_private(
         return Err(mismatch());
     }
     Ok((decapsulation, x25519))
+}
+
+/// What the sender signs: the associated data (format, key id, header,
+/// context) and the ciphertext with its tag.
+fn signed_message(aad: &[u8], body: &[u8]) -> Vec<u8> {
+    let mut m = Vec::with_capacity(32 + aad.len() + body.len() + 8);
+    m.extend_from_slice(b"phurax/encryption/v1/sender\0");
+    m.extend_from_slice(&(aad.len() as u64).to_be_bytes());
+    m.extend_from_slice(aad);
+    m.extend_from_slice(body);
+    m
+}
+
+/// The sender keys of a hybrid key: `signing_key` (ML-DSA-65 seed) and
+/// `verify_key` (its public key); both given, they must belong together.
+fn sender_keys(id: &str, k: &KeyConfig) -> Result<(Option<PqdsaKeyPair>, Option<Vec<u8>>)> {
+    let signing = match &k.signing_key {
+        None => None,
+        Some(seed) => {
+            let seed = decode_key(id, "signing_key", seed, SIGNING_SEED_LEN)?;
+            Some(
+                PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, &seed).map_err(|_| {
+                    config_error(format!("encryption.keys.{id}.signing_key is not valid"))
+                })?,
+            )
+        }
+    };
+    let verify = match &k.verify_key {
+        None => None,
+        Some(public) => Some(decode_key(id, "verify_key", public, VERIFY_KEY_LEN)?),
+    };
+    if let (Some(pair), Some(public)) = (&signing, &verify)
+        && pair.public_key().as_ref() != public.as_slice()
+    {
+        return Err(config_error(format!(
+            "encryption.keys.{id}.signing_key does not belong to its verify_key"
+        )));
+    }
+    Ok((signing, verify))
+}
+
+/// A new sender key pair for a hybrid key, base64url:
+/// `(signing_key, verify_key)`.
+pub fn generate_signing_key() -> Result<(String, String)> {
+    let seed = random::<SIGNING_SEED_LEN>()?;
+    let pair = PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, &seed)
+        .map_err(|_| Error::internal(std::io::Error::other("encryption: key generation failed")))?;
+    Ok((B64.encode(seed), B64.encode(pair.public_key().as_ref())))
 }
 
 /// A new key, base64url: 32 random bytes for `key`, or a hybrid
@@ -732,6 +897,110 @@ mod tests {
                     .is_err()
             );
         }
+    }
+
+    /// With a sender key pair, the back office opens only values the
+    /// holder of `signing_key` sealed: a value sealed with the public key
+    /// alone (what a database writer can do) is refused.
+    #[test]
+    fn hybrid_values_with_a_sender_key_open_only_when_signed() {
+        let (public, private) = generate_key_pair().unwrap();
+        let (signing, verify) = generate_signing_key().unwrap();
+        let (other_signing, _) = generate_signing_key().unwrap();
+        let key = |extra: &str| {
+            with(
+                &format!("[encryption.keys.pq1]\npublic_key = \"{public}\"\n{extra}"),
+                Profile::Prod,
+            )
+            .unwrap()
+        };
+        let back_office = key(&format!(
+            "private_key = \"{private}\"\nverify_key = \"{verify}\"\n"
+        ));
+        let intake = key(&format!("signing_key = \"{signing}\"\n"));
+        let writer = key("");
+        let impostor = key(&format!("signing_key = \"{other_signing}\"\n"));
+        let ctx = "patients.diagnosis:1";
+
+        // Positive: the intake's value opens.
+        let sealed = intake.seal(ctx, "J45.0").unwrap();
+        assert_eq!(back_office.open::<String>(ctx, &sealed).unwrap(), "J45.0");
+        // Context binding still holds for signed values.
+        assert!(
+            back_office
+                .open::<String>("patients.diagnosis:2", &sealed)
+                .is_err()
+        );
+
+        // A value sealed with the public key only is refused.
+        let planted = writer.seal(ctx, "MARKER").unwrap();
+        assert!(back_office.open::<String>(ctx, &planted).is_err());
+        // So is one signed with another sender key.
+        let planted = impostor.seal(ctx, "MARKER").unwrap();
+        assert!(back_office.open::<String>(ctx, &planted).is_err());
+
+        let data = B64.decode(sealed.rsplit('.').next().unwrap()).unwrap();
+        let forged = |d: &[u8]| format!("pxe1.pq1.{}", B64.encode(d));
+        // An altered signature, header or ciphertext is refused.
+        for i in [0, 1, data.len() - SIGNATURE_LEN - 1, data.len() - 1] {
+            let mut d = data.clone();
+            d[i] ^= 1;
+            assert!(
+                back_office.open::<String>(ctx, &forged(&d)).is_err(),
+                "byte {i}"
+            );
+        }
+        // Stripping the signature (and relabelling the mode) does not help.
+        let mut stripped = data[..data.len() - SIGNATURE_LEN].to_vec();
+        assert!(back_office.open::<String>(ctx, &forged(&stripped)).is_err());
+        stripped[0] = HYBRID;
+        assert!(back_office.open::<String>(ctx, &forged(&stripped)).is_err());
+
+        // Without verify_key (keys configured before), signed and unsigned
+        // values open as before.
+        let legacy = key(&format!("private_key = \"{private}\"\n"));
+        assert_eq!(legacy.open::<String>(ctx, &sealed).unwrap(), "J45.0");
+        assert_eq!(
+            legacy
+                .open::<String>(ctx, &writer.seal(ctx, "x").unwrap())
+                .unwrap(),
+            "x"
+        );
+
+        // An instance that requires signatures cannot seal without signing.
+        let e = back_office.seal(ctx, "x").unwrap_err().to_string();
+        assert!(e.contains("signing_key"), "{e}");
+        // With both, it seals values it opens itself (reseal).
+        let both = key(&format!(
+            "private_key = \"{private}\"\nsigning_key = \"{signing}\"\nverify_key = \"{verify}\"\n"
+        ));
+        let resealed = both.seal(ctx, "y").unwrap();
+        assert_eq!(back_office.open::<String>(ctx, &resealed).unwrap(), "y");
+    }
+
+    #[test]
+    fn sender_key_mistakes_stop_the_start() {
+        let (public, _) = generate_key_pair().unwrap();
+        let (signing, _) = generate_signing_key().unwrap();
+        let (_, other_verify) = generate_signing_key().unwrap();
+        let err = |toml: String| match with(&toml, Profile::Prod) {
+            Ok(_) => panic!("accepted {toml}"),
+            Err(e) => e.to_string(),
+        };
+        let e = err(format!(
+            "[encryption.keys.pq1]\npublic_key = \"{public}\"\nsigning_key = \"{signing}\"\n\
+             verify_key = \"{other_verify}\"\n"
+        ));
+        assert!(e.contains("does not belong"), "{e}");
+        let e = err(format!(
+            "[encryption.keys.k1]\nkey = \"{}\"\nverify_key = \"{other_verify}\"\n",
+            generate_key().unwrap()
+        ));
+        assert!(e.contains("hybrid"), "{e}");
+        let e = err(format!(
+            "[encryption.keys.pq1]\npublic_key = \"{public}\"\nverify_key = \"AAAA\"\n"
+        ));
+        assert!(e.contains("verify_key"), "{e}");
     }
 
     #[test]
