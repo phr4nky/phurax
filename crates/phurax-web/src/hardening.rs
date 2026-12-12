@@ -956,6 +956,14 @@ impl Windows {
     }
 }
 
+/// Whether a path is a health probe (`/q/health` or a path below it, whole
+/// segments: not `/q/healthz`), which rate limits never count.
+#[doc(hidden)]
+pub fn is_health_probe(path: &str) -> bool {
+    path.strip_prefix("/q/health")
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
 struct RateLimiter {
     limit: u32,
     trusted: Arc<[phurax_core::IpNet]>,
@@ -972,7 +980,7 @@ impl RateLimiter {
 
     async fn check(&self, req: Request, next: Next) -> Response {
         // Health probes come from the platform and must never be throttled.
-        if req.uri().path().starts_with("/q/health") {
+        if is_health_probe(req.uri().path()) {
             return next.run(req).await;
         }
         let Some(client) = self.client(&req) else {
@@ -1269,6 +1277,51 @@ mod tests {
             w.hit(ip(1), 10, 100, t).is_some(),
             "the others stay limited"
         );
+    }
+
+    /// Only `/q/health` and the paths below it skip the per-client limit,
+    /// not every path that starts with those letters.
+    #[tokio::test]
+    async fn only_health_probes_skip_the_rate_limit() {
+        let limiter = Arc::new(RateLimiter {
+            limit: 1,
+            trusted: Arc::from(Vec::new()),
+            ipv6_prefix: IPV6_PREFIX,
+            windows: Mutex::new(Windows::new()),
+        });
+        let router =
+            axum::Router::new()
+                .fallback(|| async { "marker" })
+                .layer(axum::middleware::from_fn(
+                    move |req: Request, next: Next| {
+                        let limiter = limiter.clone();
+                        async move { limiter.check(req, next).await }
+                    },
+                ));
+        let call =
+            |path: &str| {
+                let mut req = Request::builder()
+                    .uri(path)
+                    .body(axum::body::Body::empty())
+                    .unwrap();
+                req.extensions_mut().insert(axum::extract::ConnectInfo(
+                    std::net::SocketAddr::from(([203, 0, 113, 7], 4711)),
+                ));
+                let router = router.clone();
+                async move {
+                    tower::ServiceExt::oneshot(router, req)
+                        .await
+                        .unwrap()
+                        .status()
+                }
+            };
+        assert_eq!(call("/q/healthz").await, StatusCode::OK);
+        for path in ["/q/healthz", "/q/health-details", "/q/healthy", "/other"] {
+            assert_eq!(call(path).await, StatusCode::TOO_MANY_REQUESTS, "{path}");
+        }
+        for path in ["/q/health", "/q/health/ready", "/q/health/live"] {
+            assert_eq!(call(path).await, StatusCode::OK, "{path}");
+        }
     }
 
     #[test]
