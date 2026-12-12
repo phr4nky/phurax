@@ -802,6 +802,14 @@ All notable changes to this project are documented here. The format follows
 - `cargo-phurax` runs as `cargo-phurax <command>` as well as `cargo phurax <command>`.
 
 ### Security
+- LLM personal data: a placeholder is put back only where the redactor finds exactly that value
+  again (`restore`, the agent conversation, tool arguments, streamed answers). Digits or letters
+  next to a placeholder that a pattern takes in (`[CARD_1] 9`, `9 [CARD_1]`, `[IBAN_1] 12`,
+  `[CARD_1]9`) made the value longer, failed its check digit and sent it to the provider in clear
+  on the next turn, to the auto-approval reviewer, or with history an application or AG-UI client
+  sends again; such placeholders now stay. Values already replaced in a request are also replaced
+  wherever they are written (a tool result `ref4111…`), and the built-in patterns use ASCII word
+  boundaries, so a value glued to text of another script (`请联系ada@example.com`) is found.
 - `cargo-phurax audit` no longer lets cargo or cargo-deny write `Cargo.lock`: `cargo metadata`
   and cargo-deny (whose `cargo fetch` ran also with `--metadata-path`) run with `--locked`. Before,
   a checkout whose `Cargo.lock` was a symbolic link (also a dangling one) got the file it pointed

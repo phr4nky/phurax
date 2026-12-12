@@ -328,10 +328,15 @@ fn skip_key(held: &mut Held) -> bool {
 /// it continues a link. A very long word is kept as a short stand-in that
 /// says the same.
 fn remember_last_word(before: &mut String, out: &str) {
-    match out.rfind(pii::ends_word) {
-        Some(i) => *before = out[i + 1..].to_string(),
-        None => before.push_str(out),
+    // The last word, and at least the last `CONFIRM_LEAD` bytes: digits
+    // before a value in the next piece keep it a placeholder.
+    before.push_str(out);
+    let word = before.rfind(pii::ends_word).map_or(0, |i| i + 1);
+    let mut keep = word.min(before.len().saturating_sub(pii::CONFIRM_LEAD));
+    while !before.is_char_boundary(keep) {
+        keep -= 1;
     }
+    before.drain(..keep);
     if before.len() > 4096 {
         *before = if pii::is_link(before) {
             "//".to_string()
@@ -776,6 +781,42 @@ mod tests {
         let deltas = Deltas::new(tx, Some(redaction.clone()), None);
         deltas.push(&format!("{placeholder}{}", ";".repeat(400)));
         assert!(collect(&mut rx).concat().starts_with(&placeholder));
+    }
+
+    /// F-018/F-023: a stream puts a value back only where the redactor finds
+    /// it again in the whole answer, whatever the pieces: digits before or
+    /// after it in another piece (`9 ` | `[CARD_1]`, `[CARD_1] ` | `9`)
+    /// keep the placeholder, as `restore` of the whole answer does.
+    #[test]
+    fn values_glued_across_pieces_stay_placeholders() {
+        let redactor = pii::Redactor::standard();
+        let mut redaction = pii::Redaction::default();
+        redactor.redact("card 4111111111111111", &mut redaction);
+        for answer in [
+            "total 9 [CARD_1] ok",
+            "card [CARD_1] 9 ok",
+            "card [CARD_1]-9",
+            "card [CARD_1] 9",
+            "card [CARD_1], fine",
+            "card [CARD_1]",
+        ] {
+            let want = redaction.restore(answer);
+            for step in 1..12 {
+                let (tx, mut rx) = mpsc::unbounded_channel();
+                let deltas = Deltas::new(tx, Some(redaction.clone()), None);
+                stream(answer, &deltas, step);
+                let got = collect(&mut rx).concat();
+                assert_eq!(got, want, "{answer} by {step}");
+            }
+        }
+        assert_eq!(
+            redaction.restore("card [CARD_1], fine"),
+            "card 4111111111111111, fine"
+        );
+        assert_eq!(
+            redaction.restore("card [CARD_1] 9 ok"),
+            "card [CARD_1] 9 ok"
+        );
     }
 
     fn stream(answer: &str, deltas: &Deltas, step: usize) {

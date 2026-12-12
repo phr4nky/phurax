@@ -47,27 +47,33 @@ impl Redactor {
         Self {
             // Most specific first: an IBAN or card number contains digit
             // runs the phone pattern would also take. Digits are ASCII only
-            // (`[0-9]`, not Unicode `\d`), as the checks below expect.
+            // (`[0-9]`, not Unicode `\d`), as the checks below expect. Word
+            // boundaries are ASCII (`(?-u:\b)`): a value glued to a letter
+            // of another script (`请联系ada@example.com`) is found too.
             kinds: vec![
                 kind(
                     "EMAIL",
-                    r"(?i)\b[a-z0-9._%+-]+@[a-z0-9-]+(?:\.[a-z0-9-]+)*\.[a-z]{2,}\b",
+                    r"(?i)(?-u:\b)[a-z0-9._%+-]+@[a-z0-9-]+(?:\.[a-z0-9-]+)*\.[a-z]{2,}(?-u:\b)",
                     None,
                 ),
                 kind(
                     "IBAN",
-                    r"\b[A-Z]{2}[0-9]{2}(?: ?[A-Z0-9]{4}){2,7}(?: ?[A-Z0-9]{1,3})?\b",
+                    r"(?-u:\b)[A-Z]{2}[0-9]{2}(?: ?[A-Z0-9]{4}){2,7}(?: ?[A-Z0-9]{1,3})?(?-u:\b)",
                     Some(iban_valid),
                 ),
-                kind("CARD", r"\b(?:[0-9][ -]?){12,18}[0-9]\b", Some(luhn_valid)),
+                kind(
+                    "CARD",
+                    r"(?-u:\b)(?:[0-9][ -]?){12,18}[0-9](?-u:\b)",
+                    Some(luhn_valid),
+                ),
                 kind(
                     "PHONE",
-                    r"(?:(?:\+|\b00)[1-9][0-9]{0,2}[ /.-]?|\b0)\(?[1-9][0-9]{0,4}\)?(?:[ /.-]?[0-9]{2,}){1,4}\b",
+                    r"(?:(?:\+|(?-u:\b)00)[1-9][0-9]{0,2}[ /.-]?|(?-u:\b)0)\(?[1-9][0-9]{0,4}\)?(?:[ /.-]?[0-9]{2,}){1,4}(?-u:\b)",
                     Some(phone_digits),
                 ),
                 kind(
                     "IP",
-                    r"\b(?:25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])(?:\.(?:25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])){3}\b",
+                    r"(?-u:\b)(?:25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])(?:\.(?:25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])){3}(?-u:\b)",
                     None,
                 ),
             ],
@@ -105,9 +111,19 @@ impl Redactor {
     }
 
     /// The text with personal data replaced; what was replaced is added to
-    /// `found`.
+    /// `found`. Values `found` already holds are replaced wherever they are
+    /// written, also where the patterns alone would miss them (glued to a
+    /// letter or to more digits).
     pub fn redact(&self, text: &str, found: &mut Redaction) -> String {
+        if found.redactor.is_none() {
+            found.redactor = Some(self.clone());
+        }
         let mut text = text.to_string();
+        for (p, v) in &found.values {
+            if text.contains(v.as_str()) {
+                text = text.replace(v.as_str(), p);
+            }
+        }
         for kind in &self.kinds {
             let mut out = String::with_capacity(text.len());
             let mut last = 0;
@@ -156,6 +172,9 @@ pub struct Redaction {
     /// `(placeholder, value)`.
     values: Vec<(String, String)>,
     counts: BTreeMap<String, usize>,
+    /// What found the values: a value is put back only where it finds it
+    /// again (see [`confirm`](Self::confirm)).
+    redactor: Option<Redactor>,
 }
 
 impl Redaction {
@@ -195,6 +214,9 @@ impl Redaction {
     /// [`glued_after`](Self::glued_after)). Text that steers the model (a document, a tool
     /// result) could otherwise have it write the caller's data into a URL of
     /// its own, which a frontend fetches when it renders the answer.
+    ///
+    /// A value is also put back only where the redactor finds exactly it
+    /// again (see [`confirm`](Self::confirm)): `[CARD_1] 9` stays as it is.
     ///
     /// ```
     /// # use phurax_llm::pii::{Redaction, Redactor};
@@ -247,6 +269,7 @@ impl Redaction {
         let context = &before[word_start..];
         let links = crate::markup::link_ranges(text);
         let mut out = String::with_capacity(text.len());
+        let mut spans: Vec<(usize, &str, &str)> = Vec::new();
         let mut last = 0;
         let mut i = 0;
         // Where the current word begins (`None`: in the first word, which
@@ -319,13 +342,72 @@ impl Redaction {
                 } else {
                     ends_glued(&out)
                 }
-                || self.glued_after(&text[at + p.len()..], complete) != Glue::No;
+                || self.glued_after(&text[at + p.len()..], complete) != Glue::No
+                || (!complete && may_extend(&text[at + p.len()..]));
+            if !glued {
+                spans.push((out.len(), p, v));
+            }
             out.push_str(if glued { p } else { v });
             i = at + p.len();
             last = i;
         }
         out.push_str(&text[last..]);
-        out
+        let mut tail = before.len().saturating_sub(CONFIRM_LEAD);
+        while !before.is_char_boundary(tail) {
+            tail += 1;
+        }
+        self.confirm(&before[tail..], &out, &spans)
+    }
+
+    /// `out` with the values at `spans` (`(where in out, placeholder,
+    /// value)`) kept only where the redactor finds exactly that value again
+    /// in `lead` + `out`; the others become their placeholders again,
+    /// until all that are left are found. Text after a value that the
+    /// pattern takes in (`4111111111111111 9`) would make it longer, fail
+    /// its check and pass the next redaction in clear: the conversation of
+    /// an agent, history an application sends again, the auto-approval
+    /// reviewer.
+    fn confirm(&self, lead: &str, out: &str, spans: &[(usize, &str, &str)]) -> String {
+        let Some(redactor) = &self.redactor else {
+            return out.to_string();
+        };
+        if spans.is_empty() {
+            return out.to_string();
+        }
+        let mut gaps = Vec::with_capacity(spans.len() + 1);
+        let mut last = 0;
+        for (at, _, v) in spans {
+            gaps.push(&out[last..*at]);
+            last = at + v.len();
+        }
+        gaps.push(&out[last..]);
+        let mut kept = vec![true; spans.len()];
+        loop {
+            let mut text = lead.to_string();
+            let mut ranges = Vec::with_capacity(spans.len());
+            for (i, (_, p, v)) in spans.iter().enumerate() {
+                text.push_str(gaps[i]);
+                let start = text.len();
+                text.push_str(if kept[i] { v } else { p });
+                ranges.push(start..text.len());
+            }
+            text.push_str(gaps[spans.len()]);
+            let found: std::collections::HashSet<(usize, usize)> = redactor
+                .find(&text)
+                .into_iter()
+                .map(|(r, _)| (r.start, r.end))
+                .collect();
+            let mut changed = false;
+            for (i, r) in ranges.iter().enumerate() {
+                if kept[i] && !found.contains(&(r.start, r.end)) {
+                    kept[i] = false;
+                    changed = true;
+                }
+            }
+            if !changed {
+                return text.split_off(lead.len());
+            }
+        }
     }
 
     /// The placeholder `text` begins with, and its value.
@@ -409,7 +491,8 @@ impl Redaction {
         while let Some(off) = text[i..].find('[') {
             let at = i + off;
             if let Some((p, _)) = self.placeholder_at(&text[at..])
-                && self.glued_after(&text[at + p.len()..], false) == Glue::Unknown
+                && (self.glued_after(&text[at + p.len()..], false) == Glue::Unknown
+                    || may_extend(&text[at + p.len()..]))
             {
                 return Some(at);
             }
@@ -419,15 +502,33 @@ impl Redaction {
     }
 
     /// The text with every placeholder replaced, links included (for the
-    /// conversation itself, which is redacted again before it is sent).
+    /// conversation itself, which is redacted again before it is sent),
+    /// where the redactor finds the value again (see
+    /// [`confirm`](Self::confirm)).
     pub(crate) fn restore_all(&self, text: &str) -> String {
-        let mut text = text.to_string();
-        for (p, v) in &self.values {
-            if text.contains(p.as_str()) {
-                text = text.replace(p.as_str(), v);
+        if self.values.is_empty() || !text.contains('[') {
+            return text.to_string();
+        }
+        let mut out = String::with_capacity(text.len());
+        let mut spans: Vec<(usize, &str, &str)> = Vec::new();
+        let mut i = 0;
+        while let Some(off) = text[i..].find('[') {
+            let at = i + off;
+            out.push_str(&text[i..at]);
+            match self.placeholder_at(&text[at..]) {
+                Some((p, v)) => {
+                    spans.push((out.len(), p, v));
+                    out.push_str(v);
+                    i = at + p.len();
+                }
+                None => {
+                    out.push('[');
+                    i = at + 1;
+                }
             }
         }
-        text
+        out.push_str(&text[i..]);
+        self.confirm("", &out, &spans)
     }
 
     /// Restores every string inside a JSON value.
@@ -445,6 +546,10 @@ impl Redaction {
 /// glues onto the value (see [`Redaction::glued_after`]).
 pub(crate) const GLUE_SPAN: usize = 256;
 
+/// How much of the text before a piece (in bytes) a value put back at its
+/// start is judged with (see [`Redaction::confirm`]).
+pub(crate) const CONFIRM_LEAD: usize = 64;
+
 /// Character references are read back this far (bytes) from where they
 /// end (`&CounterClockwiseContourIntegral;` is the longest name).
 const REFERENCE: usize = 48;
@@ -457,6 +562,18 @@ pub(crate) enum Glue {
     No,
     /// Not known before more text arrives.
     Unknown,
+}
+
+/// Whether the text after a placeholder, cut off where a stream holds,
+/// may still become part of the value as the patterns read it (a
+/// separator, then digits: `[CARD_1] ` before `9`): nothing yet, or one
+/// separator a pattern allows within a value. Held back until known, so
+/// [`Redaction::confirm`] sees what follows.
+fn may_extend(after: &str) -> bool {
+    after.len() <= 1
+        && after
+            .chars()
+            .all(|c| matches!(c, ' ' | '-' | '/' | '.' | '('))
 }
 
 /// [`Redaction::glued_after`] for one reading of the text after a
@@ -721,6 +838,90 @@ mod tests {
 
     /// A placeholder inside a tag the text ends in (no `>`) stays:
     /// a renderer closes that tag with its own markup.
+    /// F-018/F-023: a value is put back only where a later redaction (of
+    /// the conversation, of history the application sends again) finds it
+    /// again. Digits or letters next to a placeholder that the pattern
+    /// takes in (`[CARD_1] 9`, `9 [CARD_1]`, `[IBAN_1] 12`, `[CARD_1]9`)
+    /// would make the value longer, fail its check digit and go to the
+    /// provider in clear.
+    #[test]
+    fn values_are_put_back_only_where_they_are_found_again() {
+        let r = Redactor::standard();
+        let mut found = Redaction::default();
+        r.redact(
+            "card 4111111111111111, iban BE68539007547034, mail ada@example.com",
+            &mut found,
+        );
+        for t in [
+            "[CARD_1] 9",
+            "9 [CARD_1]",
+            "[CARD_1]9",
+            "1 [CARD_1] 2",
+            "[CARD_1]-9",
+            "[IBAN_1] 12",
+            "[IBAN_1]1234",
+            "x [CARD_1] 9 and [EMAIL_1]",
+        ] {
+            for out in [found.restore(t), found.restore_all(t)] {
+                let mut again = Redaction::default();
+                let sent = r.redact(&out, &mut again);
+                assert!(
+                    !sent.contains("4111111111111111") && !sent.contains("BE68539007547034"),
+                    "{t:?} -> {out:?} -> {sent:?}"
+                );
+            }
+            let mut json = serde_json::json!({ "q": t, "list": [t] });
+            found.restore_json(&mut json);
+            let sent = r.redact(&json.to_string(), &mut Redaction::default());
+            assert!(!sent.contains("4111111111111111"), "{json}");
+        }
+        // Values that are found again are put back, also next to others.
+        assert_eq!(found.restore("[CARD_1] 9"), "[CARD_1] 9");
+        assert_eq!(
+            found.restore("Card [CARD_1], mail [EMAIL_1]."),
+            "Card 4111111111111111, mail ada@example.com."
+        );
+        assert_eq!(
+            found.restore_all("pay [CARD_1] to [IBAN_1]"),
+            "pay 4111111111111111 to BE68539007547034"
+        );
+        assert_eq!(
+            found.restore_all("x [CARD_1] 9 and [EMAIL_1]"),
+            "x [CARD_1] 9 and ada@example.com"
+        );
+        // A stream piece: the end of the text before counts.
+        assert_eq!(
+            found.restore_after("total 9 ", "[CARD_1] ok"),
+            "[CARD_1] ok"
+        );
+        assert_eq!(
+            found.restore_after("total: ", "[CARD_1] ok"),
+            "4111111111111111 ok"
+        );
+    }
+
+    /// F-023: within one request a value already replaced is found again
+    /// wherever it is written, also where the pattern alone misses it
+    /// (glued to a letter: a tool that returns `ref4111111111111111`).
+    #[test]
+    fn known_values_are_found_wherever_they_are() {
+        let r = Redactor::standard();
+        let mut found = Redaction::default();
+        r.redact("card 4111111111111111", &mut found);
+        assert_eq!(r.redact("ref4111111111111111", &mut found), "ref[CARD_1]");
+        assert_eq!(r.redact("4111111111111111X", &mut found), "[CARD_1]X");
+        // Without it, the pattern misses them (as before).
+        let fresh = r.redact("ref4111111111111111", &mut Redaction::default());
+        assert_eq!(fresh, "ref4111111111111111");
+        // Word boundaries are ASCII: a value glued to a letter of another
+        // script is found (it was not, and so went out in clear).
+        let cjk = r.redact(
+            "\u{8bf7}\u{8054}\u{7cfb}ada@example.com",
+            &mut Redaction::default(),
+        );
+        assert_eq!(cjk, "\u{8bf7}\u{8054}\u{7cfb}[EMAIL_1]");
+    }
+
     #[test]
     fn placeholders_in_a_tag_left_open_stay() {
         let (_, found) = redact("ada@example.com");
