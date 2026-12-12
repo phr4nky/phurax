@@ -2693,8 +2693,9 @@ pub struct Customer {
   request or a downloaded project that would run the project's command. A `rust-toolchain.toml`
   with a `path =` toolchain does the same: rustup runs the checkout's own `cargo` before
   cargo-phurax ever starts, so cargo-phurax cannot even warn about it. `cargo-phurax …` cannot
-  be redirected by a checkout. cargo-phurax warns when it finds such an alias, and refuses to run
-  when cargo started it while one is visible.
+  be redirected by a checkout. cargo-phurax warns when it finds such an alias (also in a file
+  the configuration pulls in with `include`), and refuses to run when cargo started it while one
+  is visible.
 - **Commands that build the application run the repository's code**: `dev`, `verify`, `routes`,
   `proto`, `api-diff`, `cbom`, `aibom`, `third-parties`, `threat-model` and `data-map` build the
   project and run it (build scripts, proc macros, the application itself), whatever directory

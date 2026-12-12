@@ -55,13 +55,24 @@ pub fn neutral_dir(project: &Path, cargo_home: Option<&Path>) -> PathBuf {
 
 /// The cargo configuration files of the project that cargo started in
 /// `dir` would read (`.cargo/config.toml`, `.cargo/config` in `dir` and its
-/// parents), without the user's own one in `cargo_home`.
+/// parents, and the files they `include`), without the user's own one in
+/// `cargo_home`.
 pub fn project_configs(dir: &Path, cargo_home: Option<&Path>) -> Vec<PathBuf> {
     dir.ancestors()
         .map(|d| d.join(".cargo"))
         .filter(|d| cargo_home.is_none_or(|h| d != h))
         .flat_map(|d| [d.join("config.toml"), d.join("config")])
         .filter(|f| f.is_file())
+        .flat_map(|f| {
+            let mut files = vec![f.clone()];
+            files.extend(
+                crate::shadow::with_includes(&f)
+                    .into_iter()
+                    .map(|(p, _)| p)
+                    .filter(|p| *p != f),
+            );
+            files
+        })
         .collect()
 }
 
@@ -180,6 +191,20 @@ mod tests {
         let hint = config_hint(&found);
         assert!(hint.contains("--checkout-config"), "{hint}");
         assert!(hint.contains("config.toml"), "{hint}");
+        // Files it includes are part of it.
+        std::fs::write(
+            project.join(".cargo/config.toml"),
+            "include = [\"more.toml\"]\n",
+        )
+        .unwrap();
+        std::fs::write(project.join(".cargo/more.toml"), "[build]\n").unwrap();
+        assert_eq!(
+            project_configs(&project, Some(&home)),
+            vec![
+                project.join(".cargo/config.toml"),
+                project.join(".cargo/more.toml")
+            ]
+        );
     }
 
     /// End to end with the cargo running these tests: a `[build] rustc` in
