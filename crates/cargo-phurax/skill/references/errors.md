@@ -107,6 +107,7 @@ A start error is a `configuration error:` line that names the key or environment
 | `` `auth.oidc.issuers.<name>.permissions_claim` would take permissions from another identity provider's tokens `` | Remove `permissions_claim` there, or set `trust_roles = true` under the issuer if its admins are trusted with this application's permissions. |
 | `app.name (or app.namespace) must be set in prod when Redis is used` | Set `[app] name = "orders"` (or `PHURAX_APP__NAME`); staging and prod on one Redis need two values. |
 | `app.store_secret must be at least 32 bytes` | `PHURAX_APP__STORE_SECRET=$(openssl rand -base64 48)`, the same on every instance. |
+| `app.store_secret is not set: llm.approvals.store = "redis" …` (prod) | Set `PHURAX_APP__STORE_SECRET` (32+ bytes, the same on every instance), or keep paused runs in `[llm.approvals] store = "memory"`. |
 | `mcp.resource is missing` (prod with OIDC) | Set `[mcp] resource` to the public URL of the MCP endpoint, e.g. `"https://api.example.com/mcp"`. |
 | `grpc.max_health_watchers and max_health_watchers_per_client must be at least 1` | Use a positive number (defaults 100 and a tenth of it). To turn gRPC Health off, set `[grpc] health = false`. |
 | Dev Service images cannot be pulled | `[devservices] registry = "registry.corp/mirror"`, or one image with `[devservices.<name>] image`. |

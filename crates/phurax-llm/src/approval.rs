@@ -11,8 +11,8 @@
 //!
 //! A waiting run is kept in the approval store
 //! (`[llm.approvals] store = "memory" | "redis"`, `ttl_secs`; in Redis bound
-//! to `app.namespace` and, with `app.store_secret`, to an HMAC as sessions
-//! are) and the reply carries a [`PendingApproval`]. Who may decide is the
+//! to `app.namespace` and, with `app.store_secret` (required in prod), to an
+//! HMAC as sessions are) and the reply carries a [`PendingApproval`]. Who may decide is the
 //! agent's `approvers`, not the list kept with the run. [`Agent::approve`](crate::agent::Agent::approve)
 //! or [`reject`](crate::agent::Agent::reject) continues it, once: the store
 //! hands a paused run out a single time, so two approvals never run a tool
@@ -306,13 +306,17 @@ pub(crate) mod redis_store {
                      (PHURAX_APP__STORE_SECRET; e.g. `openssl rand -base64 48`)"
                 )));
             }
+            // Unlike sessions (a warning only), a paused run names the
+            // caller and the rights its tool runs with: without the secret a
+            // Redis writer could plant one as anybody, so prod does not start.
             if secret.is_none() && !config.profile().is_dev_or_test() {
-                tracing::warn!(
-                    "app.store_secret is not set: paused agent runs in Redis are bound to the \
-                     namespace only, so anyone who can write to that Redis can plant one that \
-                     runs a tool as any caller; set PHURAX_APP__STORE_SECRET (32+ bytes, the \
-                     same on every instance)"
-                );
+                return Err(Error::config(
+                    "app.store_secret is not set: llm.approvals.store = \"redis\" keeps paused \
+                     agent runs in Redis, bound to the namespace only, so anyone who can write to \
+                     that Redis could plant one that runs a tool as any caller; set \
+                     PHURAX_APP__STORE_SECRET (32+ bytes, the same on every instance; e.g. \
+                     `openssl rand -base64 48`) or use llm.approvals.store = \"memory\"",
+                ));
             }
             Ok(Self::new(namespace, secret.as_deref()))
         }
@@ -939,6 +943,29 @@ mod tests {
         let changed = sealed.replace("sam", "eve");
         assert_eq!(app.open("phurax:shop:llm:approval:apr_1", &changed), None);
         assert_eq!(app.open("phurax:shop:llm:approval:apr_1", "4:shop:"), None);
+    }
+
+    /// K06: in prod, paused runs in Redis need `app.store_secret`: without
+    /// it a Redis writer could plant a run as any caller, so the start
+    /// fails; dev and test still start without one.
+    #[cfg(feature = "redis")]
+    #[test]
+    fn redis_runs_need_a_store_secret_in_prod() {
+        use phurax_core::{Config, Profile};
+        use redis_store::Binding;
+        let load =
+            |toml: &str, profile| Binding::load(&Config::from_toml_str(toml, profile).unwrap());
+        let err = load("[app]\nnamespace = \"shop\"", Profile::Prod)
+            .err()
+            .expect("refused")
+            .to_string();
+        assert!(err.contains("app.store_secret"), "{err}");
+        assert!(err.contains("llm.approvals.store"), "{err}");
+        let with_secret =
+            "[app]\nnamespace = \"shop\"\nstore_secret = \"MARKER-store-secret-0123456789abcdef\"";
+        assert!(load(with_secret, Profile::Prod).is_ok());
+        assert!(load("[app]\nnamespace = \"shop\"", Profile::Dev).is_ok());
+        assert!(load("[app]\nnamespace = \"shop\"", Profile::Test).is_ok());
     }
 
     /// The HMAC is HMAC-SHA256 (RFC 4231, test cases 2 and 6).

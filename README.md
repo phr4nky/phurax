@@ -777,7 +777,8 @@ let reply = self.agent.approval_reply(&principal, &id).await?;
   ends with `429`) or `"redis"` (shared,
   feature `redis`, keys under `phurax:<app.namespace>:llm:approval:`) for `ttl_secs` (default
   86400); with `app.store_secret` the runs carry an HMAC like sessions, so a Redis writer without
-  the secret cannot plant one, and the approver roles are always the agent's declared `approvers`. The caller's access token is not kept. A run whose caller's token expires can no longer
+  the secret cannot plant one (in prod `store = "redis"` does not start without the secret: a
+  planted run would run a tool as any caller), and the approver roles are always the agent's declared `approvers`. The caller's access token is not kept. A run whose caller's token expires can no longer
   be decided (`409`). Callers without a token expiry (API keys without one, passkey sessions,
   client certificates), and callers whose credential the server can revoke (API keys, browser and
   passkey sessions, even with a later expiry), can be approved for `requester_ttl_secs` (default
@@ -3837,7 +3838,8 @@ start fails otherwise, because the executable's name (often `server` in containe
 separate applications. The namespace only keeps honest applications apart: set `app.store_secret`
 to add an HMAC-SHA256 over the namespace, the key and the value, so a client that can write to the
 Redis but does not know the secret cannot plant or move these records. Without it, prod logs a
-warning at start; a secret shorter than 32 bytes stops the start. Setting or changing the secret
+warning at start, and with `[llm.approvals] store = "redis"` the start fails (a planted paused
+run would run a tool as any caller); a secret shorter than 32 bytes stops the start. Setting or changing the secret
 ends the stored sessions, tickets, passkeys and paused agent runs. The HMAC stops forged values but not replays:
 someone who can read and write the Redis can put back an older value under the same key, for
 example a passkey list from before a passkey was removed. Restrict Redis access as well.
@@ -3860,7 +3862,7 @@ with the name of the variable to set.
 | `server.host`          | `127.0.0.1` (dev/test), `0.0.0.0` (prod) |
 | `server.port`          | `8080` (random in test)                  |
 | `app.name` / `app.namespace` | required in prod when Redis is used |
-| `app.store_secret`     | unset (prod logs a warning when Redis is used) |
+| `app.store_secret`     | unset (prod logs a warning when Redis is used; required in prod with `llm.approvals.store = "redis"`) |
 | `log.level` / `log.format` | `info` / `pretty` (dev/test), `json` (prod) |
 | `db.url`               | Dev Service in dev/test                  |
 | `db.migrate_at_start`  | `true` in dev/test, `false` in prod      |
