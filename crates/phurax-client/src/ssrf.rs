@@ -15,6 +15,9 @@ pub fn forbidden_reason(ip: IpAddr) -> Option<&'static str> {
 }
 
 fn v4_reason(ip: Ipv4Addr) -> Option<&'static str> {
+    if ip == Ipv4Addr::new(168, 63, 129, 16) {
+        return Some("Azure WireServer, host fabric metadata (168.63.129.16)");
+    }
     let [a, b, c, _] = ip.octets();
     Some(match (a, b, c) {
         (0, _, _) => "unspecified (0.0.0.0/8)",
@@ -198,6 +201,12 @@ mod tests {
             "ff02::1",
             "2001:db8::1",
             "2001::1",
+            // K40: well-known cloud metadata and fabric addresses.
+            "168.63.129.16",
+            "::ffff:168.63.129.16",
+            "100.100.100.200",
+            "192.0.0.192",
+            "fd00:ec2::254",
         ] {
             assert!(blocked(ip), "{ip}");
         }
@@ -211,6 +220,8 @@ mod tests {
             "::ffff:0:8.8.8.8",
             "2002:0808:0808::",
             "64:ff9b:2::1",
+            "168.63.129.15",
+            "168.63.129.17",
         ] {
             assert!(!blocked(ip), "{ip}");
         }

@@ -2503,7 +2503,8 @@ let user: Option<User> = self.payments.get_json_opt(&format!("/users/{}", encode
 Server-side request forgery is refused by default:
 
 - Addresses are checked where the connection is made: a name that resolves to loopback, private,
-  link-local (cloud metadata `169.254.169.254`), CGNAT, multicast or reserved ranges is refused,
+  link-local (cloud metadata `169.254.169.254`), the Azure WireServer `168.63.129.16`, CGNAT
+  (also Alibaba's metadata `100.100.100.200`), multicast or reserved ranges is refused,
   also after DNS rebinding. IP literals are checked before the request, including IPv4 mapped
   into IPv6, NAT64 (also the local-use `64:ff9b:1::/48`), SIIT (`::ffff:0:a.b.c.d`), 6to4 and
   decimal forms like `http://2130706433/`, and so are `localhost` and `*.localhost` (`400`).
