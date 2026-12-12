@@ -553,8 +553,13 @@ impl TicketStore for MemoryTicketStore {
         Box::pin(async move {
             let now = Instant::now();
             let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
-            if held.len() >= self.max {
-                held.retain(|_, (expires, _)| *expires > now);
+            // At most `max` subjects, like the tickets: those whose count
+            // expired or whose tickets were all used make room first.
+            if held.len() >= self.max && !held.contains_key(subject) {
+                held.retain(|_, (expires, count)| *expires > now && *count > 0);
+                if held.len() >= self.max {
+                    return Err(Error::unavailable("too many unused WebSocket tickets"));
+                }
             }
             let entry = held.entry(subject.to_string()).or_insert((now, 0));
             if entry.0 <= now {
@@ -867,6 +872,28 @@ mod tests {
             b = b.header(*n, *v);
         }
         is_handshake(&b.body(axum::body::Body::empty()).unwrap())
+    }
+
+    /// The per-subject counts of the memory store stay within its size: a
+    /// flood of distinct subjects within the ticket lifetime is refused
+    /// once it is full, and subjects without unused tickets make room.
+    #[tokio::test]
+    async fn the_memory_store_counts_at_most_max_subjects() {
+        let store = MemoryTicketStore::new(3);
+        let ttl = Duration::from_secs(300);
+        for i in 0..3 {
+            assert_eq!(store.hold(&format!("user-{i}"), ttl).await.unwrap(), 1);
+        }
+        for i in 3..100 {
+            assert!(store.hold(&format!("user-{i}"), ttl).await.is_err(), "{i}");
+        }
+        assert!(store.held.lock().unwrap().len() <= 3);
+        // Known subjects still count on.
+        assert_eq!(store.hold("user-0", ttl).await.unwrap(), 2);
+        // A subject whose tickets were all used makes room.
+        store.release("user-1").await.unwrap();
+        assert_eq!(store.hold("user-new", ttl).await.unwrap(), 1);
+        assert!(store.held.lock().unwrap().len() <= 3);
     }
 
     #[test]
