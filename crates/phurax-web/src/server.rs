@@ -197,6 +197,10 @@ struct Activity {
     requested: AtomicBool,
     open: AtomicUsize,
     request_ms: AtomicU64,
+    /// When a request or response body last moved a frame: what keeps a
+    /// connection with open requests from being idle (HTTP/2 PING and
+    /// WINDOW_UPDATE frames move bytes, not requests).
+    progress_ms: AtomicU64,
     /// Set by [`ConnectionActivity::close`]: every read and write fails
     /// from then on, also through an upgraded socket's halves.
     closed: AtomicBool,
@@ -212,6 +216,7 @@ impl Activity {
             requested: AtomicBool::new(false),
             open: AtomicUsize::new(0),
             request_ms: AtomicU64::new(0),
+            progress_ms: AtomicU64::new(0),
             closed: AtomicBool::new(false),
             wakers: Mutex::new([None, None]),
         }
@@ -251,6 +256,19 @@ impl Activity {
     fn last_request(&self) -> Instant {
         self.started + Duration::from_millis(self.request_ms.load(Ordering::Relaxed))
     }
+
+    fn progress(&self) {
+        self.progress_ms.fetch_max(self.now_ms(), Ordering::Relaxed);
+    }
+
+    /// When a request began or ended or a body moved a frame.
+    fn last_progress(&self) -> Instant {
+        let ms = self
+            .progress_ms
+            .load(Ordering::Relaxed)
+            .max(self.request_ms.load(Ordering::Relaxed));
+        self.started + Duration::from_millis(ms)
+    }
 }
 
 /// One open request of a connection: from its head until its response
@@ -277,6 +295,36 @@ impl Drop for OpenRequest {
     }
 }
 
+/// A request body that records progress when it yields a frame.
+struct Progressing {
+    inner: hyper::body::Incoming,
+    activity: Arc<Activity>,
+}
+
+impl http_body::Body for Progressing {
+    type Data = axum::body::Bytes;
+    type Error = hyper::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<std::result::Result<http_body::Frame<Self::Data>, Self::Error>>> {
+        let res = Pin::new(&mut self.inner).poll_frame(cx);
+        if matches!(res, Poll::Ready(Some(Ok(_)))) {
+            self.activity.progress();
+        }
+        res
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        self.inner.size_hint()
+    }
+}
+
 /// A response body that keeps its request counted as open.
 struct Counted {
     inner: axum::body::Body,
@@ -291,7 +339,11 @@ impl http_body::Body for Counted {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<std::result::Result<http_body::Frame<Self::Data>, Self::Error>>> {
-        Pin::new(&mut self.inner).poll_frame(cx)
+        let res = Pin::new(&mut self.inner).poll_frame(cx);
+        if matches!(res, Poll::Ready(Some(Ok(_)))) {
+            self._open.0.progress();
+        }
+        res
     }
 
     fn is_end_stream(&self) -> bool {
@@ -368,9 +420,13 @@ async fn watchdog(
         if let Some(idle) = idle_timeout {
             let mut d = activity.last() + idle;
             // Frames that open no request (HTTP/2 PING, WINDOW_UPDATE) move
-            // bytes but do not keep a connection without requests open.
+            // bytes but do not keep a connection open: without requests
+            // only a request counts, with open ones a body that moves
+            // (a response the client never accepts does not).
             if activity.open.load(Ordering::Relaxed) == 0 {
                 d = d.min(activity.last_request() + idle);
+            } else {
+                d = d.min(activity.last_progress() + idle);
             }
             deadline = Some(deadline.map_or(d, |x| x.min(d)));
         }
@@ -559,23 +615,28 @@ impl Slot {
     {
         let activity = self.activity.clone();
         let marker = activity.clone();
-        let service =
-            tower::service_fn(move |mut req: axum::http::Request<hyper::body::Incoming>| {
-                // Counted from the head until the response body is done
-                // (or the request is dropped).
-                let open = OpenRequest::new(marker.clone());
-                req.extensions_mut().insert(ConnectInfo(addr));
-                req.extensions_mut()
-                    .insert(ConnectionActivity(marker.clone()));
-                req.extensions_mut().extend(extensions.clone());
-                let response = tower::ServiceExt::oneshot(router.clone(), req);
-                async move {
-                    let response = response.await?;
-                    Ok::<_, std::convert::Infallible>(
-                        response.map(|inner| axum::body::Body::new(Counted { inner, _open: open })),
-                    )
-                }
+        let service = tower::service_fn(move |req: axum::http::Request<hyper::body::Incoming>| {
+            // Counted from the head until the response body is done
+            // (or the request is dropped).
+            let open = OpenRequest::new(marker.clone());
+            let mut req = req.map(|inner| {
+                axum::body::Body::new(Progressing {
+                    inner,
+                    activity: marker.clone(),
+                })
             });
+            req.extensions_mut().insert(ConnectInfo(addr));
+            req.extensions_mut()
+                .insert(ConnectionActivity(marker.clone()));
+            req.extensions_mut().extend(extensions.clone());
+            let response = tower::ServiceExt::oneshot(router.clone(), req);
+            async move {
+                let response = response.await?;
+                Ok::<_, std::convert::Infallible>(
+                    response.map(|inner| axum::body::Body::new(Counted { inner, _open: open })),
+                )
+            }
+        });
         let service = hyper_util::service::TowerToHyperService::new(service);
         let limits = (self.header_read_timeout, self.idle_timeout);
         let io = Tracked {
@@ -911,6 +972,48 @@ mod tests {
         f.extend_from_slice(&stream.to_be_bytes());
         f.extend_from_slice(payload);
         f
+    }
+
+    /// F-015: a request whose response the client never accepts (flow
+    /// control window 0) is no progress; PINGs do not keep its connection
+    /// open past the idle timeout either.
+    #[tokio::test]
+    async fn http2_pings_do_not_keep_a_stalled_response_open() {
+        let (addr, task) = start(limits(100, 5_000, Some(400))).await;
+        let s = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let (mut rd, mut wr) = s.into_split();
+        let mut hello = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
+        // SETTINGS_INITIAL_WINDOW_SIZE = 0: no DATA can be sent to us.
+        hello.extend(h2_frame(0x4, 0, 0, &[0, 4, 0, 0, 0, 0]));
+        hello.extend(h2_frame(0x1, 0x5, 1, &[0x82, 0x86, 0x84]));
+        wr.write_all(&hello).await.unwrap();
+        let closed = tokio::spawn(async move {
+            let mut buf = [0u8; 4096];
+            loop {
+                match rd.read(&mut buf).await {
+                    Ok(0) | Err(_) => return,
+                    Ok(_) => {}
+                }
+            }
+        });
+        let pinger = tokio::spawn(async move {
+            for i in 0u64..80 {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                if wr
+                    .write_all(&h2_frame(0x6, 0, 0, &i.to_be_bytes()))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(4), closed)
+            .await
+            .expect("a stalled response must not keep the connection open past idle_timeout")
+            .unwrap();
+        pinger.abort();
+        task.abort();
     }
 
     #[tokio::test]

@@ -802,6 +802,9 @@ All notable changes to this project are documented here. The format follows
 - `cargo-phurax` runs as `cargo-phurax <command>` as well as `cargo phurax <command>`.
 
 ### Security
+- Connections: while a request is open, only its request or response body moving counts against
+  `http.idle_timeout_secs`. Before, any byte did, so HTTP/2 PING frames kept a connection whose
+  response the client never accepted (flow-control window 0) open for as long as the client liked.
 - Metrics: in prod `/q/metrics` is no longer public. With `[metrics] token` (16 characters or more)
   a scraper sends it as `Authorization: Bearer <token>`; without it only direct requests from
   loopback or private addresses (in-cluster and same-network scrapers, no forwarding proxy) get the
