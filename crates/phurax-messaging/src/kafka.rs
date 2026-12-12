@@ -17,6 +17,9 @@
 //!   `group.id`, `enable.idempotence`, `bootstrap.servers`) are managed by Phurax;
 //! - certificate and hostname verification cannot be switched off;
 //! - SASL/PLAIN only over TLS (`SASL_SSL`): the password would travel in clear text;
+//! - the producer's `message.max.bytes` defaults to `messaging.max_payload_bytes`
+//!   plus 64 KiB (at least librdkafka's 1,000,000), so every accepted message can
+//!   be dead-lettered; the topics' broker-side `max.message.bytes` must allow it too;
 //! - in the `prod` profile the connection must use TLS (`SSL` or `SASL_SSL`)
 //!   unless `messaging.allow_plaintext = true` (e.g. inside a service mesh with mTLS);
 //! - post-quantum key exchange: TLS offers the hybrid X25519MLKEM768 first
@@ -138,13 +141,58 @@ impl KafkaBroker {
         if let Some((key, value)) = post_quantum_groups(&props, network.post_quantum)? {
             base.set(key, value);
         }
-        let producer: FutureProducer = base
-            .clone()
+        let max_payload: usize =
+            config.get_or("messaging.max_payload_bytes", crate::DEFAULT_MAX_PAYLOAD)?;
+        let mut producer = base.clone();
+        if let Some(limit) = producer_message_max_bytes(&props, max_payload) {
+            producer.set("message.max.bytes", limit.to_string());
+        }
+        let producer: FutureProducer = producer
             .set("enable.idempotence", "true")
             .set("message.timeout.ms", "15000")
             .create()
             .map_err(|e| Error::config(format!("cannot create the Kafka producer: {e}")))?;
         Ok(Self { producer, base })
+    }
+}
+
+/// Room for the key, the headers (at most a few KiB, see
+/// `trace_context`) and the record framing on top of the payload.
+const RECORD_OVERHEAD: usize = 64 * 1024;
+
+/// librdkafka's default and largest `message.max.bytes`.
+const LIBRDKAFKA_DEFAULT_MAX_BYTES: usize = 1_000_000;
+const LIBRDKAFKA_MAX_BYTES: usize = 1_000_000_000;
+
+/// The producer's `message.max.bytes`, unless configured: large enough for
+/// every message `messaging.max_payload_bytes` accepts (and so for its dead
+/// letter), never below librdkafka's default. librdkafka's default of
+/// 1,000,000 bytes is below the default payload limit of 1 MiB, so a
+/// message in between could be consumed but neither published nor
+/// dead-lettered.
+fn producer_message_max_bytes(
+    props: &BTreeMap<String, String>,
+    max_payload: usize,
+) -> Option<usize> {
+    if props.contains_key("message.max.bytes") {
+        return None;
+    }
+    Some(
+        max_payload
+            .saturating_add(RECORD_OVERHEAD)
+            .clamp(LIBRDKAFKA_DEFAULT_MAX_BYTES, LIBRDKAFKA_MAX_BYTES),
+    )
+}
+
+/// Maps a produce error: a record the client or the broker refuses for its
+/// size is `Error::PayloadTooLarge` (permanent, see
+/// `Dispatch::deliver_dead_letter`).
+fn produce_error(e: KafkaError) -> Error {
+    match e.rdkafka_error_code() {
+        Some(RDKafkaErrorCode::MessageSizeTooLarge | RDKafkaErrorCode::MessageBatchTooLarge) => {
+            Error::too_large(format!("Kafka refused the message as too large: {e}"))
+        }
+        _ => Error::internal(e),
     }
 }
 
@@ -211,7 +259,7 @@ impl Broker for KafkaBroker {
             .send(record, Duration::from_secs(15))
             .await
             .map(|_| ())
-            .map_err(|(e, _)| Error::internal(e))
+            .map_err(|(e, _)| produce_error(e))
     }
 
     async fn consume(
@@ -554,6 +602,63 @@ mod tests {
             ("sasl.mechanism", "PLAIN"),
         ]);
         assert!(check_security(&p, Profile::Prod, false).is_ok());
+    }
+
+    /// Produces `bytes` with a producer of `message_max_bytes` (librdkafka's
+    /// default if `None`) to an unreachable broker: the size check is local.
+    async fn produce(message_max_bytes: Option<usize>, bytes: usize) -> Result<()> {
+        let mut config = ClientConfig::new();
+        config
+            .set("bootstrap.servers", "127.0.0.1:1")
+            .set("message.timeout.ms", "200")
+            .set("log_level", "0");
+        if let Some(limit) = message_max_bytes {
+            config.set("message.max.bytes", limit.to_string());
+        }
+        let producer: FutureProducer = config.create().unwrap();
+        let payload = vec![b'x'; bytes];
+        producer
+            .send(
+                FutureRecord::<[u8], [u8]>::to("orders.dlq").payload(&payload),
+                Duration::from_secs(1),
+            )
+            .await
+            .map(|_| ())
+            .map_err(|(e, _)| produce_error(e))
+    }
+
+    /// Every payload `messaging.max_payload_bytes` accepts fits the
+    /// producer, so its dead letter can be published: librdkafka's default
+    /// of 1,000,000 bytes is below the default payload limit of 1 MiB.
+    #[tokio::test]
+    async fn the_producer_takes_every_payload_the_consumer_accepts() {
+        let limit = producer_message_max_bytes(&props(&[]), crate::DEFAULT_MAX_PAYLOAD).unwrap();
+        assert!(
+            limit >= crate::DEFAULT_MAX_PAYLOAD + RECORD_OVERHEAD,
+            "{limit}"
+        );
+        // Small payload limits keep librdkafka's default, huge ones its cap.
+        assert_eq!(
+            producer_message_max_bytes(&props(&[]), 1024),
+            Some(LIBRDKAFKA_DEFAULT_MAX_BYTES)
+        );
+        assert_eq!(
+            producer_message_max_bytes(&props(&[]), usize::MAX),
+            Some(LIBRDKAFKA_MAX_BYTES)
+        );
+        // An operator setting is kept.
+        assert_eq!(
+            producer_message_max_bytes(&props(&[("message.max.bytes", "500000")]), 1 << 20),
+            None
+        );
+        // A payload between librdkafka's default and 1 MiB: refused as too
+        // large (permanent) with the default, not refused for its size with
+        // the computed limit (it only times out on the unreachable broker).
+        let payload = crate::DEFAULT_MAX_PAYLOAD - 100;
+        let err = produce(None, payload).await.unwrap_err();
+        assert!(matches!(err, Error::PayloadTooLarge(_)), "{err}");
+        let err = produce(Some(limit), payload).await.unwrap_err();
+        assert!(!matches!(err, Error::PayloadTooLarge(_)), "{err}");
     }
 
     #[test]
