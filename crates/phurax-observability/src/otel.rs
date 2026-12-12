@@ -240,13 +240,31 @@ fn export_on(cfg: &OtelConfig) -> bool {
         .unwrap_or(cfg.endpoint.is_some() || env_endpoint.is_some())
 }
 
+/// Whether OTLP metric export is on: `otel.metrics` (default on) and a
+/// configured endpoint, `OTEL_EXPORTER_OTLP_ENDPOINT`,
+/// `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` or `enabled`.
+pub(crate) fn metrics_export_on(cfg: &OtelConfig, env: &dyn Fn(&str) -> Option<String>) -> bool {
+    let env_endpoint =
+        env("OTEL_EXPORTER_OTLP_ENDPOINT").or_else(|| env("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT"));
+    cfg.enabled
+        .unwrap_or(cfg.endpoint.is_some() || env_endpoint.is_some())
+        && cfg.metrics.unwrap_or(true)
+}
+
 /// Checks `[otel]` without creating anything.
 pub(crate) fn validate(config: &Config) -> Result<()> {
+    validate_env(config, &|name| std::env::var(name).ok())
+}
+
+/// [`validate`] with the environment variables `env` gives.
+fn validate_env(config: &Config, env: &dyn Fn(&str) -> Option<String>) -> Result<()> {
     let cfg: OtelConfig = config.get_section("otel")?;
     IncomingContext::load(config)?;
     // Set either way: incoming trace ids are kept in logs and passed on.
     opentelemetry::global::set_text_map_propagator(TraceContextPropagator::new());
-    if !export_on(&cfg) {
+    // Traces and logs, or metrics (which their own endpoint variable can
+    // turn on alone).
+    if !export_on(&cfg) && !metrics_export_on(&cfg, env) {
         return Ok(());
     }
     if !(0.0..=1.0).contains(&cfg.sample_ratio.unwrap_or(1.0)) {
@@ -263,7 +281,7 @@ pub(crate) fn validate(config: &Config) -> Result<()> {
     }
     check_endpoint(&cfg)?;
     if !config.profile().is_dev_or_test() && !cfg.allow_plaintext.unwrap_or(false) {
-        let env = |name: &str| std::env::var(name).ok().map(|v| (name.to_string(), v));
+        let env = |name: &str| env(name).map(|v| (name.to_string(), v));
         let endpoints = cfg
             .endpoint
             .clone()
@@ -772,6 +790,28 @@ mod tests {
         assert!(validate(&dev).is_ok());
         assert!(check_transport("x", "http://localhost.evil.example:4318").is_err());
         assert!(check_transport("x", "http://user@127.0.0.1.evil:80").is_err());
+    }
+
+    /// Metric export started by `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` alone
+    /// gets the same prod check of the transport as the other signals.
+    #[test]
+    fn a_metrics_endpoint_alone_is_checked_too() {
+        let env = |endpoint: &'static str| {
+            move |name: &str| {
+                (name == "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT").then(|| endpoint.to_string())
+            }
+        };
+        let err = validate_env(&config(""), &env("http://otel-collector:4318/v1/metrics"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT"), "{err}");
+        assert!(validate_env(&config(""), &env("https://otel-collector:4318/v1/metrics")).is_ok());
+        assert!(validate_env(&config(""), &env("http://localhost:4318/v1/metrics")).is_ok());
+        // Metric export off: nothing is sent, nothing to check.
+        let off = config("[otel]\nmetrics = false\n");
+        assert!(validate_env(&off, &env("http://otel-collector:4318/v1/metrics")).is_ok());
+        // Without any endpoint, export stays off.
+        assert!(validate_env(&config(""), &|_: &str| None).is_ok());
     }
 
     #[test]

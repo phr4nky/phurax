@@ -309,13 +309,7 @@ fn client_attributes(key: &Key) -> Vec<KeyValue> {
 /// The meter provider when metric export is configured.
 pub(crate) fn provider(config: &Config) -> Result<Option<SdkMeterProvider>> {
     let cfg: OtelConfig = config.get_section("otel")?;
-    let env_endpoint = std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT")
-        .or_else(|_| std::env::var("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT"))
-        .ok();
-    let export = cfg
-        .enabled
-        .unwrap_or(cfg.endpoint.is_some() || env_endpoint.is_some());
-    if !(export && cfg.metrics.unwrap_or(true)) {
+    if !crate::otel::metrics_export_on(&cfg, &|name| std::env::var(name).ok()) {
         return Ok(None);
     }
     let interval = cfg.metrics_interval_secs.unwrap_or(60);
