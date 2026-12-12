@@ -2047,6 +2047,11 @@ unknown, used or expired tickets get `401`. The ticket is removed from the hands
 endpoint sees it and is never echoed as the selected subprotocol. With several instances, set
 `ticket_store = "redis"` (feature `redis`): a ticket issued by one instance works on any other, still
 only once, and Redis holds only SHA-256 hashes of the tickets.
+A ticket keeps the sender constraint of the token it was issued for: for a certificate-bound token
+(`cnf.x5t#S256`) it is redeemed only on a connection that presents the same client certificate
+(otherwise `401`), and a DPoP-bound token (`cnf.jkt`) gets no ticket (`403`), because a browser cannot
+send a DPoP proof on the handshake; a non-browser client sends the token and a proof on the handshake
+instead.
 
 ```toml
 [http.websockets]
