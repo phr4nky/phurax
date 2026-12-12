@@ -15,7 +15,11 @@
 //!
 //! - The subject keys live in `phurax_subject_keys`, each wrapped by the
 //!   `[encryption]` primary key (AES-256 or hybrid ML-KEM-768 + X25519), so
-//!   the table alone opens nothing.
+//!   the table alone opens nothing. A wrapped key must prove who sealed it:
+//!   a hybrid primary key needs a sender key pair (`verify_key`, and
+//!   `signing_key` where keys are created), and a stored key of a hybrid key
+//!   without `verify_key` is refused, so a database writer with the public
+//!   key cannot plant a subject key it knows.
 //! - Opened keys are cached for `[erasure] cache_secs` (60): an erasure takes
 //!   effect at once on the instance that runs it and within that time on the
 //!   others.
@@ -139,6 +143,16 @@ impl Erasure {
                  public key without private_key); subject keys must be opened to seal",
             ));
         }
+        // Anyone with a hybrid public key can seal a value that opens: a
+        // database writer could plant a subject key it knows and read what
+        // is sealed for the subject from then on.
+        if !encryption.primary_authenticates() {
+            return Err(Error::config(
+                "erasure: the [encryption] primary key is a hybrid key without verify_key; \
+                 anyone with its public key could plant subject keys. Use an AES key, or give \
+                 the hybrid key a sender key pair (signing_key and verify_key)",
+            ));
+        }
         Ok(Self {
             inner: Arc::new(Inner {
                 encryption,
@@ -197,7 +211,7 @@ impl Erasure {
         let bytes = self
             .inner
             .encryption
-            .open_bytes(&wrap_context(subject), wrapped)?;
+            .open_bytes_authenticated(&wrap_context(subject), wrapped)?;
         let key: [u8; 32] = bytes.try_into().map_err(|_| {
             Error::internal(std::io::Error::other(
                 "erasure: a subject key is not 32 bytes",
@@ -781,5 +795,98 @@ mod tests {
         assert!(store.get_subject_key("victim").await.unwrap().is_some());
         // Inner spaces stay allowed.
         assert!(a.seal("first last", "t.c", &1).await.is_ok());
+    }
+
+    fn encryption(toml: &str) -> Result<Encryption> {
+        let config = phurax_core::Config::from_toml_str(toml, phurax_core::Profile::Prod)?;
+        Ok(Encryption::from_config_for_tests(&config))
+    }
+
+    /// A hybrid value without the sender's signature can be sealed by
+    /// anyone with the public key (a database writer): it must never become
+    /// a subject key, or the writer reads what is sealed for the subject.
+    #[test]
+    fn a_hybrid_primary_key_without_verify_key_is_refused() {
+        let (public, private) = crate::encryption::generate_key_pair().unwrap();
+        let unsigned = encryption(&format!(
+            "[encryption.keys.pq1]\npublic_key = \"{public}\"\nprivate_key = \"{private}\"\n"
+        ))
+        .unwrap();
+        let err = match Erasure::new(unsigned, Arc::new(MemoryStore::default()), Duration::ZERO) {
+            Ok(_) => panic!("accepted a hybrid key without verify_key"),
+            Err(e) => e.to_string(),
+        };
+        assert!(err.contains("verify_key"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_planted_unsigned_subject_key_is_refused() {
+        let (public, private) = crate::encryption::generate_key_pair().unwrap();
+        let aes = crate::encryption::generate_key().unwrap();
+        // AES primary, plus an old hybrid key kept for reading, without
+        // verify_key: values of the old key still open elsewhere, but a
+        // subject key must be authenticated.
+        let app = encryption(&format!(
+            "[encryption]\nprimary = \"k1\"\n[encryption.keys.k1]\nkey = \"{aes}\"\n\
+             [encryption.keys.old]\npublic_key = \"{public}\"\nprivate_key = \"{private}\"\n"
+        ))
+        .unwrap();
+        let writer = encryption(&format!(
+            "[encryption.keys.old]\npublic_key = \"{public}\"\n"
+        ))
+        .unwrap();
+        let store: Arc<dyn SubjectKeyStore> = Arc::new(MemoryStore::default());
+        let known = [7u8; 32];
+        let planted = writer.seal_bytes(&wrap_context("c-1"), &known).unwrap();
+        assert!(store.insert_subject_key("c-1", &planted).await.unwrap());
+        let a = Erasure::new(app, store.clone(), Duration::ZERO).unwrap();
+        let sealed = a.seal("c-1", "customers.email", "MARKER").await;
+        if let Ok(sealed) = &sealed {
+            let leaked: String = Encryption::from_data_key(&known)
+                .open("customers.email", sealed)
+                .unwrap();
+            panic!("sealed under the planted key: {leaked}");
+        }
+        assert!(
+            a.open::<String>("c-1", "customers.email", "pxe1.s.AAAA")
+                .await
+                .is_err()
+        );
+        // Subjects without a planted key work as before.
+        let ok = a.seal("c-2", "customers.email", "ada").await.unwrap();
+        assert_eq!(
+            a.open::<String>("c-2", "customers.email", &ok)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("ada")
+        );
+    }
+
+    /// A hybrid primary key with a sender key pair works: subject keys
+    /// are signed, and an unsigned one planted by a writer is refused.
+    #[tokio::test]
+    async fn a_hybrid_primary_key_with_a_sender_key_pair_works() {
+        let (public, private) = crate::encryption::generate_key_pair().unwrap();
+        let (signing, verify) = crate::encryption::generate_signing_key().unwrap();
+        let app = encryption(&format!(
+            "[encryption.keys.pq1]\npublic_key = \"{public}\"\nprivate_key = \"{private}\"\n\
+             signing_key = \"{signing}\"\nverify_key = \"{verify}\"\n"
+        ))
+        .unwrap();
+        let writer = encryption(&format!(
+            "[encryption.keys.pq1]\npublic_key = \"{public}\"\n"
+        ))
+        .unwrap();
+        let store: Arc<dyn SubjectKeyStore> = Arc::new(MemoryStore::default());
+        let a = Erasure::new(app, store.clone(), Duration::ZERO).unwrap();
+        let sealed = a.seal("c-1", "t.c", &42).await.unwrap();
+        assert_eq!(
+            a.open::<i32>("c-1", "t.c", &sealed).await.unwrap(),
+            Some(42)
+        );
+        let planted = writer.seal_bytes(&wrap_context("c-2"), &[7u8; 32]).unwrap();
+        assert!(store.insert_subject_key("c-2", &planted).await.unwrap());
+        assert!(a.seal("c-2", "t.c", &1).await.is_err());
     }
 }

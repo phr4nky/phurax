@@ -505,6 +505,27 @@ impl Encryption {
 
     /// Opens bytes; see [`open`](Self::open).
     pub fn open_bytes(&self, context: &str, sealed: &str) -> Result<Vec<u8>> {
+        self.open_checked(context, sealed, false)
+    }
+
+    /// Opens bytes only if they prove who sealed them: AES values, and
+    /// hybrid values of a key with `verify_key` (signature checked). A
+    /// hybrid value of a key without `verify_key` is refused, whatever key
+    /// id it names: anyone with the public key could have sealed it.
+    pub(crate) fn open_bytes_authenticated(&self, context: &str, sealed: &str) -> Result<Vec<u8>> {
+        self.open_checked(context, sealed, true)
+    }
+
+    /// Whether the values the primary key opens are authenticated: an AES
+    /// key, or a hybrid key with `verify_key`.
+    pub(crate) fn primary_authenticates(&self) -> bool {
+        match &self.inner.keys[&self.inner.primary] {
+            Key::Symmetric(_) => true,
+            Key::Hybrid { verify, .. } => verify.is_some(),
+        }
+    }
+
+    fn open_checked(&self, context: &str, sealed: &str, authenticated: bool) -> Result<Vec<u8>> {
         check_context(context)?;
         if sealed.len() > 2 * MAX_PLAINTEXT {
             return Err(sealed_error("too long"));
@@ -555,6 +576,11 @@ impl Encryption {
                 } else if mode == HYBRID_SIGNED {
                     // Signed, but this instance has nothing to check it with.
                     signature = Some((None, data.len() - SIGNATURE_LEN));
+                }
+                if authenticated && verify.is_none() {
+                    return Err(sealed_error(
+                        "a hybrid key without verify_key does not authenticate its values",
+                    ));
                 }
                 let Some((decapsulation, x25519_private)) = private else {
                     return Err(Error::config(format!(

@@ -3521,6 +3521,10 @@ self.erasure.erase(&customer.id).await?;   // `open` returns None from now on
 - Subject keys are random AES-256 keys in `phurax_subject_keys` (created with the first use, on
   every supported database), each wrapped by the `[encryption]` primary key: the table alone opens
   nothing. A value is bound to its subject and context like any sealed value.
+- Wrapped keys must be authenticated: with a hybrid primary key, `Erasure` needs its sender key
+  pair (`verify_key`, plus `signing_key` where keys are created) and does not start without it;
+  stored keys of a hybrid key without `verify_key` are refused. Otherwise anyone holding the
+  public key (a database writer) could plant a subject key and read what is sealed for it.
 - Erasing is logged on `phurax::audit` (with the audit trail: signed proof of when it happened).
 - Instances cache opened subject keys for `[erasure] cache_secs` (60, at most 3600): an erasure
   takes effect at once where it runs and within that time everywhere else. Do not reuse the id of
