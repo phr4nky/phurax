@@ -20,7 +20,7 @@
 //! not count: clients that send slowly must not shrink everyone's limit.
 //! Nor does such a request hold its slot while it waits: it gives it back
 //! and takes it again when bytes arrive, so slow clients cannot take every
-//! slot.
+//! slot. Taking it again respects the limit: the bytes wait for a free slot.
 
 use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -356,14 +356,6 @@ impl Shedder {
         res
     }
 
-    /// A slot taken again by a request that had given it back while its
-    /// client was slow (see [`Slot`]): counted without waiting, as the
-    /// request was admitted already.
-    fn retake(&self) {
-        let n = self.in_flight.fetch_add(1, Ordering::AcqRel) + 1;
-        metrics::gauge!("http_server_requests_in_flight").set(n as f64);
-    }
-
     /// The middleware: admits the request, waits for a slot or sheds it.
     pub(crate) async fn handle(self: Arc<Self>, req: Request, next: Next) -> Response {
         if self.is_exempt(req.uri().path()) {
@@ -386,6 +378,8 @@ impl Shedder {
                 waited: waited.clone(),
                 pending_since: None,
                 slot: slot.clone(),
+                held: None,
+                retaking: None,
             })
         });
         let res = next.run(req).await;
@@ -395,13 +389,20 @@ impl Shedder {
     }
 }
 
+type Polled = Option<std::result::Result<http_body::Frame<axum::body::Bytes>, axum::Error>>;
+
 /// A request body that adds up how long reading it waited for the client,
-/// and gives the request's slot back while it does.
+/// and gives the request's slot back while it does. What arrives while the
+/// slot is given back is handed on once the request has a slot again.
 struct ClientPaced {
     inner: axum::body::Body,
     waited: Arc<AtomicU64>,
     pending_since: Option<Instant>,
     slot: Arc<Slot>,
+    /// A frame that arrived while no slot was free.
+    held: Option<Polled>,
+    /// Waits for a free slot for `held`.
+    retaking: Option<std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>>,
 }
 
 impl http_body::Body for ClientPaced {
@@ -413,22 +414,45 @@ impl http_body::Body for ClientPaced {
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Option<std::result::Result<http_body::Frame<Self::Data>, Self::Error>>>
     {
-        let res = std::pin::Pin::new(&mut self.inner).poll_frame(cx);
-        if res.is_pending() {
-            self.pending_since.get_or_insert_with(Instant::now);
-            self.slot.pause();
-        } else {
-            self.slot.resume();
-            if let Some(since) = self.pending_since.take() {
-                let ns = u64::try_from(since.elapsed().as_nanos()).unwrap_or(u64::MAX);
-                self.waited.fetch_add(ns, Ordering::AcqRel);
+        use std::task::Poll;
+        let res = if let Some(retaking) = self.retaking.as_mut() {
+            if retaking.as_mut().poll(cx).is_pending() {
+                return Poll::Pending;
             }
+            self.retaking = None;
+            self.held.take().unwrap_or(None)
+        } else {
+            match std::pin::Pin::new(&mut self.inner).poll_frame(cx) {
+                Poll::Pending => {
+                    self.pending_since.get_or_insert_with(Instant::now);
+                    self.slot.pause();
+                    return Poll::Pending;
+                }
+                Poll::Ready(res) => {
+                    if !self.slot.try_resume() {
+                        // No free slot: the frame waits until one is.
+                        self.held = Some(res);
+                        let mut retaking = Box::pin(self.slot.clone().resume());
+                        if retaking.as_mut().poll(cx).is_pending() {
+                            self.retaking = Some(retaking);
+                            return Poll::Pending;
+                        }
+                        self.held.take().unwrap_or(None)
+                    } else {
+                        res
+                    }
+                }
+            }
+        };
+        if let Some(since) = self.pending_since.take() {
+            let ns = u64::try_from(since.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            self.waited.fetch_add(ns, Ordering::AcqRel);
         }
-        res
+        Poll::Ready(res)
     }
 
     fn is_end_stream(&self) -> bool {
-        self.inner.is_end_stream()
+        self.held.is_none() && self.inner.is_end_stream()
     }
 
     fn size_hint(&self) -> http_body::SizeHint {
@@ -460,13 +484,38 @@ impl Slot {
         }
     }
 
-    fn resume(&self) {
+    /// Takes the slot again if it was given back and one is free (within
+    /// the limit, without waiting: the request was admitted already).
+    /// `false` when the request has to wait for a slot.
+    fn try_resume(&self) -> bool {
+        if self.state.load(Ordering::Acquire) != PAUSED {
+            return true;
+        }
+        if self.shedder.try_acquire().is_none() {
+            return false;
+        }
         if self
             .state
             .compare_exchange(PAUSED, HELD, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
+            .is_err()
         {
-            self.shedder.retake();
+            // Done meanwhile: the request no longer needs it.
+            self.shedder.release();
+        }
+        true
+    }
+
+    /// Waits until [`Slot::try_resume`] succeeds. Not bounded here: the
+    /// request timeout bounds the request.
+    async fn resume(self: Arc<Self>) {
+        loop {
+            let freed = self.shedder.freed.notified();
+            tokio::pin!(freed);
+            freed.as_mut().enable();
+            if self.try_resume() {
+                return;
+            }
+            freed.await;
         }
     }
 
@@ -696,6 +745,82 @@ mod tests {
         assert_eq!(res.status(), StatusCode::OK);
         let body = axum::body::to_bytes(res.into_body(), 64).await.unwrap();
         assert_eq!(&body[..], b"12");
+        assert_eq!(shedder.in_flight.load(Ordering::Acquire), 0);
+    }
+
+    /// Requests that gave their slot back while their clients stalled take
+    /// it again only within the limit: when all their bodies arrive at
+    /// once, their handlers run one after the other, not side by side.
+    #[tokio::test]
+    async fn slots_taken_again_stay_within_the_limit() {
+        use std::sync::atomic::AtomicUsize;
+
+        let shedder = Arc::new(
+            shedder("mode = \"fixed\"\nmax_in_flight = 1\nqueue_ms = 50")
+                .unwrap()
+                .unwrap(),
+        );
+        let running = Arc::new(AtomicUsize::new(0));
+        let most = Arc::new(AtomicUsize::new(0));
+        let most_in_flight = Arc::new(AtomicUsize::new(0));
+        let layer = shedder.clone();
+        let (r, m, f, s) = (
+            running.clone(),
+            most.clone(),
+            most_in_flight.clone(),
+            shedder.clone(),
+        );
+        let router = axum::Router::new()
+            .route(
+                "/",
+                axum::routing::post(move |body: axum::body::Bytes| {
+                    let (r, m, f, s) = (r.clone(), m.clone(), f.clone(), s.clone());
+                    async move {
+                        let now = r.fetch_add(1, Ordering::AcqRel) + 1;
+                        m.fetch_max(now, Ordering::AcqRel);
+                        f.fetch_max(s.in_flight.load(Ordering::Acquire), Ordering::AcqRel);
+                        tokio::time::sleep(ms(50)).await;
+                        r.fetch_sub(1, Ordering::AcqRel);
+                        body.len().to_string()
+                    }
+                }),
+            )
+            .layer(axum::middleware::from_fn(
+                move |req: Request, next: Next| {
+                    let shedder = layer.clone();
+                    async move { shedder.handle(req, next).await }
+                },
+            ));
+        let start = tokio::time::Instant::now();
+        let mut calls = Vec::new();
+        for _ in 0..4 {
+            // One piece now, the rest at the same moment for every client.
+            let pieces = futures_util::StreamExt::then(
+                futures_util::stream::iter(0..2),
+                move |i| async move {
+                    if i == 1 {
+                        tokio::time::sleep_until(start + ms(200)).await;
+                    }
+                    Ok::<_, std::io::Error>(axum::body::Bytes::from_static(b"marker"))
+                },
+            );
+            let req = Request::builder()
+                .method("POST")
+                .uri("/")
+                .body(axum::body::Body::from_stream(pieces))
+                .unwrap();
+            calls.push(tokio::spawn(tower::ServiceExt::oneshot(
+                router.clone(),
+                req,
+            )));
+            tokio::time::sleep(ms(10)).await;
+        }
+        for call in calls {
+            let res = call.await.unwrap().unwrap();
+            assert_eq!(res.status(), StatusCode::OK);
+        }
+        assert_eq!(most.load(Ordering::Acquire), 1, "handlers ran side by side");
+        assert_eq!(most_in_flight.load(Ordering::Acquire), 1);
         assert_eq!(shedder.in_flight.load(Ordering::Acquire), 0);
     }
 
