@@ -38,9 +38,13 @@
 //! }
 //! ```
 //!
-//! Ids are recorded per consumer method, and so per topic (one
-//! `#[incoming]` per method). A CloudEvent's id is also recorded per its
-//! `source` (`ce_source` / `ce-source`, or `source` of a structured event):
+//! Ids are recorded per consumer method and topic, under the name
+//! `<module path>::Type::method@<topic>` (for example
+//! `my_app::billing::Billing::on_order@orders.placed`; pass it to
+//! [`Processed::contains`]): consumers with the same type and method name
+//! in other modules or on other topics keep their own records. A
+//! CloudEvent's id is also recorded per its `source` (`ce_source` /
+//! `ce-source`, or `source` of a structured event):
 //! the same id from another source is another message, as CloudEvents
 //! defines (`source` + `id`). Anyone who can publish to the topic can still
 //! use an id before its producer does: let producers assign ids nobody can
@@ -96,15 +100,32 @@ fn check_consumer(consumer: &str) -> Result<()> {
     Ok(())
 }
 
+/// The consumer name check of [`Processed::run`]: its names
+/// (`module::Type::method@topic`) may be longer than the column and are
+/// then recorded as a hash (see [`record_name`]).
+fn check_run_consumer(consumer: &str) -> Result<()> {
+    if consumer.is_empty() {
+        return Err(Error::bad_request("consumer name must not be empty"));
+    }
+    Ok(())
+}
+
 /// The name `consumer`'s records of `id` are kept under: `consumer`, or
 /// `consumer#<hash of topic and source>` for a CloudEvents id, so the id
-/// counts once per topic and source.
+/// counts once per topic and source. A name longer than the column is
+/// replaced by its hash.
 fn record_name(consumer: &str, id: &MessageId) -> String {
     use sha2::Digest;
-    let Some(scope) = id.scope() else {
-        return consumer.to_string();
-    };
     let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let Some(scope) = id.scope() else {
+        if consumer.len() <= MAX_CONSUMER_LEN {
+            return consumer.to_string();
+        }
+        return format!(
+            "sha256:{}",
+            hex(&sha2::Sha256::digest(consumer.as_bytes())[..16])
+        );
+    };
     let scope = hex(&sha2::Sha256::digest(scope.as_bytes())[..8]);
     let name = format!("{consumer}#{scope}");
     if name.len() <= MAX_CONSUMER_LEN {
@@ -173,7 +194,7 @@ impl Processed {
             // Core NATS without JetStream: no redelivery, nothing to dedupe.
             return handler.await;
         }
-        check_consumer(consumer)?;
+        check_run_consumer(consumer)?;
         self.ready().await?;
         if !self
             .store
@@ -272,6 +293,22 @@ mod tests {
         );
         let long = "c".repeat(MAX_CONSUMER_LEN);
         assert_eq!(record_name(&long, &plain), long);
+    }
+
+    /// `#[incoming(…, idempotent)]` names its records after the module,
+    /// type, method and topic, which can be longer than the column: such a
+    /// name is recorded as a hash, distinct per name.
+    #[test]
+    fn long_consumer_names_fit_the_column() {
+        let plain = MessageId::try_from("order-42".to_string()).unwrap();
+        let a = format!("app::{}::Handler::on_event@orders.a", "m".repeat(200));
+        let b = format!("app::{}::Handler::on_event@orders.b", "m".repeat(200));
+        let (ra, rb) = (record_name(&a, &plain), record_name(&b, &plain));
+        assert_ne!(ra, rb);
+        assert!(ra.len() <= MAX_CONSUMER_LEN && rb.len() <= MAX_CONSUMER_LEN);
+        assert_eq!(record_name(&a, &plain), ra, "the same on every delivery");
+        assert!(check_run_consumer(&a).is_ok());
+        assert!(check_run_consumer("").is_err());
     }
 
     /// Broker positions of long topics fit the column (VARCHAR(200)

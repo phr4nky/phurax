@@ -121,7 +121,10 @@ async fn duplicates_are_handled_once() {
     let id = |s: String| phurax::messaging::MessageId::try_from(s).unwrap();
     assert!(
         processed
-            .contains("Ledger::on_payment", &id(r("one")))
+            .contains(
+                "idempotent::Ledger::on_payment@it.idem.payments",
+                &id(r("one"))
+            )
             .await
             .unwrap()
     );
@@ -137,7 +140,10 @@ async fn duplicates_are_handled_once() {
     assert_eq!(handled(&r("flaky")), 0);
     assert!(
         !processed
-            .contains("Ledger::on_payment", &id(r("flaky")))
+            .contains(
+                "idempotent::Ledger::on_payment@it.idem.payments",
+                &id(r("flaky"))
+            )
             .await
             .unwrap()
     );

@@ -3239,10 +3239,15 @@ async fn on_order(&self, order: OrderPlaced) -> Result<()> { … }
 - Every message carries a `phurax-message-id` header: a UUID, or your own id with
   `messaging.publish_with_id("orders.placed", &order_no, &event)`. Without one (other producers)
   the Kafka partition/offset or JetStream sequence serves as the id.
-- Ids are recorded per consumer method (and so per topic). CloudEvents ids are recorded per event
-  `source`, so the same id from another source does not suppress a message. A party that can
-  publish to the topic can still use an id before its producer does: assign ids nobody can guess
-  (the default UUID) rather than order numbers.
+- Ids are recorded per consumer method and topic, under `<module path>::Type::method@<topic>`
+  (e.g. `my_app::billing::Billing::on_order@orders.placed`, the name `Processed::contains` takes):
+  same-named consumers in other modules or on other topics keep their own records. Records written
+  by earlier builds under `Type::method` are not found under the new name: after the upgrade, a
+  message delivered again within `retention_hours` that was handled before is handled once more
+  (at-least-once). CloudEvents ids are recorded per event `source`, so the same id from another
+  source does not suppress a message. A party that can publish to the topic can still use an id
+  before its producer does: assign ids nobody can guess (the default UUID) rather than order
+  numbers.
 - The id is recorded per consumer in `phurax_processed_messages`, in a transaction that commits
   only when the handler succeeds: redeliveries are skipped, a failed handler records nothing (so a
   replay from the dead-letter topic works), and two deliveries at the same moment run once.
