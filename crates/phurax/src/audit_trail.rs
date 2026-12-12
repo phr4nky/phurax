@@ -77,6 +77,11 @@ pub const QUEUE: usize = 65_536;
 /// first refusal of a source and action in a minute.
 pub const REFUSALS: usize = QUEUE / 2;
 
+/// Most events of one caller (`subject` or `principal`) that are not
+/// refusals waiting for the writer: one caller flooding an `#[audited]`
+/// endpoint cannot crowd out the actions of others.
+pub const PER_PRINCIPAL: usize = QUEUE / 16;
+
 /// Most (source, action) pairs of dropped refusals an
 /// `audit_trail.dropped` record names; the rest are counted together.
 pub const DROPPED_SOURCES: usize = 1000;
@@ -102,6 +107,10 @@ struct Refusals {
     /// pressure: a 128th of the places left then (at least 1).
     network_firsts: usize,
     tally: Mutex<Tally>,
+    /// Most events of one caller waiting (events that are no refusals).
+    per_principal: usize,
+    /// Events waiting per caller (callers with none are removed).
+    principals: Mutex<HashMap<String, usize>>,
 }
 
 #[derive(Default)]
@@ -119,6 +128,10 @@ struct Tally {
     other: u64,
     /// Dropped refusals of actions past [`DROPPED_ACTIONS`].
     other_actions: u64,
+    /// Events dropped per caller over its share, up to
+    /// [`DROPPED_SOURCES`] callers; the rest counted together.
+    by_principal: HashMap<String, u64>,
+    other_principals: u64,
 }
 
 /// The network of a refusal's source (see [`source_of`]): an IPv6 `/64` by
@@ -148,7 +161,79 @@ impl Refusals {
             max_repeated: max - max / 2,
             network_firsts: (max / 2 - max / 4).div_ceil(128).max(1),
             tally: Mutex::new(Tally::default()),
+            per_principal: PER_PRINCIPAL,
+            principals: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Takes a place for an event of `principal`, if it has fewer than
+    /// `per_principal` waiting.
+    fn take_principal(&self, principal: &str) -> bool {
+        let mut waiting = self.principals.lock().unwrap_or_else(|e| e.into_inner());
+        let n = waiting.entry(principal.to_string()).or_default();
+        if *n >= self.per_principal {
+            return false;
+        }
+        *n += 1;
+        true
+    }
+
+    /// Gives back the place of an event of `principal`.
+    fn release_principal(&self, principal: &str) {
+        let mut waiting = self.principals.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(n) = waiting.get_mut(principal) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                waiting.remove(principal);
+            }
+        }
+    }
+
+    /// Gives back the places of an event the writer took (or that found
+    /// no place in the channel).
+    fn release(&self, quota: &Quota) {
+        match quota {
+            Quota::Refusal => {
+                self.waiting.fetch_sub(1, Ordering::Relaxed);
+            }
+            Quota::Principal(p) => self.release_principal(p),
+        }
+    }
+
+    /// Counts an event of `principal` dropped over its share.
+    fn dropped_principal(&self, principal: &str) {
+        let mut t = self.tally();
+        if t.by_principal.contains_key(principal) || t.by_principal.len() < DROPPED_SOURCES {
+            *t.by_principal.entry(principal.to_string()).or_default() += 1;
+        } else {
+            t.other_principals += 1;
+        }
+    }
+
+    /// The callers whose events were dropped over their share, for a gap
+    /// record; they start again.
+    fn take_principals(&self) -> Option<Value> {
+        let mut t = self.tally();
+        if t.by_principal.is_empty() && t.other_principals == 0 {
+            return None;
+        }
+        let mut list: Vec<_> = std::mem::take(&mut t.by_principal).into_iter().collect();
+        list.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let by_principal: Vec<Value> = list
+            .into_iter()
+            .map(|(who, n)| serde_json::json!({ "principal": who, "count": n }))
+            .collect();
+        Some(serde_json::json!({
+            "by_principal": by_principal,
+            "other": std::mem::take(&mut t.other_principals),
+        }))
+    }
+
+    /// The same with `n` places per caller.
+    #[cfg(test)]
+    fn with_share(mut self, n: usize) -> Self {
+        self.per_principal = n;
+        self
     }
 
     fn tally(&self) -> std::sync::MutexGuard<'_, Tally> {
@@ -266,9 +351,18 @@ fn source_of(fields: &Map<String, Value>) -> String {
 }
 
 enum Message {
-    /// Level, fields, time, and whether it counts against [`REFUSALS`].
-    Event(String, Map<String, Value>, String, bool),
+    /// Level, fields, time, and the place it holds.
+    Event(String, Map<String, Value>, String, Quota),
     Stop(oneshot::Sender<()>),
+}
+
+/// The place a queued event holds until the writer takes it.
+#[derive(Debug, PartialEq)]
+enum Quota {
+    /// One of [`REFUSALS`].
+    Refusal,
+    /// One of its caller's [`PER_PRINCIPAL`].
+    Principal(String),
 }
 
 fn now() -> String {
@@ -419,10 +513,8 @@ impl phurax_core::Extension for AuditTrailExtension {
             loop {
                 tokio::select! {
                     message = rx.recv() => match message {
-                        Some(Message::Event(level, mut fields, at, refusal)) => {
-                            if refusal {
-                                refusals.waiting.fetch_sub(1, Ordering::Relaxed);
-                            }
+                        Some(Message::Event(level, mut fields, at, quota)) => {
+                            refusals.release(&quota);
                             if let Some(r) = note_dropped(&mut writer, &dropped, &refusals) {
                                 match r {
                                     Ok(r) => emit(&r),
@@ -521,6 +613,18 @@ fn refusal(fields: &Map<String, Value>) -> bool {
         || matches!(action, "rate_limit" | "policy.denied")
 }
 
+/// The caller an event names (`subject`, else `principal`), unless it is
+/// [`anonymous`].
+fn principal_of(fields: &Map<String, Value>) -> Option<String> {
+    ["subject", "principal"].iter().find_map(|k| {
+        fields
+            .get(*k)
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty() && *s != "anonymous")
+            .map(String::from)
+    })
+}
+
 /// Whether an event names no caller: no `subject` or `principal`, or an
 /// empty one, or `anonymous` (what `#[audited]` records without one).
 fn anonymous(fields: &Map<String, Value>) -> bool {
@@ -535,8 +639,10 @@ fn anonymous(fields: &Map<String, Value>) -> bool {
 /// The sink of `phurax::audit`: queues an event for the writer without
 /// ever waiting. Refusals take at most `refusals.max` places (counted in
 /// `refusals.waiting` until the writer takes them), half of them only for
-/// the first refusal of a (source, action) pair in a window; an event that
-/// finds no place is counted in `dropped` (a refusal also per pair).
+/// the first refusal of a (source, action) pair in a window; any other
+/// event takes at most `refusals.per_principal` places per caller. An event
+/// that finds no place is counted in `dropped` (a refusal also per pair, an
+/// event over its caller's share also per caller).
 fn queue_sink(
     tx: mpsc::Sender<Message>,
     dropped: Arc<AtomicU64>,
@@ -565,10 +671,26 @@ fn queue_sink(
                 return;
             }
         }
-        if let Err(e) = tx.try_send(Message::Event(level.to_string(), fields, now(), is_refusal)) {
-            if is_refusal {
-                refusals.waiting.fetch_sub(1, Ordering::Relaxed);
+        let quota = match &pair {
+            Some(_) => Quota::Refusal,
+            // Not a refusal, so it names a caller.
+            None => {
+                let principal = principal_of(&fields).unwrap_or_default();
+                if !refusals.take_principal(&principal) {
+                    refusals.dropped_principal(&principal);
+                    drop_one();
+                    return;
+                }
+                Quota::Principal(principal)
             }
+        };
+        if let Err(e) = tx.try_send(Message::Event(level.to_string(), fields, now(), quota)) {
+            let (mpsc::error::TrySendError::Full(Message::Event(.., quota))
+            | mpsc::error::TrySendError::Closed(Message::Event(.., quota))) = &e
+            else {
+                return;
+            };
+            refusals.release(quota);
             if let mpsc::error::TrySendError::Full(_) = e {
                 if let Some(pair) = pair {
                     refusals.dropped(pair);
@@ -615,6 +737,9 @@ fn note_dropped(
         });
         if let Some(t) = tally {
             event["refusals"] = t;
+        }
+        if let Some(p) = refusals.take_principals() {
+            event["principals"] = p;
         }
         writer.event(&now(), event)
     })
@@ -713,10 +838,8 @@ mod tests {
     /// Takes what waits, as the writer does.
     fn drain(rx: &mut mpsc::Receiver<Message>, refusals: &Refusals) -> Vec<String> {
         let mut actions = Vec::new();
-        while let Ok(Message::Event(_, fields, _, is_refusal)) = rx.try_recv() {
-            if is_refusal {
-                refusals.waiting.fetch_sub(1, Ordering::Relaxed);
-            }
+        while let Ok(Message::Event(_, fields, _, quota)) = rx.try_recv() {
+            refusals.release(&quota);
             actions.push(fields["action"].as_str().unwrap().to_string());
         }
         actions
@@ -758,7 +881,61 @@ mod tests {
         // Taken by the writer: refusals have their places again.
         assert_eq!(refusals.waiting.load(Ordering::Relaxed), 0);
         sink("WARN", event("login.refused", 401, None));
-        assert!(matches!(rx.try_recv(), Ok(Message::Event(_, _, _, true))));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Message::Event(_, _, _, Quota::Refusal))
+        ));
+    }
+
+    /// Successful events of authenticated callers: one caller flooding an
+    /// `#[audited]` endpoint takes at most its share of the queue, other
+    /// callers' actions still get places, and the gap record names the
+    /// caller whose events were dropped.
+    #[tokio::test]
+    async fn one_caller_takes_at_most_its_share_of_the_queue() {
+        let (tx, mut rx) = mpsc::channel::<Message>(16);
+        let dropped = Arc::new(AtomicU64::new(0));
+        let refusals = Arc::new(Refusals::new(4).with_share(3));
+        let sink = queue_sink(tx, dropped.clone(), refusals.clone());
+        for _ in 0..1000 {
+            sink(
+                "INFO",
+                by("TEST-flooder", event("report.export", 200, None)),
+            );
+        }
+        sink(
+            "INFO",
+            by("TEST-admin", event("api_key.created", 201, None)),
+        );
+        // `principal` names the caller too (a service client).
+        let mut service = event("job.run", 200, None);
+        service.insert("principal".into(), "TEST-service".into());
+        sink("INFO", service);
+        assert_eq!(dropped.load(Ordering::Relaxed), 997);
+        assert_eq!(
+            drain(&mut rx, &refusals),
+            [
+                "report.export",
+                "report.export",
+                "report.export",
+                "api_key.created",
+                "job.run"
+            ]
+        );
+        let (key, _) = key("", Profile::Test).unwrap();
+        let mut writer = Writer::new("t/1", key);
+        writer.start(&now(), Map::new()).unwrap();
+        let record = note_dropped(&mut writer, &dropped, &refusals)
+            .unwrap()
+            .unwrap();
+        assert!(record.contains("TEST-flooder"), "{record}");
+        assert!(record.contains("997"), "{record}");
+        // Taken by the writer: the caller has its places again.
+        sink(
+            "INFO",
+            by("TEST-flooder", event("report.export", 200, None)),
+        );
+        assert_eq!(drain(&mut rx, &refusals), ["report.export"]);
     }
 
     /// Refused and cancelled outcomes (LLM refusals, mTLS
