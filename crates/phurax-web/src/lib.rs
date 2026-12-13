@@ -112,6 +112,13 @@ pub async fn __websocket_route(
     next.run(req).await
 }
 
+/// Whether `principal` is the subject of a signed link (`#[signed_url]`
+/// endpoints), not a login: its claims carry `"auth": "signed_url"` and the
+/// link's `signed_url` (`kid`, `exp`).
+pub fn via_signed_url(principal: &phurax_core::Principal) -> bool {
+    principal.claims["auth"].as_str() == Some("signed_url")
+}
+
 /// The request extension that carries the [`SignedUrlVerifier`].
 #[doc(hidden)]
 #[derive(Clone)]
@@ -128,8 +135,9 @@ pub struct __SignedUrls(pub Arc<dyn SignedUrlVerifier>);
 /// On `#[signed_url]` endpoints it verifies the link: a refused link is
 /// answered with `403` (the same for every reason, which goes to the audit
 /// log as `signed_url.refused`); a valid one replaces the request's
-/// principal with the link's (its subject, no roles; none without a
-/// subject), counted against the global per-principal and per-tenant limits.
+/// principal with the link's (its subject, no roles, marked as a link's, see
+/// [`via_signed_url`]; none without a subject), counted against the global
+/// per-principal and per-tenant limits.
 #[doc(hidden)]
 pub async fn __guard(
     access: Access,
@@ -150,6 +158,7 @@ pub async fn __guard(
                             phurax_core::Principal::new(subject.clone(), Vec::<String>::new());
                         p.claims = serde_json::json!({
                             "sub": subject,
+                            "auth": "signed_url",
                             "signed_url": { "kid": grant.key_id, "exp": grant.expires_at },
                         });
                         req.extensions_mut().insert(p);

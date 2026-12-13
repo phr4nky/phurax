@@ -1183,7 +1183,10 @@ mod tests {
         let router = axum::Router::new()
             .route(
                 "/file",
-                axum::routing::get(|p: Principal| async move { p.subject }),
+                axum::routing::get(|p: Principal| async move {
+                    assert!(phurax_web::via_signed_url(&p));
+                    p.subject
+                }),
             )
             .route_layer(axum::middleware::from_fn(|req: Request, next: Next| {
                 phurax_web::__guard(phurax_core::Access::SignedUrl, None, req, next)

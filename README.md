@@ -1784,7 +1784,8 @@ max_ttl_secs = 86400         # the longest lifetime of a link (default one day)
   `max_ttl_secs` is refused even when correctly signed, so lowering it also shortens links already
   handed out.
 - **Who it was for:** `sign_for(subject, …)` adds `sub`; the endpoint sees it as the `Principal`
-  (no roles), or takes `SignedUrlGrant` for subject, key id and expiry. A link replaces the
+  (no roles, claims `auth = "signed_url"`: `phurax::web::via_signed_url(&principal)` tells it from a
+  login), or takes `SignedUrlGrant` for subject, key id and expiry. A link replaces the
   caller's own login on its endpoint and grants nothing on others.
 - **No oracle:** every refused link gets the same `403`; the reason (`expired`, `signature does not
   match`, …) goes to the `phurax::audit` log as `signed_url.refused`.
