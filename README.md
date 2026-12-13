@@ -1049,10 +1049,15 @@ let hits = self.knowledge.search(Some(&principal), "refunds", 10).await?;   // p
 ```
 
 - **The caller reads only what it may.** Every document says who may read it; a document without
-  `.roles`, `.permissions` or `.public()` is refused. Searches compare only passages of the
-  caller's tenant (and documents without a tenant) that it may read, in the store's query, and
-  every result is checked again. Another tenant's document is never a candidate, not even with
-  the same id and role.
+  `.roles`, `.permissions` or `.public()` is refused. A document without `.tenant(&tenant)` is
+  shared by every tenant. In a multi-tenant application (`[knowledge] multi_tenant`, default: on
+  when a `tenant_claim` is configured under `[auth]`) every document must say which it is,
+  `.tenant(&tenant)` or `.all_tenants()`; one with neither is refused, so tenant data does not
+  become everyone's by an omission (`multi_tenant = false` keeps the old behaviour, `true` turns
+  the check on when tenants come from elsewhere). Searches compare only passages of the caller's
+  tenant (and documents without a tenant) that it may read, in the store's query, and every result
+  is checked again. Another tenant's document is never a candidate, not even with the same id and
+  role.
 - **Documents are data.** A document with a passage that looks like a prompt injection is refused,
   also when the phrase is split between two passages or between the title and the text, or runs
   across line breaks (`[knowledge] injection = "reject"`, the default; `"allow"` stores it and logs

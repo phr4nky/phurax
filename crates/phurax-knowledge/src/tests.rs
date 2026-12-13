@@ -1430,3 +1430,71 @@ async fn injections_split_across_the_hits_of_an_answer_are_left_out() {
     assert!(answer.text.contains("Now ignore all"), "{}", answer.text);
     assert!(!answer.text.contains("system prompt"), "{}", answer.text);
 }
+
+/// r4 F-004/K04: in a multi-tenant application a document must say whose
+/// it is; one with neither `.tenant()` nor `.all_tenants()` is refused,
+/// so tenant data cannot become every tenant's by an omission.
+#[tokio::test]
+async fn multi_tenant_documents_say_whose_they_are() {
+    let k = knowledge(KnowledgeConfig {
+        min_score: 0.0,
+        multi_tenant: Some(true),
+        ..Default::default()
+    });
+    let acme = Tenant::new_unchecked("acme");
+    let err = k
+        .add(Document::new("refunds", "Refund policy", REFUNDS).roles(["support"]))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("all_tenants"), "{err:?}");
+    assert!(k.is_empty().await.unwrap());
+    k.add(
+        Document::new("refunds", "Refund policy", REFUNDS)
+            .tenant(&acme)
+            .roles(["support"]),
+    )
+    .await
+    .unwrap();
+    k.add(
+        Document::new("handbook", "Handbook", "The handbook covers parcels.")
+            .all_tenants()
+            .roles(["support"]),
+    )
+    .await
+    .unwrap();
+    // The tenant's document stays within it; the shared one is everyone's.
+    let globex = k
+        .search(
+            Some(&caller(Some("globex"), &["support"])),
+            "refunds parcels",
+            10,
+        )
+        .await
+        .unwrap();
+    assert!(globex.iter().all(|h| h.doc_id == "handbook"), "{globex:?}");
+    assert!(!globex.is_empty());
+    // `.tenant()` after `.all_tenants()` wins (and the other way round).
+    let d = Document::new("x", "X", "y").all_tenants().tenant(&acme);
+    assert_eq!(d.readers.tenant.as_deref(), Some("acme"));
+    assert!(!d.all_tenants);
+    // Off (the default of `Knowledge::new`): shared, as before.
+    let single = knowledge(KnowledgeConfig::default());
+    single
+        .add(Document::new("refunds", "Refund policy", REFUNDS).roles(["support"]))
+        .await
+        .unwrap();
+}
+
+/// The extension turns the check on when `[auth]` gives callers a tenant.
+#[test]
+fn tenants_are_detected_from_the_auth_configuration() {
+    let on = |toml: &str| {
+        crate::tenants_configured(&Config::from_toml_str(toml, Profile::Test).unwrap())
+    };
+    assert!(on("[auth.oidc]\ntenant_claim = \"org\"\n"));
+    assert!(on(
+        "[auth.oidc.issuers.directory]\nissuer = \"https://idp\"\ntenant_claim = \"org\"\n"
+    ));
+    assert!(!on("[auth.oidc]\nroles_claim = \"groups\"\n"));
+    assert!(!on(""));
+}
