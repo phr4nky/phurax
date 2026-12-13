@@ -1575,10 +1575,11 @@ addresses. Configuration errors name the key, never the value you set.
   Then a new client takes room from the owner holding the most counters, if that one holds at least
   two more; that owner gives up its oldest counter below half its limit (else its oldest), and its
   hits stay in its own shared counter, so no limit is reset. Otherwise the new client is counted
-  with the other clients of its own network (or the same principal or tenant). Clients of other
-  networks share a budget only when as many owners as counters fill the store
-  (`http_server_rate_limit_aggregated_total`, a warning once a minute). No request scans the
-  counters.
+  with the other clients of its own network (or the same principal or tenant). When as many owners
+  as counters fill the store, one of the oldest counters that used less than half its limit (else
+  the oldest) is dropped and starts afresh, so clients of different networks never share a budget
+  and filling the store locks nobody out (`http_server_rate_limit_aggregated_total`, a warning once
+  a minute). No request scans the counters.
 - **Custom extensions:** an extension that authenticates requests returns `true` from
   `Extension::provides_identity`, so the limits see its principal.
 

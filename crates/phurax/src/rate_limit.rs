@@ -174,11 +174,14 @@ pub trait RateStore: Send + Sync + 'static {
 /// keys count there for the rest of the window, so making room never
 /// resets a limit. When no owner holds two more, the new key is counted in
 /// its own owner's shared counter of that scope: only clients of the same
-/// network (or the same principal or tenant) share a budget. Only when an
-/// owner holds no counter at all to give (the store is full of as many
-/// owners as it has counters), new keys of a scope share one counter per
-/// scope and period (at most [`MAX_OVERFLOW`]). Every step is amortised
-/// O(1): no scan of the counters per request.
+/// network (or the same principal or tenant) share a budget. When the new
+/// key's owner holds no counter at all to give (the store is full of as
+/// many owners as it has counters), one counter is dropped outright: among
+/// the oldest few, one that used less than half its limit, else the oldest
+/// of them. Its key starts afresh, which gives it less than half its limit
+/// again; clients of different networks never share a counter, so filling
+/// the store does not lock new clients out. Every step is amortised O(1):
+/// no scan of the counters per request.
 pub struct MemoryRateStore {
     counts: Mutex<Counters>,
     max_entries: usize,
@@ -188,9 +191,13 @@ pub struct MemoryRateStore {
 /// store.
 pub const DEFAULT_MAX_ENTRIES: usize = 100_000;
 
-/// Most last-resort counters (one per scope and period) of the memory
-/// store; past that, new ones count together per period.
+/// Most last-resort counters of the memory store. No longer used: a full
+/// store drops a counter instead of counting new clients together.
+#[deprecated(note = "a full memory store no longer counts new clients together")]
 pub const MAX_OVERFLOW: usize = 1024;
+
+/// Live counters a full store looks at, oldest first, for one to drop.
+const EVICT_SCAN: usize = 32;
 
 /// Where a counter lives.
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -252,8 +259,6 @@ struct Counters {
     by_held: Vec<HashSet<Arc<str>>>,
     /// Entries in `order` and in the owners' queues.
     queued: usize,
-    /// Last resort: per scope and period, its window and hits.
-    overflow: HashMap<(Arc<str>, u64), (u64, u64)>,
     /// When shared counting was last logged.
     warned: Option<std::time::Instant>,
 }
@@ -447,26 +452,69 @@ impl Counters {
                 );
                 return self.count_shared(&slot, window);
             }
-            if !self.give_up(&owner) {
+            if !self.give_up(&owner) && !self.evict(period) {
                 break;
             }
         }
         // The owner holds nothing it could give: as many owners as
-        // counters.
-        self.warn_shared();
-        let key = if self.overflow.len() < MAX_OVERFLOW
-            || self.overflow.contains_key(&(scope.clone(), period))
-        {
-            (scope, period)
-        } else {
-            (Arc::from("*"), period)
-        };
-        let (w, hits) = self.overflow.entry(key).or_insert((window, 0));
-        if *w != window {
-            (*w, *hits) = (window, 0);
+        // counters. Never shared with strangers: this request is counted
+        // alone (it is not reached while the store holds any counter).
+        1
+    }
+
+    /// Last resort for a full store whose owners each hold as few counters
+    /// as the new key's: drops one counter outright, of `period` if it has
+    /// any, else of another. Among the oldest [`EVICT_SCAN`] live counters,
+    /// the first below half its limit, else the first key counter, else the
+    /// first. Those looked at go to the back of the
+    /// queue, so the next search starts further on (all are of the current
+    /// window: ended ones were dropped first). `false` when there is none.
+    fn evict(&mut self, period: u64) -> bool {
+        let mut periods = vec![period];
+        periods.extend(self.order.keys().copied().filter(|p| *p != period));
+        for p in periods {
+            if let Some(slot) = self.victim(p) {
+                self.warn_shared();
+                self.remove(&slot);
+                return true;
+            }
         }
-        *hits += 1;
-        *hits
+        false
+    }
+
+    /// The counter [`evict`](Self::evict) drops from `period`'s queue.
+    fn victim(&mut self, period: u64) -> Option<Slot> {
+        let Counters {
+            order, map, queued, ..
+        } = self;
+        let (_, queue) = order.get_mut(&period)?;
+        let mut seen: Vec<(Slot, u64, u8)> = Vec::new();
+        while seen.len() < EVICT_SCAN {
+            let Some((slot, window)) = queue.pop_front() else {
+                break;
+            };
+            *queued -= 1;
+            let Some(c) = map.get(&slot).filter(|c| c.window == window) else {
+                // A stale entry: dropped for good.
+                continue;
+            };
+            let rank = match slot {
+                _ if !heavy(c.hits, c.limit) => 0,
+                Slot::Key(..) => 1,
+                Slot::Shared(..) => 2,
+            };
+            seen.push((slot, window, rank));
+            if rank == 0 {
+                break;
+            }
+        }
+        let pick = (0..3).find_map(|r| seen.iter().position(|(_, _, rank)| *rank == r))?;
+        let (slot, _, _) = seen.remove(pick);
+        for (slot, window, _) in seen {
+            queue.push_back((slot, window));
+            *queued += 1;
+        }
+        Some(slot)
     }
 
     fn warn_shared(&mut self) {
@@ -481,8 +529,9 @@ impl Counters {
                 counters = self.map.len(),
                 owners = self.owners.len(),
                 "rate limit: the memory store is full; new clients of the networks (principals, \
-                 tenants) holding the most counters are counted together until there is room \
-                 (raise http.rate_limit.max_entries, or use store = \"redis\")"
+                 tenants) holding the most counters are counted together until there is room, \
+                 and when every network holds one, counters that used less than half their limit \
+                 are dropped (raise http.rate_limit.max_entries, or use store = \"redis\")"
             );
         }
     }
@@ -1260,8 +1309,37 @@ mod tests {
         let c = store.counts.lock().unwrap();
         assert!(c.owners.len() <= 1000);
         assert!(c.by_held.len() <= 1001);
-        // One last-resort counter per scope and period at most.
-        assert!(c.overflow.len() <= 6, "{}", c.overflow.len());
+    }
+
+    /// A store full of as many networks as counters (one request from each
+    /// of `max_entries` /24s) does not make new clients share one counter:
+    /// each gets its own, and a client that used half its limit or more is
+    /// not the one dropped.
+    #[test]
+    fn a_store_full_of_networks_does_not_lock_new_clients_out() {
+        let store = MemoryRateStore::new(1000);
+        let (hour, t) = (3600, 3_600_000);
+        let login = |addr: &str| ip(&store, "login", addr, t, hour, 5);
+        // A client at its limit, then the flood.
+        for i in 1..=5 {
+            assert_eq!(login("192.0.2.7"), i);
+        }
+        for i in 0..1000u32 {
+            login(&format!("10.{}.{}.1", i >> 8, i & 0xff));
+        }
+        assert_eq!(store.len(), 1000);
+        // New clients each count on their own, many of them.
+        for n in 0..200u32 {
+            let addr = format!("172.16.{n}.9");
+            for i in 1..=5 {
+                assert_eq!(login(&addr), i, "{addr}");
+            }
+            assert_eq!(login(&addr), 6, "{addr} is limited");
+        }
+        assert!(store.len() <= 1000);
+        assert!(queued(&store) <= 4 * 1000 + 64 + 1000);
+        // The limited client was never dropped.
+        assert_eq!(login("192.0.2.7"), 6);
     }
 
     #[test]
@@ -1307,12 +1385,18 @@ mod tests {
             };
             store.hit_at(key, 1, 60, 0, 60)
         };
-        for i in 0..100 {
+        // k0 is busy (16 hits: half or more of an unknown limit).
+        for _ in 0..16 {
+            hit("k0");
+        }
+        for i in 1..100 {
             hit(&format!("k{i}"));
         }
         assert!(store.len() <= 10);
-        // The first ten keep their counters.
-        assert_eq!(hit("k0"), 2);
+        // Each key counts on its own: the busy one keeps its count, and
+        // the latest ones have counters of their own.
+        assert_eq!(hit("k0"), 17);
+        assert_eq!(hit("k99"), 2);
     }
 
     #[test]
