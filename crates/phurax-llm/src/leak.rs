@@ -19,6 +19,10 @@
 //! to another host are withheld too. Text that steers the model
 //! (a document, a tool result) could otherwise have it put conversation
 //! data into an image URL, which leaves as soon as the answer is rendered.
+//! Links (`[x](…)`, `<a href>`, autolinks, bare URLs) are not judged: data
+//! in their URL leaves only on a click, or when a frontend unfurls or
+//! prefetches them; placeholders in them are never put back
+//! ([`Redaction::restore`](crate::pii::Redaction::restore)).
 //! Targets are judged as a renderer reads them (character references such
 //! as `&#58;`, with any number of leading zeros, and Markdown escapes
 //! decoded; a reference CommonMark and HTML read differently makes the

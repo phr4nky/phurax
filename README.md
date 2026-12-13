@@ -512,7 +512,10 @@ What every call gets:
   ["cdn.example.com"]`. `["*"]` turns off this whole HTML check, `<script>` included, not only the
   host check. A relative image is fetched from your own application with the viewer's cookies, so
   keep state-changing actions and open redirects off `GET`. `answer_guard = "off"` turns the check
-  off, `"block"` refuses such an answer.
+  off, `"block"` refuses such an answer. Links (`[x](…)`, `<a href>`, autolinks, bare URLs) to any
+  host stay: what the model writes into their URL leaves when the user clicks one, or when your
+  frontend unfurls or prefetches links (do not); the caller's personal data in them stays a
+  placeholder.
 - **Budgets per tenant.** Tokens are counted per tenant and UTC day; over its budget a tenant gets
   `429`. If the store cannot be reached, calls are refused with `503` rather than run uncounted.
 - **Prompt caching.** Anthropic models cache the system prompt with the tools before it, and a
