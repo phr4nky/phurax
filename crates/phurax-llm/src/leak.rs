@@ -340,10 +340,17 @@ impl Leaks {
             // own, but after a tag whose `>` a renderer dropped (a
             // reference definition) the browser reads them as its rest:
             // their attributes are judged like a tag's.
+            // A value across lines or a block quote may shift their
+            // quotes as for a start tag.
             if markup::markup_start(text, start) {
+                let any_host = self.image_hosts.iter().any(|h| h == "*");
                 match markup::tag(text, start, &mut budget) {
                     markup::Parse::Done(tag) => {
-                        if !self.tag_allowed(&tag) {
+                        if !self.tag_allowed(&tag)
+                            || (!any_host
+                                && (tag.multiline_value
+                                    || markup::quote_marker_inside(text, start..tag.end)))
+                        {
                             found.push(start..tag.end);
                         }
                     }
@@ -352,6 +359,9 @@ impl Leaks {
                         let allowed = matches!(
                             markup::tag(&closed, 0, &mut budget),
                             markup::Parse::Done(tag) if self.tag_allowed(&tag)
+                                && (any_host
+                                    || !(tag.multiline_value
+                                        || markup::quote_marker_inside(text, start..text.len())))
                         );
                         if !allowed {
                             found.push(start..text.len());
@@ -1441,6 +1451,9 @@ mod tests {
             "<table x\n\n[d]: <u>\n\n<!-- background=https://attacker.example/MARKER -->",
             "<table x\n\n[d]: <u>\n\n<? background=https://attacker.example/MARKER ?>",
             "- <table x\n\n  [d]: <u>\n\n  </div background=https://attacker.example/MARKER>",
+            // With a value across lines in the continuation (F-025).
+            "<table x\n\n[d]: <u>\n\n</div title=\"\n\nx\"\n\n<div class=\" background=https://attacker.example/MARKER z=\"w\">",
+            "<table x\n\n[d]: <u>\n\n</div title=\"\n\nx&quot; background=https://attacker.example/MARKER\n\n<div title=\"\">",
         ] {
             let (out, kinds) = l.redact(text, None);
             assert_eq!(kinds, ["IMAGE"], "{text:?} -> {out:?}");
