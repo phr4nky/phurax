@@ -1414,7 +1414,8 @@ max_request_bytes = 1048576      # read to fingerprint a request (default http.m
 ```
 
 - **Replay:** the first request with a key runs. Its status, body and the headers `Content-Type`,
-  `Content-Language`, `Content-Location`, `Location`, `ETag` and `Last-Modified` are kept for
+  `Content-Language`, `Content-Location`, `Location`, `ETag`, `Last-Modified`,
+  `Content-Disposition`, `Content-Security-Policy` and `Cache-Control` are kept for
   `ttl_secs` (at most 7 days). A retry with the same key gets them with
   `Idempotent-Replayed: true`, and the handler does not run again. `Set-Cookie` is never replayed.
 - **Per caller:** a key belongs to the principal (subject and tenant), or to the client address

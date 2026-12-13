@@ -23,7 +23,9 @@
 //!
 //! - The first request with a key runs; its status, body and the headers
 //!   `Content-Type`, `Content-Language`, `Content-Location`, `Location`,
-//!   `ETag` and `Last-Modified` (never `Set-Cookie`) are kept for `ttl_secs`
+//!   `ETag`, `Last-Modified`, `Content-Disposition`,
+//!   `Content-Security-Policy` and `Cache-Control` (never `Set-Cookie`)
+//!   are kept for `ttl_secs`
 //!   (default 24 hours). A retry with the same key and the same request gets
 //!   them back with `Idempotent-Replayed: true`; the handler does not run.
 //! - Keys are scoped to the caller: the principal's subject and tenant, for
@@ -115,13 +117,19 @@ pub const MAX_KEY_LEN: usize = 255;
 
 /// Response headers kept with a response; everything else (`Set-Cookie` in
 /// particular) is not replayed.
-const KEPT_HEADERS: [HeaderName; 6] = [
+/// `Content-Disposition`, `Content-Security-Policy` and `Cache-Control` are
+/// kept so a replay is served as safely as the first response (a download
+/// stays a download, a sandbox stays a sandbox, `private` stays private).
+const KEPT_HEADERS: [HeaderName; 9] = [
     header::CONTENT_TYPE,
     header::CONTENT_LANGUAGE,
     header::CONTENT_LOCATION,
     header::LOCATION,
     header::ETAG,
     header::LAST_MODIFIED,
+    header::CONTENT_DISPOSITION,
+    header::CONTENT_SECURITY_POLICY,
+    header::CACHE_CONTROL,
 ];
 
 /// Where keys and their responses are kept. Values are opaque bytes; a
@@ -2474,6 +2482,9 @@ mod tests {
                 ("Set-Cookie".into(), b"other=marker".to_vec()),
                 ("x-injected".into(), b"marker".to_vec()),
                 ("strict-transport-security".into(), b"max-age=0".to_vec()),
+                ("content-disposition".into(), b"attachment".to_vec()),
+                ("content-security-policy".into(), b"sandbox".to_vec()),
+                ("cache-control".into(), b"private, no-store".to_vec()),
             ],
             b"{}".to_vec(),
         );
@@ -2484,6 +2495,10 @@ mod tests {
         assert!(h.get(header::STRICT_TRANSPORT_SECURITY).is_none(), "{h:?}");
         assert_eq!(h[header::CONTENT_TYPE], "application/json");
         assert_eq!(h[header::LOCATION], "/orders/1");
+        // What makes the first response safe is replayed with it.
+        assert_eq!(h[header::CONTENT_DISPOSITION], "attachment");
+        assert_eq!(h[header::CONTENT_SECURITY_POLICY], "sandbox");
+        assert_eq!(h[header::CACHE_CONTROL], "private, no-store");
         assert_eq!(h[IDEMPOTENT_REPLAYED], "true");
     }
 
