@@ -24,7 +24,7 @@
 //!   before the request.
 //! - A named client's `base_url` host is trusted (an operator wrote it);
 //!   paths cannot leave its origin and path (`//evil.example` and `.`/`..`
-//!   segments, also percent-encoded, are refused), and absolute URLs and
+//!   segments, also percent-encoded or as `..;`, are refused), and absolute URLs and
 //!   redirects to other hosts, or outside the base path, need
 //!   `allowed_hosts`.
 //! - Only `http`/`https`; plain `http` in `prod` needs `allow_http = true`.
@@ -377,20 +377,40 @@ fn target_allowed(url: &Url, base: Option<&Url>, allowed_hosts: &[String]) -> Re
     Ok(())
 }
 
+/// Whether a segment (or a part of one between `/` or `\`) acts as `.` or
+/// `..` for some server: exactly that, or that followed by `;` path
+/// parameters (`..;`, which Tomcat, Jetty and Spring strip before they
+/// resolve dot segments) and with spaces or control characters around it
+/// (trimmed by others).
+fn is_dot_like(part: &[u8]) -> bool {
+    let name = part.split(|&c| c == b';').next().unwrap_or(part);
+    let trimmable = |c: &u8| *c <= b' ' || *c == 0x7f;
+    let start = name
+        .iter()
+        .position(|c| !trimmable(c))
+        .unwrap_or(name.len());
+    let end = name
+        .iter()
+        .rposition(|c| !trimmable(c))
+        .map_or(start, |e| e + 1);
+    matches!(&name[start..end], b"." | b"..")
+}
+
 /// Whether a relative path has a `.` or `..` segment, also percent-encoded
-/// (`%2e`): URL parsing removes them, so the request would go elsewhere
-/// than the path says.
+/// (`%2e`) or with path parameters (`..;`): URL parsing (or the backend)
+/// removes them, so the request would go elsewhere than the path says.
 fn has_dot_segment(path: &str) -> bool {
     let path = path.split(['?', '#']).next().unwrap_or("");
     path.split('/').any(|seg| {
         let seg = seg.to_ascii_lowercase().replace("%2e", ".");
-        seg == "." || seg == ".."
+        is_dot_like(seg.as_bytes())
     })
 }
 
 /// Whether one path segment, percent-decoded once, holds a `.` or `..`
-/// step between `/` or `\`: a backend or proxy that decodes `%2F` / `%5C`
-/// before routing would move `..%2Fx` out of the base path.
+/// step between `/` or `\` (also as `..;`, `..%00` …, see [`is_dot_like`]):
+/// a backend or proxy that decodes `%2F` / `%5C` before routing would move
+/// `..%2Fx` out of the base path.
 fn decodes_to_dot_segment(seg: &str) -> bool {
     let b = seg.as_bytes();
     let mut decoded = Vec::with_capacity(b.len());
@@ -408,9 +428,7 @@ fn decodes_to_dot_segment(seg: &str) -> bool {
         decoded.push(b[i]);
         i += 1;
     }
-    decoded
-        .split(|&c| c == b'/' || c == b'\\')
-        .any(|part| part == b"." || part == b"..")
+    decoded.split(|&c| c == b'/' || c == b'\\').any(is_dot_like)
 }
 
 /// Why a relative path cannot be sent as written, if so: control
@@ -755,19 +773,30 @@ impl Component for RestClient {
 /// separators encoded twice (`..%252Fx`): a backend or proxy that decodes
 /// `%2F` before routing sees `..%2Fx`, one segment, not a step out of the
 /// base path. Other values keep the plain encoding (`a/b` → `a%2Fb`).
+///
+/// The same holds for parts that act as `.` or `..` on some servers: with
+/// `;` path parameters (`..;`) or surrounding spaces or control
+/// characters. Their `;`, spaces and control characters are encoded twice
+/// as well (`..;` → `..%253B`).
 pub fn encode_segment(s: &str) -> String {
     if s == "." || s == ".." {
         return "%2E".repeat(s.len());
     }
-    let dot_part = s.split(['/', '\\']).any(|p| p == "." || p == "..");
+    let dot_part = s.split(['/', '\\']).any(|p| is_dot_like(p.as_bytes()));
     let mut out = String::with_capacity(s.len());
-    for b in s.bytes() {
-        if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
-            out.push(b as char);
-        } else if dot_part && (b == b'/' || b == b'\\') {
-            out.push_str(&format!("%25{b:02X}"));
-        } else {
-            out.push_str(&format!("%{b:02X}"));
+    for part in s.split_inclusive(['/', '\\']) {
+        let name = part.trim_end_matches(['/', '\\']);
+        let twice = is_dot_like(name.as_bytes());
+        for b in part.bytes() {
+            if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
+                out.push(b as char);
+            } else if (dot_part && (b == b'/' || b == b'\\'))
+                || (twice && (b == b';' || b <= b' ' || b == 0x7f))
+            {
+                out.push_str(&format!("%25{b:02X}"));
+            } else {
+                out.push_str(&format!("%{b:02X}"));
+            }
         }
     }
     out
@@ -1557,6 +1586,56 @@ mod tests {
         let base = Url::parse("https://api.example.com/api/v1/").unwrap();
         let hop = Url::parse("https://api.example.com/api/v1/..%2Fadmin").unwrap();
         assert!(target_allowed(&hop, Some(&base), &[]).is_err());
+    }
+
+    /// F-003 / K03: Tomcat, Jetty and Spring strip `;` path parameters (and
+    /// some servers trailing spaces or NULs) before they resolve dot
+    /// segments, so `..;` is a step out of the base path there.
+    #[test]
+    fn dot_segments_with_path_parameters_are_refused() {
+        let c = client(Some("https://api.example.com/api/v1/"), Profile::Prod);
+        for bad in [
+            "users/..;/admin",
+            "..;/admin",
+            "users/..;jsessionid=x/admin",
+            "users/.;/admin",
+            "users/..%3B/admin",
+            "users/..%3b/admin",
+            "users/..%20/admin",
+            "users/..%00/admin",
+            "users/..%09/admin",
+            "users/%2E%2E;/admin",
+            "users/.. ;/admin",
+            "users/..;",
+            "https://api.example.com/api/v1/..;/admin",
+            "https://api.example.com/api/v1/..%3B/admin",
+            "https://api.example.com/api/v1/..%00/admin",
+        ] {
+            assert!(c.url(bad).is_err(), "{bad}");
+        }
+        let base = Url::parse("https://api.example.com/api/v1/").unwrap();
+        let hop = Url::parse("https://api.example.com/api/v1/..;/admin").unwrap();
+        assert!(target_allowed(&hop, Some(&base), &[]).is_err());
+        // Path parameters on ordinary segments, and dots with more after
+        // them, stay sendable.
+        for ok in [
+            "users/a;v=1/x",
+            "users/..a/x",
+            "users/...;/x",
+            "users/a..;/x",
+        ] {
+            assert!(c.url(ok).is_ok(), "{ok}");
+        }
+        // encode_segment keeps such values one harmless segment.
+        for id in ["..;", "..;/admin", ".. ", "..\u{0}", ".;x", "../..;"] {
+            let seg = encode_segment(id);
+            let url = c
+                .url(&format!("/users/{seg}/x"))
+                .unwrap_or_else(|e| panic!("{id:?}: {e}"));
+            assert!(url.path().starts_with("/api/v1/users/"), "{id:?} -> {url}");
+        }
+        assert_eq!(encode_segment("..;"), "..%253B");
+        assert_eq!(encode_segment("a;b"), "a%3Bb");
     }
 
     /// K11: tab, CR, LF (dropped by URL parsing) and leading or trailing
