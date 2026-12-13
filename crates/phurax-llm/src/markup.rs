@@ -385,11 +385,19 @@ fn html_space(c: u8) -> bool {
 /// block quote CommonMark takes that `>` away before it reads the HTML, so
 /// a tag may end elsewhere than this reader sees.
 pub(crate) fn quote_marker_inside(text: &str, range: Range<usize>) -> bool {
-    // CommonMark ends a line at LF, CRLF and a lone CR.
-    text[range]
-        .split(['\n', '\r'])
-        .skip(1)
-        .any(|line| line.trim_start_matches([' ', '\t']).starts_with('>'))
+    // CommonMark ends a line at LF, CRLF and a lone CR. Split on one
+    // character at a time: a single-character split is a fast byte
+    // search, and this runs for every tag start.
+    let mut first = true;
+    for line in text[range].split('\n') {
+        for part in line.split('\r') {
+            if !first && part.trim_start_matches([' ', '\t']).starts_with('>') {
+                return true;
+            }
+            first = false;
+        }
+    }
+    false
 }
 
 /// The HTML start tag at `start`, read like the HTML tokenizer does
