@@ -3508,7 +3508,10 @@ cargo-phurax encryption-key --index          # key for blind indexes
   (a database writer may have sealed it, and the move would make it authentic);
   `reseal_unverified(context, &sealed)` moves values you vouch for, for example from a copy taken
   before writers could reach the table. A `verify_key` without a
-  `signing_key` cannot seal, and a pair that does not belong together stops the start.
+  `signing_key` cannot seal, and a pair that does not belong together stops the start. While the
+  primary key authenticates (AES, or hybrid with `verify_key`), a hybrid key with `private_key` but
+  without `verify_key` stops the start, because it would open values planted with its public key in
+  any column; set `allow_unsigned = true` on that key for the migration window.
 - **Bound to its place.** The context (`"table.column"`, best with the row id) is authenticated
   with the value: a value copied to another row or column, altered, or relabelled with another
   key id does not open (500; the reason is logged, not returned). For a hybrid key without

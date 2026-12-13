@@ -72,6 +72,7 @@ one only silences the message.
 | `signed_urls: … is not at least 32 bytes of base64url` / `several keys: set [signed_urls] current` | The value was cut or is not from `cargo-phurax signed-url-key`; with several keys name the one that signs. | — |
 | `encryption: … is not base64url` / `has N bytes, not 32` | The value was cut or is not from `cargo-phurax encryption-key`; create it again. | — |
 | `encryption: … private_key does not belong to its public_key` | Both halves come from one `cargo-phurax encryption-key <id> --hybrid` run. | — |
+| `encryption: encryption.keys.x opens values anyone with its public key can seal (no verify_key)…` | Give the key the sender's `verify_key`, or set `[encryption.keys.x] allow_unsigned = true` while its values are moved (`reseal_unverified`), then retire it. | Making the hybrid key the primary to silence it. |
 | `encryption: key \`x\` has no private_key on this instance` | This instance only seals (public key only): open on an instance with `…__PRIVATE_KEY`. | Copying the private key to every instance. |
 | `pagination: endpoints take a \`PageRequest\`, but no key seals their cursors` | `openssl rand -base64 32` into `PHURAX_PAGINATION__KEYS__P1` (secret store), the same value on every instance. | A key in `phurax.toml`; one key per instance (cursors then fail on the others). |
 | `pagination: pagination.keys.<id> … is not 32 bytes of base64` | Create the key again with `openssl rand -base64 32`; the value was cut or is a password. | Padding a short password to 32 characters. |
