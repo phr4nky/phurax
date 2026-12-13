@@ -1340,7 +1340,8 @@ current = "p1"       # the key that seals new cursors (optional with one key)
   after it. `Page::map` turns entities into response types.
 - Cursors are sealed with AES-256-GCM: clients cannot read the position (it may hold internal ids),
   change it or make one up. A cursor only works on the endpoint (method and route) that issued it,
-  for the same subject and tenant, and until it expires. Every other cursor, and one longer than
+  on the same path (path parameters such as a project id) with the same other query parameters
+  (filters, in any order), for the same subject and tenant, and until it expires. Every other cursor, and one longer than
   1024 characters, is a `400` with the same message, so a client learns nothing about why.
 - `limit`: a whole number from 1; above `max_limit` it is lowered (the `Link` header carries the
   limit used); `0`, negative or not a number is a `400`. `cursor` or `limit` twice is a `400`.
