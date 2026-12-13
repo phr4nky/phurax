@@ -2615,7 +2615,9 @@ Server-side request forgery is refused by default:
   them), and absolute URLs to other hosts, or outside the base path, need `allowed_hosts`.
   A segment that holds a `.` or `..` step once percent-decoded (`..%2F`, `..%5C`) is refused
   too, in case the backend decodes `%2F` before routing; `encode_segment` encodes the `/` and
-  `\` of a value with such a step twice (`../x` → `..%252Fx`). Segments that servers treat as
+  `\` of a value with such a step twice (`../x` → `..%252Fx`), also when the step is written
+  percent-encoded (`%2e%2e/x` → `%252e%252e%252Fx`); a segment that is `%2e%2e` once decoded
+  (`%252e%252e`) is refused. Segments that servers treat as
   `.` or `..` are refused the same way: with `;` path parameters (`..;`, stripped by Tomcat,
   Jetty and Spring) or surrounding spaces or control characters (`..%20`, `..%00`);
   `encode_segment` encodes their `;` twice (`..;` → `..%253B`).
