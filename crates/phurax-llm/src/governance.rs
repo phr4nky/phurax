@@ -201,6 +201,10 @@ pub struct Register {
     pub personal_data: PersonalDataEntry,
     /// Token budgets.
     pub budget: BudgetEntry,
+    /// Whether the AI-BOM carries the agents' instructions as written
+    /// (`[llm] aibom_prompts = true`); otherwise only their SHA-256 and
+    /// length.
+    pub export_prompts: bool,
 }
 
 /// An agent in the register.

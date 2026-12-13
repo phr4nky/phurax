@@ -10,7 +10,7 @@ authors.workspace = true
 
 [features]
 ## Token budgets shared by all instances through Redis (`[llm.budget] store = "redis"`).
-redis = ["dep:phurax-redis", "dep:sha2"]
+redis = ["dep:phurax-redis"]
 
 [dependencies]
 phurax-core.workspace = true
@@ -31,7 +31,7 @@ schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 toml.workspace = true
-sha2 = { version = "0.11", optional = true }
+sha2 = "0.11"
 tokio.workspace = true
 tracing.workspace = true
 uuid.workspace = true

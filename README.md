@@ -659,6 +659,8 @@ self.llm.chat(Chat::new().user(ticket).purpose("ticket-triage").on_behalf_of(&pr
 - `cargo-phurax aibom` writes it as an AI bill of materials (`aibom.cdx.json`, CycloneDX 1.6):
   models as `machine-learning-model` components with provider and host, each declared use with
   risk class, owner, callers and data rules, agents with their tools, and which depends on what.
+  An agent's instructions appear only as SHA-256 and length (`phurax:instructions-sha256`), so a
+  shared BOM does not hand out its system prompt; `[llm] aibom_prompts = true` writes them out.
   It lists what an AI governance review asks first; `--check` fails on the errors:
 
   ```text

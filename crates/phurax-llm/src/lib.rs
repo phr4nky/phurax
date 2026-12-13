@@ -586,6 +586,10 @@ pub struct LlmConfig {
     /// `[llm.approvals]`: who decides on calls of `#[agent(approve = …)]`
     /// tools (see [`approval`]).
     pub approvals: ApprovalsConfig,
+    /// Put the agents' instructions (system prompts) into the AI-BOM as
+    /// written (default false: their SHA-256 and length only, so a shared
+    /// BOM does not hand out the prompts).
+    pub aibom_prompts: Option<bool>,
     /// The most tool calls an [`Agent`] runs of one model turn (default 16,
     /// 1 to 1000): the calls beyond it are not run, the model is told so.
     pub max_tool_calls_per_turn: Option<u32>,
@@ -743,6 +747,8 @@ struct Inner {
     max_tokens: u32,
     /// See [`LlmConfig::max_tool_calls_per_turn`].
     max_tool_calls: usize,
+    /// See [`LlmConfig::aibom_prompts`].
+    aibom_prompts: bool,
     batch_poll: std::time::Duration,
     sanitize: bool,
     redactor: Option<pii::Redactor>,
@@ -925,6 +931,7 @@ impl Llm {
                 routes,
                 max_tokens: cfg.max_tokens.unwrap_or(4096),
                 max_tool_calls: max_tool_calls as usize,
+                aibom_prompts: cfg.aibom_prompts.unwrap_or(false),
                 batch_poll: std::time::Duration::from_secs(cfg.batch_poll_secs.unwrap_or(30)),
                 sanitize: cfg.sanitize.unwrap_or(true),
                 redactor,
@@ -1042,6 +1049,7 @@ impl Llm {
                 tenants_with_own_budget: inner.tenants.len(),
                 store: inner.store_kind.clone(),
             },
+            export_prompts: inner.aibom_prompts,
         }
     }
 

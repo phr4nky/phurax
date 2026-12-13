@@ -256,11 +256,27 @@ impl Register {
                 properties.push(property("phurax:approval-required", list(&a.approve)));
                 properties.push(property("phurax:approvers", list(&a.approvers)));
             }
+            // The prompt itself only on request: a shared BOM would hand
+            // it out. Its hash still shows when it changed.
+            let description = if self.export_prompts {
+                a.instructions.clone()
+            } else {
+                use sha2::Digest;
+                let hash = sha2::Sha256::digest(a.instructions.as_bytes());
+                let hex: String = hash.iter().map(|b| format!("{b:02x}")).collect();
+                properties.push(property("phurax:instructions-sha256", &hex));
+                properties.push(property(
+                    "phurax:instructions-chars",
+                    a.instructions.chars().count(),
+                ));
+                "instructions not exported (set [llm] aibom_prompts = true to include them)"
+                    .to_string()
+            };
             components.push(json!({
                 "type": "application",
                 "bom-ref": format!("agent:{}", a.name),
                 "name": a.name,
-                "description": a.instructions,
+                "description": description,
                 "properties": properties,
             }));
             let mut on: Vec<String> = Vec::new();
@@ -393,6 +409,37 @@ mod tests {
                 .to_vec()
                 .iter()
                 .any(|c| c.to_string().contains("phurax:approval-required"))
+        );
+    }
+
+    /// R2-K14: the BOM carries an agent's instructions only on request;
+    /// by default their SHA-256 and length.
+    #[test]
+    fn agent_prompts_are_exported_only_on_request() {
+        let mut r = register("");
+        let secret = "You are LoanAgent. Internal threshold: MARKER-PROMPT.";
+        r.agents = vec![crate::governance::AgentEntry {
+            name: "LoanAgent".into(),
+            instructions: secret.into(),
+            purpose: None,
+            model: None,
+            tools: Vec::new(),
+            mcp: Vec::new(),
+            agents: Vec::new(),
+            max_steps: 5,
+            approve: Vec::new(),
+            approvers: Vec::new(),
+        }];
+        let bom = serde_json::to_string(&r.to_cyclonedx().0).unwrap();
+        assert!(!bom.contains("MARKER-PROMPT"), "{bom}");
+        assert!(bom.contains("phurax:instructions-sha256"), "{bom}");
+        assert!(bom.contains("aibom_prompts"), "{bom}");
+        r.export_prompts = true;
+        let bom = serde_json::to_string(&r.to_cyclonedx().0).unwrap();
+        assert!(bom.contains("MARKER-PROMPT"), "{bom}");
+        assert!(
+            register("[llm]\naibom_prompts = true\n").export_prompts,
+            "the key turns it on"
         );
     }
 
