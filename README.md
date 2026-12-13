@@ -3775,8 +3775,10 @@ exclude = ["llm"]                          # leave out actions (`llm` covers `ll
 
 - `401`, `403` and `429` responses no endpoint or layer reported (a missing token, the global rate
   limit; gRPC answers with `UNAUTHENTICATED` or `PERMISSION_DENIED` count as 401 and 403) become
-  `http.refused` events: one per client address and status a minute, the next one
-  counting what was left out (`left_out`), so a flood cannot flood the SIEM.
+  `http.refused` events: one per client and status a minute, the next one counting what was left
+  out (`left_out`), so a flood cannot flood the SIEM. A client is an IPv4 address or an IPv6
+  network (`http.rate_limit.ipv6_prefix`, default `/64`). Past 10,000 clients a minute, the
+  refusals of further clients share one event a minute (`overflow = true`) that counts them all.
 - `sink = "http"` posts batches (JSON arrays, `batch_size` 100, at least every `flush_secs` 5) to a
   collector such as Vector, Fluent Bit, Logstash or the OpenTelemetry Collector. HTTPS only outside
   dev and test, no redirects, no credentials in the URL, the egress proxy and CAs of `[network]`.
