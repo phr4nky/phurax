@@ -2743,7 +2743,13 @@ pub struct Customer {
 - `sbom`, `audit`, `kube`, `add` and `pki` read the checkout's files (`Cargo.toml`,
   `phurax.toml`, `deny.toml`, `deny.exceptions.toml`, `.cargo/audit.toml`, `.dockerignore`) only
   as regular files: a symbolic link there is refused (or, for an ignore file, protects nothing),
-  so a checkout cannot make them read a file outside of it and quote it in an error. A TOML error
+  so a checkout cannot make them read a file outside of it and quote it in an error. Before cargo
+  runs, `sbom` and `audit` check every file cargo will read the same way, also with
+  `--checkout-config`: the manifests of the workspace root (also one above the directory you start
+  in), of its members (globs included) and of every path dependency, and `Cargo.lock`; each must
+  be a regular file inside the checkout (the git work tree, else the workspace root), reached
+  without a link. When cargo fails, only its first `error:` line is shown, never the file lines
+  it quotes below; run the command it names for the details. A TOML error
   in `deny.toml` or `.cargo/audit.toml` names the line and column, not the line's content. Names
   from the checkout (keys, file names, `package.name`) and errors are printed with control
   characters as visible escapes (`\u{1b}`), so a checkout cannot send escape sequences to your

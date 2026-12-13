@@ -9,7 +9,6 @@ pub enum Dialect {
     /// passed to Go's regexp (`[^…]` negates, `!` is a plain character).
     Docker,
     /// The `glob` crate: no escapes, `[!…]` negates.
-    #[allow(dead_code)]
     Cargo,
 }
 
@@ -161,7 +160,6 @@ pub fn matches(items: &[Item], name: &str) -> bool {
 }
 
 /// Whether `segment` uses wildcard syntax (`*`, `?` or a class).
-#[allow(dead_code)]
 pub fn is_pattern(segment: &str) -> bool {
     segment.contains(['*', '?', '['])
 }

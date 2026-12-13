@@ -2559,12 +2559,15 @@ fn cargo_metadata(args: &[&str], checkout_config: bool) -> Result<Vec<u8>> {
     let home = isolate::cargo_home();
     let mut all = vec!["metadata", "--format-version", "1"];
     all.extend_from_slice(args);
+    // Every file cargo reads is checked first, also with the project's
+    // configuration: trusting it is no reason to read files outside.
+    let dir = isolate::manifest_dir(&cwd)?;
+    isolate::check_workspace(&dir)?;
     let (mut cmd, hint) = if checkout_config {
         let mut cmd = isolate::cargo_in_checkout();
         cmd.args(&all);
         (cmd, String::new())
     } else {
-        let dir = isolate::manifest_dir(&cwd)?;
         let hint = isolate::config_hint(&isolate::project_configs(&dir, home.as_deref()));
         (isolate::cargo_outside(&dir, home.as_deref(), &all), hint)
     };
@@ -2574,11 +2577,31 @@ fn cargo_metadata(args: &[&str], checkout_config: bool) -> Result<Vec<u8>> {
         .context("cannot run cargo metadata")?;
     if !out.status.success() {
         bail!(
-            "cargo metadata failed: {}{hint}",
-            String::from_utf8_lossy(&out.stderr).trim_end()
+            "{}{hint}",
+            cargo_failure(&String::from_utf8_lossy(&out.stderr), &all)
         );
     }
     Ok(out.stdout)
+}
+
+/// What a failed cargo run is reported as: cargo's first `error:` line,
+/// never the rest. Below it cargo quotes the files it read (the line of a
+/// manifest or lockfile that is no valid TOML), and a file of the checkout
+/// is not the user's to publish in a CI log; the user can run the command
+/// to see the details.
+fn cargo_failure(stderr: &str, args: &[&str]) -> String {
+    let first = stderr
+        .lines()
+        .find_map(|l| l.strip_prefix("error:"))
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .unwrap_or("cargo exited with an error");
+    format!(
+        "cargo {} failed: {}. Run `cargo {}` in the project for cargo's full message",
+        args.first().copied().unwrap_or_default(),
+        term::safe(first),
+        args.join(" ")
+    )
 }
 
 fn sbom(
@@ -3043,7 +3066,9 @@ fn project_lockfile(dir: &Path) -> Result<PathBuf> {
     let mut found = None;
     for d in dir.ancestors() {
         let lock = d.join("Cargo.lock");
-        if found.is_some() && !d.join("Cargo.toml").exists() {
+        // A linked manifest counts as one (cargo follows it), and is
+        // refused by `isolate::check_workspace` before cargo runs.
+        if found.is_some() && fs::symlink_metadata(d.join("Cargo.toml")).is_err() {
             continue;
         }
         match fs::symlink_metadata(&lock) {
@@ -3075,6 +3100,9 @@ fn audit(checkout_config: bool) -> Result<()> {
     // Checked before any tool starts; every tool then runs with the
     // lockfile as it is (`--locked`).
     let lock = project_lockfile(&dir)?;
+    // cargo-deny runs cargo on the manifests itself, also with
+    // `--checkout-config`.
+    isolate::check_workspace(&dir)?;
     // The tools themselves, run as cargo runs a subcommand (first argument
     // its name), not `cargo deny`: the checkout's aliases cannot redirect
     // them.

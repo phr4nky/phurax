@@ -15,10 +15,11 @@
 //! (registries, source replacement, `[patch]` in `.cargo/config.toml`) gets
 //! a clear error and can opt back in with `--checkout-config`.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 
 /// The directory of the nearest `Cargo.toml` at or above `dir`, as cargo
 /// finds it without `--manifest-path`. The manifest must be a regular file,
@@ -34,6 +35,316 @@ pub fn manifest_dir(dir: &Path) -> Result<PathBuf> {
         "could not find Cargo.toml in {} or any parent directory",
         dir.display()
     )
+}
+
+/// At most this many manifests are checked (workspace members and path
+/// dependencies): the checkout decides how many there are.
+const MAX_MANIFESTS: usize = 10_000;
+
+/// The dependency tables of a manifest (also below `[target.<cfg>]`).
+const DEPENDENCY_TABLES: [&str; 5] = [
+    "dependencies",
+    "dev-dependencies",
+    "dev_dependencies",
+    "build-dependencies",
+    "build_dependencies",
+];
+
+/// The file `path`, if it exists: it must be a regular file, not a symbolic
+/// link (also not a dangling one) or anything else.
+fn regular_file(path: &Path) -> Result<Option<PathBuf>> {
+    match std::fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_symlink() => anyhow::bail!(
+            "{} is a symbolic link: cargo would read the file it points to (anywhere on this \
+             machine) and quote its lines in its errors; replace it with the file itself",
+            crate::term::safe(&path.display().to_string())
+        ),
+        Ok(m) if !m.is_file() => anyhow::bail!(
+            "{} is not a file",
+            crate::term::safe(&path.display().to_string())
+        ),
+        Ok(_) => Ok(Some(path.to_path_buf())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| {
+            format!(
+                "cannot read {}",
+                crate::term::safe(&path.display().to_string())
+            )
+        }),
+    }
+}
+
+/// `base` (a real directory: no component is a symbolic link) joined with
+/// `rel` as cargo joins it, one component at a time: none that `rel` adds
+/// may be a symbolic link. `..` goes up from the real directory, as cargo's
+/// lexical normalization does.
+fn resolve(base: &Path, rel: &str) -> Result<PathBuf> {
+    let mut path = base.to_path_buf();
+    for c in Path::new(rel).components() {
+        match c {
+            std::path::Component::Prefix(_) | std::path::Component::RootDir => {
+                path.push(c.as_os_str());
+            }
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                path.pop();
+            }
+            std::path::Component::Normal(n) => {
+                path.push(n);
+                if std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
+                    anyhow::bail!(
+                        "{} is a symbolic link: cargo would read the manifests below the \
+                         directory it points to (anywhere on this machine) and quote their lines \
+                         in its errors; replace it with the directory itself",
+                        crate::term::safe(&path.display().to_string())
+                    );
+                }
+            }
+        }
+    }
+    Ok(path)
+}
+
+/// A checkout manifest, parsed (a regular file of at most
+/// [`crate::fsx::MAX_READ`] bytes); errors name the position, never quote
+/// the text.
+fn read_manifest(path: &Path) -> Result<toml_edit::DocumentMut> {
+    let text = crate::fsx::read_checkout(path)?;
+    crate::parse_checkout_toml(path, &text)
+}
+
+/// The `path` of every dependency in `doc` that has one, with the directory
+/// it is relative to: the manifest's own (`dir`), or the workspace root's
+/// (`root`) for `[workspace.dependencies]`, `[patch]` and `[replace]`.
+fn path_dependencies(
+    doc: &toml_edit::DocumentMut,
+    dir: &Path,
+    root: &Path,
+) -> Vec<(PathBuf, String)> {
+    fn paths_in(table: Option<&toml_edit::Item>) -> Vec<String> {
+        table
+            .and_then(toml_edit::Item::as_table_like)
+            .into_iter()
+            .flat_map(|t| t.iter())
+            .filter_map(|(_, dep)| dep.get("path")?.as_str().map(str::to_string))
+            .collect()
+    }
+    let mut found = Vec::new();
+    let mut own = |t: &toml_edit::Item| {
+        for name in DEPENDENCY_TABLES {
+            found.extend(
+                paths_in(t.get(name))
+                    .into_iter()
+                    .map(|p| (dir.to_path_buf(), p)),
+            );
+        }
+    };
+    own(doc.as_item());
+    for (_, target) in doc
+        .get("target")
+        .and_then(toml_edit::Item::as_table_like)
+        .into_iter()
+        .flat_map(|t| t.iter())
+    {
+        own(target);
+    }
+    let mut at_root = |t: Option<&toml_edit::Item>| {
+        found.extend(paths_in(t).into_iter().map(|p| (root.to_path_buf(), p)));
+    };
+    at_root(doc.get("workspace").and_then(|w| w.get("dependencies")));
+    at_root(doc.get("replace"));
+    for (_, source) in doc
+        .get("patch")
+        .and_then(toml_edit::Item::as_table_like)
+        .into_iter()
+        .flat_map(|t| t.iter())
+    {
+        at_root(Some(source));
+    }
+    found
+}
+
+/// The member directories `pattern` (relative to `root`, glob syntax of
+/// cargo's `glob` crate) names. A wildcard segment is matched against the
+/// directory entries; one the CLI cannot read matches all of them, so no
+/// directory cargo would take is skipped. A symbolic link to a directory
+/// among the matches is refused.
+fn member_dirs(root: &Path, pattern: &str) -> Result<Vec<PathBuf>> {
+    let mut dirs = vec![root.to_path_buf()];
+    for segment in pattern.split('/').filter(|s| !s.is_empty()) {
+        if !crate::glob::is_pattern(segment) {
+            dirs = dirs
+                .iter()
+                .map(|d| resolve(d, segment))
+                .collect::<Result<_>>()?;
+            continue;
+        }
+        let deep = segment == "**";
+        let items = crate::glob::compile(segment, crate::glob::Dialect::Cargo);
+        let mut next = Vec::new();
+        let mut todo: Vec<PathBuf> = std::mem::take(&mut dirs);
+        if deep {
+            next.extend(todo.iter().cloned());
+        }
+        while let Some(d) = todo.pop() {
+            for entry in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if !deep
+                    && items
+                        .as_ref()
+                        .is_some_and(|i| !crate::glob::matches(i, &name))
+                {
+                    continue;
+                }
+                let Ok(kind) = entry.file_type() else {
+                    continue;
+                };
+                let path = entry.path();
+                if kind.is_symlink() {
+                    if std::fs::metadata(&path).is_ok_and(|m| m.is_dir()) {
+                        resolve(&d, &name)?;
+                    }
+                    continue;
+                }
+                if kind.is_dir() {
+                    if deep {
+                        todo.push(path.clone());
+                    }
+                    next.push(path);
+                }
+                if next.len() > MAX_MANIFESTS {
+                    anyhow::bail!(
+                        "the workspace members `{}` name more than {MAX_MANIFESTS} directories",
+                        crate::term::safe(pattern)
+                    );
+                }
+            }
+        }
+        dirs = next;
+    }
+    Ok(dirs)
+}
+
+/// Checks the files `cargo metadata` reads for the project in `dir` (the
+/// directory of its `Cargo.toml`, see [`manifest_dir`]) before cargo runs:
+/// the manifests of the workspace root (also one above `dir`, which cargo
+/// looks for), its members (globs included), every path dependency (and
+/// theirs), and the workspace's `Cargo.lock`. Each must be a regular file
+/// reached without a symbolic link, and lie inside the checkout (the git
+/// work tree around `dir`, else the workspace root). cargo follows links,
+/// and quotes a line of the file it read in its error when that line is no
+/// valid TOML: a link committed as a member's `Cargo.toml` or as
+/// `Cargo.lock` would otherwise put a line of any file the user can read
+/// (`/proc/self/environ`, a credentials file) into the output of `sbom`
+/// and `audit`.
+pub fn check_workspace(dir: &Path) -> Result<()> {
+    let start = dir.join("Cargo.toml");
+    regular_file(&start)?.with_context(|| {
+        format!(
+            "no Cargo.toml in {}",
+            crate::term::safe(&dir.display().to_string())
+        )
+    })?;
+    let start_doc = read_manifest(&start)?;
+    // The workspace root, found as cargo finds it.
+    let explicit = start_doc
+        .get("package")
+        .and_then(|p| p.get("workspace"))
+        .and_then(|w| w.as_str());
+    let root = if start_doc.get("workspace").is_some() {
+        dir.to_path_buf()
+    } else if let Some(rel) = explicit {
+        resolve(dir, rel)?
+    } else {
+        let mut root = dir.to_path_buf();
+        for d in dir.ancestors().skip(1) {
+            if let Some(m) = regular_file(&d.join("Cargo.toml"))?
+                && read_manifest(&m)?.get("workspace").is_some()
+            {
+                root = d.to_path_buf();
+                break;
+            }
+        }
+        root
+    };
+    regular_file(&root.join("Cargo.lock"))?;
+    let tree = dir
+        .ancestors()
+        .find(|d| std::fs::symlink_metadata(d.join(".git")).is_ok());
+    let boundary = match tree {
+        Some(t) if root.starts_with(t) => t.to_path_buf(),
+        _ if dir.starts_with(&root) => root.clone(),
+        Some(t) => t.to_path_buf(),
+        None => dir.to_path_buf(),
+    };
+    let inside = |manifest: &Path| -> Result<()> {
+        if manifest.starts_with(&boundary) {
+            return Ok(());
+        }
+        anyhow::bail!(
+            "{} is outside the checkout ({}): cargo would read it for this project; cargo-phurax \
+             lets cargo read only manifests inside the checkout. Move the crate into it",
+            crate::term::safe(&manifest.display().to_string()),
+            crate::term::safe(&boundary.display().to_string())
+        )
+    };
+    let mut queue: Vec<PathBuf> = vec![start.clone()];
+    let root_manifest = root.join("Cargo.toml");
+    if root_manifest != start {
+        inside(&root_manifest)?;
+        if regular_file(&root_manifest)?.is_some() {
+            queue.push(root_manifest.clone());
+        }
+    }
+    if let Some(root_doc) = regular_file(&root_manifest)?
+        .map(|m| read_manifest(&m))
+        .transpose()?
+        && let Some(ws) = root_doc.get("workspace")
+    {
+        let list = |key: &str| -> Vec<String> {
+            ws.get(key)
+                .and_then(|v| v.as_array())
+                .into_iter()
+                .flatten()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect()
+        };
+        let excluded: Vec<PathBuf> = list("exclude")
+            .iter()
+            .map(|e| resolve(&root, e))
+            .collect::<Result<_>>()?;
+        for pattern in list("members") {
+            for member in member_dirs(&root, &pattern)? {
+                if excluded.iter().any(|e| member.starts_with(e)) {
+                    continue;
+                }
+                let manifest = member.join("Cargo.toml");
+                inside(&manifest)?;
+                if regular_file(&manifest)?.is_some() {
+                    queue.push(manifest);
+                }
+            }
+        }
+    }
+    let mut seen = BTreeSet::new();
+    while let Some(manifest) = queue.pop() {
+        if !seen.insert(manifest.clone()) {
+            continue;
+        }
+        if seen.len() > MAX_MANIFESTS {
+            anyhow::bail!("the workspace has more than {MAX_MANIFESTS} manifests");
+        }
+        let doc = read_manifest(&manifest)?;
+        let dir = manifest.parent().unwrap_or(&root);
+        for (base, rel) in path_dependencies(&doc, dir, &root) {
+            let dep = resolve(&base, &rel)?.join("Cargo.toml");
+            inside(&dep)?;
+            if regular_file(&dep)?.is_some() {
+                queue.push(dep);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// A directory to start cargo from in which it finds none of the project's
@@ -173,6 +484,156 @@ mod tests {
         assert_eq!(args[0], "metadata");
         assert_eq!(args[2], "--manifest-path");
         assert_eq!(args[3], project.join("Cargo.toml").as_os_str());
+    }
+
+    /// A workspace as cargo reads it: root, glob members, an excluded
+    /// directory, path dependencies (also of members, and in
+    /// `[workspace.dependencies]` and `[patch]`), a lockfile.
+    fn workspace(root: &Path) {
+        let w = |rel: &str, text: &str| {
+            let p = root.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, text).unwrap();
+        };
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        w(
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"crates/*\", \"tools/t?\"]\nexclude = [\"crates/old\"]\n\
+             [workspace.dependencies]\nwd = { path = \"vendor/wd\" }\n\
+             [patch.crates-io]\npd = { path = \"vendor/pd\" }\n",
+        );
+        w("Cargo.lock", "version = 4\n");
+        w(
+            "crates/a/Cargo.toml",
+            "[package]\nname = \"a\"\n[dependencies]\nd = { path = \"../../vendor/d\" }\n\
+             [target.'cfg(unix)'.dev-dependencies]\nu = { path = \"../../vendor/u\" }\n",
+        );
+        w("crates/b/Cargo.toml", "[package]\nname = \"b\"\n");
+        w("crates/old/Cargo.toml", "not toml at all");
+        w("tools/t1/Cargo.toml", "[package]\nname = \"t1\"\n");
+        for v in ["d", "u", "wd", "pd"] {
+            w(&format!("vendor/{v}/Cargo.toml"), "[package]\n");
+        }
+    }
+
+    /// Every manifest and the lockfile cargo reads must be a regular file
+    /// in the checkout, reached without a link: cargo would quote a line of
+    /// the file a link points to (F-014, F-019).
+    #[cfg(unix)]
+    #[test]
+    fn linked_manifests_and_lockfiles_anywhere_in_the_workspace_are_refused() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let secret = base.join("secret.txt");
+        std::fs::write(&secret, "MARKER_LINE = not toml\n").unwrap();
+        let fresh = |name: &str| {
+            let root = base.join(name);
+            workspace(&root);
+            root
+        };
+        let root = fresh("ok");
+        check_workspace(&root).unwrap();
+        check_workspace(&root.join("crates/a")).unwrap();
+
+        let refused = |root: &Path, start: &Path, what: &str| {
+            let e = format!("{:#}", check_workspace(start).unwrap_err());
+            assert!(!e.contains("MARKER"), "{what}: {e}");
+            assert!(
+                e.contains("symbolic link") || e.contains("outside the checkout"),
+                "{what}: {e}"
+            );
+            let _ = root;
+        };
+        let link = |root: &Path, rel: &str| {
+            let p = root.join(rel);
+            std::fs::remove_file(&p).ok();
+            symlink(&secret, &p).unwrap();
+        };
+        for rel in [
+            "Cargo.lock",
+            "crates/b/Cargo.toml",
+            "tools/t1/Cargo.toml",
+            "vendor/d/Cargo.toml",
+            "vendor/u/Cargo.toml",
+            "vendor/wd/Cargo.toml",
+            "vendor/pd/Cargo.toml",
+        ] {
+            let root = fresh(&rel.replace('/', "_"));
+            link(&root, rel);
+            refused(&root, &root, rel);
+        }
+        // An excluded directory is not read by cargo, so not checked.
+        let root = fresh("excluded");
+        link(&root, "crates/old/Cargo.toml");
+        check_workspace(&root).unwrap();
+        // The workspace root above a member, started in the member.
+        let root = fresh("ancestor");
+        let member = root.join("crates/b");
+        std::fs::rename(root.join("Cargo.toml"), base.join("root.toml")).unwrap();
+        symlink(base.join("root.toml"), root.join("Cargo.toml")).unwrap();
+        refused(&root, &member, "ancestor root");
+        // A member directory that is a link, matched by a glob.
+        let root = fresh("member-dir");
+        let elsewhere = base.join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        symlink(&secret, elsewhere.join("Cargo.toml")).unwrap();
+        symlink(&elsewhere, root.join("crates/c")).unwrap();
+        refused(&root, &root, "linked member dir");
+        // A path dependency through a linked directory, or outside.
+        let root = fresh("dep-dir");
+        std::fs::remove_dir_all(root.join("vendor/d")).unwrap();
+        symlink(&elsewhere, root.join("vendor/d")).unwrap();
+        refused(&root, &root, "linked dependency dir");
+        let root = fresh("outside");
+        std::fs::write(
+            root.join("crates/b/Cargo.toml"),
+            "[package]\nname = \"b\"\n[dependencies]\nx = { path = \"../../../elsewhere\" }\n",
+        )
+        .unwrap();
+        refused(&root, &root, "dependency outside");
+        // `package.workspace` naming a linked root.
+        let root = fresh("explicit");
+        std::fs::write(
+            root.join("tools/t1/Cargo.toml"),
+            "[package]\nname = \"t1\"\nworkspace = \"../../../elsewhere\"\n",
+        )
+        .unwrap();
+        refused(&root, &root.join("tools/t1"), "explicit root outside");
+        // A broken manifest is reported by position, not quoted.
+        let root = fresh("broken");
+        std::fs::write(root.join("crates/b/Cargo.toml"), "MARKER_LINE = not toml\n").unwrap();
+        let e = format!("{:#}", check_workspace(&root).unwrap_err());
+        assert!(!e.contains("MARKER") && e.contains("line 1"), "{e}");
+    }
+
+    /// End to end with the cargo running these tests: without the check,
+    /// cargo quotes the linked lockfile's line in its error.
+    #[cfg(unix)]
+    #[test]
+    fn cargo_quotes_a_linked_lockfile_that_the_check_refuses() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let project = base.join("p");
+        std::fs::create_dir_all(project.join("src")).unwrap();
+        std::fs::write(
+            project.join("Cargo.toml"),
+            "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\n",
+        )
+        .unwrap();
+        std::fs::write(project.join("src/main.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(base.join("secret"), "MARKER_LINE = not toml\n").unwrap();
+        std::os::unix::fs::symlink(base.join("secret"), project.join("Cargo.lock")).unwrap();
+        let out = cargo_outside(&project, None, &["metadata", "--format-version", "1"])
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("MARKER_LINE"),
+            "control: cargo no longer quotes the file"
+        );
+        let e = format!("{:#}", check_workspace(&project).unwrap_err());
+        assert!(e.contains("symbolic link") && !e.contains("MARKER"), "{e}");
     }
 
     #[test]
