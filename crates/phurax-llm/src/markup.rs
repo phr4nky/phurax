@@ -317,11 +317,14 @@ pub(crate) fn definition_start(text: &str, colon: usize) -> (usize, bool) {
     while blank(b.get(k)) {
         k += 1;
     }
-    if b.get(k) == Some(&b'\r') {
-        k += 1;
-    }
-    if b.get(k) == Some(&b'\n') {
-        k += 1;
+    // A line ending: LF, CRLF or a lone CR.
+    let eol = match (b.get(k), b.get(k + 1)) {
+        (Some(b'\r'), Some(b'\n')) => 2,
+        (Some(b'\r' | b'\n'), _) => 1,
+        _ => 0,
+    };
+    if eol > 0 {
+        k += eol;
         // Block quote markers of the next line.
         while blank(b.get(k)) || b.get(k) == Some(&b'>') {
             k += 1;
@@ -363,6 +366,17 @@ pub(crate) fn tag_start(text: &str, i: usize) -> bool {
     b[i] == b'<' && b.get(i + 1).is_some_and(u8::is_ascii_alphabetic)
 }
 
+/// Whether a `<` at `i` begins something an HTML block may start with
+/// other than a start tag (`</`, `<!`, `<?`): a renderer passes it on as
+/// HTML, and it may be read as the rest of a tag before it whose `>`
+/// a renderer took away (a reference definition it drops).
+pub(crate) fn markup_start(text: &str, i: usize) -> bool {
+    let b = text.as_bytes();
+    b[i] == b'<'
+        && b.get(i + 1)
+            .is_some_and(|c| matches!(c, b'/' | b'!' | b'?'))
+}
+
 fn html_space(c: u8) -> bool {
     matches!(c, b' ' | b'\t' | b'\n' | b'\r' | b'\x0c')
 }
@@ -371,8 +385,9 @@ fn html_space(c: u8) -> bool {
 /// block quote CommonMark takes that `>` away before it reads the HTML, so
 /// a tag may end elsewhere than this reader sees.
 pub(crate) fn quote_marker_inside(text: &str, range: Range<usize>) -> bool {
+    // CommonMark ends a line at LF, CRLF and a lone CR.
     text[range]
-        .split('\n')
+        .split(['\n', '\r'])
         .skip(1)
         .any(|line| line.trim_start_matches([' ', '\t']).starts_with('>'))
 }
@@ -602,10 +617,17 @@ pub(crate) fn link_ranges(text: &str) -> Vec<Range<usize>> {
                         if k >= b.len() {
                             break Some(b.len());
                         }
-                        if b[k] == b'<'
+                        // A browser ends the element only at `</name`
+                        // followed by whitespace, `/` or `>` (`</stylex>`
+                        // does not). A script may also go on past such an
+                        // end tag (its escaped states): it runs to the end.
+                        if t.name == "style"
+                            && b[k] == b'<'
                             && b.get(k + 1) == Some(&b'/')
                             && b.get(k + 2..k + 2 + name.len())
                                 .is_some_and(|n| n.eq_ignore_ascii_case(name))
+                            && b.get(k + 2 + name.len())
+                                .is_some_and(|c| html_space(*c) || matches!(c, b'/' | b'>'))
                         {
                             break Some(k);
                         }
@@ -721,7 +743,7 @@ pub(crate) fn open_construct(text: &str) -> Option<(usize, Defuse)> {
                 Parse::Done(_) => None,
                 Parse::Open | Parse::Unread => Some(Defuse::Escape(i)),
             }
-        } else if tag_start(text, i) {
+        } else if tag_start(text, i) || markup_start(text, i) {
             // A complete tag is not skipped: a renderer may read it as
             // text (in a code span or comment) and a tag or image that
             // begins inside it as the real one.
