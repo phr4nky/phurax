@@ -2161,7 +2161,9 @@ async fn list(&self, principal: Principal) -> Result<Vec<Invoice>> { … }   // 
   with the same host and port, `null` included) are refused with `403` (audit `mtls.cross_site`).
   Services that send neither header are not affected.
 - **Certificate-bound tokens:** an access token with `cnf.x5t#S256` (RFC 8705) is accepted only
-  when the request presents that client certificate (TCP or HTTP/3), else `401`.
+  when the request presents that client certificate (TCP or HTTP/3), else `401`. The principal of a
+  client certificate carries its thumbprint the same way (`claims.cnf.x5t#S256`), so a WebSocket
+  ticket issued to it opens a socket only on a connection with the same certificate.
 - **Handlers and middleware** can read the verified certificate as the request extension
   `phurax::tls::PeerCertificate` (`der()`, `is_valid_for(name)`, `thumbprint()`); only the TLS
   server sets it.
