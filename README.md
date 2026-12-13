@@ -2094,19 +2094,21 @@ cargo-phurax pki issue billing.shop.internal     # pki/billing.shop.internal.{cr
 ```
 
 New projects ignore `/pki/` and `*.key` in git and Docker (`.gitignore`, `.dockerignore`). Keys are
-refused where they would leak: in a git work tree that does not ignore them, or in a Docker build
-context whose ignore files do not exclude them. BuildKit reads `<Dockerfile>.dockerignore` next to a
-Dockerfile in place of `.dockerignore`, so every ignore file of the context (`.dockerignore`,
-`Dockerfile.dockerignore`, `prod.Dockerfile.dockerignore`, …) must exclude the keys, and a
-Dockerfile (`Dockerfile`, `Containerfile`, `Dockerfile.prod`, `app.Dockerfile`, …) without its own
-ignore file needs a `.dockerignore`. Every directory from the key's directory up to the project top
-counts as a possible context, not only the nearest one. A Dockerfile in another directory of the
-project (`docker/Dockerfile`) is checked as if it were built with the nearest directory above both
-it and the key as context (`docker build -f docker/Dockerfile .`): its own
-`docker/Dockerfile.dockerignore` (paths relative to that context), or else the context's
-`.dockerignore`, must exclude the keys. Use `--dir` outside the repository, or `--allow-unignored`
-to turn the refusal into a warning. `pki` never lets git discover a repository inside the key
-directory, and writes no file through a symbolic link.
+refused where they would leak: in a git work tree that does not ignore them (or where git cannot
+tell, e.g. git is missing), or in a Docker build context whose ignore files do not exclude them.
+BuildKit reads `<Dockerfile>.dockerignore` next to a Dockerfile in place of `.dockerignore`, so
+every ignore file of the context (`.dockerignore`, `Dockerfile.dockerignore`,
+`prod.Dockerfile.dockerignore`, …) must exclude the keys, and a Dockerfile (`Dockerfile`,
+`Containerfile`, `Dockerfile.prod`, `app.Dockerfile`, …) without its own ignore file needs a
+`.dockerignore`. Every directory from the key's directory up to the project top counts as a possible
+context, not only the nearest one. A Dockerfile in another directory of the project
+(`docker/Dockerfile`) is checked as if it were built with the nearest directory above both it and
+the key as context (`docker build -f docker/Dockerfile .`): its own `docker/Dockerfile.dockerignore`
+(paths relative to that context), or else the context's `.dockerignore`, must exclude the keys. Use
+`--dir` outside the repository, or `--allow-unignored` to turn the refusal into a warning.
+`pki issue` reads `ca.crt` and `ca.key` only as regular files (no symbolic link, at most 4 MiB) and
+warns when git tracks `ca.key`. `pki` never lets git discover a repository inside the key directory,
+and writes no file through a symbolic link.
 
 ```toml
 [server.tls]
@@ -2712,7 +2714,10 @@ pub struct Customer {
   `trusted_proxies` cannot be told apart from a local client: list it there, or do not put a dev
   server behind it.
 - `cargo-phurax sbom` writes a CycloneDX SBOM (`--package <name> [--target <triple>]` limits it to
-  one binary and what it is built from); `cargo-phurax audit` runs the installed `cargo-deny` and
+  one binary and what it is built from; crates from crates.io get `pkg:cargo/<name>@<version>`,
+  from another registry or git a `repository_url` or `vcs_url` qualifier, and local crates
+  (members, path dependencies) no package URL but the property `phurax:source = path`);
+  `cargo-phurax audit` runs the installed `cargo-deny` and
   `cargo-audit` directly, so an `[alias]` in the checkout's `.cargo/config.toml` cannot redirect
   them. The CLI writes no output through a symbolic link and replaces files atomically.
 - **Call the binary, `cargo-phurax <command>`.** This README, the agent skill, the files
@@ -2755,7 +2760,13 @@ pub struct Customer {
 - `sbom`, `audit`, `kube`, `add` and `pki` read the checkout's files (`Cargo.toml`,
   `phurax.toml`, `deny.toml`, `deny.exceptions.toml`, `.cargo/audit.toml`, `.dockerignore`) only
   as regular files: a symbolic link there is refused (or, for an ignore file, protects nothing),
-  so a checkout cannot make them read a file outside of it and quote it in an error. A TOML error
+  so a checkout cannot make them read a file outside of it and quote it in an error. Before cargo
+  runs, `sbom` and `audit` check every file cargo will read the same way, also with
+  `--checkout-config`: the manifests of the workspace root (also one above the directory you start
+  in), of its members (globs included) and of every path dependency, and `Cargo.lock`; each must
+  be a regular file inside the checkout (the git work tree, else the workspace root), reached
+  without a link. When cargo fails, only its first `error:` line is shown, never the file lines
+  it quotes below; run the command it names for the details. A TOML error
   in `deny.toml` or `.cargo/audit.toml` names the line and column, not the line's content. Names
   from the checkout (keys, file names, `package.name`) and errors are printed with control
   characters as visible escapes (`\u{1b}`), so a checkout cannot send escape sequences to your
@@ -2922,23 +2933,26 @@ BREAKING: existing clients may stop working (fails --check)
 ```
 
 - **Security** (listed first): an endpoint, MCP tool, resource, prompt or GraphQL field that became
-  public or is new and public; a rule that lets more callers in (a role or permission added to the
-  allow list — any one of them suffices — or roles replaced by `#[authenticated]`); a rate limit
-  removed or raised; `#[audited]` or a middleware removed; a tool marked destructive or no longer
-  `read_only` (`security:writes:tool <name>`).
+  public or is new and public; an endpoint that is new for signed links or became one
+  (`#[signed_url]`: whoever holds a link calls it without credentials); a rule that lets more
+  callers in (a role or permission added to the allow list — any one of them suffices — or roles
+  replaced by `#[authenticated]`); a rate limit removed or raised, or a longer window that admits a
+  larger burst (`60/min` to `3600/h`); `#[audited]` or a middleware removed; a tool marked
+  destructive or no longer `read_only` (`security:writes:tool <name>`).
 - **Breaking**: an endpoint removed or its method changed, a path parameter renamed, the success
   status changed, a new required query or header parameter; in a request body a new required
   property, a changed type or a removed enum value; in a response a removed property, a changed
   type or one that may be missing or `null` now; a content type removed. Schemas come from the
   OpenAPI document (feature `openapi`), with `$ref`s followed; a change api-diff does not analyse
   (`oneOf` with data, `allOf`, …) is reported as `breaking:review:…`.
-- **Tightened** (listed, never fails): fewer callers allowed, a lower rate limit. Clients without
-  the new rights get 401/403.
+- **Tightened** (listed, never fails): fewer callers allowed, a lower rate limit (lower rate and no
+  larger burst). Clients without the new rights get 401/403.
 - **Compatible**: new endpoints, optional parameters and properties, new response properties, new
   enum values in a response (with a note: strict clients may reject a value they do not know).
 - `--check` fails on security and breaking changes. An intended one is accepted by its key, with a
-  reason, in `phurax.toml`; accepted keys that match no change are noted. Save a new baseline once
-  the change is released.
+  reason, in `phurax.toml`. Save a new baseline once the change is released, and remove its
+  acceptance then: an accepted key that matches no change is listed as stale and fails `--check`,
+  because it would accept the same change again, unreviewed, if it came back later.
 
   ```toml
   [api_diff.accept]
@@ -4218,7 +4232,8 @@ under `[otel]` exports every metric as recorded.
 ## Container images
 
 `examples/Dockerfile` builds any example into a small distroless image that runs as a non-root
-user, with base images pinned by digest and `cargo build --locked`:
+user, with base images pinned by digest and `cargo build --locked`. The binary, `phurax.toml` and
+the migrations belong to root and are read-only for that user:
 
 ```sh
 docker build -f examples/Dockerfile --build-arg EXAMPLE=users -t users .
@@ -4244,8 +4259,11 @@ kubectl apply -f kubernetes.yaml
 - Pod hardening: non-root (`65532`, the distroless `nonroot` user), read-only root filesystem with
   a small `/tmp`, no privilege escalation, all capabilities dropped, `RuntimeDefault` seccomp,
   no service account token, no service links.
-- Service, NetworkPolicy (only the HTTP port is reachable) and, with more than one replica, a
-  PodDisruptionBudget. Resource requests and limits are set (100m/1 CPU, 128Mi/512Mi).
+- Service, NetworkPolicy (only the HTTP port is reachable, and only from pods of the own namespace
+  and of the namespaces you name with `--allow-namespace` (repeatable, e.g. your Prometheus) or
+  `--ingress-namespace`; `--allow-all-namespaces` admits every pod in the cluster) and, with more
+  than one replica, a PodDisruptionBudget. Resource requests and limits are set (100m/1 CPU,
+  128Mi/512Mi).
 - The NetworkPolicy also restricts egress: pods reach other pods and the internet, but not the cloud
   credential endpoints: all of link-local `169.254.0.0/16` (instance metadata `169.254.169.254`, GKE
   metadata server `169.254.169.252`, ECS task credentials `169.254.170.2`, EKS Pod Identity Agent
@@ -4267,15 +4285,16 @@ cargo-phurax kube --image ghcr.io/acme/orders:1.4.0 --namespace shop \
 ```
 
 - `--host` adds an Ingress that serves the host over TLS only, using the Secret `--tls-secret`
-  (default `<name>-tls`). `--cert-manager-issuer` lets cert-manager issue it. With
-  `--ingress-namespace` the NetworkPolicy admits only the ingress controller's namespace. The
-  Ingress does not publish the management routes: `/q` and everything below it go to a Service
-  without endpoints (`<name>-closed`), so the controller answers 503. Probes and in-cluster
-  scrapers reach `/q/health` and `/q/metrics` on the pod directly (in prod `/q/metrics` needs
-  `[metrics] token` or `allow_private_peers = true`). To let an external monitor reach
-  `/q/health/ready`, add an Exact path for it to the application's Service. The manifest's comment
-  says to list only the ingress controller (its pod IPs, a range only its pods get, or its
-  Service's source range) in `[http.rate_limit] trusted_proxies`, never the whole pod network.
+  (default `<name>-tls`). `--cert-manager-issuer` lets cert-manager issue it. It needs
+  `--ingress-namespace`, the ingress controller's namespace, which the NetworkPolicy then admits (or
+  `--allow-all-namespaces`). The Ingress does not publish the management routes: `/q` and everything
+  below it go to a Service without endpoints (`<name>-closed`), so the controller answers 503.
+  Probes and scrapers in an admitted namespace reach `/q/health` and `/q/metrics` on the pod
+  directly (in prod `/q/metrics` needs
+  `[metrics] token` or `allow_private_peers = true`). To let an external monitor reach `/q/health/ready`, add an Exact path for it to the
+  application's Service. The manifest's comment says to list only the ingress controller (its pod
+  IPs, a range only its pods get, or its Service's source range) in
+  `[http.rate_limit] trusted_proxies`, never the whole pod network.
 - `--max-replicas` adds a HorizontalPodAutoscaler between `--replicas` and that bound at
   `--cpu-target` percent CPU, with a five-minute scale-down window. The Deployment then leaves
   the replica count to it, so `kubectl apply` does not reset it.

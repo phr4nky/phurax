@@ -257,6 +257,92 @@ fn project_works_on_a_checkout_from_outside() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("--project"));
 }
 
+/// A checkout file that is a link (lockfile, member or path-dependency
+/// manifest, the workspace root above the start directory) stops `sbom`
+/// and `audit` before cargo runs, also with `--checkout-config`: cargo
+/// would quote a line of the file it points to (F-014, F-019).
+#[test]
+fn sbom_and_audit_refuse_linked_checkout_files_before_cargo_runs() {
+    for args in [
+        &["sbom"][..],
+        &["sbom", "--checkout-config"][..],
+        &["audit"][..],
+        &["audit", "--checkout-config"][..],
+    ] {
+        for case in ["lockfile", "member", "path-dependency", "ancestor"] {
+            let s = setup();
+            let secret = s.outside.join("secret");
+            std::fs::write(&secret, "MARKER_LINE = not toml\n").unwrap();
+            let mut cwd = s.checkout.clone();
+            let member = s.checkout.join("m");
+            std::fs::create_dir_all(&member).unwrap();
+            match case {
+                "lockfile" => {
+                    std::fs::remove_file(s.checkout.join("Cargo.lock")).unwrap();
+                    std::os::unix::fs::symlink(&secret, s.checkout.join("Cargo.lock")).unwrap();
+                }
+                "member" => {
+                    std::fs::write(
+                        s.checkout.join("Cargo.toml"),
+                        "[workspace]\nmembers = [\"m\"]\n",
+                    )
+                    .unwrap();
+                    std::os::unix::fs::symlink(&secret, member.join("Cargo.toml")).unwrap();
+                }
+                "path-dependency" => {
+                    std::fs::write(
+                        s.checkout.join("Cargo.toml"),
+                        "[package]\nname = \"p\"\nversion = \"0.1.0\"\n\
+                         [dependencies]\nm = { path = \"m\" }\n",
+                    )
+                    .unwrap();
+                    std::os::unix::fs::symlink(&secret, member.join("Cargo.toml")).unwrap();
+                }
+                _ => {
+                    std::fs::write(member.join("Cargo.toml"), "[package]\nname = \"m\"\n").unwrap();
+                    std::fs::remove_file(s.checkout.join("Cargo.toml")).unwrap();
+                    std::os::unix::fs::symlink(&secret, s.checkout.join("Cargo.toml")).unwrap();
+                    cwd = member;
+                }
+            }
+            let out = run(&s, &cwd, args);
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(!out.status.success(), "{case} {args:?}: {err}");
+            assert!(err.contains("symbolic link"), "{case} {args:?}: {err}");
+            assert!(!err.contains("MARKER"), "{case} {args:?}: {err}");
+            assert!(started(&s).is_empty(), "{case} {args:?}: {:?}", started(&s));
+        }
+    }
+}
+
+/// A failed cargo run is reported by its first `error:` line only: below
+/// it cargo quotes the lines of the files it read.
+#[test]
+fn cargo_errors_are_reported_without_the_quoted_file() {
+    let s = setup();
+    std::fs::write(
+        s.bin.join("cargo"),
+        "#!/bin/sh\nprintf 'error: failed to parse lock file at: /x/Cargo.lock\\n\\nCaused by:\\n  \
+         TOML parse error at line 1, column 13\\n  1 | MARKER_LINE = not toml\\n' >&2\nexit 101\n",
+    )
+    .unwrap();
+    let out = run(&s, &s.checkout, &["sbom"]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{err}");
+    assert!(
+        err.contains("failed to parse lock file at: /x/Cargo.lock"),
+        "{err}"
+    );
+    assert!(
+        err.contains("cargo metadata --format-version 1 --locked"),
+        "{err}"
+    );
+    assert!(
+        !err.contains("MARKER") && !err.contains("Caused by"),
+        "{err}"
+    );
+}
+
 /// Started by cargo (`cargo phurax …`, `CARGO` set) while the checkout's
 /// alias is visible, it refuses: it would run inside the checkout's alias.
 #[test]

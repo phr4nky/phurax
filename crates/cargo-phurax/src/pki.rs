@@ -111,11 +111,10 @@ fn work_tree(dir: &Path) -> Option<(PathBuf, PathBuf)> {
     })
 }
 
-/// `git check-ignore` for `rel` in the work tree `root`, with the git
-/// directory given explicitly (no discovery) and no fsmonitor.
-/// `Some(true)`: ignored, `Some(false)`: not ignored, `None`: git could not
-/// tell (no git installed, not a repository).
-fn git_ignores(root: &Path, git_dir: &Path, rel: &Path) -> Option<bool> {
+/// The exit code of `git <args> -- <rel>` in the work tree `root`, with
+/// the git directory given explicitly (no discovery), no fsmonitor and no
+/// hooks; `None` if git could not be started.
+fn git_status(root: &Path, git_dir: &Path, args: &[&str], rel: &Path) -> Option<i32> {
     let status = std::process::Command::new("git")
         .args([
             "-c",
@@ -129,7 +128,8 @@ fn git_ignores(root: &Path, git_dir: &Path, rel: &Path) -> Option<bool> {
         .arg(git_dir)
         .arg("--work-tree")
         .arg(root)
-        .args(["check-ignore", "-q", "--"])
+        .args(args)
+        .arg("--")
         .arg(rel)
         .current_dir(root)
         .env_remove("GIT_DIR")
@@ -141,84 +141,111 @@ fn git_ignores(root: &Path, git_dir: &Path, rel: &Path) -> Option<bool> {
         .stderr(std::process::Stdio::null())
         .status()
         .ok()?;
-    match status.code() {
+    status.code()
+}
+
+/// `git check-ignore` for `rel` in the work tree `root`.
+/// `Some(true)`: ignored, `Some(false)`: not ignored, `None`: git could not
+/// tell (no git installed, not a repository, a repository git refuses).
+fn git_ignores(root: &Path, git_dir: &Path, rel: &Path) -> Option<bool> {
+    match git_status(root, git_dir, &["check-ignore", "-q"], rel) {
         Some(0) => Some(true),
         Some(1) => Some(false),
         _ => None,
     }
 }
 
-/// Whether `text` matches `pattern`, where `is_star(p)` is an item that
-/// matches any run of items and `one(p, t)` decides a single item. Only the
-/// last star is retried on a mismatch (a match for it is also one for every
-/// earlier star), so the work is at most `pattern.len() * text.len()` steps
-/// however many stars the pattern has: the checkout writes the patterns.
-fn wildcard<P, T>(
-    pattern: &[P],
-    text: &[T],
-    is_star: impl Fn(&P) -> bool,
-    one: impl Fn(&P, &T) -> bool,
-) -> bool {
-    let (mut p, mut t) = (0, 0);
-    let mut retry: Option<(usize, usize)> = None;
-    while t < text.len() {
-        if p < pattern.len() && is_star(&pattern[p]) {
-            retry = Some((p, t));
-            p += 1;
-        } else if p < pattern.len() && one(&pattern[p], &text[t]) {
-            p += 1;
-            t += 1;
-        } else if let Some((sp, st)) = retry {
-            retry = Some((sp, st + 1));
-            p = sp + 1;
-            t = st + 1;
-        } else {
-            return false;
-        }
+/// Whether git tracks `rel` in the work tree `root` (`None`: git could not
+/// tell).
+fn git_tracks(root: &Path, git_dir: &Path, rel: &Path) -> Option<bool> {
+    match git_status(root, git_dir, &["ls-files", "--error-unmatch"], rel) {
+        Some(0) => Some(true),
+        Some(1) => Some(false),
+        _ => None,
     }
-    pattern[p..].iter().all(is_star)
 }
 
-/// One `.dockerignore` glob segment: `*` and `?` within a segment.
-fn glob_segment(pattern: &[u8], name: &[u8]) -> bool {
-    wildcard(pattern, name, |p| *p == b'*', |p, n| *p == b'?' || p == n)
+/// One segment of a `.dockerignore` pattern.
+enum Segment {
+    /// `**`: any number of directories.
+    Deep,
+    /// A glob of one path segment.
+    Glob(Vec<crate::glob::Item>),
+}
+
+/// A `.dockerignore` pattern (without `!`) as segments, read as Docker's
+/// moby/patternmatcher reads it: `filepath.Clean`ed (`.` and empty
+/// segments dropped, `..` goes up), `\` escapes, `[…]` classes as in Go's
+/// regexp. `None` for syntax the CLI does not follow Docker in (an unclosed
+/// or POSIX class, `**` inside a segment): the caller takes the safe
+/// reading.
+fn docker_pattern(pattern: &str) -> Option<Vec<Segment>> {
+    let mut out = Vec::new();
+    for seg in pattern.split('/') {
+        match seg {
+            "" | "." => {}
+            // Above the context: matches nothing in it.
+            ".." => {
+                out.pop()?;
+            }
+            "**" => out.push(Segment::Deep),
+            _ if seg.contains("**") => return None,
+            _ => out.push(Segment::Glob(crate::glob::compile(
+                seg,
+                crate::glob::Dialect::Docker,
+            )?)),
+        }
+    }
+    Some(out)
 }
 
 /// A path (segments) against a pattern (segments, `**` for any number of
 /// directories).
-fn glob_path(pattern: &[&str], path: &[&str]) -> bool {
-    wildcard(
+fn glob_path(pattern: &[Segment], path: &[&str]) -> bool {
+    crate::glob::wildcard(
         pattern,
         path,
-        |p| *p == "**",
-        |p, seg| glob_segment(p.as_bytes(), seg.as_bytes()),
+        |p| matches!(p, Segment::Deep),
+        |p, seg| match p {
+            Segment::Deep => false,
+            Segment::Glob(items) => crate::glob::matches(items, seg),
+        },
     )
 }
 
 /// Whether Docker leaves `rel` (relative to the build context, `/`
 /// separated) out of the context, by the rules of `.dockerignore`: a
 /// pattern excludes the paths it matches and everything below them, the
-/// last matching line wins, `!` includes again.
+/// last matching line wins, `!` includes again. A line starting with `#`
+/// is a comment (before trimming, as in Docker). A pattern the CLI cannot
+/// read the way Docker does counts as matching when it would include the
+/// key again, and as not matching when it would exclude it.
 fn docker_ignores(rules: &str, rel: &str) -> bool {
     let path: Vec<&str> = rel.split('/').filter(|s| !s.is_empty()).collect();
     let mut ignored = false;
-    for line in rules.lines() {
+    for (i, line) in rules.lines().enumerate() {
+        let line = if i == 0 {
+            line.trim_start_matches('\u{feff}')
+        } else {
+            line
+        };
+        if line.starts_with('#') {
+            continue;
+        }
         let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
+        if line.is_empty() {
             continue;
         }
         let (negate, pattern) = match line.strip_prefix('!') {
             Some(p) => (true, p.trim()),
             None => (false, line),
         };
-        let pattern: Vec<&str> = pattern
-            .split('/')
-            .filter(|s| !s.is_empty() && *s != ".")
-            .collect();
-        if pattern.is_empty() {
-            continue;
-        }
-        if (1..=path.len()).any(|n| glob_path(&pattern, &path[..n])) {
+        let matched = match docker_pattern(pattern) {
+            Some(p) if p.is_empty() => continue,
+            Some(p) => (1..=path.len()).any(|n| glob_path(&p, &path[..n])),
+            None => negate,
+        };
+        if matched {
             ignored = !negate;
         }
     }
@@ -438,13 +465,22 @@ fn not_committable(dir: &Path, key: &Path, allow: bool) -> Result<Option<String>
     let mut problems = Vec::new();
     if let Some((root, git_dir)) = &tree
         && let Ok(rel) = key_abs.strip_prefix(root)
-        && git_ignores(root, git_dir, rel) == Some(false)
     {
-        problems.push(
-            "it would be written into a git work tree and is not ignored: `git add -A` would \
-             commit the private key"
-                .to_string(),
-        );
+        match git_ignores(root, git_dir, rel) {
+            Some(true) => {}
+            Some(false) => problems.push(
+                "it would be written into a git work tree and is not ignored: `git add -A` \
+                 would commit the private key"
+                    .to_string(),
+            ),
+            // Not knowing is no reason to write it: fail closed.
+            None => problems.push(format!(
+                "it would be written into the git work tree {} and git could not tell whether \
+                 it ignores it (git missing, or a repository git refuses), so `git add -A` may \
+                 commit the private key",
+                root.display()
+            )),
+        }
     }
     // Docker: up to the work tree, else up to the Cargo project, else the
     // directory above the key's. Only a project (work tree or Cargo project)
@@ -481,6 +517,22 @@ fn not_committable(dir: &Path, key: &Path, allow: bool) -> Result<Option<String>
     } else {
         bail!("{problem} (--allow-unignored writes it anyway)")
     }
+}
+
+/// The warning for a CA key that git tracks: everyone who can read the
+/// repository can sign certificates this CA's trust accepts.
+fn tracked_ca_key(dir: &Path) -> Option<String> {
+    let key = dir.canonicalize().ok()?.join("ca.key");
+    let (root, git_dir) = work_tree(key.parent()?)?;
+    let rel = key.strip_prefix(&root).ok()?;
+    (git_tracks(&root, &git_dir, rel) == Some(true)).then(|| {
+        format!(
+            "warning: {} is committed to git: everyone who can read the repository can sign \
+             certificates with this CA. Create a new CA outside the repository (`pki ca --dir`), \
+             trust that one, and remove this key from the repository and its history.\n\n",
+            crate::term::safe(&key.display().to_string())
+        )
+    })
 }
 
 fn validity(params: &mut rcgen::CertificateParams, days: u32) -> Result<()> {
@@ -582,17 +634,20 @@ pub fn issue(
             );
         }
     }
+    // Regular files of a sane size only: `dir` may be in a checkout someone
+    // else wrote, which can point a link anywhere (`/dev/zero`).
     let read = |f: &str| {
         let path = dir.join(f);
-        fs::read_to_string(&path).with_context(|| {
+        crate::fsx::read_checkout(&path).with_context(|| {
             format!(
                 "cannot read {}: create the CA first with `cargo-phurax pki ca`",
-                path.display()
+                crate::term::safe(&path.display().to_string())
             )
         })
     };
     let ca_cert = read("ca.crt")?;
     let ca_key = CaKey::read(&read("ca.key")?)?;
+    let tracked = tracked_ca_key(dir);
     let mut params = rcgen::CertificateParams::new(names.clone())?;
     params.distinguished_name = rcgen::DistinguishedName::new();
     params
@@ -629,12 +684,13 @@ pub fn issue(
     create(&key_path, &key.serialize_pem(), true)?;
     create(&crt, &cert.pem(), false)?;
     Ok(format!(
-        "{}Certificate for {} ({days} days, {}):\n\n  {}\n  {}\n\nAs a server:\n\n[server.tls]\n\
+        "{}{}Certificate for {} ({days} days, {}):\n\n  {}\n  {}\n\nAs a server:\n\n[server.tls]\n\
          cert_file = \"{}\"\nkey_file = \"{}\"\n\nAs a client of another Phurax service:\n\n\
          [rest_clients.<name>.tls]\nclient_cert = \"{}\"\nclient_key = \"{}\"\nca_cert = \"{}\"\n\n\
          The service it calls maps it to a principal:\n\n[auth.mtls.clients.<name>]\nname = \
          \"{name}\"\nroles = [\"service\"]\n\nIn Kubernetes, mount both files from a secret; the \
          server reloads them when they change.\n",
+        tracked.unwrap_or_default(),
         warning.unwrap_or_default(),
         names.join(", "),
         match usage {
@@ -767,6 +823,70 @@ mod tests {
     /// with `core.fsmonitor` set: git's discovery would run that command
     /// when the CLI asks whether the key is ignored.
     #[cfg(unix)]
+    /// A work tree whose git cannot answer (here a `.git` file naming a
+    /// missing directory) is no reason to write the key: refused, or
+    /// written with a warning when allowed.
+    #[test]
+    fn keys_are_refused_when_git_cannot_tell() {
+        let repo = tmp();
+        fs::write(repo.join(".git"), "gitdir: /nonexistent/phurax-test\n").unwrap();
+        let dir = repo.join("pki");
+        let err = ca(&dir, "test CA", 30, false, false)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("could not tell"), "{err}");
+        assert!(!dir.join("ca.key").exists(), "no key written");
+        let out = ca(&dir, "test CA", 30, false, true).unwrap();
+        assert!(
+            out.contains("warning") && out.contains("could not tell"),
+            "{out}"
+        );
+        fs::remove_dir_all(repo).unwrap();
+    }
+
+    /// `pki issue` reads the CA only from regular files, and warns when
+    /// git tracks the CA key.
+    #[test]
+    fn issue_reads_the_ca_from_regular_files_and_warns_when_it_is_committed() {
+        let dir = tmp();
+        ca(&dir, "test CA", 30, false, false).unwrap();
+        #[cfg(unix)]
+        {
+            let linked = tmp();
+            std::os::unix::fs::symlink(dir.join("ca.crt"), linked.join("ca.crt")).unwrap();
+            std::os::unix::fs::symlink(dir.join("ca.key"), linked.join("ca.key")).unwrap();
+            let err = format!(
+                "{:#}",
+                issue(&linked, "a.internal", &[], Usage::Server, 30, false).unwrap_err()
+            );
+            assert!(err.contains("symbolic link"), "{err}");
+            assert!(!linked.join("a.internal.key").exists());
+            fs::remove_dir_all(linked).unwrap();
+        }
+        let out = issue(&dir, "b.internal", &[], Usage::Server, 30, false).unwrap();
+        assert!(!out.contains("committed"), "{out}");
+        fs::remove_dir_all(&dir).unwrap();
+
+        let repo = tmp();
+        let git = |args: &[&str]| {
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(args)
+                .output()
+                .is_ok_and(|o| o.status.success())
+        };
+        if !git(&["init", "-q"]) {
+            return;
+        }
+        let pki = repo.join("pki");
+        ca(&pki, "test CA", 30, false, true).unwrap();
+        assert!(git(&["add", "-f", "pki/ca.key"]));
+        let out = issue(&pki, "c.internal", &[], Usage::Server, 30, true).unwrap();
+        assert!(out.contains("committed to git"), "{out}");
+        fs::remove_dir_all(repo).unwrap();
+    }
+
     #[test]
     fn a_planted_git_directory_runs_nothing() {
         let has_git = std::process::Command::new("git")
@@ -1050,6 +1170,33 @@ mod tests {
         assert!(!docker_ignores("pki\n!pki/ca.key", "pki/ca.key"));
         assert!(!docker_ignores("# pki\n/target", "pki/ca.key"));
         assert!(docker_ignores("p?i", "pki/x.key"));
+    }
+
+    /// Classes and escapes are glob syntax for Docker (moby/patternmatcher),
+    /// not plain characters: a negation with a class re-includes the key.
+    #[test]
+    fn dockerignore_classes_and_escapes_match_like_docker() {
+        for (rules, rel, want) in [
+            ("/pki/\n![c]a.key", "pki/ca.key", true),
+            ("/pki/\n!pki/[c]a.key", "pki/ca.key", false),
+            ("/pki/\n!pki/[^x]a.key", "pki/ca.key", false),
+            ("/pki/\n!pki/[^c]a.key", "pki/ca.key", true),
+            ("[p]ki", "pki/ca.key", true),
+            ("[a-p]ki/*.key", "pki/ca.key", true),
+            ("p\\ki", "pki/ca.key", true),
+            ("\\*", "pki/ca.key", false),
+            // A comment only at the start of the line.
+            ("  # x\npki", "pki/ca.key", true),
+            ("\u{feff}pki", "pki/ca.key", true),
+            ("pki/../pki", "pki/ca.key", true),
+            // What the CLI cannot read: never trusted to exclude, always
+            // taken to include again.
+            ("[pki", "pki/ca.key", false),
+            ("pki\n![[:alpha:]]ki", "pki/ca.key", false),
+            ("pki\n!pk**", "pki/ca.key", false),
+        ] {
+            assert_eq!(docker_ignores(rules, rel), want, "{rules:?} {rel}");
+        }
     }
 
     #[test]
