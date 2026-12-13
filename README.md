@@ -4147,7 +4147,8 @@ allow_plaintext = false   # prod: allow an http:// collector off this host
 - In prod the collector needs `https://` unless it runs on this host (`localhost`, `127.0.0.1`,
   `[::1]`); this covers `otel.endpoint` and the `OTEL_EXPORTER_OTLP_*ENDPOINT` variables.
   `allow_plaintext = true` allows a collector on a private network.
-- Collector credentials belong in `OTEL_EXPORTER_OTLP_HEADERS`, not in `phurax.toml`.
+- Collector credentials belong in `OTEL_EXPORTER_OTLP_HEADERS`, not in `phurax.toml`. The
+  exporter follows no redirects, so neither they nor the exported data reach another host.
 - Buffered spans are flushed on shutdown. Invalid settings stop the startup.
 
 **Logs** go the same way, so audit events and application logs reach the collector next to
