@@ -736,21 +736,23 @@ fn client_ip(req: &Request, trusted: &[phurax_core::IpNet]) -> Option<IpAddr> {
     if !is_trusted(&peer) {
         return Some(peer);
     }
-    let mut entries = Vec::new();
-    for value in req.headers().get_all("x-forwarded-for") {
-        // A header that is not text cannot be walked: the peer it is.
-        let Ok(value) = value.to_str() else {
-            return Some(peer);
-        };
-        entries.extend(value.split(','));
-    }
+    // Split the raw bytes, not the header as text: a byte that is not text
+    // in an entry the client wrote (left of the ones the proxies appended)
+    // must not hide the entries after it, or every such request would count
+    // as the proxy itself.
+    let entries = req
+        .headers()
+        .get_all("x-forwarded-for")
+        .iter()
+        .flat_map(|value| value.as_bytes().split(|b| *b == b','))
+        .collect::<Vec<_>>();
     // From the right: each entry was added by the hop after it, so the
     // entries are believable only while that hop is a trusted proxy. An
     // entry that does not parse stops the walk at the last trusted hop;
     // skipping it would make an earlier, client-written entry the address.
     let mut last_trusted = peer;
     for entry in entries.into_iter().rev() {
-        let Some(ip) = forwarded_ip(entry) else {
+        let Some(ip) = std::str::from_utf8(entry).ok().and_then(forwarded_ip) else {
             return Some(last_trusted);
         };
         if !is_trusted(&ip) {
@@ -775,14 +777,16 @@ fn forwarded_https(req: &Request, trusted: &[phurax_core::IpNet]) -> bool {
     if !phurax_core::net::is_trusted_proxy(trusted, peer) {
         return false;
     }
-    let last = |name: &str, sep: char| {
+    // The last element of the raw bytes: one that is not text in a part the
+    // client wrote does not hide the element the proxy added after it.
+    let last = |name: &str, sep: u8| {
         req.headers()
             .get_all(name)
             .iter()
-            .filter_map(|v| v.to_str().ok())
-            .flat_map(|v| v.split(sep))
-            .map(str::trim)
+            .flat_map(|v| v.as_bytes().split(move |b| *b == sep))
+            .map(<[u8]>::trim_ascii)
             .rfind(|e| !e.is_empty())
+            .and_then(|e| std::str::from_utf8(e).ok())
             .map(str::to_string)
     };
     let https = |v: &str| {
@@ -791,10 +795,10 @@ fn forwarded_https(req: &Request, trusted: &[phurax_core::IpNet]) -> bool {
             "https" | "wss"
         )
     };
-    if last("x-forwarded-proto", ',').is_some_and(|p| https(&p)) {
+    if last("x-forwarded-proto", b',').is_some_and(|p| https(&p)) {
         return true;
     }
-    last("forwarded", ',').is_some_and(|element| {
+    last("forwarded", b',').is_some_and(|element| {
         element.split(';').any(|pair| {
             pair.split_once('=')
                 .is_some_and(|(k, v)| k.trim().eq_ignore_ascii_case("proto") && https(v.trim()))
@@ -1184,6 +1188,31 @@ mod tests {
             forwarded("10.0.0.1", &["198.51.100.77", "203.0.113.6"], &proxy),
             ip("203.0.113.6")
         );
+        // A byte that is not text in an entry the client wrote does not
+        // hide the entry the proxy appended after it.
+        let mut req = Request::builder().body(axum::body::Body::empty()).unwrap();
+        req.headers_mut().insert(
+            "x-forwarded-for",
+            axum::http::HeaderValue::from_bytes(b"marker\xa0, 198.51.100.77, 203.0.113.5").unwrap(),
+        );
+        req.extensions_mut().insert(ConnectInfo(SocketAddr::new(
+            "10.0.0.1".parse().unwrap(),
+            4711,
+        )));
+        let trusted: Vec<phurax_core::IpNet> = vec!["10.0.0.1".parse().unwrap()];
+        assert_eq!(client_ip(&req, &trusted), ip("203.0.113.5"));
+        // Such an entry right of the appended ones ends the walk like any
+        // other that does not parse.
+        let mut req = Request::builder().body(axum::body::Body::empty()).unwrap();
+        req.headers_mut().insert(
+            "x-forwarded-for",
+            axum::http::HeaderValue::from_bytes(b"203.0.113.5, \xa0").unwrap(),
+        );
+        req.extensions_mut().insert(ConnectInfo(SocketAddr::new(
+            "10.0.0.1".parse().unwrap(),
+            4711,
+        )));
+        assert_eq!(client_ip(&req, &trusted), ip("10.0.0.1"));
         // An entry that does not parse ends the walk at the last trusted
         // hop: here the peer, a second proxy in the chain.
         assert_eq!(
@@ -1596,7 +1625,10 @@ mod tests {
                 .header("sec-websocket-version", "13")
                 .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==");
             if let Some(p) = proto {
-                b = b.header("x-forwarded-proto", p);
+                b = b.header(
+                    "x-forwarded-proto",
+                    HeaderValue::from_bytes(p.as_bytes()).unwrap(),
+                );
             }
             let mut req = b.body(axum::body::Body::empty()).unwrap();
             req.extensions_mut()
@@ -1612,6 +1644,12 @@ mod tests {
         };
         assert_eq!(
             status("10.0.0.1", Some("https"), "http://app.example.com").await,
+            403
+        );
+        // A part the client wrote that is not text does not hide the
+        // proxy's own entry after it.
+        assert_eq!(
+            status("10.0.0.1", Some("h\u{e9}, https"), "http://app.example.com").await,
             403
         );
         // Not refused by the origin check (no upgradable connection in
