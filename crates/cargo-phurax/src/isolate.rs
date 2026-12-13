@@ -439,7 +439,8 @@ pub fn config_hint(configs: &[PathBuf]) -> String {
          pass --checkout-config",
         configs
             .iter()
-            .map(|c| c.display().to_string())
+            // Include paths come from the checkout: one line each.
+            .map(|c| crate::term::safe(&c.display().to_string()))
             .collect::<Vec<_>>()
             .join(", ")
     )
@@ -652,6 +653,10 @@ mod tests {
         let hint = config_hint(&found);
         assert!(hint.contains("--checkout-config"), "{hint}");
         assert!(hint.contains("config.toml"), "{hint}");
+        // A name with a line break cannot add a line of its own.
+        let hint = config_hint(&[PathBuf::from("a\nerror: forged.toml")]);
+        assert_eq!(hint.matches('\n').count(), 1, "{hint}");
+        assert!(hint.contains("a\\u{a}error: forged.toml"), "{hint}");
         // Files it includes are part of it.
         std::fs::write(
             project.join(".cargo/config.toml"),
