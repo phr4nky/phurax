@@ -159,7 +159,8 @@ The `oidc` extension verifies bearer tokens against your identity provider's JWK
   mobile apps whose ID tokens carry the API's audience (`id_token_clients = ["my-spa"]`); it is
   not on by default there because providers whose access tokens carry none of these claims would
   be refused. Further providers (`[auth.oidc.issuers.<name>]`) have their own list, empty by
-  default;
+  default. Outside dev/test, every provider whose check is off only because the key is unset is
+  named in a startup warning; setting the key (to the client ids, or `[]`) silences it;
 - tokens bound to a client certificate (`cnf.x5t#S256`, RFC 8705) are accepted only over a TLS
   connection presenting that certificate;
 - tokens of `[auth.oidc]` whose `sub` or tenant starts with `oidc:`, `mtls:` or `api-key:` are
