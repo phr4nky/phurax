@@ -1109,7 +1109,7 @@ let hits = self.knowledge.search(Some(&principal), "refunds", 10).await?;   // p
   default 20 MiB; parsed on a thread of its own with a 16 MiB stack, two at a time, within 30 s).
   The checks below refuse a hostile file before the parser runs, so that it cannot crash or stall
   the application: they bound the nesting, memory and work of the PDF libraries in the lock file
-  (lopdf, pdf-extract and its CMap and Type1 parsers), as measured on those versions, and a parser
+  (lopdf, pdf-extract and its CMap, Type1 and CFF parsers), as measured on those versions, and a parser
   panic is answered with `400`. Before a PDF is loaded, Phurax walks its cross-reference chain and
   measures everything the PDF library would decode, copy or parse while loading it: object and
   cross-reference streams through every filter of a chain (also LZW and ASCII85), PNG predictor
@@ -1141,6 +1141,9 @@ let hits = self.knowledge.search(Some(&principal), "refunds", 10).await?;   // p
   against an encoding), and processes every character shown at every draw of the stream that shows
   it (32 bytes each, and a Form XObject's parse at every draw); a character without a width sorts
   the font's width map (8 bytes per entry). A simple font with more than 256 `/Widths` is refused.
+  A simple font's CFF program (`/FontFile3`, `/Subtype /Type1C`) is parsed again at every such build
+  and its charset and encoding expanded: 32 KiB plus 2 bytes per glyph and 8 per code of its
+  encoding, read from the program's header (one the check cannot read is charged as the largest).
   Walking what a font or colour space refers to is counted too, once per object (about 1 KiB per
   reference). A font whose CMap or Type1 program is nested more than 64 levels deep is refused. Each page's content must fit together
   with the loaded document before it is parsed, and a PDF's parse peaks at about twice the limit.

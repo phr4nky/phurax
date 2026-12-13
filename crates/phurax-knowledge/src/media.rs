@@ -598,9 +598,10 @@ fn check_streams(doc: &pdf_extract::Document, max: usize) -> std::result::Result
 type Fonts = HashMap<(pdf_extract::ObjectId, fonts::Grammar), fonts::Parse>;
 
 /// Every stream pdf-extract may read with its font parsers: the
-/// `/ToUnicode` and `/Encoding` CMaps and `/FontFile` programs of every
-/// dictionary in the document (wherever it is, whether a page uses it or
-/// not), scanned as those parsers read them (see `fonts`). One nested
+/// `/ToUnicode` and `/Encoding` CMaps, `/FontFile` programs and
+/// `/FontFile3` CFF programs (`/Subtype /Type1C`) of every dictionary in
+/// the document (wherever it is, whether a page uses it or not), scanned
+/// as those parsers read them (see `fonts`). One nested
 /// deeper than their stack allows refuses the file, before any of them
 /// runs; the others' costs are charged where a page loads the font.
 fn check_fonts(doc: &pdf_extract::Document) -> std::result::Result<Fonts, Refused> {
@@ -621,10 +622,8 @@ fn check_fonts(doc: &pdf_extract::Document) -> std::result::Result<Fonts, Refuse
             };
             for (key, value) in dict.iter() {
                 todo.push(value);
-                let grammar = match key.as_slice() {
-                    b"ToUnicode" | b"Encoding" => fonts::Grammar::CMap,
-                    b"FontFile" => fonts::Grammar::Type1,
-                    _ => continue,
+                let Some(grammar) = grammar_of(key) else {
+                    continue;
                 };
                 let Ok((Some(id), Object::Stream(stream))) = doc.dereference(value) else {
                     continue;
@@ -632,7 +631,17 @@ fn check_fonts(doc: &pdf_extract::Document) -> std::result::Result<Fonts, Refuse
                 if found.contains_key(&(id, grammar)) {
                     continue;
                 }
-                let parse = fonts::scan(&font_data(stream), grammar);
+                let parse = match grammar {
+                    // pdf-extract parses only a CFF program of this subtype.
+                    fonts::Grammar::Cff => {
+                        let subtype = stream.dict.get(b"Subtype").and_then(|s| doc.dereference(s));
+                        if !matches!(subtype, Ok((_, Object::Name(n))) if n == b"Type1C") {
+                            continue;
+                        }
+                        fonts::cff(&font_data(stream))
+                    }
+                    _ => fonts::scan(&font_data(stream), grammar),
+                };
                 if parse.too_deep() {
                     return Err(Refused::FontNesting);
                 }
@@ -641,6 +650,17 @@ fn check_fonts(doc: &pdf_extract::Document) -> std::result::Result<Fonts, Refuse
         }
     }
     Ok(found)
+}
+
+/// The parser pdf-extract reads a font stream with, by the key that names
+/// it.
+fn grammar_of(key: &[u8]) -> Option<fonts::Grammar> {
+    match key {
+        b"ToUnicode" | b"Encoding" => Some(fonts::Grammar::CMap),
+        b"FontFile" => Some(fonts::Grammar::Type1),
+        b"FontFile3" => Some(fonts::Grammar::Cff),
+        _ => None,
+    }
 }
 
 /// A font stream's data as pdf-extract reads it (its `get_contents`).
@@ -1134,7 +1154,7 @@ struct Work<'a> {
 /// `fonts`).
 #[derive(Clone, Copy, Default)]
 struct FontLoad {
-    /// Parsing its CMaps and Type1 program and filling the maps.
+    /// Parsing its CMaps, Type1 or CFF program and filling the maps.
     work: usize,
     /// The memory its maps hold while the page is read.
     maps: usize,
@@ -1515,10 +1535,8 @@ impl<'a> Work<'a> {
             };
             for (role, value) in dict.iter() {
                 todo.push(value);
-                let grammar = match role.as_slice() {
-                    b"ToUnicode" | b"Encoding" => fonts::Grammar::CMap,
-                    b"FontFile" => fonts::Grammar::Type1,
-                    _ => continue,
+                let Some(grammar) = grammar_of(role) else {
+                    continue;
                 };
                 let Ok((Some(id), _)) = doc.dereference(value) else {
                     continue;
@@ -3185,6 +3203,11 @@ mod tests {
     /// A page tree of `pages` pages sharing one content stream and
     /// resources that name `font` (object 5) `names` times, each selected.
     fn many_font_names(font: &str, names: usize, pages: usize) -> Vec<u8> {
+        many_font_names_pdf(font, names, pages).table("/Root 1 0 R")
+    }
+
+    /// `many_font_names` before its cross-reference table.
+    fn many_font_names_pdf(font: &str, names: usize, pages: usize) -> Pdf {
         let mut fonts = String::new();
         let mut content = String::from("BT ");
         for i in 0..names {
@@ -3214,7 +3237,53 @@ mod tests {
                   /Resources 6 0 R >>",
             );
         }
+        pdf
+    }
+
+    // ---- CFF font programs (F-010) ---------------------------------------
+
+    /// `many_font_names` with a simple font whose descriptor (object 7)
+    /// has the CFF program `cff` as its `/FontFile3` (object 8) of
+    /// `/Subtype subtype`.
+    fn cff_font_names(cff: &[u8], subtype: &str, names: usize, pages: usize) -> Vec<u8> {
+        let font = "<< /Type /Font /Subtype /Type1 /BaseFont /Foo /FontDescriptor 7 0 R >>";
+        let mut pdf = many_font_names_pdf(font, names, pages);
+        pdf.obj(
+            7,
+            b"<< /Type /FontDescriptor /FontName /Foo /Flags 32 /FontFile3 8 0 R >>",
+        )
+        .stream(
+            8,
+            &format!("/Subtype /{subtype} /Filter /FlateDecode"),
+            &zlib(cff),
+        );
         pdf.table("/Root 1 0 R")
+    }
+
+    /// F-010: pdf-extract parses a `/FontFile3` CFF program (cff-parser)
+    /// and expands its charset and encoding every time a page selects the
+    /// font by a name: 65,535 glyphs and 255 ranges of 256 codes take
+    /// milliseconds per build. Each build is charged at the glyphs and
+    /// codes of the program, so a few kilobytes selected under many names
+    /// on many pages are refused before the parser runs; an ordinary CFF
+    /// font (and the large one built once) is read.
+    #[test]
+    fn cff_programs_are_charged_per_build() {
+        let large = fonts::cff_program(u16::MAX, 255);
+        let small = fonts::cff_program(300, 0);
+        assert!(fonts::cff(&large).work > 512 << 10);
+        let bytes = cff_font_names(&large, "Type1C", 100, 20);
+        let err = refused(&bytes, limits());
+        assert!(matches!(err, Refused::Work(_)), "{err:?}");
+        // The same program of another subtype is not parsed by pdf-extract
+        // (only read, which `measure` charges).
+        let bytes = cff_font_names(&large, "OpenType", 100, 20);
+        assert!(checks(&bytes, limits()).is_ok());
+        // An ordinary CFF font, selected as often; the large one once.
+        let bytes = cff_font_names(&small, "Type1C", 100, 20);
+        assert!(extract(&bytes, limits()).is_ok());
+        let bytes = cff_font_names(&large, "Type1C", 1, 1);
+        assert!(extract(&bytes, limits()).is_ok());
     }
 
     /// pdf-extract builds a simple font again for every name a page selects
@@ -3280,6 +3349,10 @@ mod tests {
             ),
             ("core font builds", many_font_names(core, 1000, 20)),
             ("differences", many_font_names(&diffs, 1000, 20)),
+            (
+                "CFF programs",
+                cff_font_names(&fonts::cff_program(u16::MAX, 255), "Type1C", 20, 10),
+            ),
         ];
         for (name, bytes) in cases {
             let passes = |work: usize| {
