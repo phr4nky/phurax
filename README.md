@@ -3845,9 +3845,12 @@ namespace. In prod, an application that uses Redis must set `app.name` or `app.n
 start fails otherwise, because the executable's name (often `server` in container images) does not
 separate applications. The namespace only keeps honest applications apart: set `app.store_secret`
 to add an HMAC-SHA256 over the namespace, the key and the value, so a client that can write to the
-Redis but does not know the secret cannot plant or move these records. Without it, prod logs a
-warning at start, and with `[llm.approvals] store = "redis"` the start fails (a planted paused
-run would run a tool as any caller); a secret shorter than 32 bytes stops the start. Setting or changing the secret
+Redis but does not know the secret cannot plant or move these records. In prod the secret is
+required when sessions (and passkeys, `auth.session.store = "redis"`), WebSocket tickets
+(`http.websockets.ticket_store = "redis"`) or paused agent runs (`[llm.approvals] store =
+"redis"`) are in Redis: the start fails without it. `app.allow_store_without_secret = true` starts
+anyway (with a warning) for a Redis only this application can write; it does not apply to paused
+agent runs, which would run a tool as any caller. A secret shorter than 32 bytes stops the start. Setting or changing the secret
 ends the stored sessions, tickets, passkeys and paused agent runs. The HMAC stops forged values but not replays:
 someone who can read and write the Redis can put back an older value under the same key, for
 example a passkey list from before a passkey was removed. Restrict Redis access as well.
@@ -3870,7 +3873,8 @@ with the name of the variable to set.
 | `server.host`          | `127.0.0.1` (dev/test), `0.0.0.0` (prod) |
 | `server.port`          | `8080` (random in test)                  |
 | `app.name` / `app.namespace` | required in prod when Redis is used |
-| `app.store_secret`     | unset (prod logs a warning when Redis is used; required in prod with `llm.approvals.store = "redis"`) |
+| `app.store_secret`     | unset; required in prod with sessions, WebSocket tickets or paused agent runs in Redis |
+| `app.allow_store_without_secret` | `false` (`true`: prod starts without `app.store_secret`, sessions and tickets only) |
 | `log.level` / `log.format` | `info` / `pretty` (dev/test), `json` (prod) |
 | `db.url`               | Dev Service in dev/test                  |
 | `db.migrate_at_start`  | `true` in dev/test, `false` in prod      |
