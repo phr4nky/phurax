@@ -469,9 +469,19 @@ enum Cmd {
         /// cert-manager ClusterIssuer for the TLS certificate.
         #[arg(long)]
         cert_manager_issuer: Option<String>,
-        /// Namespace of the ingress controller: only it may reach the pods.
+        /// Namespace of the ingress controller (needed with --host): its
+        /// pods may reach the pods.
         #[arg(long)]
         ingress_namespace: Option<String>,
+        /// Another namespace whose pods may reach the pods, e.g. the one of
+        /// your Prometheus or of services calling this one (repeatable). By
+        /// default only pods of the own namespace may.
+        #[arg(long, value_name = "NAMESPACE")]
+        allow_namespace: Vec<String>,
+        /// Let every pod in the cluster reach the pods (no `from` in the
+        /// NetworkPolicy).
+        #[arg(long)]
+        allow_all_namespaces: bool,
         /// Adds a HorizontalPodAutoscaler from --replicas up to this many pods.
         #[arg(long)]
         max_replicas: Option<u32>,
@@ -1199,6 +1209,8 @@ fn main() {
             ingress_class,
             cert_manager_issuer,
             ingress_namespace,
+            allow_namespace,
+            allow_all_namespaces,
             max_replicas,
             cpu_target,
             output,
@@ -1215,6 +1227,8 @@ fn main() {
                 ingress_class,
                 cert_manager_issuer,
                 ingress_namespace,
+                allow_namespaces: allow_namespace,
+                allow_all_namespaces,
                 max_replicas,
                 cpu_target,
                 ..Default::default()

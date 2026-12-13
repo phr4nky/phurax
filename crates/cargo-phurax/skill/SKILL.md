@@ -124,7 +124,7 @@ ones, with the right and the wrong fix, are in `references/errors.md`.
 
 ## Shipping
 
-`cargo-phurax kube --image <image> --host <name>` writes hardened Kubernetes manifests;
+`cargo-phurax kube --image <image> --host <name> --ingress-namespace <controller namespace>` writes hardened Kubernetes manifests;
 `cargo-phurax sbom` and `cargo-phurax audit` cover the supply chain; `cargo-phurax proto` writes
 `.proto` files for gRPC clients. Options are in the reference.
 

@@ -4244,8 +4244,10 @@ kubectl apply -f kubernetes.yaml
 - Pod hardening: non-root (`65532`, the distroless `nonroot` user), read-only root filesystem with
   a small `/tmp`, no privilege escalation, all capabilities dropped, `RuntimeDefault` seccomp,
   no service account token, no service links.
-- Service, NetworkPolicy (only the HTTP port is reachable) and, with more than one replica, a
-  PodDisruptionBudget. Resource requests and limits are set (100m/1 CPU, 128Mi/512Mi).
+- Service, NetworkPolicy (only the HTTP port is reachable, and only from pods of the own namespace
+  and of the namespaces you name with `--allow-namespace` (repeatable, e.g. your Prometheus) or
+  `--ingress-namespace`; `--allow-all-namespaces` admits every pod in the cluster) and, with more
+  than one replica, a PodDisruptionBudget. Resource requests and limits are set (100m/1 CPU, 128Mi/512Mi).
 - The NetworkPolicy also restricts egress: pods reach other pods and the internet, but not the cloud
   credential endpoints: all of link-local `169.254.0.0/16` (instance metadata `169.254.169.254`, GKE
   metadata server `169.254.169.252`, ECS task credentials `169.254.170.2`, EKS Pod Identity Agent
@@ -4267,11 +4269,12 @@ cargo-phurax kube --image ghcr.io/acme/orders:1.4.0 --namespace shop \
 ```
 
 - `--host` adds an Ingress that serves the host over TLS only, using the Secret `--tls-secret`
-  (default `<name>-tls`). `--cert-manager-issuer` lets cert-manager issue it. With
-  `--ingress-namespace` the NetworkPolicy admits only the ingress controller's namespace. The
+  (default `<name>-tls`). `--cert-manager-issuer` lets cert-manager issue it. It needs
+  `--ingress-namespace`, the ingress controller's namespace, which the NetworkPolicy then admits
+  (or `--allow-all-namespaces`). The
   Ingress does not publish the management routes: `/q` and everything below it go to a Service
-  without endpoints (`<name>-closed`), so the controller answers 503. Probes and in-cluster
-  scrapers reach `/q/health` and `/q/metrics` on the pod directly. To let an external monitor reach
+  without endpoints (`<name>-closed`), so the controller answers 503. Probes and scrapers in an
+  admitted namespace reach `/q/health` and `/q/metrics` on the pod directly. To let an external monitor reach
   `/q/health/ready`, add an Exact path for it to the application's Service. The manifest's comment
   says to list only the ingress controller (its pod IPs, a range only its pods get, or its
   Service's source range) in `[http.rate_limit] trusted_proxies`, never the whole pod network.
