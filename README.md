@@ -1892,7 +1892,9 @@ sessions started with that passkey end with it.
   runs as the principal of the user's last identity-provider login (roles, tenant,
   permissions as the identity provider gave them; `[auth.permissions]` is applied on every
   request, so a reduced mapping takes effect at once), which is refreshed at every such login.
-  The session's `Principal` has no access
+  Running passkey sessions read it again on every request: a newer identity-provider login (after
+  a demotion or a tenant move) reaches them at once, and work paused as the earlier principal (an
+  agent approval) no longer runs. The session's `Principal` has no access
   token, so `token_exchange` is not available in it.
 - **Checks on every ceremony:** origin, ceremony type, relying party (the hash of `rp_id`), user
   presence, and user verification by default. Challenges are 256 random bits, usable once,
