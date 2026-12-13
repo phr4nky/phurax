@@ -517,6 +517,77 @@ async fn extract_asks_for_a_schema_and_decodes() {
     assert!(format!("{err:#}").contains("no JSON"), "{err:#}");
 }
 
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[allow(dead_code)]
+struct Rated {
+    #[schemars(range(min = 1, max = 5))]
+    stars: u32,
+    #[schemars(length(max = 10))]
+    title: String,
+    note: Option<Note>,
+    #[schemars(length(max = 2))]
+    tags: Vec<Tag>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[allow(dead_code)]
+struct Note {
+    #[schemars(length(min = 2))]
+    text: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[allow(dead_code)]
+struct Tag {
+    #[schemars(range(max = 9))]
+    level: i32,
+}
+
+/// R2-K17: what strict_schema leaves out for the provider (ranges,
+/// lengths, item counts) is checked after decoding.
+#[tokio::test]
+async fn extract_checks_the_constraints_the_provider_does_not() {
+    let (fake, base) = fake().await;
+    let llm = Llm::from_config(&config(&base, "")).unwrap();
+    let ok = r#"{"stars":5,"title":"Fine","note":null,"tags":[{"level":9}]}"#;
+    fake.queue(200, anthropic_text(ok, 5, 5));
+    let rated: Rated = llm.extract(Chat::new().user("Rate it")).await.unwrap();
+    assert_eq!(rated.stars, 5);
+    for (bad, what) in [
+        (
+            r#"{"stars":6,"title":"Fine","note":null,"tags":[]}"#,
+            "/stars: above maximum",
+        ),
+        (
+            r#"{"stars":0,"title":"Fine","note":null,"tags":[]}"#,
+            "/stars: below minimum",
+        ),
+        (
+            r#"{"stars":3,"title":"Far too long a title","note":null,"tags":[]}"#,
+            "/title: longer",
+        ),
+        (
+            r#"{"stars":3,"title":"t","note":{"text":"x"},"tags":[]}"#,
+            "/note/text: shorter",
+        ),
+        (
+            r#"{"stars":3,"title":"t","note":null,"tags":[{"level":1},{"level":1},{"level":1}]}"#,
+            "/tags: more items",
+        ),
+        (
+            r#"{"stars":3,"title":"t","note":null,"tags":[{"level":10}]}"#,
+            "/tags/0/level: above maximum",
+        ),
+    ] {
+        fake.queue(200, anthropic_text(bad, 5, 5));
+        let err = llm
+            .extract::<Rated>(Chat::new().user("Rate it"))
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains(what), "{bad}: {err:#}");
+    }
+}
+
 #[tokio::test]
 async fn a_rotated_secret_wins_over_the_configured_key() {
     let (fake, base) = fake().await;

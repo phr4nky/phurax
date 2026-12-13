@@ -454,7 +454,8 @@ let reply = self.llm.chat(
         .purpose("support-answer"),
 ).await?;
 
-// Structured output, decoded and checked:
+// Structured output, decoded and checked (also #[schemars(range, length)], which providers
+// do not enforce):
 #[derive(Deserialize, JsonSchema)]
 struct Triage { category: String, urgent: bool }
 let triage: Triage = self.llm.extract(Chat::new().user(ticket)).await?;
