@@ -287,9 +287,9 @@ fn access_change(subject: &str, old: &Value, new: &Value) -> Option<Change> {
     Some(change(category, kind, subject, None, message))
 }
 
-/// Requests per second of a rate limit as `#[rate_limit]` prints it
-/// (`10/min`, `5/s`, `100/h`, `7/30s`).
-fn rate(s: &str) -> Option<f64> {
+/// A rate limit as `#[rate_limit]` prints it (`10/min`, `5/s`, `100/h`,
+/// `7/30s`): requests per window and the window in seconds.
+fn limit(s: &str) -> Option<(f64, f64)> {
     let (max, period) = s.split_once('/')?;
     let max: f64 = max.trim().parse().ok()?;
     let secs: f64 = match period.trim() {
@@ -298,7 +298,7 @@ fn rate(s: &str) -> Option<f64> {
         "h" => 3600.0,
         p => p.strip_suffix('s')?.parse().ok()?,
     };
-    (secs > 0.0).then(|| max / secs)
+    (secs > 0.0 && max >= 0.0).then_some((max, secs))
 }
 
 // --- the diff ---------------------------------------------------------------
@@ -449,13 +449,28 @@ fn routes(old: &Value, new: &Value, out: &mut Vec<Change>) {
                 None,
                 format!("rate limit removed (was {a})"),
             )),
-            (Some(a), Some(b)) if a != b => match (rate(a), rate(b)) {
-                (Some(x), Some(y)) if y <= x => out.push(change(
-                    Tightened,
+            // Lower only if neither the average rate nor the burst grows:
+            // the limiter counts in fixed windows, so a longer window with
+            // the same rate admits a larger burst at once.
+            (Some(a), Some(b)) if a != b => match (limit(a), limit(b)) {
+                (Some((xm, xs)), Some((ym, ys))) if ym / ys <= xm / xs && ym <= xm => {
+                    out.push(change(
+                        Tightened,
+                        "rate-limit",
+                        &subject,
+                        None,
+                        format!("rate limit lowered to {b} (was {a})"),
+                    ))
+                }
+                (Some((xm, xs)), Some((ym, ys))) if ym / ys <= xm / xs => out.push(change(
+                    Security,
                     "rate-limit",
                     &subject,
                     None,
-                    format!("rate limit lowered to {b} (was {a})"),
+                    format!(
+                        "rate limit window longer: {b} (was {a}) admits a burst of {ym} requests \
+                         at once (was {xm})"
+                    ),
                 )),
                 (Some(_), Some(_)) => out.push(change(
                     Security,
@@ -1613,9 +1628,19 @@ mod tests {
         let c = one_route(with(Some("5/min"), false), with(Some("10/s"), false));
         assert_eq!(ids(&c), ["security:rate-limit:POST /login"]);
         assert!(c[0].message.contains("raised"));
-        // 100/h is lower than 5/min.
-        let c = one_route(with(Some("5/min"), false), with(Some("100/h"), false));
+        // Lower rate and burst.
+        let c = one_route(with(Some("5/min"), false), with(Some("2/min"), false));
         assert_eq!(ids(&c), ["tightened:rate-limit:POST /login"]);
+        let c = one_route(with(Some("60/min"), false), with(Some("1/2s"), false));
+        assert_eq!(ids(&c), ["tightened:rate-limit:POST /login"]);
+        // 100/h is a lower rate than 5/min but a burst of 100 instead of 5;
+        // 3600/h the same rate as 60/min with a burst 60 times larger.
+        for wider in ["100/h", "3600/h"] {
+            let was = if wider == "100/h" { "5/min" } else { "60/min" };
+            let c = one_route(with(Some(was), false), with(Some(wider), false));
+            assert_eq!(ids(&c), ["security:rate-limit:POST /login"], "{wider}");
+            assert!(c[0].message.contains("burst"), "{}", c[0].message);
+        }
         let c = one_route(with(None, false), with(Some("5/min"), true));
         assert_eq!(
             ids(&c),
@@ -1627,8 +1652,8 @@ mod tests {
         // A limit api-diff cannot read counts as raised: review.
         let c = one_route(with(Some("5/min"), false), with(Some("5/fortnight"), false));
         assert_eq!(ids(&c), ["security:rate-limit:POST /login"]);
-        assert_eq!(rate("7/30s"), Some(7.0 / 30.0));
-        assert_eq!(rate("1/0s"), None);
+        assert_eq!(limit("7/30s"), Some((7.0, 30.0)));
+        assert_eq!(limit("1/0s"), None);
     }
 
     #[test]

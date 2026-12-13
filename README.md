@@ -2919,7 +2919,8 @@ BREAKING: existing clients may stop working (fails --check)
 - **Security** (listed first): an endpoint, MCP tool, resource, prompt or GraphQL field that became
   public or is new and public; a rule that lets more callers in (a role or permission added to the
   allow list — any one of them suffices — or roles replaced by `#[authenticated]`); a rate limit
-  removed or raised; `#[audited]` or a middleware removed; a tool marked destructive or no longer
+  removed or raised, or a longer window that admits a larger burst (`60/min` to `3600/h`);
+  `#[audited]` or a middleware removed; a tool marked destructive or no longer
   `read_only` (`security:writes:tool <name>`).
 - **Breaking**: an endpoint removed or its method changed, a path parameter renamed, the success
   status changed, a new required query or header parameter; in a request body a new required
@@ -2927,7 +2928,7 @@ BREAKING: existing clients may stop working (fails --check)
   type or one that may be missing or `null` now; a content type removed. Schemas come from the
   OpenAPI document (feature `openapi`), with `$ref`s followed; a change api-diff does not analyse
   (`oneOf` with data, `allOf`, …) is reported as `breaking:review:…`.
-- **Tightened** (listed, never fails): fewer callers allowed, a lower rate limit. Clients without
+- **Tightened** (listed, never fails): fewer callers allowed, a lower rate limit (lower rate and no larger burst). Clients without
   the new rights get 401/403.
 - **Compatible**: new endpoints, optional parameters and properties, new response properties, new
   enum values in a response (with a note: strict clients may reject a value they do not know).
