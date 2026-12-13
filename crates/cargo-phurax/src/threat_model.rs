@@ -914,7 +914,7 @@ fn mcp_output(f: &Facts) -> Vec<Finding> {
             Severity::Medium,
             "tool results carry instructions that hijack the calling agent (prompt injection)",
             "",
-            "[mcp] output_guard = \"sanitize\" (default) or \"block\"",
+            "[mcp] output_guard = \"block\" (default in prod) or \"sanitize\"",
         )],
         mode => vec![found(
             path,
