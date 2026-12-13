@@ -740,7 +740,9 @@ OrderAgent = "Cancel only orders the customer names, at most one per request."
   runs it, `deny` refuses it and tells the model why. It sees what the user asked, the agent's
   instructions, its policy and the call (invisible characters in the arguments escaped as
   `\u…`, so it judges exactly what the tool gets), never tool results, so text a tool returned
-  cannot approve anything. A failed review counts as unsure.
+  cannot approve anything. A failed review counts as unsure. The user's own words can still talk
+  a model round: in prod, an agent with `approve` tools logs a startup warning while `mode` is
+  left unset; set `mode = "human"`, or `mode = "auto"` to keep the reviewer and silence it.
 - **A person only when unsure.** If the reviewer is unsure and the agent names `approvers`, the
   run pauses; without `approvers` an unsure call is refused and nobody ever waits.
 - The reviewer's tokens count against the caller's budget and use, like every other call.

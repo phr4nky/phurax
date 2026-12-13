@@ -324,6 +324,17 @@ impl Agent {
                     "[llm.approvals] mode = \"human\" needs approvers: the roles of the people who decide (approvers = [\"support-lead\"]), or use mode = \"auto\"".into(),
                 ));
             }
+            if let Some(warning) = auto_approval_warning(
+                &spec,
+                inner.approval_mode,
+                container.config().profile(),
+                container
+                    .config()
+                    .get_opt::<String>("llm.approvals.mode")?
+                    .is_some(),
+            ) {
+                tracing::warn!(agent = spec.name, "{warning}");
+            }
             if let Some(r) = &inner.approval_reviewer
                 && !llm.models().iter().any(|m| m == r)
             {
@@ -1519,6 +1530,31 @@ impl Agent {
     }
 }
 
+/// The startup warning for an agent whose `approve` tools a reviewer model
+/// decides on in prod only because `[llm.approvals] mode` was left at its
+/// default: a model can be talked round by the text it judges. Setting
+/// `mode = "auto"` explicitly says that is intended and silences it.
+fn auto_approval_warning(
+    spec: &AgentSpec,
+    mode: Mode,
+    profile: phurax_core::Profile,
+    mode_set: bool,
+) -> Option<String> {
+    (!spec.approve.is_empty()
+        && mode == Mode::Auto
+        && !mode_set
+        && profile == phurax_core::Profile::Prod)
+        .then(|| {
+            format!(
+                "#[agent] {}: the calls of {:?} are approved by a reviewer model (the default \
+                 [llm.approvals] mode = \"auto\"), which the user's own words may talk round; \
+                 set mode = \"human\" to have a person decide, or mode = \"auto\" to keep this \
+                 and silence the warning",
+                spec.name, spec.approve
+            )
+        })
+}
+
 /// Where the answer of a run continued after a decision waits for its caller.
 fn reply_key(id: &str) -> String {
     format!("reply_{id}")
@@ -1701,6 +1737,35 @@ impl std::fmt::Debug for Agent {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// K10: in prod, `approve` tools left to the default reviewer model get
+    /// a startup warning; an explicit `mode` or another profile does not.
+    #[test]
+    fn default_auto_approval_in_prod_is_warned_about() {
+        use phurax_core::Profile;
+        let spec = AgentSpec {
+            name: "A",
+            instructions: "",
+            purpose: None,
+            model: None,
+            tools: &["t"],
+            mcp: &[],
+            agents: &[],
+            max_steps: 1,
+            approve: &["t"],
+            approvers: &[],
+        };
+        let warning = auto_approval_warning(&spec, Mode::Auto, Profile::Prod, false).unwrap();
+        assert!(warning.contains("[llm.approvals] mode"), "{warning}");
+        assert!(auto_approval_warning(&spec, Mode::Auto, Profile::Prod, true).is_none());
+        assert!(auto_approval_warning(&spec, Mode::Auto, Profile::Dev, false).is_none());
+        assert!(auto_approval_warning(&spec, Mode::Human, Profile::Prod, false).is_none());
+        let plain = AgentSpec {
+            approve: &[],
+            ..spec
+        };
+        assert!(auto_approval_warning(&plain, Mode::Auto, Profile::Prod, false).is_none());
+    }
 
     /// K68: runs over A2A and AG-UI are limited per caller (tenant and
     /// subject), not for everyone together.
