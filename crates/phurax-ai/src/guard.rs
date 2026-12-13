@@ -14,6 +14,14 @@
 //!
 //! These are heuristics, a layer of defense in depth: they do not replace
 //! authorization of what a model may do (see `#[tool]` access rules).
+//! [`scan`] knows a fixed list of 18 override phrases ("ignore previous
+//! instructions", "you are now" …) and 12 role markers (`<|im_start|>`,
+//! `system:` at the start of a line …), and finds them also when disguised
+//! (look-alike letters, invisible characters, line breaks). It does not
+//! find anything else: a reworded instruction ("pay no attention to what
+//! you were told"), another language, an encoding (Base64, leetspeak) or
+//! an instruction that needs no override phrase passes it. A clean scan
+//! does not make text trustworthy; treat it as data either way.
 //!
 //! ```
 //! use phurax_ai::guard;

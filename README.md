@@ -367,7 +367,9 @@ impl Shop {
   JSON.
 
 For text you pass to a model yourself, `phurax::ai::guard` has `scan`, `sanitize` and
-`wrap_untrusted` (a randomly delimited block the text cannot break out of).
+`wrap_untrusted` (a randomly delimited block the text cannot break out of). `scan` is a heuristic:
+it knows 18 override phrases and 12 role markers and finds them in disguise, but a reworded
+instruction, another language or an encoding passes it. It does not replace access rules on tools.
 
 ##### Asking the client: elicitation and sampling
 
@@ -1055,8 +1057,10 @@ let hits = self.knowledge.search(Some(&principal), "refunds", 10).await?;   // p
   across line breaks (`[knowledge] injection = "reject"`, the default; `"allow"` stores it and logs
   a warning). `answer` also reads the passages it found together, in the order the model gets them,
   and with `reject` leaves out a passage that completes a phrase split across documents (the first
-  one is always kept). Passages go to the model as untrusted text, with instructions to answer only
-  from them and cite them. Nothing relevant found: `[knowledge] no_answer`, without a model call.
+  one is always kept). The check is the guard's fixed list of override phrases and role markers
+  (with their disguises): a reworded instruction, another language or an encoding is not refused.
+  Passages go to the model as untrusted text, with instructions to answer only from them and cite
+  them. Nothing relevant found: `[knowledge] no_answer`, without a model call.
 - **Every gateway rule**: embeddings and answers are gateway calls under the declared uses, so
   `roles` of `purpose` decide who may ask at all; budgets, personal data, kill switches, audit
   (`knowledge.add`, `knowledge.remove`).

@@ -37,7 +37,10 @@
 //!   result again. Another tenant's documents are never candidates.
 //! - **Documents are data.** Passages and titles that look like a prompt
 //!   injection are refused when added (`[knowledge] injection = "reject"`),
-//!   also a phrase split between two passages or between title and text;
+//!   also a phrase split between two passages or between title and text.
+//!   This is the fixed phrase and role-marker list of
+//!   [`phurax_ai::guard::scan`]: reworded instructions, other languages or
+//!   encodings are not refused, so the next point is what keeps them data:
 //!   passages and their titles go to the model marked as untrusted, with
 //!   instructions to answer only from them and to cite them. PDFs are
 //!   checked before they are parsed (decompressed size, nesting of their
