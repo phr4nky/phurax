@@ -802,6 +802,14 @@ All notable changes to this project are documented here. The format follows
 - `cargo-phurax` runs as `cargo-phurax <command>` as well as `cargo phurax <command>`.
 
 ### Security
+- LLM: a renderer drops a Markdown reference definition, and with it the `>` the answer guard read
+  as the end of a tag; the browser then read a following `</div …>`, `<!-- … -->` or `<? … ?>` as
+  the rest of that tag and loaded an attribute such as `background=` from any host. Their
+  attributes are now judged like a start tag's. A lone CR now ends a line for the guard's
+  block-quote check as it does for every renderer, so a `>` after it no longer hides the rest of a
+  tag (nor lets the personal-data restore put a caller's value into it). The restore ends a
+  `<style>` element only where a browser does (`</stylex>` no longer counts) and keeps placeholders
+  in a `<script>` element up to the end of the answer.
 - LLM: the answer guard read HTML tags in the raw Markdown. A Markdown renderer ends an HTML block
   at a blank line, a list item end or a comment line and renders the following text as Markdown
   (escaping or decoding quotes), so an attribute the guard had read inside a quoted value, such as
