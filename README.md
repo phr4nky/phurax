@@ -1562,7 +1562,8 @@ addresses. Configuration errors name the key, never the value you set.
 **Per-user and per-tenant limits.**
 - **What is counted:** `per_principal` and `per_tenant` run after authentication, so they count
   verified identities, not addresses. Users behind one NAT don't share a budget, and changing
-  addresses doesn't buy one user more.
+  addresses doesn't buy one user more. A request refused by `per_principal` does not count
+  toward `per_tenant`, so one member over its own limit cannot lock the rest of its tenant out.
 - **Over the limit:** the answer is `429` with `Retry-After`. Each refusal is written to the
   `phurax::audit` log and counted in `http_server_rate_limited_total{scope}`.
 - **Shared counters:** `store = "redis"` shares the counters between instances. Keys hold SHA-256

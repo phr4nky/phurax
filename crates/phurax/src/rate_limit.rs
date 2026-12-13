@@ -12,7 +12,9 @@
 //! The limits run after authentication, so they count verified identities,
 //! not addresses: one user cannot exhaust a shared NAT's budget, and many
 //! addresses do not multiply a user's. Anonymous requests are left to the
-//! per-IP limit. Both counters advance on every request, and the first one
+//! per-IP limit. The principal's counter advances on every request, the
+//! tenant's on every request the principal's limit lets through (one member
+//! over its own limit does not spend the others' budget), and the first one
 //! exceeded answers `429` with `Retry-After`. With `store = "redis"` all
 //! instances share the counters (keys hold SHA-256 hashes of the ids, never
 //! the ids); while Redis is unreachable each instance counts on its own
@@ -783,7 +785,11 @@ impl RateLimits {
                 over = Some("principal");
             }
         }
+        // A request the principal's own limit refuses does not spend its
+        // tenant's budget: one member over its limit cannot lock the other
+        // members of the tenant out.
         if self.per_tenant > 0
+            && over.is_none()
             && let Some(tenant) = principal.tenant.as_deref().filter(|t| !t.is_empty())
         {
             let key = format!("tenant:{tenant}");
@@ -793,7 +799,7 @@ impl RateLimits {
                 scope: "tenant",
             };
             let n = self.hit(key, window, self.per_tenant).await;
-            if n > self.per_tenant && over.is_none() {
+            if n > self.per_tenant {
                 over = Some("tenant");
             }
         }
@@ -1063,7 +1069,12 @@ mod tests {
         assert_eq!(limits.exceeded(&alice, 1).await, None);
         assert_eq!(limits.exceeded(&alice, 1).await, None);
         assert_eq!(limits.exceeded(&alice, 1).await, Some("principal"));
-        // Bob is within his own limit, but acme's budget (3) is used up.
+        // Alice's refused requests did not spend acme's budget (3): Bob gets
+        // its last request, then acme's budget is used up.
+        for _ in 0..100 {
+            assert_eq!(limits.exceeded(&alice, 1).await, Some("principal"));
+        }
+        assert_eq!(limits.exceeded(&bob, 1).await, None);
         assert_eq!(limits.exceeded(&bob, 1).await, Some("tenant"));
         // A new window starts from zero.
         assert_eq!(limits.exceeded(&alice, 2).await, None);
