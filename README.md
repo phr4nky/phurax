@@ -2164,7 +2164,8 @@ the key as context (`docker build -f docker/Dockerfile .`): its own `docker/Dock
 (paths relative to that context), or else the context's `.dockerignore`, must exclude the keys. Use
 `--dir` outside the repository, or `--allow-unignored` to turn the refusal into a warning.
 `pki issue` reads `ca.crt` and `ca.key` only as regular files (no symbolic link, at most 4 MiB) and
-warns when git tracks `ca.key`. `pki` never lets git discover a repository inside the key directory,
+warns when `ca.key` sits in a git work tree that tracks it (it may have come with the checkout),
+does not ignore it, or cannot tell. `pki` never lets git discover a repository inside the key directory,
 and writes no file through a symbolic link.
 
 ```toml
