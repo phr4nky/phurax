@@ -12,13 +12,18 @@
 //! title = "My API"
 //! version = "1.0.0"
 //! swagger_ui = true
+//! public = true      # default outside prod; in prod the document needs a login
 //! ```
+//!
+//! In prod the document lists every route and its access rule for
+//! authenticated callers only (`401` without a login), unless
+//! `openapi.public = true` publishes it.
 
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use axum::Router;
-use axum::response::Html;
+use axum::response::{Html, IntoResponse};
 use phurax_core::{Access, Config, Container, Extension, Profile, Result};
 use phurax_web::RouteInfo;
 use serde_json::{Map, Value, json};
@@ -104,11 +109,27 @@ impl Extension for OpenApiExtension {
     fn routes(&self, container: &Arc<Container>) -> Result<Option<Router>> {
         let config = container.config();
         let spec = Arc::new(build_document(config, &phurax_web::routes())?);
+        // The document maps every route and its access rule: in prod only
+        // for callers who logged in, unless the operator publishes it.
+        let public = config.get_or("openapi.public", config.profile() != Profile::Prod)?;
         let mut router = Router::new().route(
             "/q/openapi",
-            axum::routing::get(move || {
+            axum::routing::get(move |req: axum::extract::Request| {
                 let spec = spec.clone();
-                async move { axum::Json((*spec).clone()) }
+                async move {
+                    if !public && req.extensions().get::<phurax_core::Principal>().is_none() {
+                        return phurax_core::error::Problem::new(
+                            axum::http::StatusCode::UNAUTHORIZED,
+                            Some(
+                                "the OpenAPI document needs a login in prod \
+                                 (openapi.public = true publishes it)"
+                                    .into(),
+                            ),
+                        )
+                        .into_response();
+                    }
+                    axum::Json((*spec).clone()).into_response()
+                }
             }),
         );
         let ui_default = config.profile() != Profile::Prod;
@@ -496,6 +517,40 @@ pub fn build_document(config: &Config, routes: &[RouteInfo]) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The status of `GET /q/openapi` with `toml` in `profile`, with or
+    /// without a logged-in caller.
+    async fn openapi_status(toml: &str, profile: Profile, login: bool) -> u16 {
+        let config = Config::from_toml_str(toml, profile).unwrap();
+        let container = Arc::new(Container::new(config));
+        let router = OpenApiExtension.routes(&container).unwrap().unwrap();
+        let mut req = axum::http::Request::get("/q/openapi")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        if login {
+            req.extensions_mut()
+                .insert(phurax_core::Principal::new("alice", ["user"]));
+        }
+        tower::ServiceExt::oneshot(router, req)
+            .await
+            .unwrap()
+            .status()
+            .as_u16()
+    }
+
+    /// In prod the document needs a login unless `openapi.public = true`;
+    /// in dev and test it stays public.
+    #[tokio::test]
+    async fn the_document_needs_a_login_in_prod() {
+        assert_eq!(openapi_status("", Profile::Prod, false).await, 401);
+        assert_eq!(openapi_status("", Profile::Prod, true).await, 200);
+        let public = "[openapi]\npublic = true\n";
+        assert_eq!(openapi_status(public, Profile::Prod, false).await, 200);
+        assert_eq!(openapi_status("", Profile::Dev, false).await, 200);
+        assert_eq!(openapi_status("", Profile::Test, false).await, 200);
+        let closed = "[openapi]\npublic = false\n";
+        assert_eq!(openapi_status(closed, Profile::Dev, false).await, 401);
+    }
 
     #[derive(schemars::JsonSchema)]
     #[allow(dead_code)]

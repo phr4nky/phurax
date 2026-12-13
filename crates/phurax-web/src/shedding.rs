@@ -10,7 +10,7 @@
 //! queue_ms = 50            # how long a request may wait for a slot
 //! min_limit = 10           # adaptive: bounds of the limit
 //! max_limit = 1000
-//! exempt = ["/internal/"]  # never shed (health, metrics, Dev UI never are)
+//! exempt = ["/internal/"]  # routes never shed (health, metrics, Dev UI never are)
 //! ```
 //!
 //! `adaptive` follows the gradient algorithm of Netflix's concurrency-limits
@@ -38,6 +38,16 @@ use tokio::sync::Notify;
 /// Paths that are never shed: the platform's probes, the metrics that show
 /// the overload, the Dev UI.
 const ALWAYS_EXEMPT: [&str; 3] = ["/q/health", "/q/metrics", "/q/dev"];
+
+/// Whether the prefix `p` covers `path`, whole segments: `/q/health` covers
+/// `/q/health/ready`, not `/q/healthy`; a prefix ending in `/` covers what
+/// starts with it.
+fn covers(p: &str, path: &str) -> bool {
+    p.ends_with('/') && path.starts_with(p)
+        || path
+            .strip_prefix(p)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
 
 /// How often a warning says that requests are being shed.
 const WARN_EVERY: Duration = Duration::from_secs(60);
@@ -203,6 +213,7 @@ pub(crate) struct Shedder {
     limit: AtomicUsize,
     adaptive: Option<Mutex<Gradient>>,
     queue: Duration,
+    /// `exempt` of the configuration.
     exempt: Vec<String>,
     freed: Notify,
     warned: Mutex<Option<Instant>>,
@@ -230,26 +241,28 @@ impl Shedder {
             limit: AtomicUsize::new(cfg.max_in_flight),
             adaptive,
             queue: Duration::from_millis(cfg.queue_ms),
-            exempt: ALWAYS_EXEMPT
-                .iter()
-                .map(|p| (*p).to_string())
-                .chain(cfg.exempt.iter().cloned())
-                .collect(),
+            exempt: cfg.exempt.clone(),
             freed: Notify::new(),
             warned: Mutex::new(None),
             shed_since_warning: AtomicU64::new(0),
         }))
     }
 
-    /// Whether a path is never shed. A prefix matches whole segments:
-    /// `/q/health` covers `/q/health/ready`, not `/q/healthy`.
-    fn is_exempt(&self, path: &str) -> bool {
-        self.exempt.iter().any(|p| {
-            p.ends_with('/') && path.starts_with(p.as_str())
-                || path
-                    .strip_prefix(p.as_str())
-                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
-        })
+    /// Whether a request is never shed, by the route it matched (its
+    /// template), not the raw path: a path that names an exempt prefix but
+    /// reaches an application route with a parameter or a catch-all, or the
+    /// fallback, is shed like any other. The framework's own routes count
+    /// only with a fixed template; the `exempt` prefixes of the configuration
+    /// match any template that starts with them.
+    fn is_exempt(&self, req: &Request) -> bool {
+        if crate::hardening::fixed_route(req)
+            .is_some_and(|t| ALWAYS_EXEMPT.iter().any(|p| covers(p, t)))
+        {
+            return true;
+        }
+        req.extensions()
+            .get::<axum::extract::MatchedPath>()
+            .is_some_and(|t| self.exempt.iter().any(|p| covers(p, t.as_str())))
     }
 
     /// Takes a slot if one is free; returns the requests in flight with it.
@@ -358,7 +371,7 @@ impl Shedder {
 
     /// The middleware: admits the request, waits for a slot or sheds it.
     pub(crate) async fn handle(self: Arc<Self>, req: Request, next: Next) -> Response {
-        if self.is_exempt(req.uri().path()) {
+        if self.is_exempt(&req) {
             return next.run(req).await;
         }
         let Some(in_flight) = self.acquire().await else {
@@ -849,11 +862,47 @@ mod tests {
         assert!(err("mode = \"fixed\"\nlimit = 3").contains("limit"));
     }
 
-    #[test]
-    fn exempt_prefixes_match_whole_segments() {
-        let s = shedder("mode = \"fixed\"\nexempt = [\"/internal\", \"/static/\"]")
-            .unwrap()
+    /// Whether a request for `path` is exempt once routed by a router with
+    /// the framework's routes and application routes a `/q/…` path can reach.
+    async fn exempt_when_routed(s: Arc<Shedder>, path: &str) -> bool {
+        let hit = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let seen = hit.clone();
+        let marker = || async { "marker" };
+        let mut router = axum::Router::new();
+        for route in [
+            "/q/health",
+            "/q/health/ready",
+            "/q/metrics",
+            "/q/dev/security",
+            "/internal",
+            "/internal/{id}",
+            "/static/{*file}",
+            "/{a}/{b}/{c}",
+            "/{a}/{b}",
+        ] {
+            router = router.route(route, axum::routing::get(marker));
+        }
+        let router = router.fallback(marker).layer(axum::middleware::from_fn(
+            move |req: Request, next: Next| {
+                seen.store(s.is_exempt(&req), Ordering::Release);
+                next.run(req)
+            },
+        ));
+        let req = Request::builder()
+            .uri(path)
+            .body(axum::body::Body::empty())
             .unwrap();
+        tower::ServiceExt::oneshot(router, req).await.unwrap();
+        hit.load(Ordering::Acquire)
+    }
+
+    #[tokio::test]
+    async fn exempt_prefixes_match_whole_segments_of_the_route() {
+        let s = Arc::new(
+            shedder("mode = \"fixed\"\nexempt = [\"/internal\", \"/static/\"]")
+                .unwrap()
+                .unwrap(),
+        );
         for p in [
             "/q/health",
             "/q/health/ready",
@@ -863,17 +912,24 @@ mod tests {
             "/internal/x",
             "/static/app.js",
         ] {
-            assert!(s.is_exempt(p), "{p}");
+            assert!(exempt_when_routed(s.clone(), p).await, "{p}");
         }
-        // A look-alike prefix is no way around the limit.
+        // A look-alike prefix is no way around the limit, and neither is a
+        // path below an exempt prefix that reaches an application route
+        // with parameters or the fallback.
         for p in [
             "/q/healthy",
             "/q/metricsx",
             "/internals",
             "/static",
             "/api/q/health",
+            "/q/health/marker",
+            "/q/metrics/x",
+            "/q/dev/x",
+            "/q/health/x/y/z",
+            "/internal/x/y",
         ] {
-            assert!(!s.is_exempt(p), "{p}");
+            assert!(!exempt_when_routed(s.clone(), p).await, "{p}");
         }
     }
 

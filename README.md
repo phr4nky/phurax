@@ -1602,7 +1602,10 @@ addresses. Configuration errors name the key, never the value you set.
 **Per-user and per-tenant limits.**
 - **What is counted:** `per_principal` and `per_tenant` run after authentication, so they count
   verified identities, not addresses. Users behind one NAT don't share a budget, and changing
-  addresses doesn't buy one user more.
+  addresses doesn't buy one user more. A request refused by `per_principal` does not count
+  toward `per_tenant`, so one member over its own limit cannot lock the rest of its tenant out.
+  Principals that an endpoint attaches itself, after the global layers ran (a redeemed WebSocket
+  ticket, the subject of a signed link), are counted there against both limits.
 - **Over the limit:** the answer is `429` with `Retry-After`. Each refusal is written to the
   `phurax::audit` log and counted in `http_server_rate_limited_total{scope}`.
 - **Shared counters:** `store = "redis"` shares the counters between instances. Keys hold SHA-256
@@ -1615,10 +1618,11 @@ addresses. Configuration errors name the key, never the value you set.
   Then a new client takes room from the owner holding the most counters, if that one holds at least
   two more; that owner gives up its oldest counter below half its limit (else its oldest), and its
   hits stay in its own shared counter, so no limit is reset. Otherwise the new client is counted
-  with the other clients of its own network (or the same principal or tenant). Clients of other
-  networks share a budget only when as many owners as counters fill the store
-  (`http_server_rate_limit_aggregated_total`, a warning once a minute). No request scans the
-  counters.
+  with the other clients of its own network (or the same principal or tenant). When as many owners
+  as counters fill the store, one of the oldest counters that used less than half its limit (else
+  the oldest) is dropped and starts afresh, so clients of different networks never share a budget
+  and filling the store locks nobody out (`http_server_rate_limit_aggregated_total`, a warning once
+  a minute). No request scans the counters.
 - **Custom extensions:** an extension that authenticates requests returns `true` from
   `Extension::provides_identity`, so the limits see its principal.
 
@@ -1671,7 +1675,9 @@ exempt = ["/internal/"]    # path prefixes that are never shed
 - **Off by default:** a limit that is too low refuses traffic a service could have handled, so you
   turn it on after you know your service's capacity.
 - **Never shed:** `/q/health*`, `/q/metrics` and the Dev UI, plus the `exempt` prefixes (whole path
-  segments: `/internal` covers `/internal/x`, not `/internals`).
+  segments: `/internal` covers `/internal/x`, not `/internals`). Both are compared with the route
+  the request matched, not the raw path: `/q/health/x` that reaches an application route
+  `/{a}/{b}/{c}` or the fallback is shed (and rate limited) like any other request.
 - **Order:** the per-client rate limit runs first, so refused clients take no slot. Authentication
   and the handlers run inside the limit. The request timeout starts after a slot is taken.
 - **The answer:** a `503` problem response (`the service is overloaded`). It is not a security
@@ -1818,7 +1824,8 @@ max_ttl_secs = 86400         # the longest lifetime of a link (default one day)
   `max_ttl_secs` is refused even when correctly signed, so lowering it also shortens links already
   handed out.
 - **Who it was for:** `sign_for(subject, …)` adds `sub`; the endpoint sees it as the `Principal`
-  (no roles), or takes `SignedUrlGrant` for subject, key id and expiry. A link replaces the
+  (no roles, claims `auth = "signed_url"`: `phurax::web::via_signed_url(&principal)` tells it from a
+  login), or takes `SignedUrlGrant` for subject, key id and expiry. A link replaces the
   caller's own login on its endpoint and grants nothing on others.
 - **No oracle:** every refused link gets the same `403`; the reason (`expired`, `signature does not
   match`, …) goes to the `phurax::audit` log as `signed_url.refused`.
@@ -1997,7 +2004,10 @@ allowed_types = ["image/png", "image/jpeg", "application/pdf"]   # default: imag
   tag (an alias, a hand-written route) gets the `[http.uploads]` rules too, within
   `http.max_body_bytes`; on a router without the hardening layer it answers `500`.
 - **No client paths.** `part.file_name()` is the last segment of the client's name without
-  control or bidirectional characters (show it, never write to it). `part.save(dir)` stores the
+  control or bidirectional characters (show it, never write to it). Its extension is the client's
+  and may contradict the checked type (`x.html` holding a GIF): `part.safe_file_name()` and
+  `saved.safe_file_name()` add the type's extension when it does (`x.html.gif`), the name to use for
+  a download. `part.save(dir)` stores the
   file under a random name, returns its size and SHA-256, removes a partial file when anything
   fails, and logs an audit event `upload.save`; on a text field it refuses with `400` (read it
   with `part.text()`). For other storage (S3 …) read
@@ -2093,7 +2103,8 @@ The handshake then runs as the principal the ticket was issued to, with the endp
 and the origin check as usual. Only endpoints that take a `WsUpgrade` accept the ticket: on any
 other endpoint (and on gRPC, GraphQL, MCP, A2A, AG-UI and `/q`) the request is anonymous, and the
 ticket is used up. A ticket works once and expires after `ticket_ttl_secs` (default 30);
-unknown, used or expired tickets get `401`. The ticket is removed from the handshake before the
+unknown, used or expired tickets get `401`, and so do tickets whose credential ended since they were
+issued (logout, revoked API key). The ticket is removed from the handshake before the
 endpoint sees it and is never echoed as the selected subprotocol. With several instances, set
 `ticket_store = "redis"` (feature `redis`): a ticket issued by one instance works on any other, still
 only once, and Redis holds only SHA-256 hashes of the tickets.
@@ -2202,10 +2213,13 @@ async fn list(&self, principal: Principal) -> Result<Vec<Invoice>> { … }   // 
 - **Browsers:** a browser sends its client certificate along with every request. Changing requests
   (not `GET`, `HEAD`, `OPTIONS`, `TRACE`) that name a configured client and that the browser marks
   as cross-site (`Sec-Fetch-Site`, or without it an `Origin` other than this server's `https` origin
-  with the same host and port, `null` included) are refused with `403` (audit `mtls.cross_site`).
-  Services that send neither header are not affected.
+  with the same host and port, `null` included) are refused with `403` (audit `mtls.cross_site`),
+  and so are changing requests with a `Cookie` but neither header. Services that send none of these
+  headers are not affected.
 - **Certificate-bound tokens:** an access token with `cnf.x5t#S256` (RFC 8705) is accepted only
-  when the request presents that client certificate (TCP or HTTP/3), else `401`.
+  when the request presents that client certificate (TCP or HTTP/3), else `401`. The principal of a
+  client certificate carries its thumbprint the same way (`claims.cnf.x5t#S256`), so a WebSocket
+  ticket issued to it opens a socket only on a connection with the same certificate.
 - **Handlers and middleware** can read the verified certificate as the request extension
   `phurax::tls::PeerCertificate` (`der()`, `is_valid_for(name)`, `thumbprint()`); only the TLS
   server sets it.
@@ -2387,7 +2401,10 @@ wins, and a number used by both the message and its oneof does not compile.
 - **Only gRPC:** other content types get `415`, `application/grpc` over HTTP/1.1 gets `505`.
 - **Compression:** requests may be gzip-compressed (`grpc-encoding: gzip`; other encodings are
   `UNIMPLEMENTED`). Every message is limited to `http.max_body_bytes` *after* decompression, so a
-  small compressed message cannot expand without bound (`RESOURCE_EXHAUSTED`). Responses are not
+  small compressed message cannot expand without bound (`RESOURCE_EXHAUSTED`). Once decoded, the
+  elements of its repeated and map fields may take at most 32 times that limit in memory (at least
+  1 MiB; an empty sub-message is two bytes on the wire but a whole struct in memory); a message
+  past it is `INVALID_ARGUMENT`. Responses are not
   compressed: compressing secrets together with what a caller sent can reveal them through the
   size (as in BREACH).
 - **gRPC-Web:** browsers call the same methods with `application/grpc-web` (binary, any HTTP
@@ -2832,7 +2849,9 @@ pub struct Customer {
   `whsk_` webhook keys), `WAIT` (no post-quantum replacement yet: JWT and DPoP signatures, passkeys)
   or `EXT` (others decide: certificates of the servers it calls, Ed25519 webhooks from a sender).
   Its own `[server.tls]` certificates count by their algorithm: ML-DSA from `cargo-phurax pki` is
-  quantum-safe, classical ones are `FIX`.
+  quantum-safe, classical ones are `FIX`. A file counts as ML-DSA only when the first certificate's
+  key is ML-DSA and every certificate in it is signed with ML-DSA (a classical key signed by an
+  ML-DSA CA is `FIX`).
   `cargo-phurax verify --quantum` (or `cargo-phurax cbom --check` alone, for CI) fails on `FIX`
   with the prod configuration. Keeping one for now takes a written reason, recorded in the CBOM:
 
@@ -3085,7 +3104,7 @@ Enable with `cargo-phurax add <name>` (or Cargo features of `phurax`):
 | `llm`           | `Llm`: Anthropic and OpenAI-compatible models with tenant budgets, PII redaction, fallback, audit |
 | `knowledge`     | `Knowledge`: documents searched by meaning, answers with sources, per tenant and role (memory, pgvector) |
 | `oidc`          | bearer-token authentication, `#[authenticated]`, `#[roles_allowed]`, `#[permissions_allowed]` |
-| `openapi`       | `/q/openapi`, `/q/swagger-ui`; schemas for types with `#[derive(JsonSchema)]` |
+| `openapi`       | `/q/openapi` (in prod for logged-in callers only, unless `openapi.public = true`), `/q/swagger-ui`; schemas for types with `#[derive(JsonSchema)]` |
 | `nats`          | messaging on NATS: `#[consumer]`, `#[incoming("topic")]`, `Messaging`      |
 | `kafka`         | messaging on Apache Kafka (consumer groups, at-least-once)                 |
 | `devservices`   | Docker containers for the database, Redis, Keycloak, NATS, Kafka in dev and test |
@@ -3938,6 +3957,8 @@ with the name of the variable to set.
 | `auth.oidc.audience`   | required in prod                         |
 | `auth.oidc.id_token_clients` | `[auth.session] client_id` when sessions are on (`[]`: off) |
 | `devservices.enabled`  | `true`                                   |
+| `openapi.public`       | `true` in dev/test; `false` in prod (`/q/openapi` answers `401` without a login) |
+| `openapi.swagger_ui`   | `true` in dev/test, `false` in prod      |
 | `http.max_body_bytes`  | `1048576`                                |
 | `http.request_timeout_secs` | `30`                                |
 | `http.max_connections` | `10000`                                  |

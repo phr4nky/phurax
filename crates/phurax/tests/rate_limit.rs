@@ -76,10 +76,15 @@ async fn principals_and_tenants_are_limited() {
     assert!((1..=60).contains(&retry), "{retry}");
     assert!(refused.text().await.unwrap().contains("principal"));
 
-    // Bob has his own budget, but the tenant's (5) runs out: 4 used by
-    // alice (one refused still counts), bob gets one more.
+    // Bob has his own budget, but the tenant's (5) runs out: 3 used by
+    // alice (her refused requests do not count), bob gets two more.
+    for _ in 0..5 {
+        assert_eq!(call(&app, "/reports", Some(&alice)).await.status(), 429);
+    }
     let bob = format!("bob@{tenant}");
-    assert_eq!(call(&app, "/reports", Some(&bob)).await.status(), 200);
+    for _ in 0..2 {
+        assert_eq!(call(&app, "/reports", Some(&bob)).await.status(), 200);
+    }
     let refused = call(&app, "/reports", Some(&bob)).await;
     assert_eq!(refused.status(), 429);
     assert!(refused.text().await.unwrap().contains("tenant"));

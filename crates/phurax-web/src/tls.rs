@@ -285,22 +285,66 @@ pub(crate) fn without_resumption(config: &mut rustls::ServerConfig) {
     config.send_tls13_tickets = 0;
 }
 
-/// The signature algorithm of the first certificate in a PEM file:
-/// `ML-DSA-44`, `ML-DSA-65`, `ML-DSA-87`, or `None` for a classical one (or
-/// a file that cannot be read), for the crypto inventory.
+/// The ML-DSA variant of the certificates in a PEM file, for the crypto
+/// inventory: `ML-DSA-44`, `ML-DSA-65` or `ML-DSA-87` when the first
+/// certificate's key (its `subjectPublicKeyInfo`) is ML-DSA and every
+/// certificate in the file is signed with ML-DSA; `None` otherwise (a
+/// classical key, a classical key signed by an ML-DSA CA, an ML-DSA key
+/// signed classically, a file that cannot be read).
 pub fn ml_dsa_variant(path: &str) -> Option<&'static str> {
     let pem = std::fs::read(path).ok()?;
-    let cert = CertificateDer::pem_slice_iter(&pem).next()?.ok()?;
-    // id-ml-dsa-{44,65,87}: 2.16.840.1.101.3.4.3.{17,18,19}
-    const PREFIX: [u8; 10] = [0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03];
-    cert.windows(PREFIX.len() + 1)
-        .find(|w| w.starts_with(&PREFIX))
-        .and_then(|w| match w[PREFIX.len()] {
-            0x11 => Some("ML-DSA-44"),
-            0x12 => Some("ML-DSA-65"),
-            0x13 => Some("ML-DSA-87"),
-            _ => None,
+    let certs = CertificateDer::pem_slice_iter(&pem)
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .ok()?;
+    let (leaf, _) = certs.split_first()?;
+    let variant = ml_dsa_name(der_algorithms(leaf)?.1)?;
+    certs
+        .iter()
+        .all(|c| {
+            der_algorithms(c)
+                .and_then(|(signed, _)| ml_dsa_name(signed))
+                .is_some()
         })
+        .then_some(variant)
+}
+
+/// The ML-DSA variant an algorithm OID (its content bytes) names.
+fn ml_dsa_name(oid: &[u8]) -> Option<&'static str> {
+    // id-ml-dsa-{44,65,87}: 2.16.840.1.101.3.4.3.{17,18,19}
+    const PREFIX: [u8; 8] = [0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03];
+    match oid.strip_prefix(&PREFIX)? {
+        [0x11] => Some("ML-DSA-44"),
+        [0x12] => Some("ML-DSA-65"),
+        [0x13] => Some("ML-DSA-87"),
+        _ => None,
+    }
+}
+
+/// The algorithm OIDs (content bytes) of a DER X.509 certificate: the one
+/// it is signed with (`signatureAlgorithm`) and the one of its key
+/// (`subjectPublicKeyInfo`), `None` if they cannot be read.
+fn der_algorithms(der: &[u8]) -> Option<(&[u8], &[u8])> {
+    fn oid(identifier: &[u8]) -> Option<&[u8]> {
+        match der_element(der_sequence(identifier)?.0)? {
+            (0x06, oid, _) => Some(oid),
+            _ => None,
+        }
+    }
+    let (cert, _) = der_sequence(der)?;
+    let (tbs, after_tbs) = der_sequence(cert)?;
+    let signed = oid(after_tbs)?;
+    let mut rest = tbs;
+    // `version` is `[0] EXPLICIT`, left out for v1.
+    let (tag, _, after) = der_element(rest)?;
+    if tag == 0xa0 {
+        rest = after;
+    }
+    // serialNumber, signature, issuer, validity, subject.
+    for _ in 0..5 {
+        rest = der_element(rest)?.2;
+    }
+    let (spki, _) = der_sequence(rest)?;
+    Some((signed, oid(spki)?))
 }
 
 /// The verified client certificate of the connection (its leaf, DER).
@@ -995,6 +1039,78 @@ mod tests {
             let _ = not_after(&full[..cut]);
         }
         assert_eq!(secs(&[0x30, 0x84, 0xff, 0xff, 0xff, 0xff]), None);
+    }
+
+    /// A certificate with `key` (an algorithm OID, content bytes) signed
+    /// with `signed`, DER.
+    fn signed_cert(signed: &[u8], key: &[u8]) -> Vec<u8> {
+        let algorithm = |oid: &[u8]| tlv(0x30, &tlv(0x06, oid));
+        let mut tbs = tlv(0xa0, &tlv(0x02, &[2]));
+        tbs.extend(tlv(0x02, &[1]));
+        tbs.extend(algorithm(signed));
+        tbs.extend(tlv(0x30, &[]));
+        tbs.extend(tlv(
+            0x30,
+            &[tlv(0x17, b"240101000000Z"), tlv(0x17, b"491231235959Z")].concat(),
+        ));
+        tbs.extend(tlv(0x30, &[]));
+        tbs.extend(tlv(0x30, &[algorithm(key), tlv(0x03, &[0, 1])].concat()));
+        tlv(
+            0x30,
+            &[tlv(0x30, &tbs), algorithm(signed), tlv(0x03, &[0, 1])].concat(),
+        )
+    }
+
+    /// The inventory names ML-DSA only for an ML-DSA key in a chain signed
+    /// with ML-DSA throughout, not for an OID found anywhere in the DER.
+    #[test]
+    fn ml_dsa_comes_from_the_key_and_the_signatures() {
+        use base64::Engine as _;
+        const ML_DSA_65: &[u8] = &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x12];
+        const ML_DSA_87: &[u8] = &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x13];
+        const EC_KEY: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01];
+        const ECDSA_SHA256: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02];
+        let variant = |certs: &[Vec<u8>]| {
+            let pem: String = certs
+                .iter()
+                .map(|der| {
+                    format!(
+                        "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n",
+                        base64::engine::general_purpose::STANDARD.encode(der)
+                    )
+                })
+                .collect();
+            static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let path =
+                std::env::temp_dir().join(format!("phurax-cbom-{}-{n}.pem", std::process::id()));
+            std::fs::write(&path, pem).unwrap();
+            let found = ml_dsa_variant(path.to_str().unwrap());
+            std::fs::remove_file(&path).unwrap();
+            found
+        };
+        assert_eq!(
+            variant(&[signed_cert(ML_DSA_65, ML_DSA_65)]),
+            Some("ML-DSA-65")
+        );
+        // The key decides the variant.
+        assert_eq!(
+            variant(&[signed_cert(ML_DSA_65, ML_DSA_87)]),
+            Some("ML-DSA-87")
+        );
+        // A classical key signed by an ML-DSA CA is classical.
+        assert_eq!(variant(&[signed_cert(ML_DSA_65, EC_KEY)]), None);
+        // An ML-DSA key signed classically, or a classical CA in the file.
+        assert_eq!(variant(&[signed_cert(ECDSA_SHA256, ML_DSA_65)]), None);
+        assert_eq!(
+            variant(&[
+                signed_cert(ML_DSA_65, ML_DSA_65),
+                signed_cert(ECDSA_SHA256, EC_KEY)
+            ]),
+            None
+        );
+        assert_eq!(variant(&[signed_cert(ECDSA_SHA256, EC_KEY)]), None);
+        assert_eq!(variant(&[]), None);
     }
 
     #[test]

@@ -3726,6 +3726,8 @@ dependencies = [
  "phurax-web",
  "schemars",
  "serde_json",
+ "tokio",
+ "tower",
 ]
 
 [[package]]
