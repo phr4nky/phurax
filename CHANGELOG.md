@@ -802,6 +802,69 @@ All notable changes to this project are documented here. The format follows
 - `cargo-phurax` runs as `cargo-phurax <command>` as well as `cargo phurax <command>`.
 
 ### Security
+- LLM: a renderer drops a Markdown reference definition, and with it the `>` the answer guard read
+  as the end of a tag; the browser then read a following `</div …>`, `<!-- … -->` or `<? … ?>` as
+  the rest of that tag and loaded an attribute such as `background=` from any host. Their
+  attributes are now judged like a start tag's. A lone CR now ends a line for the guard's
+  block-quote check as it does for every renderer, so a `>` after it no longer hides the rest of a
+  tag (nor lets the personal-data restore put a caller's value into it). The restore ends a
+  `<style>` element only where a browser does (`</stylex>` no longer counts) and keeps placeholders
+  in a `<script>` element up to the end of the answer.
+- LLM: the answer guard read HTML tags in the raw Markdown. A Markdown renderer ends an HTML block
+  at a blank line, a list item end or a comment line and renders the following text as Markdown
+  (escaping or decoding quotes), so an attribute the guard had read inside a quoted value, such as
+  `background=` on `<table>`, became a real attribute and loaded an image from any host with the
+  default settings. A tag whose quoted attribute value runs across lines is now withheld, and the
+  personal-data restore keeps placeholders after such a tag, so a caller's value is no longer put
+  back inside an attribute the browser reads.
+- LLM: `srcset`/`imagesrcset` are split as the HTML spec does (a URL runs to ASCII whitespace,
+  trailing commas dropped), and image URLs with a user name or password are refused.
+  `https://<allowed>,@attacker.example/…` and forms with Unicode spaces (U+00A0, U+2028 …) no
+  longer pass as an allowed `image_hosts` entry.
+- LLM: placeholders inside `<style>` and `<script>` text are no longer restored, so escaped CSS
+  `url()` cannot carry the caller's personal data out (relevant with `answer_guard = "off"`).
+- LLM: tool names and call ids chosen by the model are cut to 64 characters and cleaned of control
+  characters and line separators before they are recorded in spans, so they cannot forge lines in
+  text logs.
+- LLM: the docs no longer claim that text a tool returned cannot approve anything; it can reach
+  the auto-approval reviewer through arguments the model writes. Use `mode = "human"` for calls
+  that must not be argued into.
+- REST client: `encode_segment` treats percent-encoded dots (`%2e%2e`, `.%2E`, `%252e%252e`) as
+  `.`/`..` parts and encodes their `/` and `\` twice (`%2e%2e/x` → `%252e%252e%252Fx`); before, a
+  proxy that decodes once passed a step out of `base_url` to a backend that resolves dot segments.
+  A segment that is `%2e%2e` after one decode is refused (`400`).
+- Sessions: an identity-provider outage no longer logs out cookie sessions. While its signing keys
+  cannot be fetched, or its token endpoint answers 5xx, 429 or no token response, requests with the
+  session get `503` and the session stays; in the 5 s after a failed key fetch the cached keys of
+  the last good fetch stay usable. Only a token the current keys refuse, or a refused refresh, ends
+  the session.
+- Sessions: a nameless cookie whose value spells a `__Host-`/`__Secure-` cookie
+  (`=__Host-phurax-login=…`, planted from a sibling subdomain) makes the login-state and session
+  cookies count as absent, as a cookie sent twice already did.
+- HTTP: `http.refused` reports key IPv6 clients by their `/64` network
+  (`http.rate_limit.ipv6_prefix`), so one network can no longer fill the table and hide other
+  clients' refusals; past 10,000 clients a minute, further clients share one event a minute
+  (`overflow = true`) whose `left_out` counts them instead of dropping them uncounted.
+- TLS: `[server.tls] client_ca_file` is read again every `reload_secs` also without
+  `client_crl_files`, so a removed root stops admitting its client certificates without a restart
+  (also on open connections and over HTTP/3); the HTTP/3 listener reloads `cert_file`/`key_file`
+  as the TCP listener does.
+- Security events: events that name no caller (a public `#[audited]` endpoint called anonymously)
+  queue in the cheap half with the failures, as the audit trail counts them; a flood of them from
+  many networks no longer pushes out logins and account changes while the collector is backlogged.
+- Webhooks: without Redis, each incoming receiver remembers at most its share of the 100,000 replay
+  ids, so one sender's flood of signed deliveries no longer makes every other receiver answer `401`.
+- Cache: `#[cached(store = "redis")]` no longer compiles with an `Option<Option<_>>` parameter,
+  whose JSON key cannot tell `None` from `Some(None)`; the docs also name untagged enums.
+- Knowledge: pdf-extract parses a simple font's CFF program (`/FontFile3 /Subtype /Type1C`) and
+  expands its charset and encoding each time a page selects the font by a name, and the PDF work
+  budget did not count this. Each build is now charged from the program's header (32 KiB plus 2
+  bytes per glyph and 8 per encoding code; an unreadable program as the largest), and documents
+  over `max_pdf_work_bytes` are refused before the parser runs.
+- CLI: `pki issue` also warns when `ca.key` is not ignored by git or git cannot tell (before: only
+  when tracked); the `threat-model` control for approval-gated agents names `mode = "auto"`
+  (reviewer model, the default) and `mode = "human"` instead of claiming every call waits for a
+  person.
 - CLI: `sbom` and `audit` checked only the nearest `Cargo.toml` (and in `audit` `Cargo.lock`) for
   symbolic links, but cargo also reads the lockfile, member and path-dependency manifests and a
   workspace root above the start directory, follows links there and quotes a line of the target in

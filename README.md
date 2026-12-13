@@ -476,7 +476,8 @@ What every call gets:
   ASCII spaces, tabs and line breaks end a URL, so a no-break space, U+3000 or an invisible
   character does not, as in GitHub's autolinks), Markdown link or image destinations (also `<…>`
   with spaces), reference definitions, autolinks and HTML tags (also a tag the placeholder itself
-  would begin, `<[EMAIL_1] …>`, and a tag a code span or comment seems to hide), and where the text
+  would begin, `<[EMAIL_1] …>`, and a tag a code span or comment seems to hide), the text of
+  `<style>` and `<script>` elements (CSS `url()`, also escaped, loads), and where the text
   right around it would make the value part of another e-mail address or host
   (`[EMAIL_1].evil.example`, `[IBAN_1]@evil.example`, `x.[EMAIL_1]`; streams hold a placeholder back
   until the next characters decide this, at most 256 bytes, or the answer ends). There a placeholder
@@ -510,7 +511,8 @@ What every call gets:
   are withheld too; a stream that has sent such a definition withholds every later image. Text that steers the model could otherwise put conversation data into a URL
   that the frontend fetches. Targets are judged as a renderer reads them, with character references
   such as `&#58;` (any number of leading zeros) and Markdown escapes decoded, at any length;
-  anything the guard cannot read whole, or that CommonMark and HTML read differently, is withheld,
+  anything the guard cannot read whole, or that CommonMark and HTML read differently (such as an
+  HTML attribute value across lines, which a renderer may end in Markdown), is withheld,
   and what is left is checked again. In streams, an unfinished image, tag or link is held back;
   past 4 KiB it goes out defused (`\![`, `&lt;img`), and text held past 64 KiB goes out defused
   too.
@@ -753,8 +755,11 @@ OrderAgent = "Cancel only orders the customer names, at most one per request."
 - **Auto mode (default).** A reviewer model decides each `cancel_order` call at once: `allow`
   runs it, `deny` refuses it and tells the model why. It sees what the user asked, the agent's
   instructions, its policy and the call (invisible characters in the arguments escaped as
-  `\u…`, so it judges exactly what the tool gets), never tool results, so text a tool returned
-  cannot approve anything. A failed review counts as unsure. The user's own words can still talk
+  `\u…`, so it judges exactly what the tool gets), never tool results. Text a tool returned can
+  still reach it through the arguments the model wrote after reading it, and such an argument can
+  try to talk the reviewer into the call (claiming the user agreed, say): the reviewer is a model,
+  not a proof. Use `mode = "human"` for calls that must never be argued into. A failed review
+  counts as unsure. The user's own words can still talk
   a model round: in prod, an agent with `approve` tools logs a startup warning while `mode` is
   left unset; set `mode = "human"`, or `mode = "auto"` to keep the reviewer and silence it.
 - **A person only when unsure.** If the reviewer is unsure and the agent names `approvers`, the
@@ -1109,7 +1114,7 @@ let hits = self.knowledge.search(Some(&principal), "refunds", 10).await?;   // p
   default 20 MiB; parsed on a thread of its own with a 16 MiB stack, two at a time, within 30 s).
   The checks below refuse a hostile file before the parser runs, so that it cannot crash or stall
   the application: they bound the nesting, memory and work of the PDF libraries in the lock file
-  (lopdf, pdf-extract and its CMap and Type1 parsers), as measured on those versions, and a parser
+  (lopdf, pdf-extract and its CMap, Type1 and CFF parsers), as measured on those versions, and a parser
   panic is answered with `400`. Before a PDF is loaded, Phurax walks its cross-reference chain and
   measures everything the PDF library would decode, copy or parse while loading it: object and
   cross-reference streams through every filter of a chain (also LZW and ASCII85), PNG predictor
@@ -1141,6 +1146,9 @@ let hits = self.knowledge.search(Some(&principal), "refunds", 10).await?;   // p
   against an encoding), and processes every character shown at every draw of the stream that shows
   it (32 bytes each, and a Form XObject's parse at every draw); a character without a width sorts
   the font's width map (8 bytes per entry). A simple font with more than 256 `/Widths` is refused.
+  A simple font's CFF program (`/FontFile3`, `/Subtype /Type1C`) is parsed again at every such build
+  and its charset and encoding expanded: 32 KiB plus 2 bytes per glyph and 8 per code of its
+  encoding, read from the program's header (one the check cannot read is charged as the largest).
   Walking what a font or colour space refers to is counted too, once per object (about 1 KiB per
   reference). A font whose CMap or Type1 program is nested more than 64 levels deep is refused. Each page's content must fit together
   with the loaded document before it is parsed, and a PDF's parse peaks at about twice the limit.
@@ -1890,7 +1898,10 @@ if present, wins over the cookie.
   `return_to` only accepts local paths, so there is no open redirect.
 - **Token checks:** the access token is verified like a bearer token: issuer, audience,
   signature. Shortly before it expires, it is renewed with the refresh token. A refused
-  refresh, the idle timeout or the absolute lifetime ends the session.
+  refresh, a token the current keys refuse, the idle timeout or the absolute lifetime ends the
+  session. An identity-provider outage does not: while its keys cannot be fetched or its token
+  endpoint answers `5xx`, `429` or no token response, requests with the session get `503` and
+  the session stays.
 - **Errors:** the identity provider's error descriptions never reach the browser. Logins,
   logouts (only of a session that existed, with its subject) and CSRF refusals go to the
   `phurax::audit` log.
@@ -2164,7 +2175,8 @@ the key as context (`docker build -f docker/Dockerfile .`): its own `docker/Dock
 (paths relative to that context), or else the context's `.dockerignore`, must exclude the keys. Use
 `--dir` outside the repository, or `--allow-unignored` to turn the refusal into a warning.
 `pki issue` reads `ca.crt` and `ca.key` only as regular files (no symbolic link, at most 4 MiB) and
-warns when git tracks `ca.key`. `pki` never lets git discover a repository inside the key directory,
+warns when `ca.key` sits in a git work tree that tracks it (it may have come with the checkout),
+does not ignore it, or cannot tell. `pki` never lets git discover a repository inside the key directory,
 and writes no file through a symbolic link.
 
 ```toml
@@ -2203,7 +2215,10 @@ async fn list(&self, principal: Principal) -> Result<Vec<Invoice>> { … }   // 
   so a service calling on behalf of a user acts as that user.
 - **Rotation:** the certificate and key are read again when their files change (every `reload_secs`,
   60, compared by content), so cert-manager or a rotated Kubernetes secret take effect without a
-  restart; a broken pair keeps the old one and logs a warning.
+  restart; a broken pair keeps the old one and logs a warning. `client_ca_file` is read again the
+  same way (with or without `client_crl_files`): a root removed from the bundle no longer admits its
+  client certificates, on new connections and on open ones; a bundle that does not load keeps the
+  old one.
 - **Revocation:** with `client_crl_files`, a revoked client certificate fails the handshake, and
   a certificate whose issuer has no list among the files is refused. The lists are read again when
   the files change (every `reload_secs`; by content, also when a copy keeps an older modification
@@ -2253,7 +2268,8 @@ trailers are forwarded.
 
 - **TLS:** TLS 1.3 only, as QUIC requires, terminated in the application. Key exchange follows
   `[network] post_quantum`: X25519MLKEM768 first, or only. 0-RTT is off, so no replayable early
-  data reaches an endpoint.
+  data reaches an endpoint. `cert_file` and `key_file` are read again when they change (every
+  `[server.tls] reload_secs`, 60), as over TCP.
 - **Limits:**
   - `max_connections` (10 000), `max_streams` per connection (100), `max_header_bytes` (64 KiB),
     `idle_timeout_secs` (30, 1 to 600), `handshake_timeout_secs` (10, 1 to 60: a QUIC handshake
@@ -2603,7 +2619,9 @@ Server-side request forgery is refused by default:
   them), and absolute URLs to other hosts, or outside the base path, need `allowed_hosts`.
   A segment that holds a `.` or `..` step once percent-decoded (`..%2F`, `..%5C`) is refused
   too, in case the backend decodes `%2F` before routing; `encode_segment` encodes the `/` and
-  `\` of a value with such a step twice (`../x` → `..%252Fx`). Segments that servers treat as
+  `\` of a value with such a step twice (`../x` → `..%252Fx`), also when the step is written
+  percent-encoded (`%2e%2e/x` → `%252e%252e%252Fx`); a segment that is `%2e%2e` once decoded
+  (`%252e%252e`) is refused. Segments that servers treat as
   `.` or `..` are refused the same way: with `;` path parameters (`..;`, stripped by Tomcat,
   Jetty and Spring) or surrounding spaces or control characters (`..%20`, `..%00`);
   `encode_segment` encodes their `;` twice (`..;` → `..%253B`).
@@ -3547,12 +3565,15 @@ impl Invoices {
 - **Once across instances:** `webhooks.handle(name, &hook, |hook| async move { … })` claims the
   `webhook-id` in the replay store: Redis when the `redis` extension is configured
   (`replay_store = "auto"`), so a delivery is accepted once by all instances and across restarts;
-  otherwise this instance's memory. The id counts as seen only when the handler succeeds: if it
+  otherwise this instance's memory, where each receiver remembers at most its share of 100,000 ids
+  (100,000 / number of receivers; beyond that, its new deliveries get `401` until older ids pass the
+  tolerance), so a flood to one receiver never refuses another's. The id counts as seen only when
+  the handler succeeds: if it
   fails, is cancelled or panics, the id is released and the sender's retry runs. While it runs,
   the same id is refused. With Redis unreachable, deliveries get `503` (the sender retries).
 - `webhooks.verify(name, &hook)` is deprecated. It checks the same but remembers ids in this
-  instance's memory only, even with Redis configured (up to 100,000; beyond that, new ones are
-  refused), and at once: a replay to another instance or after a restart is accepted again. It logs
+  instance's memory only, even with Redis configured (each receiver up to its share of 100,000;
+  beyond that, new ones are refused), and at once: a replay to another instance or after a restart is accepted again. It logs
   a warning when a shared replay store is configured. Use `handle`.
 
 ### Field encryption
@@ -3775,8 +3796,10 @@ exclude = ["llm"]                          # leave out actions (`llm` covers `ll
 
 - `401`, `403` and `429` responses no endpoint or layer reported (a missing token, the global rate
   limit; gRPC answers with `UNAUTHENTICATED` or `PERMISSION_DENIED` count as 401 and 403) become
-  `http.refused` events: one per client address and status a minute, the next one
-  counting what was left out (`left_out`), so a flood cannot flood the SIEM.
+  `http.refused` events: one per client and status a minute, the next one counting what was left
+  out (`left_out`), so a flood cannot flood the SIEM. A client is an IPv4 address or an IPv6
+  network (`http.rate_limit.ipv6_prefix`, default `/64`). Past 10,000 clients a minute, the
+  refusals of further clients share one event a minute (`overflow = true`) that counts them all.
 - `sink = "http"` posts batches (JSON arrays, `batch_size` 100, at least every `flush_secs` 5) to a
   collector such as Vector, Fluent Bit, Logstash or the OpenTelemetry Collector. HTTPS only outside
   dev and test, no redirects, no credentials in the URL, the egress proxy and CAs of `[network]`.
@@ -3917,9 +3940,12 @@ pub async fn product(&self, id: Uuid, tenant: Tenant) -> Result<Product> { … }
 
 - Parameters must be `Serialize`, the value `Serialize + DeserializeOwned`. The key is a SHA-256
   hash of the parameters' JSON (not their `Hash`/`Eq` as in memory: values with the same JSON
-  share an entry, so key types must not skip fields that tell them apart), so e-mail addresses or tenant ids never appear in Redis key names, and
-  tenants stay apart as in memory. Keys are `<prefix>:<length of the cache name>:<cache
-  name>:<hash>`, so caches whose names start the same never touch each other's keys.
+  share an entry, so key types must not skip fields that tell them apart, and untagged enums
+  must not have variants with the same JSON), so e-mail addresses or tenant ids never appear in
+  Redis key names, and tenants stay apart as in memory. A parameter type containing
+  `Option<Option<_>>` (`None` and `Some(None)` are both `null`) does not compile. Keys are
+  `<prefix>:<length of the cache name>:<cache name>:<hash>`, so caches whose names start the same
+  never touch each other's keys.
 - A value that no longer decodes (its type changed in a new release) counts as a miss and is
   replaced, so rolling deployments need no cache flush.
 - If Redis is down, values are computed without the cache: Redis never takes the application

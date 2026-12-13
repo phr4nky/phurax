@@ -175,9 +175,10 @@ pub(crate) fn agent(name: &str, model: Option<&str>) -> Span {
 /// The span of one tool call of an agent (`execute_tool`): `function` for
 /// the application's tools, `extension` for remote MCP tools and agents.
 pub(crate) fn tool(name: &str, call_id: &str, kind: &'static str) -> Span {
-    // Both come from the model: bounded.
-    let name: String = name.chars().take(64).collect();
-    let call_id: String = call_id.chars().take(64).collect();
+    // Both come from the model: bounded, and without line breaks or other
+    // control characters (a text log writes span fields as they are).
+    let name = from_model(name);
+    let call_id = from_model(call_id);
     tracing::info_span!(
         "gen_ai.tool",
         otel.name = %format_args!("execute_tool {name}"),
@@ -191,8 +192,69 @@ pub(crate) fn tool(name: &str, call_id: &str, kind: &'static str) -> Span {
     )
 }
 
+/// A name the model chose, fit for a span: at most 64 characters, control
+/// characters and line or paragraph separators replaced by `?`, so it
+/// cannot forge a line in a text log.
+fn from_model(value: &str) -> String {
+    value
+        .chars()
+        .take(64)
+        .map(|c| {
+            if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
 /// Marks a span as failed.
 pub(crate) fn failed(span: &Span, error: &'static str) {
     span.record("error.type", error);
     span.record("otel.status_code", "ERROR");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// F-020: a tool name or call id the model chose cannot break a text
+    /// log line.
+    #[test]
+    fn names_from_the_model_hold_no_line_breaks() {
+        assert_eq!(
+            from_model("lookup\n2026-12-13T00:00:00Z  INFO phurax::audit: MARKER\r\u{2028}\u{1b}"),
+            "lookup?2026-12-13T00:00:00Z  INFO phurax::audit: MARKER???"
+        );
+        assert_eq!(from_model(&"x".repeat(100)).len(), 64);
+        assert_eq!(from_model("get_order"), "get_order");
+        // As the compact text log writes it: one line per event.
+        #[derive(Clone, Default)]
+        struct Buf(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Buf {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let buf = Buf::default();
+        let writer = buf.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .compact()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            let span = tool("lookup\nFORGED MARKER", "call\r\nFORGED", "function");
+            let _in = span.enter();
+            tracing::info!("tool called");
+        });
+        let log = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        assert_eq!(log.trim_end().lines().count(), 1, "{log}");
+        assert!(log.contains("lookup?FORGED MARKER"), "{log}");
+    }
 }

@@ -53,6 +53,9 @@
 //!   TCP, so `client_auth = "require"` cannot be bypassed over QUIC; the
 //!   verified certificate reaches the request as
 //!   [`PeerCertificate`](crate::tls::PeerCertificate), as over TCP.
+//! - The certificate and key are read again when their files change (every
+//!   `[server.tls] reload_secs`, 60), as over TCP; a broken pair keeps the
+//!   old one.
 
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -66,8 +69,7 @@ use axum::http::{HeaderValue, Request, header};
 use bytes::{Buf, Bytes};
 use http_body_util::BodyExt;
 use phurax_core::{Config, Error, Result};
-use rustls::pki_types::pem::PemObject;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use rustls::pki_types::CertificateDer;
 use serde::Deserialize;
 use tower::ServiceExt;
 
@@ -214,24 +216,18 @@ impl Http3Config {
     }
 
     fn tls(&self) -> Result<rustls::ServerConfig> {
-        let read = |key: &str, path: &str| {
-            std::fs::read(path)
-                .map_err(|e| Error::config(format!("server.http3.{key}: cannot read {path}: {e}")))
-        };
-        let cert_file = self.cert_file.as_deref().unwrap_or_default();
-        let key_file = self.key_file.as_deref().unwrap_or_default();
-        let certs: Vec<CertificateDer<'static>> =
-            CertificateDer::pem_slice_iter(&read("cert_file", cert_file)?)
-                .collect::<std::result::Result<_, _>>()
-                .map_err(|_| {
-                    Error::config("server.http3.cert_file is not a PEM certificate chain")
-                })?;
-        if certs.is_empty() {
-            return Err(Error::config("server.http3.cert_file holds no certificate"));
-        }
-        let key = PrivateKeyDer::from_pem_slice(&read("key_file", key_file)?)
-            .map_err(|_| Error::config("server.http3.key_file is not a PEM private key"))?;
         let provider = phurax_core::net::tls_provider();
+        // Read again when the files change, every `[server.tls]
+        // reload_secs` (60), as over TCP: a rotated certificate takes effect
+        // on QUIC without a restart.
+        let every = self.tls.as_ref().map_or(60, |t| t.reload_secs);
+        let resolver = crate::tls::Reloading::watched(
+            self.cert_file.clone().unwrap_or_default().into(),
+            self.key_file.clone().unwrap_or_default().into(),
+            provider.clone(),
+            "server.http3",
+            Duration::from_secs(every),
+        )?;
         let builder = rustls::ServerConfig::builder_with_provider(provider.clone())
             .with_protocol_versions(&[&rustls::version::TLS13])
             .map_err(|e| Error::config(format!("server.http3: {e}")))?;
@@ -245,9 +241,7 @@ impl Http3Config {
             Some(verifier) => builder.with_client_cert_verifier(verifier),
             None => builder.with_no_client_auth(),
         };
-        let mut tls = builder
-            .with_single_cert(certs, key)
-            .map_err(|e| Error::config(format!("server.http3: certificate and key: {e}")))?;
+        let mut tls = builder.with_cert_resolver(resolver);
         if client_auth {
             crate::tls::without_resumption(&mut tls);
         }

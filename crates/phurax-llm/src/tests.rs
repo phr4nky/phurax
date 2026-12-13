@@ -2380,7 +2380,7 @@ mod agents {
 
     /// Auto mode: the reviewer allows a call that follows from the request,
     /// and the run goes on without anybody waiting. It never sees tool
-    /// results, so text a tool returned cannot sway it.
+    /// results (only the arguments the model wrote).
     #[tokio::test]
     async fn auto_mode_runs_allowed_calls_at_once() {
         let (fake, base) = fake().await;

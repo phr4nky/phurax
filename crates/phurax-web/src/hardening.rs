@@ -319,7 +319,12 @@ fn harden_with(mut router: Router, config: &Config, upload_routes: UploadRoutes)
     }
     // Outermost: every later layer and endpoint sees the client address,
     // audit events carry it, and refusals nobody reported are reported here.
-    let refusals = Arc::new(Refusals::default());
+    let refusals = Arc::new(Refusals::new(
+        http.rate_limit
+            .ipv6_prefix
+            .unwrap_or(IPV6_PREFIX)
+            .clamp(1, 128),
+    ));
     router = router.layer(axum::middleware::from_fn(
         move |mut req: Request, next: Next| {
             let ip = client_ip(&req, &trusted);
@@ -359,45 +364,97 @@ fn refused_status(res: &Response) -> StatusCode {
 
 /// How long one client's repeated refusals (same status) are reported once.
 const REFUSAL_WINDOW: Duration = Duration::from_secs(60);
-/// Clients tracked at most; past it, refusals of new clients are counted
-/// only (a flood from many addresses must not flood the audit log).
+/// Clients tracked at most; past it, refusals of new clients share one
+/// overflow entry: one event a minute for all of them, the next one counting
+/// what was left out (a flood from many addresses must not flood the audit
+/// log, nor hide the refusals of clients that come after it).
 const REFUSAL_CLIENTS: usize = 10_000;
 
 /// 401, 403 and 429 responses (gRPC refusals included, see
 /// [`refused_status`]) no layer or endpoint reported: one
 /// `phurax::audit` event (`action = "http.refused"`) per client and status a
-/// minute; the next one says how many were left out.
-#[derive(Default)]
+/// minute; the next one says how many were left out. A client is an IPv4
+/// address or an IPv6 network (`http.rate_limit.ipv6_prefix`, default `/64`),
+/// as for the rate limiter, so one network cannot fill the table address by
+/// address.
 struct Refusals {
-    seen: Mutex<HashMap<RefusalKey, (Instant, u64)>>,
+    ipv6_prefix: u8,
+    seen: Mutex<RefusalTable>,
+}
+
+#[derive(Default)]
+struct RefusalTable {
+    clients: HashMap<RefusalKey, (Instant, u64)>,
+    /// Refusals of clients the full table could not take: when the last
+    /// of them was reported and how many were left out since.
+    overflow: Option<(Instant, u64)>,
 }
 
 /// A client (when known) and the status it was refused with.
 type RefusalKey = (Option<IpAddr>, u16);
 
+/// A refusal to report now.
+#[derive(Debug, PartialEq, Eq)]
+struct Admitted {
+    /// Refusals left out since the last report of the same entry.
+    left_out: u64,
+    /// The table was full: the count covers all clients it could not take.
+    overflow: bool,
+}
+
 impl Refusals {
+    fn new(ipv6_prefix: u8) -> Self {
+        Self {
+            ipv6_prefix,
+            seen: Mutex::new(RefusalTable::default()),
+        }
+    }
+
     /// Whether to report this refusal now, and how many were left out since
-    /// the last report.
-    fn admit(&self, key: RefusalKey, now: Instant) -> Option<u64> {
+    /// the last report. Every refusal not reported is counted in the next
+    /// report of its entry (the client's, or the overflow's).
+    fn admit(&self, ip: Option<IpAddr>, status: u16, now: Instant) -> Option<Admitted> {
+        let key = (ip.map(|ip| rate_key(ip, self.ipv6_prefix)), status);
         let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((since, skipped)) = seen.get_mut(&key) {
-            if now.duration_since(*since) < REFUSAL_WINDOW {
-                *skipped += 1;
+        let table = &mut *seen;
+        let due = |entry: &mut (Instant, u64)| {
+            if now.duration_since(entry.0) < REFUSAL_WINDOW {
+                entry.1 += 1;
                 return None;
             }
-            let left_out = *skipped;
-            *since = now;
-            *skipped = 0;
-            return Some(left_out);
+            let left_out = entry.1;
+            *entry = (now, 0);
+            Some(left_out)
+        };
+        if let Some(entry) = table.clients.get_mut(&key) {
+            return due(entry).map(|left_out| Admitted {
+                left_out,
+                overflow: false,
+            });
         }
-        if seen.len() >= REFUSAL_CLIENTS {
-            seen.retain(|_, (since, _)| now.duration_since(*since) < REFUSAL_WINDOW);
-            if seen.len() >= REFUSAL_CLIENTS {
-                return None;
+        if table.clients.len() >= REFUSAL_CLIENTS {
+            table
+                .clients
+                .retain(|_, (since, _)| now.duration_since(*since) < REFUSAL_WINDOW);
+            if table.clients.len() >= REFUSAL_CLIENTS {
+                let left_out = match &mut table.overflow {
+                    Some(entry) => due(entry)?,
+                    None => {
+                        table.overflow = Some((now, 0));
+                        0
+                    }
+                };
+                return Some(Admitted {
+                    left_out,
+                    overflow: true,
+                });
             }
         }
-        seen.insert(key, (now, 0));
-        Some(0)
+        table.clients.insert(key, (now, 0));
+        Some(Admitted {
+            left_out: 0,
+            overflow: false,
+        })
     }
 
     fn report(
@@ -414,7 +471,7 @@ impl Refusals {
             StatusCode::TOO_MANY_REQUESTS => "rate limit exceeded",
             _ => return,
         };
-        let Some(left_out) = self.admit((ip, status.as_u16()), now) else {
+        let Some(Admitted { left_out, overflow }) = self.admit(ip, status.as_u16(), now) else {
             return;
         };
         let client_ip = ip.map(|ip| ip.to_string());
@@ -427,6 +484,7 @@ impl Refusals {
             status = status.as_u16(),
             outcome = "failure",
             left_out,
+            overflow,
             "request refused: {reason}"
         );
     }
@@ -1047,39 +1105,89 @@ impl RateLimiter {
 mod tests {
     use super::*;
 
+    fn admitted(left_out: u64) -> Option<Admitted> {
+        Some(Admitted {
+            left_out,
+            overflow: false,
+        })
+    }
+
     #[test]
     fn repeated_refusals_are_reported_once_a_minute() {
-        let r = Refusals::default();
+        let r = Refusals::new(64);
         let ip: IpAddr = "198.51.100.4".parse().unwrap();
         let t = Instant::now();
-        assert_eq!(r.admit((Some(ip), 401), t), Some(0));
-        assert_eq!(r.admit((Some(ip), 401), t + Duration::from_secs(1)), None);
-        assert_eq!(r.admit((Some(ip), 401), t + Duration::from_secs(2)), None);
+        assert_eq!(r.admit(Some(ip), 401, t), admitted(0));
+        assert_eq!(r.admit(Some(ip), 401, t + Duration::from_secs(1)), None);
+        assert_eq!(r.admit(Some(ip), 401, t + Duration::from_secs(2)), None);
         // Another status or client is reported on its own.
-        assert_eq!(r.admit((Some(ip), 429), t), Some(0));
-        assert_eq!(r.admit((None, 401), t), Some(0));
+        assert_eq!(r.admit(Some(ip), 429, t), admitted(0));
+        assert_eq!(r.admit(None, 401, t), admitted(0));
         // After the window: reported again, with the count left out.
-        assert_eq!(r.admit((Some(ip), 401), t + REFUSAL_WINDOW), Some(2));
+        assert_eq!(r.admit(Some(ip), 401, t + REFUSAL_WINDOW), admitted(2));
     }
 
     #[test]
     fn a_flood_from_many_addresses_is_bounded() {
-        let r = Refusals::default();
+        let r = Refusals::new(64);
         let t = Instant::now();
         for i in 0..REFUSAL_CLIENTS as u32 {
             let ip = IpAddr::from(std::net::Ipv4Addr::from(0x0a00_0000 + i));
-            assert!(r.admit((Some(ip), 401), t).is_some());
+            assert!(r.admit(Some(ip), 401, t).is_some());
         }
+        // A new client past the full table: reported through the overflow
+        // entry once a minute, every other refusal counted, none lost.
         let late: IpAddr = "192.0.2.1".parse().unwrap();
-        assert_eq!(r.admit((Some(late), 401), t), None);
-        assert_eq!(r.seen.lock().unwrap().len(), REFUSAL_CLIENTS);
-        // Once the window passed, old entries make room.
-        assert_eq!(r.admit((Some(late), 401), t + REFUSAL_WINDOW), Some(0));
+        let other: IpAddr = "192.0.2.2".parse().unwrap();
+        let overflow = |left_out| {
+            Some(Admitted {
+                left_out,
+                overflow: true,
+            })
+        };
+        assert_eq!(r.admit(Some(late), 401, t), overflow(0));
+        assert_eq!(r.admit(Some(late), 401, t), None);
+        assert_eq!(r.admit(Some(other), 403, t), None);
+        assert_eq!(r.seen.lock().unwrap().clients.len(), REFUSAL_CLIENTS);
+        assert_eq!(r.admit(Some(other), 403, t + Duration::from_secs(59)), None);
+        // Once the window passed, old entries make room; the overflow's
+        // count is reported with the next refusal it takes.
+        assert_eq!(r.admit(Some(late), 401, t + REFUSAL_WINDOW), admitted(0));
+        {
+            let mut seen = r.seen.lock().unwrap();
+            let left = seen.overflow.take().unwrap();
+            assert_eq!(left.1, 3, "every refusal past the full table is counted");
+        }
+    }
+
+    /// One IPv6 /64 is one client, as for the rate limiter: its addresses
+    /// cannot fill the table and push other clients' refusals out.
+    #[test]
+    fn an_ipv6_network_is_one_client() {
+        let r = Refusals::new(64);
+        let t = Instant::now();
+        for i in 0..(2 * REFUSAL_CLIENTS as u128) {
+            let ip = IpAddr::from(std::net::Ipv6Addr::from(
+                0x2001_0db8_0001_0002_0000_0000_0000_0000_u128 + i,
+            ));
+            let admitted = r.admit(Some(ip), 401, t);
+            assert_eq!(admitted.is_some(), i == 0);
+        }
+        assert_eq!(r.seen.lock().unwrap().clients.len(), 1);
+        // Another client is still reported on its own.
+        let victim: IpAddr = "2001:db8:1:3::1".parse().unwrap();
+        assert_eq!(r.admit(Some(victim), 401, t), admitted(0));
+        // And the network's count is kept for its next report.
+        let ip: IpAddr = "2001:db8:1:2::ffff".parse().unwrap();
+        assert_eq!(
+            r.admit(Some(ip), 401, t + REFUSAL_WINDOW),
+            admitted(2 * REFUSAL_CLIENTS as u64 - 1)
+        );
     }
 
     #[test]
     fn a_shed_503_is_not_a_refusal() {
-        let r = Refusals::default();
+        let r = Refusals::new(64);
         let ip: IpAddr = "198.51.100.4".parse().unwrap();
         r.report(
             Some(ip),
@@ -1088,7 +1196,7 @@ mod tests {
             StatusCode::SERVICE_UNAVAILABLE,
             Instant::now(),
         );
-        assert!(r.seen.lock().unwrap().is_empty());
+        assert!(r.seen.lock().unwrap().clients.is_empty());
     }
 
     #[tokio::test]

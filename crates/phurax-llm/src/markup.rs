@@ -317,11 +317,14 @@ pub(crate) fn definition_start(text: &str, colon: usize) -> (usize, bool) {
     while blank(b.get(k)) {
         k += 1;
     }
-    if b.get(k) == Some(&b'\r') {
-        k += 1;
-    }
-    if b.get(k) == Some(&b'\n') {
-        k += 1;
+    // A line ending: LF, CRLF or a lone CR.
+    let eol = match (b.get(k), b.get(k + 1)) {
+        (Some(b'\r'), Some(b'\n')) => 2,
+        (Some(b'\r' | b'\n'), _) => 1,
+        _ => 0,
+    };
+    if eol > 0 {
+        k += eol;
         // Block quote markers of the next line.
         while blank(b.get(k)) || b.get(k) == Some(&b'>') {
             k += 1;
@@ -348,12 +351,30 @@ pub(crate) struct Tag {
     /// `(name in lower case, value as written)`, every one (also repeated
     /// names, which browsers drop but other readers may not).
     pub(crate) attrs: Vec<(String, String)>,
+    /// A quoted value holds a line break. A Markdown renderer may end the
+    /// HTML block there (at a blank line, at the end of a list item, after
+    /// the line that closes a comment) and render what follows as
+    /// Markdown: a quote becomes `&quot;`, or `&quot;` a quote, so a browser
+    /// may read the rest of the tag otherwise than this reader does. Such a
+    /// tag cannot be read whole; callers treat it as unsafe.
+    pub(crate) multiline_value: bool,
 }
 
 /// Whether an HTML start tag begins at `i`.
 pub(crate) fn tag_start(text: &str, i: usize) -> bool {
     let b = text.as_bytes();
     b[i] == b'<' && b.get(i + 1).is_some_and(u8::is_ascii_alphabetic)
+}
+
+/// Whether a `<` at `i` begins something an HTML block may start with
+/// other than a start tag (`</`, `<!`, `<?`): a renderer passes it on as
+/// HTML, and it may be read as the rest of a tag before it whose `>`
+/// a renderer took away (a reference definition it drops).
+pub(crate) fn markup_start(text: &str, i: usize) -> bool {
+    let b = text.as_bytes();
+    b[i] == b'<'
+        && b.get(i + 1)
+            .is_some_and(|c| matches!(c, b'/' | b'!' | b'?'))
 }
 
 fn html_space(c: u8) -> bool {
@@ -364,10 +385,19 @@ fn html_space(c: u8) -> bool {
 /// block quote CommonMark takes that `>` away before it reads the HTML, so
 /// a tag may end elsewhere than this reader sees.
 pub(crate) fn quote_marker_inside(text: &str, range: Range<usize>) -> bool {
-    text[range]
-        .split('\n')
-        .skip(1)
-        .any(|line| line.trim_start_matches([' ', '\t']).starts_with('>'))
+    // CommonMark ends a line at LF, CRLF and a lone CR. Split on one
+    // character at a time: a single-character split is a fast byte
+    // search, and this runs for every tag start.
+    let mut first = true;
+    for line in text[range].split('\n') {
+        for part in line.split('\r') {
+            if !first && part.trim_start_matches([' ', '\t']).starts_with('>') {
+                return true;
+            }
+            first = false;
+        }
+    }
+    false
 }
 
 /// The HTML start tag at `start`, read like the HTML tokenizer does
@@ -406,6 +436,7 @@ pub(crate) fn tag(text: &str, start: usize, budget: &mut Budget) -> Parse<Tag> {
     let mut name_at = 0;
     let mut attr = String::new();
     let mut value_at = 0;
+    let mut multiline_value = false;
     loop {
         if !budget.take() {
             return Parse::Unread;
@@ -418,6 +449,7 @@ pub(crate) fn tag(text: &str, start: usize, budget: &mut Budget) -> Parse<Tag> {
                 end: i + 1,
                 name: name.clone(),
                 attrs,
+                multiline_value,
             })
         };
         state = match state {
@@ -492,6 +524,7 @@ pub(crate) fn tag(text: &str, start: usize, budget: &mut Budget) -> Parse<Tag> {
                     attrs.push((std::mem::take(&mut attr), text[value_at..i].to_string()));
                     S::AfterQuoted
                 } else {
+                    multiline_value |= matches!(c, b'\n' | b'\r');
                     state
                 }
             }
@@ -511,11 +544,53 @@ pub(crate) fn tag(text: &str, start: usize, budget: &mut Budget) -> Parse<Tag> {
     }
 }
 
+/// The candidate URLs of a `srcset` (also `imagesrcset`), split as the
+/// HTML spec does: a URL is a run up to ASCII whitespace (a comma in it, or
+/// Unicode whitespace, does not end it; trailing commas are dropped), then
+/// descriptors up to a comma outside parentheses.
+pub(crate) fn srcset_urls(set: &str) -> Vec<&str> {
+    let b = set.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    loop {
+        while b.get(i).is_some_and(|c| html_space(*c) || *c == b',') {
+            i += 1;
+        }
+        if i >= b.len() {
+            return out;
+        }
+        let start = i;
+        while b.get(i).is_some_and(|c| !html_space(*c)) {
+            i += 1;
+        }
+        let url = set[start..i].trim_end_matches(',');
+        out.push(url);
+        if url.len() < i - start {
+            // Trailing commas end the candidate: no descriptors.
+            continue;
+        }
+        let mut parens = false;
+        while let Some(&c) = b.get(i) {
+            i += 1;
+            match c {
+                b'(' => parens = true,
+                b')' => parens = false,
+                b',' if !parens => break,
+                _ => {}
+            }
+        }
+    }
+}
+
 /// Ranges of a text where a placeholder must not be put back: Markdown link
 /// and image destinations (`](…)`, also `<…>` with spaces), reference
 /// definitions (`[ref]: …`), autolinks (`<…@…>`) and whole HTML tags (every
 /// attribute value; also what a placeholder put back after `<` makes one). A destination or definition the text ends in runs to
-/// the end; what the budget does not cover counts as a link too.
+/// the end, and so does a tag in a block quote or with a quoted value
+/// across lines (a renderer may end it later than this reader does). The
+/// text of a `<style>` or `<script>` element is a link up to its end tag:
+/// CSS `url()` (also escaped, `url(https\3a\2f\2f …)`) and scripts load
+/// and send. What the budget does not cover counts as a link too.
 ///
 /// Every position where a renderer may begin one is read, also inside a
 /// construct already found (ranges overlap): a code span, comment, CDATA
@@ -533,8 +608,47 @@ pub(crate) fn link_ranges(text: &str) -> Vec<Range<usize>> {
         }
         if tag_start(text, i) {
             match tag(text, i, &mut budget) {
-                // In a block quote the tag may go on after this end.
-                Parse::Done(t) if quote_marker_inside(text, i..t.end) => out.push(i..b.len()),
+                // In a block quote, or after a value across lines, the tag
+                // may go on after this end.
+                Parse::Done(t) if t.multiline_value || quote_marker_inside(text, i..t.end) => {
+                    out.push(i..b.len());
+                }
+                // CSS and scripts load and send: the element's text is a
+                // link up to its end tag (the end of the text without one).
+                Parse::Done(t) if matches!(t.name.as_str(), "style" | "script") => {
+                    let name = t.name.as_bytes();
+                    let mut k = t.end;
+                    let end = loop {
+                        if !budget.take() {
+                            break None;
+                        }
+                        if k >= b.len() {
+                            break Some(b.len());
+                        }
+                        // A browser ends the element only at `</name`
+                        // followed by whitespace, `/` or `>` (`</stylex>`
+                        // does not). A script may also go on past such an
+                        // end tag (its escaped states): it runs to the end.
+                        if t.name == "style"
+                            && b[k] == b'<'
+                            && b.get(k + 1) == Some(&b'/')
+                            && b.get(k + 2..k + 2 + name.len())
+                                .is_some_and(|n| n.eq_ignore_ascii_case(name))
+                            && b.get(k + 2 + name.len())
+                                .is_some_and(|c| html_space(*c) || matches!(c, b'/' | b'>'))
+                        {
+                            break Some(k);
+                        }
+                        k += 1;
+                    };
+                    match end {
+                        Some(end) => out.push(i..end),
+                        None => {
+                            out.push(i..b.len());
+                            break;
+                        }
+                    }
+                }
                 Parse::Done(t) => out.push(i..t.end),
                 // A tag the text ends in: a renderer closes it with its own
                 // markup, everything up to the end is in it.
@@ -549,7 +663,7 @@ pub(crate) fn link_ranges(text: &str) -> Vec<Range<usize>> {
             // (`<[EMAIL_1] style=…>` becomes `<ada@… style=…>`).
             if b.get(i + 1).is_some_and(|c| !html_space(*c)) {
                 match tag(text, i, &mut budget) {
-                    Parse::Done(t) if quote_marker_inside(text, i..t.end) => {
+                    Parse::Done(t) if t.multiline_value || quote_marker_inside(text, i..t.end) => {
                         out.push(i..b.len());
                     }
                     Parse::Done(t) => out.push(i..t.end),
@@ -637,7 +751,7 @@ pub(crate) fn open_construct(text: &str) -> Option<(usize, Defuse)> {
                 Parse::Done(_) => None,
                 Parse::Open | Parse::Unread => Some(Defuse::Escape(i)),
             }
-        } else if tag_start(text, i) {
+        } else if tag_start(text, i) || markup_start(text, i) {
             // A complete tag is not skipped: a renderer may read it as
             // text (in a code span or comment) and a tag or image that
             // begins inside it as the real one.
@@ -989,6 +1103,7 @@ mod tests {
             "![".repeat(200_000),
             "<a ".repeat(130_000),
             "<a x=\"".repeat(60_000),
+            "<style>".repeat(100_000),
             "](".repeat(200_000),
         ] {
             let started = std::time::Instant::now();

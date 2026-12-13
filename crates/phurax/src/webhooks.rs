@@ -55,9 +55,13 @@
 //! - [`Webhooks::handle`] remembers the `webhook-id` in the replay store:
 //!   Redis when the `redis` extension is configured (`replay_store =
 //!   "auto"`), so a delivery is accepted once by all instances and across
-//!   restarts; otherwise this instance's memory. The id counts as seen only
-//!   when the handler succeeds: if it fails (or is cancelled), the id is
-//!   released and the sender's retry is accepted. While it runs, the same id
+//!   restarts; otherwise this instance's memory, where each receiver
+//!   remembers at most its share of 100,000 ids (100,000 / number of
+//!   receivers; beyond, its new deliveries get `401` until older ids pass
+//!   the tolerance), so a flood to one receiver never refuses another's
+//!   deliveries. The id counts as seen only when the handler succeeds: if
+//!   it fails (or is cancelled), the id is released and the sender's retry
+//!   is accepted. While it runs, the same id
 //!   is refused. With Redis unreachable, deliveries get `503` (the sender
 //!   retries).
 //! - [`Webhooks::verify`] is deprecated: it checks the same, but remembers
@@ -86,8 +90,11 @@ use serde::de::DeserializeOwned;
 
 /// Outbox rows for webhooks use topics under this prefix.
 pub(crate) const TOPIC_PREFIX: &str = "phurax.webhooks.";
-/// Incoming `webhook-id` values remembered at most (beyond, new ones are
-/// refused rather than accepted unchecked).
+/// Incoming `webhook-id` values remembered at most in memory, shared fairly
+/// by the incoming receivers: each remembers at most its share
+/// (`MAX_SEEN` / number of receivers), so one sender's flood of signed
+/// deliveries cannot use up the others' places. Beyond its share, a
+/// receiver refuses new ids rather than accepting them unchecked.
 const MAX_SEEN: usize = 100_000;
 /// Largest outgoing payload.
 const MAX_PAYLOAD: usize = 1024 * 1024;
@@ -371,8 +378,9 @@ pub struct Webhooks {
 
 struct Inner {
     incoming: HashMap<String, Incoming>,
-    /// `name/webhook-id` → expiry.
-    seen: Mutex<HashMap<String, u64>>,
+    /// Per receiver: `webhook-id` → expiry (each at most
+    /// [`Webhooks::seen_cap`]).
+    seen: Mutex<HashMap<String, HashMap<String, u64>>>,
     /// Where [`Webhooks::handle`] remembers ids; `None`: `seen`.
     #[cfg(feature = "redis")]
     shared: Option<SharedSeen>,
@@ -568,29 +576,39 @@ impl Webhooks {
         ))
     }
 
+    /// Most ids one receiver remembers in memory: its fair share of
+    /// [`MAX_SEEN`], so a flood to one receiver never refuses another's.
+    fn seen_cap(&self) -> usize {
+        (MAX_SEEN / self.inner.incoming.len().max(1)).max(1)
+    }
+
     /// Remembers `name/id` in this instance until `expires`; refused if it
-    /// is known.
+    /// is known, or if `name` already remembers its share of ids.
     fn claim_local(&self, name: &str, id: &str, expires: u64) -> Result<()> {
         let t = now();
-        // Only signed ids are remembered: forged requests cannot fill the cache.
+        let cap = self.seen_cap();
+        // Only signed ids are remembered: forged requests cannot fill the
+        // cache, and each receiver only its own share of it.
         let mut seen = self.inner.seen.lock().unwrap_or_else(|e| e.into_inner());
-        if seen.len() >= MAX_SEEN {
-            seen.retain(|_, expires| *expires > t);
-            if seen.len() >= MAX_SEEN {
+        let ids = seen.entry(name.to_string()).or_default();
+        if ids.len() >= cap {
+            ids.retain(|_, expires| *expires > t);
+            if ids.len() >= cap {
                 return Err(Self::refuse(name, "too many webhooks within the tolerance"));
             }
         }
-        let key = format!("{name}/{id}");
-        if seen.get(&key).is_some_and(|expires| *expires > t) {
+        if ids.get(id).is_some_and(|expires| *expires > t) {
             return Err(Self::refuse(name, "webhook-id seen before (replay)"));
         }
-        seen.insert(key, expires);
+        ids.insert(id.to_string(), expires);
         Ok(())
     }
 
     fn release_local(&self, name: &str, id: &str) {
         let mut seen = self.inner.seen.lock().unwrap_or_else(|e| e.into_inner());
-        seen.remove(&format!("{name}/{id}"));
+        if let Some(ids) = seen.get_mut(name) {
+            ids.remove(id);
+        }
     }
 
     /// Claims `name/id` in the replay store until `expires`.
@@ -969,6 +987,56 @@ mod tests {
                 store: None,
             }),
         }
+    }
+
+    /// K05: each receiver remembers at most its share of ids, so a signed
+    /// flood to one never makes another refuse its deliveries.
+    #[test]
+    fn one_receivers_flood_leaves_the_others_room() {
+        let incoming = |name: &str| {
+            (
+                name.to_string(),
+                Incoming {
+                    keys: vec![parse_key(SECRET, "t").unwrap()],
+                    tolerance: 300,
+                },
+            )
+        };
+        let w = Webhooks {
+            inner: Arc::new(Inner {
+                incoming: HashMap::from([incoming("partner"), incoming("payments")]),
+                seen: Mutex::new(HashMap::new()),
+                #[cfg(feature = "redis")]
+                shared: None,
+                endpoints: vec![],
+                #[cfg(phurax_db_tx)]
+                store: None,
+            }),
+        };
+        assert_eq!(w.seen_cap(), MAX_SEEN / 2);
+        let expires = now() + 300;
+        let mut accepted = 0;
+        for i in 0..MAX_SEEN {
+            if w.claim_local("partner", &format!("msg_MARKER{i}"), expires)
+                .is_ok()
+            {
+                accepted += 1;
+            }
+        }
+        assert_eq!(accepted, MAX_SEEN / 2);
+        // The flooded receiver refuses more ...
+        assert!(w.claim_local("partner", "msg_more", expires).is_err());
+        // ... the other still accepts (and refuses its replays).
+        w.claim_local("payments", "msg_1", expires).unwrap();
+        assert!(w.claim_local("payments", "msg_1", expires).is_err());
+        // Expired ids make room again.
+        let mut seen = w.inner.seen.lock().unwrap();
+        seen.get_mut("partner")
+            .unwrap()
+            .values_mut()
+            .for_each(|e| *e = 0);
+        drop(seen);
+        w.claim_local("partner", "msg_more", expires).unwrap();
     }
 
     #[test]

@@ -44,6 +44,7 @@ fn ui() {
     t.compile_fail("tests/ui/cached_principal.rs");
     t.compile_fail("tests/ui/cached_redis_max.rs");
     t.compile_fail("tests/ui/cached_redis_without_feature.rs");
+    t.compile_fail("tests/ui/cached_redis_nested_option.rs");
     t.compile_fail("tests/ui/roles_without_security.rs");
     t.compile_fail("tests/ui/not_a_component.rs");
     t.compile_fail("tests/ui/scheduled_bad_period.rs");

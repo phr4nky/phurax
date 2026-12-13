@@ -18,9 +18,10 @@
 //! `http.refused` events, one per client and status a minute.
 //!
 //! While the collector is down, up to `queue` events wait for it.
-//! Failures below high severity (refused requests and logins, rate limits:
-//! what an anonymous client provokes cheaply) hold at most half of the
-//! queue, so the other half stays for the rest (successful logins, account
+//! Failures and events that name no caller, below high severity (refused
+//! requests and logins, rate limits, public `#[audited]` endpoints called
+//! anonymously: what an anonymous client provokes cheaply) hold at most
+//! half of the queue, so the other half stays for the rest (successful logins, account
 //! changes, high-severity events). Each half only makes room within
 //! itself: those other events never push out queued failures, not even
 //! the failures of their own source. Within each half, each source gets a
@@ -366,10 +367,12 @@ fn emit_log(event: &Value) {
 const GAP_SOURCE: &str = "\0gap";
 
 /// The two parts of the queue. Failures (refused requests, logins, rate
-/// limits) below high severity are what an anonymous client provokes
-/// cheaply: they hold at most half of the queue, so they never push out
-/// the rest (successful logins, account changes, high-severity events),
-/// which hold at most the other half, so failures always have room.
+/// limits) and events that name no caller (a public `#[audited]` endpoint
+/// called anonymously), below high severity, are what an anonymous client
+/// provokes cheaply: they hold at most half of the queue, so they never
+/// push out the rest (successful logins, account changes, high-severity
+/// events), which hold at most the other half, so failures always have
+/// room. (The audit trail counts the same events as refusals.)
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Part {
     Cheap = 0,
@@ -380,7 +383,7 @@ impl Part {
     fn of(event: &Value) -> Part {
         let failure = event["status_id"].as_u64() == Some(2);
         let high = event["severity_id"].as_u64().is_some_and(|s| s >= 4);
-        if failure && !high {
+        if (failure || anonymous(event)) && !high {
             Part::Cheap
         } else {
             Part::Reserved
@@ -402,6 +405,19 @@ impl Part {
             _ => None,
         }
     }
+}
+
+/// Whether an OCSF event names no caller: no user id (`subject`) and no
+/// `principal`, or only an empty one or `anonymous`, as the audit trail's
+/// `anonymous` decides.
+fn anonymous(event: &Value) -> bool {
+    let named = |v: &Value| {
+        v.as_str()
+            .is_some_and(|s| !s.trim().is_empty() && s != "anonymous")
+    };
+    !(named(&event["user"]["uid"])
+        || named(&event["actor"]["user"]["uid"])
+        || named(&event["unmapped"]["principal"]))
 }
 
 /// Who an event is counted against, within its part: its client address
@@ -985,6 +1001,58 @@ mod tests {
         }
     }
 
+    /// K65: anonymous successes (a public `#[audited]` endpoint) are cheap,
+    /// as the audit trail counts them as refusals: a flood of them from
+    /// many networks never pushes out or crowds out logins and account
+    /// changes.
+    #[test]
+    fn anonymous_successes_never_crowd_out_logins() {
+        let anon = |ip: &str| {
+            let mut f = Map::new();
+            f.insert("action".into(), "Shop::catalog".into());
+            f.insert("method".into(), "GET".into());
+            f.insert("status".into(), 200.into());
+            f.insert("subject".into(), "anonymous".into());
+            f.insert("client_ip".into(), ip.into());
+            to_ocsf("INFO", f, 0, "shop")
+        };
+        let e = anon("203.0.113.9");
+        assert_eq!(e["status_id"], 1);
+        assert_eq!(Part::of(&e), Part::Cheap);
+        let mut named = audit("INFO", "login", None, Some("alice"));
+        assert_eq!(Part::of(&named), Part::Reserved);
+        named["unmapped"]["principal"] = "svc-MARKER".into();
+        named["user"]["uid"] = Value::Null;
+        assert_eq!(Part::of(&named), Part::Reserved, "a principal names one");
+        // An anonymous high-severity event stays reserved.
+        assert_eq!(
+            Part::of(&audit("ERROR", "audit", None, None)),
+            Part::Reserved
+        );
+
+        let mut p = Pending::new(10, "shop".into());
+        p.push(audit("INFO", "login", Some("198.51.100.2"), Some("alice")));
+        p.push(audit("INFO", "password.changed", None, Some("bob")));
+        for i in 0..1000 {
+            p.push(anon(&format!("2001:db8:{:x}:{:x}::1", i / 256, i % 256)));
+        }
+        let kept = actions(&p);
+        for a in ["login", "password.changed"] {
+            assert!(kept.iter().any(|k| k == a), "{a}: {kept:?}");
+        }
+        assert_eq!(p.held[Part::Reserved as usize], 2);
+        // Later logins still find the reserved half free.
+        for i in 0..3 {
+            p.push(audit(
+                "INFO",
+                "login",
+                Some("192.0.2.7"),
+                Some(&format!("u{i}")),
+            ));
+        }
+        assert_eq!(p.held[Part::Reserved as usize], 5, "{:?}", actions(&p));
+    }
+
     #[test]
     fn successes_never_push_out_queued_failures() {
         let mut p = Pending::new(10, "shop".into());
@@ -1055,9 +1123,11 @@ mod tests {
         let kept = actions(&p);
         assert_eq!(kept[0], "credentials.rotated");
         assert_eq!(kept[1], "secret.changed");
-        assert_eq!(p.count_of("raction:credentials.rotated"), 1);
+        // Naming no caller, `credentials.rotated` is cheap (K65): the
+        // reserved half (6) holds `ops` and `mallory`.
+        assert_eq!(p.count_of("caction:credentials.rotated"), 1);
         assert_eq!(p.count_of("ruser:ops"), 1);
-        assert_eq!(p.count_of("ruser:mallory"), 4);
+        assert_eq!(p.count_of("ruser:mallory"), 5);
     }
 
     #[test]
