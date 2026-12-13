@@ -3037,7 +3037,7 @@ Enable with `cargo-phurax add <name>` (or Cargo features of `phurax`):
 | `llm`           | `Llm`: Anthropic and OpenAI-compatible models with tenant budgets, PII redaction, fallback, audit |
 | `knowledge`     | `Knowledge`: documents searched by meaning, answers with sources, per tenant and role (memory, pgvector) |
 | `oidc`          | bearer-token authentication, `#[authenticated]`, `#[roles_allowed]`, `#[permissions_allowed]` |
-| `openapi`       | `/q/openapi`, `/q/swagger-ui`; schemas for types with `#[derive(JsonSchema)]` |
+| `openapi`       | `/q/openapi` (in prod for logged-in callers only, unless `openapi.public = true`), `/q/swagger-ui`; schemas for types with `#[derive(JsonSchema)]` |
 | `nats`          | messaging on NATS: `#[consumer]`, `#[incoming("topic")]`, `Messaging`      |
 | `kafka`         | messaging on Apache Kafka (consumer groups, at-least-once)                 |
 | `devservices`   | Docker containers for the database, Redis, Keycloak, NATS, Kafka in dev and test |
@@ -3890,6 +3890,8 @@ with the name of the variable to set.
 | `auth.oidc.audience`   | required in prod                         |
 | `auth.oidc.id_token_clients` | `[auth.session] client_id` when sessions are on (`[]`: off) |
 | `devservices.enabled`  | `true`                                   |
+| `openapi.public`       | `true` in dev/test; `false` in prod (`/q/openapi` answers `401` without a login) |
+| `openapi.swagger_ui`   | `true` in dev/test, `false` in prod      |
 | `http.max_body_bytes`  | `1048576`                                |
 | `http.request_timeout_secs` | `30`                                |
 | `http.max_connections` | `10000`                                  |
