@@ -2934,8 +2934,9 @@ BREAKING: existing clients may stop working (fails --check)
 - **Compatible**: new endpoints, optional parameters and properties, new response properties, new
   enum values in a response (with a note: strict clients may reject a value they do not know).
 - `--check` fails on security and breaking changes. An intended one is accepted by its key, with a
-  reason, in `phurax.toml`; accepted keys that match no change are noted. Save a new baseline once
-  the change is released.
+  reason, in `phurax.toml`. Save a new baseline once the change is released, and remove its
+  acceptance then: an accepted key that matches no change is listed as stale and fails `--check`,
+  because it would accept the same change again, unreviewed, if it came back later.
 
   ```toml
   [api_diff.accept]

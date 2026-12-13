@@ -2183,6 +2183,14 @@ fn api_diff(base: &Path, profile: &str, check: bool, format: DiffFormat) -> Resu
                 .unwrap_or_default()
         );
     }
+    if check && result.fails_check() {
+        bail!(
+            "{} [api_diff.accept] entr(ies) in phurax.toml match no change: remove them (listed \
+             above as stale). A stale acceptance would accept the same change again, without a \
+             new review, if it came back later",
+            result.unused().len()
+        );
+    }
     Ok(())
 }
 

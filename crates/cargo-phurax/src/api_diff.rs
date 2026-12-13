@@ -1405,6 +1405,15 @@ impl Report {
             .count()
     }
 
+    /// Whether `--check` fails: a change that fails is not accepted, or an
+    /// accepted key matches no change. A stale key must go: the digest
+    /// covers the change as described, so it would accept the same change
+    /// again if it came back later (`#[audited]` added back, then removed
+    /// again) without a new review.
+    pub fn fails_check(&self) -> bool {
+        self.failing() > 0 || !self.unused().is_empty()
+    }
+
     /// Accepted keys that match no change (stale entries).
     pub fn unused(&self) -> Vec<&str> {
         self.accept
@@ -1452,7 +1461,10 @@ impl Report {
         if self.changes.is_empty() {
             let mut out = format!("No changes to the API against {base}.\n");
             for key in self.unused() {
-                out.push_str(&format!("  note: {}\n", safe(&self.unused_note(key))));
+                out.push_str(&format!(
+                    "  stale (fails --check): {}\n",
+                    safe(&self.unused_note(key))
+                ));
             }
             return out;
         }
@@ -1481,7 +1493,10 @@ impl Report {
         }
         out.push('\n');
         for key in self.unused() {
-            out.push_str(&format!("note: {}\n", safe(&self.unused_note(key))));
+            out.push_str(&format!(
+                "stale (fails --check): {}\n",
+                safe(&self.unused_note(key))
+            ));
         }
         let count = |cat: Category| self.changes.iter().filter(|c| c.category == cat).count();
         out.push_str(&format!(
@@ -1512,6 +1527,7 @@ impl Report {
             })).collect::<Vec<_>>(),
             "unused_accept": self.unused(),
             "failing": self.failing(),
+            "fails_check": self.fails_check(),
         })
     }
 }
@@ -2230,6 +2246,39 @@ mod tests {
             accept: BTreeMap::new(),
         };
         assert_eq!(tightened.failing(), 0);
+    }
+
+    /// R2-K05: a key whose change is gone is stale and fails `--check`, so
+    /// it cannot accept the same change again when it comes back.
+    #[test]
+    fn stale_accept_keys_fail_the_check() {
+        let removed = |audited: bool| {
+            let mut r = route("POST", "/x", authenticated());
+            r["audited"] = json!(audited);
+            r
+        };
+        let changes = one_route(removed(true), removed(false));
+        let key = changes[0].key();
+        let accept: BTreeMap<String, String> = [(key.clone(), "reviewed".to_string())].into();
+        let accepted = Report {
+            changes: changes.clone(),
+            accept: accept.clone(),
+        };
+        assert!(!accepted.fails_check());
+        // `#[audited]` added back: the key matches nothing and must go.
+        let back = Report {
+            changes: one_route(removed(true), removed(true)),
+            accept,
+        };
+        assert!(back.fails_check());
+        assert!(
+            back.text("b").contains("stale (fails --check)"),
+            "{}",
+            back.text("b")
+        );
+        assert_eq!(back.json("b")["fails_check"], true);
+        // Removed again later: the same key would match.
+        assert_eq!(one_route(removed(true), removed(false))[0].key(), key);
     }
 
     /// An acceptance covers the reviewed values only: widening the same
