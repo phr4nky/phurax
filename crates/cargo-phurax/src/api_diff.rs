@@ -1401,12 +1401,18 @@ impl Report {
         }
     }
 
-    /// The report for people, grouped by category.
+    /// The report for people, grouped by category. Paths, names, messages
+    /// and reasons come from the snapshots and the application: each is
+    /// written on one line with control characters as visible escapes
+    /// (`term::safe`), so a committed baseline cannot send escape
+    /// sequences to the terminal or forge lines of the report.
     pub fn text(&self, base: &str) -> String {
+        use crate::term::safe;
+        let base = safe(base);
         if self.changes.is_empty() {
             let mut out = format!("No changes to the API against {base}.\n");
             for key in self.unused() {
-                out.push_str(&format!("  note: {}\n", self.unused_note(key)));
+                out.push_str(&format!("  note: {}\n", safe(&self.unused_note(key))));
             }
             return out;
         }
@@ -1423,15 +1429,19 @@ impl Report {
             }
             out.push_str(&format!("\n{}\n", cat.heading()));
             for c in items {
-                out.push_str(&format!("  {}\n      {}\n", c.key(), c.message));
+                out.push_str(&format!(
+                    "  {}\n      {}\n",
+                    safe(&c.key()),
+                    safe(&c.message)
+                ));
                 if let Some(reason) = self.accept.get(&c.key()) {
-                    out.push_str(&format!("      accepted: {reason}\n"));
+                    out.push_str(&format!("      accepted: {}\n", safe(reason)));
                 }
             }
         }
         out.push('\n');
         for key in self.unused() {
-            out.push_str(&format!("note: {}\n", self.unused_note(key)));
+            out.push_str(&format!("note: {}\n", safe(&self.unused_note(key))));
         }
         let count = |cat: Category| self.changes.iter().filter(|c| c.category == cat).count();
         out.push_str(&format!(
@@ -2198,6 +2208,30 @@ mod tests {
         let text = report.text("b");
         assert!(text.contains("short 32-bit digest"), "{text}");
         assert!(text.contains(&key), "{text}");
+    }
+
+    /// Text from a baseline reaches the terminal escaped and on one line.
+    #[test]
+    fn the_text_report_escapes_what_the_snapshots_hold() {
+        let old = snap(vec![route(
+            "GET",
+            "/x\u{1b}]0;t\u{7}\nFORGED",
+            authenticated(),
+        )]);
+        let report = Report {
+            changes: diff(&old, &snap(vec![])),
+            accept: [("k\u{1b}[2J\nFORGED".to_string(), "r".to_string())].into(),
+        };
+        let text = report.text("base\u{1b}[31m");
+        assert!(
+            !text.contains('\u{1b}') && !text.contains('\u{7}'),
+            "{text}"
+        );
+        assert!(text.contains("\\u{1b}"), "{text}");
+        assert!(
+            !text.lines().any(|l| l.trim_start().starts_with("FORGED")),
+            "{text}"
+        );
     }
 
     #[test]
