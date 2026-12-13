@@ -147,7 +147,9 @@ impl TokenExchangeConfig {
     }
 }
 
-/// `[rest_clients.<name>.tls]` (or `[rest_client.tls]` for all clients).
+/// `[rest_clients.<name>.tls]` (or `[rest_client.tls]` for all clients;
+/// the default client takes only its `ca_cert` from there and presents no
+/// client certificate).
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct TlsConfig {

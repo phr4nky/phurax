@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use axum::Router;
 use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{get, post};
-use phurax_client::{ClientConfig, OAuth2Config, RestClient, TlsConfig};
+use phurax_client::{ClientConfig, OAuth2Config, RestClient, TlsConfig, clients_from_config};
 use phurax_core::Profile;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -235,7 +235,7 @@ struct Pki {
     server: tokio_rustls::TlsAcceptor,
 }
 
-fn pki() -> Pki {
+fn pki(tag: &str) -> Pki {
     use rcgen::{
         BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
     };
@@ -264,7 +264,7 @@ fn pki() -> Pki {
     client_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
     let client_cert = client_params.signed_by(&client_key, &ca).unwrap();
 
-    let dir = std::env::temp_dir().join(format!("phurax-mtls-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("phurax-mtls-{tag}-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("ca.crt"), ca_cert.pem()).unwrap();
     std::fs::write(dir.join("tls.crt"), client_cert.pem()).unwrap();
@@ -352,7 +352,7 @@ fn mtls_client(port: u16, tls: TlsConfig) -> phurax_core::Result<RestClient> {
 
 #[tokio::test]
 async fn client_certificates_for_mtls() {
-    let pki = pki();
+    let pki = pki("clients");
     let port = mtls_server(pki.server.clone()).await;
     let path = |f: &str| Some(pki.dir.join(f).display().to_string());
 
@@ -438,5 +438,37 @@ async fn client_certificates_for_mtls() {
     .to_string();
     assert!(no_key.contains("tls.client_cert is not usable"), "{no_key}");
     assert!(!no_key.contains("PRIVATE KEY"), "{no_key}");
+    std::fs::remove_dir_all(&pki.dir).unwrap();
+}
+
+/// K40/K41: a client certificate under `[rest_client.tls]` is presented by
+/// the named clients, never by the default client, which reaches any host
+/// (a host the caller names would learn the certificate).
+#[tokio::test]
+async fn the_default_client_presents_no_client_certificate() {
+    let pki = pki("default");
+    let port = mtls_server(pki.server.clone()).await;
+    let path = |f: &str| pki.dir.join(f).display().to_string();
+    let toml = format!(
+        "[rest_client]\nallow_private_networks = true\n\
+         [rest_client.tls]\nclient_cert = \"{}\"\nclient_key = \"{}\"\nca_cert = \"{}\"\n\
+         [rest_clients.bank]\nbase_url = \"https://localhost:{port}/\"\n",
+        path("tls.crt"),
+        path("tls.key"),
+        path("ca.crt"),
+    );
+    let clients =
+        clients_from_config(&phurax_core::Config::from_toml_str(&toml, Profile::Prod).unwrap())
+            .unwrap();
+    let bank = clients.client("bank").unwrap();
+    assert_eq!(bank.get("/").send().await.unwrap().text(), "mtls-ok");
+    let default = clients.default_client();
+    assert!(
+        default
+            .get(&format!("https://localhost:{port}/"))
+            .send()
+            .await
+            .is_err()
+    );
     std::fs::remove_dir_all(&pki.dir).unwrap();
 }

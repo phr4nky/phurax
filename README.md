@@ -2589,7 +2589,9 @@ ca_cert = "/var/run/secrets/tls/ca.crt"        # an internal CA, added to the sy
 - **Credentials:** `basic` (default, RFC 6749 form-encoded) or `auth_method = "post"`. `oauth2`
   is per client; `[rest_client]` refuses it. The secret is masked in the Dev UI and in `Debug`.
 - **mTLS:** the client certificate is presented to the API and to the token endpoint
-  (certificate-bound tokens, RFC 8705). `tls` set under `[rest_client]` applies to every client.
+  (certificate-bound tokens, RFC 8705). `tls` set under `[rest_client]` applies to every named
+  client; the default `RestClient`, which reaches any host, takes only its `ca_cert` and presents
+  no client certificate.
 
 #### Calling another service as the user: token exchange (RFC 8693)
 

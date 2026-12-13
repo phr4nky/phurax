@@ -1326,8 +1326,19 @@ pub fn clients_from_config(config: &Config) -> Result<RestClients> {
             RestClient::with_network(&name, &cfg, profile, &network)?,
         );
     }
+    // The default client reaches any host a caller names: it trusts the
+    // `[rest_client.tls]` CA but presents no client certificate, which
+    // would tell that host who this service is.
+    let default_cfg = ClientConfig {
+        tls: defaults.tls.as_ref().map(|t| TlsConfig {
+            client_cert: None,
+            client_key: None,
+            ca_cert: t.ca_cert.clone(),
+        }),
+        ..defaults
+    };
     Ok(RestClients {
-        default: RestClient::with_network("default", &defaults, profile, &network)?,
+        default: RestClient::with_network("default", &default_cfg, profile, &network)?,
         named: clients,
     })
 }
