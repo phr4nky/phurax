@@ -62,6 +62,10 @@ pub(crate) struct Deltas {
     sent: AtomicBool,
     /// A leak under `answer_guard = "block"`: nothing more goes out.
     blocked: AtomicBool,
+    /// What went out so far that changes how the rest is judged (see
+    /// [`Leaks::find_after`]), and the end of what went out, in which a
+    /// reference definition cut into pieces is read whole.
+    before_guard: Mutex<(crate::leak::Before, String)>,
 }
 
 impl Deltas {
@@ -78,6 +82,23 @@ impl Deltas {
             before: Mutex::new(String::new()),
             sent: AtomicBool::new(false),
             blocked: AtomicBool::new(false),
+            before_guard: Mutex::new(Default::default()),
+        }
+    }
+
+    fn before_guard(&self) -> crate::leak::Before {
+        self.before_guard
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .0
+    }
+
+    /// Remembers what went out (see [`Leaks::after`]).
+    fn went_out(&self, out: &str) {
+        if let Some((leaks, _)) = &self.guard {
+            let mut guard = self.before_guard.lock().unwrap_or_else(|e| e.into_inner());
+            let (before, tail) = &mut *guard;
+            *before = leaks.after(*before, tail, out);
         }
     }
 
@@ -87,13 +108,27 @@ impl Deltas {
     fn release(&self, held: &str, cut: usize, complete: bool) -> Option<String> {
         let mut out = held[..cut].to_string();
         if let Some((leaks, personal)) = &self.guard {
-            let found = leaks.find(held, personal.as_ref());
+            let before = self.before_guard();
+            let found = leaks.find_after(held, personal.as_ref(), before);
             if found.iter().any(|(r, _)| r.start < cut) {
                 if leaks.mode == AnswerGuard::Block {
                     self.blocked.store(true, Ordering::Relaxed);
                     return None;
                 }
-                out = leaks.redact(&out, personal.as_ref()).0;
+                // What was found in all that is held (a definition with an
+                // image after it), then what the piece alone shows.
+                let mut first = String::with_capacity(out.len());
+                let mut last = 0;
+                for (r, label) in found.iter().filter(|(r, _)| r.start < cut) {
+                    if r.start < last {
+                        continue;
+                    }
+                    first.push_str(&out[last..r.start]);
+                    first.push_str(&format!("[WITHHELD_{label}]"));
+                    last = r.end.min(cut);
+                }
+                first.push_str(&out[last..]);
+                out = leaks.redact(&first, personal.as_ref()).0;
                 // What was taken out may have held a tag or image shut
                 // (a `>` or `)` in it): nothing may stay open for the
                 // next piece to complete.
@@ -120,6 +155,7 @@ impl Deltas {
                 }
             }
         }
+        self.went_out(&out);
         Some(match &self.restore {
             Some(r) => {
                 let mut before = self.before.lock().unwrap_or_else(|e| e.into_inner());
@@ -167,7 +203,7 @@ impl Deltas {
         let mut leaks_found = Vec::new();
         if let Some((leaks, personal)) = &self.guard {
             cut = leaks.safe_cut(text);
-            leaks_found = leaks.find(text, personal.as_ref());
+            leaks_found = leaks.find_after(text, personal.as_ref(), self.before_guard());
         }
         let mut links = Vec::new();
         if self.restore.is_some() {
@@ -250,7 +286,9 @@ impl Deltas {
         }
         cut = before_escapes(text, cut);
         let found = match &self.guard {
-            Some((leaks, personal)) => leaks.find(text, personal.as_ref()),
+            Some((leaks, personal)) => {
+                leaks.find_after(text, personal.as_ref(), self.before_guard())
+            }
             None => Vec::new(),
         };
         let mut out = String::new();
@@ -289,6 +327,7 @@ impl Deltas {
             let mut before = self.before.lock().unwrap_or_else(|e| e.into_inner());
             remember_last_word(&mut before, &out);
         }
+        self.went_out(&out);
         let _ = self.tx.send(Item::Text(out));
     }
 
@@ -789,6 +828,38 @@ mod tests {
                 assert!(!all.contains("eyJzdWIi"), "{chunk}: {}", &all[7900..]);
             }
         }
+    }
+
+    /// R2-K19: a reference definition to another host is withheld in a
+    /// stream when an image comes later in the same held text, and once
+    /// one went out, a later image is withheld, however the answer is cut.
+    #[test]
+    fn reference_definitions_are_judged_with_images_in_streams() {
+        let def = "[r]: https://marker.invalid/?q=data";
+        for answer in [
+            format!("See\n\n{def}\n\nand ![logo](/logo.png) end"),
+            format!("{def}\n\n{} ![logo](/logo.png) end", "word ".repeat(300)),
+        ] {
+            for chunk in [1, 5, 64, 4096] {
+                let (tx, mut rx) = mpsc::unbounded_channel();
+                let deltas = Deltas::new(tx, None, guarded(AnswerGuard::Redact));
+                for piece in answer.as_bytes().chunks(chunk) {
+                    deltas.push(std::str::from_utf8(piece).unwrap());
+                }
+                deltas.flush();
+                let all = collect(&mut rx).concat();
+                let def_out = all.contains("marker.invalid");
+                let image_out = all.contains("![logo](/logo.png)");
+                assert!(!(def_out && image_out), "{chunk}: {all}");
+                assert!(all.ends_with(" end"), "{chunk}: {all}");
+            }
+        }
+        // Without an image, a definition stays, as in a whole answer.
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let deltas = Deltas::new(tx, None, guarded(AnswerGuard::Redact));
+        deltas.push(&format!("See [docs][r].\n\n{def}\n"));
+        deltas.flush();
+        assert!(collect(&mut rx).concat().contains("marker.invalid"));
     }
 
     #[test]

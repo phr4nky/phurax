@@ -269,7 +269,7 @@ impl Leaks {
     /// reading budget, or because a renderer might read it otherwise) is
     /// withheld, at least its opening `![` or `<name`, which is all a
     /// renderer needs to see no image there.
-    fn images(&self, text: &str) -> Vec<Range<usize>> {
+    fn images(&self, text: &str, before: Before) -> Vec<Range<usize>> {
         let b = text.as_bytes();
         let mut found = Vec::new();
         let mut budget = markup::Budget::for_text(text);
@@ -282,7 +282,10 @@ impl Leaks {
             }
             match markup::md_image(text, start, &mut budget) {
                 markup::Parse::Done(image) => {
+                    // After a definition to another host went out, any
+                    // image may be read as a reference to it.
                     let allowed = !image.ambiguous
+                        && !before.definition
                         && image
                             .target
                             .as_deref()
@@ -300,7 +303,7 @@ impl Leaks {
         // With an image in the text, a reference definition to a source
         // that is not allowed goes too: a renderer may read an image as a
         // reference to it where this guard reads something else.
-        if text.contains("![") {
+        if before.image || text.contains("![") {
             for (at, _) in text.match_indices("]:") {
                 match markup::definition(text, at + 1, &mut budget) {
                     markup::Parse::Done((end, target)) => {
@@ -477,10 +480,23 @@ impl Leaks {
         text: &str,
         personal: Option<&Redactor>,
     ) -> Vec<(Range<usize>, String)> {
+        self.find_after(text, personal, Before::default())
+    }
+
+    /// [`find`](Self::find) for a piece of a stream, knowing what earlier
+    /// pieces held: an image (reference definitions to other hosts are
+    /// withheld, as in a whole answer with an image), or a definition to
+    /// another host that went out (every later image is withheld).
+    pub(crate) fn find_after(
+        &self,
+        text: &str,
+        personal: Option<&Redactor>,
+        before: Before,
+    ) -> Vec<(Range<usize>, String)> {
         let mut found: Vec<(Range<usize>, String)> = Vec::new();
         let mut add = |r: Range<usize>, label: &str| found.push((r, label.to_string()));
         // Images first: a whole image goes, whatever it carries.
-        for r in self.images(text) {
+        for r in self.images(text, before) {
             add(r, "IMAGE");
         }
         for key in self.own_keys() {
@@ -743,6 +759,48 @@ impl Leaks {
             cut -= 1;
         }
         cut
+    }
+}
+
+/// What earlier pieces of a stream held, for [`Leaks::find_after`].
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Before {
+    /// A Markdown image (`![`) went out.
+    pub(crate) image: bool,
+    /// A reference definition to a host images may not load from went
+    /// out.
+    pub(crate) definition: bool,
+}
+
+/// How much of what went out a stream keeps to read a reference
+/// definition cut into pieces (bytes). A definition whose target is still
+/// open this far after its `]:` counts as one to another host.
+const DEFINITION_TAIL: usize = 1024;
+
+impl Leaks {
+    /// `before` after `out` went out; `tail` is the end of what went out
+    /// before it, updated here. A definition is judged once its target is
+    /// whole (it stays in `tail` until then).
+    pub(crate) fn after(&self, mut before: Before, tail: &mut String, out: &str) -> Before {
+        tail.push_str(out);
+        let text = tail.as_str();
+        before.image |= text.contains("![");
+        if !before.definition {
+            let mut budget = markup::Budget::for_text(text);
+            before.definition = text.match_indices("]:").any(|(at, _)| {
+                match markup::definition(text, at + 1, &mut budget) {
+                    markup::Parse::Done((_, target)) => !self.target_allowed(&target, true),
+                    markup::Parse::Open => text.len() - at > DEFINITION_TAIL,
+                    markup::Parse::Unread => true,
+                }
+            });
+        }
+        let mut keep = tail.len().saturating_sub(DEFINITION_TAIL);
+        while !tail.is_char_boundary(keep) {
+            keep += 1;
+        }
+        tail.drain(..keep);
+        before
     }
 }
 

@@ -501,7 +501,7 @@ What every call gets:
   (SVG `filter`, `fill`, `mask`, `clip-path`, `marker-*`, `cursor`; `url(#id)` stays), event
   handlers, and elements such as `<script>`, `<style>`, `<iframe>`, `<object>`, `<link>` and
   `<meta>`. When the answer has an image, reference definitions (`[1]: https://…`) to other hosts
-  are withheld too. Text that steers the model could otherwise put conversation data into a URL
+  are withheld too; a stream that has sent such a definition withholds every later image. Text that steers the model could otherwise put conversation data into a URL
   that the frontend fetches. Targets are judged as a renderer reads them, with character references
   such as `&#58;` (any number of leading zeros) and Markdown escapes decoded, at any length;
   anything the guard cannot read whole, or that CommonMark and HTML read differently, is withheld,
