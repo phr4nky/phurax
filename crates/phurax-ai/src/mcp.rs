@@ -558,11 +558,21 @@ async fn while_credential_holds<F: std::future::Future>(
 }
 
 /// Whose rate limit and open requests a request counts against: the
-/// principal, or for anonymous callers their address (an IPv6 address by
-/// its /64), so one anonymous client cannot use up everyone's share.
+/// principal (its tenant, token issuer and subject: the same subject in
+/// another tenant or from another issuer is another caller), or for
+/// anonymous callers their address (an IPv6 address by its /64), so one
+/// anonymous client cannot use up everyone's share.
 fn caller(principal: Option<&Principal>, client: Option<std::net::IpAddr>) -> String {
     match (principal, client) {
-        (Some(p), _) => format!("principal:{}", p.subject),
+        // A JSON array: no subject, tenant or issuer can forge another's key.
+        (Some(p), _) => format!(
+            "principal:{}",
+            json!([
+                p.tenant,
+                p.claims.get("iss").and_then(Value::as_str),
+                p.subject
+            ])
+        ),
         (None, Some(std::net::IpAddr::V4(ip))) => format!("anonymous:{ip}"),
         (None, Some(std::net::IpAddr::V6(ip))) => {
             let s = ip.segments();
@@ -1299,6 +1309,45 @@ mod tests {
             res.headers()[header::WWW_AUTHENTICATE],
             "Bearer resource_metadata=\"http://localhost/.well-known/oauth-protected-resource\""
         );
+    }
+
+    /// r4 K18: the same subject in another tenant, or from another issuer,
+    /// has its own rate limit and its own open requests to the client.
+    #[test]
+    fn principals_are_keyed_by_tenant_and_issuer() {
+        let s = state(McpConfig {
+            max_calls_per_minute: 1,
+            ..McpConfig::default()
+        });
+        let mut a = Principal::new("alice", ["user"]);
+        a.tenant = Some("acme".into());
+        let mut b = a.clone();
+        b.tenant = Some("globex".into());
+        let mut c = a.clone();
+        c.claims = json!({ "iss": "https://other.example" });
+        let (ka, kb, kc) = (
+            caller(Some(&a), None),
+            caller(Some(&b), None),
+            caller(Some(&c), None),
+        );
+        assert_ne!(ka, kb);
+        assert_ne!(ka, kc);
+        assert_eq!(ka, caller(Some(&a.clone()), None));
+        assert!(within_rate_limit(&s, &ka));
+        assert!(!within_rate_limit(&s, &ka));
+        assert!(within_rate_limit(&s, &kb), "another tenant is not affected");
+        assert!(within_rate_limit(&s, &kc), "another issuer is not affected");
+        // Separators in a subject cannot reach another tenant's key.
+        let mut d = Principal::new("acme:alice", ["user"]);
+        d.tenant = None;
+        assert_ne!(caller(Some(&d), None), ka);
+        let mut e = Principal::new("alice", ["user"]);
+        e.tenant = Some("acme\",null,\"x".into());
+        assert_ne!(caller(Some(&e), None), ka);
+        // An elicitation answer counts only from the caller it was sent to.
+        let (id, _rx) = s.pending.open(&ka).unwrap();
+        assert!(!s.pending.answer(&kb, json!({ "id": id })));
+        assert!(s.pending.answer(&ka, json!({ "id": id })));
     }
 
     /// K34: anonymous callers count by their address (IPv6 by its /64),
