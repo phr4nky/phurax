@@ -25,6 +25,11 @@
 //! tell what they insert (after a place where it expects them to fail) it
 //! counts an upper bound of what any reading could insert. Tests check this
 //! against the real parsers on random streams, well-formed and broken.
+//!
+//! A simple font's CFF program (`/FontFile3` of `/Subtype /Type1C`) goes
+//! through `cff-parser` 0.2, which does not recurse but expands the
+//! program's charset and encoding on every build; `cff` charges that from
+//! the program's header.
 
 /// How deep a font stream may nest arrays, dictionaries, procedures and
 /// strings (each level is one recursion of the parser: about 1–2 KiB of
@@ -148,6 +153,224 @@ pub(super) fn simple_font_work(
         .saturating_add(widths.saturating_mul(WIDTH_READ_WORK))
 }
 
+/// A CFF font program (`/FontFile3` of `/Subtype /Type1C`) read by
+/// cff-parser 0.2 and turned into pdf-extract's map: the table parsed, and
+/// up to 256 codes each with its glyph name looked up (measured 15–30 µs).
+const CFF_WORK: usize = 32 << 10;
+
+/// A glyph of a CFF program: its charset is walked when the table is
+/// parsed and copied into a table of glyph names (`Charset::get_table`;
+/// measured about 1 ns per glyph).
+const CFF_GLYPH_WORK: usize = 2;
+
+/// A code of a CFF program's encoding: pushed into a vector and inserted
+/// into a map (`Encoding::get_code_to_sid_table`; measured about 4 ns per
+/// code).
+const CFF_CODE_WORK: usize = 8;
+
+/// The most glyphs a CFF program has (its CharStrings count is a `u16`) and
+/// the most codes its encoding can list (255 ranges of 256 codes).
+const CFF_MAX_GLYPHS: usize = u16::MAX as usize;
+const CFF_MAX_CODES: usize = 255 * 256;
+
+/// What pdf-extract does with a CFF font program each time it builds the
+/// font (once for every name a page selects it by): cff-parser's
+/// `Table::parse` walks the charset (one step per glyph), and
+/// `get_code_to_sid_table` copies the charset into a vector, expands the
+/// encoding into one and inserts every code into a map. Neither has a
+/// limit: 65,535 glyphs and an encoding of 255 ranges of 256 codes take
+/// milliseconds per build. The glyphs and codes are read from the
+/// program's header (`cff_counts`); one this reader cannot follow (which
+/// cff-parser then fails on, or reads with numbers no real font uses) is
+/// charged as the largest program could cost.
+pub(super) fn cff(data: &[u8]) -> Parse {
+    let (glyphs, codes) = cff_counts(data).unwrap_or((CFF_MAX_GLYPHS, CFF_MAX_CODES));
+    Parse {
+        work: CFF_WORK
+            .saturating_add(glyphs.saturating_mul(CFF_GLYPH_WORK))
+            .saturating_add(codes.saturating_mul(CFF_CODE_WORK)),
+        ..Parse::default()
+    }
+}
+
+/// An INDEX of a CFF program at `at`: its entries and where it ends.
+struct CffIndex {
+    count: usize,
+    /// Where the offsets start, and their size.
+    offsets: usize,
+    size: usize,
+    /// Where the data starts (offsets count from one byte before it).
+    data: usize,
+    end: usize,
+}
+
+impl CffIndex {
+    /// Read as cff-parser reads it (`parse_index::<u16>`).
+    fn read(data: &[u8], at: usize) -> Option<Self> {
+        let count = be(data, at, 2)?;
+        if count == 0 {
+            let end = at + 2;
+            return Some(CffIndex {
+                count,
+                offsets: end,
+                size: 1,
+                data: end,
+                end,
+            });
+        }
+        let size = usize::from(*data.get(at + 2)?);
+        if !(1..=4).contains(&size) {
+            return None;
+        }
+        let offsets = at + 3;
+        let start = offsets.checked_add((count + 1) * size)?;
+        if start > data.len() {
+            return None;
+        }
+        let mut index = CffIndex {
+            count,
+            offsets,
+            size,
+            data: start,
+            end: start,
+        };
+        // An offset of 0 is none (cff-parser then sees an empty INDEX).
+        match index.offset(data, count) {
+            Some(last) => index.end = start.checked_add(last).filter(|&e| e <= data.len())?,
+            None => index.count = 0,
+        }
+        Some(index)
+    }
+
+    /// The offset of entry `i` from the start of the data.
+    fn offset(&self, data: &[u8], i: usize) -> Option<usize> {
+        be(data, self.offsets + i * self.size, self.size)?.checked_sub(1)
+    }
+
+    /// The bytes of entry `i`.
+    fn get<'d>(&self, data: &'d [u8], i: usize) -> Option<&'d [u8]> {
+        if i >= self.count {
+            return None;
+        }
+        let (from, to) = (self.offset(data, i)?, self.offset(data, i + 1)?);
+        if from > to || self.data + to > self.end {
+            return None;
+        }
+        data.get(self.data + from..self.data + to)
+    }
+}
+
+/// A big-endian number of `size` bytes at `at`.
+fn be(data: &[u8], at: usize, size: usize) -> Option<usize> {
+    let bytes = data.get(at..at.checked_add(size)?)?;
+    Some(bytes.iter().fold(0, |n, &b| (n << 8) | usize::from(b)))
+}
+
+/// The glyphs (the CharStrings count) and the codes of the encoding of a
+/// CFF program, read as cff-parser 0.2 reads them: the header, the Name
+/// INDEX skipped, the first Top DICT (the last charset, encoding and
+/// CharStrings offsets in it, each a single integer), the String and
+/// Global Subrs INDEXes, the CharStrings INDEX and the encoding (the
+/// standard encoding: 255 codes; format 0: its codes; format 1: every
+/// code of its ranges). `None` where cff-parser fails or this reader does
+/// not follow it (an offset written as a real).
+fn cff_counts(data: &[u8]) -> Option<(usize, usize)> {
+    if *data.first()? != 1 {
+        return None;
+    }
+    let header = usize::from(*data.get(2)?).max(4);
+    let names = CffIndex::read(data, header)?;
+    let top = CffIndex::read(data, names.end)?;
+    let dict = top.get(data, 0)?;
+    let (mut encoding, mut char_strings) = (None, None);
+    let mut operands: Vec<Option<i64>> = Vec::new();
+    let mut at = 0;
+    while let Some(&b) = dict.get(at) {
+        at += 1;
+        let number = match b {
+            28 => {
+                let n = be(dict, at, 2)?;
+                at += 2;
+                Some(i64::from(n as u16 as i16))
+            }
+            29 => {
+                let n = be(dict, at, 4)?;
+                at += 4;
+                Some(i64::from(n as u32 as i32))
+            }
+            30 => {
+                // A real: nibbles up to the one that ends it.
+                while let Some(&b) = dict.get(at) {
+                    at += 1;
+                    if b >> 4 == 0xf || b & 0xf == 0xf {
+                        break;
+                    }
+                }
+                None
+            }
+            32..=246 => Some(i64::from(b) - 139),
+            247..=250 => {
+                let b1 = i64::from(*dict.get(at)?);
+                at += 1;
+                Some((i64::from(b) - 247) * 256 + b1 + 108)
+            }
+            251..=254 => {
+                let b1 = i64::from(*dict.get(at)?);
+                at += 1;
+                Some(-(i64::from(b) - 251) * 256 - b1 - 108)
+            }
+            // An operator (12: of two bytes).
+            _ => {
+                if b == 12 {
+                    if dict.get(at).is_none() {
+                        break;
+                    }
+                    at += 1;
+                }
+                // An offset is a single integer (`None` otherwise); one
+                // written as a real is not followed.
+                let offset = || match operands.as_slice() {
+                    [Some(n)] => Some(usize::try_from(*n).ok()),
+                    [None] => None,
+                    _ => Some(None),
+                };
+                match b {
+                    16 => encoding = offset()?,
+                    17 => char_strings = Some(offset()??),
+                    _ => {}
+                }
+                operands.clear();
+                continue;
+            }
+        };
+        operands.push(number);
+    }
+    let char_strings = char_strings.filter(|&o| o != 0)?;
+    let strings = CffIndex::read(data, top.end)?;
+    CffIndex::read(data, strings.end)?;
+    let glyphs = CffIndex::read(data, char_strings)?.count;
+    if glyphs == 0 {
+        return None;
+    }
+    let codes = match encoding {
+        None | Some(0 | 1) => 255,
+        Some(at) => {
+            let format = *data.get(at)? & 0x7f;
+            let count = usize::from(*data.get(at + 1)?);
+            let ranges = data.get(at + 2..)?;
+            match format {
+                0 if ranges.len() >= count => count,
+                1 if ranges.len() >= count * 2 => ranges[..count * 2]
+                    .chunks(2)
+                    .map(|r| usize::from(r[0].saturating_add(r[1]) - r[0]) + 1)
+                    .sum(),
+                _ => return None,
+            }
+        }
+    };
+    Some((glyphs, codes))
+}
+
 /// Which parser reads the stream.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub(super) enum Grammar {
@@ -155,6 +378,9 @@ pub(super) enum Grammar {
     CMap,
     /// type1-encoding-parser: a Type1 font's `/FontFile`.
     Type1,
+    /// cff-parser: a simple font's `/FontFile3` of `/Subtype /Type1C`
+    /// (see `cff`).
+    Cff,
 }
 
 /// What parsing a font stream costs.
@@ -759,6 +985,60 @@ impl Reader {
     }
 }
 
+/// A CFF font program for tests: `glyphs` glyphs (at least 2, empty
+/// charstrings) named by a format 2 charset that repeats the standard
+/// names 1 to 300, and the standard encoding (`ranges` 0) or a format 1
+/// encoding of `ranges` ranges of all 256 codes. cff-parser and
+/// pdf-extract read it without failing.
+#[cfg(test)]
+pub(super) fn cff_program(glyphs: u16, ranges: u8) -> Vec<u8> {
+    let int = |n: usize| {
+        let mut v = vec![29];
+        v.extend_from_slice(&i32::try_from(n).unwrap().to_be_bytes());
+        v
+    };
+    // The header, the Name INDEX ("Foo"), the Top DICT INDEX (three
+    // offsets of 5 bytes and their operators) and the empty String and
+    // Global Subrs INDEXes.
+    let charset_at = 4 + 8 + 23 + 2 + 2;
+    let mut charset = vec![2u8];
+    let mut left = usize::from(glyphs) - 1;
+    while left > 0 {
+        let n = left.min(300);
+        charset.extend_from_slice(&1u16.to_be_bytes());
+        charset.extend_from_slice(&u16::try_from(n - 1).unwrap().to_be_bytes());
+        left -= n;
+    }
+    let encoding_at = charset_at + charset.len();
+    let mut encoding = Vec::new();
+    if ranges > 0 {
+        encoding.extend_from_slice(&[1, ranges]);
+        for _ in 0..ranges {
+            encoding.extend_from_slice(&[0, 255]);
+        }
+    }
+    let char_strings_at = encoding_at + encoding.len();
+    let mut dict = int(charset_at);
+    dict.push(15);
+    dict.extend(int(if ranges > 0 { encoding_at } else { 0 }));
+    dict.push(16);
+    dict.extend(int(char_strings_at));
+    dict.push(17);
+    let mut out = vec![1, 0, 4, 1];
+    out.extend_from_slice(&[0, 1, 1, 1, 4]);
+    out.extend_from_slice(b"Foo");
+    out.extend_from_slice(&[0, 1, 1, 1, 1 + u8::try_from(dict.len()).unwrap()]);
+    out.extend(dict);
+    out.extend_from_slice(&[0, 0, 0, 0]);
+    assert_eq!(out.len(), charset_at);
+    out.extend(charset);
+    out.extend(encoding);
+    out.extend_from_slice(&glyphs.to_be_bytes());
+    out.push(1);
+    out.extend(std::iter::repeat_n(1u8, usize::from(glyphs) + 1));
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1327,5 +1607,36 @@ mod tests {
         let nested = cmap(&format!("[{}]", "0 ".repeat(1000))).work;
         assert!(top >= 1000 * VALUE_WORK);
         assert!(nested >= 1000 * NESTED_VALUE_WORK);
+    }
+
+    /// F-010: the glyphs and codes of a CFF program are read from its
+    /// header as cff-parser reads them; one it cannot follow is charged as
+    /// the largest program.
+    #[test]
+    fn cff_programs_are_counted_from_their_header() {
+        assert_eq!(cff_counts(&cff_program(300, 0)), Some((300, 255)));
+        assert_eq!(cff_counts(&cff_program(1000, 3)), Some((1000, 3 * 256)));
+        assert_eq!(
+            cff_counts(&cff_program(u16::MAX, 255)),
+            Some((CFF_MAX_GLYPHS, CFF_MAX_CODES))
+        );
+        // A format 1 range ends at code 255.
+        let mut data = cff_program(1000, 1);
+        let at = data.len() - (1000 + 1) - 3 - 2;
+        assert_eq!(&data[at..at + 2], &[0, 255]);
+        data[at] = 200;
+        assert_eq!(cff_counts(&data), Some((1000, 56)));
+        // Cut short, not CFF, or empty: the largest program.
+        let largest = cff(&[]).work;
+        let program = cff_program(300, 0);
+        for data in [
+            &program[..program.len() - 10],
+            &b"\x02\x00\x04\x01"[..],
+            &[],
+        ] {
+            assert_eq!(cff_counts(data), None);
+            assert_eq!(cff(data).work, largest);
+        }
+        assert!(cff(&program).work < largest / 16);
     }
 }
