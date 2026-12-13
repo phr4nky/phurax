@@ -827,6 +827,7 @@ tools = ["search_tickets", "get_ticket"]  # the only tools agents see; required
 roles = ["support"]                       # who may use them (default: any logged-in caller)
 as_user = true                            # call as the user: needs [rest_clients.tickets.token_exchange]
 restore_pii = false                       # true: send real personal data instead of placeholders
+any_caller = false                        # true: no roles/as_user is intended (see below)
 ```
 
 ```rust
@@ -844,6 +845,10 @@ The model sees `tickets__search_tickets`. A server you do not control is treated
 - **The same rules as local tools**: `roles`, the output guard on results, error ids for server
   errors, the audit log (`agent.tool tickets__search_tickets`) and the metrics. A server that is
   down leaves its tools out of the run instead of failing it.
+- **Open to everyone only on purpose.** Without `roles` and `as_user`, every logged-in caller of
+  every tenant uses the server with the application's identity: startup logs a warning, and in
+  prod with `auth.oidc.tenant_claim` refuses to start, unless `any_caller = true` (the same holds
+  for `[a2a_clients]`).
 - **As the user**, with `as_user = true`: each user gets their own MCP session and a token
   exchanged for that server (RFC 8693); the user's own token never reaches it. The server's tool
   list is read and kept per caller (tenant and subject), so one user never sees the tool
@@ -891,6 +896,7 @@ card = "/a2a/BillingAgent/.well-known/agent-card.json"   # default: /.well-known
 roles = ["support"]          # who may use it (default: any logged-in caller)
 as_user = true               # call as the user: needs [rest_clients.billing.token_exchange]
 restore_pii = false          # true: send real personal data instead of placeholders
+any_caller = false           # true: no roles/as_user is intended (as for MCP servers)
 ```
 
 ```rust
