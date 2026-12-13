@@ -593,7 +593,8 @@ spec:
 # A Service without selector and without endpoints: the Ingress sends the
 # framework's management routes (/q/health, /q/metrics, /q/openapi, the Dev
 # UI) here, so they are not published; the controller answers 503. The
-# kubelet probes and in-cluster scrapers reach /q/* on the pod directly.
+# kubelet probes and in-cluster scrapers reach /q/* on the pod directly (in
+# prod /q/metrics needs [metrics] token or allow_private_peers = true).
 apiVersion: v1
 kind: Service
 metadata:
