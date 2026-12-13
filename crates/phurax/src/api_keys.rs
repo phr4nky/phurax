@@ -32,6 +32,10 @@
 //! - **Rotation without downtime:** a client may hold several valid keys.
 //!   Issue a new one, deploy it, revoke the old one.
 //! - A revoked key stops working on every instance within `cache_secs`.
+//! - Lookups are cached for `cache_secs`, found keys and unknown ids apart:
+//!   a flood of unknown ids never evicts a verified key. Each new unknown
+//!   id still costs one database lookup; bound such floods with
+//!   `[http.rate_limit]`.
 //! - Keys are not accepted in URLs, only in the header.
 
 use std::collections::{BTreeMap, HashMap};
@@ -233,8 +237,52 @@ struct Inner {
     configured: HashMap<String, StoredKey>,
     store: Option<Arc<dyn ApiKeyStore>>,
     cache_ttl: Duration,
-    cache: Mutex<HashMap<String, (Instant, Option<StoredKey>)>>,
+    cache: Mutex<Cache>,
     touched: Mutex<HashMap<String, Instant>>,
+}
+
+/// Looked-up keys, and ids the lookup did not find, apart: unknown ids
+/// (anyone can send any number of them) fill and flush only their own
+/// map, never the keys that exist.
+#[derive(Default)]
+struct Cache {
+    found: HashMap<String, (Instant, StoredKey)>,
+    misses: HashMap<String, Instant>,
+}
+
+impl Cache {
+    /// The cached lookup of `id` if younger than `ttl`.
+    fn get(&self, id: &str, ttl: Duration) -> Option<Option<StoredKey>> {
+        if let Some((at, k)) = self.found.get(id) {
+            return (at.elapsed() < ttl).then(|| Some(k.clone()));
+        }
+        self.misses
+            .get(id)
+            .filter(|at| at.elapsed() < ttl)
+            .map(|_| None)
+    }
+
+    fn remove(&mut self, id: &str) {
+        self.found.remove(id);
+        self.misses.remove(id);
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.found.len() + self.misses.len()
+    }
+}
+
+/// Makes room for `id` in `map`: a full map drops its expired entries and,
+/// if that frees too little, everything (at most one scan per `MAX_CACHED
+/// / 2` new ids, so new ids cannot make every insert a full scan).
+fn make_room<V>(map: &mut HashMap<String, V>, id: &str, ttl: Duration, at: impl Fn(&V) -> Instant) {
+    if map.len() >= MAX_CACHED && !map.contains_key(id) {
+        map.retain(|_, v| at(v).elapsed() < ttl);
+        if map.len() >= MAX_CACHED / 2 {
+            map.clear();
+        }
+    }
 }
 
 impl From<ApiKeyRecord> for StoredKey {
@@ -339,9 +387,7 @@ impl ApiKeys {
         Ok(out)
     }
 
-    fn lock_cache(
-        &self,
-    ) -> std::sync::MutexGuard<'_, HashMap<String, (Instant, Option<StoredKey>)>> {
+    fn lock_cache(&self) -> std::sync::MutexGuard<'_, Cache> {
         self.inner.cache.lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -349,10 +395,8 @@ impl ApiKeys {
         if let Some(k) = self.inner.configured.get(id) {
             return Ok(Some(k.clone()));
         }
-        if let Some((at, k)) = self.lock_cache().get(id)
-            && at.elapsed() < self.inner.cache_ttl
-        {
-            return Ok(k.clone());
+        if let Some(k) = self.lock_cache().get(id, self.inner.cache_ttl) {
+            return Ok(k);
         }
         self.lookup_fresh(id).await
     }
@@ -370,19 +414,23 @@ impl ApiKeys {
         Ok(found)
     }
 
-    /// Caches a lookup. A full cache drops its expired entries and, if
-    /// that frees too little, everything: at most one scan per `MAX_CACHED
-    /// / 2` misses, so unknown ids cannot make every miss a full scan.
+    /// Caches a lookup: a found key with the keys, an unknown id with the
+    /// misses (see [`make_room`]); a flood of unknown ids never evicts a
+    /// verified key.
     fn remember(&self, id: &str, found: Option<StoredKey>) {
+        let ttl = self.inner.cache_ttl;
         let mut cache = self.lock_cache();
-        if cache.len() >= MAX_CACHED && !cache.contains_key(id) {
-            let ttl = self.inner.cache_ttl;
-            cache.retain(|_, (at, _)| at.elapsed() < ttl);
-            if cache.len() >= MAX_CACHED / 2 {
-                cache.clear();
+        cache.remove(id);
+        match found {
+            Some(k) => {
+                make_room(&mut cache.found, id, ttl, |(at, _)| *at);
+                cache.found.insert(id.to_string(), (Instant::now(), k));
+            }
+            None => {
+                make_room(&mut cache.misses, id, ttl, |at| *at);
+                cache.misses.insert(id.to_string(), Instant::now());
             }
         }
-        cache.insert(id.to_string(), (Instant::now(), found));
     }
 
     /// The principal of a key, `None` if it is unknown, expired, revoked or
@@ -597,7 +645,7 @@ impl Extension for ApiKeyExtension {
                 configured,
                 store,
                 cache_ttl: Duration::from_secs(cfg.cache_secs),
-                cache: Mutex::new(HashMap::new()),
+                cache: Mutex::new(Cache::default()),
                 touched: Mutex::new(HashMap::new()),
             }),
         });
@@ -660,7 +708,7 @@ mod tests {
                     .collect(),
                 store: None,
                 cache_ttl: Duration::from_secs(30),
-                cache: Mutex::new(HashMap::new()),
+                cache: Mutex::new(Cache::default()),
                 touched: Mutex::new(HashMap::new()),
             }),
         }
@@ -705,7 +753,34 @@ mod tests {
         );
         let cache = keys.lock_cache();
         assert_eq!(cache.len(), 1);
-        assert!(cache.contains_key("abcdefabcdefabcd"));
+        assert!(cache.misses.contains_key("abcdefabcdefabcd"));
+    }
+
+    /// K66: a flood of unknown ids flushes only the misses: a verified
+    /// key stays cached (no lookup per request for it).
+    #[tokio::test]
+    async fn unknown_ids_never_evict_verified_keys() {
+        let keys = keys(&[]);
+        let (id, _, h) = generate();
+        let stored = StoredKey {
+            id: id.clone(),
+            name: "billing".into(),
+            hash: h,
+            subject: "api-key:billing".into(),
+            roles: vec![],
+            permissions: vec![],
+            tenant: None,
+            expires_at: None,
+            revoked: false,
+        };
+        keys.remember(&id, Some(stored));
+        for i in 0..(3 * MAX_CACHED) {
+            let key = format!("phx_{i:016x}_{}", "0".repeat(32));
+            assert!(keys.verify(&key).await.unwrap().is_none());
+        }
+        assert!(keys.lock_cache().found.contains_key(&id));
+        assert!(keys.lookup(&id).await.unwrap().is_some());
+        assert!(keys.lock_cache().misses.len() <= MAX_CACHED);
     }
 
     /// Long-lived connections opened with a key close within minutes, so
@@ -731,7 +806,7 @@ mod tests {
         let later = now() + 7 * 86_400;
         let keys = {
             let mut inner = Arc::try_unwrap(keys.inner).ok().expect("one owner");
-            inner.cache.lock().unwrap().clear();
+            *inner.cache.lock().unwrap() = Cache::default();
             inner.configured.get_mut(&id).unwrap().expires_at = Some(later);
             ApiKeys {
                 inner: Arc::new(inner),
@@ -769,7 +844,7 @@ mod tests {
                     configured: HashMap::from([(id.clone(), stored)]),
                     store: None,
                     cache_ttl: Duration::from_secs(30),
-                    cache: Mutex::new(HashMap::new()),
+                    cache: Mutex::new(Cache::default()),
                     touched: Mutex::new(HashMap::new()),
                 }),
             };
