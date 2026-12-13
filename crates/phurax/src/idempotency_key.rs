@@ -28,7 +28,9 @@
 //!   are kept for `ttl_secs`
 //!   (default 24 hours). A retry with the same key and the same request gets
 //!   them back with `Idempotent-Replayed: true`; the handler does not run.
-//! - Keys are scoped to the caller: the principal's subject and tenant, for
+//! - Keys are scoped to the caller: the principal's identity source (the
+//!   authenticator, the token issuer or a client certificate), subject and
+//!   tenant, for
 //!   anonymous requests the client address (`http.rate_limit.trusted_proxies`
 //!   decides when `X-Forwarded-For` is believed). A key of another caller is a
 //!   new key, never someone else's response. Also part of the scope: the
@@ -954,19 +956,44 @@ fn header_key(headers: &HeaderMap) -> std::result::Result<Option<String>, &'stat
 }
 
 /// Who the key belongs to: `(scope, quota)`. The scope is the principal
-/// (subject and tenant) or, for anonymous requests, the client address; the
+/// (where its identity comes from, see [`identity_source`], its tenant and
+/// subject) or, for anonymous requests, the client address; the
 /// quota is counted per scope too, except for an anonymous IPv6 client: per
 /// `/ipv6_prefix` network, so a client cannot get a fresh quota from each
 /// address of its network. `None` when neither is known.
 fn caller(req: &Request, ipv6_prefix: u8) -> Option<(String, String)> {
     if let Some(p) = req.extensions().get::<Principal>() {
         let tenant = p.tenant.as_deref().unwrap_or("");
-        let scope = format!("principal:{}:{tenant}:{}", tenant.len(), p.subject);
+        let source = identity_source(p);
+        let scope = format!(
+            "principal:{}:{source}:{}:{tenant}:{}",
+            source.len(),
+            tenant.len(),
+            p.subject
+        );
         return Some((scope.clone(), scope));
     }
     req.extensions()
         .get::<phurax_web::hardening::ClientIp>()
         .map(|ip| address_caller(ip.0, ipv6_prefix))
+}
+
+/// Where a principal's identity comes from: the authenticator (`auth`
+/// claim: an API key, ...), else the token issuer (`iss`), else a client
+/// certificate (`mtls`). The same subject from two sources (two identity
+/// providers, an API key with an operator-chosen subject) is two callers,
+/// whose keys never meet.
+fn identity_source(p: &Principal) -> String {
+    let claim = |name: &str| p.claims.get(name).and_then(serde_json::Value::as_str);
+    if let Some(auth) = claim("auth") {
+        format!("auth={auth}")
+    } else if let Some(iss) = claim("iss") {
+        format!("iss={iss}")
+    } else if p.claims.get("mtls").is_some() {
+        "mtls".to_string()
+    } else {
+        String::new()
+    }
 }
 
 /// The scope and quota key of an anonymous client address.
@@ -2442,6 +2469,41 @@ mod tests {
             StatusCode::SERVICE_UNAVAILABLE
         );
         assert_consistent(&store);
+    }
+
+    /// The same subject and tenant from two identity sources are two
+    /// callers: a key of one never replays the other's response.
+    #[test]
+    fn principals_are_scoped_by_their_identity_source() {
+        let scope = |claims: serde_json::Value| {
+            let mut p = Principal::new("alice", ["user"]);
+            p.tenant = Some("acme".into());
+            p.claims = claims;
+            let mut req = Request::new(Body::empty());
+            req.extensions_mut().insert(p);
+            caller(&req, 64).unwrap().0
+        };
+        let staff = scope(serde_json::json!({ "iss": "https://staff.invalid" }));
+        let partner = scope(serde_json::json!({ "iss": "https://partner.invalid" }));
+        let api_key = scope(serde_json::json!({ "auth": "api_key", "api_key_id": "k1" }));
+        let mtls = scope(serde_json::json!({ "mtls": { "client": "c" } }));
+        let plain = scope(serde_json::Value::Null);
+        let all = [&staff, &partner, &api_key, &mtls, &plain];
+        for (i, a) in all.iter().enumerate() {
+            for b in &all[i + 1..] {
+                assert_ne!(a, b);
+            }
+        }
+        // The same source is the same caller.
+        assert_eq!(
+            staff,
+            scope(serde_json::json!({ "iss": "https://staff.invalid", "jti": "x" }))
+        );
+        // Fields cannot run into each other.
+        assert_ne!(
+            scope(serde_json::json!({ "iss": "a:1" })),
+            scope(serde_json::json!({ "iss": "a" }))
+        );
     }
 
     #[test]

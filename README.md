@@ -1418,7 +1418,8 @@ max_request_bytes = 1048576      # read to fingerprint a request (default http.m
   `Content-Disposition`, `Content-Security-Policy` and `Cache-Control` are kept for
   `ttl_secs` (at most 7 days). A retry with the same key gets them with
   `Idempotent-Replayed: true`, and the handler does not run again. `Set-Cookie` is never replayed.
-- **Per caller:** a key belongs to the principal (subject and tenant), or to the client address
+- **Per caller:** a key belongs to the principal (identity source: the API key authenticator, the
+  token issuer or a client certificate; subject and tenant), or to the client address
   for anonymous requests. The endpoint and its route template are part of the scope too. Another
   user who sends the same key starts their own request and never gets someone else's response.
   Anonymous clients should use unguessable keys (a fresh UUID). Anonymous clients behind one
