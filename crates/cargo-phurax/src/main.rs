@@ -3593,6 +3593,11 @@ mod tests {
             for line in ["/pki/", "**/*.key", ".env", "/target"] {
                 assert!(ignore.lines().any(|l| l == line), "{line}");
             }
+            // Local secrets kept out of images are kept out of git too.
+            let git = std::fs::read_to_string(root.join("shop/.gitignore")).unwrap();
+            for line in [".env", ".env.*", "/pki/", "*.key"] {
+                assert!(git.lines().any(|l| l == line), ".gitignore: {line}");
+            }
             // A project directory planted as a link is refused.
             let elsewhere = root.join("elsewhere");
             std::fs::create_dir(&elsewhere).unwrap();
