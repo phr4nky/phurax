@@ -29,6 +29,8 @@
 //!   `allowed_hosts`.
 //! - Only `http`/`https`; plain `http` in `prod` needs `allow_http = true`.
 //!   Redirects: at most 5 (configurable), never from `https` to `http`.
+//!   A request carrying a body, the client's token or a header beyond the
+//!   CORS-safelisted ones follows redirects only inside its own origin.
 //! - Environment proxies (`HTTP_PROXY` …) are ignored: a proxy would resolve
 //!   names itself and bypass the address check. Where egress must go
 //!   through a proxy, a named client opts in with `proxy = true` and uses
@@ -284,6 +286,64 @@ fn redirect_refusal(
     None
 }
 
+/// What a client's redirect policy checks.
+#[derive(Clone)]
+struct Redirects {
+    max: usize,
+    policy: Arc<AddressPolicy>,
+    allow_http: bool,
+    base: Option<Url>,
+    allowed_hosts: Vec<String>,
+}
+
+impl Redirects {
+    /// The policy; `strict` also refuses every redirect off the origin of
+    /// the first request.
+    fn policy(self, strict: bool) -> reqwest::redirect::Policy {
+        reqwest::redirect::Policy::custom(move |attempt| {
+            let refusal = redirect_refusal(
+                attempt.url(),
+                attempt.previous(),
+                self.max,
+                &self.policy,
+                self.allow_http,
+                self.base.as_ref(),
+                &self.allowed_hosts,
+            )
+            .or_else(|| {
+                (strict && leaves_origin(attempt.url(), attempt.previous())).then(|| {
+                    "redirect to another origin refused: the request carries headers, a token \
+                     or a body meant for its own origin (send it to the new URL directly)"
+                        .to_string()
+                })
+            });
+            match refusal {
+                Some(why) => attempt.error(why),
+                None => attempt.follow(),
+            }
+        })
+    }
+}
+
+/// Whether a redirect to `url` leaves the origin of the first request.
+fn leaves_origin(url: &Url, previous: &[Url]) -> bool {
+    previous
+        .first()
+        .is_some_and(|first| first.origin() != url.origin())
+}
+
+/// Request headers that may go to whatever origin a redirect names: the
+/// CORS-safelisted ones (Fetch standard). reqwest itself drops
+/// `Authorization` and `Cookie` only when the host changes and keeps every
+/// other header, and resends the body on `307`/`308`.
+const SAFELISTED_HEADERS: [&str; 5] = [
+    "accept",
+    "accept-language",
+    "content-language",
+    "content-type",
+    "user-agent",
+];
+
 /// Whether an absolute URL (a request target or a redirect) may be
 /// reached: with a base URL, inside its origin and path or on a host of
 /// `allowed_hosts`; without one, on a host of `allowed_hosts` when the list
@@ -394,6 +454,8 @@ pub struct RestClient {
 struct Inner {
     name: String,
     http: reqwest::Client,
+    /// Follows redirects inside the first request's origin only.
+    http_strict: reqwest::Client,
     base: Option<Url>,
     policy: Arc<AddressPolicy>,
     allowed_hosts: Vec<String>,
@@ -518,38 +580,35 @@ impl RestClient {
             None => None,
         };
         let policy = Arc::new(policy);
-        let max_redirects = cfg.max_redirects.unwrap_or(5);
-        let redirect_policy = policy.clone();
         let allowed_hosts = cfg.allowed_hosts.clone().unwrap_or_default();
-        let redirect_hosts = allowed_hosts.clone();
-        let redirect_base = base.clone();
-        let builder = egress
-            .builder(&policy)?
-            .connect_timeout(connect_timeout)
-            .timeout(timeout)
-            .user_agent(cfg.user_agent.clone().unwrap_or_else(|| "phurax".into()))
-            .redirect(reqwest::redirect::Policy::custom(move |attempt| {
-                let refusal = redirect_refusal(
-                    attempt.url(),
-                    attempt.previous(),
-                    max_redirects,
-                    &redirect_policy,
-                    allow_http,
-                    redirect_base.as_ref(),
-                    &redirect_hosts,
-                );
-                match refusal {
-                    Some(why) => attempt.error(why),
-                    None => attempt.follow(),
-                }
-            }));
-        let http = auth::apply_tls(name, cfg.tls.as_ref(), builder)?
-            .build()
-            .map_err(|e| err(e.to_string()))?;
+        let redirects = Redirects {
+            max: cfg.max_redirects.unwrap_or(5),
+            policy: policy.clone(),
+            allow_http,
+            base: base.clone(),
+            allowed_hosts: allowed_hosts.clone(),
+        };
+        // Two clients, as a redirect policy cannot see the request: one for
+        // requests that carry nothing meant for their target alone, one that
+        // stays on the origin of the first request (see `Request::strict`).
+        let build = |strict: bool| -> Result<reqwest::Client> {
+            let builder = egress
+                .builder(&policy)?
+                .connect_timeout(connect_timeout)
+                .timeout(timeout)
+                .user_agent(cfg.user_agent.clone().unwrap_or_else(|| "phurax".into()))
+                .redirect(redirects.clone().policy(strict));
+            auth::apply_tls(name, cfg.tls.as_ref(), builder)?
+                .build()
+                .map_err(|e| err(e.to_string()))
+        };
+        let http = build(false)?;
+        let http_strict = build(true)?;
         Ok(Self {
             inner: Arc::new(Inner {
                 name: name.to_string(),
                 http,
+                http_strict,
                 base,
                 policy,
                 allowed_hosts,
@@ -855,8 +914,23 @@ impl Request {
         }
         let auth = auth_for(inner, &self.headers, &self.on_behalf_of, &url)?;
         let body = self.body.transpose()?;
+        // Custom headers (credentials, session ids), the client's token and
+        // a body are meant for this origin: a redirect elsewhere is refused
+        // rather than resending them there.
+        let own_only = body.is_some()
+            || !matches!(auth, Auth::None)
+            || self.headers.iter().any(|(k, _)| {
+                !SAFELISTED_HEADERS
+                    .iter()
+                    .any(|safe| k.eq_ignore_ascii_case(safe))
+            });
+        let http = if own_only {
+            &inner.http_strict
+        } else {
+            &inner.http
+        };
         let build = |token: Option<&str>| {
-            let mut req = inner.http.request(self.method.clone(), url.clone());
+            let mut req = http.request(self.method.clone(), url.clone());
             for (k, v) in &self.headers {
                 req = req.header(k.as_str(), v.as_str());
             }

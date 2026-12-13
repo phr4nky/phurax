@@ -2536,7 +2536,10 @@ Server-side request forgery is refused by default:
   Relative paths with control characters or leading or trailing spaces are refused (`400`), and
   so is any path that loses a segment when the URL parser normalises it.
 - Redirects: at most 5, each checked like the first request (base path and `allowed_hosts`, also
-  without `base_url`), never from `https` to `http`.
+  without `base_url`), never from `https` to `http`. A request that carries a body, the client's
+  token or a header other than `Accept`, `Accept-Language`, `Content-Language`, `Content-Type`
+  and `User-Agent` (an API key, a session id) follows redirects only inside its own origin; a
+  redirect to another origin is refused (`400`) instead of resending them there.
 - Only `http` and `https`, no credentials in URLs; plain `http` in `prod` needs `allow_http`.
 - Environment proxies are ignored (a proxy would resolve names and bypass the check).
 - Internal ranges a client may reach go in `allowed_networks = ["10.20.0.0/16"]`;
@@ -2573,7 +2576,8 @@ ca_cert = "/var/run/secrets/tls/ca.crt"        # an internal CA, added to the sy
 - Tokens are fetched on the first call and cached until shortly before `expires_in`
   (`refresh_margin_secs`, 30 s). Concurrent calls wait for a single token request.
 - **Token scope:** the token goes only to the client's own `base_url` origin. Absolute URLs to
-  `allowed_hosts` don't get it, and redirects to other hosts drop it.
+  `allowed_hosts` don't get it, and a request with the token follows no redirect to another
+  origin.
 - **Retry on `401`:** a `401` discards the token and repeats the request once with a new one, for
   example after a key rotation. A header the caller sets with `.bearer_auth(…)` wins.
 - **Token endpoint checks:** the endpoint follows the client's address and `allow_http` rules

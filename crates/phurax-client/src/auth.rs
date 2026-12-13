@@ -41,8 +41,8 @@
 //!
 //! Tokens are fetched on first use, cached until shortly before they expire
 //! (one fetch at a time, however many requests wait) and sent only to the
-//! client's own origin: never to `allowed_hosts`, and reqwest drops the
-//! header on redirects to other hosts. A `401` answer discards the token and
+//! client's own origin: never to `allowed_hosts`, and a request with a
+//! token follows no redirect to another origin. A `401` answer discards the token and
 //! retries the request once with a fresh one. Neither the secret nor tokens
 //! appear in logs, errors or `Debug` output.
 
