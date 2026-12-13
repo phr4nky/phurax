@@ -394,6 +394,49 @@ fn has_markup(text: &[u8]) -> bool {
 /// Bytes of the end of one chunk kept to find markup split across chunks.
 const MARKUP_CARRY: usize = 32;
 
+/// Longest name in [`MARKUP_TAGS`].
+const LONGEST_TAG: usize = 16;
+
+/// What of `window` (the carry and a chunk) the next chunk is read after,
+/// so markup split across chunks is still found: its last
+/// [`MARKUP_CARRY`] bytes, or, when it ends inside a tag name that began
+/// further back, that tag in a short form that decides the same: `<`, the
+/// `/` of a closing tag, and a stand-in for the name so far (`z:` for a
+/// namespaced one, a name longer than any known tag otherwise). A name of
+/// any length split across any number of chunks is read as one, in bounded
+/// memory.
+fn markup_carry(window: &[u8]) -> Vec<u8> {
+    let tail = || window[window.len().saturating_sub(MARKUP_CARRY)..].to_vec();
+    let Some(lt) = window.iter().rposition(|b| *b == b'<') else {
+        return tail();
+    };
+    if window.len() - lt <= MARKUP_CARRY {
+        return tail();
+    }
+    let after = &window[lt + 1..];
+    let (close, name) = match after.strip_prefix(b"/") {
+        Some(name) => (true, name),
+        None => (false, after),
+    };
+    let in_name = name
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b':' | b'_' | b'.'));
+    if !in_name || !name.first().is_some_and(u8::is_ascii_alphabetic) {
+        // The tag ended (or never was one): nothing of it is pending.
+        return tail();
+    }
+    let mut carry = b"<".to_vec();
+    if close {
+        carry.push(b'/');
+    }
+    if name.contains(&b':') {
+        carry.extend_from_slice(b"z:");
+    } else {
+        carry.extend(std::iter::repeat_n(b'z', LONGEST_TAG + 1));
+    }
+    carry
+}
+
 /// Where an HTML tokenizer is, as far as event-handler attributes matter.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Tok {
@@ -610,7 +653,7 @@ impl Uploads {
             let mut handlers = HandlerScan::default();
             handlers.feed(&head);
             TextScan {
-                carry: head[head.len().saturating_sub(MARKUP_CARRY)..].to_vec(),
+                carry: markup_carry(&head),
                 handlers,
             }
         });
@@ -758,7 +801,7 @@ impl Upload {
                         "the file holds markup (HTML, SVG or XML) and is not accepted as text",
                     ));
                 }
-                scan.carry = window[window.len().saturating_sub(MARKUP_CARRY)..].to_vec();
+                scan.carry = markup_carry(&window);
             }
         }
         Ok(chunk)
@@ -1084,6 +1127,43 @@ Content-Type: image/png\r\n\r\n\x89PNG\r\n\x1a\nMARKER"
         assert_eq!(file.content_type(), "text/plain");
         let err = file.bytes().await.unwrap_err();
         assert!(err.to_string().contains("markup"), "{err}");
+        // Namespaced elements whose names are split by every chunk
+        // boundary, far longer than the bytes carried from chunk to chunk.
+        let prefix = "p".repeat(40);
+        for markup in [
+            format!("<{prefix}:marker xmlns:{prefix}=\"urn:marker\">MARKER"),
+            format!("MARKER</{prefix}:marker>"),
+            format!("<{}{prefix}:marker>", "q".repeat(300)),
+        ] {
+            let mut text = b"plain line\n".repeat(100);
+            text.extend_from_slice(markup.as_bytes());
+            text.extend_from_slice(b"\nplain line\n");
+            for chunk in [7, 13, 33] {
+                let mut u = uploads(&text, chunk);
+                let mut file = u.next().await.unwrap().unwrap();
+                assert_eq!(file.content_type(), "text/plain");
+                let err = file.bytes().await.unwrap_err();
+                assert!(
+                    err.to_string().contains("markup"),
+                    "{markup} {chunk}: {err}"
+                );
+            }
+        }
+        // A long name that is no tag stays text, however it is split.
+        let mut text = b"plain line\n".repeat(100);
+        text.extend_from_slice(
+            format!(
+                "<{}@example.com> and <{}>\n",
+                "a".repeat(80),
+                "b".repeat(80)
+            )
+            .as_bytes(),
+        );
+        for chunk in [7, 13, 33] {
+            let mut u = uploads(&text, chunk);
+            let mut file = u.next().await.unwrap().unwrap();
+            assert_eq!(file.bytes().await.unwrap().len(), text.len(), "{chunk}");
+        }
         // Plain text to the end is read.
         let text = b"a < b <ada@example.com>\n".repeat(100);
         let mut u = uploads(&text, 7);
