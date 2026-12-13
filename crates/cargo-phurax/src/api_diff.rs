@@ -185,6 +185,9 @@ pub fn check_snapshot(v: &Value, file: &str) -> Result<()> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Rule {
     Public,
+    /// `#[signed_url]`: whoever holds a link the application signed, no
+    /// credentials.
+    SignedUrl,
     Authenticated,
     Roles(BTreeSet<String>),
     Permissions(BTreeSet<String>),
@@ -202,6 +205,7 @@ fn rule(v: &Value) -> Rule {
     };
     match v["kind"].as_str() {
         Some("public") => Rule::Public,
+        Some("signed_url") => Rule::SignedUrl,
         Some("authenticated") => Rule::Authenticated,
         Some("roles") => Rule::Roles(values()),
         Some("permissions") => Rule::Permissions(values()),
@@ -216,6 +220,7 @@ fn list(set: &BTreeSet<String>) -> String {
 fn describe(r: &Rule) -> String {
     match r {
         Rule::Public => "public".into(),
+        Rule::SignedUrl => "signed URL".into(),
         Rule::Authenticated => "authenticated".into(),
         Rule::Roles(s) => format!("roles {}", list(s)),
         Rule::Permissions(s) => format!("permissions {}", list(s)),
@@ -237,6 +242,14 @@ fn access_change(subject: &str, old: &Value, new: &Value) -> Option<Change> {
             Security,
             "public",
             format!("now public (was {was}): anyone can call it without credentials"),
+        ),
+        (_, Rule::SignedUrl) => (
+            Security,
+            "signed-url",
+            format!(
+                "now reachable with a signed link, without credentials (was {was}): review who \
+                 gets links"
+            ),
         ),
         (Rule::Public, _) => (
             Tightened,
@@ -560,7 +573,8 @@ fn path_of(key: &str) -> String {
 }
 
 fn new_entry(subject: &str, access: &Value, what: &str) -> Change {
-    if rule(access) == Rule::Public {
+    let rule = rule(access);
+    if rule == Rule::Public {
         change(
             Category::Security,
             "new-public",
@@ -568,13 +582,24 @@ fn new_entry(subject: &str, access: &Value, what: &str) -> Change {
             None,
             format!("new public {what}: anyone can call it without credentials"),
         )
+    } else if rule == Rule::SignedUrl {
+        change(
+            Category::Security,
+            "new-signed-url",
+            subject,
+            None,
+            format!(
+                "new {what} for signed links: whoever holds a link calls it without credentials, \
+                 review who gets links"
+            ),
+        )
     } else {
         change(
             Category::Compatible,
             "added",
             subject,
             None,
-            format!("new {what} ({})", describe(&rule(access))),
+            format!("new {what} ({})", describe(&rule)),
         )
     }
 }
@@ -1607,6 +1632,24 @@ mod tests {
             assert_eq!(c.len(), 1, "{old} -> {new}: {c:?}");
             assert_eq!(c[0].id, format!("{prefix}:GET /x"), "{old} -> {new}");
         }
+    }
+
+    /// A `#[signed_url]` endpoint is reachable without credentials: new, or
+    /// a rule changed to it, it is a security change.
+    #[test]
+    fn signed_url_endpoints_are_security_changes() {
+        let signed = || json!({ "kind": "signed_url" });
+        let c = diff(&snap(vec![]), &snap(vec![route("GET", "/f", signed())]));
+        assert_eq!(ids(&c), ["security:new-signed-url:GET /f"]);
+        assert!(c[0].category.fails());
+        let c = one_route(
+            route("GET", "/f", roles(&["a"])),
+            route("GET", "/f", signed()),
+        );
+        assert_eq!(ids(&c), ["security:signed-url:GET /f"]);
+        let c = one_route(route("GET", "/f", signed()), route("GET", "/f", public()));
+        assert_eq!(ids(&c), ["security:public:GET /f"]);
+        assert!(c[0].message.contains("was signed URL"), "{}", c[0].message);
     }
 
     #[test]

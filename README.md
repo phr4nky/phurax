@@ -2917,7 +2917,8 @@ BREAKING: existing clients may stop working (fails --check)
 ```
 
 - **Security** (listed first): an endpoint, MCP tool, resource, prompt or GraphQL field that became
-  public or is new and public; a rule that lets more callers in (a role or permission added to the
+  public or is new and public; an endpoint that is new for signed links or became one
+  (`#[signed_url]`: whoever holds a link calls it without credentials); a rule that lets more callers in (a role or permission added to the
   allow list — any one of them suffices — or roles replaced by `#[authenticated]`); a rate limit
   removed or raised, or a longer window that admits a larger burst (`60/min` to `3600/h`);
   `#[audited]` or a middleware removed; a tool marked destructive or no longer
