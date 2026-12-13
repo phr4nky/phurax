@@ -455,6 +455,11 @@ pub struct A2aClientConfig {
     /// `false`: it gets the placeholders, `[EMAIL_1]` …, as the model wrote
     /// them). Needs `[llm.pii] restore = true` as well.
     pub restore_pii: bool,
+    /// Without `roles` and `as_user`, every logged-in caller (of every
+    /// tenant) uses the agent with the application's identity: `true` says
+    /// that is intended. Otherwise startup warns, and in prod with
+    /// `auth.oidc.tenant_claim` refuses to start.
+    pub any_caller: bool,
 }
 
 /// What a remote agent's card says, checked.
@@ -717,6 +722,13 @@ impl A2aClients {
                     cfg.client, cfg.client
                 ))
             })?;
+            crate::mcp_client::check_audience(
+                config,
+                "a2a_clients",
+                &name,
+                cfg.roles.is_empty() && !cfg.as_user,
+                cfg.any_caller,
+            )?;
             agents.insert(name.clone(), Arc::new(A2aClient::new(&name, cfg, client)?));
         }
         Ok(Self { agents })

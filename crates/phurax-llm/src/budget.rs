@@ -23,17 +23,24 @@ pub trait BudgetStore: Send + Sync {
     }
 }
 
-/// The budget key of a tenant: `t<len>:<tenant>`. With the length in
-/// front, no tenant id can be read as another tenant's key or a key of a
-/// use ([`purpose_key`]).
-pub(crate) fn tenant_key(tenant: &str) -> String {
-    format!("t{}:{tenant}", tenant.len())
+/// The budget key of a tenant: `t<len>:<tenant>`, and `n:` for requests
+/// without one. With the length in front, no tenant id can be read as
+/// another tenant's key, a key of a use ([`purpose_key`]) or the key of
+/// requests without a tenant (not even the id `-`).
+pub(crate) fn tenant_key(tenant: Option<&str>) -> String {
+    match tenant {
+        Some(tenant) => format!("t{}:{tenant}", tenant.len()),
+        None => "n:".to_string(),
+    }
 }
 
 /// The budget key of a tenant for one declared use:
-/// `p<len>:<tenant><purpose>`.
-pub(crate) fn purpose_key(tenant: &str, purpose: &str) -> String {
-    format!("p{}:{tenant}{purpose}", tenant.len())
+/// `p<len>:<tenant><purpose>`, and `q:<purpose>` without a tenant.
+pub(crate) fn purpose_key(tenant: Option<&str>, purpose: &str) -> String {
+    match tenant {
+        Some(tenant) => format!("p{}:{tenant}{purpose}", tenant.len()),
+        None => format!("q:{purpose}"),
+    }
 }
 
 /// The current UTC day.
@@ -187,14 +194,22 @@ mod tests {
     #[test]
     fn budget_keys_are_unambiguous() {
         let keys = [
-            tenant_key("acme"),
-            tenant_key("acme\u{1f}support"),
-            purpose_key("acme", "support"),
-            purpose_key("acme\u{1f}", "support"),
-            purpose_key("acme\u{1f}sup", "port"),
-            tenant_key("p4:acmesupport"),
-            tenant_key("-"),
-            purpose_key("-", "x"),
+            tenant_key(Some("acme")),
+            tenant_key(Some("acme\u{1f}support")),
+            purpose_key(Some("acme"), "support"),
+            purpose_key(Some("acme\u{1f}"), "support"),
+            purpose_key(Some("acme\u{1f}sup"), "port"),
+            tenant_key(Some("p4:acmesupport")),
+            tenant_key(Some("-")),
+            purpose_key(Some("-"), "x"),
+            // Requests without a tenant: never the tenant `-` (R2-K16,
+            // fourth audit), nor any other.
+            tenant_key(None),
+            purpose_key(None, "x"),
+            tenant_key(Some("n:")),
+            tenant_key(Some("")),
+            purpose_key(Some(""), "x"),
+            purpose_key(None, "-x"),
         ];
         let unique: std::collections::BTreeSet<_> = keys.iter().collect();
         assert_eq!(unique.len(), keys.len(), "{keys:?}");
@@ -204,9 +219,12 @@ mod tests {
     #[cfg(feature = "redis")]
     #[test]
     fn redis_budget_keys_are_bound_to_the_namespace() {
-        let k = redis_store::key("shop", &tenant_key("acme"), 20_000);
+        let k = redis_store::key("shop", &tenant_key(Some("acme")), 20_000);
         assert!(k.starts_with("phurax:shop:llm:budget:"), "{k}");
         assert!(!k.contains("acme"));
-        assert_ne!(k, redis_store::key("admin", &tenant_key("acme"), 20_000));
+        assert_ne!(
+            k,
+            redis_store::key("admin", &tenant_key(Some("acme")), 20_000)
+        );
     }
 }

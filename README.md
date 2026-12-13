@@ -440,7 +440,7 @@ allow_http = true                 # in prod; same pod
 
 [llm.budget]
 tokens_per_day = 200000           # per tenant, weighted by price (see below)
-tenants = { acme = 2000000 }
+tenants = { acme = 2000000 }      # "-": requests without a tenant (one shared budget)
 store = "redis"                   # shared by all instances (default "memory")
 ```
 
@@ -459,7 +459,8 @@ let reply = self.llm.chat(
         .purpose("support-answer"),
 ).await?;
 
-// Structured output, decoded and checked:
+// Structured output, decoded and checked (also #[schemars(range, length)], which providers
+// do not enforce):
 #[derive(Deserialize, JsonSchema)]
 struct Triage { category: String, urgent: bool }
 let triage: Triage = self.llm.extract(Chat::new().user(ticket)).await?;
@@ -479,9 +480,11 @@ What every call gets:
   right around it would make the value part of another e-mail address or host
   (`[EMAIL_1].evil.example`, `[IBAN_1]@evil.example`, `x.[EMAIL_1]`; streams hold a placeholder back
   until the next characters decide this, at most 256 bytes, or the answer ends). There a placeholder
-  stays a placeholder, also across stream pieces; `<[EMAIL_1]>` alone gets the value back. The
-  built-in patterns match ASCII digits only. Invisible and bidirectional control characters are
-  removed from the messages.
+  stays a placeholder, also across stream pieces; `<[EMAIL_1]>` alone gets the value back. A value
+  with a markup character (`` < > " ' ` = [ ] \ ``, or a leading `(` or trailing `)`) is never put
+  back, and an own pattern that can match one (`TICKET-\\S+`, `.+`) is a startup error: name the
+  characters instead (`TICKET-[A-Za-z0-9-]+`). The built-in patterns match ASCII digits only.
+  Invisible and bidirectional control characters are removed from the messages.
 - **Answers are checked before they leave.** Secrets (private keys, AWS, GitHub, Anthropic,
   OpenAI, Slack, Google and Stripe keys, JSON web tokens, connection strings with a password, the
   `api_key`s of `[llm.models]`) and personal data the model wrote itself become
@@ -490,7 +493,8 @@ What every call gets:
   own values, put back, are not touched). `[llm] answer_guard = "block"` refuses such an answer
   (`500`, audit `outcome = "withheld"`), `"off"` checks nothing. Every find is logged by kind
   (never the value), counted in `llm_answer_leaks_total` and in the audit's `leaks`. Streamed
-  answers hold back the last 48 bytes and the word being written, so a secret never goes out in
+  answers hold back the last 48 bytes and the word being written (a word past 8 KiB goes out in
+  part, but never through a JSON web token or connection string), so a secret never goes out in
   part. Keys of `[llm.models]` kept in the secret store are withheld at their current value, also
   after a rotation. `extract` checks the decoded JSON as well (every string, key and number), so
   JSON escapes cannot hide what the text check would find; card numbers written as JSON numbers
@@ -503,7 +507,7 @@ What every call gets:
   (SVG `filter`, `fill`, `mask`, `clip-path`, `marker-*`, `cursor`; `url(#id)` stays), event
   handlers, and elements such as `<script>`, `<style>`, `<iframe>`, `<object>`, `<link>` and
   `<meta>`. When the answer has an image, reference definitions (`[1]: https://…`) to other hosts
-  are withheld too. Text that steers the model could otherwise put conversation data into a URL
+  are withheld too; a stream that has sent such a definition withholds every later image. Text that steers the model could otherwise put conversation data into a URL
   that the frontend fetches. Targets are judged as a renderer reads them, with character references
   such as `&#58;` (any number of leading zeros) and Markdown escapes decoded, at any length;
   anything the guard cannot read whole, or that CommonMark and HTML read differently, is withheld,
@@ -514,7 +518,10 @@ What every call gets:
   ["cdn.example.com"]`. `["*"]` turns off this whole HTML check, `<script>` included, not only the
   host check. A relative image is fetched from your own application with the viewer's cookies, so
   keep state-changing actions and open redirects off `GET`. `answer_guard = "off"` turns the check
-  off, `"block"` refuses such an answer.
+  off, `"block"` refuses such an answer. Links (`[x](…)`, `<a href>`, autolinks, bare URLs) to any
+  host stay: what the model writes into their URL leaves when the user clicks one, or when your
+  frontend unfurls or prefetches links (do not); the caller's personal data in them stays a
+  placeholder.
 - **Budgets per tenant.** Tokens are counted per tenant and UTC day; over its budget a tenant gets
   `429`. If the store cannot be reached, calls are refused with `503` rather than run uncounted.
 - **Prompt caching.** Anthropic models cache the system prompt with the tools before it, and a
@@ -658,6 +665,8 @@ self.llm.chat(Chat::new().user(ticket).purpose("ticket-triage").on_behalf_of(&pr
 - `cargo-phurax aibom` writes it as an AI bill of materials (`aibom.cdx.json`, CycloneDX 1.6):
   models as `machine-learning-model` components with provider and host, each declared use with
   risk class, owner, callers and data rules, agents with their tools, and which depends on what.
+  An agent's instructions appear only as SHA-256 and length (`phurax:instructions-sha256`), so a
+  shared BOM does not hand out its system prompt; `[llm] aibom_prompts = true` writes them out.
   It lists what an AI governance review asks first; `--check` fails on the errors:
 
   ```text
@@ -711,10 +720,12 @@ let reply = self.agent.run(&principal, question).await?;   // AgentReply { text,
 - **Tool output is data.** Results that look like a prompt injection are withheld
   (`[llm] tool_output_guard = "block"`, the default; `"sanitize"` or `"off"`); server errors
   reach the model as an error id only; results are capped at 100,000 characters.
-- **Bounded and audited.** At most `max_steps` model turns (default 10), then an error. Every
-  tool call is an audit event (`agent.tool <name>`) and counted in `llm_agent_tool_calls_total`.
-- **Checked at startup**: unknown tools, models or undeclared uses stop the application with
-  the fix. Agents appear in the AI register (`/q/dev/ai`).
+- **Bounded and audited.** At most `max_steps` model turns (default 10), then an error, and at
+  most `[llm] max_tool_calls_per_turn` tool calls of one turn (default 16, 1 to 1000; the model
+  is told the others did not run). Every tool call is an audit event (`agent.tool <name>`) and counted in `llm_agent_tool_calls_total`.
+- **Checked at startup**: unknown tools, models or undeclared uses, and two agents with the same
+  type name (agents are found by it), stop the application with the fix. Agents appear in the
+  AI register (`/q/dev/ai`).
 
 `agent.chat(Chat::new()…)` runs it on a whole conversation. In tests, `provider = "mock"`
 calls a tool when the question contains `call:<tool> {json}`.
@@ -741,8 +752,11 @@ OrderAgent = "Cancel only orders the customer names, at most one per request."
 
 - **Auto mode (default).** A reviewer model decides each `cancel_order` call at once: `allow`
   runs it, `deny` refuses it and tells the model why. It sees what the user asked, the agent's
-  instructions, its policy and the call, never tool results, so text a tool returned cannot
-  approve anything. A failed review counts as unsure.
+  instructions, its policy and the call (invisible characters in the arguments escaped as
+  `\u…`, so it judges exactly what the tool gets), never tool results, so text a tool returned
+  cannot approve anything. A failed review counts as unsure. The user's own words can still talk
+  a model round: in prod, an agent with `approve` tools logs a startup warning while `mode` is
+  left unset; set `mode = "human"`, or `mode = "auto"` to keep the reviewer and silence it.
 - **A person only when unsure.** If the reviewer is unsure and the agent names `approvers`, the
   run pauses; without `approvers` an unsure call is refused and nobody ever waits.
 - The reviewer's tokens count against the caller's budget and use, like every other call.
@@ -752,7 +766,8 @@ When a run waits:
 ```rust
 let reply = self.agent.run(&principal, question).await?;
 if let Some(pending) = &reply.pending {
-    // pending.id, pending.tool, pending.input, pending.reason: show them to a support lead
+    // pending.id, pending.tool; pending.input and pending.reason pass the answer guard here
+    // (the caller may see them); the support lead reads the raw values with pending_approval
 }
 
 // later, possibly on another instance, by the support lead:
@@ -771,8 +786,10 @@ let reply = self.agent.approval_reply(&principal, &id).await?;
   `approval_reply` (same subject and tenant, within `ttl_secs`; `404` for anyone else, before
   the decision and on a second fetch).
 - **Four eyes.** Only a principal with one of the `approvers` roles decides, never the caller
-  itself, and only in the caller's tenant (`403` otherwise); a call of a caller without a tenant
-  is decided only by an approver without one. `pending_approval(&lead, id)` shows the call to
+  itself (not its subject, nor a credential with the same verified `email` claim), and only in
+  the caller's tenant (`403` otherwise); a call of a caller without a tenant is decided only by
+  an approver without one. Give an approver's API key the owner's `subject` (`NewApiKey::subject`)
+  so it counts as the same person. `pending_approval(&lead, id)` shows the call to
   such a person.
 - **Once.** A paused run is handed out a single time: a second decision, an expired or unknown id
   get `404`, so a replayed approval never runs a tool twice. The approved tool runs as the
@@ -818,6 +835,7 @@ tools = ["search_tickets", "get_ticket"]  # the only tools agents see; required
 roles = ["support"]                       # who may use them (default: any logged-in caller)
 as_user = true                            # call as the user: needs [rest_clients.tickets.token_exchange]
 restore_pii = false                       # true: send real personal data instead of placeholders
+any_caller = false                        # true: no roles/as_user is intended (see below)
 ```
 
 ```rust
@@ -835,6 +853,10 @@ The model sees `tickets__search_tickets`. A server you do not control is treated
 - **The same rules as local tools**: `roles`, the output guard on results, error ids for server
   errors, the audit log (`agent.tool tickets__search_tickets`) and the metrics. A server that is
   down leaves its tools out of the run instead of failing it.
+- **Open to everyone only on purpose.** Without `roles` and `as_user`, every logged-in caller of
+  every tenant uses the server with the application's identity: startup logs a warning, and in
+  prod with `auth.oidc.tenant_claim` refuses to start, unless `any_caller = true` (the same holds
+  for `[a2a_clients]`).
 - **As the user**, with `as_user = true`: each user gets their own MCP session and a token
   exchanged for that server (RFC 8693); the user's own token never reaches it. The server's tool
   list is read and kept per caller (tenant and subject), so one user never sees the tool
@@ -882,6 +904,7 @@ card = "/a2a/BillingAgent/.well-known/agent-card.json"   # default: /.well-known
 roles = ["support"]          # who may use it (default: any logged-in caller)
 as_user = true               # call as the user: needs [rest_clients.billing.token_exchange]
 restore_pii = false          # true: send real personal data instead of placeholders
+any_caller = false           # true: no roles/as_user is intended (as for MCP servers)
 ```
 
 ```rust
