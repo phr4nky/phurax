@@ -407,12 +407,8 @@ fn has_dot_segment(path: &str) -> bool {
     })
 }
 
-/// Whether one path segment, percent-decoded once, holds a `.` or `..`
-/// step between `/` or `\` (also as `..;`, `..%00` …, see [`is_dot_like`]):
-/// a backend or proxy that decodes `%2F` / `%5C` before routing would move
-/// `..%2Fx` out of the base path.
-fn decodes_to_dot_segment(seg: &str) -> bool {
-    let b = seg.as_bytes();
+/// Percent-decodes once; an invalid escape stays as written.
+fn percent_decode(b: &[u8]) -> Vec<u8> {
     let mut decoded = Vec::with_capacity(b.len());
     let mut i = 0;
     while i < b.len() {
@@ -428,7 +424,33 @@ fn decodes_to_dot_segment(seg: &str) -> bool {
         decoded.push(b[i]);
         i += 1;
     }
-    decoded.split(|&c| c == b'/' || c == b'\\').any(is_dot_like)
+    decoded
+}
+
+/// Whether a part of a value acts as `.` or `..` (see [`is_dot_like`]) as
+/// written or after one or two rounds of percent-decoding (`%2e%2e`,
+/// `.%2E`, `%252e%252e`): each proxy hop that decodes once brings it
+/// closer to a dot segment.
+fn decodes_to_dot_like(part: &[u8]) -> bool {
+    let once = percent_decode(part);
+    is_dot_like(part) || is_dot_like(&once) || is_dot_like(&percent_decode(&once))
+}
+
+/// Whether one path segment, percent-decoded once, holds a `.` or `..`
+/// step between `/` or `\` (also as `..;`, `..%00` …, see [`is_dot_like`],
+/// and as `%2e`, which a dot-normalising backend behind the decoding hop
+/// resolves): a backend or proxy that decodes `%2F` / `%5C` before routing
+/// would move `..%2Fx` out of the base path, and `%252e%252e` becomes
+/// `%2e%2e` there.
+fn decodes_to_dot_segment(seg: &str) -> bool {
+    percent_decode(seg.as_bytes())
+        .split(|&c| c == b'/' || c == b'\\')
+        .any(|part| {
+            let part = String::from_utf8_lossy(part)
+                .to_ascii_lowercase()
+                .replace("%2e", ".");
+            is_dot_like(part.as_bytes())
+        })
 }
 
 /// Why a relative path cannot be sent as written, if so: control
@@ -778,15 +800,23 @@ impl Component for RestClient {
 /// `;` path parameters (`..;`) or surrounding spaces or control
 /// characters. Their `;`, spaces and control characters are encoded twice
 /// as well (`..;` → `..%253B`).
+///
+/// A part counts as `.` or `..` also when it is one after one or two rounds
+/// of percent-decoding (`%2e%2e/x` → `%252e%252e%252Fx`): a proxy that
+/// decodes once would otherwise pass `%2e%2e/x` to a backend that resolves
+/// `%2e%2e` as `..`. A value that is only such dots (`%2e%2e`) comes out as
+/// `%252e%252e`, which [`RestClient::url`] refuses like `%2E%2E`.
 pub fn encode_segment(s: &str) -> String {
     if s == "." || s == ".." {
         return "%2E".repeat(s.len());
     }
-    let dot_part = s.split(['/', '\\']).any(|p| is_dot_like(p.as_bytes()));
+    let dot_part = s
+        .split(['/', '\\'])
+        .any(|p| decodes_to_dot_like(p.as_bytes()));
     let mut out = String::with_capacity(s.len());
     for part in s.split_inclusive(['/', '\\']) {
         let name = part.trim_end_matches(['/', '\\']);
-        let twice = is_dot_like(name.as_bytes());
+        let twice = decodes_to_dot_like(name.as_bytes());
         for b in part.bytes() {
             if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
                 out.push(b as char);
@@ -1597,6 +1627,59 @@ mod tests {
         let base = Url::parse("https://api.example.com/api/v1/").unwrap();
         let hop = Url::parse("https://api.example.com/api/v1/..%2Fadmin").unwrap();
         assert!(target_allowed(&hop, Some(&base), &[]).is_err());
+    }
+
+    /// F-007 / K22: percent-encoded dots (`%2e%2e/x`, also double-encoded)
+    /// are dot parts too: after one decode by a proxy the value must stay
+    /// one segment, and a value of encoded dots alone is refused.
+    #[test]
+    fn encoded_dot_parts_stay_one_segment() {
+        let c = client(Some("https://api.example.com/api/v1/"), Profile::Prod);
+        for id in [
+            "%2e%2e/x",
+            "%2E%2E/x",
+            "%2E%2e/x",
+            ".%2e/x",
+            "%2e./x",
+            "%252e%252e/x",
+            "%2e%2e\\x",
+            "%2e%2e;/x",
+            "a/%2e%2e/MARKER",
+        ] {
+            let seg = encode_segment(id);
+            assert!(
+                !seg.contains("%2F") && !seg.contains("%5C"),
+                "{id} -> {seg}"
+            );
+            let url = c
+                .url(&format!("/users/{seg}/orders"))
+                .unwrap_or_else(|e| panic!("{id}: {e}"));
+            // One decode by a proxy leaves exactly users/<one segment>/orders.
+            let once = String::from_utf8(percent_decode(url.path().as_bytes())).unwrap();
+            assert_eq!(once.split('/').count(), 6, "{id} -> {once}");
+            assert!(once.starts_with("/api/v1/users/"), "{id} -> {once}");
+        }
+        assert_eq!(encode_segment("%2e%2e/x"), "%252e%252e%252Fx");
+        assert_eq!(encode_segment(".%2e/x"), ".%252e%252Fx");
+        // Encoded dots alone are refused like `..`.
+        for id in ["%2e%2e", "%2E", ".%2e"] {
+            let path = format!("/users/{}/orders", encode_segment(id));
+            assert!(c.url(&path).is_err(), "{id} -> {path}");
+        }
+        for bad in [
+            "users/%252e%252e/orders",
+            "users/%252E%252e/orders",
+            "users/.%252e/orders",
+            "https://api.example.com/api/v1/%252e%252e/admin",
+        ] {
+            assert!(c.url(bad).is_err(), "{bad}");
+        }
+        // Ordinary values keep their encoding.
+        assert_eq!(encode_segment("a/b"), "a%2Fb");
+        assert_eq!(encode_segment("100%/x"), "100%25%2Fx");
+        assert_eq!(encode_segment("%2e%2ex/y"), "%252e%252ex%2Fy");
+        assert_eq!(encode_segment("../x"), "..%252Fx");
+        assert!(c.url("users/%2541/x").is_ok());
     }
 
     /// F-003 / K03: Tomcat, Jetty and Spring strip `;` path parameters (and
