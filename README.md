@@ -1957,7 +1957,10 @@ allowed_types = ["image/png", "image/jpeg", "application/pdf"]   # default: imag
   tag (an alias, a hand-written route) gets the `[http.uploads]` rules too, within
   `http.max_body_bytes`; on a router without the hardening layer it answers `500`.
 - **No client paths.** `part.file_name()` is the last segment of the client's name without
-  control or bidirectional characters (show it, never write to it). `part.save(dir)` stores the
+  control or bidirectional characters (show it, never write to it). Its extension is the client's
+  and may contradict the checked type (`x.html` holding a GIF): `part.safe_file_name()` and
+  `saved.safe_file_name()` add the type's extension when it does (`x.html.gif`), the name to use for
+  a download. `part.save(dir)` stores the
   file under a random name, returns its size and SHA-256, removes a partial file when anything
   fails, and logs an audit event `upload.save`; on a text field it refuses with `400` (read it
   with `part.text()`). For other storage (S3 …) read

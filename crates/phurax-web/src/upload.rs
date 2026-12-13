@@ -722,6 +722,47 @@ fn clean_name(raw: &str) -> String {
     if name.is_empty() { "file".into() } else { name }
 }
 
+/// The file name extensions of a checked type, the usual one first.
+fn extensions(content_type: &str) -> &'static [&'static str] {
+    match content_type {
+        "image/png" => &["png"],
+        "image/jpeg" => &["jpg", "jpeg"],
+        "image/gif" => &["gif"],
+        "image/webp" => &["webp"],
+        "application/pdf" => &["pdf"],
+        "application/zip" => &["zip"],
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document" => &["docx"],
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" => &["xlsx"],
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation" => &["pptx"],
+        "application/vnd.oasis.opendocument.text" => &["odt"],
+        "application/vnd.oasis.opendocument.spreadsheet" => &["ods"],
+        "text/csv" => &["csv"],
+        "text/markdown" => &["md", "markdown"],
+        "application/json" => &["json"],
+        "text/html" => &["html", "htm"],
+        "image/svg+xml" => &["svg"],
+        "application/xml" | "text/xml" => &["xml"],
+        _ => &["txt"],
+    }
+}
+
+/// `name` (cleaned) with an extension that agrees with the checked
+/// `content_type`: kept when it already does, else the type's usual one is
+/// added (`x.html` checked as `image/gif` becomes `x.html.gif`), within 255
+/// characters.
+fn safe_name(name: &str, content_type: &str) -> String {
+    let exts = extensions(content_type);
+    let agrees = name
+        .rsplit_once('.')
+        .is_some_and(|(_, ext)| exts.iter().any(|e| ext.eq_ignore_ascii_case(e)));
+    if agrees {
+        return name.to_string();
+    }
+    let ext = exts[0];
+    let base: String = name.chars().take(255 - ext.len() - 1).collect();
+    format!("{base}.{ext}")
+}
+
 /// One file or text field of an upload.
 pub struct Upload {
     name: String,
@@ -747,6 +788,8 @@ pub struct Saved {
     /// The random name.
     pub id: String,
     /// The client's file name, cleaned (show it, never use it as a path).
+    /// Its extension is the client's and may contradict `content_type`:
+    /// for a download name use [`safe_file_name`](Self::safe_file_name).
     pub file_name: String,
     /// The type, checked by its bytes.
     pub content_type: &'static str,
@@ -756,15 +799,39 @@ pub struct Saved {
     pub sha256: String,
 }
 
+impl Saved {
+    /// [`file_name`](Self::file_name) with an extension that agrees with
+    /// the checked [`content_type`](Self::content_type) (`x.html` stored as
+    /// `image/gif` becomes `x.html.gif`): the name to offer for a download
+    /// (`Content-Disposition`), so the file never opens as another type.
+    pub fn safe_file_name(&self) -> String {
+        safe_name(&self.file_name, self.content_type)
+    }
+}
+
 impl Upload {
     /// The form field's name.
     pub fn name(&self) -> &str {
         &self.name
     }
 
-    /// The client's file name, cleaned; `None` for a text field.
+    /// The client's file name, cleaned; `None` for a text field. Its
+    /// extension is the client's and may contradict
+    /// [`content_type`](Self::content_type) (`x.html` holding a GIF): never
+    /// derive a type from it, and use
+    /// [`safe_file_name`](Self::safe_file_name) for a name to store or offer.
     pub fn file_name(&self) -> Option<&str> {
         self.file_name.as_deref()
+    }
+
+    /// [`file_name`](Self::file_name) with an extension that agrees with the
+    /// checked [`content_type`](Self::content_type): kept when it already
+    /// does, else the type's usual extension is added (`x.html` checked as
+    /// `image/gif` becomes `x.html.gif`). `None` for a text field.
+    pub fn safe_file_name(&self) -> Option<String> {
+        self.file_name
+            .as_deref()
+            .map(|n| safe_name(n, self.content_type))
     }
 
     /// `true` for a file, `false` for a text field.
@@ -1169,6 +1236,24 @@ Content-Type: image/png\r\n\r\n\x89PNG\r\n\x1a\nMARKER"
         let mut u = uploads(&text, 7);
         let mut file = u.next().await.unwrap().unwrap();
         assert_eq!(file.bytes().await.unwrap().len(), text.len());
+    }
+
+    /// A client name whose extension contradicts the checked type gets the
+    /// type's extension in the safe name; an agreeing one is kept.
+    #[test]
+    fn safe_file_names_agree_with_the_checked_type() {
+        assert_eq!(safe_name("x.html", "image/gif"), "x.html.gif");
+        assert_eq!(safe_name("photo.JPEG", "image/jpeg"), "photo.JPEG");
+        assert_eq!(safe_name("photo.jpg", "image/jpeg"), "photo.jpg");
+        assert_eq!(safe_name("report", "application/pdf"), "report.pdf");
+        assert_eq!(safe_name("notes.svg", "text/plain"), "notes.svg.txt");
+        assert_eq!(safe_name("data.csv", "text/csv"), "data.csv");
+        let long = safe_name(&"x".repeat(255), "image/png");
+        assert_eq!(long.chars().count(), 255);
+        assert!(long.ends_with(".png"));
+        for t in KNOWN {
+            assert!(!extensions(t).is_empty(), "{t}");
+        }
     }
 
     #[test]
