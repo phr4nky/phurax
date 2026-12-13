@@ -3610,8 +3610,11 @@ characters escaped (`\u{1b}`), so a tampered log cannot hide its errors on the t
   that per network and action (`refusals.by_network`). Every other event (an authenticated
   caller's successful action) takes at most a 16th of the queue per caller (`subject`, else
   `principal`; `phurax::audit_trail::PER_PRINCIPAL`, 4096), so one caller flooding an `#[audited]`
-  endpoint cannot crowd out other callers' actions; events over that share are dropped and counted
-  per caller in the gap record (`principals.by_principal`, the most frequent 1000).
+  endpoint cannot crowd out other callers' actions. All such events together take at most the half
+  of the queue that refusals leave (`PRINCIPAL_EVENTS`), an eighth of which is kept for callers with
+  fewer than 4 events waiting, so accounts that collude to fill the queue still leave room for the
+  actions of about a thousand others. Events over a share, or dropped because the queue is full, are
+  counted per caller in the gap record (`principals.by_principal`, the most frequent 1000).
 - Keep the public key where the application and its operators cannot change it (the auditor, a
   repository, a ticket): verifying without `--public-key` fails (`--unpinned` checks consistency
   against the key in the trail and reports `UNVERIFIED: signer not pinned`). Each run prints an

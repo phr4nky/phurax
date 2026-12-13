@@ -27,6 +27,11 @@
 //! of each source (client address, an IPv6 client by its `/64`; else the
 //! subject) and action in a minute, so a flood of cheap `401`s does not
 //! hide the first refused login or API key of the same or another client.
+//! Other events (those of authenticated callers) take at most
+//! [`PER_PRINCIPAL`] places per caller and [`PRINCIPAL_EVENTS`] together,
+//! an eighth of which is kept for callers with fewer than
+//! [`FEW_PER_PRINCIPAL`] events waiting: accounts that collude to fill the
+//! queue still leave room for the actions of about a thousand others.
 //! A flood beyond that never blocks the request that logs an event: the
 //! event is dropped and counted (`audit_trail_dropped_total`), and the next
 //! record of the chain is an `audit_trail.dropped` event with the count
@@ -82,6 +87,16 @@ pub const REFUSALS: usize = QUEUE / 2;
 /// endpoint cannot crowd out the actions of others.
 pub const PER_PRINCIPAL: usize = QUEUE / 16;
 
+/// Most events that are not refusals waiting for the writer (the places
+/// [`REFUSALS`] leaves). An eighth of them is kept for callers with fewer
+/// than [`FEW_PER_PRINCIPAL`] events waiting, so callers that together
+/// fill the rest (several accounts at their share) still leave room for
+/// the actions of about a thousand others.
+pub const PRINCIPAL_EVENTS: usize = QUEUE - REFUSALS;
+
+/// Events a caller may have waiting and still get one of the kept places.
+pub const FEW_PER_PRINCIPAL: usize = 4;
+
 /// Most (source, action) pairs of dropped refusals an
 /// `audit_trail.dropped` record names; the rest are counted together.
 pub const DROPPED_SOURCES: usize = 1000;
@@ -109,8 +124,11 @@ struct Refusals {
     tally: Mutex<Tally>,
     /// Most events of one caller waiting (events that are no refusals).
     per_principal: usize,
-    /// Events waiting per caller (callers with none are removed).
-    principals: Mutex<HashMap<String, usize>>,
+    /// Most events that are not refusals waiting, of all callers.
+    principal_events: usize,
+    /// Events waiting per caller (callers with none are removed), and in
+    /// total.
+    principals: Mutex<(HashMap<String, usize>, usize)>,
 }
 
 #[derive(Default)]
@@ -162,27 +180,38 @@ impl Refusals {
             network_firsts: (max / 2 - max / 4).div_ceil(128).max(1),
             tally: Mutex::new(Tally::default()),
             per_principal: PER_PRINCIPAL,
-            principals: Mutex::new(HashMap::new()),
+            principal_events: PRINCIPAL_EVENTS,
+            principals: Mutex::new((HashMap::new(), 0)),
         }
     }
 
     /// Takes a place for an event of `principal`, if it has fewer than
-    /// `per_principal` waiting.
+    /// `per_principal` waiting and there is room: in the open places, or
+    /// in the eighth kept for callers with fewer than
+    /// [`FEW_PER_PRINCIPAL`] waiting.
     fn take_principal(&self, principal: &str) -> bool {
-        let mut waiting = self.principals.lock().unwrap_or_else(|e| e.into_inner());
-        let n = waiting.entry(principal.to_string()).or_default();
-        if *n >= self.per_principal {
+        let mut guard = self.principals.lock().unwrap_or_else(|e| e.into_inner());
+        let (waiting, total) = &mut *guard;
+        let n = waiting.get(principal).copied().unwrap_or(0);
+        if n >= self.per_principal {
             return false;
         }
-        *n += 1;
+        let open = self.principal_events - self.principal_events / 8;
+        if *total >= open && !(n < FEW_PER_PRINCIPAL && *total < self.principal_events) {
+            return false;
+        }
+        *waiting.entry(principal.to_string()).or_default() += 1;
+        *total += 1;
         true
     }
 
     /// Gives back the place of an event of `principal`.
     fn release_principal(&self, principal: &str) {
-        let mut waiting = self.principals.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.principals.lock().unwrap_or_else(|e| e.into_inner());
+        let (waiting, total) = &mut *guard;
         if let Some(n) = waiting.get_mut(principal) {
             *n = n.saturating_sub(1);
+            *total = total.saturating_sub(1);
             if *n == 0 {
                 waiting.remove(principal);
             }
@@ -233,6 +262,13 @@ impl Refusals {
     #[cfg(test)]
     fn with_share(mut self, n: usize) -> Self {
         self.per_principal = n;
+        self
+    }
+
+    /// The same with `n` places for events that are not refusals.
+    #[cfg(test)]
+    fn with_principal_events(mut self, n: usize) -> Self {
+        self.principal_events = n;
         self
     }
 
@@ -692,8 +728,12 @@ fn queue_sink(
             };
             refusals.release(quota);
             if let mpsc::error::TrySendError::Full(_) = e {
-                if let Some(pair) = pair {
-                    refusals.dropped(pair);
+                // Counted against its source or caller, so the gap record
+                // names whose events were dropped.
+                match (pair, quota) {
+                    (Some(pair), _) => refusals.dropped(pair),
+                    (None, Quota::Principal(p)) => refusals.dropped_principal(p),
+                    (None, Quota::Refusal) => {}
                 }
                 drop_one();
             }
@@ -936,6 +976,63 @@ mod tests {
             by("TEST-flooder", event("report.export", 200, None)),
         );
         assert_eq!(drain(&mut rx, &refusals), ["report.export"]);
+    }
+
+    /// K68: callers that together fill the places of events that are not
+    /// refusals (several accounts at their share) still leave the kept
+    /// places to others, and an event dropped because the queue is full is
+    /// named in the gap record under its caller.
+    #[tokio::test]
+    async fn colluding_callers_leave_room_for_others() {
+        // A queue of 64 places, 16 per caller: four colluders fill it.
+        let (tx, mut rx) = mpsc::channel::<Message>(64);
+        let dropped = Arc::new(AtomicU64::new(0));
+        let refusals = Arc::new(Refusals::new(4).with_share(16).with_principal_events(64));
+        let sink = queue_sink(tx, dropped.clone(), refusals.clone());
+        for who in 0..4 {
+            for _ in 0..100 {
+                sink(
+                    "INFO",
+                    by(
+                        &format!("TEST-colluder{who}"),
+                        event("report.export", 200, None),
+                    ),
+                );
+            }
+        }
+        for who in 0..8 {
+            sink(
+                "INFO",
+                by(
+                    &format!("TEST-victim{who}"),
+                    event("payment.refund", 200, None),
+                ),
+            );
+        }
+        let got = drain(&mut rx, &refusals);
+        assert_eq!(got.len(), 64);
+        assert_eq!(got.iter().filter(|a| *a == "payment.refund").count(), 8);
+
+        // The channel itself full: the dropped events are attributed.
+        let (tx, mut rx) = mpsc::channel::<Message>(4);
+        let dropped = Arc::new(AtomicU64::new(0));
+        let refusals = Arc::new(Refusals::new(4));
+        let sink = queue_sink(tx, dropped.clone(), refusals.clone());
+        for _ in 0..10 {
+            sink(
+                "INFO",
+                by("TEST-flooder", event("report.export", 200, None)),
+            );
+        }
+        assert_eq!(dropped.load(Ordering::Relaxed), 6);
+        let (key, _) = key("", Profile::Test).unwrap();
+        let mut writer = Writer::new("t/1", key);
+        writer.start(&now(), Map::new()).unwrap();
+        let record = note_dropped(&mut writer, &dropped, &refusals)
+            .unwrap()
+            .unwrap();
+        assert!(record.contains("TEST-flooder"), "{record}");
+        assert_eq!(drain(&mut rx, &refusals).len(), 4);
     }
 
     /// Refused and cancelled outcomes (LLM refusals, mTLS
