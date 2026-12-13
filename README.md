@@ -357,12 +357,13 @@ impl Shop {
   bodies; the agent gets `structuredContent.errors` (`field`, `code`, `message`) to fix its call.
 - Tool output and resource content are scanned for prompt injection: invisible Unicode (zero-width,
   bidi overrides, tag characters, control characters other than tab and line breaks) is removed
-  and findings are logged, or the output is withheld (`mcp.output_guard = "block"`). The scanner normalises Unicode first (NFKD, combining marks
-  dropped, Cyrillic, Greek, Armenian, Cherokee, Coptic, Lisu, Latin small capital and IPA
-  look-alikes, and every other character Unicode's confusables data (UTS #39, 18.0.0) gives a single
-  Latin letter as prototype, read as Latin, with `I`, `l` and vertical bars read as one letter;
-  invisible characters standing in for spaces read as spaces). Phrases are matched across line
-  breaks and blank lines. The tool schemas of remote MCP servers are scanned as text, not as escaped
+  and findings are logged, or the output is withheld (`mcp.output_guard = "block"`). The scanner
+  normalises Unicode first (NFKD, combining marks dropped, Cyrillic, Greek, Armenian, Cherokee,
+  Coptic, Lisu, Latin small capital and IPA look-alikes, and every other character Unicode's
+  confusables data (UTS #39, 18.0.0) gives a single Latin letter as prototype, read as Latin, with
+  `I`, `l` and vertical bars read as one letter; invisible characters standing in for spaces read
+  as spaces). Phrases are matched across line breaks and blank lines; role markers (`system:`)
+  also after indentation and after any line break (CR, VT, FF, NEL, U+2028, U+2029). The tool schemas of remote MCP servers are scanned as text, not as escaped
   JSON.
 
 For text you pass to a model yourself, `phurax::ai::guard` has `scan`, `sanitize` and

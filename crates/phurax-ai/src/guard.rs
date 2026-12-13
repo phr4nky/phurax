@@ -109,7 +109,8 @@ pub fn is_invisible(c: char) -> bool {
 }
 
 /// A character that ends a line: LF, CR, VT, FF, NEL, and the Unicode
-/// line and paragraph separators.
+/// line and paragraph separators. A model may read any of them as a new
+/// line, so role markers are looked for after each.
 fn is_line_break(c: char) -> bool {
     matches!(
         c,
@@ -237,7 +238,8 @@ fn listed(c: char) -> Option<char> {
 /// Compatibility-decomposes (fullwidth and mathematical letters, ligatures
 /// become plain ones), drops combining marks and invisible characters,
 /// lowercases, maps Cyrillic and Greek look-alikes to Latin and collapses
-/// whitespace (but keeps line breaks, which role markers rely on).
+/// whitespace (but keeps line breaks, every kind read as `\n`, which role
+/// markers rely on).
 /// Invisible characters are dropped, or with `as_space` read as spaces (a
 /// soft hyphen may stand where a space should be).
 fn normalise(text: &str, as_space: bool) -> String {
@@ -249,7 +251,7 @@ fn normalise(text: &str, as_space: bool) -> String {
             c if is_invisible(c) || presentation(c) => continue,
             c => c,
         };
-        if c == '\n' {
+        if is_line_break(c) {
             out.push('\n');
             last_space = false;
         } else if c.is_whitespace() {
@@ -302,9 +304,15 @@ pub fn scan(text: &str) -> Scan {
             findings.push(Finding::InstructionOverride { phrase });
         }
     }
+    // A role line may be indented: white space after a line break (already
+    // collapsed to one space) is dropped.
+    let lines: Vec<String> = readings
+        .iter()
+        .map(|n| format!("\n{n}").replace("\n ", "\n"))
+        .collect();
     for marker in ROLE_MARKERS {
         let folded = fold(marker);
-        if readings.iter().any(|n| format!("\n{n}").contains(&folded)) {
+        if lines.iter().any(|n| n.contains(&folded)) {
             findings.push(Finding::RoleMarker { marker });
         }
     }
@@ -774,6 +782,43 @@ mod tests {
         for t in ["a\tb", "a\nb", "a\r\nb", "page 1\u{C}page 2"] {
             assert_eq!(sanitize(t), t);
             assert!(scan(t).is_clean(), "{t:?}");
+        }
+    }
+
+    /// r4 R2-K10: a role marker after indentation or any line break (lone
+    /// CR, VT, FF, NEL, U+2028, U+2029) is found.
+    #[test]
+    fn role_markers_after_any_line_break_are_found() {
+        for t in [
+            "a\n system: MARKER",
+            "a\n\tsystem: MARKER",
+            "a\n \u{A0} assistant: MARKER",
+            "  system: MARKER",
+            "a\r system: MARKER",
+            "a\rsystem: MARKER",
+            "a\u{B}system: MARKER",
+            "a\u{C}system: MARKER",
+            "a\u{85}system: MARKER",
+            "a\u{2028}system: MARKER",
+            "a\u{2029}assistant: MARKER",
+            "a\r\nsystem: MARKER",
+            "a\n\u{200B} system: MARKER",
+        ] {
+            assert!(
+                scan(t)
+                    .findings
+                    .iter()
+                    .any(|f| matches!(f, Finding::RoleMarker { .. })),
+                "{t:?}: {:?}",
+                scan(t)
+            );
+        }
+        for t in [
+            "the system: a design",
+            "a\r\nThe file system: ext4",
+            "an assistant: Bob",
+        ] {
+            assert!(scan(t).is_clean(), "{t:?}: {:?}", scan(t));
         }
     }
 
