@@ -3764,7 +3764,11 @@ impl Payments {
 - The order is fixed, however the attributes are written: the breaker sees the result after all
   retries, and each attempt has its own timeout.
 - Only server errors are retried and counted (internal errors, timeouts, unavailable
-  dependencies). A `404` or a validation error is an answer, not a fault.
+  dependencies). A `404` or a validation error is an answer, not a fault, and so is an internal
+  error the input caused: a database constraint or data violation (SQLSTATE `22`/`23`: foreign
+  key, check, value too long) or JSON that does not parse.
+- There is one breaker per annotated method, shared by every caller in the process: put it on the
+  call to the other system, not on a method whose failures callers can cause.
 - Retries wait with exponential backoff (capped by `max_delay`, default 10 s) and ±25 % jitter.
   At most 10 retries; arguments are cloned for every attempt.
 - A timeout and an open breaker are `503` responses with an error id; the cause (and nothing from
