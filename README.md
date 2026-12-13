@@ -2092,19 +2092,20 @@ cargo-phurax pki issue billing.shop.internal     # pki/billing.shop.internal.{cr
 
 New projects ignore `/pki/` and `*.key` in git and Docker (`.gitignore`, `.dockerignore`). Keys are
 refused where they would leak: in a git work tree that does not ignore them (or where git cannot
-tell, e.g. git is missing), or in a Docker build context whose ignore files do not exclude them. BuildKit reads `<Dockerfile>.dockerignore` next to a
-Dockerfile in place of `.dockerignore`, so every ignore file of the context (`.dockerignore`,
-`Dockerfile.dockerignore`, `prod.Dockerfile.dockerignore`, …) must exclude the keys, and a
-Dockerfile (`Dockerfile`, `Containerfile`, `Dockerfile.prod`, `app.Dockerfile`, …) without its own
-ignore file needs a `.dockerignore`. Every directory from the key's directory up to the project top
-counts as a possible context, not only the nearest one. A Dockerfile in another directory of the
-project (`docker/Dockerfile`) is checked as if it were built with the nearest directory above both
-it and the key as context (`docker build -f docker/Dockerfile .`): its own
-`docker/Dockerfile.dockerignore` (paths relative to that context), or else the context's
-`.dockerignore`, must exclude the keys. Use `--dir` outside the repository, or `--allow-unignored`
-to turn the refusal into a warning. `pki issue` reads `ca.crt` and `ca.key` only as regular files
-(no symbolic link, at most 4 MiB) and warns when git tracks `ca.key`. `pki` never lets git discover a repository inside the key
-directory, and writes no file through a symbolic link.
+tell, e.g. git is missing), or in a Docker build context whose ignore files do not exclude them.
+BuildKit reads `<Dockerfile>.dockerignore` next to a Dockerfile in place of `.dockerignore`, so
+every ignore file of the context (`.dockerignore`, `Dockerfile.dockerignore`,
+`prod.Dockerfile.dockerignore`, …) must exclude the keys, and a Dockerfile (`Dockerfile`,
+`Containerfile`, `Dockerfile.prod`, `app.Dockerfile`, …) without its own ignore file needs a
+`.dockerignore`. Every directory from the key's directory up to the project top counts as a possible
+context, not only the nearest one. A Dockerfile in another directory of the project
+(`docker/Dockerfile`) is checked as if it were built with the nearest directory above both it and
+the key as context (`docker build -f docker/Dockerfile .`): its own `docker/Dockerfile.dockerignore`
+(paths relative to that context), or else the context's `.dockerignore`, must exclude the keys. Use
+`--dir` outside the repository, or `--allow-unignored` to turn the refusal into a warning.
+`pki issue` reads `ca.crt` and `ca.key` only as regular files (no symbolic link, at most 4 MiB) and
+warns when git tracks `ca.key`. `pki` never lets git discover a repository inside the key directory,
+and writes no file through a symbolic link.
 
 ```toml
 [server.tls]
@@ -2921,19 +2922,19 @@ BREAKING: existing clients may stop working (fails --check)
 
 - **Security** (listed first): an endpoint, MCP tool, resource, prompt or GraphQL field that became
   public or is new and public; an endpoint that is new for signed links or became one
-  (`#[signed_url]`: whoever holds a link calls it without credentials); a rule that lets more callers in (a role or permission added to the
-  allow list — any one of them suffices — or roles replaced by `#[authenticated]`); a rate limit
-  removed or raised, or a longer window that admits a larger burst (`60/min` to `3600/h`);
-  `#[audited]` or a middleware removed; a tool marked destructive or no longer
-  `read_only` (`security:writes:tool <name>`).
+  (`#[signed_url]`: whoever holds a link calls it without credentials); a rule that lets more
+  callers in (a role or permission added to the allow list — any one of them suffices — or roles
+  replaced by `#[authenticated]`); a rate limit removed or raised, or a longer window that admits a
+  larger burst (`60/min` to `3600/h`); `#[audited]` or a middleware removed; a tool marked
+  destructive or no longer `read_only` (`security:writes:tool <name>`).
 - **Breaking**: an endpoint removed or its method changed, a path parameter renamed, the success
   status changed, a new required query or header parameter; in a request body a new required
   property, a changed type or a removed enum value; in a response a removed property, a changed
   type or one that may be missing or `null` now; a content type removed. Schemas come from the
   OpenAPI document (feature `openapi`), with `$ref`s followed; a change api-diff does not analyse
   (`oneOf` with data, `allOf`, …) is reported as `breaking:review:…`.
-- **Tightened** (listed, never fails): fewer callers allowed, a lower rate limit (lower rate and no larger burst). Clients without
-  the new rights get 401/403.
+- **Tightened** (listed, never fails): fewer callers allowed, a lower rate limit (lower rate and no
+  larger burst). Clients without the new rights get 401/403.
 - **Compatible**: new endpoints, optional parameters and properties, new response properties, new
   enum values in a response (with a note: strict clients may reject a value they do not know).
 - `--check` fails on security and breaking changes. An intended one is accepted by its key, with a
@@ -4247,7 +4248,8 @@ kubectl apply -f kubernetes.yaml
 - Service, NetworkPolicy (only the HTTP port is reachable, and only from pods of the own namespace
   and of the namespaces you name with `--allow-namespace` (repeatable, e.g. your Prometheus) or
   `--ingress-namespace`; `--allow-all-namespaces` admits every pod in the cluster) and, with more
-  than one replica, a PodDisruptionBudget. Resource requests and limits are set (100m/1 CPU, 128Mi/512Mi).
+  than one replica, a PodDisruptionBudget. Resource requests and limits are set (100m/1 CPU,
+  128Mi/512Mi).
 - The NetworkPolicy also restricts egress: pods reach other pods and the internet, but not the cloud
   credential endpoints: all of link-local `169.254.0.0/16` (instance metadata `169.254.169.254`, GKE
   metadata server `169.254.169.252`, ECS task credentials `169.254.170.2`, EKS Pod Identity Agent
@@ -4270,14 +4272,14 @@ cargo-phurax kube --image ghcr.io/acme/orders:1.4.0 --namespace shop \
 
 - `--host` adds an Ingress that serves the host over TLS only, using the Secret `--tls-secret`
   (default `<name>-tls`). `--cert-manager-issuer` lets cert-manager issue it. It needs
-  `--ingress-namespace`, the ingress controller's namespace, which the NetworkPolicy then admits
-  (or `--allow-all-namespaces`). The
-  Ingress does not publish the management routes: `/q` and everything below it go to a Service
-  without endpoints (`<name>-closed`), so the controller answers 503. Probes and scrapers in an
-  admitted namespace reach `/q/health` and `/q/metrics` on the pod directly. To let an external monitor reach
-  `/q/health/ready`, add an Exact path for it to the application's Service. The manifest's comment
-  says to list only the ingress controller (its pod IPs, a range only its pods get, or its
-  Service's source range) in `[http.rate_limit] trusted_proxies`, never the whole pod network.
+  `--ingress-namespace`, the ingress controller's namespace, which the NetworkPolicy then admits (or
+  `--allow-all-namespaces`). The Ingress does not publish the management routes: `/q` and everything
+  below it go to a Service without endpoints (`<name>-closed`), so the controller answers 503.
+  Probes and scrapers in an admitted namespace reach `/q/health` and `/q/metrics` on the pod
+  directly. To let an external monitor reach `/q/health/ready`, add an Exact path for it to the
+  application's Service. The manifest's comment says to list only the ingress controller (its pod
+  IPs, a range only its pods get, or its Service's source range) in
+  `[http.rate_limit] trusted_proxies`, never the whole pod network.
 - `--max-replicas` adds a HorizontalPodAutoscaler between `--replicas` and that bound at
   `--cpu-target` percent CPU, with a five-minute scale-down window. The Deployment then leaves
   the replica count to it, so `kubectl apply` does not reset it.
