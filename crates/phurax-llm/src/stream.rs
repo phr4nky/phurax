@@ -362,21 +362,38 @@ fn remember_last_word(before: &mut String, out: &str) {
     }
 }
 
+/// The longest line of a server-sent event stream that is read (bytes).
+/// Provider events are small JSON objects; the rest of a longer line is
+/// skipped up to its end.
+const MAX_SSE_LINE: usize = 1 << 20;
+
 /// Server-sent events from a byte stream: the `data` of each event.
 #[derive(Default)]
 pub(crate) struct SseParser {
     buf: Vec<u8>,
     data: String,
+    /// The bytes of `buf` already searched for a line end: each byte is
+    /// looked at once, however the stream is cut into chunks.
+    scanned: usize,
+    /// Inside a line longer than [`MAX_SSE_LINE`], skipped to its end.
+    skipping: bool,
 }
 
 impl SseParser {
     pub(crate) fn push(&mut self, chunk: &[u8]) -> Vec<String> {
         self.buf.extend_from_slice(chunk);
         let mut events = Vec::new();
-        while let Some(end) = self.buf.iter().position(|b| *b == b'\n') {
-            let line: Vec<u8> = self.buf.drain(..=end).collect();
-            let line = String::from_utf8_lossy(&line);
-            let line = line.trim_end_matches(['\n', '\r']);
+        let mut start = 0;
+        while let Some(off) = self.buf[self.scanned..].iter().position(|b| *b == b'\n') {
+            let end = self.scanned + off;
+            self.scanned = end + 1;
+            if std::mem::take(&mut self.skipping) {
+                start = self.scanned;
+                continue;
+            }
+            let line = String::from_utf8_lossy(&self.buf[start..end]);
+            start = self.scanned;
+            let line = line.trim_end_matches('\r');
             if line.is_empty() {
                 if !self.data.is_empty() {
                     events.push(std::mem::take(&mut self.data));
@@ -387,6 +404,21 @@ impl SseParser {
                 }
                 self.data.push_str(data.strip_prefix(' ').unwrap_or(data));
             }
+        }
+        self.scanned = self.buf.len();
+        // One drain per chunk, not per line.
+        self.buf.drain(..start);
+        self.scanned -= start;
+        if self.buf.len() > MAX_SSE_LINE {
+            if !self.skipping {
+                tracing::warn!(
+                    max = MAX_SSE_LINE,
+                    "a line of the model's event stream is too long: skipped"
+                );
+            }
+            self.skipping = true;
+            self.buf.clear();
+            self.scanned = 0;
         }
         events
     }
@@ -527,6 +559,36 @@ mod tests {
         let text = "data: Grüße\n\n".as_bytes();
         assert!(p.push(&text[..9]).is_empty());
         assert_eq!(p.push(&text[9..]), ["Grüße"]);
+    }
+
+    /// R2-K20: a long line, in small chunks, is searched once (linear
+    /// time), and one past `MAX_SSE_LINE` is skipped without growing the
+    /// buffer; the events after it still arrive.
+    #[test]
+    fn long_sse_lines_cost_linear_time_and_bounded_memory() {
+        let mut p = SseParser::default();
+        let chunk = [b'x'; 256];
+        let started = std::time::Instant::now();
+        for _ in 0..(4 << 20) / chunk.len() {
+            assert!(p.push(&chunk).is_empty());
+            assert!(p.buf.len() <= MAX_SSE_LINE);
+        }
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(p.push(b"\ndata: ok\n\n"), ["ok"]);
+        // A line just under the bound is read whole.
+        let mut p = SseParser::default();
+        let long = "y".repeat(MAX_SSE_LINE - 16);
+        for piece in format!("data: {long}\n").as_bytes().chunks(1000) {
+            assert!(p.push(piece).is_empty());
+        }
+        assert_eq!(p.push(b"\n"), [long]);
+        // Many lines in one chunk.
+        let many = "data: a\n\n".repeat(10_000);
+        assert_eq!(p.push(many.as_bytes()).len(), 10_000);
     }
 
     fn collect(rx: &mut mpsc::UnboundedReceiver<Item>) -> Vec<String> {
