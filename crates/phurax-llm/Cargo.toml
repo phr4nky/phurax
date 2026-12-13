@@ -26,6 +26,7 @@ async-trait.workspace = true
 inventory.workspace = true
 metrics.workspace = true
 regex.workspace = true
+regex-syntax.workspace = true
 schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true

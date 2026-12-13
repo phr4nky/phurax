@@ -474,9 +474,11 @@ What every call gets:
   right around it would make the value part of another e-mail address or host
   (`[EMAIL_1].evil.example`, `[IBAN_1]@evil.example`, `x.[EMAIL_1]`; streams hold a placeholder back
   until the next characters decide this, at most 256 bytes, or the answer ends). There a placeholder
-  stays a placeholder, also across stream pieces; `<[EMAIL_1]>` alone gets the value back. The
-  built-in patterns match ASCII digits only. Invisible and bidirectional control characters are
-  removed from the messages.
+  stays a placeholder, also across stream pieces; `<[EMAIL_1]>` alone gets the value back. A value
+  with a markup character (`` < > " ' ` = [ ] \ ``, or a leading `(` or trailing `)`) is never put
+  back, and an own pattern that can match one (`TICKET-\\S+`, `.+`) is a startup error: name the
+  characters instead (`TICKET-[A-Za-z0-9-]+`). The built-in patterns match ASCII digits only.
+  Invisible and bidirectional control characters are removed from the messages.
 - **Answers are checked before they leave.** Secrets (private keys, AWS, GitHub, Anthropic,
   OpenAI, Slack, Google and Stripe keys, JSON web tokens, connection strings with a password, the
   `api_key`s of `[llm.models]`) and personal data the model wrote itself become

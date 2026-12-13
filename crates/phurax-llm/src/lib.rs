@@ -624,6 +624,9 @@ pub struct PiiConfig {
     /// Put the values back into the answer (default true).
     pub restore: Option<bool>,
     /// Patterns of your own, by placeholder label: `employee = "E-\\d{6}"`.
+    /// A pattern that can match a markup character (`` < > " ' ` = ( ) [ ]
+    /// \ ``, as `\S` or `.` can) is refused at startup: its value, put back
+    /// into the answer, could open a tag or link the answer guard never saw.
     pub patterns: BTreeMap<String, String>,
 }
 

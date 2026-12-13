@@ -3606,6 +3606,7 @@ dependencies = [
  "phurax-web",
  "pulldown-cmark",
  "regex",
+ "regex-syntax",
  "schemars",
  "serde",
  "serde_json",
