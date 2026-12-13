@@ -525,7 +525,9 @@ pub(crate) fn tag(text: &str, start: usize, budget: &mut Budget) -> Parse<Tag> {
 /// and image destinations (`](…)`, also `<…>` with spaces), reference
 /// definitions (`[ref]: …`), autolinks (`<…@…>`) and whole HTML tags (every
 /// attribute value; also what a placeholder put back after `<` makes one). A destination or definition the text ends in runs to
-/// the end; what the budget does not cover counts as a link too.
+/// the end, and so does a tag in a block quote or with a quoted value
+/// across lines (a renderer may end it later than this reader does); what
+/// the budget does not cover counts as a link too.
 ///
 /// Every position where a renderer may begin one is read, also inside a
 /// construct already found (ranges overlap): a code span, comment, CDATA
@@ -543,8 +545,11 @@ pub(crate) fn link_ranges(text: &str) -> Vec<Range<usize>> {
         }
         if tag_start(text, i) {
             match tag(text, i, &mut budget) {
-                // In a block quote the tag may go on after this end.
-                Parse::Done(t) if quote_marker_inside(text, i..t.end) => out.push(i..b.len()),
+                // In a block quote, or after a value across lines, the tag
+                // may go on after this end.
+                Parse::Done(t) if t.multiline_value || quote_marker_inside(text, i..t.end) => {
+                    out.push(i..b.len());
+                }
                 Parse::Done(t) => out.push(i..t.end),
                 // A tag the text ends in: a renderer closes it with its own
                 // markup, everything up to the end is in it.
@@ -559,7 +564,7 @@ pub(crate) fn link_ranges(text: &str) -> Vec<Range<usize>> {
             // (`<[EMAIL_1] style=…>` becomes `<ada@… style=…>`).
             if b.get(i + 1).is_some_and(|c| !html_space(*c)) {
                 match tag(text, i, &mut budget) {
-                    Parse::Done(t) if quote_marker_inside(text, i..t.end) => {
+                    Parse::Done(t) if t.multiline_value || quote_marker_inside(text, i..t.end) => {
                         out.push(i..b.len());
                     }
                     Parse::Done(t) => out.push(i..t.end),
