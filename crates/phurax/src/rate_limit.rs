@@ -807,6 +807,31 @@ impl RateLimits {
     }
 }
 
+impl RateLimits {
+    /// Counts a request of `principal` to `path`: the `429` if it is over a
+    /// limit.
+    async fn refusal(&self, principal: &Principal, path: &str) -> Option<Response> {
+        let now = unix_now();
+        let window = now / WINDOW_SECS;
+        let scope = self.exceeded(principal, window).await?;
+        let retry_after = ((window + 1) * WINDOW_SECS).saturating_sub(now).max(1);
+        tracing::warn!(target: "phurax::audit", action = "rate_limit", scope, subject = %principal.subject, tenant = principal.tenant.as_deref().unwrap_or(""), path = %path, "rate limit exceeded");
+        Some(too_many(scope, retry_after))
+    }
+}
+
+/// Principals that routes attach after this layer ran (WebSocket tickets,
+/// signed links) are counted there, through this.
+impl phurax_web::RouteLimiter for RateLimits {
+    fn refuse<'a>(
+        &'a self,
+        principal: &'a Principal,
+        path: &'a str,
+    ) -> BoxFuture<'a, Option<Response>> {
+        Box::pin(self.refusal(principal, path))
+    }
+}
+
 async fn limit(limits: RateLimits, req: Request, next: Next) -> Response {
     if phurax_web::hardening::is_health_route(&req) {
         return next.run(req).await;
@@ -814,14 +839,22 @@ async fn limit(limits: RateLimits, req: Request, next: Next) -> Response {
     let Some(principal) = req.extensions().get::<Principal>().cloned() else {
         return next.run(req).await;
     };
-    let now = unix_now();
-    let window = now / WINDOW_SECS;
-    let Some(scope) = limits.exceeded(&principal, window).await else {
-        return next.run(req).await;
-    };
-    let retry_after = ((window + 1) * WINDOW_SECS).saturating_sub(now).max(1);
-    tracing::warn!(target: "phurax::audit", action = "rate_limit", scope, subject = %principal.subject, tenant = principal.tenant.as_deref().unwrap_or(""), path = %req.uri().path(), "rate limit exceeded");
-    too_many(scope, retry_after)
+    match limits.refusal(&principal, req.uri().path()).await {
+        Some(refused) => refused,
+        None => next.run(req).await,
+    }
+}
+
+/// The global limits on `router`: counted per request here, and for
+/// principals that a route attaches later (WebSocket tickets, signed links)
+/// on that route.
+fn limit_router(router: Router, limits: RateLimits) -> Router {
+    let route = phurax_web::__RouteLimits(Arc::new(limits.clone()));
+    router
+        .layer(axum::middleware::from_fn(
+            move |req: Request, next: Next| limit(limits.clone(), req, next),
+        ))
+        .layer(axum::Extension(route))
 }
 
 fn too_many(scope: &'static str, retry_after: u64) -> Response {
@@ -962,10 +995,7 @@ impl Extension for RateLimitExtension {
         if !limits.enabled() {
             return Ok(with_store(router));
         }
-        let global = limits.clone();
-        Ok(with_store(router.layer(axum::middleware::from_fn(
-            move |req: Request, next: Next| limit(global.clone(), req, next),
-        ))))
+        Ok(with_store(limit_router(router, limits.clone())))
     }
 }
 
@@ -1128,6 +1158,54 @@ mod tests {
         for path in ["/q/health", "/q/health/ready"] {
             assert_eq!(call(path).await, StatusCode::OK, "{path}");
         }
+    }
+
+    /// A principal a route attaches after the global layer (a signed
+    /// link's subject; a WebSocket ticket's the same way) is counted
+    /// against the global per-principal limit too.
+    #[tokio::test]
+    async fn principals_attached_by_a_route_are_counted() {
+        struct Links;
+        impl phurax_web::SignedUrlVerifier for Links {
+            fn verify(
+                &self,
+                _: &axum::http::Method,
+                _: &axum::http::Uri,
+            ) -> std::result::Result<phurax_core::SignedUrlGrant, &'static str> {
+                Ok(phurax_core::SignedUrlGrant::__verified(
+                    Some("alice".into()),
+                    "k1".into(),
+                    u64::MAX / 2,
+                ))
+            }
+        }
+        let limits = RateLimits::new(2, 0, Arc::new(MemoryRateStore::default()));
+        let router = axum::Router::new()
+            .route(
+                "/file",
+                axum::routing::get(|p: Principal| async move { p.subject }),
+            )
+            .route_layer(axum::middleware::from_fn(|req: Request, next: Next| {
+                phurax_web::__guard(phurax_core::Access::SignedUrl, None, req, next)
+            }))
+            .layer(axum::Extension(phurax_web::__SignedUrls(Arc::new(Links))));
+        let router = limit_router(router, limits);
+        let call = || {
+            let req = Request::builder()
+                .uri("/file?sig=x")
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let router = router.clone();
+            async move {
+                tower::ServiceExt::oneshot(router, req)
+                    .await
+                    .unwrap()
+                    .status()
+            }
+        };
+        assert_eq!(call().await, StatusCode::OK);
+        assert_eq!(call().await, StatusCode::OK);
+        assert_eq!(call().await, StatusCode::TOO_MANY_REQUESTS);
     }
 
     #[tokio::test]

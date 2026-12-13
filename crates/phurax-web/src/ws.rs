@@ -897,14 +897,15 @@ struct TicketPrincipal(Principal);
 /// `#[controller]`, outside the access guard): the only place a ticket's
 /// principal becomes the request's [`Principal`]. A handshake with a ticket
 /// sent to any other endpoint stays anonymous, so a ticket cannot run a
-/// plain `GET` endpoint as its owner.
-pub(crate) fn admit_ticket(mut req: Request) -> Request {
+/// plain `GET` endpoint as its owner. `true` when it set the principal.
+pub(crate) fn admit_ticket(mut req: Request) -> (Request, bool) {
     if let Some(TicketPrincipal(principal)) = req.extensions_mut().remove::<TicketPrincipal>()
         && req.extensions().get::<Principal>().is_none()
     {
         req.extensions_mut().insert(principal);
+        return (req, true);
     }
-    req
+    (req, false)
 }
 
 /// Middleware: redeems a ticket offered on a WebSocket handshake. Only
@@ -1034,7 +1035,8 @@ mod tests {
             .insert(TicketPrincipal(Principal::new("alice", ["trader"])));
         // Before a WebSocket route admits it, the request has no principal.
         assert!(req.extensions().get::<Principal>().is_none());
-        let req = admit_ticket(req);
+        let (req, admitted) = admit_ticket(req);
+        assert!(admitted);
         assert_eq!(
             req.extensions().get::<Principal>().unwrap().subject,
             "alice"
@@ -1048,7 +1050,8 @@ mod tests {
         req.extensions_mut().insert(Principal::new("bob", ["user"]));
         req.extensions_mut()
             .insert(TicketPrincipal(Principal::new("alice", ["trader"])));
-        let req = admit_ticket(req);
+        let (req, admitted) = admit_ticket(req);
+        assert!(!admitted);
         assert_eq!(req.extensions().get::<Principal>().unwrap().subject, "bob");
     }
 
