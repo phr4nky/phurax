@@ -2701,7 +2701,10 @@ pub struct Customer {
   `trusted_proxies` cannot be told apart from a local client: list it there, or do not put a dev
   server behind it.
 - `cargo-phurax sbom` writes a CycloneDX SBOM (`--package <name> [--target <triple>]` limits it to
-  one binary and what it is built from); `cargo-phurax audit` runs the installed `cargo-deny` and
+  one binary and what it is built from; crates from crates.io get `pkg:cargo/<name>@<version>`,
+  from another registry or git a `repository_url` or `vcs_url` qualifier, and local crates
+  (members, path dependencies) no package URL but the property `phurax:source = path`);
+  `cargo-phurax audit` runs the installed `cargo-deny` and
   `cargo-audit` directly, so an `[alias]` in the checkout's `.cargo/config.toml` cannot redirect
   them. The CLI writes no output through a symbolic link and replaces files atomically.
 - **Call the binary, `cargo-phurax <command>`.** This README, the agent skill, the files

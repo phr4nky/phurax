@@ -2674,6 +2674,49 @@ fn built_from<'a>(meta: &'a serde_json::Value, root: &'a str) -> BTreeSet<&'a st
     seen
 }
 
+/// The package URL of a crate from `cargo metadata`'s `source`: plain
+/// `pkg:cargo/name@version` for crates.io, with `repository_url` for
+/// another registry and `vcs_url` for a git dependency. `None` for a
+/// workspace member or path dependency (no source): no registry has it.
+fn purl(name: &str, version: &str, source: Option<&str>) -> Option<String> {
+    fn encode(s: &str) -> String {
+        s.bytes()
+            .map(|b| {
+                if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
+                    (b as char).to_string()
+                } else {
+                    format!("%{b:02X}")
+                }
+            })
+            .collect()
+    }
+    let base = format!("pkg:cargo/{}@{}", encode(name), encode(version));
+    let source = source?;
+    const CRATES_IO: [&str; 2] = [
+        "registry+https://github.com/rust-lang/crates.io-index",
+        "sparse+https://index.crates.io/",
+    ];
+    if CRATES_IO.contains(&source) {
+        return Some(base);
+    }
+    if let Some(url) = source.strip_prefix("git+") {
+        // `git+<url>?rev#<commit>`: the commit pins it.
+        let (url, commit) = url.split_once('#').unwrap_or((url, ""));
+        let url = url.split_once('?').map_or(url, |(u, _)| u);
+        let vcs = if commit.is_empty() {
+            format!("git+{url}")
+        } else {
+            format!("git+{url}@{commit}")
+        };
+        return Some(format!("{base}?vcs_url={}", encode(&vcs)));
+    }
+    let url = source
+        .strip_prefix("registry+")
+        .or_else(|| source.strip_prefix("sparse+"))
+        .unwrap_or(source);
+    Some(format!("{base}?repository_url={}", encode(url)))
+}
+
 /// The CycloneDX document of `cargo metadata` output: the whole workspace,
 /// or with `package` that package (the root component) and what it is built
 /// from.
@@ -2719,8 +2762,15 @@ fn sbom_document(meta: &serde_json::Value, package: Option<&str>) -> Result<serd
             "bom-ref": id,
             "name": name,
             "version": version,
-            "purl": format!("pkg:cargo/{name}@{version}"),
         });
+        match purl(name, version, p["source"].as_str()) {
+            Some(purl) => c["purl"] = purl.into(),
+            // Local code: a pkg:cargo purl would name the crates.io crate
+            // of the same name and version, which scanners then match.
+            None => {
+                c["properties"] = serde_json::json!([{ "name": "phurax:source", "value": "path" }]);
+            }
+        }
         if let Some(l) = p["license"].as_str() {
             c["licenses"] = serde_json::json!([{ "expression": l }]);
         }
@@ -3590,6 +3640,51 @@ mod tests {
         assert_eq!(all["metadata"]["component"]["name"], "app");
         assert_eq!(names(&all).len(), 6);
         assert!(super::sbom_document(&meta, Some("serde")).is_err());
+    }
+
+    /// Only crates from a registry or git get a package URL, qualified when
+    /// it is not crates.io; local code (members, path dependencies) gets
+    /// none, so no scanner takes it for the crates.io crate of that name.
+    #[test]
+    fn sbom_purls_say_where_a_crate_comes_from() {
+        use super::purl;
+        let io = "registry+https://github.com/rust-lang/crates.io-index";
+        assert_eq!(
+            purl("serde", "1.0.0", Some(io)).unwrap(),
+            "pkg:cargo/serde@1.0.0"
+        );
+        assert_eq!(
+            purl("serde", "1.0.0", Some("sparse+https://index.crates.io/")).unwrap(),
+            "pkg:cargo/serde@1.0.0"
+        );
+        assert_eq!(
+            purl("x", "1.0.0", Some("sparse+https://corp.example/index/")).unwrap(),
+            "pkg:cargo/x@1.0.0?repository_url=https%3A%2F%2Fcorp.example%2Findex%2F"
+        );
+        assert_eq!(
+            purl(
+                "x",
+                "0.1.0",
+                Some("git+https://git.example/x?rev=v1#0123abc")
+            )
+            .unwrap(),
+            "pkg:cargo/x@0.1.0?vcs_url=git%2Bhttps%3A%2F%2Fgit.example%2Fx%400123abc"
+        );
+        assert_eq!(purl("x", "0.1.0", None), None);
+        let meta = serde_json::json!({
+            "workspace_members": ["app#1"],
+            "packages": [
+                { "id": "app#1", "name": "app", "version": "1.0.0" },
+                { "id": "path+file:///v/serde#1.0.0", "name": "serde", "version": "1.0.0" },
+            ],
+            "resolve": { "nodes": [{ "id": "app#1" }, { "id": "path+file:///v/serde#1.0.0" }] },
+        });
+        let bom = super::sbom_document(&meta, None).unwrap();
+        let serde = &bom["components"][0];
+        assert_eq!(serde["name"], "serde");
+        assert!(serde.get("purl").is_none(), "{serde}");
+        assert_eq!(serde["properties"][0]["value"], "path");
+        assert!(bom["metadata"]["component"].get("purl").is_none());
     }
 
     #[cfg(unix)]
