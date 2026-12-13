@@ -313,22 +313,19 @@ fn check_endpoint(cfg: &OtelConfig) -> Result<()> {
 /// (audit events) and the collector credentials of
 /// `OTEL_EXPORTER_OTLP_HEADERS` would otherwise cross the network in clear.
 fn check_transport(source: &str, endpoint: &str) -> Result<()> {
-    let lower = endpoint.trim().to_ascii_lowercase();
-    let Some(rest) = lower.strip_prefix("http://") else {
+    // Parsed exactly as reqwest parses it when it sends: a hand-made split
+    // of the authority would disagree on `\`, tabs or a missing `//`.
+    let Ok(url) = reqwest::Url::parse(endpoint.trim()) else {
+        return Err(Error::config(format!(
+            "{source} is not a URL of an OTLP/HTTP collector, e.g. https://otel-collector:4318"
+        )));
+    };
+    if url.scheme() != "http" {
         return Ok(());
-    };
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    let authority = authority.rsplit('@').next().unwrap_or("");
-    let host = if authority.starts_with('[') {
-        authority
-            .split(']')
-            .next()
-            .map(|h| format!("{h}]"))
-            .unwrap_or_default()
-    } else {
-        authority.split(':').next().unwrap_or("").to_string()
-    };
-    if matches!(host.as_str(), "localhost" | "127.0.0.1" | "[::1]") {
+    }
+    // Lowercase, IPv4 in dotted form, IPv6 in brackets.
+    let host = url.host_str().unwrap_or_default();
+    if matches!(host, "localhost" | "127.0.0.1" | "[::1]") {
         return Ok(());
     }
     Err(Error::config(format!(
@@ -790,6 +787,25 @@ mod tests {
         assert!(validate(&dev).is_ok());
         assert!(check_transport("x", "http://localhost.evil.example:4318").is_err());
         assert!(check_transport("x", "http://user@127.0.0.1.evil:80").is_err());
+        // R2-K23: the authority as the URL parser (and reqwest) sees it:
+        // `\` ends it for http, so the host is `evil.example`.
+        for off_box in [
+            "http://evil.example\\@127.0.0.1:4318",
+            "http://evil.example\\@localhost/v1/traces",
+            "HTTP://evil.example\\@[::1]:4318",
+            "http://evil.example\t\\@127.0.0.1",
+            "http:evil.example",
+            "http://",
+        ] {
+            assert!(check_transport("x", off_box).is_err(), "{off_box:?}");
+        }
+        for local in [
+            "http://LOCALHOST:4318",
+            "http://user@127.0.0.1:4318",
+            " http://127.0.0.1:4318/v1/logs ",
+        ] {
+            assert!(check_transport("x", local).is_ok(), "{local:?}");
+        }
     }
 
     /// Metric export started by `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` alone
