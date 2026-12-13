@@ -165,7 +165,7 @@ impl Batch {
 impl Drop for Batch {
     fn drop(&mut self) {
         if let Some(conn) = self.conn.take() {
-            crate::rollback_detached(conn);
+            crate::rollback_detached(conn, false);
         }
     }
 }

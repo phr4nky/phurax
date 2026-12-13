@@ -3111,6 +3111,16 @@ tx.commit().await?;
   `Connection::query`/`execute`. Such calls therefore cost a new connection. State set by a trigger
   is not detected: do not set session context in triggers, or use `client()`, which always closes
   the connection.
+- **Session state** an application leaves on a pooled connection does not reach the next request
+  (`db.reset_sessions`, default `true`): PostgreSQL connections are reset when they go back to the
+  pool (`SET SESSION AUTHORIZATION DEFAULT`, `RESET ALL`, `CLOSE ALL`, `UNLISTEN *`, advisory
+  locks released, `DISCARD TEMP`/`SEQUENCES`; settings from `db.url`, such as `options=-c …`, stay;
+  one extra round trip per release). Oracle sessions that ran hand-written SQL
+  (`db.with_connection`, `tx.with`) leave the pool instead of going back (a new session costs a
+  login; sessions taken from `db.pool()` directly are not covered). `db.reset_sessions = false`
+  turns both off. SQL Server closes such connections (see above). MySQL connections are **not**
+  reset: keep session variables (`SET @tenant`, `SET SESSION …`) out of shared connections, or
+  set them inside a transaction you end, on every use.
 - **Encryption in prod:** a database or Redis connection without TLS is a startup error in
   `prod`: `postgres://` without `sslmode=verify-full` (the default `prefer` counts as plaintext,
   `PGSSLMODE` too; `require` checks no certificate and `verify-ca` no host name, so both are

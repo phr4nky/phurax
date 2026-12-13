@@ -105,6 +105,8 @@ async fn backend_conformance() {
     tenants(&db, &run).await;
     #[cfg(phurax_db = "postgres")]
     folded_tenants(&db, &run).await;
+    #[cfg(phurax_db = "postgres")]
+    session_reset(&db).await;
     locks(&db, &run).await;
     #[cfg(phurax_db_tx)]
     processed(&db, &run).await;
@@ -334,6 +336,45 @@ async fn folded_tenants(db: &Db, run: &str) {
     let mine = docs.tenant(&acme);
     assert_eq!(mine.list_all().await.unwrap(), vec![plan.clone()]);
     assert!(mine.delete_by_id(&plan.id).await.unwrap());
+}
+
+/// Session state one request leaves on a pooled connection (here the
+/// custom setting an application's row-level security would read) is gone
+/// before the next one gets the connection (`db.reset_sessions`).
+#[cfg(phurax_db = "postgres")]
+async fn session_reset(db: &Db) {
+    use phurax::db::sqlx;
+
+    let mut conn = db.pool().acquire().await.unwrap();
+    sqlx::query("SELECT set_config('app.tenant', 'MARKER-acme', false)")
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    sqlx::query("SET application_name = 'MARKER'")
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    drop(conn);
+    // Every connection the pool can hand out, the released one included.
+    let max = db.pool().options().get_max_connections() as usize;
+    let mut all = Vec::new();
+    for _ in 0..max {
+        all.push(db.pool().acquire().await.unwrap());
+    }
+    for conn in &mut all {
+        let (tenant, name): (Option<String>, String) = sqlx::query_as(
+            "SELECT current_setting('app.tenant', true), current_setting('application_name')",
+        )
+        .fetch_one(&mut **conn)
+        .await
+        .unwrap();
+        assert_ne!(
+            tenant.as_deref(),
+            Some("MARKER-acme"),
+            "session state leaked"
+        );
+        assert_ne!(name, "MARKER", "session state leaked");
+    }
 }
 
 #[cfg(phurax_db = "postgres")]

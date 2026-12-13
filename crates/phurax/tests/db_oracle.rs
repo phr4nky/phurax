@@ -1,8 +1,9 @@
 //! What only Oracle needs checking: empty strings are `NULL`, quoted
 //! upper-case identifiers (reserved words as columns), positional binds,
 //! rollback of dropped transactions, concurrent claims of a message,
-//! `SKIP LOCKED` claims limited by fetching rather than `FETCH FIRST`, and
-//! `Timestamp` from every date type in a session that is not in UTC.
+//! `SKIP LOCKED` claims limited by fetching rather than `FETCH FIRST`,
+//! `Timestamp` from every date type in a session that is not in UTC, and
+//! sessions that ran hand-written SQL leaving the pool.
 //!
 //! ```text
 //! cargo test -p phurax --no-default-features --features oracle,devservices,testing --test db_oracle
@@ -93,6 +94,40 @@ async fn oracle_specifics() {
     concurrent_claims(&db, &run).await;
     outbox_limits(&db).await;
     timestamps(&db).await;
+    sessions_are_not_reused_after_own_sql(&db).await;
+}
+
+/// Session state set in hand-written SQL does not reach the next user of
+/// the pool (`db.reset_sessions`): such sessions leave the pool.
+async fn sessions_are_not_reused_after_own_sql(db: &Db) {
+    const FORMAT: &str =
+        "SELECT value FROM nls_session_parameters WHERE parameter = 'NLS_DATE_FORMAT'";
+    db.with_connection(|c| {
+        c.execute("ALTER SESSION SET NLS_DATE_FORMAT = 'YYYY \"MARKER\"'", &[])
+            .map(|_| ())
+    })
+    .await
+    .unwrap();
+    let mut tx = db.begin().await.unwrap();
+    tx.with(|c| {
+        c.execute("ALTER SESSION SET NLS_DATE_FORMAT = 'YYYY \"MARKER\"'", &[])
+            .map(|_| ())
+    })
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    // Every session the pool (10 by default) can hand out.
+    let mut all = Vec::new();
+    for _ in 0..10 {
+        all.push(db.begin().await.unwrap());
+    }
+    for tx in &mut all {
+        let format = tx
+            .with(|c| c.query_row_as::<String>(FORMAT, &[]))
+            .await
+            .unwrap();
+        assert!(!format.contains("MARKER"), "session state leaked: {format}");
+    }
 }
 
 async fn notes(db: &Db, run: &str) {
