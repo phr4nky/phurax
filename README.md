@@ -2357,7 +2357,10 @@ wins, and a number used by both the message and its oneof does not compile.
 - **Only gRPC:** other content types get `415`, `application/grpc` over HTTP/1.1 gets `505`.
 - **Compression:** requests may be gzip-compressed (`grpc-encoding: gzip`; other encodings are
   `UNIMPLEMENTED`). Every message is limited to `http.max_body_bytes` *after* decompression, so a
-  small compressed message cannot expand without bound (`RESOURCE_EXHAUSTED`). Responses are not
+  small compressed message cannot expand without bound (`RESOURCE_EXHAUSTED`). Once decoded, the
+  elements of its repeated and map fields may take at most 32 times that limit in memory (at least
+  1 MiB; an empty sub-message is two bytes on the wire but a whole struct in memory); a message
+  past it is `INVALID_ARGUMENT`. Responses are not
   compressed: compressing secrets together with what a caller sent can reveal them through the
   size (as in BREACH).
 - **gRPC-Web:** browsers call the same methods with `application/grpc-web` (binary, any HTTP

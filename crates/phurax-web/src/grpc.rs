@@ -83,6 +83,36 @@ const STREAM_BYTES_FACTOR: usize = 1024;
 const MAX_STREAM_MESSAGES: usize = 1 << 20;
 /// Longest deadline a caller can ask for.
 const MAX_DEADLINE: Duration = Duration::from_secs(365 * 24 * 3600);
+/// How many times the message limit the elements of repeated and map fields
+/// of one decoded message may take in memory: an empty sub-message costs
+/// two bytes on the wire but a whole struct once decoded.
+const DECODE_FACTOR: usize = 32;
+/// The least memory a message's elements may take, whatever the limit.
+const MIN_DECODE_BUDGET: usize = 1024 * 1024;
+
+thread_local! {
+    /// Bytes the elements of the message being decoded on this thread may
+    /// still take; `None` outside [`decode_bounded`].
+    static DECODE_BUDGET: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// Decodes a message of at most `max` bytes whose repeated and map fields
+/// take at most [`DECODE_FACTOR`] times `max` in memory for their elements
+/// (at least [`MIN_DECODE_BUDGET`]); past that it is refused as undecodable.
+fn decode_bounded<T: prost::Message + Default>(
+    bytes: &[u8],
+    max: usize,
+) -> Result<T, prost::DecodeError> {
+    struct Restore(Option<usize>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            DECODE_BUDGET.set(self.0);
+        }
+    }
+    let budget = max.saturating_mul(DECODE_FACTOR).max(MIN_DECODE_BUDGET);
+    let _restore = Restore(DECODE_BUDGET.replace(Some(budget)));
+    T::decode(bytes)
+}
 
 /// A gRPC status code.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -691,9 +721,10 @@ async fn read_message<Req: prost::Message + Default>(
         ));
     }
     let gzip = request_encoding(&parts.headers)?;
-    let message = payload(bytes[0], &bytes[5..], gzip, max_message(parts))?;
+    let max = max_message(parts);
+    let message = payload(bytes[0], &bytes[5..], gzip, max)?;
     // Nothing of the message is echoed.
-    Req::decode(message.as_slice()).map_err(|_| {
+    decode_bounded::<Req>(message.as_slice(), max).map_err(|_| {
         Status::new(
             Code::InvalidArgument,
             "the request message could not be decoded",
@@ -800,9 +831,12 @@ impl<T: prost::Message + Default> Streaming<T> {
                         )));
                     }
                     // Nothing of the message is echoed.
-                    let message = T::decode(bytes.as_slice()).map_err(|_| {
-                        Error::bad_request("a message of the request stream could not be decoded")
-                    })?;
+                    let message =
+                        decode_bounded::<T>(bytes.as_slice(), self.max).map_err(|_| {
+                            Error::bad_request(
+                                "a message of the request stream could not be decoded",
+                            )
+                        })?;
                     self.start += 5 + len;
                     (self.validate)(&message)?;
                     return Ok(Some(message));
@@ -1354,7 +1388,32 @@ pub mod __wire {
     };
     use prost::{DecodeError, Message};
 
-    use super::{FieldKind, FieldSchema, ProtoEnum, ProtoMessage};
+    use super::{DECODE_BUDGET, FieldKind, FieldSchema, ProtoEnum, ProtoMessage};
+
+    /// Takes `bytes` from the decode budget of the message being decoded:
+    /// elements of repeated and map fields beyond it refuse the message.
+    fn spend(bytes: usize) -> Result<(), DecodeError> {
+        match DECODE_BUDGET.get() {
+            None => Ok(()),
+            Some(left) if bytes <= left => {
+                DECODE_BUDGET.set(Some(left - bytes));
+                Ok(())
+            }
+            Some(_) => {
+                DECODE_BUDGET.set(Some(0));
+                #[allow(deprecated)]
+                Err(DecodeError::new(
+                    "repeated and map fields take too much memory",
+                ))
+            }
+        }
+    }
+
+    /// Spends what the elements `values` gained since it held `before`.
+    fn spend_grown<T>(values: &[T], before: usize) -> Result<(), DecodeError> {
+        let grown = values.len().saturating_sub(before);
+        spend(grown.saturating_mul(std::mem::size_of::<T>().max(1)))
+    }
 
     /// A `#[grpc_oneof]` enum: one of several fields. Generated.
     #[diagnostic::on_unimplemented(
@@ -1462,7 +1521,9 @@ pub mod __wire {
                     buf: &mut impl Buf,
                     ctx: DecodeContext,
                 ) -> Result<(), DecodeError> {
-                    encoding::$m::merge_repeated(wire_type, values, buf, ctx)
+                    let before = values.len();
+                    encoding::$m::merge_repeated(wire_type, values, buf, ctx)?;
+                    spend_grown(values, before)
                 }
             }
         };
@@ -1522,7 +1583,9 @@ pub mod __wire {
         buf: &mut impl Buf,
         ctx: DecodeContext,
     ) -> Result<(), DecodeError> {
-        encoding::message::merge_repeated(wire_type, values, buf, ctx)
+        let before = values.len();
+        encoding::message::merge_repeated(wire_type, values, buf, ctx)?;
+        spend_grown(values, before)
     }
 
     /// `Value` of a `#[grpc_enum]`: an `int32` on the wire. Unknown numbers
@@ -1566,8 +1629,9 @@ pub mod __wire {
     ) -> Result<(), DecodeError> {
         let mut numbers = Vec::new();
         encoding::int32::merge_repeated(wire_type, &mut numbers, buf, ctx)?;
+        let before = values.len();
         values.extend(numbers.into_iter().map(of::<E>));
-        Ok(())
+        spend_grown(values, before)
     }
 
     /// A map field: one length-delimited entry (key = 1, value = 2) per pair.
@@ -1619,6 +1683,7 @@ pub mod __wire {
         V: Value,
     {
         check_wire_type(WireType::LengthDelimited, wire_type)?;
+        spend(std::mem::size_of::<(K, V)>() + std::mem::size_of::<u64>())?;
         encoding::hash_map::merge(
             |w, k: &mut K, b, c| k.merge(w, b, c),
             |w, v: &mut V, b, c| v.merge(w, b, c),
@@ -1640,6 +1705,7 @@ pub mod __wire {
         V: Value,
     {
         check_wire_type(WireType::LengthDelimited, wire_type)?;
+        spend(std::mem::size_of::<(K, V)>() + std::mem::size_of::<u64>())?;
         encoding::btree_map::merge(
             |w, k: &mut K, b, c| k.merge(w, b, c),
             |w, v: &mut V, b, c| v.merge(w, b, c),
@@ -2223,6 +2289,78 @@ fn pascal_case(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A large struct that is two bytes on the wire when empty.
+    #[derive(Clone, Debug, Default, PartialEq)]
+    struct Heavy([[u64; 32]; 2]);
+
+    impl prost::Message for Heavy {
+        fn encode_raw(&self, _: &mut impl prost::bytes::BufMut) {}
+        fn merge_field(
+            &mut self,
+            tag: u32,
+            wire_type: prost::encoding::WireType,
+            buf: &mut impl prost::bytes::Buf,
+            ctx: prost::encoding::DecodeContext,
+        ) -> std::result::Result<(), prost::DecodeError> {
+            prost::encoding::skip_field(wire_type, tag, buf, ctx)
+        }
+        fn encoded_len(&self) -> usize {
+            0
+        }
+        fn clear(&mut self) {}
+    }
+
+    /// `repeated Heavy items = 1;`
+    #[derive(Debug, Default)]
+    struct Many(Vec<Heavy>);
+
+    impl prost::Message for Many {
+        fn encode_raw(&self, buf: &mut impl prost::bytes::BufMut) {
+            __wire::message_encode_repeated(&self.0, 1, buf)
+        }
+        fn merge_field(
+            &mut self,
+            tag: u32,
+            wire_type: prost::encoding::WireType,
+            buf: &mut impl prost::bytes::Buf,
+            ctx: prost::encoding::DecodeContext,
+        ) -> std::result::Result<(), prost::DecodeError> {
+            match tag {
+                1 => __wire::message_merge_repeated(&mut self.0, wire_type, buf, ctx),
+                _ => prost::encoding::skip_field(wire_type, tag, buf, ctx),
+            }
+        }
+        fn encoded_len(&self) -> usize {
+            __wire::message_encoded_len_repeated(&self.0, 1)
+        }
+        fn clear(&mut self) {
+            self.0.clear()
+        }
+    }
+
+    /// Empty sub-messages of a repeated field (two bytes each on the wire)
+    /// cannot make a message within the size limit take many times that
+    /// limit in memory; ordinary messages decode as before.
+    #[test]
+    fn repeated_fields_take_a_bounded_multiple_of_the_message_limit() {
+        let max = 64 * 1024;
+        let flood = [0x0a, 0x00].repeat(max / 2);
+        // 32768 elements of 512 bytes: 16 MiB from 64 KiB.
+        assert!(decode_bounded::<Many>(&flood, max).is_err());
+        let fine = prost::Message::encode_to_vec(&Many(vec![Heavy::default(); 100]));
+        assert_eq!(decode_bounded::<Many>(&fine, max).unwrap().0.len(), 100);
+        // The budget belongs to one decode: the next starts afresh.
+        assert_eq!(decode_bounded::<Many>(&fine, max).unwrap().0.len(), 100);
+        // Outside a bounded decode nothing is counted.
+        assert_eq!(
+            <Many as prost::Message>::decode(fine.as_slice())
+                .unwrap()
+                .0
+                .len(),
+            100
+        );
+    }
 
     mod credential_end {
         use std::time::SystemTime;
