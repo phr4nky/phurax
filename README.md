@@ -2091,8 +2091,8 @@ cargo-phurax pki issue billing.shop.internal     # pki/billing.shop.internal.{cr
 ```
 
 New projects ignore `/pki/` and `*.key` in git and Docker (`.gitignore`, `.dockerignore`). Keys are
-refused where they would leak: in a git work tree that does not ignore them, or in a Docker build
-context whose ignore files do not exclude them. BuildKit reads `<Dockerfile>.dockerignore` next to a
+refused where they would leak: in a git work tree that does not ignore them (or where git cannot
+tell, e.g. git is missing), or in a Docker build context whose ignore files do not exclude them. BuildKit reads `<Dockerfile>.dockerignore` next to a
 Dockerfile in place of `.dockerignore`, so every ignore file of the context (`.dockerignore`,
 `Dockerfile.dockerignore`, `prod.Dockerfile.dockerignore`, …) must exclude the keys, and a
 Dockerfile (`Dockerfile`, `Containerfile`, `Dockerfile.prod`, `app.Dockerfile`, …) without its own

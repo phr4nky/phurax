@@ -111,11 +111,10 @@ fn work_tree(dir: &Path) -> Option<(PathBuf, PathBuf)> {
     })
 }
 
-/// `git check-ignore` for `rel` in the work tree `root`, with the git
-/// directory given explicitly (no discovery) and no fsmonitor.
-/// `Some(true)`: ignored, `Some(false)`: not ignored, `None`: git could not
-/// tell (no git installed, not a repository).
-fn git_ignores(root: &Path, git_dir: &Path, rel: &Path) -> Option<bool> {
+/// The exit code of `git <args> -- <rel>` in the work tree `root`, with
+/// the git directory given explicitly (no discovery), no fsmonitor and no
+/// hooks; `None` if git could not be started.
+fn git_status(root: &Path, git_dir: &Path, args: &[&str], rel: &Path) -> Option<i32> {
     let status = std::process::Command::new("git")
         .args([
             "-c",
@@ -129,7 +128,8 @@ fn git_ignores(root: &Path, git_dir: &Path, rel: &Path) -> Option<bool> {
         .arg(git_dir)
         .arg("--work-tree")
         .arg(root)
-        .args(["check-ignore", "-q", "--"])
+        .args(args)
+        .arg("--")
         .arg(rel)
         .current_dir(root)
         .env_remove("GIT_DIR")
@@ -141,7 +141,14 @@ fn git_ignores(root: &Path, git_dir: &Path, rel: &Path) -> Option<bool> {
         .stderr(std::process::Stdio::null())
         .status()
         .ok()?;
-    match status.code() {
+    status.code()
+}
+
+/// `git check-ignore` for `rel` in the work tree `root`.
+/// `Some(true)`: ignored, `Some(false)`: not ignored, `None`: git could not
+/// tell (no git installed, not a repository, a repository git refuses).
+fn git_ignores(root: &Path, git_dir: &Path, rel: &Path) -> Option<bool> {
+    match git_status(root, git_dir, &["check-ignore", "-q"], rel) {
         Some(0) => Some(true),
         Some(1) => Some(false),
         _ => None,
@@ -448,13 +455,22 @@ fn not_committable(dir: &Path, key: &Path, allow: bool) -> Result<Option<String>
     let mut problems = Vec::new();
     if let Some((root, git_dir)) = &tree
         && let Ok(rel) = key_abs.strip_prefix(root)
-        && git_ignores(root, git_dir, rel) == Some(false)
     {
-        problems.push(
-            "it would be written into a git work tree and is not ignored: `git add -A` would \
-             commit the private key"
-                .to_string(),
-        );
+        match git_ignores(root, git_dir, rel) {
+            Some(true) => {}
+            Some(false) => problems.push(
+                "it would be written into a git work tree and is not ignored: `git add -A` \
+                 would commit the private key"
+                    .to_string(),
+            ),
+            // Not knowing is no reason to write it: fail closed.
+            None => problems.push(format!(
+                "it would be written into the git work tree {} and git could not tell whether \
+                 it ignores it (git missing, or a repository git refuses), so `git add -A` may \
+                 commit the private key",
+                root.display()
+            )),
+        }
     }
     // Docker: up to the work tree, else up to the Cargo project, else the
     // directory above the key's. Only a project (work tree or Cargo project)
@@ -777,6 +793,27 @@ mod tests {
     /// with `core.fsmonitor` set: git's discovery would run that command
     /// when the CLI asks whether the key is ignored.
     #[cfg(unix)]
+    /// A work tree whose git cannot answer (here a `.git` file naming a
+    /// missing directory) is no reason to write the key: refused, or
+    /// written with a warning when allowed.
+    #[test]
+    fn keys_are_refused_when_git_cannot_tell() {
+        let repo = tmp();
+        fs::write(repo.join(".git"), "gitdir: /nonexistent/phurax-test\n").unwrap();
+        let dir = repo.join("pki");
+        let err = ca(&dir, "test CA", 30, false, false)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("could not tell"), "{err}");
+        assert!(!dir.join("ca.key").exists(), "no key written");
+        let out = ca(&dir, "test CA", 30, false, true).unwrap();
+        assert!(
+            out.contains("warning") && out.contains("could not tell"),
+            "{out}"
+        );
+        fs::remove_dir_all(repo).unwrap();
+    }
+
     #[test]
     fn a_planted_git_directory_runs_nothing() {
         let has_git = std::process::Command::new("git")
