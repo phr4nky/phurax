@@ -1119,8 +1119,8 @@ let hits = self.knowledge.search(Some(&principal), "refunds", 10).await?;   // p
   PDF library's own log lines are counted rather than written to the log; its panics (which can
   quote the file) are a `400` and write nothing to stderr (a panic hook, installed at the first
   PDF, passes every other panic to the hook before it). PDFs are parsed two at a
-  time, and the PDFs of one tenant one at a time, so one tenant's slow files do not hold up everyone
-  else's; a parse past the 30 s timeout keeps its slot until its thread ends, so later PDFs wait
+  time, and the PDFs of one tenant one at a time (all documents without a tenant count as one
+  tenant), so one tenant's slow files do not hold up everyone else's; a parse past the 30 s timeout keeps its slot until its thread ends, so later PDFs wait
   instead of piling up. Titles are checked for injections like passages (at most 500 characters) and
   reach the model inside the untrusted block. A PDF without text (a scan) is refused: add its pages
   as images. `Document::image` (PNG, JPEG, GIF, WebP up to 5 MiB, recognised by their bytes) is read
