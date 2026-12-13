@@ -355,11 +355,19 @@ impl PhuraxBuilder {
             router = ext.wrap(router, &container)?;
         }
         router = phurax_web::hardening::harden(router, container.config())?;
-        if profile == Profile::Dev && binds_loopback(container.config())? {
-            // A dev server on localhost must only answer requests addressed to
-            // localhost: otherwise a web page the developer visits can reach it
-            // (and the Dev UI) through DNS rebinding.
-            router = router.layer(axum::middleware::from_fn(local_host_only));
+        if profile.is_dev_or_test() && binds_loopback(container.config())? {
+            // A dev or test server on localhost must only answer requests
+            // addressed to localhost: otherwise a web page the developer
+            // visits can reach it (the Dev UI, or `TestIdentity`, which
+            // trusts a header) through DNS rebinding. A test may send a
+            // request without `Host` in process (`App::router`); a browser
+            // always sends one.
+            let missing_ok = profile == Profile::Test;
+            router = router.layer(axum::middleware::from_fn(
+                move |req: axum::extract::Request, next: axum::middleware::Next| {
+                    local_host_only(missing_ok, req, next)
+                },
+            ));
         }
 
         for ext in &self.extensions {
@@ -563,20 +571,20 @@ fn is_local_host(host: &str) -> bool {
 }
 
 async fn local_host_only(
+    missing_ok: bool,
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
     let host = req
         .headers()
         .get(axum::http::header::HOST)
-        .and_then(|v| v.to_str().ok())
-        .or_else(|| req.uri().authority().map(|a| a.as_str()))
-        .unwrap_or("");
-    if is_local_host(host) {
+        .map(|v| v.to_str().unwrap_or("-"))
+        .or_else(|| req.uri().authority().map(|a| a.as_str()));
+    if host.map_or(missing_ok, is_local_host) {
         next.run(req).await
     } else {
         axum::response::IntoResponse::into_response(Error::forbidden(
-            "the dev server only answers requests for localhost",
+            "the dev or test server only answers requests for localhost",
         ))
     }
 }

@@ -586,6 +586,13 @@ pub struct LlmConfig {
     /// `[llm.approvals]`: who decides on calls of `#[agent(approve = …)]`
     /// tools (see [`approval`]).
     pub approvals: ApprovalsConfig,
+    /// Put the agents' instructions (system prompts) into the AI-BOM as
+    /// written (default false: their SHA-256 and length only, so a shared
+    /// BOM does not hand out the prompts).
+    pub aibom_prompts: Option<bool>,
+    /// The most tool calls an [`Agent`] runs of one model turn (default 16,
+    /// 1 to 1000): the calls beyond it are not run, the model is told so.
+    pub max_tool_calls_per_turn: Option<u32>,
 }
 
 /// `[llm.approvals]`.
@@ -624,6 +631,9 @@ pub struct PiiConfig {
     /// Put the values back into the answer (default true).
     pub restore: Option<bool>,
     /// Patterns of your own, by placeholder label: `employee = "E-\\d{6}"`.
+    /// A pattern that can match a markup character (`` < > " ' ` = ( ) [ ]
+    /// \ ``, as `\S` or `.` can) is refused at startup: its value, put back
+    /// into the answer, could open a tag or link the answer guard never saw.
     pub patterns: BTreeMap<String, String>,
 }
 
@@ -634,7 +644,8 @@ pub struct BudgetConfig {
     /// `"memory"` (per instance, default) or `"redis"` (shared).
     pub store: Option<String>,
     /// Tokens per tenant and UTC day (0 or unset: no limit). Requests
-    /// without a tenant share the budget of the tenant `-`.
+    /// without a tenant share one budget, limited by `tenants."-"` if set;
+    /// a tenant whose id is `-` is counted apart from them.
     pub tokens_per_day: Option<u64>,
     /// Budgets of single tenants.
     pub tenants: BTreeMap<String, u64>,
@@ -734,6 +745,10 @@ struct Inner {
     rerank: Option<String>,
     routes: BTreeMap<String, Route>,
     max_tokens: u32,
+    /// See [`LlmConfig::max_tool_calls_per_turn`].
+    max_tool_calls: usize,
+    /// See [`LlmConfig::aibom_prompts`].
+    aibom_prompts: bool,
     batch_poll: std::time::Duration,
     sanitize: bool,
     redactor: Option<pii::Redactor>,
@@ -807,6 +822,13 @@ impl Llm {
                     aibom::REGULATIONS
                 )));
             }
+        }
+        let max_tool_calls = cfg.max_tool_calls_per_turn.unwrap_or(16);
+        if !(1..=1000).contains(&max_tool_calls) {
+            return Err(Error::config(
+                "llm.max_tool_calls_per_turn: 1 to 1000 (the most tool calls an agent runs of \
+                 one model turn; default 16)",
+            ));
         }
         let network = phurax_core::NetworkConfig::load(config)?;
         let profile = config.profile();
@@ -908,6 +930,8 @@ impl Llm {
                 rerank: cfg.rerank.clone(),
                 routes,
                 max_tokens: cfg.max_tokens.unwrap_or(4096),
+                max_tool_calls: max_tool_calls as usize,
+                aibom_prompts: cfg.aibom_prompts.unwrap_or(false),
                 batch_poll: std::time::Duration::from_secs(cfg.batch_poll_secs.unwrap_or(30)),
                 sanitize: cfg.sanitize.unwrap_or(true),
                 redactor,
@@ -1025,6 +1049,7 @@ impl Llm {
                 tenants_with_own_budget: inner.tenants.len(),
                 store: inner.store_kind.clone(),
             },
+            export_prompts: inner.aibom_prompts,
         }
     }
 
@@ -1042,12 +1067,18 @@ impl Llm {
     pub async fn used_today(&self, tenant: Option<&str>) -> Result<u64> {
         self.inner
             .store
-            .used(&budget::tenant_key(tenant.unwrap_or("-")), budget::today())
+            .used(&budget::tenant_key(tenant), budget::today())
             .await
     }
 
     /// Asks for JSON matching `T`'s schema and decodes it. The provider is
-    /// asked for structured output; the answer is checked by decoding.
+    /// asked for structured output (without the numeric, length and item
+    /// constraints providers refuse); the answer is checked by decoding
+    /// and against those constraints of `T`'s schema (`#[schemars(range,
+    /// length)]`: `minimum`, `maximum`, `exclusiveMinimum`,
+    /// `exclusiveMaximum`, `multipleOf`, `minLength`, `maxLength`,
+    /// `minItems`, `maxItems`, `uniqueItems`); an answer outside them is an
+    /// error.
     pub async fn extract<T: DeserializeOwned + schemars::JsonSchema>(
         &self,
         chat: Chat,
@@ -1060,7 +1091,8 @@ impl Llm {
         &self,
         mut chat: Chat,
     ) -> Result<(T, Usage)> {
-        chat.schema = Some(strict_schema(schemars::schema_for!(T).to_value()));
+        let full = schemars::schema_for!(T).to_value();
+        chat.schema = Some(strict_schema(full.clone()));
         let purpose = chat
             .purpose
             .as_deref()
@@ -1091,6 +1123,15 @@ impl Llm {
         checked?;
         if self.inner.restore {
             redaction.restore_json(&mut value);
+        }
+        // What strict_schema left out for the provider is checked here.
+        let mut outside = Vec::new();
+        constraint_violations(&full, &full, &value, "", 0, &mut outside);
+        if let Some(first) = outside.first() {
+            return Err(Error::internal(anyhow::anyhow!(
+                "LLM model `{}` answered JSON outside the schema: {first}",
+                reply.model
+            )));
         }
         let value = serde_json::from_value(value).map_err(|e| {
             Error::internal(anyhow::anyhow!(
@@ -1303,6 +1344,7 @@ impl Llm {
         let subject = principal
             .map(|p| p.subject.clone())
             .unwrap_or_else(|| "anonymous".into());
+        let tenant_id = tenant;
         let tenant = tenant.unwrap_or("-").to_string();
         let refusal = Refusal {
             purpose: purpose.unwrap_or_default().to_string(),
@@ -1349,10 +1391,10 @@ impl Llm {
             .get(&tenant)
             .copied()
             .unwrap_or(inner.tokens_per_day);
-        let mut budgets = vec![(budget::tenant_key(&tenant), limit)];
+        let mut budgets = vec![(budget::tenant_key(tenant_id), limit)];
         if let Some(p) = purpose {
             budgets.push((
-                budget::purpose_key(&tenant, &p.name),
+                budget::purpose_key(tenant_id, &p.name),
                 p.tokens_per_day.unwrap_or(0),
             ));
         }
@@ -2075,9 +2117,157 @@ fn route(
     })
 }
 
+/// Where `value` breaks a numeric, length or item constraint of `schema`
+/// (the ones [`strict_schema`] leaves out for the provider), as `path:
+/// what` (never the value). Follows `$ref` within `root`, `allOf`, `anyOf`
+/// and `oneOf` (one branch without a violation is enough), `properties`,
+/// `additionalProperties` and `items`.
+fn constraint_violations(
+    root: &Value,
+    schema: &Value,
+    value: &Value,
+    path: &str,
+    depth: usize,
+    out: &mut Vec<String>,
+) {
+    let Some(map) = schema.as_object() else {
+        return;
+    };
+    if depth > 64 {
+        out.push(format!("{path}: the schema nests too deep to check"));
+        return;
+    }
+    if let Some(r) = map.get("$ref").and_then(Value::as_str) {
+        match r
+            .strip_prefix('#')
+            .and_then(|pointer| root.pointer(pointer))
+        {
+            Some(target) => constraint_violations(root, target, value, path, depth + 1, out),
+            None => out.push(format!("{path}: unknown $ref `{r}`")),
+        }
+    }
+    if let Some(all) = map.get("allOf").and_then(Value::as_array) {
+        for s in all {
+            constraint_violations(root, s, value, path, depth + 1, out);
+        }
+    }
+    for key in ["anyOf", "oneOf"] {
+        if let Some(any) = map.get(key).and_then(Value::as_array) {
+            let results: Vec<Vec<String>> = any
+                .iter()
+                .map(|s| {
+                    let mut v = Vec::new();
+                    constraint_violations(root, s, value, path, depth + 1, &mut v);
+                    v
+                })
+                .collect();
+            if !results.iter().any(Vec::is_empty)
+                && let Some(first) = results.into_iter().flatten().next()
+            {
+                out.push(first);
+            }
+        }
+    }
+    // The type, so that of `anyOf` branches only one that can hold the
+    // value counts (`Option<T>` is `T` or `null`).
+    let kind = match value {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(n) if n.is_i64() || n.is_u64() => "integer",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    };
+    let fits = |t: &Value| {
+        t.as_str()
+            .is_some_and(|t| t == kind || (t == "number" && kind == "integer"))
+    };
+    match map.get("type") {
+        Some(Value::Array(types)) if !types.iter().any(fits) => {
+            out.push(format!("{path}: not of its type"));
+            return;
+        }
+        Some(t @ Value::String(_)) if !fits(t) => {
+            out.push(format!("{path}: not of its type"));
+            return;
+        }
+        _ => {}
+    }
+    let num = |k: &str| map.get(k).and_then(Value::as_f64);
+    let count = |k: &str| map.get(k).and_then(Value::as_u64);
+    match value {
+        Value::Number(n) => {
+            let Some(x) = n.as_f64() else { return };
+            if num("minimum").is_some_and(|m| x < m) {
+                out.push(format!("{path}: below minimum"));
+            }
+            if num("maximum").is_some_and(|m| x > m) {
+                out.push(format!("{path}: above maximum"));
+            }
+            if num("exclusiveMinimum").is_some_and(|m| x <= m) {
+                out.push(format!("{path}: not above exclusiveMinimum"));
+            }
+            if num("exclusiveMaximum").is_some_and(|m| x >= m) {
+                out.push(format!("{path}: not below exclusiveMaximum"));
+            }
+            if let Some(m) = num("multipleOf").filter(|m| *m > 0.0) {
+                let q = x / m;
+                if (q - q.round()).abs() > 1e-9 {
+                    out.push(format!("{path}: not a multiple of multipleOf"));
+                }
+            }
+        }
+        Value::String(s) => {
+            let n = s.chars().count() as u64;
+            if count("minLength").is_some_and(|m| n < m) {
+                out.push(format!("{path}: shorter than minLength"));
+            }
+            if count("maxLength").is_some_and(|m| n > m) {
+                out.push(format!("{path}: longer than maxLength"));
+            }
+        }
+        Value::Array(items) => {
+            let n = items.len() as u64;
+            if count("minItems").is_some_and(|m| n < m) {
+                out.push(format!("{path}: fewer items than minItems"));
+            }
+            if count("maxItems").is_some_and(|m| n > m) {
+                out.push(format!("{path}: more items than maxItems"));
+            }
+            if map.get("uniqueItems") == Some(&Value::Bool(true))
+                && items
+                    .iter()
+                    .enumerate()
+                    .any(|(i, a)| items[..i].contains(a))
+            {
+                out.push(format!("{path}: repeated items (uniqueItems)"));
+            }
+            if let Some(item) = map.get("items").filter(|i| i.is_object()) {
+                for (i, v) in items.iter().enumerate() {
+                    constraint_violations(root, item, v, &format!("{path}/{i}"), depth + 1, out);
+                }
+            }
+        }
+        Value::Object(fields) => {
+            let props = map.get("properties").and_then(Value::as_object);
+            for (k, v) in fields {
+                let sub = props
+                    .and_then(|p| p.get(k))
+                    .or_else(|| map.get("additionalProperties").filter(|a| a.is_object()));
+                if let Some(sub) = sub {
+                    constraint_violations(root, sub, v, &format!("{path}/{k}"), depth + 1, out);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 /// A JSON schema in the subset structured output accepts: every object
 /// closed (`additionalProperties: false`), no numeric or length constraints,
-/// only common string formats. Decoding checks the type afterwards.
+/// only common string formats. Decoding checks the type afterwards, and
+/// [`Llm::extract`] the constraints left out ([`constraint_violations`]).
 fn strict_schema(mut schema: Value) -> Value {
     fn walk(v: &mut Value) {
         match v {
@@ -2175,6 +2365,7 @@ impl Extension for LlmExtension {
         };
         let secrets = container.try_get::<Secrets>().map(|s| (*s).clone());
         let llm = Llm::build(config, secrets, store, approvals)?;
+        agent::check_unique(&agent::agents())?;
         // Tools that agents call only after an approval: the MCP server
         // does not serve them without that review.
         let mut approval_tools: Vec<String> = agent::agents()

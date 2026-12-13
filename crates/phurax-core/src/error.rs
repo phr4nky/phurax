@@ -190,15 +190,10 @@ impl IntoResponse for Problem {
     }
 }
 
+/// A random id that ties a 5xx answer to its log line. It carries no clock
+/// and no counter, so clients learn nothing about the server from it.
 fn error_id() -> String {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    use std::time::{SystemTime, UNIX_EPOCH};
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let millis = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or_default();
-    format!("{millis:x}-{:x}", COUNTER.fetch_add(1, Ordering::Relaxed))
+    uuid::Uuid::new_v4().simple().to_string()
 }
 
 impl Error {
@@ -281,5 +276,25 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
         let problem = Problem::new(StatusCode::INTERNAL_SERVER_ERROR, None);
         assert!(problem.detail.is_none());
+    }
+
+    #[test]
+    fn error_ids_are_random_and_reveal_no_time_or_count() {
+        let ids: Vec<String> = (0..3)
+            .map(|_| {
+                Error::internal(anyhow::anyhow!("boom"))
+                    .into_problem()
+                    .error_id
+                    .expect("server errors carry an error id")
+            })
+            .collect();
+        for id in &ids {
+            // 128 random bits as 32 hex digits: no separator, no clock, no counter.
+            assert_eq!(id.len(), 32, "{id}");
+            assert!(id.bytes().all(|b| b.is_ascii_hexdigit()), "{id}");
+            assert!(!id.contains('-'), "{id}");
+        }
+        assert_ne!(ids[0], ids[1]);
+        assert_ne!(ids[1], ids[2]);
     }
 }

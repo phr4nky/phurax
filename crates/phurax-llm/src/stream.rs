@@ -62,6 +62,10 @@ pub(crate) struct Deltas {
     sent: AtomicBool,
     /// A leak under `answer_guard = "block"`: nothing more goes out.
     blocked: AtomicBool,
+    /// What went out so far that changes how the rest is judged (see
+    /// [`Leaks::find_after`]), and the end of what went out, in which a
+    /// reference definition cut into pieces is read whole.
+    before_guard: Mutex<(crate::leak::Before, String)>,
 }
 
 impl Deltas {
@@ -78,6 +82,23 @@ impl Deltas {
             before: Mutex::new(String::new()),
             sent: AtomicBool::new(false),
             blocked: AtomicBool::new(false),
+            before_guard: Mutex::new(Default::default()),
+        }
+    }
+
+    fn before_guard(&self) -> crate::leak::Before {
+        self.before_guard
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .0
+    }
+
+    /// Remembers what went out (see [`Leaks::after`]).
+    fn went_out(&self, out: &str) {
+        if let Some((leaks, _)) = &self.guard {
+            let mut guard = self.before_guard.lock().unwrap_or_else(|e| e.into_inner());
+            let (before, tail) = &mut *guard;
+            *before = leaks.after(*before, tail, out);
         }
     }
 
@@ -87,13 +108,27 @@ impl Deltas {
     fn release(&self, held: &str, cut: usize, complete: bool) -> Option<String> {
         let mut out = held[..cut].to_string();
         if let Some((leaks, personal)) = &self.guard {
-            let found = leaks.find(held, personal.as_ref());
+            let before = self.before_guard();
+            let found = leaks.find_after(held, personal.as_ref(), before);
             if found.iter().any(|(r, _)| r.start < cut) {
                 if leaks.mode == AnswerGuard::Block {
                     self.blocked.store(true, Ordering::Relaxed);
                     return None;
                 }
-                out = leaks.redact(&out, personal.as_ref()).0;
+                // What was found in all that is held (a definition with an
+                // image after it), then what the piece alone shows.
+                let mut first = String::with_capacity(out.len());
+                let mut last = 0;
+                for (r, label) in found.iter().filter(|(r, _)| r.start < cut) {
+                    if r.start < last {
+                        continue;
+                    }
+                    first.push_str(&out[last..r.start]);
+                    first.push_str(&format!("[WITHHELD_{label}]"));
+                    last = r.end.min(cut);
+                }
+                first.push_str(&out[last..]);
+                out = leaks.redact(&first, personal.as_ref()).0;
                 // What was taken out may have held a tag or image shut
                 // (a `>` or `)` in it): nothing may stay open for the
                 // next piece to complete.
@@ -120,6 +155,7 @@ impl Deltas {
                 }
             }
         }
+        self.went_out(&out);
         Some(match &self.restore {
             Some(r) => {
                 let mut before = self.before.lock().unwrap_or_else(|e| e.into_inner());
@@ -167,7 +203,7 @@ impl Deltas {
         let mut leaks_found = Vec::new();
         if let Some((leaks, personal)) = &self.guard {
             cut = leaks.safe_cut(text);
-            leaks_found = leaks.find(text, personal.as_ref());
+            leaks_found = leaks.find_after(text, personal.as_ref(), self.before_guard());
         }
         let mut links = Vec::new();
         if self.restore.is_some() {
@@ -240,9 +276,19 @@ impl Deltas {
         while !text.is_char_boundary(cut) {
             cut -= 1;
         }
+        // Not through a token a pattern only finds whole, unless that
+        // leaves nothing to send.
+        if self.guard.is_some() {
+            let token = crate::leak::token_start(text, cut);
+            if token > 0 {
+                cut = token;
+            }
+        }
         cut = before_escapes(text, cut);
         let found = match &self.guard {
-            Some((leaks, personal)) => leaks.find(text, personal.as_ref()),
+            Some((leaks, personal)) => {
+                leaks.find_after(text, personal.as_ref(), self.before_guard())
+            }
             None => Vec::new(),
         };
         let mut out = String::new();
@@ -281,6 +327,7 @@ impl Deltas {
             let mut before = self.before.lock().unwrap_or_else(|e| e.into_inner());
             remember_last_word(&mut before, &out);
         }
+        self.went_out(&out);
         let _ = self.tx.send(Item::Text(out));
     }
 
@@ -362,21 +409,38 @@ fn remember_last_word(before: &mut String, out: &str) {
     }
 }
 
+/// The longest line of a server-sent event stream that is read (bytes).
+/// Provider events are small JSON objects; the rest of a longer line is
+/// skipped up to its end.
+const MAX_SSE_LINE: usize = 1 << 20;
+
 /// Server-sent events from a byte stream: the `data` of each event.
 #[derive(Default)]
 pub(crate) struct SseParser {
     buf: Vec<u8>,
     data: String,
+    /// The bytes of `buf` already searched for a line end: each byte is
+    /// looked at once, however the stream is cut into chunks.
+    scanned: usize,
+    /// Inside a line longer than [`MAX_SSE_LINE`], skipped to its end.
+    skipping: bool,
 }
 
 impl SseParser {
     pub(crate) fn push(&mut self, chunk: &[u8]) -> Vec<String> {
         self.buf.extend_from_slice(chunk);
         let mut events = Vec::new();
-        while let Some(end) = self.buf.iter().position(|b| *b == b'\n') {
-            let line: Vec<u8> = self.buf.drain(..=end).collect();
-            let line = String::from_utf8_lossy(&line);
-            let line = line.trim_end_matches(['\n', '\r']);
+        let mut start = 0;
+        while let Some(off) = self.buf[self.scanned..].iter().position(|b| *b == b'\n') {
+            let end = self.scanned + off;
+            self.scanned = end + 1;
+            if std::mem::take(&mut self.skipping) {
+                start = self.scanned;
+                continue;
+            }
+            let line = String::from_utf8_lossy(&self.buf[start..end]);
+            start = self.scanned;
+            let line = line.trim_end_matches('\r');
             if line.is_empty() {
                 if !self.data.is_empty() {
                     events.push(std::mem::take(&mut self.data));
@@ -387,6 +451,21 @@ impl SseParser {
                 }
                 self.data.push_str(data.strip_prefix(' ').unwrap_or(data));
             }
+        }
+        self.scanned = self.buf.len();
+        // One drain per chunk, not per line.
+        self.buf.drain(..start);
+        self.scanned -= start;
+        if self.buf.len() > MAX_SSE_LINE {
+            if !self.skipping {
+                tracing::warn!(
+                    max = MAX_SSE_LINE,
+                    "a line of the model's event stream is too long: skipped"
+                );
+            }
+            self.skipping = true;
+            self.buf.clear();
+            self.scanned = 0;
         }
         events
     }
@@ -527,6 +606,36 @@ mod tests {
         let text = "data: Grüße\n\n".as_bytes();
         assert!(p.push(&text[..9]).is_empty());
         assert_eq!(p.push(&text[9..]), ["Grüße"]);
+    }
+
+    /// R2-K20: a long line, in small chunks, is searched once (linear
+    /// time), and one past `MAX_SSE_LINE` is skipped without growing the
+    /// buffer; the events after it still arrive.
+    #[test]
+    fn long_sse_lines_cost_linear_time_and_bounded_memory() {
+        let mut p = SseParser::default();
+        let chunk = [b'x'; 256];
+        let started = std::time::Instant::now();
+        for _ in 0..(4 << 20) / chunk.len() {
+            assert!(p.push(&chunk).is_empty());
+            assert!(p.buf.len() <= MAX_SSE_LINE);
+        }
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(p.push(b"\ndata: ok\n\n"), ["ok"]);
+        // A line just under the bound is read whole.
+        let mut p = SseParser::default();
+        let long = "y".repeat(MAX_SSE_LINE - 16);
+        for piece in format!("data: {long}\n").as_bytes().chunks(1000) {
+            assert!(p.push(piece).is_empty());
+        }
+        assert_eq!(p.push(b"\n"), [long]);
+        // Many lines in one chunk.
+        let many = "data: a\n\n".repeat(10_000);
+        assert_eq!(p.push(many.as_bytes()).len(), 10_000);
     }
 
     fn collect(rx: &mut mpsc::UnboundedReceiver<Item>) -> Vec<String> {
@@ -686,6 +795,73 @@ mod tests {
 
     /// F-039: an `<img` or `![` too long to hold goes out defused, so the
     /// pieces never join into an image again.
+    /// R2-K15: a JWT or connection string after 8 KiB without whitespace
+    /// is withheld whole in a stream, whatever the chunking, as chat() does.
+    #[test]
+    fn tokens_after_long_words_are_withheld_in_streams() {
+        let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkFkYSIsImFkbWluIjp0cnVlfQ.c2lnbmF0dXJlLXZhbHVlLWxvbmc";
+        let db = "postgres://app:hunter2hunter2hunter2hunter2hunter2@db.internal.example";
+        for (secret, kind) in [(jwt, "JWT"), (db, "CONNECTION_STRING")] {
+            for (pad, chunk) in (8000..9300)
+                .step_by(37)
+                .flat_map(|n| [(n, 1), (n, 64), (n, 1000), (n, 4096)])
+            {
+                let pad = "x".repeat(pad);
+                let answer = format!("{pad}?t={secret} end");
+                let (tx, mut rx) = mpsc::unbounded_channel();
+                let deltas = Deltas::new(tx, None, guarded(AnswerGuard::Redact));
+                for piece in answer.as_bytes().chunks(chunk) {
+                    deltas.push(std::str::from_utf8(piece).unwrap());
+                }
+                deltas.flush();
+                let pieces = collect(&mut rx);
+                let all = pieces.concat();
+                assert!(
+                    all.contains(&format!("[WITHHELD_{kind}]")),
+                    "{chunk}: {}",
+                    &all[7900..]
+                );
+                assert!(
+                    !all.contains("hunter2") && !all.contains("c2lnbmF0"),
+                    "{chunk}"
+                );
+                assert!(!all.contains("eyJzdWIi"), "{chunk}: {}", &all[7900..]);
+            }
+        }
+    }
+
+    /// R2-K19: a reference definition to another host is withheld in a
+    /// stream when an image comes later in the same held text, and once
+    /// one went out, a later image is withheld, however the answer is cut.
+    #[test]
+    fn reference_definitions_are_judged_with_images_in_streams() {
+        let def = "[r]: https://marker.invalid/?q=data";
+        for answer in [
+            format!("See\n\n{def}\n\nand ![logo](/logo.png) end"),
+            format!("{def}\n\n{} ![logo](/logo.png) end", "word ".repeat(300)),
+        ] {
+            for chunk in [1, 5, 64, 4096] {
+                let (tx, mut rx) = mpsc::unbounded_channel();
+                let deltas = Deltas::new(tx, None, guarded(AnswerGuard::Redact));
+                for piece in answer.as_bytes().chunks(chunk) {
+                    deltas.push(std::str::from_utf8(piece).unwrap());
+                }
+                deltas.flush();
+                let all = collect(&mut rx).concat();
+                let def_out = all.contains("marker.invalid");
+                let image_out = all.contains("![logo](/logo.png)");
+                assert!(!(def_out && image_out), "{chunk}: {all}");
+                assert!(all.ends_with(" end"), "{chunk}: {all}");
+            }
+        }
+        // Without an image, a definition stays, as in a whole answer.
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let deltas = Deltas::new(tx, None, guarded(AnswerGuard::Redact));
+        deltas.push(&format!("See [docs][r].\n\n{def}\n"));
+        deltas.flush();
+        assert!(collect(&mut rx).concat().contains("marker.invalid"));
+    }
+
     #[test]
     fn long_images_go_out_defused_in_streams() {
         for answer in [

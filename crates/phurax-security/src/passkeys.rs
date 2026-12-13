@@ -25,7 +25,9 @@
 //! - Attestation is not requested (`none`): passkeys are accepted from any
 //!   authenticator; the public key is what is trusted.
 //! - The session runs as the principal of the user's last identity-provider
-//!   login (roles, tenant, permissions), refreshed at every such login. A
+//!   login (roles, tenant, permissions), refreshed at every such login; a
+//!   running passkey session reads it again at each request, so a newer
+//!   identity-provider login (say, after a demotion) reaches it at once. A
 //!   passkey login is refused once that login is older than
 //!   `snapshot_max_age_secs` (default 7 days): the user logs in at the
 //!   identity provider again, so a user disabled or demoted there loses the
@@ -192,6 +194,15 @@ impl Snapshot {
         &self.subject
     }
 
+    /// Whether `p` carries exactly the roles, tenant and permissions of this
+    /// snapshot.
+    pub(crate) fn grants_same_as(&self, p: &Principal) -> bool {
+        self.subject == p.subject
+            && self.roles == p.roles
+            && self.tenant == p.tenant
+            && self.permissions == p.permissions
+    }
+
     pub(crate) fn principal(&self) -> Principal {
         Principal {
             subject: self.subject.clone(),
@@ -277,17 +288,30 @@ impl Passkeys {
     }
 
     /// Whether passkey `id` is still registered for `subject`.
+    #[cfg(test)]
     pub(crate) async fn is_active(&self, subject: &str, id: &str) -> Result<bool> {
+        Ok(self.active_snapshot(subject, id).await?.is_some())
+    }
+
+    /// The current snapshot of `subject` (from the user's latest login through
+    /// the identity provider) if passkey `id` is still registered for them;
+    /// `None` once it was removed.
+    pub(crate) async fn active_snapshot(
+        &self,
+        subject: &str,
+        id: &str,
+    ) -> Result<Option<Snapshot>> {
         let Some(user) = self.get::<User>(&key("user", subject)).await? else {
-            return Ok(false);
+            return Ok(None);
         };
-        if !user.credentials.iter().any(|c| c == id) {
-            return Ok(false);
+        if !user.credentials.iter().any(|c| c == id) || user.snapshot.subject != subject {
+            return Ok(None);
         }
-        Ok(self
+        let registered = self
             .get::<Credential>(&key("cred", id))
             .await?
-            .is_some_and(|c| c.subject == subject))
+            .is_some_and(|c| c.subject == subject);
+        Ok(registered.then_some(user.snapshot))
     }
 
     fn uv_required(&self) -> bool {

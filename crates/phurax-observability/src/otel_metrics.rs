@@ -325,9 +325,7 @@ pub(crate) fn provider(config: &Config) -> Result<Option<SdkMeterProvider>> {
     if let Some(endpoint) = &cfg.endpoint {
         exporter = exporter.with_endpoint(format!("{}/v1/metrics", endpoint.trim_end_matches('/')));
     }
-    if let Some(client) = crate::otel::http_client(config)? {
-        exporter = exporter.with_http_client(client);
-    }
+    exporter = exporter.with_http_client(crate::otel::http_client(config)?);
     let exporter = exporter
         .build()
         .map_err(|e| Error::config(format!("OpenTelemetry metric exporter: {e}")))?;

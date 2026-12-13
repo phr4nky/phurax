@@ -91,8 +91,13 @@
 //!   Every session runs in UTC (`ALTER SESSION SET TIME_ZONE = 'UTC'` when it
 //!   is created), whatever the time zone of the machine: `TIMESTAMP WITH
 //!   LOCAL TIME ZONE` reads as UTC, and a plain `TIMESTAMP` column (holding
-//!   the UTC time) compares with a bound `Timestamp` directly. Do not change
-//!   the session time zone in `with_connection`: pooled sessions keep it.
+//!   the UTC time) compares with a bound `Timestamp` directly. Sessions
+//!   that ran hand-written SQL (`with_connection`, `Connection::with`) are
+//!   not reused (`db.reset_sessions`, default `true`), so session state
+//!   set there (contexts, package variables, `ALTER SESSION`) never
+//!   reaches another request; with `db.reset_sessions = false` they go back
+//!   to the pool with that state, so do not change the session time zone
+//!   there.
 //! - Paging uses `OFFSET … ROWS FETCH NEXT … ROWS ONLY` (Oracle 12c or later).
 //! - A duplicate key (`ORA-00001`) is `Error::Conflict` (409); a missing row
 //!   `Error::NotFound` (404); other driver errors are `500`s whose details are
@@ -330,6 +335,9 @@ pub fn column<T: FromSql>(row: &Row, name: &str) -> Result<T> {
 
 struct Shared {
     pool: RwLock<oracle::pool::Pool>,
+    /// `db.reset_sessions`: sessions that ran hand-written SQL leave the
+    /// pool instead of going back to it.
+    reset_sessions: bool,
 }
 
 /// The session pool, injectable with `#[inject] db: Db`.
@@ -378,10 +386,17 @@ fn acquire(pool: &oracle::pool::Pool, autocommit: bool) -> Result<oracle::Connec
 
 impl Db {
     /// Wraps a pool built with `oracle::pool::PoolBuilder` (useful in tests).
+    /// Sessions that ran hand-written SQL are not reused (see
+    /// [`Db::with_connection`]).
     pub fn new(pool: oracle::pool::Pool) -> Self {
+        Self::with_reset(pool, true)
+    }
+
+    pub(crate) fn with_reset(pool: oracle::pool::Pool, reset_sessions: bool) -> Self {
         Self {
             shared: Arc::new(Shared {
                 pool: RwLock::new(pool),
+                reset_sessions,
             }),
         }
     }
@@ -409,12 +424,28 @@ impl Db {
     ///     .with_connection(|c| c.query_row_as("SELECT COUNT(*) FROM users", &[]))
     ///     .await?;
     /// ```
+    ///
+    /// The session then leaves the pool instead of going back to it, so
+    /// state `f` may have set (`DBMS_SESSION.SET_CONTEXT`, package
+    /// variables, `ALTER SESSION`, a client identifier) never reaches the
+    /// next user; the pool opens a new session when it needs one.
+    /// `db.reset_sessions = false` keeps such sessions in the pool.
     pub async fn with_connection<T, F>(&self, f: F) -> Result<T>
     where
         F: FnOnce(&oracle::Connection) -> oracle::Result<T> + Send + 'static,
         T: Send + 'static,
     {
-        self.run(move |c| f(c).map_err(db_error)).await
+        let pool = self.pool();
+        let discard = self.shared.reset_sessions;
+        blocking(move || {
+            let conn = acquire(&pool, true)?;
+            let result = f(&conn).map_err(db_error);
+            if discard {
+                discard_session(&conn);
+            }
+            result
+        })
+        .await
     }
 
     /// Like [`Db::with_connection`], with Phurax errors.
@@ -463,8 +494,18 @@ impl Db {
         Ok(Transaction {
             conn: Some(Connection {
                 conn: Arc::new(conn),
+                reset_sessions: self.shared.reset_sessions,
+                used: false,
             }),
         })
+    }
+}
+
+/// Drops `conn`'s session from the pool when it is released, instead of
+/// returning it for reuse.
+fn discard_session(conn: &oracle::Connection) {
+    if let Err(e) = conn.close_with_mode(oracle::conn::CloseMode::Drop) {
+        tracing::warn!(error = %e, "oracle: a session that ran hand-written SQL could not be dropped from the pool; it may be reused with its session state");
     }
 }
 
@@ -474,6 +515,16 @@ impl Db {
 /// to `Outbox::publish` and `Processed::first_time`.
 pub struct Connection {
     conn: Arc<oracle::Connection>,
+    reset_sessions: bool,
+    /// Hand-written SQL ran ([`Connection::with`]): the session leaves the
+    /// pool at the end of the transaction (`db.reset_sessions`).
+    used: bool,
+}
+
+impl Connection {
+    fn discard(&self) -> bool {
+        self.reset_sessions && self.used
+    }
 }
 
 impl std::fmt::Debug for Connection {
@@ -492,11 +543,15 @@ impl Connection {
     ///     .await?;
     /// tx.commit().await?;
     /// ```
+    ///
+    /// As with [`Db::with_connection`], the session then leaves the pool
+    /// when the transaction ends.
     pub async fn with<T, F>(&mut self, f: F) -> Result<T>
     where
         F: FnOnce(&oracle::Connection) -> oracle::Result<T> + Send + 'static,
         T: Send + 'static,
     {
+        self.used = true;
         self.run(move |c| f(c).map_err(db_error)).await
     }
 
@@ -523,20 +578,26 @@ impl std::fmt::Debug for Transaction {
 }
 
 impl Transaction {
-    fn take(&mut self) -> Result<Arc<oracle::Connection>> {
+    fn take(&mut self) -> Result<(Arc<oracle::Connection>, bool)> {
         self.conn
             .take()
-            .map(|c| c.conn)
+            .map(|c| {
+                let discard = c.discard();
+                (c.conn, discard)
+            })
             .ok_or_else(|| Error::internal(anyhow::anyhow!("the transaction has ended")))
     }
 
     /// Commits the transaction.
     pub async fn commit(mut self) -> Result<()> {
-        let conn = self.take()?;
+        let (conn, discard) = self.take()?;
         blocking(move || {
             let done = conn.commit().map_err(db_error);
             if done.is_err() {
                 let _ = conn.rollback();
+            }
+            if discard {
+                discard_session(&conn);
             }
             done
         })
@@ -545,8 +606,15 @@ impl Transaction {
 
     /// Rolls the transaction back.
     pub async fn rollback(mut self) -> Result<()> {
-        let conn = self.take()?;
-        blocking(move || conn.rollback().map_err(db_error)).await
+        let (conn, discard) = self.take()?;
+        blocking(move || {
+            let done = conn.rollback().map_err(db_error);
+            if discard {
+                discard_session(&conn);
+            }
+            done
+        })
+        .await
     }
 }
 
@@ -571,15 +639,20 @@ impl DerefMut for Transaction {
 impl Drop for Transaction {
     fn drop(&mut self) {
         if let Some(c) = self.conn.take() {
-            rollback_detached(c.conn);
+            let discard = c.discard();
+            rollback_detached(c.conn, discard);
         }
     }
 }
 
-/// Rolls back and releases a connection without blocking the caller.
-pub(crate) fn rollback_detached(conn: Arc<oracle::Connection>) {
+/// Rolls back and releases a connection without blocking the caller;
+/// `discard` drops its session from the pool.
+pub(crate) fn rollback_detached(conn: Arc<oracle::Connection>, discard: bool) {
     let work = move || {
         let _ = conn.rollback();
+        if discard {
+            discard_session(&conn);
+        }
         drop(conn);
     };
     match tokio::runtime::Handle::try_current() {

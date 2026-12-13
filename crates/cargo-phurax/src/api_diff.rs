@@ -185,6 +185,9 @@ pub fn check_snapshot(v: &Value, file: &str) -> Result<()> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Rule {
     Public,
+    /// `#[signed_url]`: whoever holds a link the application signed, no
+    /// credentials.
+    SignedUrl,
     Authenticated,
     Roles(BTreeSet<String>),
     Permissions(BTreeSet<String>),
@@ -202,6 +205,7 @@ fn rule(v: &Value) -> Rule {
     };
     match v["kind"].as_str() {
         Some("public") => Rule::Public,
+        Some("signed_url") => Rule::SignedUrl,
         Some("authenticated") => Rule::Authenticated,
         Some("roles") => Rule::Roles(values()),
         Some("permissions") => Rule::Permissions(values()),
@@ -216,6 +220,7 @@ fn list(set: &BTreeSet<String>) -> String {
 fn describe(r: &Rule) -> String {
     match r {
         Rule::Public => "public".into(),
+        Rule::SignedUrl => "signed URL".into(),
         Rule::Authenticated => "authenticated".into(),
         Rule::Roles(s) => format!("roles {}", list(s)),
         Rule::Permissions(s) => format!("permissions {}", list(s)),
@@ -237,6 +242,14 @@ fn access_change(subject: &str, old: &Value, new: &Value) -> Option<Change> {
             Security,
             "public",
             format!("now public (was {was}): anyone can call it without credentials"),
+        ),
+        (_, Rule::SignedUrl) => (
+            Security,
+            "signed-url",
+            format!(
+                "now reachable with a signed link, without credentials (was {was}): review who \
+                 gets links"
+            ),
         ),
         (Rule::Public, _) => (
             Tightened,
@@ -287,9 +300,9 @@ fn access_change(subject: &str, old: &Value, new: &Value) -> Option<Change> {
     Some(change(category, kind, subject, None, message))
 }
 
-/// Requests per second of a rate limit as `#[rate_limit]` prints it
-/// (`10/min`, `5/s`, `100/h`, `7/30s`).
-fn rate(s: &str) -> Option<f64> {
+/// A rate limit as `#[rate_limit]` prints it (`10/min`, `5/s`, `100/h`,
+/// `7/30s`): requests per window and the window in seconds.
+fn limit(s: &str) -> Option<(f64, f64)> {
     let (max, period) = s.split_once('/')?;
     let max: f64 = max.trim().parse().ok()?;
     let secs: f64 = match period.trim() {
@@ -298,7 +311,7 @@ fn rate(s: &str) -> Option<f64> {
         "h" => 3600.0,
         p => p.strip_suffix('s')?.parse().ok()?,
     };
-    (secs > 0.0).then(|| max / secs)
+    (secs > 0.0 && max >= 0.0).then_some((max, secs))
 }
 
 // --- the diff ---------------------------------------------------------------
@@ -449,13 +462,28 @@ fn routes(old: &Value, new: &Value, out: &mut Vec<Change>) {
                 None,
                 format!("rate limit removed (was {a})"),
             )),
-            (Some(a), Some(b)) if a != b => match (rate(a), rate(b)) {
-                (Some(x), Some(y)) if y <= x => out.push(change(
-                    Tightened,
+            // Lower only if neither the average rate nor the burst grows:
+            // the limiter counts in fixed windows, so a longer window with
+            // the same rate admits a larger burst at once.
+            (Some(a), Some(b)) if a != b => match (limit(a), limit(b)) {
+                (Some((xm, xs)), Some((ym, ys))) if ym / ys <= xm / xs && ym <= xm => {
+                    out.push(change(
+                        Tightened,
+                        "rate-limit",
+                        &subject,
+                        None,
+                        format!("rate limit lowered to {b} (was {a})"),
+                    ))
+                }
+                (Some((xm, xs)), Some((ym, ys))) if ym / ys <= xm / xs => out.push(change(
+                    Security,
                     "rate-limit",
                     &subject,
                     None,
-                    format!("rate limit lowered to {b} (was {a})"),
+                    format!(
+                        "rate limit window longer: {b} (was {a}) admits a burst of {ym} requests \
+                         at once (was {xm})"
+                    ),
                 )),
                 (Some(_), Some(_)) => out.push(change(
                     Security,
@@ -545,7 +573,8 @@ fn path_of(key: &str) -> String {
 }
 
 fn new_entry(subject: &str, access: &Value, what: &str) -> Change {
-    if rule(access) == Rule::Public {
+    let rule = rule(access);
+    if rule == Rule::Public {
         change(
             Category::Security,
             "new-public",
@@ -553,13 +582,24 @@ fn new_entry(subject: &str, access: &Value, what: &str) -> Change {
             None,
             format!("new public {what}: anyone can call it without credentials"),
         )
+    } else if rule == Rule::SignedUrl {
+        change(
+            Category::Security,
+            "new-signed-url",
+            subject,
+            None,
+            format!(
+                "new {what} for signed links: whoever holds a link calls it without credentials, \
+                 review who gets links"
+            ),
+        )
     } else {
         change(
             Category::Compatible,
             "added",
             subject,
             None,
-            format!("new {what} ({})", describe(&rule(access))),
+            format!("new {what} ({})", describe(&rule)),
         )
     }
 }
@@ -1365,6 +1405,15 @@ impl Report {
             .count()
     }
 
+    /// Whether `--check` fails: a change that fails is not accepted, or an
+    /// accepted key matches no change. A stale key must go: the digest
+    /// covers the change as described, so it would accept the same change
+    /// again if it came back later (`#[audited]` added back, then removed
+    /// again) without a new review.
+    pub fn fails_check(&self) -> bool {
+        self.failing() > 0 || !self.unused().is_empty()
+    }
+
     /// Accepted keys that match no change (stale entries).
     pub fn unused(&self) -> Vec<&str> {
         self.accept
@@ -1401,12 +1450,21 @@ impl Report {
         }
     }
 
-    /// The report for people, grouped by category.
+    /// The report for people, grouped by category. Paths, names, messages
+    /// and reasons come from the snapshots and the application: each is
+    /// written on one line with control characters as visible escapes
+    /// (`term::safe`), so a committed baseline cannot send escape
+    /// sequences to the terminal or forge lines of the report.
     pub fn text(&self, base: &str) -> String {
+        use crate::term::safe;
+        let base = safe(base);
         if self.changes.is_empty() {
             let mut out = format!("No changes to the API against {base}.\n");
             for key in self.unused() {
-                out.push_str(&format!("  note: {}\n", self.unused_note(key)));
+                out.push_str(&format!(
+                    "  stale (fails --check): {}\n",
+                    safe(&self.unused_note(key))
+                ));
             }
             return out;
         }
@@ -1423,15 +1481,22 @@ impl Report {
             }
             out.push_str(&format!("\n{}\n", cat.heading()));
             for c in items {
-                out.push_str(&format!("  {}\n      {}\n", c.key(), c.message));
+                out.push_str(&format!(
+                    "  {}\n      {}\n",
+                    safe(&c.key()),
+                    safe(&c.message)
+                ));
                 if let Some(reason) = self.accept.get(&c.key()) {
-                    out.push_str(&format!("      accepted: {reason}\n"));
+                    out.push_str(&format!("      accepted: {}\n", safe(reason)));
                 }
             }
         }
         out.push('\n');
         for key in self.unused() {
-            out.push_str(&format!("note: {}\n", self.unused_note(key)));
+            out.push_str(&format!(
+                "stale (fails --check): {}\n",
+                safe(&self.unused_note(key))
+            ));
         }
         let count = |cat: Category| self.changes.iter().filter(|c| c.category == cat).count();
         out.push_str(&format!(
@@ -1462,6 +1527,7 @@ impl Report {
             })).collect::<Vec<_>>(),
             "unused_accept": self.unused(),
             "failing": self.failing(),
+            "fails_check": self.fails_check(),
         })
     }
 }
@@ -1584,6 +1650,24 @@ mod tests {
         }
     }
 
+    /// A `#[signed_url]` endpoint is reachable without credentials: new, or
+    /// a rule changed to it, it is a security change.
+    #[test]
+    fn signed_url_endpoints_are_security_changes() {
+        let signed = || json!({ "kind": "signed_url" });
+        let c = diff(&snap(vec![]), &snap(vec![route("GET", "/f", signed())]));
+        assert_eq!(ids(&c), ["security:new-signed-url:GET /f"]);
+        assert!(c[0].category.fails());
+        let c = one_route(
+            route("GET", "/f", roles(&["a"])),
+            route("GET", "/f", signed()),
+        );
+        assert_eq!(ids(&c), ["security:signed-url:GET /f"]);
+        let c = one_route(route("GET", "/f", signed()), route("GET", "/f", public()));
+        assert_eq!(ids(&c), ["security:public:GET /f"]);
+        assert!(c[0].message.contains("was signed URL"), "{}", c[0].message);
+    }
+
     #[test]
     fn rate_limits_and_audit() {
         let with = |limit: Option<&str>, audited: bool| {
@@ -1603,9 +1687,19 @@ mod tests {
         let c = one_route(with(Some("5/min"), false), with(Some("10/s"), false));
         assert_eq!(ids(&c), ["security:rate-limit:POST /login"]);
         assert!(c[0].message.contains("raised"));
-        // 100/h is lower than 5/min.
-        let c = one_route(with(Some("5/min"), false), with(Some("100/h"), false));
+        // Lower rate and burst.
+        let c = one_route(with(Some("5/min"), false), with(Some("2/min"), false));
         assert_eq!(ids(&c), ["tightened:rate-limit:POST /login"]);
+        let c = one_route(with(Some("60/min"), false), with(Some("1/2s"), false));
+        assert_eq!(ids(&c), ["tightened:rate-limit:POST /login"]);
+        // 100/h is a lower rate than 5/min but a burst of 100 instead of 5;
+        // 3600/h the same rate as 60/min with a burst 60 times larger.
+        for wider in ["100/h", "3600/h"] {
+            let was = if wider == "100/h" { "5/min" } else { "60/min" };
+            let c = one_route(with(Some(was), false), with(Some(wider), false));
+            assert_eq!(ids(&c), ["security:rate-limit:POST /login"], "{wider}");
+            assert!(c[0].message.contains("burst"), "{}", c[0].message);
+        }
         let c = one_route(with(None, false), with(Some("5/min"), true));
         assert_eq!(
             ids(&c),
@@ -1617,8 +1711,8 @@ mod tests {
         // A limit api-diff cannot read counts as raised: review.
         let c = one_route(with(Some("5/min"), false), with(Some("5/fortnight"), false));
         assert_eq!(ids(&c), ["security:rate-limit:POST /login"]);
-        assert_eq!(rate("7/30s"), Some(7.0 / 30.0));
-        assert_eq!(rate("1/0s"), None);
+        assert_eq!(limit("7/30s"), Some((7.0, 30.0)));
+        assert_eq!(limit("1/0s"), None);
     }
 
     #[test]
@@ -2154,6 +2248,39 @@ mod tests {
         assert_eq!(tightened.failing(), 0);
     }
 
+    /// R2-K05: a key whose change is gone is stale and fails `--check`, so
+    /// it cannot accept the same change again when it comes back.
+    #[test]
+    fn stale_accept_keys_fail_the_check() {
+        let removed = |audited: bool| {
+            let mut r = route("POST", "/x", authenticated());
+            r["audited"] = json!(audited);
+            r
+        };
+        let changes = one_route(removed(true), removed(false));
+        let key = changes[0].key();
+        let accept: BTreeMap<String, String> = [(key.clone(), "reviewed".to_string())].into();
+        let accepted = Report {
+            changes: changes.clone(),
+            accept: accept.clone(),
+        };
+        assert!(!accepted.fails_check());
+        // `#[audited]` added back: the key matches nothing and must go.
+        let back = Report {
+            changes: one_route(removed(true), removed(true)),
+            accept,
+        };
+        assert!(back.fails_check());
+        assert!(
+            back.text("b").contains("stale (fails --check)"),
+            "{}",
+            back.text("b")
+        );
+        assert_eq!(back.json("b")["fails_check"], true);
+        // Removed again later: the same key would match.
+        assert_eq!(one_route(removed(true), removed(false))[0].key(), key);
+    }
+
     /// An acceptance covers the reviewed values only: widening the same
     /// endpoint further fails again.
     #[test]
@@ -2198,6 +2325,30 @@ mod tests {
         let text = report.text("b");
         assert!(text.contains("short 32-bit digest"), "{text}");
         assert!(text.contains(&key), "{text}");
+    }
+
+    /// Text from a baseline reaches the terminal escaped and on one line.
+    #[test]
+    fn the_text_report_escapes_what_the_snapshots_hold() {
+        let old = snap(vec![route(
+            "GET",
+            "/x\u{1b}]0;t\u{7}\nFORGED",
+            authenticated(),
+        )]);
+        let report = Report {
+            changes: diff(&old, &snap(vec![])),
+            accept: [("k\u{1b}[2J\nFORGED".to_string(), "r".to_string())].into(),
+        };
+        let text = report.text("base\u{1b}[31m");
+        assert!(
+            !text.contains('\u{1b}') && !text.contains('\u{7}'),
+            "{text}"
+        );
+        assert!(text.contains("\\u{1b}"), "{text}");
+        assert!(
+            !text.lines().any(|l| l.trim_start().starts_with("FORGED")),
+            "{text}"
+        );
     }
 
     #[test]

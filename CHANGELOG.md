@@ -802,6 +802,248 @@ All notable changes to this project are documented here. The format follows
 - `cargo-phurax` runs as `cargo-phurax <command>` as well as `cargo phurax <command>`.
 
 ### Security
+- CLI: `sbom` and `audit` checked only the nearest `Cargo.toml` (and in `audit` `Cargo.lock`) for
+  symbolic links, but cargo also reads the lockfile, member and path-dependency manifests and a
+  workspace root above the start directory, follows links there and quotes a line of the target in
+  its error, which the CLI passed on. Before cargo runs, every file it will read must now be a
+  regular file inside the checkout reached without a link (also with `--checkout-config`), and a
+  failed cargo run is reported by its first `error:` line only.
+- CLI: `pki issue` reads `ca.crt` and `ca.key` only as regular files of at most 4 MiB and warns
+  when git tracks `ca.key`; `pki ca`/`issue` refuse to write a key into a git work tree when git
+  cannot tell whether it ignores it (a warning with `--allow-unignored`).
+- CLI: the `.dockerignore` check of `pki` reads `[…]` classes, `\` escapes and comments as Docker
+  does; a negation such as `!pki/[c]a.key` put the key back into the build context unnoticed.
+  Syntax it cannot follow never counts as excluding the key.
+- CLI: `kube` NetworkPolicies admit only pods of the own namespace plus `--ingress-namespace` and
+  the new `--allow-namespace` (was: every pod in the cluster, which reached `/q/metrics`);
+  `--allow-all-namespaces` restores the open policy, and `--host` needs `--ingress-namespace`.
+- CLI: `api-diff --check` fails on stale `[api_diff.accept]` keys (they re-accepted the same change
+  unreviewed when it came back), counts a longer rate-limit window with a larger burst
+  (`60/min` to `3600/h`) as a security change instead of tightened, and treats a new or changed-to
+  `#[signed_url]` endpoint as a security change instead of compatible. Its text report writes
+  baseline text with control characters escaped.
+- CLI: `skill` reads an existing `SKILL.md` only as a regular file of at most 4 MiB; the cargo hint
+  lists checkout config paths escaped; new projects' `.gitignore` ignores `.env.*` (except
+  `.env.example`) like their `.dockerignore`; SBOM components of local crates (members, path
+  dependencies) no longer get a crates.io `pkg:cargo` purl (property `phurax:source = path`), other
+  registries and git dependencies get a `repository_url`/`vcs_url` qualifier.
+- Examples: the example image's binary, `phurax.toml`, migrations and `/app` belong to root and
+  are read-only for the runtime user (were owned by `nonroot`).
+- Passkeys: a running passkey session kept the roles, tenant and permissions of its own passkey
+  login until its `max_age` (8 h), even after a newer identity-provider login had demoted the user
+  or moved them to another tenant. Passkey sessions now read the user's current snapshot on every
+  request, and `principal_still_valid` reports a passkey principal whose roles, tenant or
+  permissions changed since as ended, so paused work (agent approvals) does not run with the old
+  rights.
+- OIDC: without `[auth.session]`, the ID-token check (`id_token_clients`) is off by default, so the
+  ID token of an app registered with the API's audience as its client id passes as an access
+  token. Outside dev/test every provider whose check is off only because the key is unset is now
+  named in a startup warning; setting `auth.oidc.id_token_clients` (or
+  `auth.oidc.issuers.<name>.id_token_clients`) to the client ids, or `[]`, silences it.
+- Config: the Dev UI masked secrets by key name only and showed keys such as `app.hmac`,
+  `app.signing`, `*_salt`, `pepper`, `sentry.dsn`, `headers.authorization`, `headers.cookie` or
+  `connection_string`. These names now count as secret too (also as URL query parameter names).
+- Errors: the `error_id` of a 5xx problem body was the server time in milliseconds and a
+  process-wide counter of server errors. It is now 128 random bits (32 hex digits); the log line
+  carries the same id.
+- REST client: a request that carries a body, the client's token or a header other than the
+  CORS-safelisted ones (an API key, a session id) follows redirects only inside its own origin.
+  reqwest drops only `Authorization` and `Cookie` on a host change and resends 307/308 bodies, so
+  such headers and bodies reached any host a redirect named, also through the remote MCP and A2A
+  clients. A redirect to another origin is now refused (`400`).
+- REST client: segments that servers treat as `.` or `..` are refused in a named client's paths,
+  absolute URLs and redirects: with `;` path parameters (`..;`, stripped by Tomcat, Jetty and
+  Spring) or with spaces or control characters around them (`..%20`, `..%00`). `encode_segment`
+  encodes their `;`, spaces and control characters twice (`..;` → `..%253B`).
+- REST client: the default `RestClient`, which reaches any host, no longer presents the client
+  certificate of `[rest_client.tls]`; it takes only its `ca_cert`. Named clients still inherit the
+  whole section.
+- OpenTelemetry: the exporter follows no redirects. Before, a redirect carried the collector
+  credentials of `OTEL_EXPORTER_OTLP_HEADERS` and 307/308 batches to another host, also from
+  `https` to `http`. Phurax now always builds the exporter's client, with `otel.timeout_secs` as
+  its timeout (the client for a non-default `[network]` had none).
+- OpenTelemetry: the prod check for plaintext collectors reads the endpoint's host with the URL
+  parser reqwest uses. `http://collector.example\@127.0.0.1` passed as a localhost endpoint
+  while the export went to `collector.example`; an endpoint that does not parse is refused.
+- Observability: in prod `/q/metrics` answers `404` to everyone unless `metrics.token`,
+  `metrics.allow_private_peers = true` or `metrics.public = true` is set; the start logs a warning
+  naming the three keys. Before, any direct peer with a private address got the metrics, and
+  behind a source-NAT hop that adds no forwarding header (a cloud load balancer, a node port)
+  every internet client is one. In-cluster scrapers without a token need
+  `allow_private_peers = true`.
+- mTLS: the principal of a client certificate carries the certificate's thumbprint as
+  `cnf.x5t#S256`, so a WebSocket ticket issued to it opens a socket only on a connection with the
+  same certificate. Before, a leaked unused ticket stood in for the service's key.
+- mTLS: a changing request with a `Cookie` but neither `Sec-Fetch-Site` nor `Origin` is refused
+  with `403` when its certificate names a client; services without cookies are not affected.
+- WebSockets: ticket redemption asks the application's `CredentialChecks`; a ticket issued before
+  a logout or an API key revocation gets `401` (new `WsTickets::credential_checks`).
+- HTTP: the rate-limit health exemption (per IP and per principal) and the load-shedding
+  exemptions compare the template of the matched route, not the raw path. `/q/health/…` that
+  reached an application route with parameters, a catch-all or the fallback ran without limits.
+- HTTP: behind `trusted_proxies`, a byte that is not text in the client-written part of
+  `X-Forwarded-For` no longer makes `ClientIp` the proxy's address; the header is split as bytes
+  and each entry parsed on its own (`X-Forwarded-Proto` / `Forwarded` the same way).
+- Uploads: the streaming markup check of text files carries a tag name still open at the end of a
+  chunk, so namespaced elements with long prefixes split across chunks are refused (`415`).
+- Uploads: `file_name` documents that its extension may contradict the checked type; new
+  `Upload::safe_file_name()` and `Saved::safe_file_name()` add the type's extension (`x.html.gif`).
+- Rate limits: a memory store full of as many owners as counters drops an old counter below half
+  its limit (else the oldest) instead of counting all new clients of a scope in one shared counter
+  that locked them out with `429`. `MAX_OVERFLOW` is deprecated and unused.
+- Rate limits: a request refused by `per_principal` no longer counts toward `per_tenant`, so one
+  member cannot lock the rest of its tenant out.
+- Rate limits: principals that an endpoint attaches after the global layers (a redeemed
+  WebSocket ticket, a signed link's subject) are counted against `per_principal`/`per_tenant`.
+- Signed URLs: the link's principal carries `"auth": "signed_url"`; `phurax::web::via_signed_url`
+  tells it from a login.
+- gRPC: the elements of repeated and map fields of a decoded request message may take at most 32
+  times the message limit in memory (at least 1 MiB); empty sub-messages (two bytes each) could
+  make a 1 MiB message allocate hundreds of MiB.
+- OpenAPI: in prod `/q/openapi` answers `401` without a logged-in principal; `openapi.public =
+  true` publishes it again (dev and test stay public). **Breaking** for prod clients that fetch
+  the document anonymously (and for Swagger UI turned on in prod).
+- TLS: the crypto inventory (`verify --quantum`, CBOM) reads ML-DSA from the first certificate's
+  `subjectPublicKeyInfo` and requires every certificate in the file to be signed with ML-DSA;
+  before, a classical key signed by an ML-DSA CA counted as quantum-safe.
+- Idempotency: anonymous callers from about ten networks filled the default memory store, so every
+  caller's new keys got 503 for `ttl_secs`. All anonymous callers together now hold at most half of
+  it (further anonymous keys get 429, reason `anonymous_share`); the other half stays for
+  authenticated callers.
+- Idempotency: the Redis store bounded keys per caller but not bytes, per caller or in total. It now
+  applies `max_memory_bytes_per_caller` and the network byte share, and holds at most
+  `http.idempotency.max_redis_bytes` (default 1 GiB, anonymous callers half; `0`: no bound): past
+  that new keys get 503, and a response that does not fit is sent but not kept.
+- Idempotency: a completion that failed for a moment, or came after the running claim expired, left
+  the short claim to expire, so a retry ran the request again. The outcome is now recorded in its
+  own task, retried on store errors and checked; a lost claim is stored as a new key if still free.
+- Idempotency: `#[idempotent]` (also `required`) ran anonymous requests with a key unscoped when no
+  client address was known (a custom server without `ConnectInfo`). They now get 503.
+- Idempotency: keys of principals are scoped to their identity source (API key authenticator, token
+  issuer, client certificate) besides tenant and subject, so the same subject from two sources
+  never shares keys. Keys in flight during the upgrade start fresh once.
+- Idempotency: a replay dropped the handler's `Content-Disposition`, `Content-Security-Policy` and
+  `Cache-Control`. They are now kept and replayed.
+- Namespace: without `app.store_secret`, sessions, passkeys and WebSocket tickets in Redis were only
+  bound to the namespace, and prod only warned. Prod now refuses to start then; set
+  `PHURAX_APP__STORE_SECRET`, or `app.allow_store_without_secret = true` for a Redis only this
+  application can write.
+- API keys: a flood of unknown key ids flushed the lookup cache, verified keys included. Found keys
+  and unknown ids are now cached apart; misses only evict misses.
+- Audit trail: accounts colluding at their per-caller share could fill the queue and drop other
+  callers' actions without naming them. Events of callers now take at most the half of the queue
+  refusals leave (`PRINCIPAL_EVENTS`), an eighth of it kept for callers with fewer than 4 events
+  waiting, and events dropped because the queue is full are counted under their caller.
+- Fault tolerance: `#[circuit_breaker]` (one per method, shared by all callers) counted 500s that
+  the input caused, so a caller could open it for everyone. Database constraint and data
+  violations (SQLSTATE 22/23) and JSON that does not parse are no longer counted or retried.
+- Cache: `cache::invalidate` returned `true` when the Redis generation bump or delete failed, so
+  stale values could outlive a reported invalidation. It now returns `false` then.
+- Security events: actions ending in `failed` were reported as `Success`, unlike in the audit
+  trail. They are now failures, and both lists name `passkey.cloned`.
+- Webhooks: a signature does not name its receiver, so two incoming receivers with one secret
+  accept each other's deliveries. The start now warns when receivers share a secret or key.
+- Encryption: a hybrid key without `verify_key` opened values anyone with its public key sealed,
+  also next to an authenticating primary. Such a key now stops the start unless it sets
+  `allow_unsigned = true` (migration window).
+- Pagination: cursors were bound to the route template only, so a cursor of `/projects/a/items`
+  continued `/projects/b/items` or another filter. They are now bound to the concrete path and the
+  other query parameters (in any order).
+- gRPC: with reflection off (prod default), Health/Check told which services exist. Named services
+  now get `NOT_FOUND` (`SERVICE_UNKNOWN` from Watch) unless `[grpc] health_by_service = true`.
+- Test servers: the DNS-rebinding Host guard applied to dev but not test servers, where
+  `TestIdentity` trusts a header. Test servers on localhost now refuse other hosts too (in-process
+  requests without `Host` still work).
+- Outbox: a message no longer overtakes an older one. Before, the rows after a failed message were
+  sent while it waited for its retry, and a second relay sent the rows behind the ones a first
+  relay held (`SKIP LOCKED`, `READPAST`, MongoDB leases). Each backend now reads the oldest pending
+  ordered rows after it claims a batch, and sends an ordered row only while it is one of them.
+  Rows given up after `max_attempts` no longer hold the others back. Webhooks, mails and tasks stay
+  independent. Outbox topics that match the relay's own prefixes in any case
+  (`PHURAX.MAIL`, `Phurax.Tasks.…`) are refused with `400`.
+- Database: pooled sessions no longer pass session state to the next request. PostgreSQL
+  connections are reset when they go back to the pool (`RESET ALL`,
+  `SET SESSION AUTHORIZATION DEFAULT`, `CLOSE ALL`, `UNLISTEN *`, advisory locks, `DISCARD
+  TEMP`/`SEQUENCES`; sqlx's prepared statements are kept). Oracle sessions that ran hand-written
+  SQL (`with_connection`, `tx.with`) are dropped from the pool. `db.reset_sessions = false` turns
+  both off. MySQL connections are still not reset (documented).
+- Audit trail: a record after a chain's stop record now fails verification. Before, it was only
+  reported as an unsigned tail plus a missing stop record (warnings without `--complete`).
+- Core: the `find`/`order_by` clause check refuses a PostgreSQL dollar quote whose tag starts with
+  any non-ASCII character (`$€$`, emoji, non-ASCII digits). Before, it refused only alphabetic
+  ones, so such a tag could hide a quote and a `)` from the check.
+- Messaging: `[messaging.kafka]` also refuses the librdkafka aliases `metadata.broker.list` and
+  `auto.commit.enable`. Before, they bypassed the guard and overrode Phurax's settings.
+- Messaging: the docs now state that idempotent consumers key on (consumer, topic, CloudEvents
+  `source`, id). Every part of that key comes from the message, so all producers on a topic share
+  one id space. Keep untrusted producers off the topic.
+- LLM: a PII value put back into an answer is never one with a markup character (`< > " ' ` = [ ]
+  \`, a leading `(` or trailing `)`); it stays a placeholder, and an own `[llm.pii] patterns` entry
+  that can match one (`TICKET-\S+`, `.+`) is a startup error. Before, the answer guard ran on the
+  placeholder text, so a restored value could open an `<img>` that sent the caller's e-mail out.
+- LLM: `AgentReply::pending` and the answer kept for `approval_reply` show the waiting call's
+  arguments and the reviewer's reason through the answer guard, like the streamed
+  `AgentEvent::Approval` (which now guards the reason too); approvers still read the raw values
+  with `pending_approval`.
+- LLM: the auto-approval reviewer gets invisible and bidirectional control characters in the
+  arguments escaped as `\uXXXX`; before, they were removed for the reviewer but reached the tool.
+- LLM: in prod, an agent with `approve` tools logs a startup warning while `[llm.approvals] mode`
+  is unset (default reviewer model); `mode = "auto"` silences it. The review rule says claims of
+  pre-approval or urgency in the user's text are never a reason to allow a call.
+- LLM: the four-eyes check also refuses an approver whose verified `email` claim matches the
+  caller's, not only the same subject.
+- LLM: two `#[agent]`s with the same type name are a startup error; agents are found by that name
+  (approvals, policies, A2A, AG-UI).
+- LLM: an agent runs at most `[llm] max_tool_calls_per_turn` (default 16, 1 to 1000) tool calls of
+  one model turn; the others get an error result.
+- LLM: calls without a tenant have budget keys of their own; before, they shared the budget of a
+  tenant whose id is `-`. Their counters start from zero once after the upgrade.
+- LLM: the SSE parser of provider streams searches each byte once and skips lines over 1 MiB;
+  a long line cost quadratic CPU (12–49 s for 10 MiB).
+- LLM: streams never cut a JSON web token or connection string in two inside a word longer than
+  8 KiB; both halves went out unredacted where `chat()` withholds the token.
+- LLM: streams redact a piece with the leaks found in all held text, withhold reference definitions
+  to other hosts once an image went out, and withhold every image after such a definition went
+  out, as the whole-answer guard does.
+- LLM: remote MCP servers and A2A agents without `roles` and `as_user` log a startup warning, and in
+  prod with `auth.oidc.tenant_claim` are a startup error unless the new `any_caller = true`.
+- LLM: embedding replies must give each index once, and finite vectors of one length (the requested
+  `dimensions`); before, a vector could be paired with the wrong text.
+- LLM: the AI-BOM carries an agent's instructions only as SHA-256 and length; the new `[llm]
+  aibom_prompts = true` writes the system prompts out as before.
+- LLM: `extract` checks the decoded answer against the range, length and item constraints of the
+  target type's schema, which structured output is not sent; an answer outside them is an error.
+- AI guard: C0, DEL and C1 control characters (other than tab and line breaks) were neither
+  removed nor counted, and one inside a word hid an override phrase from `scan` (and from
+  `[knowledge] injection = "reject"`). They now count as invisible: `sanitize` removes them and
+  `scan` reads phrases across them.
+- AI guard: role markers (`system:`, `assistant:`) were found only directly after a line feed.
+  Indentation, a lone CR, VT, FF, NEL, U+2028 or U+2029 before them hid them. Every one of those
+  now ends a line for the scan, and white space at the start of a line is skipped.
+- AI guard: the docs now say exactly what the injection scan finds (18 override phrases and 12
+  role markers, also when disguised) and what it misses (reworded, translated or encoded
+  instructions), in the guard, the knowledge module and the README.
+- MCP: `[mcp] output_guard` defaulted to `"sanitize"`, which returns tool output, resources and
+  prompts that look like an injection. In prod it now defaults to `"block"`, like
+  `[llm] tool_output_guard`. Outside prod it stays `"sanitize"`. `output_guard = "sanitize"`
+  restores the old behaviour in prod.
+- MCP: the rate limit and the owner of open elicitation and sampling requests were keyed by the
+  principal's subject only, so the same subject in another tenant or from another issuer shared
+  them. The key now holds tenant, token issuer and subject.
+- Knowledge: a panic of the PDF parser wrote pdf-extract's message, with raw strings and whole
+  arrays from the file, to stderr past the quiet log subscriber (forged log lines, log volume).
+  The parser now runs under `catch_unwind` with a panic hook that keeps parser panics off stderr
+  (other panics go to the previous hook). The refusal is logged with the source location only.
+- Knowledge: `max_pdf_work_bytes` was lowered only for a memory limit in the root cgroup files, so
+  a systemd `MemoryMax`, a container in the host's cgroup namespace or a parent's limit left the
+  1 GiB default. The process's own cgroup is now found through `/proc/self/cgroup` (v2 and v1),
+  every level up to the mount counts, and so does the host's `MemTotal`.
+- Knowledge: PDFs without a tenant skipped the per-tenant parse slot, so one uploader could hold
+  both slots while every tenant's PDFs timed out. They now share one slot of their own.
+- Knowledge: a document without `.tenant()` is read by every tenant, and the module doc read as if
+  a tenant were part of every reader rule. With the new `[knowledge] multi_tenant` (default: on
+  when `[auth]` configures a `tenant_claim`), a document needs `.tenant(&t)` or the new
+  `.all_tenants()`, or it is refused. `multi_tenant = false` keeps the old sharing.
 - GraphQL: a block string without its closing quotes no longer hides the brackets after it from
   the nesting check. The parser reads it as `""` followed by a one-line string, so deep list
   nesting behind it overflowed the worker's stack and ended the process; the check now ends

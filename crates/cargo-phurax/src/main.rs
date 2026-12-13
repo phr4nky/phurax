@@ -3,6 +3,7 @@
 mod api_diff;
 mod data_map;
 mod fsx;
+mod glob;
 mod isolate;
 mod kube;
 mod pki;
@@ -468,9 +469,19 @@ enum Cmd {
         /// cert-manager ClusterIssuer for the TLS certificate.
         #[arg(long)]
         cert_manager_issuer: Option<String>,
-        /// Namespace of the ingress controller: only it may reach the pods.
+        /// Namespace of the ingress controller (needed with --host): its
+        /// pods may reach the pods.
         #[arg(long)]
         ingress_namespace: Option<String>,
+        /// Another namespace whose pods may reach the pods, e.g. the one of
+        /// your Prometheus or of services calling this one (repeatable). By
+        /// default only pods of the own namespace may.
+        #[arg(long, value_name = "NAMESPACE")]
+        allow_namespace: Vec<String>,
+        /// Let every pod in the cluster reach the pods (no `from` in the
+        /// NetworkPolicy).
+        #[arg(long)]
+        allow_all_namespaces: bool,
         /// Adds a HorizontalPodAutoscaler from --replicas up to this many pods.
         #[arg(long)]
         max_replicas: Option<u32>,
@@ -1198,6 +1209,8 @@ fn main() {
             ingress_class,
             cert_manager_issuer,
             ingress_namespace,
+            allow_namespace,
+            allow_all_namespaces,
             max_replicas,
             cpu_target,
             output,
@@ -1214,6 +1227,8 @@ fn main() {
                 ingress_class,
                 cert_manager_issuer,
                 ingress_namespace,
+                allow_namespaces: allow_namespace,
+                allow_all_namespaces,
                 max_replicas,
                 cpu_target,
                 ..Default::default()
@@ -2182,6 +2197,14 @@ fn api_diff(base: &Path, profile: &str, check: bool, format: DiffFormat) -> Resu
                 .unwrap_or_default()
         );
     }
+    if check && result.fails_check() {
+        bail!(
+            "{} [api_diff.accept] entr(ies) in phurax.toml match no change: remove them (listed \
+             above as stale). A stale acceptance would accept the same change again, without a \
+             new review, if it came back later",
+            result.unused().len()
+        );
+    }
     Ok(())
 }
 
@@ -2558,12 +2581,15 @@ fn cargo_metadata(args: &[&str], checkout_config: bool) -> Result<Vec<u8>> {
     let home = isolate::cargo_home();
     let mut all = vec!["metadata", "--format-version", "1"];
     all.extend_from_slice(args);
+    // Every file cargo reads is checked first, also with the project's
+    // configuration: trusting it is no reason to read files outside.
+    let dir = isolate::manifest_dir(&cwd)?;
+    isolate::check_workspace(&dir)?;
     let (mut cmd, hint) = if checkout_config {
         let mut cmd = isolate::cargo_in_checkout();
         cmd.args(&all);
         (cmd, String::new())
     } else {
-        let dir = isolate::manifest_dir(&cwd)?;
         let hint = isolate::config_hint(&isolate::project_configs(&dir, home.as_deref()));
         (isolate::cargo_outside(&dir, home.as_deref(), &all), hint)
     };
@@ -2573,11 +2599,31 @@ fn cargo_metadata(args: &[&str], checkout_config: bool) -> Result<Vec<u8>> {
         .context("cannot run cargo metadata")?;
     if !out.status.success() {
         bail!(
-            "cargo metadata failed: {}{hint}",
-            String::from_utf8_lossy(&out.stderr).trim_end()
+            "{}{hint}",
+            cargo_failure(&String::from_utf8_lossy(&out.stderr), &all)
         );
     }
     Ok(out.stdout)
+}
+
+/// What a failed cargo run is reported as: cargo's first `error:` line,
+/// never the rest. Below it cargo quotes the files it read (the line of a
+/// manifest or lockfile that is no valid TOML), and a file of the checkout
+/// is not the user's to publish in a CI log; the user can run the command
+/// to see the details.
+fn cargo_failure(stderr: &str, args: &[&str]) -> String {
+    let first = stderr
+        .lines()
+        .find_map(|l| l.strip_prefix("error:"))
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .unwrap_or("cargo exited with an error");
+    format!(
+        "cargo {} failed: {}. Run `cargo {}` in the project for cargo's full message",
+        args.first().copied().unwrap_or_default(),
+        term::safe(first),
+        args.join(" ")
+    )
 }
 
 fn sbom(
@@ -2642,6 +2688,49 @@ fn built_from<'a>(meta: &'a serde_json::Value, root: &'a str) -> BTreeSet<&'a st
     seen
 }
 
+/// The package URL of a crate from `cargo metadata`'s `source`: plain
+/// `pkg:cargo/name@version` for crates.io, with `repository_url` for
+/// another registry and `vcs_url` for a git dependency. `None` for a
+/// workspace member or path dependency (no source): no registry has it.
+fn purl(name: &str, version: &str, source: Option<&str>) -> Option<String> {
+    fn encode(s: &str) -> String {
+        s.bytes()
+            .map(|b| {
+                if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
+                    (b as char).to_string()
+                } else {
+                    format!("%{b:02X}")
+                }
+            })
+            .collect()
+    }
+    let base = format!("pkg:cargo/{}@{}", encode(name), encode(version));
+    let source = source?;
+    const CRATES_IO: [&str; 2] = [
+        "registry+https://github.com/rust-lang/crates.io-index",
+        "sparse+https://index.crates.io/",
+    ];
+    if CRATES_IO.contains(&source) {
+        return Some(base);
+    }
+    if let Some(url) = source.strip_prefix("git+") {
+        // `git+<url>?rev#<commit>`: the commit pins it.
+        let (url, commit) = url.split_once('#').unwrap_or((url, ""));
+        let url = url.split_once('?').map_or(url, |(u, _)| u);
+        let vcs = if commit.is_empty() {
+            format!("git+{url}")
+        } else {
+            format!("git+{url}@{commit}")
+        };
+        return Some(format!("{base}?vcs_url={}", encode(&vcs)));
+    }
+    let url = source
+        .strip_prefix("registry+")
+        .or_else(|| source.strip_prefix("sparse+"))
+        .unwrap_or(source);
+    Some(format!("{base}?repository_url={}", encode(url)))
+}
+
 /// The CycloneDX document of `cargo metadata` output: the whole workspace,
 /// or with `package` that package (the root component) and what it is built
 /// from.
@@ -2687,8 +2776,15 @@ fn sbom_document(meta: &serde_json::Value, package: Option<&str>) -> Result<serd
             "bom-ref": id,
             "name": name,
             "version": version,
-            "purl": format!("pkg:cargo/{name}@{version}"),
         });
+        match purl(name, version, p["source"].as_str()) {
+            Some(purl) => c["purl"] = purl.into(),
+            // Local code: a pkg:cargo purl would name the crates.io crate
+            // of the same name and version, which scanners then match.
+            None => {
+                c["properties"] = serde_json::json!([{ "name": "phurax:source", "value": "path" }]);
+            }
+        }
         if let Some(l) = p["license"].as_str() {
             c["licenses"] = serde_json::json!([{ "expression": l }]);
         }
@@ -3042,7 +3138,9 @@ fn project_lockfile(dir: &Path) -> Result<PathBuf> {
     let mut found = None;
     for d in dir.ancestors() {
         let lock = d.join("Cargo.lock");
-        if found.is_some() && !d.join("Cargo.toml").exists() {
+        // A linked manifest counts as one (cargo follows it), and is
+        // refused by `isolate::check_workspace` before cargo runs.
+        if found.is_some() && fs::symlink_metadata(d.join("Cargo.toml")).is_err() {
             continue;
         }
         match fs::symlink_metadata(&lock) {
@@ -3074,6 +3172,9 @@ fn audit(checkout_config: bool) -> Result<()> {
     // Checked before any tool starts; every tool then runs with the
     // lockfile as it is (`--locked`).
     let lock = project_lockfile(&dir)?;
+    // cargo-deny runs cargo on the manifests itself, also with
+    // `--checkout-config`.
+    isolate::check_workspace(&dir)?;
     // The tools themselves, run as cargo runs a subcommand (first argument
     // its name), not `cargo deny`: the checkout's aliases cannot redirect
     // them.
@@ -3158,6 +3259,7 @@ mod tests {
             include_str!("api_diff.rs"),
             include_str!("data_map.rs"),
             include_str!("fsx.rs"),
+            include_str!("glob.rs"),
             include_str!("isolate.rs"),
             include_str!("kube.rs"),
             include_str!("pki.rs"),
@@ -3554,6 +3656,51 @@ mod tests {
         assert!(super::sbom_document(&meta, Some("serde")).is_err());
     }
 
+    /// Only crates from a registry or git get a package URL, qualified when
+    /// it is not crates.io; local code (members, path dependencies) gets
+    /// none, so no scanner takes it for the crates.io crate of that name.
+    #[test]
+    fn sbom_purls_say_where_a_crate_comes_from() {
+        use super::purl;
+        let io = "registry+https://github.com/rust-lang/crates.io-index";
+        assert_eq!(
+            purl("serde", "1.0.0", Some(io)).unwrap(),
+            "pkg:cargo/serde@1.0.0"
+        );
+        assert_eq!(
+            purl("serde", "1.0.0", Some("sparse+https://index.crates.io/")).unwrap(),
+            "pkg:cargo/serde@1.0.0"
+        );
+        assert_eq!(
+            purl("x", "1.0.0", Some("sparse+https://corp.example/index/")).unwrap(),
+            "pkg:cargo/x@1.0.0?repository_url=https%3A%2F%2Fcorp.example%2Findex%2F"
+        );
+        assert_eq!(
+            purl(
+                "x",
+                "0.1.0",
+                Some("git+https://git.example/x?rev=v1#0123abc")
+            )
+            .unwrap(),
+            "pkg:cargo/x@0.1.0?vcs_url=git%2Bhttps%3A%2F%2Fgit.example%2Fx%400123abc"
+        );
+        assert_eq!(purl("x", "0.1.0", None), None);
+        let meta = serde_json::json!({
+            "workspace_members": ["app#1"],
+            "packages": [
+                { "id": "app#1", "name": "app", "version": "1.0.0" },
+                { "id": "path+file:///v/serde#1.0.0", "name": "serde", "version": "1.0.0" },
+            ],
+            "resolve": { "nodes": [{ "id": "app#1" }, { "id": "path+file:///v/serde#1.0.0" }] },
+        });
+        let bom = super::sbom_document(&meta, None).unwrap();
+        let serde = &bom["components"][0];
+        assert_eq!(serde["name"], "serde");
+        assert!(serde.get("purl").is_none(), "{serde}");
+        assert_eq!(serde["properties"][0]["value"], "path");
+        assert!(bom["metadata"]["component"].get("purl").is_none());
+    }
+
     #[cfg(unix)]
     #[test]
     fn new_projects_keep_keys_out_of_images_and_never_follow_links() {
@@ -3562,6 +3709,11 @@ mod tests {
             let ignore = std::fs::read_to_string(root.join("shop/.dockerignore")).unwrap();
             for line in ["/pki/", "**/*.key", ".env", "/target"] {
                 assert!(ignore.lines().any(|l| l == line), "{line}");
+            }
+            // Local secrets kept out of images are kept out of git too.
+            let git = std::fs::read_to_string(root.join("shop/.gitignore")).unwrap();
+            for line in [".env", ".env.*", "/pki/", "*.key"] {
+                assert!(git.lines().any(|l| l == line), ".gitignore: {line}");
             }
             // A project directory planted as a link is refused.
             let elsewhere = root.join("elsewhere");
@@ -3572,6 +3724,27 @@ mod tests {
             );
             assert!(std::fs::read_dir(&elsewhere).unwrap().next().is_none());
         });
+    }
+
+    /// K85: in the example image the runtime user cannot change the binary,
+    /// its configuration or the migrations: they and /app belong to root.
+    #[test]
+    fn the_example_image_keeps_the_application_root_owned() {
+        let file =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/Dockerfile");
+        let text = std::fs::read_to_string(file).unwrap();
+        let runtime = text.rsplit_once("\nFROM ").unwrap().1;
+        let copy = runtime
+            .lines()
+            .position(|l| l.starts_with("COPY --from=build"))
+            .unwrap();
+        let line = runtime.lines().nth(copy).unwrap();
+        assert!(line.contains("--chown=0:0"), "{line}");
+        assert!(!line.contains("nonroot"), "{line}");
+        // WORKDIR before the COPY would create /app as the image's user.
+        let workdir = runtime.lines().position(|l| l.starts_with("WORKDIR"));
+        assert!(workdir.is_none_or(|w| w > copy), "{runtime}");
+        assert!(text.contains("chmod -R go-w /out/app"), "{text}");
     }
 
     #[test]

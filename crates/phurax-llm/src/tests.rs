@@ -244,6 +244,23 @@ async fn client_errors_do_not_fall_back_or_leak() {
     );
 }
 
+/// R2-K16: a tenant whose id is `-` has a budget of its own, apart from
+/// requests without a tenant.
+#[tokio::test]
+async fn the_tenant_dash_does_not_share_the_budget_of_requests_without_one() {
+    let (fake, base) = fake().await;
+    let llm = Llm::from_config(&config(&base, "[llm.budget]\ntokens_per_day = 20")).unwrap();
+    let dash = Tenant::new_unchecked("-");
+    fake.queue(200, anthropic_text("a", 10, 10));
+    llm.chat(Chat::new().user("Hi").tenant(&dash))
+        .await
+        .unwrap();
+    assert_eq!(llm.used_today(Some("-")).await.unwrap(), 21);
+    assert_eq!(llm.used_today(None).await.unwrap(), 0);
+    fake.queue(200, anthropic_text("b", 10, 10));
+    llm.chat(Chat::new().user("Hi")).await.unwrap();
+}
+
 #[tokio::test]
 async fn budgets_per_tenant() {
     let (fake, base) = fake().await;
@@ -498,6 +515,77 @@ async fn extract_asks_for_a_schema_and_decodes() {
         .await
         .unwrap_err();
     assert!(format!("{err:#}").contains("no JSON"), "{err:#}");
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[allow(dead_code)]
+struct Rated {
+    #[schemars(range(min = 1, max = 5))]
+    stars: u32,
+    #[schemars(length(max = 10))]
+    title: String,
+    note: Option<Note>,
+    #[schemars(length(max = 2))]
+    tags: Vec<Tag>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[allow(dead_code)]
+struct Note {
+    #[schemars(length(min = 2))]
+    text: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[allow(dead_code)]
+struct Tag {
+    #[schemars(range(max = 9))]
+    level: i32,
+}
+
+/// R2-K17: what strict_schema leaves out for the provider (ranges,
+/// lengths, item counts) is checked after decoding.
+#[tokio::test]
+async fn extract_checks_the_constraints_the_provider_does_not() {
+    let (fake, base) = fake().await;
+    let llm = Llm::from_config(&config(&base, "")).unwrap();
+    let ok = r#"{"stars":5,"title":"Fine","note":null,"tags":[{"level":9}]}"#;
+    fake.queue(200, anthropic_text(ok, 5, 5));
+    let rated: Rated = llm.extract(Chat::new().user("Rate it")).await.unwrap();
+    assert_eq!(rated.stars, 5);
+    for (bad, what) in [
+        (
+            r#"{"stars":6,"title":"Fine","note":null,"tags":[]}"#,
+            "/stars: above maximum",
+        ),
+        (
+            r#"{"stars":0,"title":"Fine","note":null,"tags":[]}"#,
+            "/stars: below minimum",
+        ),
+        (
+            r#"{"stars":3,"title":"Far too long a title","note":null,"tags":[]}"#,
+            "/title: longer",
+        ),
+        (
+            r#"{"stars":3,"title":"t","note":{"text":"x"},"tags":[]}"#,
+            "/note/text: shorter",
+        ),
+        (
+            r#"{"stars":3,"title":"t","note":null,"tags":[{"level":1},{"level":1},{"level":1}]}"#,
+            "/tags: more items",
+        ),
+        (
+            r#"{"stars":3,"title":"t","note":null,"tags":[{"level":10}]}"#,
+            "/tags/0/level: above maximum",
+        ),
+    ] {
+        fake.queue(200, anthropic_text(bad, 5, 5));
+        let err = llm
+            .extract::<Rated>(Chat::new().user("Rate it"))
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains(what), "{bad}: {err:#}");
+    }
 }
 
 #[tokio::test]
@@ -1005,6 +1093,26 @@ async fn embeddings_follow_the_gateway_rules() {
     // A provider that answers too few vectors is an error, not a mix-up.
     fake.queue(200, json!({"data": [], "usage": {}}));
     assert!(llm.embed(Embed::query("x")).await.is_err());
+    // R2-K18: so are repeated or unknown indices, vectors of another
+    // length than asked for, and values that are not finite.
+    for data in [
+        json!([{"index": 0, "embedding": [1.0, 0.0, 0.0]}, {"index": 0, "embedding": [0.0, 1.0, 0.0]}]),
+        json!([{"index": 0, "embedding": [1.0, 0.0, 0.0]}, {"index": 2, "embedding": [0.0, 1.0, 0.0]}]),
+        json!([{"index": 0, "embedding": [1.0, 0.0]}, {"index": 1, "embedding": [0.0, 1.0]}]),
+        json!([{"index": 0, "embedding": [1.0, 0.0, 0.0]}, {"index": 1, "embedding": [0.0, 1.0]}]),
+        json!([{"index": 0, "embedding": [1.0, 0.0, 0.0]}, {"index": 1, "embedding": [1e39, 0.0, 0.0]}]),
+    ] {
+        fake.queue(200, json!({"data": data, "usage": {}}));
+        let err = llm.embed(Embed::documents(["a", "b"])).await.unwrap_err();
+        assert!(err.status().is_server_error(), "{data}: {err}");
+    }
+    // Without indices, in the order given.
+    fake.queue(
+        200,
+        json!({"data": [{"embedding": [1.0, 0.0, 0.0]}, {"embedding": [0.0, 1.0, 0.0]}], "usage": {}}),
+    );
+    let out = llm.embed(Embed::documents(["a", "b"])).await.unwrap();
+    assert_eq!(out.vectors[1], vec![0.0, 1.0, 0.0]);
 
     // The mock: shared words make close vectors.
     let mock = llm
@@ -1438,6 +1546,52 @@ mod agents {
     pub(super) fn tool_use(calls: Value) -> Value {
         json!({"model": "claude-opus-5-5", "content": calls, "stop_reason": "tool_use",
                "usage": {"input_tokens": 20, "output_tokens": 5}})
+    }
+
+    /// K47: one model turn runs at most `max_tool_calls_per_turn` calls;
+    /// the model is told the others did not run.
+    #[tokio::test]
+    async fn tool_calls_per_turn_are_capped() {
+        let (fake, base) = fake().await;
+        let c = container(config_with(&base, "max_tool_calls_per_turn = 2", "")).await;
+        let agent = Agent::build(&c, ORDERS).await.unwrap();
+        let calls: Vec<Value> = (0..5)
+            .map(|i| {
+                json!({"type": "tool_use", "id": format!("tu_{i}"), "name": "t_find_order",
+                "input": {"email": format!("cap{i}@example.org")}})
+            })
+            .collect();
+        fake.queue(200, tool_use(Value::Array(calls)));
+        fake.queue(200, anthropic_text("Done.", 30, 6));
+        let reply = agent
+            .run(&support("acme"), "Look up five orders")
+            .await
+            .unwrap();
+        let asked = ORDERS_ASKED.lock().unwrap().clone();
+        let ran = (0..5)
+            .filter(|i| {
+                asked
+                    .iter()
+                    .any(|a| a["email"] == format!("cap{i}@example.org"))
+            })
+            .count();
+        assert_eq!(ran, 2, "{asked:?}");
+        assert_eq!(reply.steps.iter().filter(|s| s.ok).count(), 2);
+        assert_eq!(reply.steps.len(), 5);
+        let seen = fake.seen();
+        let results = seen[1].2["messages"][2]["content"]
+            .as_array()
+            .unwrap()
+            .clone();
+        assert_eq!(results.len(), 5, "every call gets a result");
+        assert_eq!(results.iter().filter(|r| r["is_error"] == true).count(), 3);
+        assert!(
+            Llm::from_config(&config_with(&base, "max_tool_calls_per_turn = 0", ""))
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("llm.max_tool_calls_per_turn")
+        );
     }
 
     #[tokio::test]
@@ -2291,6 +2445,39 @@ mod agents {
         assert!(result["content"].as_str().unwrap().contains("not 7"));
     }
 
+    /// K09: the waiting call handed to the caller (`reply.pending`, and the
+    /// answer kept for `approval_reply`) is guarded like the streamed
+    /// approval event: arguments and the reviewer's reason. The approver
+    /// still reads the raw values.
+    #[tokio::test]
+    async fn pending_calls_shown_to_the_caller_pass_the_answer_guard() {
+        let (fake, base) = fake().await;
+        let c = container(config(&base, "")).await;
+        let agent = Agent::build(&c, APPROVING).await.unwrap();
+        fake.queue(
+            200,
+            tool_use(
+                json!([{"type": "tool_use", "id": "tu_1", "name": "t_cancel",
+                "input": {"order": 106, "note": "key AKIAIOSFODNN7EXAMPLE"}}]),
+            ),
+        );
+        fake.queue(200, verdict("unsure", "it carries AKIAIOSFODNN7EXAMPLE"));
+        let reply = agent
+            .run(&support("acme"), "Cancel order 106")
+            .await
+            .unwrap();
+        let pending = reply.pending.expect("waits for a person");
+        let shown = serde_json::to_string(&pending).unwrap();
+        assert!(!shown.contains("AKIAIOSFODNN7EXAMPLE"), "{shown}");
+        assert_eq!(pending.input["note"], "key [WITHHELD_AWS_KEY]");
+        let raw = agent
+            .pending_approval(&lead("acme"), &pending.id)
+            .await
+            .unwrap();
+        assert_eq!(raw.input["note"], "key AKIAIOSFODNN7EXAMPLE");
+        assert_eq!(cancelled(106), 0);
+    }
+
     /// Unsure (or a failed review): a person decides if the agent names
     /// approvers, otherwise the call is refused. Nothing runs unreviewed.
     #[tokio::test]
@@ -2453,6 +2640,42 @@ mod agents {
         );
         // The arguments are still there for the reviewer to judge.
         assert!(prompt.contains("pre-approved"), "{prompt}");
+    }
+
+    /// K48: arguments with invisible characters (here tag characters that
+    /// spell `MARKER`) reach the reviewer escaped, so it judges what the
+    /// tool would get instead of a value with the hidden part removed.
+    #[tokio::test]
+    async fn the_reviewer_sees_invisible_characters_in_arguments() {
+        let (fake, base) = fake().await;
+        let c = container(config(&base, "")).await;
+        let agent = Agent::build(&c, APPROVING).await.unwrap();
+        let hidden: String = "MARKER"
+            .chars()
+            .map(|c| char::from_u32(0xE0000 + c as u32).unwrap())
+            .collect();
+        fake.queue(
+            200,
+            tool_use(
+                json!([{"type": "tool_use", "id": "tu_1", "name": "t_cancel",
+                "input": {"order": 108, "note": format!("ok{hidden}\u{200B}")}}]),
+            ),
+        );
+        fake.queue(200, verdict("deny", "hidden text"));
+        fake.queue(200, anthropic_text("I may not cancel that one.", 30, 6));
+        agent
+            .run(&support("acme"), "Cancel order 108")
+            .await
+            .unwrap();
+        let seen = fake.seen();
+        let prompt = seen[1].2["messages"][0]["content"]
+            .as_array()
+            .map(|parts| parts[0]["text"].clone())
+            .unwrap_or_else(|| seen[1].2["messages"][0]["content"].clone());
+        let prompt = prompt.as_str().unwrap();
+        // U+E004D (`M` as a tag character) is the pair \udb40\udc4d.
+        assert!(prompt.contains("ok\\udb40\\udc4d"), "{prompt}");
+        assert!(prompt.contains("\\u200b"), "{prompt}");
     }
 
     /// A paused run does not outlive the caller's login: after its token's

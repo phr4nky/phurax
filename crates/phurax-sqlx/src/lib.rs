@@ -863,6 +863,12 @@ impl<D: Dialect> Extension for DbExtension<D> {
             .max_connections(max)
             .acquire_timeout(Duration::from_secs(5));
         let options = D::pool_options(options);
+        let reset: bool = config.get_or("db.reset_sessions", true)?;
+        let options = if reset {
+            D::reset_sessions(options)
+        } else {
+            options
+        };
         let wait = if config.profile().is_dev_or_test() {
             90
         } else {

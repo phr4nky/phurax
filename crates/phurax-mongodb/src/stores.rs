@@ -12,7 +12,8 @@ use mongodb::options::{IndexOptions, ReturnDocument};
 use mongodb::{ClientSession, Collection, Database, IndexModel};
 use phurax_core::db::{
     ApiKeyRecord, ApiKeyStore, Backlog, LockStore, OutboxBatch, OutboxEntry, OutboxRecord,
-    OutboxRow, OutboxStore, ProcessedStore, SubjectKeyStore, format_utc_millis,
+    OutboxRow, OutboxStore, ProcessedStore, SubjectKeyStore, format_utc_millis, outbox_in_order,
+    outbox_ordered_count,
 };
 use phurax_core::{BoxFuture, Error, Result};
 
@@ -358,10 +359,54 @@ pub(crate) async fn claim_outbox(
             None => break,
         }
     }
+    let n = outbox_ordered_count(&batch.rows) as i64;
+    if n > 0 {
+        // The oldest pending ordered documents, whoever leases them.
+        let head: Vec<Document> = coll
+            .find(doc! {
+                "attempts": { "$lt": max_attempts },
+                "topic": { "$not": independent_prefixes(), "$ne": "phurax.mail" },
+            })
+            .sort(doc! { "_id": 1 })
+            .limit(n)
+            .projection(doc! { "_id": 1 })
+            .await
+            .map_err(internal)?
+            .try_collect()
+            .await
+            .map_err(internal)?;
+        let head: Vec<i64> = head
+            .iter()
+            .filter_map(|d| match d.get("_id") {
+                Some(Bson::Int64(id)) => Some(*id),
+                _ => None,
+            })
+            .collect();
+        let (keep, left) = outbox_in_order(std::mem::take(&mut batch.rows), &head);
+        batch.rows = keep;
+        if !left.is_empty() {
+            // Not sent in this pass: give them back at once.
+            coll.update_many(
+                doc! { "_id": { "$in": left }, "lease": token },
+                doc! { "$unset": { "lease": "", "lease_until": "" } },
+            )
+            .await
+            .map_err(internal)?;
+        }
+    }
     if !batch.rows.is_empty() {
         batch.renew = Some(renew_lease(coll, token, lease_millis));
     }
     Ok(Box::new(batch))
+}
+
+/// Topics of independent documents (see `phurax_core::db::outbox_ordered`)
+/// besides `phurax.mail`: webhook deliveries and tasks (case-sensitive).
+fn independent_prefixes() -> Bson {
+    Bson::RegularExpression(mongodb::bson::Regex {
+        pattern: r"^phurax\.(webhooks|tasks)\.".into(),
+        options: String::new(),
+    })
 }
 
 #[async_trait]

@@ -225,3 +225,43 @@ async fn rate_limits_per_client() {
     assert_eq!(get("203.0.113.1").await.unwrap().status().as_u16(), 429);
     assert_eq!(get("203.0.113.2").await.unwrap().status().as_u16(), 200);
 }
+
+/// K67: a dev or test server on localhost answers only requests addressed
+/// to localhost, so a web page cannot reach it through DNS rebinding (in
+/// test, `TestIdentity` trusts a header). In process, a request without
+/// `Host` still works in test.
+#[tokio::test]
+async fn test_servers_on_localhost_refuse_other_hosts() {
+    let base = serve("", Profile::Test).await;
+    let client = reqwest::Client::new();
+    let res = client
+        .get(format!("{base}/h/ok"))
+        .header("host", "rebind.example")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status().as_u16(), 403);
+    let res = client.get(format!("{base}/h/ok")).send().await.unwrap();
+    assert_eq!(res.status().as_u16(), 200);
+    let res = client
+        .get(format!("{base}/h/ok"))
+        .header("host", "localhost")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status().as_u16(), 200);
+    let app = Phurax::builder_bare()
+        .config(Config::from_toml_str("", Profile::Test).unwrap())
+        .build()
+        .await
+        .unwrap();
+    let res = tower::ServiceExt::oneshot(
+        app.router(),
+        phurax::__private::axum::http::Request::get("/h/ok")
+            .body(phurax::__private::axum::body::Body::empty())
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(res.status().as_u16(), 200);
+}

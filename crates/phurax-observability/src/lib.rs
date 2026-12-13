@@ -16,14 +16,18 @@
 //! [metrics]
 //! enabled = true
 //! # token = "…"     # prod: scrapers send `Authorization: Bearer <token>`
+//! # allow_private_peers = true   # prod: serve direct requests from private addresses
 //! # public = true   # prod: serve /q/metrics to everyone
 //! ```
 //!
 //! In prod `/q/metrics` is not public: with `metrics.token` a request
-//! needs it as a Bearer token; without one only direct requests from
-//! loopback or private addresses (a scraper in the same cluster or network,
-//! no proxy in between: no forwarding header, not HTTP/1.0, not a peer in
-//! `http.rate_limit.trusted_proxies`) get the metrics; others get `404`.
+//! needs it as a Bearer token; with `metrics.allow_private_peers = true`
+//! direct requests from loopback or private addresses (a scraper in the
+//! same cluster or network, no proxy in between: no forwarding header, not
+//! HTTP/1.0, not a peer in `http.rate_limit.trusted_proxies`) get the
+//! metrics. Without either (or `public = true`) everyone gets `404`, and
+//! the start logs a warning naming these keys: behind a source-NAT hop
+//! that adds no header, internet clients look like private peers.
 //!
 //! With the feature `otel`, spans are exported via OTLP (see [`otel`]).
 //! Request spans carry method, route template and status – never the URL
@@ -96,11 +100,14 @@ fn traced_request_span(req: &Request, incoming: &otel::IncomingContext) -> traci
 
 /// Who may read `/q/metrics`. In prod the metrics (routes, upstream hosts,
 /// counters of refusals and leaks) are not public by default: with
-/// `metrics.token` a request needs `Authorization: Bearer <token>`; without
-/// it only a direct request from a loopback or private address (a scraper
-/// in the same cluster or network; see [`phurax_core::net::direct_peer`]:
-/// no header a proxy adds when it forwards, not HTTP/1.0, not a peer in
-/// `http.rate_limit.trusted_proxies`) gets them; `metrics.public = true` serves everyone. Others get `404`.
+/// `metrics.token` a request needs `Authorization: Bearer <token>`; with
+/// `metrics.allow_private_peers = true` a direct request from a loopback or
+/// private address (a scraper in the same cluster or network; see
+/// [`phurax_core::net::direct_peer`]: no header a proxy adds when it
+/// forwards, not HTTP/1.0, not a peer in `http.rate_limit.trusted_proxies`)
+/// gets them; `metrics.public = true` serves everyone. Without any of them
+/// nobody does: a source-NAT hop (a cloud load balancer, a node port) makes
+/// internet clients look like direct private peers. Others get `404`.
 /// Dev and test serve everyone.
 #[derive(Debug)]
 enum MetricsAccess {
@@ -108,6 +115,9 @@ enum MetricsAccess {
     Token(String),
     /// With `http.rate_limit.trusted_proxies`.
     PrivateNetwork(Vec<phurax_core::IpNet>),
+    /// Prod without `metrics.token`, `metrics.allow_private_peers` or
+    /// `metrics.public`.
+    Nobody,
 }
 
 impl MetricsAccess {
@@ -126,9 +136,17 @@ impl MetricsAccess {
         {
             return Ok(Self::Everyone);
         }
-        Ok(Self::PrivateNetwork(phurax_core::net::trusted_proxies(
-            config,
-        )?))
+        if config.get_or("metrics.allow_private_peers", false)? {
+            return Ok(Self::PrivateNetwork(phurax_core::net::trusted_proxies(
+                config,
+            )?));
+        }
+        tracing::warn!(
+            "/q/metrics answers 404 to everyone in prod: set metrics.token (scrapers send \
+             `Authorization: Bearer <token>`), metrics.allow_private_peers = true (direct \
+             requests from private addresses) or metrics.public = true"
+        );
+        Ok(Self::Nobody)
     }
 
     fn allows(&self, req: &Request) -> bool {
@@ -143,6 +161,7 @@ impl MetricsAccess {
             Self::PrivateNetwork(trusted) => {
                 phurax_core::net::direct_peer(req, trusted).is_some_and(is_private)
             }
+            Self::Nobody => false,
         }
     }
 }
@@ -530,12 +549,25 @@ mod metrics_access_tests {
         r
     }
 
-    /// F-004: in prod `/q/metrics` is not served to the internet by
-    /// default; in-cluster scrapers (private addresses, direct) still get
-    /// it, a token or `metrics.public` say otherwise.
+    /// F-007 / K07: in prod nobody gets `/q/metrics` until a key says who
+    /// may: a source-NAT hop in front of the app (a cloud load balancer,
+    /// a node port) makes internet clients look like direct private peers.
+    #[test]
+    fn prod_metrics_need_a_token_or_an_explicit_opt_in() {
+        let prod = access("", Profile::Prod).unwrap();
+        for peer in ["203.0.113.7", "10.1.2.3", "127.0.0.1", "fd00::1"] {
+            assert!(!prod.allows(&req(peer, &[])), "{peer}");
+        }
+        let opted_out = access("[metrics]\nallow_private_peers = false\n", Profile::Prod).unwrap();
+        assert!(!opted_out.allows(&req("10.1.2.3", &[])));
+    }
+
+    /// F-004: with `metrics.allow_private_peers`, `/q/metrics` is still not
+    /// served to the internet; in-cluster scrapers (private addresses,
+    /// direct) get it, a token or `metrics.public` say otherwise.
     #[test]
     fn prod_metrics_are_not_public() {
-        let prod = access("", Profile::Prod).unwrap();
+        let prod = access("[metrics]\nallow_private_peers = true\n", Profile::Prod).unwrap();
         for peer in ["203.0.113.7", "2001:db8::1", "8.8.8.8"] {
             assert!(!prod.allows(&req(peer, &[])), "{peer}");
         }
@@ -561,7 +593,8 @@ mod metrics_access_tests {
         assert!(!prod.allows(&old_http));
         // A peer listed as a proxy forwards others' requests, headers or not.
         let behind = access(
-            "[http.rate_limit]\ntrusted_proxies = [\"10.0.0.5\", \"fd00::/64\"]\n",
+            "[metrics]\nallow_private_peers = true\n\
+             [http.rate_limit]\ntrusted_proxies = [\"10.0.0.5\", \"fd00::/64\"]\n",
             Profile::Prod,
         )
         .unwrap();

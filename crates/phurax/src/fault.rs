@@ -17,7 +17,11 @@
 //! circuit breaker (outermost) sees the result after all retries; each retry
 //! attempt has its own timeout. Only server errors (5xx: internal errors,
 //! timeouts, unavailable dependencies) are retried and counted by the
-//! breaker – a `404` or a validation error is an answer, not a fault.
+//! breaker – a `404` or a validation error is an answer, not a fault. So
+//! are internal errors the input caused (see [`is_transient`]): a database
+//! constraint or data violation, JSON that does not parse. The breaker is
+//! one per annotated method, shared by every caller in the process, so a
+//! caller must not be able to open it for everyone with bad input.
 
 use std::future::Future;
 use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
@@ -72,9 +76,35 @@ fn jitter(d: Duration) -> Duration {
     d.mul_f64(factor)
 }
 
-/// `true` for errors worth retrying: server-side faults, not answers.
+/// `true` for errors worth retrying (and counted by a circuit breaker):
+/// server-side faults, not answers. Internal errors that the input caused
+/// are answers too, though they are `500` responses: a database constraint
+/// or data violation (SQLSTATE classes `22` and `23`: a foreign key, a
+/// check, a value too long; through the SQL database features) and JSON
+/// that does not parse or does not fit its type.
 pub fn is_transient(e: &Error) -> bool {
-    e.status().is_server_error()
+    e.status().is_server_error() && !caused_by_input(e)
+}
+
+/// Whether an internal error comes from the input, not from a dependency.
+fn caused_by_input(e: &Error) -> bool {
+    let Error::Internal(inner) = e else {
+        return false;
+    };
+    if let Some(json) = inner.downcast_ref::<serde_json::Error>() {
+        return !json.is_io();
+    }
+    #[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlite"))]
+    if let Some(phurax_sqlx::sqlx::Error::Database(db)) =
+        inner.downcast_ref::<phurax_sqlx::sqlx::Error>()
+    {
+        use phurax_sqlx::sqlx::error::ErrorKind;
+        return !matches!(db.kind(), ErrorKind::Other)
+            || db
+                .code()
+                .is_some_and(|c| c.starts_with("22") || c.starts_with("23"));
+    }
+    false
 }
 
 /// Runs `op` until it succeeds, fails with a client error, or the retries
@@ -334,6 +364,75 @@ mod tests {
                 .await;
         }
         assert_eq!(cb.state(), CircuitState::Closed);
+    }
+
+    /// K72: errors the input caused (a constraint violation, JSON that
+    /// does not parse) are `500`s, but no fault: a caller cannot open the
+    /// breaker every caller shares with bad input; a dependency still can.
+    #[tokio::test]
+    async fn errors_caused_by_the_input_do_not_open_the_breaker() {
+        let cb = CircuitBreaker::new(1, 60_000);
+        let bad_json = || async {
+            let parsed: std::result::Result<u32, _> = serde_json::from_str("{not json");
+            Ok::<_, Error>(parsed?)
+        };
+        for _ in 0..5 {
+            let e = cb.call("t", bad_json()).await.unwrap_err();
+            assert_eq!(e.status().as_u16(), 500);
+            assert!(!is_transient(&e));
+        }
+        assert_eq!(cb.state(), CircuitState::Closed);
+        #[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlite"))]
+        {
+            use phurax_sqlx::sqlx;
+            #[derive(Debug)]
+            struct Db(&'static str, fn() -> sqlx::error::ErrorKind);
+            impl std::fmt::Display for Db {
+                fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str(self.0)
+                }
+            }
+            impl std::error::Error for Db {}
+            impl sqlx::error::DatabaseError for Db {
+                fn message(&self) -> &str {
+                    "violation"
+                }
+                fn code(&self) -> Option<std::borrow::Cow<'_, str>> {
+                    Some(self.0.into())
+                }
+                fn as_error(&self) -> &(dyn std::error::Error + Send + Sync + 'static) {
+                    self
+                }
+                fn as_error_mut(&mut self) -> &mut (dyn std::error::Error + Send + Sync + 'static) {
+                    self
+                }
+                fn into_error(
+                    self: Box<Self>,
+                ) -> Box<dyn std::error::Error + Send + Sync + 'static> {
+                    self
+                }
+                fn kind(&self) -> sqlx::error::ErrorKind {
+                    (self.1)()
+                }
+            }
+            let db = |code, kind: fn() -> sqlx::error::ErrorKind| {
+                Error::from(sqlx::Error::Database(Box::new(Db(code, kind))))
+            };
+            for e in [
+                db("23503", || sqlx::error::ErrorKind::ForeignKeyViolation),
+                db("23514", || sqlx::error::ErrorKind::CheckViolation),
+                db("22001", || sqlx::error::ErrorKind::Other),
+            ] {
+                assert_eq!(e.status().as_u16(), 500);
+                let _ = cb.call("t", async { Err::<(), _>(e) }).await;
+            }
+            assert_eq!(cb.state(), CircuitState::Closed);
+            // A database that is down is a fault.
+            let down = db("57P01", || sqlx::error::ErrorKind::Other);
+            assert!(is_transient(&down));
+            let _ = cb.call("t", async { Err::<(), _>(down) }).await;
+            assert_eq!(cb.state(), CircuitState::Open);
+        }
     }
 
     #[tokio::test]

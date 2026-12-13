@@ -69,30 +69,82 @@ pub(crate) fn fit_work_budget(work: usize, memory_limit: Option<u64>) -> usize {
     work.min(usize::try_from(fits).unwrap_or(usize::MAX)).max(1)
 }
 
-/// The memory limit of the container the process runs in (cgroup v2
-/// `memory.max`, else cgroup v1 `memory.limit_in_bytes`); `None` when
-/// there is none or it cannot be read.
-pub(crate) fn container_memory_limit() -> Option<u64> {
-    let read = |p: &str| std::fs::read_to_string(p).ok();
-    memory_limit_of(
-        read("/sys/fs/cgroup/memory.max").as_deref(),
-        read("/sys/fs/cgroup/memory/memory.limit_in_bytes").as_deref(),
+/// The memory the process may use: the tightest of the memory limits of
+/// its own cgroup and every cgroup above it (cgroup v2 `memory.max`,
+/// cgroup v1 `memory.limit_in_bytes`, found through `/proc/self/cgroup`,
+/// so a systemd `MemoryMax`, a container without its own cgroup
+/// namespace or a limit set on a parent all count) and the host's memory
+/// (`MemTotal` of `/proc/meminfo`). `None` when none of them can be read
+/// (not Linux): the configured budget is used as it is.
+pub(crate) fn memory_limit() -> Option<u64> {
+    let cgroups = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
+    let meminfo = std::fs::read_to_string("/proc/meminfo").ok();
+    memory_limit_in(
+        std::path::Path::new("/sys/fs/cgroup"),
+        &cgroups,
+        meminfo.as_deref(),
     )
 }
 
-/// [`container_memory_limit`] from the two files' contents. cgroup v1
-/// writes a value near `i64::MAX` for no limit.
-fn memory_limit_of(v2: Option<&str>, v1: Option<&str>) -> Option<u64> {
+/// [`memory_limit`] with the cgroup file systems under `root` (v2 at
+/// `root`, v1's memory controller at `root/memory`), `/proc/self/cgroup`
+/// as `cgroups` and `/proc/meminfo` as `meminfo`.
+fn memory_limit_in(root: &std::path::Path, cgroups: &str, meminfo: Option<&str>) -> Option<u64> {
+    // cgroup v1 writes a value near `i64::MAX` for no limit, v2 `max`.
     let parse = |t: &str| {
         t.trim()
             .parse::<u64>()
             .ok()
             .filter(|&n| n > 0 && n < 1 << 62)
     };
-    match v2 {
-        Some(t) => parse(t),
-        None => v1.and_then(parse),
+    // The limits of `dir/path` and every directory above it up to `dir`.
+    // A path outside the namespace (`/../..`) or one not mounted here
+    // (a container that sees only its own cgroup) leaves what exists of
+    // it: at least `dir` itself, the cgroup the mount shows.
+    let walk = |dir: std::path::PathBuf, path: &str, file: &str| {
+        let mut at = dir.clone();
+        let mut dirs = vec![at.clone()];
+        if !path.split('/').any(|c| c == "..") {
+            for part in path.split('/').filter(|c| !c.is_empty()) {
+                at.push(part);
+                dirs.push(at.clone());
+            }
+        }
+        dirs.into_iter()
+            .filter_map(|d| std::fs::read_to_string(d.join(file)).ok())
+            .filter_map(|t| parse(&t))
+            .min()
+    };
+    let mut limits = Vec::new();
+    let mut listed = false;
+    for line in cgroups.lines() {
+        let mut fields = line.splitn(3, ':');
+        let (Some(id), Some(controllers), Some(path)) =
+            (fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        let path = path.trim_end_matches(" (deleted)");
+        if id == "0" && controllers.is_empty() {
+            listed = true;
+            limits.extend(walk(root.to_path_buf(), path, "memory.max"));
+        } else if controllers.split(',').any(|c| c == "memory") {
+            listed = true;
+            limits.extend(walk(root.join("memory"), path, "memory.limit_in_bytes"));
+        }
     }
+    if !listed {
+        // No `/proc/self/cgroup`: the mount points themselves.
+        limits.extend(walk(root.to_path_buf(), "", "memory.max"));
+        limits.extend(walk(root.join("memory"), "", "memory.limit_in_bytes"));
+    }
+    let host = meminfo.and_then(|m| {
+        let kib = m.lines().find_map(|l| l.strip_prefix("MemTotal:"))?;
+        let kib: u64 = kib.trim().trim_end_matches("kB").trim().parse().ok()?;
+        kib.checked_mul(1024).filter(|&n| n > 0)
+    });
+    limits.extend(host);
+    limits.into_iter().min()
 }
 
 static PDF_SLOTS: LazyLock<Arc<Semaphore>> =
@@ -100,35 +152,37 @@ static PDF_SLOTS: LazyLock<Arc<Semaphore>> =
 
 /// PDFs of one tenant read at the same time: a tenant whose files keep the
 /// parser busy holds at most this many of the `PARALLEL_PDFS` slots (its
-/// next files wait for its own), so other tenants still get one.
+/// next files wait for its own), so other tenants still get one. Documents
+/// without a tenant count as one tenant of their own.
 const PARALLEL_PDFS_PER_TENANT: usize = 1;
 
-/// The slots of each tenant with PDFs being read (or waiting).
-static TENANT_SLOTS: LazyLock<Mutex<HashMap<String, Weak<Semaphore>>>> =
+/// The slots of each tenant with PDFs being read (or waiting); `None` for
+/// documents without a tenant.
+static TENANT_SLOTS: LazyLock<Mutex<HashMap<Option<String>, Weak<Semaphore>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// The slots of `tenant`, shared by all its PDFs being read.
-fn tenant_slots(tenant: &str) -> Arc<Semaphore> {
+fn tenant_slots(tenant: Option<&str>) -> Arc<Semaphore> {
+    let tenant = tenant.map(str::to_string);
     let mut slots = TENANT_SLOTS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(s) = slots.get(tenant).and_then(Weak::upgrade) {
+    if let Some(s) = slots.get(&tenant).and_then(Weak::upgrade) {
         return s;
     }
     // Tenants whose PDFs are all read are forgotten.
     slots.retain(|_, s| s.strong_count() > 0);
     let s = Arc::new(Semaphore::new(PARALLEL_PDFS_PER_TENANT));
-    slots.insert(tenant.to_string(), Arc::downgrade(&s));
+    slots.insert(tenant, Arc::downgrade(&s));
     s
 }
 
-/// A slot of `tenant` (if the document has one), then one of all.
+/// A slot of `tenant` (documents without one share theirs), then one of
+/// all.
 async fn pdf_slot(tenant: Option<&str>) -> Result<Vec<OwnedSemaphorePermit>> {
     let closed = |e| Error::internal(anyhow::anyhow!("PDF slots closed: {e}"));
     let mut permits = Vec::with_capacity(2);
-    if let Some(t) = tenant {
-        permits.push(tenant_slots(t).acquire_owned().await.map_err(closed)?);
-    }
+    permits.push(tenant_slots(tenant).acquire_owned().await.map_err(closed)?);
     permits.push(PDF_SLOTS.clone().acquire_owned().await.map_err(closed)?);
     Ok(permits)
 }
@@ -216,6 +270,8 @@ enum Refused {
     References,
     /// The parser could not read it.
     Unreadable(String),
+    /// The parser panicked, at this place in its source (`file:line`).
+    Panicked(Option<String>),
 }
 
 impl Refused {
@@ -271,6 +327,11 @@ impl Refused {
                 "its objects refer to each other in chains of more than \
                  {MAX_REFERENCE_CHAIN} references or in a circle (a hostile or broken file)"
             ),
+            Refused::Panicked(at) => {
+                // Never the panic message: it can hold the file's bytes.
+                tracing::warn!(doc = %id, at = ?at, "the PDF parser stopped (it panicked)");
+                return Error::bad_request(format!("document `{id}`: the PDF could not be read"));
+            }
             Refused::Unreadable(e) => {
                 tracing::warn!(doc = %id, error = %e, "a PDF could not be read");
                 return Error::bad_request(format!("document `{id}`: the PDF could not be read"));
@@ -300,7 +361,8 @@ pub(crate) const PANIC_ABORT: &str = "PDF documents need a build with panic = \"
 /// memory, overflow the stack or keep a thread busy for long.
 /// After a timeout the parser's thread cannot be stopped: it keeps its
 /// slot (see `PARALLEL_PDFS`) until it ends, which the work limit bounds.
-/// The PDFs of one `tenant` hold at most `PARALLEL_PDFS_PER_TENANT` slots.
+/// The PDFs of one `tenant` hold at most `PARALLEL_PDFS_PER_TENANT` slots,
+/// and so do all PDFs without a tenant together.
 pub(crate) async fn pdf_text(
     id: &str,
     bytes: Arc<[u8]>,
@@ -330,7 +392,7 @@ pub(crate) async fn pdf_text(
             .spawn(move || {
                 // Held until the parse ends, also after a timeout.
                 let _slot = slot;
-                let (text, problems) = quietly(|| extract(&bytes, limits));
+                let (text, problems) = quietly(|| silently(|| extract(&bytes, limits)));
                 if problems > 0 {
                     tracing::debug!(doc = %doc, problems,
                         "the PDF parser reported problems with the file (not logged one by one)");
@@ -402,6 +464,53 @@ fn quietly<T>(f: impl FnOnce() -> T) -> (T, usize) {
     let quiet = tracing::Dispatch::new(Quiet(count.clone()));
     let out = tracing::dispatcher::with_default(&quiet, f);
     (out, count.load(Ordering::Relaxed))
+}
+
+thread_local! {
+    /// Whether this thread runs the PDF parser (see [`silently`]).
+    static PARSING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Where the parser last panicked on this thread (`file:line`).
+    static PANICKED_AT: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Installs, once, a panic hook that keeps panics of the PDF parser off
+/// stderr: their messages come from pdf-extract and lopdf and can hold
+/// the file's bytes raw (line breaks, terminal escapes, megabytes of an
+/// array), which would bypass [`Quiet`] and forge or flood the log. On a
+/// thread inside [`silently`] it only records where the panic happened;
+/// every other panic goes to the hook that was installed before. An
+/// application that replaces the panic hook later loses this.
+fn silence_parser_panics() {
+    static HOOK: std::sync::Once = std::sync::Once::new();
+    HOOK.call_once(|| {
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            if PARSING.try_with(std::cell::Cell::get).unwrap_or(false) {
+                let at = info
+                    .location()
+                    .map(|l| format!("{}:{}", l.file(), l.line()));
+                let _ = PANICKED_AT.try_with(|p| *p.borrow_mut() = at);
+                return;
+            }
+            previous(info);
+        }));
+    });
+}
+
+/// Runs the parser `f` with its panics silenced (see
+/// [`silence_parser_panics`]) and caught: a panic is
+/// [`Refused::Panicked`], its message dropped.
+fn silently<T>(
+    f: impl FnOnce() -> std::result::Result<T, Refused>,
+) -> std::result::Result<T, Refused> {
+    silence_parser_panics();
+    PANICKED_AT.take();
+    let was = PARSING.replace(true);
+    let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+    PARSING.set(was);
+    // The payload (the message) is dropped unread.
+    out.unwrap_or_else(|_| Err(Refused::Panicked(PANICKED_AT.take())))
 }
 
 /// Checks the PDF, then extracts its text (on a blocking thread).
@@ -2651,17 +2760,66 @@ mod tests {
         assert_eq!(logged.load(Ordering::Relaxed), 0);
     }
 
+    /// r4 F-016: a panic of the PDF parser writes nothing of the file to
+    /// stderr (pdf-extract puts the operation, raw strings included, into
+    /// its panic message). Runs itself again as a child process, whose
+    /// stderr it reads.
+    #[test]
+    fn parser_panics_write_nothing_to_stderr() {
+        const NAME: &str = "media::tests::parser_panics_write_nothing_to_stderr";
+        if std::env::var_os("PHURAX_PDF_PANIC_CHILD").is_some() {
+            let mut pdf = Pdf::new();
+            page_with_text(
+                &mut pdf,
+                b"BT /F1 12 Tf 72 720 Td [(x\nMARKER-LOG-LINE \x1b[31m)] Tj ET",
+            );
+            let bytes = pdf.table("/Root 1 0 R");
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let err = rt
+                .block_on(pdf_text("x", bytes.into(), limits(), None))
+                .unwrap_err();
+            println!("CHILD-DONE {}", err.status());
+            return;
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([NAME, "--exact", "--nocapture", "--test-threads=1"])
+            .env("PHURAX_PDF_PANIC_CHILD", "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stdout.contains("CHILD-DONE 400"), "{stdout}\n{stderr}");
+        assert!(!stderr.contains("MARKER-LOG-LINE"), "{stderr}");
+        assert!(!stderr.contains("panicked"), "{stderr}");
+    }
+
+    /// r4 R2-K13/K45: documents without a tenant share one slot of their
+    /// own, so their uploader cannot hold both while tenants wait.
+    #[tokio::test]
+    async fn tenantless_pdfs_hold_one_slot() {
+        // Other tests may read tenantless PDFs meanwhile: wait for the slot.
+        let held = tenant_slots(None).acquire_owned().await.unwrap();
+        assert!(tenant_slots(None).try_acquire_owned().is_err());
+        assert!(tenant_slots(Some("tenant-c")).try_acquire_owned().is_ok());
+        // A tenant cannot be named like the tenantless slot.
+        assert!(tenant_slots(Some("")).try_acquire_owned().is_ok());
+        drop(held);
+    }
+
     /// K67: one tenant's PDFs hold at most one slot; another tenant's get
     /// one while they run.
     #[test]
     fn one_tenant_holds_one_pdf_slot() {
-        let a = tenant_slots("tenant-a");
+        let a = tenant_slots(Some("tenant-a"));
         let held = a.clone().try_acquire_owned().unwrap();
-        assert!(tenant_slots("tenant-a").try_acquire_owned().is_err());
-        let b = tenant_slots("tenant-b").try_acquire_owned();
+        assert!(tenant_slots(Some("tenant-a")).try_acquire_owned().is_err());
+        let b = tenant_slots(Some("tenant-b")).try_acquire_owned();
         assert!(b.is_ok());
         drop(held);
-        assert!(tenant_slots("tenant-a").try_acquire_owned().is_ok());
+        assert!(tenant_slots(Some("tenant-a")).try_acquire_owned().is_ok());
     }
 
     // ---- pdf-extract's font parsers (F-044, F-045) ------------------------
@@ -3474,6 +3632,73 @@ mod tests {
         }
     }
 
+    /// r4 F-015/K44: the limit of the process's own cgroup counts, at any
+    /// level (systemd `MemoryMax`, a container in the host's cgroup
+    /// namespace, a parent's limit), in cgroup v2 and v1, and so does the
+    /// host's memory.
+    #[test]
+    fn memory_limits_are_found_at_any_level() {
+        const GIB: u64 = 1 << 30;
+        let root = std::env::temp_dir().join(format!(
+            "phurax-cgroup-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let write = |rel: &str, text: &str| {
+            let p = root.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, text).unwrap();
+        };
+        write("memory.max", "max\n");
+        write("system.slice/memory.max", "max\n");
+        write("system.slice/app.service/memory.max", "536870912\n");
+        write("user.slice/memory.max", "1073741824\n");
+        write("user.slice/app/memory.max", "max\n");
+        write("memory/memory.limit_in_bytes", "9223372036854771712\n");
+        write("memory/docker/abc/memory.limit_in_bytes", "268435456\n");
+        let mib = |n: u64| Some(n << 20);
+        // A systemd service with MemoryMax (cgroup v2, no namespace).
+        assert_eq!(
+            memory_limit_in(&root, "0::/system.slice/app.service\n", None),
+            mib(512)
+        );
+        // A limit on a parent.
+        assert_eq!(
+            memory_limit_in(&root, "0::/user.slice/app\n", None),
+            mib(1024)
+        );
+        // cgroup v1 (and a hybrid line list).
+        let v1 = "12:pids:/docker/abc\n4:memory:/docker/abc\n0::/\n";
+        assert_eq!(memory_limit_in(&root, v1, None), mib(256));
+        // A container with its own namespace: the mount is its cgroup.
+        assert_eq!(memory_limit_in(&root, "0::/\n", None), None);
+        assert_eq!(memory_limit_in(&root, "0::/../../other\n", None), None);
+        write("memory.max", "805306368\n");
+        assert_eq!(memory_limit_in(&root, "0::/\n", None), mib(768));
+        assert_eq!(
+            memory_limit_in(&root, "0::/not/mounted/here\n", None),
+            mib(768)
+        );
+        // No /proc/self/cgroup: the mount points.
+        assert_eq!(memory_limit_in(&root, "", None), mib(768));
+        // The host's memory is a limit too.
+        let meminfo = "MemTotal:        2097152 kB\nMemFree: 1 kB\n";
+        let empty = root.join("empty");
+        assert_eq!(
+            memory_limit_in(&empty, "0::/\n", Some(meminfo)),
+            Some(2 * GIB)
+        );
+        assert_eq!(memory_limit_in(&empty, "0::/\n", None), None);
+        assert_eq!(
+            memory_limit_in(&root, "0::/system.slice/app.service\n", Some(meminfo)),
+            mib(512)
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// F-016: two parses at the default budget (1 GiB each, peaking at
     /// about 2 GiB) do not fit the 512Mi `cargo-phurax kube` gives a pod;
     /// the budget is lowered to what fits half the container's memory.
@@ -3496,17 +3721,5 @@ mod tests {
         assert_eq!(fit_work_budget(work, None), work);
         assert_eq!(fit_work_budget(16 * MIB, Some(512 * MIB as u64)), 16 * MIB);
         assert_eq!(fit_work_budget(work, Some(1)), 1);
-        // cgroup v2, v1, and no limit in either.
-        assert_eq!(
-            memory_limit_of(Some("536870912\n"), None),
-            Some(512 * MIB as u64)
-        );
-        assert_eq!(memory_limit_of(Some("max\n"), Some("536870912")), None);
-        assert_eq!(
-            memory_limit_of(None, Some("536870912\n")),
-            Some(512 * MIB as u64)
-        );
-        assert_eq!(memory_limit_of(None, Some("9223372036854771712\n")), None);
-        assert_eq!(memory_limit_of(None, None), None);
     }
 }

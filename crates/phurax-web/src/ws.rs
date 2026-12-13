@@ -653,11 +653,14 @@ impl From<Carried> for Principal {
 /// On any other endpoint (and in gRPC, GraphQL, MCP, A2A or AG-UI) the
 /// ticket authenticates nothing: the request is anonymous. The ticket is removed from the handshake
 /// before the endpoint sees it and is never selected as the subprotocol. An
-/// unknown, expired or already used ticket is answered with `401`.
+/// unknown, expired or already used ticket is answered with `401`, and so is
+/// one whose credential has ended since it was issued (logged out, API key
+/// revoked: the application's [`CredentialChecks`](phurax_core::CredentialChecks)).
 pub struct WsTickets {
     store: Arc<dyn TicketStore>,
     ttl: Duration,
     max_per_subject: u64,
+    checks: Option<Arc<phurax_core::CredentialChecks>>,
 }
 
 impl WsTickets {
@@ -668,7 +671,17 @@ impl WsTickets {
             store,
             ttl,
             max_per_subject: 20,
+            checks: None,
         }
+    }
+
+    /// Asks `checks` on redemption whether the credential the ticket was
+    /// issued for still holds: a ticket issued before a logout or a revoked
+    /// API key opens nothing (`401`). `phurax` wires the application's
+    /// checks in; an error of a check refuses the ticket (fail closed).
+    pub fn credential_checks(mut self, checks: Arc<phurax_core::CredentialChecks>) -> Self {
+        self.checks = Some(checks);
+        self
     }
 
     /// At most `max` unused tickets per principal (`http.websockets.
@@ -761,7 +774,21 @@ impl WsTickets {
             tracing::warn!(target: "phurax::audit", action = "websocket.refused", subject = %carried.subject, with_certificate = presented.is_some(), "WebSocket ticket refused: the token's client certificate (cnf.x5t#S256) is not the connection's");
             return Ok(None);
         }
-        Ok(Some(carried.into()))
+        let principal: Principal = carried.into();
+        if let Some(checks) = &self.checks {
+            let ended = match checks.still_valid(&principal).await {
+                Ok(valid) => valid == Some(false),
+                Err(e) => {
+                    tracing::warn!(error = %e, "WebSocket ticket: the credential could not be checked");
+                    true
+                }
+            };
+            if ended {
+                tracing::warn!(target: "phurax::audit", action = "websocket.refused", subject = %principal.subject, "WebSocket ticket refused: its credential ended since it was issued (logout, revoked key)");
+                return Ok(None);
+            }
+        }
+        Ok(Some(principal))
     }
 }
 
@@ -802,6 +829,7 @@ impl Component for WsTickets {
                 store: t.store.clone(),
                 ttl: t.ttl,
                 max_per_subject: t.max_per_subject,
+                checks: t.checks.clone(),
             })
         })
     }
@@ -869,14 +897,15 @@ struct TicketPrincipal(Principal);
 /// `#[controller]`, outside the access guard): the only place a ticket's
 /// principal becomes the request's [`Principal`]. A handshake with a ticket
 /// sent to any other endpoint stays anonymous, so a ticket cannot run a
-/// plain `GET` endpoint as its owner.
-pub(crate) fn admit_ticket(mut req: Request) -> Request {
+/// plain `GET` endpoint as its owner. `true` when it set the principal.
+pub(crate) fn admit_ticket(mut req: Request) -> (Request, bool) {
     if let Some(TicketPrincipal(principal)) = req.extensions_mut().remove::<TicketPrincipal>()
         && req.extensions().get::<Principal>().is_none()
     {
         req.extensions_mut().insert(principal);
+        return (req, true);
     }
-    req
+    (req, false)
 }
 
 /// Middleware: redeems a ticket offered on a WebSocket handshake. Only
@@ -1006,7 +1035,8 @@ mod tests {
             .insert(TicketPrincipal(Principal::new("alice", ["trader"])));
         // Before a WebSocket route admits it, the request has no principal.
         assert!(req.extensions().get::<Principal>().is_none());
-        let req = admit_ticket(req);
+        let (req, admitted) = admit_ticket(req);
+        assert!(admitted);
         assert_eq!(
             req.extensions().get::<Principal>().unwrap().subject,
             "alice"
@@ -1020,7 +1050,8 @@ mod tests {
         req.extensions_mut().insert(Principal::new("bob", ["user"]));
         req.extensions_mut()
             .insert(TicketPrincipal(Principal::new("alice", ["trader"])));
-        let req = admit_ticket(req);
+        let (req, admitted) = admit_ticket(req);
+        assert!(!admitted);
         assert_eq!(req.extensions().get::<Principal>().unwrap().subject, "bob");
     }
 
@@ -1324,5 +1355,40 @@ mod tests {
                 .subject,
             "bob"
         );
+    }
+
+    /// A ticket issued before its credential ended (logout, revoked API
+    /// key) is refused on redemption; a check that fails refuses it too.
+    #[tokio::test]
+    async fn a_ticket_of_an_ended_credential_is_refused() {
+        struct Ended(Option<bool>);
+        impl phurax_core::CredentialCheck for Ended {
+            fn still_valid<'a>(&'a self, p: &'a Principal) -> BoxFuture<'a, Result<Option<bool>>> {
+                let answer = self.0;
+                Box::pin(async move {
+                    match p.subject.as_str() {
+                        "broken" => Err(Error::unavailable("store down")),
+                        "alice" => Ok(answer),
+                        _ => Ok(None),
+                    }
+                })
+            }
+        }
+        for (answer, opens) in [(Some(false), false), (Some(true), true), (None, true)] {
+            let checks = Arc::new(phurax_core::CredentialChecks::default());
+            checks.add(Arc::new(Ended(answer)));
+            let tickets = tickets().credential_checks(checks);
+            let t = tickets
+                .issue(&Principal::new("alice", BTreeSet::<String>::new()))
+                .await
+                .unwrap();
+            let redeemed = tickets.redeem(ticket_of(&t)).await.unwrap();
+            assert_eq!(redeemed.is_some(), opens, "{answer:?}");
+            let t = tickets
+                .issue(&Principal::new("broken", BTreeSet::<String>::new()))
+                .await
+                .unwrap();
+            assert!(tickets.redeem(ticket_of(&t)).await.unwrap().is_none());
+        }
     }
 }

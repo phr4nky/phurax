@@ -145,7 +145,9 @@ impl MessageId {
     /// Where a producer-assigned CloudEvents id is unique: the topic and
     /// the event's `source`, separated by a newline (`None` without a
     /// source, for broker positions and for ids made with
-    /// `MessageId::try_from`). Used by `Processed`.
+    /// `MessageId::try_from`). Used by `Processed`. The source is a header
+    /// any publisher on the topic sets: it separates honest producers, not
+    /// an untrusted one from the others.
     #[doc(hidden)]
     pub fn scope(&self) -> Option<&str> {
         self.scope.as_deref()
@@ -424,12 +426,15 @@ impl Messaging {
     /// handle a message id once, however often it is published. See
     /// [`valid_message_id`].
     ///
-    /// Anyone who can publish to the topic can send a message with an id
-    /// before its producer does, and the consumer then skips the real
-    /// message as a duplicate. Use ids nobody can guess (a random UUID, as
+    /// Idempotent consumers key their records on (consumer, topic,
+    /// CloudEvents `source`, id), all taken from the message: every producer
+    /// on a topic shares one id space. Anyone who can publish to the topic
+    /// can send a message with an id before its producer does (copying the
+    /// `source` too), and the consumer then skips the real message as a
+    /// duplicate. Use ids nobody can guess (a random UUID, as
     /// [`publish`](Self::publish) assigns), not order numbers or other
     /// predictable values, unless only trusted producers can publish to the
-    /// topic.
+    /// topic (broker ACLs).
     pub async fn publish_with_id<T: Serialize + ?Sized>(
         &self,
         topic: &str,

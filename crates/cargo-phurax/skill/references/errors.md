@@ -72,6 +72,7 @@ one only silences the message.
 | `signed_urls: … is not at least 32 bytes of base64url` / `several keys: set [signed_urls] current` | The value was cut or is not from `cargo-phurax signed-url-key`; with several keys name the one that signs. | — |
 | `encryption: … is not base64url` / `has N bytes, not 32` | The value was cut or is not from `cargo-phurax encryption-key`; create it again. | — |
 | `encryption: … private_key does not belong to its public_key` | Both halves come from one `cargo-phurax encryption-key <id> --hybrid` run. | — |
+| `encryption: encryption.keys.x opens values anyone with its public key can seal (no verify_key)…` | Give the key the sender's `verify_key`, or set `[encryption.keys.x] allow_unsigned = true` while its values are moved (`reseal_unverified`), then retire it. | Making the hybrid key the primary to silence it. |
 | `encryption: key \`x\` has no private_key on this instance` | This instance only seals (public key only): open on an instance with `…__PRIVATE_KEY`. | Copying the private key to every instance. |
 | `pagination: endpoints take a \`PageRequest\`, but no key seals their cursors` | `openssl rand -base64 32` into `PHURAX_PAGINATION__KEYS__P1` (secret store), the same value on every instance. | A key in `phurax.toml`; one key per instance (cursors then fail on the others). |
 | `pagination: pagination.keys.<id> … is not 32 bytes of base64` | Create the key again with `openssl rand -base64 32`; the value was cut or is a password. | Padding a short password to 32 characters. |
@@ -107,6 +108,7 @@ A start error is a `configuration error:` line that names the key or environment
 | `` `auth.oidc.issuers.<name>.permissions_claim` would take permissions from another identity provider's tokens `` | Remove `permissions_claim` there, or set `trust_roles = true` under the issuer if its admins are trusted with this application's permissions. |
 | `app.name (or app.namespace) must be set in prod when Redis is used` | Set `[app] name = "orders"` (or `PHURAX_APP__NAME`); staging and prod on one Redis need two values. |
 | `app.store_secret must be at least 32 bytes` | `PHURAX_APP__STORE_SECRET=$(openssl rand -base64 48)`, the same on every instance. |
+| `app.store_secret is not set: sessions, passkeys and WebSocket tickets in Redis …` (prod) | Set `PHURAX_APP__STORE_SECRET` (32+ bytes, the same on every instance), or `app.allow_store_without_secret = true` for a Redis only this application can write. |
 | `app.store_secret is not set: llm.approvals.store = "redis" …` (prod) | Set `PHURAX_APP__STORE_SECRET` (32+ bytes, the same on every instance), or keep paused runs in `[llm.approvals] store = "memory"`. |
 | `mcp.resource is missing` (prod with OIDC) | Set `[mcp] resource` to the public URL of the MCP endpoint, e.g. `"https://api.example.com/mcp"`. |
 | `grpc.max_health_watchers and max_health_watchers_per_client must be at least 1` | Use a positive number (defaults 100 and a tenth of it). To turn gRPC Health off, set `[grpc] health = false`. |

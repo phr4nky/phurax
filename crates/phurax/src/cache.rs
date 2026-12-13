@@ -11,6 +11,11 @@
 //! - Every parameter is part of the key – a `Tenant` parameter keeps tenants
 //!   apart, and nothing is shared between different arguments. `Principal`
 //!   parameters are refused at compile time (pass the subject or tenant).
+//! - The receiver (`&self`) is **not** part of the key: there is one cache
+//!   per method, shared by every instance of the type. That fits
+//!   components (one instance per container); a type you build several
+//!   times with different state (a client per tenant) must pass what tells
+//!   the instances apart as a parameter, or not use `#[cached]`.
 //! - Only successful results are cached; errors are returned and the next
 //!   call tries again.
 //! - Concurrent calls with the same key wait for one computation (no
@@ -25,6 +30,10 @@
 //! instances ([`RedisCache`]). Parameters must be `Serialize`, the value
 //! `Serialize + DeserializeOwned`.
 //!
+//! - The key is the parameters' JSON (`serde_json`), not their `Hash`/`Eq`
+//!   as in memory: two values with the same JSON share an entry. Key types
+//!   must serialize everything that tells them apart (no
+//!   `#[serde(skip)]` on such fields, no lossy custom `Serialize`).
 //! - Keys are `<prefix>:<length of the cache name>:<cache name>:<SHA-256 of
 //!   the parameters>`: parameter values (e-mail addresses, tenant ids) never
 //!   appear in Redis key names, and tenants stay apart exactly as in memory.
@@ -45,6 +54,7 @@
 //!   invalidation. It reaches Redis also on an instance that has not used
 //!   the cache yet (one that only writes, e.g. revokes a role), and
 //!   [`invalidate_all`] also invalidates every cache found under the prefix.
+//!   If Redis fails meanwhile, [`invalidate`] returns `false`.
 //!
 //! ```toml
 //! [cache.redis]
@@ -64,7 +74,8 @@ use serde::Serialize;
 use tokio::sync::OnceCell;
 
 trait Clear: Send + Sync {
-    fn clear(&self) -> BoxFuture<'_, ()>;
+    /// Empties the cache; `false` if that failed (Redis unreachable).
+    fn clear(&self) -> BoxFuture<'_, bool>;
     fn stats(&self) -> CacheStats;
 }
 
@@ -99,27 +110,31 @@ pub struct CacheStats {
 
 /// Empties the cache with this name. With a Redis for caches, its Redis
 /// entries are invalidated for every instance even if this instance has
-/// not used the cache yet. `false` if nothing was invalidated: no cache of
-/// that name used on this instance, and no Redis for caches.
+/// not used the cache yet. `false` if it was not invalidated: no cache of
+/// that name used on this instance and no Redis for caches, or the Redis
+/// invalidation failed (Redis unreachable; logged): then the old entries
+/// may be served until their ttl ends, so call it again.
 pub async fn invalidate(name: &str) -> bool {
     let caches: Vec<&'static dyn Clear> = registry()
         .iter()
         .copied()
         .filter(|c| c.stats().name == name)
         .collect();
+    let mut cleared = true;
     for c in &caches {
-        c.clear().await;
+        cleared &= c.clear().await;
     }
     // Not used here yet: it may be a Redis cache other instances fill.
     #[cfg(feature = "redis")]
     if caches.is_empty() {
-        return redis_store::clear_name(name).await;
+        return redis_store::clear_name(name).await.unwrap_or(false);
     }
-    !caches.is_empty()
+    !caches.is_empty() && cleared
 }
 
 /// Empties every cache used on this instance, and with a Redis for caches
-/// every cache in it (also those this instance has not used).
+/// every cache in it (also those this instance has not used). A Redis
+/// invalidation that fails is logged; use [`invalidate`] per cache to know.
 pub async fn invalidate_all() {
     let caches: Vec<&'static dyn Clear> = registry().clone();
     #[cfg(feature = "redis")]
@@ -135,7 +150,7 @@ pub async fn invalidate_all() {
     #[cfg(feature = "redis")]
     for name in redis_store::names_in_redis().await {
         if !cleared.contains(name.as_str()) {
-            redis_store::clear_name(&name).await;
+            let _ = redis_store::clear_name(&name).await;
         }
     }
 }
@@ -200,9 +215,9 @@ where
     K: Send,
     V: Send + Sync,
 {
-    fn clear(&self) -> BoxFuture<'_, ()> {
+    fn clear(&self) -> BoxFuture<'_, bool> {
         *self.map() = None;
-        Box::pin(async {})
+        Box::pin(async { true })
     }
 
     fn stats(&self) -> CacheStats {
@@ -408,23 +423,25 @@ mod redis_store {
 
     /// Invalidates the Redis cache `name` for every instance, whether or
     /// not this instance has used it: bumps its generation, then deletes
-    /// its entries. `false` without a Redis for caches.
-    pub(super) async fn clear_name(name: &str) -> bool {
+    /// its entries. `Ok(false)` without a Redis for caches, `Err` when
+    /// Redis failed (logged): the invalidation did not happen.
+    pub(super) async fn clear_name(name: &str) -> Result<bool> {
         let Some(shared) = shared() else {
-            return false;
+            return Ok(false);
+        };
+        let failed = |e: redis::RedisError| {
+            tracing::warn!(cache = name, error = %e, "Redis cache could not be invalidated");
+            phurax_core::Error::unavailable("the Redis cache could not be invalidated")
         };
         let pattern = entries_pattern(&shared.prefix, name);
         let mut conn = shared.conn.clone();
         // Generation first: a load that read the old one does not store
         // its value after the entries are gone.
-        if let Err(e) = redis::cmd("INCR")
+        redis::cmd("INCR")
             .arg(generation_key(&shared.prefix, name))
             .query_async::<i64>(&mut conn)
             .await
-        {
-            tracing::warn!(cache = name, error = %e, "Redis cache could not be invalidated");
-            return true;
-        }
+            .map_err(failed)?;
         let mut cursor = 0u64;
         loop {
             let res: redis::RedisResult<(u64, Vec<String>)> = redis::cmd("SCAN")
@@ -435,24 +452,16 @@ mod redis_store {
                 .arg(1000)
                 .query_async(&mut conn)
                 .await;
-            let (next, keys) = match res {
-                Ok(r) => r,
-                Err(e) => {
-                    tracing::warn!(cache = name, error = %e, "Redis cache could not be invalidated");
-                    return true;
-                }
-            };
-            if !keys.is_empty()
-                && let Err(e) = redis::cmd("UNLINK")
+            let (next, keys) = res.map_err(failed)?;
+            if !keys.is_empty() {
+                redis::cmd("UNLINK")
                     .arg(&keys)
                     .query_async::<()>(&mut conn)
                     .await
-            {
-                tracing::warn!(cache = name, error = %e, "Redis cache could not be invalidated");
-                return true;
+                    .map_err(failed)?;
             }
             if next == 0 {
-                return true;
+                return Ok(true);
             }
             cursor = next;
         }
@@ -568,12 +577,12 @@ mod redis_store {
     }
 
     impl<K: Send, V: Send + Sync> Clear for RedisCache<K, V> {
-        fn clear(&self) -> BoxFuture<'_, ()> {
+        fn clear(&self) -> BoxFuture<'_, bool> {
             Box::pin(async move {
                 // Loads on this instance that are still running are not
                 // joined by later calls.
                 *self.inflight.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                clear_name(self.name()).await;
+                clear_name(self.name()).await.is_ok()
             })
         }
 
@@ -792,6 +801,30 @@ mod tests {
         assert!(invalidate("test::a").await);
         assert_eq!(get(1).await.unwrap(), "v1");
         assert_eq!(CALLS.load(Ordering::SeqCst), 5);
+    }
+
+    /// K29: an invalidation that did not reach Redis is not reported as
+    /// done: the caller learns that old values may still be served.
+    #[tokio::test]
+    async fn a_failed_invalidation_is_reported() {
+        struct Unreachable;
+        impl Clear for Unreachable {
+            fn clear(&self) -> BoxFuture<'_, bool> {
+                Box::pin(async { false })
+            }
+            fn stats(&self) -> CacheStats {
+                CacheStats {
+                    name: "test::unreachable",
+                    store: "redis",
+                    entries: 0,
+                    hits: 0,
+                    misses: 0,
+                }
+            }
+        }
+        static U: Unreachable = Unreachable;
+        registry().push(&U);
+        assert!(!invalidate("test::unreachable").await);
     }
 
     #[tokio::test]

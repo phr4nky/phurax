@@ -19,6 +19,10 @@
 //! to another host are withheld too. Text that steers the model
 //! (a document, a tool result) could otherwise have it put conversation
 //! data into an image URL, which leaves as soon as the answer is rendered.
+//! Links (`[x](…)`, `<a href>`, autolinks, bare URLs) are not judged: data
+//! in their URL leaves only on a click, or when a frontend unfurls or
+//! prefetches them; placeholders in them are never put back
+//! ([`Redaction::restore`](crate::pii::Redaction::restore)).
 //! Targets are judged as a renderer reads them (character references such
 //! as `&#58;`, with any number of leading zeros, and Markdown escapes
 //! decoded; a reference CommonMark and HTML read differently makes the
@@ -269,7 +273,7 @@ impl Leaks {
     /// reading budget, or because a renderer might read it otherwise) is
     /// withheld, at least its opening `![` or `<name`, which is all a
     /// renderer needs to see no image there.
-    fn images(&self, text: &str) -> Vec<Range<usize>> {
+    fn images(&self, text: &str, before: Before) -> Vec<Range<usize>> {
         let b = text.as_bytes();
         let mut found = Vec::new();
         let mut budget = markup::Budget::for_text(text);
@@ -282,7 +286,10 @@ impl Leaks {
             }
             match markup::md_image(text, start, &mut budget) {
                 markup::Parse::Done(image) => {
+                    // After a definition to another host went out, any
+                    // image may be read as a reference to it.
                     let allowed = !image.ambiguous
+                        && !before.definition
                         && image
                             .target
                             .as_deref()
@@ -300,7 +307,7 @@ impl Leaks {
         // With an image in the text, a reference definition to a source
         // that is not allowed goes too: a renderer may read an image as a
         // reference to it where this guard reads something else.
-        if text.contains("![") {
+        if before.image || text.contains("![") {
             for (at, _) in text.match_indices("]:") {
                 match markup::definition(text, at + 1, &mut budget) {
                     markup::Parse::Done((end, target)) => {
@@ -477,10 +484,23 @@ impl Leaks {
         text: &str,
         personal: Option<&Redactor>,
     ) -> Vec<(Range<usize>, String)> {
+        self.find_after(text, personal, Before::default())
+    }
+
+    /// [`find`](Self::find) for a piece of a stream, knowing what earlier
+    /// pieces held: an image (reference definitions to other hosts are
+    /// withheld, as in a whole answer with an image), or a definition to
+    /// another host that went out (every later image is withheld).
+    pub(crate) fn find_after(
+        &self,
+        text: &str,
+        personal: Option<&Redactor>,
+        before: Before,
+    ) -> Vec<(Range<usize>, String)> {
         let mut found: Vec<(Range<usize>, String)> = Vec::new();
         let mut add = |r: Range<usize>, label: &str| found.push((r, label.to_string()));
         // Images first: a whole image goes, whatever it carries.
-        for r in self.images(text) {
+        for r in self.images(text, before) {
             add(r, "IMAGE");
         }
         for key in self.own_keys() {
@@ -716,13 +736,18 @@ impl Leaks {
     pub(crate) fn safe_cut(&self, held: &str) -> usize {
         let longest = self.own_keys().iter().map(String::len).max().unwrap_or(0);
         let mut cut = held.len().saturating_sub(MAX_LEAK.max(longest));
-        if let Some(word) = held.rfind(char::is_whitespace) {
+        let word = held.rfind(char::is_whitespace).map_or(0, |w| w + 1);
+        if held.len() - word < 8192 {
             // A word of up to 8 KiB waits whole (tokens have no spaces).
-            if held.len() - word < 8192 {
-                cut = cut.min(word);
+            cut = cut.min(word);
+        } else {
+            // A longer word goes out in part: never through a token that
+            // may be a JWT or a connection string, whose patterns only
+            // match it whole.
+            while !held.is_char_boundary(cut) {
+                cut -= 1;
             }
-        } else if held.len() < 8192 {
-            cut = 0;
+            cut = token_start(held, cut).max(word);
         }
         if let Some(begin) = held.rfind("-----BEGIN")
             && !held[begin..].contains("-----END")
@@ -741,9 +766,131 @@ impl Leaks {
     }
 }
 
+/// What earlier pieces of a stream held, for [`Leaks::find_after`].
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Before {
+    /// A Markdown image (`![`) went out.
+    pub(crate) image: bool,
+    /// A reference definition to a host images may not load from went
+    /// out.
+    pub(crate) definition: bool,
+}
+
+/// How much of what went out a stream keeps to read a reference
+/// definition cut into pieces (bytes). A definition whose target is still
+/// open this far after its `]:` counts as one to another host.
+const DEFINITION_TAIL: usize = 1024;
+
+impl Leaks {
+    /// `before` after `out` went out; `tail` is the end of what went out
+    /// before it, updated here. A definition is judged once its target is
+    /// whole (it stays in `tail` until then).
+    pub(crate) fn after(&self, mut before: Before, tail: &mut String, out: &str) -> Before {
+        tail.push_str(out);
+        let text = tail.as_str();
+        before.image |= text.contains("![");
+        if !before.definition {
+            let mut budget = markup::Budget::for_text(text);
+            before.definition = text.match_indices("]:").any(|(at, _)| {
+                match markup::definition(text, at + 1, &mut budget) {
+                    markup::Parse::Done((_, target)) => !self.target_allowed(&target, true),
+                    markup::Parse::Open => text.len() - at > DEFINITION_TAIL,
+                    markup::Parse::Unread => true,
+                }
+            });
+        }
+        let mut keep = tail.len().saturating_sub(DEFINITION_TAIL);
+        while !tail.is_char_boundary(keep) {
+            keep += 1;
+        }
+        tail.drain(..keep);
+        before
+    }
+}
+
+/// Where text cut at `cut` (inside a word) may go out without splitting
+/// a token whose pattern only matches it whole: before a JWT (`eyJ…`, of
+/// JWT characters up to `cut`) or a connection string (a scheme and `://`
+/// with no `/` after it up to `cut`) that `cut` falls into or right after.
+/// A stream holds the rest; text held too long goes out by
+/// [`MAX_HELD`](crate::stream) rules, which find such tokens whole.
+pub(crate) fn token_start(text: &str, cut: usize) -> usize {
+    let b = text.as_bytes();
+    let jwt = |c: u8| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.');
+    let mut out = cut;
+    // The run of JWT characters `cut` is in, and two bytes after it (an
+    // `eyJ` cut in two).
+    let mut run = cut;
+    while run > 0 && jwt(b[run - 1]) {
+        run -= 1;
+    }
+    let mut end = cut;
+    while end < b.len() && end < cut + 2 && jwt(b[end]) {
+        end += 1;
+    }
+    if let Some(i) = b[run..end].windows(3).position(|w| w == b"eyJ")
+        && run + i < cut
+    {
+        out = out.min(run + i);
+    }
+    // A connection string: the last `://` before `cut` (or across it),
+    // with nothing after it that would end one (`/`, whitespace); or a
+    // scheme `cut` falls into (`post` | `gres://`).
+    let scheme = |c: u8| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'.' | b'-');
+    let scheme_start = |mut s: usize| {
+        while s > 0 && scheme(b[s - 1]) {
+            s -= 1;
+        }
+        s
+    };
+    let upto = (cut + 2).min(b.len());
+    if let Some(p) = b[..upto].windows(3).rposition(|w| w == b"://")
+        && p < cut
+        && !b[(p + 3).min(cut)..cut]
+            .iter()
+            .any(|c| *c == b'/' || c.is_ascii_whitespace())
+    {
+        out = out.min(scheme_start(p));
+    }
+    let mut f = cut;
+    while f < b.len() && f < cut + 64 && scheme(b[f]) {
+        f += 1;
+    }
+    if f > cut && b[f..].starts_with(b"://") {
+        out = out.min(scheme_start(cut));
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// R2-K15: in a word longer than 8 KiB, a stream never cuts through a
+    /// JWT or a connection string: the cut goes before it.
+    #[test]
+    fn long_words_are_not_cut_through_tokens() {
+        let l = leaks();
+        let pad = "x".repeat(8300);
+        let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkFkYSJ9.c2lnbmF0dXJl";
+        for upto in [5, 30, 60, jwt.len()] {
+            let held = format!("{pad}?t={}", &jwt[..upto]);
+            let cut = l.safe_cut(&held);
+            assert!(cut <= pad.len() + 3, "{upto}: {cut}");
+        }
+        let db = "postgres://app:hunter2hunter2hunter2hunter2hunter2@db.internal.example";
+        for upto in [9, 11, 20, 50, db.len()] {
+            let held = format!("{pad}={}", &db[..upto]);
+            let cut = l.safe_cut(&held);
+            assert!(cut <= pad.len() + 1, "{upto}: {cut}");
+        }
+        // Without a token, the long word still goes out in part.
+        let held = "y".repeat(9000);
+        assert_eq!(l.safe_cut(&held), 9000 - MAX_LEAK);
+        // A finished URL path after `://` does not hold the word back.
+        let held = format!("https://example.com/{}", "z".repeat(9000));
+        assert_eq!(l.safe_cut(&held), held.len() - MAX_LEAK);
+    }
 
     fn leaks() -> Leaks {
         Leaks::new(AnswerGuard::Redact, vec!["k-own-0123456789".into()])

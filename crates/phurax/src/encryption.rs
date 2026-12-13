@@ -37,7 +37,11 @@
 //! [`reseal`](Encryption::reseal) refuses to move unsigned values into an
 //! authenticated key (a database writer may have planted them);
 //! [`reseal_unverified`](Encryption::reseal_unverified) moves values you
-//! vouch for.
+//! vouch for. While the primary key authenticates (an AES key, or a hybrid
+//! key with `verify_key`), a hybrid key with `private_key` but without
+//! `verify_key` stops the start: it would open values anyone with its
+//! public key sealed, in any column. Set `allow_unsigned = true` on it for
+//! the migration window.
 //!
 //! ```toml
 //! [encryption.keys.pq2027]
@@ -106,6 +110,10 @@ struct KeyConfig {
     /// its valid signature open.
     #[serde(default)]
     verify_key: Option<String>,
+    /// Hybrid keys without `verify_key`: their values open although the
+    /// primary key authenticates (a migration window).
+    #[serde(default)]
+    allow_unsigned: bool,
 }
 
 enum Key {
@@ -348,6 +356,39 @@ impl Encryption {
             return Err(config_error(format!(
                 "primary = \"{primary}\" has no [encryption.keys.{primary}]"
             )));
+        }
+        // Values are opened under the key their id names. A hybrid key
+        // without verify_key opens any value sealed with its public key
+        // (no secret), so next to an authenticating primary it would let a
+        // database writer plant values in columns the primary protects.
+        let primary_authenticates = match &keys[&primary] {
+            Key::Symmetric(_) => true,
+            Key::Hybrid { verify, .. } => verify.is_some(),
+        };
+        for (id, k) in &cfg.keys {
+            let opens_unsigned = matches!(
+                keys.get(id),
+                Some(Key::Hybrid {
+                    private: Some(_),
+                    verify: None,
+                    ..
+                })
+            );
+            if k.allow_unsigned && !opens_unsigned {
+                return Err(config_error(format!(
+                    "encryption.keys.{id}.allow_unsigned is for hybrid keys with private_key and \
+                     without verify_key; remove it"
+                )));
+            }
+            if primary_authenticates && opens_unsigned && !k.allow_unsigned {
+                return Err(config_error(format!(
+                    "encryption.keys.{id} opens values anyone with its public key can seal (no \
+                     verify_key), next to the authenticating primary \"{primary}\": anyone who can \
+                     write to the database could plant values. Give it the sender's verify_key, \
+                     or set encryption.keys.{id}.allow_unsigned = true while its values are moved \
+                     (`reseal_unverified`), then retire it"
+                )));
+            }
         }
         let index = match &cfg.index_key {
             None => None,
@@ -1052,6 +1093,58 @@ mod tests {
         assert_eq!(back_office.open::<String>(ctx, &resealed).unwrap(), "y");
     }
 
+    /// K71: a hybrid key without verify_key next to an authenticating
+    /// primary would open values a database writer sealed with its public
+    /// key in columns the primary protects: the start fails, unless the key
+    /// is in an explicit migration window.
+    #[test]
+    fn an_unauthenticating_key_next_to_an_authenticating_primary_stops_the_start() {
+        let (public, private) = generate_key_pair().unwrap();
+        let (signing, verify) = generate_signing_key().unwrap();
+        let legacy = format!(
+            "[encryption.keys.legacy]\npublic_key = \"{public}\"\nprivate_key = \"{private}\"\n"
+        );
+        for primary in [
+            symmetric("main"),
+            format!(
+                "[encryption.keys.main]\npublic_key = \"{public}\"\nprivate_key = \"{private}\"\n\
+                 signing_key = \"{signing}\"\nverify_key = \"{verify}\"\n"
+            ),
+        ] {
+            let toml = format!("[encryption]\nprimary = \"main\"\n{primary}{legacy}");
+            let e = with(&toml, Profile::Prod)
+                .err()
+                .expect("refused")
+                .to_string();
+            assert!(e.contains("encryption.keys.legacy.allow_unsigned"), "{e}");
+            assert!(e.contains("verify_key"), "{e}");
+            // The migration window opens them, explicitly.
+            let open = with(&format!("{toml}allow_unsigned = true\n"), Profile::Prod).unwrap();
+            let writer = with(
+                &format!("[encryption.keys.legacy]\npublic_key = \"{public}\"\n"),
+                Profile::Prod,
+            )
+            .unwrap();
+            let planted = writer.seal("c", "MARKER").unwrap();
+            assert_eq!(open.open::<String>("c", &planted).unwrap(), "MARKER");
+        }
+        // An unauthenticating primary has nothing to protect: as before.
+        let toml = format!(
+            "[encryption]\nprimary = \"legacy\"\n{legacy}{}",
+            symmetric("sym")
+        );
+        assert!(with(&toml, Profile::Prod).is_ok());
+        // The opt-out only fits such keys.
+        let e = with(
+            &format!("{}allow_unsigned = true\n", symmetric("k1")),
+            Profile::Prod,
+        )
+        .err()
+        .expect("refused")
+        .to_string();
+        assert!(e.contains("allow_unsigned"), "{e}");
+    }
+
     #[test]
     fn sender_key_mistakes_stop_the_start() {
         let (public, _) = generate_key_pair().unwrap();
@@ -1117,8 +1210,11 @@ mod tests {
         let (public, private) = generate_key_pair().unwrap();
         let (signing, verify) = generate_signing_key().unwrap();
         let (public2, private2) = generate_key_pair().unwrap();
+        // Opening unsigned values next to an authenticating primary is an
+        // explicit migration window.
         let old = format!(
-            "[encryption.keys.old]\npublic_key = \"{public}\"\nprivate_key = \"{private}\"\n"
+            "[encryption.keys.old]\npublic_key = \"{public}\"\nprivate_key = \"{private}\"\n\
+             allow_unsigned = true\n"
         );
         let writer = with(
             &format!("[encryption.keys.old]\npublic_key = \"{public}\"\n"),

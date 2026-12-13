@@ -44,8 +44,14 @@ pub struct KubeOptions {
     pub ingress_class: Option<String>,
     /// cert-manager ClusterIssuer that issues the TLS certificate.
     pub cert_manager_issuer: Option<String>,
-    /// Namespace of the ingress controller: only it may reach the pods.
+    /// Namespace of the ingress controller: its pods may reach the pods.
     pub ingress_namespace: Option<String>,
+    /// More namespaces whose pods may reach the pods (a Prometheus, other
+    /// services calling this one). Pods of the own namespace always may.
+    pub allow_namespaces: Vec<String>,
+    /// Every pod in the cluster may reach the pods (no `from` in the
+    /// NetworkPolicy), as before the default was the own namespace.
+    pub allow_all_namespaces: bool,
     /// Upper bound of a HorizontalPodAutoscaler (`replicas` is the lower).
     pub max_replicas: Option<u32>,
     /// Average CPU utilisation the autoscaler aims at, in percent.
@@ -71,6 +77,8 @@ impl Default for KubeOptions {
             ingress_class: None,
             cert_manager_issuer: None,
             ingress_namespace: None,
+            allow_namespaces: Vec::new(),
+            allow_all_namespaces: false,
             max_replicas: None,
             cpu_target: 70,
             secret_env: Vec::new(),
@@ -299,6 +307,29 @@ pub fn render(name: &str, version: &str, port: u16, o: &KubeOptions) -> Result<S
             "--tls-secret, --ingress-class, --cert-manager-issuer and --ingress-namespace need --host"
         );
     }
+    if o.allow_all_namespaces && (o.ingress_namespace.is_some() || !o.allow_namespaces.is_empty()) {
+        bail!(
+            "--allow-all-namespaces admits every pod already: drop --ingress-namespace and \
+             --allow-namespace, or drop --allow-all-namespaces to admit only those"
+        );
+    }
+    // The NetworkPolicy admits the own namespace and the namespaces named;
+    // with an Ingress the controller's namespace must be among them.
+    if host.is_some() && o.ingress_namespace.is_none() && !o.allow_all_namespaces {
+        bail!(
+            "--host needs --ingress-namespace <namespace of the ingress controller> (e.g. \
+             ingress-nginx): the NetworkPolicy admits only pods of the own namespace and the \
+             ones named, so the controller could not reach the pods. --allow-all-namespaces \
+             admits every pod in the cluster instead"
+        );
+    }
+    let mut from_namespaces = Vec::new();
+    for ns in o.ingress_namespace.iter().chain(&o.allow_namespaces) {
+        let ns = k8s_name(ns)?;
+        if !from_namespaces.contains(&ns) {
+            from_namespaces.push(ns);
+        }
+    }
     let secret_envs = o
         .secret_env
         .iter()
@@ -504,13 +535,20 @@ spec:
             .iter()
             .map(|c| format!("        - ipBlock:\n            cidr: {c}\n"))
             .collect::<String>(),
-        from = match &o.ingress_namespace {
-            // Only the ingress controller's namespace reaches the pods.
-            Some(ns) => format!(
-                "      from:\n        - namespaceSelector:\n            matchLabels:\n              kubernetes.io/metadata.name: {}\n",
-                k8s_name(ns)?
-            ),
-            None => String::new(),
+        from = if o.allow_all_namespaces {
+            // Asked for: every pod in the cluster.
+            String::new()
+        } else {
+            // Pods of the own namespace, and of the namespaces named (the
+            // ingress controller's): not every pod in the cluster.
+            let mut f = "      from:\n        - podSelector: {}\n".to_string();
+            for ns in &from_namespaces {
+                let _ = write!(
+                    f,
+                    "        - namespaceSelector:\n            matchLabels:\n              kubernetes.io/metadata.name: {ns}\n"
+                );
+            }
+            f
         },
         secret_mount = if secret_files.is_some() {
             format!(
@@ -555,7 +593,8 @@ spec:
 # A Service without selector and without endpoints: the Ingress sends the
 # framework's management routes (/q/health, /q/metrics, /q/openapi, the Dev
 # UI) here, so they are not published; the controller answers 503. The
-# kubelet probes and in-cluster scrapers reach /q/* on the pod directly.
+# kubelet probes and in-cluster scrapers reach /q/* on the pod directly (in
+# prod /q/metrics needs [metrics] token or allow_private_peers = true).
 apiVersion: v1
 kind: Service
 metadata:
@@ -974,6 +1013,90 @@ mod tests {
         out
     }
 
+    /// The NetworkPolicy admits the own namespace and the namespaces named,
+    /// not every pod in the cluster (`/q/metrics` and the management routes
+    /// are served to in-cluster callers); `--allow-all-namespaces` widens it.
+    #[test]
+    fn only_named_namespaces_reach_the_pods() {
+        let policy = |o: &KubeOptions| -> String {
+            let y = render("shop", "1.0.0", 8080, o).unwrap();
+            let doc = y
+                .split("\n---\n")
+                .find(|d| d.contains("\nkind: NetworkPolicy\n"))
+                .unwrap()
+                .to_string();
+            doc.split("  egress:").next().unwrap().to_string()
+        };
+        let own = policy(&KubeOptions::default());
+        assert!(
+            own.contains(
+                "    - ports:\n        - port: http\n      from:\n        - podSelector: {}\n"
+            ),
+            "{own}"
+        );
+        assert!(!own.contains("namespaceSelector"), "{own}");
+        let named = policy(&KubeOptions {
+            host: Some("shop.example.com".into()),
+            ingress_namespace: Some("ingress-nginx".into()),
+            allow_namespaces: vec!["monitoring".into(), "ingress-nginx".into()],
+            ..Default::default()
+        });
+        assert!(named.contains("- podSelector: {}"), "{named}");
+        assert_eq!(named.matches("namespaceSelector").count(), 2, "{named}");
+        assert!(
+            named.contains("kubernetes.io/metadata.name: monitoring"),
+            "{named}"
+        );
+        let all = policy(&KubeOptions {
+            host: Some("shop.example.com".into()),
+            allow_all_namespaces: true,
+            ..Default::default()
+        });
+        assert!(!all.contains("from:"), "{all}");
+        // An Ingress without the controller's namespace would not be
+        // reachable: refused, naming the flags.
+        let e = render(
+            "shop",
+            "1",
+            8080,
+            &KubeOptions {
+                host: Some("shop.example.com".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            e.contains("--ingress-namespace") && e.contains("--allow-all-namespaces"),
+            "{e}"
+        );
+        assert!(
+            render(
+                "shop",
+                "1",
+                8080,
+                &KubeOptions {
+                    allow_all_namespaces: true,
+                    allow_namespaces: vec!["x".into()],
+                    ..Default::default()
+                },
+            )
+            .is_err()
+        );
+        let e = render(
+            "shop",
+            "1",
+            8080,
+            &KubeOptions {
+                allow_namespaces: vec!["Bad Name".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(e.contains("Kubernetes name"), "{e}");
+    }
+
     #[test]
     fn the_ingress_does_not_publish_management_routes() {
         let y = render(
@@ -983,6 +1106,7 @@ mod tests {
             &KubeOptions {
                 host: Some("shop.example.com".into()),
                 namespace: Some("prod".into()),
+                ingress_namespace: Some("ingress-nginx".into()),
                 ..Default::default()
             },
         )

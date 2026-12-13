@@ -24,7 +24,8 @@
 //! (or `http://` on this host: `localhost`, `127.0.0.1`, `[::1]`, a sidecar):
 //! log export carries audit events, and the headers carry the collector's
 //! credentials. Set `allow_plaintext = true` for a collector in a network
-//! you trust to be private. Only W3C trace context (`traceparent`, `tracestate`) is
+//! you trust to be private. The exporter follows no redirects, which would
+//! carry those credentials and the batch elsewhere. Only W3C trace context (`traceparent`, `tracestate`) is
 //! read from requests – no baggage, so callers cannot inject attributes.
 //!
 //! A request continues the caller's trace (trace id and sampling decision)
@@ -212,17 +213,20 @@ pub(crate) const LOG_EXCLUDED: &[&str] = &[
     "rustls",
 ];
 
-/// The HTTP client for the collector when `[network]` names certificate
-/// authorities or an egress proxy; `None` leaves the exporter's own client.
-pub(crate) fn http_client(config: &Config) -> Result<Option<reqwest::Client>> {
+/// The HTTP client for the collector: the certificate authorities and the
+/// egress proxy of `[network]`, the export timeout (`otel.timeout_secs`)
+/// and no redirects. A redirect would carry the collector credentials of
+/// `OTEL_EXPORTER_OTLP_HEADERS` (custom headers, which reqwest keeps across
+/// hosts) and the batch to another host, possibly over plain `http`. The
+/// exporter's own client follows up to ten.
+pub(crate) fn http_client(config: &Config) -> Result<reqwest::Client> {
+    let cfg: OtelConfig = config.get_section("otel")?;
     let network = phurax_core::NetworkConfig::load(config)?;
-    if network.is_default() {
-        return Ok(None);
-    }
     network
         .apply(reqwest::Client::builder())?
+        .timeout(Duration::from_secs(cfg.timeout_secs.unwrap_or(10)))
+        .redirect(reqwest::redirect::Policy::none())
         .build()
-        .map(Some)
         .map_err(|e| {
             Error::config(format!(
                 "the HTTP client for the OpenTelemetry collector could not be built (check [network]): {e}"
@@ -313,22 +317,19 @@ fn check_endpoint(cfg: &OtelConfig) -> Result<()> {
 /// (audit events) and the collector credentials of
 /// `OTEL_EXPORTER_OTLP_HEADERS` would otherwise cross the network in clear.
 fn check_transport(source: &str, endpoint: &str) -> Result<()> {
-    let lower = endpoint.trim().to_ascii_lowercase();
-    let Some(rest) = lower.strip_prefix("http://") else {
+    // Parsed exactly as reqwest parses it when it sends: a hand-made split
+    // of the authority would disagree on `\`, tabs or a missing `//`.
+    let Ok(url) = reqwest::Url::parse(endpoint.trim()) else {
+        return Err(Error::config(format!(
+            "{source} is not a URL of an OTLP/HTTP collector, e.g. https://otel-collector:4318"
+        )));
+    };
+    if url.scheme() != "http" {
         return Ok(());
-    };
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    let authority = authority.rsplit('@').next().unwrap_or("");
-    let host = if authority.starts_with('[') {
-        authority
-            .split(']')
-            .next()
-            .map(|h| format!("{h}]"))
-            .unwrap_or_default()
-    } else {
-        authority.split(':').next().unwrap_or("").to_string()
-    };
-    if matches!(host.as_str(), "localhost" | "127.0.0.1" | "[::1]") {
+    }
+    // Lowercase, IPv4 in dotted form, IPv6 in brackets.
+    let host = url.host_str().unwrap_or_default();
+    if matches!(host, "localhost" | "127.0.0.1" | "[::1]") {
         return Ok(());
     }
     Err(Error::config(format!(
@@ -397,9 +398,7 @@ pub(crate) fn log_layer(config: &Config) -> Result<Option<(LogLayer, Option<Stri
     if let Some(endpoint) = &cfg.endpoint {
         exporter = exporter.with_endpoint(format!("{}/v1/logs", endpoint.trim_end_matches('/')));
     }
-    if let Some(client) = http_client(config)? {
-        exporter = exporter.with_http_client(client);
-    }
+    exporter = exporter.with_http_client(http_client(config)?);
     let exporter = exporter
         .build()
         .map_err(|e| Error::config(format!("OpenTelemetry log exporter: {e}")))?;
@@ -463,9 +462,7 @@ where
     if let Some(endpoint) = &cfg.endpoint {
         exporter = exporter.with_endpoint(format!("{}/v1/traces", endpoint.trim_end_matches('/')));
     }
-    if let Some(client) = http_client(config)? {
-        exporter = exporter.with_http_client(client);
-    }
+    exporter = exporter.with_http_client(http_client(config)?);
     let exporter = exporter
         .build()
         .map_err(|e| Error::config(format!("OpenTelemetry exporter: {e}")))?;
@@ -790,6 +787,72 @@ mod tests {
         assert!(validate(&dev).is_ok());
         assert!(check_transport("x", "http://localhost.evil.example:4318").is_err());
         assert!(check_transport("x", "http://user@127.0.0.1.evil:80").is_err());
+        // R2-K23: the authority as the URL parser (and reqwest) sees it:
+        // `\` ends it for http, so the host is `evil.example`.
+        for off_box in [
+            "http://evil.example\\@127.0.0.1:4318",
+            "http://evil.example\\@localhost/v1/traces",
+            "HTTP://evil.example\\@[::1]:4318",
+            "http://evil.example\t\\@127.0.0.1",
+            "http:evil.example",
+            "http://",
+        ] {
+            assert!(check_transport("x", off_box).is_err(), "{off_box:?}");
+        }
+        for local in [
+            "http://LOCALHOST:4318",
+            "http://user@127.0.0.1:4318",
+            " http://127.0.0.1:4318/v1/logs ",
+        ] {
+            assert!(check_transport("x", local).is_ok(), "{local:?}");
+        }
+    }
+
+    /// V4: the exporter's client follows no redirect: collector credentials
+    /// (custom headers) and the exported batch stay with the collector, and
+    /// `https` cannot turn into `http`.
+    #[tokio::test]
+    async fn the_collector_client_follows_no_redirect() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        async fn server(answer: String) -> (u16, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let count = hits.clone();
+            tokio::spawn(async move {
+                loop {
+                    let (mut tcp, _) = listener.accept().await.unwrap();
+                    count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let answer = answer.clone();
+                    tokio::spawn(async move {
+                        let mut buf = vec![0u8; 4096];
+                        let _ = tcp.read(&mut buf).await;
+                        let _ = tcp.write_all(answer.as_bytes()).await;
+                    });
+                }
+            });
+            (port, hits)
+        }
+        let (other, other_hits) =
+            server("HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".into())
+                .await;
+        let (collector, _) = server(format!(
+            "HTTP/1.1 307 Temporary Redirect\r\nlocation: http://127.0.0.1:{other}/v1/traces\r\n\
+             content-length: 0\r\nconnection: close\r\n\r\n"
+        ))
+        .await;
+        for toml in ["", "[otel]\ntimeout_secs = 3\n"] {
+            let client = http_client(&config(toml)).unwrap();
+            let res = client
+                .post(format!("http://127.0.0.1:{collector}/v1/traces"))
+                .header("x-honeycomb-team", "collector-key")
+                .body("batch")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(res.status().as_u16(), 307, "{toml}");
+        }
+        assert_eq!(other_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
     /// Metric export started by `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` alone

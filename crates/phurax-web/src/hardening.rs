@@ -736,21 +736,23 @@ fn client_ip(req: &Request, trusted: &[phurax_core::IpNet]) -> Option<IpAddr> {
     if !is_trusted(&peer) {
         return Some(peer);
     }
-    let mut entries = Vec::new();
-    for value in req.headers().get_all("x-forwarded-for") {
-        // A header that is not text cannot be walked: the peer it is.
-        let Ok(value) = value.to_str() else {
-            return Some(peer);
-        };
-        entries.extend(value.split(','));
-    }
+    // Split the raw bytes, not the header as text: a byte that is not text
+    // in an entry the client wrote (left of the ones the proxies appended)
+    // must not hide the entries after it, or every such request would count
+    // as the proxy itself.
+    let entries = req
+        .headers()
+        .get_all("x-forwarded-for")
+        .iter()
+        .flat_map(|value| value.as_bytes().split(|b| *b == b','))
+        .collect::<Vec<_>>();
     // From the right: each entry was added by the hop after it, so the
     // entries are believable only while that hop is a trusted proxy. An
     // entry that does not parse stops the walk at the last trusted hop;
     // skipping it would make an earlier, client-written entry the address.
     let mut last_trusted = peer;
     for entry in entries.into_iter().rev() {
-        let Some(ip) = forwarded_ip(entry) else {
+        let Some(ip) = std::str::from_utf8(entry).ok().and_then(forwarded_ip) else {
             return Some(last_trusted);
         };
         if !is_trusted(&ip) {
@@ -775,14 +777,16 @@ fn forwarded_https(req: &Request, trusted: &[phurax_core::IpNet]) -> bool {
     if !phurax_core::net::is_trusted_proxy(trusted, peer) {
         return false;
     }
-    let last = |name: &str, sep: char| {
+    // The last element of the raw bytes: one that is not text in a part the
+    // client wrote does not hide the element the proxy added after it.
+    let last = |name: &str, sep: u8| {
         req.headers()
             .get_all(name)
             .iter()
-            .filter_map(|v| v.to_str().ok())
-            .flat_map(|v| v.split(sep))
-            .map(str::trim)
+            .flat_map(|v| v.as_bytes().split(move |b| *b == sep))
+            .map(<[u8]>::trim_ascii)
             .rfind(|e| !e.is_empty())
+            .and_then(|e| std::str::from_utf8(e).ok())
             .map(str::to_string)
     };
     let https = |v: &str| {
@@ -791,10 +795,10 @@ fn forwarded_https(req: &Request, trusted: &[phurax_core::IpNet]) -> bool {
             "https" | "wss"
         )
     };
-    if last("x-forwarded-proto", ',').is_some_and(|p| https(&p)) {
+    if last("x-forwarded-proto", b',').is_some_and(|p| https(&p)) {
         return true;
     }
-    last("forwarded", ',').is_some_and(|element| {
+    last("forwarded", b',').is_some_and(|element| {
         element.split(';').any(|pair| {
             pair.split_once('=')
                 .is_some_and(|(k, v)| k.trim().eq_ignore_ascii_case("proto") && https(v.trim()))
@@ -969,11 +973,31 @@ impl Windows {
 }
 
 /// Whether a path is a health probe (`/q/health` or a path below it, whole
-/// segments: not `/q/healthz`), which rate limits never count.
+/// segments: not `/q/healthz`).
 #[doc(hidden)]
 pub fn is_health_probe(path: &str) -> bool {
     path.strip_prefix("/q/health")
         .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+/// Whether the request was routed to a health probe, which rate limits never
+/// count: the route it matched (not the raw path) is `/q/health` or a fixed
+/// path below it. An application route with a parameter or a catch-all, or
+/// the fallback, that a `/q/health/…` path happens to reach is limited like
+/// any other request.
+#[doc(hidden)]
+pub fn is_health_route(req: &Request) -> bool {
+    fixed_route(req).is_some_and(is_health_probe)
+}
+
+/// The template of the route the request matched, if it has no parameters:
+/// the fixed path a request must name to reach it. `None` for the fallback
+/// and for routes with a parameter or a catch-all.
+pub(crate) fn fixed_route(req: &Request) -> Option<&str> {
+    req.extensions()
+        .get::<axum::extract::MatchedPath>()
+        .map(axum::extract::MatchedPath::as_str)
+        .filter(|t| !t.contains('{'))
 }
 
 struct RateLimiter {
@@ -992,7 +1016,7 @@ impl RateLimiter {
 
     async fn check(&self, req: Request, next: Next) -> Response {
         // Health probes come from the platform and must never be throttled.
-        if is_health_probe(req.uri().path()) {
+        if is_health_route(&req) {
             return next.run(req).await;
         }
         let Some(client) = self.client(&req) else {
@@ -1164,6 +1188,31 @@ mod tests {
             forwarded("10.0.0.1", &["198.51.100.77", "203.0.113.6"], &proxy),
             ip("203.0.113.6")
         );
+        // A byte that is not text in an entry the client wrote does not
+        // hide the entry the proxy appended after it.
+        let mut req = Request::builder().body(axum::body::Body::empty()).unwrap();
+        req.headers_mut().insert(
+            "x-forwarded-for",
+            axum::http::HeaderValue::from_bytes(b"marker\xa0, 198.51.100.77, 203.0.113.5").unwrap(),
+        );
+        req.extensions_mut().insert(ConnectInfo(SocketAddr::new(
+            "10.0.0.1".parse().unwrap(),
+            4711,
+        )));
+        let trusted: Vec<phurax_core::IpNet> = vec!["10.0.0.1".parse().unwrap()];
+        assert_eq!(client_ip(&req, &trusted), ip("203.0.113.5"));
+        // Such an entry right of the appended ones ends the walk like any
+        // other that does not parse.
+        let mut req = Request::builder().body(axum::body::Body::empty()).unwrap();
+        req.headers_mut().insert(
+            "x-forwarded-for",
+            axum::http::HeaderValue::from_bytes(b"203.0.113.5, \xa0").unwrap(),
+        );
+        req.extensions_mut().insert(ConnectInfo(SocketAddr::new(
+            "10.0.0.1".parse().unwrap(),
+            4711,
+        )));
+        assert_eq!(client_ip(&req, &trusted), ip("10.0.0.1"));
         // An entry that does not parse ends the walk at the last trusted
         // hop: here the peer, a second proxy in the chain.
         assert_eq!(
@@ -1353,8 +1402,9 @@ mod tests {
         assert_eq!(refused_status(&rest), StatusCode::FORBIDDEN);
     }
 
-    /// Only `/q/health` and the paths below it skip the per-client limit,
-    /// not every path that starts with those letters.
+    /// Only the health routes skip the per-client limit: not every path that
+    /// starts with those letters, and not an application route (parameters,
+    /// catch-all, fallback) that a path below `/q/health` reaches.
     #[tokio::test]
     async fn only_health_probes_skip_the_rate_limit() {
         let limiter = Arc::new(RateLimiter {
@@ -1363,15 +1413,21 @@ mod tests {
             ipv6_prefix: IPV6_PREFIX,
             windows: Mutex::new(Windows::new()),
         });
-        let router =
-            axum::Router::new()
-                .fallback(|| async { "marker" })
-                .layer(axum::middleware::from_fn(
-                    move |req: Request, next: Next| {
-                        let limiter = limiter.clone();
-                        async move { limiter.check(req, next).await }
-                    },
-                ));
+        let marker = || async { "marker" };
+        let router = axum::Router::new()
+            .route("/q/health", axum::routing::get(marker))
+            .route("/q/health/ready", axum::routing::get(marker))
+            .route("/q/health/live", axum::routing::get(marker))
+            // Application routes a `/q/health/…` path can reach.
+            .route("/{a}/{b}/{c}", axum::routing::get(marker))
+            .route("/files/{*path}", axum::routing::get(marker))
+            .fallback(marker)
+            .layer(axum::middleware::from_fn(
+                move |req: Request, next: Next| {
+                    let limiter = limiter.clone();
+                    async move { limiter.check(req, next).await }
+                },
+            ));
         let call =
             |path: &str| {
                 let mut req = Request::builder()
@@ -1390,7 +1446,15 @@ mod tests {
                 }
             };
         assert_eq!(call("/q/healthz").await, StatusCode::OK);
-        for path in ["/q/healthz", "/q/health-details", "/q/healthy", "/other"] {
+        for path in [
+            "/q/healthz",
+            "/q/health-details",
+            "/q/healthy",
+            "/other",
+            // The raw path names the health prefix, the route is the app's.
+            "/q/health/marker",
+            "/q/health/x/y/z",
+        ] {
             assert_eq!(call(path).await, StatusCode::TOO_MANY_REQUESTS, "{path}");
         }
         for path in ["/q/health", "/q/health/ready", "/q/health/live"] {
@@ -1561,7 +1625,10 @@ mod tests {
                 .header("sec-websocket-version", "13")
                 .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==");
             if let Some(p) = proto {
-                b = b.header("x-forwarded-proto", p);
+                b = b.header(
+                    "x-forwarded-proto",
+                    HeaderValue::from_bytes(p.as_bytes()).unwrap(),
+                );
             }
             let mut req = b.body(axum::body::Body::empty()).unwrap();
             req.extensions_mut()
@@ -1577,6 +1644,12 @@ mod tests {
         };
         assert_eq!(
             status("10.0.0.1", Some("https"), "http://app.example.com").await,
+            403
+        );
+        // A part the client wrote that is not text does not hide the
+        // proxy's own entry after it.
+        assert_eq!(
+            status("10.0.0.1", Some("h\u{e9}, https"), "http://app.example.com").await,
             403
         );
         // Not refused by the origin check (no upgradable connection in

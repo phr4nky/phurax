@@ -24,11 +24,13 @@
 //!   before the request.
 //! - A named client's `base_url` host is trusted (an operator wrote it);
 //!   paths cannot leave its origin and path (`//evil.example` and `.`/`..`
-//!   segments, also percent-encoded, are refused), and absolute URLs and
+//!   segments, also percent-encoded or as `..;`, are refused), and absolute URLs and
 //!   redirects to other hosts, or outside the base path, need
 //!   `allowed_hosts`.
 //! - Only `http`/`https`; plain `http` in `prod` needs `allow_http = true`.
 //!   Redirects: at most 5 (configurable), never from `https` to `http`.
+//!   A request carrying a body, the client's token or a header beyond the
+//!   CORS-safelisted ones follows redirects only inside its own origin.
 //! - Environment proxies (`HTTP_PROXY` …) are ignored: a proxy would resolve
 //!   names itself and bypass the address check. Where egress must go
 //!   through a proxy, a named client opts in with `proxy = true` and uses
@@ -284,6 +286,64 @@ fn redirect_refusal(
     None
 }
 
+/// What a client's redirect policy checks.
+#[derive(Clone)]
+struct Redirects {
+    max: usize,
+    policy: Arc<AddressPolicy>,
+    allow_http: bool,
+    base: Option<Url>,
+    allowed_hosts: Vec<String>,
+}
+
+impl Redirects {
+    /// The policy; `strict` also refuses every redirect off the origin of
+    /// the first request.
+    fn policy(self, strict: bool) -> reqwest::redirect::Policy {
+        reqwest::redirect::Policy::custom(move |attempt| {
+            let refusal = redirect_refusal(
+                attempt.url(),
+                attempt.previous(),
+                self.max,
+                &self.policy,
+                self.allow_http,
+                self.base.as_ref(),
+                &self.allowed_hosts,
+            )
+            .or_else(|| {
+                (strict && leaves_origin(attempt.url(), attempt.previous())).then(|| {
+                    "redirect to another origin refused: the request carries headers, a token \
+                     or a body meant for its own origin (send it to the new URL directly)"
+                        .to_string()
+                })
+            });
+            match refusal {
+                Some(why) => attempt.error(why),
+                None => attempt.follow(),
+            }
+        })
+    }
+}
+
+/// Whether a redirect to `url` leaves the origin of the first request.
+fn leaves_origin(url: &Url, previous: &[Url]) -> bool {
+    previous
+        .first()
+        .is_some_and(|first| first.origin() != url.origin())
+}
+
+/// Request headers that may go to whatever origin a redirect names: the
+/// CORS-safelisted ones (Fetch standard). reqwest itself drops
+/// `Authorization` and `Cookie` only when the host changes and keeps every
+/// other header, and resends the body on `307`/`308`.
+const SAFELISTED_HEADERS: [&str; 5] = [
+    "accept",
+    "accept-language",
+    "content-language",
+    "content-type",
+    "user-agent",
+];
+
 /// Whether an absolute URL (a request target or a redirect) may be
 /// reached: with a base URL, inside its origin and path or on a host of
 /// `allowed_hosts`; without one, on a host of `allowed_hosts` when the list
@@ -317,20 +377,40 @@ fn target_allowed(url: &Url, base: Option<&Url>, allowed_hosts: &[String]) -> Re
     Ok(())
 }
 
+/// Whether a segment (or a part of one between `/` or `\`) acts as `.` or
+/// `..` for some server: exactly that, or that followed by `;` path
+/// parameters (`..;`, which Tomcat, Jetty and Spring strip before they
+/// resolve dot segments) and with spaces or control characters around it
+/// (trimmed by others).
+fn is_dot_like(part: &[u8]) -> bool {
+    let name = part.split(|&c| c == b';').next().unwrap_or(part);
+    let trimmable = |c: &u8| *c <= b' ' || *c == 0x7f;
+    let start = name
+        .iter()
+        .position(|c| !trimmable(c))
+        .unwrap_or(name.len());
+    let end = name
+        .iter()
+        .rposition(|c| !trimmable(c))
+        .map_or(start, |e| e + 1);
+    matches!(&name[start..end], b"." | b"..")
+}
+
 /// Whether a relative path has a `.` or `..` segment, also percent-encoded
-/// (`%2e`): URL parsing removes them, so the request would go elsewhere
-/// than the path says.
+/// (`%2e`) or with path parameters (`..;`): URL parsing (or the backend)
+/// removes them, so the request would go elsewhere than the path says.
 fn has_dot_segment(path: &str) -> bool {
     let path = path.split(['?', '#']).next().unwrap_or("");
     path.split('/').any(|seg| {
         let seg = seg.to_ascii_lowercase().replace("%2e", ".");
-        seg == "." || seg == ".."
+        is_dot_like(seg.as_bytes())
     })
 }
 
 /// Whether one path segment, percent-decoded once, holds a `.` or `..`
-/// step between `/` or `\`: a backend or proxy that decodes `%2F` / `%5C`
-/// before routing would move `..%2Fx` out of the base path.
+/// step between `/` or `\` (also as `..;`, `..%00` …, see [`is_dot_like`]):
+/// a backend or proxy that decodes `%2F` / `%5C` before routing would move
+/// `..%2Fx` out of the base path.
 fn decodes_to_dot_segment(seg: &str) -> bool {
     let b = seg.as_bytes();
     let mut decoded = Vec::with_capacity(b.len());
@@ -348,9 +428,7 @@ fn decodes_to_dot_segment(seg: &str) -> bool {
         decoded.push(b[i]);
         i += 1;
     }
-    decoded
-        .split(|&c| c == b'/' || c == b'\\')
-        .any(|part| part == b"." || part == b"..")
+    decoded.split(|&c| c == b'/' || c == b'\\').any(is_dot_like)
 }
 
 /// Why a relative path cannot be sent as written, if so: control
@@ -394,6 +472,8 @@ pub struct RestClient {
 struct Inner {
     name: String,
     http: reqwest::Client,
+    /// Follows redirects inside the first request's origin only.
+    http_strict: reqwest::Client,
     base: Option<Url>,
     policy: Arc<AddressPolicy>,
     allowed_hosts: Vec<String>,
@@ -518,38 +598,35 @@ impl RestClient {
             None => None,
         };
         let policy = Arc::new(policy);
-        let max_redirects = cfg.max_redirects.unwrap_or(5);
-        let redirect_policy = policy.clone();
         let allowed_hosts = cfg.allowed_hosts.clone().unwrap_or_default();
-        let redirect_hosts = allowed_hosts.clone();
-        let redirect_base = base.clone();
-        let builder = egress
-            .builder(&policy)?
-            .connect_timeout(connect_timeout)
-            .timeout(timeout)
-            .user_agent(cfg.user_agent.clone().unwrap_or_else(|| "phurax".into()))
-            .redirect(reqwest::redirect::Policy::custom(move |attempt| {
-                let refusal = redirect_refusal(
-                    attempt.url(),
-                    attempt.previous(),
-                    max_redirects,
-                    &redirect_policy,
-                    allow_http,
-                    redirect_base.as_ref(),
-                    &redirect_hosts,
-                );
-                match refusal {
-                    Some(why) => attempt.error(why),
-                    None => attempt.follow(),
-                }
-            }));
-        let http = auth::apply_tls(name, cfg.tls.as_ref(), builder)?
-            .build()
-            .map_err(|e| err(e.to_string()))?;
+        let redirects = Redirects {
+            max: cfg.max_redirects.unwrap_or(5),
+            policy: policy.clone(),
+            allow_http,
+            base: base.clone(),
+            allowed_hosts: allowed_hosts.clone(),
+        };
+        // Two clients, as a redirect policy cannot see the request: one for
+        // requests that carry nothing meant for their target alone, one that
+        // stays on the origin of the first request (see `Request::strict`).
+        let build = |strict: bool| -> Result<reqwest::Client> {
+            let builder = egress
+                .builder(&policy)?
+                .connect_timeout(connect_timeout)
+                .timeout(timeout)
+                .user_agent(cfg.user_agent.clone().unwrap_or_else(|| "phurax".into()))
+                .redirect(redirects.clone().policy(strict));
+            auth::apply_tls(name, cfg.tls.as_ref(), builder)?
+                .build()
+                .map_err(|e| err(e.to_string()))
+        };
+        let http = build(false)?;
+        let http_strict = build(true)?;
         Ok(Self {
             inner: Arc::new(Inner {
                 name: name.to_string(),
                 http,
+                http_strict,
                 base,
                 policy,
                 allowed_hosts,
@@ -696,19 +773,30 @@ impl Component for RestClient {
 /// separators encoded twice (`..%252Fx`): a backend or proxy that decodes
 /// `%2F` before routing sees `..%2Fx`, one segment, not a step out of the
 /// base path. Other values keep the plain encoding (`a/b` → `a%2Fb`).
+///
+/// The same holds for parts that act as `.` or `..` on some servers: with
+/// `;` path parameters (`..;`) or surrounding spaces or control
+/// characters. Their `;`, spaces and control characters are encoded twice
+/// as well (`..;` → `..%253B`).
 pub fn encode_segment(s: &str) -> String {
     if s == "." || s == ".." {
         return "%2E".repeat(s.len());
     }
-    let dot_part = s.split(['/', '\\']).any(|p| p == "." || p == "..");
+    let dot_part = s.split(['/', '\\']).any(|p| is_dot_like(p.as_bytes()));
     let mut out = String::with_capacity(s.len());
-    for b in s.bytes() {
-        if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
-            out.push(b as char);
-        } else if dot_part && (b == b'/' || b == b'\\') {
-            out.push_str(&format!("%25{b:02X}"));
-        } else {
-            out.push_str(&format!("%{b:02X}"));
+    for part in s.split_inclusive(['/', '\\']) {
+        let name = part.trim_end_matches(['/', '\\']);
+        let twice = is_dot_like(name.as_bytes());
+        for b in part.bytes() {
+            if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
+                out.push(b as char);
+            } else if (dot_part && (b == b'/' || b == b'\\'))
+                || (twice && (b == b';' || b <= b' ' || b == 0x7f))
+            {
+                out.push_str(&format!("%25{b:02X}"));
+            } else {
+                out.push_str(&format!("%{b:02X}"));
+            }
         }
     }
     out
@@ -855,8 +943,23 @@ impl Request {
         }
         let auth = auth_for(inner, &self.headers, &self.on_behalf_of, &url)?;
         let body = self.body.transpose()?;
+        // Custom headers (credentials, session ids), the client's token and
+        // a body are meant for this origin: a redirect elsewhere is refused
+        // rather than resending them there.
+        let own_only = body.is_some()
+            || !matches!(auth, Auth::None)
+            || self.headers.iter().any(|(k, _)| {
+                !SAFELISTED_HEADERS
+                    .iter()
+                    .any(|safe| k.eq_ignore_ascii_case(safe))
+            });
+        let http = if own_only {
+            &inner.http_strict
+        } else {
+            &inner.http
+        };
         let build = |token: Option<&str>| {
-            let mut req = inner.http.request(self.method.clone(), url.clone());
+            let mut req = http.request(self.method.clone(), url.clone());
             for (k, v) in &self.headers {
                 req = req.header(k.as_str(), v.as_str());
             }
@@ -1223,8 +1326,19 @@ pub fn clients_from_config(config: &Config) -> Result<RestClients> {
             RestClient::with_network(&name, &cfg, profile, &network)?,
         );
     }
+    // The default client reaches any host a caller names: it trusts the
+    // `[rest_client.tls]` CA but presents no client certificate, which
+    // would tell that host who this service is.
+    let default_cfg = ClientConfig {
+        tls: defaults.tls.as_ref().map(|t| TlsConfig {
+            client_cert: None,
+            client_key: None,
+            ca_cert: t.ca_cert.clone(),
+        }),
+        ..defaults
+    };
     Ok(RestClients {
-        default: RestClient::with_network("default", &defaults, profile, &network)?,
+        default: RestClient::with_network("default", &default_cfg, profile, &network)?,
         named: clients,
     })
 }
@@ -1483,6 +1597,56 @@ mod tests {
         let base = Url::parse("https://api.example.com/api/v1/").unwrap();
         let hop = Url::parse("https://api.example.com/api/v1/..%2Fadmin").unwrap();
         assert!(target_allowed(&hop, Some(&base), &[]).is_err());
+    }
+
+    /// F-003 / K03: Tomcat, Jetty and Spring strip `;` path parameters (and
+    /// some servers trailing spaces or NULs) before they resolve dot
+    /// segments, so `..;` is a step out of the base path there.
+    #[test]
+    fn dot_segments_with_path_parameters_are_refused() {
+        let c = client(Some("https://api.example.com/api/v1/"), Profile::Prod);
+        for bad in [
+            "users/..;/admin",
+            "..;/admin",
+            "users/..;jsessionid=x/admin",
+            "users/.;/admin",
+            "users/..%3B/admin",
+            "users/..%3b/admin",
+            "users/..%20/admin",
+            "users/..%00/admin",
+            "users/..%09/admin",
+            "users/%2E%2E;/admin",
+            "users/.. ;/admin",
+            "users/..;",
+            "https://api.example.com/api/v1/..;/admin",
+            "https://api.example.com/api/v1/..%3B/admin",
+            "https://api.example.com/api/v1/..%00/admin",
+        ] {
+            assert!(c.url(bad).is_err(), "{bad}");
+        }
+        let base = Url::parse("https://api.example.com/api/v1/").unwrap();
+        let hop = Url::parse("https://api.example.com/api/v1/..;/admin").unwrap();
+        assert!(target_allowed(&hop, Some(&base), &[]).is_err());
+        // Path parameters on ordinary segments, and dots with more after
+        // them, stay sendable.
+        for ok in [
+            "users/a;v=1/x",
+            "users/..a/x",
+            "users/...;/x",
+            "users/a..;/x",
+        ] {
+            assert!(c.url(ok).is_ok(), "{ok}");
+        }
+        // encode_segment keeps such values one harmless segment.
+        for id in ["..;", "..;/admin", ".. ", "..\u{0}", ".;x", "../..;"] {
+            let seg = encode_segment(id);
+            let url = c
+                .url(&format!("/users/{seg}/x"))
+                .unwrap_or_else(|e| panic!("{id:?}: {e}"));
+            assert!(url.path().starts_with("/api/v1/users/"), "{id:?} -> {url}");
+        }
+        assert_eq!(encode_segment("..;"), "..%253B");
+        assert_eq!(encode_segment("a;b"), "a%3Bb");
     }
 
     /// K11: tab, CR, LF (dropped by URL parsing) and leading or trailing

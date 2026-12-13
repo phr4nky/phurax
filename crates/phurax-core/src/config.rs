@@ -306,11 +306,12 @@ impl Config {
 }
 
 /// `true` for keys whose values are secrets (`password`, `secret`, `token`,
-/// `key`, `credential`, …) and for every entry of a key ring such as
+/// `key`, `credential`, `hmac`, `signing`, `salt`, `dsn`, `authorization`,
+/// `cookie`, …) and for every entry of a key ring such as
 /// `[signed_urls.keys]`, `[pagination.keys]` or `[encryption.keys]` (the entry
 /// name is only the key id). Such values are never shown in the Dev UI.
 pub fn is_secret_key(key: &str) -> bool {
-    const MARKERS: [&str; 14] = [
+    const MARKERS: [&str; 24] = [
         "password",
         "passwd",
         "secret",
@@ -320,6 +321,19 @@ pub fn is_secret_key(key: &str) -> bool {
         "apikey",
         "api_key",
         "api-key",
+        // Key material and values that act as credentials under other names:
+        // MAC and signing keys, salts and peppers, DSNs (Sentry: a URL whose
+        // user is the key), header values sent to upstreams.
+        "hmac",
+        "signing",
+        "salt",
+        "pepper",
+        "dsn",
+        "authorization",
+        "cookie",
+        "bearer",
+        "connection_string",
+        "connectionstring",
         // Client libraries' settings that hold key material or logins
         // (`messaging.kafka."ssl.key.pem"`, `"sasl.jaas.config"`).
         ".pem",
@@ -635,6 +649,32 @@ mod tests {
         assert!(is_secret_key("messaging.kafka.sasl.jaas.config"));
         assert!(is_secret_key("messaging.kafka.\"sasl.oauthbearer.config\""));
         assert!(!is_secret_key("messaging.kafka.bootstrap.servers"));
+    }
+
+    #[test]
+    fn keys_named_after_other_credentials_are_secret() {
+        for key in [
+            "app.hmac",
+            "app.hmac_secret_value",
+            "app.signing",
+            "app.signing_material",
+            "app.salt",
+            "users.password_salt",
+            "app.pepper",
+            "sentry.dsn",
+            "app.database_dsn",
+            "rest_clients.crm.headers.authorization",
+            "rest_clients.crm.headers.Authorization",
+            "rest_clients.crm.headers.cookie",
+            "app.session_cookie",
+            "app.connection_string",
+            "app.bearer",
+        ] {
+            assert!(is_secret_key(key), "{key}");
+        }
+        for key in ["server.port", "auth.session.max_age_secs", "app.design"] {
+            assert!(!is_secret_key(key), "{key}");
+        }
     }
 
     #[test]

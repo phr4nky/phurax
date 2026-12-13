@@ -75,6 +75,16 @@ pub trait Dialect: sqlx::Database + Sized {
         options
     }
 
+    /// Resets the session state an application may have left on a
+    /// connection (`SET`, `set_config(…, false)`, `SET ROLE`, temporary
+    /// tables, advisory locks) when it goes back to the pool, so the next
+    /// user does not inherit it (`db.reset_sessions`). Only PostgreSQL
+    /// does: MySQL has no reset statement that keeps sqlx's session
+    /// settings and prepared statements, SQLite runs in the process.
+    fn reset_sessions(options: PoolOptions<Self>) -> PoolOptions<Self> {
+        options
+    }
+
     /// The `db.url` to use in dev and test when none is configured: a Dev
     /// Service, or `None`.
     fn dev_url(config: &Config) -> BoxFuture<'_, Result<Option<String>>>;

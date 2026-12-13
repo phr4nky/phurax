@@ -11,6 +11,7 @@
 //! as_user = true                            # call as the user (needs token_exchange on the client)
 //! roles = ["support"]                       # who may use them (default: any logged-in caller)
 //! restore_pii = false                       # send real personal data instead of placeholders (default false)
+//! any_caller = false                        # true: no roles/as_user is intended (else a warning; prod with tenants: error)
 //! ```
 //!
 //! ```ignore
@@ -134,6 +135,11 @@ pub struct McpClientConfig {
     /// (default `false`: it gets the placeholders, `[EMAIL_1]` …, as the
     /// model wrote them). Needs `[llm.pii] restore = true` as well.
     pub restore_pii: bool,
+    /// Without `roles` and `as_user`, every logged-in caller (of every
+    /// tenant) uses the server with the application's identity: `true`
+    /// says that is intended. Otherwise startup warns, and in prod with
+    /// `auth.oidc.tenant_claim` refuses to start.
+    pub any_caller: bool,
 }
 
 /// A tool of a remote MCP server, as an agent offers it.
@@ -506,6 +512,35 @@ fn valid_part(s: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
 }
 
+/// A remote MCP server or A2A agent offered to everyone: no `roles` and no
+/// `as_user` (`open`), so every logged-in caller of every tenant uses it
+/// with the application's identity. Warned about, unless `any_caller =
+/// true`; in prod with tenants (`auth.oidc.tenant_claim`) a startup error.
+pub(crate) fn check_audience(
+    config: &Config,
+    section: &str,
+    name: &str,
+    open: bool,
+    any_caller: bool,
+) -> Result<()> {
+    if !open || any_caller {
+        return Ok(());
+    }
+    let message = format!(
+        "{section}.{name}: neither roles nor as_user is set, so every logged-in caller (of \
+         every tenant) uses it with the application's identity; set roles = [\"…\"], or \
+         as_user = true (token exchange), or any_caller = true if that is intended"
+    );
+    let tenanted = config
+        .get_opt::<String>("auth.oidc.tenant_claim")?
+        .is_some();
+    if tenanted && config.profile() == phurax_core::Profile::Prod {
+        return Err(Error::config(message));
+    }
+    tracing::warn!("{message}");
+    Ok(())
+}
+
 /// Every `[mcp_clients]` server, by name.
 #[derive(Debug, Default)]
 pub struct McpClients {
@@ -531,6 +566,13 @@ impl McpClients {
                     cfg.client, cfg.client
                 ))
             })?;
+            check_audience(
+                config,
+                "mcp_clients",
+                &name,
+                cfg.roles.is_empty() && !cfg.as_user,
+                cfg.any_caller,
+            )?;
             servers.insert(name.clone(), Arc::new(McpClient::new(&name, cfg, client)?));
         }
         Ok(Self { servers })
@@ -557,6 +599,37 @@ impl Component for McpClients {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// K12: a remote offered to every caller with the application's
+    /// identity does not start in prod with tenants, unless that is said
+    /// with `any_caller = true`; elsewhere it is only warned about.
+    #[test]
+    fn remotes_open_to_every_tenant_need_saying_so_in_prod() {
+        use phurax_core::Profile;
+        let config = |toml: &str, profile| Config::from_toml_str(toml, profile).unwrap();
+        let tenanted = "[auth.oidc]\ntenant_claim = \"tenant\"\n";
+        let prod = config(tenanted, Profile::Prod);
+        let err = check_audience(&prod, "mcp_clients", "t", true, false)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("mcp_clients.t"), "{err}");
+        assert!(err.contains("any_caller = true"), "{err}");
+        assert!(check_audience(&prod, "mcp_clients", "t", true, true).is_ok());
+        assert!(check_audience(&prod, "mcp_clients", "t", false, false).is_ok());
+        assert!(
+            check_audience(
+                &config(tenanted, Profile::Dev),
+                "a2a_clients",
+                "b",
+                true,
+                false
+            )
+            .is_ok()
+        );
+        assert!(
+            check_audience(&config("", Profile::Prod), "a2a_clients", "b", true, false).is_ok()
+        );
+    }
 
     /// V1: sessions (and definitions) are kept for at most `MAX_CALLERS`
     /// callers; a known caller keeps its own.

@@ -81,9 +81,10 @@ pub fn install(skills: &Path) -> Result<PathBuf> {
     let existing = target.join("SKILL.md");
     // A checkout may commit links here: never read or write through them.
     crate::fsx::check(&existing)?;
-    if existing.exists() {
-        let text = fs::read_to_string(&existing)
-            .with_context(|| format!("cannot read {}", existing.display()))?;
+    if fs::symlink_metadata(&existing).is_ok() {
+        // A regular file of a sane size: not a FIFO or device, not a file
+        // of gigabytes (a checkout ships this one).
+        let text = crate::fsx::read_checkout(&existing)?;
         if !text.lines().any(|l| l.trim() == format!("name: {NAME}")) {
             bail!(
                 "{} holds another skill: remove it or install with --dir <other directory>",
@@ -281,6 +282,24 @@ mod tests {
             fs::read_to_string(target.join("SKILL.md")).unwrap(),
             "---\nname: other\n---\n"
         );
+    }
+
+    /// The SKILL.md already there is read only as a regular file of at most
+    /// `MAX_READ` bytes: not a directory, FIFO or device, not a huge file.
+    #[test]
+    fn reads_an_existing_skill_only_as_a_small_regular_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("phurax");
+        fs::create_dir_all(&target).unwrap();
+        let mut big = b"---\nname: phurax\n---\n".to_vec();
+        big.resize(crate::fsx::MAX_READ as usize + 1, b'#');
+        fs::write(target.join("SKILL.md"), &big).unwrap();
+        let err = install(dir.path()).unwrap_err().to_string();
+        assert!(err.contains("larger than"), "{err}");
+        fs::remove_file(target.join("SKILL.md")).unwrap();
+        fs::create_dir(target.join("SKILL.md")).unwrap();
+        let err = install(dir.path()).unwrap_err().to_string();
+        assert!(err.contains("not a file"), "{err}");
     }
 
     /// A cloned repository ships `.claude/skills/phurax` with its own
