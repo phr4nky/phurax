@@ -885,13 +885,11 @@ impl Agent {
                         reason,
                     )
                     .await?;
-                // The frontend sees the arguments as guarded; approvers
-                // (pending_approval) see the values the tool would get.
-                let mut event = pending.clone();
-                if let Some(shown) = shown {
-                    event.input = shown;
-                }
-                emit(AgentEvent::Approval(event));
+                // The caller and the frontend see the arguments and the
+                // reviewer's reason as guarded; approvers (pending_approval)
+                // see the values the tool would get.
+                let pending = self.guard_pending(pending, shown);
+                emit(AgentEvent::Approval(pending.clone()));
                 return Ok(Some(AgentReply {
                     text,
                     model: answered.model.clone(),
@@ -1045,12 +1043,31 @@ impl Agent {
                 content: leaks.redact_text(guard_json_text(leaks, content), None),
                 ok,
             },
-            AgentEvent::Approval(mut pending) => {
-                leaks.redact_value(&mut pending.input, None);
-                AgentEvent::Approval(pending)
+            AgentEvent::Approval(pending) => {
+                AgentEvent::Approval(self.guard_pending(pending, None))
             }
             other => other,
         }
+    }
+
+    /// A waiting call as the caller may see it (in [`AgentReply::pending`],
+    /// the answer kept for [`approval_reply`](Self::approval_reply) and the
+    /// streamed [`AgentEvent::Approval`]): its arguments (`shown`, guarded
+    /// while they still held the placeholders, if given) and the reviewer's
+    /// reason, which may echo them, pass `[llm] answer_guard` like the
+    /// answer. Approvers read the values the tool would get with
+    /// [`pending_approval`](Self::pending_approval).
+    fn guard_pending(&self, mut pending: PendingApproval, shown: Option<Value>) -> PendingApproval {
+        let leaks = &self.llm.inner.leaks;
+        if let Some(shown) = shown {
+            pending.input = shown;
+        }
+        if !leaks.on() {
+            return pending;
+        }
+        leaks.redact_value(&mut pending.input, None);
+        pending.reason = pending.reason.map(|r| leaks.redact_text(r, None));
+        pending
     }
 
     /// The model of a run continued after an approval, as configured.

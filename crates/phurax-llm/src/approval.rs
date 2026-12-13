@@ -38,7 +38,9 @@ pub struct PendingApproval {
     pub agent: String,
     /// The tool the model wants to call.
     pub tool: String,
-    /// Its arguments (with the original values).
+    /// Its arguments: the values the tool would get from
+    /// `pending_approval`; as `[llm] answer_guard` shows them in
+    /// `AgentReply::pending` and `AgentEvent::Approval` (the caller's view).
     pub input: Value,
     /// The subject of the caller the agent works for.
     pub requested_by: String,
@@ -64,7 +66,8 @@ pub struct PendingApproval {
     pub approvers: Vec<String>,
     /// When it expires (Unix seconds); after that the run is gone.
     pub expires_at: u64,
-    /// Why the automatic review left it to a person (`mode = "auto"`).
+    /// Why the automatic review left it to a person (`mode = "auto"`);
+    /// guarded like `input` in the caller's view.
     #[serde(default)]
     pub reason: Option<String>,
 }

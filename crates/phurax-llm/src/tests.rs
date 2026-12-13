@@ -2291,6 +2291,39 @@ mod agents {
         assert!(result["content"].as_str().unwrap().contains("not 7"));
     }
 
+    /// K09: the waiting call handed to the caller (`reply.pending`, and the
+    /// answer kept for `approval_reply`) is guarded like the streamed
+    /// approval event: arguments and the reviewer's reason. The approver
+    /// still reads the raw values.
+    #[tokio::test]
+    async fn pending_calls_shown_to_the_caller_pass_the_answer_guard() {
+        let (fake, base) = fake().await;
+        let c = container(config(&base, "")).await;
+        let agent = Agent::build(&c, APPROVING).await.unwrap();
+        fake.queue(
+            200,
+            tool_use(
+                json!([{"type": "tool_use", "id": "tu_1", "name": "t_cancel",
+                "input": {"order": 106, "note": "key AKIAIOSFODNN7EXAMPLE"}}]),
+            ),
+        );
+        fake.queue(200, verdict("unsure", "it carries AKIAIOSFODNN7EXAMPLE"));
+        let reply = agent
+            .run(&support("acme"), "Cancel order 106")
+            .await
+            .unwrap();
+        let pending = reply.pending.expect("waits for a person");
+        let shown = serde_json::to_string(&pending).unwrap();
+        assert!(!shown.contains("AKIAIOSFODNN7EXAMPLE"), "{shown}");
+        assert_eq!(pending.input["note"], "key [WITHHELD_AWS_KEY]");
+        let raw = agent
+            .pending_approval(&lead("acme"), &pending.id)
+            .await
+            .unwrap();
+        assert_eq!(raw.input["note"], "key AKIAIOSFODNN7EXAMPLE");
+        assert_eq!(cancelled(106), 0);
+    }
+
     /// Unsure (or a failed review): a person decides if the agent names
     /// approvers, otherwise the call is refused. Nothing runs unreviewed.
     #[tokio::test]

@@ -749,7 +749,8 @@ When a run waits:
 ```rust
 let reply = self.agent.run(&principal, question).await?;
 if let Some(pending) = &reply.pending {
-    // pending.id, pending.tool, pending.input, pending.reason: show them to a support lead
+    // pending.id, pending.tool; pending.input and pending.reason pass the answer guard here
+    // (the caller may see them); the support lead reads the raw values with pending_approval
 }
 
 // later, possibly on another instance, by the support lead:
