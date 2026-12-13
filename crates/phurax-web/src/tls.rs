@@ -25,9 +25,14 @@
 //!   publish the next list in time. The files are read again when they
 //!   change (every `reload_secs`), so a newly revoked certificate is refused
 //!   without a restart; a list that does not load keeps the old one.
+//! - `client_ca_file` is read again the same way, with or without
+//!   `client_crl_files`: a root removed from the bundle no longer admits its
+//!   client certificates, on new connections and (from their next request)
+//!   on open ones. A bundle that does not load keeps the old one.
 //! - The client certificate is checked again on open connections: a request
 //!   on a connection whose certificate has expired since the handshake, or
-//!   that a reloaded list revokes, is refused with `401` (an HTTP/1.1
+//!   that a reloaded list revokes or a reloaded bundle no longer trusts, is
+//!   refused with `401` (an HTTP/1.1
 //!   connection is closed then). Sessions are not resumed when client
 //!   certificates are checked, so every new connection does a full
 //!   handshake. WebSockets and streams of an mTLS principal end at its
@@ -145,11 +150,13 @@ impl TlsConfig {
     /// that serves the router (TCP here, QUIC in `http3`) uses it, so a
     /// certificate requirement holds on all of them.
     ///
-    /// With `client_crl_files`, the lists are read again when their files
-    /// change (checked every `reload_secs` while a Tokio runtime runs).
+    /// `client_ca_file` and the `client_crl_files` are read again when their
+    /// files change (checked every `reload_secs` while a Tokio runtime runs),
+    /// so a root removed from the bundle or a newly revoked certificate is
+    /// refused without a restart.
     ///
     /// With it comes the [`Revocation`] that checks the certificates of open
-    /// connections against lists loaded since their handshake.
+    /// connections against the roots and lists loaded since their handshake.
     pub(crate) fn client_verifier_with_revocation(
         &self,
         provider: Arc<rustls::crypto::CryptoProvider>,
@@ -157,9 +164,6 @@ impl TlsConfig {
         let Some(inner) = self.build_client_verifier(provider.clone())? else {
             return Ok((None, Revocation::default()));
         };
-        if self.client_crl_files.is_empty() {
-            return Ok((Some(inner), Revocation::default()));
-        }
         let reloading = Arc::new(CrlReloading::new(self.clone(), provider, inner));
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             let weak = Arc::downgrade(&reloading);
@@ -253,6 +257,7 @@ impl TlsConfig {
             self.cert_file.clone().unwrap_or_default().into(),
             self.key_file.clone().unwrap_or_default().into(),
             provider.clone(),
+            "server.tls",
         )?);
         let builder = rustls::ServerConfig::builder_with_provider(provider.clone())
             .with_safe_default_protocol_versions()
@@ -389,9 +394,9 @@ impl PeerCertificate {
         self.not_after
     }
 
-    /// Whether the certificate still holds: not past its `notAfter`, and
-    /// (with `client_crl_files`) not revoked by the revocation lists loaded
-    /// since the connection was verified. Once `false`, it stays `false` for
+    /// Whether the certificate still holds: not past its `notAfter`, still
+    /// issued by a root of the `client_ca_file` and not revoked by the
+    /// `client_crl_files` loaded since the connection was verified. Once `false`, it stays `false` for
     /// this connection.
     pub fn is_current(&self) -> bool {
         if self.not_after.is_some_and(|t| t <= SystemTime::now()) {
@@ -477,9 +482,9 @@ impl PeerCertificate {
     }
 }
 
-/// The revocation lists a listener's handshakes check client certificates
-/// against (none without `client_crl_files`): requests on open connections
-/// check their certificate against newer ones.
+/// The roots and revocation lists a listener's handshakes check client
+/// certificates against (none without client certificates): requests on open
+/// connections check their certificate against newer ones.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Revocation(Option<Arc<CrlReloading>>);
 
@@ -610,8 +615,10 @@ fn der_time(tag: u8, time: &[u8]) -> Option<SystemTime> {
     std::time::UNIX_EPOCH.checked_add(Duration::from_secs(secs))
 }
 
-/// The client certificate verifier, built again when the revocation lists
-/// (or the roots) change on disk.
+/// The client certificate verifier, built again when the roots
+/// (`client_ca_file`) or the revocation lists change on disk. The root names
+/// offered to clients stay those of the first build (a hint only: every
+/// handshake is verified against the current roots).
 #[derive(Debug)]
 struct CrlReloading {
     cfg: TlsConfig,
@@ -665,12 +672,15 @@ impl CrlReloading {
                 *self.current.write().unwrap_or_else(|e| e.into_inner()) = (verifier, stamp);
                 self.generation.fetch_add(1, Ordering::AcqRel);
                 self.expired_logged.store(false, Ordering::Relaxed);
-                tracing::info!("server.tls: client certificate revocation lists reloaded");
+                tracing::info!(
+                    "server.tls: client certificate roots and revocation lists reloaded"
+                );
             }
             Ok(None) => {}
             Err(e) => tracing::warn!(
                 error = %e,
-                "server.tls: the changed client_crl_files do not load, keeping the old lists"
+                "server.tls: the changed client_ca_file or client_crl_files do not load, keeping \
+                 the old ones"
             ),
         }
     }
@@ -765,10 +775,12 @@ fn crl_stamp(cfg: &TlsConfig) -> Stamp {
 
 /// The server certificate, read again when its files change.
 #[derive(Debug)]
-struct Reloading {
+pub(crate) struct Reloading {
     cert: PathBuf,
     key: PathBuf,
     provider: Arc<rustls::crypto::CryptoProvider>,
+    /// The configuration section of the files, for errors and the log.
+    section: &'static str,
     current: RwLock<(Arc<CertifiedKey>, Stamp)>,
 }
 
@@ -777,15 +789,43 @@ impl Reloading {
         cert: PathBuf,
         key: PathBuf,
         provider: Arc<rustls::crypto::CryptoProvider>,
+        section: &'static str,
     ) -> Result<Self> {
-        let loaded = load(&cert, &key, &provider)?;
+        let loaded = load(&cert, &key, &provider, section)?;
         let stamp = stamp(&cert, &key);
         Ok(Self {
             cert,
             key,
             provider,
+            section,
             current: RwLock::new((Arc::new(loaded), stamp)),
         })
+    }
+
+    /// The certificate of another listener (`[server.http3]`), read again
+    /// every `every` while a Tokio runtime runs and the resolver is in use.
+    pub(crate) fn watched(
+        cert: PathBuf,
+        key: PathBuf,
+        provider: Arc<rustls::crypto::CryptoProvider>,
+        section: &'static str,
+        every: Duration,
+    ) -> Result<Arc<Self>> {
+        let reloading = Arc::new(Self::new(cert, key, provider, section)?);
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let weak = Arc::downgrade(&reloading);
+            runtime.spawn(async move {
+                let mut tick = tokio::time::interval(every);
+                tick.tick().await;
+                loop {
+                    tick.tick().await;
+                    // Ends with the last listener that uses the resolver.
+                    let Some(r) = weak.upgrade() else { break };
+                    let _ = tokio::task::spawn_blocking(move || r.reload_if_changed()).await;
+                }
+            });
+        }
+        Ok(reloading)
     }
 
     fn reload_if_changed(&self) {
@@ -793,14 +833,15 @@ impl Reloading {
         if stamp == self.current.read().unwrap_or_else(|e| e.into_inner()).1 {
             return;
         }
-        match load(&self.cert, &self.key, &self.provider) {
+        match load(&self.cert, &self.key, &self.provider, self.section) {
             Ok(key) => {
                 *self.current.write().unwrap_or_else(|e| e.into_inner()) = (Arc::new(key), stamp);
-                tracing::info!(cert = %self.cert.display(), "server.tls: certificate reloaded");
+                tracing::info!(cert = %self.cert.display(), section = self.section, "certificate reloaded");
             }
             Err(e) => tracing::warn!(
                 error = %e,
-                "server.tls: the changed certificate does not load, keeping the old one"
+                section = self.section,
+                "the changed certificate does not load, keeping the old one"
             ),
         }
     }
@@ -826,11 +867,12 @@ fn load(
     cert: &PathBuf,
     key: &PathBuf,
     provider: &rustls::crypto::CryptoProvider,
+    section: &str,
 ) -> Result<CertifiedKey> {
     let read = |what: &str, p: &PathBuf| {
         std::fs::read(p).map_err(|e| {
             Error::config(format!(
-                "server.tls.{what}: cannot read {}: {e}",
+                "{section}.{what}: cannot read {}: {e}",
                 p.display()
             ))
         })
@@ -838,14 +880,20 @@ fn load(
     let certs: Vec<CertificateDer<'static>> =
         CertificateDer::pem_slice_iter(&read("cert_file", cert)?)
             .collect::<std::result::Result<_, _>>()
-            .map_err(|_| Error::config("server.tls.cert_file is not a PEM certificate chain"))?;
+            .map_err(|_| {
+                Error::config(format!(
+                    "{section}.cert_file is not a PEM certificate chain"
+                ))
+            })?;
     if certs.is_empty() {
-        return Err(Error::config("server.tls.cert_file holds no certificate"));
+        return Err(Error::config(format!(
+            "{section}.cert_file holds no certificate"
+        )));
     }
     let key = PrivateKeyDer::from_pem_slice(&read("key_file", key)?)
-        .map_err(|_| Error::config("server.tls.key_file is not a PEM private key"))?;
+        .map_err(|_| Error::config(format!("{section}.key_file is not a PEM private key")))?;
     CertifiedKey::from_der(certs, key, provider)
-        .map_err(|e| Error::config(format!("server.tls: certificate and key: {e}")))
+        .map_err(|e| Error::config(format!("{section}: certificate and key: {e}")))
 }
 
 /// Serves the router over TLS until SIGINT/SIGTERM with the default
@@ -1111,6 +1159,116 @@ mod tests {
         );
         assert_eq!(variant(&[signed_cert(ECDSA_SHA256, EC_KEY)]), None);
         assert_eq!(variant(&[]), None);
+    }
+
+    /// A root (and its client certificate) for the reload tests.
+    fn root_and_client(name: &str) -> (String, CertificateDer<'static>) {
+        let ca_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, name);
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        params.key_usages = vec![rcgen::KeyUsagePurpose::KeyCertSign];
+        let ca_pem = params.self_signed(&ca_key).unwrap().pem();
+        let issuer = rcgen::Issuer::new(params, ca_key);
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let mut leaf = rcgen::CertificateParams::new(vec!["svc.example".to_string()]).unwrap();
+        leaf.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth];
+        let cert = leaf.signed_by(&key, &issuer).unwrap();
+        (ca_pem, cert.der().clone())
+    }
+
+    /// A root removed from `client_ca_file` stops admitting its client
+    /// certificates without a restart, also without `client_crl_files`: on
+    /// new handshakes and on open connections.
+    #[test]
+    fn a_removed_client_root_is_no_longer_trusted() {
+        let (root_a, client_a) = root_and_client("MARKER root A");
+        let (root_b, client_b) = root_and_client("MARKER root B");
+        let dir = std::env::temp_dir().join(format!("phurax-tls-roots-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ca = dir.join("ca.crt");
+        std::fs::write(&ca, format!("{root_a}{root_b}")).unwrap();
+        let cfg = TlsConfig {
+            client_ca_file: Some(ca.to_str().unwrap().to_string()),
+            client_auth: ClientAuth::Require,
+            ..TlsConfig::default()
+        };
+        let (verifier, revocation) = cfg
+            .client_verifier_with_revocation(phurax_core::tls_provider())
+            .unwrap();
+        let verifier = verifier.unwrap();
+        let verify =
+            |c: &CertificateDer<'_>| verifier.verify_client_cert(c, &[], UnixTime::now()).is_ok();
+        assert!(verify(&client_a) && verify(&client_b));
+        let open_b = PeerCertificate::from_chain(
+            std::slice::from_ref(&client_b),
+            &revocation,
+            revocation.generation(),
+        )
+        .unwrap();
+        assert!(open_b.is_current());
+
+        // The operator removes root B; the reload task (every reload_secs)
+        // reads the bundle again.
+        std::fs::write(&ca, &root_a).unwrap();
+        revocation
+            .0
+            .as_ref()
+            .expect("roots are reloaded")
+            .reload_if_changed();
+        assert!(verify(&client_a), "root A still admits its clients");
+        assert!(!verify(&client_b), "root B was removed");
+        assert!(!open_b.is_current(), "an open connection of root B ends");
+
+        // A bundle that does not load keeps the current roots.
+        std::fs::write(&ca, "MARKER not a bundle").unwrap();
+        revocation.0.as_ref().unwrap().reload_if_changed();
+        assert!(verify(&client_a) && !verify(&client_b));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The resolver of another listener (HTTP/3) reads a rotated pair
+    /// again and keeps the old one when the new pair is broken; its errors
+    /// name its own section.
+    #[tokio::test]
+    async fn a_watched_certificate_is_read_again() {
+        let pair = || {
+            let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+            let params = rcgen::CertificateParams::new(vec!["svc.example".to_string()]).unwrap();
+            let cert = params.self_signed(&key).unwrap();
+            (cert.pem(), key.serialize_pem(), cert.der().clone())
+        };
+        let dir = std::env::temp_dir().join(format!("phurax-tls-watch-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (cert, key) = (dir.join("tls.crt"), dir.join("tls.key"));
+        let (a_pem, a_key, a_der) = pair();
+        std::fs::write(&cert, a_pem).unwrap();
+        std::fs::write(&key, a_key).unwrap();
+        let r = Reloading::watched(
+            cert.clone(),
+            key.clone(),
+            phurax_core::tls_provider(),
+            "server.http3",
+            Duration::from_secs(3600),
+        )
+        .unwrap();
+        let leaf = || r.current.read().unwrap().0.cert[0].clone();
+        assert_eq!(leaf(), a_der);
+        let (b_pem, b_key, b_der) = pair();
+        std::fs::write(&cert, b_pem).unwrap();
+        std::fs::write(&key, b_key).unwrap();
+        r.reload_if_changed();
+        assert_eq!(leaf(), b_der, "the rotated pair is served");
+        std::fs::write(&key, "MARKER not a key").unwrap();
+        r.reload_if_changed();
+        assert_eq!(leaf(), b_der, "a broken pair keeps the old one");
+        let err = Reloading::new(cert, key, phurax_core::tls_provider(), "server.http3")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("server.http3.key_file"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

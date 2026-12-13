@@ -421,6 +421,57 @@ async fn a_changed_revocation_list_is_read_again() {
     assert!(refused, "the new revocation list was not loaded");
 }
 
+/// A root removed from `client_ca_file` stops admitting its client
+/// certificates within `reload_secs`, also without `client_crl_files`.
+#[tokio::test]
+async fn a_removed_client_root_is_read_again() {
+    let other = ca("phurax removed CA");
+    let ca = ca("phurax test CA");
+    let (cert, key) = leaf(&ca, "localhost", false);
+    let dir = dir();
+    let path = |f: &str| dir.join(f).to_str().unwrap().to_string();
+    std::fs::write(dir.join("tls.crt"), &cert).unwrap();
+    std::fs::write(dir.join("tls.key"), &key).unwrap();
+    std::fs::write(dir.join("ca.crt"), format!("{}{}", ca.pem, other.pem)).unwrap();
+    let b = Phurax::builder()
+        .set("server.tls.cert_file", path("tls.crt"))
+        .set("server.tls.key_file", path("tls.key"))
+        .set("server.tls.client_ca_file", path("ca.crt"))
+        .set("server.tls.client_auth", "require")
+        .set("server.tls.reload_secs", 1)
+        .set("auth.mtls.clients.billing.name", "billing.shop.internal")
+        .set("auth.mtls.clients.billing.roles", vec!["service"]);
+    let s = Setup {
+        app: TestApp::start_with(b).await,
+        ca,
+    };
+    let identity = leaf(&other, "billing.shop.internal", true);
+    let res = client(&s, Some(identity.clone()))
+        .get(url(&s, "/invoices"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.text().await.unwrap(), "mtls:billing");
+    std::fs::write(dir.join("ca.crt"), &s.ca.pem).unwrap();
+    let mut refused = false;
+    for _ in 0..50 {
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        if client_fresh_refused(&s, &identity).await {
+            refused = true;
+            break;
+        }
+    }
+    assert!(refused, "the changed client_ca_file was not loaded");
+    // The remaining root still admits its clients.
+    let kept = leaf(&s.ca, "billing.shop.internal", true);
+    let res = client(&s, Some(kept))
+        .get(url(&s, "/invoices"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.text().await.unwrap(), "mtls:billing");
+}
+
 /// A client that keeps its TLS session and reconnects does not keep a
 /// certificate the reloaded revocation list revoked: the server does not
 /// resume sessions when it checks client certificates, so every connection

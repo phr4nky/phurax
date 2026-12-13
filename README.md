@@ -2203,7 +2203,10 @@ async fn list(&self, principal: Principal) -> Result<Vec<Invoice>> { … }   // 
   so a service calling on behalf of a user acts as that user.
 - **Rotation:** the certificate and key are read again when their files change (every `reload_secs`,
   60, compared by content), so cert-manager or a rotated Kubernetes secret take effect without a
-  restart; a broken pair keeps the old one and logs a warning.
+  restart; a broken pair keeps the old one and logs a warning. `client_ca_file` is read again the
+  same way (with or without `client_crl_files`): a root removed from the bundle no longer admits its
+  client certificates, on new connections and on open ones; a bundle that does not load keeps the
+  old one.
 - **Revocation:** with `client_crl_files`, a revoked client certificate fails the handshake, and
   a certificate whose issuer has no list among the files is refused. The lists are read again when
   the files change (every `reload_secs`; by content, also when a copy keeps an older modification
@@ -2253,7 +2256,8 @@ trailers are forwarded.
 
 - **TLS:** TLS 1.3 only, as QUIC requires, terminated in the application. Key exchange follows
   `[network] post_quantum`: X25519MLKEM768 first, or only. 0-RTT is off, so no replayable early
-  data reaches an endpoint.
+  data reaches an endpoint. `cert_file` and `key_file` are read again when they change (every
+  `[server.tls] reload_secs`, 60), as over TCP.
 - **Limits:**
   - `max_connections` (10 000), `max_streams` per connection (100), `max_header_bytes` (64 KiB),
     `idle_timeout_secs` (30, 1 to 600), `handshake_timeout_secs` (10, 1 to 60: a QUIC handshake
