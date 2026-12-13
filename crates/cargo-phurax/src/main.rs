@@ -3,6 +3,7 @@
 mod api_diff;
 mod data_map;
 mod fsx;
+mod glob;
 mod isolate;
 mod kube;
 mod pki;
@@ -3158,6 +3159,7 @@ mod tests {
             include_str!("api_diff.rs"),
             include_str!("data_map.rs"),
             include_str!("fsx.rs"),
+            include_str!("glob.rs"),
             include_str!("isolate.rs"),
             include_str!("kube.rs"),
             include_str!("pki.rs"),
