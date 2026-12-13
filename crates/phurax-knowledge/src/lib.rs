@@ -141,8 +141,11 @@ pub struct KnowledgeConfig {
     /// (default 1 GiB):
     /// bounds their memory and CPU time, which a timeout cannot (the
     /// thread cannot be stopped). A PDF's parse peaks at about twice this;
-    /// in a container with a memory limit (cgroup) it is lowered so that
-    /// two parses fit in half of it (64 MiB under 512Mi), with a warning.
+    /// on Linux it is lowered so that two parses fit in half of the memory
+    /// the process may use (64 MiB under 512Mi), with a warning: the
+    /// tightest memory limit of its cgroup or any cgroup above it (v2 or
+    /// v1, so also a systemd `MemoryMax`) and the host's memory. Where
+    /// neither can be read (not Linux) it is used as configured.
     pub max_pdf_work_bytes: usize,
     /// The model that reads image documents (default `model`, else the
     /// gateway's); it must see images.
@@ -358,15 +361,14 @@ impl Knowledge {
             tracing::warn!("{}", media::PANIC_ABORT);
         }
         let mut config = config;
-        let fitted =
-            media::fit_work_budget(config.max_pdf_work_bytes, media::container_memory_limit());
+        let fitted = media::fit_work_budget(config.max_pdf_work_bytes, media::memory_limit());
         if fitted < config.max_pdf_work_bytes {
             tracing::warn!(
                 configured = config.max_pdf_work_bytes,
                 used = fitted,
-                "knowledge.max_pdf_work_bytes lowered to fit the container's memory limit (two \
-                 PDF parses at about twice their work budget in half of it); give the container \
-                 more memory to read larger PDFs"
+                "knowledge.max_pdf_work_bytes lowered to fit the process's memory limit (its \
+                 cgroup's or the host's: two PDF parses at about twice their work budget in half \
+                 of it); give the process more memory to read larger PDFs"
             );
             config.max_pdf_work_bytes = fitted;
         }

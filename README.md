@@ -1094,10 +1094,13 @@ let hits = self.knowledge.search(Some(&principal), "refunds", 10).await?;   // p
   `max_pdf_text_bytes` (8 MiB). The work of loading and the work the parser will repeat (each
   XObject draw, each `/Contents` reference of a page, fonts per page, colour profiles) count
   together against `max_pdf_work_bytes` (1 GiB); more than that or `max_pdf_pages` (2000) is refused
-  with `400`. A parse peaks at about twice its work budget and two run at once: in a container with
-  a memory limit (cgroup v2 or v1) the budget is lowered at startup, with a warning, so that both
-  fit in half of it (64 MiB under the 512Mi of `cargo-phurax kube`); give the container more
-  memory to read larger PDFs. The work limit also counts what the PDF library builds while it parses: about 150
+  with `400`. A parse peaks at about twice its work budget and two run at once: on Linux the budget
+  is lowered at startup, with a warning, so that both fit in half of the memory the process may use
+  (64 MiB under the 512Mi of `cargo-phurax kube`): the tightest memory limit of its own cgroup or
+  any cgroup above it (cgroup v2 or v1, found through `/proc/self/cgroup`, so a systemd
+  `MemoryMax` or a container without its own cgroup namespace counts too) and the host's memory.
+  Where neither can be read (not Linux) the configured budget is used as it is. Give the process
+  more memory to read larger PDFs. The work limit also counts what the PDF library builds while it parses: about 150
   bytes for each number or name and 600 for each array or content operator, which is far more than
   their text. Fonts count too: pdf-extract parses a font's CMaps and Type1 program again on every
   page that uses it (charged at about a byte of work per nanosecond it takes: 1 KiB per value, 64

@@ -69,30 +69,82 @@ pub(crate) fn fit_work_budget(work: usize, memory_limit: Option<u64>) -> usize {
     work.min(usize::try_from(fits).unwrap_or(usize::MAX)).max(1)
 }
 
-/// The memory limit of the container the process runs in (cgroup v2
-/// `memory.max`, else cgroup v1 `memory.limit_in_bytes`); `None` when
-/// there is none or it cannot be read.
-pub(crate) fn container_memory_limit() -> Option<u64> {
-    let read = |p: &str| std::fs::read_to_string(p).ok();
-    memory_limit_of(
-        read("/sys/fs/cgroup/memory.max").as_deref(),
-        read("/sys/fs/cgroup/memory/memory.limit_in_bytes").as_deref(),
+/// The memory the process may use: the tightest of the memory limits of
+/// its own cgroup and every cgroup above it (cgroup v2 `memory.max`,
+/// cgroup v1 `memory.limit_in_bytes`, found through `/proc/self/cgroup`,
+/// so a systemd `MemoryMax`, a container without its own cgroup
+/// namespace or a limit set on a parent all count) and the host's memory
+/// (`MemTotal` of `/proc/meminfo`). `None` when none of them can be read
+/// (not Linux): the configured budget is used as it is.
+pub(crate) fn memory_limit() -> Option<u64> {
+    let cgroups = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
+    let meminfo = std::fs::read_to_string("/proc/meminfo").ok();
+    memory_limit_in(
+        std::path::Path::new("/sys/fs/cgroup"),
+        &cgroups,
+        meminfo.as_deref(),
     )
 }
 
-/// [`container_memory_limit`] from the two files' contents. cgroup v1
-/// writes a value near `i64::MAX` for no limit.
-fn memory_limit_of(v2: Option<&str>, v1: Option<&str>) -> Option<u64> {
+/// [`memory_limit`] with the cgroup file systems under `root` (v2 at
+/// `root`, v1's memory controller at `root/memory`), `/proc/self/cgroup`
+/// as `cgroups` and `/proc/meminfo` as `meminfo`.
+fn memory_limit_in(root: &std::path::Path, cgroups: &str, meminfo: Option<&str>) -> Option<u64> {
+    // cgroup v1 writes a value near `i64::MAX` for no limit, v2 `max`.
     let parse = |t: &str| {
         t.trim()
             .parse::<u64>()
             .ok()
             .filter(|&n| n > 0 && n < 1 << 62)
     };
-    match v2 {
-        Some(t) => parse(t),
-        None => v1.and_then(parse),
+    // The limits of `dir/path` and every directory above it up to `dir`.
+    // A path outside the namespace (`/../..`) or one not mounted here
+    // (a container that sees only its own cgroup) leaves what exists of
+    // it: at least `dir` itself, the cgroup the mount shows.
+    let walk = |dir: std::path::PathBuf, path: &str, file: &str| {
+        let mut at = dir.clone();
+        let mut dirs = vec![at.clone()];
+        if !path.split('/').any(|c| c == "..") {
+            for part in path.split('/').filter(|c| !c.is_empty()) {
+                at.push(part);
+                dirs.push(at.clone());
+            }
+        }
+        dirs.into_iter()
+            .filter_map(|d| std::fs::read_to_string(d.join(file)).ok())
+            .filter_map(|t| parse(&t))
+            .min()
+    };
+    let mut limits = Vec::new();
+    let mut listed = false;
+    for line in cgroups.lines() {
+        let mut fields = line.splitn(3, ':');
+        let (Some(id), Some(controllers), Some(path)) =
+            (fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        let path = path.trim_end_matches(" (deleted)");
+        if id == "0" && controllers.is_empty() {
+            listed = true;
+            limits.extend(walk(root.to_path_buf(), path, "memory.max"));
+        } else if controllers.split(',').any(|c| c == "memory") {
+            listed = true;
+            limits.extend(walk(root.join("memory"), path, "memory.limit_in_bytes"));
+        }
     }
+    if !listed {
+        // No `/proc/self/cgroup`: the mount points themselves.
+        limits.extend(walk(root.to_path_buf(), "", "memory.max"));
+        limits.extend(walk(root.join("memory"), "", "memory.limit_in_bytes"));
+    }
+    let host = meminfo.and_then(|m| {
+        let kib = m.lines().find_map(|l| l.strip_prefix("MemTotal:"))?;
+        let kib: u64 = kib.trim().trim_end_matches("kB").trim().parse().ok()?;
+        kib.checked_mul(1024).filter(|&n| n > 0)
+    });
+    limits.extend(host);
+    limits.into_iter().min()
 }
 
 static PDF_SLOTS: LazyLock<Arc<Semaphore>> =
@@ -3564,6 +3616,73 @@ mod tests {
         }
     }
 
+    /// r4 F-015/K44: the limit of the process's own cgroup counts, at any
+    /// level (systemd `MemoryMax`, a container in the host's cgroup
+    /// namespace, a parent's limit), in cgroup v2 and v1, and so does the
+    /// host's memory.
+    #[test]
+    fn memory_limits_are_found_at_any_level() {
+        const GIB: u64 = 1 << 30;
+        let root = std::env::temp_dir().join(format!(
+            "phurax-cgroup-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let write = |rel: &str, text: &str| {
+            let p = root.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, text).unwrap();
+        };
+        write("memory.max", "max\n");
+        write("system.slice/memory.max", "max\n");
+        write("system.slice/app.service/memory.max", "536870912\n");
+        write("user.slice/memory.max", "1073741824\n");
+        write("user.slice/app/memory.max", "max\n");
+        write("memory/memory.limit_in_bytes", "9223372036854771712\n");
+        write("memory/docker/abc/memory.limit_in_bytes", "268435456\n");
+        let mib = |n: u64| Some(n << 20);
+        // A systemd service with MemoryMax (cgroup v2, no namespace).
+        assert_eq!(
+            memory_limit_in(&root, "0::/system.slice/app.service\n", None),
+            mib(512)
+        );
+        // A limit on a parent.
+        assert_eq!(
+            memory_limit_in(&root, "0::/user.slice/app\n", None),
+            mib(1024)
+        );
+        // cgroup v1 (and a hybrid line list).
+        let v1 = "12:pids:/docker/abc\n4:memory:/docker/abc\n0::/\n";
+        assert_eq!(memory_limit_in(&root, v1, None), mib(256));
+        // A container with its own namespace: the mount is its cgroup.
+        assert_eq!(memory_limit_in(&root, "0::/\n", None), None);
+        assert_eq!(memory_limit_in(&root, "0::/../../other\n", None), None);
+        write("memory.max", "805306368\n");
+        assert_eq!(memory_limit_in(&root, "0::/\n", None), mib(768));
+        assert_eq!(
+            memory_limit_in(&root, "0::/not/mounted/here\n", None),
+            mib(768)
+        );
+        // No /proc/self/cgroup: the mount points.
+        assert_eq!(memory_limit_in(&root, "", None), mib(768));
+        // The host's memory is a limit too.
+        let meminfo = "MemTotal:        2097152 kB\nMemFree: 1 kB\n";
+        let empty = root.join("empty");
+        assert_eq!(
+            memory_limit_in(&empty, "0::/\n", Some(meminfo)),
+            Some(2 * GIB)
+        );
+        assert_eq!(memory_limit_in(&empty, "0::/\n", None), None);
+        assert_eq!(
+            memory_limit_in(&root, "0::/system.slice/app.service\n", Some(meminfo)),
+            mib(512)
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// F-016: two parses at the default budget (1 GiB each, peaking at
     /// about 2 GiB) do not fit the 512Mi `cargo-phurax kube` gives a pod;
     /// the budget is lowered to what fits half the container's memory.
@@ -3586,17 +3705,5 @@ mod tests {
         assert_eq!(fit_work_budget(work, None), work);
         assert_eq!(fit_work_budget(16 * MIB, Some(512 * MIB as u64)), 16 * MIB);
         assert_eq!(fit_work_budget(work, Some(1)), 1);
-        // cgroup v2, v1, and no limit in either.
-        assert_eq!(
-            memory_limit_of(Some("536870912\n"), None),
-            Some(512 * MIB as u64)
-        );
-        assert_eq!(memory_limit_of(Some("max\n"), Some("536870912")), None);
-        assert_eq!(
-            memory_limit_of(None, Some("536870912\n")),
-            Some(512 * MIB as u64)
-        );
-        assert_eq!(memory_limit_of(None, Some("9223372036854771712\n")), None);
-        assert_eq!(memory_limit_of(None, None), None);
     }
 }
