@@ -292,10 +292,30 @@ async fn reflection_can_be_off_or_require_a_login() {
     let (answers, status) = reflect(&off, Some("alice")).await;
     assert!(answers.is_empty());
     assert_ne!(status.code, Code::Ok);
-    // Health stays on.
+    // Health stays on, for the whole server only: it does not tell which
+    // services exist either (K73).
     let up = off
         .grpc("grpc.health.v1.Health/Check")
         .call::<_, HealthCheckResponse>(&health(""))
+        .await
+        .unwrap();
+    assert_eq!(up.status, ServingStatus::Serving);
+    for service in ["demo.v1.Things", "demo.v1.Nope"] {
+        let e = off
+            .grpc("grpc.health.v1.Health/Check")
+            .call::<_, HealthCheckResponse>(&health(service))
+            .await
+            .unwrap_err();
+        assert_eq!(e.code, Code::NotFound, "{service}");
+    }
+    let named = start(
+        "[grpc]\nreflection = \"off\"\nhealth_by_service = true",
+        Profile::Test,
+    )
+    .await;
+    let up = named
+        .grpc("grpc.health.v1.Health/Check")
+        .call::<_, HealthCheckResponse>(&health("demo.v1.Things"))
         .await
         .unwrap();
     assert_eq!(up.status, ServingStatus::Serving);

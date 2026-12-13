@@ -27,7 +27,10 @@
 //!   and messages of the application, for grpcurl, Postman and other
 //!   tools. `[grpc] reflection = "off" | "public" | "authenticated"`; the
 //!   default is `public` in dev and test and `off` in prod, because the
-//!   schema tells a caller what to try.
+//!   schema tells a caller what to try. While reflection is off, Health
+//!   answers only for the whole server (`""`): a named service gets
+//!   `NOT_FOUND` (`SERVICE_UNKNOWN` from `Watch`), so Health does not list
+//!   the services either; `health_by_service = true` answers for them.
 //!
 //! ```toml
 //! [grpc]
@@ -35,6 +38,7 @@
 //! max_health_watchers = 100     # default: open Health/Watch streams at most
 //! max_health_watchers_per_client = 10  # default: a tenth of max_health_watchers
 //! reflection = "authenticated"  # default: "public" in dev/test, "off" in prod
+//! health_by_service = true      # default: as long as reflection is on
 //! ```
 
 use std::sync::Arc;
@@ -237,6 +241,9 @@ enum Reflection {
 struct GrpcConfig {
     health: bool,
     reflection: Option<Reflection>,
+    /// Whether Health answers for named services, not only for the whole
+    /// server (`""`); default: when reflection is on.
+    health_by_service: Option<bool>,
     max_health_watchers: usize,
     max_health_watchers_per_client: Option<usize>,
 }
@@ -246,6 +253,7 @@ impl Default for GrpcConfig {
         Self {
             health: true,
             reflection: None,
+            health_by_service: None,
             max_health_watchers: 100,
             max_health_watchers_per_client: None,
         }
@@ -320,7 +328,8 @@ pub(crate) fn router(container: &Arc<Container>, config: &Config) -> Result<Rout
             .max_health_watchers_per_client
             .unwrap_or(cfg.max_health_watchers / 10);
         let watchers = Watchers::new(cfg.max_health_watchers, per_client);
-        router = router.merge(health_routes(container, watchers));
+        let by_service = health_by_service(&cfg, config.profile());
+        router = router.merge(health_routes(container, watchers, by_service));
     }
     for rpc in reflection_rpcs_for(reflection(&cfg, config.profile()))? {
         router = router.merge(reflection_route(rpc));
@@ -328,13 +337,25 @@ pub(crate) fn router(container: &Arc<Container>, config: &Config) -> Result<Rout
     Ok(router)
 }
 
-fn health_routes(container: &Arc<Container>, watchers: Arc<Watchers>) -> Router {
+/// Whether Health answers for named services: `[grpc] health_by_service`,
+/// by default only while reflection is on. With reflection off (prod),
+/// Health tells a caller nothing about which services exist: every named
+/// service is `NOT_FOUND` (`SERVICE_UNKNOWN` for `Watch`), only the whole
+/// server (`""`) has a status.
+fn health_by_service(cfg: &GrpcConfig, profile: Profile) -> bool {
+    cfg.health_by_service
+        .unwrap_or(reflection(cfg, profile) != Reflection::Off)
+}
+
+fn health_routes(container: &Arc<Container>, watchers: Arc<Watchers>, by_service: bool) -> Router {
     let c = Arc::clone(container);
     let check = Router::new().route(
         CHECK.path,
         post(move |req: Request| {
             let c = Arc::clone(&c);
-            async move { __call(&CHECK, req, move |_, request| check(c, request)).await }
+            async move {
+                __call(&CHECK, req, move |_, request| check(c, request, by_service)).await
+            }
         }),
     );
     let c = Arc::clone(container);
@@ -346,7 +367,7 @@ fn health_routes(container: &Arc<Container>, watchers: Arc<Watchers>) -> Router 
             async move {
                 __call(&WATCH, req, move |parts, request| {
                     let client = watch_client(&parts);
-                    watch(c, watchers, client, request)
+                    watch(c, watchers, client, request, by_service)
                 })
                 .await
             }
@@ -356,12 +377,13 @@ fn health_routes(container: &Arc<Container>, watchers: Arc<Watchers>) -> Router 
 }
 
 /// `Health/Check`: the status now, `NOT_FOUND` for a service this server
-/// does not offer.
+/// does not offer (or for every named one, without `by_service`).
 async fn check(
     container: Arc<Container>,
     request: HealthCheckRequest,
+    by_service: bool,
 ) -> std::result::Result<HealthCheckResponse, Status> {
-    if !known(&request.service) {
+    if !known(&request.service, by_service) {
         return Err(Status::new(Code::NotFound, "unknown service"));
     }
     Ok(HealthCheckResponse {
@@ -602,6 +624,7 @@ async fn watch(
     watchers: Arc<Watchers>,
     client: String,
     request: HealthCheckRequest,
+    by_service: bool,
 ) -> std::result::Result<ResponseStream<HealthCheckResponse>, Status> {
     let Some((slot, mut ended)) = watchers.open(&client) else {
         metrics::counter!("grpc_health_watch_refused_total").increment(1);
@@ -624,7 +647,7 @@ async fn watch(
                     "Health/Watch stream closed to make room for other watchers: watch again",
                 ));
             }
-            let now = if known(&request.service) {
+            let now = if known(&request.service, by_service) {
                 status(&container).await
             } else {
                 ServingStatus::ServiceUnknown
@@ -685,12 +708,14 @@ fn reflection(cfg: &GrpcConfig, profile: Profile) -> Reflection {
 
 const WATCH_INTERVAL: Duration = Duration::from_secs(5);
 
-/// `""` (the whole server) or a service of this server.
-fn known(service: &str) -> bool {
+/// `""` (the whole server) or, with `by_service`, a service of this
+/// server.
+fn known(service: &str, by_service: bool) -> bool {
     service.is_empty()
-        || phurax_web::grpc::services()
-            .iter()
-            .any(|s| s.name == service)
+        || by_service
+            && phurax_web::grpc::services()
+                .iter()
+                .any(|s| s.name == service)
 }
 
 /// The readiness checks, as `/q/health/ready` runs them (one shared run,
@@ -816,6 +841,46 @@ mod tests {
         assert!(err.to_string().contains("reflection"), "{err}");
     }
 
+    /// K73: with reflection off (prod), Health does not tell which
+    /// services exist: every named service is unknown, only the whole
+    /// server has a status; `health_by_service = true` opts in.
+    #[tokio::test]
+    async fn health_names_no_service_while_reflection_is_off() {
+        let by = |toml: &str, profile| {
+            let (c, p) = cfg(toml, profile);
+            health_by_service(&c, p)
+        };
+        assert!(!by("", Profile::Prod));
+        assert!(by("", Profile::Dev));
+        assert!(by("[grpc]\nreflection = \"authenticated\"", Profile::Prod));
+        assert!(by("[grpc]\nhealth_by_service = true", Profile::Prod));
+        assert!(!by("[grpc]\nhealth_by_service = false", Profile::Dev));
+
+        let container = Arc::new(Container::new(
+            Config::from_toml_str("", Profile::Test).unwrap(),
+        ));
+        let check = |service: &str, by_service| {
+            check(
+                container.clone(),
+                HealthCheckRequest {
+                    service: service.into(),
+                },
+                by_service,
+            )
+        };
+        assert!(check("", false).await.is_ok());
+        let mut names: Vec<String> = phurax_web::grpc::services()
+            .iter()
+            .map(|s| s.name.to_string())
+            .collect();
+        names.push("shop.Orders".into());
+        for name in &names {
+            let e = check(name, false).await.expect_err("unknown");
+            assert_eq!(e.code, Code::NotFound, "{name}");
+        }
+        assert!(!known("shop.Orders", true));
+    }
+
     #[tokio::test]
     async fn health_watch_streams_are_shared_fairly() {
         let container = Arc::new(Container::new(
@@ -828,7 +893,7 @@ mod tests {
         };
         let open = |who: &str| {
             let (c, w, who) = (container.clone(), watchers.clone(), who.to_string());
-            async move { watch(c, w, who, request()).await.unwrap() }
+            async move { watch(c, w, who, request(), true).await.unwrap() }
         };
         let streams = |w: &Arc<Watchers>| {
             let s = w.lock();
@@ -880,6 +945,7 @@ mod tests {
             watchers.clone(),
             "dave".into(),
             request(),
+            true,
         )
         .await;
         assert_eq!(refused.err().map(|s| s.code), Some(Code::ResourceExhausted));

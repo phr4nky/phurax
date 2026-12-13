@@ -2362,7 +2362,9 @@ wins, and a number used by both the message and its oneof does not compile.
 - **Health:** `grpc.health.v1.Health` (`Check`, `Watch`) reports the readiness checks of
   `/q/health/ready`, for Kubernetes `grpc` probes, load balancers and meshes. It is public like
   `/q/health` and never returns a check's error text. An unknown service name is `NOT_FOUND`
-  (`SERVICE_UNKNOWN` in `Watch`). `[grpc] health = false` turns it off. Readiness results are
+  (`SERVICE_UNKNOWN` in `Watch`). While reflection is off (the default in prod), every named
+  service is unknown and only the whole server (`""`) has a status, so Health does not list the
+  services either; `health_by_service = true` answers for named services too. `[grpc] health = false` turns it off. Readiness results are
   shared by all probes for one second (`/q/health/ready`, `/q/health` and gRPC Health), so a flood
   of probes runs the checks once. The checks run in one task at a time that every probe waits for,
   so a probe whose client disconnects leaves nothing behind and does not make the next probe run
@@ -2389,6 +2391,7 @@ wins, and a number used by both the message and its oneof does not compile.
   max_health_watchers = 100     # default: open Health/Watch streams at most
   max_health_watchers_per_client = 10  # default: a tenth of max_health_watchers
   reflection = "authenticated"  # "off" | "public" | "authenticated"
+  health_by_service = true      # default: as long as reflection is on
   ```
 - **Messages:** every field needs its number, `#[tag(N)]`: it is the wire contract, so it is
   never guessed. Field types are `String`, `bool`, `i32`, `i64`, `u32`, `u64`, `f32`, `f64`,
