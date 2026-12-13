@@ -4219,7 +4219,8 @@ under `[otel]` exports every metric as recorded.
 ## Container images
 
 `examples/Dockerfile` builds any example into a small distroless image that runs as a non-root
-user, with base images pinned by digest and `cargo build --locked`:
+user, with base images pinned by digest and `cargo build --locked`. The binary, `phurax.toml` and
+the migrations belong to root and are read-only for that user:
 
 ```sh
 docker build -f examples/Dockerfile --build-arg EXAMPLE=users -t users .

@@ -3726,6 +3726,27 @@ mod tests {
         });
     }
 
+    /// K85: in the example image the runtime user cannot change the binary,
+    /// its configuration or the migrations: they and /app belong to root.
+    #[test]
+    fn the_example_image_keeps_the_application_root_owned() {
+        let file =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/Dockerfile");
+        let text = std::fs::read_to_string(file).unwrap();
+        let runtime = text.rsplit_once("\nFROM ").unwrap().1;
+        let copy = runtime
+            .lines()
+            .position(|l| l.starts_with("COPY --from=build"))
+            .unwrap();
+        let line = runtime.lines().nth(copy).unwrap();
+        assert!(line.contains("--chown=0:0"), "{line}");
+        assert!(!line.contains("nonroot"), "{line}");
+        // WORKDIR before the COPY would create /app as the image's user.
+        let workdir = runtime.lines().position(|l| l.starts_with("WORKDIR"));
+        assert!(workdir.is_none_or(|w| w > copy), "{runtime}");
+        assert!(text.contains("chmod -R go-w /out/app"), "{text}");
+    }
+
     #[test]
     fn sunset_warnings_of_a_report() {
         use super::{deprecation_note, sunset_warnings};
