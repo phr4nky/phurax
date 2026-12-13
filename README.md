@@ -2051,7 +2051,8 @@ The handshake then runs as the principal the ticket was issued to, with the endp
 and the origin check as usual. Only endpoints that take a `WsUpgrade` accept the ticket: on any
 other endpoint (and on gRPC, GraphQL, MCP, A2A, AG-UI and `/q`) the request is anonymous, and the
 ticket is used up. A ticket works once and expires after `ticket_ttl_secs` (default 30);
-unknown, used or expired tickets get `401`. The ticket is removed from the handshake before the
+unknown, used or expired tickets get `401`, and so do tickets whose credential ended since they were
+issued (logout, revoked API key). The ticket is removed from the handshake before the
 endpoint sees it and is never echoed as the selected subprotocol. With several instances, set
 `ticket_store = "redis"` (feature `redis`): a ticket issued by one instance works on any other, still
 only once, and Redis holds only SHA-256 hashes of the tickets.

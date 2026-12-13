@@ -33,8 +33,13 @@ impl Extension for WsTicketsExtension {
             // Other values are refused by the HTTP hardening with a clear message.
             _ => Arc::new(MemoryTicketStore::new(max.max(1) as usize)),
         };
+        // Extensions that issue credentials add their checks to the same
+        // list (sessions, API keys), so a ticket of an ended one is refused.
+        let checks = phurax_core::CredentialChecks::of(container);
         container.insert(
-            WsTickets::new(store, Duration::from_secs(ttl.max(1))).max_per_subject(per_subject),
+            WsTickets::new(store, Duration::from_secs(ttl.max(1)))
+                .max_per_subject(per_subject)
+                .credential_checks(checks),
         );
         Ok(())
     }
