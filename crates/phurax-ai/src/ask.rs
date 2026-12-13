@@ -93,7 +93,7 @@ impl Waiting {
 }
 
 impl Pending {
-    fn open(&self, caller: &str) -> Result<(String, oneshot::Receiver<Value>)> {
+    pub(crate) fn open(&self, caller: &str) -> Result<(String, oneshot::Receiver<Value>)> {
         let mut waiting = self.waiting.lock().unwrap_or_else(|e| e.into_inner());
         let mine = waiting
             .open

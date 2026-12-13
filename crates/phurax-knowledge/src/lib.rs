@@ -31,13 +31,21 @@
 //! ```
 //!
 //! - **The caller reads only what it may.** Every document says who may
-//!   read it: its tenant and `.roles(..)`, `.permissions(..)` or
-//!   `.public()`; a document without a rule is refused. Searches compare
-//!   only passages the caller may read, in the store, and check every
-//!   result again. Another tenant's documents are never candidates.
+//!   read it: `.roles(..)`, `.permissions(..)` or `.public()`; a document
+//!   without a rule is refused. A document with `.tenant(..)` is read only
+//!   within that tenant; one without is shared by every tenant. In a
+//!   multi-tenant application (`[knowledge] multi_tenant`, default: on
+//!   when a `tenant_claim` is configured under `[auth]`) a document must
+//!   say which: `.tenant(..)` or `.all_tenants()`, else it is refused.
+//!   Searches compare only passages the caller may read, in the store, and
+//!   check every result again. Documents of another tenant are never
+//!   candidates.
 //! - **Documents are data.** Passages and titles that look like a prompt
 //!   injection are refused when added (`[knowledge] injection = "reject"`),
-//!   also a phrase split between two passages or between title and text;
+//!   also a phrase split between two passages or between title and text.
+//!   This is the fixed phrase and role-marker list of
+//!   [`phurax_ai::guard::scan`]: reworded instructions, other languages or
+//!   encodings are not refused, so the next point is what keeps them data:
 //!   passages and their titles go to the model marked as untrusted, with
 //!   instructions to answer only from them and to cite them. PDFs are
 //!   checked before they are parsed (decompressed size, nesting of their
@@ -138,12 +146,22 @@ pub struct KnowledgeConfig {
     /// (default 1 GiB):
     /// bounds their memory and CPU time, which a timeout cannot (the
     /// thread cannot be stopped). A PDF's parse peaks at about twice this;
-    /// in a container with a memory limit (cgroup) it is lowered so that
-    /// two parses fit in half of it (64 MiB under 512Mi), with a warning.
+    /// on Linux it is lowered so that two parses fit in half of the memory
+    /// the process may use (64 MiB under 512Mi), with a warning: the
+    /// tightest memory limit of its cgroup or any cgroup above it (v2 or
+    /// v1, so also a systemd `MemoryMax`) and the host's memory. Where
+    /// neither can be read (not Linux) it is used as configured.
     pub max_pdf_work_bytes: usize,
     /// The model that reads image documents (default `model`, else the
     /// gateway's); it must see images.
     pub vision_model: Option<String>,
+    /// Whether callers belong to tenants. Then every document must say
+    /// whose it is, `.tenant(..)` or `.all_tenants()` (a document without
+    /// a tenant is read by every tenant), and one with neither is refused.
+    /// Default: on when a `tenant_claim` (or a `tenant`) is configured
+    /// under `[auth]`; set it to `false` to keep documents without either
+    /// shared, or to `true` when tenants come from elsewhere.
+    pub multi_tenant: Option<bool>,
 }
 
 impl Default for KnowledgeConfig {
@@ -171,6 +189,7 @@ impl Default for KnowledgeConfig {
             max_pdf_pages: 2000,
             max_pdf_work_bytes: 1024 * 1024 * 1024,
             vision_model: None,
+            multi_tenant: None,
         }
     }
 }
@@ -183,6 +202,8 @@ pub struct Document {
     content: Content,
     source: Option<String>,
     readers: Readers,
+    /// `.all_tenants()` was said.
+    all_tenants: bool,
 }
 
 impl Document {
@@ -214,6 +235,7 @@ impl Document {
             content,
             source: None,
             readers: Readers::default(),
+            all_tenants: false,
         }
     }
 
@@ -223,9 +245,21 @@ impl Document {
         self
     }
 
-    /// Only callers of this tenant may read it (without: every tenant).
+    /// Only callers of this tenant may read it. Without it (or with
+    /// [`all_tenants`](Self::all_tenants)) every tenant may.
     pub fn tenant(mut self, tenant: &Tenant) -> Self {
         self.readers.tenant = Some(tenant.id().to_string());
+        self.all_tenants = false;
+        self
+    }
+
+    /// Callers of every tenant may read it (a handbook all customers
+    /// share): says so explicitly, which a multi-tenant application
+    /// (`[knowledge] multi_tenant`) requires of a document without
+    /// [`tenant`](Self::tenant).
+    pub fn all_tenants(mut self) -> Self {
+        self.readers.tenant = None;
+        self.all_tenants = true;
         self
     }
 
@@ -320,9 +354,18 @@ const EMBED_BATCH: usize = 64;
 /// The most characters of a document title.
 const MAX_TITLE_CHARS: usize = 500;
 
-/// Somebody may read it, and its id fits the stores.
-fn check_document(doc: &Document) -> Result<()> {
+/// Somebody may read it, it says whose it is (in a multi-tenant
+/// application), and its id fits the stores.
+fn check_document(doc: &Document, multi_tenant: bool) -> Result<()> {
     let r = &doc.readers;
+    if multi_tenant && r.tenant.is_none() && !doc.all_tenants {
+        return Err(Error::internal(anyhow::anyhow!(
+            "document `{}` has no tenant, so every tenant could read it: add .tenant(&tenant), \
+             or .all_tenants() if it is meant for all ([knowledge] multi_tenant = false turns \
+             this check off)",
+            doc.id
+        )));
+    }
     if !r.public && r.roles.is_empty() && r.permissions.is_empty() {
         return Err(Error::internal(anyhow::anyhow!(
             "document `{}` says nobody may read it: add .roles(..), .permissions(..) or .public()",
@@ -355,15 +398,14 @@ impl Knowledge {
             tracing::warn!("{}", media::PANIC_ABORT);
         }
         let mut config = config;
-        let fitted =
-            media::fit_work_budget(config.max_pdf_work_bytes, media::container_memory_limit());
+        let fitted = media::fit_work_budget(config.max_pdf_work_bytes, media::memory_limit());
         if fitted < config.max_pdf_work_bytes {
             tracing::warn!(
                 configured = config.max_pdf_work_bytes,
                 used = fitted,
-                "knowledge.max_pdf_work_bytes lowered to fit the container's memory limit (two \
-                 PDF parses at about twice their work budget in half of it); give the container \
-                 more memory to read larger PDFs"
+                "knowledge.max_pdf_work_bytes lowered to fit the process's memory limit (its \
+                 cgroup's or the host's: two PDF parses at about twice their work budget in half \
+                 of it); give the process more memory to read larger PDFs"
             );
             config.max_pdf_work_bytes = fitted;
         }
@@ -378,7 +420,7 @@ impl Knowledge {
 
     /// Adds (or replaces) a document; returns the number of passages.
     pub async fn add(&self, mut doc: Document) -> Result<usize> {
-        check_document(&doc)?;
+        check_document(&doc, self.inner.config.multi_tenant == Some(true))?;
         doc.title = self.checked_title(&doc)?;
         let tenant = doc.readers.tenant.clone();
         let text = self.text_of(&doc, tenant.as_deref()).await?;
@@ -930,6 +972,14 @@ fn check(config: &KnowledgeConfig) -> Result<()> {
     Ok(())
 }
 
+/// Whether callers get a tenant from the authentication configuration: a
+/// `tenant_claim` (or `tenant`) anywhere under `[auth]`.
+fn tenants_configured(config: &phurax_core::Config) -> bool {
+    config.entries().iter().any(|(k, _)| {
+        k.starts_with("auth.") && (k.ends_with(".tenant_claim") || k.ends_with(".tenant"))
+    })
+}
+
 /// Builds the knowledge base from `[knowledge]` at startup.
 #[derive(Default)]
 pub struct KnowledgeExtension;
@@ -951,6 +1001,10 @@ impl Extension for KnowledgeExtension {
             return Ok(());
         }
         check(&config)?;
+        let mut config = config;
+        if config.multi_tenant.is_none() {
+            config.multi_tenant = Some(tenants_configured(container.config()));
+        }
         let store: Arc<dyn KnowledgeStore> = match config.store.as_str() {
             "memory" => Arc::new(MemoryStore::default()),
             "postgres" => postgres_store(container, &config).await?,

@@ -287,7 +287,8 @@ pub(crate) fn hardening(config: Option<&Config>) -> Value {
             "enabled": flag("mcp.enabled"),
             "allowed_origins": list("mcp.allowed_origins"),
             "max_calls_per_minute": num("mcp.max_calls_per_minute", 60),
-            "output_guard": text("mcp.output_guard").unwrap_or_else(|| "sanitize".into()),
+            "output_guard": text("mcp.output_guard")
+                .unwrap_or_else(|| if prod { "block" } else { "sanitize" }.into()),
         },
         "graphql": {
             "max_depth": num("graphql.max_depth", 12),

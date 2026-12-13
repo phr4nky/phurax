@@ -357,17 +357,21 @@ impl Shop {
 - Argument types with `#[derive(Validate)]` are validated before the tool runs, like request
   bodies; the agent gets `structuredContent.errors` (`field`, `code`, `message`) to fix its call.
 - Tool output and resource content are scanned for prompt injection: invisible Unicode (zero-width,
-  bidi overrides, tag characters) is removed and findings are logged, or the output is withheld
-  (`mcp.output_guard = "block"`). The scanner normalises Unicode first (NFKD, combining marks
-  dropped, Cyrillic, Greek, Armenian, Cherokee, Coptic, Lisu, Latin small capital and IPA
-  look-alikes, and every other character Unicode's confusables data (UTS #39, 18.0.0) gives a single
-  Latin letter as prototype, read as Latin, with `I`, `l` and vertical bars read as one letter;
-  invisible characters standing in for spaces read as spaces). Phrases are matched across line
-  breaks and blank lines. The tool schemas of remote MCP servers are scanned as text, not as escaped
+  bidi overrides, tag characters, control characters other than tab and line breaks) is removed
+  and findings are logged (`mcp.output_guard = "sanitize"`, the default outside prod), or the
+  output with findings is withheld (`"block"`, the default in prod, like agents). The scanner
+  normalises Unicode first (NFKD, combining marks dropped, Cyrillic, Greek, Armenian, Cherokee,
+  Coptic, Lisu, Latin small capital and IPA look-alikes, and every other character Unicode's
+  confusables data (UTS #39, 18.0.0) gives a single Latin letter as prototype, read as Latin, with
+  `I`, `l` and vertical bars read as one letter; invisible characters standing in for spaces read
+  as spaces). Phrases are matched across line breaks and blank lines; role markers (`system:`)
+  also after indentation and after any line break (CR, VT, FF, NEL, U+2028, U+2029). The tool schemas of remote MCP servers are scanned as text, not as escaped
   JSON.
 
 For text you pass to a model yourself, `phurax::ai::guard` has `scan`, `sanitize` and
-`wrap_untrusted` (a randomly delimited block the text cannot break out of).
+`wrap_untrusted` (a randomly delimited block the text cannot break out of). `scan` is a heuristic:
+it knows 18 override phrases and 12 role markers and finds them in disguise, but a reworded
+instruction, another language or an encoding passes it. It does not replace access rules on tools.
 
 ##### Asking the client: elicitation and sampling
 
@@ -1046,17 +1050,24 @@ let hits = self.knowledge.search(Some(&principal), "refunds", 10).await?;   // p
 ```
 
 - **The caller reads only what it may.** Every document says who may read it; a document without
-  `.roles`, `.permissions` or `.public()` is refused. Searches compare only passages of the
-  caller's tenant (and documents without a tenant) that it may read, in the store's query, and
-  every result is checked again. Another tenant's document is never a candidate, not even with
-  the same id and role.
+  `.roles`, `.permissions` or `.public()` is refused. A document without `.tenant(&tenant)` is
+  shared by every tenant. In a multi-tenant application (`[knowledge] multi_tenant`, default: on
+  when a `tenant_claim` is configured under `[auth]`) every document must say which it is,
+  `.tenant(&tenant)` or `.all_tenants()`; one with neither is refused, so tenant data does not
+  become everyone's by an omission (`multi_tenant = false` keeps the old behaviour, `true` turns
+  the check on when tenants come from elsewhere). Searches compare only passages of the caller's
+  tenant (and documents without a tenant) that it may read, in the store's query, and every result
+  is checked again. Another tenant's document is never a candidate, not even with the same id and
+  role.
 - **Documents are data.** A document with a passage that looks like a prompt injection is refused,
   also when the phrase is split between two passages or between the title and the text, or runs
   across line breaks (`[knowledge] injection = "reject"`, the default; `"allow"` stores it and logs
   a warning). `answer` also reads the passages it found together, in the order the model gets them,
   and with `reject` leaves out a passage that completes a phrase split across documents (the first
-  one is always kept). Passages go to the model as untrusted text, with instructions to answer only
-  from them and cite them. Nothing relevant found: `[knowledge] no_answer`, without a model call.
+  one is always kept). The check is the guard's fixed list of override phrases and role markers
+  (with their disguises): a reworded instruction, another language or an encoding is not refused.
+  Passages go to the model as untrusted text, with instructions to answer only from them and cite
+  them. Nothing relevant found: `[knowledge] no_answer`, without a model call.
 - **Every gateway rule**: embeddings and answers are gateway calls under the declared uses, so
   `roles` of `purpose` decide who may ask at all; budgets, personal data, kill switches, audit
   (`knowledge.add`, `knowledge.remove`).
@@ -1089,10 +1100,13 @@ let hits = self.knowledge.search(Some(&principal), "refunds", 10).await?;   // p
   `max_pdf_text_bytes` (8 MiB). The work of loading and the work the parser will repeat (each
   XObject draw, each `/Contents` reference of a page, fonts per page, colour profiles) count
   together against `max_pdf_work_bytes` (1 GiB); more than that or `max_pdf_pages` (2000) is refused
-  with `400`. A parse peaks at about twice its work budget and two run at once: in a container with
-  a memory limit (cgroup v2 or v1) the budget is lowered at startup, with a warning, so that both
-  fit in half of it (64 MiB under the 512Mi of `cargo-phurax kube`); give the container more
-  memory to read larger PDFs. The work limit also counts what the PDF library builds while it parses: about 150
+  with `400`. A parse peaks at about twice its work budget and two run at once: on Linux the budget
+  is lowered at startup, with a warning, so that both fit in half of the memory the process may use
+  (64 MiB under the 512Mi of `cargo-phurax kube`): the tightest memory limit of its own cgroup or
+  any cgroup above it (cgroup v2 or v1, found through `/proc/self/cgroup`, so a systemd
+  `MemoryMax` or a container without its own cgroup namespace counts too) and the host's memory.
+  Where neither can be read (not Linux) the configured budget is used as it is. Give the process
+  more memory to read larger PDFs. The work limit also counts what the PDF library builds while it parses: about 150
   bytes for each number or name and 600 for each array or content operator, which is far more than
   their text. Fonts count too: pdf-extract parses a font's CMaps and Type1 program again on every
   page that uses it (charged at about a byte of work per nanosecond it takes: 1 KiB per value, 64
@@ -1108,9 +1122,11 @@ let hits = self.knowledge.search(Some(&principal), "refunds", 10).await?;   // p
   reference). A font whose CMap or Type1 program is nested more than 64 levels deep is refused. Each page's content must fit together
   with the loaded document before it is parsed, and a PDF's parse peaks at about twice the limit.
   Files whose cross-reference table points at no object more than 4096 times are refused, and the
-  PDF library's own log lines are counted rather than written to the log. PDFs are parsed two at a
-  time, and the PDFs of one tenant one at a time, so one tenant's slow files do not hold up everyone
-  else's; a parse past the 30 s timeout keeps its slot until its thread ends, so later PDFs wait
+  PDF library's own log lines are counted rather than written to the log; its panics (which can
+  quote the file) are a `400` and write nothing to stderr (a panic hook, installed at the first
+  PDF, passes every other panic to the hook before it). PDFs are parsed two at a
+  time, and the PDFs of one tenant one at a time (all documents without a tenant count as one
+  tenant), so one tenant's slow files do not hold up everyone else's; a parse past the 30 s timeout keeps its slot until its thread ends, so later PDFs wait
   instead of piling up. Titles are checked for injections like passages (at most 500 characters) and
   reach the model inside the untrusted block. A PDF without text (a scan) is refused: add its pages
   as images. `Document::image` (PNG, JPEG, GIF, WebP up to 5 MiB, recognised by their bytes) is read
