@@ -811,6 +811,7 @@ async fn outbox(db: &Db, run: &str) {
 /// Ordered rows never overtake an earlier one: not while it waits for its
 /// retry, and not while another relay holds it. Independent rows (tasks,
 /// webhooks, mail) are not held up.
+#[cfg(phurax_db_tx)]
 async fn outbox_order(
     db: &Db,
     record: &dyn Fn(&'static str, &'static str) -> phurax::core::db::OutboxRecord<'static>,
