@@ -755,8 +755,11 @@ OrderAgent = "Cancel only orders the customer names, at most one per request."
 - **Auto mode (default).** A reviewer model decides each `cancel_order` call at once: `allow`
   runs it, `deny` refuses it and tells the model why. It sees what the user asked, the agent's
   instructions, its policy and the call (invisible characters in the arguments escaped as
-  `\u…`, so it judges exactly what the tool gets), never tool results, so text a tool returned
-  cannot approve anything. A failed review counts as unsure. The user's own words can still talk
+  `\u…`, so it judges exactly what the tool gets), never tool results. Text a tool returned can
+  still reach it through the arguments the model wrote after reading it, and such an argument can
+  try to talk the reviewer into the call (claiming the user agreed, say): the reviewer is a model,
+  not a proof. Use `mode = "human"` for calls that must never be argued into. A failed review
+  counts as unsure. The user's own words can still talk
   a model round: in prod, an agent with `approve` tools logs a startup warning while `mode` is
   left unset; set `mode = "human"`, or `mode = "auto"` to keep the reviewer and silence it.
 - **A person only when unsure.** If the reviewer is unsure and the agent names `approvers`, the

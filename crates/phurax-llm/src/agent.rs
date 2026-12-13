@@ -1018,8 +1018,11 @@ impl Agent {
 
     /// The reviewer model's decision on a call of an `approve` tool. It sees
     /// what the user asked, the agent's instructions and policy, and the
-    /// call: never tool results, so text a tool returned cannot approve
-    /// anything. A failed review is `unsure`.
+    /// call, but never tool results. Text a tool returned can still reach
+    /// it through arguments the model wrote after reading that text, and an
+    /// argument can try to argue for the call: the reviewer is a model, not
+    /// a proof (`mode = "human"` for calls that must not be argued into). A
+    /// failed review is `unsure`.
     async fn review(
         &self,
         run: &mut Run,
