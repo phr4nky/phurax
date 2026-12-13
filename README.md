@@ -1113,7 +1113,9 @@ let hits = self.knowledge.search(Some(&principal), "refunds", 10).await?;   // p
   reference). A font whose CMap or Type1 program is nested more than 64 levels deep is refused. Each page's content must fit together
   with the loaded document before it is parsed, and a PDF's parse peaks at about twice the limit.
   Files whose cross-reference table points at no object more than 4096 times are refused, and the
-  PDF library's own log lines are counted rather than written to the log. PDFs are parsed two at a
+  PDF library's own log lines are counted rather than written to the log; its panics (which can
+  quote the file) are a `400` and write nothing to stderr (a panic hook, installed at the first
+  PDF, passes every other panic to the hook before it). PDFs are parsed two at a
   time, and the PDFs of one tenant one at a time, so one tenant's slow files do not hold up everyone
   else's; a parse past the 30 s timeout keeps its slot until its thread ends, so later PDFs wait
   instead of piling up. Titles are checked for injections like passages (at most 500 characters) and

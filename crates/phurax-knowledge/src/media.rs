@@ -216,6 +216,8 @@ enum Refused {
     References,
     /// The parser could not read it.
     Unreadable(String),
+    /// The parser panicked, at this place in its source (`file:line`).
+    Panicked(Option<String>),
 }
 
 impl Refused {
@@ -271,6 +273,11 @@ impl Refused {
                 "its objects refer to each other in chains of more than \
                  {MAX_REFERENCE_CHAIN} references or in a circle (a hostile or broken file)"
             ),
+            Refused::Panicked(at) => {
+                // Never the panic message: it can hold the file's bytes.
+                tracing::warn!(doc = %id, at = ?at, "the PDF parser stopped (it panicked)");
+                return Error::bad_request(format!("document `{id}`: the PDF could not be read"));
+            }
             Refused::Unreadable(e) => {
                 tracing::warn!(doc = %id, error = %e, "a PDF could not be read");
                 return Error::bad_request(format!("document `{id}`: the PDF could not be read"));
@@ -330,7 +337,7 @@ pub(crate) async fn pdf_text(
             .spawn(move || {
                 // Held until the parse ends, also after a timeout.
                 let _slot = slot;
-                let (text, problems) = quietly(|| extract(&bytes, limits));
+                let (text, problems) = quietly(|| silently(|| extract(&bytes, limits)));
                 if problems > 0 {
                     tracing::debug!(doc = %doc, problems,
                         "the PDF parser reported problems with the file (not logged one by one)");
@@ -402,6 +409,53 @@ fn quietly<T>(f: impl FnOnce() -> T) -> (T, usize) {
     let quiet = tracing::Dispatch::new(Quiet(count.clone()));
     let out = tracing::dispatcher::with_default(&quiet, f);
     (out, count.load(Ordering::Relaxed))
+}
+
+thread_local! {
+    /// Whether this thread runs the PDF parser (see [`silently`]).
+    static PARSING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Where the parser last panicked on this thread (`file:line`).
+    static PANICKED_AT: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Installs, once, a panic hook that keeps panics of the PDF parser off
+/// stderr: their messages come from pdf-extract and lopdf and can hold
+/// the file's bytes raw (line breaks, terminal escapes, megabytes of an
+/// array), which would bypass [`Quiet`] and forge or flood the log. On a
+/// thread inside [`silently`] it only records where the panic happened;
+/// every other panic goes to the hook that was installed before. An
+/// application that replaces the panic hook later loses this.
+fn silence_parser_panics() {
+    static HOOK: std::sync::Once = std::sync::Once::new();
+    HOOK.call_once(|| {
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            if PARSING.try_with(std::cell::Cell::get).unwrap_or(false) {
+                let at = info
+                    .location()
+                    .map(|l| format!("{}:{}", l.file(), l.line()));
+                let _ = PANICKED_AT.try_with(|p| *p.borrow_mut() = at);
+                return;
+            }
+            previous(info);
+        }));
+    });
+}
+
+/// Runs the parser `f` with its panics silenced (see
+/// [`silence_parser_panics`]) and caught: a panic is
+/// [`Refused::Panicked`], its message dropped.
+fn silently<T>(
+    f: impl FnOnce() -> std::result::Result<T, Refused>,
+) -> std::result::Result<T, Refused> {
+    silence_parser_panics();
+    PANICKED_AT.take();
+    let was = PARSING.replace(true);
+    let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+    PARSING.set(was);
+    // The payload (the message) is dropped unread.
+    out.unwrap_or_else(|_| Err(Refused::Panicked(PANICKED_AT.take())))
 }
 
 /// Checks the PDF, then extracts its text (on a blocking thread).
@@ -2649,6 +2703,42 @@ mod tests {
         assert!(text.unwrap().contains("Hello"));
         assert!(counted >= 100, "{counted}");
         assert_eq!(logged.load(Ordering::Relaxed), 0);
+    }
+
+    /// r4 F-016: a panic of the PDF parser writes nothing of the file to
+    /// stderr (pdf-extract puts the operation, raw strings included, into
+    /// its panic message). Runs itself again as a child process, whose
+    /// stderr it reads.
+    #[test]
+    fn parser_panics_write_nothing_to_stderr() {
+        const NAME: &str = "media::tests::parser_panics_write_nothing_to_stderr";
+        if std::env::var_os("PHURAX_PDF_PANIC_CHILD").is_some() {
+            let mut pdf = Pdf::new();
+            page_with_text(
+                &mut pdf,
+                b"BT /F1 12 Tf 72 720 Td [(x\nMARKER-LOG-LINE \x1b[31m)] Tj ET",
+            );
+            let bytes = pdf.table("/Root 1 0 R");
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let err = rt
+                .block_on(pdf_text("x", bytes.into(), limits(), None))
+                .unwrap_err();
+            println!("CHILD-DONE {}", err.status());
+            return;
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([NAME, "--exact", "--nocapture", "--test-threads=1"])
+            .env("PHURAX_PDF_PANIC_CHILD", "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stdout.contains("CHILD-DONE 400"), "{stdout}\n{stderr}");
+        assert!(!stderr.contains("MARKER-LOG-LINE"), "{stderr}");
+        assert!(!stderr.contains("panicked"), "{stderr}");
     }
 
     /// K67: one tenant's PDFs hold at most one slot; another tenant's get
