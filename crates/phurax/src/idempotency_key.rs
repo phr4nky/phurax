@@ -1092,26 +1092,85 @@ impl Held {
         }
     }
 
+    /// Records the outcome for `ttl`. Runs in its own task, so a request
+    /// cancelled now does not leave only the short running claim behind
+    /// (whose expiry would let a retry run the request again), and tries
+    /// again on a store error while the claim still holds.
     async fn complete(mut self, record: &Record, ttl: Duration) {
         self.armed = false;
         let value = record.encode();
-        if let Err(e) = self
-            .store
-            .replace_for(&self.caller, &self.key, &self.value, &value, ttl)
-            .await
-        {
+        let unkept = Record::Unkept {
+            fingerprint: *record.fingerprint(),
+        }
+        .encode();
+        let (store, caller, key, current) = (
+            self.store.clone(),
+            std::mem::take(&mut self.caller),
+            std::mem::take(&mut self.key),
+            std::mem::take(&mut self.value),
+        );
+        let task = tokio::spawn(async move {
+            let mut last = None;
+            for wait in [0, 50, 250, 1000] {
+                if wait > 0 {
+                    tokio::time::sleep(Duration::from_millis(wait)).await;
+                }
+                match record_outcome(&*store, &caller, &key, &current, &value, &unkept, ttl).await {
+                    Ok(()) => return,
+                    Err(e) => last = Some(e),
+                }
+            }
+            count("complete_failed");
+            if let Some(e) = last {
+                tracing::error!(error = %e, "idempotency: recording a response failed; the running claim expires on its own and a retry then runs the request again");
+            }
+        });
+        let _ = task.await;
+    }
+}
+
+/// Replaces the claim `current` with `value` (with `unkept` when the store
+/// refuses `value`), then checks that the key holds it: a store's replace
+/// does nothing when the claim is gone (it expired while the request ran),
+/// and then the outcome is stored as a new key, if the key is still free.
+async fn record_outcome(
+    store: &dyn IdempotencyStore,
+    caller: &str,
+    key: &str,
+    current: &[u8],
+    value: &[u8],
+    unkept: &[u8],
+    ttl: Duration,
+) -> Result<()> {
+    let stored = match store.replace_for(caller, key, current, value, ttl).await {
+        Ok(()) => value,
+        Err(e) if e.status() == StatusCode::PAYLOAD_TOO_LARGE => {
             // Too large for the store: keep the key used, without response.
-            let unkept = Record::Unkept {
-                fingerprint: *record.fingerprint(),
-            }
-            .encode();
-            if let Err(e2) = self
-                .store
-                .replace_for(&self.caller, &self.key, &self.value, &unkept, ttl)
-                .await
-            {
-                tracing::warn!(error = %e, error2 = %e2, "idempotency: storing a response failed; the key is released when it expires");
-            }
+            store.replace_for(caller, key, current, unkept, ttl).await?;
+            unkept
+        }
+        Err(e) => return Err(e),
+    };
+    match store.put_new_for(caller, key, stored, ttl).await? {
+        Some(held) if held == stored => Ok(()),
+        // The replace did not happen although the claim holds: try again.
+        Some(held) if held == current => Err(Error::unavailable(
+            "the idempotency store did not record the response",
+        )),
+        None => {
+            tracing::warn!(
+                "idempotency: the running claim expired before the request completed; its response is kept now \
+                 (raise http.request_timeout_secs' margin or make the handler faster)"
+            );
+            Ok(())
+        }
+        Some(_) => {
+            count("claim_lost");
+            tracing::warn!(
+                "idempotency: the running claim expired before the request completed, and a retry took the key: \
+                 the request may have run twice"
+            );
+            Ok(())
         }
     }
 }
@@ -2678,6 +2737,97 @@ mod tests {
                 .push(format!("remove_for {caller}"));
             self.inner.remove(key, current)
         }
+    }
+
+    /// A store that fails its first `n` replaces (a Redis blip).
+    struct Flaky {
+        inner: MemoryIdempotencyStore,
+        fail: std::sync::atomic::AtomicUsize,
+    }
+
+    impl IdempotencyStore for Flaky {
+        fn put_new<'a>(
+            &'a self,
+            key: &'a str,
+            value: &'a [u8],
+            ttl: Duration,
+        ) -> BoxFuture<'a, Result<Option<Vec<u8>>>> {
+            self.inner.put_new(key, value, ttl)
+        }
+        fn replace<'a>(
+            &'a self,
+            key: &'a str,
+            current: &'a [u8],
+            value: &'a [u8],
+            ttl: Duration,
+        ) -> BoxFuture<'a, Result<()>> {
+            if self
+                .fail
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .is_ok()
+            {
+                return Box::pin(async { Err(Error::unavailable("blip")) });
+            }
+            self.inner.replace(key, current, value, ttl)
+        }
+        fn remove<'a>(&'a self, key: &'a str, current: &'a [u8]) -> BoxFuture<'a, Result<()>> {
+            self.inner.remove(key, current)
+        }
+    }
+
+    /// A completion that fails for a moment, or comes after the running
+    /// claim expired, is still recorded: a retry gets the response, the
+    /// request does not run a second time.
+    #[tokio::test]
+    async fn a_completion_is_recorded_after_a_blip_or_a_lost_claim() {
+        let done = Record::Done {
+            fingerprint: [1; 32],
+            status: 201,
+            headers: Vec::new(),
+            body: b"paid".to_vec(),
+        };
+        let ttl = Duration::from_secs(60);
+        // Two failed replaces, then the store answers again.
+        let store = Arc::new(Flaky {
+            inner: MemoryIdempotencyStore::default(),
+            fail: 2.into(),
+        });
+        assert_eq!(
+            store.put_new_for("p", "k", b"run", ttl).await.unwrap(),
+            None
+        );
+        let held = Held {
+            store: store.clone(),
+            caller: "p".into(),
+            key: "k".into(),
+            value: b"run".to_vec(),
+            armed: true,
+        };
+        held.complete(&done, ttl).await;
+        assert_eq!(
+            store.put_new_for("p", "k", b"retry", ttl).await.unwrap(),
+            Some(done.encode())
+        );
+        // The claim expired while the request ran: kept as a new key.
+        let store = Arc::new(MemoryIdempotencyStore::default());
+        store
+            .put_new_for("p", "k", b"run", Duration::from_millis(10))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let held = Held {
+            store: store.clone(),
+            caller: "p".into(),
+            key: "k".into(),
+            value: b"run".to_vec(),
+            armed: true,
+        };
+        held.complete(&done, ttl).await;
+        assert_eq!(
+            store.put_new_for("p", "k", b"retry", ttl).await.unwrap(),
+            Some(done.encode())
+        );
+        assert_consistent(&store);
     }
 
     /// Completing, releasing and dropping a held key tell the store
