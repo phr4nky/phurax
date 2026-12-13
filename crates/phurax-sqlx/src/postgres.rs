@@ -5,7 +5,8 @@
 use async_trait::async_trait;
 use phurax_core::db::{
     ApiKeyRecord, ApiKeyStore, Backlog, LockStore, OutboxBatch, OutboxEntry, OutboxRecord,
-    OutboxRow, OutboxStore, ProcessedStore, SubjectKeyStore,
+    OutboxRow, OutboxStore, ProcessedStore, SubjectKeyStore, outbox_in_order, outbox_ordered_count,
+    outbox_ordered_sql,
 };
 use phurax_core::{BoxFuture, Config, Error, Result};
 use sqlx::postgres::{PgConnectOptions, PgConnection};
@@ -212,6 +213,31 @@ pub async fn write_outbox(conn: &mut Connection, record: OutboxRecord<'_>) -> Re
     Ok(())
 }
 
+/// The claimed rows the relay may send (see `outbox_in_order`). The plain
+/// read also sees the rows other relays hold. Rows left out stay locked
+/// until the batch ends.
+async fn in_order(
+    tx: &mut PgConnection,
+    rows: Vec<OutboxRow>,
+    max_attempts: i32,
+) -> Result<Vec<OutboxRow>> {
+    let n = outbox_ordered_count(&rows);
+    if n == 0 {
+        return Ok(rows);
+    }
+    let sql = format!(
+        "SELECT id FROM phurax_outbox WHERE attempts < $1 AND {} ORDER BY id LIMIT $2",
+        outbox_ordered_sql("topic")
+    );
+    let head: Vec<i64> = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+        .bind(max_attempts)
+        .bind(n as i64)
+        .fetch_all(tx)
+        .await
+        .map_err(Error::internal)?;
+    Ok(outbox_in_order(rows, &head).0)
+}
+
 struct Batch {
     tx: sqlx::Transaction<'static, Postgres>,
     rows: Vec<OutboxRow>,
@@ -272,6 +298,7 @@ impl OutboxStore for Db {
                 message_id: r.get("message_id"),
             })
             .collect();
+        let rows = in_order(&mut tx, rows, max_attempts).await?;
         Ok(Box::new(Batch { tx, rows }))
     }
 

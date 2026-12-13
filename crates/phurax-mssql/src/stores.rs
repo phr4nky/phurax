@@ -7,7 +7,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use phurax_core::db::{
     ApiKeyRecord, ApiKeyStore, Backlog, LockStore, OutboxBatch, OutboxEntry, OutboxRecord,
-    OutboxRow, OutboxStore, ProcessedStore, SubjectKeyStore, format_utc_millis,
+    OutboxRow, OutboxStore, ProcessedStore, SubjectKeyStore, format_utc_millis, outbox_in_order,
+    outbox_ordered_count, outbox_ordered_sql,
 };
 use phurax_core::{BoxFuture, Error, Result};
 use tiberius::ToSql;
@@ -122,6 +123,32 @@ pub async fn write_outbox(conn: &mut Connection, record: OutboxRecord<'_>) -> Re
     Ok(())
 }
 
+/// The claimed rows the relay may send (see `outbox_in_order`). The read
+/// takes shared locks, which the other relays' `UPDLOCK`s allow, so it sees
+/// the rows they hold; the topic is compared byte-wise. Rows left out stay
+/// locked until the batch ends.
+async fn in_order(
+    tx: &mut Transaction,
+    rows: Vec<OutboxRow>,
+    max_attempts: i32,
+) -> Result<Vec<OutboxRow>> {
+    let n = outbox_ordered_count(&rows) as i64;
+    if n == 0 {
+        return Ok(rows);
+    }
+    let sql = format!(
+        "SELECT TOP (@P1) id FROM phurax_outbox WHERE attempts < @P2 AND {} ORDER BY id",
+        outbox_ordered_sql("topic COLLATE Latin1_General_100_BIN2")
+    );
+    let head = tx
+        .fetch(&sql, &[&n, &max_attempts])
+        .await?
+        .iter()
+        .map(|r| column::<i64>(r, "id"))
+        .collect::<Result<Vec<_>>>()?;
+    Ok(outbox_in_order(rows, &head).0)
+}
+
 struct Batch {
     tx: Transaction,
     rows: Vec<OutboxRow>,
@@ -182,6 +209,7 @@ impl OutboxStore for Db {
             .iter()
             .map(outbox_row)
             .collect::<Result<Vec<_>>>()?;
+        let rows = in_order(&mut tx, rows, max_attempts).await?;
         Ok(Box::new(Batch { tx, rows }))
     }
 

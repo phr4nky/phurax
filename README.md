@@ -3313,9 +3313,11 @@ tx.commit().await?; // the order and its message, or neither
 - Delivery is **at least once**: a crash between sending and deleting sends a message again, with
   the same message id, so `idempotent` consumers skip it. `outbox.publish_with_id` records your own
   id.
-- Failures are retried with exponential backoff (`max_backoff_secs`, 300). After `max_attempts`
-  (50) a message is given up: it is logged as an error, kept with `last_error`, and counted by
-  `outbox.failed()`.
+- Failures are retried with exponential backoff (`max_backoff_secs`, 300). No later message is sent
+  before a failed one, nor while another relay still sends an older one: a relay sends a message
+  only when no older message is pending. After `max_attempts` (50) a message is given up: it is
+  logged as an error, kept with `last_error`, and counted by `outbox.failed()`, and the messages
+  after it go on. Webhook deliveries, mails and tasks are independent of this order.
 - Topic and size are checked when the message is recorded. The trace context of the
   transaction is continued when the message is sent.
 - `[outbox]` settings: `poll_interval_ms` (500), `batch_size` (100), `max_backoff_secs`,

@@ -9,7 +9,8 @@ use async_trait::async_trait;
 use oracle::sql_type::{IntervalDS, OracleType, ToSql};
 use phurax_core::db::{
     ApiKeyRecord, ApiKeyStore, Backlog, LockStore, OutboxBatch, OutboxEntry, OutboxRecord,
-    OutboxRow, OutboxStore, ProcessedStore, SubjectKeyStore,
+    OutboxRow, OutboxStore, ProcessedStore, SubjectKeyStore, outbox_in_order, outbox_ordered_count,
+    outbox_ordered_sql,
 };
 use phurax_core::{BoxFuture, Error, Result};
 
@@ -305,7 +306,35 @@ fn claim(conn: &oracle::Connection, limit: usize, max_attempts: i32) -> Result<V
             message_id: r.get(6).map_err(db_error)?,
         });
     }
-    Ok(out)
+    drop(stmt);
+    in_order(conn, out, max_attempts)
+}
+
+/// The claimed rows the relay may send (see `outbox_in_order`). The plain
+/// read also sees the rows other relays hold. Rows left out stay locked
+/// until the batch ends.
+fn in_order(
+    conn: &oracle::Connection,
+    rows: Vec<OutboxRow>,
+    max_attempts: i32,
+) -> Result<Vec<OutboxRow>> {
+    let n = outbox_ordered_count(&rows) as i64;
+    if n == 0 {
+        return Ok(rows);
+    }
+    let sql = format!(
+        "SELECT id FROM phurax_outbox WHERE attempts < :1 AND {} ORDER BY id \
+         FETCH FIRST :2 ROWS ONLY",
+        outbox_ordered_sql("topic")
+    );
+    let mut head = Vec::new();
+    for id in conn
+        .query_as::<i64>(&sql, &[&max_attempts, &n])
+        .map_err(db_error)?
+    {
+        head.push(id.map_err(db_error)?);
+    }
+    Ok(outbox_in_order(rows, &head).0)
 }
 
 // ------------------------------------------------------------- idempotency

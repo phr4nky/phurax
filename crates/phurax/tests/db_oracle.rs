@@ -258,7 +258,9 @@ async fn outbox_limits(db: &Db) {
         phurax::db::write_outbox(
             &mut tx,
             OutboxRecord {
-                topic: "limits",
+                // Independent rows (tasks): ordered ones behind the first
+                // relay's rows would wait for them (see `db.rs`).
+                topic: "phurax.tasks.limits",
                 key: None,
                 trace: "[]",
                 payload: &big,
