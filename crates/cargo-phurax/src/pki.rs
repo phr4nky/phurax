@@ -155,6 +155,16 @@ fn git_ignores(root: &Path, git_dir: &Path, rel: &Path) -> Option<bool> {
     }
 }
 
+/// Whether git tracks `rel` in the work tree `root` (`None`: git could not
+/// tell).
+fn git_tracks(root: &Path, git_dir: &Path, rel: &Path) -> Option<bool> {
+    match git_status(root, git_dir, &["ls-files", "--error-unmatch"], rel) {
+        Some(0) => Some(true),
+        Some(1) => Some(false),
+        _ => None,
+    }
+}
+
 /// One segment of a `.dockerignore` pattern.
 enum Segment {
     /// `**`: any number of directories.
@@ -509,6 +519,22 @@ fn not_committable(dir: &Path, key: &Path, allow: bool) -> Result<Option<String>
     }
 }
 
+/// The warning for a CA key that git tracks: everyone who can read the
+/// repository can sign certificates this CA's trust accepts.
+fn tracked_ca_key(dir: &Path) -> Option<String> {
+    let key = dir.canonicalize().ok()?.join("ca.key");
+    let (root, git_dir) = work_tree(key.parent()?)?;
+    let rel = key.strip_prefix(&root).ok()?;
+    (git_tracks(&root, &git_dir, rel) == Some(true)).then(|| {
+        format!(
+            "warning: {} is committed to git: everyone who can read the repository can sign \
+             certificates with this CA. Create a new CA outside the repository (`pki ca --dir`), \
+             trust that one, and remove this key from the repository and its history.\n\n",
+            crate::term::safe(&key.display().to_string())
+        )
+    })
+}
+
 fn validity(params: &mut rcgen::CertificateParams, days: u32) -> Result<()> {
     if !(1..=36_500).contains(&days) {
         bail!("--days: use 1 to 36500");
@@ -608,17 +634,20 @@ pub fn issue(
             );
         }
     }
+    // Regular files of a sane size only: `dir` may be in a checkout someone
+    // else wrote, which can point a link anywhere (`/dev/zero`).
     let read = |f: &str| {
         let path = dir.join(f);
-        fs::read_to_string(&path).with_context(|| {
+        crate::fsx::read_checkout(&path).with_context(|| {
             format!(
                 "cannot read {}: create the CA first with `cargo-phurax pki ca`",
-                path.display()
+                crate::term::safe(&path.display().to_string())
             )
         })
     };
     let ca_cert = read("ca.crt")?;
     let ca_key = CaKey::read(&read("ca.key")?)?;
+    let tracked = tracked_ca_key(dir);
     let mut params = rcgen::CertificateParams::new(names.clone())?;
     params.distinguished_name = rcgen::DistinguishedName::new();
     params
@@ -655,12 +684,13 @@ pub fn issue(
     create(&key_path, &key.serialize_pem(), true)?;
     create(&crt, &cert.pem(), false)?;
     Ok(format!(
-        "{}Certificate for {} ({days} days, {}):\n\n  {}\n  {}\n\nAs a server:\n\n[server.tls]\n\
+        "{}{}Certificate for {} ({days} days, {}):\n\n  {}\n  {}\n\nAs a server:\n\n[server.tls]\n\
          cert_file = \"{}\"\nkey_file = \"{}\"\n\nAs a client of another Phurax service:\n\n\
          [rest_clients.<name>.tls]\nclient_cert = \"{}\"\nclient_key = \"{}\"\nca_cert = \"{}\"\n\n\
          The service it calls maps it to a principal:\n\n[auth.mtls.clients.<name>]\nname = \
          \"{name}\"\nroles = [\"service\"]\n\nIn Kubernetes, mount both files from a secret; the \
          server reloads them when they change.\n",
+        tracked.unwrap_or_default(),
         warning.unwrap_or_default(),
         names.join(", "),
         match usage {
@@ -811,6 +841,49 @@ mod tests {
             out.contains("warning") && out.contains("could not tell"),
             "{out}"
         );
+        fs::remove_dir_all(repo).unwrap();
+    }
+
+    /// `pki issue` reads the CA only from regular files, and warns when
+    /// git tracks the CA key.
+    #[test]
+    fn issue_reads_the_ca_from_regular_files_and_warns_when_it_is_committed() {
+        let dir = tmp();
+        ca(&dir, "test CA", 30, false, false).unwrap();
+        #[cfg(unix)]
+        {
+            let linked = tmp();
+            std::os::unix::fs::symlink(dir.join("ca.crt"), linked.join("ca.crt")).unwrap();
+            std::os::unix::fs::symlink(dir.join("ca.key"), linked.join("ca.key")).unwrap();
+            let err = format!(
+                "{:#}",
+                issue(&linked, "a.internal", &[], Usage::Server, 30, false).unwrap_err()
+            );
+            assert!(err.contains("symbolic link"), "{err}");
+            assert!(!linked.join("a.internal.key").exists());
+            fs::remove_dir_all(linked).unwrap();
+        }
+        let out = issue(&dir, "b.internal", &[], Usage::Server, 30, false).unwrap();
+        assert!(!out.contains("committed"), "{out}");
+        fs::remove_dir_all(&dir).unwrap();
+
+        let repo = tmp();
+        let git = |args: &[&str]| {
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(args)
+                .output()
+                .is_ok_and(|o| o.status.success())
+        };
+        if !git(&["init", "-q"]) {
+            return;
+        }
+        let pki = repo.join("pki");
+        ca(&pki, "test CA", 30, false, true).unwrap();
+        assert!(git(&["add", "-f", "pki/ca.key"]));
+        let out = issue(&pki, "c.internal", &[], Usage::Server, 30, true).unwrap();
+        assert!(out.contains("committed to git"), "{out}");
         fs::remove_dir_all(repo).unwrap();
     }
 
