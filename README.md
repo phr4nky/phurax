@@ -3812,7 +3812,8 @@ pub async fn product(&self, id: Uuid, tenant: Tenant) -> Result<Product> { … }
 - If Redis is down, values are computed without the cache: Redis never takes the application
   down with it. `invalidate` removes the entries for every instance, also when called on an
   instance that has not used that cache yet (it then returns `true` for any name and leaves a
-  generation key for it); `invalidate_all` also clears caches under the prefix that this instance
+  generation key for it). It returns `false` when Redis could not be reached: the old entries may
+  then be served until their `ttl`, so call it again. `invalidate_all` also clears caches under the prefix that this instance
   never used. A load that began before it does not store its stale value afterwards (each cache
   keeps a generation counter).
 
