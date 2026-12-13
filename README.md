@@ -2787,7 +2787,9 @@ pub struct Customer {
   `whsk_` webhook keys), `WAIT` (no post-quantum replacement yet: JWT and DPoP signatures, passkeys)
   or `EXT` (others decide: certificates of the servers it calls, Ed25519 webhooks from a sender).
   Its own `[server.tls]` certificates count by their algorithm: ML-DSA from `cargo-phurax pki` is
-  quantum-safe, classical ones are `FIX`.
+  quantum-safe, classical ones are `FIX`. A file counts as ML-DSA only when the first certificate's
+  key is ML-DSA and every certificate in it is signed with ML-DSA (a classical key signed by an
+  ML-DSA CA is `FIX`).
   `cargo-phurax verify --quantum` (or `cargo-phurax cbom --check` alone, for CI) fails on `FIX`
   with the prod configuration. Keeping one for now takes a written reason, recorded in the CBOM:
 
