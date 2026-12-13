@@ -710,8 +710,8 @@ let reply = self.agent.run(&principal, question).await?;   // AgentReply { text,
   reach the model as an error id only; results are capped at 100,000 characters.
 - **Bounded and audited.** At most `max_steps` model turns (default 10), then an error. Every
   tool call is an audit event (`agent.tool <name>`) and counted in `llm_agent_tool_calls_total`.
-- **Checked at startup**: unknown tools, models or undeclared uses stop the application with
-  the fix. Agents appear in the AI register (`/q/dev/ai`).
+- **Checked at startup**: unknown tools, models or undeclared uses, and two agents with the same
+  type name (agents are found by it), stop the application with the fix. Agents appear in the AI register (`/q/dev/ai`).
 
 `agent.chat(Chat::new()…)` runs it on a whole conversation. In tests, `provider = "mock"`
 calls a tool when the question contains `call:<tool> {json}`.

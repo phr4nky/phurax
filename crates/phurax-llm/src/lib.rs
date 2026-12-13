@@ -2178,6 +2178,7 @@ impl Extension for LlmExtension {
         };
         let secrets = container.try_get::<Secrets>().map(|s| (*s).clone());
         let llm = Llm::build(config, secrets, store, approvals)?;
+        agent::check_unique(&agent::agents())?;
         // Tools that agents call only after an approval: the MCP server
         // does not serve them without that review.
         let mut approval_tools: Vec<String> = agent::agents()
