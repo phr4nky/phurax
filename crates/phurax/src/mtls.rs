@@ -30,8 +30,10 @@
 //!   `PUT`, `PATCH`, `DELETE`, …) that a browser marks as not same-origin
 //!   (`Sec-Fetch-Site` other than `same-origin` or `none`, or an `Origin`
 //!   other than this server's own `https` origin, same host and port) is
-//!   refused with `403` when the certificate names a client. Services do not
-//!   send these headers and are not affected.
+//!   refused with `403` when the certificate names a client. So is a changing
+//!   request with a `Cookie` but neither header (a browser that does not say
+//!   where the request comes from). Services send none of these headers and
+//!   are not affected.
 //! - The certificate is checked again on every request of an open
 //!   connection: once it expires, or a reloaded revocation list revokes it,
 //!   its requests are refused with `401`. WebSockets, streamed responses and
@@ -211,7 +213,11 @@ fn cross_site_change(method: &Method, headers: &HeaderMap, authority: Option<&st
     }
     // Older browsers: an Origin header that is not this server's own.
     match text("origin") {
-        None => false,
+        // Neither header: services send none, so the request passes, unless
+        // it carries a cookie. That is a browser (services authenticate with
+        // their certificate) that says nothing about where the request comes
+        // from: refused rather than trusted.
+        None => headers.contains_key(header::COOKIE),
         Some(origin) => {
             let host = text("host").or(authority).unwrap_or_default();
             !same_origin(origin, host)
@@ -453,6 +459,20 @@ mod tests {
             &[("origin", "https://api.shop.internal")]
         ));
         assert!(!refused(Method::POST, &[]));
+        // A browser (it sends cookies) that says nothing about the site: refused.
+        assert!(refused(Method::POST, &[("cookie", "session=x")]));
+        assert!(!refused(
+            Method::POST,
+            &[("cookie", "session=x"), ("sec-fetch-site", "same-origin")]
+        ));
+        assert!(!refused(
+            Method::POST,
+            &[
+                ("cookie", "session=x"),
+                ("origin", "https://api.shop.internal")
+            ]
+        ));
+        assert!(!refused(Method::GET, &[("cookie", "session=x")]));
         // Reading is not changing.
         assert!(!refused(Method::GET, &[("sec-fetch-site", "cross-site")]));
     }
@@ -548,6 +568,31 @@ mod tests {
         );
     }
 
+    /// A client certificate is a sender constraint: the principal carries
+    /// its thumbprint, so a WebSocket ticket issued to it is no bearer
+    /// credential. Redeemed without the certificate (or with another one)
+    /// it opens nothing.
+    #[cfg(feature = "websockets")]
+    #[tokio::test]
+    async fn tickets_of_a_certificate_principal_need_the_certificate() {
+        use phurax_web::ws::{MemoryTicketStore, WsTickets};
+        let client = client("billing", "billing.shop.internal");
+        let cert = cert(&["billing.shop.internal"]);
+        let p = principal_for(&client, &cert, std::time::SystemTime::now());
+        assert_eq!(
+            p.claims.pointer("/cnf/x5t#S256").and_then(|v| v.as_str()),
+            Some(cert.thumbprint().0.as_str())
+        );
+        let tickets = WsTickets::new(
+            Arc::new(MemoryTicketStore::new(10)),
+            std::time::Duration::from_secs(30),
+        );
+        let ticket = tickets.issue(&p).await.unwrap();
+        let id = ticket.protocol.strip_prefix("phurax.ticket.").unwrap();
+        // Without a connection certificate (a stolen ticket): refused.
+        assert!(tickets.redeem(id).await.unwrap().is_none());
+    }
+
     #[test]
     fn certificates_name_one_client_exactly() {
         // In key order `admin-svc` comes first.
@@ -579,31 +624,6 @@ mod tests {
             "ambiguous [\"admin-svc\", \"billing\"]"
         );
         assert_eq!(who(&clients, &cert(&["reports.shop.internal"])), "unknown");
-    }
-
-    /// A client certificate is a sender constraint: the principal carries
-    /// its thumbprint, so a WebSocket ticket issued to it is no bearer
-    /// credential. Redeemed without the certificate (or with another one)
-    /// it opens nothing.
-    #[cfg(feature = "websockets")]
-    #[tokio::test]
-    async fn tickets_of_a_certificate_principal_need_the_certificate() {
-        use phurax_web::ws::{MemoryTicketStore, WsTickets};
-        let client = client("billing", "billing.shop.internal");
-        let cert = cert(&["billing.shop.internal"]);
-        let p = principal_for(&client, &cert, std::time::SystemTime::now());
-        assert_eq!(
-            p.claims.pointer("/cnf/x5t#S256").and_then(|v| v.as_str()),
-            Some(cert.thumbprint().0.as_str())
-        );
-        let tickets = WsTickets::new(
-            Arc::new(MemoryTicketStore::new(10)),
-            std::time::Duration::from_secs(30),
-        );
-        let ticket = tickets.issue(&p).await.unwrap();
-        let id = ticket.protocol.strip_prefix("phurax.ticket.").unwrap();
-        // Without a connection certificate (a stolen ticket): refused.
-        assert!(tickets.redeem(id).await.unwrap().is_none());
     }
 
     #[test]
