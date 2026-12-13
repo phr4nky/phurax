@@ -529,9 +529,7 @@ pub fn check_clause(what: &str, sql: &str, syntax: SqlSyntax) -> Result<()> {
         if syntax.dollar_quotes
             && c == '$'
             && !ident(before)
-            && chars
-                .peek()
-                .is_some_and(|n| *n == '$' || n.is_alphabetic() || *n == '_')
+            && chars.peek().is_some_and(|n| dollar_tag_start(*n))
         {
             return refuse("dollar-quoted strings are not allowed");
         }
@@ -574,6 +572,14 @@ pub fn check_clause(what: &str, sql: &str, syntax: SqlSyntax) -> Result<()> {
         return refuse("unbalanced parentheses");
     }
     Ok(())
+}
+
+/// Whether `c` after a `$` opens a PostgreSQL dollar quote: a second `$` or
+/// the first character of a tag. PostgreSQL's lexer (`dolq_start`) takes
+/// ASCII letters, `_` and every byte from 0x80 up, so any non-ASCII
+/// character counts, whether or not it is a letter.
+fn dollar_tag_start(c: char) -> bool {
+    c == '$' || c == '_' || c.is_ascii_alphabetic() || !c.is_ascii()
 }
 
 #[cfg(test)]
@@ -659,6 +665,11 @@ mod clause_tests {
             ("a = $$'$$) OR (1=1 OR b = $$'$$", SqlSyntax::STANDARD),
             ("a = $x$'$x$) OR (1=1 OR b = $x$'$x$", SqlSyntax::STANDARD),
             ("a = $_$x$_$", SqlSyntax::STANDARD),
+            // PostgreSQL tags may start with any non-ASCII character
+            // (`dolq_start` takes the bytes 0x80-0xFF), not only letters.
+            ("a = $€$'$€$) OR (1=1 OR b = $€$'$€$", SqlSyntax::STANDARD),
+            ("a = $\u{1F600}$x$\u{1F600}$", SqlSyntax::STANDARD),
+            ("a = $\u{0661}$x$\u{0661}$", SqlSyntax::STANDARD),
             // Oracle q-quotes: `q'[')]'` hides the `)`.
             ("a = q'[') OR (1=1 OR b = ']'", SqlSyntax::STANDARD),
             ("a = Q'{x}'", SqlSyntax::STANDARD),
