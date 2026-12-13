@@ -3578,6 +3578,7 @@ characters escaped (`\u{1b}`), so a tampered log cannot hide its errors on the t
 
 - Each record names its chain (one per running instance), its sequence number and the SHA-256
   hash of the record before it: an altered, removed, inserted or reordered record breaks the chain.
+  A record after a chain's stop record is an error (a writer never continues a stopped chain).
   The start of a chain, a checkpoint every `checkpoint_secs` (60) or `checkpoint_every` (1000)
   records, and the stop at shutdown are signed, so the chain cannot be computed again without the
   signing key. Records of format v2 sign their whole content (chain, sequence, previous hash,
