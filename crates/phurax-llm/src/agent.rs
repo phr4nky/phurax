@@ -738,7 +738,50 @@ impl Agent {
                         .and_then(|p| self.llm.inner.purposes.get(p)),
                 )
                 .1;
-            let calls = std::mem::take(&mut reply.tool_calls)
+            // At most `[llm] max_tool_calls_per_turn` calls of one turn
+            // run; the model is told the others did not.
+            let mut proposed = std::mem::take(&mut reply.tool_calls);
+            let skipped = proposed.split_off(proposed.len().min(self.llm.inner.max_tool_calls));
+            let mut results = Vec::new();
+            if !skipped.is_empty() {
+                tracing::warn!(
+                    agent = spec.name,
+                    skipped = skipped.len(),
+                    "too many tool calls in one model turn (llm.max_tool_calls_per_turn)"
+                );
+            }
+            for c in skipped {
+                let content = format!(
+                    "not run: at most {} tool calls of one turn run \
+                     (llm.max_tool_calls_per_turn); call it again in the next turn if needed",
+                    self.llm.inner.max_tool_calls
+                );
+                run.steps.push(AgentStep {
+                    tool: c.name.clone(),
+                    ok: false,
+                });
+                emit(AgentEvent::ToolCall {
+                    id: c.id.clone(),
+                    name: c.name.clone(),
+                    input: c.input.clone(),
+                });
+                emit(AgentEvent::ToolResult {
+                    id: c.id.clone(),
+                    content: content.clone(),
+                    ok: false,
+                });
+                asked.push(Part::ToolUse {
+                    id: c.id.clone(),
+                    name: c.name,
+                    input: c.input,
+                });
+                results.push(Part::ToolResult {
+                    id: c.id,
+                    content,
+                    is_error: true,
+                });
+            }
+            let calls = proposed
                 .into_iter()
                 .map(|c| {
                     let mut input = c.input;
@@ -768,7 +811,6 @@ impl Agent {
                     }
                 })
                 .collect();
-            let mut results = Vec::new();
             if let Some(reply) = self
                 .calls(
                     &mut run,

@@ -1440,6 +1440,52 @@ mod agents {
                "usage": {"input_tokens": 20, "output_tokens": 5}})
     }
 
+    /// K47: one model turn runs at most `max_tool_calls_per_turn` calls;
+    /// the model is told the others did not run.
+    #[tokio::test]
+    async fn tool_calls_per_turn_are_capped() {
+        let (fake, base) = fake().await;
+        let c = container(config_with(&base, "max_tool_calls_per_turn = 2", "")).await;
+        let agent = Agent::build(&c, ORDERS).await.unwrap();
+        let calls: Vec<Value> = (0..5)
+            .map(|i| {
+                json!({"type": "tool_use", "id": format!("tu_{i}"), "name": "t_find_order",
+                "input": {"email": format!("cap{i}@example.org")}})
+            })
+            .collect();
+        fake.queue(200, tool_use(Value::Array(calls)));
+        fake.queue(200, anthropic_text("Done.", 30, 6));
+        let reply = agent
+            .run(&support("acme"), "Look up five orders")
+            .await
+            .unwrap();
+        let asked = ORDERS_ASKED.lock().unwrap().clone();
+        let ran = (0..5)
+            .filter(|i| {
+                asked
+                    .iter()
+                    .any(|a| a["email"] == format!("cap{i}@example.org"))
+            })
+            .count();
+        assert_eq!(ran, 2, "{asked:?}");
+        assert_eq!(reply.steps.iter().filter(|s| s.ok).count(), 2);
+        assert_eq!(reply.steps.len(), 5);
+        let seen = fake.seen();
+        let results = seen[1].2["messages"][2]["content"]
+            .as_array()
+            .unwrap()
+            .clone();
+        assert_eq!(results.len(), 5, "every call gets a result");
+        assert_eq!(results.iter().filter(|r| r["is_error"] == true).count(), 3);
+        assert!(
+            Llm::from_config(&config_with(&base, "max_tool_calls_per_turn = 0", ""))
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("llm.max_tool_calls_per_turn")
+        );
+    }
+
     #[tokio::test]
     async fn runs_tools_as_the_caller_with_personal_data_kept_inside() {
         let (fake, base) = fake().await;

@@ -586,6 +586,9 @@ pub struct LlmConfig {
     /// `[llm.approvals]`: who decides on calls of `#[agent(approve = …)]`
     /// tools (see [`approval`]).
     pub approvals: ApprovalsConfig,
+    /// The most tool calls an [`Agent`] runs of one model turn (default 16,
+    /// 1 to 1000): the calls beyond it are not run, the model is told so.
+    pub max_tool_calls_per_turn: Option<u32>,
 }
 
 /// `[llm.approvals]`.
@@ -737,6 +740,8 @@ struct Inner {
     rerank: Option<String>,
     routes: BTreeMap<String, Route>,
     max_tokens: u32,
+    /// See [`LlmConfig::max_tool_calls_per_turn`].
+    max_tool_calls: usize,
     batch_poll: std::time::Duration,
     sanitize: bool,
     redactor: Option<pii::Redactor>,
@@ -810,6 +815,13 @@ impl Llm {
                     aibom::REGULATIONS
                 )));
             }
+        }
+        let max_tool_calls = cfg.max_tool_calls_per_turn.unwrap_or(16);
+        if !(1..=1000).contains(&max_tool_calls) {
+            return Err(Error::config(
+                "llm.max_tool_calls_per_turn: 1 to 1000 (the most tool calls an agent runs of \
+                 one model turn; default 16)",
+            ));
         }
         let network = phurax_core::NetworkConfig::load(config)?;
         let profile = config.profile();
@@ -911,6 +923,7 @@ impl Llm {
                 rerank: cfg.rerank.clone(),
                 routes,
                 max_tokens: cfg.max_tokens.unwrap_or(4096),
+                max_tool_calls: max_tool_calls as usize,
                 batch_poll: std::time::Duration::from_secs(cfg.batch_poll_secs.unwrap_or(30)),
                 sanitize: cfg.sanitize.unwrap_or(true),
                 redactor,

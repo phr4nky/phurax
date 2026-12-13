@@ -708,10 +708,12 @@ let reply = self.agent.run(&principal, question).await?;   // AgentReply { text,
 - **Tool output is data.** Results that look like a prompt injection are withheld
   (`[llm] tool_output_guard = "block"`, the default; `"sanitize"` or `"off"`); server errors
   reach the model as an error id only; results are capped at 100,000 characters.
-- **Bounded and audited.** At most `max_steps` model turns (default 10), then an error. Every
-  tool call is an audit event (`agent.tool <name>`) and counted in `llm_agent_tool_calls_total`.
+- **Bounded and audited.** At most `max_steps` model turns (default 10), then an error, and at
+  most `[llm] max_tool_calls_per_turn` tool calls of one turn (default 16, 1 to 1000; the model
+  is told the others did not run). Every tool call is an audit event (`agent.tool <name>`) and counted in `llm_agent_tool_calls_total`.
 - **Checked at startup**: unknown tools, models or undeclared uses, and two agents with the same
-  type name (agents are found by it), stop the application with the fix. Agents appear in the AI register (`/q/dev/ai`).
+  type name (agents are found by it), stop the application with the fix. Agents appear in the
+  AI register (`/q/dev/ai`).
 
 `agent.chat(Chat::new()…)` runs it on a whole conversation. In tests, `provider = "mock"`
 calls a tool when the question contains `call:<tool> {json}`.
