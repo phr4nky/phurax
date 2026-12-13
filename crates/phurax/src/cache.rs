@@ -33,7 +33,10 @@
 //! - The key is the parameters' JSON (`serde_json`), not their `Hash`/`Eq`
 //!   as in memory: two values with the same JSON share an entry. Key types
 //!   must serialize everything that tells them apart (no
-//!   `#[serde(skip)]` on such fields, no lossy custom `Serialize`).
+//!   `#[serde(skip)]` on such fields, no lossy custom `Serialize`, no
+//!   untagged enum variants with the same JSON). `Option<Option<_>>`
+//!   anywhere in a parameter type (`None` and `Some(None)` are both
+//!   `null`) is refused at compile time.
 //! - Keys are `<prefix>:<length of the cache name>:<cache name>:<SHA-256 of
 //!   the parameters>`: parameter values (e-mail addresses, tenant ids) never
 //!   appear in Redis key names, and tenants stay apart exactly as in memory.

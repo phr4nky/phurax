@@ -141,6 +141,14 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
                     }
                     _ => {}
                 }
+                if redis && let Some(nested) = nested_option(ty) {
+                    return Err(syn::Error::new(
+                        nested.span(),
+                        "#[cached(store = \"redis\")] keys by the parameters' JSON, where \
+                         `None` and `Some(None)` are both `null` and would share an entry: \
+                         use an enum (or a struct) that tells them apart",
+                    ));
+                }
                 if matches!(base, Type::ImplTrait(_)) {
                     return Err(syn::Error::new(
                         ty.span(),
@@ -198,4 +206,35 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
         __PHURAX_CACHE #owned_by .get_or_try_insert(__key, async move #block).await
     });
     Ok(quote!(#f))
+}
+
+/// The first `Option<Option<_>>` in `ty` (also inside references, tuples,
+/// arrays, slices and generic arguments): its JSON does not tell `None`
+/// from `Some(None)`.
+fn nested_option(ty: &Type) -> Option<&Type> {
+    match ty {
+        Type::Path(p) => {
+            if last_ident(ty).as_deref() == Some("Option")
+                && first_generic(ty).and_then(last_ident).as_deref() == Some("Option")
+            {
+                return Some(ty);
+            }
+            p.path.segments.iter().find_map(|seg| match &seg.arguments {
+                syn::PathArguments::AngleBracketed(args) => {
+                    args.args.iter().find_map(|a| match a {
+                        syn::GenericArgument::Type(t) => nested_option(t),
+                        _ => None,
+                    })
+                }
+                _ => None,
+            })
+        }
+        Type::Reference(r) => nested_option(&r.elem),
+        Type::Paren(p) => nested_option(&p.elem),
+        Type::Group(g) => nested_option(&g.elem),
+        Type::Tuple(t) => t.elems.iter().find_map(nested_option),
+        Type::Array(a) => nested_option(&a.elem),
+        Type::Slice(s) => nested_option(&s.elem),
+        _ => None,
+    }
 }

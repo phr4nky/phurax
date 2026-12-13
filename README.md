@@ -3559,12 +3559,15 @@ impl Invoices {
 - **Once across instances:** `webhooks.handle(name, &hook, |hook| async move { … })` claims the
   `webhook-id` in the replay store: Redis when the `redis` extension is configured
   (`replay_store = "auto"`), so a delivery is accepted once by all instances and across restarts;
-  otherwise this instance's memory. The id counts as seen only when the handler succeeds: if it
+  otherwise this instance's memory, where each receiver remembers at most its share of 100,000 ids
+  (100,000 / number of receivers; beyond that, its new deliveries get `401` until older ids pass the
+  tolerance), so a flood to one receiver never refuses another's. The id counts as seen only when
+  the handler succeeds: if it
   fails, is cancelled or panics, the id is released and the sender's retry runs. While it runs,
   the same id is refused. With Redis unreachable, deliveries get `503` (the sender retries).
 - `webhooks.verify(name, &hook)` is deprecated. It checks the same but remembers ids in this
-  instance's memory only, even with Redis configured (up to 100,000; beyond that, new ones are
-  refused), and at once: a replay to another instance or after a restart is accepted again. It logs
+  instance's memory only, even with Redis configured (each receiver up to its share of 100,000;
+  beyond that, new ones are refused), and at once: a replay to another instance or after a restart is accepted again. It logs
   a warning when a shared replay store is configured. Use `handle`.
 
 ### Field encryption
@@ -3931,9 +3934,12 @@ pub async fn product(&self, id: Uuid, tenant: Tenant) -> Result<Product> { … }
 
 - Parameters must be `Serialize`, the value `Serialize + DeserializeOwned`. The key is a SHA-256
   hash of the parameters' JSON (not their `Hash`/`Eq` as in memory: values with the same JSON
-  share an entry, so key types must not skip fields that tell them apart), so e-mail addresses or tenant ids never appear in Redis key names, and
-  tenants stay apart as in memory. Keys are `<prefix>:<length of the cache name>:<cache
-  name>:<hash>`, so caches whose names start the same never touch each other's keys.
+  share an entry, so key types must not skip fields that tell them apart, and untagged enums
+  must not have variants with the same JSON), so e-mail addresses or tenant ids never appear in
+  Redis key names, and tenants stay apart as in memory. A parameter type containing
+  `Option<Option<_>>` (`None` and `Some(None)` are both `null`) does not compile. Keys are
+  `<prefix>:<length of the cache name>:<cache name>:<hash>`, so caches whose names start the same
+  never touch each other's keys.
 - A value that no longer decodes (its type changed in a new release) counts as a miss and is
   replaced, so rolling deployments need no cache flush.
 - If Redis is down, values are computed without the cache: Redis never takes the application
