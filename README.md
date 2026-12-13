@@ -3920,9 +3920,12 @@ pub async fn product(&self, id: Uuid, tenant: Tenant) -> Result<Product> { … }
 
 - Parameters must be `Serialize`, the value `Serialize + DeserializeOwned`. The key is a SHA-256
   hash of the parameters' JSON (not their `Hash`/`Eq` as in memory: values with the same JSON
-  share an entry, so key types must not skip fields that tell them apart), so e-mail addresses or tenant ids never appear in Redis key names, and
-  tenants stay apart as in memory. Keys are `<prefix>:<length of the cache name>:<cache
-  name>:<hash>`, so caches whose names start the same never touch each other's keys.
+  share an entry, so key types must not skip fields that tell them apart, and untagged enums
+  must not have variants with the same JSON), so e-mail addresses or tenant ids never appear in
+  Redis key names, and tenants stay apart as in memory. A parameter type containing
+  `Option<Option<_>>` (`None` and `Some(None)` are both `null`) does not compile. Keys are
+  `<prefix>:<length of the cache name>:<cache name>:<hash>`, so caches whose names start the same
+  never touch each other's keys.
 - A value that no longer decodes (its type changed in a new release) counts as a miss and is
   replaced, so rolling deployments need no cache flush.
 - If Redis is down, values are computed without the cache: Redis never takes the application

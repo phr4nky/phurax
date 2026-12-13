@@ -1,0 +1,11 @@
+error: #[cached(store = "redis")] keys by the parameters' JSON, where `None` and `Some(None)` are both `null` and would share an entry: use an enum (or a struct) that tells them apart
+ --> tests/ui/cached_redis_nested_option.rs:9:37
+  |
+9 |     async fn price(&self, discount: Option<Option<u32>>) -> Result<u32> {
+  |                                     ^^^^^^
+
+error: #[cached(store = "redis")] keys by the parameters' JSON, where `None` and `Some(None)` are both `null` and would share an entry: use an enum (or a struct) that tells them apart
+  --> tests/ui/cached_redis_nested_option.rs:14:44
+   |
+14 |     async fn stock(&self, skus: &[(String, Option<Option<u32>>)]) -> Result<usize> {
+   |                                            ^^^^^^
