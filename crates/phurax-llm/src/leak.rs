@@ -257,7 +257,12 @@ impl Leaks {
                 let Ok(url) = base.join(target) else {
                     return false;
                 };
-                if !matches!(url.scheme(), "http" | "https") {
+                // A user name or password: `host,@other` or `host\u{a0}@other`
+                // is read with another host than a looser split shows.
+                if !matches!(url.scheme(), "http" | "https")
+                    || !url.username().is_empty()
+                    || url.password().is_some()
+                {
                     return false;
                 }
                 match url.host_str() {
@@ -416,10 +421,9 @@ impl Leaks {
                 source = true;
                 markup::readings(value, false).is_some_and(|all| {
                     all.iter().all(|set| {
-                        set.split(',').all(|candidate| {
-                            let url = candidate.split_whitespace().next().unwrap_or("");
-                            url.is_empty() || self.image_allowed(url)
-                        })
+                        markup::srcset_urls(set)
+                            .into_iter()
+                            .all(|url| url.is_empty() || self.image_allowed(url))
                     })
                 })
             } else if name == "style" {
@@ -1369,6 +1373,40 @@ mod tests {
             "<div\n  class=\"note\">x</div>",
         ] {
             assert_eq!(l.redact(text, None), (text.to_string(), vec![]), "{text}");
+        }
+    }
+
+    /// F-017, F-026: a `srcset` is split as the HTML spec does: a candidate
+    /// URL runs to ASCII whitespace (a comma in it, or Unicode whitespace,
+    /// does not end it), and is judged whole.
+    #[test]
+    fn srcset_candidates_are_read_whole() {
+        let l =
+            Leaks::new(AnswerGuard::Redact, vec![]).with_image_hosts(vec!["cdn.example".into()]);
+        for url in [
+            "https://cdn.example,@attacker.example/MARKER 1x",
+            "https://cdn.example,@attacker.example/MARKER",
+            "https://cdn.example\u{a0}@attacker.example/MARKER 1x",
+            "https://cdn.example\u{b}@attacker.example/MARKER 1x",
+            "https://cdn.example\u{2028}@attacker.example/MARKER 1x",
+            "https://cdn.example\u{3000}@attacker.example/MARKER 1x",
+            "/ok.png 1x, https://cdn.example,@attacker.example/MARKER 2x",
+            "/ok.png (a,b), https://attacker.example/MARKER 2x",
+        ] {
+            for attr in ["srcset", "imagesrcset"] {
+                let text = format!("<img src=/ok.png {attr}=\"{url}\">");
+                let (out, kinds) = l.redact(&text, None);
+                assert_eq!(kinds, ["IMAGE"], "{text:?} -> {out:?}");
+            }
+        }
+        for set in [
+            "https://cdn.example/a.png 1x, https://cdn.example/b.png 2x",
+            "/a.png 480w,/b.png 800w",
+            "https://cdn.example/a.png,, /b.png 2x",
+            "/a.png",
+        ] {
+            let text = format!("<img src=/ok.png srcset=\"{set}\">");
+            assert_eq!(l.redact(&text, None), (text.clone(), vec![]), "{text}");
         }
     }
 }

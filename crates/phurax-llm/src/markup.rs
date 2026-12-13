@@ -521,6 +521,44 @@ pub(crate) fn tag(text: &str, start: usize, budget: &mut Budget) -> Parse<Tag> {
     }
 }
 
+/// The candidate URLs of a `srcset` (also `imagesrcset`), split as the
+/// HTML spec does: a URL is a run up to ASCII whitespace (a comma in it, or
+/// Unicode whitespace, does not end it; trailing commas are dropped), then
+/// descriptors up to a comma outside parentheses.
+pub(crate) fn srcset_urls(set: &str) -> Vec<&str> {
+    let b = set.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    loop {
+        while b.get(i).is_some_and(|c| html_space(*c) || *c == b',') {
+            i += 1;
+        }
+        if i >= b.len() {
+            return out;
+        }
+        let start = i;
+        while b.get(i).is_some_and(|c| !html_space(*c)) {
+            i += 1;
+        }
+        let url = set[start..i].trim_end_matches(',');
+        out.push(url);
+        if url.len() < i - start {
+            // Trailing commas end the candidate: no descriptors.
+            continue;
+        }
+        let mut parens = false;
+        while let Some(&c) = b.get(i) {
+            i += 1;
+            match c {
+                b'(' => parens = true,
+                b')' => parens = false,
+                b',' if !parens => break,
+                _ => {}
+            }
+        }
+    }
+}
+
 /// Ranges of a text where a placeholder must not be put back: Markdown link
 /// and image destinations (`](…)`, also `<…>` with spaces), reference
 /// definitions (`[ref]: …`), autolinks (`<…@…>`) and whole HTML tags (every
