@@ -348,6 +348,13 @@ pub(crate) struct Tag {
     /// `(name in lower case, value as written)`, every one (also repeated
     /// names, which browsers drop but other readers may not).
     pub(crate) attrs: Vec<(String, String)>,
+    /// A quoted value holds a line break. A Markdown renderer may end the
+    /// HTML block there (at a blank line, at the end of a list item, after
+    /// the line that closes a comment) and render what follows as
+    /// Markdown: a quote becomes `&quot;`, or `&quot;` a quote, so a browser
+    /// may read the rest of the tag otherwise than this reader does. Such a
+    /// tag cannot be read whole; callers treat it as unsafe.
+    pub(crate) multiline_value: bool,
 }
 
 /// Whether an HTML start tag begins at `i`.
@@ -406,6 +413,7 @@ pub(crate) fn tag(text: &str, start: usize, budget: &mut Budget) -> Parse<Tag> {
     let mut name_at = 0;
     let mut attr = String::new();
     let mut value_at = 0;
+    let mut multiline_value = false;
     loop {
         if !budget.take() {
             return Parse::Unread;
@@ -418,6 +426,7 @@ pub(crate) fn tag(text: &str, start: usize, budget: &mut Budget) -> Parse<Tag> {
                 end: i + 1,
                 name: name.clone(),
                 attrs,
+                multiline_value,
             })
         };
         state = match state {
@@ -492,6 +501,7 @@ pub(crate) fn tag(text: &str, start: usize, budget: &mut Budget) -> Parse<Tag> {
                     attrs.push((std::mem::take(&mut attr), text[value_at..i].to_string()));
                     S::AfterQuoted
                 } else {
+                    multiline_value |= matches!(c, b'\n' | b'\r');
                     state
                 }
             }

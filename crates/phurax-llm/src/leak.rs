@@ -27,7 +27,8 @@
 //! as `&#58;`, with any number of leading zeros, and Markdown escapes
 //! decoded; a reference CommonMark and HTML read differently makes the
 //! target unreadable); an image or tag that cannot be read whole is
-//! withheld, and what is left is checked again until nothing is found. A
+//! withheld (also a tag with a quoted value across lines: a renderer may
+//! end the HTML block inside it and go on in Markdown), and what is left is checked again until nothing is found. A
 //! tag the answer ends in without its `>` is judged as if closed at the end
 //! (a renderer closes it with its own markup) and withheld to the end if it
 //! loads something or a quote in it is still open. In streams, an image, tag or link still open is
@@ -336,10 +337,12 @@ impl Leaks {
             match markup::tag(text, start, &mut budget) {
                 markup::Parse::Done(tag) => {
                     // In a block quote a renderer takes the `>` at the
-                    // start of a line away: the tag may read otherwise.
+                    // start of a line away, and a value across lines may
+                    // end in Markdown: the tag may read otherwise.
                     if !self.tag_allowed(&tag)
                         || (!self.image_hosts.iter().any(|h| h == "*")
-                            && markup::quote_marker_inside(text, start..tag.end))
+                            && (tag.multiline_value
+                                || markup::quote_marker_inside(text, start..tag.end)))
                     {
                         found.push(start..tag.end);
                     }
@@ -355,7 +358,8 @@ impl Leaks {
                         markup::Parse::Done(tag) => {
                             self.tag_allowed(&tag)
                                 && (self.image_hosts.iter().any(|h| h == "*")
-                                    || !markup::quote_marker_inside(text, start..text.len()))
+                                    || !(tag.multiline_value
+                                        || markup::quote_marker_inside(text, start..text.len())))
                         }
                         markup::Parse::Open | markup::Parse::Unread => false,
                     };
@@ -1330,6 +1334,39 @@ mod tests {
             "if a<b then",
             "x <b title=t",
             "<div>\n\nok",
+        ] {
+            assert_eq!(l.redact(text, None), (text.to_string(), vec![]), "{text}");
+        }
+    }
+
+    /// F-025: a quoted value across lines may end in Markdown (an HTML
+    /// block ends at a blank line, a list item or comment at its line),
+    /// which renders `"` as `&quot;` and `&quot;` as `"`: the browser may
+    /// read an attribute this reader saw inside the value.
+    #[test]
+    fn values_across_lines_are_withheld() {
+        let l = leaks();
+        for text in [
+            // (a) marked, commonmark.js, markdown-it.
+            "<table title=\"\n\nx\"\n\n<div class=\" background=https://attacker.example/MARKER z=\"w\">",
+            // (b) pulldown-cmark.
+            "<table title=\"\n\nx&quot; background=https://attacker.example/MARKER\n\n<div title=\"\">",
+            // Control.
+            "<table background=https://attacker.example/MARKER>",
+            // The block ends without a blank line.
+            "- <table title=\"\nx&quot; background=https://attacker.example/MARKER\">",
+            "<!-- --> <table title='\nx&#39; background=https://attacker.example/MARKER'>",
+            // Not closed before the end.
+            "<table title=\"\n\nx&quot; background=https://attacker.example/MARKER",
+        ] {
+            let (out, kinds) = l.redact(text, None);
+            assert_eq!(kinds, ["IMAGE"], "{text} -> {out}");
+            assert!(!out.contains("<table"), "{text} -> {out}");
+        }
+        // Values on one line, and tags across lines outside values, stay.
+        for text in [
+            "<div title=\"a &quot; b\">x</div>",
+            "<div\n  class=\"note\">x</div>",
         ] {
             assert_eq!(l.redact(text, None), (text.to_string(), vec![]), "{text}");
         }

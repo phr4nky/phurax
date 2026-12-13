@@ -510,7 +510,8 @@ What every call gets:
   are withheld too; a stream that has sent such a definition withholds every later image. Text that steers the model could otherwise put conversation data into a URL
   that the frontend fetches. Targets are judged as a renderer reads them, with character references
   such as `&#58;` (any number of leading zeros) and Markdown escapes decoded, at any length;
-  anything the guard cannot read whole, or that CommonMark and HTML read differently, is withheld,
+  anything the guard cannot read whole, or that CommonMark and HTML read differently (such as an
+  HTML attribute value across lines, which a renderer may end in Markdown), is withheld,
   and what is left is checked again. In streams, an unfinished image, tag or link is held back;
   past 4 KiB it goes out defused (`\![`, `&lt;img`), and text held past 64 KiB goes out defused
   too.
