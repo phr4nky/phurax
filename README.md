@@ -476,7 +476,8 @@ What every call gets:
   ASCII spaces, tabs and line breaks end a URL, so a no-break space, U+3000 or an invisible
   character does not, as in GitHub's autolinks), Markdown link or image destinations (also `<…>`
   with spaces), reference definitions, autolinks and HTML tags (also a tag the placeholder itself
-  would begin, `<[EMAIL_1] …>`, and a tag a code span or comment seems to hide), and where the text
+  would begin, `<[EMAIL_1] …>`, and a tag a code span or comment seems to hide), the text of
+  `<style>` and `<script>` elements (CSS `url()`, also escaped, loads), and where the text
   right around it would make the value part of another e-mail address or host
   (`[EMAIL_1].evil.example`, `[IBAN_1]@evil.example`, `x.[EMAIL_1]`; streams hold a placeholder back
   until the next characters decide this, at most 256 bytes, or the answer ends). There a placeholder

@@ -564,8 +564,10 @@ pub(crate) fn srcset_urls(set: &str) -> Vec<&str> {
 /// definitions (`[ref]: …`), autolinks (`<…@…>`) and whole HTML tags (every
 /// attribute value; also what a placeholder put back after `<` makes one). A destination or definition the text ends in runs to
 /// the end, and so does a tag in a block quote or with a quoted value
-/// across lines (a renderer may end it later than this reader does); what
-/// the budget does not cover counts as a link too.
+/// across lines (a renderer may end it later than this reader does). The
+/// text of a `<style>` or `<script>` element is a link up to its end tag:
+/// CSS `url()` (also escaped, `url(https\3a\2f\2f …)`) and scripts load
+/// and send. What the budget does not cover counts as a link too.
 ///
 /// Every position where a renderer may begin one is read, also inside a
 /// construct already found (ranges overlap): a code span, comment, CDATA
@@ -587,6 +589,35 @@ pub(crate) fn link_ranges(text: &str) -> Vec<Range<usize>> {
                 // may go on after this end.
                 Parse::Done(t) if t.multiline_value || quote_marker_inside(text, i..t.end) => {
                     out.push(i..b.len());
+                }
+                // CSS and scripts load and send: the element's text is a
+                // link up to its end tag (the end of the text without one).
+                Parse::Done(t) if matches!(t.name.as_str(), "style" | "script") => {
+                    let name = t.name.as_bytes();
+                    let mut k = t.end;
+                    let end = loop {
+                        if !budget.take() {
+                            break None;
+                        }
+                        if k >= b.len() {
+                            break Some(b.len());
+                        }
+                        if b[k] == b'<'
+                            && b.get(k + 1) == Some(&b'/')
+                            && b.get(k + 2..k + 2 + name.len())
+                                .is_some_and(|n| n.eq_ignore_ascii_case(name))
+                        {
+                            break Some(k);
+                        }
+                        k += 1;
+                    };
+                    match end {
+                        Some(end) => out.push(i..end),
+                        None => {
+                            out.push(i..b.len());
+                            break;
+                        }
+                    }
                 }
                 Parse::Done(t) => out.push(i..t.end),
                 // A tag the text ends in: a renderer closes it with its own
@@ -1042,6 +1073,7 @@ mod tests {
             "![".repeat(200_000),
             "<a ".repeat(130_000),
             "<a x=\"".repeat(60_000),
+            "<style>".repeat(100_000),
             "](".repeat(200_000),
         ] {
             let started = std::time::Instant::now();
