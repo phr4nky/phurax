@@ -1258,21 +1258,60 @@ fn absolute(configured: &str, headers: &HeaderMap) -> Result<String> {
 /// cookie has one place in a browser, so a second one was tossed in (by a
 /// sibling subdomain, or as a nameless cookie whose value spells the name,
 /// which older browsers send the same way): which is real is unknown.
+///
+/// A nameless pair (`=__Host-x=v`) whose value spells a `__Host-` or
+/// `__Secure-` cookie is such a toss too: no browser sets one, so while it is
+/// in the header no prefixed cookie is read. (A browser that sends a nameless
+/// cookie as its bare value, `__Host-x=v`, is indistinguishable from the real
+/// cookie; current browsers refuse to store one whose value has the prefix.)
 fn cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
-    let mut found = headers
+    let mut found = None;
+    let mut count = 0;
+    let mut tossed = false;
+    for pair in headers
         .get_all(header::COOKIE)
         .iter()
         .filter_map(|v| v.to_str().ok())
         .flat_map(|v| v.split(';'))
-        .filter_map(|c| c.trim().split_once('='))
-        .filter(|(k, _)| *k == name)
-        .map(|(_, v)| v.trim());
-    let value = found.next()?;
-    if found.next().is_some() {
+    {
+        let Some((k, v)) = pair.trim().split_once('=') else {
+            continue;
+        };
+        let (k, v) = (k.trim(), v.trim());
+        if k == name {
+            count += 1;
+            found = Some(v);
+        } else if k.is_empty() && spells_prefixed_cookie(v) {
+            tossed = true;
+        }
+    }
+    if tossed && has_cookie_prefix(name) {
+        tracing::warn!(target: "phurax::audit", action = "cookie.ambiguous", cookie = name, "nameless cookie spelling a prefixed cookie: ignored");
+        return None;
+    }
+    if count > 1 {
         tracing::warn!(target: "phurax::audit", action = "cookie.ambiguous", cookie = name, "cookie sent more than once: ignored");
         return None;
     }
-    Some(value).filter(|v| !v.is_empty() && v.len() <= 128)
+    found.filter(|v| !v.is_empty() && v.len() <= 128)
+}
+
+/// Whether `name` starts with `__Host-` or `__Secure-`, in any ASCII case
+/// (RFC 6265bis compares the prefixes case-insensitively).
+fn has_cookie_prefix(name: &str) -> bool {
+    ["__Host-", "__Secure-"].iter().any(|p| {
+        name.get(..p.len())
+            .is_some_and(|start| start.eq_ignore_ascii_case(p))
+    })
+}
+
+/// Whether the value of a nameless cookie reads as `__Host-…=` or
+/// `__Secure-…=`: a server that splits at the first `=` would take it for
+/// that cookie.
+fn spells_prefixed_cookie(value: &str) -> bool {
+    value
+        .split_once('=')
+        .is_some_and(|(spelled, _)| has_cookie_prefix(spelled.trim()))
 }
 
 fn set_cookie(res: &mut Response, name: &str, value: &str, max_age: u64) {
@@ -2509,6 +2548,39 @@ pub(crate) mod tests {
             HeaderValue::from_static("__Host-phurax-session=TEST-x"),
         );
         assert_eq!(cookie(&h, SESSION_COOKIE), None);
+    }
+
+    /// A nameless cookie whose value spells a `__Host-` cookie (planted by a
+    /// sibling subdomain) is no login state and no session, alone or next
+    /// to the real cookie, in any spelling of the prefix.
+    #[test]
+    fn a_nameless_cookie_spelling_a_prefixed_name_is_refused() {
+        let header = |v: &str| {
+            let mut h = HeaderMap::new();
+            h.insert(header::COOKIE, HeaderValue::from_str(v).unwrap());
+            h
+        };
+        for tossed in [
+            "=__Host-phurax-login=TEST-state",
+            "= __Host-phurax-login=TEST-state",
+            "=__Host-phurax-login=TEST-state; __Host-phurax-login=TEST-real",
+            "__Host-phurax-login=TEST-real; =__Host-phurax-login=TEST-state",
+            "__Host-phurax-login=TEST-real; =__host-phurax-login=TEST-state",
+            "__Host-phurax-login=TEST-real; =__Secure-phurax-login=TEST-state",
+            "__Host-phurax-login=TEST-real; =__Host-other=TEST-state",
+        ] {
+            assert_eq!(cookie(&header(tossed), LOGIN_COOKIE), None, "{tossed}");
+        }
+        let h = header("=__Host-phurax-session=TEST-id; __Host-phurax-session=TEST-real");
+        assert_eq!(cookie(&h, SESSION_COOKIE), None);
+        // Control: the real cookie, also next to harmless nameless values.
+        for ok in [
+            "__Host-phurax-login=TEST-real",
+            "a=1; __Host-phurax-login=TEST-real; =MARKER",
+            "=x=1; __Host-phurax-login=TEST-real",
+        ] {
+            assert_eq!(cookie(&header(ok), LOGIN_COOKIE), Some("TEST-real"), "{ok}");
+        }
     }
 
     /// Removing a passkey needs a recent authentication at the identity
