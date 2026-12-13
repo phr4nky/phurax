@@ -414,6 +414,10 @@ pub const FORWARDING_HEADERS: [&str; 9] = [
 /// sends by default, which adds none of those headers; browsers, scrapers
 /// and current tools send HTTP/1.1 or newer). `None` otherwise. Whether the
 /// address itself is acceptable (loopback, private) is the caller's check.
+///
+/// A heuristic: a source-NAT hop that adds no header (a cloud load
+/// balancer, a Kubernetes node port) makes an outside client look like a
+/// direct private peer. Grant access on it only after an explicit opt-in.
 pub fn direct_peer<B>(req: &axum::http::Request<B>, trusted: &[IpNet]) -> Option<std::net::IpAddr> {
     let ip = req
         .extensions()

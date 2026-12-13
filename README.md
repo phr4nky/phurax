@@ -3017,7 +3017,7 @@ Enable with `cargo-phurax add <name>` (or Cargo features of `phurax`):
 
 | Name            | Gives you                                                                 |
 |-----------------|---------------------------------------------------------------------------|
-| `observability` | (default) logs (pretty in dev, JSON in prod), `/q/health/*`, `/q/metrics` (in prod: `[metrics] token` as Bearer, else direct requests from private addresses only: not HTTP/1.0, no forwarding header, not from a `trusted_proxies` peer; or `public = true`) |
+| `observability` | (default) logs (pretty in dev, JSON in prod), `/q/health/*`, `/q/metrics` (in prod: `[metrics] token` as Bearer; with `allow_private_peers = true` direct requests from private addresses: not HTTP/1.0, no forwarding header, not from a `trusted_proxies` peer; or `public = true`; none of them: `404` for everyone, warned at start) |
 | `otel`          | OpenTelemetry tracing: OTLP/HTTP export, W3C `traceparent`             |
 | `postgres`      | `Db`, `#[derive(Entity)]`, `Repository<T>`, migrations at startup          |
 | `mysql`, `sqlite`, `mssql`, `oracle` | the same on MySQL/MariaDB, SQLite, SQL Server, Oracle (one database per application, see [Databases](#databases)) |
@@ -4268,7 +4268,8 @@ cargo-phurax kube --image ghcr.io/acme/orders:1.4.0 --namespace shop \
   `--ingress-namespace` the NetworkPolicy admits only the ingress controller's namespace. The
   Ingress does not publish the management routes: `/q` and everything below it go to a Service
   without endpoints (`<name>-closed`), so the controller answers 503. Probes and in-cluster
-  scrapers reach `/q/health` and `/q/metrics` on the pod directly. To let an external monitor reach
+  scrapers reach `/q/health` and `/q/metrics` on the pod directly (in prod `/q/metrics` needs
+  `[metrics] token` or `allow_private_peers = true`). To let an external monitor reach
   `/q/health/ready`, add an Exact path for it to the application's Service. The manifest's comment
   says to list only the ingress controller (its pod IPs, a range only its pods get, or its
   Service's source range) in `[http.rate_limit] trusted_proxies`, never the whole pod network.
