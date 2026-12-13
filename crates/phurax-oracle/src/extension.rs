@@ -203,9 +203,11 @@ impl HealthCheck for Health {
     }
 
     async fn check(&self) -> std::result::Result<(), String> {
-        let ping = self
-            .0
-            .with_connection(|c| c.query_row_as::<i64>("SELECT 1 FROM DUAL", &[]));
+        // Internal: the session stays in the pool.
+        let ping = self.0.run(|c| {
+            c.query_row_as::<i64>("SELECT 1 FROM DUAL", &[])
+                .map_err(crate::db_error)
+        });
         match tokio::time::timeout(Duration::from_secs(5), ping).await {
             Ok(Ok(_)) => Ok(()),
             Ok(Err(e)) => Err(e.to_string()),
@@ -261,7 +263,7 @@ impl Extension for DbExtension {
             Duration::from_secs(10)
         };
         let pool = connect(params, max, wait).await?;
-        let db = Db::new(pool);
+        let db = Db::with_reset(pool, config.get_or("db.reset_sessions", true)?);
         let migrate_now: bool =
             config.get_or("db.migrate_at_start", config.profile().is_dev_or_test())?;
         if migrate_now {

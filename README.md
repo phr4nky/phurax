@@ -3195,6 +3195,16 @@ tx.commit().await?;
   `Connection::query`/`execute`. Such calls therefore cost a new connection. State set by a trigger
   is not detected: do not set session context in triggers, or use `client()`, which always closes
   the connection.
+- **Session state** an application leaves on a pooled connection does not reach the next request
+  (`db.reset_sessions`, default `true`): PostgreSQL connections are reset when they go back to the
+  pool (`SET SESSION AUTHORIZATION DEFAULT`, `RESET ALL`, `CLOSE ALL`, `UNLISTEN *`, advisory
+  locks released, `DISCARD TEMP`/`SEQUENCES`; settings from `db.url`, such as `options=-c …`, stay;
+  one extra round trip per release). Oracle sessions that ran hand-written SQL
+  (`db.with_connection`, `tx.with`) leave the pool instead of going back (a new session costs a
+  login; sessions taken from `db.pool()` directly are not covered). `db.reset_sessions = false`
+  turns both off. SQL Server closes such connections (see above). MySQL connections are **not**
+  reset: keep session variables (`SET @tenant`, `SET SESSION …`) out of shared connections, or
+  set them inside a transaction you end, on every use.
 - **Encryption in prod:** a database or Redis connection without TLS is a startup error in
   `prod`: `postgres://` without `sslmode=verify-full` (the default `prefer` counts as plaintext,
   `PGSSLMODE` too; `require` checks no certificate and `verify-ca` no host name, so both are
@@ -3334,9 +3344,11 @@ async fn on_order(&self, order: OrderPlaced) -> Result<()> { … }
   by earlier builds under `Type::method` are not found under the new name: after the upgrade, a
   message delivered again within `retention_hours` that was handled before is handled once more
   (at-least-once). CloudEvents ids are recorded per event `source`, so the same id from another
-  source does not suppress a message. A party that can publish to the topic can still use an id
-  before its producer does: assign ids nobody can guess (the default UUID) rather than order
-  numbers.
+  source does not suppress a message. The dedupe key is (consumer, topic, `source`, id), and all
+  of it comes from the message: every producer on a topic shares one id space (one per `source`,
+  which any publisher can copy). A party that can publish to the topic can therefore still use an
+  id before its producer does: assign ids nobody can guess (the default UUID) rather than order
+  numbers, and keep untrusted producers off the topic (broker ACLs, or a topic of their own).
 - The id is recorded per consumer in `phurax_processed_messages`, in a transaction that commits
   only when the handler succeeds: redeliveries are skipped, a failed handler records nothing (so a
   replay from the dead-letter topic works), and two deliveries at the same moment run once.
@@ -3395,9 +3407,11 @@ tx.commit().await?; // the order and its message, or neither
 - Delivery is **at least once**: a crash between sending and deleting sends a message again, with
   the same message id, so `idempotent` consumers skip it. `outbox.publish_with_id` records your own
   id.
-- Failures are retried with exponential backoff (`max_backoff_secs`, 300). After `max_attempts`
-  (50) a message is given up: it is logged as an error, kept with `last_error`, and counted by
-  `outbox.failed()`.
+- Failures are retried with exponential backoff (`max_backoff_secs`, 300). No later message is sent
+  before a failed one, nor while another relay still sends an older one: a relay sends a message
+  only when no older message is pending. After `max_attempts` (50) a message is given up: it is
+  logged as an error, kept with `last_error`, and counted by `outbox.failed()`, and the messages
+  after it go on. Webhook deliveries, mails and tasks are independent of this order.
 - Topic and size are checked when the message is recorded. The trace context of the
   transaction is continued when the message is sent.
 - `[outbox]` settings: `poll_interval_ms` (500), `batch_size` (100), `max_backoff_secs`,
@@ -3662,6 +3676,7 @@ characters escaped (`\u{1b}`), so a tampered log cannot hide its errors on the t
 
 - Each record names its chain (one per running instance), its sequence number and the SHA-256
   hash of the record before it: an altered, removed, inserted or reordered record breaks the chain.
+  A record after a chain's stop record is an error (a writer never continues a stopped chain).
   The start of a chain, a checkpoint every `checkpoint_secs` (60) or `checkpoint_every` (1000)
   records, and the stop at shutdown are signed, so the chain cannot be computed again without the
   signing key. Records of format v2 sign their whole content (chain, sequence, previous hash,

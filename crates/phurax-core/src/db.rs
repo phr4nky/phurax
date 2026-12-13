@@ -133,6 +133,61 @@ pub struct Backlog {
     pub oldest_pending_age_secs: f64,
 }
 
+/// Whether the relay sends rows of `topic` in insertion order: every topic
+/// except webhook deliveries (`phurax.webhooks.*`), tasks (`phurax.tasks.*`)
+/// and mail (`phurax.mail`), which are independent of each other and of
+/// the order.
+pub fn outbox_ordered(topic: &str) -> bool {
+    !(topic.starts_with("phurax.webhooks.")
+        || topic.starts_with("phurax.tasks.")
+        || topic == "phurax.mail")
+}
+
+/// The SQL condition of [`outbox_ordered`] on the topic expression `topic`
+/// (a column, or the column with a binary collation on databases that
+/// compare text case-insensitively).
+pub fn outbox_ordered_sql(topic: &str) -> String {
+    format!(
+        "{topic} NOT LIKE 'phurax.webhooks.%' AND {topic} NOT LIKE 'phurax.tasks.%' \
+         AND {topic} <> 'phurax.mail'"
+    )
+}
+
+/// How many of the claimed `rows` are [ordered](outbox_ordered): the
+/// number of ids the backend reads for [`outbox_in_order`].
+pub fn outbox_ordered_count(rows: &[OutboxRow]) -> usize {
+    rows.iter().filter(|r| outbox_ordered(&r.topic)).count()
+}
+
+/// Keeps the rows a relay may send of those it claimed (in id order):
+/// every independent row, and the ordered rows only as long as they are
+/// the oldest pending ordered rows of the whole outbox. `head` holds the
+/// ids of the oldest pending (fewer than `max_attempts` attempts) ordered
+/// rows, due or not and claimed by any relay, at least
+/// [`outbox_ordered_count`] of them, in id order.
+///
+/// An ordered row behind one that waits for its retry or that another
+/// relay holds is not sent, so later messages never overtake earlier ones,
+/// whether after a failure or with several relays. Returns the rows to
+/// send and the ids of the claimed rows left out (to give back).
+pub fn outbox_in_order(rows: Vec<OutboxRow>, head: &[i64]) -> (Vec<OutboxRow>, Vec<i64>) {
+    let mut head = head.iter();
+    let mut blocked = false;
+    let mut keep = Vec::with_capacity(rows.len());
+    let mut left = Vec::new();
+    for row in rows {
+        if outbox_ordered(&row.topic) {
+            blocked = blocked || head.next() != Some(&row.id);
+            if blocked {
+                left.push(row.id);
+                continue;
+            }
+        }
+        keep.push(row);
+    }
+    (keep, left)
+}
+
 /// Rows claimed by one relay pass. Other relays do not see them until the
 /// batch is finished or dropped.
 #[async_trait]
@@ -153,7 +208,10 @@ pub trait OutboxStore: Send + Sync + 'static {
     /// call this at once).
     async fn create_outbox(&self) -> Result<()>;
     /// Claims up to `limit` due rows with fewer than `max_attempts`
-    /// attempts, oldest first, so that concurrent relays skip them.
+    /// attempts, oldest first, so that concurrent relays skip them. Ordered
+    /// rows behind an older pending ordered row that the batch does not
+    /// hold (waiting for its retry, or claimed by another relay) are left
+    /// out (see [`outbox_in_order`]).
     async fn claim_outbox(&self, limit: i64, max_attempts: i32) -> Result<Box<dyn OutboxBatch>>;
     /// Counts pending and given-up rows and the age of the oldest pending one.
     async fn outbox_backlog(&self, max_attempts: i32) -> Result<Backlog>;
@@ -529,9 +587,7 @@ pub fn check_clause(what: &str, sql: &str, syntax: SqlSyntax) -> Result<()> {
         if syntax.dollar_quotes
             && c == '$'
             && !ident(before)
-            && chars
-                .peek()
-                .is_some_and(|n| *n == '$' || n.is_alphabetic() || *n == '_')
+            && chars.peek().is_some_and(|n| dollar_tag_start(*n))
         {
             return refuse("dollar-quoted strings are not allowed");
         }
@@ -574,6 +630,76 @@ pub fn check_clause(what: &str, sql: &str, syntax: SqlSyntax) -> Result<()> {
         return refuse("unbalanced parentheses");
     }
     Ok(())
+}
+
+/// Whether `c` after a `$` opens a PostgreSQL dollar quote: a second `$` or
+/// the first character of a tag. PostgreSQL's lexer (`dolq_start`) takes
+/// ASCII letters, `_` and every byte from 0x80 up, so any non-ASCII
+/// character counts, whether or not it is a letter.
+fn dollar_tag_start(c: char) -> bool {
+    c == '$' || c == '_' || c.is_ascii_alphabetic() || !c.is_ascii()
+}
+
+#[cfg(test)]
+mod outbox_order_tests {
+    use super::*;
+
+    fn row(id: i64, topic: &str) -> OutboxRow {
+        OutboxRow {
+            id,
+            topic: topic.into(),
+            key: None,
+            trace: "[]".into(),
+            payload: Vec::new(),
+            attempts: 0,
+            message_id: format!("m{id}"),
+        }
+    }
+
+    fn ids(rows: &[OutboxRow]) -> Vec<i64> {
+        rows.iter().map(|r| r.id).collect()
+    }
+
+    #[test]
+    fn ordered_rows_are_sent_only_from_the_head_of_the_outbox() {
+        let claimed = || {
+            vec![
+                row(2, "orders.paid"),
+                row(3, "phurax.tasks.mail"),
+                row(4, "orders.shipped"),
+                row(5, "phurax.webhooks.a"),
+            ]
+        };
+        assert_eq!(outbox_ordered_count(&claimed()), 2);
+        // Row 1 waits for its retry or is held by another relay: no
+        // ordered row after it is sent, independent rows are.
+        let (keep, left) = outbox_in_order(claimed(), &[1, 2]);
+        assert_eq!(ids(&keep), [3, 5]);
+        assert_eq!(left, [2, 4]);
+        // The batch holds the oldest ordered rows: all are sent.
+        let (keep, left) = outbox_in_order(claimed(), &[2, 4]);
+        assert_eq!(ids(&keep), [2, 3, 4, 5]);
+        assert!(left.is_empty());
+        // A gap after the first one (row 3 of another relay): only row 2.
+        let (keep, left) = outbox_in_order(vec![row(2, "a"), row(4, "b"), row(5, "c")], &[2, 3, 4]);
+        assert_eq!(ids(&keep), [2]);
+        assert_eq!(left, [4, 5]);
+    }
+
+    #[test]
+    fn independent_topics() {
+        for topic in ["phurax.webhooks.x", "phurax.tasks.y", "phurax.mail"] {
+            assert!(!outbox_ordered(topic), "{topic}");
+        }
+        for topic in ["orders", "phurax.mailbox", "phurax.webhooks", "Phurax.mail"] {
+            assert!(outbox_ordered(topic), "{topic}");
+        }
+        assert_eq!(
+            outbox_ordered_sql("topic"),
+            "topic NOT LIKE 'phurax.webhooks.%' AND topic NOT LIKE 'phurax.tasks.%' \
+             AND topic <> 'phurax.mail'"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -659,6 +785,11 @@ mod clause_tests {
             ("a = $$'$$) OR (1=1 OR b = $$'$$", SqlSyntax::STANDARD),
             ("a = $x$'$x$) OR (1=1 OR b = $x$'$x$", SqlSyntax::STANDARD),
             ("a = $_$x$_$", SqlSyntax::STANDARD),
+            // PostgreSQL tags may start with any non-ASCII character
+            // (`dolq_start` takes the bytes 0x80-0xFF), not only letters.
+            ("a = $€$'$€$) OR (1=1 OR b = $€$'$€$", SqlSyntax::STANDARD),
+            ("a = $\u{1F600}$x$\u{1F600}$", SqlSyntax::STANDARD),
+            ("a = $\u{0661}$x$\u{0661}$", SqlSyntax::STANDARD),
             // Oracle q-quotes: `q'[')]'` hides the `)`.
             ("a = q'[') OR (1=1 OR b = ']'", SqlSyntax::STANDARD),
             ("a = Q'{x}'", SqlSyntax::STANDARD),

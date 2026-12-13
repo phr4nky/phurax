@@ -604,9 +604,24 @@ fn verify_chain(
     let mut signed = 0;
     let mut last_signed = None;
     let mut prev: Option<(u64, String)> = None;
+    // A writer ends its chain with the stop record and never writes after
+    // it: a later record was appended to a finished chain.
+    let mut stopped_at = None::<u64>;
     for (&seq, (text, value)) in records {
         let kind = value["kind"].as_str().unwrap_or_default();
         let record_prev = value["prev"].as_str().unwrap_or_default();
+        match stopped_at {
+            Some(stop) if prev.as_ref().is_some_and(|(p, _)| *p == stop) => {
+                report.errors.push(format!(
+                    "{chain}: record {seq} comes after the stop record at seq {stop}: records \
+                     were appended to a finished chain"
+                ));
+            }
+            _ => {}
+        }
+        if kind == "stop" && stopped_at.is_none() {
+            stopped_at = Some(seq);
+        }
         match &prev {
             Some((p, _)) if *p + 1 != seq => report.errors.push(format!(
                 "{chain}: records {}..={} are missing",
@@ -1087,6 +1102,37 @@ mod tests {
         assert!(r.warnings.iter().any(|w| w.contains("not signed yet")));
         assert!(r.warnings.iter().any(|w| w.contains("no stop record")));
         assert!(!check(&[], &trusted).ok());
+    }
+
+    #[test]
+    fn records_after_a_stop_record_are_an_error() {
+        // A writer never continues after its stop record: whatever follows
+        // it, unsigned or signed with the chain's own key, was appended.
+        let k = key("t1");
+        let trusted = BTreeMap::from([("t1".to_string(), k.public_key())]);
+        let mut w = Writer::new("orders/abc", k);
+        let mut lines = vec![
+            w.start("2026-12-09T10:00:00Z", Map::new()).unwrap(),
+            w.stop("2026-12-09T10:00:01Z").unwrap(),
+            w.event("2026-12-09T10:00:02Z", json!({"action": "MARKER"}))
+                .unwrap(),
+        ];
+        let r = check(&lines, &trusted);
+        assert!(!r.ok(), "{r:?}");
+        assert!(
+            r.errors
+                .iter()
+                .any(|e| e.contains("record 2 comes after the stop record at seq 1")),
+            "{r:?}"
+        );
+        lines.push(w.stop("2026-12-09T10:00:03Z").unwrap());
+        let r = check(&lines, &trusted);
+        assert!(
+            r.errors
+                .iter()
+                .any(|e| e.contains("record 2 comes after the stop record at seq 1")),
+            "{r:?}"
+        );
     }
 
     #[test]

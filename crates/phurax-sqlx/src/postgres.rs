@@ -5,7 +5,8 @@
 use async_trait::async_trait;
 use phurax_core::db::{
     ApiKeyRecord, ApiKeyStore, Backlog, LockStore, OutboxBatch, OutboxEntry, OutboxRecord,
-    OutboxRow, OutboxStore, ProcessedStore, SubjectKeyStore,
+    OutboxRow, OutboxStore, ProcessedStore, SubjectKeyStore, outbox_in_order, outbox_ordered_count,
+    outbox_ordered_sql,
 };
 use phurax_core::{BoxFuture, Config, Error, Result};
 use sqlx::postgres::{PgConnectOptions, PgConnection};
@@ -65,6 +66,10 @@ impl<'r> sqlx::Decode<'r, Postgres> for Timestamp {
     }
 }
 
+/// Run when a connection goes back to the pool (`db.reset_sessions`).
+pub(crate) const RESET_SESSION: &str = "CLOSE ALL; SET SESSION AUTHORIZATION DEFAULT; RESET ALL; \
+     UNLISTEN *; SELECT pg_advisory_unlock_all(); DISCARD TEMP; DISCARD SEQUENCES";
+
 impl Dialect for Postgres {
     const KIND: &'static str = "postgres";
     const NUMBERED: bool = true;
@@ -86,6 +91,19 @@ impl Dialect for Postgres {
     /// parameter is numbered, so it is bound once.
     fn exact_eq(column: &str, param: usize) -> String {
         format!("({column} = ${param} AND {column} = ${param} COLLATE \"C\")")
+    }
+
+    /// What `DISCARD ALL` does, except `DEALLOCATE ALL` and `DISCARD
+    /// PLANS`: sqlx keeps its prepared statements per connection. Settings
+    /// from the connection string (`options=-c …`) are the reset values and
+    /// stay.
+    fn reset_sessions(options: sqlx::pool::PoolOptions<Self>) -> sqlx::pool::PoolOptions<Self> {
+        options.after_release(|conn, _| {
+            Box::pin(async move {
+                sqlx::raw_sql(RESET_SESSION).execute(&mut *conn).await?;
+                Ok(true)
+            })
+        })
     }
 
     fn connect_options(url: &str, password: Option<&str>) -> Result<PgConnectOptions> {
@@ -212,6 +230,31 @@ pub async fn write_outbox(conn: &mut Connection, record: OutboxRecord<'_>) -> Re
     Ok(())
 }
 
+/// The claimed rows the relay may send (see `outbox_in_order`). The plain
+/// read also sees the rows other relays hold. Rows left out stay locked
+/// until the batch ends.
+async fn in_order(
+    tx: &mut PgConnection,
+    rows: Vec<OutboxRow>,
+    max_attempts: i32,
+) -> Result<Vec<OutboxRow>> {
+    let n = outbox_ordered_count(&rows);
+    if n == 0 {
+        return Ok(rows);
+    }
+    let sql = format!(
+        "SELECT id FROM phurax_outbox WHERE attempts < $1 AND {} ORDER BY id LIMIT $2",
+        outbox_ordered_sql("topic")
+    );
+    let head: Vec<i64> = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+        .bind(max_attempts)
+        .bind(n as i64)
+        .fetch_all(tx)
+        .await
+        .map_err(Error::internal)?;
+    Ok(outbox_in_order(rows, &head).0)
+}
+
 struct Batch {
     tx: sqlx::Transaction<'static, Postgres>,
     rows: Vec<OutboxRow>,
@@ -272,6 +315,7 @@ impl OutboxStore for Db {
                 message_id: r.get("message_id"),
             })
             .collect();
+        let rows = in_order(&mut tx, rows, max_attempts).await?;
         Ok(Box::new(Batch { tx, rows }))
     }
 

@@ -21,12 +21,15 @@
 //! - **At least once:** a crash between sending and deleting sends the
 //!   message again, with the same `phurax-message-id`: consumers marked
 //!   `#[incoming("…", idempotent)]` skip the duplicate.
-//! - Order: rows are sent in insertion order; after a failure the relay
-//!   stops the batch and retries later with exponential backoff (up to
-//!   `max_backoff_secs`), so later messages do not overtake it. After
+//! - Order: messages are sent in insertion order (of the row ids). After a
+//!   failure the message is retried later with exponential backoff (up to
+//!   `max_backoff_secs`), and no later message is sent before it: a relay
+//!   sends a message only while no older one is pending, whether that one
+//!   waits for its retry or another relay is sending it. After
 //!   `max_attempts` a message is given up (logged as an error, kept in the
 //!   table with `last_error`, counted by [`Outbox::failed`]) so it cannot
-//!   block the outbox forever.
+//!   block the outbox forever. Webhook deliveries, mails and tasks are
+//!   independent: they neither wait for other rows nor hold them up.
 //! - The trace context of the transaction is stored and continued when the
 //!   message is sent (`otel`).
 //!
@@ -240,10 +243,10 @@ impl Outbox {
         id: Option<&str>,
         payload: Vec<u8>,
     ) -> Result<()> {
+        // The relay's own topics, in any case: some databases compare
+        // topics case-insensitively when they pick the ordered rows.
         if !phurax_messaging::valid_topic(topic)
-            || topic.starts_with("phurax.webhooks.")
-            || topic.starts_with("phurax.tasks.")
-            || topic == "phurax.mail"
+            || !phurax_core::db::outbox_ordered(&topic.to_ascii_lowercase())
         {
             return Err(Error::bad_request(format!("invalid topic `{topic}`")));
         }
@@ -381,9 +384,7 @@ impl Senders {
     /// Webhook deliveries, mails and tasks are independent: one that fails
     /// must not hold up the others.
     fn independent(row: &phurax_core::db::OutboxRow) -> bool {
-        row.topic.starts_with("phurax.webhooks.")
-            || row.topic.starts_with("phurax.tasks.")
-            || row.topic == "phurax.mail"
+        !phurax_core::db::outbox_ordered(&row.topic)
     }
 }
 
@@ -395,7 +396,14 @@ async fn relay_once(
     let mut batch = store.claim_outbox(cfg.batch_size, cfg.max_attempts).await?;
     let mut sent = Vec::new();
     let mut failures = Vec::new();
+    // After an ordered row failed, the later ordered rows wait for it; the
+    // store leaves them out of the next batches until it is sent.
+    let mut held = false;
     for row in batch.rows() {
+        let independent = Senders::independent(row);
+        if held && !independent {
+            continue;
+        }
         match senders.send(row).await {
             Ok(()) => sent.push(row.id),
             Err(e) => {
@@ -413,10 +421,8 @@ async fn relay_once(
                     cfg.max_backoff_secs as f64,
                 );
                 failures.push((id, delay, msg));
-                if !Senders::independent(row) {
-                    // Keep the order: later rows wait for this one.
-                    break;
-                }
+                // Keep the order: later ordered rows wait for this one.
+                held |= !independent;
             }
         }
     }

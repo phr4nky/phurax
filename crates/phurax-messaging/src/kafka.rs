@@ -14,7 +14,8 @@
 //!
 //! Rules (checked at startup):
 //! - properties that weaken delivery guarantees (`enable.auto.commit`,
-//!   `group.id`, `enable.idempotence`, `bootstrap.servers`) are managed by Phurax;
+//!   `group.id`, `enable.idempotence`, `bootstrap.servers`, and their librdkafka
+//!   aliases `auto.commit.enable` and `metadata.broker.list`) are managed by Phurax;
 //! - certificate and hostname verification cannot be switched off;
 //! - SASL/PLAIN only over TLS (`SASL_SSL`): the password would travel in clear text;
 //! - the producer's `message.max.bytes` defaults to `messaging.max_payload_bytes`
@@ -41,12 +42,27 @@ use rdkafka::producer::{FutureProducer, FutureRecord, Producer};
 
 use crate::{Broker, Dispatch};
 
-const RESERVED: [&str; 4] = [
+/// Properties Phurax manages, with the librdkafka aliases that set the
+/// same value (CONFIGURATION.md): an alias would otherwise slip past the
+/// check and override Phurax's setting.
+const RESERVED: [&str; 6] = [
     "enable.auto.commit",
+    "auto.commit.enable",
     "group.id",
     "enable.idempotence",
     "bootstrap.servers",
+    "metadata.broker.list",
 ];
+
+/// Refuses a property of `[messaging.kafka]` that Phurax manages.
+fn check_reserved(key: &str) -> Result<()> {
+    if RESERVED.contains(&key) {
+        return Err(Error::config(format!(
+            "messaging.kafka.\"{key}\" is managed by Phurax and cannot be set (use messaging.url / messaging.group)"
+        )));
+    }
+    Ok(())
+}
 
 /// Logs librdkafka errors through `tracing`, except the expected
 /// "unknown topic" while a subscribed topic is still being created.
@@ -120,11 +136,7 @@ impl KafkaBroker {
         base.set("bootstrap.servers", url);
         let mut props = BTreeMap::new();
         for (k, v) in extra {
-            if RESERVED.contains(&k.as_str()) {
-                return Err(Error::config(format!(
-                    "messaging.kafka.\"{k}\" is managed by Phurax and cannot be set (use messaging.url / messaging.group)"
-                )));
-            }
+            check_reserved(&k)?;
             let value = match v {
                 phurax_core::config::Value::String(s) => s,
                 other => other.to_string(),
@@ -399,6 +411,22 @@ pub(crate) async fn dev_service(config: &Config) -> Result<String> {
 mod tests {
     use super::*;
     use phurax_core::Profile;
+
+    #[test]
+    fn managed_properties_and_their_aliases_are_refused() {
+        for key in [
+            "enable.auto.commit",
+            "auto.commit.enable",
+            "group.id",
+            "enable.idempotence",
+            "bootstrap.servers",
+            "metadata.broker.list",
+        ] {
+            let err = check_reserved(key).expect_err(key).to_string();
+            assert!(err.contains(key), "{err}");
+        }
+        check_reserved("security.protocol").unwrap();
+    }
 
     /// A TLS server offering only `groups`; records each agreed group.
     async fn tls_server(
