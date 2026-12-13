@@ -810,7 +810,9 @@ impl Sessions {
     /// Whether the session a principal of this session middleware was made
     /// from still holds: not logged out, not past its idle or maximum
     /// lifetime (the store drops it then), and for a passkey session its
-    /// passkey not removed. `None` for principals of other credentials.
+    /// passkey not removed and the user's roles, tenant and permissions
+    /// unchanged by a newer identity-provider login. `None` for principals of
+    /// other credentials.
     pub async fn principal_still_valid(&self, principal: &Principal) -> Result<Option<bool>> {
         let Some(reference) = principal.claims.get(SESSION_CLAIM) else {
             return Ok(None);
@@ -830,13 +832,19 @@ impl Sessions {
             return Ok(Some(false));
         }
         if let Some(credential) = principal.claims.get(PASSKEY_CLAIM) {
-            let active = match (&self.passkeys, credential.as_str()) {
+            let current = match (&self.passkeys, credential.as_str()) {
                 (Some(passkeys), Some(credential)) => {
-                    passkeys.is_active(&principal.subject, credential).await?
+                    passkeys
+                        .active_snapshot(&principal.subject, credential)
+                        .await?
                 }
-                _ => false,
+                _ => None,
             };
-            return Ok(Some(active));
+            // A newer identity-provider login changed the user's roles,
+            // tenant or permissions: the rights this principal carries no
+            // longer hold (the session itself goes on with the new ones).
+            let holds = current.is_some_and(|c| c.grants_same_as(principal));
+            return Ok(Some(holds));
         }
         Ok(Some(true))
     }
@@ -1071,19 +1079,24 @@ impl Sessions {
             return Ok(None);
         }
         if let Some(snapshot) = &record.passkey {
-            // A removed passkey ends the sessions it started.
-            let active = match (&self.passkeys, &record.passkey_credential) {
+            // A removed passkey ends the sessions it started. The session
+            // runs as the user's current snapshot, not the one of its own
+            // login: a newer identity-provider login (a demotion, a tenant
+            // move) reaches running passkey sessions at their next request.
+            let current = match (&self.passkeys, &record.passkey_credential) {
                 (Some(passkeys), Some(credential)) => {
-                    passkeys.is_active(snapshot.subject(), credential).await?
+                    passkeys
+                        .active_snapshot(snapshot.subject(), credential)
+                        .await?
                 }
-                _ => false,
+                _ => None,
             };
-            if !active {
+            let Some(current) = current else {
                 tracing::info!(target: "phurax::audit", action = "session.passkey_removed", "session ended: its passkey was removed");
                 self.store.delete(&store_key("session", id)).await?;
                 return Ok(None);
-            }
-            let mut principal = snapshot.principal();
+            };
+            let mut principal = current.principal();
             if t >= record.last_seen + TOUCH_INTERVAL {
                 record.last_seen = t;
                 if !self.save(id, &record).await? {
@@ -1915,6 +1928,53 @@ pub(crate) mod tests {
                 assert!(served && usable, "control: the session works");
             }
         }
+    }
+
+    /// A running passkey session takes the roles and tenant of the user's
+    /// latest identity-provider login, not those of its own passkey login: a
+    /// demotion at the identity provider reaches it at the next request.
+    #[tokio::test]
+    async fn a_running_passkey_session_follows_a_newer_identity_provider_login() {
+        let s = passkey_sessions(Arc::new(Gated::new()));
+        let pk = s.passkeys.as_ref().unwrap();
+        let a = crate::passkeys::tests::registered(pk).await;
+        let alice = crate::passkeys::tests::alice();
+        let t = now();
+        let record = Record {
+            access_token: String::new(),
+            refresh_token: None,
+            id_token: None,
+            access_expires: u64::MAX,
+            created: t,
+            last_seen: t,
+            csrf: "TEST-csrf".into(),
+            passkey: Some(Snapshot::of(&alice)),
+            passkey_credential: Some(crate::webauthn::b64(&a.id)),
+            auth_time: None,
+        };
+        let id = "TEST-passkey-session";
+        s.create(id, "alice", &record).await.unwrap();
+        let (before, _) = s.principal(id).await.unwrap().unwrap();
+        assert!(before.roles.contains("admin"), "control: admin at first");
+        assert_eq!(before.tenant.as_deref(), Some("t1"));
+
+        // An IdP login of alice after the demotion refreshes her snapshot.
+        let mut demoted = alice.clone();
+        demoted.roles.clear();
+        demoted.roles.insert("viewer".into());
+        demoted.tenant = Some("t2".into());
+        pk.refresh(&demoted).await.unwrap();
+
+        let (after, info) = s.principal(id).await.unwrap().unwrap();
+        assert!(!after.roles.contains("admin"), "{:?}", after.roles);
+        assert!(after.roles.contains("viewer"));
+        assert_eq!(after.tenant.as_deref(), Some("t2"));
+        assert_eq!(after.subject, "alice");
+        assert!(info.via_passkey);
+        // Work that runs later as the earlier principal (a paused agent run)
+        // sees that its rights no longer hold; the new principal's do.
+        assert_eq!(s.principal_still_valid(&before).await.unwrap(), Some(false));
+        assert_eq!(s.principal_still_valid(&after).await.unwrap(), Some(true));
     }
 
     #[test]

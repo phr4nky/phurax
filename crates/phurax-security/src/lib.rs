@@ -42,7 +42,9 @@
 //! ID tokens are then refused as access tokens unless they carry an
 //! access-token claim (`scope`, `scp`, `client_id`, …). It is not on by
 //! default without sessions because identity providers that issue access
-//! tokens without any of those claims would see them refused.
+//! tokens without any of those claims would see them refused. Outside
+//! dev/test, a provider whose check is off only because the key is unset is
+//! named in a startup warning; set the key (or `[]`) to silence it.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -1034,6 +1036,26 @@ fn id_token_clients(oidc: &OidcConfig, config: &Config) -> Result<Vec<String>> {
         .collect())
 }
 
+/// The `id_token_clients` keys of the providers whose ID-token check is off
+/// only because nothing was configured (no list, no session login client):
+/// an ID token of an app registered with the API's audience as its client id
+/// is then taken as an access token. Named in a startup warning outside
+/// dev/test; setting the key (to the app's client ids, or `[]`) silences it.
+fn id_token_check_unset(oidc: &OidcConfig, config: &Config) -> Result<Vec<String>> {
+    let mut unset = Vec::new();
+    for (section, provider) in oidc.providers() {
+        let off = if section == "auth.oidc" {
+            provider.id_token_clients.is_none() && id_token_clients(provider, config)?.is_empty()
+        } else {
+            provider.id_token_clients.is_none()
+        };
+        if off {
+            unset.push(format!("{section}.id_token_clients"));
+        }
+    }
+    Ok(unset)
+}
+
 /// The OIDC extension.
 #[derive(Default)]
 pub struct OidcExtension;
@@ -1061,9 +1083,20 @@ impl Extension for OidcExtension {
             ));
         }
         let mut oidc: OidcConfig = config.get_section("auth.oidc")?;
+        let dev = config.profile().is_dev_or_test();
+        if !dev {
+            for key in id_token_check_unset(&oidc, config)? {
+                tracing::warn!(
+                    key,
+                    "`{key}` is not set: if a single-page or mobile app is registered at the \
+                     identity provider with this API's audience as its client id, its ID tokens \
+                     are accepted as access tokens. List such client ids there, or set it to `[]` \
+                     if there are none"
+                );
+            }
+        }
         oidc.id_token_clients = Some(id_token_clients(&oidc, config)?);
         let network = phurax_core::NetworkConfig::load(config)?;
-        let dev = config.profile().is_dev_or_test();
         let dpop: DpopConfig = config.get_section("auth.dpop")?;
         container.insert(Dpop::new(dpop, dev)?);
         if dev {
@@ -1833,6 +1866,30 @@ pub(crate) mod tests {
         assert!(clients(&format!("{base}id_token_clients = []\n{session}")).is_empty());
         let off = "[auth.session]\nenabled = false\nclient_id = \"web\"\n";
         assert!(clients(&format!("{base}{off}")).is_empty());
+    }
+
+    /// Providers whose ID-token check is off only because nothing was
+    /// configured are named at startup; an explicit list (also `[]`) or the
+    /// session's own client silences it.
+    #[test]
+    fn an_unset_id_token_check_is_named() {
+        let unset = |toml: &str| {
+            let config = Config::from_toml_str(toml, phurax_core::Profile::Prod).unwrap();
+            let oidc: OidcConfig = config.get_section("auth.oidc").unwrap();
+            id_token_check_unset(&oidc, &config).unwrap()
+        };
+        let base = "[auth.oidc]\nissuer = \"https://idp.example\"\naudience = \"orders\"\n";
+        assert_eq!(unset(base), ["auth.oidc.id_token_clients"]);
+        assert!(unset(&format!("{base}id_token_clients = []\n")).is_empty());
+        assert!(unset(&format!("{base}id_token_clients = [\"spa\"]\n")).is_empty());
+        let session = "[auth.session]\nenabled = true\nclient_id = \"web\"\n";
+        assert!(unset(&format!("{base}{session}")).is_empty());
+        let partner =
+            "[auth.oidc.issuers.partner]\nissuer = \"https://p.example\"\naudience = \"orders\"\n";
+        assert_eq!(
+            unset(&format!("{base}id_token_clients = []\n{partner}")),
+            ["auth.oidc.issuers.partner.id_token_clients"]
+        );
     }
 
     /// An ID token without `nonce` for a client that receives ID tokens is

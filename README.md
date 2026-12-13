@@ -159,7 +159,8 @@ The `oidc` extension verifies bearer tokens against your identity provider's JWK
   mobile apps whose ID tokens carry the API's audience (`id_token_clients = ["my-spa"]`); it is
   not on by default there because providers whose access tokens carry none of these claims would
   be refused. Further providers (`[auth.oidc.issuers.<name>]`) have their own list, empty by
-  default;
+  default. Outside dev/test, every provider whose check is off only because the key is unset is
+  named in a startup warning; setting the key (to the client ids, or `[]`) silences it;
 - tokens bound to a client certificate (`cnf.x5t#S256`, RFC 8705) are accepted only over a TLS
   connection presenting that certificate;
 - tokens of `[auth.oidc]` whose `sub` or tenant starts with `oidc:`, `mtls:` or `api-key:` are
@@ -1892,7 +1893,9 @@ sessions started with that passkey end with it.
   runs as the principal of the user's last identity-provider login (roles, tenant,
   permissions as the identity provider gave them; `[auth.permissions]` is applied on every
   request, so a reduced mapping takes effect at once), which is refreshed at every such login.
-  The session's `Principal` has no access
+  Running passkey sessions read it again on every request: a newer identity-provider login (after
+  a demotion or a tenant move) reaches them at once, and work paused as the earlier principal (an
+  agent approval) no longer runs. The session's `Principal` has no access
   token, so `token_exchange` is not available in it.
 - **Checks on every ceremony:** origin, ceremony type, relying party (the hash of `rp_id`), user
   presence, and user verification by default. Challenges are 256 random bits, usable once,
