@@ -640,7 +640,8 @@ pub struct BudgetConfig {
     /// `"memory"` (per instance, default) or `"redis"` (shared).
     pub store: Option<String>,
     /// Tokens per tenant and UTC day (0 or unset: no limit). Requests
-    /// without a tenant share the budget of the tenant `-`.
+    /// without a tenant share one budget, limited by `tenants."-"` if set;
+    /// a tenant whose id is `-` is counted apart from them.
     pub tokens_per_day: Option<u64>,
     /// Budgets of single tenants.
     pub tenants: BTreeMap<String, u64>,
@@ -1058,7 +1059,7 @@ impl Llm {
     pub async fn used_today(&self, tenant: Option<&str>) -> Result<u64> {
         self.inner
             .store
-            .used(&budget::tenant_key(tenant.unwrap_or("-")), budget::today())
+            .used(&budget::tenant_key(tenant), budget::today())
             .await
     }
 
@@ -1319,6 +1320,7 @@ impl Llm {
         let subject = principal
             .map(|p| p.subject.clone())
             .unwrap_or_else(|| "anonymous".into());
+        let tenant_id = tenant;
         let tenant = tenant.unwrap_or("-").to_string();
         let refusal = Refusal {
             purpose: purpose.unwrap_or_default().to_string(),
@@ -1365,10 +1367,10 @@ impl Llm {
             .get(&tenant)
             .copied()
             .unwrap_or(inner.tokens_per_day);
-        let mut budgets = vec![(budget::tenant_key(&tenant), limit)];
+        let mut budgets = vec![(budget::tenant_key(tenant_id), limit)];
         if let Some(p) = purpose {
             budgets.push((
-                budget::purpose_key(&tenant, &p.name),
+                budget::purpose_key(tenant_id, &p.name),
                 p.tokens_per_day.unwrap_or(0),
             ));
         }

@@ -244,6 +244,23 @@ async fn client_errors_do_not_fall_back_or_leak() {
     );
 }
 
+/// R2-K16: a tenant whose id is `-` has a budget of its own, apart from
+/// requests without a tenant.
+#[tokio::test]
+async fn the_tenant_dash_does_not_share_the_budget_of_requests_without_one() {
+    let (fake, base) = fake().await;
+    let llm = Llm::from_config(&config(&base, "[llm.budget]\ntokens_per_day = 20")).unwrap();
+    let dash = Tenant::new_unchecked("-");
+    fake.queue(200, anthropic_text("a", 10, 10));
+    llm.chat(Chat::new().user("Hi").tenant(&dash))
+        .await
+        .unwrap();
+    assert_eq!(llm.used_today(Some("-")).await.unwrap(), 21);
+    assert_eq!(llm.used_today(None).await.unwrap(), 0);
+    fake.queue(200, anthropic_text("b", 10, 10));
+    llm.chat(Chat::new().user("Hi")).await.unwrap();
+}
+
 #[tokio::test]
 async fn budgets_per_tenant() {
     let (fake, base) = fake().await;

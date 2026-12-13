@@ -435,7 +435,7 @@ allow_http = true                 # in prod; same pod
 
 [llm.budget]
 tokens_per_day = 200000           # per tenant, weighted by price (see below)
-tenants = { acme = 2000000 }
+tenants = { acme = 2000000 }      # "-": requests without a tenant (one shared budget)
 store = "redis"                   # shared by all instances (default "memory")
 ```
 
