@@ -825,10 +825,12 @@ mod tests {
         let aes = crate::encryption::generate_key().unwrap();
         // AES primary, plus an old hybrid key kept for reading, without
         // verify_key: values of the old key still open elsewhere, but a
-        // subject key must be authenticated.
+        // subject key must be authenticated (`allow_unsigned`: the explicit
+        // migration window such a key needs next to an AES primary).
         let app = encryption(&format!(
             "[encryption]\nprimary = \"k1\"\n[encryption.keys.k1]\nkey = \"{aes}\"\n\
-             [encryption.keys.old]\npublic_key = \"{public}\"\nprivate_key = \"{private}\"\n"
+             [encryption.keys.old]\npublic_key = \"{public}\"\nprivate_key = \"{private}\"\n\
+             allow_unsigned = true\n"
         ))
         .unwrap();
         let writer = encryption(&format!(

@@ -586,3 +586,63 @@ async fn redis_keys_are_bounded_per_caller() {
     .await;
     assert_eq!(bob.status(), 201);
 }
+
+/// The Redis store bounds bytes too: a response over what is left of the
+/// caller's byte share is sent but not kept (a retry gets 409, never a
+/// second run), and once the store holds `max_redis_bytes` new keys of
+/// anyone get 503 while kept keys are still replayed.
+#[cfg(all(feature = "redis", feature = "devservices"))]
+#[phurax::test]
+async fn redis_bytes_are_bounded_per_caller_and_in_total() {
+    let docker = std::process::Command::new("docker")
+        .args(["info", "--format", "{{.ServerVersion}}"])
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !docker {
+        eprintln!("skipped: Docker is not available");
+        return;
+    }
+    let start = |per_caller: i64, total: i64| {
+        TestApp::start_with(
+            Phurax::builder()
+                .set("app.namespace", unique("idem-bytes").as_str())
+                .set("http.idempotency.store", "redis")
+                .set("http.idempotency.max_memory_bytes_per_caller", per_caller)
+                .set("http.idempotency.max_redis_bytes", total)
+                .extension(TestIdentity),
+        )
+    };
+    // A caller's share holds one receipt (about 600 bytes with the key
+    // and the 256 bytes counted per key), not two.
+    let app = start(1100, 1 << 20).await;
+    let alice = unique("alice");
+    let (k1, p1) = (unique("key"), payment(&unique("r")));
+    let first = pay(&app, "/payments", Some(&alice), Some(&k1), &p1).await;
+    assert_eq!(first.status(), 201);
+    let (k2, p2) = (unique("key"), payment(&unique("r")));
+    let second = pay(&app, "/payments", Some(&alice), Some(&k2), &p2).await;
+    assert_eq!(second.status(), 201);
+    let retry = pay(&app, "/payments", Some(&alice), Some(&k2), &p2).await;
+    assert_eq!(retry.status(), 409, "not kept, never run again");
+    let replay = pay(&app, "/payments", Some(&alice), Some(&k1), &p1).await;
+    assert_eq!(replay.headers()["idempotent-replayed"], "true");
+
+    // The whole store holds about two receipts: then new keys get 503.
+    let app = start(1 << 20, 1300).await;
+    let mut kept = Vec::new();
+    let refused = loop {
+        let (who, key, p) = (unique("u"), unique("key"), payment(&unique("r")));
+        let res = pay(&app, "/payments", Some(&who), Some(&key), &p).await;
+        if res.status() != 201 {
+            break res.status();
+        }
+        kept.push((who, key, p));
+        assert!(kept.len() < 10, "the total is not bounded");
+    };
+    assert_eq!(refused, 503);
+    assert!(!kept.is_empty());
+    for (who, key, p) in &kept {
+        let replay = pay(&app, "/payments", Some(who), Some(key), p).await;
+        assert_eq!(replay.headers()["idempotent-replayed"], "true");
+    }
+}

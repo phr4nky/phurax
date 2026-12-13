@@ -25,6 +25,12 @@
 //! ticket, session or passkey record. Setting or changing the secret ends
 //! the stored sessions, tickets and passkeys.
 //!
+//! In prod the secret is required as soon as one of these stores is in
+//! Redis (`auth.session.store = "redis"`, which also holds passkeys, or
+//! `http.websockets.ticket_store = "redis"`): the start fails without it.
+//! `app.allow_store_without_secret = true` starts anyway (namespace binding
+//! only, with a warning), for a Redis that only this application can write.
+//!
 //! The HMAC does not stop replays: a client that can read and write the
 //! Redis can put back a value this application sealed earlier under the
 //! same key (a passkey list from before a passkey was removed, a session
@@ -77,10 +83,20 @@ impl Binding {
             )));
         }
         if secret.is_none() && !config.profile().is_dev_or_test() {
+            if !config.get_or("app.allow_store_without_secret", false)? {
+                return Err(Error::config(
+                    "app.store_secret is not set: sessions, passkeys and WebSocket tickets in Redis \
+                     would be bound to the namespace only, so anyone who can write to that Redis could \
+                     forge them; set PHURAX_APP__STORE_SECRET (32+ bytes, the same on every instance; \
+                     e.g. `openssl rand -base64 48`), or set app.allow_store_without_secret = true for \
+                     a Redis only this application can write",
+                ));
+            }
             tracing::warn!(
-                "app.store_secret is not set: sessions, passkeys and WebSocket tickets in Redis \
-                 are bound to the namespace only, so anyone who can write to that Redis can \
-                 forge them; set PHURAX_APP__STORE_SECRET (32+ bytes, the same on every instance)"
+                "app.store_secret is not set (app.allow_store_without_secret = true): sessions, \
+                 passkeys and WebSocket tickets in Redis are bound to the namespace only, so anyone \
+                 who can write to that Redis can forge them; set PHURAX_APP__STORE_SECRET (32+ bytes, \
+                 the same on every instance)"
             );
         }
         Ok(Self::new(namespace, secret.as_deref()))
@@ -233,6 +249,28 @@ mod tests {
         )
         .unwrap();
         assert!(Binding::load(&short).is_err());
+    }
+
+    /// K06: in prod, sessions, passkeys and tickets in Redis need
+    /// `app.store_secret`, or the explicit opt-out; dev and test start
+    /// without one.
+    #[test]
+    fn prod_needs_the_store_secret_or_an_explicit_opt_out() {
+        let load =
+            |toml: &str, profile| Binding::load(&Config::from_toml_str(toml, profile).unwrap());
+        let err = load("[app]\nnamespace = \"shop\"", phurax_core::Profile::Prod)
+            .err()
+            .expect("refused")
+            .to_string();
+        assert!(err.contains("app.store_secret"), "{err}");
+        assert!(err.contains("app.allow_store_without_secret"), "{err}");
+        let secret =
+            "[app]\nnamespace = \"shop\"\nstore_secret = \"MARKER-store-secret-0123456789abcdef\"";
+        assert!(load(secret, phurax_core::Profile::Prod).is_ok());
+        let opt_out = "[app]\nnamespace = \"shop\"\nallow_store_without_secret = true";
+        assert!(load(opt_out, phurax_core::Profile::Prod).is_ok());
+        assert!(load("[app]\nnamespace = \"shop\"", phurax_core::Profile::Dev).is_ok());
+        assert!(load("[app]\nnamespace = \"shop\"", phurax_core::Profile::Test).is_ok());
     }
 
     #[test]

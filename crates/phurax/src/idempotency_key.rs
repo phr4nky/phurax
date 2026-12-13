@@ -19,14 +19,19 @@
 //! max_memory_bytes_per_caller = 671088 # memory store: most bytes of one caller (default max_memory_bytes / 100,
 //!                                 # at least 64 KiB; larger responses are sent, not kept)
 //! max_request_bytes = 1048576     # most request body bytes read to fingerprint a request (default http.max_body_bytes)
+//! max_redis_bytes = 1073741824    # Redis store: most bytes held (keys, responses, 256 per key); 0: no bound
 //! ```
 //!
 //! - The first request with a key runs; its status, body and the headers
 //!   `Content-Type`, `Content-Language`, `Content-Location`, `Location`,
-//!   `ETag` and `Last-Modified` (never `Set-Cookie`) are kept for `ttl_secs`
+//!   `ETag`, `Last-Modified`, `Content-Disposition`,
+//!   `Content-Security-Policy` and `Cache-Control` (never `Set-Cookie`)
+//!   are kept for `ttl_secs`
 //!   (default 24 hours). A retry with the same key and the same request gets
 //!   them back with `Idempotent-Replayed: true`; the handler does not run.
-//! - Keys are scoped to the caller: the principal's subject and tenant, for
+//! - Keys are scoped to the caller: the principal's identity source (the
+//!   authenticator, the token issuer or a client certificate), subject and
+//!   tenant, for
 //!   anonymous requests the client address (`http.rate_limit.trusted_proxies`
 //!   decides when `X-Forwarded-For` is believed). A key of another caller is a
 //!   new key, never someone else's response. Also part of the scope: the
@@ -35,7 +40,9 @@
 //!   endpoints where that matters, require authentication. The quotas of
 //!   anonymous IPv6 clients count per network (`http.rate_limit.ipv6_prefix`,
 //!   default `/64`), as the rate limiter does, so the addresses of one
-//!   network share one quota.
+//!   network share one quota. An anonymous request with a key on a server
+//!   that does not know the client address (a custom server without
+//!   `ConnectInfo`) gets `503`: it is never run without idempotency.
 //! - The request body is read (to fingerprint it) up to `max_request_bytes`,
 //!   by default `http.max_body_bytes`, also for a request that declares
 //!   `multipart/form-data` (whose own limit is the larger upload limit):
@@ -62,23 +69,30 @@
 //!   possible: one caller holds at most `max_entries_per_caller` keys and
 //!   `max_memory_bytes_per_caller` bytes (a hundredth of the store), and the
 //!   anonymous callers of one network (an IPv6 `/48`, an IPv4 `/24`) a
-//!   tenth together; past that their new keys get `429`
-//!   with `Retry-After`; when the whole store is full, new keys get `503`
-//!   with `Retry-After`. Retries of kept keys are still answered, and
-//!   requests without an `Idempotency-Key` are never affected. Refusals are
-//!   counted (`http_server_idempotency_store_full_total`, by `reason`:
-//!   `caller_share`, `network_share`, `store_full`) and logged. What
-//!   remains: about a hundred identities (accounts, or anonymous clients
-//!   from ten networks) at their share still fill the memory store for
+//!   tenth together, and all anonymous callers half of the store together
+//!   (the other half stays for authenticated callers); past that their new
+//!   keys get `429` with `Retry-After`; when the whole store is full, new
+//!   keys get `503` with `Retry-After`. Retries of kept keys are still
+//!   answered, and requests without an `Idempotency-Key` are never
+//!   affected. Refusals are counted
+//!   (`http_server_idempotency_store_full_total`, by `reason`:
+//!   `caller_share`, `network_share`, `anonymous_share`, `store_full`) and
+//!   logged. What remains: anonymous clients from five networks fill the
+//!   anonymous half (then only anonymous new keys get `429`), and about a
+//!   hundred accounts at their share fill the memory store for
 //!   `ttl_secs`. Use the Redis store for endpoints with side effects, with
 //!   many clients or more than one instance (in prod the memory store logs
 //!   a warning at startup), or size `max_entries` and `max_memory_bytes`
 //!   for the keys of one `ttl_secs`.
-//! - The Redis store bounds the keys of one caller the same way
-//!   (`max_entries_per_caller`; the anonymous callers of one network a
-//!   tenth of `max_entries`): past that their new keys get `429` (without
-//!   `Retry-After`). It has no total bound besides Redis' own memory, and
-//!   needs Redis 5 or later (scripts that read the clock).
+//! - The Redis store bounds the keys and bytes of one caller the same way
+//!   (`max_entries_per_caller`, `max_memory_bytes_per_caller`; the
+//!   anonymous callers of one network a tenth of `max_entries` and
+//!   `max_memory_bytes`): past that their new keys get `429` (without
+//!   `Retry-After`), and a response over what is left of the caller's
+//!   bytes is sent, not kept. In total it holds at most `max_redis_bytes`
+//!   (default 1 GiB, anonymous callers at most half; `0` for no bound but
+//!   Redis' own memory): past that new keys get `503`. It needs Redis 5 or
+//!   later (scripts that read the clock).
 //! - A replay sends only the kept headers above, whatever a stored record
 //!   holds.
 
@@ -112,13 +126,19 @@ pub const MAX_KEY_LEN: usize = 255;
 
 /// Response headers kept with a response; everything else (`Set-Cookie` in
 /// particular) is not replayed.
-const KEPT_HEADERS: [HeaderName; 6] = [
+/// `Content-Disposition`, `Content-Security-Policy` and `Cache-Control` are
+/// kept so a replay is served as safely as the first response (a download
+/// stays a download, a sandbox stays a sandbox, `private` stays private).
+const KEPT_HEADERS: [HeaderName; 9] = [
     header::CONTENT_TYPE,
     header::CONTENT_LANGUAGE,
     header::CONTENT_LOCATION,
     header::LOCATION,
     header::ETAG,
     header::LAST_MODIFIED,
+    header::CONTENT_DISPOSITION,
+    header::CONTENT_SECURITY_POLICY,
+    header::CACHE_CONTROL,
 ];
 
 /// Where keys and their responses are kept. Values are opaque bytes; a
@@ -236,9 +256,13 @@ pub struct MemoryIdempotencyStore {
     /// `/48`, an IPv4 `/24`).
     max_per_network: usize,
     max_bytes_per_network: usize,
-    /// When a "caller over its share" / "network over its share" / "store
-    /// full" warning was last logged.
-    warned: Mutex<[Option<Instant>; 3]>,
+    /// Most keys and bytes of all anonymous callers together: half the
+    /// store, so the other half stays for principals.
+    max_anonymous: usize,
+    max_bytes_anonymous: usize,
+    /// When a "caller over its share" / "network over its share" /
+    /// "anonymous share" / "store full" warning was last logged.
+    warned: Mutex<[Option<Instant>; 4]>,
 }
 
 /// The fewest keys a caller's default share holds, whatever `max_entries`.
@@ -267,8 +291,16 @@ struct Entry {
     caller: String,
     /// The caller's network (see [`network_of`]), if it has one.
     network: Option<String>,
+    /// Whether the caller is anonymous (see [`is_anonymous`]).
+    anonymous: bool,
     /// Unique per write; tells keys with the same expiry apart.
     id: u64,
+}
+
+/// Whether `caller` is an anonymous client (its client address or
+/// network), not a principal.
+fn is_anonymous(caller: &str) -> bool {
+    caller.starts_with("address:") || caller.starts_with("network:")
 }
 
 /// The network an anonymous caller's quota belongs to: an IPv6 network
@@ -310,6 +342,8 @@ struct MemoryEntries {
     callers: HashMap<String, CallerEntries>,
     /// The same per network of anonymous callers.
     networks: HashMap<String, CallerEntries>,
+    /// The same for all anonymous callers together.
+    anonymous: CallerEntries,
     next_id: u64,
 }
 
@@ -320,6 +354,8 @@ enum Full {
     Caller,
     /// The caller's network is at its share.
     Network,
+    /// The anonymous callers together are at their share.
+    Anonymous,
     /// The store is full.
     Store,
 }
@@ -364,6 +400,11 @@ impl MemoryEntries {
                 }
             }
         }
+        if e.anonymous {
+            self.anonymous.count -= 1;
+            self.anonymous.bytes -= size;
+            self.anonymous.expiry.remove(&(e.until, e.id));
+        }
     }
 
     fn insert(&mut self, key: &str, caller: &str, value: &[u8], until: Instant) {
@@ -384,6 +425,12 @@ impl MemoryEntries {
             n.bytes += size;
             n.expiry.insert((until, id));
         }
+        let anonymous = is_anonymous(caller);
+        if anonymous {
+            self.anonymous.count += 1;
+            self.anonymous.bytes += size;
+            self.anonymous.expiry.insert((until, id));
+        }
         self.map.insert(
             key.to_string(),
             Entry {
@@ -391,6 +438,7 @@ impl MemoryEntries {
                 value: value.to_vec(),
                 caller: caller.to_string(),
                 network,
+                anonymous,
                 id,
             },
         );
@@ -432,7 +480,9 @@ impl MemoryIdempotencyStore {
     /// fill the store (see [`max_per_caller`](Self::max_per_caller) and
     /// [`max_bytes_per_caller`](Self::max_bytes_per_caller)). The anonymous
     /// callers of one network (an IPv6 `/48`, an IPv4 `/24`) hold at most a
-    /// tenth together.
+    /// tenth together, and all anonymous callers at most half: however many
+    /// networks anonymous clients come from, the other half stays for
+    /// principals.
     pub fn new(max_entries: usize, max_bytes: usize) -> Self {
         let max_entries = max_entries.max(1);
         let max_bytes = max_bytes.max(1);
@@ -446,7 +496,9 @@ impl MemoryIdempotencyStore {
             max_bytes_per_caller,
             max_per_network: (max_entries / 10).max(max_per_caller),
             max_bytes_per_network: (max_bytes / 10).max(max_bytes_per_caller),
-            warned: Mutex::new([None, None, None]),
+            max_anonymous: (max_entries / 2).max(1),
+            max_bytes_anonymous: (max_bytes / 2).max(1),
+            warned: Mutex::new([None, None, None, None]),
         }
     }
 
@@ -495,6 +547,13 @@ impl MemoryIdempotencyStore {
                 return Err(Full::Network);
             }
         }
+        if is_anonymous(caller)
+            && (e.anonymous.count + extra > self.max_anonymous.max(self.max_per_network)
+                || e.anonymous.bytes + size
+                    > self.max_bytes_anonymous.max(self.max_bytes_per_network))
+        {
+            return Err(Full::Anonymous);
+        }
         if e.map.len() + extra > self.max_entries || e.bytes + size > self.max_bytes {
             return Err(Full::Store);
         }
@@ -507,6 +566,7 @@ impl MemoryIdempotencyStore {
         let reason = match full {
             Full::Caller => "caller_share",
             Full::Network => "network_share",
+            Full::Anonymous => "anonymous_share",
             Full::Store => "store_full",
         };
         metrics::counter!("http_server_idempotency_store_full_total", "reason" => reason)
@@ -556,6 +616,22 @@ impl MemoryIdempotencyStore {
                 }
                 Error::too_many_requests(
                     "the clients of this network hold too many Idempotency-Keys at the moment: retry later with the same key",
+                )
+            }
+            Full::Anonymous => {
+                if log {
+                    tracing::warn!(
+                        keys = e.anonymous.count,
+                        bytes = e.anonymous.bytes,
+                        max_entries = self.max_anonymous,
+                        max_memory_bytes = self.max_bytes_anonymous,
+                        "idempotency: anonymous callers hold half of the memory store; their new keys get 429 \
+                         until their keys expire (the other half stays for authenticated callers). \
+                         Require authentication on such endpoints, or use the shared store (http.idempotency.store = \"redis\")"
+                    );
+                }
+                Error::too_many_requests(
+                    "anonymous clients hold too many Idempotency-Keys at the moment: retry later with the same key, or authenticate",
                 )
             }
             Full::Store => {
@@ -670,15 +746,23 @@ impl IdempotencyStore for MemoryIdempotencyStore {
     fn retry_after(&self, caller: &str) -> Option<Duration> {
         let now = Instant::now();
         let e = self.entries.lock().unwrap_or_else(|p| p.into_inner());
-        // A caller below its share waits for its network's next key.
-        let network = network_of(caller).filter(|_| e.count_of(caller) < self.max_per_caller);
+        // A caller below its share waits for its network's next key, a
+        // network below its share for the next anonymous key.
+        let below = e.count_of(caller) < self.max_per_caller;
+        let network = network_of(caller).filter(|_| below);
+        let network_full = network
+            .as_ref()
+            .is_some_and(|net| e.network_held(net).0 >= self.max_per_network);
         let until = match network {
-            Some(net) => e
+            Some(net) if network_full => e
                 .networks
                 .get(&net)
                 .and_then(|n| n.expiry.first())
                 .map(|(until, _)| *until),
-            None => e.next_expiry((!caller.is_empty()).then_some(caller)),
+            _ if below && is_anonymous(caller) => {
+                e.anonymous.expiry.first().map(|(until, _)| *until)
+            }
+            _ => e.next_expiry((!caller.is_empty()).then_some(caller)),
         }?;
         Some(until.saturating_duration_since(now))
     }
@@ -879,19 +963,44 @@ fn header_key(headers: &HeaderMap) -> std::result::Result<Option<String>, &'stat
 }
 
 /// Who the key belongs to: `(scope, quota)`. The scope is the principal
-/// (subject and tenant) or, for anonymous requests, the client address; the
+/// (where its identity comes from, see [`identity_source`], its tenant and
+/// subject) or, for anonymous requests, the client address; the
 /// quota is counted per scope too, except for an anonymous IPv6 client: per
 /// `/ipv6_prefix` network, so a client cannot get a fresh quota from each
 /// address of its network. `None` when neither is known.
 fn caller(req: &Request, ipv6_prefix: u8) -> Option<(String, String)> {
     if let Some(p) = req.extensions().get::<Principal>() {
         let tenant = p.tenant.as_deref().unwrap_or("");
-        let scope = format!("principal:{}:{tenant}:{}", tenant.len(), p.subject);
+        let source = identity_source(p);
+        let scope = format!(
+            "principal:{}:{source}:{}:{tenant}:{}",
+            source.len(),
+            tenant.len(),
+            p.subject
+        );
         return Some((scope.clone(), scope));
     }
     req.extensions()
         .get::<phurax_web::hardening::ClientIp>()
         .map(|ip| address_caller(ip.0, ipv6_prefix))
+}
+
+/// Where a principal's identity comes from: the authenticator (`auth`
+/// claim: an API key, ...), else the token issuer (`iss`), else a client
+/// certificate (`mtls`). The same subject from two sources (two identity
+/// providers, an API key with an operator-chosen subject) is two callers,
+/// whose keys never meet.
+fn identity_source(p: &Principal) -> String {
+    let claim = |name: &str| p.claims.get(name).and_then(serde_json::Value::as_str);
+    if let Some(auth) = claim("auth") {
+        format!("auth={auth}")
+    } else if let Some(iss) = claim("iss") {
+        format!("iss={iss}")
+    } else if p.claims.get("mtls").is_some() {
+        "mtls".to_string()
+    } else {
+        String::new()
+    }
 }
 
 /// The scope and quota key of an anonymous client address.
@@ -988,26 +1097,85 @@ impl Held {
         }
     }
 
+    /// Records the outcome for `ttl`. Runs in its own task, so a request
+    /// cancelled now does not leave only the short running claim behind
+    /// (whose expiry would let a retry run the request again), and tries
+    /// again on a store error while the claim still holds.
     async fn complete(mut self, record: &Record, ttl: Duration) {
         self.armed = false;
         let value = record.encode();
-        if let Err(e) = self
-            .store
-            .replace_for(&self.caller, &self.key, &self.value, &value, ttl)
-            .await
-        {
+        let unkept = Record::Unkept {
+            fingerprint: *record.fingerprint(),
+        }
+        .encode();
+        let (store, caller, key, current) = (
+            self.store.clone(),
+            std::mem::take(&mut self.caller),
+            std::mem::take(&mut self.key),
+            std::mem::take(&mut self.value),
+        );
+        let task = tokio::spawn(async move {
+            let mut last = None;
+            for wait in [0, 50, 250, 1000] {
+                if wait > 0 {
+                    tokio::time::sleep(Duration::from_millis(wait)).await;
+                }
+                match record_outcome(&*store, &caller, &key, &current, &value, &unkept, ttl).await {
+                    Ok(()) => return,
+                    Err(e) => last = Some(e),
+                }
+            }
+            count("complete_failed");
+            if let Some(e) = last {
+                tracing::error!(error = %e, "idempotency: recording a response failed; the running claim expires on its own and a retry then runs the request again");
+            }
+        });
+        let _ = task.await;
+    }
+}
+
+/// Replaces the claim `current` with `value` (with `unkept` when the store
+/// refuses `value`), then checks that the key holds it: a store's replace
+/// does nothing when the claim is gone (it expired while the request ran),
+/// and then the outcome is stored as a new key, if the key is still free.
+async fn record_outcome(
+    store: &dyn IdempotencyStore,
+    caller: &str,
+    key: &str,
+    current: &[u8],
+    value: &[u8],
+    unkept: &[u8],
+    ttl: Duration,
+) -> Result<()> {
+    let stored = match store.replace_for(caller, key, current, value, ttl).await {
+        Ok(()) => value,
+        Err(e) if e.status() == StatusCode::PAYLOAD_TOO_LARGE => {
             // Too large for the store: keep the key used, without response.
-            let unkept = Record::Unkept {
-                fingerprint: *record.fingerprint(),
-            }
-            .encode();
-            if let Err(e2) = self
-                .store
-                .replace_for(&self.caller, &self.key, &self.value, &unkept, ttl)
-                .await
-            {
-                tracing::warn!(error = %e, error2 = %e2, "idempotency: storing a response failed; the key is released when it expires");
-            }
+            store.replace_for(caller, key, current, unkept, ttl).await?;
+            unkept
+        }
+        Err(e) => return Err(e),
+    };
+    match store.put_new_for(caller, key, stored, ttl).await? {
+        Some(held) if held == stored => Ok(()),
+        // The replace did not happen although the claim holds: try again.
+        Some(held) if held == current => Err(Error::unavailable(
+            "the idempotency store did not record the response",
+        )),
+        None => {
+            tracing::warn!(
+                "idempotency: the running claim expired before the request completed; its response is kept now \
+                 (raise http.request_timeout_secs' margin or make the handler faster)"
+            );
+            Ok(())
+        }
+        Some(_) => {
+            count("claim_lost");
+            tracing::warn!(
+                "idempotency: the running claim expired before the request completed, and a retry took the key: \
+                 the request may have run twice"
+            );
+            Ok(())
         }
     }
 }
@@ -1136,12 +1304,20 @@ pub async fn __endpoint(
         .unwrap_or_else(fallback_keys);
     let Some((caller, quota)) = caller(&req, keys.ipv6_prefix) else {
         // Anonymous, and no client address (a server without one): no scope
-        // to keep a response in that only this caller could read.
-        tracing::debug!(
+        // to keep a response in that only this caller could read. Running
+        // the request anyway would run every retry again, which is what the
+        // client's key asks to prevent: refused instead.
+        tracing::warn!(
             endpoint = action,
-            "idempotency: anonymous caller without address, not kept"
+            "idempotency: an anonymous request with an Idempotency-Key has no client address, refused with 503 \
+             (serve the app with phurax's server, or with axum's `into_make_service_with_connect_info`, so the \
+             client address is known; or require authentication on this endpoint)"
         );
-        return next.run(req).await;
+        count("no_scope");
+        return problem(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "idempotent requests without authentication are unavailable on this server: authenticate, or retry later",
+        );
     };
     // The endpoint's own body limit, never the larger upload limit a
     // request gets by declaring `multipart/form-data`: this layer buffers
@@ -1308,6 +1484,9 @@ struct IdempotencyConfig {
     max_memory_bytes: usize,
     max_memory_bytes_per_caller: Option<usize>,
     max_request_bytes: Option<usize>,
+    /// Redis store: most bytes held in total (`0`: no bound).
+    #[cfg_attr(not(feature = "redis"), allow(dead_code))]
+    max_redis_bytes: Option<usize>,
 }
 
 impl Default for IdempotencyConfig {
@@ -1320,6 +1499,7 @@ impl Default for IdempotencyConfig {
             max_memory_bytes: DEFAULT_MAX_MEMORY_BYTES,
             max_memory_bytes_per_caller: None,
             max_request_bytes: None,
+            max_redis_bytes: None,
         }
     }
 }
@@ -1389,8 +1569,8 @@ impl Extension for IdempotencyKeyExtension {
                         max_entries_per_caller = keys,
                         max_memory_bytes_per_caller = bytes,
                         "idempotency: http.idempotency.store = \"memory\" keeps keys in this instance only, \
-                         and a kept key is never evicted early: about a hundred callers at their share fill it, \
-                         and then new Idempotency-Keys get 503 until keys expire. For endpoints with side \
+                         and a kept key is never evicted early: about a hundred authenticated callers at their share \
+                         fill it (anonymous callers at most half), and then new Idempotency-Keys get 503 until keys expire. For endpoints with side \
                          effects (payments, orders) use the shared store (http.idempotency.store = \"redis\")"
                     );
                 }
@@ -1451,24 +1631,40 @@ fn redis_store(container: &Container) -> Result<Arc<dyn IdempotencyStore>> {
             "http.idempotency.store = \"redis\" needs the redis extension (`[redis] url`)",
         )
     })?;
-    let (max_per_caller, max_per_network) = redis_shares(container.config())?;
     Ok(Arc::new(redis_store::RedisIdempotencyStore {
         conn: redis.connection(),
         namespace: crate::namespace::app_namespace(container.config())?,
-        max_per_caller,
-        max_per_network,
+        shares: redis_shares(container.config())?,
     }))
 }
 
-/// The keys one caller and the anonymous callers of one network may hold
-/// in the Redis store: the shares of the memory store
-/// (`max_entries_per_caller`, by default a hundredth of `max_entries`, at
-/// least 100; a network a tenth of `max_entries`, at least a caller's
-/// share). The Redis store has no total bound besides Redis' own memory.
+/// Default of `max_redis_bytes`: 1 GiB.
 #[cfg(feature = "redis")]
-fn redis_shares(config: &phurax_core::Config) -> Result<(usize, usize)> {
+const DEFAULT_MAX_REDIS_BYTES: usize = 1024 * 1024 * 1024;
+
+/// The keys and bytes one caller, the anonymous callers of one network,
+/// all anonymous callers and the whole store may hold in Redis.
+#[cfg(feature = "redis")]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct RedisShares {
+    max_per_caller: usize,
+    max_bytes_per_caller: usize,
+    max_per_network: usize,
+    max_bytes_per_network: usize,
+    /// All bytes (`max_redis_bytes`, 0: no bound but Redis' own memory).
+    max_bytes: usize,
+}
+
+/// The shares of the Redis store: those of the memory store for a caller
+/// (`max_entries_per_caller`, `max_memory_bytes_per_caller`: a hundredth
+/// of `max_entries` / `max_memory_bytes`) and a network (a tenth), and
+/// `max_redis_bytes` in total (default 1 GiB, `0` for no bound but Redis'
+/// own memory), of which anonymous callers hold at most half.
+#[cfg(feature = "redis")]
+fn redis_shares(config: &phurax_core::Config) -> Result<RedisShares> {
     let cfg: IdempotencyConfig = config.get_section("http.idempotency")?;
     let max_entries = cfg.max_entries.max(1);
+    let max_memory = cfg.max_memory_bytes.max(1);
     let per_caller = match cfg.max_entries_per_caller {
         Some(0) => {
             return Err(Error::config(
@@ -1478,7 +1674,22 @@ fn redis_shares(config: &phurax_core::Config) -> Result<(usize, usize)> {
         Some(max) => max.min(max_entries),
         None => default_share(max_entries, MIN_ENTRIES_PER_CALLER),
     };
-    Ok((per_caller, (max_entries / 10).max(per_caller)))
+    let bytes_per_caller = match cfg.max_memory_bytes_per_caller {
+        Some(0) => {
+            return Err(Error::config(
+                "http.idempotency.max_memory_bytes_per_caller must be at least 1 (default: a hundredth of max_memory_bytes, at least 64 KiB)",
+            ));
+        }
+        Some(max) => max.min(max_memory),
+        None => default_share(max_memory, MIN_BYTES_PER_CALLER),
+    };
+    Ok(RedisShares {
+        max_per_caller: per_caller,
+        max_bytes_per_caller: bytes_per_caller,
+        max_per_network: (max_entries / 10).max(per_caller),
+        max_bytes_per_network: (max_memory / 10).max(bytes_per_caller),
+        max_bytes: cfg.max_redis_bytes.unwrap_or(DEFAULT_MAX_REDIS_BYTES),
+    })
 }
 
 #[cfg(feature = "redis")]
@@ -1488,68 +1699,122 @@ mod redis_store {
     use phurax_core::{BoxFuture, Error, Result};
     use phurax_redis::redis::{self, aio::ConnectionManager};
 
-    use super::IdempotencyStore;
+    use super::{IdempotencyStore, RedisShares};
 
     /// Keys in Redis, shared by all instances of this application. The key
     /// names are SHA-256 hashes (of caller, endpoint and client key), never
     /// the ids, in the application's namespace: another application on the
     /// same Redis never replays this one's responses.
     ///
-    /// As in the memory store, one caller holds at most `max_per_caller`
-    /// keys and the anonymous callers of one network (see
-    /// [`network_of`](super::network_of)) `max_per_network`: past that their
-    /// new keys get `429` until their keys expire. The keys of a caller are
-    /// counted in a sorted set (key name by expiry, the same ttl as the
-    /// key), updated in the same script as the key.
+    /// As in the memory store, one caller holds at most its share of keys
+    /// and bytes, the anonymous callers of one network (see
+    /// [`network_of`](super::network_of)) theirs, all anonymous callers at
+    /// most half of `max_redis_bytes`, and the store `max_redis_bytes`:
+    /// past a share new keys get `429`, past the total `503`, until keys
+    /// expire; a response that does not fit is sent but not kept. Each
+    /// quota is a sorted set (key name by expiry) and a hash (key name to
+    /// bytes, `#` the sum), updated in the same script as the key.
     pub(super) struct RedisIdempotencyStore {
         pub(super) conn: ConnectionManager,
         pub(super) namespace: String,
-        pub(super) max_per_caller: usize,
-        pub(super) max_per_network: usize,
+        pub(super) shares: RedisShares,
     }
 
     pub(super) fn redis_key(namespace: &str, key: &str) -> String {
         format!("phurax:{namespace}:idem:{key}")
     }
 
-    /// The sorted sets that count the keys of `caller` (none for `""`):
-    /// the caller's (a hash, never the caller), and its network's for an
-    /// anonymous caller, each with its share.
-    pub(super) fn quota_keys(
+    /// What a quota counts.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    pub(super) enum Kind {
+        Caller,
+        Network,
+        Anonymous,
+        Store,
+    }
+
+    /// One quota: its sorted set and hash, its shares (0: no bound).
+    #[derive(Debug, Clone, PartialEq)]
+    pub(super) struct Quota {
+        pub(super) set: String,
+        pub(super) sizes: String,
+        pub(super) max_keys: usize,
+        pub(super) max_bytes: usize,
+        pub(super) kind: Kind,
+    }
+
+    fn quota(
         namespace: &str,
-        caller: &str,
-        max_per_caller: usize,
-        max_per_network: usize,
-    ) -> Vec<(String, usize)> {
+        name: &str,
+        who: &str,
+        keys: usize,
+        bytes: usize,
+        kind: Kind,
+    ) -> Quota {
+        let id = super::hex(&super::hash_fields(&[who.as_bytes()]));
+        Quota {
+            set: format!("phurax:{namespace}:idem-{name}:{id}"),
+            sizes: format!("phurax:{namespace}:idem-{name}-bytes:{id}"),
+            max_keys: keys,
+            max_bytes: bytes,
+            kind,
+        }
+    }
+
+    /// The quotas a key of `caller` counts in (none for `""`): the
+    /// caller's (a hash, never the caller), its network's and all
+    /// anonymous callers' for an anonymous caller, and the store's.
+    pub(super) fn quota_keys(namespace: &str, caller: &str, shares: &RedisShares) -> Vec<Quota> {
         if caller.is_empty() {
             return Vec::new();
         }
-        let mut keys = vec![(
-            format!(
-                "phurax:{namespace}:idem-caller:{}",
-                super::hex(&super::hash_fields(&[caller.as_bytes()]))
-            ),
-            max_per_caller,
+        let mut quotas = vec![quota(
+            namespace,
+            "caller",
+            caller,
+            shares.max_per_caller,
+            shares.max_bytes_per_caller,
+            Kind::Caller,
         )];
         if let Some(net) = super::network_of(caller) {
-            keys.push((
-                format!(
-                    "phurax:{namespace}:idem-network:{}",
-                    super::hex(&super::hash_fields(&[net.as_bytes()]))
-                ),
-                max_per_network,
+            quotas.push(quota(
+                namespace,
+                "network",
+                &net,
+                shares.max_per_network,
+                shares.max_bytes_per_network,
+                Kind::Network,
             ));
         }
-        keys
+        if super::is_anonymous(caller) && shares.max_bytes > 0 {
+            quotas.push(quota(
+                namespace,
+                "all",
+                "anonymous",
+                0,
+                (shares.max_bytes / 2).max(shares.max_bytes_per_network),
+                Kind::Anonymous,
+            ));
+        }
+        if shares.max_bytes > 0 {
+            quotas.push(quota(
+                namespace,
+                "all",
+                "store",
+                0,
+                shares.max_bytes,
+                Kind::Store,
+            ));
+        }
+        quotas
     }
 
-    /// What the [`PUT_NEW_FOR`] script answered.
+    /// What the [`put_new_for_script`] answered.
     #[derive(Debug, PartialEq)]
     pub(super) enum PutNew {
         Stored,
         Exists(Vec<u8>),
-        /// Over the share of the quota key at this index (0: the caller,
-        /// 1: its network).
+        /// Over the share of the quota at this index.
         Refused(i64),
     }
 
@@ -1571,44 +1836,73 @@ mod redis_store {
     const REMOVE: &str = "if redis.call('GET', KEYS[1]) == ARGV[1] then \
          return redis.call('DEL', KEYS[1]) end return 0";
 
-    /// The Redis clock in milliseconds (the same for every instance).
-    const NOW: &str = "local t = redis.call('TIME') \
-         local now = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000) ";
-    /// Counts KEYS[1] (expiring at ARGV ttl) in the quota sets KEYS[2..],
-    /// whose ttl is the longest of their members'.
-    const COUNT: &str = "for i = 2, #KEYS do \
-         redis.call('ZADD', KEYS[i], now + ttl, KEYS[1]) \
-         if redis.call('PTTL', KEYS[i]) < ttl then redis.call('PEXPIRE', KEYS[i], ttl) end end ";
+    /// The Redis clock in milliseconds (the same for every instance), and
+    /// the helpers of the quota scripts: KEYS[2i] is the sorted set and
+    /// KEYS[2i+1] the hash of quota i.
+    const COMMON: &str = "local t = redis.call('TIME') \
+         local now = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000) \
+         local n = (#KEYS - 1) / 2 \
+         local function purge(z, h) \
+           local gone = redis.call('ZRANGEBYSCORE', z, '-inf', now) \
+           for _, m in ipairs(gone) do \
+             local s = redis.call('HGET', h, m) \
+             if s then redis.call('HDEL', h, m) redis.call('HINCRBY', h, '#', -tonumber(s)) end end \
+           redis.call('ZREMRANGEBYSCORE', z, '-inf', now) end \
+         local function held(h) return tonumber(redis.call('HGET', h, '#') or '0') end \
+         local function sizeof(h) return tonumber(redis.call('HGET', h, KEYS[1]) or '0') end \
+         local function count(z, h, size, ttl) \
+           local old = sizeof(h) \
+           redis.call('ZADD', z, now + ttl, KEYS[1]) \
+           redis.call('HSET', h, KEYS[1], size) \
+           redis.call('HINCRBY', h, '#', size - old) \
+           if redis.call('PTTL', z) < ttl then redis.call('PEXPIRE', z, ttl) end \
+           if redis.call('PTTL', h) < ttl then redis.call('PEXPIRE', h, ttl) end end ";
 
-    /// KEYS[1]: the key; KEYS[2..]: its quota sets. ARGV[1]: the value,
-    /// ARGV[2]: the ttl in ms, ARGV[3..]: the share of each quota set.
-    /// Returns the value held, nil when stored, or the index (0-based) of
-    /// the quota set that is full.
+    /// KEYS[1]: the key; KEYS[2..]: its quotas (set, hash). ARGV[1]: the
+    /// value, ARGV[2]: the ttl in ms, ARGV[3]: the bytes the key counts,
+    /// ARGV[2 + 2i], ARGV[3 + 2i]: the keys and bytes share of quota i (0:
+    /// none). Returns the value held, nil when stored, or the index
+    /// (0-based) of the quota that is full.
     pub(super) fn put_new_for_script() -> String {
         format!(
             "local v = redis.call('GET', KEYS[1]) if v then return v end \
-             {NOW} local ttl = tonumber(ARGV[2]) \
-             for i = 2, #KEYS do \
-               redis.call('ZREMRANGEBYSCORE', KEYS[i], '-inf', now) \
-               if redis.call('ZCARD', KEYS[i]) >= tonumber(ARGV[i + 1]) then return i - 2 end end \
-             redis.call('SET', KEYS[1], ARGV[1], 'PX', ttl) {COUNT} return false"
+             {COMMON} local ttl = tonumber(ARGV[2]) local size = tonumber(ARGV[3]) \
+             for i = 1, n do \
+               local z, h = KEYS[2 * i], KEYS[2 * i + 1] purge(z, h) \
+               local keys, bytes = tonumber(ARGV[2 + 2 * i]), tonumber(ARGV[3 + 2 * i]) \
+               if keys > 0 and redis.call('ZCARD', z) >= keys then return i - 1 end \
+               if bytes > 0 and held(h) + size > bytes then return i - 1 end end \
+             redis.call('SET', KEYS[1], ARGV[1], 'PX', ttl) \
+             for i = 1, n do count(KEYS[2 * i], KEYS[2 * i + 1], size, ttl) end return false"
         )
     }
 
     /// KEYS as [`put_new_for_script`]; ARGV[1]: current, ARGV[2]: value,
-    /// ARGV[3]: ttl in ms.
+    /// ARGV[3]: ttl in ms, ARGV[4]: the bytes the key counts with `value`,
+    /// ARGV[3 + 2i], ARGV[4 + 2i]: the shares of quota i. Returns 1 when
+    /// replaced, 0 when the key holds something else, -1 when `value`
+    /// does not fit a quota's bytes.
     pub(super) fn replace_for_script() -> String {
         format!(
             "if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end \
-             local ttl = tonumber(ARGV[3]) redis.call('SET', KEYS[1], ARGV[2], 'PX', ttl) \
-             {NOW} {COUNT} return 1"
+             {COMMON} local ttl = tonumber(ARGV[3]) local size = tonumber(ARGV[4]) \
+             for i = 1, n do \
+               local z, h = KEYS[2 * i], KEYS[2 * i + 1] purge(z, h) \
+               local bytes = tonumber(ARGV[4 + 2 * i]) local old = sizeof(h) \
+               if bytes > 0 and size > old and held(h) - old + size > bytes then return -1 end end \
+             redis.call('SET', KEYS[1], ARGV[2], 'PX', ttl) \
+             for i = 1, n do count(KEYS[2 * i], KEYS[2 * i + 1], size, ttl) end return 1"
         )
     }
 
     /// KEYS as [`put_new_for_script`]; ARGV[1]: current.
     pub(super) const REMOVE_FOR: &str = "if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end \
          redis.call('DEL', KEYS[1]) \
-         for i = 2, #KEYS do redis.call('ZREM', KEYS[i], KEYS[1]) end return 1";
+         for i = 2, #KEYS, 2 do \
+           redis.call('ZREM', KEYS[i], KEYS[1]) \
+           local s = redis.call('HGET', KEYS[i + 1], KEYS[1]) \
+           if s then redis.call('HDEL', KEYS[i + 1], KEYS[1]) \
+             redis.call('HINCRBY', KEYS[i + 1], '#', -tonumber(s)) end end return 1";
 
     fn unavailable(e: redis::RedisError) -> Error {
         tracing::warn!(error = %e, "idempotency store (Redis) unavailable");
@@ -1617,6 +1911,28 @@ mod redis_store {
 
     fn millis(ttl: Duration) -> u64 {
         (ttl.as_millis() as u64).max(1)
+    }
+
+    impl RedisIdempotencyStore {
+        /// A script call on `key` with the quotas of `caller` as KEYS.
+        fn call<'s>(
+            &self,
+            script: &'s redis::Script,
+            key: &str,
+            quotas: &[Quota],
+        ) -> redis::ScriptInvocation<'s> {
+            let mut call = script.key(redis_key(&self.namespace, key));
+            for q in quotas {
+                call.key(&q.set);
+                call.key(&q.sizes);
+            }
+            call
+        }
+
+        /// The bytes `value` counts under `key` (as in the memory store).
+        fn cost(&self, key: &str, value: &[u8]) -> u64 {
+            super::cost(&redis_key(&self.namespace, key), value) as u64
+        }
     }
 
     impl IdempotencyStore for RedisIdempotencyStore {
@@ -1680,20 +1996,12 @@ mod redis_store {
             ttl: Duration,
         ) -> BoxFuture<'a, Result<Option<Vec<u8>>>> {
             Box::pin(async move {
-                let quotas = quota_keys(
-                    &self.namespace,
-                    caller,
-                    self.max_per_caller,
-                    self.max_per_network,
-                );
+                let quotas = quota_keys(&self.namespace, caller, &self.shares);
                 let script = redis::Script::new(&put_new_for_script());
-                let mut call = script.key(redis_key(&self.namespace, key));
-                for (k, _) in &quotas {
-                    call.key(k);
-                }
-                call.arg(value).arg(millis(ttl));
-                for (_, max) in &quotas {
-                    call.arg(*max as u64);
+                let mut call = self.call(&script, key, &quotas);
+                call.arg(value).arg(millis(ttl)).arg(self.cost(key, value));
+                for q in &quotas {
+                    call.arg(q.max_keys as u64).arg(q.max_bytes as u64);
                 }
                 let mut c = self.conn.clone();
                 let reply = call
@@ -1717,22 +2025,27 @@ mod redis_store {
             ttl: Duration,
         ) -> BoxFuture<'a, Result<()>> {
             Box::pin(async move {
-                let quotas = quota_keys(
-                    &self.namespace,
-                    caller,
-                    self.max_per_caller,
-                    self.max_per_network,
-                );
+                let quotas = quota_keys(&self.namespace, caller, &self.shares);
                 let script = redis::Script::new(&replace_for_script());
-                let mut call = script.key(redis_key(&self.namespace, key));
-                for (k, _) in &quotas {
-                    call.key(k);
+                let mut call = self.call(&script, key, &quotas);
+                call.arg(current)
+                    .arg(value)
+                    .arg(millis(ttl))
+                    .arg(self.cost(key, value));
+                for q in &quotas {
+                    call.arg(q.max_keys as u64).arg(q.max_bytes as u64);
                 }
-                call.arg(current).arg(value).arg(millis(ttl));
                 let mut c = self.conn.clone();
-                call.invoke_async::<i64>(&mut c)
+                let replaced = call
+                    .invoke_async::<i64>(&mut c)
                     .await
                     .map_err(unavailable)?;
+                if replaced < 0 {
+                    // The caller keeps the key without the response.
+                    return Err(Error::too_large(
+                        "no room to keep this response in the idempotency store",
+                    ));
+                }
                 Ok(())
             })
         }
@@ -1744,17 +2057,9 @@ mod redis_store {
             current: &'a [u8],
         ) -> BoxFuture<'a, Result<()>> {
             Box::pin(async move {
-                let quotas = quota_keys(
-                    &self.namespace,
-                    caller,
-                    self.max_per_caller,
-                    self.max_per_network,
-                );
+                let quotas = quota_keys(&self.namespace, caller, &self.shares);
                 let script = redis::Script::new(REMOVE_FOR);
-                let mut call = script.key(redis_key(&self.namespace, key));
-                for (k, _) in &quotas {
-                    call.key(k);
-                }
+                let mut call = self.call(&script, key, &quotas);
                 call.arg(current);
                 let mut c = self.conn.clone();
                 call.invoke_async::<i64>(&mut c)
@@ -1765,35 +2070,44 @@ mod redis_store {
         }
     }
 
-    /// The `429` for a key refused because the quota set at `index` is
-    /// full; counted as the memory store's refusals are.
-    pub(super) fn refused(index: i64, caller: &str, quotas: &[(String, usize)]) -> Error {
-        let network = index == 1;
-        let reason = if network {
-            "network_share"
-        } else {
-            "caller_share"
+    /// The error for a key refused because the quota at `index` is full
+    /// (`429` for a share, `503` for the whole store); counted as the
+    /// memory store's refusals are.
+    pub(super) fn refused(index: i64, caller: &str, quotas: &[Quota]) -> Error {
+        let q = usize::try_from(index).ok().and_then(|i| quotas.get(i));
+        let kind = q.map_or(Kind::Caller, |q| q.kind);
+        let reason = match kind {
+            Kind::Caller => "caller_share",
+            Kind::Network => "network_share",
+            Kind::Anonymous => "anonymous_share",
+            Kind::Store => "store_full",
         };
         metrics::counter!("http_server_idempotency_store_full_total", "reason" => reason)
             .increment(1);
-        let max = usize::try_from(index)
-            .ok()
-            .and_then(|i| quotas.get(i))
-            .map_or(0, |(_, max)| *max);
         tracing::debug!(
             caller,
             reason,
-            max,
+            max_keys = q.map_or(0, |q| q.max_keys),
+            max_bytes = q.map_or(0, |q| q.max_bytes),
             "idempotency: new key refused, the Redis store holds the share of keys of this caller"
         );
-        if network {
-            Error::too_many_requests(
-                "the clients of this network hold too many Idempotency-Keys at the moment: retry later with the same key",
-            )
-        } else {
-            Error::too_many_requests(
+        match kind {
+            Kind::Caller => Error::too_many_requests(
                 "this caller holds too many Idempotency-Keys at the moment: retry later with the same key",
-            )
+            ),
+            Kind::Network => Error::too_many_requests(
+                "the clients of this network hold too many Idempotency-Keys at the moment: retry later with the same key",
+            ),
+            Kind::Anonymous => Error::too_many_requests(
+                "anonymous clients hold too many Idempotency-Keys at the moment: retry later with the same key, or authenticate",
+            ),
+            Kind::Store => {
+                tracing::warn!(
+                    "idempotency: the Redis store holds http.idempotency.max_redis_bytes; new Idempotency-Keys get 503 \
+                     until keys expire. Raise http.idempotency.max_redis_bytes (0: no bound but Redis' own memory)"
+                );
+                Error::unavailable("the idempotency store is full")
+            }
         }
     }
 }
@@ -1942,6 +2256,65 @@ mod tests {
                 "{net}"
             );
         }
+        let anonymous: Vec<_> = e.map.iter().filter(|(_, v)| v.anonymous).collect();
+        assert_eq!(e.anonymous.count, anonymous.len());
+        assert_eq!(e.anonymous.expiry.len(), anonymous.len());
+        assert_eq!(
+            e.anonymous.bytes,
+            anonymous
+                .iter()
+                .map(|(k, v)| cost(k, &v.value))
+                .sum::<usize>()
+        );
+    }
+
+    /// Anonymous clients from any number of networks fill at most half of
+    /// the store: their further keys get 429, never the store's 503, and
+    /// authenticated callers still get new keys.
+    #[tokio::test]
+    async fn anonymous_networks_cannot_fill_the_store() {
+        let store = MemoryIdempotencyStore::new(10_000, 64 * 1024 * 1024);
+        let ttl = Duration::from_secs(3600);
+        let mut kept = 0;
+        for net in 0..20 {
+            for host in 0..10 {
+                let who = format!("address:198.51.{net}.{host}");
+                for i in 0..100 {
+                    match store
+                        .put_new_for(&who, &format!("{who}-{i}"), b"done", ttl)
+                        .await
+                    {
+                        Ok(None) => kept += 1,
+                        Err(e) => assert_eq!(e.status(), StatusCode::TOO_MANY_REQUESTS),
+                        Ok(Some(_)) => unreachable!(),
+                    }
+                }
+            }
+        }
+        assert_eq!(kept, 5000);
+        // A fresh network is refused too, with a Retry-After.
+        assert_eq!(
+            status(
+                store
+                    .put_new_for("network:2001:db8:9:1::/64", "n", b"run", ttl)
+                    .await
+            ),
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        assert!(store.retry_after("network:2001:db8:9:1::/64").unwrap() <= ttl);
+        assert!(store.retry_after("address:203.0.113.1").unwrap() <= ttl);
+        for who in 0..40 {
+            assert_eq!(
+                store
+                    .put_new_for(&format!("principal:p{who}"), "k", b"run", ttl)
+                    .await
+                    .map(|_| ())
+                    .ok(),
+                Some(()),
+                "principal {who}"
+            );
+        }
+        assert_consistent(&store);
     }
 
     #[tokio::test]
@@ -2310,6 +2683,89 @@ mod tests {
         assert_consistent(&store);
     }
 
+    /// An anonymous request with a key and no client address cannot be
+    /// scoped: it is refused (503), never run without idempotency, also on
+    /// a `required` endpoint; without a key an optional endpoint just runs.
+    #[tokio::test]
+    async fn an_anonymous_key_without_client_address_is_refused() {
+        use std::sync::atomic::AtomicUsize;
+        static RUNS: AtomicUsize = AtomicUsize::new(0);
+        let router = |required: bool| {
+            axum::Router::new()
+                .route(
+                    "/pay",
+                    axum::routing::post(|| async {
+                        RUNS.fetch_add(1, Ordering::SeqCst);
+                        "paid"
+                    }),
+                )
+                .layer(axum::middleware::from_fn(move |req, next| {
+                    __endpoint(
+                        "pay",
+                        "/pay",
+                        EndpointIdempotency {
+                            required,
+                            ttl_secs: 60,
+                        },
+                        req,
+                        next,
+                    )
+                }))
+        };
+        let send = |required: bool, key: Option<&str>| {
+            let mut req = Request::post("/pay");
+            if let Some(k) = key {
+                req = req.header(IDEMPOTENCY_KEY, k);
+            }
+            tower::ServiceExt::oneshot(router(required), req.body(Body::empty()).unwrap())
+        };
+        for required in [true, false] {
+            for _ in 0..2 {
+                let res = send(required, Some("k-1")).await.unwrap();
+                assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
+            }
+        }
+        assert_eq!(RUNS.load(Ordering::SeqCst), 0);
+        let res = send(false, None).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(RUNS.load(Ordering::SeqCst), 1);
+    }
+
+    /// The same subject and tenant from two identity sources are two
+    /// callers: a key of one never replays the other's response.
+    #[test]
+    fn principals_are_scoped_by_their_identity_source() {
+        let scope = |claims: serde_json::Value| {
+            let mut p = Principal::new("alice", ["user"]);
+            p.tenant = Some("acme".into());
+            p.claims = claims;
+            let mut req = Request::new(Body::empty());
+            req.extensions_mut().insert(p);
+            caller(&req, 64).unwrap().0
+        };
+        let staff = scope(serde_json::json!({ "iss": "https://staff.invalid" }));
+        let partner = scope(serde_json::json!({ "iss": "https://partner.invalid" }));
+        let api_key = scope(serde_json::json!({ "auth": "api_key", "api_key_id": "k1" }));
+        let mtls = scope(serde_json::json!({ "mtls": { "client": "c" } }));
+        let plain = scope(serde_json::Value::Null);
+        let all = [&staff, &partner, &api_key, &mtls, &plain];
+        for (i, a) in all.iter().enumerate() {
+            for b in &all[i + 1..] {
+                assert_ne!(a, b);
+            }
+        }
+        // The same source is the same caller.
+        assert_eq!(
+            staff,
+            scope(serde_json::json!({ "iss": "https://staff.invalid", "jti": "x" }))
+        );
+        // Fields cannot run into each other.
+        assert_ne!(
+            scope(serde_json::json!({ "iss": "a:1" })),
+            scope(serde_json::json!({ "iss": "a" }))
+        );
+    }
+
     #[test]
     fn anonymous_ipv6_quotas_count_per_network() {
         let ip = |s: &str| s.parse::<std::net::IpAddr>().unwrap();
@@ -2348,6 +2804,9 @@ mod tests {
                 ("Set-Cookie".into(), b"other=marker".to_vec()),
                 ("x-injected".into(), b"marker".to_vec()),
                 ("strict-transport-security".into(), b"max-age=0".to_vec()),
+                ("content-disposition".into(), b"attachment".to_vec()),
+                ("content-security-policy".into(), b"sandbox".to_vec()),
+                ("cache-control".into(), b"private, no-store".to_vec()),
             ],
             b"{}".to_vec(),
         );
@@ -2358,6 +2817,10 @@ mod tests {
         assert!(h.get(header::STRICT_TRANSPORT_SECURITY).is_none(), "{h:?}");
         assert_eq!(h[header::CONTENT_TYPE], "application/json");
         assert_eq!(h[header::LOCATION], "/orders/1");
+        // What makes the first response safe is replayed with it.
+        assert_eq!(h[header::CONTENT_DISPOSITION], "attachment");
+        assert_eq!(h[header::CONTENT_SECURITY_POLICY], "sandbox");
+        assert_eq!(h[header::CACHE_CONTROL], "private, no-store");
         assert_eq!(h[IDEMPOTENT_REPLAYED], "true");
     }
 
@@ -2419,6 +2882,97 @@ mod tests {
         }
     }
 
+    /// A store that fails its first `n` replaces (a Redis blip).
+    struct Flaky {
+        inner: MemoryIdempotencyStore,
+        fail: std::sync::atomic::AtomicUsize,
+    }
+
+    impl IdempotencyStore for Flaky {
+        fn put_new<'a>(
+            &'a self,
+            key: &'a str,
+            value: &'a [u8],
+            ttl: Duration,
+        ) -> BoxFuture<'a, Result<Option<Vec<u8>>>> {
+            self.inner.put_new(key, value, ttl)
+        }
+        fn replace<'a>(
+            &'a self,
+            key: &'a str,
+            current: &'a [u8],
+            value: &'a [u8],
+            ttl: Duration,
+        ) -> BoxFuture<'a, Result<()>> {
+            if self
+                .fail
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .is_ok()
+            {
+                return Box::pin(async { Err(Error::unavailable("blip")) });
+            }
+            self.inner.replace(key, current, value, ttl)
+        }
+        fn remove<'a>(&'a self, key: &'a str, current: &'a [u8]) -> BoxFuture<'a, Result<()>> {
+            self.inner.remove(key, current)
+        }
+    }
+
+    /// A completion that fails for a moment, or comes after the running
+    /// claim expired, is still recorded: a retry gets the response, the
+    /// request does not run a second time.
+    #[tokio::test]
+    async fn a_completion_is_recorded_after_a_blip_or_a_lost_claim() {
+        let done = Record::Done {
+            fingerprint: [1; 32],
+            status: 201,
+            headers: Vec::new(),
+            body: b"paid".to_vec(),
+        };
+        let ttl = Duration::from_secs(60);
+        // Two failed replaces, then the store answers again.
+        let store = Arc::new(Flaky {
+            inner: MemoryIdempotencyStore::default(),
+            fail: 2.into(),
+        });
+        assert_eq!(
+            store.put_new_for("p", "k", b"run", ttl).await.unwrap(),
+            None
+        );
+        let held = Held {
+            store: store.clone(),
+            caller: "p".into(),
+            key: "k".into(),
+            value: b"run".to_vec(),
+            armed: true,
+        };
+        held.complete(&done, ttl).await;
+        assert_eq!(
+            store.put_new_for("p", "k", b"retry", ttl).await.unwrap(),
+            Some(done.encode())
+        );
+        // The claim expired while the request ran: kept as a new key.
+        let store = Arc::new(MemoryIdempotencyStore::default());
+        store
+            .put_new_for("p", "k", b"run", Duration::from_millis(10))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let held = Held {
+            store: store.clone(),
+            caller: "p".into(),
+            key: "k".into(),
+            value: b"run".to_vec(),
+            armed: true,
+        };
+        held.complete(&done, ttl).await;
+        assert_eq!(
+            store.put_new_for("p", "k", b"retry", ttl).await.unwrap(),
+            Some(done.encode())
+        );
+        assert_consistent(&store);
+    }
+
     /// Completing, releasing and dropping a held key tell the store
     /// whose key it is, so a store counting keys per caller outside the
     /// key (Redis) keeps the count right.
@@ -2456,29 +3010,51 @@ mod tests {
     }
 
     #[cfg(feature = "redis")]
+    fn shares(toml: &str) -> Result<RedisShares> {
+        redis_shares(&phurax_core::Config::from_toml_str(toml, phurax_core::Profile::Test).unwrap())
+    }
+
+    #[cfg(feature = "redis")]
     #[test]
-    fn redis_quotas_count_per_caller_and_network() {
-        use redis_store::{PutNew, put_new_reply, quota_keys};
+    fn redis_quotas_count_per_caller_network_and_store() {
+        use redis_store::{Kind, PutNew, put_new_reply, quota_keys};
+        let s = shares("").unwrap();
         // Unscoped keys (`put_new`) count nowhere.
-        assert!(quota_keys("shop", "", 10, 100).is_empty());
-        // A principal: its own set, a hash, never the caller.
-        let p = quota_keys("shop", "principal:alice", 10, 100);
-        assert_eq!(p.len(), 1);
-        assert!(p[0].0.starts_with("phurax:shop:idem-caller:"));
-        assert!(!p[0].0.contains("alice"));
-        assert_eq!(p[0].1, 10);
-        assert_ne!(p, quota_keys("shop", "principal:bob", 10, 100));
-        assert_ne!(p, quota_keys("admin", "principal:alice", 10, 100));
-        // Anonymous IPv6 callers of one /48 share the network set.
-        let a = quota_keys("shop", "network:2001:db8:1:2::/64", 10, 100);
-        let b = quota_keys("shop", "network:2001:db8:1:3::/64", 10, 100);
-        assert_eq!(a.len(), 2);
+        assert!(quota_keys("shop", "", &s).is_empty());
+        // A principal: its own quota (a hash, never the caller), and the
+        // store's, which bounds the bytes of all callers.
+        let p = quota_keys("shop", "principal:alice", &s);
+        assert_eq!(
+            p.iter().map(|q| q.kind).collect::<Vec<_>>(),
+            [Kind::Caller, Kind::Store]
+        );
+        assert!(p[0].set.starts_with("phurax:shop:idem-caller:"));
+        assert!(p[0].sizes.starts_with("phurax:shop:idem-caller-bytes:"));
+        assert!(!p[0].set.contains("alice"));
+        assert_eq!((p[0].max_keys, p[0].max_bytes), (1000, 671_088));
+        assert_eq!((p[1].max_keys, p[1].max_bytes), (0, 1 << 30));
+        let bob = quota_keys("shop", "principal:bob", &s);
+        assert_ne!(p[0], bob[0]);
+        assert_eq!(p[1], bob[1]);
+        assert_ne!(p[0], quota_keys("admin", "principal:alice", &s)[0]);
+        // Anonymous IPv6 callers of one /48 share the network quota, all
+        // anonymous callers half of the store.
+        let a = quota_keys("shop", "network:2001:db8:1:2::/64", &s);
+        let b = quota_keys("shop", "network:2001:db8:1:3::/64", &s);
+        assert_eq!(
+            a.iter().map(|q| q.kind).collect::<Vec<_>>(),
+            [Kind::Caller, Kind::Network, Kind::Anonymous, Kind::Store]
+        );
         assert_ne!(a[0], b[0]);
-        assert_eq!(a[1], b[1]);
-        assert!(a[1].0.starts_with("phurax:shop:idem-network:"));
-        assert_eq!(a[1].1, 100);
-        let v4 = quota_keys("shop", "address:192.0.2.7", 10, 100);
-        assert_eq!(v4[1], quota_keys("shop", "address:192.0.2.200", 10, 100)[1]);
+        assert_eq!(a[1..], b[1..]);
+        assert!(a[1].set.starts_with("phurax:shop:idem-network:"));
+        assert_eq!((a[1].max_keys, a[1].max_bytes), (10_000, 6_710_886));
+        assert_eq!(a[2].max_bytes, 1 << 29);
+        let v4 = quota_keys("shop", "address:192.0.2.7", &s);
+        assert_eq!(v4[1], quota_keys("shop", "address:192.0.2.200", &s)[1]);
+        // Without a total bound there is no store or anonymous quota.
+        let open = shares("[http.idempotency]\nmax_redis_bytes = 0\n").unwrap();
+        assert_eq!(quota_keys("shop", "address:192.0.2.7", &open).len(), 2);
         // Replies of the script.
         use phurax_redis::redis::Value;
         assert_eq!(put_new_reply(Value::Nil).unwrap(), PutNew::Stored);
@@ -2488,7 +3064,7 @@ mod tests {
         );
         assert_eq!(put_new_reply(Value::Int(1)).unwrap(), PutNew::Refused(1));
         assert!(put_new_reply(Value::Okay).is_err());
-        // Refusals are 429s, which the middleware answers as such.
+        // A share refuses with 429, the full store with 503.
         assert_eq!(
             redis_store::refused(0, "principal:alice", &p).status(),
             StatusCode::TOO_MANY_REQUESTS
@@ -2496,6 +3072,14 @@ mod tests {
         assert_eq!(
             redis_store::refused(1, "network:2001:db8:1:2::/64", &a).status(),
             StatusCode::TOO_MANY_REQUESTS
+        );
+        assert_eq!(
+            redis_store::refused(2, "network:2001:db8:1:2::/64", &a).status(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        assert_eq!(
+            redis_store::refused(1, "principal:alice", &p).status(),
+            StatusCode::SERVICE_UNAVAILABLE
         );
         // Every key the scripts touch is declared (KEYS), none built.
         for script in [
@@ -2510,21 +3094,27 @@ mod tests {
     #[cfg(feature = "redis")]
     #[test]
     fn redis_shares_follow_the_memory_store() {
-        let shares = |toml: &str| {
-            redis_shares(
-                &phurax_core::Config::from_toml_str(toml, phurax_core::Profile::Test).unwrap(),
-            )
-        };
-        assert_eq!(shares("").unwrap(), (1000, 10_000));
+        let d = shares("").unwrap();
         assert_eq!(
-            shares("[http.idempotency]\nmax_entries_per_caller = 2\n").unwrap(),
-            (2, 10_000)
+            (d.max_per_caller, d.max_per_network, d.max_bytes_per_caller),
+            (1000, 10_000, 671_088)
         );
+        assert_eq!(d.max_bytes, 1 << 30);
+        let s = shares(
+            "[http.idempotency]\nmax_entries_per_caller = 2\nmax_memory_bytes_per_caller = 5000\n",
+        )
+        .unwrap();
+        assert_eq!((s.max_per_caller, s.max_bytes_per_caller), (2, 5000));
+        let s = shares("[http.idempotency]\nmax_entries = 1000\n").unwrap();
+        assert_eq!((s.max_per_caller, s.max_per_network), (100, 100));
         assert_eq!(
-            shares("[http.idempotency]\nmax_entries = 1000\n").unwrap(),
-            (100, 100)
+            shares("[http.idempotency]\nmax_redis_bytes = 0\n")
+                .unwrap()
+                .max_bytes,
+            0
         );
         assert!(shares("[http.idempotency]\nmax_entries_per_caller = 0\n").is_err());
+        assert!(shares("[http.idempotency]\nmax_memory_bytes_per_caller = 0\n").is_err());
     }
 
     #[cfg(feature = "redis")]

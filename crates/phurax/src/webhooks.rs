@@ -48,7 +48,10 @@
 //! - Incoming webhooks are refused (`401`) unless one signature matches one
 //!   configured secret or public key (compared in constant time), the
 //!   timestamp is within `tolerance_secs`, and the `webhook-id` was not seen
-//!   before.
+//!   before. The signature (the Standard Webhooks format) does not name the
+//!   receiver: two receivers with the same secret accept each other's
+//!   deliveries, so give each its own (a warning at start names receivers
+//!   that share one).
 //! - [`Webhooks::handle`] remembers the `webhook-id` in the replay store:
 //!   Redis when the `redis` extension is configured (`replay_store =
 //!   "auto"`), so a delivery is accepted once by all instances and across
@@ -152,6 +155,27 @@ fn load(config: &Config) -> Result<WebhooksConfig> {
         }
     }
     Ok(cfg)
+}
+
+/// Pairs of incoming receivers that accept the same secret or public key.
+/// The Standard Webhooks signature covers the id, the timestamp and the
+/// body, not the receiver: a delivery signed for one of them is valid for
+/// the other too (and its id is remembered per receiver).
+fn receivers_sharing_a_key(incoming: &BTreeMap<String, IncomingConfig>) -> Vec<(String, String)> {
+    let mut pairs = Vec::new();
+    let names: Vec<_> = incoming.iter().collect();
+    for (i, (a, ca)) in names.iter().enumerate() {
+        for (b, cb) in &names[i + 1..] {
+            if ca
+                .secrets
+                .iter()
+                .any(|s| cb.secrets.iter().any(|t| s.trim() == t.trim()))
+            {
+                pairs.push(((*a).clone(), (*b).clone()));
+            }
+        }
+    }
+    pairs
 }
 
 fn valid_name(name: &str) -> bool {
@@ -362,6 +386,15 @@ impl Component for Webhooks {
         Box::pin(async move {
             let cfg = load(c.config())?;
             let mut incoming = HashMap::new();
+            for (a, b) in receivers_sharing_a_key(&cfg.incoming) {
+                tracing::warn!(
+                    first = %a,
+                    second = %b,
+                    "webhooks.incoming.{a} and webhooks.incoming.{b} accept the same secret or key: \
+                     a webhook signature does not name its receiver, so a delivery sent to one is \
+                     also accepted by the other; give each receiver its own secret where the sender allows it"
+                );
+            }
             for (name, i) in &cfg.incoming {
                 if i.secrets.is_empty() {
                     return Err(Error::config(format!(
@@ -886,6 +919,28 @@ mod tests {
     use super::*;
 
     const SECRET: &str = "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw";
+
+    /// K83: receivers that share a secret are found (and warned about at
+    /// start): a delivery to one would be accepted by the other.
+    #[test]
+    fn receivers_sharing_a_secret_are_found() {
+        let incoming = |secrets: &[&str]| IncomingConfig {
+            secrets: secrets.iter().map(|s| s.to_string()).collect(),
+            tolerance_secs: 300,
+        };
+        let cfg = BTreeMap::from([
+            ("payments".to_string(), incoming(&[SECRET])),
+            (
+                "refunds".to_string(),
+                incoming(&["whsec_other", &format!(" {SECRET}")]),
+            ),
+            ("crm".to_string(), incoming(&["whsec_crm"])),
+        ]);
+        assert_eq!(
+            receivers_sharing_a_key(&cfg),
+            [("payments".to_string(), "refunds".to_string())]
+        );
+    }
 
     fn hook(id: &str, ts: u64, sig: &str, body: &'static [u8]) -> IncomingWebhook {
         IncomingWebhook {

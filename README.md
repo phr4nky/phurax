@@ -1380,7 +1380,8 @@ current = "p1"       # the key that seals new cursors (optional with one key)
   after it. `Page::map` turns entities into response types.
 - Cursors are sealed with AES-256-GCM: clients cannot read the position (it may hold internal ids),
   change it or make one up. A cursor only works on the endpoint (method and route) that issued it,
-  for the same subject and tenant, and until it expires. Every other cursor, and one longer than
+  on the same path (path parameters such as a project id) with the same other query parameters
+  (filters, in any order), for the same subject and tenant, and until it expires. Every other cursor, and one longer than
   1024 characters, is a `400` with the same message, so a client learns nothing about why.
 - `limit`: a whole number from 1; above `max_limit` it is lowered (the `Link` header carries the
   limit used); `0`, negative or not a number is a `400`. `cursor` or `limit` twice is a `400`.
@@ -1454,15 +1455,19 @@ max_request_bytes = 1048576      # read to fingerprint a request (default http.m
 ```
 
 - **Replay:** the first request with a key runs. Its status, body and the headers `Content-Type`,
-  `Content-Language`, `Content-Location`, `Location`, `ETag` and `Last-Modified` are kept for
+  `Content-Language`, `Content-Location`, `Location`, `ETag`, `Last-Modified`,
+  `Content-Disposition`, `Content-Security-Policy` and `Cache-Control` are kept for
   `ttl_secs` (at most 7 days). A retry with the same key gets them with
   `Idempotent-Replayed: true`, and the handler does not run again. `Set-Cookie` is never replayed.
-- **Per caller:** a key belongs to the principal (subject and tenant), or to the client address
+- **Per caller:** a key belongs to the principal (identity source: the API key authenticator, the
+  token issuer or a client certificate; subject and tenant), or to the client address
   for anonymous requests. The endpoint and its route template are part of the scope too. Another
   user who sends the same key starts their own request and never gets someone else's response.
   Anonymous clients should use unguessable keys (a fresh UUID). Anonymous clients behind one
   address (a NAT, a proxy that is not trusted) share that scope: require authentication where that
-  matters. Their quotas count per network (`http.rate_limit.ipv6_prefix`, default `/64`).
+  matters. Their quotas count per network (`http.rate_limit.ipv6_prefix`, default `/64`). On a
+  custom server that does not know the client address (no `ConnectInfo`), an anonymous request
+  with a key gets `503` instead of running without idempotency.
 - **Conflicts:** the same key with a different request (SHA-256 of path, query and body) gets
   `422`. A retry while the first request still runs gets `409` with `Retry-After`.
 - **Failures are not kept:** `5xx`, `408`, `409`, `425` and `429` release the key, and so does a
@@ -1481,18 +1486,20 @@ max_request_bytes = 1048576      # read to fingerprint a request (default http.m
   Raise it for an idempotent upload endpoint.
 - **Store:** `memory` (per instance, bounded by `max_entries = 100000` and `max_memory_bytes =
   67108864`; each key counts its response plus 256 bytes). One caller holds at most
-  `max_entries_per_caller` keys and `max_memory_bytes_per_caller` bytes (with `redis`, only the
-  key shares apply: a caller over `max_entries_per_caller` or a network over a tenth of
-  `max_entries` gets `429`; Redis `maxmemory` bounds the bytes): a hundredth of each by
+  `max_entries_per_caller` keys and `max_memory_bytes_per_caller` bytes (with `redis` too; there
+  the whole store holds at most `max_redis_bytes = 1073741824`, anonymous callers half of it, and
+  a full Redis store answers new keys with `503`; `max_redis_bytes = 0` leaves only Redis'
+  own memory as the bound): a hundredth of each by
   default, at least 100 keys and 64 KiB (1000 keys and 671088 bytes with the defaults). The
-  anonymous callers of one network (IPv6 `/48`, IPv4 `/24`) hold at most a tenth together. A kept
+  anonymous callers of one network (IPv6 `/48`, IPv4 `/24`) hold at most a tenth together, and all
+  anonymous callers at most half (the other half stays for authenticated callers). A kept
   key is never evicted before its `ttl_secs` ends, because an evicted key would let a retry run the
   request again. When there is no room, new keys are refused as narrowly as possible: a caller or
   network over its share gets `429`, a full store `503`, both with `Retry-After` (when the next key
   of that caller, network or store expires). Retries of kept keys are still answered, and requests
   without an `Idempotency-Key` are never affected. Refusals are counted
   (`http_server_idempotency_store_full_total`, `reason` = `caller_share`, `network_share`,
-  `store_full`) and logged. About a hundred identities at their share still fill the memory store
+  `anonymous_share`, `store_full`) and logged. About a hundred accounts at their share still fill the memory store
   until their keys expire, and an integration that sends more than its share of keys per
   `ttl_secs` gets `429`, so in prod the memory store logs a warning at startup. Use `redis`
   (shared; key names are SHA-256 hashes, the values hold the kept responses; Redis 5+) for endpoints with
@@ -2416,7 +2423,9 @@ wins, and a number used by both the message and its oneof does not compile.
 - **Health:** `grpc.health.v1.Health` (`Check`, `Watch`) reports the readiness checks of
   `/q/health/ready`, for Kubernetes `grpc` probes, load balancers and meshes. It is public like
   `/q/health` and never returns a check's error text. An unknown service name is `NOT_FOUND`
-  (`SERVICE_UNKNOWN` in `Watch`). `[grpc] health = false` turns it off. Readiness results are
+  (`SERVICE_UNKNOWN` in `Watch`). While reflection is off (the default in prod), every named
+  service is unknown and only the whole server (`""`) has a status, so Health does not list the
+  services either; `health_by_service = true` answers for named services too. `[grpc] health = false` turns it off. Readiness results are
   shared by all probes for one second (`/q/health/ready`, `/q/health` and gRPC Health), so a flood
   of probes runs the checks once. The checks run in one task at a time that every probe waits for,
   so a probe whose client disconnects leaves nothing behind and does not make the next probe run
@@ -2443,6 +2452,7 @@ wins, and a number used by both the message and its oneof does not compile.
   max_health_watchers = 100     # default: open Health/Watch streams at most
   max_health_watchers_per_client = 10  # default: a tenth of max_health_watchers
   reflection = "authenticated"  # "off" | "public" | "authenticated"
+  health_by_service = true      # default: as long as reflection is on
   ```
 - **Messages:** every field needs its number, `#[tag(N)]`: it is the wire contract, so it is
   never guessed. Field types are `String`, `bool`, `i32`, `i64`, `u32`, `u64`, `f32`, `f64`,
@@ -3530,7 +3540,10 @@ impl Invoices {
   redirects are not followed, and errors stored in the outbox never contain the receiver's answer.
 - **Incoming** webhooks are refused with `401` unless one signature matches one configured secret
   or public key (constant-time), the timestamp is within `tolerance_secs`, and the `webhook-id` was
-  not seen before. Repeated `webhook-*` headers are refused.
+  not seen before. Repeated `webhook-*` headers are refused. The signature covers the id, the
+  timestamp and the body, not the receiver: two `[webhooks.incoming.*]` entries with the same
+  secret accept each other's deliveries, so give each receiver its own (the start logs a warning
+  naming receivers that share one).
 - **Once across instances:** `webhooks.handle(name, &hook, |hook| async move { … })` claims the
   `webhook-id` in the replay store: Redis when the `redis` extension is configured
   (`replay_store = "auto"`), so a delivery is accepted once by all instances and across restarts;
@@ -3597,7 +3610,10 @@ cargo-phurax encryption-key --index          # key for blind indexes
   (a database writer may have sealed it, and the move would make it authentic);
   `reseal_unverified(context, &sealed)` moves values you vouch for, for example from a copy taken
   before writers could reach the table. A `verify_key` without a
-  `signing_key` cannot seal, and a pair that does not belong together stops the start.
+  `signing_key` cannot seal, and a pair that does not belong together stops the start. While the
+  primary key authenticates (AES, or hybrid with `verify_key`), a hybrid key with `private_key` but
+  without `verify_key` stops the start, because it would open values planted with its public key in
+  any column; set `allow_unsigned = true` on that key for the migration window.
 - **Bound to its place.** The context (`"table.column"`, best with the row id) is authenticated
   with the value: a value copied to another row or column, altered, or relabelled with another
   key id does not open (500; the reason is logged, not returned). For a hybrid key without
@@ -3703,8 +3719,11 @@ characters escaped (`\u{1b}`), so a tampered log cannot hide its errors on the t
   that per network and action (`refusals.by_network`). Every other event (an authenticated
   caller's successful action) takes at most a 16th of the queue per caller (`subject`, else
   `principal`; `phurax::audit_trail::PER_PRINCIPAL`, 4096), so one caller flooding an `#[audited]`
-  endpoint cannot crowd out other callers' actions; events over that share are dropped and counted
-  per caller in the gap record (`principals.by_principal`, the most frequent 1000).
+  endpoint cannot crowd out other callers' actions. All such events together take at most the half
+  of the queue that refusals leave (`PRINCIPAL_EVENTS`), an eighth of which is kept for callers with
+  fewer than 4 events waiting, so accounts that collude to fill the queue still leave room for the
+  actions of about a thousand others. Events over a share, or dropped because the queue is full, are
+  counted per caller in the gap record (`principals.by_principal`, the most frequent 1000).
 - Keep the public key where the application and its operators cannot change it (the auditor, a
   repository, a ticket): verifying without `--public-key` fails (`--unpinned` checks consistency
   against the key in the trail and reports `UNVERIFIED: signer not pinned`). Each run prints an
@@ -3854,7 +3873,11 @@ impl Payments {
 - The order is fixed, however the attributes are written: the breaker sees the result after all
   retries, and each attempt has its own timeout.
 - Only server errors are retried and counted (internal errors, timeouts, unavailable
-  dependencies). A `404` or a validation error is an answer, not a fault.
+  dependencies). A `404` or a validation error is an answer, not a fault, and so is an internal
+  error the input caused: a database constraint or data violation (SQLSTATE `22`/`23`: foreign
+  key, check, value too long) or JSON that does not parse.
+- There is one breaker per annotated method, shared by every caller in the process: put it on the
+  call to the other system, not on a method whose failures callers can cause.
 - Retries wait with exponential backoff (capped by `max_delay`, default 10 s) and ±25 % jitter.
   At most 10 retries; arguments are cloned for every attempt.
 - A timeout and an open breaker are `503` responses with an error id; the cause (and nothing from
@@ -3875,6 +3898,9 @@ impl Catalog {
 
 - Every parameter is part of the key, so a `Tenant` parameter keeps tenants apart. A `Principal`
   parameter does not compile: pass what the result really depends on.
+- The receiver (`&self`) is not part of the key: one cache per method, shared by all instances of
+  the type. That fits components (one per container); a type you build several times with
+  different state (a client per tenant) must pass what tells them apart as a parameter.
 - Errors are never cached. Concurrent calls with the same key wait for one computation.
 - Entries expire after `ttl` (default 1 min); at most `max` (default 10 000) are kept.
 - `phurax::cache::invalidate("module::fn").await` (methods: `"module::Type::method"`; or the
@@ -3890,7 +3916,8 @@ pub async fn product(&self, id: Uuid, tenant: Tenant) -> Result<Product> { … }
 ```
 
 - Parameters must be `Serialize`, the value `Serialize + DeserializeOwned`. The key is a SHA-256
-  hash of the parameters, so e-mail addresses or tenant ids never appear in Redis key names, and
+  hash of the parameters' JSON (not their `Hash`/`Eq` as in memory: values with the same JSON
+  share an entry, so key types must not skip fields that tell them apart), so e-mail addresses or tenant ids never appear in Redis key names, and
   tenants stay apart as in memory. Keys are `<prefix>:<length of the cache name>:<cache
   name>:<hash>`, so caches whose names start the same never touch each other's keys.
 - A value that no longer decodes (its type changed in a new release) counts as a miss and is
@@ -3898,7 +3925,8 @@ pub async fn product(&self, id: Uuid, tenant: Tenant) -> Result<Product> { … }
 - If Redis is down, values are computed without the cache: Redis never takes the application
   down with it. `invalidate` removes the entries for every instance, also when called on an
   instance that has not used that cache yet (it then returns `true` for any name and leaves a
-  generation key for it); `invalidate_all` also clears caches under the prefix that this instance
+  generation key for it). It returns `false` when Redis could not be reached: the old entries may
+  then be served until their `ttl`, so call it again. `invalidate_all` also clears caches under the prefix that this instance
   never used. A load that began before it does not store its stale value afterwards (each cache
   keeps a generation counter).
 
@@ -3938,9 +3966,12 @@ namespace. In prod, an application that uses Redis must set `app.name` or `app.n
 start fails otherwise, because the executable's name (often `server` in container images) does not
 separate applications. The namespace only keeps honest applications apart: set `app.store_secret`
 to add an HMAC-SHA256 over the namespace, the key and the value, so a client that can write to the
-Redis but does not know the secret cannot plant or move these records. Without it, prod logs a
-warning at start, and with `[llm.approvals] store = "redis"` the start fails (a planted paused
-run would run a tool as any caller); a secret shorter than 32 bytes stops the start. Setting or changing the secret
+Redis but does not know the secret cannot plant or move these records. In prod the secret is
+required when sessions (and passkeys, `auth.session.store = "redis"`), WebSocket tickets
+(`http.websockets.ticket_store = "redis"`) or paused agent runs (`[llm.approvals] store =
+"redis"`) are in Redis: the start fails without it. `app.allow_store_without_secret = true` starts
+anyway (with a warning) for a Redis only this application can write; it does not apply to paused
+agent runs, which would run a tool as any caller. A secret shorter than 32 bytes stops the start. Setting or changing the secret
 ends the stored sessions, tickets, passkeys and paused agent runs. The HMAC stops forged values but not replays:
 someone who can read and write the Redis can put back an older value under the same key, for
 example a passkey list from before a passkey was removed. Restrict Redis access as well.
@@ -3963,7 +3994,8 @@ with the name of the variable to set.
 | `server.host`          | `127.0.0.1` (dev/test), `0.0.0.0` (prod) |
 | `server.port`          | `8080` (random in test)                  |
 | `app.name` / `app.namespace` | required in prod when Redis is used |
-| `app.store_secret`     | unset (prod logs a warning when Redis is used; required in prod with `llm.approvals.store = "redis"`) |
+| `app.store_secret`     | unset; required in prod with sessions, WebSocket tickets or paused agent runs in Redis |
+| `app.allow_store_without_secret` | `false` (`true`: prod starts without `app.store_secret`, sessions and tickets only) |
 | `log.level` / `log.format` | `info` / `pretty` (dev/test), `json` (prod) |
 | `db.url`               | Dev Service in dev/test                  |
 | `db.migrate_at_start`  | `true` in dev/test, `false` in prod      |
@@ -3995,6 +4027,7 @@ with the name of the variable to set.
 | `http.idempotency.max_entries_per_caller` | a hundredth of `max_entries` (at least 100) |
 | `http.idempotency.max_response_bytes` | `1048576`                 |
 | `http.idempotency.max_request_bytes`  | `http.max_body_bytes`     |
+| `http.idempotency.max_redis_bytes`    | `1073741824` (`0`: no bound) |
 | `http.idempotency.max_memory_bytes_per_caller` | a hundredth of `max_memory_bytes` (at least 64 KiB) |
 | `http.deprecation.enforce_sunset`     | `false`                   |
 | `auth.session.enabled`                | `false`                   |
@@ -4203,7 +4236,9 @@ async fn admins_can_create_users() {
 ```
 
 `TestApp` runs the real application on a random port in the `test` profile, with Dev Services.
-`TestIdentity` refuses to start outside the `test` profile.
+`TestIdentity` refuses to start outside the `test` profile. A dev or test server bound to localhost
+answers only requests whose `Host` names localhost (`403` otherwise), so a web page cannot reach it
+through DNS rebinding; in-process requests without a `Host` (`App::router`) work in test.
 
 ## Tracing with OpenTelemetry
 

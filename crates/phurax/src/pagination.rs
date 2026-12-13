@@ -16,8 +16,10 @@
 //! A cursor is the keyset position (`K`, chosen by the application: an id,
 //! or `(created_at, id)`) sealed with AES-256-GCM: clients cannot read it,
 //! change it or make one. It is bound to the endpoint (method and route
-//! template), the caller (subject and tenant) and an expiry; any other use
-//! is a `400` that says nothing about why.
+//! template, and the concrete path with its parameters), the query
+//! parameters it was listed with (the filters, in any order), the caller
+//! (subject and tenant) and an expiry; any other use is a `400` that says
+//! nothing about why.
 //!
 //! ```toml
 //! [pagination]
@@ -165,6 +167,36 @@ fn binding(method: &str, route: &str, principal: Option<&Principal>) -> Vec<u8> 
     push_field(&mut out, Some(route));
     push_field(&mut out, principal.map(|p| p.subject.as_str()));
     push_field(&mut out, principal.and_then(|p| p.tenant.as_deref()));
+    out
+}
+
+/// The binding of a cursor in a request: the endpoint and caller of
+/// [`binding`], and the concrete path (its path parameters: the project
+/// of `/projects/{id}/items`) and the other query parameters (the filters,
+/// in any order) the page was listed with. A cursor of one project or one
+/// filter never continues another's list.
+fn request_binding(
+    method: &str,
+    route: &str,
+    path: &str,
+    kept_query: &str,
+    principal: Option<&Principal>,
+) -> Vec<u8> {
+    let mut out = binding(method, route, principal);
+    push_field(&mut out, Some(path));
+    let mut filters: Vec<String> = kept_query
+        .split('&')
+        .filter(|p| !p.is_empty())
+        .map(|pair| {
+            let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
+            format!("{}={}", decode_component(name), decode_component(value))
+        })
+        .collect();
+    filters.sort();
+    out.extend_from_slice(&(filters.len() as u32).to_be_bytes());
+    for f in &filters {
+        push_field(&mut out, Some(f));
+    }
     out
 }
 
@@ -580,9 +612,11 @@ where
             pagination.inner.default_limit,
             pagination.inner.max_limit,
         )?;
-        let binding = binding(
+        let binding = request_binding(
             parts.method.as_str(),
             &route,
+            uri.path(),
+            &kept,
             parts.extensions.get::<Principal>(),
         );
         let after = match cursor {
@@ -760,6 +794,40 @@ mod tests {
                 .open::<(i64, String)>(&bind(Some(&a)), &cursor)
                 .is_none()
         );
+    }
+
+    /// K80: a cursor is bound to the concrete path (path parameters) and
+    /// the filters, not only to the route template: a cursor of project A
+    /// does not continue project B's list, nor another filter's.
+    #[test]
+    fn cursors_are_bound_to_path_parameters_and_filters() {
+        let pg = pagination("", Profile::Test, true).unwrap();
+        let a = alice();
+        let route = "/projects/{id}/items";
+        let at = |path: &str, query: &str| request_binding("GET", route, path, query, Some(&a));
+        let cursor = pg
+            .seal(&at("/projects/a/items", "status=open&q=x%20y&"), &7i64)
+            .unwrap();
+        assert_eq!(
+            pg.open::<i64>(&at("/projects/a/items", "status=open&q=x%20y&"), &cursor),
+            Some(7)
+        );
+        // The same filters in another order or encoding: the same list.
+        assert_eq!(
+            pg.open::<i64>(&at("/projects/a/items", "q=x+y&status=open&"), &cursor),
+            Some(7)
+        );
+        for (path, query) in [
+            ("/projects/b/items", "status=open&q=x%20y&"),
+            ("/projects/a/items", "status=closed&q=x%20y&"),
+            ("/projects/a/items", "status=open&"),
+            ("/projects/a/items", "status=open&q=x%20y&tenant=b&"),
+        ] {
+            assert!(
+                pg.open::<i64>(&at(path, query), &cursor).is_none(),
+                "{path}?{query}"
+            );
+        }
     }
 
     #[test]

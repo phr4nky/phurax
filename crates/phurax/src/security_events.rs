@@ -202,6 +202,7 @@ fn failed(action: &str, fields: &Map<String, Value>) -> bool {
         .and_then(Value::as_u64)
         .is_some_and(|s| s >= 400)
         || action.ends_with("refused")
+        || action.ends_with("failed")
         || matches!(action, "rate_limit" | "policy.denied" | "passkey.cloned")
 }
 
@@ -1158,6 +1159,17 @@ mod tests {
             "shop",
         );
         assert_eq!(ok["status_id"], 1);
+        // K82: an action named `….failed` is a failure, as in the audit
+        // trail, whatever its other fields.
+        for action in ["mail.failed", "webhook.delivery_failed", "outbox.failed"] {
+            let e = to_ocsf(
+                "WARN",
+                fields(json!({ "action": action, "subject": "TEST-user" })),
+                0,
+                "shop",
+            );
+            assert_eq!(e["status"], "Failure", "{action}: {e}");
+        }
     }
 
     #[test]
