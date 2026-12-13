@@ -3,11 +3,12 @@
 //!
 //! In `[llm.approvals] mode = "auto"` (the default) a reviewer model decides
 //! each such call at once, from what the user asked, the call and the
-//! agent's policy (never from tool results, so injected text cannot approve
-//! anything): `allow` runs it, `deny` tells the model. Only when the reviewer
-//! is unsure, and the agent names `approvers`, does the run wait for a person;
-//! without approvers an unsure call is refused. In `mode = "human"` every
-//! such call waits for a person.
+//! agent's policy, never from tool results (text a tool returned can still
+//! reach it through the arguments the model wrote; `mode = "human"` for
+//! calls that must not be argued into): `allow` runs it, `deny` tells the
+//! model. Only when the reviewer is unsure, and the agent names `approvers`,
+//! does the run wait for a person; without approvers an unsure call is
+//! refused. In `mode = "human"` every such call waits for a person.
 //!
 //! A waiting run is kept in the approval store
 //! (`[llm.approvals] store = "memory" | "redis"`, `ttl_secs`; in Redis bound

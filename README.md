@@ -476,7 +476,8 @@ What every call gets:
   ASCII spaces, tabs and line breaks end a URL, so a no-break space, U+3000 or an invisible
   character does not, as in GitHub's autolinks), Markdown link or image destinations (also `<…>`
   with spaces), reference definitions, autolinks and HTML tags (also a tag the placeholder itself
-  would begin, `<[EMAIL_1] …>`, and a tag a code span or comment seems to hide), and where the text
+  would begin, `<[EMAIL_1] …>`, and a tag a code span or comment seems to hide), the text of
+  `<style>` and `<script>` elements (CSS `url()`, also escaped, loads), and where the text
   right around it would make the value part of another e-mail address or host
   (`[EMAIL_1].evil.example`, `[IBAN_1]@evil.example`, `x.[EMAIL_1]`; streams hold a placeholder back
   until the next characters decide this, at most 256 bytes, or the answer ends). There a placeholder
@@ -510,7 +511,8 @@ What every call gets:
   are withheld too; a stream that has sent such a definition withholds every later image. Text that steers the model could otherwise put conversation data into a URL
   that the frontend fetches. Targets are judged as a renderer reads them, with character references
   such as `&#58;` (any number of leading zeros) and Markdown escapes decoded, at any length;
-  anything the guard cannot read whole, or that CommonMark and HTML read differently, is withheld,
+  anything the guard cannot read whole, or that CommonMark and HTML read differently (such as an
+  HTML attribute value across lines, which a renderer may end in Markdown), is withheld,
   and what is left is checked again. In streams, an unfinished image, tag or link is held back;
   past 4 KiB it goes out defused (`\![`, `&lt;img`), and text held past 64 KiB goes out defused
   too.
@@ -753,8 +755,11 @@ OrderAgent = "Cancel only orders the customer names, at most one per request."
 - **Auto mode (default).** A reviewer model decides each `cancel_order` call at once: `allow`
   runs it, `deny` refuses it and tells the model why. It sees what the user asked, the agent's
   instructions, its policy and the call (invisible characters in the arguments escaped as
-  `\u…`, so it judges exactly what the tool gets), never tool results, so text a tool returned
-  cannot approve anything. A failed review counts as unsure. The user's own words can still talk
+  `\u…`, so it judges exactly what the tool gets), never tool results. Text a tool returned can
+  still reach it through the arguments the model wrote after reading it, and such an argument can
+  try to talk the reviewer into the call (claiming the user agreed, say): the reviewer is a model,
+  not a proof. Use `mode = "human"` for calls that must never be argued into. A failed review
+  counts as unsure. The user's own words can still talk
   a model round: in prod, an agent with `approve` tools logs a startup warning while `mode` is
   left unset; set `mode = "human"`, or `mode = "auto"` to keep the reviewer and silence it.
 - **A person only when unsure.** If the reviewer is unsure and the agent names `approvers`, the
