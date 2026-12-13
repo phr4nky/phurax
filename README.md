@@ -3250,9 +3250,11 @@ async fn on_order(&self, order: OrderPlaced) -> Result<()> { … }
   by earlier builds under `Type::method` are not found under the new name: after the upgrade, a
   message delivered again within `retention_hours` that was handled before is handled once more
   (at-least-once). CloudEvents ids are recorded per event `source`, so the same id from another
-  source does not suppress a message. A party that can publish to the topic can still use an id
-  before its producer does: assign ids nobody can guess (the default UUID) rather than order
-  numbers.
+  source does not suppress a message. The dedupe key is (consumer, topic, `source`, id), and all
+  of it comes from the message: every producer on a topic shares one id space (one per `source`,
+  which any publisher can copy). A party that can publish to the topic can therefore still use an
+  id before its producer does: assign ids nobody can guess (the default UUID) rather than order
+  numbers, and keep untrusted producers off the topic (broker ACLs, or a topic of their own).
 - The id is recorded per consumer in `phurax_processed_messages`, in a transaction that commits
   only when the handler succeeds: redeliveries are skipped, a failed handler records nothing (so a
   replay from the dead-letter topic works), and two deliveries at the same moment run once.
