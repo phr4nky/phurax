@@ -753,7 +753,7 @@ impl RateLimits {
 }
 
 async fn limit(limits: RateLimits, req: Request, next: Next) -> Response {
-    if phurax_web::hardening::is_health_probe(req.uri().path()) {
+    if phurax_web::hardening::is_health_route(&req) {
         return next.run(req).await;
     }
     let Some(principal) = req.extensions().get::<Principal>().cloned() else {
@@ -1025,17 +1025,22 @@ mod tests {
         }
     }
 
-    /// Only `/q/health` and the paths below it skip the per-principal
-    /// limit, not every path that starts with those letters.
+    /// Only the health routes skip the per-principal limit: not every path
+    /// that starts with those letters, and not an application route that a
+    /// path below `/q/health` reaches.
     #[tokio::test]
     async fn only_health_probes_skip_the_principal_limit() {
         let limits = RateLimits::new(1, 0, Arc::new(MemoryRateStore::default()));
-        let router =
-            axum::Router::new()
-                .fallback(|| async { "marker" })
-                .layer(axum::middleware::from_fn(
-                    move |req: Request, next: Next| limit(limits.clone(), req, next),
-                ));
+        let marker = || async { "marker" };
+        let router = axum::Router::new()
+            .route("/q/health", axum::routing::get(marker))
+            .route("/q/health/ready", axum::routing::get(marker))
+            // Application routes a `/q/health/…` path can reach.
+            .route("/{a}/{b}/{c}", axum::routing::get(marker))
+            .fallback(marker)
+            .layer(axum::middleware::from_fn(
+                move |req: Request, next: Next| limit(limits.clone(), req, next),
+            ));
         let call = |path: &str| {
             let mut req = Request::builder()
                 .uri(path)
@@ -1051,7 +1056,13 @@ mod tests {
             }
         };
         assert_eq!(call("/q/healthz").await, StatusCode::OK);
-        for path in ["/q/healthz", "/q/health-details", "/other"] {
+        for path in [
+            "/q/healthz",
+            "/q/health-details",
+            "/other",
+            "/q/health/marker",
+            "/q/health/x/y/z",
+        ] {
             assert_eq!(call(path).await, StatusCode::TOO_MANY_REQUESTS, "{path}");
         }
         for path in ["/q/health", "/q/health/ready"] {

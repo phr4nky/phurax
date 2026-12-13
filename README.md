@@ -1631,7 +1631,9 @@ exempt = ["/internal/"]    # path prefixes that are never shed
 - **Off by default:** a limit that is too low refuses traffic a service could have handled, so you
   turn it on after you know your service's capacity.
 - **Never shed:** `/q/health*`, `/q/metrics` and the Dev UI, plus the `exempt` prefixes (whole path
-  segments: `/internal` covers `/internal/x`, not `/internals`).
+  segments: `/internal` covers `/internal/x`, not `/internals`). Both are compared with the route
+  the request matched, not the raw path: `/q/health/x` that reaches an application route
+  `/{a}/{b}/{c}` or the fallback is shed (and rate limited) like any other request.
 - **Order:** the per-client rate limit runs first, so refused clients take no slot. Authentication
   and the handlers run inside the limit. The request timeout starts after a slot is taken.
 - **The answer:** a `503` problem response (`the service is overloaded`). It is not a security

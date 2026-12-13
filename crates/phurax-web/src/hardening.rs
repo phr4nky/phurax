@@ -969,11 +969,31 @@ impl Windows {
 }
 
 /// Whether a path is a health probe (`/q/health` or a path below it, whole
-/// segments: not `/q/healthz`), which rate limits never count.
+/// segments: not `/q/healthz`).
 #[doc(hidden)]
 pub fn is_health_probe(path: &str) -> bool {
     path.strip_prefix("/q/health")
         .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+/// Whether the request was routed to a health probe, which rate limits never
+/// count: the route it matched (not the raw path) is `/q/health` or a fixed
+/// path below it. An application route with a parameter or a catch-all, or
+/// the fallback, that a `/q/health/…` path happens to reach is limited like
+/// any other request.
+#[doc(hidden)]
+pub fn is_health_route(req: &Request) -> bool {
+    fixed_route(req).is_some_and(is_health_probe)
+}
+
+/// The template of the route the request matched, if it has no parameters:
+/// the fixed path a request must name to reach it. `None` for the fallback
+/// and for routes with a parameter or a catch-all.
+pub(crate) fn fixed_route(req: &Request) -> Option<&str> {
+    req.extensions()
+        .get::<axum::extract::MatchedPath>()
+        .map(axum::extract::MatchedPath::as_str)
+        .filter(|t| !t.contains('{'))
 }
 
 struct RateLimiter {
@@ -992,7 +1012,7 @@ impl RateLimiter {
 
     async fn check(&self, req: Request, next: Next) -> Response {
         // Health probes come from the platform and must never be throttled.
-        if is_health_probe(req.uri().path()) {
+        if is_health_route(&req) {
             return next.run(req).await;
         }
         let Some(client) = self.client(&req) else {
@@ -1353,8 +1373,9 @@ mod tests {
         assert_eq!(refused_status(&rest), StatusCode::FORBIDDEN);
     }
 
-    /// Only `/q/health` and the paths below it skip the per-client limit,
-    /// not every path that starts with those letters.
+    /// Only the health routes skip the per-client limit: not every path that
+    /// starts with those letters, and not an application route (parameters,
+    /// catch-all, fallback) that a path below `/q/health` reaches.
     #[tokio::test]
     async fn only_health_probes_skip_the_rate_limit() {
         let limiter = Arc::new(RateLimiter {
@@ -1363,15 +1384,21 @@ mod tests {
             ipv6_prefix: IPV6_PREFIX,
             windows: Mutex::new(Windows::new()),
         });
-        let router =
-            axum::Router::new()
-                .fallback(|| async { "marker" })
-                .layer(axum::middleware::from_fn(
-                    move |req: Request, next: Next| {
-                        let limiter = limiter.clone();
-                        async move { limiter.check(req, next).await }
-                    },
-                ));
+        let marker = || async { "marker" };
+        let router = axum::Router::new()
+            .route("/q/health", axum::routing::get(marker))
+            .route("/q/health/ready", axum::routing::get(marker))
+            .route("/q/health/live", axum::routing::get(marker))
+            // Application routes a `/q/health/…` path can reach.
+            .route("/{a}/{b}/{c}", axum::routing::get(marker))
+            .route("/files/{*path}", axum::routing::get(marker))
+            .fallback(marker)
+            .layer(axum::middleware::from_fn(
+                move |req: Request, next: Next| {
+                    let limiter = limiter.clone();
+                    async move { limiter.check(req, next).await }
+                },
+            ));
         let call =
             |path: &str| {
                 let mut req = Request::builder()
@@ -1390,7 +1417,15 @@ mod tests {
                 }
             };
         assert_eq!(call("/q/healthz").await, StatusCode::OK);
-        for path in ["/q/healthz", "/q/health-details", "/q/healthy", "/other"] {
+        for path in [
+            "/q/healthz",
+            "/q/health-details",
+            "/q/healthy",
+            "/other",
+            // The raw path names the health prefix, the route is the app's.
+            "/q/health/marker",
+            "/q/health/x/y/z",
+        ] {
             assert_eq!(call(path).await, StatusCode::TOO_MANY_REQUESTS, "{path}");
         }
         for path in ["/q/health", "/q/health/ready", "/q/health/live"] {
