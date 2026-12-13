@@ -1445,14 +1445,15 @@ max_request_bytes = 1048576      # read to fingerprint a request (default http.m
   key shares apply: a caller over `max_entries_per_caller` or a network over a tenth of
   `max_entries` gets `429`; Redis `maxmemory` bounds the bytes): a hundredth of each by
   default, at least 100 keys and 64 KiB (1000 keys and 671088 bytes with the defaults). The
-  anonymous callers of one network (IPv6 `/48`, IPv4 `/24`) hold at most a tenth together. A kept
+  anonymous callers of one network (IPv6 `/48`, IPv4 `/24`) hold at most a tenth together, and all
+  anonymous callers at most half (the other half stays for authenticated callers). A kept
   key is never evicted before its `ttl_secs` ends, because an evicted key would let a retry run the
   request again. When there is no room, new keys are refused as narrowly as possible: a caller or
   network over its share gets `429`, a full store `503`, both with `Retry-After` (when the next key
   of that caller, network or store expires). Retries of kept keys are still answered, and requests
   without an `Idempotency-Key` are never affected. Refusals are counted
   (`http_server_idempotency_store_full_total`, `reason` = `caller_share`, `network_share`,
-  `store_full`) and logged. About a hundred identities at their share still fill the memory store
+  `anonymous_share`, `store_full`) and logged. About a hundred accounts at their share still fill the memory store
   until their keys expire, and an integration that sends more than its share of keys per
   `ttl_secs` gets `429`, so in prod the memory store logs a warning at startup. Use `redis`
   (shared; key names are SHA-256 hashes, the values hold the kept responses; Redis 5+) for endpoints with
