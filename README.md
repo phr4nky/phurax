@@ -4135,7 +4135,9 @@ async fn admins_can_create_users() {
 ```
 
 `TestApp` runs the real application on a random port in the `test` profile, with Dev Services.
-`TestIdentity` refuses to start outside the `test` profile.
+`TestIdentity` refuses to start outside the `test` profile. A dev or test server bound to localhost
+answers only requests whose `Host` names localhost (`403` otherwise), so a web page cannot reach it
+through DNS rebinding; in-process requests without a `Host` (`App::router`) work in test.
 
 ## Tracing with OpenTelemetry
 
