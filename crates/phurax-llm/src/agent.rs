@@ -1179,7 +1179,12 @@ impl Agent {
         id: &str,
     ) -> Result<PendingApproval> {
         let paused = self.load(id).await?;
-        check_approver(&paused.pending, self.spec.approvers, approver)?;
+        check_approver(
+            &paused.pending,
+            self.spec.approvers,
+            approver,
+            paused.principal().as_ref(),
+        )?;
         Ok(paused.pending)
     }
 
@@ -1265,7 +1270,12 @@ impl Agent {
         decision: Decision,
     ) -> Result<AgentReply> {
         let peek = self.load(id).await?;
-        check_approver(&peek.pending, self.spec.approvers, approver)?;
+        check_approver(
+            &peek.pending,
+            self.spec.approvers,
+            approver,
+            peek.principal().as_ref(),
+        )?;
         // The run continues as the saved caller, with the rights it had
         // then: never after the caller's login has ended, and never after
         // its credential was revoked or logged out (asked again now, where

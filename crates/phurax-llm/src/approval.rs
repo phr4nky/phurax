@@ -722,13 +722,18 @@ pub(crate) fn login_expires_at(claims: &Value) -> Option<u64> {
 
 /// Whether `approver` may decide on `pending`: one of its roles, the same
 /// tenant (a call without a tenant only by an approver without one), and
-/// never the caller itself (four eyes).
+/// never the caller itself (four eyes): not its subject, and not another
+/// credential of the same person as far as the identity providers say so
+/// (the same verified `email` claim as the saved `requester`).
 pub(crate) fn check_approver(
     pending: &PendingApproval,
     roles: &[&str],
     approver: &Principal,
+    requester: Option<&Principal>,
 ) -> Result<()> {
-    if approver.subject == pending.requested_by {
+    if approver.subject == pending.requested_by
+        || requester.is_some_and(|r| same_email(&r.claims, &approver.claims))
+    {
         return Err(Error::forbidden(
             "a tool call waiting for approval cannot be approved by the caller it runs for",
         ));
@@ -749,6 +754,21 @@ pub(crate) fn check_approver(
         )));
     }
     Ok(())
+}
+
+/// Whether two callers' tokens name the same e-mail address (trimmed, any
+/// case), unless one of them says it is not verified.
+fn same_email(a: &Value, b: &Value) -> bool {
+    let email = |c: &Value| {
+        if c["email_verified"] == Value::Bool(false) {
+            return None;
+        }
+        c["email"]
+            .as_str()
+            .map(|e| e.trim().to_lowercase())
+            .filter(|e| !e.is_empty())
+    };
+    matches!((email(a), email(b)), (Some(x), Some(y)) if x == y)
 }
 
 #[cfg(test)]
@@ -869,10 +889,31 @@ mod tests {
         planted.approvers = vec!["user".into()];
         let user = Principal::new("mallory", ["user"]);
         assert_eq!(
-            check_approver(&planted, LEAD, &user).unwrap_err().status(),
+            check_approver(&planted, LEAD, &user, None)
+                .unwrap_err()
+                .status(),
             403
         );
-        assert!(check_approver(&planted, LEAD, &approver("lee", None)).is_ok());
+        assert!(check_approver(&planted, LEAD, &approver("lee", None), None).is_ok());
+    }
+
+    /// K26: the same person with a second credential (another subject,
+    /// the same verified e-mail claim) does not approve their own call.
+    #[test]
+    fn a_second_credential_of_the_caller_cannot_approve() {
+        let call = pending(None);
+        let mut requester = Principal::new("sam", ["user"]);
+        requester.claims = serde_json::json!({"email": "Sam@Example.com"});
+        let mut other = approver("lee", None);
+        other.claims = serde_json::json!({"email": " sam@example.com"});
+        let err = check_approver(&call, LEAD, &other, Some(&requester)).unwrap_err();
+        assert_eq!(err.status(), 403);
+        // Unverified, absent or different: another person.
+        other.claims = serde_json::json!({"email": "sam@example.com", "email_verified": false});
+        assert!(check_approver(&call, LEAD, &other, Some(&requester)).is_ok());
+        other.claims = serde_json::json!({"email": "lee@example.com"});
+        assert!(check_approver(&call, LEAD, &other, Some(&requester)).is_ok());
+        assert!(check_approver(&call, LEAD, &approver("lee", None), Some(&requester)).is_ok());
     }
 
     /// K49: a call of a caller without a tenant is not decided by an
@@ -880,25 +921,25 @@ mod tests {
     #[test]
     fn approvers_of_other_tenants_are_refused() {
         let none = pending(None);
-        assert!(check_approver(&none, LEAD, &approver("lee", None)).is_ok());
-        let err = check_approver(&none, LEAD, &approver("lee", Some("globex"))).unwrap_err();
+        assert!(check_approver(&none, LEAD, &approver("lee", None), None).is_ok());
+        let err = check_approver(&none, LEAD, &approver("lee", Some("globex")), None).unwrap_err();
         assert_eq!(err.status(), 403);
         let acme = pending(Some("acme"));
-        assert!(check_approver(&acme, LEAD, &approver("lee", Some("acme"))).is_ok());
+        assert!(check_approver(&acme, LEAD, &approver("lee", Some("acme")), None).is_ok());
         assert_eq!(
-            check_approver(&acme, LEAD, &approver("lee", Some("globex")))
+            check_approver(&acme, LEAD, &approver("lee", Some("globex")), None)
                 .unwrap_err()
                 .status(),
             403
         );
         assert_eq!(
-            check_approver(&acme, LEAD, &approver("lee", None))
+            check_approver(&acme, LEAD, &approver("lee", None), None)
                 .unwrap_err()
                 .status(),
             403
         );
         assert_eq!(
-            check_approver(&acme, LEAD, &approver("sam", Some("acme")))
+            check_approver(&acme, LEAD, &approver("sam", Some("acme")), None)
                 .unwrap_err()
                 .status(),
             403

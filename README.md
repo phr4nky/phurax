@@ -772,8 +772,10 @@ let reply = self.agent.approval_reply(&principal, &id).await?;
   `approval_reply` (same subject and tenant, within `ttl_secs`; `404` for anyone else, before
   the decision and on a second fetch).
 - **Four eyes.** Only a principal with one of the `approvers` roles decides, never the caller
-  itself, and only in the caller's tenant (`403` otherwise); a call of a caller without a tenant
-  is decided only by an approver without one. `pending_approval(&lead, id)` shows the call to
+  itself (not its subject, nor a credential with the same verified `email` claim), and only in
+  the caller's tenant (`403` otherwise); a call of a caller without a tenant is decided only by
+  an approver without one. Give an approver's API key the owner's `subject` (`NewApiKey::subject`)
+  so it counts as the same person. `pending_approval(&lead, id)` shows the call to
   such a person.
 - **Once.** A paused run is handed out a single time: a second decision, an expired or unknown id
   get `404`, so a replayed approval never runs a tool twice. The approved tool runs as the
