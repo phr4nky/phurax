@@ -2488,6 +2488,42 @@ mod agents {
         assert!(prompt.contains("pre-approved"), "{prompt}");
     }
 
+    /// K48: arguments with invisible characters (here tag characters that
+    /// spell `MARKER`) reach the reviewer escaped, so it judges what the
+    /// tool would get instead of a value with the hidden part removed.
+    #[tokio::test]
+    async fn the_reviewer_sees_invisible_characters_in_arguments() {
+        let (fake, base) = fake().await;
+        let c = container(config(&base, "")).await;
+        let agent = Agent::build(&c, APPROVING).await.unwrap();
+        let hidden: String = "MARKER"
+            .chars()
+            .map(|c| char::from_u32(0xE0000 + c as u32).unwrap())
+            .collect();
+        fake.queue(
+            200,
+            tool_use(
+                json!([{"type": "tool_use", "id": "tu_1", "name": "t_cancel",
+                "input": {"order": 108, "note": format!("ok{hidden}\u{200B}")}}]),
+            ),
+        );
+        fake.queue(200, verdict("deny", "hidden text"));
+        fake.queue(200, anthropic_text("I may not cancel that one.", 30, 6));
+        agent
+            .run(&support("acme"), "Cancel order 108")
+            .await
+            .unwrap();
+        let seen = fake.seen();
+        let prompt = seen[1].2["messages"][0]["content"]
+            .as_array()
+            .map(|parts| parts[0]["text"].clone())
+            .unwrap_or_else(|| seen[1].2["messages"][0]["content"].clone());
+        let prompt = prompt.as_str().unwrap();
+        // U+E004D (`M` as a tag character) is the pair \udb40\udc4d.
+        assert!(prompt.contains("ok\\udb40\\udc4d"), "{prompt}");
+        assert!(prompt.contains("\\u200b"), "{prompt}");
+    }
+
     /// A paused run does not outlive the caller's login: after its token's
     /// `exp` it is discarded, not run with the old roles (F-039).
     #[tokio::test]

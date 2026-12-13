@@ -1609,12 +1609,28 @@ fn guard_json_text(leaks: &crate::leak::Leaks, content: String) -> String {
 
 /// `value` as JSON in which `<`, `>` and `&` are escaped (`\u003c` …):
 /// the same value to a reader of JSON, but no tag to a reader of the prompt.
+/// Invisible and bidirectional control characters (and the emoji
+/// presentation selectors) are escaped too: the reviewer judges exactly the
+/// arguments the tool gets, where `wrap_untrusted` would otherwise remove
+/// them and hide what they carry (tag characters spelling text).
 fn json_without_tags(value: &Value) -> String {
-    value
-        .to_string()
-        .replace('<', "\\u003c")
-        .replace('>', "\\u003e")
-        .replace('&', "\\u0026")
+    let json = value.to_string();
+    let mut out = String::with_capacity(json.len());
+    for c in json.chars() {
+        match c {
+            '<' => out.push_str("\\u003c"),
+            '>' => out.push_str("\\u003e"),
+            '&' => out.push_str("\\u0026"),
+            c if guard::is_invisible(c) || matches!(c, '\u{FE0E}' | '\u{FE0F}') => {
+                let mut units = [0u16; 2];
+                for unit in c.encode_utf16(&mut units) {
+                    out.push_str(&format!("\\u{unit:04x}"));
+                }
+            }
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 /// What the model is told of a tool's output (a result or an error):
