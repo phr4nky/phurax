@@ -1445,9 +1445,10 @@ max_request_bytes = 1048576      # read to fingerprint a request (default http.m
   Raise it for an idempotent upload endpoint.
 - **Store:** `memory` (per instance, bounded by `max_entries = 100000` and `max_memory_bytes =
   67108864`; each key counts its response plus 256 bytes). One caller holds at most
-  `max_entries_per_caller` keys and `max_memory_bytes_per_caller` bytes (with `redis`, only the
-  key shares apply: a caller over `max_entries_per_caller` or a network over a tenth of
-  `max_entries` gets `429`; Redis `maxmemory` bounds the bytes): a hundredth of each by
+  `max_entries_per_caller` keys and `max_memory_bytes_per_caller` bytes (with `redis` too; there
+  the whole store holds at most `max_redis_bytes = 1073741824`, anonymous callers half of it, and
+  a full Redis store answers new keys with `503`; `max_redis_bytes = 0` leaves only Redis'
+  own memory as the bound): a hundredth of each by
   default, at least 100 keys and 64 KiB (1000 keys and 671088 bytes with the defaults). The
   anonymous callers of one network (IPv6 `/48`, IPv4 `/24`) hold at most a tenth together, and all
   anonymous callers at most half (the other half stays for authenticated callers). A kept
@@ -3899,6 +3900,7 @@ with the name of the variable to set.
 | `http.idempotency.max_entries_per_caller` | a hundredth of `max_entries` (at least 100) |
 | `http.idempotency.max_response_bytes` | `1048576`                 |
 | `http.idempotency.max_request_bytes`  | `http.max_body_bytes`     |
+| `http.idempotency.max_redis_bytes`    | `1073741824` (`0`: no bound) |
 | `http.idempotency.max_memory_bytes_per_caller` | a hundredth of `max_memory_bytes` (at least 64 KiB) |
 | `http.deprecation.enforce_sunset`     | `false`                   |
 | `auth.session.enabled`                | `false`                   |
