@@ -39,7 +39,9 @@
 //!   endpoints where that matters, require authentication. The quotas of
 //!   anonymous IPv6 clients count per network (`http.rate_limit.ipv6_prefix`,
 //!   default `/64`), as the rate limiter does, so the addresses of one
-//!   network share one quota.
+//!   network share one quota. An anonymous request with a key on a server
+//!   that does not know the client address (a custom server without
+//!   `ConnectInfo`) gets `503`: it is never run without idempotency.
 //! - The request body is read (to fingerprint it) up to `max_request_bytes`,
 //!   by default `http.max_body_bytes`, also for a request that declares
 //!   `multipart/form-data` (whose own limit is the larger upload limit):
@@ -1238,12 +1240,20 @@ pub async fn __endpoint(
         .unwrap_or_else(fallback_keys);
     let Some((caller, quota)) = caller(&req, keys.ipv6_prefix) else {
         // Anonymous, and no client address (a server without one): no scope
-        // to keep a response in that only this caller could read.
-        tracing::debug!(
+        // to keep a response in that only this caller could read. Running
+        // the request anyway would run every retry again, which is what the
+        // client's key asks to prevent: refused instead.
+        tracing::warn!(
             endpoint = action,
-            "idempotency: anonymous caller without address, not kept"
+            "idempotency: an anonymous request with an Idempotency-Key has no client address, refused with 503 \
+             (serve the app with phurax's server, or with axum's `into_make_service_with_connect_info`, so the \
+             client address is known; or require authentication on this endpoint)"
         );
-        return next.run(req).await;
+        count("no_scope");
+        return problem(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "idempotent requests without authentication are unavailable on this server: authenticate, or retry later",
+        );
     };
     // The endpoint's own body limit, never the larger upload limit a
     // request gets by declaring `multipart/form-data`: this layer buffers
@@ -2469,6 +2479,54 @@ mod tests {
             StatusCode::SERVICE_UNAVAILABLE
         );
         assert_consistent(&store);
+    }
+
+    /// An anonymous request with a key and no client address cannot be
+    /// scoped: it is refused (503), never run without idempotency, also on
+    /// a `required` endpoint; without a key an optional endpoint just runs.
+    #[tokio::test]
+    async fn an_anonymous_key_without_client_address_is_refused() {
+        use std::sync::atomic::AtomicUsize;
+        static RUNS: AtomicUsize = AtomicUsize::new(0);
+        let router = |required: bool| {
+            axum::Router::new()
+                .route(
+                    "/pay",
+                    axum::routing::post(|| async {
+                        RUNS.fetch_add(1, Ordering::SeqCst);
+                        "paid"
+                    }),
+                )
+                .layer(axum::middleware::from_fn(move |req, next| {
+                    __endpoint(
+                        "pay",
+                        "/pay",
+                        EndpointIdempotency {
+                            required,
+                            ttl_secs: 60,
+                        },
+                        req,
+                        next,
+                    )
+                }))
+        };
+        let send = |required: bool, key: Option<&str>| {
+            let mut req = Request::post("/pay");
+            if let Some(k) = key {
+                req = req.header(IDEMPOTENCY_KEY, k);
+            }
+            tower::ServiceExt::oneshot(router(required), req.body(Body::empty()).unwrap())
+        };
+        for required in [true, false] {
+            for _ in 0..2 {
+                let res = send(required, Some("k-1")).await.unwrap();
+                assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
+            }
+        }
+        assert_eq!(RUNS.load(Ordering::SeqCst), 0);
+        let res = send(false, None).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(RUNS.load(Ordering::SeqCst), 1);
     }
 
     /// The same subject and tenant from two identity sources are two

@@ -1424,7 +1424,9 @@ max_request_bytes = 1048576      # read to fingerprint a request (default http.m
   user who sends the same key starts their own request and never gets someone else's response.
   Anonymous clients should use unguessable keys (a fresh UUID). Anonymous clients behind one
   address (a NAT, a proxy that is not trusted) share that scope: require authentication where that
-  matters. Their quotas count per network (`http.rate_limit.ipv6_prefix`, default `/64`).
+  matters. Their quotas count per network (`http.rate_limit.ipv6_prefix`, default `/64`). On a
+  custom server that does not know the client address (no `ConnectInfo`), an anonymous request
+  with a key gets `503` instead of running without idempotency.
 - **Conflicts:** the same key with a different request (SHA-256 of path, query and body) gets
   `422`. A retry while the first request still runs gets `409` with `Retry-After`.
 - **Failures are not kept:** `5xx`, `408`, `409`, `425` and `429` release the key, and so does a
