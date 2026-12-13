@@ -1890,7 +1890,10 @@ if present, wins over the cookie.
   `return_to` only accepts local paths, so there is no open redirect.
 - **Token checks:** the access token is verified like a bearer token: issuer, audience,
   signature. Shortly before it expires, it is renewed with the refresh token. A refused
-  refresh, the idle timeout or the absolute lifetime ends the session.
+  refresh, a token the current keys refuse, the idle timeout or the absolute lifetime ends the
+  session. An identity-provider outage does not: while its keys cannot be fetched or its token
+  endpoint answers `5xx`, `429` or no token response, requests with the session get `503` and
+  the session stays.
 - **Errors:** the identity provider's error descriptions never reach the browser. Logins,
   logouts (only of a session that existed, with its subject) and CSRF refusals go to the
   `phurax::audit` log.

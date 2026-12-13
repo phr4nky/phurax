@@ -336,6 +336,31 @@ const ACCESS_TOKEN_CLAIMS: &[&str] = &["scope", "scp", "client_id", "cid", "azpa
 #[derive(Debug)]
 pub struct Rejected(pub String);
 
+/// Why a token could not be verified: the token itself was refused, or the
+/// identity provider's signing keys could not be fetched (an outage, not a
+/// verdict on the token). A cookie session keeps its record on the second.
+#[derive(Debug)]
+pub(crate) enum Unverified {
+    /// The token is not acceptable.
+    Invalid(Rejected),
+    /// The keys to check it could not be fetched; it may be fine.
+    KeysUnavailable(Rejected),
+}
+
+impl From<Rejected> for Unverified {
+    fn from(r: Rejected) -> Self {
+        Self::Invalid(r)
+    }
+}
+
+impl Unverified {
+    pub(crate) fn into_rejected(self) -> Rejected {
+        match self {
+            Self::Invalid(r) | Self::KeysUnavailable(r) => r,
+        }
+    }
+}
+
 impl Verifier {
     /// Creates a verifier that only talks to the IdP over `https`. Keys are
     /// fetched lazily on the first token.
@@ -484,7 +509,7 @@ impl Verifier {
         &self,
         kid: Option<&str>,
         alg: Algorithm,
-    ) -> std::result::Result<DecodingKey, Rejected> {
+    ) -> std::result::Result<DecodingKey, Unverified> {
         // A key whose cache has expired, kept in case the refresh fails.
         let mut stale: Option<jsonwebtoken::jwk::Jwk> = None;
         for attempt in 0..2 {
@@ -505,8 +530,9 @@ impl Verifier {
                         };
                         if let Some(jwk) = found {
                             if k.fetched.elapsed() < JWKS_TTL {
-                                return DecodingKey::from_jwk(jwk)
-                                    .map_err(|e| Rejected(format!("unusable key: {e}")));
+                                return DecodingKey::from_jwk(jwk).map_err(|e| {
+                                    Unverified::Invalid(Rejected(format!("unusable key: {e}")))
+                                });
                             }
                             if k.fetched.elapsed() < MAX_STALE {
                                 stale = Some(jwk.clone());
@@ -524,16 +550,41 @@ impl Verifier {
                 // The IdP is unreachable: keep accepting tokens signed with a
                 // key we already trusted instead of locking everybody out.
                 return match stale {
-                    Some(jwk) => {
-                        tracing::warn!(error = %e.0, "JWKS refresh failed; using cached keys");
-                        DecodingKey::from_jwk(&jwk)
-                            .map_err(|e| Rejected(format!("unusable key: {e}")))
-                    }
-                    None => Err(e),
+                    Some(jwk) => Self::stale_key(&e.0, &jwk),
+                    None => Err(Unverified::KeysUnavailable(e)),
                 };
             }
         }
-        Err(Rejected("no matching signing key".into()))
+        // No fresh key matched. Without a successful fetch within the TTL the
+        // refresh was skipped because another request's fetch had just
+        // failed (MIN_FETCH_INTERVAL): the IdP is unreachable, as above. Only
+        // a current key set without the key refuses the token itself.
+        let fresh = self
+            .keys
+            .read()
+            .await
+            .as_ref()
+            .is_some_and(|k| k.fetched.elapsed() < JWKS_TTL);
+        if !fresh {
+            return match stale {
+                Some(jwk) => Self::stale_key("the last JWKS fetch failed", &jwk),
+                None => Err(Unverified::KeysUnavailable(Rejected(
+                    "the identity provider's signing keys could not be fetched".into(),
+                ))),
+            };
+        }
+        Err(Unverified::Invalid(Rejected(
+            "no matching signing key".into(),
+        )))
+    }
+
+    fn stale_key(
+        why: &str,
+        jwk: &jsonwebtoken::jwk::Jwk,
+    ) -> std::result::Result<DecodingKey, Unverified> {
+        tracing::warn!(error = %why, "JWKS refresh failed; using cached keys");
+        DecodingKey::from_jwk(jwk)
+            .map_err(|e| Unverified::Invalid(Rejected(format!("unusable key: {e}"))))
     }
 
     /// Verifies a token and maps its claims to a [`Principal`].
@@ -541,6 +592,17 @@ impl Verifier {
     /// With several identity providers the token's `iss` claim only selects
     /// whose keys and rules apply; the signature decides.
     pub async fn verify(&self, token: &str) -> std::result::Result<Principal, Rejected> {
+        self.verify_checked(token)
+            .await
+            .map_err(Unverified::into_rejected)
+    }
+
+    /// Like [`Verifier::verify`], but tells a refused token from signing
+    /// keys that could not be fetched.
+    pub(crate) async fn verify_checked(
+        &self,
+        token: &str,
+    ) -> std::result::Result<Principal, Unverified> {
         let mut principal = if self.additional.is_empty() {
             self.verify_own(token).await?
         } else {
@@ -556,7 +618,13 @@ impl Verifier {
         Ok(principal)
     }
 
-    async fn verify_own(&self, token: &str) -> std::result::Result<Principal, Rejected> {
+    async fn verify_own(&self, token: &str) -> std::result::Result<Principal, Unverified> {
+        let header = Self::access_header(token)?;
+        let key = self.key_for(header.kid.as_deref(), header.alg).await?;
+        Ok(self.check_access(token, &header, &key)?)
+    }
+
+    fn access_header(token: &str) -> std::result::Result<jsonwebtoken::Header, Rejected> {
         let header = jsonwebtoken::decode_header(token)
             .map_err(|e| Rejected(format!("malformed token: {e}")))?;
         if !ALLOWED.contains(&header.alg) {
@@ -574,7 +642,15 @@ impl Verifier {
                 )));
             }
         }
-        let key = self.key_for(header.kid.as_deref(), header.alg).await?;
+        Ok(header)
+    }
+
+    fn check_access(
+        &self,
+        token: &str,
+        header: &jsonwebtoken::Header,
+        key: &DecodingKey,
+    ) -> std::result::Result<Principal, Rejected> {
         let mut validation = Validation::new(header.alg);
         validation.set_issuer(&[self.config.issuer.as_str()]);
         validation.leeway = self.config.leeway;
@@ -591,7 +667,7 @@ impl Verifier {
                 validation.validate_aud = false;
             }
         }
-        let data = jsonwebtoken::decode::<serde_json::Value>(token, &key, &validation)
+        let data = jsonwebtoken::decode::<serde_json::Value>(token, key, &validation)
             .map_err(|e| Rejected(format!("invalid token: {e}")))?;
         // jsonwebtoken also accepts an array `iss` with one matching element,
         // and an empty `sub`: neither is a token this API should trust.
@@ -702,7 +778,10 @@ impl Verifier {
                 header.alg
             )));
         }
-        let key = self.key_for(header.kid.as_deref(), header.alg).await?;
+        let key = self
+            .key_for(header.kid.as_deref(), header.alg)
+            .await
+            .map_err(Unverified::into_rejected)?;
         let mut validation = Validation::new(header.alg);
         validation.set_issuer(&[self.config.issuer.as_str()]);
         validation.leeway = self.config.leeway;
