@@ -2535,11 +2535,17 @@ Server-side request forgery is refused by default:
   them), and absolute URLs to other hosts, or outside the base path, need `allowed_hosts`.
   A segment that holds a `.` or `..` step once percent-decoded (`..%2F`, `..%5C`) is refused
   too, in case the backend decodes `%2F` before routing; `encode_segment` encodes the `/` and
-  `\` of a value with such a step twice (`../x` → `..%252Fx`).
+  `\` of a value with such a step twice (`../x` → `..%252Fx`). Segments that servers treat as
+  `.` or `..` are refused the same way: with `;` path parameters (`..;`, stripped by Tomcat,
+  Jetty and Spring) or surrounding spaces or control characters (`..%20`, `..%00`);
+  `encode_segment` encodes their `;` twice (`..;` → `..%253B`).
   Relative paths with control characters or leading or trailing spaces are refused (`400`), and
   so is any path that loses a segment when the URL parser normalises it.
 - Redirects: at most 5, each checked like the first request (base path and `allowed_hosts`, also
-  without `base_url`), never from `https` to `http`.
+  without `base_url`), never from `https` to `http`. A request that carries a body, the client's
+  token or a header other than `Accept`, `Accept-Language`, `Content-Language`, `Content-Type`
+  and `User-Agent` (an API key, a session id) follows redirects only inside its own origin; a
+  redirect to another origin is refused (`400`) instead of resending them there.
 - Only `http` and `https`, no credentials in URLs; plain `http` in `prod` needs `allow_http`.
 - Environment proxies are ignored (a proxy would resolve names and bypass the check).
 - Internal ranges a client may reach go in `allowed_networks = ["10.20.0.0/16"]`;
@@ -2576,7 +2582,8 @@ ca_cert = "/var/run/secrets/tls/ca.crt"        # an internal CA, added to the sy
 - Tokens are fetched on the first call and cached until shortly before `expires_in`
   (`refresh_margin_secs`, 30 s). Concurrent calls wait for a single token request.
 - **Token scope:** the token goes only to the client's own `base_url` origin. Absolute URLs to
-  `allowed_hosts` don't get it, and redirects to other hosts drop it.
+  `allowed_hosts` don't get it, and a request with the token follows no redirect to another
+  origin.
 - **Retry on `401`:** a `401` discards the token and repeats the request once with a new one, for
   example after a key rotation. A header the caller sets with `.bearer_auth(…)` wins.
 - **Token endpoint checks:** the endpoint follows the client's address and `allow_http` rules
@@ -2585,7 +2592,9 @@ ca_cert = "/var/run/secrets/tls/ca.crt"        # an internal CA, added to the sy
 - **Credentials:** `basic` (default, RFC 6749 form-encoded) or `auth_method = "post"`. `oauth2`
   is per client; `[rest_client]` refuses it. The secret is masked in the Dev UI and in `Debug`.
 - **mTLS:** the client certificate is presented to the API and to the token endpoint
-  (certificate-bound tokens, RFC 8705). `tls` set under `[rest_client]` applies to every client.
+  (certificate-bound tokens, RFC 8705). `tls` set under `[rest_client]` applies to every named
+  client; the default `RestClient`, which reaches any host, takes only its `ca_cert` and presents
+  no client certificate.
 
 #### Calling another service as the user: token exchange (RFC 8693)
 
@@ -3011,7 +3020,7 @@ Enable with `cargo-phurax add <name>` (or Cargo features of `phurax`):
 
 | Name            | Gives you                                                                 |
 |-----------------|---------------------------------------------------------------------------|
-| `observability` | (default) logs (pretty in dev, JSON in prod), `/q/health/*`, `/q/metrics` (in prod: `[metrics] token` as Bearer, else direct requests from private addresses only: not HTTP/1.0, no forwarding header, not from a `trusted_proxies` peer; or `public = true`) |
+| `observability` | (default) logs (pretty in dev, JSON in prod), `/q/health/*`, `/q/metrics` (in prod: `[metrics] token` as Bearer; with `allow_private_peers = true` direct requests from private addresses: not HTTP/1.0, no forwarding header, not from a `trusted_proxies` peer; or `public = true`; none of them: `404` for everyone, warned at start) |
 | `otel`          | OpenTelemetry tracing: OTLP/HTTP export, W3C `traceparent`             |
 | `postgres`      | `Db`, `#[derive(Entity)]`, `Repository<T>`, migrations at startup          |
 | `mysql`, `sqlite`, `mssql`, `oracle` | the same on MySQL/MariaDB, SQLite, SQL Server, Oracle (one database per application, see [Databases](#databases)) |
@@ -4141,7 +4150,8 @@ allow_plaintext = false   # prod: allow an http:// collector off this host
 - In prod the collector needs `https://` unless it runs on this host (`localhost`, `127.0.0.1`,
   `[::1]`); this covers `otel.endpoint` and the `OTEL_EXPORTER_OTLP_*ENDPOINT` variables.
   `allow_plaintext = true` allows a collector on a private network.
-- Collector credentials belong in `OTEL_EXPORTER_OTLP_HEADERS`, not in `phurax.toml`.
+- Collector credentials belong in `OTEL_EXPORTER_OTLP_HEADERS`, not in `phurax.toml`. The
+  exporter follows no redirects, so neither they nor the exported data reach another host.
 - Buffered spans are flushed on shutdown. Invalid settings stop the startup.
 
 **Logs** go the same way, so audit events and application logs reach the collector next to
@@ -4261,7 +4271,8 @@ cargo-phurax kube --image ghcr.io/acme/orders:1.4.0 --namespace shop \
   `--ingress-namespace` the NetworkPolicy admits only the ingress controller's namespace. The
   Ingress does not publish the management routes: `/q` and everything below it go to a Service
   without endpoints (`<name>-closed`), so the controller answers 503. Probes and in-cluster
-  scrapers reach `/q/health` and `/q/metrics` on the pod directly. To let an external monitor reach
+  scrapers reach `/q/health` and `/q/metrics` on the pod directly (in prod `/q/metrics` needs
+  `[metrics] token` or `allow_private_peers = true`). To let an external monitor reach
   `/q/health/ready`, add an Exact path for it to the application's Service. The manifest's comment
   says to list only the ingress controller (its pod IPs, a range only its pods get, or its
   Service's source range) in `[http.rate_limit] trusted_proxies`, never the whole pod network.
