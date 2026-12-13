@@ -3438,7 +3438,10 @@ impl Invoices {
   redirects are not followed, and errors stored in the outbox never contain the receiver's answer.
 - **Incoming** webhooks are refused with `401` unless one signature matches one configured secret
   or public key (constant-time), the timestamp is within `tolerance_secs`, and the `webhook-id` was
-  not seen before. Repeated `webhook-*` headers are refused.
+  not seen before. Repeated `webhook-*` headers are refused. The signature covers the id, the
+  timestamp and the body, not the receiver: two `[webhooks.incoming.*]` entries with the same
+  secret accept each other's deliveries, so give each receiver its own (the start logs a warning
+  naming receivers that share one).
 - **Once across instances:** `webhooks.handle(name, &hook, |hook| async move { … })` claims the
   `webhook-id` in the replay store: Redis when the `redis` extension is configured
   (`replay_store = "auto"`), so a delivery is accepted once by all instances and across restarts;
