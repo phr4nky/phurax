@@ -646,7 +646,7 @@ fn refusal(fields: &Map<String, Value>) -> bool {
             .is_some_and(|s| s >= 400)
         || action.ends_with("refused")
         || action.ends_with("failed")
-        || matches!(action, "rate_limit" | "policy.denied")
+        || matches!(action, "rate_limit" | "policy.denied" | "passkey.cloned")
 }
 
 /// The caller an event names (`subject`, else `principal`), unless it is
