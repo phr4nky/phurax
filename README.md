@@ -3789,6 +3789,9 @@ impl Catalog {
 
 - Every parameter is part of the key, so a `Tenant` parameter keeps tenants apart. A `Principal`
   parameter does not compile: pass what the result really depends on.
+- The receiver (`&self`) is not part of the key: one cache per method, shared by all instances of
+  the type. That fits components (one per container); a type you build several times with
+  different state (a client per tenant) must pass what tells them apart as a parameter.
 - Errors are never cached. Concurrent calls with the same key wait for one computation.
 - Entries expire after `ttl` (default 1 min); at most `max` (default 10 000) are kept.
 - `phurax::cache::invalidate("module::fn").await` (methods: `"module::Type::method"`; or the
@@ -3804,7 +3807,8 @@ pub async fn product(&self, id: Uuid, tenant: Tenant) -> Result<Product> { … }
 ```
 
 - Parameters must be `Serialize`, the value `Serialize + DeserializeOwned`. The key is a SHA-256
-  hash of the parameters, so e-mail addresses or tenant ids never appear in Redis key names, and
+  hash of the parameters' JSON (not their `Hash`/`Eq` as in memory: values with the same JSON
+  share an entry, so key types must not skip fields that tell them apart), so e-mail addresses or tenant ids never appear in Redis key names, and
   tenants stay apart as in memory. Keys are `<prefix>:<length of the cache name>:<cache
   name>:<hash>`, so caches whose names start the same never touch each other's keys.
 - A value that no longer decodes (its type changed in a new release) counts as a miss and is

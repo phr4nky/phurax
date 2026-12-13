@@ -11,6 +11,11 @@
 //! - Every parameter is part of the key – a `Tenant` parameter keeps tenants
 //!   apart, and nothing is shared between different arguments. `Principal`
 //!   parameters are refused at compile time (pass the subject or tenant).
+//! - The receiver (`&self`) is **not** part of the key: there is one cache
+//!   per method, shared by every instance of the type. That fits
+//!   components (one instance per container); a type you build several
+//!   times with different state (a client per tenant) must pass what tells
+//!   the instances apart as a parameter, or not use `#[cached]`.
 //! - Only successful results are cached; errors are returned and the next
 //!   call tries again.
 //! - Concurrent calls with the same key wait for one computation (no
@@ -25,6 +30,10 @@
 //! instances ([`RedisCache`]). Parameters must be `Serialize`, the value
 //! `Serialize + DeserializeOwned`.
 //!
+//! - The key is the parameters' JSON (`serde_json`), not their `Hash`/`Eq`
+//!   as in memory: two values with the same JSON share an entry. Key types
+//!   must serialize everything that tells them apart (no
+//!   `#[serde(skip)]` on such fields, no lossy custom `Serialize`).
 //! - Keys are `<prefix>:<length of the cache name>:<cache name>:<SHA-256 of
 //!   the parameters>`: parameter values (e-mail addresses, tenant ids) never
 //!   appear in Redis key names, and tenants stay apart exactly as in memory.
