@@ -1049,6 +1049,12 @@ impl Sessions {
             .bytes()
             .await
             .map_err(|_| Error::unavailable("the identity provider is not reachable"))?;
+        // An outage or rate limit of the identity provider is no refusal: a
+        // refresh then keeps the session (only a refusal ends it).
+        if status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS {
+            tracing::warn!(status = status.as_u16(), "token endpoint unavailable");
+            return Err(Error::unavailable("the identity provider is not reachable"));
+        }
         if !status.is_success() {
             let code = serde_json::from_slice::<serde_json::Value>(&bytes)
                 .ok()
@@ -1058,8 +1064,15 @@ impl Sessions {
             tracing::warn!(status = status.as_u16(), error = %code, "token request refused");
             return Err(Error::unauthorized("the login could not be completed"));
         }
-        let t: TokenResponse = serde_json::from_slice(&bytes)
-            .map_err(|_| Error::unauthorized("the login could not be completed"))?;
+        // A success answer that is no token response (an error page of a
+        // proxy in front of the identity provider) is no refusal either.
+        let t: TokenResponse = serde_json::from_slice(&bytes).map_err(|_| {
+            tracing::warn!(
+                status = status.as_u16(),
+                "token endpoint answered no token response"
+            );
+            Error::unavailable("the identity provider answered no token response")
+        })?;
         if !t.token_type.eq_ignore_ascii_case("bearer") || t.access_token.is_empty() {
             return Err(Error::unauthorized("the login could not be completed"));
         }
@@ -1131,12 +1144,18 @@ impl Sessions {
             };
             record = r;
         }
-        let mut principal = match self.verifier.verify(&record.access_token).await {
+        let mut principal = match self.verifier.verify_checked(&record.access_token).await {
             Ok(p) => p,
-            Err(crate::Rejected(reason)) => {
+            Err(crate::Unverified::Invalid(crate::Rejected(reason))) => {
                 tracing::debug!(%reason, "session token rejected");
                 self.store.delete(&store_key("session", id)).await?;
                 return Ok(None);
+            }
+            // An identity-provider outage says nothing about the token: the
+            // request fails, the session stays for when the keys are back.
+            Err(crate::Unverified::KeysUnavailable(crate::Rejected(reason))) => {
+                tracing::warn!(%reason, "session token not checked: signing keys unavailable");
+                return Err(Error::unavailable("the identity provider is not reachable"));
             }
         };
         if t >= record.last_seen + TOUCH_INTERVAL {
@@ -1239,21 +1258,60 @@ fn absolute(configured: &str, headers: &HeaderMap) -> Result<String> {
 /// cookie has one place in a browser, so a second one was tossed in (by a
 /// sibling subdomain, or as a nameless cookie whose value spells the name,
 /// which older browsers send the same way): which is real is unknown.
+///
+/// A nameless pair (`=__Host-x=v`) whose value spells a `__Host-` or
+/// `__Secure-` cookie is such a toss too: no browser sets one, so while it is
+/// in the header no prefixed cookie is read. (A browser that sends a nameless
+/// cookie as its bare value, `__Host-x=v`, is indistinguishable from the real
+/// cookie; current browsers refuse to store one whose value has the prefix.)
 fn cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
-    let mut found = headers
+    let mut found = None;
+    let mut count = 0;
+    let mut tossed = false;
+    for pair in headers
         .get_all(header::COOKIE)
         .iter()
         .filter_map(|v| v.to_str().ok())
         .flat_map(|v| v.split(';'))
-        .filter_map(|c| c.trim().split_once('='))
-        .filter(|(k, _)| *k == name)
-        .map(|(_, v)| v.trim());
-    let value = found.next()?;
-    if found.next().is_some() {
+    {
+        let Some((k, v)) = pair.trim().split_once('=') else {
+            continue;
+        };
+        let (k, v) = (k.trim(), v.trim());
+        if k == name {
+            count += 1;
+            found = Some(v);
+        } else if k.is_empty() && spells_prefixed_cookie(v) {
+            tossed = true;
+        }
+    }
+    if tossed && has_cookie_prefix(name) {
+        tracing::warn!(target: "phurax::audit", action = "cookie.ambiguous", cookie = name, "nameless cookie spelling a prefixed cookie: ignored");
+        return None;
+    }
+    if count > 1 {
         tracing::warn!(target: "phurax::audit", action = "cookie.ambiguous", cookie = name, "cookie sent more than once: ignored");
         return None;
     }
-    Some(value).filter(|v| !v.is_empty() && v.len() <= 128)
+    found.filter(|v| !v.is_empty() && v.len() <= 128)
+}
+
+/// Whether `name` starts with `__Host-` or `__Secure-`, in any ASCII case
+/// (RFC 6265bis compares the prefixes case-insensitively).
+fn has_cookie_prefix(name: &str) -> bool {
+    ["__Host-", "__Secure-"].iter().any(|p| {
+        name.get(..p.len())
+            .is_some_and(|start| start.eq_ignore_ascii_case(p))
+    })
+}
+
+/// Whether the value of a nameless cookie reads as `__Host-…=` or
+/// `__Secure-…=`: a server that splits at the first `=` would take it for
+/// that cookie.
+fn spells_prefixed_cookie(value: &str) -> bool {
+    value
+        .split_once('=')
+        .is_some_and(|(spelled, _)| has_cookie_prefix(spelled.trim()))
 }
 
 fn set_cookie(res: &mut Response, name: &str, value: &str, max_age: u64) {
@@ -1393,9 +1451,15 @@ async fn callback(
             ("code_verifier", &pending.verifier),
         ])
         .await?;
-    let principal = s.verifier.verify(&t.access_token).await.map_err(|crate::Rejected(reason)| {
-        tracing::warn!(target: "phurax::audit", action = "login.refused", %reason, "login refused: the access token is not accepted");
-        Error::unauthorized("the login could not be completed")
+    let principal = s.verifier.verify_checked(&t.access_token).await.map_err(|e| match e {
+        crate::Unverified::Invalid(crate::Rejected(reason)) => {
+            tracing::warn!(target: "phurax::audit", action = "login.refused", %reason, "login refused: the access token is not accepted");
+            Error::unauthorized("the login could not be completed")
+        }
+        crate::Unverified::KeysUnavailable(crate::Rejected(reason)) => {
+            tracing::warn!(%reason, "login not completed: signing keys unavailable");
+            Error::unavailable("the identity provider is not reachable")
+        }
     })?;
     // A new id for every login: a cookie planted before cannot be upgraded.
     if let Some(old) = cookie(&headers, SESSION_COOKIE) {
@@ -2186,6 +2250,156 @@ pub(crate) mod tests {
         }
     }
 
+    /// The identity provider's keys cannot be fetched (an outage, or a
+    /// network attacker in between): requests with the session fail with 503
+    /// and the session stays. A token the current keys refuse still ends it.
+    #[tokio::test]
+    async fn a_key_outage_keeps_the_session_and_an_invalid_token_ends_it() {
+        let Some(too_old) = Instant::now().checked_sub(crate::MAX_STALE + Duration::from_secs(60))
+        else {
+            return;
+        };
+        let Some(old) = Instant::now().checked_sub(crate::JWKS_TTL + Duration::from_secs(60))
+        else {
+            return;
+        };
+        let s = oidc_sessions().await;
+        let jwks: crate::JwkSet =
+            serde_json::from_str(include_str!("../tests/fixtures/test-only-jwks.json")).unwrap();
+        let keys = |fetched| crate::Keys {
+            set: jwks.clone(),
+            fetched,
+        };
+        // The JWKS URL does not resolve: every fetch fails.
+        *s.verifier.jwks_url.write().await = Some("https://jwks.unreachable.invalid/certs".into());
+        let id = "TEST-outage";
+        let stored = || async { s.store.get(&store_key("session", id)).await.unwrap() };
+        s.create(
+            id,
+            "alice",
+            &oidc_record(access_token(serde_json::json!({}))),
+        )
+        .await
+        .unwrap();
+        // The fetch fails and the cached keys are past MAX_STALE.
+        *s.verifier.keys.write().await = Some(keys(too_old));
+        let err = s.principal(id).await.unwrap_err();
+        assert_eq!(err.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(stored().await.is_some(), "an outage ended the session");
+        // Another request's fetch failed just now, so this one does not
+        // fetch: no keys at all is an outage too ...
+        *s.verifier.keys.write().await = None;
+        *s.verifier.last_fetch.lock().await = Some(Instant::now());
+        let err = s.principal(id).await.unwrap_err();
+        assert_eq!(err.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(stored().await.is_some(), "an outage ended the session");
+        // ... and a key of the last good set within MAX_STALE is used.
+        *s.verifier.keys.write().await = Some(keys(old));
+        *s.verifier.last_fetch.lock().await = Some(Instant::now());
+        assert!(s.principal(id).await.unwrap().is_some());
+        // Control: with current keys, a token they refuse ends the session.
+        *s.verifier.keys.write().await = Some(keys(Instant::now()));
+        assert!(s.principal(id).await.unwrap().is_some());
+        for (what, token) in [
+            (
+                "another audience",
+                access_token(serde_json::json!({ "aud": "other" })),
+            ),
+            (
+                "an unknown key",
+                crate::tests::sign(
+                    crate::tests::Key::Directory,
+                    serde_json::json!({
+                        "iss": crate::tests::STAFF, "sub": "alice", "aud": "orders", "scope": "openid"
+                    }),
+                ),
+            ),
+        ] {
+            s.create(id, "alice", &oidc_record(token)).await.unwrap();
+            assert!(s.principal(id).await.unwrap().is_none(), "{what}");
+            assert!(stored().await.is_none(), "{what}: the session stayed");
+        }
+    }
+
+    /// A token endpoint that answers every connection with `answer`.
+    async fn token_endpoint(answer: &'static str) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut conn, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let mut read = 0;
+                    // Up to the end of the headers and the short form body.
+                    while let Ok(n) = conn.read(&mut buf[read..]).await {
+                        read += n;
+                        let text = String::from_utf8_lossy(&buf[..read]);
+                        if n == 0 || text.contains("refresh_token=") || read == buf.len() {
+                            break;
+                        }
+                    }
+                    let _ = conn.write_all(answer.as_bytes()).await;
+                    let _ = conn.shutdown().await;
+                });
+            }
+        });
+        format!("http://{addr}/token")
+    }
+
+    /// A refresh the identity provider cannot answer (5xx, 429, a success
+    /// page that is no token response) keeps the session; a refusal of the
+    /// refresh token ends it.
+    #[tokio::test]
+    async fn a_refresh_ends_the_session_only_when_refused() {
+        for (answer, ends) in [
+            (
+                "HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                false,
+            ),
+            (
+                "HTTP/1.1 502 Bad Gateway\r\ncontent-length: 5\r\nconnection: close\r\n\r\nTEST!",
+                false,
+            ),
+            (
+                "HTTP/1.1 429 Too Many Requests\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                false,
+            ),
+            (
+                "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: 11\r\nconnection: close\r\n\r\n<p>TEST</p>",
+                false,
+            ),
+            (
+                "HTTP/1.1 400 Bad Request\r\ncontent-type: application/json\r\ncontent-length: 25\r\nconnection: close\r\n\r\n{\"error\":\"invalid_grant\"}",
+                true,
+            ),
+        ] {
+            let s = oidc_sessions().await;
+            let _ = s.endpoints.set(Endpoints {
+                issuer: crate::tests::STAFF.into(),
+                authorization_endpoint: "https://login.corp.example/auth".into(),
+                token_endpoint: token_endpoint(answer).await,
+                end_session_endpoint: None,
+            });
+            let mut record = oidc_record(access_token(serde_json::json!({})));
+            record.access_expires = now();
+            record.refresh_token = Some("TEST-refresh-token".into());
+            let id = "TEST-refresh";
+            s.create(id, "alice", &record).await.unwrap();
+            let result = s.principal(id).await;
+            let stored = s.store.get(&store_key("session", id)).await.unwrap();
+            let status = answer.lines().next().unwrap();
+            if ends {
+                assert!(result.unwrap().is_none(), "{status}");
+                assert!(stored.is_none(), "{status}: the session stayed");
+            } else {
+                let err = result.err().unwrap_or_else(|| panic!("{status}: served"));
+                assert_eq!(err.status(), StatusCode::SERVICE_UNAVAILABLE, "{status}");
+                assert!(stored.is_some(), "{status}: the session ended");
+            }
+        }
+    }
+
     /// A session counts as recently authenticated only when a token says
     /// when the user authenticated (before: a session without `auth_time`
     /// counted from its login, so a silent single sign-on was "recent").
@@ -2334,6 +2548,39 @@ pub(crate) mod tests {
             HeaderValue::from_static("__Host-phurax-session=TEST-x"),
         );
         assert_eq!(cookie(&h, SESSION_COOKIE), None);
+    }
+
+    /// A nameless cookie whose value spells a `__Host-` cookie (planted by a
+    /// sibling subdomain) is no login state and no session, alone or next
+    /// to the real cookie, in any spelling of the prefix.
+    #[test]
+    fn a_nameless_cookie_spelling_a_prefixed_name_is_refused() {
+        let header = |v: &str| {
+            let mut h = HeaderMap::new();
+            h.insert(header::COOKIE, HeaderValue::from_str(v).unwrap());
+            h
+        };
+        for tossed in [
+            "=__Host-phurax-login=TEST-state",
+            "= __Host-phurax-login=TEST-state",
+            "=__Host-phurax-login=TEST-state; __Host-phurax-login=TEST-real",
+            "__Host-phurax-login=TEST-real; =__Host-phurax-login=TEST-state",
+            "__Host-phurax-login=TEST-real; =__host-phurax-login=TEST-state",
+            "__Host-phurax-login=TEST-real; =__Secure-phurax-login=TEST-state",
+            "__Host-phurax-login=TEST-real; =__Host-other=TEST-state",
+        ] {
+            assert_eq!(cookie(&header(tossed), LOGIN_COOKIE), None, "{tossed}");
+        }
+        let h = header("=__Host-phurax-session=TEST-id; __Host-phurax-session=TEST-real");
+        assert_eq!(cookie(&h, SESSION_COOKIE), None);
+        // Control: the real cookie, also next to harmless nameless values.
+        for ok in [
+            "__Host-phurax-login=TEST-real",
+            "a=1; __Host-phurax-login=TEST-real; =MARKER",
+            "=x=1; __Host-phurax-login=TEST-real",
+        ] {
+            assert_eq!(cookie(&header(ok), LOGIN_COOKIE), Some("TEST-real"), "{ok}");
+        }
     }
 
     /// Removing a passkey needs a recent authentication at the identity
