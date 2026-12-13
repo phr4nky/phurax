@@ -1022,6 +1022,26 @@ async fn embeddings_follow_the_gateway_rules() {
     // A provider that answers too few vectors is an error, not a mix-up.
     fake.queue(200, json!({"data": [], "usage": {}}));
     assert!(llm.embed(Embed::query("x")).await.is_err());
+    // R2-K18: so are repeated or unknown indices, vectors of another
+    // length than asked for, and values that are not finite.
+    for data in [
+        json!([{"index": 0, "embedding": [1.0, 0.0, 0.0]}, {"index": 0, "embedding": [0.0, 1.0, 0.0]}]),
+        json!([{"index": 0, "embedding": [1.0, 0.0, 0.0]}, {"index": 2, "embedding": [0.0, 1.0, 0.0]}]),
+        json!([{"index": 0, "embedding": [1.0, 0.0]}, {"index": 1, "embedding": [0.0, 1.0]}]),
+        json!([{"index": 0, "embedding": [1.0, 0.0, 0.0]}, {"index": 1, "embedding": [0.0, 1.0]}]),
+        json!([{"index": 0, "embedding": [1.0, 0.0, 0.0]}, {"index": 1, "embedding": [1e39, 0.0, 0.0]}]),
+    ] {
+        fake.queue(200, json!({"data": data, "usage": {}}));
+        let err = llm.embed(Embed::documents(["a", "b"])).await.unwrap_err();
+        assert!(err.status().is_server_error(), "{data}: {err}");
+    }
+    // Without indices, in the order given.
+    fake.queue(
+        200,
+        json!({"data": [{"embedding": [1.0, 0.0, 0.0]}, {"embedding": [0.0, 1.0, 0.0]}], "usage": {}}),
+    );
+    let out = llm.embed(Embed::documents(["a", "b"])).await.unwrap();
+    assert_eq!(out.vectors[1], vec![0.0, 1.0, 0.0]);
 
     // The mock: shared words make close vectors.
     let mock = llm

@@ -180,8 +180,40 @@ struct EmbeddingsReply {
 #[derive(Deserialize)]
 struct EmbeddingItem {
     #[serde(default)]
-    index: usize,
+    index: Option<usize>,
     embedding: Vec<f32>,
+}
+
+/// The vectors of an embeddings reply in the order of the texts: one per
+/// text, each index once (or none given: in order), all finite and of one
+/// length (`dimensions` if it was asked for).
+fn embedding_vectors(
+    route: &str,
+    data: Vec<EmbeddingItem>,
+    count: usize,
+    dimensions: Option<u32>,
+) -> Result<Vec<Vec<f32>>> {
+    if data.len() != count {
+        return Err(bad_answer(route, "a vector per text"));
+    }
+    let mut slots: Vec<Option<Vec<f32>>> = vec![None; count];
+    let indexed = data.iter().any(|d| d.index.is_some());
+    for (i, item) in data.into_iter().enumerate() {
+        let at = if indexed { item.index } else { Some(i) };
+        match at.and_then(|at| slots.get_mut(at)) {
+            Some(slot @ None) => *slot = Some(item.embedding),
+            _ => return Err(bad_answer(route, "each text's index once")),
+        }
+    }
+    let vectors: Vec<Vec<f32>> = slots.into_iter().flatten().collect();
+    let len = dimensions.map_or_else(|| vectors.first().map_or(0, Vec::len), |d| d as usize);
+    if vectors
+        .iter()
+        .any(|v| v.is_empty() || v.len() != len || v.iter().any(|x| !x.is_finite()))
+    {
+        return Err(bad_answer(route, "finite vectors of one length"));
+    }
+    Ok(vectors)
 }
 
 async fn post_embeddings(
@@ -190,6 +222,7 @@ async fn post_embeddings(
     key: Option<Secret>,
     body: Value,
     count: usize,
+    dimensions: Option<u32>,
 ) -> Result<EmbedReply> {
     let mut call = client.post("embeddings").json(&body);
     if let Some(key) = key {
@@ -199,11 +232,7 @@ async fn post_embeddings(
     if !res.status.is_success() {
         return Err(refused(route, &res));
     }
-    let mut reply: EmbeddingsReply = res.json()?;
-    if reply.data.len() != count {
-        return Err(bad_answer(route, "a vector per text"));
-    }
-    reply.data.sort_by_key(|d| d.index);
+    let reply: EmbeddingsReply = res.json()?;
     let tokens = reply
         .usage
         .get("total_tokens")
@@ -211,7 +240,7 @@ async fn post_embeddings(
         .and_then(Value::as_u64)
         .unwrap_or(0);
     Ok(EmbedReply {
-        vectors: reply.data.into_iter().map(|d| d.embedding).collect(),
+        vectors: embedding_vectors(route, reply.data, count, dimensions)?,
         model: reply.model,
         tokens,
     })
@@ -269,6 +298,7 @@ impl Provider for Voyage {
                 Some(key),
                 Self::body(&req),
                 req.texts.len(),
+                req.dimensions,
             )
             .await
         })
@@ -1109,6 +1139,7 @@ impl Provider for OpenAi {
                 self.key.get(),
                 body,
                 req.texts.len(),
+                req.dimensions,
             )
             .await
         })
