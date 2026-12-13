@@ -4290,11 +4290,11 @@ cargo-phurax kube --image ghcr.io/acme/orders:1.4.0 --namespace shop \
   `--allow-all-namespaces`). The Ingress does not publish the management routes: `/q` and everything
   below it go to a Service without endpoints (`<name>-closed`), so the controller answers 503.
   Probes and scrapers in an admitted namespace reach `/q/health` and `/q/metrics` on the pod
-  directly (in prod `/q/metrics` needs
-  `[metrics] token` or `allow_private_peers = true`). To let an external monitor reach `/q/health/ready`, add an Exact path for it to the
-  application's Service. The manifest's comment says to list only the ingress controller (its pod
-  IPs, a range only its pods get, or its Service's source range) in
-  `[http.rate_limit] trusted_proxies`, never the whole pod network.
+  directly (in prod `/q/metrics` needs `[metrics] token` or `allow_private_peers = true`). To let an
+  external monitor reach `/q/health/ready`, add an Exact path for it to the application's Service.
+  The manifest's comment says to list only the ingress controller (its pod IPs, a range only its
+  pods get, or its Service's source range) in `[http.rate_limit] trusted_proxies`, never the whole
+  pod network.
 - `--max-replicas` adds a HorizontalPodAutoscaler between `--replicas` and that bound at
   `--cpu-target` percent CPU, with a five-minute scale-down window. The Deployment then leaves
   the replica count to it, so `kubectl apply` does not reset it.
