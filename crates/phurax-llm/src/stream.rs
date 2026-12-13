@@ -240,6 +240,14 @@ impl Deltas {
         while !text.is_char_boundary(cut) {
             cut -= 1;
         }
+        // Not through a token a pattern only finds whole, unless that
+        // leaves nothing to send.
+        if self.guard.is_some() {
+            let token = crate::leak::token_start(text, cut);
+            if token > 0 {
+                cut = token;
+            }
+        }
         cut = before_escapes(text, cut);
         let found = match &self.guard {
             Some((leaks, personal)) => leaks.find(text, personal.as_ref()),
@@ -748,6 +756,41 @@ mod tests {
 
     /// F-039: an `<img` or `![` too long to hold goes out defused, so the
     /// pieces never join into an image again.
+    /// R2-K15: a JWT or connection string after 8 KiB without whitespace
+    /// is withheld whole in a stream, whatever the chunking, as chat() does.
+    #[test]
+    fn tokens_after_long_words_are_withheld_in_streams() {
+        let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkFkYSIsImFkbWluIjp0cnVlfQ.c2lnbmF0dXJlLXZhbHVlLWxvbmc";
+        let db = "postgres://app:hunter2hunter2hunter2hunter2hunter2@db.internal.example";
+        for (secret, kind) in [(jwt, "JWT"), (db, "CONNECTION_STRING")] {
+            for (pad, chunk) in (8000..9300)
+                .step_by(37)
+                .flat_map(|n| [(n, 1), (n, 64), (n, 1000), (n, 4096)])
+            {
+                let pad = "x".repeat(pad);
+                let answer = format!("{pad}?t={secret} end");
+                let (tx, mut rx) = mpsc::unbounded_channel();
+                let deltas = Deltas::new(tx, None, guarded(AnswerGuard::Redact));
+                for piece in answer.as_bytes().chunks(chunk) {
+                    deltas.push(std::str::from_utf8(piece).unwrap());
+                }
+                deltas.flush();
+                let pieces = collect(&mut rx);
+                let all = pieces.concat();
+                assert!(
+                    all.contains(&format!("[WITHHELD_{kind}]")),
+                    "{chunk}: {}",
+                    &all[7900..]
+                );
+                assert!(
+                    !all.contains("hunter2") && !all.contains("c2lnbmF0"),
+                    "{chunk}"
+                );
+                assert!(!all.contains("eyJzdWIi"), "{chunk}: {}", &all[7900..]);
+            }
+        }
+    }
+
     #[test]
     fn long_images_go_out_defused_in_streams() {
         for answer in [

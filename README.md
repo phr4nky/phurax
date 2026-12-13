@@ -487,7 +487,8 @@ What every call gets:
   own values, put back, are not touched). `[llm] answer_guard = "block"` refuses such an answer
   (`500`, audit `outcome = "withheld"`), `"off"` checks nothing. Every find is logged by kind
   (never the value), counted in `llm_answer_leaks_total` and in the audit's `leaks`. Streamed
-  answers hold back the last 48 bytes and the word being written, so a secret never goes out in
+  answers hold back the last 48 bytes and the word being written (a word past 8 KiB goes out in
+  part, but never through a JSON web token or connection string), so a secret never goes out in
   part. Keys of `[llm.models]` kept in the secret store are withheld at their current value, also
   after a rotation. `extract` checks the decoded JSON as well (every string, key and number), so
   JSON escapes cannot hide what the text check would find; card numbers written as JSON numbers
