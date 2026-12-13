@@ -1490,8 +1490,11 @@ fn agents(f: &Facts) -> Vec<Finding> {
                 Status::Mitigated,
                 Severity::High,
                 threat,
-                "consequential tool calls wait for approval (`#[agent(approve = …)]`); tools run \
-                 with the caller's access rules",
+                "consequential tool calls are approved first (`#[agent(approve = …)]`): with \
+                 `[llm.approvals] mode = \"auto\"` (the default) a reviewer model decides each one \
+                 and a person only when it is unsure and the agent names approvers; with \
+                 `mode = \"human\"` every such call waits for a person. Tools run with the \
+                 caller's access rules",
                 "",
             ));
         } else if a.purpose.is_none() {
@@ -2325,7 +2328,20 @@ mod tests {
 
         r["ai"] = ai("redact", true, true);
         let t = model(&r);
-        assert_eq!(find(&t, "E-AGENT")[0].status, Status::Mitigated);
+        let agent = find(&t, "E-AGENT")[0];
+        assert_eq!(agent.status, Status::Mitigated);
+        // auto mode (the default) is a reviewer model, not a person: the
+        // control must not claim every call waits.
+        assert!(
+            !agent.control.contains("wait for approval"),
+            "{}",
+            agent.control
+        );
+        assert!(
+            agent.control.contains("mode = \"auto\"") && agent.control.contains("reviewer model"),
+            "{}",
+            agent.control
+        );
         assert_eq!(find(&t, "I-LLM")[0].status, Status::Mitigated);
         assert_eq!(find(&t, "E-AI-USE")[0].status, Status::Mitigated);
         let b = boundaries(&Facts::from_report(&r).unwrap());

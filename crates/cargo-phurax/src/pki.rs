@@ -519,20 +519,42 @@ fn not_committable(dir: &Path, key: &Path, allow: bool) -> Result<Option<String>
     }
 }
 
-/// The warning for a CA key that git tracks: everyone who can read the
-/// repository can sign certificates this CA's trust accepts.
+/// The warning for a CA key in a git work tree that may have come with the
+/// checkout or may leave with the next commit: git tracks it (everyone who
+/// can read the repository can sign certificates this CA's trust accepts),
+/// git does not ignore it (`git add -A` would commit it), or git cannot
+/// tell (fail closed: warn rather than stay silent).
 fn tracked_ca_key(dir: &Path) -> Option<String> {
     let key = dir.canonicalize().ok()?.join("ca.key");
     let (root, git_dir) = work_tree(key.parent()?)?;
     let rel = key.strip_prefix(&root).ok()?;
-    (git_tracks(&root, &git_dir, rel) == Some(true)).then(|| {
-        format!(
-            "warning: {} is committed to git: everyone who can read the repository can sign \
-             certificates with this CA. Create a new CA outside the repository (`pki ca --dir`), \
-             trust that one, and remove this key from the repository and its history.\n\n",
-            crate::term::safe(&key.display().to_string())
-        )
-    })
+    let problem = match git_tracks(&root, &git_dir, rel) {
+        Some(true) => {
+            "is committed to git: it may have come with the checkout, and everyone who can \
+             read the repository can sign certificates with this CA"
+        }
+        Some(false) => match git_ignores(&root, &git_dir, rel) {
+            Some(true) => return None,
+            Some(false) => {
+                "is in a git work tree and not ignored: `git add -A` would commit it, and \
+                 everyone who can read the repository could sign certificates with this CA"
+            }
+            None => {
+                "is in a git work tree and git could not tell whether it ignores it (git \
+                 missing, or a repository git refuses): check that it is not committed"
+            }
+        },
+        None => {
+            "is in a git work tree and git could not tell whether it tracks it (git missing, \
+             or a repository git refuses): it may have come with the checkout"
+        }
+    };
+    Some(format!(
+        "warning: {} {problem}. Trust only a CA you created: create one outside the repository \
+         (`pki ca --dir`), trust that one, and keep its key out of the repository and its \
+         history.\n\n",
+        crate::term::safe(&key.display().to_string())
+    ))
 }
 
 fn validity(params: &mut rcgen::CertificateParams, days: u32) -> Result<()> {
@@ -841,11 +863,17 @@ mod tests {
             out.contains("warning") && out.contains("could not tell"),
             "{out}"
         );
+        // `pki issue` cannot tell where that CA key came from: it warns.
+        let out = issue(&dir, "a.internal", &[], Usage::Server, 30, true).unwrap();
+        assert!(
+            out.contains("ca.key is in a git work tree and git could not tell whether it tracks"),
+            "{out}"
+        );
         fs::remove_dir_all(repo).unwrap();
     }
 
     /// `pki issue` reads the CA only from regular files, and warns when
-    /// git tracks the CA key.
+    /// git tracks the CA key or does not ignore it.
     #[test]
     fn issue_reads_the_ca_from_regular_files_and_warns_when_it_is_committed() {
         let dir = tmp();
@@ -879,11 +907,31 @@ mod tests {
         if !git(&["init", "-q"]) {
             return;
         }
+        // The user's global excludes must not decide the outcome.
+        let empty = repo.join(".git/no-excludes");
+        fs::write(&empty, "").unwrap();
+        assert!(git(&[
+            "config",
+            "core.excludesFile",
+            empty.to_str().unwrap()
+        ]));
         let pki = repo.join("pki");
         ca(&pki, "test CA", 30, false, true).unwrap();
-        assert!(git(&["add", "-f", "pki/ca.key"]));
+        // Untracked but not ignored: the next `git add -A` commits it.
         let out = issue(&pki, "c.internal", &[], Usage::Server, 30, true).unwrap();
-        assert!(out.contains("committed to git"), "{out}");
+        assert!(
+            out.contains("ca.key is in a git work tree and not ignored"),
+            "{out}"
+        );
+        // Ignored and untracked: nothing to warn about.
+        fs::write(repo.join(".gitignore"), "/pki/\n").unwrap();
+        let out = issue(&pki, "d.internal", &[], Usage::Server, 30, false).unwrap();
+        assert!(!out.contains("warning"), "{out}");
+        // Committed (as by a checkout that ships its CA): warned even though
+        // .gitignore covers it.
+        assert!(git(&["add", "-f", "pki/ca.key"]));
+        let out = issue(&pki, "e.internal", &[], Usage::Server, 30, true).unwrap();
+        assert!(out.contains("ca.key is committed to git"), "{out}");
         fs::remove_dir_all(repo).unwrap();
     }
 
