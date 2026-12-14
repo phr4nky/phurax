@@ -808,6 +808,9 @@ All notable changes to this project are documented here. The format follows
   frame other than `DATA` on a request or the control stream that declares more than
   `max_header_bytes` is now refused from its length, before it is buffered (`STOP_SENDING` and
   `RESET_STREAM` with `H3_EXCESSIVE_LOAD`).
+- HTTP/3: the QUIC listener kept quinn's unbounded connection receive window, so a client could
+  have far more unread request data held per connection than over HTTP/2. It now grants 1 MiB per
+  stream and 2 MiB per connection ahead of what the server has read.
 - LLM: a renderer drops a Markdown reference definition, and with it the `>` the answer guard read
   as the end of a tag; the browser then read a following `</div …>`, `<!-- … -->` or `<? … ?>` as
   the rest of that tag and loaded an attribute such as `background=` from any host. Their

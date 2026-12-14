@@ -2277,6 +2277,8 @@ trailers are forwarded.
   - A `HEADERS` frame (or any other frame but `DATA`, on a request or the control stream) that
     declares more than `max_header_bytes` is refused as soon as its length arrives, before any of
     it is buffered: the stream is stopped and reset with `H3_EXCESSIVE_LOAD`.
+  - Flow control: a client may send at most 1 MiB per stream and 2 MiB per connection ahead of
+    what the server has read, as over HTTP/2.
   - One client address (IPv6 per `http.rate_limit.ipv6_prefix` network) holds at most
     `http.max_connections_per_client` connections over TCP and HTTP/3 together; `trusted_proxies`
     are exempt. A QUIC connection counts once its address is proven: from its first packet after a

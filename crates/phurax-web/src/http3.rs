@@ -32,6 +32,9 @@
 //!   response the client takes nothing of for that long (no flow-control
 //!   credit) is reset (`H3_REQUEST_CANCELLED`); the request then ends and
 //!   no longer keeps the connection open.
+//! - Flow control: a client may send at most 1 MiB per stream and 2 MiB per
+//!   connection ahead of what the server read (quinn's connection window
+//!   is unbounded by default).
 //! - Handshakes: one that is not done within `handshake_timeout_secs`
 //!   (default 10) is dropped, whatever the client sends meanwhile (QUIC
 //!   `PING`s do not extend it). New addresses must prove they can receive
@@ -260,8 +263,21 @@ impl Http3Config {
         let quic = quinn::crypto::rustls::QuicServerConfig::try_from(self.tls()?)
             .map_err(|e| Error::config(format!("server.http3: {e}")))?;
         let mut server = quinn::ServerConfig::with_crypto(Arc::new(quic));
+        server.transport_config(Arc::new(self.transport()?));
+        let addr = SocketAddr::new(addr.ip(), self.port.unwrap_or(addr.port()));
+        quinn::Endpoint::server(server, addr)
+            .map_err(|e| Error::config(format!("server.http3: cannot listen on udp {addr}: {e}")))
+    }
+
+    /// The QUIC transport settings of every connection.
+    fn transport(&self) -> Result<quinn::TransportConfig> {
         let mut transport = quinn::TransportConfig::default();
         transport
+            // Unread request data, as over HTTP/2 (1 MiB per stream and
+            // per connection there): quinn's connection window is
+            // unbounded by default.
+            .stream_receive_window(STREAM_RECEIVE_WINDOW.into())
+            .receive_window(RECEIVE_WINDOW.into())
             .max_concurrent_bidi_streams(self.max_streams.into())
             // Clients open control and QPACK streams: three are enough,
             // plus WebTransport's own.
@@ -275,12 +291,16 @@ impl Http3Config {
                     .try_into()
                     .map_err(Error::internal)?,
             ));
-        server.transport_config(Arc::new(transport));
-        let addr = SocketAddr::new(addr.ip(), self.port.unwrap_or(addr.port()));
-        quinn::Endpoint::server(server, addr)
-            .map_err(|e| Error::config(format!("server.http3: cannot listen on udp {addr}: {e}")))
+        Ok(transport)
     }
 }
+
+/// Bytes a client may send on one stream ahead of what the server read.
+const STREAM_RECEIVE_WINDOW: u32 = 1 << 20;
+
+/// Bytes a client may send on all streams of a connection ahead of what
+/// the server read.
+const RECEIVE_WINDOW: u32 = 2 << 20;
 
 /// `H3_NO_ERROR`: closed without a fault (idle).
 pub(crate) const NO_ERROR: u32 = 0x0100;
@@ -816,6 +836,22 @@ mod tests {
         assert_eq!(cfg.alt_svc(8443).unwrap(), "h3=\":8443\"; ma=86400");
         let off = Config::from_toml_str("", phurax_core::Profile::Test).unwrap();
         assert!(Http3Config::load(&off).unwrap().is_none());
+    }
+
+    /// Unread request data is bounded per stream and per connection as
+    /// over HTTP/2 (1 MiB each there), not by quinn's default connection
+    /// window (`VarInt::MAX`).
+    #[test]
+    fn receive_windows_are_bounded() {
+        let transport = format!("{:?}", Http3Config::default().transport().unwrap());
+        assert!(
+            transport.contains("stream_receive_window: 1048576,"),
+            "{transport}"
+        );
+        assert!(
+            transport.contains(" receive_window: 2097152,"),
+            "{transport}"
+        );
     }
 
     /// An unproven address (its source may be spoofed) handshakes without
