@@ -92,6 +92,17 @@ pub(super) const CODE_WORK: usize = 64;
 /// 5–6 ns per entry for 95 and 255 entries).
 pub(super) const WIDTH_WORK: usize = 8;
 
+/// The memory one entry of a font's width map takes (pdf-extract's
+/// `HashMap<CharCode, f64>`: 16 bytes and a control byte per bucket, at
+/// most 7/8 full and doubled as it grows; measured about 37 bytes per
+/// entry).
+pub(super) const WIDTH_ENTRY_BYTES: usize = 40;
+
+/// The work of putting one element of a CIDFont's `/W` arrays into its
+/// width map (read as a number, hashed, inserted, the map grown: measured
+/// about 37 ns per entry for 4 million entries).
+pub(super) const WIDTH_ENTRY_WORK: usize = 64;
+
 /// The core fonts whose built-in metrics have a width for every printable
 /// ASCII code (not `Symbol` and `ZapfDingbats`).
 pub(super) const LATIN_CORE_FONTS: [&[u8]; 12] = [
