@@ -802,6 +802,10 @@ All notable changes to this project are documented here. The format follows
 - `cargo-phurax` runs as `cargo-phurax <command>` as well as `cargo phurax <command>`.
 
 ### Security
+- CLI: `audit` without `--checkout-config` copied the `[graph] targets` of the checkout's
+  `deny.toml` into cargo-deny's configuration as they were; cargo-deny passes each one on to
+  `cargo fetch --target`, so a target starting with `-` became an option of cargo. Empty targets
+  and targets starting with `-` are now refused, as ignored advisory ids already were.
 - LLM: a renderer drops a Markdown reference definition, and with it the `>` the answer guard read
   as the end of a tag; the browser then read a following `</div …>`, `<!-- … -->` or `<? … ?>` as
   the rest of that tag and loaded an attribute such as `background=` from any host. Their
