@@ -1916,7 +1916,11 @@ if present, wins over the cookie.
   address is used.
   `max_sessions_per_subject` ends a subject's oldest session when it logs in again over the
   limit, in the memory and the Redis store (in Redis atomically, with a per-subject index whose
-  key holds a hash of the subject, not the subject itself).
+  key holds a hash of the subject, not the subject itself). When the memory store holds
+  `max_sessions` sessions, a login ends the oldest session of the subject holding the most (if it
+  holds at least two more than the one logging in), so accounts that fill the store at their
+  per-subject share cannot lock other users out; `503` only when every subject holds about the
+  same.
 - **Middleware:** `#[middleware(global)]` also runs around the `/auth/*` endpoints.
 
 #### Passkeys

@@ -802,6 +802,9 @@ All notable changes to this project are documented here. The format follows
 - `cargo-phurax` runs as `cargo-phurax <command>` as well as `cargo phurax <command>`.
 
 ### Security
+- Sessions: about a thousand accounts at their per-subject share (100) filled the memory session
+  store, and every later login got `503`. A login into a full store now ends the oldest session of
+  the subject holding the most (at least two more than the one logging in).
 - Audit trail: strings of a queued event (a request path, a message: chosen by the client) are cut
   to 2048 bytes before the event waits for the writer, as the security event stream does, so the
   65,536-event queue no longer holds megabytes per event.
