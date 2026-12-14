@@ -802,6 +802,12 @@ All notable changes to this project are documented here. The format follows
 - `cargo-phurax` runs as `cargo-phurax <command>` as well as `cargo phurax <command>`.
 
 ### Security
+- Knowledge: pdf-extract fills a CIDFont's width map with every element of the array after each
+  `/W` code, so one shared array named by K pairs costs K times its length, and builds the map
+  again on every page that selects the font; the PDF work budget counted the shared array once
+  (a 25 KB file took 300 MB under a 64 MiB budget). Each entry is now held at 40 bytes and charged
+  at 64 bytes of work per build, and documents over `max_pdf_work_bytes` are refused before the
+  parser runs.
 - LLM: a renderer drops a Markdown reference definition, and with it the `>` the answer guard read
   as the end of a tag; the browser then read a following `</div …>`, `<!-- … -->` or `<? … ?>` as
   the rest of that tag and loaded an attribute such as `background=` from any host. Their
