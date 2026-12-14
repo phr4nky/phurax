@@ -456,6 +456,74 @@ async fn streams_without_headers_do_not_keep_a_connection_open() {
     keep.abort();
 }
 
+/// A request stream whose HEADERS frame (or a frame of an unknown type)
+/// declares more than `max_header_bytes` is refused as soon as its length
+/// arrives (`STOP_SENDING` and `RESET_STREAM` with `H3_EXCESSIVE_LOAD`),
+/// not after `http.header_read_timeout_secs`: the HTTP/3 layer would hold
+/// the whole declared frame in memory before the header limit is checked.
+/// Other requests on the connection go on.
+#[phurax::test]
+async fn an_oversized_header_frame_is_refused_before_it_is_buffered() {
+    let tls = tls();
+    let app = app(
+        &tls,
+        &[
+            ("server.http3.idle_timeout_secs", 60.into()),
+            ("http.header_read_timeout_secs", 30.into()),
+        ],
+    )
+    .await;
+    let port = h3_port(&app).await;
+    let (conn, mut send) = pinging(&tls, port).await.unwrap();
+    // HEADERS (0x01) and a reserved frame type (0x21), each declaring
+    // 1 GiB (an 8-byte varint), followed by filler.
+    for ty in [0x01u8, 0x21] {
+        let (mut tx, mut rx) = conn.open_bi().await.unwrap();
+        let mut head = vec![ty];
+        head.extend_from_slice(&0xC000_0000_4000_0000u64.to_be_bytes());
+        tx.write_all(&head).await.unwrap();
+        let filler = vec![b'A'; 64 * 1024];
+        let mut sent = 0usize;
+        let stopped = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                match tx.write_all(&filler).await {
+                    Ok(()) => sent += filler.len(),
+                    Err(e) => return e,
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("frame type {ty:#x}: still accepted after 5 s ({sent} bytes)"));
+        match stopped {
+            quinn::WriteError::Stopped(code) => assert_eq!(code.into_inner(), 0x0107),
+            other => panic!("STOP_SENDING with H3_EXCESSIVE_LOAD expected: {other:?}"),
+        }
+        let mut buf = [0u8; 16];
+        match rx.read(&mut buf).await {
+            Err(quinn::ReadError::Reset(code)) => assert_eq!(code.into_inner(), 0x0107),
+            other => panic!("RESET_STREAM with H3_EXCESSIVE_LOAD expected: {other:?}"),
+        }
+        // At most what the stream's flow-control window let through.
+        assert!(sent <= 2 << 20, "{sent} bytes accepted");
+    }
+    // A frame just over the limit is refused too; one within it is served.
+    let (mut tx, mut rx) = conn.open_bi().await.unwrap();
+    tx.write_all(&[0x01, 0x80, 0x01, 0x00, 0x01]).await.unwrap(); // 65537
+    let mut buf = [0u8; 16];
+    assert!(
+        matches!(
+            tokio::time::timeout(std::time::Duration::from_secs(5), rx.read(&mut buf)).await,
+            Ok(Err(quinn::ReadError::Reset(_)))
+        ),
+        "a frame of max_header_bytes + 1 is refused"
+    );
+    let (status, _, body) = call(&mut send, "GET", "/echo/hello", b"").await;
+    assert_eq!((status, body.as_str()), (200, "hello over h3"));
+    let big = vec![b'x'; 300_000];
+    let (status, _, body) = call(&mut send, "POST", "/echo", &big).await;
+    assert_eq!((status, body.as_str()), (200, "300000 bytes"));
+}
+
 /// One client address holds `http.max_connections_per_client` connections
 /// over TCP and HTTP/3 together, not that many on each.
 #[phurax::test]

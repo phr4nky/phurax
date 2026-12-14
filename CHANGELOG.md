@@ -839,6 +839,24 @@ All notable changes to this project are documented here. The format follows
 - LLM: 100 callers at their own bound of 100 waiting tool calls (or 16 at 16 MiB) filled the
   memory approval store for everybody. Past half full a caller that already waits now gets a share
   of the room left that shrinks as the store fills; a caller without waiting calls still pauses.
+- HTTP/3: a `HEADERS` frame (or a frame of an unknown type) was read into memory in full before
+  `max_header_bytes` was checked, so one anonymous client that declared a 1 GiB frame and sent
+  filler grew the server by hundreds of MiB per stream until `http.header_read_timeout_secs`. A
+  frame other than `DATA` on a request or the control stream that declares more than
+  `max_header_bytes` is now refused from its length, before it is buffered (`STOP_SENDING` and
+  `RESET_STREAM` with `H3_EXCESSIVE_LOAD`).
+- HTTP/3: the QUIC listener kept quinn's unbounded connection receive window, so a client could
+  have far more unread request data held per connection than over HTTP/2. It now grants 1 MiB per
+  stream and 2 MiB per connection ahead of what the server has read.
+- mTLS: a changing request with a client certificate and neither `Sec-Fetch-Site` nor `Origin`
+  still passed when it carried no cookie, so a cross-site form post from an old browser that sends
+  neither header ran as the certificate's client. Such a request is now refused (`403`) also when
+  its `User-Agent` names a browser (`Mozilla/…`, `Opera/…`); service clients are not affected.
+- WebSocket tickets carried the permissions `[auth.permissions]` had added when they were issued,
+  and redemption did not map again, so with `ticket_store = "redis"` a ticket issued before a
+  restart with a reduced mapping still opened a socket with the removed permission. Tickets now
+  carry the principal without the mapped permissions, and the mapping in force on redemption adds
+  them.
 - LLM: a renderer drops a Markdown reference definition, and with it the `>` the answer guard read
   as the end of a tag; the browser then read a following `</div …>`, `<!-- … -->` or `<? … ?>` as
   the rest of that tag and loaded an attribute such as `background=` from any host. Their

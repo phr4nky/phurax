@@ -2129,7 +2129,9 @@ unknown, used or expired tickets get `401`, and so do tickets whose credential e
 issued (logout, revoked API key). The ticket is removed from the handshake before the
 endpoint sees it and is never echoed as the selected subprotocol. With several instances, set
 `ticket_store = "redis"` (feature `redis`): a ticket issued by one instance works on any other, still
-only once, and Redis holds only SHA-256 hashes of the tickets.
+only once, and Redis holds only SHA-256 hashes of the tickets. A ticket carries the principal
+without the permissions `[auth.permissions]` added; the mapping in force on redemption adds them, so
+a mapping reduced since the ticket was issued (a restart with the Redis store) applies to it too.
 A ticket keeps the sender constraint of the token it was issued for: for a certificate-bound token
 (`cnf.x5t#S256`) it is redeemed only on a connection that presents the same client certificate
 (otherwise `401`), and a DPoP-bound token (`cnf.jkt`) gets no ticket (`403`), because a browser cannot
@@ -2240,8 +2242,9 @@ async fn list(&self, principal: Principal) -> Result<Vec<Invoice>> { … }   // 
   (not `GET`, `HEAD`, `OPTIONS`, `TRACE`) that name a configured client and that the browser marks
   as cross-site (`Sec-Fetch-Site`, or without it an `Origin` other than this server's `https` origin
   with the same host and port, `null` included) are refused with `403` (audit `mtls.cross_site`),
-  and so are changing requests with a `Cookie` but neither header. Services that send none of these
-  headers are not affected.
+  and so are changing requests with neither header that look browser-made: with a `Cookie` or a
+  browser `User-Agent` (`Mozilla/…`, `Opera/…`). Services that send none of these headers (their
+  `User-Agent` names the client, such as `curl/…`) are not affected.
 - **Certificate-bound tokens:** an access token with `cnf.x5t#S256` (RFC 8705) is accepted only
   when the request presents that client certificate (TCP or HTTP/3), else `401`. The principal of a
   client certificate carries its thumbprint the same way (`claims.cnf.x5t#S256`), so a WebSocket
@@ -2278,6 +2281,11 @@ trailers are forwarded.
   - `max_connections` (10 000), `max_streams` per connection (100), `max_header_bytes` (64 KiB),
     `idle_timeout_secs` (30, 1 to 600), `handshake_timeout_secs` (10, 1 to 60: a QUIC handshake
     not done by then is dropped, also if the client keeps sending PINGs).
+  - A `HEADERS` frame (or any other frame but `DATA`, on a request or the control stream) that
+    declares more than `max_header_bytes` is refused as soon as its length arrives, before any of
+    it is buffered: the stream is stopped and reset with `H3_EXCESSIVE_LOAD`.
+  - Flow control: a client may send at most 1 MiB per stream and 2 MiB per connection ahead of
+    what the server has read, as over HTTP/2.
   - One client address (IPv6 per `http.rate_limit.ipv6_prefix` network) holds at most
     `http.max_connections_per_client` connections over TCP and HTTP/3 together; `trusted_proxies`
     are exempt. A QUIC connection counts once its address is proven: from its first packet after a

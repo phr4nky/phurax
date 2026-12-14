@@ -661,6 +661,7 @@ pub struct WsTickets {
     ttl: Duration,
     max_per_subject: u64,
     checks: Option<Arc<phurax_core::CredentialChecks>>,
+    permissions: Option<Arc<phurax_core::PermissionMap>>,
 }
 
 impl WsTickets {
@@ -672,7 +673,18 @@ impl WsTickets {
             ttl,
             max_per_subject: 20,
             checks: None,
+            permissions: None,
         }
+    }
+
+    /// The application's `[auth.permissions]` mapping: a ticket carries the
+    /// principal's permissions without those the mapping added, and the
+    /// mapping in force on redemption adds them again, so a reduced mapping
+    /// also reduces tickets issued before it (with a store that outlives a
+    /// restart). `phurax` wires it in.
+    pub fn permission_map(mut self, map: Arc<phurax_core::PermissionMap>) -> Self {
+        self.permissions = Some(map);
+        self
     }
 
     /// Asks `checks` on redemption whether the credential the ticket was
@@ -729,7 +741,18 @@ impl WsTickets {
             uuid::Uuid::new_v4().simple(),
             uuid::Uuid::new_v4().simple()
         );
-        let value = serde_json::to_vec(&Carried::from(principal)).map_err(Error::internal)?;
+        let mut carried = Carried::from(principal);
+        if let Some(map) = &self.permissions {
+            // Without the mapped permissions: redemption maps again. One the
+            // principal also has of its own is dropped too and comes back
+            // only while the mapping still grants it (fewer, never more).
+            let mut mapped = Principal::new(principal.subject.clone(), principal.roles.clone());
+            map.apply(&mut mapped);
+            carried
+                .permissions
+                .retain(|perm| !mapped.permissions.contains(perm));
+        }
+        let value = serde_json::to_vec(&carried).map_err(Error::internal)?;
         self.store.put(&ticket, value, self.ttl).await?;
         Ok(WsTicket {
             protocol: format!("{TICKET_PROTOCOL_PREFIX}{ticket}"),
@@ -774,7 +797,12 @@ impl WsTickets {
             tracing::warn!(target: "phurax::audit", action = "websocket.refused", subject = %carried.subject, with_certificate = presented.is_some(), "WebSocket ticket refused: the token's client certificate (cnf.x5t#S256) is not the connection's");
             return Ok(None);
         }
-        let principal: Principal = carried.into();
+        let mut principal: Principal = carried.into();
+        // The mapping in force now, as on every other request (the ticket's
+        // principal is set after the mapping layer has run).
+        if let Some(map) = &self.permissions {
+            map.apply(&mut principal);
+        }
         if let Some(checks) = &self.checks {
             let ended = match checks.still_valid(&principal).await {
                 Ok(valid) => valid == Some(false),
@@ -830,6 +858,7 @@ impl Component for WsTickets {
                 ttl: t.ttl,
                 max_per_subject: t.max_per_subject,
                 checks: t.checks.clone(),
+                permissions: t.permissions.clone(),
             })
         })
     }
@@ -1359,6 +1388,49 @@ mod tests {
 
     /// A ticket issued before its credential ended (logout, revoked API
     /// key) is refused on redemption; a check that fails refuses it too.
+    /// A ticket carries the principal without the permissions
+    /// `[auth.permissions]` added: the mapping in force on redemption adds
+    /// them, so one reduced after the ticket was issued (a restart with a
+    /// store that keeps tickets) no longer grants them.
+    #[tokio::test]
+    async fn a_ticket_takes_the_permission_mapping_of_its_redemption() {
+        let map = |v: serde_json::Value| -> Arc<phurax_core::PermissionMap> {
+            Arc::new(serde_json::from_value(v).unwrap())
+        };
+        let store: Arc<dyn TicketStore> = Arc::new(MemoryTicketStore::new(100));
+        let ttl = Duration::from_secs(30);
+        let before = map(serde_json::json!({ "user": ["reports:approve", "reports:read"] }));
+        let issuing = WsTickets::new(store.clone(), ttl).permission_map(before.clone());
+        // The principal as a request sees it: its own permission, plus the
+        // mapped ones.
+        let mut p = Principal::new("alice", ["user".to_string()]);
+        p.permissions.insert("own:write".into());
+        before.apply(&mut p);
+        let perms = |p: &Principal| p.permissions.iter().cloned().collect::<Vec<_>>();
+
+        // Redeemed after the mapping lost `reports:approve`.
+        let after = WsTickets::new(store.clone(), ttl)
+            .permission_map(map(serde_json::json!({ "user": ["reports:read"] })));
+        let t = issuing.issue(&p).await.unwrap();
+        let redeemed = after.redeem(ticket_of(&t)).await.unwrap().unwrap();
+        assert_eq!(perms(&redeemed), ["own:write", "reports:read"]);
+        // ... and with no mapping at all: only its own permission.
+        let t = issuing.issue(&p).await.unwrap();
+        let redeemed = WsTickets::new(store.clone(), ttl)
+            .redeem(ticket_of(&t))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(perms(&redeemed), ["own:write"]);
+        // The same mapping: the same permissions as on the issuing request.
+        let t = issuing.issue(&p).await.unwrap();
+        let redeemed = issuing.redeem(ticket_of(&t)).await.unwrap().unwrap();
+        assert_eq!(
+            perms(&redeemed),
+            ["own:write", "reports:approve", "reports:read"]
+        );
+    }
+
     #[tokio::test]
     async fn a_ticket_of_an_ended_credential_is_refused() {
         struct Ended(Option<bool>);

@@ -36,11 +36,16 @@ impl Extension for WsTicketsExtension {
         // Extensions that issue credentials add their checks to the same
         // list (sessions, API keys), so a ticket of an ended one is refused.
         let checks = phurax_core::CredentialChecks::of(container);
-        container.insert(
-            WsTickets::new(store, Duration::from_secs(ttl.max(1)))
-                .max_per_subject(per_subject)
-                .credential_checks(checks),
-        );
+        let mut tickets = WsTickets::new(store, Duration::from_secs(ttl.max(1)))
+            .max_per_subject(per_subject)
+            .credential_checks(checks);
+        // Tickets carry the principal without the mapped permissions and
+        // get the mapping in force when redeemed, as every request does.
+        let permissions: phurax_core::PermissionMap = config.get_section("auth.permissions")?;
+        if !permissions.is_empty() {
+            tickets = tickets.permission_map(Arc::new(permissions));
+        }
+        container.insert(tickets);
         Ok(())
     }
 

@@ -31,9 +31,11 @@
 //!   (`Sec-Fetch-Site` other than `same-origin` or `none`, or an `Origin`
 //!   other than this server's own `https` origin, same host and port) is
 //!   refused with `403` when the certificate names a client. So is a changing
-//!   request with a `Cookie` but neither header (a browser that does not say
-//!   where the request comes from). Services send none of these headers and
-//!   are not affected.
+//!   request with neither header that looks browser-made: it carries a
+//!   `Cookie`, or a browser `User-Agent` (`Mozilla/…`, `Opera/…`), as an old
+//!   browser that does not say where the request comes from sends. Services
+//!   send none of these headers (their `User-Agent` names the client, such
+//!   as `curl/…` or `Go-http-client/…`) and are not affected.
 //! - The certificate is checked again on every request of an open
 //!   connection: once it expires, or a reloaded revocation list revokes it,
 //!   its requests are refused with `401`. WebSockets, streamed responses and
@@ -214,15 +216,23 @@ fn cross_site_change(method: &Method, headers: &HeaderMap, authority: Option<&st
     // Older browsers: an Origin header that is not this server's own.
     match text("origin") {
         // Neither header: services send none, so the request passes, unless
-        // it carries a cookie. That is a browser (services authenticate with
-        // their certificate) that says nothing about where the request comes
-        // from: refused rather than trusted.
-        None => headers.contains_key(header::COOKIE),
+        // it comes from a browser that says nothing about where the request
+        // comes from: one that sends a cookie (services authenticate with
+        // their certificate) or names itself as a browser in `User-Agent`
+        // (every browser starts it with `Mozilla/`, old Opera with
+        // `Opera/`). Refused rather than trusted.
+        None => headers.contains_key(header::COOKIE) || browser(text("user-agent")),
         Some(origin) => {
             let host = text("host").or(authority).unwrap_or_default();
             !same_origin(origin, host)
         }
     }
+}
+
+/// Whether `user_agent` is a browser's: browsers start it with `Mozilla/`
+/// (old Opera with `Opera/`), service clients with their own name.
+fn browser(user_agent: Option<&str>) -> bool {
+    user_agent.is_some_and(|ua| ua.starts_with("Mozilla/") || ua.starts_with("Opera/"))
 }
 
 /// Whether `origin` is the origin of this server at `host` (its `Host`). A
@@ -473,6 +483,49 @@ mod tests {
             ]
         ));
         assert!(!refused(Method::GET, &[("cookie", "session=x")]));
+        // An old browser (it names itself) that sends neither header, with
+        // or without a cookie: refused, as a cross-site form post would be.
+        const IE11: &str = "Mozilla/5.0 (Windows NT 10.0; Trident/7.0; rv:11.0) like Gecko";
+        assert!(refused(
+            Method::POST,
+            &[
+                ("user-agent", IE11),
+                ("content-type", "application/x-www-form-urlencoded")
+            ]
+        ));
+        assert!(refused(Method::PUT, &[("user-agent", IE11)]));
+        assert!(refused(
+            Method::POST,
+            &[("user-agent", "Opera/9.80 (Windows NT 6.1) Presto/2.12.388")]
+        ));
+        assert!(!refused(
+            Method::POST,
+            &[
+                ("user-agent", IE11),
+                ("origin", "https://api.shop.internal")
+            ]
+        ));
+        assert!(!refused(Method::GET, &[("user-agent", IE11)]));
+        // Service clients name themselves otherwise and still pass, form
+        // bodies included.
+        for ua in [
+            "curl/8.5.0",
+            "Go-http-client/2.0",
+            "reqwest/0.12",
+            "Java/21",
+        ] {
+            assert!(!refused(Method::POST, &[("user-agent", ua)]), "{ua}");
+            assert!(
+                !refused(
+                    Method::POST,
+                    &[
+                        ("user-agent", ua),
+                        ("content-type", "application/x-www-form-urlencoded")
+                    ]
+                ),
+                "{ua}"
+            );
+        }
         // Reading is not changing.
         assert!(!refused(Method::GET, &[("sec-fetch-site", "cross-site")]));
     }
