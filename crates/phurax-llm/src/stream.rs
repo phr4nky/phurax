@@ -684,6 +684,32 @@ mod tests {
         out
     }
 
+    /// F-011/F-021: a streamed answer keeps the placeholder in each CSS
+    /// URL variant of a `<style>` element, wherever it is cut (no answer
+    /// guard: the restore alone).
+    #[test]
+    fn placeholders_in_streamed_css_stay() {
+        let redactor = pii::Redactor::standard();
+        let mut redaction = pii::Redaction::default();
+        let _ = redactor.redact("ada@example.com", &mut redaction);
+        for t in crate::pii::tests::CSS_URL_VARIANTS {
+            for step in [1, 3, 7] {
+                let (tx, mut rx) = mpsc::unbounded_channel();
+                let deltas = Deltas::new(tx, Some(redaction.clone()), None);
+                let chars: Vec<char> = t.chars().collect();
+                for piece in chars.chunks(step) {
+                    deltas.push(&piece.iter().collect::<String>());
+                }
+                deltas.flush();
+                let all = collect(&mut rx).concat();
+                assert!(
+                    !all.contains("ada@") && all.contains("[EMAIL_1]"),
+                    "{t} -> {all}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn placeholders_cut_in_two_are_put_back() {
         let redactor = pii::Redactor::standard();
