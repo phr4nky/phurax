@@ -16,7 +16,9 @@
 //! checkpoint_every = 1000
 //! ```
 //!
-//! Events wait for the writer in a queue of [`QUEUE`] events. Refusals,
+//! Events wait for the writer in a queue of [`QUEUE`] events; strings
+//! longer than [`MAX_FIELD_BYTES`] (a request path, a message) are cut
+//! first and end with `…`, so the queue's memory is bounded too. Refusals,
 //! failures and events that name no caller (no `subject`: anything an
 //! anonymous client can provoke cheaply: refused requests and logins, rate
 //! limits, denied policies, anonymous calls) take at most [`REFUSALS`]
@@ -96,6 +98,11 @@ pub const PRINCIPAL_EVENTS: usize = QUEUE - REFUSALS;
 
 /// Events a caller may have waiting and still get one of the kept places.
 pub const FEW_PER_PRINCIPAL: usize = 4;
+
+/// Longest string of a queued event in bytes: longer ones (a request path,
+/// a message: chosen by whoever sends the request) are cut and end with
+/// `…`, so the cap on events also bounds the memory of the queue.
+pub const MAX_FIELD_BYTES: usize = 2048;
 
 /// Most (source, action) pairs of dropped refusals an
 /// `audit_trail.dropped` record names; the rest are counted together.
@@ -684,7 +691,8 @@ fn queue_sink(
     dropped: Arc<AtomicU64>,
     refusals: Arc<Refusals>,
 ) -> phurax_core::audit::AuditSink {
-    Arc::new(move |level, fields| {
+    Arc::new(move |level, mut fields| {
+        fields.values_mut().for_each(cut_long_strings);
         // No logging here (inside the subscriber): the writer reports the
         // gap with the next record.
         let drop_one = || {
@@ -739,6 +747,24 @@ fn queue_sink(
             }
         }
     })
+}
+
+/// Cuts every string in `value` to [`MAX_FIELD_BYTES`] (as
+/// `security_events` does for its queue).
+fn cut_long_strings(value: &mut Value) {
+    match value {
+        Value::String(s) if s.len() > MAX_FIELD_BYTES => {
+            let mut end = MAX_FIELD_BYTES;
+            while !s.is_char_boundary(end) {
+                end -= 1;
+            }
+            s.truncate(end);
+            s.push('…');
+        }
+        Value::Array(items) => items.iter_mut().for_each(cut_long_strings),
+        Value::Object(map) => map.values_mut().for_each(cut_long_strings),
+        _ => {}
+    }
 }
 
 /// An `audit_trail.dropped` event with the number of events dropped since
@@ -858,6 +884,36 @@ mod tests {
         assert!(record.contains("\"count\":996"), "{record}");
         assert!(!record.contains("refusals"), "{record}");
         assert!(note_dropped(&mut writer, &dropped, &refusals).is_none());
+    }
+
+    /// Strings a client chooses (a request path, a message) are cut before
+    /// they wait, so the cap on events also bounds the queue's memory.
+    #[tokio::test]
+    async fn long_strings_are_cut_before_they_wait() {
+        let (tx, mut rx) = mpsc::channel::<Message>(4);
+        let dropped = Arc::new(AtomicU64::new(0));
+        let refusals = Arc::new(Refusals::new(4));
+        let sink = queue_sink(tx, dropped, refusals);
+        let mut fields = event("http.refused", 404, Some("203.0.113.9"));
+        fields.insert("path".into(), format!("/{}", "é".repeat(500_000)).into());
+        fields.insert(
+            "details".into(),
+            serde_json::json!({ "items": ["x".repeat(100_000)] }),
+        );
+        sink("WARN", fields);
+        let Ok(Message::Event(_, fields, _, _)) = rx.try_recv() else {
+            panic!("the event waits");
+        };
+        let path = fields["path"].as_str().unwrap();
+        assert!(
+            path.len() <= MAX_FIELD_BYTES + '…'.len_utf8(),
+            "{}",
+            path.len()
+        );
+        assert!(path.ends_with('…'));
+        let item = fields["details"]["items"][0].as_str().unwrap();
+        assert!(item.len() <= MAX_FIELD_BYTES + '…'.len_utf8());
+        assert_eq!(fields["action"], "http.refused");
     }
 
     fn event(action: &str, status: u64, ip: Option<&str>) -> Map<String, Value> {

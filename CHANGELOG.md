@@ -802,6 +802,9 @@ All notable changes to this project are documented here. The format follows
 - `cargo-phurax` runs as `cargo-phurax <command>` as well as `cargo phurax <command>`.
 
 ### Security
+- Audit trail: strings of a queued event (a request path, a message: chosen by the client) are cut
+  to 2048 bytes before the event waits for the writer, as the security event stream does, so the
+  65,536-event queue no longer holds megabytes per event.
 - LLM: a renderer drops a Markdown reference definition, and with it the `>` the answer guard read
   as the end of a tag; the browser then read a following `</div …>`, `<!-- … -->` or `<? … ?>` as
   the rest of that tag and loaded an attribute such as `background=` from any host. Their

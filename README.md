@@ -3724,7 +3724,9 @@ characters escaped (`\u{1b}`), so a tampered log cannot hide its errors on the t
   (readers disagree on which value counts). The verifier reads the `audit_trail` field at the top level of a log line, under
   `fields`, under `jsonPayload` or under `jsonPayload.fields`; extract records wrapped elsewhere
   first.
-- The writer queue holds 65,536 events. When it is full, events are dropped (never blocking a
+- The writer queue holds 65,536 events; strings longer than 2048 bytes (a request path, a message)
+  are cut first and end with `…` (`phurax::audit_trail::MAX_FIELD_BYTES`), so the queue's memory is
+  bounded too. When it is full, events are dropped (never blocking a
   request), counted in `audit_trail_dropped_total`, and an `audit_trail.dropped` record with the
   count follows in the signed chain. Refusals and failures (refused requests and logins, rate
   limits, denied policies) and events that name no caller (no `subject`, or `anonymous`) take at
