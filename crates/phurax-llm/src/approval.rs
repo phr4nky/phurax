@@ -135,13 +135,10 @@ pub trait ApprovalStore: Send + Sync {
     fn take<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<Option<String>>>;
 }
 
-/// How many paused runs (and answers kept for their callers) the memory
-/// store holds at most, and how many bytes.
-const MEMORY_RUNS: usize = 10_000;
-const MEMORY_BYTES: usize = 256 * 1024 * 1024;
-/// The same for one caller.
-const MEMORY_RUNS_PER_CALLER: usize = 100;
-const MEMORY_BYTES_PER_CALLER: usize = 16 * 1024 * 1024;
+/// How many paused runs (and answers kept for their callers) a store
+/// holds at most, and how many bytes; then the same for one caller's
+/// paused runs.
+const LIMITS: [usize; 4] = [10_000, 256 * 1024 * 1024, 100, 16 * 1024 * 1024];
 
 /// Whether a new paused run of `len` bytes may be stored, given the runs
 /// and bytes stored before it in all (`before`) and of its caller (`mine`),
@@ -160,25 +157,39 @@ pub(crate) fn admit(
 ) -> Result<()> {
     let [all, all_bytes, mine_runs, mine_bytes] = limits;
     if mine[0] + 1 > mine_runs || mine[1] + len > mine_bytes {
-        return Err(Error::too_many_requests(
-            "too many tool calls of this caller wait for approval: wait for decisions \
-             on them (or for them to expire) before asking again",
-        ));
+        return Err(refused(Refusal::Caller));
     }
     if before[0] + 1 > all || before[1] + len > all_bytes {
-        return Err(Error::too_many_requests(
-            "too many tool calls wait for approval: try again later",
-        ));
+        return Err(refused(Refusal::All));
     }
     if !fair(mine_runs, all, before[0], mine[0], mine[0] + 1)
         || !fair(mine_bytes, all_bytes, before[1], mine[1], mine[1] + len)
     {
-        return Err(Error::too_many_requests(
-            "many tool calls wait for approval and this caller already has its share of \
-             them: wait for decisions on them (or for them to expire) before asking again",
-        ));
+        return Err(refused(Refusal::Share));
     }
     Ok(())
+}
+
+/// Why [`admit`] refused a paused run.
+#[derive(Clone, Copy)]
+enum Refusal {
+    Caller,
+    All,
+    Share,
+}
+
+fn refused(why: Refusal) -> Error {
+    Error::too_many_requests(match why {
+        Refusal::Caller => {
+            "too many tool calls of this caller wait for approval: wait for decisions on them \
+             (or for them to expire) before asking again"
+        }
+        Refusal::All => "too many tool calls wait for approval: try again later",
+        Refusal::Share => {
+            "many tool calls wait for approval and this caller already has its share of them: \
+             wait for decisions on them (or for them to expire) before asking again"
+        }
+    })
 }
 
 /// Whether a caller holding `mine_before` (runs or bytes) and `mine_after`
@@ -210,12 +221,7 @@ struct Stored {
 
 impl Default for MemoryApprovalStore {
     fn default() -> Self {
-        Self::with_limits([
-            MEMORY_RUNS,
-            MEMORY_BYTES,
-            MEMORY_RUNS_PER_CALLER,
-            MEMORY_BYTES_PER_CALLER,
-        ])
+        Self::with_limits(LIMITS)
     }
 }
 
@@ -302,27 +308,182 @@ pub(crate) mod redis_store {
     use phurax_redis::redis::{self, AsyncCommands, aio::ConnectionManager};
     use sha2::{Digest, Sha256};
 
-    use super::ApprovalStore;
+    use super::{ApprovalStore, Refusal, refused};
 
     /// Smallest `app.store_secret`, in bytes (as for sessions).
     const MIN_SECRET: usize = 32;
 
     /// Paused runs in Redis under `phurax:<app namespace>:llm:approval:<id>`,
-    /// shared by all instances; `GETDEL` hands each out once. Values carry
+    /// shared by all instances; a script hands each out once. Values carry
     /// the namespace too: a run copied under another application's key is
     /// refused. With `app.store_secret` they also carry an HMAC-SHA256 over
     /// the namespace, the key and the run (as sessions do): a client that can
     /// write to the Redis but does not know the secret cannot plant a run.
+    ///
+    /// Bounded as the memory store is, for all instances together
+    /// ([`admit`](super::admit), `limits`): every run and kept answer is
+    /// listed with its size and expiry in `…:llm:approval-all` (with its
+    /// bytes in `…:llm:approval-bytes`), paused runs also in
+    /// `…:llm:approval-owner:<SHA-256 of the caller>`, and
+    /// `…:llm:approval-meta:<id>` says where to strike it off when it is
+    /// taken. One script checks and stores, so instances never overshoot.
     pub(crate) struct RedisApprovalStore {
         pub(crate) connection: ConnectionManager,
         pub(crate) binding: Binding,
+        /// Runs and bytes in all, runs and bytes of one caller.
+        pub(crate) limits: [usize; 4],
     }
 
     impl RedisApprovalStore {
+        /// Bounded like the memory store.
+        pub(crate) fn new(connection: ConnectionManager, binding: Binding) -> Self {
+            Self {
+                connection,
+                binding,
+                limits: super::LIMITS,
+            }
+        }
+
         fn key(&self, id: &str) -> String {
             key(&self.binding.namespace, id)
         }
+
+        fn index(&self, name: &str) -> String {
+            format!("phurax:{}:llm:approval-{name}", self.binding.namespace)
+        }
+
+        /// Stores `value` under `id`; with an `owner` a paused run, refused
+        /// beyond the bounds (`429`), without one an answer kept for its
+        /// caller (counted in all, never refused).
+        async fn store(
+            &self,
+            id: &str,
+            owner: Option<&str>,
+            value: String,
+            ttl: Duration,
+        ) -> Result<()> {
+            let mut c = self.connection.clone();
+            let key = self.key(id);
+            let sealed = self.binding.seal(&key, &value);
+            let owner_index = match owner {
+                Some(owner) => {
+                    let hash: String = Sha256::digest(owner.as_bytes())
+                        .iter()
+                        .map(|b| format!("{b:02x}"))
+                        .collect();
+                    self.index(&format!("owner:{hash}"))
+                }
+                None => String::new(),
+            };
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_millis() as u64);
+            let [all, all_bytes, mine, mine_bytes] = self.limits;
+            let refusal: i64 = redis::Script::new(PUT)
+                .key(&key)
+                .key(self.index(&format!("meta:{id}")))
+                .key(self.index("all"))
+                .key(self.index("bytes"))
+                .key(&owner_index)
+                .arg(sealed)
+                .arg(ttl.as_secs().max(1) * 1000)
+                .arg(now_ms)
+                .arg(format!("{}:{id}", value.len()))
+                .arg(value.len())
+                .arg(owner.is_some() as u8)
+                .arg(all)
+                .arg(all_bytes)
+                .arg(mine)
+                .arg(mine_bytes)
+                .invoke_async(&mut c)
+                .await
+                .map_err(Error::internal)?;
+            match refusal {
+                0 => Ok(()),
+                1 => Err(refused(Refusal::Caller)),
+                2 => Err(refused(Refusal::All)),
+                _ => Err(refused(Refusal::Share)),
+            }
+        }
     }
+
+    /// Stores a run or answer (`KEYS[1]`) and lists it, after dropping
+    /// what expired: `KEYS[2]` where it is listed, `KEYS[3]` all with their
+    /// expiry, `KEYS[4]` their bytes, `KEYS[5]` the caller's paused runs
+    /// (empty for an answer). `ARGV`: sealed value, ttl ms, now ms, entry
+    /// (`<len>:<id>`), len, bounded (1 for a paused run), the four limits.
+    /// Returns 0 when stored, 1 beyond the caller's bound, 2 beyond the
+    /// bound in all, 3 beyond the caller's fair share (as `admit`).
+    pub(crate) const PUT: &str = r"
+local ttl, now, len = tonumber(ARGV[2]), tonumber(ARGV[3]), tonumber(ARGV[5])
+local function size(entry) return tonumber(string.match(entry, '^(%d+):')) end
+local expired = redis.call('ZRANGEBYSCORE', KEYS[3], '-inf', now)
+if #expired > 0 then
+  local freed = 0
+  for _, e in ipairs(expired) do freed = freed + size(e) end
+  redis.call('ZREMRANGEBYSCORE', KEYS[3], '-inf', now)
+  redis.call('DECRBY', KEYS[4], freed)
+end
+local n = redis.call('ZCARD', KEYS[3])
+local bytes = tonumber(redis.call('GET', KEYS[4]) or '0')
+if n == 0 or bytes < 0 then bytes = 0 end
+if ARGV[6] == '1' then
+  redis.call('ZREMRANGEBYSCORE', KEYS[5], '-inf', now)
+  local mine = redis.call('ZRANGE', KEYS[5], 0, -1)
+  local n_mine, bytes_mine = #mine, 0
+  for _, e in ipairs(mine) do bytes_mine = bytes_mine + size(e) end
+  local all, all_bytes = tonumber(ARGV[7]), tonumber(ARGV[8])
+  local cap, cap_bytes = tonumber(ARGV[9]), tonumber(ARGV[10])
+  if n_mine + 1 > cap or bytes_mine + len > cap_bytes then return 1 end
+  if n + 1 > all or bytes + len > all_bytes then return 2 end
+  local function fair(c, a, before, mine_before, mine_after)
+    local high = math.floor(a / 2)
+    return mine_before == 0 or before <= high
+      or mine_after * (a - high) <= c * math.max(a - before, 0)
+  end
+  if not fair(cap, all, n, n_mine, n_mine + 1)
+    or not fair(cap_bytes, all_bytes, bytes, bytes_mine, bytes_mine + len) then
+    return 3
+  end
+end
+local until_ms = now + ttl
+redis.call('SET', KEYS[1], ARGV[1], 'PX', ttl)
+redis.call('SET', KEYS[2], KEYS[5] .. '\n' .. ARGV[4], 'PX', ttl)
+redis.call('ZADD', KEYS[3], until_ms, ARGV[4])
+redis.call('SET', KEYS[4], bytes + len)
+local lists = {KEYS[3], KEYS[4]}
+if ARGV[6] == '1' then
+  redis.call('ZADD', KEYS[5], until_ms, ARGV[4])
+  lists[3] = KEYS[5]
+end
+for _, k in ipairs(lists) do
+  if redis.call('PTTL', k) < ttl then redis.call('PEXPIRE', k, ttl) end
+end
+return 0
+";
+
+    /// Takes a run or answer (`KEYS[1]`) and strikes it off the lists
+    /// `KEYS[2]` names (`KEYS[3]` all, `KEYS[4]` their bytes; a caller's
+    /// list only under the prefix `ARGV[1]`).
+    pub(crate) const TAKE: &str = r"
+local value = redis.call('GET', KEYS[1])
+if value then redis.call('DEL', KEYS[1]) end
+local where = redis.call('GET', KEYS[2])
+if where then
+  redis.call('DEL', KEYS[2])
+  local owner, entry = string.match(where, '^([^\n]*)\n(%d+:.*)$')
+  if entry then
+    if owner ~= '' and string.sub(owner, 1, #ARGV[1]) == ARGV[1] then
+      redis.call('ZREM', owner, entry)
+    end
+    if redis.call('ZREM', KEYS[3], entry) == 1 then
+      local left = redis.call('DECRBY', KEYS[4], tonumber(string.match(entry, '^(%d+):')))
+      if left < 0 then redis.call('SET', KEYS[4], 0, 'KEEPTTL') end
+    end
+  end
+end
+return value
+";
 
     pub(crate) fn key(namespace: &str, id: &str) -> String {
         format!("phurax:{namespace}:llm:approval:{id}")
@@ -460,16 +621,17 @@ pub(crate) mod redis_store {
             value: String,
             ttl: Duration,
         ) -> BoxFuture<'a, Result<()>> {
-            Box::pin(async move {
-                let mut c = self.connection.clone();
-                let key = self.key(id);
-                let sealed = self.binding.seal(&key, &value);
-                let _: () = c
-                    .set_ex(key, sealed, ttl.as_secs().max(1))
-                    .await
-                    .map_err(Error::internal)?;
-                Ok(())
-            })
+            Box::pin(self.store(id, None, value, ttl))
+        }
+
+        fn put_paused<'a>(
+            &'a self,
+            id: &'a str,
+            owner: &'a str,
+            value: String,
+            ttl: Duration,
+        ) -> BoxFuture<'a, Result<()>> {
+            Box::pin(self.store(id, Some(owner), value, ttl))
         }
 
         fn get<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<Option<String>>> {
@@ -485,9 +647,13 @@ pub(crate) mod redis_store {
             Box::pin(async move {
                 let mut c = self.connection.clone();
                 let key = self.key(id);
-                let value: Option<String> = redis::cmd("GETDEL")
-                    .arg(&key)
-                    .query_async(&mut c)
+                let value: Option<String> = redis::Script::new(TAKE)
+                    .key(&key)
+                    .key(self.index(&format!("meta:{id}")))
+                    .key(self.index("all"))
+                    .key(self.index("bytes"))
+                    .arg(self.index("owner:"))
+                    .invoke_async(&mut c)
                     .await
                     .map_err(Error::internal)?;
                 Ok(opened(&self.binding, &key, value))
@@ -826,11 +992,10 @@ mod tests {
     }
 
     /// K51: paused runs are bounded in number and bytes, of one caller and
-    /// in all; a run beyond that is refused, others still pause.
-    #[tokio::test]
-    async fn the_memory_store_bounds_paused_runs() {
+    /// in all; a run beyond that is refused, others still pause. `s` has
+    /// the limits `[4, 1000, 2, 100]`.
+    async fn bounds_paused_runs(s: &dyn ApprovalStore) {
         let ttl = Duration::from_secs(60);
-        let s = MemoryApprovalStore::with_limits([4, 1000, 2, 100]);
         s.put_paused("a1", "ann", "x".repeat(10), ttl)
             .await
             .unwrap();
@@ -858,25 +1023,165 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.status(), axum::http::StatusCode::TOO_MANY_REQUESTS);
-        // A decision frees its place; its answer is kept regardless.
+        // A decision frees its place; its answer is kept regardless and
+        // counts in all.
         assert!(s.take("a1").await.unwrap().is_some());
         s.put("reply:a1", "y".repeat(10), ttl).await.unwrap();
-        s.put_paused("a3", "ann", "x".into(), ttl)
+        s.put_paused("d1", "dee", "x".into(), ttl)
             .await
             .unwrap_err();
-        assert!(s.take("reply:a1").await.unwrap().is_some());
+        assert_eq!(
+            s.take("reply:a1").await.unwrap().as_deref(),
+            Some("y".repeat(10).as_str())
+        );
         // Past half full ann, who still waits on a2, is beyond its share;
         // a caller without waiting runs still pauses.
         s.put_paused("a3", "ann", "x".into(), ttl)
             .await
             .unwrap_err();
         s.put_paused("d1", "dee", "x".into(), ttl).await.unwrap();
+        assert_eq!(s.get("d1").await.unwrap().as_deref(), Some("x"));
+    }
+
+    #[tokio::test]
+    async fn the_memory_store_bounds_paused_runs() {
+        bounds_paused_runs(&MemoryApprovalStore::with_limits([4, 1000, 2, 100])).await;
         // Expired runs do not count.
+        let ttl = Duration::from_secs(60);
         let s = MemoryApprovalStore::with_limits([4, 1000, 1, 100]);
         s.put_paused("e1", "eve", "x".into(), Duration::ZERO)
             .await
             .unwrap();
         s.put_paused("e2", "eve", "x".into(), ttl).await.unwrap();
+    }
+
+    /// F-009: the Redis store has the same bounds, for all instances
+    /// together; a taken run frees its place. Needs Docker (a Dev Service
+    /// Redis), skipped without.
+    #[cfg(feature = "redis")]
+    #[tokio::test]
+    async fn the_redis_store_bounds_paused_runs() {
+        use phurax_core::{Config, Profile};
+        use phurax_redis::redis::{self, aio::ConnectionManager};
+        use redis_store::{Binding, RedisApprovalStore};
+
+        let config = Config::from_toml_str("", Profile::Test).unwrap();
+        let image = phurax_devservices::image(&config, "redis", "redis:7-alpine").unwrap();
+        let spec = phurax_devservices::DevService::new("redis", image, 6379);
+        let running = match phurax_devservices::start(&config, &spec).await {
+            Ok(running) => running,
+            Err(e) => {
+                eprintln!("skipped, no Docker: {e}");
+                return;
+            }
+        };
+        let url = format!("redis://{}:{}", running.host, running.port);
+        let client = redis::Client::open(url).unwrap();
+        let connection = phurax_devservices::retry(Duration::from_secs(30), || {
+            let client = client.clone();
+            async move {
+                ConnectionManager::new(client)
+                    .await
+                    .map_err(phurax_core::Error::internal)
+            }
+        })
+        .await
+        .unwrap();
+        let namespace = format!("approvals-{}-{}", std::process::id(), new_id());
+        let store = |namespace: &str| RedisApprovalStore {
+            connection: connection.clone(),
+            binding: Binding::new(namespace.to_string(), None),
+            limits: [4, 1000, 2, 100],
+        };
+        bounds_paused_runs(&store(&namespace)).await;
+        // Another instance sees the same bounds: ann is still at its own.
+        let other = store(&namespace);
+        let ttl = Duration::from_secs(60);
+        let err = other
+            .put_paused("a4", "ann", "x".into(), ttl)
+            .await
+            .unwrap_err();
+        assert_eq!(err.status(), axum::http::StatusCode::TOO_MANY_REQUESTS);
+        // Deciding on every run empties the lists.
+        for id in ["a2", "b1", "c1", "d1"] {
+            assert!(other.take(id).await.unwrap().is_some(), "{id}");
+        }
+        let mut c = connection.clone();
+        let all: usize = redis::cmd("ZCARD")
+            .arg(format!("phurax:{namespace}:llm:approval-all"))
+            .query_async(&mut c)
+            .await
+            .unwrap();
+        let bytes: Option<i64> = redis::cmd("GET")
+            .arg(format!("phurax:{namespace}:llm:approval-bytes"))
+            .query_async(&mut c)
+            .await
+            .unwrap();
+        assert_eq!((all, bytes), (0, Some(0)));
+        other
+            .put_paused("a5", "ann", "x".repeat(10), ttl)
+            .await
+            .unwrap();
+        other
+            .put_paused("a6", "ann", "x".repeat(10), ttl)
+            .await
+            .unwrap();
+        // Expired entries do not count.
+        let short = store(&format!("{namespace}-ttl"));
+        short
+            .put_paused("e1", "eve", "x".into(), Duration::from_secs(1))
+            .await
+            .unwrap();
+        short
+            .put_paused("e2", "eve", "x".into(), Duration::from_secs(1))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        short
+            .put_paused("e3", "eve", "x".into(), ttl)
+            .await
+            .unwrap();
+        // No caller (tenant or subject) in the key names.
+        let keys: Vec<String> = redis::cmd("KEYS")
+            .arg(format!("phurax:{namespace}*"))
+            .query_async(&mut c)
+            .await
+            .unwrap();
+        assert!(
+            keys.iter()
+                .all(|k| !k.contains("ann") && !k.contains("eve")),
+            "{keys:?}"
+        );
+        let _: () = redis::cmd("DEL")
+            .arg(&keys)
+            .query_async(&mut c)
+            .await
+            .unwrap();
+    }
+
+    /// The script checks and stores in one step, with the same rules as
+    /// `admit`, and strikes taken entries off every list.
+    #[cfg(feature = "redis")]
+    #[test]
+    fn the_redis_scripts_check_and_store_at_once() {
+        use redis_store::{PUT, TAKE};
+        for part in [
+            "if n_mine + 1 > cap or bytes_mine + len > cap_bytes then return 1 end",
+            "if n + 1 > all or bytes + len > all_bytes then return 2 end",
+            "mine_before == 0 or before <= high",
+            "mine_after * (a - high) <= c * math.max(a - before, 0)",
+            "redis.call('ZREMRANGEBYSCORE', KEYS[3], '-inf', now)",
+            "redis.call('SET', KEYS[1], ARGV[1], 'PX', ttl)",
+        ] {
+            assert!(PUT.contains(part), "{part}");
+        }
+        for part in [
+            "redis.call('ZREM', owner, entry)",
+            "redis.call('ZREM', KEYS[3], entry) == 1",
+            "string.sub(owner, 1, #ARGV[1]) == ARGV[1]",
+        ] {
+            assert!(TAKE.contains(part), "{part}");
+        }
     }
 
     /// F-019: callers at their own share cannot fill the store for

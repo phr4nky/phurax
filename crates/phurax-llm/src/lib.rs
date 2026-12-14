@@ -2394,10 +2394,10 @@ fn redis_approvals(container: &Container) -> Result<Arc<dyn ApprovalStore>> {
     let redis = container.try_get::<phurax_redis::Redis>().ok_or_else(|| {
         Error::config("llm.approvals.store = \"redis\" needs the redis extension (`[redis] url`)")
     })?;
-    Ok(Arc::new(approval::redis_store::RedisApprovalStore {
-        connection: redis.connection(),
-        binding: approval::redis_store::Binding::load(container.config())?,
-    }))
+    Ok(Arc::new(approval::redis_store::RedisApprovalStore::new(
+        redis.connection(),
+        approval::redis_store::Binding::load(container.config())?,
+    )))
 }
 
 #[cfg(not(feature = "redis"))]

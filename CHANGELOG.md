@@ -802,6 +802,10 @@ All notable changes to this project are documented here. The format follows
 - `cargo-phurax` runs as `cargo-phurax <command>` as well as `cargo phurax <command>`.
 
 ### Security
+- LLM: `[llm.approvals] store = "redis"` had no bound on paused runs; any caller could keep
+  pausing runs until Redis ran out of memory. It now has the memory store's bounds (100 waiting
+  calls and 16 MiB per caller, 10 000 and 256 MiB in all, the fair share past half full) for all
+  instances together, checked and stored by one script.
 - LLM: 100 callers at their own bound of 100 waiting tool calls (or 16 at 16 MiB) filled the
   memory approval store for everybody. Past half full a caller that already waits now gets a share
   of the room left that shrinks as the store fills; a caller without waiting calls still pauses.

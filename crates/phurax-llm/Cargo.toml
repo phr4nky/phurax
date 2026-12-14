@@ -38,6 +38,7 @@ uuid.workspace = true
 
 [dev-dependencies]
 axum.workspace = true
+phurax-devservices.workspace = true
 pulldown-cmark = { version = "0.13", default-features = false }
 tracing-subscriber.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
