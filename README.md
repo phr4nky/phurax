@@ -868,8 +868,9 @@ The model sees `tickets__search_tickets`. A server you do not control is treated
   exchanged for that server (RFC 8693); the user's own token never reaches it. The server's tool
   list is read and kept per caller (tenant and subject), so one user never sees the tool
   descriptions another user was shown.
-- Streamable HTTP with `Mcp-Session-Id` sessions (a session the server forgot is started
-  again), JSON or SSE answers.
+- Streamable HTTP with `Mcp-Session-Id` sessions, one per caller (tenant and subject) also
+  without `as_user`, so what a server keeps in a session never passes between tenants (a session
+  the server forgot is started again), JSON or SSE answers.
 
 ##### Agent2Agent (A2A): publishing agents and asking remote ones
 

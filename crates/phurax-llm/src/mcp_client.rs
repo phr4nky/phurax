@@ -40,6 +40,9 @@
 //! - **The connection is a REST client**, with its address checks, TLS,
 //!   timeouts and size limits; `as_user = true` calls as the user through
 //!   token exchange (RFC 8693), never with the user's own token.
+//! - **A session per caller.** Each caller (tenant and subject) gets its
+//!   own `Mcp-Session-Id`, also without `as_user`: what a server keeps in
+//!   one caller's session never reaches another's.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -59,7 +62,7 @@ const MAX_TOOL_NAME: usize = 64;
 /// with more, one is forgotten (and read again on its next use).
 const MAX_CALLERS: usize = 4096;
 
-/// Whose view of a remote (tool list, agent card, session) a call uses:
+/// Whose view of a remote (tool list, agent card) a call uses:
 /// the application's, or with `as_user` the caller's, by tenant and
 /// subject (JSON-encoded, so no two callers share a key).
 pub(crate) fn caller_key(as_user: bool, principal: Option<&Principal>) -> String {
@@ -162,7 +165,7 @@ pub struct McpClient {
     config: McpClientConfig,
     /// Tool definitions, read once (per caller with `as_user`).
     tools: PerCaller<Vec<RemoteTool>>,
-    /// `Mcp-Session-Id` per caller (or the application), with the
+    /// `Mcp-Session-Id` per caller (also without `as_user`), with the
     /// negotiated protocol version; at most [`MAX_CALLERS`].
     sessions: Mutex<HashMap<String, Session>>,
 }
@@ -333,9 +336,16 @@ impl McpClient {
         })
     }
 
-    /// Whose session a call uses.
+    /// Whose session a call uses: always the caller's (by tenant and
+    /// subject), also without `as_user`, where every caller calls with the
+    /// application's identity: state a server keeps per session (search
+    /// context, cursors, uploaded data) never passes from one caller or
+    /// tenant to another.
     fn session_key(&self, principal: Option<&Principal>) -> String {
-        caller_key(self.config.as_user, principal)
+        match principal {
+            Some(_) => caller_key(true, principal),
+            None => caller_key(self.config.as_user, principal),
+        }
     }
 
     /// A JSON-RPC request in a session; a session the server forgot (`404`)

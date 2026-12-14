@@ -802,6 +802,9 @@ All notable changes to this project are documented here. The format follows
 - `cargo-phurax` runs as `cargo-phurax <command>` as well as `cargo phurax <command>`.
 
 ### Security
+- LLM: with `[mcp_clients.<name>] as_user = false` all callers of all tenants shared one remote
+  `Mcp-Session-Id`, so state a server keeps per session passed between tenants. Each caller (tenant
+  and subject) now gets its own session; calls still go out with the application's identity.
 - LLM: assistant text an AG-UI client sends back reached the auto-approval reviewer as part of
   what the user asked, against the rule that it never sees anything but the user's own words. It is
   now kept apart in the user turn: the model still gets it as unverified earlier replies, the
