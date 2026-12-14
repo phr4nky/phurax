@@ -2125,7 +2125,9 @@ unknown, used or expired tickets get `401`, and so do tickets whose credential e
 issued (logout, revoked API key). The ticket is removed from the handshake before the
 endpoint sees it and is never echoed as the selected subprotocol. With several instances, set
 `ticket_store = "redis"` (feature `redis`): a ticket issued by one instance works on any other, still
-only once, and Redis holds only SHA-256 hashes of the tickets.
+only once, and Redis holds only SHA-256 hashes of the tickets. A ticket carries the principal
+without the permissions `[auth.permissions]` added; the mapping in force on redemption adds them, so
+a mapping reduced since the ticket was issued (a restart with the Redis store) applies to it too.
 A ticket keeps the sender constraint of the token it was issued for: for a certificate-bound token
 (`cnf.x5t#S256`) it is redeemed only on a connection that presents the same client certificate
 (otherwise `401`), and a DPoP-bound token (`cnf.jkt`) gets no ticket (`403`), because a browser cannot

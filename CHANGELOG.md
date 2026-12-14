@@ -815,6 +815,11 @@ All notable changes to this project are documented here. The format follows
   still passed when it carried no cookie, so a cross-site form post from an old browser that sends
   neither header ran as the certificate's client. Such a request is now refused (`403`) also when
   its `User-Agent` names a browser (`Mozilla/…`, `Opera/…`); service clients are not affected.
+- WebSocket tickets carried the permissions `[auth.permissions]` had added when they were issued,
+  and redemption did not map again, so with `ticket_store = "redis"` a ticket issued before a
+  restart with a reduced mapping still opened a socket with the removed permission. Tickets now
+  carry the principal without the mapped permissions, and the mapping in force on redemption adds
+  them.
 - LLM: a renderer drops a Markdown reference definition, and with it the `>` the answer guard read
   as the end of a tag; the browser then read a following `</div …>`, `<!-- … -->` or `<? … ?>` as
   the rest of that tag and loaded an attribute such as `background=` from any host. Their
