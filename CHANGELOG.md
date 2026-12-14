@@ -817,6 +817,28 @@ All notable changes to this project are documented here. The format follows
   (a 25 KB file took 300 MB under a 64 MiB budget). Each entry is now held at 40 bytes and charged
   at 64 bytes of work per build, and documents over `max_pdf_work_bytes` are refused before the
   parser runs.
+- LLM: a streamed answer of `[<b> [<b> …` with personal data put back made the stream move its
+  cut back one `[` per round and read every tag each round, quadratic in the held text. The cut now
+  settles in linear steps.
+- LLM: with `[mcp_clients.<name>] as_user = false` all callers of all tenants shared one remote
+  `Mcp-Session-Id`, so state a server keeps per session passed between tenants. Each caller (tenant
+  and subject) now gets its own session; calls still go out with the application's identity.
+- LLM: assistant text an AG-UI client sends back reached the auto-approval reviewer as part of
+  what the user asked, against the rule that it never sees anything but the user's own words. It is
+  now kept apart in the user turn: the model still gets it as unverified earlier replies, the
+  reviewer only the user's text.
+- LLM: the answer guard judged each string of a JSON answer alone. A string ending in an unfinished
+  tag (`… <video`) passed, and an application joining it with the next string
+  (`poster=https://…/?d=…>`) rendered a tag that loads from any host. A string that ends inside an
+  image, tag, link or definition is now withheld from where that begins, as a stream holds it back,
+  and a string beginning with a link that reads as an image after a `!` is withheld too.
+- LLM: `[llm.approvals] store = "redis"` had no bound on paused runs; any caller could keep
+  pausing runs until Redis ran out of memory. It now has the memory store's bounds (100 waiting
+  calls and 16 MiB per caller, 10 000 and 256 MiB in all, the fair share past half full) for all
+  instances together, checked and stored by one script.
+- LLM: 100 callers at their own bound of 100 waiting tool calls (or 16 at 16 MiB) filled the
+  memory approval store for everybody. Past half full a caller that already waits now gets a share
+  of the room left that shrinks as the store fills; a caller without waiting calls still pauses.
 - LLM: a renderer drops a Markdown reference definition, and with it the `>` the answer guard read
   as the end of a tag; the browser then read a following `</div …>`, `<!-- … -->` or `<? … ?>` as
   the rest of that tag and loaded an attribute such as `background=` from any host. Their

@@ -3602,6 +3602,7 @@ dependencies = [
  "phurax-ai",
  "phurax-client",
  "phurax-core",
+ "phurax-devservices",
  "phurax-redis",
  "phurax-web",
  "pulldown-cmark",
