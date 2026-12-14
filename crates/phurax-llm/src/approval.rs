@@ -143,9 +143,59 @@ const MEMORY_BYTES: usize = 256 * 1024 * 1024;
 const MEMORY_RUNS_PER_CALLER: usize = 100;
 const MEMORY_BYTES_PER_CALLER: usize = 16 * 1024 * 1024;
 
+/// Whether a new paused run of `len` bytes may be stored, given the runs
+/// and bytes stored before it in all (`before`) and of its caller (`mine`),
+/// and the `limits` (runs and bytes in all, of one caller): `429` beyond
+/// the caller's bound, the bound in all, or the caller's fair share.
+///
+/// The share keeps a few callers at their own bound from filling the store
+/// for everybody: up to half full it is the caller's bound; past that it
+/// shrinks in proportion to the room left, down to none when full. A
+/// caller without waiting runs may always add one while there is room.
+pub(crate) fn admit(
+    limits: [usize; 4],
+    before: [usize; 2],
+    mine: [usize; 2],
+    len: usize,
+) -> Result<()> {
+    let [all, all_bytes, mine_runs, mine_bytes] = limits;
+    if mine[0] + 1 > mine_runs || mine[1] + len > mine_bytes {
+        return Err(Error::too_many_requests(
+            "too many tool calls of this caller wait for approval: wait for decisions \
+             on them (or for them to expire) before asking again",
+        ));
+    }
+    if before[0] + 1 > all || before[1] + len > all_bytes {
+        return Err(Error::too_many_requests(
+            "too many tool calls wait for approval: try again later",
+        ));
+    }
+    if !fair(mine_runs, all, before[0], mine[0], mine[0] + 1)
+        || !fair(mine_bytes, all_bytes, before[1], mine[1], mine[1] + len)
+    {
+        return Err(Error::too_many_requests(
+            "many tool calls wait for approval and this caller already has its share of \
+             them: wait for decisions on them (or for them to expire) before asking again",
+        ));
+    }
+    Ok(())
+}
+
+/// Whether a caller holding `mine_before` (runs or bytes) and `mine_after`
+/// with the new run stays within its share, when the store held `before`
+/// of `all` and a caller may hold `cap`: see [`admit`].
+fn fair(cap: usize, all: usize, before: usize, mine_before: usize, mine_after: usize) -> bool {
+    let high = all / 2;
+    mine_before == 0
+        || before <= high
+        || (mine_after as u128) * ((all - high) as u128)
+            <= (cap as u128) * (all.saturating_sub(before) as u128)
+}
+
 /// Paused runs in this instance's memory: at most 10 000 runs and 256 MiB,
-/// 100 runs and 16 MiB of one caller; a run that would pause beyond that
-/// is refused (`429`).
+/// 100 runs and 16 MiB of one caller, and past half full a caller's fair
+/// share of what is left ([`admit`]); a run that would pause beyond that is
+/// refused (`429`).
 pub struct MemoryApprovalStore {
     runs: Mutex<HashMap<String, Stored>>,
     limits: [usize; 4],
@@ -183,30 +233,16 @@ impl MemoryApprovalStore {
         let now = Instant::now();
         runs.retain(|_, s| s.until > now);
         if let Some(owner) = owner {
-            let [all, all_bytes, mine, mine_bytes] = self.limits;
-            let (mut n, mut bytes, mut n_mine, mut bytes_mine) = (1, value.len(), 1, value.len());
-            for (key, s) in runs.iter() {
-                if key == id {
-                    continue;
-                }
-                n += 1;
-                bytes += s.value.len();
+            let (mut before, mut mine) = ([0, 0], [0, 0]);
+            for (_, s) in runs.iter().filter(|(key, _)| *key != id) {
+                before[0] += 1;
+                before[1] += s.value.len();
                 if s.owner.as_deref() == Some(owner) {
-                    n_mine += 1;
-                    bytes_mine += s.value.len();
+                    mine[0] += 1;
+                    mine[1] += s.value.len();
                 }
             }
-            if n_mine > mine || bytes_mine > mine_bytes {
-                return Err(Error::too_many_requests(
-                    "too many tool calls of this caller wait for approval: wait for decisions \
-                     on them (or for them to expire) before asking again",
-                ));
-            }
-            if n > all || bytes > all_bytes {
-                return Err(Error::too_many_requests(
-                    "too many tool calls wait for approval on this instance: try again later",
-                ));
-            }
+            admit(self.limits, before, mine, value.len())?;
         }
         runs.insert(
             id.to_string(),
@@ -829,13 +865,74 @@ mod tests {
             .await
             .unwrap_err();
         assert!(s.take("reply:a1").await.unwrap().is_some());
-        s.put_paused("a3", "ann", "x".into(), ttl).await.unwrap();
+        // Past half full ann, who still waits on a2, is beyond its share;
+        // a caller without waiting runs still pauses.
+        s.put_paused("a3", "ann", "x".into(), ttl)
+            .await
+            .unwrap_err();
+        s.put_paused("d1", "dee", "x".into(), ttl).await.unwrap();
         // Expired runs do not count.
         let s = MemoryApprovalStore::with_limits([4, 1000, 1, 100]);
         s.put_paused("e1", "eve", "x".into(), Duration::ZERO)
             .await
             .unwrap();
         s.put_paused("e2", "eve", "x".into(), ttl).await.unwrap();
+    }
+
+    /// F-019: callers at their own share cannot fill the store for
+    /// everybody: past half full a caller that already waits gets a share
+    /// that shrinks as the store fills, a caller without waiting runs still
+    /// pauses.
+    #[tokio::test]
+    async fn callers_at_their_share_leave_room_for_others() {
+        let ttl = Duration::from_secs(60);
+        // Runs: 10 callers at 100 runs each would fill 1000.
+        let s = MemoryApprovalStore::with_limits([1000, 1 << 40, 100, 1 << 40]);
+        let mut held = 0;
+        for a in 0..10 {
+            for i in 0..100 {
+                if s.put_paused(&format!("a{a}-{i}"), &format!("a{a}"), "x".into(), ttl)
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+                held += 1;
+            }
+        }
+        assert!(held < 1000, "{held}");
+        s.put_paused("new", "newcomer", "x".into(), ttl)
+            .await
+            .unwrap();
+        // Bytes: 10 callers at 100 bytes each would fill 1000.
+        let s = MemoryApprovalStore::with_limits([1 << 20, 1000, 1 << 20, 100]);
+        for a in 0..10 {
+            for i in 0..10 {
+                let id = format!("b{a}-{i}");
+                if s.put_paused(&id, &format!("b{a}"), "x".repeat(10), ttl)
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        }
+        s.put_paused("new", "newcomer", "x".repeat(10), ttl)
+            .await
+            .unwrap();
+    }
+
+    #[test]
+    fn fair_share_shrinks_as_the_store_fills() {
+        // Up to half full only the caller's own bound counts.
+        assert!(fair(100, 1000, 500, 99, 100));
+        // A caller without waiting runs always gets one.
+        assert!(fair(100, 1000, 999, 0, 1));
+        // Past half full the share falls from 100 towards 0.
+        assert!(fair(100, 1000, 750, 49, 50));
+        assert!(!fair(100, 1000, 750, 50, 51));
+        assert!(!fair(100, 1000, 999, 1, 2));
+        assert!(!fair(100, 1000, 1000, 1, 2));
     }
 
     #[test]

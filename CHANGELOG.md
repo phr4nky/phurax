@@ -802,6 +802,9 @@ All notable changes to this project are documented here. The format follows
 - `cargo-phurax` runs as `cargo-phurax <command>` as well as `cargo phurax <command>`.
 
 ### Security
+- LLM: 100 callers at their own bound of 100 waiting tool calls (or 16 at 16 MiB) filled the
+  memory approval store for everybody. Past half full a caller that already waits now gets a share
+  of the room left that shrinks as the store fills; a caller without waiting calls still pauses.
 - LLM: a renderer drops a Markdown reference definition, and with it the `>` the answer guard read
   as the end of a tag; the browser then read a following `</div …>`, `<!-- … -->` or `<? … ?>` as
   the rest of that tag and loaded an attribute such as `background=` from any host. Their

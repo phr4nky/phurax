@@ -800,8 +800,9 @@ let reply = self.agent.approval_reply(&principal, &id).await?;
   get `404`, so a replayed approval never runs a tool twice. The approved tool runs as the
   original caller, with its access rule checked again.
 - Paused runs wait in `[llm.approvals] store = "memory"` (one instance; at most 100 waiting
-  calls and 16 MiB per caller, 10 000 and 256 MiB in all: beyond that a run that would pause
-  ends with `429`) or `"redis"` (shared,
+  calls and 16 MiB per caller, 10 000 and 256 MiB in all, and past half full a caller that already
+  waits gets a share of the room left that shrinks as the store fills, while a caller without
+  waiting calls still gets one: beyond that a run that would pause ends with `429`) or `"redis"` (shared,
   feature `redis`, keys under `phurax:<app.namespace>:llm:approval:`) for `ttl_secs` (default
   86400); with `app.store_secret` the runs carry an HMAC like sessions, so a Redis writer without
   the secret cannot plant one (in prod `store = "redis"` does not start without the secret: a
