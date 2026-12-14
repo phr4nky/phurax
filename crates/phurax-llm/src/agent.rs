@@ -1029,17 +1029,7 @@ impl Agent {
         offered: &[Offered<'_>],
         call: &Call,
     ) -> (VerdictKind, String) {
-        let mut asked = String::new();
-        for turn in run.chat.messages.iter().filter(|t| t.role == Role::User) {
-            for part in &turn.parts {
-                if let Part::Text(text) = part {
-                    asked.push_str(text.trim());
-                    asked.push_str("\n---\n");
-                }
-            }
-        }
-        let keep = asked.chars().count().saturating_sub(20_000);
-        let asked: String = asked.chars().skip(keep).collect();
+        let asked = asked_by_user(&run.chat);
         let description = offered
             .iter()
             .find(|t| t.spec.name == call.name)
@@ -1804,6 +1794,24 @@ impl std::fmt::Debug for Agent {
             )
             .finish()
     }
+}
+
+/// What the user asked, for the auto-approval reviewer: the text of user
+/// turns (the last 20 000 characters), never tool results, nor text the
+/// server did not verify as the user's ([`Part::Quoted`]: what an AG-UI
+/// client says the agent replied earlier).
+pub(crate) fn asked_by_user(chat: &Chat) -> String {
+    let mut asked = String::new();
+    for turn in chat.messages.iter().filter(|t| t.role == Role::User) {
+        for part in &turn.parts {
+            if let Part::Text(text) = part {
+                asked.push_str(text.trim());
+                asked.push_str("\n---\n");
+            }
+        }
+    }
+    let keep = asked.chars().count().saturating_sub(20_000);
+    asked.chars().skip(keep).collect()
 }
 
 #[cfg(test)]

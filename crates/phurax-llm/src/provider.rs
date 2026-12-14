@@ -418,12 +418,28 @@ fn anthropic_content(turn: &Turn) -> Value {
     if let [Part::Text(text)] = turn.parts.as_slice() {
         return json!(text);
     }
+    // Text only (quoted earlier replies and the user's text): one string.
+    if turn
+        .parts
+        .iter()
+        .all(|p| matches!(p, Part::Text(_) | Part::Quoted(_)))
+    {
+        return json!(
+            turn.parts
+                .iter()
+                .filter_map(|p| match p {
+                    Part::Text(t) | Part::Quoted(t) => Some(t.as_str()),
+                    _ => None,
+                })
+                .collect::<String>()
+        );
+    }
     let blocks: Vec<Value> = turn
         .parts
         .iter()
         .filter_map(|p| match p {
-            Part::Text(t) if t.is_empty() => None,
-            Part::Text(t) => Some(json!({"type": "text", "text": t})),
+            Part::Text(t) | Part::Quoted(t) if t.is_empty() => None,
+            Part::Text(t) | Part::Quoted(t) => Some(json!({"type": "text", "text": t})),
             Part::Image(image) => Some(json!({
                 "type": "image",
                 "source": {"type": "base64", "media_type": image.media_type(), "data": image.base64()},
@@ -958,7 +974,7 @@ impl OpenAi {
                 .parts
                 .iter()
                 .filter_map(|p| match p {
-                    Part::Text(t) => Some(t.as_str()),
+                    Part::Text(t) | Part::Quoted(t) => Some(t.as_str()),
                     _ => None,
                 })
                 .collect();
@@ -1337,7 +1353,7 @@ fn texts(turn: &Turn) -> String {
     turn.parts
         .iter()
         .map(|p| match p {
-            Part::Text(t) => t.clone(),
+            Part::Text(t) | Part::Quoted(t) => t.clone(),
             Part::Image(image) => format!("[{image:?}]"),
             Part::ToolUse { input, .. } => input.to_string(),
             Part::ToolResult { content, .. } => content.clone(),

@@ -3859,6 +3859,42 @@ tools = ["search_tickets", "poisoned", "chatty", "not_offered"]
         assert_eq!(description(4), "Searches tickets. Alice's view.");
     }
 
+    /// F-010: without `as_user` every caller uses the application's
+    /// identity, but not one shared remote session: each tenant (and
+    /// caller) gets its own `Mcp-Session-Id`, so state a server keeps per
+    /// session never passes from one tenant to another.
+    #[tokio::test]
+    async fn application_sessions_are_kept_per_caller() {
+        let (fake, llm) = fake().await;
+        let (remote, base) = remote().await;
+        let agent = agent(mcp_config(&llm, &base, "any_caller = true")).await;
+        for tenant in ["acme", "globex", "acme"] {
+            fake.queue(
+                200,
+                tool_use(json!([
+                    {"type": "tool_use", "id": "t1", "name": "tickets__search_tickets", "input": {"q": "x"}},
+                ])),
+            );
+            fake.queue(200, anthropic_text("Done.", 10, 5));
+            let reply = agent.run(&support(tenant), "Search").await.unwrap();
+            assert!(reply.steps[0].ok);
+        }
+        let seen = remote.seen.lock().unwrap();
+        let tool_calls: Vec<(&str, &str)> = seen
+            .iter()
+            .filter(|(m, _, _)| m == "tools/call")
+            .map(|(_, s, a)| (s.as_str(), a.as_str()))
+            .collect();
+        assert_eq!(tool_calls.len(), 3);
+        assert_ne!(tool_calls[0].0, tool_calls[1].0, "{tool_calls:?}");
+        assert_eq!(tool_calls[0].0, tool_calls[2].0, "{tool_calls:?}");
+        // Still as the application: no caller's credentials.
+        assert!(
+            tool_calls.iter().all(|(_, a)| a.is_empty()),
+            "{tool_calls:?}"
+        );
+    }
+
     /// Callers are told apart by tenant and subject together.
     #[test]
     fn caller_keys_never_collide() {

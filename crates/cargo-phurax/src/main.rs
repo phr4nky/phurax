@@ -2966,6 +2966,9 @@ fn isolated_deny_config(source: Option<(&Path, &str)>) -> Result<(String, Vec<St
     let doc = parse_checkout_toml(path, text)?;
     for (key, item) in doc.iter() {
         if DENY_POLICY_TABLES.contains(&key) {
+            if key == "graph" {
+                check_deny_targets(path, item)?;
+            }
             out.insert(key, item.clone());
         } else if key == "advisories" {
             let table = item
@@ -2985,6 +2988,37 @@ fn isolated_deny_config(source: Option<(&Path, &str)>) -> Result<(String, Vec<St
         }
     }
     Ok((out.to_string(), dropped))
+}
+
+/// Refuses a `[graph] targets` entry (a target triple, or a table with
+/// one in `triple`) that is empty or starts with `-`: cargo-deny passes
+/// each one on to `cargo fetch --target`, where it would be read as an
+/// option. The error does not quote the entry.
+fn check_deny_targets(path: &Path, graph: &Item) -> Result<()> {
+    let Some(targets) = graph.as_table_like().and_then(|t| t.get("targets")) else {
+        return Ok(());
+    };
+    let bad = || anyhow::anyhow!("{}: graph.targets holds a non-target", path.display());
+    let ok = |t: Option<&str>| t.is_some_and(|t| !t.is_empty() && !t.starts_with('-'));
+    if let Some(tables) = targets.as_array_of_tables() {
+        for t in tables {
+            if !ok(t.get("triple").and_then(Item::as_str)) {
+                return Err(bad());
+            }
+        }
+        return Ok(());
+    }
+    let list = targets.as_array().ok_or_else(bad)?;
+    for entry in list {
+        let triple = match entry {
+            toml_edit::Value::InlineTable(t) => t.get("triple").and_then(|v| v.as_str()),
+            v => v.as_str(),
+        };
+        if !ok(triple) {
+            return Err(bad());
+        }
+    }
+    Ok(())
 }
 
 /// The advisory ids `[advisories] ignore` of the project's
@@ -3415,6 +3449,44 @@ mod tests {
         assert_eq!(isolated_deny_config(None).unwrap().0.trim(), "");
         // Not TOML: refused, not passed on.
         assert!(isolated_deny_config(Some((p, "[advisories"))).is_err());
+    }
+
+    /// A `[graph] targets` entry of the checkout's deny.toml that is empty
+    /// or starts with `-` is refused: cargo-deny passes each one on to
+    /// `cargo fetch --target`, where it would be read as an option.
+    #[test]
+    fn isolated_deny_config_refuses_targets_that_read_as_options() {
+        use super::isolated_deny_config;
+        let p = std::path::Path::new("deny.toml");
+        for text in [
+            "[graph]\ntargets = [\"--config=build.rustc-wrapper='x'\"]\n",
+            "[graph]\ntargets = [\"-Zunstable-options\"]\n",
+            "[graph]\ntargets = [\"\"]\n",
+            "[graph]\ntargets = [{ triple = \"--config=x\" }]\n",
+            "[graph]\ntargets = [{ triple = \"\" }]\n",
+            "[graph]\ntargets = [{ features = [\"x\"] }]\n",
+            "[graph]\ntargets = [1]\n",
+            "[graph]\ntargets = \"--config=x\"\n",
+            "graph.targets = [\"--config=x\"]\n",
+            "graph = { targets = [\"--config=x\"] }\n",
+            "[[graph.targets]]\ntriple = \"--config=x\"\n",
+        ] {
+            let err = isolated_deny_config(Some((p, text)))
+                .map(|(out, _)| out)
+                .expect_err(text);
+            let err = format!("{err:#}");
+            assert!(err.contains("graph.targets"), "{err}");
+            assert!(!err.contains("--config"), "{err}");
+        }
+        for text in [
+            "[graph]\ntargets = [\"x86_64-unknown-linux-gnu\", \
+             { triple = \"aarch64-apple-darwin\", features = [\"neon\"] }]\n",
+            "[[graph.targets]]\ntriple = \"x86_64-unknown-linux-gnu\"\n",
+            "[graph]\nall-features = true\n",
+        ] {
+            let (out, _) = isolated_deny_config(Some((p, text))).unwrap();
+            assert!(out.contains("graph"), "{out}");
+        }
     }
 
     #[test]

@@ -263,7 +263,8 @@ enum Refused {
     /// A CMap or Type1 font program is nested deeper than
     /// `fonts::MAX_NESTING` (its parser would overflow the stack).
     FontNesting,
-    /// A simple font has widths for more than the 256 codes it can show.
+    /// A simple (or Type3) font has widths for more than the 256 codes it
+    /// can show.
     FontWidths,
     /// Objects that are only a reference to another one follow each other
     /// more than `MAX_REFERENCE_CHAIN` times, or in a circle.
@@ -319,8 +320,8 @@ impl Refused {
                 fonts::MAX_NESTING
             ),
             Refused::FontWidths => {
-                "one of its simple fonts has more than 256 /Widths (a simple font shows at most \
-                 256 codes: a hostile or broken file)"
+                "one of its simple or Type3 fonts has more than 256 /Widths (such a font shows \
+                 at most 256 codes: a hostile or broken file)"
                     .into()
             }
             Refused::References => format!(
@@ -867,8 +868,10 @@ fn unlzw(input: &[u8], max: usize, early_change: bool) -> Option<Vec<u8>> {
 /// The parser decodes and parses each drawn XObject again at every draw,
 /// loads each font again for every name a page selects it by (parsing its
 /// CMaps and Type1 program, filling a map entry for every code of its
-/// `/ToUnicode`, held until the next page, and building a simple font's
-/// encoding and widths; see `fonts`), processes every byte of text shown,
+/// `/ToUnicode`, held until the next page, building a simple font's
+/// encoding and widths, and a CIDFont's width map with an entry for every
+/// element of every `/W` array each pair names, also held; see `fonts`),
+/// processes every byte of text shown,
 /// walks every code range of a Type0 `/Encoding` for it and sorts a
 /// simple font's width map when its code has no width, decodes a colour profile at
 /// every `cs`/`CS` and copies the whole graphics state (profiles, colours,
@@ -1506,6 +1509,13 @@ impl<'a> Work<'a> {
         let mut load = FontLoad::default();
         if let Ok(dict) = doc.dereference(font).and_then(|(_, f)| f.as_dict()) {
             self.simple_font(dict, &mut load);
+            let entries = self.cid_widths(dict);
+            load.work = load
+                .work
+                .saturating_add(entries.saturating_mul(fonts::WIDTH_ENTRY_WORK));
+            load.maps = load
+                .maps
+                .saturating_add(entries.saturating_mul(fonts::WIDTH_ENTRY_BYTES));
         }
         let mut seen = HashSet::new();
         let mut parsed = HashSet::new();
@@ -1570,10 +1580,55 @@ impl<'a> Work<'a> {
         load
     }
 
+    /// The entries pdf-extract 0.12 puts into a Type0 font's width map when
+    /// it builds the font (once for every name a page selects it by): for
+    /// each `c [w1 w2 ...]` of its CIDFont's `/W`, every element of the
+    /// array, which is read again for each pair that names it (one shared
+    /// array named by K pairs is K times its length). A `c_first c_last w`
+    /// range adds none (pdf-extract reads it as an empty range). Counted
+    /// once for each font object (`font_load`); the map's entries are
+    /// charged at what they cost each time the font is built.
+    fn cid_widths(&self, font: &'a pdf_extract::Dictionary) -> usize {
+        use pdf_extract::Object;
+
+        let doc = self.doc;
+        let deref = |o: &'a Object| doc.dereference(o).map_or(o, |(_, o)| o);
+        let is_type0 = font
+            .get(b"Subtype")
+            .is_ok_and(|o| matches!(deref(o), Object::Name(n) if n == b"Type0"));
+        if !is_type0 {
+            return 0;
+        }
+        let Some(w) = font
+            .get(b"DescendantFonts")
+            .ok()
+            .and_then(|d| deref(d).as_array().ok())
+            .and_then(|d| d.first())
+            .and_then(|c| deref(c).as_dict().ok())
+            .and_then(|c| c.get(b"W").ok())
+            .and_then(|w| deref(w).as_array().ok())
+        else {
+            return 0;
+        };
+        let mut entries = 0usize;
+        let mut i = 0;
+        while i + 1 < w.len() {
+            if let Object::Array(widths) = deref(&w[i + 1]) {
+                entries = entries.saturating_add(widths.len());
+                i += 2;
+            } else {
+                i += 3;
+            }
+        }
+        entries
+    }
+
     /// What pdf-extract does when it builds a simple font (`Type1`,
-    /// `TrueType`, `MMType1`: not `Type0` or `Type3`), into `load`: the
-    /// build's work (`fonts::simple_font_work`), and its width map, which
-    /// pdf-extract sorts for every character whose code has no width. With
+    /// `TrueType`, `MMType1`, `Type3`: not `Type0`), into `load`: the
+    /// build's work (`fonts::simple_font_work`), and its width map, held
+    /// while the page is read (`fonts::WIDTH_ENTRY_BYTES` per entry) and
+    /// sorted for every character whose code has no width (a `Type3` font
+    /// fails on such a character instead; charged alike). With
     /// `/FirstChar`, `/LastChar` and `/Widths` the map holds the widths
     /// from `/FirstChar` on (more than 256 are refused: a simple font has
     /// 256 codes); otherwise the widths of the core font it is (or stands
@@ -1594,7 +1649,7 @@ impl<'a> Work<'a> {
             _ => None,
         };
         let subtype = name(b"Subtype");
-        if matches!(subtype, Some(b"Type0" | b"Type3")) {
+        if subtype == Some(b"Type0") {
             return;
         }
         let widths = match get(b"Widths") {
@@ -1670,6 +1725,9 @@ impl<'a> Work<'a> {
             differences.map_or(0, Vec::len),
             widths.unwrap_or(0),
         ));
+        load.maps = load
+            .maps
+            .saturating_add(load.widths.saturating_mul(fonts::WIDTH_ENTRY_BYTES));
     }
 
     /// The bytes of an object and (with `follow`) of all objects it refers
@@ -3151,6 +3209,136 @@ mod tests {
         let bytes = font_page(FONT, b"", &shows_code(1, n), 1);
         let err = checks(&bytes, small).unwrap_err();
         assert!(matches!(err, Refused::Work(_)), "{err:?}");
+    }
+
+    /// A font whose widths are one array of `n` zeros (object 8) named `k`
+    /// times, on `pages` pages that also show text in Helvetica (`F0`).
+    /// `Cid`: a Type0 font whose CIDFont `/W` is `[0 8 0 R  n 8 0 R ...]`
+    /// (`k` pairs), selected once per page. `Type3`: one Type3 font with
+    /// `/Widths 8 0 R`, selected under `k` names per page.
+    fn shared_widths(kind: SharedWidths, k: usize, n: usize, pages: usize) -> Vec<u8> {
+        let kids: Vec<String> = (0..pages).map(|i| format!("{} 0 R", 100 + i)).collect();
+        let mut pdf = Pdf::new();
+        pdf.obj(1, b"<< /Type /Catalog /Pages 2 0 R >>")
+            .obj(
+                2,
+                format!(
+                    "<< /Type /Pages /Kids [{}] /Count {pages} >>",
+                    kids.join(" ")
+                )
+                .as_bytes(),
+            )
+            .obj(5, FONT.as_bytes())
+            .obj(8, format!("[{}]", "0 ".repeat(n)).as_bytes());
+        let (fonts, select) = match kind {
+            SharedWidths::Cid => {
+                let pairs: Vec<String> = (0..k).map(|i| format!("{} 8 0 R", i * n)).collect();
+                pdf.obj(
+                    6,
+                    b"<< /Type /Font /Subtype /Type0 /BaseFont /Foo /Encoding /Identity-H \
+                      /DescendantFonts [7 0 R] >>",
+                )
+                .obj(
+                    7,
+                    format!(
+                        "<< /Type /Font /Subtype /CIDFontType2 /BaseFont /Foo /CIDSystemInfo \
+                         << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> \
+                         /FontDescriptor << /Type /FontDescriptor /FontName /Foo /Flags 4 >> \
+                         /DW 1000 /W [{}] >>",
+                        pairs.join(" ")
+                    )
+                    .as_bytes(),
+                );
+                ("/F0 5 0 R /F1 6 0 R".to_owned(), "/F1 12 Tf ".to_owned())
+            }
+            SharedWidths::Type3 => {
+                pdf.obj(
+                    6,
+                    format!(
+                        "<< /Type /Font /Subtype /Type3 /FontBBox [0 0 1 1] \
+                         /FontMatrix [0.001 0 0 0.001 0 0] /CharProcs << >> \
+                         /Encoding << /Type /Encoding /Differences [] >> \
+                         /FirstChar 0 /LastChar {} /Widths 8 0 R >>",
+                        n - 1
+                    )
+                    .as_bytes(),
+                );
+                let names: String = (0..k).map(|i| format!(" /T{i} 6 0 R")).collect();
+                let select: String = (0..k).map(|i| format!("/T{i} 12 Tf ")).collect();
+                (format!("/F0 5 0 R{names}"), select)
+            }
+        };
+        pdf.obj(3, format!("<< /Font << {fonts} >> >>").as_bytes())
+            .stream(
+                4,
+                "",
+                format!("BT {select}/F0 12 Tf 72 700 Td (Hello) Tj ET").as_bytes(),
+            );
+        for i in 0..pages {
+            let n = u32::try_from(100 + i).unwrap();
+            pdf.obj(
+                n,
+                b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources 3 0 R \
+                  /Contents 4 0 R >>",
+            );
+        }
+        pdf.table("/Root 1 0 R")
+    }
+
+    #[derive(Clone, Copy)]
+    enum SharedWidths {
+        Cid,
+        Type3,
+    }
+
+    /// F-014: pdf-extract fills a CIDFont's width map with every element
+    /// of the array after each `/W` code, an array named by many pairs
+    /// once for each (a 25 KB file of 1000 pairs naming one array of 4000
+    /// widths took 300 MB), and builds the font again on every page. The
+    /// map is held and its entries charged per pair and per page.
+    #[test]
+    fn shared_cid_width_arrays_are_charged_for_every_pair() {
+        let small = PdfLimits {
+            work_bytes: 64 * MIB,
+            ..limits()
+        };
+        // 4 million entries: refused before the parser builds them.
+        let bytes = shared_widths(SharedWidths::Cid, 1000, 4000, 1);
+        let err = checks(&bytes, small).unwrap_err();
+        assert!(matches!(err, Refused::Work(_)), "{err:?}");
+        // A tenth of that, by pairs or by widths, is read.
+        for (k, n) in [(100, 4000), (1000, 400)] {
+            let bytes = shared_widths(SharedWidths::Cid, k, n, 1);
+            assert!(extract(&bytes, small).unwrap().contains("Hello"));
+        }
+        // The map is built again on every page: 40,000 entries are read on
+        // 10 pages, refused on 100.
+        let bytes = shared_widths(SharedWidths::Cid, 10, 4000, 10);
+        assert!(extract(&bytes, small).unwrap().contains("Hello"));
+        let bytes = shared_widths(SharedWidths::Cid, 10, 4000, 100);
+        let err = checks(&bytes, small).unwrap_err();
+        assert!(matches!(err, Refused::Work(_)), "{err:?}");
+    }
+
+    /// F-017: a Type3 font is a simple font too; more than 256 `/Widths`
+    /// are refused (pdf-extract built a 4000-entry map for each of 1000
+    /// names, 4.7 times the budget at the smallest budget it was read
+    /// with), and its width map is held for every name a page selects.
+    #[test]
+    fn type3_fonts_with_more_widths_than_codes_are_refused() {
+        let small = PdfLimits {
+            work_bytes: 64 * MIB,
+            ..limits()
+        };
+        let bytes = shared_widths(SharedWidths::Type3, 1000, 4000, 1);
+        let err = checks(&bytes, small).unwrap_err();
+        assert!(matches!(err, Refused::FontWidths), "{err:?}");
+        let bytes = shared_widths(SharedWidths::Type3, 2, 257, 1);
+        let err = checks(&bytes, small).unwrap_err();
+        assert!(matches!(err, Refused::FontWidths), "{err:?}");
+        // 256 widths (every code) are read.
+        let bytes = shared_widths(SharedWidths::Type3, 2, 256, 1);
+        assert!(extract(&bytes, small).unwrap().contains("Hello"));
     }
 
     /// A page that draws form 10 `outer` times; form 10 draws form 11

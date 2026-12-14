@@ -162,6 +162,10 @@ impl Message {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Part {
     Text(String),
+    /// Text in a user turn the server did not verify: what an AG-UI client
+    /// says the agent replied earlier, already wrapped as untrusted. It
+    /// goes to the model as text, never to the auto-approval reviewer.
+    Quoted(String),
     Image(Image),
     ToolUse {
         id: String,
@@ -242,6 +246,17 @@ impl Chat {
     /// Adds a user message.
     pub fn user(mut self, text: impl Into<String>) -> Self {
         self.messages.push(Turn::text(Role::User, text));
+        self
+    }
+
+    /// Adds a user message whose text follows `quoted`, text the server
+    /// did not verify (already wrapped as untrusted): the model gets both,
+    /// the auto-approval reviewer only `text`.
+    pub(crate) fn user_after_quoted(mut self, quoted: String, text: String) -> Self {
+        self.messages.push(Turn {
+            role: Role::User,
+            parts: vec![Part::Quoted(quoted), Part::Text(text)],
+        });
         self
     }
 
@@ -1616,6 +1631,7 @@ impl Llm {
                     .iter()
                     .map(|p| match p {
                         Part::Text(text) => Part::Text(clean(text, &mut redaction)),
+                        Part::Quoted(text) => Part::Quoted(clean(text, &mut redaction)),
                         Part::Image(image) => Part::Image(image.clone()),
                         Part::ToolUse { id, name, input } => {
                             let mut input = input.clone();
@@ -1852,7 +1868,7 @@ impl Prepared<'_> {
                 .iter()
                 .flat_map(|t| &t.parts)
                 .map(|part| match part {
-                    Part::Text(t) => t.chars().count(),
+                    Part::Text(t) | Part::Quoted(t) => t.chars().count(),
                     Part::ToolUse { input, .. } => input.to_string().len(),
                     Part::ToolResult { content, .. } => content.chars().count(),
                     Part::Image(_) => image,
@@ -2394,10 +2410,10 @@ fn redis_approvals(container: &Container) -> Result<Arc<dyn ApprovalStore>> {
     let redis = container.try_get::<phurax_redis::Redis>().ok_or_else(|| {
         Error::config("llm.approvals.store = \"redis\" needs the redis extension (`[redis] url`)")
     })?;
-    Ok(Arc::new(approval::redis_store::RedisApprovalStore {
-        connection: redis.connection(),
-        binding: approval::redis_store::Binding::load(container.config())?,
-    }))
+    Ok(Arc::new(approval::redis_store::RedisApprovalStore::new(
+        redis.connection(),
+        approval::redis_store::Binding::load(container.config())?,
+    )))
 }
 
 #[cfg(not(feature = "redis"))]

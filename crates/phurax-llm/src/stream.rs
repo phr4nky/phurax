@@ -214,42 +214,11 @@ impl Deltas {
             }
             links = crate::markup::link_ranges(text);
         }
-        // Each rule may move the cut into what another one keeps whole:
-        // until none moves it.
-        loop {
-            let was = cut;
-            // A `[` without its `]` may be the start of a placeholder: wait.
-            if self.restore.is_some()
-                && let Some(i) = text[..cut].rfind('[')
-                && !text[i..cut].contains(']')
-                && cut - i < MAX_PLACEHOLDER
-            {
-                cut = i;
-            }
-            // A placeholder whose next characters may still glue onto its
-            // value (`[EMAIL_1]` then `.evil.example`): wait for them.
-            if let Some(r) = &self.restore
-                && let Some(i) = r.undecided(&text[..cut])
-            {
-                cut = i;
-            }
-            // Never cut through a leak, a link or a tag, nor after one the
-            // text ends in (it may go on). Ranges overlap: from the last,
-            // so a cut moved into an earlier one moves again.
-            for r in links
-                .iter()
-                .rev()
-                .chain(leaks_found.iter().rev().map(|(r, _)| r))
-            {
-                if r.start < cut && (cut < r.end || r.end == text.len()) {
-                    cut = r.start;
-                }
-            }
-            cut = before_escapes(text, cut);
-            if cut == was {
-                break;
-            }
-        }
+        let ranges: Vec<std::ops::Range<usize>> = links
+            .into_iter()
+            .chain(leaks_found.into_iter().map(|(r, _)| r))
+            .collect();
+        let (cut, _) = settle(text, cut, self.restore.as_ref(), ranges);
         if text.len() - cut > MAX_HELD {
             self.force(held);
             return;
@@ -363,6 +332,75 @@ fn before_escapes(text: &str, mut cut: usize) -> usize {
         cut -= 1;
     }
     cut
+}
+
+/// Where text held by a stream may be cut, at or before `cut`: each rule
+/// may move the cut into what another one keeps whole, until none moves
+/// it. Also returns the steps it took (for tests): the cut only moves
+/// back, so each rule goes on from where it stopped instead of starting
+/// over, and the steps stay linear in the text.
+fn settle(
+    text: &str,
+    mut cut: usize,
+    restore: Option<&pii::Redaction>,
+    mut ranges: Vec<std::ops::Range<usize>>,
+) -> (usize, usize) {
+    // By start, with the furthest end of each and all before it: once
+    // that lies at or before the cut, no earlier range holds it.
+    ranges.sort_by_key(|r| r.start);
+    let reach: Vec<usize> = ranges
+        .iter()
+        .scan(0, |far, r| {
+            *far = (*far).max(r.end);
+            Some(*far)
+        })
+        .collect();
+    let mut steps = 0;
+    loop {
+        steps += 1;
+        let was = cut;
+        // A `[` without its `]` may be the start of a placeholder: wait
+        // (and before an earlier one that, without its `]`, holds it).
+        if restore.is_some() {
+            loop {
+                let from = cut.saturating_sub(MAX_PLACEHOLDER - 1);
+                let window = &text.as_bytes()[from..cut];
+                let open = window.iter().rposition(|&b| b == b'[');
+                steps += window.len() - open.unwrap_or(0);
+                match open {
+                    Some(i) if !window[i..].contains(&b']') => cut = from + i,
+                    _ => break,
+                }
+            }
+        }
+        // A placeholder whose next characters may still glue onto its
+        // value (`[EMAIL_1]` then `.evil.example`): wait for them.
+        if let Some(r) = restore
+            && let Some(i) = r.undecided(&text[..cut])
+        {
+            cut = i;
+        }
+        // Never cut through a leak, a link or a tag, nor after one the
+        // text ends in (it may go on). Ranges overlap: from the last,
+        // so a cut moved into an earlier one moves again. A range passed
+        // over lies after the cut it ends at: none is read twice.
+        let mut k = ranges.partition_point(|r| r.start < cut);
+        while k > 0 {
+            steps += 1;
+            if reach[k - 1] <= cut && cut < text.len() {
+                break;
+            }
+            let r = &ranges[k - 1];
+            if r.start < cut && (cut < r.end || r.end == text.len()) {
+                cut = r.start;
+            }
+            k -= 1;
+        }
+        cut = before_escapes(text, cut);
+        if cut == was {
+            return (cut, steps);
+        }
+    }
 }
 
 /// Drops the text of a private key whose beginning was withheld, up to its
@@ -644,6 +682,32 @@ mod tests {
             out.push(t);
         }
         out
+    }
+
+    /// F-011/F-021: a streamed answer keeps the placeholder in each CSS
+    /// URL variant of a `<style>` element, wherever it is cut (no answer
+    /// guard: the restore alone).
+    #[test]
+    fn placeholders_in_streamed_css_stay() {
+        let redactor = pii::Redactor::standard();
+        let mut redaction = pii::Redaction::default();
+        let _ = redactor.redact("ada@example.com", &mut redaction);
+        for t in crate::pii::tests::CSS_URL_VARIANTS {
+            for step in [1, 3, 7] {
+                let (tx, mut rx) = mpsc::unbounded_channel();
+                let deltas = Deltas::new(tx, Some(redaction.clone()), None);
+                let chars: Vec<char> = t.chars().collect();
+                for piece in chars.chunks(step) {
+                    deltas.push(&piece.iter().collect::<String>());
+                }
+                deltas.flush();
+                let all = collect(&mut rx).concat();
+                assert!(
+                    !all.contains("ada@") && all.contains("[EMAIL_1]"),
+                    "{t} -> {all}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -1047,6 +1111,29 @@ mod tests {
     /// A stream whose held text the reader cannot judge within its budget
     /// is not held to the end and not read again on every piece: held text
     /// stays bounded and the work linear.
+    /// F-037: a `[` before each of many tags (`[<b> [<b> …`) moved the cut
+    /// back one `[` per round, and each round went through every tag:
+    /// quadratic. Settling the cut now takes steps linear in the text.
+    #[test]
+    fn the_cut_settles_in_linear_steps() {
+        let redactor = pii::Redactor::standard();
+        let mut redaction = pii::Redaction::default();
+        let _ = redactor.redact("ann@example.com", &mut redaction);
+        for n in [1_000, 10_000] {
+            let text = "[<b> ".repeat(n);
+            let ranges = crate::markup::link_ranges(&text);
+            assert!(ranges.len() >= n, "{}", ranges.len());
+            let (cut, steps) = settle(&text, text.len(), Some(&redaction), ranges);
+            assert_eq!(cut, 0);
+            assert!(steps <= 4 * text.len(), "{n}: {steps} steps");
+        }
+        // The cut is still kept out of placeholders and tags.
+        let text = "ok [EMAIL_1] <a href=\"x\">y</a> [EMA";
+        let ranges = crate::markup::link_ranges(text);
+        let (cut, _) = settle(text, text.len(), Some(&redaction), ranges);
+        assert_eq!(&text[..cut], "ok [EMAIL_1] <a href=\"x\">y</a> ");
+    }
+
     #[test]
     fn held_text_is_bounded_and_read_in_linear_time() {
         let words = "word ".repeat(40_000);

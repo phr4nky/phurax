@@ -62,7 +62,7 @@
 //! ticket_store = "memory"     # or "redis" (feature `redis`) for several instances
 //! ```
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::future::Future;
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
@@ -485,6 +485,21 @@ pub trait TicketStore: Send + Sync + 'static {
     /// Removes and returns the value, `None` if unknown or expired.
     fn take<'a>(&'a self, ticket: &'a str) -> BoxFuture<'a, Result<Option<Vec<u8>>>>;
 
+    /// Stores a ticket of `subject` (counted by [`hold`](Self::hold)). A
+    /// bounded store uses the subject to share its room fairly: when full,
+    /// the account holding the most gives up its oldest ticket. The default
+    /// stores it like [`put`](Self::put).
+    fn put_for<'a>(
+        &'a self,
+        subject: &'a str,
+        ticket: &'a str,
+        value: Vec<u8>,
+        ttl: Duration,
+    ) -> BoxFuture<'a, Result<()>> {
+        let _ = subject;
+        self.put(ticket, value, ttl)
+    }
+
     /// Counts one more unused ticket for `subject` and returns how many it
     /// now holds. The count expires `ttl` after the last ticket was issued
     /// (by then every one of them has expired). The default counts nothing:
@@ -500,11 +515,51 @@ pub trait TicketStore: Send + Sync + 'static {
 }
 
 /// Tickets in the memory of this instance: enough for a single instance or
-/// sticky sessions. Holds at most `max` unused tickets.
+/// sticky sessions. Holds at most `max` unused tickets. When full, a ticket
+/// of an account ends the oldest unused ticket of the account holding the
+/// most (if that holds at least two more), so accounts that together fill
+/// the store at their per-subject share cannot lock others out.
 pub struct MemoryTicketStore {
     max: usize,
-    tickets: Mutex<HashMap<String, (Instant, Vec<u8>)>>,
+    tickets: Mutex<Tickets>,
     held: Mutex<HashMap<String, (Instant, u64)>>,
+}
+
+#[derive(Default)]
+struct Tickets {
+    /// Expiry, value and subject (`""`: stored without one).
+    entries: HashMap<String, (Instant, Vec<u8>, String)>,
+    /// Ticket keys per subject, oldest first (may hold used ones).
+    by_subject: HashMap<String, VecDeque<String>>,
+}
+
+impl Tickets {
+    /// Drops keys of tickets used or expired from the per-subject lists.
+    fn prune(&mut self) {
+        let entries = &self.entries;
+        self.by_subject.retain(|_, keys| {
+            keys.retain(|k| entries.contains_key(k));
+            !keys.is_empty()
+        });
+    }
+
+    /// Ends the oldest ticket of the subject holding the most, if it holds
+    /// at least two more than `held`; its subject, or `None`.
+    fn drop_from_largest(&mut self, held: usize) -> Option<String> {
+        self.prune();
+        let (n, subject) = self
+            .by_subject
+            .iter()
+            .map(|(s, keys)| (keys.len(), s))
+            .max_by_key(|(n, _)| *n)?;
+        if n < held.saturating_add(2) {
+            return None;
+        }
+        let subject = subject.clone();
+        let old = self.by_subject.get_mut(&subject)?.pop_front()?;
+        self.entries.remove(&old);
+        Some(subject)
+    }
 }
 
 impl MemoryTicketStore {
@@ -512,7 +567,7 @@ impl MemoryTicketStore {
     pub fn new(max: usize) -> Self {
         Self {
             max,
-            tickets: Mutex::new(HashMap::new()),
+            tickets: Mutex::new(Tickets::default()),
             held: Mutex::new(HashMap::new()),
         }
     }
@@ -525,16 +580,56 @@ impl TicketStore for MemoryTicketStore {
         value: Vec<u8>,
         ttl: Duration,
     ) -> BoxFuture<'a, Result<()>> {
+        self.put_for("", ticket, value, ttl)
+    }
+
+    fn put_for<'a>(
+        &'a self,
+        subject: &'a str,
+        ticket: &'a str,
+        value: Vec<u8>,
+        ttl: Duration,
+    ) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
             let now = Instant::now();
-            let mut tickets = self.tickets.lock().unwrap_or_else(|e| e.into_inner());
-            if tickets.len() >= self.max {
-                tickets.retain(|_, (expires, _)| *expires > now);
+            let mut guard = self.tickets.lock().unwrap_or_else(|e| e.into_inner());
+            let tickets = &mut *guard;
+            if tickets.entries.len() >= self.max {
+                tickets.entries.retain(|_, (expires, ..)| *expires > now);
             }
-            if tickets.len() >= self.max {
-                return Err(Error::unavailable("too many unused WebSocket tickets"));
+            // The subject's list loses its used tickets (and stays short).
+            let held = if subject.is_empty() {
+                usize::MAX
+            } else {
+                let entries = &tickets.entries;
+                tickets.by_subject.get_mut(subject).map_or(0, |keys| {
+                    keys.retain(|k| entries.contains_key(k));
+                    keys.len()
+                })
+            };
+            if tickets.entries.len() >= self.max {
+                let Some(evicted) = tickets.drop_from_largest(held) else {
+                    return Err(Error::unavailable("too many unused WebSocket tickets"));
+                };
+                // Its count gives the ended ticket back.
+                let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(entry) = held.get_mut(&evicted) {
+                    entry.1 = entry.1.saturating_sub(1);
+                }
             }
-            tickets.insert(ticket.to_string(), (now + ttl, value));
+            tickets
+                .entries
+                .insert(ticket.to_string(), (now + ttl, value, subject.to_string()));
+            if !subject.is_empty() {
+                tickets
+                    .by_subject
+                    .entry(subject.to_string())
+                    .or_default()
+                    .push_back(ticket.to_string());
+                if tickets.by_subject.len() > 2 * self.max + 16 {
+                    tickets.prune();
+                }
+            }
             Ok(())
         })
     }
@@ -543,9 +638,10 @@ impl TicketStore for MemoryTicketStore {
         Box::pin(async move {
             let mut tickets = self.tickets.lock().unwrap_or_else(|e| e.into_inner());
             Ok(tickets
+                .entries
                 .remove(ticket)
-                .filter(|(expires, _)| *expires > Instant::now())
-                .map(|(_, v)| v))
+                .filter(|(expires, ..)| *expires > Instant::now())
+                .map(|(_, v, _)| v))
         })
     }
 
@@ -661,6 +757,7 @@ pub struct WsTickets {
     ttl: Duration,
     max_per_subject: u64,
     checks: Option<Arc<phurax_core::CredentialChecks>>,
+    permissions: Option<Arc<phurax_core::PermissionMap>>,
 }
 
 impl WsTickets {
@@ -672,7 +769,18 @@ impl WsTickets {
             ttl,
             max_per_subject: 20,
             checks: None,
+            permissions: None,
         }
+    }
+
+    /// The application's `[auth.permissions]` mapping: a ticket carries the
+    /// principal's permissions without those the mapping added, and the
+    /// mapping in force on redemption adds them again, so a reduced mapping
+    /// also reduces tickets issued before it (with a store that outlives a
+    /// restart). `phurax` wires it in.
+    pub fn permission_map(mut self, map: Arc<phurax_core::PermissionMap>) -> Self {
+        self.permissions = Some(map);
+        self
     }
 
     /// Asks `checks` on redemption whether the credential the ticket was
@@ -729,8 +837,21 @@ impl WsTickets {
             uuid::Uuid::new_v4().simple(),
             uuid::Uuid::new_v4().simple()
         );
-        let value = serde_json::to_vec(&Carried::from(principal)).map_err(Error::internal)?;
-        self.store.put(&ticket, value, self.ttl).await?;
+        let mut carried = Carried::from(principal);
+        if let Some(map) = &self.permissions {
+            // Without the mapped permissions: redemption maps again. One the
+            // principal also has of its own is dropped too and comes back
+            // only while the mapping still grants it (fewer, never more).
+            let mut mapped = Principal::new(principal.subject.clone(), principal.roles.clone());
+            map.apply(&mut mapped);
+            carried
+                .permissions
+                .retain(|perm| !mapped.permissions.contains(perm));
+        }
+        let value = serde_json::to_vec(&carried).map_err(Error::internal)?;
+        self.store
+            .put_for(&principal.subject, &ticket, value, self.ttl)
+            .await?;
         Ok(WsTicket {
             protocol: format!("{TICKET_PROTOCOL_PREFIX}{ticket}"),
             expires_in_secs: self.ttl.as_secs(),
@@ -774,7 +895,12 @@ impl WsTickets {
             tracing::warn!(target: "phurax::audit", action = "websocket.refused", subject = %carried.subject, with_certificate = presented.is_some(), "WebSocket ticket refused: the token's client certificate (cnf.x5t#S256) is not the connection's");
             return Ok(None);
         }
-        let principal: Principal = carried.into();
+        let mut principal: Principal = carried.into();
+        // The mapping in force now, as on every other request (the ticket's
+        // principal is set after the mapping layer has run).
+        if let Some(map) = &self.permissions {
+            map.apply(&mut principal);
+        }
         if let Some(checks) = &self.checks {
             let ended = match checks.still_valid(&principal).await {
                 Ok(valid) => valid == Some(false),
@@ -830,6 +956,7 @@ impl Component for WsTickets {
                 ttl: t.ttl,
                 max_per_subject: t.max_per_subject,
                 checks: t.checks.clone(),
+                permissions: t.permissions.clone(),
             })
         })
     }
@@ -1245,6 +1372,74 @@ mod tests {
         )
     }
 
+    /// Accounts that together fill the memory store at their per-subject
+    /// share cannot lock others out: a new user's ticket ends the oldest
+    /// unused ticket of the account holding the most.
+    #[tokio::test]
+    async fn many_accounts_at_their_share_cannot_lock_out_others() {
+        let tickets = WsTickets::new(Arc::new(MemoryTicketStore::new(6)), Duration::from_secs(30))
+            .max_per_subject(3);
+        let user = |s: &str| Principal::new(s, BTreeSet::<String>::new());
+        let mut flood = Vec::new();
+        for who in ["TEST-mallory", "TEST-trudy"] {
+            for _ in 0..3 {
+                flood.push(tickets.issue(&user(who)).await.unwrap());
+            }
+        }
+        let alice = tickets.issue(&user("alice")).await.unwrap();
+        let bob = tickets.issue(&user("bob")).await.unwrap();
+        // The floods lost their own oldest tickets, and cannot take the
+        // places back.
+        assert!(tickets.issue(&user("TEST-mallory")).await.is_err());
+        assert!(
+            tickets
+                .redeem(ticket_of(&flood[0]))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            tickets
+                .redeem(ticket_of(&flood[3]))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            tickets
+                .redeem(ticket_of(&alice))
+                .await
+                .unwrap()
+                .unwrap()
+                .subject,
+            "alice"
+        );
+        assert_eq!(
+            tickets
+                .redeem(ticket_of(&bob))
+                .await
+                .unwrap()
+                .unwrap()
+                .subject,
+            "bob"
+        );
+        // An ended ticket gave its place back to its account.
+        assert!(
+            tickets
+                .redeem(ticket_of(&flood[1]))
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(tickets.issue(&user("TEST-mallory")).await.is_ok());
+        // A lone ticket is never ended for another account's first.
+        let full = WsTickets::new(Arc::new(MemoryTicketStore::new(2)), Duration::from_secs(30));
+        let a = full.issue(&user("a")).await.unwrap();
+        full.issue(&user("b")).await.unwrap();
+        assert!(full.issue(&user("c")).await.is_err());
+        assert!(full.redeem(ticket_of(&a)).await.unwrap().is_some());
+    }
+
     fn bound(cnf: serde_json::Value) -> Principal {
         let mut p = Principal::new("alice", BTreeSet::<String>::new());
         p.claims = serde_json::json!({ "sub": "alice", "cnf": cnf });
@@ -1359,6 +1554,49 @@ mod tests {
 
     /// A ticket issued before its credential ended (logout, revoked API
     /// key) is refused on redemption; a check that fails refuses it too.
+    /// A ticket carries the principal without the permissions
+    /// `[auth.permissions]` added: the mapping in force on redemption adds
+    /// them, so one reduced after the ticket was issued (a restart with a
+    /// store that keeps tickets) no longer grants them.
+    #[tokio::test]
+    async fn a_ticket_takes_the_permission_mapping_of_its_redemption() {
+        let map = |v: serde_json::Value| -> Arc<phurax_core::PermissionMap> {
+            Arc::new(serde_json::from_value(v).unwrap())
+        };
+        let store: Arc<dyn TicketStore> = Arc::new(MemoryTicketStore::new(100));
+        let ttl = Duration::from_secs(30);
+        let before = map(serde_json::json!({ "user": ["reports:approve", "reports:read"] }));
+        let issuing = WsTickets::new(store.clone(), ttl).permission_map(before.clone());
+        // The principal as a request sees it: its own permission, plus the
+        // mapped ones.
+        let mut p = Principal::new("alice", ["user".to_string()]);
+        p.permissions.insert("own:write".into());
+        before.apply(&mut p);
+        let perms = |p: &Principal| p.permissions.iter().cloned().collect::<Vec<_>>();
+
+        // Redeemed after the mapping lost `reports:approve`.
+        let after = WsTickets::new(store.clone(), ttl)
+            .permission_map(map(serde_json::json!({ "user": ["reports:read"] })));
+        let t = issuing.issue(&p).await.unwrap();
+        let redeemed = after.redeem(ticket_of(&t)).await.unwrap().unwrap();
+        assert_eq!(perms(&redeemed), ["own:write", "reports:read"]);
+        // ... and with no mapping at all: only its own permission.
+        let t = issuing.issue(&p).await.unwrap();
+        let redeemed = WsTickets::new(store.clone(), ttl)
+            .redeem(ticket_of(&t))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(perms(&redeemed), ["own:write"]);
+        // The same mapping: the same permissions as on the issuing request.
+        let t = issuing.issue(&p).await.unwrap();
+        let redeemed = issuing.redeem(ticket_of(&t)).await.unwrap().unwrap();
+        assert_eq!(
+            perms(&redeemed),
+            ["own:write", "reports:approve", "reports:read"]
+        );
+    }
+
     #[tokio::test]
     async fn a_ticket_of_an_ended_credential_is_refused() {
         struct Ended(Option<bool>);

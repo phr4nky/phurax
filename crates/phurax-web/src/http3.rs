@@ -18,7 +18,10 @@
 //!   policy: post-quantum X25519MLKEM768 first, or only (`[network]
 //!   post_quantum = "require"`).
 //! - Bounded: concurrent connections (`max_connections`), streams per
-//!   connection (`max_streams`), header size (`max_header_bytes`), idle
+//!   connection (`max_streams`), header size (`max_header_bytes`: a
+//!   `HEADERS` frame, or any other frame but `DATA`, that declares more is
+//!   refused from its length, before it is buffered: the stream is stopped
+//!   and reset with `H3_EXCESSIVE_LOAD`), idle
 //!   connections close (`idle_timeout_secs`), also when the client keeps
 //!   them alive with QUIC `PING`s but has no request open for that long. A
 //!   stream counts as an open request only once its headers arrived; one
@@ -29,6 +32,9 @@
 //!   response the client takes nothing of for that long (no flow-control
 //!   credit) is reset (`H3_REQUEST_CANCELLED`); the request then ends and
 //!   no longer keeps the connection open.
+//! - Flow control: a client may send at most 1 MiB per stream and 2 MiB per
+//!   connection ahead of what the server read (quinn's connection window
+//!   is unbounded by default).
 //! - Handshakes: one that is not done within `handshake_timeout_secs`
 //!   (default 10) is dropped, whatever the client sends meanwhile (QUIC
 //!   `PING`s do not extend it). New addresses must prove they can receive
@@ -74,6 +80,8 @@ use serde::Deserialize;
 use tower::ServiceExt;
 
 use crate::tls::PeerCertificate;
+
+pub(crate) mod frames;
 
 /// `[server.http3]`.
 #[derive(Clone, Debug, Deserialize)]
@@ -255,8 +263,21 @@ impl Http3Config {
         let quic = quinn::crypto::rustls::QuicServerConfig::try_from(self.tls()?)
             .map_err(|e| Error::config(format!("server.http3: {e}")))?;
         let mut server = quinn::ServerConfig::with_crypto(Arc::new(quic));
+        server.transport_config(Arc::new(self.transport()?));
+        let addr = SocketAddr::new(addr.ip(), self.port.unwrap_or(addr.port()));
+        quinn::Endpoint::server(server, addr)
+            .map_err(|e| Error::config(format!("server.http3: cannot listen on udp {addr}: {e}")))
+    }
+
+    /// The QUIC transport settings of every connection.
+    fn transport(&self) -> Result<quinn::TransportConfig> {
         let mut transport = quinn::TransportConfig::default();
         transport
+            // Unread request data, as over HTTP/2 (1 MiB per stream and
+            // per connection there): quinn's connection window is
+            // unbounded by default.
+            .stream_receive_window(STREAM_RECEIVE_WINDOW.into())
+            .receive_window(RECEIVE_WINDOW.into())
             .max_concurrent_bidi_streams(self.max_streams.into())
             // Clients open control and QPACK streams: three are enough,
             // plus WebTransport's own.
@@ -270,12 +291,16 @@ impl Http3Config {
                     .try_into()
                     .map_err(Error::internal)?,
             ));
-        server.transport_config(Arc::new(transport));
-        let addr = SocketAddr::new(addr.ip(), self.port.unwrap_or(addr.port()));
-        quinn::Endpoint::server(server, addr)
-            .map_err(|e| Error::config(format!("server.http3: cannot listen on udp {addr}: {e}")))
+        Ok(transport)
     }
 }
+
+/// Bytes a client may send on one stream ahead of what the server read.
+const STREAM_RECEIVE_WINDOW: u32 = 1 << 20;
+
+/// Bytes a client may send on all streams of a connection ahead of what
+/// the server read.
+const RECEIVE_WINDOW: u32 = 2 << 20;
 
 /// `H3_NO_ERROR`: closed without a fault (idle).
 pub(crate) const NO_ERROR: u32 = 0x0100;
@@ -564,7 +589,7 @@ async fn connection(
     // The HTTP/3 setup is part of the handshake's time.
     let Ok(h3) = tokio::time::timeout(
         cfg.handshake_timeout(),
-        builder.build(h3_quinn::Connection::new(conn)),
+        builder.build(frames::Limited::new(conn, cfg.max_header_bytes)),
     )
     .await
     else {
@@ -614,7 +639,7 @@ async fn connection(
     Ok(())
 }
 
-pub(crate) type Resolver = h3::server::RequestResolver<h3_quinn::Connection, Bytes>;
+pub(crate) type Resolver = h3::server::RequestResolver<frames::Limited, Bytes>;
 
 /// `H3_REQUEST_INCOMPLETE`: the stream ended (or stalled) before its headers.
 const REQUEST_INCOMPLETE: u64 = 0x010d;
@@ -660,7 +685,8 @@ fn peer_certificate(
     PeerCertificate::from_chain(chain, revocation, verified_at)
 }
 
-pub(crate) type Stream = h3::server::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>;
+pub(crate) type Stream =
+    h3::server::RequestStream<frames::BidiStream<h3_quinn::BidiStream<Bytes>>, Bytes>;
 pub(crate) type SendHalf = h3::server::RequestStream<h3_quinn::SendStream<Bytes>, Bytes>;
 
 /// What every request over HTTP/3 gets: `Host` from `:authority` (endpoints
@@ -810,6 +836,22 @@ mod tests {
         assert_eq!(cfg.alt_svc(8443).unwrap(), "h3=\":8443\"; ma=86400");
         let off = Config::from_toml_str("", phurax_core::Profile::Test).unwrap();
         assert!(Http3Config::load(&off).unwrap().is_none());
+    }
+
+    /// Unread request data is bounded per stream and per connection as
+    /// over HTTP/2 (1 MiB each there), not by quinn's default connection
+    /// window (`VarInt::MAX`).
+    #[test]
+    fn receive_windows_are_bounded() {
+        let transport = format!("{:?}", Http3Config::default().transport().unwrap());
+        assert!(
+            transport.contains("stream_receive_window: 1048576,"),
+            "{transport}"
+        );
+        assert!(
+            transport.contains(" receive_window: 2097152,"),
+            "{transport}"
+        );
     }
 
     /// An unproven address (its source may be spoofed) handshakes without

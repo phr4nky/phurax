@@ -802,6 +802,78 @@ All notable changes to this project are documented here. The format follows
 - `cargo-phurax` runs as `cargo-phurax <command>` as well as `cargo phurax <command>`.
 
 ### Security
+- CLI: `audit` without `--checkout-config` copied the `[graph] targets` of the checkout's
+  `deny.toml` into cargo-deny's configuration as they were; cargo-deny passes each one on to
+  `cargo fetch --target`, so a target starting with `-` became an option of cargo. Empty targets
+  and targets starting with `-` are now refused, as ignored advisory ids already were.
+- Knowledge: a Type3 font skipped the refusal of more than 256 `/Widths`, and its width map
+  (built again for every name a page selects the font by) was counted at about 8 bytes an entry
+  against some 37 it takes, so a parse could peak at 4.7 times `max_pdf_work_bytes`. Type3 fonts
+  with more than 256 `/Widths` are now refused like other simple fonts, and every simple font's
+  width map is held at 40 bytes an entry for each name a page selects it by.
+- Knowledge: pdf-extract fills a CIDFont's width map with every element of the array after each
+  `/W` code, so one shared array named by K pairs costs K times its length, and builds the map
+  again on every page that selects the font; the PDF work budget counted the shared array once
+  (a 25 KB file took 300 MB under a 64 MiB budget). Each entry is now held at 40 bytes and charged
+  at 64 bytes of work per build, and documents over `max_pdf_work_bytes` are refused before the
+  parser runs.
+- LLM: a streamed answer of `[<b> [<b> …` with personal data put back made the stream move its
+  cut back one `[` per round and read every tag each round, quadratic in the held text. The cut now
+  settles in linear steps.
+- LLM: with `[mcp_clients.<name>] as_user = false` all callers of all tenants shared one remote
+  `Mcp-Session-Id`, so state a server keeps per session passed between tenants. Each caller (tenant
+  and subject) now gets its own session; calls still go out with the application's identity.
+- LLM: assistant text an AG-UI client sends back reached the auto-approval reviewer as part of
+  what the user asked, against the rule that it never sees anything but the user's own words. It is
+  now kept apart in the user turn: the model still gets it as unverified earlier replies, the
+  reviewer only the user's text.
+- LLM: the answer guard judged each string of a JSON answer alone. A string ending in an unfinished
+  tag (`… <video`) passed, and an application joining it with the next string
+  (`poster=https://…/?d=…>`) rendered a tag that loads from any host. A string that ends inside an
+  image, tag, link or definition is now withheld from where that begins, as a stream holds it back,
+  and a string beginning with a link that reads as an image after a `!` is withheld too.
+- LLM: `[llm.approvals] store = "redis"` had no bound on paused runs; any caller could keep
+  pausing runs until Redis ran out of memory. It now has the memory store's bounds (100 waiting
+  calls and 16 MiB per caller, 10 000 and 256 MiB in all, the fair share past half full) for all
+  instances together, checked and stored by one script.
+- LLM: 100 callers at their own bound of 100 waiting tool calls (or 16 at 16 MiB) filled the
+  memory approval store for everybody. Past half full a caller that already waits now gets a share
+  of the room left that shrinks as the store fills; a caller without waiting calls still pauses.
+- HTTP/3: a `HEADERS` frame (or a frame of an unknown type) was read into memory in full before
+  `max_header_bytes` was checked, so one anonymous client that declared a 1 GiB frame and sent
+  filler grew the server by hundreds of MiB per stream until `http.header_read_timeout_secs`. A
+  frame other than `DATA` on a request or the control stream that declares more than
+  `max_header_bytes` is now refused from its length, before it is buffered (`STOP_SENDING` and
+  `RESET_STREAM` with `H3_EXCESSIVE_LOAD`).
+- HTTP/3: the QUIC listener kept quinn's unbounded connection receive window, so a client could
+  have far more unread request data held per connection than over HTTP/2. It now grants 1 MiB per
+  stream and 2 MiB per connection ahead of what the server has read.
+- mTLS: a changing request with a client certificate and neither `Sec-Fetch-Site` nor `Origin`
+  still passed when it carried no cookie, so a cross-site form post from an old browser that sends
+  neither header ran as the certificate's client. Such a request is now refused (`403`) also when
+  its `User-Agent` names a browser (`Mozilla/…`, `Opera/…`); service clients are not affected.
+- WebSocket tickets carried the permissions `[auth.permissions]` had added when they were issued,
+  and redemption did not map again, so with `ticket_store = "redis"` a ticket issued before a
+  restart with a reduced mapping still opened a socket with the removed permission. Tickets now
+  carry the principal without the mapped permissions, and the mapping in force on redemption adds
+  them.
+- Idempotency: about a hundred accounts at their share filled the memory store, and every new
+  `Idempotency-Key` then got `503` for `ttl_secs`. Past half of the store, the shares of callers
+  that hold keys (and of anonymous networks, past half of the anonymous half) now shrink with the
+  room left: heavy callers get `429` first, a caller holding nothing still gets a key, and no kept
+  key is evicted.
+- WebSockets: about 500 accounts at their share of 20 unused tickets filled the memory ticket
+  store (10,000), and every user's ticket then got `503`. A ticket into a full store now ends the
+  oldest unused ticket of the principal holding the most (`TicketStore::put_for`).
+- Passkeys: registered passkeys and their user records (kept 400 days) shared the memory session
+  store's `max_sessions` with sessions, so accounts registering many passkeys could refuse every
+  login. The memory store keeps them apart under their own bound (`SessionStore::put_record`).
+- Sessions: about a thousand accounts at their per-subject share (100) filled the memory session
+  store, and every later login got `503`. A login into a full store now ends the oldest session of
+  the subject holding the most (at least two more than the one logging in).
+- Audit trail: strings of a queued event (a request path, a message: chosen by the client) are cut
+  to 2048 bytes before the event waits for the writer, as the security event stream does, so the
+  65,536-event queue no longer holds megabytes per event.
 - LLM: a renderer drops a Markdown reference definition, and with it the `>` the answer guard read
   as the end of a tag; the browser then read a following `</div …>`, `<!-- … -->` or `<? … ?>` as
   the rest of that tag and loaded an attribute such as `background=` from any host. Their

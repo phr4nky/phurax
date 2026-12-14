@@ -800,9 +800,11 @@ let reply = self.agent.approval_reply(&principal, &id).await?;
   get `404`, so a replayed approval never runs a tool twice. The approved tool runs as the
   original caller, with its access rule checked again.
 - Paused runs wait in `[llm.approvals] store = "memory"` (one instance; at most 100 waiting
-  calls and 16 MiB per caller, 10 000 and 256 MiB in all: beyond that a run that would pause
-  ends with `429`) or `"redis"` (shared,
-  feature `redis`, keys under `phurax:<app.namespace>:llm:approval:`) for `ttl_secs` (default
+  calls and 16 MiB per caller, 10 000 and 256 MiB in all, and past half full a caller that already
+  waits gets a share of the room left that shrinks as the store fills, while a caller without
+  waiting calls still gets one: beyond that a run that would pause ends with `429`) or `"redis"` (shared,
+  feature `redis`, keys under `phurax:<app.namespace>:llm:approval:`, the same bounds for all
+  instances together) for `ttl_secs` (default
   86400); with `app.store_secret` the runs carry an HMAC like sessions, so a Redis writer without
   the secret cannot plant one (in prod `store = "redis"` does not start without the secret: a
   planted run would run a tool as any caller), and the approver roles are always the agent's declared `approvers`. The caller's access token is not kept. A run whose caller's token expires can no longer
@@ -866,8 +868,9 @@ The model sees `tickets__search_tickets`. A server you do not control is treated
   exchanged for that server (RFC 8693); the user's own token never reaches it. The server's tool
   list is read and kept per caller (tenant and subject), so one user never sees the tool
   descriptions another user was shown.
-- Streamable HTTP with `Mcp-Session-Id` sessions (a session the server forgot is started
-  again), JSON or SSE answers.
+- Streamable HTTP with `Mcp-Session-Id` sessions, one per caller (tenant and subject) also
+  without `as_user`, so what a server keeps in a session never passes between tenants (a session
+  the server forgot is started again), JSON or SSE answers.
 
 ##### Agent2Agent (A2A): publishing agents and asking remote ones
 
@@ -944,7 +947,8 @@ tool_calls = true         # also stream tool calls and their results (default)
   CSRF token, or a bearer token.
 - **The browser writes only the conversation.** Only user and assistant text is used, and
   assistant text from the client reaches the model as unverified earlier replies inside the next
-  user message (an untrusted block), never as the agent's own turns. These are ignored, so a page
+  user message (an untrusted block), never as the agent's own turns, and never reaches the
+  auto-approval reviewer. These are ignored, so a page
   (or an extension in it) cannot rewrite the agent's instructions, invent tool results or add
   tools:
   - `system`, `developer` and `tool` messages;
@@ -1505,9 +1509,12 @@ max_request_bytes = 1048576      # read to fingerprint a request (default http.m
   request again. When there is no room, new keys are refused as narrowly as possible: a caller or
   network over its share gets `429`, a full store `503`, both with `Retry-After` (when the next key
   of that caller, network or store expires). Retries of kept keys are still answered, and requests
-  without an `Idempotency-Key` are never affected. Refusals are counted
+  without an `Idempotency-Key` are never affected. Past half of the memory store, the shares of
+  callers that hold keys shrink with the room left (networks' likewise past half of the anonymous
+  half), so callers that together would fill it at their share get `429` first and a caller
+  holding nothing still gets a key. Refusals are counted
   (`http_server_idempotency_store_full_total`, `reason` = `caller_share`, `network_share`,
-  `anonymous_share`, `store_full`) and logged. About a hundred accounts at their share still fill the memory store
+  `anonymous_share`, `store_full`) and logged. A few hundred accounts still fill the memory store
   until their keys expire, and an integration that sends more than its share of keys per
   `ttl_secs` gets `429`, so in prod the memory store logs a warning at startup. Use `redis`
   (shared; key names are SHA-256 hashes, the values hold the kept responses; Redis 5+) for endpoints with
@@ -1916,7 +1923,11 @@ if present, wins over the cookie.
   address is used.
   `max_sessions_per_subject` ends a subject's oldest session when it logs in again over the
   limit, in the memory and the Redis store (in Redis atomically, with a per-subject index whose
-  key holds a hash of the subject, not the subject itself).
+  key holds a hash of the subject, not the subject itself). When the memory store holds
+  `max_sessions` sessions, a login ends the oldest session of the subject holding the most (if it
+  holds at least two more than the one logging in), so accounts that fill the store at their
+  per-subject share cannot lock other users out; `503` only when every subject holds about the
+  same.
 - **Middleware:** `#[middleware(global)]` also runs around the `/auth/*` endpoints.
 
 #### Passkeys
@@ -1979,7 +1990,10 @@ sessions started with that passkey end with it.
   - Attestation is not requested, so any authenticator is accepted.
   - Supported algorithms are ES256, Ed25519 and RS256 (2048 bits or more).
 - **Storage:** passkeys are kept in the session store. In prod that must be Redis
-  (`auth.session.store = "redis"`), because the memory store would lose them at a restart.
+  (`auth.session.store = "redis"`), because the memory store would lose them at a restart. The
+  memory store counts them apart from sessions (at most `max_sessions` passkey records, a user
+  takes one per passkey plus one), so registered passkeys never refuse a login; past that bound a
+  new registration gets `503`.
 
 ### File uploads
 
@@ -2125,7 +2139,9 @@ unknown, used or expired tickets get `401`, and so do tickets whose credential e
 issued (logout, revoked API key). The ticket is removed from the handshake before the
 endpoint sees it and is never echoed as the selected subprotocol. With several instances, set
 `ticket_store = "redis"` (feature `redis`): a ticket issued by one instance works on any other, still
-only once, and Redis holds only SHA-256 hashes of the tickets.
+only once, and Redis holds only SHA-256 hashes of the tickets. A ticket carries the principal
+without the permissions `[auth.permissions]` added; the mapping in force on redemption adds them, so
+a mapping reduced since the ticket was issued (a restart with the Redis store) applies to it too.
 A ticket keeps the sender constraint of the token it was issued for: for a certificate-bound token
 (`cnf.x5t#S256`) it is redeemed only on a connection that presents the same client certificate
 (otherwise `401`), and a DPoP-bound token (`cnf.jkt`) gets no ticket (`403`), because a browser cannot
@@ -2146,6 +2162,11 @@ ticket_store = "memory"  # or "redis"
 - A principal can hold at most `max_tickets_per_subject` unused tickets. Beyond that, `issue`
   answers `429`, so one account cannot fill the store and lock out everyone else.
 - A redeemed ticket frees its place again, and the count expires one TTL after the last ticket.
+- When the memory store holds `max_tickets`, a new ticket ends the oldest unused ticket of the
+  principal holding the most (if it holds at least two more than the one asking), so accounts
+  that together fill the store at their share cannot lock others out; `503` only when every
+  principal holds about the same. The Redis store has no total cap: each ticket expires after
+  `ticket_ttl_secs`.
 - With Redis the count is shared between instances, under a SHA-256 hash of the subject.
 - Custom `TicketStore`s count through `hold`/`release`. The default implementations count
   nothing.
@@ -2236,8 +2257,9 @@ async fn list(&self, principal: Principal) -> Result<Vec<Invoice>> { … }   // 
   (not `GET`, `HEAD`, `OPTIONS`, `TRACE`) that name a configured client and that the browser marks
   as cross-site (`Sec-Fetch-Site`, or without it an `Origin` other than this server's `https` origin
   with the same host and port, `null` included) are refused with `403` (audit `mtls.cross_site`),
-  and so are changing requests with a `Cookie` but neither header. Services that send none of these
-  headers are not affected.
+  and so are changing requests with neither header that look browser-made: with a `Cookie` or a
+  browser `User-Agent` (`Mozilla/…`, `Opera/…`). Services that send none of these headers (their
+  `User-Agent` names the client, such as `curl/…`) are not affected.
 - **Certificate-bound tokens:** an access token with `cnf.x5t#S256` (RFC 8705) is accepted only
   when the request presents that client certificate (TCP or HTTP/3), else `401`. The principal of a
   client certificate carries its thumbprint the same way (`claims.cnf.x5t#S256`), so a WebSocket
@@ -2274,6 +2296,11 @@ trailers are forwarded.
   - `max_connections` (10 000), `max_streams` per connection (100), `max_header_bytes` (64 KiB),
     `idle_timeout_secs` (30, 1 to 600), `handshake_timeout_secs` (10, 1 to 60: a QUIC handshake
     not done by then is dropped, also if the client keeps sending PINGs).
+  - A `HEADERS` frame (or any other frame but `DATA`, on a request or the control stream) that
+    declares more than `max_header_bytes` is refused as soon as its length arrives, before any of
+    it is buffered: the stream is stopped and reset with `H3_EXCESSIVE_LOAD`.
+  - Flow control: a client may send at most 1 MiB per stream and 2 MiB per connection ahead of
+    what the server has read, as over HTTP/2.
   - One client address (IPv6 per `http.rate_limit.ipv6_prefix` network) holds at most
     `http.max_connections_per_client` connections over TCP and HTTP/3 together; `trusted_proxies`
     are exempt. A QUIC connection counts once its address is proven: from its first packet after a
@@ -2837,7 +2864,9 @@ pub struct Customer {
   `[licenses]`, `[sources]`, `[graph]`, `[output]`, and in `[advisories]` the ignored advisories,
   `yanked`, `unmaintained`, `unsound` and the other lint settings), but without `db-path`,
   `db-urls` and `git-fetch-with-cli`, so cargo-deny uses the RustSec database in
-  `$CARGO_HOME/advisory-dbs`; it names the keys it left out. cargo-audit starts outside the
+  `$CARGO_HOME/advisory-dbs`; it names the keys it left out, and refuses a `[graph] targets`
+  entry that is empty or starts with `-` (cargo-deny passes it on to `cargo fetch --target`).
+  cargo-audit starts outside the
   project with the project's `Cargo.lock` (which must exist), `--db $CARGO_HOME/advisory-db` and
   the RustSec URL, and gets only `[advisories] ignore` of the project's `.cargo/audit.toml` (as
   `--ignore`). With `--checkout-config` both read the project's own configuration, as before.
@@ -3724,7 +3753,9 @@ characters escaped (`\u{1b}`), so a tampered log cannot hide its errors on the t
   (readers disagree on which value counts). The verifier reads the `audit_trail` field at the top level of a log line, under
   `fields`, under `jsonPayload` or under `jsonPayload.fields`; extract records wrapped elsewhere
   first.
-- The writer queue holds 65,536 events. When it is full, events are dropped (never blocking a
+- The writer queue holds 65,536 events; strings longer than 2048 bytes (a request path, a message)
+  are cut first and end with `…` (`phurax::audit_trail::MAX_FIELD_BYTES`), so the queue's memory is
+  bounded too. When it is full, events are dropped (never blocking a
   request), counted in `audit_trail_dropped_total`, and an `audit_trail.dropped` record with the
   count follows in the signed chain. Refusals and failures (refused requests and logins, rate
   limits, denied policies) and events that name no caller (no `subject`, or `anonymous`) take at
