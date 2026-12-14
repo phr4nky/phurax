@@ -2837,7 +2837,9 @@ pub struct Customer {
   `[licenses]`, `[sources]`, `[graph]`, `[output]`, and in `[advisories]` the ignored advisories,
   `yanked`, `unmaintained`, `unsound` and the other lint settings), but without `db-path`,
   `db-urls` and `git-fetch-with-cli`, so cargo-deny uses the RustSec database in
-  `$CARGO_HOME/advisory-dbs`; it names the keys it left out. cargo-audit starts outside the
+  `$CARGO_HOME/advisory-dbs`; it names the keys it left out, and refuses a `[graph] targets`
+  entry that is empty or starts with `-` (cargo-deny passes it on to `cargo fetch --target`).
+  cargo-audit starts outside the
   project with the project's `Cargo.lock` (which must exist), `--db $CARGO_HOME/advisory-db` and
   the RustSec URL, and gets only `[advisories] ignore` of the project's `.cargo/audit.toml` (as
   `--ignore`). With `--checkout-config` both read the project's own configuration, as before.

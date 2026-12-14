@@ -1704,12 +1704,28 @@ mod tests {
             "https://api.example.com/api/v1/..;/admin",
             "https://api.example.com/api/v1/..%3B/admin",
             "https://api.example.com/api/v1/..%00/admin",
+            "https://api.example.com/api/v1/..%20/admin",
         ] {
             assert!(c.url(bad).is_err(), "{bad}");
         }
+        // The same spellings in a redirect target (checked by
+        // target_allowed, which also runs for absolute URLs).
         let base = Url::parse("https://api.example.com/api/v1/").unwrap();
-        let hop = Url::parse("https://api.example.com/api/v1/..;/admin").unwrap();
-        assert!(target_allowed(&hop, Some(&base), &[]).is_err());
+        for hop in [
+            "https://api.example.com/api/v1/..;/admin",
+            "https://api.example.com/api/v1/..;jsessionid=x/admin",
+            "https://api.example.com/api/v1/..%3B/admin",
+            "https://api.example.com/api/v1/..%20/admin",
+            "https://api.example.com/api/v1/..%00/admin",
+            "https://api.example.com/api/v1/..%09/admin",
+            "https://api.example.com/api/v1/%2e%2e%20/admin",
+            "https://api.example.com/api/v1/users/.;/admin",
+        ] {
+            let hop = Url::parse(hop).unwrap();
+            assert!(target_allowed(&hop, Some(&base), &[]).is_err(), "{hop}");
+        }
+        let fine = Url::parse("https://api.example.com/api/v1/users/a;v=1/..a").unwrap();
+        assert!(target_allowed(&fine, Some(&base), &[]).is_ok());
         // Path parameters on ordinary segments, and dots with more after
         // them, stay sendable.
         for ok in [
