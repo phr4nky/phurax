@@ -890,6 +890,32 @@ mod tests {
             assert!(err.contains("symbolic link"), "{err}");
             assert!(!linked.join("a.internal.key").exists());
             fs::remove_dir_all(linked).unwrap();
+            // A link to a device, and a FIFO no one writes to: refused
+            // before they are opened (no endless read, no hang).
+            let odd = tmp();
+            std::os::unix::fs::symlink("/dev/zero", odd.join("ca.crt")).unwrap();
+            fs::copy(dir.join("ca.key"), odd.join("ca.key")).unwrap();
+            let err = format!(
+                "{:#}",
+                issue(&odd, "a.internal", &[], Usage::Server, 30, false).unwrap_err()
+            );
+            assert!(err.contains("symbolic link"), "{err}");
+            fs::remove_file(odd.join("ca.crt")).unwrap();
+            fs::copy(dir.join("ca.crt"), odd.join("ca.crt")).unwrap();
+            fs::remove_file(odd.join("ca.key")).unwrap();
+            let made = std::process::Command::new("mkfifo")
+                .arg(odd.join("ca.key"))
+                .status()
+                .is_ok_and(|s| s.success());
+            if made {
+                let err = format!(
+                    "{:#}",
+                    issue(&odd, "a.internal", &[], Usage::Server, 30, false).unwrap_err()
+                );
+                assert!(err.contains("not a file"), "{err}");
+            }
+            assert!(!odd.join("a.internal.key").exists());
+            fs::remove_dir_all(odd).unwrap();
         }
         let out = issue(&dir, "b.internal", &[], Usage::Server, 30, false).unwrap();
         assert!(!out.contains("committed"), "{out}");
