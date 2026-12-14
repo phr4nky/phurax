@@ -802,6 +802,11 @@ All notable changes to this project are documented here. The format follows
 - `cargo-phurax` runs as `cargo-phurax <command>` as well as `cargo phurax <command>`.
 
 ### Security
+- Knowledge: a Type3 font skipped the refusal of more than 256 `/Widths`, and its width map
+  (built again for every name a page selects the font by) was counted at about 8 bytes an entry
+  against some 37 it takes, so a parse could peak at 4.7 times `max_pdf_work_bytes`. Type3 fonts
+  with more than 256 `/Widths` are now refused like other simple fonts, and every simple font's
+  width map is held at 40 bytes an entry for each name a page selects it by.
 - Knowledge: pdf-extract fills a CIDFont's width map with every element of the array after each
   `/W` code, so one shared array named by K pairs costs K times its length, and builds the map
   again on every page that selects the font; the PDF work budget counted the shared array once
