@@ -802,6 +802,9 @@ All notable changes to this project are documented here. The format follows
 - `cargo-phurax` runs as `cargo-phurax <command>` as well as `cargo phurax <command>`.
 
 ### Security
+- LLM: a streamed answer of `[<b> [<b> …` with personal data put back made the stream move its
+  cut back one `[` per round and read every tag each round, quadratic in the held text. The cut now
+  settles in linear steps.
 - LLM: with `[mcp_clients.<name>] as_user = false` all callers of all tenants shared one remote
   `Mcp-Session-Id`, so state a server keeps per session passed between tenants. Each caller (tenant
   and subject) now gets its own session; calls still go out with the application's identity.
