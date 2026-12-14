@@ -802,6 +802,11 @@ All notable changes to this project are documented here. The format follows
 - `cargo-phurax` runs as `cargo-phurax <command>` as well as `cargo phurax <command>`.
 
 ### Security
+- Idempotency: about a hundred accounts at their share filled the memory store, and every new
+  `Idempotency-Key` then got `503` for `ttl_secs`. Past half of the store, the shares of callers
+  that hold keys (and of anonymous networks, past half of the anonymous half) now shrink with the
+  room left: heavy callers get `429` first, a caller holding nothing still gets a key, and no kept
+  key is evicted.
 - WebSockets: about 500 accounts at their share of 20 unused tickets filled the memory ticket
   store (10,000), and every user's ticket then got `503`. A ticket into a full store now ends the
   oldest unused ticket of the principal holding the most (`TicketStore::put_for`).

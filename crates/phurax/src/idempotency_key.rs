@@ -74,13 +74,17 @@
 //!   keys get `429` with `Retry-After`; when the whole store is full, new
 //!   keys get `503` with `Retry-After`. Retries of kept keys are still
 //!   answered, and requests without an `Idempotency-Key` are never
-//!   affected. Refusals are counted
+//!   affected. Past half of the store, the shares of callers that hold
+//!   keys shrink with the room left (those of networks likewise past half
+//!   of the anonymous half), so callers that together would fill it at
+//!   their share are refused (`429`) first and a caller holding nothing
+//!   still gets a key: filling it takes hundreds of accounts, not a
+//!   hundred. Refusals are counted
 //!   (`http_server_idempotency_store_full_total`, by `reason`:
 //!   `caller_share`, `network_share`, `anonymous_share`, `store_full`) and
-//!   logged. What remains: anonymous clients from five networks fill the
-//!   anonymous half (then only anonymous new keys get `429`), and about a
-//!   hundred accounts at their share fill the memory store for
-//!   `ttl_secs`. Use the Redis store for endpoints with side effects, with
+//!   logged. What remains: anonymous clients from many networks fill the
+//!   anonymous half (then only anonymous new keys get `429`), and a few
+//!   hundred accounts fill the memory store for `ttl_secs`. Use the Redis store for endpoints with side effects, with
 //!   many clients or more than one instance (in prod the memory store logs
 //!   a warning at startup), or size `max_entries` and `max_memory_bytes`
 //!   for the keys of one `ttl_secs`.
@@ -274,6 +278,21 @@ pub const MIN_BYTES_PER_CALLER: usize = 64 * 1024;
 /// A caller's default share: a hundredth, at least `min`, at most `max`.
 fn default_share(max: usize, min: usize) -> usize {
     (max / 100).max(min).min(max)
+}
+
+/// A share of `max` while `used` of it is taken: the whole `share` up to
+/// half, then shrinking with the room left (rounded up, at least 1). Callers that together fill
+/// the store at their share are refused first, and others still get keys.
+fn under_pressure(share: usize, used: usize, max: usize) -> usize {
+    let half = max / 2;
+    if used <= half {
+        return share;
+    }
+    let free = max.saturating_sub(used) as u128;
+    let shrunk = (share as u128 * free).div_ceil((max - half) as u128);
+    usize::try_from(shrunk)
+        .unwrap_or(usize::MAX)
+        .clamp(1, share.max(1))
 }
 
 /// Bytes counted per key besides the key and value (map entry, expiry
@@ -476,8 +495,9 @@ impl MemoryIdempotencyStore {
     /// At most `max_entries` keys and `max_bytes` bytes. One caller holds
     /// at most a hundredth of the keys (at least
     /// [`MIN_ENTRIES_PER_CALLER`]) and of the bytes (at least
-    /// [`MIN_BYTES_PER_CALLER`]), so it takes about a hundred callers to
-    /// fill the store (see [`max_per_caller`](Self::max_per_caller) and
+    /// [`MIN_BYTES_PER_CALLER`]), less once the store is more than half
+    /// full (shrinking with the room left), so it takes hundreds of callers
+    /// to fill the store (see [`max_per_caller`](Self::max_per_caller) and
     /// [`max_bytes_per_caller`](Self::max_bytes_per_caller)). The anonymous
     /// callers of one network (an IPv6 `/48`, an IPv4 `/24`) hold at most a
     /// tenth together, and all anonymous callers at most half: however many
@@ -524,9 +544,30 @@ impl MemoryIdempotencyStore {
         (self.max_per_caller, self.max_bytes_per_caller)
     }
 
+    /// The keys and bytes one caller may hold now: its share, smaller
+    /// once the store is more than half full (see [`under_pressure`]).
+    fn caller_limits(&self, e: &MemoryEntries) -> (usize, usize) {
+        (
+            under_pressure(self.max_per_caller, e.map.len(), self.max_entries),
+            under_pressure(self.max_bytes_per_caller, e.bytes, self.max_bytes),
+        )
+    }
+
+    /// The same for the anonymous callers of one network, against the
+    /// anonymous half.
+    fn network_limits(&self, e: &MemoryEntries) -> (usize, usize) {
+        let max = self.max_anonymous.max(self.max_per_network);
+        let max_bytes = self.max_bytes_anonymous.max(self.max_bytes_per_network);
+        (
+            under_pressure(self.max_per_network, e.anonymous.count, max),
+            under_pressure(self.max_bytes_per_network, e.anonymous.bytes, max_bytes),
+        )
+    }
+
     /// Whether `size` more bytes (and one more key when `new_key`) fit for
     /// `caller`. Nothing is evicted. An empty caller is unscoped
-    /// (`put_new`): no per-caller share.
+    /// (`put_new`): no per-caller share. Past half of the store, the shares
+    /// shrink with the room left.
     fn room(
         &self,
         e: &MemoryEntries,
@@ -535,15 +576,26 @@ impl MemoryIdempotencyStore {
         new_key: bool,
     ) -> std::result::Result<(), Full> {
         let extra = usize::from(new_key);
+        // A caller holding nothing has its whole share: when there is no
+        // room, the store's limit answers (503), not a shrunk share.
+        let (keys, bytes) = if e.count_of(caller) == 0 {
+            (self.max_per_caller, self.max_bytes_per_caller)
+        } else {
+            self.caller_limits(e)
+        };
         if !caller.is_empty()
-            && (e.count_of(caller) + extra > self.max_per_caller
-                || e.bytes_of(caller) + size > self.max_bytes_per_caller)
+            && ((new_key && e.count_of(caller) + 1 > keys) || e.bytes_of(caller) + size > bytes)
         {
             return Err(Full::Caller);
         }
         if let Some(net) = network_of(caller) {
-            let (count, bytes) = e.network_held(&net);
-            if count + extra > self.max_per_network || bytes + size > self.max_bytes_per_network {
+            let (count, held) = e.network_held(&net);
+            let (keys, bytes) = if count == 0 {
+                (self.max_per_network, self.max_bytes_per_network)
+            } else {
+                self.network_limits(e)
+            };
+            if (new_key && count + 1 > keys) || held + size > bytes {
                 return Err(Full::Network);
             }
         }
@@ -748,11 +800,11 @@ impl IdempotencyStore for MemoryIdempotencyStore {
         let e = self.entries.lock().unwrap_or_else(|p| p.into_inner());
         // A caller below its share waits for its network's next key, a
         // network below its share for the next anonymous key.
-        let below = e.count_of(caller) < self.max_per_caller;
+        let below = e.count_of(caller) < self.caller_limits(&e).0;
         let network = network_of(caller).filter(|_| below);
         let network_full = network
             .as_ref()
-            .is_some_and(|net| e.network_held(net).0 >= self.max_per_network);
+            .is_some_and(|net| e.network_held(net).0 >= self.network_limits(&e).0);
         let until = match network {
             Some(net) if network_full => e
                 .networks
@@ -1547,7 +1599,7 @@ impl Extension for IdempotencyKeyExtension {
                     store = store.max_bytes_per_caller(max);
                 }
                 // The share stays a fraction of the store, so filling it
-                // takes about a hundred callers whatever the response size:
+                // takes hundreds of callers whatever the response size:
                 // a response larger than what is left of its caller's share
                 // is sent but not kept (a retry gets 409, never a second
                 // run).
@@ -1569,7 +1621,7 @@ impl Extension for IdempotencyKeyExtension {
                         max_entries_per_caller = keys,
                         max_memory_bytes_per_caller = bytes,
                         "idempotency: http.idempotency.store = \"memory\" keeps keys in this instance only, \
-                         and a kept key is never evicted early: about a hundred authenticated callers at their share \
+                         and a kept key is never evicted early: a few hundred authenticated callers \
                          fill it (anonymous callers at most half), and then new Idempotency-Keys get 503 until keys expire. For endpoints with side \
                          effects (payments, orders) use the shared store (http.idempotency.store = \"redis\")"
                     );
@@ -2291,17 +2343,26 @@ mod tests {
                 }
             }
         }
-        assert_eq!(kept, 5000);
-        // A fresh network is refused too, with a Retry-After.
+        // At most half; past a quarter each network's share shrinks with
+        // the room left, so the first networks hold the most and a fresh
+        // network still gets a key.
+        assert!((2500..5000).contains(&kept), "{kept}");
+        assert_eq!(
+            store
+                .put_new_for("network:2001:db8:9:1::/64", "n", b"run", ttl)
+                .await
+                .unwrap(),
+            None
+        );
         assert_eq!(
             status(
                 store
-                    .put_new_for("network:2001:db8:9:1::/64", "n", b"run", ttl)
+                    .put_new_for("address:198.51.0.1", "n0", b"run", ttl)
                     .await
             ),
             StatusCode::TOO_MANY_REQUESTS
         );
-        assert!(store.retry_after("network:2001:db8:9:1::/64").unwrap() <= ttl);
+        assert!(store.retry_after("address:198.51.0.1").unwrap() <= ttl);
         assert!(store.retry_after("address:203.0.113.1").unwrap() <= ttl);
         for who in 0..40 {
             assert_eq!(
@@ -2318,7 +2379,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn filling_the_store_takes_a_hundred_identities() {
+    async fn filling_the_store_takes_hundreds_of_identities() {
         // The default shares of a 10000-key store: 100 keys per caller.
         let store = MemoryIdempotencyStore::new(10_000, 64 * 1024 * 1024);
         assert_eq!(store.caller_share().0, 100);
@@ -2378,21 +2439,74 @@ mod tests {
             None
         );
         assert_consistent(&store);
-        // Filling the rest takes another 78 callers at their share.
+        // Filling the rest would take another 78 callers at their full
+        // share; past half of the store the shares shrink with the room
+        // left, so it takes hundreds.
         let held = store.entries.lock().unwrap().map.len();
         assert_eq!(held, 1000 + 1 + 1000 + 2);
         let mut callers = 0;
-        'fill: for who in 0.. {
+        'fill: for who in 0..10_000 {
             callers += 1;
             for i in 0..100 {
                 match put(format!("principal:f{who}"), format!("f{who}-{i}")).await {
                     Ok(None) => {}
+                    Err(e) if e.status() == StatusCode::TOO_MANY_REQUESTS => break,
                     Err(e) if e.status() == StatusCode::SERVICE_UNAVAILABLE => break 'fill,
                     other => panic!("{other:?}"),
                 }
             }
         }
-        assert_eq!(callers, 80);
+        assert!(callers > 250, "{callers}");
+        assert_consistent(&store);
+    }
+
+    /// Accounts that together would fill the store at their share get less
+    /// as it fills: past half, a caller's share shrinks with the room left,
+    /// so the heaviest callers are refused (429) first and a new caller
+    /// still gets keys. No kept key is evicted.
+    #[tokio::test]
+    async fn accounts_at_their_share_cannot_fill_the_store_for_others() {
+        let store = MemoryIdempotencyStore::new(1000, 64 * 1024 * 1024).max_per_caller(100);
+        let ttl = Duration::from_secs(3600);
+        let mut kept = Vec::new();
+        for who in 0..10 {
+            for i in 0..100 {
+                let k = format!("m{who}-{i}");
+                match store
+                    .put_new_for(&format!("principal:TEST-m{who}"), &k, b"run", ttl)
+                    .await
+                {
+                    Ok(None) => kept.push(k),
+                    Err(e) => assert_eq!(e.status(), StatusCode::TOO_MANY_REQUESTS),
+                    Ok(Some(_)) => unreachable!(),
+                }
+            }
+        }
+        assert!(kept.len() < 1000, "{}", kept.len());
+        for who in ["alice", "bob", "carol"] {
+            for i in 0..5 {
+                assert_eq!(
+                    store
+                        .put_new_for(
+                            &format!("principal:{who}"),
+                            &format!("{who}-{i}"),
+                            b"run",
+                            ttl
+                        )
+                        .await
+                        .unwrap(),
+                    None,
+                    "{who} {i}"
+                );
+            }
+        }
+        // Every kept key is still answered.
+        for k in &kept {
+            assert_eq!(
+                store.put_new_for("x", k, b"x", ttl).await.unwrap(),
+                Some(b"run".to_vec())
+            );
+        }
         assert_consistent(&store);
     }
 
@@ -2436,7 +2550,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_caller_over_its_share_waits_for_its_own_keys() {
-        let store = MemoryIdempotencyStore::new(10, 1 << 20).max_per_caller(3);
+        let store = MemoryIdempotencyStore::new(20, 1 << 20).max_per_caller(3);
         let ttl = Duration::from_secs(60);
         for i in 0..3 {
             let k = format!("attacker-{i}");
@@ -2516,15 +2630,15 @@ mod tests {
 
     #[tokio::test]
     async fn a_full_store_refuses_new_keys_and_answers_kept_ones() {
-        // Ten callers at their share fill the store with completed keys
-        // (many identities, or a day of ordinary traffic).
+        // A hundred callers fill the store with completed keys (many
+        // identities, or a day of ordinary traffic).
         let store = MemoryIdempotencyStore::new(100, 1 << 20).max_per_caller(10);
         let ttl = Duration::from_secs(60);
         for who in 0..10 {
             for i in 0..10 {
                 let k = format!("c{who}-{i}");
                 store
-                    .put_new_for(&format!("caller{who}"), &k, b"run", ttl)
+                    .put_new_for(&format!("caller{who}-{i}"), &k, b"run", ttl)
                     .await
                     .unwrap();
                 store.replace(&k, b"run", b"done", ttl).await.unwrap();
@@ -2560,8 +2674,8 @@ mod tests {
         let bytes = MemoryIdempotencyStore::new(1000, 3 * per).max_bytes_per_caller(3 * per);
         for i in 0..3 {
             let k = format!("m{i}");
-            bytes.put_new_for("mallory", &k, b"r", ttl).await.unwrap();
-            bytes.replace(&k, b"r", &[7; 100], ttl).await.unwrap();
+            let who = format!("mallory{i}");
+            bytes.put_new_for(&who, &k, &[7; 100], ttl).await.unwrap();
         }
         assert_eq!(
             status(bytes.put_new_for("victim", "v", b"r", ttl).await),

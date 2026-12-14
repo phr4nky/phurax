@@ -1505,9 +1505,12 @@ max_request_bytes = 1048576      # read to fingerprint a request (default http.m
   request again. When there is no room, new keys are refused as narrowly as possible: a caller or
   network over its share gets `429`, a full store `503`, both with `Retry-After` (when the next key
   of that caller, network or store expires). Retries of kept keys are still answered, and requests
-  without an `Idempotency-Key` are never affected. Refusals are counted
+  without an `Idempotency-Key` are never affected. Past half of the memory store, the shares of
+  callers that hold keys shrink with the room left (networks' likewise past half of the anonymous
+  half), so callers that together would fill it at their share get `429` first and a caller
+  holding nothing still gets a key. Refusals are counted
   (`http_server_idempotency_store_full_total`, `reason` = `caller_share`, `network_share`,
-  `anonymous_share`, `store_full`) and logged. About a hundred accounts at their share still fill the memory store
+  `anonymous_share`, `store_full`) and logged. A few hundred accounts still fill the memory store
   until their keys expire, and an integration that sends more than its share of keys per
   `ttl_secs` gets `429`, so in prod the memory store logs a warning at startup. Use `redis`
   (shared; key names are SHA-256 hashes, the values hold the kept responses; Redis 5+) for endpoints with
