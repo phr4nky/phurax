@@ -2153,6 +2153,11 @@ ticket_store = "memory"  # or "redis"
 - A principal can hold at most `max_tickets_per_subject` unused tickets. Beyond that, `issue`
   answers `429`, so one account cannot fill the store and lock out everyone else.
 - A redeemed ticket frees its place again, and the count expires one TTL after the last ticket.
+- When the memory store holds `max_tickets`, a new ticket ends the oldest unused ticket of the
+  principal holding the most (if it holds at least two more than the one asking), so accounts
+  that together fill the store at their share cannot lock others out; `503` only when every
+  principal holds about the same. The Redis store has no total cap: each ticket expires after
+  `ticket_ttl_secs`.
 - With Redis the count is shared between instances, under a SHA-256 hash of the subject.
 - Custom `TicketStore`s count through `hold`/`release`. The default implementations count
   nothing.
