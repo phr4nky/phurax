@@ -2274,6 +2274,9 @@ trailers are forwarded.
   - `max_connections` (10 000), `max_streams` per connection (100), `max_header_bytes` (64 KiB),
     `idle_timeout_secs` (30, 1 to 600), `handshake_timeout_secs` (10, 1 to 60: a QUIC handshake
     not done by then is dropped, also if the client keeps sending PINGs).
+  - A `HEADERS` frame (or any other frame but `DATA`, on a request or the control stream) that
+    declares more than `max_header_bytes` is refused as soon as its length arrives, before any of
+    it is buffered: the stream is stopped and reset with `H3_EXCESSIVE_LOAD`.
   - One client address (IPv6 per `http.rate_limit.ipv6_prefix` network) holds at most
     `http.max_connections_per_client` connections over TCP and HTTP/3 together; `trusted_proxies`
     are exempt. A QUIC connection counts once its address is proven: from its first packet after a

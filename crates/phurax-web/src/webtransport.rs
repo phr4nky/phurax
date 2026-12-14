@@ -79,10 +79,16 @@ use tower::ServiceExt;
 use crate::http3::{Http3Config, Stream};
 use crate::tls::PeerCertificate;
 
-type Conn = h3_quinn::Connection;
+type Conn = crate::http3::frames::Limited;
 type Wt = WebTransportSession<Conn, Bytes>;
-type WtBidi = h3_webtransport::stream::BidiStream<h3_quinn::BidiStream<Bytes>, Bytes>;
-type WtRecv = h3_webtransport::stream::RecvStream<h3_quinn::RecvStream, Bytes>;
+type WtBidi = h3_webtransport::stream::BidiStream<
+    crate::http3::frames::BidiStream<h3_quinn::BidiStream<Bytes>>,
+    Bytes,
+>;
+type WtRecv = h3_webtransport::stream::RecvStream<
+    crate::http3::frames::RecvStream<h3_quinn::RecvStream>,
+    Bytes,
+>;
 type WtSend = h3_webtransport::stream::SendStream<h3_quinn::SendStream<Bytes>, Bytes>;
 type Reader = DatagramReader<<Conn as DatagramConnectionExt<Bytes>>::RecvDatagramHandler>;
 type Sender = DatagramSender<<Conn as DatagramConnectionExt<Bytes>>::SendDatagramHandler, Bytes>;

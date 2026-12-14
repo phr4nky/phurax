@@ -802,6 +802,12 @@ All notable changes to this project are documented here. The format follows
 - `cargo-phurax` runs as `cargo-phurax <command>` as well as `cargo phurax <command>`.
 
 ### Security
+- HTTP/3: a `HEADERS` frame (or a frame of an unknown type) was read into memory in full before
+  `max_header_bytes` was checked, so one anonymous client that declared a 1 GiB frame and sent
+  filler grew the server by hundreds of MiB per stream until `http.header_read_timeout_secs`. A
+  frame other than `DATA` on a request or the control stream that declares more than
+  `max_header_bytes` is now refused from its length, before it is buffered (`STOP_SENDING` and
+  `RESET_STREAM` with `H3_EXCESSIVE_LOAD`).
 - LLM: a renderer drops a Markdown reference definition, and with it the `>` the answer guard read
   as the end of a tag; the browser then read a following `</div …>`, `<!-- … -->` or `<? … ?>` as
   the rest of that tag and loaded an attribute such as `background=` from any host. Their

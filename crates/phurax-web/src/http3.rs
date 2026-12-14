@@ -18,7 +18,10 @@
 //!   policy: post-quantum X25519MLKEM768 first, or only (`[network]
 //!   post_quantum = "require"`).
 //! - Bounded: concurrent connections (`max_connections`), streams per
-//!   connection (`max_streams`), header size (`max_header_bytes`), idle
+//!   connection (`max_streams`), header size (`max_header_bytes`: a
+//!   `HEADERS` frame, or any other frame but `DATA`, that declares more is
+//!   refused from its length, before it is buffered: the stream is stopped
+//!   and reset with `H3_EXCESSIVE_LOAD`), idle
 //!   connections close (`idle_timeout_secs`), also when the client keeps
 //!   them alive with QUIC `PING`s but has no request open for that long. A
 //!   stream counts as an open request only once its headers arrived; one
@@ -74,6 +77,8 @@ use serde::Deserialize;
 use tower::ServiceExt;
 
 use crate::tls::PeerCertificate;
+
+pub(crate) mod frames;
 
 /// `[server.http3]`.
 #[derive(Clone, Debug, Deserialize)]
@@ -564,7 +569,7 @@ async fn connection(
     // The HTTP/3 setup is part of the handshake's time.
     let Ok(h3) = tokio::time::timeout(
         cfg.handshake_timeout(),
-        builder.build(h3_quinn::Connection::new(conn)),
+        builder.build(frames::Limited::new(conn, cfg.max_header_bytes)),
     )
     .await
     else {
@@ -614,7 +619,7 @@ async fn connection(
     Ok(())
 }
 
-pub(crate) type Resolver = h3::server::RequestResolver<h3_quinn::Connection, Bytes>;
+pub(crate) type Resolver = h3::server::RequestResolver<frames::Limited, Bytes>;
 
 /// `H3_REQUEST_INCOMPLETE`: the stream ended (or stalled) before its headers.
 const REQUEST_INCOMPLETE: u64 = 0x010d;
@@ -660,7 +665,8 @@ fn peer_certificate(
     PeerCertificate::from_chain(chain, revocation, verified_at)
 }
 
-pub(crate) type Stream = h3::server::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>;
+pub(crate) type Stream =
+    h3::server::RequestStream<frames::BidiStream<h3_quinn::BidiStream<Bytes>>, Bytes>;
 pub(crate) type SendHalf = h3::server::RequestStream<h3_quinn::SendStream<Bytes>, Bytes>;
 
 /// What every request over HTTP/3 gets: `Host` from `:authority` (endpoints
