@@ -2236,8 +2236,9 @@ async fn list(&self, principal: Principal) -> Result<Vec<Invoice>> { … }   // 
   (not `GET`, `HEAD`, `OPTIONS`, `TRACE`) that name a configured client and that the browser marks
   as cross-site (`Sec-Fetch-Site`, or without it an `Origin` other than this server's `https` origin
   with the same host and port, `null` included) are refused with `403` (audit `mtls.cross_site`),
-  and so are changing requests with a `Cookie` but neither header. Services that send none of these
-  headers are not affected.
+  and so are changing requests with neither header that look browser-made: with a `Cookie` or a
+  browser `User-Agent` (`Mozilla/…`, `Opera/…`). Services that send none of these headers (their
+  `User-Agent` names the client, such as `curl/…`) are not affected.
 - **Certificate-bound tokens:** an access token with `cnf.x5t#S256` (RFC 8705) is accepted only
   when the request presents that client certificate (TCP or HTTP/3), else `401`. The principal of a
   client certificate carries its thumbprint the same way (`claims.cnf.x5t#S256`), so a WebSocket
