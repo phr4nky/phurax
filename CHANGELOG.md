@@ -802,6 +802,11 @@ All notable changes to this project are documented here. The format follows
 - `cargo-phurax` runs as `cargo-phurax <command>` as well as `cargo phurax <command>`.
 
 ### Security
+- LLM: the answer guard judged each string of a JSON answer alone. A string ending in an unfinished
+  tag (`… <video`) passed, and an application joining it with the next string
+  (`poster=https://…/?d=…>`) rendered a tag that loads from any host. A string that ends inside an
+  image, tag, link or definition is now withheld from where that begins, as a stream holds it back,
+  and a string beginning with a link that reads as an image after a `!` is withheld too.
 - LLM: `[llm.approvals] store = "redis"` had no bound on paused runs; any caller could keep
   pausing runs until Redis ran out of memory. It now has the memory store's bounds (100 waiting
   calls and 16 MiB per caller, 10 000 and 256 MiB in all, the fair share past half full) for all
