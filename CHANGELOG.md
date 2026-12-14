@@ -802,6 +802,9 @@ All notable changes to this project are documented here. The format follows
 - `cargo-phurax` runs as `cargo-phurax <command>` as well as `cargo phurax <command>`.
 
 ### Security
+- Passkeys: registered passkeys and their user records (kept 400 days) shared the memory session
+  store's `max_sessions` with sessions, so accounts registering many passkeys could refuse every
+  login. The memory store keeps them apart under their own bound (`SessionStore::put_record`).
 - Sessions: about a thousand accounts at their per-subject share (100) filled the memory session
   store, and every later login got `503`. A login into a full store now ends the oldest session of
   the subject holding the most (at least two more than the one logging in).

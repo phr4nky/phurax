@@ -1983,7 +1983,10 @@ sessions started with that passkey end with it.
   - Attestation is not requested, so any authenticator is accepted.
   - Supported algorithms are ES256, Ed25519 and RS256 (2048 bits or more).
 - **Storage:** passkeys are kept in the session store. In prod that must be Redis
-  (`auth.session.store = "redis"`), because the memory store would lose them at a restart.
+  (`auth.session.store = "redis"`), because the memory store would lose them at a restart. The
+  memory store counts them apart from sessions (at most `max_sessions` passkey records, a user
+  takes one per passkey plus one), so registered passkeys never refuse a login; past that bound a
+  new registration gets `503`.
 
 ### File uploads
 

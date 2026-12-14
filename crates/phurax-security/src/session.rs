@@ -269,6 +269,18 @@ pub trait SessionStore: Send + Sync + 'static {
     ) -> BoxFuture<'a, Result<()>> {
         self.put(key, value, ttl)
     }
+    /// Stores a long-lived record that is not a session (a registered
+    /// passkey, its user). A bounded store keeps these apart from
+    /// sessions, so records kept for months never refuse a login; read
+    /// back, replaced and removed like a session.
+    fn put_record<'a>(
+        &'a self,
+        key: &'a str,
+        value: Vec<u8>,
+        ttl: Duration,
+    ) -> BoxFuture<'a, Result<()>> {
+        self.put(key, value, ttl)
+    }
     /// Stores a new session of `subject` (a login). A bounded store keeps
     /// at most a few per subject, so one account cannot fill it.
     fn put_new_session<'a>(
@@ -355,6 +367,8 @@ type Entries = HashMap<String, (Instant, Vec<u8>)>;
 /// are full, a login ends the oldest session of the subject holding the
 /// most (if it holds at least two more than the one logging in), so
 /// accounts filling the store at their share cannot lock others out.
+/// Records that are no sessions (registered passkeys, kept 400 days) are
+/// held apart, at most `max` of them, so they never refuse a login.
 pub struct MemorySessionStore {
     max: usize,
     per_client: usize,
@@ -366,6 +380,9 @@ pub struct MemorySessionStore {
 struct Store {
     sessions: Entries,
     pending: Entries,
+    /// Long-lived records that are no sessions (registered passkeys and
+    /// their users), bounded apart from sessions.
+    records: Entries,
     /// Pending keys in the order they were stored (with their expiry, to
     /// skip ones replaced or taken since).
     order: VecDeque<(Instant, String)>,
@@ -490,6 +507,29 @@ impl SessionStore for MemorySessionStore {
                 }
             }
             entries.insert(key.to_string(), (now + ttl, value));
+            Ok(())
+        })
+    }
+
+    fn put_record<'a>(
+        &'a self,
+        key: &'a str,
+        value: Vec<u8>,
+        ttl: Duration,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let now = Instant::now();
+            let mut store = self.lock();
+            let records = &mut store.records;
+            if records.len() >= self.max && !records.contains_key(key) {
+                records.retain(|_, (expires, _)| *expires > now);
+                if records.len() >= self.max {
+                    return Err(Error::unavailable(
+                        "too many passkeys: raise auth.session.max_sessions or use store = \"redis\"",
+                    ));
+                }
+            }
+            records.insert(key.to_string(), (now + ttl, value));
             Ok(())
         })
     }
@@ -638,8 +678,13 @@ impl SessionStore for MemorySessionStore {
     ) -> BoxFuture<'a, Result<bool>> {
         Box::pin(async move {
             let now = Instant::now();
-            let mut store = self.lock();
-            match store.sessions.get_mut(key) {
+            let mut guard = self.lock();
+            let store = &mut *guard;
+            let entry = match store.sessions.get_mut(key) {
+                Some(entry) => Some(entry),
+                None => store.records.get_mut(key),
+            };
+            match entry {
                 Some(entry) if entry.0 > now => {
                     *entry = (now + ttl, value);
                     Ok(true)
@@ -658,8 +703,13 @@ impl SessionStore for MemorySessionStore {
     ) -> BoxFuture<'a, Result<bool>> {
         Box::pin(async move {
             let now = Instant::now();
-            let mut store = self.lock();
-            match store.sessions.get_mut(key) {
+            let mut guard = self.lock();
+            let store = &mut *guard;
+            let entry = match store.sessions.get_mut(key) {
+                Some(entry) => Some(entry),
+                None => store.records.get_mut(key),
+            };
+            match entry {
                 Some(entry) if entry.0 > now && entry.1 == current => {
                     *entry = (now + ttl, value);
                     Ok(true)
@@ -676,6 +726,7 @@ impl SessionStore for MemorySessionStore {
                 .sessions
                 .get(key)
                 .or_else(|| store.pending.get(key))
+                .or_else(|| store.records.get(key))
                 .filter(|(expires, _)| *expires > Instant::now())
                 .map(|(_, v)| v.clone()))
         })
@@ -684,10 +735,11 @@ impl SessionStore for MemorySessionStore {
     fn take<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<Vec<u8>>>> {
         Box::pin(async move {
             let mut store = self.lock();
-            let found = match store.sessions.remove(key) {
-                Some(v) => Some(v),
-                None => store.pending.remove(key),
-            };
+            let found = store
+                .sessions
+                .remove(key)
+                .or_else(|| store.pending.remove(key))
+                .or_else(|| store.records.remove(key));
             Ok(found
                 .filter(|(expires, _)| *expires > Instant::now())
                 .map(|(_, v)| v))
@@ -699,6 +751,7 @@ impl SessionStore for MemorySessionStore {
             let mut store = self.lock();
             store.sessions.remove(key);
             store.pending.remove(key);
+            store.records.remove(key);
             Ok(())
         })
     }
@@ -1923,6 +1976,17 @@ pub(crate) mod tests {
                 self.inner.put(k, v, t).await
             })
         }
+        fn put_record<'a>(
+            &'a self,
+            k: &'a str,
+            v: Vec<u8>,
+            t: Duration,
+        ) -> BoxFuture<'a, Result<()>> {
+            Box::pin(async move {
+                self.pause(k).await;
+                self.inner.put_record(k, v, t).await
+            })
+        }
         fn put_if_exists<'a>(
             &'a self,
             k: &'a str,
@@ -2314,6 +2378,56 @@ pub(crate) mod tests {
                 .is_err()
         );
         assert!(full.get("session:a").await.unwrap().is_some());
+    }
+
+    /// Registered passkeys (400 days) count apart from sessions: accounts
+    /// with many passkeys cannot refuse other users' logins.
+    #[tokio::test]
+    async fn passkey_records_do_not_take_session_places() {
+        let store = MemorySessionStore::new(3).with_limits(10, 3);
+        let ttl = Duration::from_secs(600);
+        let keep = Duration::from_secs(400 * 24 * 3600);
+        for i in 0..3 {
+            store
+                .put_record(&format!("passkey-cred:TEST-{i}"), b"c".to_vec(), keep)
+                .await
+                .unwrap();
+        }
+        for who in ["alice", "bob", "carol"] {
+            store
+                .put_new_session(&format!("session:{who}"), who, b"s".to_vec(), ttl)
+                .await
+                .unwrap();
+        }
+        // Records are read, replaced and removed like sessions.
+        assert_eq!(
+            store.get("passkey-cred:TEST-0").await.unwrap().unwrap(),
+            b"c"
+        );
+        assert!(
+            store
+                .replace("passkey-cred:TEST-0", b"c", b"d".to_vec(), keep)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            store.get("passkey-cred:TEST-0").await.unwrap().unwrap(),
+            b"d"
+        );
+        store.delete("passkey-cred:TEST-1").await.unwrap();
+        assert!(store.get("passkey-cred:TEST-1").await.unwrap().is_none());
+        // They have their own bound.
+        store
+            .put_record("passkey-cred:TEST-4", b"c".to_vec(), keep)
+            .await
+            .unwrap();
+        assert!(
+            store
+                .put_record("passkey-cred:TEST-5", b"c".to_vec(), keep)
+                .await
+                .is_err()
+        );
+        assert_eq!(store.get("session:carol").await.unwrap().unwrap(), b"s");
     }
 
     async fn oidc_sessions() -> Sessions {
