@@ -802,6 +802,10 @@ All notable changes to this project are documented here. The format follows
 - `cargo-phurax` runs as `cargo-phurax <command>` as well as `cargo phurax <command>`.
 
 ### Security
+- LLM: assistant text an AG-UI client sends back reached the auto-approval reviewer as part of
+  what the user asked, against the rule that it never sees anything but the user's own words. It is
+  now kept apart in the user turn: the model still gets it as unverified earlier replies, the
+  reviewer only the user's text.
 - LLM: the answer guard judged each string of a JSON answer alone. A string ending in an unfinished
   tag (`… <video`) passed, and an application joining it with the next string
   (`poster=https://…/?d=…>`) rendered a tag that loads from any host. A string that ends inside an

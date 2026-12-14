@@ -771,6 +771,7 @@ pub(crate) fn usage_from(t: [u64; 5]) -> Usage {
 pub(crate) fn part_to_json(p: &Part) -> Value {
     match p {
         Part::Text(t) => json!({ "text": t }),
+        Part::Quoted(t) => json!({ "quoted": t }),
         Part::Image(i) => json!({ "image": i.base64() }),
         Part::ToolUse { id, name, input } => {
             json!({ "tool_use": { "id": id, "name": name, "input": input } })
@@ -787,6 +788,9 @@ pub(crate) fn part_from_json(v: &Value) -> Result<Part> {
     let bad = || Error::internal(std::io::Error::other("a paused agent run does not load"));
     if let Some(t) = v["text"].as_str() {
         return Ok(Part::Text(t.to_string()));
+    }
+    if let Some(t) = v["quoted"].as_str() {
+        return Ok(Part::Quoted(t.to_string()));
     }
     if let Some(b) = v["image"].as_str() {
         let bytes = base64::engine::general_purpose::STANDARD
@@ -1244,6 +1248,7 @@ mod tests {
     fn parts_survive_the_store() {
         for p in [
             Part::Text("hi".into()),
+            Part::Quoted("earlier".into()),
             Part::ToolUse {
                 id: "t1".into(),
                 name: "cancel".into(),

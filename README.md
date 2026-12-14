@@ -946,7 +946,8 @@ tool_calls = true         # also stream tool calls and their results (default)
   CSRF token, or a bearer token.
 - **The browser writes only the conversation.** Only user and assistant text is used, and
   assistant text from the client reaches the model as unverified earlier replies inside the next
-  user message (an untrusted block), never as the agent's own turns. These are ignored, so a page
+  user message (an untrusted block), never as the agent's own turns, and never reaches the
+  auto-approval reviewer. These are ignored, so a page
   (or an extension in it) cannot rewrite the agent's instructions, invent tool results or add
   tools:
   - `system`, `developer` and `tool` messages;
