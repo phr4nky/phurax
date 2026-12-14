@@ -1509,9 +1509,12 @@ max_request_bytes = 1048576      # read to fingerprint a request (default http.m
   request again. When there is no room, new keys are refused as narrowly as possible: a caller or
   network over its share gets `429`, a full store `503`, both with `Retry-After` (when the next key
   of that caller, network or store expires). Retries of kept keys are still answered, and requests
-  without an `Idempotency-Key` are never affected. Refusals are counted
+  without an `Idempotency-Key` are never affected. Past half of the memory store, the shares of
+  callers that hold keys shrink with the room left (networks' likewise past half of the anonymous
+  half), so callers that together would fill it at their share get `429` first and a caller
+  holding nothing still gets a key. Refusals are counted
   (`http_server_idempotency_store_full_total`, `reason` = `caller_share`, `network_share`,
-  `anonymous_share`, `store_full`) and logged. About a hundred accounts at their share still fill the memory store
+  `anonymous_share`, `store_full`) and logged. A few hundred accounts still fill the memory store
   until their keys expire, and an integration that sends more than its share of keys per
   `ttl_secs` gets `429`, so in prod the memory store logs a warning at startup. Use `redis`
   (shared; key names are SHA-256 hashes, the values hold the kept responses; Redis 5+) for endpoints with
@@ -1920,7 +1923,11 @@ if present, wins over the cookie.
   address is used.
   `max_sessions_per_subject` ends a subject's oldest session when it logs in again over the
   limit, in the memory and the Redis store (in Redis atomically, with a per-subject index whose
-  key holds a hash of the subject, not the subject itself).
+  key holds a hash of the subject, not the subject itself). When the memory store holds
+  `max_sessions` sessions, a login ends the oldest session of the subject holding the most (if it
+  holds at least two more than the one logging in), so accounts that fill the store at their
+  per-subject share cannot lock other users out; `503` only when every subject holds about the
+  same.
 - **Middleware:** `#[middleware(global)]` also runs around the `/auth/*` endpoints.
 
 #### Passkeys
@@ -1983,7 +1990,10 @@ sessions started with that passkey end with it.
   - Attestation is not requested, so any authenticator is accepted.
   - Supported algorithms are ES256, Ed25519 and RS256 (2048 bits or more).
 - **Storage:** passkeys are kept in the session store. In prod that must be Redis
-  (`auth.session.store = "redis"`), because the memory store would lose them at a restart.
+  (`auth.session.store = "redis"`), because the memory store would lose them at a restart. The
+  memory store counts them apart from sessions (at most `max_sessions` passkey records, a user
+  takes one per passkey plus one), so registered passkeys never refuse a login; past that bound a
+  new registration gets `503`.
 
 ### File uploads
 
@@ -2152,6 +2162,11 @@ ticket_store = "memory"  # or "redis"
 - A principal can hold at most `max_tickets_per_subject` unused tickets. Beyond that, `issue`
   answers `429`, so one account cannot fill the store and lock out everyone else.
 - A redeemed ticket frees its place again, and the count expires one TTL after the last ticket.
+- When the memory store holds `max_tickets`, a new ticket ends the oldest unused ticket of the
+  principal holding the most (if it holds at least two more than the one asking), so accounts
+  that together fill the store at their share cannot lock others out; `503` only when every
+  principal holds about the same. The Redis store has no total cap: each ticket expires after
+  `ticket_ttl_secs`.
 - With Redis the count is shared between instances, under a SHA-256 hash of the subject.
 - Custom `TicketStore`s count through `hold`/`release`. The default implementations count
   nothing.
@@ -3738,7 +3753,9 @@ characters escaped (`\u{1b}`), so a tampered log cannot hide its errors on the t
   (readers disagree on which value counts). The verifier reads the `audit_trail` field at the top level of a log line, under
   `fields`, under `jsonPayload` or under `jsonPayload.fields`; extract records wrapped elsewhere
   first.
-- The writer queue holds 65,536 events. When it is full, events are dropped (never blocking a
+- The writer queue holds 65,536 events; strings longer than 2048 bytes (a request path, a message)
+  are cut first and end with `…` (`phurax::audit_trail::MAX_FIELD_BYTES`), so the queue's memory is
+  bounded too. When it is full, events are dropped (never blocking a
   request), counted in `audit_trail_dropped_total`, and an `audit_trail.dropped` record with the
   count follows in the signed chain. Refusals and failures (refused requests and logins, rate
   limits, denied policies) and events that name no caller (no `subject`, or `anonymous`) take at

@@ -381,10 +381,11 @@ impl Passkeys {
         ))
     }
 
-    /// Stores a new record.
+    /// Stores a new record: kept apart from sessions in a bounded store,
+    /// so passkeys kept for months cannot refuse other users' logins.
     async fn put<T: Serialize>(&self, k: &str, v: &T, ttl: Duration) -> Result<()> {
         self.store
-            .put(k, serde_json::to_vec(v).map_err(Error::internal)?, ttl)
+            .put_record(k, serde_json::to_vec(v).map_err(Error::internal)?, ttl)
             .await
     }
 
@@ -813,6 +814,39 @@ pub(crate) mod tests {
         // Removed: no longer active, so its sessions end.
         assert!(pk.remove("alice", &id).await.unwrap());
         assert!(!pk.is_active("alice", &id).await.unwrap());
+    }
+
+    /// Registered passkeys take no session places: a store full of them
+    /// still starts sessions, and passkey logins still work.
+    #[tokio::test]
+    async fn passkeys_do_not_fill_the_session_store() {
+        let store = Arc::new(MemorySessionStore::new(2));
+        let pk = Passkeys::new(
+            PasskeyConfig {
+                enabled: true,
+                rp_id: Some("example.com".into()),
+                origins: vec![ORIGIN.into()],
+                ..Default::default()
+            },
+            store.clone(),
+            false,
+        )
+        .unwrap();
+        let mut a = registered(&pk).await; // a credential and a user record
+        let ttl = Duration::from_secs(600);
+        for who in ["bob", "carol"] {
+            store
+                .put_new_session(&format!("session:{who}"), who, b"s".to_vec(), ttl)
+                .await
+                .unwrap();
+        }
+        a.count = 2;
+        let (options, binding) = pk.login_options().await.unwrap();
+        assert!(
+            pk.login(&assertion(&a, &challenge(&options), ORIGIN), &binding)
+                .await
+                .is_ok()
+        );
     }
 
     /// Sets when alice's snapshot was taken.

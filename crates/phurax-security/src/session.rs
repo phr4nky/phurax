@@ -56,7 +56,9 @@
 //! - Pending logins are capped per client address
 //!   (`max_pending_per_client`) and sessions per subject
 //!   (`max_sessions_per_subject`, memory and Redis store): one client or one account
-//!   cannot use up the limits everybody shares.
+//!   cannot use up the limits everybody shares. When the memory store is
+//!   full, a login ends the oldest session of the subject holding the most,
+//!   so many accounts at their share cannot lock others out either.
 //! - A session is written back (touched, renewed) only if it still exists:
 //!   a request in flight during the logout does not store it again.
 //! - A cookie name sent more than once (a cookie tossed in by a sibling
@@ -267,6 +269,18 @@ pub trait SessionStore: Send + Sync + 'static {
     ) -> BoxFuture<'a, Result<()>> {
         self.put(key, value, ttl)
     }
+    /// Stores a long-lived record that is not a session (a registered
+    /// passkey, its user). A bounded store keeps these apart from
+    /// sessions, so records kept for months never refuse a login; read
+    /// back, replaced and removed like a session.
+    fn put_record<'a>(
+        &'a self,
+        key: &'a str,
+        value: Vec<u8>,
+        ttl: Duration,
+    ) -> BoxFuture<'a, Result<()>> {
+        self.put(key, value, ttl)
+    }
     /// Stores a new session of `subject` (a login). A bounded store keeps
     /// at most a few per subject, so one account cannot fill it.
     fn put_new_session<'a>(
@@ -349,7 +363,12 @@ type Entries = HashMap<String, (Instant, Vec<u8>)>;
 /// requests can neither block sessions, nor stop new logins, nor (from
 /// fewer than `max` addresses) drop another client's single login. One client address holds at most `per_client` pending
 /// logins (over it, its own oldest is dropped) and one subject at most
-/// `per_subject` sessions (a new login ends its oldest).
+/// `per_subject` sessions (a new login ends its oldest). When the sessions
+/// are full, a login ends the oldest session of the subject holding the
+/// most (if it holds at least two more than the one logging in), so
+/// accounts filling the store at their share cannot lock others out.
+/// Records that are no sessions (registered passkeys, kept 400 days) are
+/// held apart, at most `max` of them, so they never refuse a login.
 pub struct MemorySessionStore {
     max: usize,
     per_client: usize,
@@ -361,6 +380,9 @@ pub struct MemorySessionStore {
 struct Store {
     sessions: Entries,
     pending: Entries,
+    /// Long-lived records that are no sessions (registered passkeys and
+    /// their users), bounded apart from sessions.
+    records: Entries,
     /// Pending keys in the order they were stored (with their expiry, to
     /// skip ones replaced or taken since).
     order: VecDeque<(Instant, String)>,
@@ -407,6 +429,44 @@ impl Store {
     }
 }
 
+impl Store {
+    /// The store is full and a subject holding `held` sessions logs in:
+    /// ends the oldest session of the subject holding the most, if that is
+    /// at least two more than `held`. Accounts that together fill the store
+    /// at their per-subject share thus give up their own sessions to new
+    /// users (everybody converges on an equal share), while a lone session
+    /// is never ended for another subject's first. `false` if no subject
+    /// holds that many. One pass over the subjects (only when full).
+    fn drop_from_largest_subject(&mut self, held: usize) -> bool {
+        let sessions = &self.sessions;
+        let mut largest: Option<(usize, &String)> = None;
+        self.by_subject.retain(|_, keys| {
+            keys.retain(|k| sessions.contains_key(k));
+            !keys.is_empty()
+        });
+        for (subject, keys) in &self.by_subject {
+            if largest.is_none_or(|(n, _)| keys.len() > n) {
+                largest = Some((keys.len(), subject));
+            }
+        }
+        let Some((n, subject)) = largest else {
+            return false;
+        };
+        if n < held + 2 {
+            return false;
+        }
+        let subject = subject.clone();
+        if let Some(old) = self
+            .by_subject
+            .get_mut(&subject)
+            .and_then(VecDeque::pop_front)
+        {
+            self.sessions.remove(&old);
+        }
+        true
+    }
+}
+
 impl MemorySessionStore {
     /// A store for at most `max` sessions and `max` pending logins.
     pub fn new(max: usize) -> Self {
@@ -447,6 +507,29 @@ impl SessionStore for MemorySessionStore {
                 }
             }
             entries.insert(key.to_string(), (now + ttl, value));
+            Ok(())
+        })
+    }
+
+    fn put_record<'a>(
+        &'a self,
+        key: &'a str,
+        value: Vec<u8>,
+        ttl: Duration,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let now = Instant::now();
+            let mut store = self.lock();
+            let records = &mut store.records;
+            if records.len() >= self.max && !records.contains_key(key) {
+                records.retain(|_, (expires, _)| *expires > now);
+                if records.len() >= self.max {
+                    return Err(Error::unavailable(
+                        "too many passkeys: raise auth.session.max_sessions or use store = \"redis\"",
+                    ));
+                }
+            }
+            records.insert(key.to_string(), (now + ttl, value));
             Ok(())
         })
     }
@@ -548,30 +631,42 @@ impl SessionStore for MemorySessionStore {
         ttl: Duration,
     ) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
-            {
-                let now = Instant::now();
-                let mut guard = self.lock();
-                let store = &mut *guard;
-                let sessions = &mut store.sessions;
-                let mine = store.by_subject.entry(subject.to_string()).or_default();
-                mine.retain(|k| sessions.get(k).is_some_and(|(e, _)| *e > now));
-                // The subject's oldest sessions make room for the new one.
-                while mine.len() >= self.per_subject {
-                    let Some(old) = mine.pop_front() else {
-                        break;
-                    };
-                    sessions.remove(&old);
-                }
-                mine.push_back(key.to_string());
-                if store.by_subject.len() > 2 * self.max + 16 {
-                    let sessions = &store.sessions;
-                    store.by_subject.retain(|_, keys| {
-                        keys.retain(|k| sessions.contains_key(k));
-                        !keys.is_empty()
-                    });
+            let now = Instant::now();
+            let mut guard = self.lock();
+            let store = &mut *guard;
+            let sessions = &mut store.sessions;
+            let mine = store.by_subject.entry(subject.to_string()).or_default();
+            mine.retain(|k| sessions.get(k).is_some_and(|(e, _)| *e > now));
+            // The subject's oldest sessions make room for the new one.
+            while mine.len() >= self.per_subject {
+                let Some(old) = mine.pop_front() else {
+                    break;
+                };
+                sessions.remove(&old);
+            }
+            let held = mine.len();
+            if sessions.len() >= self.max && !sessions.contains_key(key) {
+                sessions.retain(|_, (expires, _)| *expires > now);
+                if sessions.len() >= self.max && !store.drop_from_largest_subject(held) {
+                    return Err(Error::unavailable(
+                        "too many sessions: raise auth.session.max_sessions or use store = \"redis\"",
+                    ));
                 }
             }
-            self.put(key, value, ttl).await
+            store
+                .by_subject
+                .entry(subject.to_string())
+                .or_default()
+                .push_back(key.to_string());
+            if store.by_subject.len() > 2 * self.max + 16 {
+                let sessions = &store.sessions;
+                store.by_subject.retain(|_, keys| {
+                    keys.retain(|k| sessions.contains_key(k));
+                    !keys.is_empty()
+                });
+            }
+            store.sessions.insert(key.to_string(), (now + ttl, value));
+            Ok(())
         })
     }
 
@@ -583,8 +678,13 @@ impl SessionStore for MemorySessionStore {
     ) -> BoxFuture<'a, Result<bool>> {
         Box::pin(async move {
             let now = Instant::now();
-            let mut store = self.lock();
-            match store.sessions.get_mut(key) {
+            let mut guard = self.lock();
+            let store = &mut *guard;
+            let entry = match store.sessions.get_mut(key) {
+                Some(entry) => Some(entry),
+                None => store.records.get_mut(key),
+            };
+            match entry {
                 Some(entry) if entry.0 > now => {
                     *entry = (now + ttl, value);
                     Ok(true)
@@ -603,8 +703,13 @@ impl SessionStore for MemorySessionStore {
     ) -> BoxFuture<'a, Result<bool>> {
         Box::pin(async move {
             let now = Instant::now();
-            let mut store = self.lock();
-            match store.sessions.get_mut(key) {
+            let mut guard = self.lock();
+            let store = &mut *guard;
+            let entry = match store.sessions.get_mut(key) {
+                Some(entry) => Some(entry),
+                None => store.records.get_mut(key),
+            };
+            match entry {
                 Some(entry) if entry.0 > now && entry.1 == current => {
                     *entry = (now + ttl, value);
                     Ok(true)
@@ -621,6 +726,7 @@ impl SessionStore for MemorySessionStore {
                 .sessions
                 .get(key)
                 .or_else(|| store.pending.get(key))
+                .or_else(|| store.records.get(key))
                 .filter(|(expires, _)| *expires > Instant::now())
                 .map(|(_, v)| v.clone()))
         })
@@ -629,10 +735,11 @@ impl SessionStore for MemorySessionStore {
     fn take<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<Vec<u8>>>> {
         Box::pin(async move {
             let mut store = self.lock();
-            let found = match store.sessions.remove(key) {
-                Some(v) => Some(v),
-                None => store.pending.remove(key),
-            };
+            let found = store
+                .sessions
+                .remove(key)
+                .or_else(|| store.pending.remove(key))
+                .or_else(|| store.records.remove(key));
             Ok(found
                 .filter(|(expires, _)| *expires > Instant::now())
                 .map(|(_, v)| v))
@@ -644,6 +751,7 @@ impl SessionStore for MemorySessionStore {
             let mut store = self.lock();
             store.sessions.remove(key);
             store.pending.remove(key);
+            store.records.remove(key);
             Ok(())
         })
     }
@@ -1868,6 +1976,17 @@ pub(crate) mod tests {
                 self.inner.put(k, v, t).await
             })
         }
+        fn put_record<'a>(
+            &'a self,
+            k: &'a str,
+            v: Vec<u8>,
+            t: Duration,
+        ) -> BoxFuture<'a, Result<()>> {
+            Box::pin(async move {
+                self.pause(k).await;
+                self.inner.put_record(k, v, t).await
+            })
+        }
         fn put_if_exists<'a>(
             &'a self,
             k: &'a str,
@@ -2207,6 +2326,108 @@ pub(crate) mod tests {
             .put_new_session("session:carol", "carol", b"c".to_vec(), ttl)
             .await
             .unwrap();
+    }
+
+    /// Many accounts each at their per-subject share fill the store; a new
+    /// user's login then ends the oldest session of the account holding
+    /// the most instead of failing for everybody.
+    #[tokio::test]
+    async fn many_subjects_at_their_share_cannot_lock_out_others() {
+        let store = MemorySessionStore::new(6).with_limits(10, 3);
+        let ttl = Duration::from_secs(600);
+        for who in ["mallory", "trudy"] {
+            for i in 0..3 {
+                store
+                    .put_new_session(&format!("session:TEST-{who}-{i}"), who, b"m".to_vec(), ttl)
+                    .await
+                    .unwrap();
+            }
+        }
+        assert_eq!(store.lock().sessions.len(), 6);
+        for who in ["alice", "bob"] {
+            store
+                .put_new_session(&format!("session:{who}"), who, b"v".to_vec(), ttl)
+                .await
+                .unwrap();
+        }
+        assert!(store.get("session:alice").await.unwrap().is_some());
+        assert!(store.get("session:bob").await.unwrap().is_some());
+        assert_eq!(store.lock().sessions.len(), 6);
+        // Each flooding account lost its own oldest session.
+        assert!(store.get("session:TEST-mallory-0").await.unwrap().is_none());
+        assert!(store.get("session:TEST-trudy-0").await.unwrap().is_none());
+        // The floods cannot take the places back: an account holding as
+        // many as the largest gets none from another.
+        let again = store
+            .put_new_session("session:TEST-mallory-3", "mallory", b"m".to_vec(), ttl)
+            .await;
+        assert!(again.is_err());
+        assert!(store.get("session:alice").await.unwrap().is_some());
+        assert!(store.get("session:bob").await.unwrap().is_some());
+        // Every subject holds one or two: a lone session is never ended
+        // for another subject's first.
+        let full = MemorySessionStore::new(2).with_limits(10, 3);
+        for who in ["a", "b"] {
+            full.put_new_session(&format!("session:{who}"), who, b"x".to_vec(), ttl)
+                .await
+                .unwrap();
+        }
+        assert!(
+            full.put_new_session("session:c", "c", b"x".to_vec(), ttl)
+                .await
+                .is_err()
+        );
+        assert!(full.get("session:a").await.unwrap().is_some());
+    }
+
+    /// Registered passkeys (400 days) count apart from sessions: accounts
+    /// with many passkeys cannot refuse other users' logins.
+    #[tokio::test]
+    async fn passkey_records_do_not_take_session_places() {
+        let store = MemorySessionStore::new(3).with_limits(10, 3);
+        let ttl = Duration::from_secs(600);
+        let keep = Duration::from_secs(400 * 24 * 3600);
+        for i in 0..3 {
+            store
+                .put_record(&format!("passkey-cred:TEST-{i}"), b"c".to_vec(), keep)
+                .await
+                .unwrap();
+        }
+        for who in ["alice", "bob", "carol"] {
+            store
+                .put_new_session(&format!("session:{who}"), who, b"s".to_vec(), ttl)
+                .await
+                .unwrap();
+        }
+        // Records are read, replaced and removed like sessions.
+        assert_eq!(
+            store.get("passkey-cred:TEST-0").await.unwrap().unwrap(),
+            b"c"
+        );
+        assert!(
+            store
+                .replace("passkey-cred:TEST-0", b"c", b"d".to_vec(), keep)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            store.get("passkey-cred:TEST-0").await.unwrap().unwrap(),
+            b"d"
+        );
+        store.delete("passkey-cred:TEST-1").await.unwrap();
+        assert!(store.get("passkey-cred:TEST-1").await.unwrap().is_none());
+        // They have their own bound.
+        store
+            .put_record("passkey-cred:TEST-4", b"c".to_vec(), keep)
+            .await
+            .unwrap();
+        assert!(
+            store
+                .put_record("passkey-cred:TEST-5", b"c".to_vec(), keep)
+                .await
+                .is_err()
+        );
+        assert_eq!(store.get("session:carol").await.unwrap().unwrap(), b"s");
     }
 
     async fn oidc_sessions() -> Sessions {

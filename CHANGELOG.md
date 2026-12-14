@@ -857,6 +857,23 @@ All notable changes to this project are documented here. The format follows
   restart with a reduced mapping still opened a socket with the removed permission. Tickets now
   carry the principal without the mapped permissions, and the mapping in force on redemption adds
   them.
+- Idempotency: about a hundred accounts at their share filled the memory store, and every new
+  `Idempotency-Key` then got `503` for `ttl_secs`. Past half of the store, the shares of callers
+  that hold keys (and of anonymous networks, past half of the anonymous half) now shrink with the
+  room left: heavy callers get `429` first, a caller holding nothing still gets a key, and no kept
+  key is evicted.
+- WebSockets: about 500 accounts at their share of 20 unused tickets filled the memory ticket
+  store (10,000), and every user's ticket then got `503`. A ticket into a full store now ends the
+  oldest unused ticket of the principal holding the most (`TicketStore::put_for`).
+- Passkeys: registered passkeys and their user records (kept 400 days) shared the memory session
+  store's `max_sessions` with sessions, so accounts registering many passkeys could refuse every
+  login. The memory store keeps them apart under their own bound (`SessionStore::put_record`).
+- Sessions: about a thousand accounts at their per-subject share (100) filled the memory session
+  store, and every later login got `503`. A login into a full store now ends the oldest session of
+  the subject holding the most (at least two more than the one logging in).
+- Audit trail: strings of a queued event (a request path, a message: chosen by the client) are cut
+  to 2048 bytes before the event waits for the writer, as the security event stream does, so the
+  65,536-event queue no longer holds megabytes per event.
 - LLM: a renderer drops a Markdown reference definition, and with it the `>` the answer guard read
   as the end of a tag; the browser then read a following `</div …>`, `<!-- … -->` or `<? … ?>` as
   the rest of that tag and loaded an attribute such as `background=` from any host. Their

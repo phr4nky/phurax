@@ -425,11 +425,36 @@ async fn a_full_memory_store_refuses_new_keys_and_never_drops_kept_ones() {
         .parse()
         .unwrap();
     assert!((1..=86_400).contains(&after), "{after}");
-    for _ in 0..2 {
-        let k = unique("key");
-        let r = pay(&app, "/payments", Some(&bob), Some(&k), &payment("b")).await;
-        assert_eq!(r.status(), 201);
-    }
+    // Past half of the store, a caller holding keys gets a smaller share,
+    // one holding none still a key.
+    let r = pay(
+        &app,
+        "/payments",
+        Some(&bob),
+        Some(&unique("key")),
+        &payment("b"),
+    )
+    .await;
+    assert_eq!(r.status(), 201);
+    let r = pay(
+        &app,
+        "/payments",
+        Some(&bob),
+        Some(&unique("key")),
+        &payment("b"),
+    )
+    .await;
+    assert_eq!(r.status(), 429);
+    let dave = unique("dave");
+    let r = pay(
+        &app,
+        "/payments",
+        Some(&dave),
+        Some(&unique("key")),
+        &payment("d"),
+    )
+    .await;
+    assert_eq!(r.status(), 201);
     // The store is full: a new key of anyone gets 503 with Retry-After.
     let full = pay(&app, "/payments", Some(&carol), Some(&unique("key")), &p).await;
     assert_eq!(full.status(), 503);
