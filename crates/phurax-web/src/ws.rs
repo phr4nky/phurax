@@ -518,7 +518,11 @@ pub trait TicketStore: Send + Sync + 'static {
 /// sticky sessions. Holds at most `max` unused tickets. When full, a ticket
 /// of an account ends the oldest unused ticket of the account holding the
 /// most (if that holds at least two more), so accounts that together fill
-/// the store at their per-subject share cannot lock others out.
+/// the store at their per-subject share cannot lock others out. An account
+/// without an unused ticket gets one even when `max` accounts hold one
+/// each: the ticket that expires first ends (and the per-account counts,
+/// also at most `max`, give up the one that expires first among those
+/// holding the fewest), so many accounts cannot lock out a new one.
 pub struct MemoryTicketStore {
     max: usize,
     tickets: Mutex<Tickets>,
@@ -558,6 +562,24 @@ impl Tickets {
         let subject = subject.clone();
         let old = self.by_subject.get_mut(&subject)?.pop_front()?;
         self.entries.remove(&old);
+        Some(subject)
+    }
+
+    /// Ends the ticket that expires first (of any subject); its subject
+    /// (`""`: stored without one), or `None` if there is none.
+    fn drop_first_expiring(&mut self) -> Option<String> {
+        let first = self
+            .entries
+            .iter()
+            .min_by_key(|(_, (expires, ..))| *expires)
+            .map(|(k, _)| k.clone())?;
+        let (_, _, subject) = self.entries.remove(&first)?;
+        if let Some(keys) = self.by_subject.get_mut(&subject) {
+            keys.retain(|k| *k != first);
+            if keys.is_empty() {
+                self.by_subject.remove(&subject);
+            }
+        }
         Some(subject)
     }
 }
@@ -608,8 +630,19 @@ impl TicketStore for MemoryTicketStore {
                 })
             };
             if tickets.entries.len() >= self.max {
-                let Some(evicted) = tickets.drop_from_largest(held) else {
-                    return Err(Error::unavailable("too many unused WebSocket tickets"));
+                // A subject without an unused ticket always gets one: when
+                // every subject holds one, the first to expire ends.
+                let evicted = match tickets.drop_from_largest(held) {
+                    Some(evicted) => evicted,
+                    None if held == 0 => match tickets.drop_first_expiring() {
+                        Some(evicted) => evicted,
+                        None => {
+                            return Err(Error::unavailable("too many unused WebSocket tickets"));
+                        }
+                    },
+                    None => {
+                        return Err(Error::unavailable("too many unused WebSocket tickets"));
+                    }
                 };
                 // Its count gives the ended ticket back.
                 let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
@@ -650,11 +683,19 @@ impl TicketStore for MemoryTicketStore {
             let now = Instant::now();
             let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
             // At most `max` subjects, like the tickets: those whose count
-            // expired or whose tickets were all used make room first.
+            // expired or whose tickets were all used make room first, then
+            // the count that expires first among those holding the fewest
+            // (a new subject is never locked out by many others).
             if held.len() >= self.max && !held.contains_key(subject) {
                 held.retain(|_, (expires, count)| *expires > now && *count > 0);
                 if held.len() >= self.max {
-                    return Err(Error::unavailable("too many unused WebSocket tickets"));
+                    let first = held
+                        .iter()
+                        .min_by_key(|(_, (expires, count))| (*count, *expires))
+                        .map(|(s, _)| s.clone());
+                    if let Some(first) = first {
+                        held.remove(&first);
+                    }
                 }
             }
             let entry = held.entry(subject.to_string()).or_insert((now, 0));
@@ -1093,25 +1134,70 @@ mod tests {
     }
 
     /// The per-subject counts of the memory store stay within its size: a
-    /// flood of distinct subjects within the ticket lifetime is refused
-    /// once it is full, and subjects without unused tickets make room.
+    /// flood of distinct subjects within the ticket lifetime does not grow
+    /// them, nor lock out a new subject. When full, the count that expires
+    /// first among the subjects holding the fewest makes room.
     #[tokio::test]
     async fn the_memory_store_counts_at_most_max_subjects() {
         let store = MemoryTicketStore::new(3);
-        let ttl = Duration::from_secs(300);
+        let ttl = |i: u64| Duration::from_secs(300 + i);
         for i in 0..3 {
-            assert_eq!(store.hold(&format!("user-{i}"), ttl).await.unwrap(), 1);
+            assert_eq!(store.hold(&format!("user-{i}"), ttl(i)).await.unwrap(), 1);
         }
+        // Known subjects still count on (and keep their count).
+        assert_eq!(store.hold("user-0", ttl(0)).await.unwrap(), 2);
         for i in 3..100 {
-            assert!(store.hold(&format!("user-{i}"), ttl).await.is_err(), "{i}");
+            assert_eq!(
+                store.hold(&format!("user-{i}"), ttl(i)).await.unwrap(),
+                1,
+                "{i}"
+            );
+            assert!(store.held.lock().unwrap().len() <= 3);
         }
-        assert!(store.held.lock().unwrap().len() <= 3);
-        // Known subjects still count on.
-        assert_eq!(store.hold("user-0", ttl).await.unwrap(), 2);
-        // A subject whose tickets were all used makes room.
-        store.release("user-1").await.unwrap();
-        assert_eq!(store.hold("user-new", ttl).await.unwrap(), 1);
-        assert!(store.held.lock().unwrap().len() <= 3);
+        assert_eq!(store.held.lock().unwrap()["user-0"].1, 2);
+        // A subject whose tickets were all used makes room first.
+        store.release("user-0").await.unwrap();
+        store.release("user-0").await.unwrap();
+        assert_eq!(store.hold("user-new", ttl(0)).await.unwrap(), 1);
+        let held = store.held.lock().unwrap();
+        assert!(held.len() <= 3);
+        assert!(held.contains_key("user-99") && held.contains_key("user-98"));
+    }
+
+    /// Distinct subjects that each hold one ticket fill the store, yet a new
+    /// subject still gets one: the ticket that expires first makes room. A
+    /// subject that already holds one gets no second ticket that way.
+    #[tokio::test]
+    async fn a_full_memory_store_admits_a_new_subject() {
+        let store = MemoryTicketStore::new(3);
+        let ttl = |i: u64| Duration::from_secs(300 + i);
+        for i in 0..3 {
+            let subject = format!("sybil-{i}");
+            assert_eq!(store.hold(&subject, ttl(i)).await.unwrap(), 1);
+            store
+                .put_for(&subject, &format!("t{i}"), vec![], ttl(i))
+                .await
+                .unwrap();
+        }
+        // Fair share: a subject holding one gets no second while others
+        // hold one each.
+        assert!(
+            store
+                .put_for("sybil-1", "t1b", vec![], ttl(9))
+                .await
+                .is_err()
+        );
+        assert_eq!(store.hold("alice", ttl(9)).await.unwrap(), 1);
+        store.put_for("alice", "ta", vec![], ttl(9)).await.unwrap();
+        assert_eq!(store.take("ta").await.unwrap(), Some(vec![]));
+        // The one that expired first made room; its count gave it back.
+        assert_eq!(store.take("t0").await.unwrap(), None);
+        assert_eq!(store.take("t2").await.unwrap(), Some(vec![]));
+        assert!(store.tickets.lock().unwrap().entries.len() <= 3);
+        assert_eq!(
+            store.held.lock().unwrap().get("sybil-0").map_or(0, |e| e.1),
+            0
+        );
     }
 
     #[test]
@@ -1432,12 +1518,17 @@ mod tests {
                 .is_some()
         );
         assert!(tickets.issue(&user("TEST-mallory")).await.is_ok());
-        // A lone ticket is never ended for another account's first.
+        // Accounts holding one ticket each cannot lock out a new one: the
+        // ticket that expires first ends for its first. An account that
+        // holds one gets no second that way.
         let full = WsTickets::new(Arc::new(MemoryTicketStore::new(2)), Duration::from_secs(30));
         let a = full.issue(&user("a")).await.unwrap();
-        full.issue(&user("b")).await.unwrap();
-        assert!(full.issue(&user("c")).await.is_err());
-        assert!(full.redeem(ticket_of(&a)).await.unwrap().is_some());
+        let b = full.issue(&user("b")).await.unwrap();
+        assert!(full.issue(&user("b")).await.is_err());
+        let c = full.issue(&user("c")).await.unwrap();
+        assert!(full.redeem(ticket_of(&a)).await.unwrap().is_none());
+        assert!(full.redeem(ticket_of(&b)).await.unwrap().is_some());
+        assert!(full.redeem(ticket_of(&c)).await.unwrap().is_some());
     }
 
     fn bound(cnf: serde_json::Value) -> Principal {

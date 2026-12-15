@@ -264,6 +264,37 @@ fn init_metrics(config: &Config) -> Result<()> {
     Ok(())
 }
 
+/// Targets logged at `info` whatever the log level: the audit trail and
+/// security events must not vanish with a quieter level.
+const FORCED_TARGETS: [&str; 2] = ["phurax::audit", "phurax::security_events"];
+
+/// The log filter: `RUST_LOG` when set and valid, else `log.level`. The
+/// [`FORCED_TARGETS`] stay at `info` on top of either, unless `RUST_LOG`
+/// names such a target itself (an explicit operator decision).
+fn log_filter(env: Option<&str>, level: &str) -> EnvFilter {
+    let Some((env, mut filter)) = env.and_then(|e| Some((e, EnvFilter::try_new(e).ok()?))) else {
+        return EnvFilter::new(format!(
+            "{level},phurax::audit=info,phurax::security_events=info,tower_http=info,sqlx=warn"
+        ));
+    };
+    // A directive is `target[span{field=value}]=level`, or a bare level.
+    let named = |target: &str| {
+        env.split(',').any(|d| {
+            d.split(['[', '='])
+                .next()
+                .is_some_and(|t| t.trim() == target)
+        })
+    };
+    for target in FORCED_TARGETS {
+        if !named(target)
+            && let Ok(directive) = format!("{target}=info").parse()
+        {
+            filter = filter.add_directive(directive);
+        }
+    }
+    filter
+}
+
 /// Initialises the global tracing subscriber (only once per process).
 pub fn init_logging(config: &Config) -> Result<()> {
     let level: String = config.get_or("log.level", "info".to_string())?;
@@ -273,13 +304,8 @@ pub fn init_logging(config: &Config) -> Result<()> {
         "pretty"
     };
     let format: String = config.get_or("log.format", default_format.to_string())?;
-    let filter = || {
-        EnvFilter::try_from_default_env().unwrap_or_else(|_| {
-            EnvFilter::new(format!(
-                "{level},phurax::audit=info,phurax::security_events=info,tower_http=info,sqlx=warn"
-            ))
-        })
-    };
+    let env = std::env::var(EnvFilter::DEFAULT_ENV).ok();
+    let filter = || log_filter(env.as_deref(), &level);
     #[cfg(feature = "otel")]
     otel::validate(config)?;
     // One subscriber per process. A later start (several applications in
@@ -694,6 +720,67 @@ mod tests {
             assert_eq!(p.await.unwrap().status(), 200);
         }
         assert_eq!(check.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// Counts the events of the audit and security-event targets.
+    #[derive(Clone, Default)]
+    struct Seen(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Seen {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            self.0
+                .lock()
+                .unwrap()
+                .push(event.metadata().target().to_string());
+        }
+    }
+
+    fn passes(env: Option<&str>) -> Vec<String> {
+        use tracing_subscriber::Layer;
+        use tracing_subscriber::layer::SubscriberExt;
+        let seen = Seen::default();
+        let subscriber = tracing_subscriber::registry()
+            .with(seen.clone().with_filter(super::log_filter(env, "info")));
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::info!(target: "phurax::audit", "audit");
+            tracing::info!(target: "phurax::security_events", "security");
+            tracing::info!(target: "app", "app");
+        });
+        seen.0.lock().unwrap().clone()
+    }
+
+    /// F-005: `RUST_LOG` adds to the forced audit and security-event
+    /// directives instead of replacing them, unless it names those targets.
+    #[test]
+    fn rust_log_keeps_audit_and_security_events() {
+        let forced = ["phurax::audit", "phurax::security_events"];
+        for env in [
+            None,
+            Some("warn"),
+            Some("off"),
+            Some("phurax=off"),
+            Some("app=info,error"),
+        ] {
+            let seen = passes(env);
+            for target in forced {
+                assert!(seen.iter().any(|t| t == target), "{env:?}: {seen:?}");
+            }
+        }
+        assert!(!passes(Some("warn")).iter().any(|t| t == "app"));
+        assert!(passes(Some("warn,app=info")).iter().any(|t| t == "app"));
+        // Named explicitly, the operator's directive stands.
+        let seen = passes(Some("info,phurax::audit=off"));
+        assert!(!seen.iter().any(|t| t == "phurax::audit"), "{seen:?}");
+        assert!(
+            seen.iter().any(|t| t == "phurax::security_events"),
+            "{seen:?}"
+        );
+        // An invalid RUST_LOG falls back to log.level.
+        assert_eq!(passes(Some("=[bad")).len(), 3);
     }
 
     #[test]

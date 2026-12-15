@@ -34,7 +34,12 @@
 //!   no longer keeps the connection open.
 //! - Flow control: a client may send at most 1 MiB per stream and 2 MiB per
 //!   connection ahead of what the server read (quinn's connection window
-//!   is unbounded by default).
+//!   is unbounded by default). The server keeps at most 2 MiB of response
+//!   data per connection the client has not acknowledged (quinn: 10 MB), so
+//!   one connection moves at most 2 MiB per round trip. QUIC `DATAGRAM`
+//!   frames are refused unless WebTransport is on (nothing else reads
+//!   them); with it, at most 64 KiB of datagrams a session has not read are
+//!   kept per connection, the oldest dropped first (quinn: 1.25 MB).
 //! - Handshakes: one that is not done within `handshake_timeout_secs`
 //!   (default 10) is dropped, whatever the client sends meanwhile (QUIC
 //!   `PING`s do not extend it). New addresses must prove they can receive
@@ -278,6 +283,15 @@ impl Http3Config {
             // unbounded by default.
             .stream_receive_window(STREAM_RECEIVE_WINDOW.into())
             .receive_window(RECEIVE_WINDOW.into())
+            // Response data the client has not acknowledged yet: quinn
+            // keeps 10 MB per connection by default.
+            .send_window(SEND_WINDOW.into())
+            // QUIC `DATAGRAM` frames: only WebTransport reads them. Without
+            // it none are accepted (quinn buffers 1.25 MB per connection by
+            // default, which nothing would read); with it, those a session
+            // does not read are bounded, the oldest dropped first.
+            .datagram_receive_buffer_size(self.webtransport().then_some(DATAGRAM_BUFFER))
+            .datagram_send_buffer_size(DATAGRAM_BUFFER)
             .max_concurrent_bidi_streams(self.max_streams.into())
             // Clients open control and QPACK streams: three are enough,
             // plus WebTransport's own.
@@ -301,6 +315,14 @@ const STREAM_RECEIVE_WINDOW: u32 = 1 << 20;
 /// Bytes a client may send on all streams of a connection ahead of what
 /// the server read.
 const RECEIVE_WINDOW: u32 = 2 << 20;
+
+/// Bytes of response data per connection the client has not acknowledged
+/// yet, as many as it may send ahead.
+const SEND_WINDOW: u32 = 2 << 20;
+
+/// Bytes of WebTransport datagrams buffered per connection, in each
+/// direction: about 40 full-size ones (1452 bytes at most on the path).
+const DATAGRAM_BUFFER: usize = 64 << 10;
 
 /// `H3_NO_ERROR`: closed without a fault (idle).
 pub(crate) const NO_ERROR: u32 = 0x0100;
@@ -850,6 +872,38 @@ mod tests {
         );
         assert!(
             transport.contains(" receive_window: 2097152,"),
+            "{transport}"
+        );
+    }
+
+    /// Without WebTransport nothing reads QUIC `DATAGRAM` frames: none are
+    /// accepted (quinn's default buffers 1.25 MB of them per connection,
+    /// beyond the receive window). Unacknowledged response data is bounded
+    /// too (quinn's default: 10 MB per connection).
+    #[test]
+    fn datagrams_and_send_data_are_bounded() {
+        let transport = format!("{:?}", Http3Config::default().transport().unwrap());
+        assert!(
+            transport.contains("datagram_receive_buffer_size: None,"),
+            "{transport}"
+        );
+        assert!(transport.contains("send_window: 2097152,"), "{transport}");
+    }
+
+    /// With WebTransport, datagrams a session does not read are bounded
+    /// (the oldest are dropped), far below quinn's default.
+    #[cfg(feature = "webtransport")]
+    #[test]
+    fn webtransport_datagrams_are_bounded() {
+        let mut cfg = Http3Config::default();
+        cfg.webtransport.enabled = true;
+        let transport = format!("{:?}", cfg.transport().unwrap());
+        assert!(
+            transport.contains("datagram_receive_buffer_size: Some(65536),"),
+            "{transport}"
+        );
+        assert!(
+            transport.contains("datagram_send_buffer_size: 65536,"),
             "{transport}"
         );
     }

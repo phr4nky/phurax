@@ -353,7 +353,9 @@ impl Shop {
   is not trusted. Outside prod the `Host` is used only when it is a plain host name.
 - Prompt arguments are stripped of invisible characters before they reach your template.
 - Tool calls that send a `progressToken` and accept `text/event-stream` get an SSE stream:
-  `notifications/progress` (monotonic, sanitized, bounded buffer), then the result.
+  `notifications/progress` (monotonic, sanitized, bounded buffer), then the result. The call stops
+  when the client disconnects and is held to `http.request_timeout_secs` like a plain call. Time
+  spent waiting for the client's answers (elicitation, sampling) does not count.
 - Argument errors never echo the agent's input; internal errors return only an error id.
 - Argument types with `#[derive(Validate)]` are validated before the tool runs, like request
   bodies; the agent gets `structuredContent.errors` (`field`, `code`, `message`) to fix its call.
@@ -537,10 +539,11 @@ What every call gets:
   a cache read counts a tenth (Anthropic) or half (others), a cache write a quarter more (double
   for `"1h"`). `reply.usage` has `cache_read_tokens`, `cache_write_tokens` and `counted_tokens`.
   Keep the system prompt the same for every call (no dates, names or ids in it) so it caches.
-  A tenant's conversations (chats with a tenant, e.g. of a logged-in principal with one) are
-  cached up to their last turn only when `cache` is set explicitly: the provider's cache is shared
-  by everything sent under one API key, and a cache hit (cheaper, faster) would confirm another
-  tenant's exact guess. Keep tenant data out of the system prompt if it must not be cached.
+  A tenant's or caller's conversations (chats with a tenant or `on_behalf_of` a principal, with
+  or without a tenant) are cached up to their last turn only when `cache` is set explicitly: the
+  provider's cache is shared by everything sent under one API key, and a cache hit (cheaper,
+  faster) would confirm another tenant's or user's exact guess. Keep tenant data out of the system
+  prompt if it must not be cached.
 - **Fallback.** A model that is unavailable (timeout, `429`, `5xx`, overloaded) or refuses hands
   over to the next model in its `fallback` list; `4xx` errors do not fall back. Anthropic models
   that support it also fall back on refusals server-side (`server_fallback = false` turns it off).
@@ -723,9 +726,10 @@ let reply = self.agent.run(&principal, question).await?;   // AgentReply { text,
   `Principal` receive the caller.
 - **Every gateway rule on every turn**: the declared use and its callers, budgets, personal
   data (tool results are redacted before they leave; placeholders in the arguments of local
-  tools are put back before the tool runs, not with `[llm.pii] restore = false`; remote MCP tools
-  and A2A agents get the placeholders unless `restore_pii = true`, and their arguments pass
-  `[llm] answer_guard` first: leaks are withheld, or with `block` the call is refused), kill switches, fallback, audit. Under `personal_data = "block"`
+  tools are put back before the tool runs, not with `[llm.pii] restore = false` and not for tools
+  declared `#[tool(outbound)]` (they send their arguments out: an email, a chat message, a
+  webhook); remote MCP tools and A2A agents get the placeholders unless `restore_pii = true`, and
+  their arguments, like those of outbound tools, pass `[llm] answer_guard` first: leaks are withheld, or with `block` the call is refused), kill switches, fallback, audit. Under `personal_data = "block"`
   a tool result with personal data stops the run with `400`.
 - **Tool output is data.** Results that look like a prompt injection are withheld
   (`[llm] tool_output_guard = "block"`, the default; `"sanitize"` or `"off"`); server errors
@@ -871,8 +875,9 @@ The model sees `tickets__search_tickets`. A server you do not control is treated
   down leaves its tools out of the run instead of failing it.
 - **Open to everyone only on purpose.** Without `roles` and `as_user`, every logged-in caller of
   every tenant uses the server with the application's identity: startup logs a warning, and in
-  prod with `auth.oidc.tenant_claim` refuses to start, unless `any_caller = true` (the same holds
-  for `[a2a_clients]`).
+  prod, when callers can have a tenant (a `tenant_claim` of any OIDC provider, a `tenant` of an
+  API key or mTLS client, or `[auth.api_keys] enabled = true`), refuses to start, unless
+  `any_caller = true` (the same holds for `[a2a_clients]`).
 - **As the user**, with `as_user = true`: each user gets their own MCP session and a token
   exchanged for that server (RFC 8693); the user's own token never reaches it. The server's tool
   list is read and kept per caller (tenant and subject), so one user never sees the tool
@@ -1139,8 +1144,9 @@ let hits = self.knowledge.search(Some(&principal), "refunds", 10).await?;   // p
   deeper than 32 or are drawn more than 100,000 times, whose page tree loops, or that is encrypted
   with object streams (save it without encryption), is refused with `400`; extracted text is cut at
   `max_pdf_text_bytes` (8 MiB). The work of loading and the work the parser will repeat (each
-  XObject draw, each `/Contents` reference of a page, fonts per page, colour profiles, soft masks
-  copied at every `q`) count together against `max_pdf_work_bytes` (1 GiB); more than that or
+  XObject draw, each `/Contents` reference of a page, also through objects that only refer to the
+  stream, fonts per page, colour profiles (a stream used twice counted twice), soft masks copied at
+  every `q`, each page's `/MediaBox` and `/ArtBox`) count together against `max_pdf_work_bytes` (1 GiB); more than that or
   `max_pdf_pages` (2000) is refused with `400`. A parse peaks at about twice its work budget and two
   run at once: on Linux the budget, and `max_pdf_decompressed_bytes` with it (every stream is
   decoded once to check it), is lowered at startup, with a warning, so that both fit in half of the
@@ -1533,7 +1539,10 @@ max_request_bytes = 1048576      # read to fingerprint a request (default http.m
   that sends more than its share of keys per `ttl_secs` gets `429`, so in prod the memory store logs
   a warning at startup. Use `redis`
   (shared; key names are SHA-256 hashes, the values hold the kept responses; Redis 5+) for endpoints with
-  side effects, with many clients or with more than one instance. The store fails closed: while it
+  side effects, with many clients or with more than one instance. Redis records are sealed like
+  sessions (namespace, key, and with `app.store_secret` an HMAC); a record this application did not
+  seal is never replayed (the key counts as free). In prod the Redis store needs
+  `app.store_secret` or `app.allow_store_without_secret = true`. The store fails closed: while it
   is unreachable, requests with a key get `503`. A running request holds its key for the request
   timeout plus 30 seconds (10 minutes without a timeout).
 - Only `POST`, `PUT`, `PATCH` and `DELETE` endpoints may be idempotent. On a `GET` the attribute
@@ -1606,7 +1615,7 @@ allow_credentials = true        # "*" together with credentials is a startup err
 [http.rate_limit]
 requests_per_minute = 600       # per client IP (0 = off); /q/health is never limited
 trusted_proxies = ["10.0.0.1", "10.0.5.0/28"]  # only the proxies themselves (addresses or CIDR
-                                # ranges): X-Forwarded-For is only believed from these (entries may
+                                # ranges): X-Forwarded-For / Forwarded: for= only believed from these (entries may
                                 # carry a port; an unparsable one stops at the last trusted proxy)
 ipv6_prefix = 64                # IPv6 clients are counted per /64 network
 per_principal = 300             # per authenticated subject and minute (0 = off)
@@ -1679,7 +1688,8 @@ async fn login(&self, Json(form): Json<Login>) -> Result<Session> { … }
 ```
 
 - **Separate counters:** each endpoint counts per principal. Anonymous requests count per client
-  address, with `X-Forwarded-For` honored only behind `trusted_proxies`. All principals of one
+  address, with `X-Forwarded-For` and `Forwarded: for=` honored only behind `trusted_proxies` (if
+  both name a client and disagree, the proxy's address counts). All principals of one
   client address (network) together get ten times the limit, so own accounts cannot multiply it
   without end; behind a proxy, configure `trusted_proxies` so clients are told apart.
 - **Refused requests count:** the limit is checked before the access rule, so failed attempts use
@@ -2123,6 +2133,8 @@ impl Live {
   `http://` origin of the same host is refused. Behind a proxy that is not listed, the scheme is
   unknown: list your origins in `allowed_origins`.
 - `request_timeout_secs` covers the time until the response headers, so it does not cut off streams.
+  A streamed MCP tool call is the exception: the call behind the stream is held to it, apart from
+  time spent waiting for the client's answers.
   Server-sent event streams end when the caller's credential expires or must be checked again
   (`principal.revalidate_at()`: a token's `exp`, passkey sessions after 5 minutes, API keys and
   client certificates after 15), on every route (controllers, MCP progress streams, AG-UI,
@@ -2194,9 +2206,10 @@ ticket_store = "memory"  # or "redis"
 - A redeemed ticket frees its place again, and the count expires one TTL after the last ticket.
 - When the memory store holds `max_tickets`, a new ticket ends the oldest unused ticket of the
   principal holding the most (if it holds at least two more than the one asking), so accounts
-  that together fill the store at their share cannot lock others out; `503` only when every
-  principal holds about the same. The Redis store has no total cap: each ticket expires after
-  `ticket_ttl_secs`.
+  that together fill the store at their share cannot lock others out. A principal without an
+  unused ticket always gets one: when every principal holds about the same, the ticket that
+  expires first ends. `503` only for a principal that already holds one then. The Redis store has
+  no total cap: each ticket expires after `ticket_ttl_secs`.
 - With Redis the count is shared between instances, under a SHA-256 hash of the subject.
 - Custom `TicketStore`s count through `hold`/`release`. The default implementations count
   nothing.
@@ -2224,11 +2237,16 @@ every ignore file of the context (`.dockerignore`, `Dockerfile.dockerignore`,
 context, not only the nearest one. A Dockerfile in another directory of the project
 (`docker/Dockerfile`) is checked as if it were built with the nearest directory above both it and
 the key as context (`docker build -f docker/Dockerfile .`): its own `docker/Dockerfile.dockerignore`
-(paths relative to that context), or else the context's `.dockerignore`, must exclude the keys. Use
+(paths relative to that context), or else the context's `.dockerignore`, must exclude the keys.
+Docker reads ignore patterns as Go regular expressions; a line it would match differently from a
+glob (a class that can match `/` such as `[^x]`, a backslash before a letter or digit such as `\a`,
+`^` outside a class) never counts as excluding a key and always as including it again. Use
 `--dir` outside the repository, or `--allow-unignored` to turn the refusal into a warning.
 `pki issue` reads `ca.crt` and `ca.key` only as regular files (no symbolic link, at most 4 MiB) and
 warns when `ca.key` sits in a git work tree that tracks it (it may have come with the checkout),
-does not ignore it, or cannot tell. `pki` never lets git discover a repository inside the key directory,
+does not ignore it, or cannot tell; outside git, when it sits in a Cargo project (it may have come
+with a downloaded source archive); and anywhere, when other users can read it (`pki ca` writes it
+with mode 600). `pki` never lets git discover a repository inside the key directory,
 and writes no file through a symbolic link.
 
 ```toml
@@ -2332,7 +2350,10 @@ trailers are forwarded.
     declares more than `max_header_bytes` is refused as soon as its length arrives, before any of
     it is buffered: the stream is stopped and reset with `H3_EXCESSIVE_LOAD`.
   - Flow control: a client may send at most 1 MiB per stream and 2 MiB per connection ahead of
-    what the server has read, as over HTTP/2.
+    what the server has read, as over HTTP/2. The server keeps at most 2 MiB of response data per
+    connection that the client has not acknowledged (one connection moves at most 2 MiB per round
+    trip). QUIC `DATAGRAM` frames are refused unless WebTransport is on; with it, at most 64 KiB of
+    datagrams a session has not read are kept per connection, the oldest dropped first.
   - One client address (IPv6 per `http.rate_limit.ipv6_prefix` network) holds at most
     `http.max_connections_per_client` connections over TCP and HTTP/3 together; `trusted_proxies`
     are exempt. A QUIC connection counts once its address is proven: from its first packet after a
@@ -2673,7 +2694,9 @@ Server-side request forgery is refused by default:
   decimal forms like `http://2130706433/`, and so are `localhost` and `*.localhost` (`400`).
   A name refused for what it resolves to fails exactly like an unreachable host (`503`, same
   message; the reason is logged), so answers do not reveal which internal names exist.
-- The `base_url` host of a named client is trusted (an operator wrote it). Paths cannot leave
+- The `base_url` origin of a named client (scheme, host and port) is trusted (an operator wrote
+  it); another port or scheme of its host is checked like any other host, and a redirect from the
+  base origin to one is refused (`400`). Paths cannot leave
   it (`//evil.example`, `../`, `.` and `..` segments also as `%2e`; `encode_segment` encodes
   them), and absolute URLs to other hosts, or outside the base path, need `allowed_hosts`.
   A segment that holds a `.` or `..` step once percent-decoded (`..%2F`, `..%5C`) is refused
@@ -3889,7 +3912,8 @@ exclude = ["llm"]                          # leave out actions (`llm` covers `ll
   (`security_events_dropped_total`), and a `security_events.dropped` event (severity High, the
   count under `unmapped`) follows as soon as there is room.
 - `sink = "log"` writes each event as field `ocsf` on the log target `phurax::security_events`,
-  for log shippers that already read the application's logs.
+  for log shippers that already read the application's logs. `RUST_LOG` does not silence that
+  target unless it names it.
 - Fields OCSF has no place for stay under `unmapped`. Strings longer than 2048 bytes (a request
   path, a message) are cut and end with `…`, so the queue's limit also bounds its memory. Your own
   events take part as they are; give them an `action` (`tracing::warn!(target: "phurax::audit", action = "refund.manual", …)`).
@@ -3971,7 +3995,8 @@ impl Payments {
 - Only server errors are retried and counted (internal errors, timeouts, unavailable
   dependencies). A `404` or a validation error is an answer, not a fault, and so is an internal
   error the input caused: a database constraint or data violation (SQLSTATE `22`/`23`: foreign
-  key, check, value too long) or JSON that does not parse.
+  key, check, value too long; the same errors of SQL Server and Oracle, a MongoDB document that
+  fails validation, a Cassandra statement the node finds `Invalid`) or JSON that does not parse.
 - There is one breaker per annotated method, shared by every caller in the process: put it on the
   call to the other system, not on a method whose failures callers can cause.
 - Retries wait with exponential backoff (capped by `max_delay`, default 10 s) and ±25 % jitter.
@@ -4019,8 +4044,12 @@ pub async fn product(&self, id: Uuid, tenant: Tenant) -> Result<Product> { … }
   `Option<Option<_>>` (`None` and `Some(None)` are both `null`) does not compile. Keys are
   `<prefix>:<length of the cache name>:<cache name>:<hash>`, so caches whose names start the same
   never touch each other's keys.
-- A value that no longer decodes (its type changed in a new release) counts as a miss and is
-  replaced, so rolling deployments need no cache flush.
+- Values are sealed like sessions: bound to `app.namespace` and the entry's key, and with
+  `app.store_secret` an HMAC-SHA256. An entry someone else wrote to the Redis, one moved to another
+  key and one that no longer decodes (its type changed in a new release) count as a miss and are
+  replaced, so rolling deployments need no cache flush. In prod without `app.store_secret` (and
+  without `app.allow_store_without_secret = true`) Redis caches stay off: every call computes its
+  value and an error naming the setting is logged.
 - If Redis is down, values are computed without the cache: Redis never takes the application
   down with it. `invalidate` removes the entries for every instance, also when called on an
   instance that has not used that cache yet (it then returns `true` for any name and leaves a
@@ -4044,7 +4073,7 @@ namespace = "orders"     # separates this app's keys in a shared Redis (default 
                          # with Redis one of them is required, dev/test fall back to the
                          # executable's name); staging and prod on one Redis need two values
 # store_secret from PHURAX_APP__STORE_SECRET (32+ bytes, the same on every instance): an HMAC on
-# sessions, passkeys, WebSocket tickets and paused agent runs in Redis
+# sessions, passkeys, WebSocket tickets, paused agent runs, cached values and idempotency records in Redis
 greeting = "Hello"
 
 [db]
@@ -4067,11 +4096,13 @@ separate applications. The namespace only keeps honest applications apart: set `
 to add an HMAC-SHA256 over the namespace, the key and the value, so a client that can write to the
 Redis but does not know the secret cannot plant or move these records. In prod the secret is
 required when sessions (and passkeys, `auth.session.store = "redis"`), WebSocket tickets
-(`http.websockets.ticket_store = "redis"`) or paused agent runs (`[llm.approvals] store =
-"redis"`) are in Redis: the start fails without it. `app.allow_store_without_secret = true` starts
+(`http.websockets.ticket_store = "redis"`), idempotency records (`http.idempotency.store =
+"redis"`) or paused agent runs (`[llm.approvals] store = "redis"`) are in Redis: the start fails
+without it. Redis caches (`#[cached(store = "redis")]`) without it stay off (values are computed,
+an error is logged). `app.allow_store_without_secret = true` starts
 anyway (with a warning) for a Redis only this application can write; it does not apply to paused
 agent runs, which would run a tool as any caller. A secret shorter than 32 bytes stops the start. Setting or changing the secret
-ends the stored sessions, tickets, passkeys and paused agent runs. The HMAC stops forged values but not replays:
+ends the stored sessions, tickets, passkeys and paused agent runs, empties the Redis caches and frees the kept Idempotency-Keys. The HMAC stops forged values but not replays:
 someone who can read and write the Redis can put back an older value under the same key, for
 example a passkey list from before a passkey was removed. Restrict Redis access as well.
 
@@ -4093,8 +4124,8 @@ with the name of the variable to set.
 | `server.host`          | `127.0.0.1` (dev/test), `0.0.0.0` (prod) |
 | `server.port`          | `8080` (random in test)                  |
 | `app.name` / `app.namespace` | required in prod when Redis is used |
-| `app.store_secret`     | unset; required in prod with sessions, WebSocket tickets or paused agent runs in Redis |
-| `app.allow_store_without_secret` | `false` (`true`: prod starts without `app.store_secret`, sessions and tickets only) |
+| `app.store_secret`     | unset; required in prod with sessions, WebSocket tickets, idempotency records or paused agent runs in Redis (Redis caches stay off without it) |
+| `app.allow_store_without_secret` | `false` (`true`: prod starts without `app.store_secret`, sessions, tickets, caches and idempotency records only) |
 | `log.level` / `log.format` | `info` / `pretty` (dev/test), `json` (prod) |
 | `db.url`               | Dev Service in dev/test                  |
 | `db.migrate_at_start`  | `true` in dev/test, `false` in prod      |
@@ -4389,8 +4420,8 @@ logs_level = "info"    # least severe level exported (default: log.level)
 - **Correlated:** every `tracing` event becomes an OpenTelemetry log record with its fields as
   attributes. A record written during a request carries that request's trace and span id, so
   the collector links it to the trace.
-- **Audit events:** `phurax::audit` events are always exported at `info`, whatever
-  `logs_level` says.
+- **Audit events:** `phurax::audit` and `phurax::security_events` events are always exported at
+  `info`, whatever `logs_level` or `RUST_LOG` says (unless `RUST_LOG` names such a target itself).
 - **No feedback loop:** events of the exporter's own HTTP stack and of the OpenTelemetry SDK are
   never exported, and every export runs with telemetry suppressed. Without this, a log line
   about sending logs would be sent again, at `debug` or `trace` endlessly.

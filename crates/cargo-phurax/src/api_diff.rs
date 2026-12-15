@@ -1532,6 +1532,26 @@ impl Report {
     }
 }
 
+/// The note when the baseline `old` (the file `base`) was saved with
+/// another profile than `profile`, on one line with control and bidi
+/// characters as visible escapes.
+pub fn profile_note(base: &str, old: &Value, profile: &str) -> Option<String> {
+    let saved = old["profile"].as_str().filter(|p| *p != profile)?;
+    // The file name and the profile come from the checkout.
+    Some(crate::term::safe(&format!(
+        "note: {base} was saved with profile {saved}, compared with {profile}"
+    )))
+}
+
+/// [`Report::json`] as text for the terminal: strings from the snapshots
+/// and the application keep DEL, C1 controls and bidi marks (which JSON
+/// allows raw) only as `\u` escapes.
+pub fn json_text(report: &Value) -> Result<String> {
+    Ok(crate::term::safe_json(&serde_json::to_string_pretty(
+        report,
+    )?))
+}
+
 /// The accepted changes from the application's `api_diff` report.
 pub fn accepted(report: &Value) -> Result<BTreeMap<String, String>> {
     if let Some(e) = report["error"].as_str() {
@@ -2385,5 +2405,37 @@ mod tests {
         assert!(check_snapshot(&s, "f.json").is_ok());
         assert!(check_snapshot(&json!({}), "f.json").is_err());
         assert!(check_snapshot(&json!({ MARKER: 2 }), "f.json").is_err());
+    }
+
+    /// The baseline's `profile` comes from a committed file: the note
+    /// writes control and bidi characters in it as visible escapes, and
+    /// the JSON report writes C1 controls, DEL and bidi marks (which JSON
+    /// allows raw) as `\u` escapes.
+    #[test]
+    fn baseline_strings_reach_the_terminal_escaped() {
+        let old = json!({"profile": "prod\u{1b}]0;T\u{7}\u{202e}"});
+        let note = profile_note("base\u{9b}.json", &old, "dev").unwrap();
+        for c in ['\u{1b}', '\u{7}', '\u{9b}', '\u{202e}'] {
+            assert!(!note.contains(c), "{note:?}");
+        }
+        assert!(note.contains("prod\\u{1b}]0;T\\u{7}\\u{202e}"), "{note}");
+        assert!(profile_note("b", &json!({"profile": "dev"}), "dev").is_none());
+
+        let report = Report {
+            changes: vec![],
+            accept: BTreeMap::from([(
+                "x\u{9b}\u{202e}\u{7f}\u{2028}".to_string(),
+                "r".to_string(),
+            )]),
+        };
+        let text = json_text(&report.json("b\u{1b}\u{85}")).unwrap();
+        for c in [
+            '\u{1b}', '\u{9b}', '\u{202e}', '\u{7f}', '\u{85}', '\u{2028}',
+        ] {
+            assert!(!text.contains(c), "{text:?}");
+        }
+        assert!(text.contains("\\u009b\\u202e\\u007f\\u2028"), "{text}");
+        let back: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(back, report.json("b\u{1b}\u{85}"));
     }
 }

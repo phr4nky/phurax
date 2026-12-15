@@ -2019,18 +2019,22 @@ pub fn to_markdown(app: &str, version: &str, f: &Facts, threats: &[Threat]) -> S
     md
 }
 
-/// A short summary for the terminal: counts and the open items.
+/// A short summary for the terminal: counts and the open items. Subjects,
+/// threats and fixes quote what the application reports (paths, names):
+/// each item is one line with control and bidi characters as visible
+/// escapes (`term::safe`).
 pub fn summary(threats: &[Threat]) -> String {
+    use crate::term::safe;
     let mut out = String::new();
     for t in threats.iter().filter(|t| t.status != Status::Mitigated) {
         out.push_str(&format!(
             "  {:<8} {:<6} {} {}: {} — {}\n",
             t.status.name(),
             t.severity.name(),
-            t.id,
-            t.subjects.join(", "),
-            t.threat,
-            t.fix
+            safe(&t.id),
+            safe(&t.subjects.join(", ")),
+            safe(&t.threat),
+            safe(&t.fix)
         ));
     }
     let count = |s: Status| threats.iter().filter(|t| t.status == s).count();
@@ -2479,5 +2483,30 @@ mod tests {
         );
         assert!(summary(&t).contains("open and high"));
         assert_eq!(cell("a|b\nc"), "a\\|b c");
+    }
+
+    /// Subjects, threats and fixes name what the application reports
+    /// (paths, tool names): the terminal summary writes control and bidi
+    /// characters in them as visible escapes.
+    #[test]
+    fn the_summary_escapes_what_the_application_reports() {
+        let t = Threat {
+            id: "T01".into(),
+            rule: "r",
+            stride: Stride::Spoofing,
+            element: "e",
+            subjects: vec!["GET /x\u{1b}]0;T\u{7}".into()],
+            status: Status::Open,
+            severity: Severity::High,
+            threat: "a\u{9b}31m".into(),
+            control: String::new(),
+            fix: "b\u{202e}c\nforged".into(),
+        };
+        let s = summary(&[t]);
+        for c in ['\u{1b}', '\u{7}', '\u{9b}', '\u{202e}'] {
+            assert!(!s.contains(c), "{s:?}");
+        }
+        assert!(s.contains("GET /x\\u{1b}]0;T\\u{7}"), "{s}");
+        assert_eq!(s.lines().count(), 2, "{s}");
     }
 }

@@ -5,8 +5,11 @@
 /// The dialect of a pattern.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Dialect {
-    /// moby/patternmatcher: `\` escapes the next character, a class is
-    /// passed to Go's regexp (`[^…]` negates, `!` is a plain character).
+    /// moby/patternmatcher: the pattern becomes a Go regexp. `\` escapes
+    /// the next character and a class is passed on as it is (`[^…]`
+    /// negates, `!` is a plain character). Where that regexp reads a
+    /// segment otherwise than a glob does, the segment is not compiled (see
+    /// [`compile`]).
     Docker,
     /// The `glob` crate: no escapes, `[!…]` negates.
     Cargo,
@@ -62,6 +65,15 @@ pub fn wildcard<P, T>(
 /// `segment` compiled, or `None` for syntax the CLI does not follow the tool
 /// in (an unclosed class, a POSIX class such as `[[:alpha:]]`): the caller
 /// then decides what is the safe reading.
+///
+/// For Docker also `None` wherever its Go regexp does not match like a
+/// glob of one segment: a class that can match `/` (a negated class
+/// without `/`, a range across it), `*` or `?` inside a class (each
+/// becomes a regexp of its own), `^` outside a class (an anchor), a
+/// backslash before a letter, digit or non-ASCII character (`\a` is BEL,
+/// `\d` a digit, `\w` a word character) and a trailing backslash (it
+/// escapes the `/` that follows in the pattern). Only `\` before ASCII
+/// punctuation or a space is a literal in both readings.
 pub fn compile(segment: &str, dialect: Dialect) -> Option<Vec<Item>> {
     let chars: Vec<char> = segment.chars().collect();
     let mut items = Vec::new();
@@ -76,14 +88,11 @@ pub fn compile(segment: &str, dialect: Dialect) -> Option<Vec<Item>> {
                 }
             }
             '?' => items.push(Item::One),
-            '\\' if dialect == Dialect::Docker => match chars.get(i) {
-                Some(&n) => {
-                    items.push(Item::Char(n));
-                    i += 1;
-                }
-                // A trailing backslash stays one.
-                None => items.push(Item::Char('\\')),
-            },
+            '\\' if dialect == Dialect::Docker => {
+                items.push(Item::Char(go_literal(*chars.get(i)?)?));
+                i += 1;
+            }
+            '^' if dialect == Dialect::Docker => return None,
             '[' => {
                 let (class, next) = class(&chars, i, dialect)?;
                 items.push(class);
@@ -112,15 +121,25 @@ fn class(chars: &[char], start: usize, dialect: Dialect) -> Option<(Item, usize)
     loop {
         let mut c = *chars.get(i)?;
         if c == ']' && !first {
+            // Go's regexp lets a class match `/`; one segment never holds it.
+            let slash = ranges.iter().any(|(a, b)| (a..=b).contains(&&'/')) != negated;
+            if slash && dialect == Dialect::Docker {
+                return None;
+            }
             return Some((Item::Class { negated, ranges }, i + 1));
         }
         if c == '[' && chars.get(i + 1) == Some(&':') {
             // POSIX classes: not followed.
             return None;
         }
-        if c == '\\' && dialect == Dialect::Docker {
-            i += 1;
-            c = *chars.get(i)?;
+        if dialect == Dialect::Docker {
+            if matches!(c, '*' | '?') {
+                return None;
+            }
+            if c == '\\' {
+                i += 1;
+                c = go_literal(*chars.get(i)?)?;
+            }
         }
         first = false;
         i += 1;
@@ -128,9 +147,14 @@ fn class(chars: &[char], start: usize, dialect: Dialect) -> Option<(Item, usize)
         if chars.get(i) == Some(&'-') && chars.get(i + 1).is_some_and(|n| *n != ']') {
             i += 1;
             end = chars[i];
-            if end == '\\' && dialect == Dialect::Docker {
-                i += 1;
-                end = *chars.get(i)?;
+            if dialect == Dialect::Docker {
+                if matches!(end, '*' | '?') {
+                    return None;
+                }
+                if end == '\\' {
+                    i += 1;
+                    end = go_literal(*chars.get(i)?)?;
+                }
             }
             i += 1;
             if end < c {
@@ -139,6 +163,13 @@ fn class(chars: &[char], start: usize, dialect: Dialect) -> Option<(Item, usize)
         }
         ranges.push((c, end));
     }
+}
+
+/// The character `\c` stands for in Go's regexp when it is a literal (ASCII
+/// punctuation or space), `None` when it is something else (`\a`, `\d`,
+/// `\w`, `\pL`, …) or an error.
+fn go_literal(c: char) -> Option<char> {
+    (c.is_ascii() && !c.is_ascii_alphanumeric()).then_some(c)
 }
 
 /// Whether `name` (one path segment) matches the compiled `items`.
@@ -179,8 +210,8 @@ mod tests {
         assert!(!m("*.key", Docker, "ca.crt"));
         assert!(m("c?.key", Docker, "ca.key"));
         assert!(m("[a-c]a.key", Docker, "ca.key"));
-        assert!(!m("[^c]a.key", Docker, "ca.key"));
-        assert!(m("[^x]a.key", Docker, "ca.key"));
+        // A negated class can match `/` in Docker: not compiled.
+        assert!(compile("[^x]a.key", Docker).is_none());
         // In Go's regexp `!` is no negation.
         assert!(m("[!c]a.key", Docker, "ca.key"));
         assert!(!m("[!c]a.key", Cargo, "ca.key"));
@@ -188,7 +219,9 @@ mod tests {
         // Docker escapes.
         assert!(m("\\*", Docker, "*"));
         assert!(!m("\\*", Docker, "a"));
-        assert!(m("p\\ki", Docker, "pki"));
+        // `\k` is no literal `k` in Go's regexp: not compiled.
+        assert!(compile("p\\ki", Docker).is_none());
+        assert!(m("p\\.ki", Docker, "p.ki"));
         assert!(m("[\\]]", Docker, "]"));
         assert!(m("[]a]", Docker, "]"));
         // Unsupported syntax is reported, not guessed.
@@ -198,5 +231,46 @@ mod tests {
         // Many stars stay linear.
         let p = "*a".repeat(200);
         assert!(!m(&p, Docker, &"a".repeat(199)));
+    }
+
+    /// Docker turns a pattern into a Go regexp: where that reads a
+    /// segment differently from a glob, the segment is reported, not
+    /// guessed, so the caller takes the safe reading.
+    #[test]
+    fn docker_regexp_differences_are_not_guessed() {
+        use Dialect::{Cargo, Docker};
+        for p in [
+            // A negated class matches `/` in Go's regexp.
+            "pki[^x]ca.key",
+            "[^c]a.key",
+            // A range across `/`.
+            "pki[.-0]ca.key",
+            // `\a` is BEL, `\d` a digit, `\w` a word character, `\t` a tab.
+            "c\\a.key",
+            "\\d",
+            "\\w",
+            "\\t",
+            "[\\d]",
+            "\\é",
+            // A trailing backslash escapes the `/` after it in Docker.
+            "pki\\",
+            // `^` outside a class anchors.
+            "a^b",
+            // `*` and `?` inside a class become regexps of their own.
+            "[*]",
+            "[a?]",
+        ] {
+            assert!(compile(p, Docker).is_none(), "{p}");
+        }
+        // Escaped punctuation is a literal in Go's regexp too.
+        assert!(m("ca\\.key", Docker, "ca.key"));
+        assert!(!m("ca\\.key", Docker, "caxkey"));
+        assert!(m("\\-\\ ", Docker, "- "));
+        // A negated class that cannot match `/` is followed.
+        assert!(m("[^.-0x]a.key", Docker, "ca.key"));
+        assert!(!m("[^.-0x]a.key", Docker, "xa.key"));
+        // Cargo's dialect is not affected.
+        assert!(m("[!x]a.key", Cargo, "ca.key"));
+        assert!(m("c\\a", Cargo, "c\\a"));
     }
 }

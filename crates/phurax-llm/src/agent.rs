@@ -25,7 +25,17 @@
 //!   the declared use and its callers, budgets, personal data (tool results
 //!   are redacted before they go out; placeholders in the arguments of local
 //!   tools are put back before the tool runs, unless `[llm.pii] restore =
-//!   false`), kill switches, fallback, audit.
+//!   false` or the tool is `#[tool(outbound)]`), kill switches, fallback,
+//!   audit.
+//! - **Outbound tools.** A local tool that sends its arguments out of the
+//!   application (an email, a chat message, a webhook) is declared
+//!   `#[tool(outbound)]`: an injected prompt could otherwise make it carry
+//!   the caller's personal data. Its arguments are treated like those of a
+//!   remote tool: personal data stays a placeholder, and they pass `[llm]
+//!   answer_guard` (secrets and personal data the model added are withheld,
+//!   or the call is refused with `block`). Such a tool looks up the data it
+//!   needs (the recipient's address …) itself, from the `Principal` it
+//!   gets.
 //! - **Tool output is data.** Results that look like a prompt injection are
 //!   withheld (`[llm] tool_output_guard`); server errors reach the model only
 //!   as an error id.
@@ -202,13 +212,24 @@ enum ToolKind<'a> {
 
 impl Offered<'_> {
     /// Whether personal data may go back into its arguments (with
-    /// `[llm.pii] restore`): local tools, and remote ones that opt in with
-    /// `restore_pii`. Other remote tools get the placeholders.
+    /// `[llm.pii] restore`): local tools, unless `#[tool(outbound)]`, and
+    /// remote ones that opt in with `restore_pii`. Other remote tools and
+    /// outbound local tools get the placeholders.
     fn restores_pii(&self) -> bool {
         match &self.kind {
-            ToolKind::Local(..) => true,
+            ToolKind::Local(reg, _) => !reg.outbound,
             ToolKind::Remote(server, _) => server.restores_pii(),
             ToolKind::Agent(remote) => remote.restores_pii(),
+        }
+    }
+
+    /// Whether its arguments leave the application: remote tools and
+    /// agents, and local tools declared `#[tool(outbound)]`. They pass
+    /// `[llm] answer_guard` before the call.
+    fn leaves(&self) -> bool {
+        match &self.kind {
+            ToolKind::Local(reg, _) => reg.outbound,
+            ToolKind::Remote(..) | ToolKind::Agent(..) => true,
         }
     }
 }
@@ -1480,7 +1501,8 @@ impl Agent {
         }
     }
 
-    /// Checks the arguments of a call to a remote tool or agent with
+    /// Checks the arguments of a call that leaves the application (a remote
+    /// tool or agent, an outbound local tool; see [`Offered::leaves`]) with
     /// `[llm] answer_guard`: leaks are withheld in place, or (`block`) the
     /// call is refused with what the model is told. Personal data counts
     /// where the use redacts it and the tool gets placeholders; values put
@@ -1536,9 +1558,9 @@ impl Agent {
             return done(agent, 403, format!("unknown tool `{name}`"));
         };
         let handler = tool.handler.as_str();
-        // What goes to a remote tool or agent leaves the application: it
-        // passes the answer guard first.
-        if !matches!(tool.kind, ToolKind::Local(..))
+        // What goes to a remote tool or agent, or to an outbound local tool,
+        // leaves the application: it passes the answer guard first.
+        if tool.leaves()
             && let Err(refusal) = self.outbound(tool, purpose, &mut input)
         {
             return done(handler, 422, refusal);

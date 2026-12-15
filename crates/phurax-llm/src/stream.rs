@@ -30,7 +30,7 @@ const MAX_HELD: usize = 64 * 1024;
 
 /// The end of a private key whose beginning was withheld.
 static KEY_END: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-    regex::Regex::new(r"-----END [A-Z ]*PRIVATE KEY-----").expect("built-in pattern")
+    regex::Regex::new(r"-----END [A-Z ]*PRIVATE KEY(?: BLOCK)?-----").expect("built-in pattern")
 });
 
 /// What a stream holds back.
@@ -1287,6 +1287,22 @@ mod tests {
             );
             assert!(all.ends_with("[WITHHELD_SECRET] end"), "{run}");
         }
+    }
+
+    /// F-018: an OpenPGP private key block streamed in small pieces is
+    /// withheld up to its end, as a PEM key is.
+    #[test]
+    fn a_streamed_pgp_private_key_is_withheld() {
+        let answer = format!(
+            "Key: -----BEGIN PGP PRIVATE KEY BLOCK-----\n\n{}\n-----END PGP PRIVATE KEY BLOCK----- after",
+            "lQOYBGMARKER ".repeat(2_000),
+        );
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let deltas = Deltas::new(tx, None, guarded(AnswerGuard::Redact));
+        stream(&answer, &deltas, 16);
+        let all = collect(&mut rx).concat();
+        assert!(!all.contains("MARKER"), "{}", &all[..200.min(all.len())]);
+        assert_eq!(all, "Key: [WITHHELD_PRIVATE_KEY] after");
     }
 
     /// A private key that has no end within the held text goes out

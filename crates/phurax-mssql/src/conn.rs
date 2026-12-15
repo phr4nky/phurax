@@ -12,11 +12,39 @@ use crate::url::ConnectOptions;
 
 /// Maps a driver error: duplicate keys (2627, 2601) become `409`, anything
 /// else an internal error whose details are logged, never shown to clients.
+/// Of those, the errors the statement's values caused ([`is_input_error`])
+/// are no fault of the database: `#[retry]` and `#[circuit_breaker]` skip
+/// them.
 pub(crate) fn db_err(e: tiberius::error::Error) -> Error {
     match e.code() {
         Some(2627 | 2601) => Error::conflict("resource already exists"),
         _ => Error::internal(e),
     }
+}
+
+/// SQL Server errors caused by the values a statement carries, not by the
+/// server or the connection (the counterpart of SQLSTATE classes `22` and
+/// `23`): a constraint (`547` foreign key or check, `515` `NULL` into a
+/// `NOT NULL` column), a value too long (`2628`, `8152`), a conversion or
+/// overflow (`220`, `232`, `241`, `242`, `244`, `245`, `248`, `517`,
+/// `8114`, `8115`) and a division by zero (`8134`).
+const INPUT_ERRORS: [u32; 15] = [
+    220, 232, 241, 242, 244, 245, 248, 515, 517, 547, 2628, 8114, 8115, 8134, 8152,
+];
+
+/// Whether SQL Server error `code` was caused by the statement's values
+/// (see [`INPUT_ERRORS`]).
+fn input_code(code: u32) -> bool {
+    INPUT_ERRORS.contains(&code)
+}
+
+/// `true` for a server error the statement's values caused: a foreign key,
+/// check or `NOT NULL` constraint, a value too long, a conversion or an
+/// overflow. Such an error is an answer to bad input, not a fault of the
+/// database, so `#[retry]` does not repeat it and a `#[circuit_breaker]`
+/// shared by every caller does not count it.
+pub fn is_input_error(e: &tiberius::error::Error) -> bool {
+    matches!(e, tiberius::error::Error::Server(_)) && e.code().is_some_and(input_code)
 }
 
 /// `true` for driver errors after which the connection is out of sync with
@@ -588,6 +616,31 @@ impl Drop for Transaction {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// F-009: constraint and data errors are the caller's input, not a
+    /// fault of the database; deadlocks, timeouts and lost connections are.
+    #[test]
+    fn constraint_and_data_errors_are_input_errors() {
+        // FK / check, NOT NULL, too long (2019+ and older), conversions,
+        // overflow, out-of-range dates, division by zero.
+        for code in [547, 515, 2628, 8152, 245, 8114, 241, 242, 220, 8115, 8134] {
+            assert!(input_code(code), "{code}");
+        }
+        // Deadlock victim, lock timeout, server shutting down, login
+        // failed, database unavailable: faults.
+        for code in [1205, 1222, 6005, 18456, 40613, 2627, 2601] {
+            assert!(!input_code(code), "{code}");
+        }
+        // Errors without a server code are never input errors.
+        let io = tiberius::error::Error::Io {
+            kind: std::io::ErrorKind::ConnectionReset,
+            message: "reset".into(),
+        };
+        assert!(!is_input_error(&io));
+        assert!(!is_input_error(&tiberius::error::Error::Conversion(
+            "x".into()
+        )));
+    }
 
     /// Statements that leave a security or session context behind make the
     /// pool close the connection; ordinary statements keep it pooled.

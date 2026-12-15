@@ -186,3 +186,50 @@ async fn allowed_hosts_do_not_receive_the_callers_headers() {
         .unwrap();
     assert_eq!(res.text(), "landed");
 }
+
+/// F-001: only the origin of base_url (scheme, host and port) skips the
+/// address check. The same host on another port, reached with an absolute
+/// URL that allowed_hosts lets through, is checked like any other host.
+#[tokio::test]
+async fn the_base_host_is_trusted_on_its_own_origin_only() {
+    let (base, base_seen) = server().await;
+    let (other, other_seen) = server().await;
+    for (base, other, host) in [
+        (base.clone(), other.clone(), "127.0.0.1"),
+        (
+            base.replace("127.0.0.1", "localhost"),
+            other.replace("127.0.0.1", "localhost"),
+            "localhost",
+        ),
+    ] {
+        let cfg = ClientConfig {
+            base_url: Some(format!("{base}/api")),
+            allowed_hosts: Some(vec![host.into()]),
+            ..Default::default()
+        };
+        let client = RestClient::new("internal", &cfg, Profile::Test).unwrap();
+        // The base origin itself stays reachable.
+        assert_eq!(client.get("/x").send().await.unwrap().text(), "landed");
+        // Another port of the same host is not.
+        let err = client
+            .get(&format!("{other}/admin"))
+            .send()
+            .await
+            .unwrap_err();
+        assert_eq!(err.status().as_u16(), 400, "{host}: {err}");
+        assert!(err.to_string().contains("loopback"), "{host}: {err}");
+        // Nor by a redirect from the base origin.
+        let err = client
+            .get(&format!("/to/302/{other}/admin"))
+            .send()
+            .await
+            .unwrap_err();
+        assert_eq!(err.status().as_u16(), 400, "{host}: {err}");
+    }
+    assert!(
+        other_seen.lock().unwrap().is_empty(),
+        "{:?}",
+        other_seen.lock().unwrap()
+    );
+    assert_eq!(base_seen.lock().unwrap().len(), 4);
+}

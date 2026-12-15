@@ -130,6 +130,45 @@ pub(crate) struct ProgressSink {
     /// Who made the call: only they may answer its requests.
     caller: String,
     pending: Arc<ask::Pending>,
+    /// Time spent waiting for the client to answer the call's requests:
+    /// it does not count against the call's time limit.
+    waiting: Mutex<Waiting>,
+}
+
+/// How long a streamed call has waited for its client: closed waits, and
+/// the open ones since when.
+#[derive(Default)]
+struct Waiting {
+    done: std::time::Duration,
+    open: usize,
+    since: Option<std::time::Instant>,
+}
+
+impl ProgressSink {
+    /// Marks the start of a wait for the client; [`Self::end_wait`] its end.
+    fn begin_wait(&self) {
+        let mut w = self.waiting.lock().unwrap_or_else(|e| e.into_inner());
+        if w.open == 0 {
+            w.since = Some(std::time::Instant::now());
+        }
+        w.open += 1;
+    }
+
+    fn end_wait(&self) {
+        let mut w = self.waiting.lock().unwrap_or_else(|e| e.into_inner());
+        w.open = w.open.saturating_sub(1);
+        if w.open == 0
+            && let Some(since) = w.since.take()
+        {
+            w.done += since.elapsed();
+        }
+    }
+
+    /// How long the call has waited for its client so far.
+    fn waited(&self) -> std::time::Duration {
+        let w = self.waiting.lock().unwrap_or_else(|e| e.into_inner());
+        w.done + w.since.map(|s| s.elapsed()).unwrap_or_default()
+    }
 }
 
 impl Progress {
@@ -145,7 +184,14 @@ impl Progress {
             last: Mutex::new(None),
             caller,
             pending,
+            waiting: Mutex::default(),
         })))
+    }
+
+    /// How long the call has waited for its client to answer (elicitation,
+    /// sampling); zero when it does not stream.
+    pub(crate) fn waited(&self) -> std::time::Duration {
+        self.0.as_ref().map(|s| s.waited()).unwrap_or_default()
     }
 
     /// `true` if the client receives progress reports.
@@ -203,6 +249,11 @@ pub struct ToolRegistration {
     pub read_only: bool,
     /// `#[tool(destructive)]`: the tool may delete or overwrite data.
     pub destructive: bool,
+    /// `#[tool(outbound)]`: the tool sends its arguments out of the
+    /// application (an email, a chat message, a webhook). Agents treat it
+    /// like a remote tool: personal data stays a placeholder in its
+    /// arguments, and they pass `[llm] answer_guard`.
+    pub outbound: bool,
     /// JSON Schema of the arguments.
     pub input_schema: fn() -> Value,
     /// `Type::method`, for audit records.

@@ -33,7 +33,8 @@
 //!   authenticator, the token issuer or a client certificate), subject and
 //!   tenant, for
 //!   anonymous requests the client address (`http.rate_limit.trusted_proxies`
-//!   decides when `X-Forwarded-For` is believed). A key of another caller is a
+//!   decides when `X-Forwarded-For` / `Forwarded: for=` is believed). A key of
+//!   another caller is a
 //!   new key, never someone else's response. Also part of the scope: the
 //!   endpoint, the method and the route template. Anonymous clients behind
 //!   one address (a NAT, a proxy that is not trusted) share that scope: on
@@ -102,6 +103,14 @@
 //!   (default 1 GiB, anonymous callers at most half; `0` for no bound but
 //!   Redis' own memory): past that new keys get `503`. It needs Redis 5 or
 //!   later (scripts that read the clock).
+//! - The Redis store seals its records like sessions (see
+//!   [`crate::namespace`]): bound to the namespace and the key, and with
+//!   `app.store_secret` an HMAC-SHA256. A record a Redis writer without the
+//!   secret planted, one from before the seal and one under another secret
+//!   is never replayed: the key counts as free and the request runs. In
+//!   prod the Redis store needs `app.store_secret` (or
+//!   `app.allow_store_without_secret = true`): the start fails without it.
+//!   Setting or changing the secret frees the kept keys.
 //! - A replay sends only the kept headers above, whatever a stored record
 //!   holds.
 
@@ -1324,8 +1333,11 @@ async fn buffer(mut body: Body, max: usize) -> std::result::Result<Buffered, axu
 }
 
 /// The stored response. Only the [`KEPT_HEADERS`] are sent: a record
-/// written to a shared store by someone else (Redis records are not
-/// authenticated) never sets a cookie or any other header.
+/// written to a shared store by someone else never sets a cookie or any
+/// other header. (The Redis store seals its records for their key: bound
+/// to the namespace and, with `app.store_secret`, an HMAC, so a Redis
+/// writer without the secret cannot plant one; a custom
+/// [`IdempotencyStore`] must protect its values itself.)
 fn replay(status: u16, headers: Vec<(String, Vec<u8>)>, body: Vec<u8>) -> Response {
     let mut res = Response::new(Body::from(body));
     *res.status_mut() = StatusCode::from_u16(status).unwrap_or(StatusCode::OK);
@@ -1719,6 +1731,12 @@ fn redis_store(container: &Container) -> Result<Arc<dyn IdempotencyStore>> {
         conn: redis.connection(),
         namespace: crate::namespace::app_namespace(container.config())?,
         shares: redis_shares(container.config())?,
+        // As for sessions: in prod a record a Redis writer could plant (a
+        // response replayed to a caller) needs the HMAC of app.store_secret.
+        binding: crate::namespace::Binding::load_for(
+            container.config(),
+            "idempotency records (http.idempotency.store = \"redis\")",
+        )?,
     }))
 }
 
@@ -1784,6 +1802,7 @@ mod redis_store {
     use phurax_redis::redis::{self, aio::ConnectionManager};
 
     use super::{IdempotencyStore, RedisShares};
+    use crate::namespace::Binding;
 
     /// Keys in Redis, shared by all instances of this application. The key
     /// names are SHA-256 hashes (of caller, endpoint and client key), never
@@ -1798,10 +1817,30 @@ mod redis_store {
     /// expire; a response that does not fit is sent but not kept. Each
     /// quota is a sorted set (key name by expiry) and a hash (key name to
     /// bytes, `#` the sum), updated in the same script as the key.
+    ///
+    /// Records are sealed for their key ([`seal_record`]): bound to the
+    /// namespace and, with `app.store_secret`, an HMAC. A record this
+    /// application did not seal for the key (written by someone else with
+    /// access to the Redis, moved from another key, from before the seal,
+    /// or under another secret) is never replayed: it is deleted and the
+    /// key counts as free, so the request runs.
     pub(super) struct RedisIdempotencyStore {
         pub(super) conn: ConnectionManager,
         pub(super) namespace: String,
         pub(super) shares: RedisShares,
+        pub(super) binding: Binding,
+    }
+
+    /// `value` as stored under the Redis key `key`: sealed by `binding`.
+    /// Deterministic, so the compare-and-set scripts can compare it.
+    pub(super) fn seal_record(binding: &Binding, key: &str, value: &[u8]) -> Vec<u8> {
+        binding.seal(key, value)
+    }
+
+    /// The record stored under the Redis key `key`, `None` if this
+    /// application did not seal it for that key.
+    pub(super) fn open_record(binding: &Binding, key: &str, stored: &[u8]) -> Option<Vec<u8>> {
+        binding.open(key, stored)
     }
 
     pub(super) fn redis_key(namespace: &str, key: &str) -> String {
@@ -2017,6 +2056,48 @@ mod redis_store {
         fn cost(&self, key: &str, value: &[u8]) -> u64 {
             super::cost(&redis_key(&self.namespace, key), value) as u64
         }
+
+        fn seal(&self, key: &str, value: &[u8]) -> Vec<u8> {
+            seal_record(&self.binding, &redis_key(&self.namespace, key), value)
+        }
+
+        /// What a `put_new` found under `key`: the record if this
+        /// application sealed it for the key; otherwise (`Err(held)`) the
+        /// foreign value is logged, and the caller deletes it if it still
+        /// holds `held` and tries again.
+        fn found(&self, key: &str, held: Vec<u8>) -> std::result::Result<Vec<u8>, Vec<u8>> {
+            match open_record(&self.binding, &redis_key(&self.namespace, key), &held) {
+                Some(record) => Ok(record),
+                None => {
+                    tracing::warn!(
+                        "idempotency: a record in Redis was not sealed by this application for its key \
+                         (written by someone else, from before the seal, or under another app.store_secret); \
+                         it is not replayed and the key counts as free"
+                    );
+                    Err(held)
+                }
+            }
+        }
+
+        /// Deletes `held` from `key` if the key still holds it, with the
+        /// quotas of `caller` (none for `""`).
+        async fn drop_foreign(&self, caller: &str, key: &str, held: &[u8]) -> Result<()> {
+            let quotas = quota_keys(&self.namespace, caller, &self.shares);
+            let script = redis::Script::new(REMOVE_FOR);
+            let mut call = self.call(&script, key, &quotas);
+            call.arg(held);
+            let mut c = self.conn.clone();
+            call.invoke_async::<i64>(&mut c)
+                .await
+                .map_err(unavailable)?;
+            Ok(())
+        }
+    }
+
+    /// A key that holds a foreign record after it was deleted once more:
+    /// someone keeps writing it.
+    fn still_foreign() -> Error {
+        Error::unavailable("the idempotency store holds a record this application did not write")
     }
 
     impl IdempotencyStore for RedisIdempotencyStore {
@@ -2027,14 +2108,25 @@ mod redis_store {
             ttl: Duration,
         ) -> BoxFuture<'a, Result<Option<Vec<u8>>>> {
             Box::pin(async move {
-                let mut c = self.conn.clone();
-                redis::Script::new(PUT_NEW)
-                    .key(redis_key(&self.namespace, key))
-                    .arg(value)
-                    .arg(millis(ttl))
-                    .invoke_async::<Option<Vec<u8>>>(&mut c)
-                    .await
-                    .map_err(unavailable)
+                let sealed = self.seal(key, value);
+                for _ in 0..2 {
+                    let mut c = self.conn.clone();
+                    let held = redis::Script::new(PUT_NEW)
+                        .key(redis_key(&self.namespace, key))
+                        .arg(&sealed)
+                        .arg(millis(ttl))
+                        .invoke_async::<Option<Vec<u8>>>(&mut c)
+                        .await
+                        .map_err(unavailable)?;
+                    let Some(held) = held else {
+                        return Ok(None);
+                    };
+                    match self.found(key, held) {
+                        Ok(record) => return Ok(Some(record)),
+                        Err(foreign) => self.drop_foreign("", key, &foreign).await?,
+                    }
+                }
+                Err(still_foreign())
             })
         }
 
@@ -2049,8 +2141,8 @@ mod redis_store {
                 let mut c = self.conn.clone();
                 redis::Script::new(REPLACE)
                     .key(redis_key(&self.namespace, key))
-                    .arg(current)
-                    .arg(value)
+                    .arg(self.seal(key, current))
+                    .arg(self.seal(key, value))
                     .arg(millis(ttl))
                     .invoke_async::<i64>(&mut c)
                     .await
@@ -2064,7 +2156,7 @@ mod redis_store {
                 let mut c = self.conn.clone();
                 redis::Script::new(REMOVE)
                     .key(redis_key(&self.namespace, key))
-                    .arg(current)
+                    .arg(self.seal(key, current))
                     .invoke_async::<i64>(&mut c)
                     .await
                     .map_err(unavailable)?;
@@ -2082,21 +2174,30 @@ mod redis_store {
             Box::pin(async move {
                 let quotas = quota_keys(&self.namespace, caller, &self.shares);
                 let script = redis::Script::new(&put_new_for_script());
-                let mut call = self.call(&script, key, &quotas);
-                call.arg(value).arg(millis(ttl)).arg(self.cost(key, value));
-                for q in &quotas {
-                    call.arg(q.max_keys as u64).arg(q.max_bytes as u64);
+                let sealed = self.seal(key, value);
+                for _ in 0..2 {
+                    let mut call = self.call(&script, key, &quotas);
+                    call.arg(&sealed)
+                        .arg(millis(ttl))
+                        .arg(self.cost(key, &sealed));
+                    for q in &quotas {
+                        call.arg(q.max_keys as u64).arg(q.max_bytes as u64);
+                    }
+                    let mut c = self.conn.clone();
+                    let reply = call
+                        .invoke_async::<redis::Value>(&mut c)
+                        .await
+                        .map_err(unavailable)?;
+                    match put_new_reply(reply)? {
+                        PutNew::Stored => return Ok(None),
+                        PutNew::Exists(v) => match self.found(key, v) {
+                            Ok(record) => return Ok(Some(record)),
+                            Err(foreign) => self.drop_foreign(caller, key, &foreign).await?,
+                        },
+                        PutNew::Refused(i) => return Err(refused(i, caller, &quotas)),
+                    }
                 }
-                let mut c = self.conn.clone();
-                let reply = call
-                    .invoke_async::<redis::Value>(&mut c)
-                    .await
-                    .map_err(unavailable)?;
-                match put_new_reply(reply)? {
-                    PutNew::Stored => Ok(None),
-                    PutNew::Exists(v) => Ok(Some(v)),
-                    PutNew::Refused(i) => Err(refused(i, caller, &quotas)),
-                }
+                Err(still_foreign())
             })
         }
 
@@ -2112,10 +2213,11 @@ mod redis_store {
                 let quotas = quota_keys(&self.namespace, caller, &self.shares);
                 let script = redis::Script::new(&replace_for_script());
                 let mut call = self.call(&script, key, &quotas);
-                call.arg(current)
-                    .arg(value)
+                let value = self.seal(key, value);
+                call.arg(self.seal(key, current))
+                    .arg(&value)
                     .arg(millis(ttl))
-                    .arg(self.cost(key, value));
+                    .arg(self.cost(key, &value));
                 for q in &quotas {
                     call.arg(q.max_keys as u64).arg(q.max_bytes as u64);
                 }
@@ -2144,7 +2246,7 @@ mod redis_store {
                 let quotas = quota_keys(&self.namespace, caller, &self.shares);
                 let script = redis::Script::new(REMOVE_FOR);
                 let mut call = self.call(&script, key, &quotas);
-                call.arg(current);
+                call.arg(self.seal(key, current));
                 let mut c = self.conn.clone();
                 call.invoke_async::<i64>(&mut c)
                     .await
@@ -3387,6 +3489,46 @@ mod tests {
         );
         assert!(shares("[http.idempotency]\nmax_entries_per_caller = 0\n").is_err());
         assert!(shares("[http.idempotency]\nmax_memory_bytes_per_caller = 0\n").is_err());
+    }
+
+    /// F-008: records in Redis are sealed for their key (namespace, and
+    /// with `app.store_secret` an HMAC). One someone else wrote, one moved
+    /// from another key and one from before the seal are not this
+    /// application's: the store treats the key as free.
+    #[cfg(feature = "redis")]
+    #[test]
+    fn redis_records_are_sealed_for_their_key() {
+        use crate::namespace::Binding;
+        use redis_store::{open_record, seal_record};
+        let secret = "0123456789abcdef0123456789abcdef";
+        let app = Binding::new("shop".into(), Some(secret));
+        let done = Record::Done {
+            fingerprint: [7; 32],
+            status: 201,
+            headers: vec![("location".into(), b"/payments/1".to_vec())],
+            body: b"{\"run\":1}".to_vec(),
+        }
+        .encode();
+        let sealed = seal_record(&app, "k1", &done);
+        assert_ne!(sealed, done);
+        assert_eq!(open_record(&app, "k1", &sealed).as_deref(), Some(&done[..]));
+        // Deterministic: the store's compare-and-set scripts compare bytes.
+        assert_eq!(seal_record(&app, "k1", &done), sealed);
+        // Planted as plain bytes (or written by an older release).
+        assert_eq!(open_record(&app, "k1", &done), None);
+        // Built by a Redis writer who knows the namespace, not the secret.
+        let forged = seal_record(&Binding::new("shop".into(), None), "k1", &done);
+        assert_eq!(open_record(&app, "k1", &forged), None);
+        // Moved from another key.
+        assert_eq!(open_record(&app, "k2", &sealed), None);
+        // Without a secret (dev, test, the explicit opt-out): the namespace.
+        let plain = Binding::new("shop".into(), None);
+        let v = seal_record(&plain, "k1", &done);
+        assert_eq!(open_record(&plain, "k1", &v).as_deref(), Some(&done[..]));
+        assert_eq!(
+            open_record(&Binding::new("admin".into(), None), "k1", &v),
+            None
+        );
     }
 
     #[cfg(feature = "redis")]

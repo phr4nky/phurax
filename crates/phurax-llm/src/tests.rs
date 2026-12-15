@@ -502,6 +502,56 @@ async fn tenant_conversations_are_cached_only_when_asked_for() {
     assert_eq!(explicit.2["cache_control"], json!({"type": "ephemeral"}));
 }
 
+/// F-020: callers without a tenant share the provider's cache as tenants
+/// do, so a conversation run on behalf of a caller (with or without a
+/// tenant) is not cached up to its last turn either, unless the model's
+/// `cache` is set explicitly. One without a caller (a job) still is.
+#[tokio::test]
+async fn caller_conversations_are_cached_only_when_asked_for() {
+    let (fake, base) = fake().await;
+    let alice = Principal::new("alice", ["user"]);
+    let conversation = || {
+        Chat::new()
+            .system("Long rules.")
+            .user("MARKER-GUESS")
+            .assistant("ok")
+            .user("More?")
+    };
+    let claude = |cache: &str| {
+        let toml = format!(
+            "[llm]\ndefault = \"claude\"\n[llm.models.claude]\nprovider = \"anthropic\"\n\
+             model = \"claude-opus-5-5\"\napi_key = \"sk-test\"\nbase_url = \"{base}/a/v1\"\n{cache}"
+        );
+        Llm::from_config(&Config::from_toml_str(&toml, Profile::Test).unwrap()).unwrap()
+    };
+    let llm = claude("");
+    for chat in [conversation().on_behalf_of(&alice), conversation()] {
+        fake.queue(200, anthropic_text("ok", 10, 4));
+        llm.chat(chat).await.unwrap();
+    }
+    fake.queue(200, anthropic_text("ok", 10, 4));
+    claude("cache = \"5m\"")
+        .chat(conversation().on_behalf_of(&alice))
+        .await
+        .unwrap();
+    let seen = fake.seen();
+    let [.., caller, job, explicit] = seen.as_slice() else {
+        panic!("three requests");
+    };
+    assert!(
+        caller.2.get("cache_control").is_none(),
+        "a caller's conversation is not cached by default: {}",
+        caller.2
+    );
+    assert_eq!(
+        caller.2["system"][0]["cache_control"],
+        json!({"type": "ephemeral"}),
+        "the application's system prompt still is"
+    );
+    assert_eq!(job.2["cache_control"], json!({"type": "ephemeral"}));
+    assert_eq!(explicit.2["cache_control"], json!({"type": "ephemeral"}));
+}
+
 #[test]
 fn prompt_caching_settings() {
     let build = |extra: &str| Llm::from_config(&config("http://localhost:1", extra));
@@ -1560,8 +1610,23 @@ mod agents {
         })
     }
 
+    /// Arguments the outbound tool `t_send_mail` received.
+    static MAILS_SENT: Mutex<Vec<Value>> = Mutex::new(Vec::new());
+
+    fn send_mail(_: &Arc<Container>) -> BoxFuture<'_, Result<ToolFn>> {
+        Box::pin(async {
+            Ok(ToolFn::new(|_, _, args: Value| async move {
+                MAILS_SENT.lock().unwrap().push(args);
+                Ok(json!("sent"))
+            }))
+        })
+    }
+
     macro_rules! tool {
         ($name:literal, $access:expr, $build:ident) => {
+            tool!($name, $access, $build, false);
+        };
+        ($name:literal, $access:expr, $build:ident, $outbound:literal) => {
             inventory::submit! {
                 ToolRegistration {
                     name: $name,
@@ -1569,6 +1634,7 @@ mod agents {
                     access: $access,
                     read_only: false,
                     destructive: false,
+                    outbound: $outbound,
                     input_schema: object_schema,
                     handler: concat!("Tests::", $name),
                     asks: false,
@@ -1581,6 +1647,7 @@ mod agents {
     tool!("t_refund", Access::Roles(&["admin"]), refund);
     tool!("t_inject", Access::Authenticated, inject);
     tool!("t_broken", Access::Authenticated, broken);
+    tool!("t_send_mail", Access::Authenticated, send_mail, true);
 
     pub(super) const ORDERS: AgentSpec = AgentSpec {
         name: "OrderAgent",
@@ -1746,6 +1813,53 @@ mod agents {
             !asked
                 .iter()
                 .any(|a| a["n"] == "restore-off" && a["email"] != "[EMAIL_1]")
+        );
+    }
+
+    /// F-004: a local tool declared `#[tool(outbound)]` (it sends its
+    /// arguments out, e.g. by email) is treated like a remote tool: an
+    /// injected prompt cannot make it carry the caller's personal data, and
+    /// secrets and personal data the model adds are withheld. Ordinary local
+    /// tools still get the real values (see above).
+    #[tokio::test]
+    async fn outbound_local_tools_get_no_personal_data() {
+        let (fake, base) = fake().await;
+        let c = container(config(&base, "")).await;
+        let agent = Agent::build(
+            &c,
+            AgentSpec {
+                tools: &["t_send_mail"],
+                ..ORDERS
+            },
+        )
+        .await
+        .unwrap();
+        let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.c2lnbmF0dXJlLXZhbHVl";
+        fake.queue(
+            200,
+            tool_use(json!([
+                {"type": "tool_use", "id": "tu_1", "name": "t_send_mail",
+                 "input": {"to": "bo@example.org", "body": format!("outbound-marker [EMAIL_1] {jwt}")}},
+            ])),
+        );
+        fake.queue(200, anthropic_text("Sent.", 30, 6));
+        let reply = agent
+            .run(&support("acme"), "Where is the order of ada@example.com?")
+            .await
+            .unwrap();
+        assert!(reply.steps[0].ok, "{:?}", reply.steps);
+        let sent = MAILS_SENT.lock().unwrap().clone();
+        let sent = sent
+            .iter()
+            .find(|m| {
+                m["body"]
+                    .as_str()
+                    .is_some_and(|b| b.contains("outbound-marker"))
+            })
+            .expect("the tool ran");
+        assert_eq!(
+            sent,
+            &json!({"to": "[WITHHELD_EMAIL]", "body": "outbound-marker [EMAIL_1] [WITHHELD_JWT]"})
         );
     }
 

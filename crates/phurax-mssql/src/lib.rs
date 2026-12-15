@@ -141,7 +141,7 @@ mod stores;
 mod timestamp;
 mod url;
 
-pub use conn::{Connection, Manager, PooledConnection, Transaction};
+pub use conn::{Connection, Manager, PooledConnection, Transaction, is_input_error};
 pub use extension::DbExtension;
 pub use phurax_core::db::OutboxRecord;
 pub use stores::{claim_message, write_outbox};

@@ -133,6 +133,7 @@
 
 use std::marker::PhantomData;
 use std::ops::{Deref, DerefMut};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 
 use oracle::sql_type::{FromSql, ToSql};
@@ -165,7 +166,9 @@ pub type Row = oracle::Row;
 
 /// The driver error as a Phurax error: a duplicate key (`ORA-00001`) is a
 /// `409`, "no rows" a `404`, anything else a `500` whose message is only
-/// logged.
+/// logged. Of those, the errors the statement's values caused
+/// ([`is_input_error`]) are no fault of the database: `#[retry]` and
+/// `#[circuit_breaker]` skip them.
 pub fn db_error(err: oracle::Error) -> Error {
     if is_code(&err, 1) {
         return Error::conflict("resource already exists");
@@ -174,6 +177,30 @@ pub fn db_error(err: oracle::Error) -> Error {
         return Error::not_found("resource not found");
     }
     Error::internal(err)
+}
+
+/// Oracle errors caused by the values a statement carries, not by the
+/// database or the session (the counterpart of SQLSTATE classes `22` and
+/// `23`): a constraint (`ORA-02290` check, `ORA-02291` parent key not
+/// found, `ORA-02292` child record found, `ORA-01400` / `ORA-01407`
+/// `NULL`), a value too large (`ORA-12899`, `ORA-01401`, `ORA-01438`,
+/// `ORA-01426`), a value that does not convert (`ORA-01722`, `ORA-06502`,
+/// and the date errors `ORA-01830`, `ORA-01839`, `ORA-01840`, `ORA-01841`,
+/// `ORA-01843`, `ORA-01847`, `ORA-01858`, `ORA-01861`) and a division by
+/// zero (`ORA-01476`).
+const INPUT_ERRORS: [i32; 20] = [
+    1400, 1401, 1407, 1426, 1438, 1476, 1722, 1830, 1839, 1840, 1841, 1843, 1847, 1858, 1861, 2290,
+    2291, 2292, 6502, 12899,
+];
+
+/// `true` for a database error the statement's values caused: a foreign
+/// key, check or `NOT NULL` constraint, a value too large, a conversion or
+/// a division by zero. Such an error is an answer to bad input, not a fault
+/// of the database, so `#[retry]` does not repeat it and a
+/// `#[circuit_breaker]` shared by every caller does not count it.
+pub fn is_input_error(err: &oracle::Error) -> bool {
+    err.db_error()
+        .is_some_and(|d| INPUT_ERRORS.contains(&d.code()))
 }
 
 /// Whether `err` is `ORA-<code>`.
@@ -511,6 +538,7 @@ impl Db {
                 conn: Arc::new(conn),
                 reset_sessions: self.shared.reset_sessions,
                 used: false,
+                panicked: Arc::new(AtomicBool::new(false)),
             }),
         })
     }
@@ -542,6 +570,30 @@ fn drop_session(reset_after_use: bool, panicking: bool) -> bool {
     reset_after_use || panicking
 }
 
+/// The release guard of code run on a transaction's session: when that code
+/// panics, notes it in `panicked` and runs `drop_session` (drops the session
+/// from the pool) at once, whatever `db.reset_sessions` says, as
+/// [`Db::with_connection`] does. The transaction cannot tell which state the
+/// panic left behind (an `ALTER SESSION`, a package variable, half its work).
+fn drop_on_panic(
+    panicked: Arc<AtomicBool>,
+    drop_session: impl FnOnce(),
+) -> OnRelease<impl FnOnce(bool)> {
+    OnRelease::new(move |panicking| {
+        if panicking {
+            panicked.store(true, Ordering::Release);
+            drop_session();
+        }
+    })
+}
+
+/// Whether the end of a transaction drops its session from the pool: after
+/// hand-written SQL with `db.reset_sessions`, unless a panic dropped it
+/// already ([`drop_on_panic`]).
+fn transaction_discards(reset_sessions: bool, used: bool, panicked: &AtomicBool) -> bool {
+    reset_sessions && used && !panicked.load(Ordering::Acquire)
+}
+
 /// Drops `conn`'s session from the pool when it is released, instead of
 /// returning it for reuse.
 fn discard_session(conn: &oracle::Connection) {
@@ -560,11 +612,19 @@ pub struct Connection {
     /// Hand-written SQL ran ([`Connection::with`]): the session leaves the
     /// pool at the end of the transaction (`db.reset_sessions`).
     used: bool,
+    /// Code run on the session panicked: the session was dropped from the
+    /// pool then (see [`drop_on_panic`]).
+    panicked: Arc<AtomicBool>,
 }
 
 impl Connection {
     fn discard(&self) -> bool {
-        self.reset_sessions && self.used
+        transaction_discards(self.reset_sessions, self.used, &self.panicked)
+    }
+
+    /// Whether a panic dropped the session (the transaction is lost).
+    fn panicked(&self) -> bool {
+        self.panicked.load(Ordering::Acquire)
     }
 }
 
@@ -586,7 +646,10 @@ impl Connection {
     /// ```
     ///
     /// As with [`Db::with_connection`], the session then leaves the pool
-    /// when the transaction ends.
+    /// when the transaction ends. If `f` panics, the call fails with `500`
+    /// and the session leaves the pool at once, also with
+    /// `db.reset_sessions = false`: its work is rolled back and the
+    /// transaction can only end (`commit` then fails).
     pub async fn with<T, F>(&mut self, f: F) -> Result<T>
     where
         F: FnOnce(&oracle::Connection) -> oracle::Result<T> + Send + 'static,
@@ -602,7 +665,13 @@ impl Connection {
         T: Send + 'static,
     {
         let conn = self.conn.clone();
-        blocking(move || f(&conn)).await
+        let panicked = self.panicked.clone();
+        blocking(move || {
+            // Also when `f` panics: the session may hold the state it set.
+            let _release = drop_on_panic(panicked, || discard_session(&conn));
+            f(&conn)
+        })
+        .await
     }
 }
 
@@ -620,13 +689,17 @@ impl std::fmt::Debug for Transaction {
 
 impl Transaction {
     fn take(&mut self) -> Result<(Arc<oracle::Connection>, bool)> {
-        self.conn
+        let c = self
+            .conn
             .take()
-            .map(|c| {
-                let discard = c.discard();
-                (c.conn, discard)
-            })
-            .ok_or_else(|| Error::internal(anyhow::anyhow!("the transaction has ended")))
+            .ok_or_else(|| Error::internal(anyhow::anyhow!("the transaction has ended")))?;
+        if c.panicked() {
+            return Err(Error::internal(anyhow::anyhow!(
+                "the transaction's session was dropped after code run on it panicked; its work was rolled back"
+            )));
+        }
+        let discard = c.discard();
+        Ok((c.conn, discard))
     }
 
     /// Commits the transaction.
@@ -647,6 +720,11 @@ impl Transaction {
 
     /// Rolls the transaction back.
     pub async fn rollback(mut self) -> Result<()> {
+        if self.conn.as_ref().is_some_and(Connection::panicked) {
+            // The panic dropped the session, which rolled its work back.
+            self.conn = None;
+            return Ok(());
+        }
         let (conn, discard) = self.take()?;
         blocking(move || {
             let done = conn.rollback().map_err(db_error);
@@ -679,7 +757,8 @@ impl DerefMut for Transaction {
 
 impl Drop for Transaction {
     fn drop(&mut self) {
-        if let Some(c) = self.conn.take() {
+        // After a panic the session is gone already (with its work).
+        if let Some(c) = self.conn.take().filter(|c| !c.panicked()) {
             let discard = c.discard();
             rollback_detached(c.conn, discard);
         }
@@ -1340,6 +1419,33 @@ mod tests {
         oracle::Error::OciError(e)
     }
 
+    /// F-009: constraint and data errors are the caller's input, not a
+    /// fault of the database; a lost session or listener is.
+    #[test]
+    fn constraint_and_data_errors_are_input_errors() {
+        let ora = |code| {
+            oci(oracle::DbError::new(
+                code,
+                0,
+                format!("ORA-{code:05}"),
+                "dpiStmt_execute",
+                "execute",
+            ))
+        };
+        for code in [
+            2291, 2292, 1400, 1407, 2290, 12899, 1438, 1722, 1840, 1841, 1858, 1476,
+        ] {
+            let err = ora(code);
+            assert!(is_input_error(&err), "ORA-{code:05}");
+            assert!(matches!(db_error(err), Error::Internal(_)));
+        }
+        // Session killed, end of file on the channel, no listener, deadlock,
+        // table missing (a deployment fault), duplicate key (a 409).
+        for code in [28, 3113, 12541, 60, 942, 1] {
+            assert!(!is_input_error(&ora(code)), "ORA-{code:05}");
+        }
+    }
+
     #[test]
     fn duplicate_keys_are_conflicts() {
         let dup = oci(oracle::DbError::new(
@@ -1499,6 +1605,49 @@ mod tests {
         assert!(drop_session(false, true));
         assert!(drop_session(true, true));
         assert!(!drop_session(false, false));
+    }
+
+    /// F-011: a panic in code run on a transaction's session
+    /// (`Connection::with`, `Connection::run`) drops the session also with
+    /// `db.reset_sessions = false`, and the transaction then neither rolls
+    /// back nor drops it again.
+    #[test]
+    fn a_panic_in_a_transaction_drops_its_session() {
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let panicked = Arc::new(AtomicBool::new(false));
+        let dropped = Arc::new(Mutex::new(0));
+        let guard = |panicked: &Arc<AtomicBool>, dropped: &Arc<Mutex<i32>>| {
+            let dropped = dropped.clone();
+            drop_on_panic(panicked.clone(), move || *dropped.lock().unwrap() += 1)
+        };
+        // A closure that returns keeps the session in the transaction.
+        {
+            let _release = guard(&panicked, &dropped);
+        }
+        assert!(!panicked.load(Ordering::Acquire));
+        assert_eq!(*dropped.lock().unwrap(), 0);
+        assert!(!transaction_discards(false, true, &panicked));
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _release = guard(&panicked, &dropped);
+            panic!("app code panicked after ALTER SESSION");
+        }));
+        assert!(caught.is_err());
+        assert!(panicked.load(Ordering::Acquire));
+        assert_eq!(
+            *dropped.lock().unwrap(),
+            1,
+            "dropped once, when it panicked"
+        );
+        // The transaction's end does not drop it a second time (it is gone).
+        assert!(!transaction_discards(false, true, &panicked));
+        assert!(!transaction_discards(true, true, &panicked));
+        // Without a panic, as before: dropped after hand-written SQL with
+        // db.reset_sessions.
+        let clean = AtomicBool::new(false);
+        assert!(transaction_discards(true, true, &clean));
+        assert!(!transaction_discards(true, false, &clean));
+        assert!(!transaction_discards(false, true, &clean));
     }
 
     #[test]

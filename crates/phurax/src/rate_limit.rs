@@ -30,7 +30,8 @@
 //! ```
 //!
 //! It is counted per endpoint and per principal, for anonymous requests per
-//! client address (`X-Forwarded-For` only behind `trusted_proxies`), in the
+//! client address (`X-Forwarded-For` / `Forwarded: for=` only behind
+//! `trusted_proxies`), in the
 //! same store, on top of the global limits. `per_second`, `per_minute` and
 //! `per_hour` are available. IPv6 clients are counted per network
 //! (`ipv6_prefix`, default `/64`: one subscriber or cloud host gets a whole

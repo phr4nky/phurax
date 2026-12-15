@@ -697,10 +697,11 @@ pub struct ModelConfig {
     pub server_fallback: Option<bool>,
     /// Anthropic: prompt caching, `"5m"` (default), `"1h"` or `"off"`. The
     /// system prompt and tools are cached, and conversations of more than
-    /// one message up to their last turn; a tenant's conversations only
-    /// when `cache` is set explicitly, as the provider's cache is shared by
-    /// all requests under one API key and a cache hit would confirm another
-    /// tenant's guess of a recent conversation. OpenAI-compatible providers
+    /// one message up to their last turn; a tenant's or caller's (a chat
+    /// `on_behalf_of` a principal) conversations only when `cache` is set
+    /// explicitly, as the provider's cache is shared by all requests under
+    /// one API key and a cache hit would confirm another tenant's or user's
+    /// guess of a recent conversation. OpenAI-compatible providers
     /// cache on their own.
     pub cache: Option<String>,
     /// Mock: the fixed answer (default: echo of the last user message).
@@ -1907,7 +1908,7 @@ impl Prepared<'_> {
             max_tokens: llm.max_tokens_for(chat, route, self.admitted.purpose),
             schema: chat.schema.as_ref(),
             tools: &chat.tools,
-            tenant_scoped: chat.tenant.is_some(),
+            caller_scoped: chat.tenant.is_some() || chat.principal.is_some(),
         }
     }
 

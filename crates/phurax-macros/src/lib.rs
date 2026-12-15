@@ -270,7 +270,9 @@ pub fn rest_client(attr: TokenStream, item: TokenStream) -> TokenStream {
 }
 
 /// An MCP tool: `#[tool]`, `#[tool(read_only)]`, `#[tool(destructive)]`,
-/// `#[tool(name = "search")]`. Only inside `#[tools]`.
+/// `#[tool(outbound)]` (it sends its arguments out of the application:
+/// agents keep personal data a placeholder in them and check them with
+/// `[llm] answer_guard`), `#[tool(name = "search")]`. Only inside `#[tools]`.
 #[proc_macro_attribute]
 pub fn tool(_attr: TokenStream, item: TokenStream) -> TokenStream {
     let item2: proc_macro2::TokenStream = item.into();

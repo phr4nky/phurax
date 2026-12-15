@@ -44,6 +44,29 @@ impl Orders {
         CANCELLED.fetch_add(1, Ordering::SeqCst);
         Ok(format!("order {} cancelled", args.id))
     }
+
+    /// Mails the customer about an order (its arguments leave the
+    /// application).
+    #[tool(outbound)]
+    #[roles_allowed("mailer")]
+    async fn mail_customer(&self, args: OrderId) -> Result<String> {
+        Ok(format!("mailed about order {}", args.id))
+    }
+}
+
+/// F-004: `#[tool(outbound)]` reaches the registration agents read; other
+/// tools are not outbound.
+#[test]
+fn outbound_tools_are_registered_as_such() {
+    let outbound = |name: &str| {
+        phurax::ai::tools()
+            .into_iter()
+            .find(|t| t.name == name)
+            .unwrap()
+            .outbound
+    };
+    assert!(outbound("mail_customer"));
+    assert!(!outbound("order_status") && !outbound("cancel_order"));
 }
 
 /// You answer questions about orders. Look an order up before you answer.

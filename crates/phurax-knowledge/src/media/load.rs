@@ -545,6 +545,10 @@ fn object_span(buf: &[u8], start: usize) -> (usize, bool) {
 enum Value {
     Int(i64),
     Ref(ObjectId),
+    /// A stream whose `/Length` (this reference) the parser could not
+    /// resolve: no data, and where its data starts. `read_stream_content`
+    /// copies data from there for it.
+    Unread(ObjectId, usize),
     Other,
 }
 
@@ -609,6 +613,9 @@ enum State {
 struct Objects {
     cost: usize,
     values: BTreeMap<ObjectId, Value>,
+    /// `ObjectStream::new` fails on it (data, but no valid index): the
+    /// loader leaves the object stream itself out of the document.
+    dropped: bool,
 }
 
 struct Walk<'a> {
@@ -1056,7 +1063,9 @@ impl Walk<'_> {
             // The loader keeps the raw data when a filter fails.
             let decoded = budget.decode(&dict, raw, true)?;
             let content: &[u8] = decoded.as_deref().unwrap_or(raw);
-            let values = match index_cost(&dict, content, budget)? {
+            let index = index_cost(&dict, content, budget)?;
+            let dropped = index.is_none() && !content.is_empty();
+            let values = match index {
                 None => BTreeMap::new(),
                 Some(_) => {
                     let mut plain = dict.clone();
@@ -1074,7 +1083,14 @@ impl Walk<'_> {
                 }
             };
             let cost = budget.work().saturating_sub(before);
-            self.streams.insert(at, Objects { cost, values });
+            self.streams.insert(
+                at,
+                Objects {
+                    cost,
+                    values,
+                    dropped,
+                },
+            );
         }
         Ok(&self.streams[&at])
     }
@@ -1082,6 +1098,15 @@ impl Walk<'_> {
     /// `load_objects_raw`: every entry parsed (its `/Length` resolved),
     /// object streams decoded and parsed, streams without data copied
     /// again after the load.
+    ///
+    /// Objects are kept by the number in their header, not by their entry:
+    /// of several entries whose objects have one number, the loader keeps
+    /// the last one it loads (an object stream it cannot read is not
+    /// loaded and replaces nothing), and for every entry whose stream had
+    /// no data it copies the data of the object kept under that number
+    /// (`read_stream_content` reads `/Length` and start from
+    /// `get_object(id)`). Both are mirrored here, so that 64 entries of one
+    /// number cost 64 copies of the kept stream's data (V-S07).
     fn plain(&mut self, budget: &mut Budget) -> Result<(), Refused> {
         let entries: Vec<(u32, XrefEntry)> = self
             .xref
@@ -1098,7 +1123,8 @@ impl Walk<'_> {
             .collect();
         let mut values: HashMap<ObjectId, Value> = HashMap::new();
         let mut from_streams: Vec<(ObjectId, Value)> = Vec::new();
-        let mut empty: Vec<(Dictionary, usize)> = Vec::new();
+        // The numbers of the streams loaded without data, once per entry.
+        let mut empty: Vec<ObjectId> = Vec::new();
         let mut measured = HashSet::new();
         for (_, entry) in entries {
             let XrefEntry::Normal { offset, .. } = entry else {
@@ -1121,23 +1147,33 @@ impl Walk<'_> {
             }
             let data = self.stream_data(at, 1, budget)?;
             budget.charge(data.cost.saturating_add(data.len))?;
-            values.insert(id, Value::Other);
             if data.state == State::NotStream {
+                values.insert(id, Value::Other);
                 continue;
             }
-            let (objstm, start, dict) =
-                match self.parsed[&at].as_ref().and_then(|p| p.stream.as_ref()) {
-                    Some(i) => (i.dict.has_type(b"ObjStm"), i.start, &i.dict),
-                    None => continue,
-                };
+            let Some((objstm, start, length_ref)) = self.parsed[&at]
+                .as_ref()
+                .and_then(|p| p.stream.as_ref())
+                .map(|i| (i.dict.has_type(b"ObjStm"), i.start, i.length_ref))
+            else {
+                values.insert(id, Value::Other);
+                continue;
+            };
+            // What `get_object(id)` finds after the load, if this entry is
+            // the last of its number.
+            let kept = match (data.state, start, length_ref) {
+                (State::Unresolved, Some(start), Some(r)) => Value::Unread(r, start),
+                _ => Value::Other,
+            };
             if objstm {
                 if data.state == State::Unresolved {
-                    // No data: no objects.
+                    // No data: no objects, but the (empty) stream is kept.
+                    values.insert(id, kept);
                     continue;
                 }
                 let first = measured.insert(at);
                 let objects = self.objects(at, 1, budget)?;
-                let cost = objects.cost;
+                let (cost, dropped) = (objects.cost, objects.dropped);
                 from_streams.extend(
                     objects
                         .values
@@ -1149,26 +1185,37 @@ impl Walk<'_> {
                 if !first {
                     budget.charge(cost)?;
                 }
-            } else if data.state == State::Unresolved
-                && let Some(start) = start
-            {
-                empty.push((dict.clone(), start));
+                if !dropped {
+                    values.insert(id, kept);
+                }
+                continue;
+            }
+            values.insert(id, kept);
+            if data.state == State::Unresolved || data.len == 0 {
+                empty.push(id);
             }
         }
         for (id, value) in from_streams {
             values.entry(id).or_insert(value);
         }
-        // `read_stream_content`: a stream without data gets its /Length
-        // from the loaded objects and that many bytes copied.
-        for (dict, start) in empty {
-            let mut object = dict.get(b"Length").map_or(Value::Other, Value::of);
+        // `read_stream_content`, once for every stream loaded without
+        // data: the stream kept under its number (through references, as
+        // `get_object` follows them) gets its /Length from the loaded
+        // objects and that many bytes copied from where its data starts.
+        let deref = |mut value: Value| {
             for _ in 0..=DEREF_LIMIT {
-                match object {
-                    Value::Ref(r) => object = values.get(&r).copied().unwrap_or(Value::Other),
+                match value {
+                    Value::Ref(r) => value = values.get(&r).copied().unwrap_or(Value::Other),
                     _ => break,
                 }
             }
-            if let Value::Int(n) = object
+            value
+        };
+        for id in empty {
+            let Value::Unread(length, start) = deref(Value::Ref(id)) else {
+                continue;
+            };
+            if let Value::Int(n) = deref(Value::Ref(length))
                 && let Ok(n) = usize::try_from(n)
                 && start.saturating_add(n) <= self.buf.len()
             {

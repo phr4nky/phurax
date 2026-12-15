@@ -65,7 +65,7 @@ post_quantum = "require"                   # default "prefer"
   metrics, OpenAPI): probes and in-cluster scrapers reach the pod directly.
 - Behind an ingress, list only the ingress controller in `[http.rate_limit] trusted_proxies` (its
   pod IPs, or a CIDR range only its pods use), never the whole pod network: every host in a listed
-  range can set the client address in `X-Forwarded-For`. Unlisted, all clients share the proxy's
+  range can set the client address in `X-Forwarded-For` or `Forwarded: for=`. Unlisted, all clients share the proxy's
   connection share (`http.max_connections_per_client`) and rate limit; the log names the proxy the
   first time it reaches the share.
 - The NetworkPolicy of `cargo-phurax kube` blocks egress to the cloud credential endpoints

@@ -553,6 +553,56 @@ async fn redis_keys_are_shared_between_instances() {
     assert_eq!(mismatch.status(), 422);
 }
 
+/// F-008: with `app.store_secret` a record in Redis carries an HMAC. A
+/// record someone wrote without the secret (here: the stored one with its
+/// HMAC cut off, which a Redis writer who knows the namespace can build) is
+/// never replayed: it counts as a free key and the request runs.
+#[cfg(all(feature = "redis", feature = "devservices"))]
+#[phurax::test]
+async fn redis_records_without_the_store_secret_are_not_replayed() {
+    use phurax::redis::AsyncCommands;
+    let docker = std::process::Command::new("docker")
+        .args(["info", "--format", "{{.ServerVersion}}"])
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !docker {
+        eprintln!("skipped: Docker is not available");
+        return;
+    }
+    let namespace = unique("idem-seal");
+    let app = TestApp::start_with(
+        Phurax::builder()
+            .set("http.idempotency.store", "redis")
+            .set("app.namespace", namespace.as_str())
+            .set("app.store_secret", "MARKER-store-secret-0123456789abcdef")
+            .extension(TestIdentity),
+    )
+    .await;
+    let (alice, key, p) = (unique("alice"), unique("key"), payment(&unique("r")));
+    let first: Receipt = pay(&app, "/payments", Some(&alice), Some(&key), &p)
+        .await
+        .json()
+        .await
+        .unwrap();
+    let replay = pay(&app, "/payments", Some(&alice), Some(&key), &p).await;
+    assert_eq!(replay.headers()["idempotent-replayed"], "true");
+    let redis = app.container().get::<phurax::Redis>().await.unwrap();
+    let mut c = redis.connection();
+    let keys: Vec<String> = c.keys(format!("phurax:{namespace}:idem:*")).await.unwrap();
+    assert_eq!(keys.len(), 1, "{keys:?}");
+    let sealed: Vec<u8> = c.get(&keys[0]).await.unwrap();
+    let unsigned = sealed[..sealed.len() - 32].to_vec();
+    let _: () = c.set(&keys[0], unsigned).await.unwrap();
+    let again = pay(&app, "/payments", Some(&alice), Some(&key), &p).await;
+    assert!(again.headers().get("idempotent-replayed").is_none());
+    let second: Receipt = again.json().await.unwrap();
+    assert_ne!(second.run, first.run, "the planted record was not replayed");
+    // The fresh, sealed record is replayed again.
+    let replay = pay(&app, "/payments", Some(&alice), Some(&key), &p).await;
+    assert_eq!(replay.headers()["idempotent-replayed"], "true");
+    assert_eq!(replay.json::<Receipt>().await.unwrap(), second);
+}
+
 /// The Redis store bounds the keys of one caller as the memory
 /// store does: past its share its new keys get 429, other callers and the
 /// caller's kept keys are not affected.
