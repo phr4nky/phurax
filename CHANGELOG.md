@@ -7,6 +7,11 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- `http.rate_limit.forwarded_header = "x-forwarded-for" | "forwarded"`: with `trusted_proxies`
+  set, only the named header gives the client address. Unset, both headers are read as before and
+  prod warns at startup.
+- LLM agents offered remote MCP servers or A2A agents log a warning once at build: their calls are
+  never reviewed by `approve`; wrap one in a local `#[tool]` listed in `approve` to review it.
 - Keyset pagination (feature `pagination`): a `PageRequest<K>` parameter reads `cursor` and
   `limit`, `req.page(rows, |r| r.id)` returns `Page<T>`, sent as `{"items": [...], "next": …}`
   with an RFC 8288 `Link: <…>; rel="next"` header (relative, from the path the client called,
@@ -485,6 +490,18 @@ All notable changes to this project are documented here. The format follows
   them and the routes' JSON schemas to nested classified types.
 
 ### Changed
+- SQLite outbox and idempotent messages: rows are leased for 60 s (renewed while the batch runs)
+  instead of being held under the write lock. `phurax_outbox` gains the columns `lease` and
+  `lease_until` (added on startup), a new table `phurax_processed_leases`.
+- LLM: an own `[llm.pii] patterns` entry that can match whitespace needs a maximum length of at most
+  4096 bytes, or startup fails.
+- WebTransport audit events (`webtransport.session`, `.refused`, `.expired`) carry `client_ip`.
+- `cargo-phurax audit`: cargo-deny and cargo-audit output is captured and escaped, no longer
+  coloured.
+- Release: container images are built without registry access and published by a separate
+  `publish-images` job (skopeo copy by digest, then cosign signature and provenance).
+- Knowledge: the documentation of the PDF slots now says what they do: a freed slot goes to the
+  tenant that has waited longest; with more slow tenants than slots, some wait.
 - **Breaking:** LLM (Anthropic): a conversation run on behalf of a caller without a tenant
   (`Chat::on_behalf_of`, also an agent run for a principal) is no longer cached up to its last turn
   unless `llm.models.<name>.cache` is set explicitly, as already for tenants: the provider's cache
@@ -889,6 +906,32 @@ All notable changes to this project are documented here. The format follows
 - `cargo-phurax` runs as `cargo-phurax <command>` as well as `cargo phurax <command>`.
 
 ### Security
+- SQLite: the outbox no longer holds the database write lock while it sends, and an idempotent
+  handler no longer runs inside an open write transaction; other writers were blocked for the
+  whole send or handler (`database is locked`) and the handler could not write itself.
+- Metrics: the Prometheus recorder of the default path (no OTLP) is drained every 5 s; without a
+  scrape its histograms grew without bound.
+- Audit trail: `verify_chain` pins the key of the start record; a chain continued with another
+  trusted key no longer verifies.
+- `cargo-phurax audit`: `licenses.clarify` entries of the audited crate are kept only for plain
+  relative paths inside the checkout; other paths are dropped with a note.
+- `cargo-phurax audit`: output of cargo-deny and cargo-audit and the third-parties, AI-BOM, CBOM
+  and quantum summaries are escaped for the terminal.
+- SECURITY.md, README: the cosign and `gh attestation verify` commands pin the release workflow
+  on `refs/heads/main` instead of accepting any ref.
+- HTTP: the refusal table of the rate limiter and the MCP elicitation wait table no longer scan
+  all entries under their lock when full.
+- Client IP: disagreeing `X-Forwarded-For` and `Forwarded` headers can be settled by
+  `http.rate_limit.forwarded_header` instead of falling back to the proxy address.
+- LLM agents: an approval of a caller without a tenant is no longer readable or decidable by an
+  approver of the tenant its budget is booked to (`Chat::tenant`).
+- LLM agents: a paused run gets the `[auth.permissions]` mapping in force when it is read, decided
+  and continued; a permission removed after the pause is no longer used. Runs paused by an
+  earlier version keep only stored permissions the current mapping still grants.
+- LLM: streamed answers withhold values of own `[llm.pii] patterns` that span whitespace, as
+  `chat()` does.
+- LLM: an already redacted value no longer splits a later card number or IBAN, so its remaining
+  digits no longer reach the provider.
 - REST client: the `base_url` of a named client is trusted by origin (scheme, host and port), no
   longer by host name. With `allowed_hosts` covering the base host, absolute URLs and redirects to
   another port or scheme of that host skipped the address check (e.g.
