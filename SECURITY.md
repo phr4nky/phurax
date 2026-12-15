@@ -43,10 +43,15 @@ Every `cargo-phurax` release archive is built by GitHub Actions from the tagged 
 [SLSA build provenance](https://slsa.dev/provenance) attestation. Verify an archive before use:
 
 ```sh
-gh attestation verify cargo-phurax-v0.1.0-x86_64-unknown-linux-gnu.tar.gz --repo phr4nky/phurax
+gh attestation verify cargo-phurax-v0.1.0-x86_64-unknown-linux-gnu.tar.gz --repo phr4nky/phurax \
+  --signer-workflow phr4nky/phurax/.github/workflows/release.yml --source-ref refs/heads/main
 ```
 
-The attestation proves which workflow, commit and runner produced the file.
+The attestation proves which workflow, commit and runner produced the file. Releases are made
+only by `release.yml` on a push to `main` (which then tags the commit), so the signature must come
+from that workflow on `refs/heads/main`: `--repo` alone would also accept a signature made by any
+workflow of the repository on any branch. To bind the archive to the release's commit too, add
+`--source-digest "$(git rev-parse 'v0.1.0^{commit}')"`.
 
 ## Verifying container images
 
@@ -55,7 +60,8 @@ carry SBOM and SLSA provenance attestations:
 
 ```sh
 cosign verify ghcr.io/phr4nky/phurax-users:v0.1.0 \
-  --certificate-identity-regexp '^https://github.com/phr4nky/phurax/.github/workflows/release.yml@' \
+  --certificate-identity 'https://github.com/phr4nky/phurax/.github/workflows/release.yml@refs/heads/main' \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com
-gh attestation verify oci://ghcr.io/phr4nky/phurax-users:v0.1.0 --repo phr4nky/phurax
+gh attestation verify oci://ghcr.io/phr4nky/phurax-users:v0.1.0 --repo phr4nky/phurax \
+  --signer-workflow phr4nky/phurax/.github/workflows/release.yml --source-ref refs/heads/main
 ```

@@ -2922,7 +2922,9 @@ pub struct Customer {
   `[licenses]`, `[sources]`, `[graph]`, `[output]`, and in `[advisories]` the ignored advisories,
   `yanked`, `unmaintained`, `unsound` and the other lint settings), but without `db-path`,
   `db-urls` and `git-fetch-with-cli`, so cargo-deny uses the RustSec database in
-  `$CARGO_HOME/advisory-dbs`; it names the keys it left out, and refuses a `[graph] targets`
+  `$CARGO_HOME/advisory-dbs`, and without `[[licenses.clarify]]` entries whose `license-files`
+  are not plain relative paths (absolute, `..`), which cargo-deny would open outside the crate;
+  it names the keys and entries it left out, and refuses a `[graph] targets`
   entry that is empty or starts with `-` (cargo-deny passes it on to `cargo fetch --target`).
   cargo-audit starts outside the
   project with the project's `Cargo.lock` (which must exist), `--db $CARGO_HOME/advisory-db` and
@@ -2939,7 +2941,8 @@ pub struct Customer {
   without a link. When cargo fails, only its first `error:` line is shown, never the file lines
   it quotes below; run the command it names for the details. A TOML error
   in `deny.toml` or `.cargo/audit.toml` names the line and column, not the line's content. Names
-  from the checkout (keys, file names, `package.name`) and errors are printed with control
+  from the checkout (keys, file names, `package.name`), errors and the output of cargo-deny and
+  cargo-audit (which quote the checkout's files in their diagnostics) are printed with control
   characters as visible escapes (`\u{1b}`), so a checkout cannot send escape sequences to your
   terminal.
 - To make a typed `cargo phurax` safe in every checkout, catch it in your shell before cargo sees
@@ -3021,7 +3024,9 @@ pub struct Customer {
   AES-256 or hybrid post-quantum keys; see [Field encryption](#field-encryption). `Erasure` deletes
   a data subject's data everywhere, backups included, by deleting its key.
 - Released `cargo-phurax` binaries come with an SBOM and a signed SLSA build provenance
-  attestation: `gh attestation verify cargo-phurax-*.tar.gz --repo phr4nky/phurax`.
+  attestation: `gh attestation verify cargo-phurax-*.tar.gz --repo phr4nky/phurax
+  --signer-workflow phr4nky/phurax/.github/workflows/release.yml --source-ref refs/heads/main`
+  (see [SECURITY.md](SECURITY.md)).
 - `Repository::find` only accepts SQL clauses as string literals (BSON filters on MongoDB); values
   always go through `bind`.
 - Dev Service ports bind to `127.0.0.1`; the server binds to `127.0.0.1` in dev/test.
