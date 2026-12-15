@@ -26,6 +26,7 @@
 //! [http.rate_limit]
 //! requests_per_minute = 600         # per client IP, 0 = off (default)
 //! trusted_proxies = ["10.0.0.1", "10.0.5.0/28"]  # X-Forwarded-For / Forwarded only behind these (only the proxies, not a whole pod network)
+//! forwarded_header = "x-forwarded-for"  # the one header those proxies write ("forwarded" for RFC 7239)
 //! per_principal = 300               # per authenticated subject (phurax)
 //! per_tenant = 3000                 # per tenant (phurax)
 //! store = "redis"                   # share those counters between instances
@@ -35,7 +36,7 @@
 //! max_in_flight = 100               # more concurrent requests get 503
 //! ```
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -168,11 +169,24 @@ struct RateLimitConfig {
     requests_per_minute: u32,
     // Read and checked by `phurax_core::net::trusted_proxies`.
     trusted_proxies: serde::de::IgnoredAny,
+    /// The header the trusted proxies write the client into; only that one
+    /// is read. Unset: both, and the peer counts if they disagree.
+    forwarded_header: Option<ForwardedHeader>,
     // Applied after authentication by phurax's rate-limit extension.
     per_principal: u64,
     per_tenant: u64,
     store: Option<String>,
     ipv6_prefix: Option<u8>,
+}
+
+/// `http.rate_limit.forwarded_header`: which header the trusted proxies
+/// name the client in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+enum ForwardedHeader {
+    #[serde(rename = "x-forwarded-for")]
+    XForwardedFor,
+    #[serde(rename = "forwarded")]
+    Forwarded,
 }
 
 /// Wraps the router with the hardening layers configured under `[http]`.
@@ -297,6 +311,14 @@ fn harden_with(mut router: Router, config: &Config, upload_routes: UploadRoutes)
         router = router.layer(axum::middleware::from_fn(no_cors_for_dev_ui));
     }
     let trusted: Arc<[phurax_core::IpNet]> = phurax_core::net::trusted_proxies(config)?.into();
+    let forwarded_header = http.rate_limit.forwarded_header;
+    if profile == Profile::Prod && !trusted.is_empty() && forwarded_header.is_none() {
+        tracing::warn!(
+            "http.rate_limit.trusted_proxies is set without http.rate_limit.forwarded_header: \
+             a client whose X-Forwarded-For and Forwarded disagree is counted as the proxy; \
+             set forwarded_header to the header your proxies write (\"x-forwarded-for\" or \"forwarded\")"
+        );
+    }
     if http.rate_limit.requests_per_minute > 0 {
         let ipv6_prefix = http.rate_limit.ipv6_prefix.unwrap_or(IPV6_PREFIX);
         if !(1..=128).contains(&ipv6_prefix) {
@@ -307,6 +329,7 @@ fn harden_with(mut router: Router, config: &Config, upload_routes: UploadRoutes)
         let limiter = Arc::new(RateLimiter {
             limit: http.rate_limit.requests_per_minute,
             trusted: trusted.clone(),
+            forwarded_header,
             ipv6_prefix,
             windows: Mutex::new(Windows::new()),
         });
@@ -327,7 +350,7 @@ fn harden_with(mut router: Router, config: &Config, upload_routes: UploadRoutes)
     ));
     router = router.layer(axum::middleware::from_fn(
         move |mut req: Request, next: Next| {
-            let ip = client_ip(&req, &trusted);
+            let ip = client_ip(&req, &trusted, forwarded_header);
             if let Some(ip) = ip {
                 req.extensions_mut().insert(ClientIp(ip));
             }
@@ -385,6 +408,13 @@ struct Refusals {
 #[derive(Default)]
 struct RefusalTable {
     clients: HashMap<RefusalKey, (Instant, u64)>,
+    /// The clients by the start of their window, oldest first: a full table
+    /// drops the expired entries from the front, so admitting a client never
+    /// walks the whole table.
+    by_since: BTreeSet<(Instant, RefusalKey)>,
+    /// Entries looked at to make room (tests: purging stays amortized).
+    #[cfg(test)]
+    examined: usize,
     /// Refusals of clients the full table could not take: when the last
     /// of them was reported and how many were left out since.
     overflow: Option<(Instant, u64)>,
@@ -427,15 +457,29 @@ impl Refusals {
             Some(left_out)
         };
         if let Some(entry) = table.clients.get_mut(&key) {
-            return due(entry).map(|left_out| Admitted {
+            let since = entry.0;
+            let left_out = due(entry)?;
+            table.by_since.remove(&(since, key));
+            table.by_since.insert((now, key));
+            return Some(Admitted {
                 left_out,
                 overflow: false,
             });
         }
         if table.clients.len() >= REFUSAL_CLIENTS {
-            table
-                .clients
-                .retain(|_, (since, _)| now.duration_since(*since) < REFUSAL_WINDOW);
+            // Drop the expired entries, oldest first: each entry is dropped
+            // once, so this costs O(log n) per admission on average.
+            while let Some(&(since, old)) = table.by_since.first() {
+                #[cfg(test)]
+                {
+                    table.examined += 1;
+                }
+                if now.duration_since(since) < REFUSAL_WINDOW {
+                    break;
+                }
+                table.by_since.pop_first();
+                table.clients.remove(&old);
+            }
             if table.clients.len() >= REFUSAL_CLIENTS {
                 let left_out = match &mut table.overflow {
                     Some(entry) => due(entry)?,
@@ -451,6 +495,7 @@ impl Refusals {
             }
         }
         table.clients.insert(key, (now, 0));
+        table.by_since.insert((now, key));
         Some(Admitted {
             left_out: 0,
             overflow: false,
@@ -780,15 +825,21 @@ fn cors_layer(cfg: &CorsConfig, profile: Profile) -> Result<Option<CorsLayer>> {
 /// The client's address, as a request extension: the peer, or behind a
 /// trusted proxy (`http.rate_limit.trusted_proxies`) the last entry of
 /// `X-Forwarded-For`, or the `for` of the last RFC 7239 `Forwarded`
-/// element, that is not itself a trusted proxy. A proxy that sends both
-/// must name the same client in both; if they disagree (the proxy wrote one
-/// and passed the client's other one on) the address is the peer's.
+/// element, that is not itself a trusted proxy. With
+/// `http.rate_limit.forwarded_header` only the header named there is read.
+/// Without it, a proxy that sends both must name the same client in both; if
+/// they disagree (the proxy wrote one and passed the client's other one on)
+/// the address is the peer's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ClientIp(pub IpAddr);
 
 /// The client address in canonical form (an IPv4-mapped IPv6 address as
 /// IPv4), so one client has one address whatever socket it came through.
-fn client_ip(req: &Request, trusted: &[phurax_core::IpNet]) -> Option<IpAddr> {
+fn client_ip(
+    req: &Request,
+    trusted: &[phurax_core::IpNet],
+    header: Option<ForwardedHeader>,
+) -> Option<IpAddr> {
     let peer = req
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
@@ -825,7 +876,11 @@ fn client_ip(req: &Request, trusted: &[phurax_core::IpNet]) -> Option<IpAddr> {
         }
         peer
     };
-    let xff = split("x-forwarded-for");
+    let xff = if header == Some(ForwardedHeader::Forwarded) {
+        Vec::new()
+    } else {
+        split("x-forwarded-for")
+    };
     let xff = (!xff.is_empty()).then(|| {
         walk(
             xff.into_iter()
@@ -837,7 +892,12 @@ fn client_ip(req: &Request, trusted: &[phurax_core::IpNet]) -> Option<IpAddr> {
     // names none (only `proto`, say), or a client that is not an address
     // (`unknown`, `_hidden`), ends the walk like an entry that does not
     // parse.
-    let elements = split("forwarded")
+    let elements = if header == Some(ForwardedHeader::XForwardedFor) {
+        Vec::new()
+    } else {
+        split("forwarded")
+    };
+    let elements = elements
         .into_iter()
         .map(|e| match std::str::from_utf8(e) {
             Ok(e) => e.split(';').find_map(|pair| {
@@ -1100,6 +1160,7 @@ pub(crate) fn fixed_route(req: &Request) -> Option<&str> {
 struct RateLimiter {
     limit: u32,
     trusted: Arc<[phurax_core::IpNet]>,
+    forwarded_header: Option<ForwardedHeader>,
     ipv6_prefix: u8,
     windows: Mutex<Windows>,
 }
@@ -1109,7 +1170,7 @@ impl RateLimiter {
     /// `X-Forwarded-For` entry (or `Forwarded: for=`) that is not itself a
     /// trusted proxy ([`ClientIp`]).
     fn client(&self, req: &Request) -> Option<IpAddr> {
-        client_ip(req, &self.trusted)
+        client_ip(req, &self.trusted, self.forwarded_header)
     }
 
     async fn check(&self, req: Request, next: Next) -> Response {
@@ -1198,6 +1259,41 @@ mod tests {
             let left = seen.overflow.take().unwrap();
             assert_eq!(left.1, 3, "every refusal past the full table is counted");
         }
+    }
+
+    /// New clients past a full table do not walk the whole table each: every
+    /// entry is looked at about once while making room (F-010).
+    #[test]
+    fn a_full_table_admits_new_clients_without_scanning_it() {
+        let r = Refusals::new(64);
+        let t = Instant::now();
+        let ip = |i: u32| IpAddr::from(std::net::Ipv4Addr::from(0x0a00_0000 + i));
+        for i in 0..REFUSAL_CLIENTS as u32 {
+            assert!(r.admit(Some(ip(i)), 401, t).is_some());
+        }
+        let n = REFUSAL_CLIENTS as u32;
+        // Nothing expired yet: each new client looks at one entry.
+        for i in n..2 * n {
+            r.admit(Some(ip(i)), 401, t + Duration::from_secs(30));
+        }
+        assert!(r.seen.lock().unwrap().examined <= REFUSAL_CLIENTS);
+        // A refreshed client moves to the back of the expiry order.
+        assert_eq!(r.admit(Some(ip(0)), 401, t + REFUSAL_WINDOW), admitted(0));
+        // The window passed: the old entries go once, oldest first, and
+        // the refreshed client stays.
+        for i in 2 * n..3 * n {
+            r.admit(Some(ip(i)), 401, t + REFUSAL_WINDOW);
+        }
+        let seen = r.seen.lock().unwrap();
+        assert!(
+            seen.examined <= 2 * REFUSAL_CLIENTS + 2,
+            "{}",
+            seen.examined
+        );
+        assert_eq!(seen.clients.len(), REFUSAL_CLIENTS);
+        assert_eq!(seen.by_since.len(), seen.clients.len());
+        assert!(seen.clients.contains_key(&(Some(ip(0)), 401)));
+        assert!(!seen.clients.contains_key(&(Some(ip(1)), 401)));
     }
 
     /// One IPv6 /64 is one client, as for the rate limiter: its addresses
@@ -1311,7 +1407,7 @@ mod tests {
         req.extensions_mut()
             .insert(ConnectInfo(SocketAddr::new(peer.parse().unwrap(), 4711)));
         let trusted: Vec<phurax_core::IpNet> = trusted.iter().map(|t| t.parse().unwrap()).collect();
-        client_ip(&req, &trusted)
+        client_ip(&req, &trusted, None)
     }
 
     fn behind(peer: &str, headers: &[(&str, &str)]) -> Option<IpAddr> {
@@ -1323,7 +1419,82 @@ mod tests {
         req.extensions_mut()
             .insert(ConnectInfo(SocketAddr::new(peer.parse().unwrap(), 4711)));
         let trusted: Vec<phurax_core::IpNet> = vec!["10.0.0.1".parse().unwrap()];
-        client_ip(&req, &trusted)
+        client_ip(&req, &trusted, None)
+    }
+
+    /// With `forwarded_header` only the header the proxies write is read:
+    /// the other one, passed on from the client, neither names the client
+    /// nor makes it count as the proxy (F-011).
+    #[test]
+    fn the_configured_forwarding_header_names_the_client() {
+        let ip = |s: &str| Some(s.parse::<IpAddr>().unwrap());
+        let with = |header, headers: &[(&str, &str)]| {
+            let mut b = Request::builder();
+            for (k, v) in headers {
+                b = b.header(*k, *v);
+            }
+            let mut req = b.body(axum::body::Body::empty()).unwrap();
+            req.extensions_mut().insert(ConnectInfo(SocketAddr::new(
+                "10.0.0.1".parse().unwrap(),
+                4711,
+            )));
+            let trusted: Vec<phurax_core::IpNet> = vec!["10.0.0.1".parse().unwrap()];
+            client_ip(&req, &trusted, Some(header))
+        };
+        let both = [
+            ("x-forwarded-for", "198.51.100.66"),
+            ("forwarded", "for=203.0.113.5;proto=https"),
+        ];
+        // Unset: they disagree, so the proxy's address counts.
+        assert_eq!(behind("10.0.0.1", &both), ip("10.0.0.1"));
+        assert_eq!(with(ForwardedHeader::Forwarded, &both), ip("203.0.113.5"));
+        assert_eq!(
+            with(ForwardedHeader::XForwardedFor, &both),
+            ip("198.51.100.66")
+        );
+        // The other header alone names nobody: the address is the peer's.
+        assert_eq!(
+            with(
+                ForwardedHeader::XForwardedFor,
+                &[("forwarded", "for=203.0.113.5")]
+            ),
+            ip("10.0.0.1")
+        );
+        assert_eq!(
+            with(
+                ForwardedHeader::Forwarded,
+                &[("x-forwarded-for", "198.51.100.66")]
+            ),
+            ip("10.0.0.1")
+        );
+        // The configured header is still walked from the right.
+        assert_eq!(
+            with(
+                ForwardedHeader::XForwardedFor,
+                &[("x-forwarded-for", "198.51.100.66, 203.0.113.5")]
+            ),
+            ip("203.0.113.5")
+        );
+    }
+
+    #[test]
+    fn forwarded_header_takes_only_the_two_headers() {
+        let parse = |toml: &str| {
+            Config::from_toml_str(toml, Profile::Prod)
+                .unwrap()
+                .get_section::<HttpConfig>("http")
+                .map(|h| h.rate_limit.forwarded_header)
+        };
+        assert_eq!(parse("").unwrap(), None);
+        assert_eq!(
+            parse("[http.rate_limit]\nforwarded_header = \"forwarded\"\n").unwrap(),
+            Some(ForwardedHeader::Forwarded)
+        );
+        assert_eq!(
+            parse("[http.rate_limit]\nforwarded_header = \"x-forwarded-for\"\n").unwrap(),
+            Some(ForwardedHeader::XForwardedFor)
+        );
+        assert!(parse("[http.rate_limit]\nforwarded_header = \"x-real-ip\"\n").is_err());
     }
 
     /// A trusted proxy that names the client only in RFC 7239 `Forwarded`
@@ -1402,7 +1573,7 @@ mod tests {
             4711,
         )));
         let trusted: Vec<phurax_core::IpNet> = vec!["10.0.0.1".parse().unwrap()];
-        assert_eq!(client_ip(&req, &trusted), ip("203.0.113.5"));
+        assert_eq!(client_ip(&req, &trusted, None), ip("203.0.113.5"));
         // `Forwarded` without any `for` (only `proto`): X-Forwarded-For
         // names the client.
         assert_eq!(
@@ -1479,7 +1650,7 @@ mod tests {
             4711,
         )));
         let trusted: Vec<phurax_core::IpNet> = vec!["10.0.0.1".parse().unwrap()];
-        assert_eq!(client_ip(&req, &trusted), ip("203.0.113.5"));
+        assert_eq!(client_ip(&req, &trusted, None), ip("203.0.113.5"));
         // Such an entry right of the appended ones ends the walk like any
         // other that does not parse.
         let mut req = Request::builder().body(axum::body::Body::empty()).unwrap();
@@ -1491,7 +1662,7 @@ mod tests {
             "10.0.0.1".parse().unwrap(),
             4711,
         )));
-        assert_eq!(client_ip(&req, &trusted), ip("10.0.0.1"));
+        assert_eq!(client_ip(&req, &trusted, None), ip("10.0.0.1"));
         // An entry that does not parse ends the walk at the last trusted
         // hop: here the peer, a second proxy in the chain.
         assert_eq!(
@@ -1689,6 +1860,7 @@ mod tests {
         let limiter = Arc::new(RateLimiter {
             limit: 1,
             trusted: Arc::from(Vec::new()),
+            forwarded_header: None,
             ipv6_prefix: IPV6_PREFIX,
             windows: Mutex::new(Windows::new()),
         });

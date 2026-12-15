@@ -1178,7 +1178,9 @@ let hits = self.knowledge.search(Some(&principal), "refunds", 10).await?;   // p
   quote the file) are a `400` and write nothing to stderr (a panic hook, installed at the first
   PDF, passes every other panic to the hook before it). PDFs are parsed two at a
   time, and the PDFs of one tenant one at a time (all documents without a tenant count as one
-  tenant), so one tenant's slow files do not hold up everyone else's; a parse past the 30 s timeout keeps its slot until its thread ends, so later PDFs wait
+  tenant). Tenants take turns: a freed slot goes to the tenant that has waited longest, before the
+  next file of the tenant that held it, so one tenant's slow files do not hold up everyone else's
+  (with more tenants reading PDFs at once than slots, a tenant may wait for a turn); a parse past the 30 s timeout keeps its slot until its thread ends, so later PDFs wait
   instead of piling up. Titles are checked for injections like passages (at most 500 characters) and
   reach the model inside the untrusted block. A PDF without text (a scan) is refused: add its pages
   as images. `Document::image` (PNG, JPEG, GIF, WebP up to 5 MiB, recognised by their bytes) is read
@@ -1617,6 +1619,8 @@ requests_per_minute = 600       # per client IP (0 = off); /q/health is never li
 trusted_proxies = ["10.0.0.1", "10.0.5.0/28"]  # only the proxies themselves (addresses or CIDR
                                 # ranges): X-Forwarded-For / Forwarded: for= only believed from these (entries may
                                 # carry a port; an unparsable one stops at the last trusted proxy)
+forwarded_header = "x-forwarded-for"  # the header those proxies write, the only one read ("forwarded":
+                                # RFC 7239); unset: both, and if they disagree the proxy's address counts
 ipv6_prefix = 64                # IPv6 clients are counted per /64 network
 per_principal = 300             # per authenticated subject and minute (0 = off)
 per_tenant = 3000               # per tenant and minute, all its users together
@@ -1639,6 +1643,9 @@ share one address's share). `trusted_proxies` takes addresses and CIDR ranges (`
 List only the proxies themselves (in Kubernetes the ingress controller's pod IPs or a range only its
 pods get, not the cluster's pod network): every host in a listed range could forge its client
 address in `X-Forwarded-For` and get a fresh rate limit and connection share per forged address.
+Set `forwarded_header` to the header your proxies write (`"x-forwarded-for"` or `"forwarded"`):
+only that one is read, so a client cannot send the other one to be counted as the proxy (prod warns
+at start when `trusted_proxies` is set without it).
 The first time a client address reaches the limit, the log names it once. The per-IP limiter
 tracks at most 100,000 clients; when its table is full, the oldest window of the clients with the
 fewest requests is dropped (it starts a fresh window on its next request), so new clients are never
@@ -1688,8 +1695,9 @@ async fn login(&self, Json(form): Json<Login>) -> Result<Session> { … }
 ```
 
 - **Separate counters:** each endpoint counts per principal. Anonymous requests count per client
-  address, with `X-Forwarded-For` and `Forwarded: for=` honored only behind `trusted_proxies` (if
-  both name a client and disagree, the proxy's address counts). All principals of one
+  address, with `X-Forwarded-For` and `Forwarded: for=` honored only behind `trusted_proxies` (only
+  the one named by `forwarded_header`; without it, if both name a client and disagree, the proxy's
+  address counts). All principals of one
   client address (network) together get ten times the limit, so own accounts cannot multiply it
   without end; behind a proxy, configure `trusted_proxies` so clients are told apart.
 - **Refused requests count:** the limit is checked before the access rule, so failed attempts use
