@@ -198,5 +198,8 @@ async fn accounts_of_one_address_share_a_budget() {
     }
     let passed = statuses.iter().filter(|s| s.as_u16() == 200).count();
     assert_eq!(passed, 20, "{statuses:?}");
-    assert!(statuses[20..].iter().all(|s| s.as_u16() == 429), "{statuses:?}");
+    assert!(
+        statuses[20..].iter().all(|s| s.as_u16() == 429),
+        "{statuses:?}"
+    );
 }

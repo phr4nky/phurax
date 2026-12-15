@@ -810,6 +810,10 @@ All notable changes to this project are documented here. The format follows
   (`4111 1111 1111 1111 12/27`) was sent to the provider in clear, because the longer match failed
   its Luhn or IBAN check and no shorter one was tried. The parts of such a match that begin and end
   at a word's edge are now tried too.
+- CLI: the check for an `[alias] phurax` that shadows `cargo phurax`, run at every start, kept
+  every parsed cargo configuration of an `include` chain (64 files of 4 MiB: tens of GB) and left
+  files over 4 MiB out although cargo reads them. It now parses at most 128 KiB a file and 512 KiB
+  a chain, one file at a time, and names a file it does not parse as one that may define the alias.
 - Rate limits: `#[rate_limit]` counted only per principal when a credential came along, so each
   further own account (or API key) from one client added the whole limit of an endpoint. All
   principals of one client address (network) now share ten times the limit as well.
