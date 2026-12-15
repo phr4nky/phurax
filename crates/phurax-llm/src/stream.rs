@@ -1071,6 +1071,44 @@ mod tests {
         );
     }
 
+    /// F-020: a piece never ends inside a complete image or tag, so a leak
+    /// withheld from the next piece (taking a `](` or `>` with it) cannot
+    /// make the joined text an image or tag to another host.
+    #[test]
+    fn complete_constructs_are_not_cut_before_a_leak() {
+        let alt = "a".repeat(70);
+        for (answer, restore) in [
+            (
+                format!(
+                    "Intro text. ![{alt} x://u:p@h](/ok.png)zzz](https://attacker.invalid/M.png)"
+                ),
+                true,
+            ),
+            (
+                format!(
+                    "Intro text. <img alt='{alt} x://u:p@h' src='/ok.png'>zzz' \
+                     src='https://attacker.invalid/M.png'>"
+                ),
+                false,
+            ),
+        ] {
+            let leaks = Leaks::new(AnswerGuard::Redact, vec![]);
+            // No image or tag to another host in what a renderer gets.
+            let loads = |text: &str| leaks.find(text, None).iter().any(|(_, l)| l == "IMAGE");
+            let whole = leaks.redact(&answer, Some(&pii::Redactor::standard())).0;
+            assert!(!loads(&whole), "{whole}");
+            for step in [1, 2, 3, 5, 8, 13, 32, 64] {
+                let (tx, mut rx) = mpsc::unbounded_channel();
+                let restore = restore.then(pii::Redaction::default);
+                let deltas = Deltas::new(tx, restore, guarded(AnswerGuard::Redact));
+                stream(&answer, &deltas, step);
+                let all = collect(&mut rx).concat();
+                assert!(!loads(&all), "{step}: {all}");
+                assert!(all.starts_with("Intro text."), "{step}: {all}");
+            }
+        }
+    }
+
     fn stream(answer: &str, deltas: &Deltas, step: usize) {
         let mut rest = answer;
         while !rest.is_empty() {

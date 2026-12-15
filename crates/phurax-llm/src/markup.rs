@@ -785,6 +785,41 @@ pub(crate) fn open_construct(text: &str) -> Option<(usize, Defuse)> {
     }
 }
 
+/// The start of the earliest image or tag of `text` that begins before
+/// `cut` and ends after it (complete or not): a stream cut there would send
+/// the construct in two pieces, and what the guard withholds from the
+/// second (a `](` or `>` in a leak) could make it end elsewhere, past an
+/// address the whole construct never had. Text the budget does not cover
+/// counts as such a construct.
+pub(crate) fn construct_across(text: &str, cut: usize) -> Option<usize> {
+    let b = text.as_bytes();
+    let mut budget = Budget::for_text(text);
+    let mut i = 0;
+    while i < cut.min(b.len()) {
+        if !budget.take() {
+            return Some(i);
+        }
+        let end = if b[i] == b'!' && b.get(i + 1) == Some(&b'[') && !escaped(text, i) {
+            match md_image(text, i, &mut budget) {
+                Parse::Done(m) => Some(m.end),
+                Parse::Open | Parse::Unread => Some(b.len()),
+            }
+        } else if tag_start(text, i) || markup_start(text, i) {
+            match tag(text, i, &mut budget) {
+                Parse::Done(t) => Some(t.end),
+                Parse::Open | Parse::Unread => Some(b.len()),
+            }
+        } else {
+            None
+        };
+        if end.is_some_and(|end| end > cut) {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
 /// Defuses constructs open at the end of a stream's held text that began
 /// more than `max` bytes ago, so they go out as text: a renderer can no
 /// longer join them with what follows into an image, tag or link.
