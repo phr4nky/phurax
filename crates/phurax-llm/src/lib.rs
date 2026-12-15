@@ -752,6 +752,9 @@ struct Inner {
     approval_mode: approval::Mode,
     approval_reviewer: Option<String>,
     approval_policies: BTreeMap<String, String>,
+    /// `[auth.permissions]`: a paused run keeps its caller without the
+    /// mapped permissions and gets this mapping again when it continues.
+    permissions: Option<phurax_core::PermissionMap>,
     tool_output_guard: phurax_ai::guard::OutputGuard,
     enabled: AtomicBool,
     disabled_models: RwLock<BTreeSet<String>>,
@@ -832,6 +835,7 @@ impl Llm {
         let approval_reviewer: Option<String> = config.get_opt("llm.approvals.reviewer")?;
         let approval_policies: BTreeMap<String, String> =
             config.get_or("llm.approvals.policies", BTreeMap::new())?;
+        let permissions: phurax_core::PermissionMap = config.get_section("auth.permissions")?;
         let store_kind: String = config.get_or("llm.budget.store", "memory".to_string())?;
         let cfg: LlmConfig = config.get_section("llm")?;
         for r in &cfg.regulations {
@@ -935,6 +939,7 @@ impl Llm {
                 approval_mode,
                 approval_reviewer,
                 approval_policies,
+                permissions: (!permissions.is_empty()).then_some(permissions),
                 tool_output_guard: cfg
                     .tool_output_guard
                     .unwrap_or(phurax_ai::guard::OutputGuard::Block),

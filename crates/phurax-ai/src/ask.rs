@@ -1,7 +1,8 @@
 //! Requests from a tool to the MCP client that called it: elicitation (ask
 //! the user) and sampling (ask the client's model).
 
-use std::collections::HashMap;
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -60,34 +61,107 @@ impl Default for Pending {
 #[derive(Default)]
 struct Waiting {
     open: HashMap<String, (String, oneshot::Sender<Value>, u64)>,
+    /// Each caller's open requests, oldest first.
+    by_caller: HashMap<String, BTreeMap<u64, String>>,
+    /// The callers by open requests (most first), then by their oldest
+    /// request: all of them, and the anonymous ones. Kept as requests come
+    /// and go, so neither opening nor evicting walks the table.
+    heaviest: BTreeSet<Rank>,
+    heaviest_anonymous: BTreeSet<Rank>,
+    /// Open requests of anonymous callers.
+    anonymous_open: usize,
     next: u64,
 }
+
+/// A caller's place in [`Waiting::heaviest`]: open requests (most first),
+/// its oldest request, the caller.
+type Rank = (Reverse<usize>, u64, String);
 
 fn anonymous(caller: &str) -> bool {
     caller == "anonymous" || caller.starts_with("anonymous:")
 }
 
 impl Waiting {
-    /// Ends the oldest request of the caller with the most open requests
-    /// among those `within` selects (its tool sees the client not answer).
-    fn evict(&mut self, within: impl Fn(&str) -> bool) {
-        let mut counts: HashMap<&str, usize> = HashMap::new();
-        for (c, _, _) in self.open.values() {
-            if within(c) {
-                *counts.entry(c.as_str()).or_default() += 1;
+    fn mine(&self, caller: &str) -> usize {
+        self.by_caller.get(caller).map_or(0, BTreeMap::len)
+    }
+
+    /// Takes `caller` out of the rankings (before its requests change).
+    fn unrank(&mut self, caller: &str) {
+        if let Some(rank) = self.rank(caller) {
+            if anonymous(caller) {
+                self.heaviest_anonymous.remove(&rank);
+            }
+            self.heaviest.remove(&rank);
+        }
+    }
+
+    /// Puts `caller` back into the rankings (after its requests changed).
+    fn rerank(&mut self, caller: &str) {
+        if let Some(rank) = self.rank(caller) {
+            if anonymous(caller) {
+                self.heaviest_anonymous.insert(rank.clone());
+            }
+            self.heaviest.insert(rank);
+        }
+    }
+
+    fn rank(&self, caller: &str) -> Option<Rank> {
+        let mine = self.by_caller.get(caller)?;
+        let (&oldest, _) = mine.first_key_value()?;
+        Some((Reverse(mine.len()), oldest, caller.to_string()))
+    }
+
+    fn insert(&mut self, id: String, caller: &str, tx: oneshot::Sender<Value>) {
+        let n = self.next;
+        self.next += 1;
+        self.unrank(caller);
+        self.by_caller
+            .entry(caller.to_string())
+            .or_default()
+            .insert(n, id.clone());
+        self.rerank(caller);
+        if anonymous(caller) {
+            self.anonymous_open += 1;
+        }
+        self.open.insert(id, (caller.to_string(), tx, n));
+    }
+
+    fn remove(&mut self, id: &str) -> Option<(String, oneshot::Sender<Value>, u64)> {
+        let (caller, tx, n) = self.open.remove(id)?;
+        self.unrank(&caller);
+        if let Some(mine) = self.by_caller.get_mut(&caller) {
+            mine.remove(&n);
+            if mine.is_empty() {
+                self.by_caller.remove(&caller);
             }
         }
-        let Some(most) = counts.values().max().copied() else {
+        self.rerank(&caller);
+        if anonymous(&caller) {
+            self.anonymous_open -= 1;
+        }
+        Some((caller, tx, n))
+    }
+
+    /// Ends the oldest request of the caller with the most open requests
+    /// (of those, the one with the oldest request), among the anonymous
+    /// callers or all (its tool sees the client not answer).
+    fn evict(&mut self, only_anonymous: bool) {
+        let ranks = if only_anonymous {
+            &self.heaviest_anonymous
+        } else {
+            &self.heaviest
+        };
+        let Some((_, _, caller)) = ranks.first() else {
             return;
         };
         let oldest = self
-            .open
-            .iter()
-            .filter(|(_, (c, _, _))| counts.get(c.as_str()) == Some(&most))
-            .min_by_key(|(_, (_, _, n))| *n)
-            .map(|(id, _)| id.clone());
+            .by_caller
+            .get(caller)
+            .and_then(|mine| mine.first_key_value())
+            .map(|(_, id)| id.clone());
         if let Some(id) = oldest {
-            self.open.remove(&id);
+            self.remove(&id);
         }
     }
 }
@@ -95,36 +169,22 @@ impl Waiting {
 impl Pending {
     pub(crate) fn open(&self, caller: &str) -> Result<(String, oneshot::Receiver<Value>)> {
         let mut waiting = self.waiting.lock().unwrap_or_else(|e| e.into_inner());
-        let mine = waiting
-            .open
-            .values()
-            .filter(|(c, _, _)| c == caller)
-            .count();
-        if mine >= PER_CALLER {
+        if waiting.mine(caller) >= PER_CALLER {
             return Err(Error::bad_request(
                 "too many open requests to the client: answer those first",
             ));
         }
         // Anonymous callers (one per address) share half the room, so
         // many addresses cannot crowd out those who logged in.
-        if anonymous(caller)
-            && waiting
-                .open
-                .values()
-                .filter(|(c, _, _)| anonymous(c))
-                .count()
-                >= self.anonymous
-        {
-            waiting.evict(anonymous);
+        if anonymous(caller) && waiting.anonymous_open >= self.anonymous {
+            waiting.evict(true);
         }
         if waiting.open.len() >= self.in_all {
-            waiting.evict(|_| true);
+            waiting.evict(false);
         }
         let id = format!("phurax-{}", uuid::Uuid::new_v4().simple());
         let (tx, rx) = oneshot::channel();
-        let n = waiting.next;
-        waiting.next += 1;
-        waiting.open.insert(id.clone(), (caller.to_string(), tx, n));
+        waiting.insert(id.clone(), caller, tx);
         Ok((id, rx))
     }
 
@@ -132,7 +192,6 @@ impl Pending {
         self.waiting
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .open
             .remove(id);
     }
 
@@ -150,7 +209,7 @@ impl Pending {
         {
             return false;
         }
-        let Some((_, tx, _)) = waiting.open.remove(id) else {
+        let Some((_, tx, _)) = waiting.remove(id) else {
             return false;
         };
         tx.send(response).is_ok()
@@ -481,6 +540,95 @@ mod tests {
         }
         assert!(pending.open("bob").is_err());
         assert!(pending.open("carol").is_ok());
+    }
+
+    /// F-020: the counters and rankings kept as requests come and go pick
+    /// the same request to end as counting the whole table did, and stay
+    /// equal to a recount.
+    #[test]
+    fn eviction_without_scanning_matches_a_full_count() {
+        // The former scan: the oldest request of the caller with the most
+        // open requests among those `within` selects.
+        fn scan_evict(open: &mut Vec<(String, u64)>, within: impl Fn(&str) -> bool) {
+            let mut counts: HashMap<&str, usize> = HashMap::new();
+            for (c, _) in open.iter() {
+                if within(c) {
+                    *counts.entry(c.as_str()).or_default() += 1;
+                }
+            }
+            let Some(most) = counts.values().max().copied() else {
+                return;
+            };
+            let oldest = open
+                .iter()
+                .enumerate()
+                .filter(|(_, (c, _))| counts.get(c.as_str()) == Some(&most))
+                .min_by_key(|(_, (_, n))| *n)
+                .map(|(i, _)| i);
+            if let Some(i) = oldest {
+                open.remove(i);
+            }
+        }
+        let pending = Pending {
+            anonymous: 20,
+            in_all: 40,
+            ..Pending::default()
+        };
+        let mut model: Vec<(String, u64)> = Vec::new();
+        let mut ids: Vec<String> = Vec::new();
+        let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+        let mut next = 0;
+        for _ in 0..20_000 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            let k = seed % 23;
+            if seed.is_multiple_of(5) && !ids.is_empty() {
+                let id = ids.swap_remove((seed as usize >> 8) % ids.len());
+                let gone = pending.waiting.lock().unwrap().open.get(&id).map(|e| e.2);
+                pending.close(&id);
+                model.retain(|(_, n)| Some(*n) != gone);
+            } else {
+                let caller = if k.is_multiple_of(2) {
+                    format!("anonymous:10.0.0.{k}")
+                } else {
+                    format!("principal:{k}")
+                };
+                let mine = model.iter().filter(|(c, _)| *c == caller).count();
+                let opened = pending.open(&caller);
+                if mine >= PER_CALLER {
+                    assert!(opened.is_err());
+                    continue;
+                }
+                if anonymous(&caller)
+                    && model.iter().filter(|(c, _)| anonymous(c)).count() >= pending.anonymous
+                {
+                    scan_evict(&mut model, anonymous);
+                }
+                if model.len() >= pending.in_all {
+                    scan_evict(&mut model, |_| true);
+                }
+                model.push((caller, next));
+                next += 1;
+                ids.push(opened.unwrap().0);
+            }
+            let w = pending.waiting.lock().unwrap();
+            let mut have: Vec<(String, u64)> =
+                w.open.values().map(|(c, _, n)| (c.clone(), *n)).collect();
+            have.sort_by_key(|e| e.1);
+            let mut want = model.clone();
+            want.sort_by_key(|e| e.1);
+            assert_eq!(have, want);
+            assert_eq!(
+                w.anonymous_open,
+                w.open.values().filter(|(c, _, _)| anonymous(c)).count()
+            );
+            assert_eq!(w.heaviest.len(), w.by_caller.len());
+            assert_eq!(
+                w.by_caller.values().map(BTreeMap::len).sum::<usize>(),
+                w.open.len()
+            );
+        }
     }
 
     /// K34: anonymous callers from many addresses cannot fill the room of

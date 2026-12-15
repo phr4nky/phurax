@@ -14,7 +14,7 @@ mod threat_model;
 
 use std::collections::BTreeSet;
 use std::fs;
-use std::io::BufRead;
+use std::io::{BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
@@ -1842,13 +1842,13 @@ fn quantum_report(components: &[serde_json::Value]) -> (String, usize) {
     let mut blocking = 0;
     for c in components {
         let status = quantum_status(c);
-        let name = c["name"].as_str().unwrap_or_default().to_string();
-        let source = property(c, "phurax:source");
+        let name = term::safe(c["name"].as_str().unwrap_or_default());
+        let source = term::safe(&property(c, "phurax:source"));
         let note = match status {
             "ok" => continue,
-            "ACCEPTED" => format!("accepted: {}", property(c, "phurax:accepted")),
+            "ACCEPTED" => format!("accepted: {}", term::safe(&property(c, "phurax:accepted"))),
             "WEAK" => "no migration data: update the phurax dependency".to_string(),
-            _ => property(c, "phurax:migration-note"),
+            _ => term::safe(&property(c, "phurax:migration-note")),
         };
         if matches!(status, "FIX" | "WEAK") {
             blocking += 1;
@@ -1891,8 +1891,8 @@ fn cbom_text(
         }
         table.push_str(&format!(
             "  {status:<8} {} — {}\n",
-            c["name"].as_str().unwrap_or_default(),
-            property(c, "phurax:purpose")
+            term::safe(c["name"].as_str().unwrap_or_default()),
+            term::safe(&property(c, "phurax:purpose"))
         ));
     }
     table.push_str(&format!(
@@ -1957,14 +1957,15 @@ fn aibom_text(
         let detail = match kind {
             "model" => format!(
                 "{} ({})",
-                c["name"].as_str().unwrap_or_default(),
-                c["group"].as_str().unwrap_or_default()
+                term::safe(c["name"].as_str().unwrap_or_default()),
+                term::safe(c["group"].as_str().unwrap_or_default())
             ),
-            "purpose" => format!("risk {}", property(c, "phurax:risk")),
+            "purpose" => format!("risk {}", term::safe(&property(c, "phurax:risk"))),
             _ => String::new(),
         };
         let reference = c["bom-ref"].as_str().unwrap_or_default();
-        let label = reference.split_once(':').map_or(reference, |(_, n)| n);
+        let label = term::safe(reference.split_once(':').map_or(reference, |(_, n)| n));
+        let kind = term::safe(kind);
         text.push_str(&format!("  {kind:<8} {label:<24} {detail}\n"));
     }
     let mut errors = 0;
@@ -1977,8 +1978,8 @@ fn aibom_text(
         };
         text.push_str(&format!(
             "  {level:<8} {}: {}\n",
-            f["subject"].as_str().unwrap_or_default(),
-            f["message"].as_str().unwrap_or_default()
+            term::safe(f["subject"].as_str().unwrap_or_default()),
+            term::safe(f["message"].as_str().unwrap_or_default())
         ));
     }
     text.push_str(&format!(
@@ -2038,15 +2039,15 @@ fn third_parties_text(
     for s in &services {
         text.push_str(&format!(
             "  {:<10} {:<32} {:<24} {:<8} {}\n",
-            s["group"].as_str().unwrap_or_default(),
-            s["name"].as_str().unwrap_or_default(),
-            s["provider"]["name"].as_str().unwrap_or("?"),
+            term::safe(s["group"].as_str().unwrap_or_default()),
+            term::safe(s["name"].as_str().unwrap_or_default()),
+            term::safe(s["provider"]["name"].as_str().unwrap_or("?")),
             if property(s, "phurax:critical") == "true" {
                 "yes"
             } else {
                 ""
             },
-            property(s, "phurax:source"),
+            term::safe(&property(s, "phurax:source")),
         ));
     }
     let mut errors = 0;
@@ -2059,8 +2060,8 @@ fn third_parties_text(
         };
         text.push_str(&format!(
             "  {level:<8} {}: {}\n",
-            f["subject"].as_str().unwrap_or_default(),
-            f["message"].as_str().unwrap_or_default()
+            term::safe(f["subject"].as_str().unwrap_or_default()),
+            term::safe(f["message"].as_str().unwrap_or_default())
         ));
     }
     text.push_str(&format!(
@@ -2962,7 +2963,14 @@ fn isolated_deny_config(source: Option<(&Path, &str)>) -> Result<(String, Vec<St
     };
     let doc = parse_checkout_toml(path, text)?;
     for (key, item) in doc.iter() {
-        if DENY_POLICY_TABLES.contains(&key) {
+        if key == "licenses" {
+            let mut licenses = item.clone();
+            let table = licenses
+                .as_table_like_mut()
+                .with_context(|| format!("{}: [licenses] is not a table", path.display()))?;
+            keep_checkout_clarify(table, &mut dropped);
+            out.insert(key, licenses);
+        } else if DENY_POLICY_TABLES.contains(&key) {
             if key == "graph" {
                 check_deny_targets(path, item)?;
             }
@@ -3016,6 +3024,71 @@ fn check_deny_targets(path: &Path, graph: &Item) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Leaves in `licenses` only the `clarify` entries whose `license-files`
+/// are plain relative paths. cargo-deny opens each of them (joined to the
+/// crate's directory, which an absolute path replaces) to hash it, and
+/// quotes the path and hash in its output: an absolute path or one with
+/// `..` would make it read a file outside the crates, also one that never
+/// ends (`/dev/zero`). The entries left out are added to `dropped`.
+fn keep_checkout_clarify(licenses: &mut dyn toml_edit::TableLike, dropped: &mut Vec<String>) {
+    let Some(clarify) = licenses.get_mut("clarify") else {
+        return;
+    };
+    let mut i = 0;
+    let mut keep = |entry: Option<&dyn toml_edit::TableLike>| {
+        let ok = entry.is_some_and(clarify_reads_inside);
+        if !ok {
+            let name = entry
+                .and_then(|e| e.get("crate"))
+                .and_then(|c| c.as_str())
+                .map(|c| format!(" ({c})"))
+                .unwrap_or_default();
+            dropped.push(format!("licenses.clarify[{i}]{name}"));
+        }
+        i += 1;
+        ok
+    };
+    match clarify {
+        Item::ArrayOfTables(entries) => entries.retain(|t| keep(Some(t))),
+        Item::Value(Value::Array(entries)) => {
+            entries.retain(|v| keep(v.as_inline_table().map(|t| t as _)));
+        }
+        _ => {
+            licenses.remove("clarify");
+            dropped.push("licenses.clarify".to_string());
+        }
+    }
+}
+
+/// Whether every `license-files` path of a `[[licenses.clarify]]` entry
+/// stays in the crate's directory: relative, without `..`, `.` or a root
+/// or drive prefix.
+fn clarify_reads_inside(entry: &dyn toml_edit::TableLike) -> bool {
+    let Some(files) = entry.get("license-files") else {
+        return true;
+    };
+    let plain = |p: &str| {
+        !p.is_empty()
+            && !p.contains('\\')
+            && Path::new(p)
+                .components()
+                .all(|c| matches!(c, std::path::Component::Normal(_)))
+    };
+    let path_of = |f: &Value| {
+        f.as_inline_table()
+            .and_then(|t| t.get("path"))
+            .and_then(|p| p.as_str())
+            .is_some_and(plain)
+    };
+    match files {
+        Item::Value(Value::Array(a)) => a.iter().all(path_of),
+        Item::ArrayOfTables(a) => a
+            .iter()
+            .all(|t| t.get("path").and_then(|p| p.as_str()).is_some_and(plain)),
+        _ => false,
+    }
 }
 
 /// The advisory ids `[advisories] ignore` of the project's
@@ -3149,12 +3222,68 @@ fn dropped_note(path: &Path, dropped: &[String]) -> Option<String> {
         let keys: Vec<String> = dropped.iter().map(|k| term::safe(k)).collect();
         format!(
             "note: audit ignores {} of {}: they choose where the tool fetches its advisory \
-             database to and runs git in. Pass --checkout-config to use them (only in \
-             repositories you trust)",
+             database to and runs git in, or name files outside the crates for it to read. \
+             Pass --checkout-config to use them (only in repositories you trust)",
             keys.join(", "),
             term::safe(&path.display().to_string())
         )
     })
+}
+
+/// Runs `cmd` and writes what it prints to `out` and `err`, line by line
+/// as it comes, with control characters as visible escapes
+/// ([`copy_escaped`]): the tools `audit` runs quote files of the checkout.
+/// Colours are off (`CARGO_TERM_COLOR=never`, also for the cargo they
+/// start), as their escape sequences would be shown escaped too.
+fn run_escaped(
+    mut cmd: Command,
+    out: &mut (impl Write + Send),
+    err: &mut impl Write,
+) -> std::io::Result<std::process::ExitStatus> {
+    let mut child = cmd
+        .env("CARGO_TERM_COLOR", "never")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    std::thread::scope(|s| {
+        if let Some(o) = stdout {
+            s.spawn(move || copy_escaped(o, out));
+        }
+        if let Some(e) = stderr {
+            copy_escaped(e, err);
+        }
+    });
+    child.wait()
+}
+
+/// Copies `from` to `to` line by line with [`term::safe`]: everything a
+/// terminal acts on (ESC, other control characters, bidi marks) is written
+/// as a visible escape; line breaks stay, and so do tabs. Reads to the end
+/// even when writing fails, so the program writing never blocks.
+fn copy_escaped(from: impl Read, to: &mut impl Write) {
+    let mut from = std::io::BufReader::new(from);
+    let mut line = Vec::new();
+    let mut ok = true;
+    loop {
+        line.clear();
+        match from.read_until(b'\n', &mut line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        let text = String::from_utf8_lossy(&line);
+        let (body, end) = match text.strip_suffix('\n') {
+            Some(b) => (b.strip_suffix('\r').unwrap_or(b), "\n"),
+            None => (&*text, ""),
+        };
+        let safe: Vec<String> = body.split('\t').map(term::safe).collect();
+        if ok {
+            ok = write!(to, "{}{end}", safe.join("\t"))
+                .and_then(|()| to.flush())
+                .is_ok();
+        }
+    }
 }
 
 /// The project's `Cargo.lock`: the first one in `dir` or above it, which
@@ -3209,11 +3338,15 @@ fn audit(checkout_config: bool) -> Result<()> {
     // The tools themselves, run as cargo runs a subcommand (first argument
     // its name), not `cargo deny`: the checkout's aliases cannot redirect
     // them.
-    let run = |mut cmd: Command, tool: &Path| -> Result<bool> {
-        Ok(cmd
-            .status()
-            .with_context(|| format!("cannot run {}", tool.display()))?
-            .success())
+    // Their output quotes the checkout's files (cargo-deny's diagnostics
+    // show the lines of deny.exceptions.toml it cannot parse): it reaches
+    // the terminal escaped.
+    let run = |cmd: Command, tool: &Path| -> Result<bool> {
+        Ok(
+            run_escaped(cmd, &mut std::io::stdout(), &mut std::io::stderr())
+                .with_context(|| format!("cannot run {}", tool.display()))?
+                .success(),
+        )
     };
     if let Some(deny) = installed_tool("cargo-deny") {
         // Both files live until cargo-deny has finished.
@@ -3484,6 +3617,98 @@ mod tests {
             let (out, _) = isolated_deny_config(Some((p, text))).unwrap();
             assert!(out.contains("graph"), "{out}");
         }
+    }
+
+    /// `[[licenses.clarify]]` entries are kept only when every
+    /// `license-files` path stays in the crate's directory: cargo-deny opens
+    /// them (an absolute path replaces the crate's directory) and quotes
+    /// path and hash in its output.
+    #[test]
+    fn isolated_deny_config_keeps_clarify_paths_inside_the_crate() {
+        use super::isolated_deny_config;
+        let p = std::path::Path::new("deny.toml");
+        let text = "[licenses]\nallow = [\"MIT\"]\n\
+            [[licenses.clarify]]\ncrate = \"good\"\nexpression = \"MIT\"\n\
+            license-files = [{ path = \"LICENSE\", hash = 1 }, { path = \"docs/LICENSE-MIT\", hash = 2 }]\n\
+            [[licenses.clarify]]\ncrate = \"zero\"\nexpression = \"MIT\"\n\
+            license-files = [{ path = \"/dev/zero\", hash = 0 }]\n\
+            [[licenses.clarify]]\ncrate = \"up\"\nexpression = \"MIT\"\n\
+            license-files = [{ path = \"LICENSE\", hash = 1 }, { path = \"../../outside/secret\", hash = 0 }]\n\
+            [[licenses.clarify]]\ncrate = \"win\"\nexpression = \"MIT\"\n\
+            license-files = [{ path = \"..\\\\x\", hash = 0 }]\n\
+            [[licenses.clarify]]\ncrate = \"dot\"\nexpression = \"MIT\"\n\
+            license-files = [{ path = \"./LICENSE\", hash = 0 }]\n\
+            [[licenses.clarify]]\ncrate = \"odd\"\nexpression = \"MIT\"\nlicense-files = \"/etc/passwd\"\n\
+            [[licenses.clarify]]\ncrate = \"nopath\"\nexpression = \"MIT\"\nlicense-files = [{ hash = 0 }]\n";
+        let (out, dropped) = isolated_deny_config(Some((p, text))).unwrap();
+        let doc: toml_edit::DocumentMut = out.parse().unwrap();
+        let kept = doc["licenses"]["clarify"].as_array_of_tables().unwrap();
+        assert_eq!(kept.len(), 1, "{out}");
+        assert_eq!(kept.get(0).unwrap()["crate"].as_str(), Some("good"));
+        assert!(
+            out.contains("docs/LICENSE-MIT") && out.contains("MIT"),
+            "{out}"
+        );
+        for bad in ["/dev/zero", "outside", "\\\\x", "./LICENSE", "/etc/passwd"] {
+            assert!(!out.contains(bad), "{bad} in\n{out}");
+        }
+        for d in ["zero", "up", "win", "dot", "odd", "nopath"] {
+            assert!(
+                dropped
+                    .iter()
+                    .any(|x| x.starts_with("licenses.clarify[") && x.ends_with(&format!("({d})"))),
+                "{d}: {dropped:?}"
+            );
+        }
+        assert_eq!(dropped.len(), 6, "{dropped:?}");
+
+        // The same as an inline array, and dotted keys.
+        let text = "licenses.clarify = [\
+            { crate = \"a\", expression = \"MIT\", license-files = [{ path = \"LICENSE\", hash = 1 }] },\
+            { crate = \"b\", expression = \"MIT\", license-files = [{ path = \"/dev/zero\", hash = 0 }] }]\n";
+        let (out, dropped) = isolated_deny_config(Some((p, text))).unwrap();
+        assert!(!out.contains("/dev/zero") && out.contains("\"a\""), "{out}");
+        assert_eq!(dropped, ["licenses.clarify[1] (b)"]);
+
+        // `clarify` that is no list at all is left out whole.
+        let (out, dropped) =
+            isolated_deny_config(Some((p, "[licenses]\nclarify = \"/dev/zero\"\n"))).unwrap();
+        assert!(!out.contains("/dev/zero"), "{out}");
+        assert_eq!(dropped, ["licenses.clarify"]);
+        // `licenses` that is no table is refused.
+        assert!(isolated_deny_config(Some((p, "licenses = 1\n"))).is_err());
+    }
+
+    /// What cargo-deny and cargo-audit print reaches the terminal with
+    /// control characters as visible escapes; lines, tabs and the exit
+    /// status stay.
+    #[test]
+    fn tool_output_is_escaped_for_the_terminal() {
+        let mut out = Vec::new();
+        super::copy_escaped(
+            &b"error: unexpected character\n  \xe2\x94\x8c\x1b]0;MARKER\x07 x\r\n\ta\xc2\x9b\xff\n\x1b[2Jtail"[..],
+            &mut out,
+        );
+        let out = String::from_utf8(out).unwrap();
+        assert_eq!(
+            out,
+            "error: unexpected character\n  \u{250c}\\u{1b}]0;MARKER\\u{7} x\n\ta\\u{9b}\u{fffd}\n\\u{1b}[2Jtail"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn audit_tools_run_with_escaped_output_and_their_status() {
+        let mut cmd = std::process::Command::new("sh");
+        // Other tests change the process's directory.
+        cmd.current_dir(std::env::temp_dir()).arg("-c").arg(
+            "printf 'out \\033]0;T\\007\\n'; printf 'err \\033[2J %s\\n' \"$CARGO_TERM_COLOR\" >&2; exit 3",
+        );
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let status = super::run_escaped(cmd, &mut out, &mut err).unwrap();
+        assert_eq!(status.code(), Some(3));
+        assert_eq!(String::from_utf8(out).unwrap(), "out \\u{1b}]0;T\\u{7}\n");
+        assert_eq!(String::from_utf8(err).unwrap(), "err \\u{1b}[2J never\n");
     }
 
     #[test]
@@ -4212,6 +4437,52 @@ mod tests {
         assert_eq!(bom["services"][0]["bom-ref"], "api:pay");
         assert_eq!(bom["dependencies"][0]["dependsOn"][0], "api:pay");
         assert!(third_parties_text("shop", "1", &serde_json::Value::Null).is_err());
+    }
+
+    /// The summaries of `third-parties`, `aibom` and `cbom` print names
+    /// and messages from the application's report with control characters
+    /// as visible escapes, like the other commands.
+    #[test]
+    fn report_summaries_are_escaped_for_the_terminal() {
+        let bad = "x\u{1b}]0;T\u{7}\ny\u{202e}";
+        let shown = "x\\u{1b}]0;T\\u{7}\\u{a}y\\u{202e}";
+        let props = serde_json::json!([
+            { "name": "phurax:source", "value": bad },
+            { "name": "phurax:purpose", "value": bad },
+            { "name": "phurax:risk", "value": bad },
+            { "name": "phurax:migration", "value": "fix" },
+            { "name": "phurax:migration-note", "value": bad },
+        ]);
+        let finding = serde_json::json!([{ "level": "error", "subject": bad, "message": bad }]);
+        let report = serde_json::json!({
+            "services": [{ "bom-ref": "api:x", "name": bad, "group": bad,
+                           "provider": { "name": bad }, "properties": props }],
+            "findings": finding,
+        });
+        let ai = serde_json::json!({
+            "components": [
+                { "type": "machine-learning-model", "bom-ref": format!("model:{bad}"), "name": bad, "group": bad },
+                { "type": "application", "bom-ref": format!("purpose:{bad}"), "properties": props },
+                { "type": "application", "bom-ref": format!("{bad}:x") }
+            ],
+            "findings": finding,
+        });
+        let asset = serde_json::json!({ "name": bad, "properties": props });
+        let texts = [
+            third_parties_text("s", "1", &report).unwrap().1,
+            aibom_text("s", "1", &ai).unwrap().1,
+            cbom_text("s", "1", vec![asset.clone()]).unwrap().1,
+            super::quantum_report(&[asset]).0,
+        ];
+        for text in texts {
+            assert!(
+                !text
+                    .chars()
+                    .any(|c| c != '\n' && (c.is_control() || c == '\u{202e}')),
+                "{text}"
+            );
+            assert!(text.contains(shown), "{text}");
+        }
     }
 
     #[test]

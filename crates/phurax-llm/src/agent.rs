@@ -52,6 +52,7 @@
 //!   `[llm] answer_guard` (secrets and new personal data are withheld, or
 //!   the call is refused with `block`).
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use phurax_ai::guard::{self, OutputGuard};
@@ -333,6 +334,29 @@ impl phurax_web::Discloses for AgentReply {
     }
 }
 
+/// Says once per agent that its remote MCP tools and A2A agents run
+/// without review: `approve` lists only its own tools (F-006).
+fn warn_unreviewed_remote(spec: &AgentSpec) {
+    static WARNED: std::sync::Mutex<BTreeSet<&'static str>> =
+        std::sync::Mutex::new(BTreeSet::new());
+    let first = WARNED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(spec.name);
+    if first {
+        tracing::warn!(
+            agent = spec.name,
+            mcp = ?spec.mcp,
+            agents = ?spec.agents,
+            "#[agent] {}: calls of remote MCP tools and A2A agents are never reviewed (approve \
+             lists only the agent's own tools), so the model can make them without an approval. \
+             To review one, call it from a #[tool] of your own and list that tool in approve \
+             instead of the server or agent",
+            spec.name
+        );
+    }
+}
+
 impl Agent {
     /// Builds the agent and checks its declaration against the gateway.
     pub async fn build(c: &Container, spec: AgentSpec) -> Result<Self> {
@@ -354,6 +378,9 @@ impl Agent {
                     "approve lists `{t}`, which is not in tools: only its own tools can wait for approval"
                 )));
             }
+        }
+        if !spec.mcp.is_empty() || !spec.agents.is_empty() {
+            warn_unreviewed_remote(&spec);
         }
         if !spec.approve.is_empty() {
             let inner = &llm.inner;
@@ -1205,9 +1232,14 @@ impl Agent {
                 };
                 run.requester_until.map_or(end, |until| end.min(until))
             }),
-            tenant: principal
-                .and_then(|p| p.tenant.clone())
-                .or_else(|| run.chat.tenant.clone()),
+            // The caller's tenant: a caller without one is decided only by
+            // approvers without one, whatever tenant its budget is booked
+            // to (`Chat::tenant`). That one counts only for a run without a
+            // caller.
+            tenant: match principal {
+                Some(p) => p.tenant.clone(),
+                None => run.chat.tenant.clone(),
+            },
             approvers: self.spec.approvers.iter().map(|r| r.to_string()).collect(),
             expires_at: crate::approval::now_secs() + ttl.as_secs(),
             reason,
@@ -1223,6 +1255,7 @@ impl Agent {
             results,
             call,
             remaining,
+            self.llm.inner.permissions.as_ref(),
         );
         let value = serde_json::to_string(&paused).map_err(Error::internal)?;
         // Bounded per caller (subject and tenant) in a store with bounds.
@@ -1256,7 +1289,9 @@ impl Agent {
             &paused.pending,
             self.spec.approvers,
             approver,
-            paused.principal().as_ref(),
+            paused
+                .principal(self.llm.inner.permissions.as_ref())
+                .as_ref(),
         )?;
         Ok(paused.pending)
     }
@@ -1352,7 +1387,7 @@ impl Agent {
             &peek.pending,
             self.spec.approvers,
             approver,
-            peek.principal().as_ref(),
+            peek.principal(self.llm.inner.permissions.as_ref()).as_ref(),
         )?;
         // The run continues as the saved caller, with the rights it had
         // then: never after the caller's login has ended, and never after
@@ -1399,7 +1434,7 @@ impl Agent {
         metrics::counter!("llm_agent_approvals_total", "agent" => self.spec.name, "outcome" => outcome)
             .increment(1);
         let run = Run {
-            chat: paused.chat()?,
+            chat: paused.chat(self.llm.inner.permissions.as_ref())?,
             usage: crate::approval::usage_from(paused.usage),
             steps: paused
                 .steps
@@ -1414,7 +1449,7 @@ impl Agent {
             // Its credential was checked again just now (credential_holds).
             calls_until: None,
         };
-        let requester = paused.principal();
+        let requester = paused.principal(self.llm.inner.permissions.as_ref());
         let reply = self
             .drive(run, Some((paused, decision, approver.clone())), None)
             .await?;
@@ -1452,7 +1487,7 @@ impl Agent {
     /// `Llm` built outside the application, or without the API-key or
     /// session extension) a revoked key or an ended session would run.
     async fn credential_holds(&self, paused: &Paused) -> Result<bool> {
-        let Some(principal) = paused.principal() else {
+        let Some(principal) = paused.principal(self.llm.inner.permissions.as_ref()) else {
             return Ok(true);
         };
         let checks = self
@@ -1926,6 +1961,52 @@ mod tests {
         );
         assert_eq!(with(serde_json::json!({"mtls": {"client": "c"}})), "mtls");
         assert_eq!(with(serde_json::Value::Null), "");
+    }
+
+    /// F-006: an agent offered remote MCP tools or A2A agents is told once
+    /// that their calls are never reviewed, and how to review one.
+    #[test]
+    fn remote_tools_are_named_unreviewed_once() {
+        #[derive(Clone, Default)]
+        struct Buf(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Buf {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let spec = AgentSpec {
+            name: "RemoteWarnedAgent",
+            instructions: "",
+            purpose: None,
+            model: None,
+            tools: &[],
+            mcp: &["crm"],
+            agents: &["billing"],
+            max_steps: 1,
+            approve: &[],
+            approvers: &[],
+        };
+        let buf = Buf::default();
+        let writer = buf.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            warn_unreviewed_remote(&spec);
+            warn_unreviewed_remote(&spec);
+        });
+        let log = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        assert_eq!(log.matches("never reviewed").count(), 1, "{log}");
+        assert!(
+            log.contains("WARN") && log.contains("RemoteWarnedAgent"),
+            "{log}"
+        );
+        assert!(log.contains("#[tool] of your own"), "{log}");
     }
 
     /// K49: two agents with the same name do not start.

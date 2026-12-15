@@ -967,10 +967,17 @@ impl Leaks {
 
     /// Where text of a stream can go out: before anything that may still
     /// become a leak (the last `MAX_LEAK` bytes, or as many as the longest
-    /// of the application's keys, a word still being written, a private
-    /// key not yet ended).
-    pub(crate) fn safe_cut(&self, held: &str) -> usize {
-        let longest = self.own_keys().iter().map(String::len).max().unwrap_or(0);
+    /// of the application's keys or of a value of `personal`'s own patterns
+    /// that spans whitespace, a word still being written, a private key not
+    /// yet ended).
+    pub(crate) fn safe_cut(&self, held: &str, personal: Option<&Redactor>) -> usize {
+        let longest = self
+            .own_keys()
+            .iter()
+            .map(String::len)
+            .max()
+            .unwrap_or(0)
+            .max(personal.map_or(0, Redactor::hold));
         let mut cut = held.len().saturating_sub(MAX_LEAK.max(longest));
         let word = held.rfind(char::is_whitespace).map_or(0, |w| w + 1);
         if held.len() - word < 8192 {
@@ -1165,21 +1172,21 @@ mod tests {
         let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkFkYSJ9.c2lnbmF0dXJl";
         for upto in [5, 30, 60, jwt.len()] {
             let held = format!("{pad}?t={}", &jwt[..upto]);
-            let cut = l.safe_cut(&held);
+            let cut = l.safe_cut(&held, None);
             assert!(cut <= pad.len() + 3, "{upto}: {cut}");
         }
         let db = "postgres://app:hunter2hunter2hunter2hunter2hunter2@db.internal.example";
         for upto in [9, 11, 20, 50, db.len()] {
             let held = format!("{pad}={}", &db[..upto]);
-            let cut = l.safe_cut(&held);
+            let cut = l.safe_cut(&held, None);
             assert!(cut <= pad.len() + 1, "{upto}: {cut}");
         }
         // Without a token, the long word still goes out in part.
         let held = "y".repeat(9000);
-        assert_eq!(l.safe_cut(&held), 9000 - MAX_LEAK);
+        assert_eq!(l.safe_cut(&held, None), 9000 - MAX_LEAK);
         // A finished URL path after `://` does not hold the word back.
         let held = format!("https://example.com/{}", "z".repeat(9000));
-        assert_eq!(l.safe_cut(&held), held.len() - MAX_LEAK);
+        assert_eq!(l.safe_cut(&held, None), held.len() - MAX_LEAK);
     }
 
     /// F-018: OpenPGP private keys (`... PRIVATE KEY BLOCK-----`) are
@@ -1493,9 +1500,9 @@ mod tests {
     #[test]
     fn streams_wait_for_what_may_become_a_leak() {
         let l = leaks();
-        assert_eq!(l.safe_cut("short"), 0);
+        assert_eq!(l.safe_cut("short", None), 0);
         let text = format!("{} then sk-ant-api0", "word ".repeat(40));
-        let cut = l.safe_cut(&text);
+        let cut = l.safe_cut(&text, None);
         assert!(text[cut..].starts_with(" sk-ant") || text[cut..].len() >= MAX_LEAK);
         assert!(!text[..cut].contains("sk-"));
         let key = format!(
@@ -1503,7 +1510,7 @@ mod tests {
             "x ".repeat(100),
             "y ".repeat(100)
         );
-        assert!(l.safe_cut(&key) <= key.find("-----BEGIN").unwrap());
+        assert!(l.safe_cut(&key, None) <= key.find("-----BEGIN").unwrap());
     }
 
     /// K71: images that would load from another host are withheld;
@@ -1568,7 +1575,7 @@ mod tests {
             "<",
         ] {
             let text = format!("{words}{open}");
-            let cut = l.safe_cut(&text);
+            let cut = l.safe_cut(&text, None);
             assert!(cut <= words.len(), "{open}: {cut}");
         }
         // A `![` that never becomes an image is not held forever: past the
@@ -1576,7 +1583,7 @@ mod tests {
         let mut text = format!("{words}![{}", "x ".repeat(3000));
         markup::neutralise_long(&mut text, markup::MAX_OPEN);
         assert!(text[words.len()..].starts_with("\\![x"), "{}", &text[..300]);
-        assert!(l.safe_cut(&text) > words.len());
+        assert!(l.safe_cut(&text, None) > words.len());
     }
 
     /// F-039: images and resource-loading HTML that bypassed the first
@@ -1680,7 +1687,7 @@ mod tests {
         ] {
             let started = std::time::Instant::now();
             let _ = l.redact(&text, None);
-            let _ = l.safe_cut(&text);
+            let _ = l.safe_cut(&text, None);
             assert!(started.elapsed().as_secs() < 10, "{}", &text[..10]);
         }
     }

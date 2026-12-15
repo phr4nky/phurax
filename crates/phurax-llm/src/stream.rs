@@ -202,7 +202,7 @@ impl Deltas {
         let mut cut = text.len();
         let mut leaks_found = Vec::new();
         if let Some((leaks, personal)) = &self.guard {
-            cut = leaks.safe_cut(text);
+            cut = leaks.safe_cut(text, personal.as_ref());
             leaks_found = leaks.find_after(text, personal.as_ref(), self.before_guard());
         }
         let mut links = Vec::new();
@@ -1262,6 +1262,45 @@ mod tests {
                 );
             }
             crate::fuzz::check_guard(&answer, &all);
+        }
+    }
+
+    /// F-016: a value of an own pattern that spans whitespace and is
+    /// longer than `MAX_LEAK`, streamed one character at a time, is
+    /// withheld as `chat()` withholds it: no beginning of it goes out
+    /// before the rest is there.
+    #[test]
+    fn own_patterns_spanning_whitespace_are_withheld_in_streams() {
+        let patterns = std::collections::BTreeMap::from([(
+            "address".to_string(),
+            r"ADDR [A-Za-z0-9 .,-]{10,80};".to_string(),
+        )]);
+        let personal = pii::Redactor::with_patterns(&patterns).unwrap();
+        let address = "ADDR 1600 Amphitheatre Parkway, Mountain View, CA 94043, MARKER;";
+        assert!(address.len() > crate::leak::MAX_LEAK);
+        let answer = format!(
+            "{}She lives at {address} as you asked. {}",
+            "Words. ".repeat(20),
+            "More. ".repeat(20)
+        );
+        let leaks = std::sync::Arc::new(Leaks::new(AnswerGuard::Redact, vec![]));
+        let whole = leaks.redact_text(answer.clone(), Some(&personal));
+        assert!(!whole.contains("Amphitheatre"), "{whole}");
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let deltas = Deltas::new(tx, None, Some((leaks, Some(personal))));
+        for c in answer.chars() {
+            deltas.push(&c.to_string());
+        }
+        deltas.flush();
+        let pieces = collect(&mut rx);
+        assert!(pieces.len() > 1, "text streams before the end");
+        let all = pieces.concat();
+        assert_eq!(all, whole);
+        for p in &pieces {
+            assert!(
+                !p.contains("Amphitheatre") && !p.contains("MARKER"),
+                "{p:?}"
+            );
         }
     }
 

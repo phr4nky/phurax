@@ -488,7 +488,10 @@ What every call gets:
   continues a URL begun in the string before it; `<[EMAIL_1]>` alone gets the value back. A value
   with a markup character (`` < > " ' ` = [ ] \ ! ``, or a leading `(` or trailing `)`) is never
   put back, and an own pattern that can match one (`TICKET-\\S+`, `.+`) is a startup error: name the
-  characters instead (`TICKET-[A-Za-z0-9-]+`). The built-in patterns match ASCII digits only.
+  characters instead (`TICKET-[A-Za-z0-9-]+`). An own pattern that can match whitespace needs a
+  bound of at most 4096 bytes (`[A-Za-z0-9 .,-]{1,80}`, not `[A-Za-z0-9 .,-]+`), or it is a startup
+  error: streams hold back that much, so such a value never goes out in part. The built-in
+  patterns match ASCII digits only.
   Invisible and bidirectional control characters are removed from the messages.
 - **Answers are checked before they leave.** Secrets (private keys, AWS, GitHub, Anthropic,
   OpenAI, Slack, Google and Stripe keys, JSON web tokens, connection strings with a password, the
@@ -806,7 +809,7 @@ let reply = self.agent.approval_reply(&principal, &id).await?;
 - **Four eyes.** Only a principal with one of the `approvers` roles decides, never the caller
   itself (not its subject, nor a credential with the same verified `email` claim), and only in
   the caller's tenant (`403` otherwise); a call of a caller without a tenant is decided only by
-  an approver without one. Give an approver's API key the owner's `subject` (`NewApiKey::subject`)
+  an approver without one, also when its budget is booked to a tenant (`Chat::tenant`). Give an approver's API key the owner's `subject` (`NewApiKey::subject`)
   so it counts as the same person. `pending_approval(&lead, id)` shows the call to
   such a person.
 - **Once.** A paused run is handed out a single time: a second decision, an expired or unknown id
@@ -820,8 +823,10 @@ let reply = self.agent.approval_reply(&principal, &id).await?;
   instances together) for `ttl_secs` (default
   86400); with `app.store_secret` the runs carry an HMAC like sessions, so a Redis writer without
   the secret cannot plant one (in prod `store = "redis"` does not start without the secret: a
-  planted run would run a tool as any caller), and the approver roles are always the agent's declared `approvers`. The caller's access token is not kept. A run whose caller's token expires can no longer
-  be decided (`409`). Callers without a token expiry (API keys without one, passkey sessions,
+  planted run would run a tool as any caller), and the approver roles are always the agent's declared `approvers`. The caller's access token is not kept, nor the permissions
+  `[auth.permissions]` added: the mapping in force when the run is decided adds them again (a run
+  paused by an earlier version keeps only those the mapping still grants). A run whose caller's
+  token expires can no longer be decided (`409`). Callers without a token expiry (API keys without one, passkey sessions,
   client certificates), and callers whose credential the server can revoke (API keys, browser and
   passkey sessions, even with a later expiry), can be approved for `requester_ttl_secs` (default
   3600, at most `ttl_secs`) after the call; a run continued after an approval keeps that bound.
@@ -873,6 +878,9 @@ The model sees `tickets__search_tickets`. A server you do not control is treated
 - **The same rules as local tools**: `roles`, the output guard on results, error ids for server
   errors, the audit log (`agent.tool tickets__search_tickets`) and the metrics. A server that is
   down leaves its tools out of the run instead of failing it.
+- **Never reviewed.** `approve` lists only the agent's own tools: the model calls remote MCP tools
+  (and A2A agents) without an approval, and startup warns once for each agent offered them. To
+  review one, call it from a `#[tool]` of your own and list that tool in `approve`.
 - **Open to everyone only on purpose.** Without `roles` and `as_user`, every logged-in caller of
   every tenant uses the server with the application's identity: startup logs a warning, and in
   prod, when callers can have a tenant (a `tenant_claim` of any OIDC provider, a `tenant` of an
@@ -1178,7 +1186,9 @@ let hits = self.knowledge.search(Some(&principal), "refunds", 10).await?;   // p
   quote the file) are a `400` and write nothing to stderr (a panic hook, installed at the first
   PDF, passes every other panic to the hook before it). PDFs are parsed two at a
   time, and the PDFs of one tenant one at a time (all documents without a tenant count as one
-  tenant), so one tenant's slow files do not hold up everyone else's; a parse past the 30 s timeout keeps its slot until its thread ends, so later PDFs wait
+  tenant). Tenants take turns: a freed slot goes to the tenant that has waited longest, before the
+  next file of the tenant that held it, so one tenant's slow files do not hold up everyone else's
+  (with more tenants reading PDFs at once than slots, a tenant may wait for a turn); a parse past the 30 s timeout keeps its slot until its thread ends, so later PDFs wait
   instead of piling up. Titles are checked for injections like passages (at most 500 characters) and
   reach the model inside the untrusted block. A PDF without text (a scan) is refused: add its pages
   as images. `Document::image` (PNG, JPEG, GIF, WebP up to 5 MiB, recognised by their bytes) is read
@@ -1617,6 +1627,8 @@ requests_per_minute = 600       # per client IP (0 = off); /q/health is never li
 trusted_proxies = ["10.0.0.1", "10.0.5.0/28"]  # only the proxies themselves (addresses or CIDR
                                 # ranges): X-Forwarded-For / Forwarded: for= only believed from these (entries may
                                 # carry a port; an unparsable one stops at the last trusted proxy)
+forwarded_header = "x-forwarded-for"  # the header those proxies write, the only one read ("forwarded":
+                                # RFC 7239); unset: both, and if they disagree the proxy's address counts
 ipv6_prefix = 64                # IPv6 clients are counted per /64 network
 per_principal = 300             # per authenticated subject and minute (0 = off)
 per_tenant = 3000               # per tenant and minute, all its users together
@@ -1639,6 +1651,9 @@ share one address's share). `trusted_proxies` takes addresses and CIDR ranges (`
 List only the proxies themselves (in Kubernetes the ingress controller's pod IPs or a range only its
 pods get, not the cluster's pod network): every host in a listed range could forge its client
 address in `X-Forwarded-For` and get a fresh rate limit and connection share per forged address.
+Set `forwarded_header` to the header your proxies write (`"x-forwarded-for"` or `"forwarded"`):
+only that one is read, so a client cannot send the other one to be counted as the proxy (prod warns
+at start when `trusted_proxies` is set without it).
 The first time a client address reaches the limit, the log names it once. The per-IP limiter
 tracks at most 100,000 clients; when its table is full, the oldest window of the clients with the
 fewest requests is dropped (it starts a fresh window on its next request), so new clients are never
@@ -1688,8 +1703,9 @@ async fn login(&self, Json(form): Json<Login>) -> Result<Session> { … }
 ```
 
 - **Separate counters:** each endpoint counts per principal. Anonymous requests count per client
-  address, with `X-Forwarded-For` and `Forwarded: for=` honored only behind `trusted_proxies` (if
-  both name a client and disagree, the proxy's address counts). All principals of one
+  address, with `X-Forwarded-For` and `Forwarded: for=` honored only behind `trusted_proxies` (only
+  the one named by `forwarded_header`; without it, if both name a client and disagree, the proxy's
+  address counts). All principals of one
   client address (network) together get ten times the limit, so own accounts cannot multiply it
   without end; behind a proxy, configure `trusted_proxies` so clients are told apart.
 - **Refused requests count:** the limit is checked before the access rule, so failed attempts use
@@ -2922,7 +2938,9 @@ pub struct Customer {
   `[licenses]`, `[sources]`, `[graph]`, `[output]`, and in `[advisories]` the ignored advisories,
   `yanked`, `unmaintained`, `unsound` and the other lint settings), but without `db-path`,
   `db-urls` and `git-fetch-with-cli`, so cargo-deny uses the RustSec database in
-  `$CARGO_HOME/advisory-dbs`; it names the keys it left out, and refuses a `[graph] targets`
+  `$CARGO_HOME/advisory-dbs`, and without `[[licenses.clarify]]` entries whose `license-files`
+  are not plain relative paths (absolute, `..`), which cargo-deny would open outside the crate;
+  it names the keys and entries it left out, and refuses a `[graph] targets`
   entry that is empty or starts with `-` (cargo-deny passes it on to `cargo fetch --target`).
   cargo-audit starts outside the
   project with the project's `Cargo.lock` (which must exist), `--db $CARGO_HOME/advisory-db` and
@@ -2939,7 +2957,8 @@ pub struct Customer {
   without a link. When cargo fails, only its first `error:` line is shown, never the file lines
   it quotes below; run the command it names for the details. A TOML error
   in `deny.toml` or `.cargo/audit.toml` names the line and column, not the line's content. Names
-  from the checkout (keys, file names, `package.name`) and errors are printed with control
+  from the checkout (keys, file names, `package.name`), errors and the output of cargo-deny and
+  cargo-audit (which quote the checkout's files in their diagnostics) are printed with control
   characters as visible escapes (`\u{1b}`), so a checkout cannot send escape sequences to your
   terminal.
 - To make a typed `cargo phurax` safe in every checkout, catch it in your shell before cargo sees
@@ -3021,7 +3040,9 @@ pub struct Customer {
   AES-256 or hybrid post-quantum keys; see [Field encryption](#field-encryption). `Erasure` deletes
   a data subject's data everywhere, backups included, by deleting its key.
 - Released `cargo-phurax` binaries come with an SBOM and a signed SLSA build provenance
-  attestation: `gh attestation verify cargo-phurax-*.tar.gz --repo phr4nky/phurax`.
+  attestation: `gh attestation verify cargo-phurax-*.tar.gz --repo phr4nky/phurax
+  --signer-workflow phr4nky/phurax/.github/workflows/release.yml --source-ref refs/heads/main`
+  (see [SECURITY.md](SECURITY.md)).
 - `Repository::find` only accepts SQL clauses as string literals (BSON filters on MongoDB); values
   always go through `bind`.
 - Dev Service ports bind to `127.0.0.1`; the server binds to `127.0.0.1` in dev/test.
@@ -3523,7 +3544,8 @@ tx.commit().await?; // the order and its message, or neither
   ever sent for data that was not committed, and none is lost while the broker is down.
 - A relay on every instance sends committed rows in order and deletes them. Rows are claimed so
   that other relays skip them (`FOR UPDATE SKIP LOCKED`, `READPAST` on SQL Server, a lease on
-  MongoDB that is renewed while a pass runs), so instances share the work.
+  MongoDB and SQLite that is renewed while a pass runs), so instances share the work. On SQLite
+  neither sends nor idempotent handlers hold the database's write lock.
 - Delivery is **at least once**: a crash between sending and deleting sends a message again, with
   the same message id, so `idempotent` consumers skip it. `outbox.publish_with_id` records your own
   id.

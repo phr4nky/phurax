@@ -244,7 +244,7 @@ async fn expiry(expires_at: Option<std::time::SystemTime>) {
 /// handler does not reach streams or an `Arc<Session>` it gave to other
 /// tasks, closing the connection does (one session each).
 fn close_expired(quic: &quinn::Connection, remote: SocketAddr) {
-    tracing::info!(target: "phurax::audit", action = "webtransport.expired", %remote, "WebTransport session closed: its credential expired");
+    tracing::info!(target: "phurax::audit", action = "webtransport.expired", %remote, client_ip = %remote.ip().to_canonical(), "WebTransport session closed: its credential expired");
     quic.close(0u32.into(), b"credential expired");
 }
 
@@ -560,7 +560,7 @@ pub(crate) async fn connection(
                 let uri = req.uri().clone();
                 match Wt::accept(req, stream, h3).await {
                     Ok(wt) => {
-                        tracing::info!(target: "phurax::audit", action = "webtransport.session", %remote, path = uri.path(), "WebTransport session");
+                        tracing::info!(target: "phurax::audit", action = "webtransport.session", %remote, client_ip = %remote.ip().to_canonical(), path = uri.path(), "WebTransport session");
                         run(
                             router,
                             quic,
@@ -607,7 +607,11 @@ async fn decide(
     parts.headers = req.headers().clone();
     crate::http3::prepare(&mut parts, remote, peer);
     if let Some(reason) = cfg.refuse_origin(&parts) {
-        tracing::warn!(target: "phurax::audit", action = "webtransport.refused", %remote, reason, "WebTransport session refused");
+        // Outside the router, so outside the request scope that gives other
+        // audit events their `client_ip`: name it, or every refusal counts
+        // against one empty source in the audit trail. The QUIC peer is the
+        // client; no proxy forwards QUIC with a header naming another one.
+        tracing::warn!(target: "phurax::audit", action = "webtransport.refused", %remote, client_ip = %remote.ip().to_canonical(), reason, "WebTransport session refused");
         return Err(Error::forbidden("WebTransport session from another origin").into_response());
     }
     let slot = Slot(Arc::new(Mutex::new(None)));

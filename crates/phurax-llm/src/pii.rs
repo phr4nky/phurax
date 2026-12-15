@@ -33,6 +33,11 @@ struct Kind {
     label: String,
     pattern: Regex,
     check: Option<Check>,
+    /// How much of the end of a streamed answer (bytes) waits for this
+    /// kind: the longest value an own pattern that can span whitespace
+    /// matches (see [`own_span`]); `0` for the standard kinds and patterns
+    /// that never span whitespace (the last word always waits whole).
+    hold: usize,
 }
 
 impl Redactor {
@@ -43,6 +48,7 @@ impl Redactor {
             label: label.into(),
             pattern: Regex::new(pattern).expect("built-in pattern"),
             check,
+            hold: 0,
         };
         Self {
             // Most specific first: an IBAN or card number contains digit
@@ -105,6 +111,7 @@ impl Redactor {
                      have, e.g. `TICKET-[A-Za-z0-9-]+` instead of `TICKET-\\S+`"
                 )));
             }
+            let hold = own_span(&key, pattern)?;
             let pattern = compiled;
             // Own patterns first: they are the most specific.
             redactor.kinds.insert(
@@ -113,10 +120,19 @@ impl Redactor {
                     label,
                     pattern,
                     check: None,
+                    hold,
                 },
             );
         }
         Ok(redactor)
+    }
+
+    /// How much of the end of a streamed answer (bytes) has to wait so no
+    /// part of a value an own pattern may still match goes out before the
+    /// rest of it is there: its longest match, for patterns that can span
+    /// whitespace.
+    pub(crate) fn hold(&self) -> usize {
+        self.kinds.iter().map(|k| k.hold).max().unwrap_or(0)
     }
 
     /// The text with personal data replaced; what was replaced is added to
@@ -127,25 +143,69 @@ impl Redactor {
         if found.redactor.is_none() {
             found.redactor = Some(self.clone());
         }
-        let mut text = text.to_string();
-        for (p, v) in &found.values {
-            if text.contains(v.as_str()) {
-                text = text.replace(v.as_str(), p);
-            }
-        }
+        // The text in pieces: `(piece, true)` for a placeholder, which no
+        // later kind or value is looked for in.
+        let mut pieces = vec![(text.to_string(), false)];
+        // The patterns first, then the values already known: a value
+        // replaced inside a longer one first (the digits of a phone number
+        // in a later card number or IBAN) would split it, and the digits
+        // around the placeholder would go out (F-019).
         for kind in &self.kinds {
-            let mut out = String::with_capacity(text.len());
-            let mut last = 0;
-            for r in kind.hits(&text) {
-                out.push_str(&text[last..r.start]);
-                out.push_str(&found.placeholder(&kind.label, &text[r.clone()]));
-                last = r.end;
-            }
-            out.push_str(&text[last..]);
-            text = out;
+            pieces = split(
+                pieces,
+                |piece| {
+                    kind.hits(piece)
+                        .into_iter()
+                        .map(|r| (r, kind.label.as_str()))
+                        .collect()
+                },
+                found,
+            );
         }
-        text
+        let known: Vec<String> = found.values.iter().map(|(_, v)| v.clone()).collect();
+        for value in known.iter().filter(|v| !v.is_empty()) {
+            // A known value gets its placeholder (the label is not used).
+            pieces = split(
+                pieces,
+                |piece| {
+                    piece
+                        .match_indices(value.as_str())
+                        .map(|(at, v)| (at..at + v.len(), ""))
+                        .collect()
+                },
+                found,
+            );
+        }
+        pieces.into_iter().map(|(piece, _)| piece).collect()
     }
+}
+
+/// `pieces` with what `hits` finds in each piece of text (ascending, not
+/// overlapping, with its label) replaced by placeholders.
+fn split<'a>(
+    pieces: Vec<(String, bool)>,
+    hits: impl Fn(&str) -> Vec<(std::ops::Range<usize>, &'a str)>,
+    found: &mut Redaction,
+) -> Vec<(String, bool)> {
+    let mut out = Vec::with_capacity(pieces.len());
+    for (piece, placeholder) in pieces {
+        if placeholder {
+            out.push((piece, true));
+            continue;
+        }
+        let mut last = 0;
+        for (r, label) in hits(&piece) {
+            if r.start > last {
+                out.push((piece[last..r.start].to_string(), false));
+            }
+            out.push((found.placeholder(label, &piece[r.clone()]), true));
+            last = r.end;
+        }
+        if last < piece.len() {
+            out.push((piece[last..].to_string(), false));
+        }
+    }
+    out
 }
 
 impl Kind {
@@ -719,6 +779,59 @@ fn inert(value: &str) -> bool {
         && !value.ends_with(')')
 }
 
+/// The most a streamed answer holds back for an own pattern (bytes).
+pub(crate) const MAX_OWN_SPAN: usize = crate::markup::MAX_OPEN;
+
+/// How much of the end of a streamed answer waits for an own pattern: a
+/// stream sends text as it comes and holds back only the last word and a
+/// few dozen bytes, so a value that spans whitespace would go out in part
+/// before the rest of it is there, and the rest alone no longer matches.
+/// A pattern that can span whitespace waits as long as its longest match;
+/// one whose matches have no bound (`[A-Za-z ]+`) or are longer than
+/// [`MAX_OWN_SPAN`] is refused at startup. One that never matches
+/// whitespace lies in one word, and the last word waits whole.
+fn own_span(key: &str, pattern: &str) -> Result<usize> {
+    use regex_syntax::hir::{Class, Hir, HirKind};
+    fn spaces(hir: &Hir) -> bool {
+        match hir.kind() {
+            HirKind::Empty | HirKind::Look(_) => false,
+            HirKind::Literal(lit) => String::from_utf8_lossy(&lit.0)
+                .chars()
+                .any(char::is_whitespace),
+            HirKind::Class(Class::Unicode(class)) => class
+                .iter()
+                .any(|r| (r.start()..=r.end().min('\u{3000}')).any(char::is_whitespace)),
+            // A byte above ASCII may be part of a whitespace character.
+            HirKind::Class(Class::Bytes(class)) => class
+                .iter()
+                .any(|r| (r.start()..=r.end()).any(|b| b >= 0x80 || (b as char).is_whitespace())),
+            HirKind::Repetition(rep) => spaces(&rep.sub),
+            HirKind::Capture(cap) => spaces(&cap.sub),
+            HirKind::Concat(all) | HirKind::Alternation(all) => all.iter().any(spaces),
+        }
+    }
+    let refuse = |why: &str| {
+        Error::config(format!(
+            "llm.pii.patterns.{key}: the pattern can match whitespace and {why}; a streamed \
+             answer would send the beginning of such a value before the rest of it is there, \
+             so it would not be withheld. Bound it to at most {MAX_OWN_SPAN} bytes, e.g. \
+             `[A-Za-z0-9 .,-]{{1,80}}` instead of `[A-Za-z0-9 .,-]+`, or leave whitespace out"
+        ))
+    };
+    // The pattern compiled with `regex` above, so it parses here too.
+    let hir = regex_syntax::parse(pattern).map_err(|_| refuse("cannot be read"))?;
+    if !spaces(&hir) {
+        return Ok(0);
+    }
+    match hir.properties().maximum_len() {
+        Some(len) if len <= MAX_OWN_SPAN => Ok(len),
+        Some(_) => Err(refuse(&format!(
+            "its values can be longer than {MAX_OWN_SPAN} bytes"
+        ))),
+        None => Err(refuse("its values have no maximum length")),
+    }
+}
+
 /// The first markup character (see [`MARKUP_CHARS`]) an own pattern can
 /// match, read from its syntax tree: `TICKET-\S+` can match `<`,
 /// `E-\d{6}` cannot.
@@ -1183,6 +1296,33 @@ pub(crate) mod tests {
         assert_eq!(cjk, "\u{8bf7}\u{8054}\u{7cfb}[EMAIL_1]");
     }
 
+    /// F-019: a value already known is not replaced inside a longer one
+    /// the patterns find (a phone number's digits in a later card number
+    /// or IBAN): that would split it, and the digits around the
+    /// placeholder would go out.
+    #[test]
+    fn known_values_do_not_split_longer_ones() {
+        let r = Redactor::standard();
+        let mut found = Redaction::default();
+        assert_eq!(
+            r.redact("call 0301234567 or 0440532013000", &mut found),
+            "call [PHONE_1] or [PHONE_2]"
+        );
+        assert_eq!(
+            r.redact(
+                "card 4030123456712344, IBAN DE89370400440532013000",
+                &mut found
+            ),
+            "card [CARD_1], IBAN [IBAN_1]"
+        );
+        assert_eq!(
+            found.restore("[CARD_1] [IBAN_1] [PHONE_1]"),
+            "4030123456712344 DE89370400440532013000 0301234567"
+        );
+        // Still found where the patterns miss them.
+        assert_eq!(r.redact("ref0301234567", &mut found), "ref[PHONE_1]");
+    }
+
     #[test]
     fn placeholders_in_a_tag_left_open_stay() {
         let (_, found) = redact("ada@example.com");
@@ -1240,6 +1380,37 @@ pub(crate) mod tests {
         );
     }
 
+    /// F-016: an own pattern that can span whitespace needs a bound a
+    /// stream can hold back; without one it is refused at startup.
+    #[test]
+    fn own_patterns_spanning_whitespace_need_a_bound() {
+        let with = |p: &str| {
+            Redactor::with_patterns(&BTreeMap::from([("addr".to_string(), p.to_string())]))
+        };
+        for bad in [
+            r"ADDR [A-Za-z0-9 .,-]+",
+            r"ADDR\s+\w+",
+            r"ADDR [a-z ]{1,5000}",
+            r"ADDR[a-z\n]*;",
+            r"ADDR\x20\d+",
+        ] {
+            let err = with(bad).unwrap_err().to_string();
+            assert!(
+                err.contains("llm.pii.patterns.addr") && err.contains("whitespace"),
+                "{bad}: {err}"
+            );
+        }
+        for (good, hold) in [
+            (r"ADDR [A-Za-z0-9 .,-]{10,80};", 86),
+            (r"\bE-\d{6}\b", 0),
+            (r"TICKET-[A-Za-z0-9-]+", 0),
+            (r"(?i)ref:\w+", 0),
+        ] {
+            assert_eq!(with(good).unwrap().hold(), hold, "{good}");
+        }
+        assert_eq!(Redactor::standard().hold(), 0);
+    }
+
     /// R2-K03: a value an own pattern took whole is put back only if it
     /// carries no markup; the answer guard ran on the placeholder text and
     /// never saw it. Patterns that can match markup are refused at startup.
@@ -1253,6 +1424,7 @@ pub(crate) mod tests {
                 label: "TICKET".into(),
                 pattern: Regex::new(r"TICKET-\S+").unwrap(),
                 check: None,
+                hold: 0,
             },
         );
         let mut found = Redaction::default();

@@ -147,44 +147,63 @@ fn memory_limit_in(root: &std::path::Path, cgroups: &str, meminfo: Option<&str>)
     limits.into_iter().min()
 }
 
-static PDF_SLOTS: LazyLock<Arc<Semaphore>> =
-    LazyLock::new(|| Arc::new(Semaphore::new(PARALLEL_PDFS)));
+static PDF_SLOTS: LazyLock<PdfSlots> = LazyLock::new(|| PdfSlots::new(PARALLEL_PDFS));
 
 /// PDFs of one tenant read at the same time: a tenant whose files keep the
 /// parser busy holds at most this many of the `PARALLEL_PDFS` slots (its
-/// next files wait for its own), so other tenants still get one. Documents
-/// without a tenant count as one tenant of their own.
+/// next files wait for its own). Documents without a tenant count as one
+/// tenant of their own.
 const PARALLEL_PDFS_PER_TENANT: usize = 1;
 
-/// The slots of each tenant with PDFs being read (or waiting); `None` for
-/// documents without a tenant.
-static TENANT_SLOTS: LazyLock<Mutex<HashMap<Option<String>, Weak<Semaphore>>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
-
-/// The slots of `tenant`, shared by all its PDFs being read.
-fn tenant_slots(tenant: Option<&str>) -> Arc<Semaphore> {
-    let tenant = tenant.map(str::to_string);
-    let mut slots = TENANT_SLOTS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(s) = slots.get(&tenant).and_then(Weak::upgrade) {
-        return s;
-    }
-    // Tenants whose PDFs are all read are forgotten.
-    slots.retain(|_, s| s.strong_count() > 0);
-    let s = Arc::new(Semaphore::new(PARALLEL_PDFS_PER_TENANT));
-    slots.insert(tenant, Arc::downgrade(&s));
-    s
+/// The slots PDFs are read in, shared fairly between tenants. A PDF takes
+/// a slot of its tenant first, then one of all; both queues are first come,
+/// first served. So a tenant waits for one of all only with no PDF of its
+/// own being read, and a freed slot goes to the tenant that has waited
+/// longest, ahead of the next file of the tenant that held it: tenants take
+/// turns. With more tenants reading PDFs than `PARALLEL_PDFS` they wait for
+/// a turn (within `PDF_TIMEOUT`); no rule can give each of them a slot at
+/// once, and a slot is not freed before its parse ends.
+struct PdfSlots {
+    all: Arc<Semaphore>,
+    /// The slots of each tenant with PDFs being read (or waiting); `None`
+    /// for documents without a tenant.
+    tenants: Mutex<HashMap<Option<String>, Weak<Semaphore>>>,
 }
 
-/// A slot of `tenant` (documents without one share theirs), then one of
-/// all.
-async fn pdf_slot(tenant: Option<&str>) -> Result<Vec<OwnedSemaphorePermit>> {
-    let closed = |e| Error::internal(anyhow::anyhow!("PDF slots closed: {e}"));
-    let mut permits = Vec::with_capacity(2);
-    permits.push(tenant_slots(tenant).acquire_owned().await.map_err(closed)?);
-    permits.push(PDF_SLOTS.clone().acquire_owned().await.map_err(closed)?);
-    Ok(permits)
+impl PdfSlots {
+    fn new(slots: usize) -> Self {
+        Self {
+            all: Arc::new(Semaphore::new(slots)),
+            tenants: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// The slots of `tenant`, shared by all its PDFs being read.
+    fn tenant(&self, tenant: Option<&str>) -> Arc<Semaphore> {
+        let tenant = tenant.map(str::to_string);
+        let mut slots = self
+            .tenants
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(s) = slots.get(&tenant).and_then(Weak::upgrade) {
+            return s;
+        }
+        // Tenants whose PDFs are all read are forgotten.
+        slots.retain(|_, s| s.strong_count() > 0);
+        let s = Arc::new(Semaphore::new(PARALLEL_PDFS_PER_TENANT));
+        slots.insert(tenant, Arc::downgrade(&s));
+        s
+    }
+
+    /// A slot of `tenant` (documents without one share theirs), then one
+    /// of all. Dropping the permits frees both.
+    async fn acquire(&self, tenant: Option<&str>) -> Result<Vec<OwnedSemaphorePermit>> {
+        let closed = |e| Error::internal(anyhow::anyhow!("PDF slots closed: {e}"));
+        let mut permits = Vec::with_capacity(2);
+        permits.push(self.tenant(tenant).acquire_owned().await.map_err(closed)?);
+        permits.push(self.all.clone().acquire_owned().await.map_err(closed)?);
+        Ok(permits)
+    }
 }
 
 /// How long reading one PDF may take, waiting for a slot included.
@@ -363,7 +382,8 @@ pub(crate) const PANIC_ABORT: &str = "PDF documents need a build with panic = \"
 /// After a timeout the parser's thread cannot be stopped: it keeps its
 /// slot (see `PARALLEL_PDFS`) until it ends, which the work limit bounds.
 /// The PDFs of one `tenant` hold at most `PARALLEL_PDFS_PER_TENANT` slots,
-/// and so do all PDFs without a tenant together.
+/// and so do all PDFs without a tenant together; tenants take turns for
+/// the slots ([`PdfSlots`]).
 pub(crate) async fn pdf_text(
     id: &str,
     bytes: Arc<[u8]>,
@@ -384,7 +404,7 @@ pub(crate) async fn pdf_text(
         return Err(Error::bad_request(format!("document `{id}` is not a PDF")));
     }
     let read = async {
-        let slot = pdf_slot(tenant).await?;
+        let slot = PDF_SLOTS.acquire(tenant).await?;
         let doc = id.to_string();
         let (sent, text) = tokio::sync::oneshot::channel();
         std::thread::Builder::new()
@@ -3052,25 +3072,82 @@ mod tests {
     #[tokio::test]
     async fn tenantless_pdfs_hold_one_slot() {
         // Other tests may read tenantless PDFs meanwhile: wait for the slot.
-        let held = tenant_slots(None).acquire_owned().await.unwrap();
-        assert!(tenant_slots(None).try_acquire_owned().is_err());
-        assert!(tenant_slots(Some("tenant-c")).try_acquire_owned().is_ok());
+        let held = PDF_SLOTS.tenant(None).acquire_owned().await.unwrap();
+        assert!(PDF_SLOTS.tenant(None).try_acquire_owned().is_err());
+        assert!(
+            PDF_SLOTS
+                .tenant(Some("tenant-c"))
+                .try_acquire_owned()
+                .is_ok()
+        );
         // A tenant cannot be named like the tenantless slot.
-        assert!(tenant_slots(Some("")).try_acquire_owned().is_ok());
+        assert!(PDF_SLOTS.tenant(Some("")).try_acquire_owned().is_ok());
         drop(held);
+    }
+
+    /// F-017: with every slot held by a slow parse (two tenants, or one
+    /// tenant and the documents without one), a waiting tenant gets the next
+    /// freed slot, ahead of the next file of the tenant that held it, and a
+    /// tenant never holds two slots while another waits.
+    #[tokio::test]
+    async fn tenants_take_turns_for_the_pdf_slots() {
+        async fn settle() {
+            for _ in 0..32 {
+                tokio::task::yield_now().await;
+            }
+        }
+        for holders in [[Some("a"), Some("b")], [Some("a"), None]] {
+            let slots = Arc::new(PdfSlots::new(2));
+            // Two fake slow parses hold both slots.
+            let first = slots.acquire(holders[0]).await.unwrap();
+            let second = slots.acquire(holders[1]).await.unwrap();
+            assert_eq!(slots.all.available_permits(), 0);
+            let wait = |tenant: Option<&'static str>| {
+                let slots = slots.clone();
+                tokio::spawn(async move { slots.acquire(tenant).await.unwrap() })
+            };
+            let victim = wait(Some("c"));
+            settle().await;
+            let again = wait(holders[0]);
+            settle().await;
+            assert!(!victim.is_finished() && !again.is_finished());
+            // The first parse ends: its slot goes to the waiting tenant, not
+            // to the next file of the tenant that held it.
+            drop(first);
+            settle().await;
+            assert!(victim.is_finished(), "{holders:?}");
+            assert!(!again.is_finished(), "{holders:?}");
+            let victim = victim.await.unwrap();
+            // The tenant's next file gets its turn when the next slot frees.
+            drop(second);
+            settle().await;
+            assert!(again.is_finished(), "{holders:?}");
+            drop((victim, again.await.unwrap()));
+            assert_eq!(slots.all.available_permits(), 2);
+        }
     }
 
     /// K67: one tenant's PDFs hold at most one slot; another tenant's get
     /// one while they run.
     #[test]
     fn one_tenant_holds_one_pdf_slot() {
-        let a = tenant_slots(Some("tenant-a"));
+        let a = PDF_SLOTS.tenant(Some("tenant-a"));
         let held = a.clone().try_acquire_owned().unwrap();
-        assert!(tenant_slots(Some("tenant-a")).try_acquire_owned().is_err());
-        let b = tenant_slots(Some("tenant-b")).try_acquire_owned();
+        assert!(
+            PDF_SLOTS
+                .tenant(Some("tenant-a"))
+                .try_acquire_owned()
+                .is_err()
+        );
+        let b = PDF_SLOTS.tenant(Some("tenant-b")).try_acquire_owned();
         assert!(b.is_ok());
         drop(held);
-        assert!(tenant_slots(Some("tenant-a")).try_acquire_owned().is_ok());
+        assert!(
+            PDF_SLOTS
+                .tenant(Some("tenant-a"))
+                .try_acquire_owned()
+                .is_ok()
+        );
     }
 
     // ---- pdf-extract's font parsers (F-044, F-045) ------------------------

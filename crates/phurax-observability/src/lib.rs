@@ -224,9 +224,43 @@ pub struct ObservabilityExtension;
 
 static PROMETHEUS: OnceLock<Option<PrometheusHandle>> = OnceLock::new();
 
+/// How often histogram samples are drained into their distributions.
+const UPKEEP_INTERVAL: std::time::Duration = if cfg!(test) {
+    std::time::Duration::from_millis(10)
+} else {
+    std::time::Duration::from_secs(5)
+};
+
+/// Completed upkeep passes, for tests.
+static UPKEEP_RUNS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A recorder installed as global leaves upkeep to the caller: without it
+/// histogram samples pile up until a scrape renders them, and with
+/// `/q/metrics` closed (the prod default) none ever does. Drains them
+/// every [`UPKEEP_INTERVAL`] for the life of the process.
+fn spawn_upkeep(handle: PrometheusHandle) -> std::io::Result<()> {
+    std::thread::Builder::new()
+        .name("phurax-metrics-upkeep".into())
+        .spawn(move || {
+            loop {
+                std::thread::sleep(UPKEEP_INTERVAL);
+                handle.run_upkeep();
+                UPKEEP_RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        })
+        .map(drop)
+}
+
 fn prometheus() -> Option<PrometheusHandle> {
     PROMETHEUS
-        .get_or_init(|| PrometheusBuilder::new().install_recorder().ok())
+        .get_or_init(|| {
+            let handle = PrometheusBuilder::new().install_recorder().ok()?;
+            if let Err(e) = spawn_upkeep(handle.clone()) {
+                // Rendering still drains; the scrape endpoint may be open.
+                tracing::warn!(error = %e, "metrics upkeep thread did not start");
+            }
+            Some(handle)
+        })
         .clone()
 }
 
@@ -243,18 +277,7 @@ fn init_metrics(config: &Config) -> Result<()> {
         let fanout = otel_metrics::Fanout::new(recorder, &provider, otel_metrics::names(config)?);
         let installed = metrics::set_global_recorder(fanout).is_ok();
         if installed {
-            // `install_recorder` leaves upkeep to the caller as well; keep
-            // histograms drained between scrapes.
-            let upkeep = handle.clone();
-            std::thread::Builder::new()
-                .name("phurax-metrics-upkeep".into())
-                .spawn(move || {
-                    loop {
-                        std::thread::sleep(std::time::Duration::from_secs(5));
-                        upkeep.run_upkeep();
-                    }
-                })
-                .map_err(phurax_core::Error::internal)?;
+            spawn_upkeep(handle.clone()).map_err(phurax_core::Error::internal)?;
         }
         let _ = PROMETHEUS.set(installed.then_some(handle));
         return Ok(());
@@ -781,6 +804,32 @@ mod tests {
         );
         // An invalid RUST_LOG falls back to log.level.
         assert_eq!(passes(Some("=[bad")).len(), 3);
+    }
+
+    /// The default recorder drains histogram samples on its own, without
+    /// a scrape ever rendering them (`/q/metrics` is closed in prod).
+    #[test]
+    fn default_recorder_drains_histograms_without_a_scrape() {
+        use std::sync::atomic::Ordering;
+        assert!(super::prometheus().is_some());
+        for _ in 0..1000 {
+            metrics::histogram!("marker_upkeep_seconds").record(0.5);
+        }
+        let start = super::UPKEEP_RUNS.load(Ordering::Relaxed);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while super::UPKEEP_RUNS.load(Ordering::Relaxed) < start + 2 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "no upkeep ran on the default recorder"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        // The samples were drained into the distribution, not lost.
+        let rendered = super::prometheus().unwrap().render();
+        assert!(
+            rendered.contains("marker_upkeep_seconds_count 1000"),
+            "{rendered}"
+        );
     }
 
     #[test]

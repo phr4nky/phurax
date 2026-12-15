@@ -24,7 +24,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
-use phurax_core::{BoxFuture, Error, Principal, Result};
+use phurax_core::{BoxFuture, Error, PermissionMap, Principal, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -668,7 +668,10 @@ pub(crate) enum Decision {
     Reject(String),
 }
 
-/// The caller as it is kept with a paused run (without its access token).
+/// The caller as it is kept with a paused run (without its access token,
+/// and without the permissions `[auth.permissions]` added: the mapping in
+/// force when the run is decided and continued adds them again, as on every
+/// request, so a mapping reduced in between also reduces the paused run).
 #[derive(Clone, Serialize, Deserialize)]
 struct SavedPrincipal {
     subject: String,
@@ -677,33 +680,65 @@ struct SavedPrincipal {
     tenant: Option<String>,
     permissions: BTreeSet<String>,
     claims: Value,
+    /// `permissions` are the caller's own, without the mapped ones. A run
+    /// paused before (`false`) kept them mapped: of those only the ones the
+    /// mapping in force still grants count (fewer, never more).
+    #[serde(default)]
+    unmapped: bool,
 }
 
-impl From<&Principal> for SavedPrincipal {
-    fn from(p: &Principal) -> Self {
+impl SavedPrincipal {
+    /// `p` without the permissions `map` adds for its roles. One it also
+    /// has of its own is dropped too and comes back only while the mapping
+    /// still grants it (as WebSocket tickets do).
+    fn new(p: &Principal, map: Option<&PermissionMap>) -> Self {
+        let mut permissions = p.permissions.clone();
+        if let Some(map) = map {
+            let mapped = mapped(&p.subject, &p.roles, map);
+            permissions.retain(|perm| !mapped.contains(perm));
+        }
         Self {
             subject: p.subject.clone(),
             name: p.name.clone(),
             roles: p.roles.clone(),
             tenant: p.tenant.clone(),
-            permissions: p.permissions.clone(),
+            permissions,
             claims: p.claims.clone(),
+            unmapped: true,
         }
+    }
+
+    /// The caller with the permissions of the mapping `map` in force now.
+    fn principal(&self, map: Option<&PermissionMap>) -> Principal {
+        let mut permissions = self.permissions.clone();
+        if !self.unmapped {
+            // Saved mapped: which of them were the caller's own is unknown.
+            let now = map
+                .map(|m| mapped(&self.subject, &self.roles, m))
+                .unwrap_or_default();
+            permissions.retain(|perm| now.contains(perm));
+        }
+        let mut principal = Principal {
+            subject: self.subject.clone(),
+            name: self.name.clone(),
+            roles: self.roles.clone(),
+            tenant: self.tenant.clone(),
+            permissions,
+            claims: self.claims.clone(),
+            access_token: None,
+        };
+        if let Some(map) = map {
+            map.apply(&mut principal);
+        }
+        principal
     }
 }
 
-impl From<SavedPrincipal> for Principal {
-    fn from(p: SavedPrincipal) -> Self {
-        Principal {
-            subject: p.subject,
-            name: p.name,
-            roles: p.roles,
-            tenant: p.tenant,
-            permissions: p.permissions,
-            claims: p.claims,
-            access_token: None,
-        }
-    }
+/// The permissions `map` gives to `roles`.
+fn mapped(subject: &str, roles: &BTreeSet<String>, map: &PermissionMap) -> BTreeSet<String> {
+    let mut p = Principal::new(subject.to_string(), roles.clone());
+    map.apply(&mut p);
+    p.permissions
 }
 
 /// A tool call as the model made it (arguments with the original values).
@@ -873,11 +908,15 @@ impl Paused {
         results: &[Part],
         call: Call,
         remaining: Vec<Call>,
+        permissions: Option<&PermissionMap>,
     ) -> Self {
         Self {
             pending,
             chat: chat_to_json(chat),
-            principal: chat.principal.as_ref().map(SavedPrincipal::from),
+            principal: chat
+                .principal
+                .as_ref()
+                .map(|p| SavedPrincipal::new(p, permissions)),
             usage: usage_tuple(usage),
             steps,
             turns_left,
@@ -889,9 +928,10 @@ impl Paused {
         }
     }
 
-    /// The saved caller, if any.
-    pub(crate) fn principal(&self) -> Option<Principal> {
-        self.principal.clone().map(Principal::from)
+    /// The saved caller, if any, with the permissions of `[auth.permissions]`
+    /// in force now (`permissions`).
+    pub(crate) fn principal(&self, permissions: Option<&PermissionMap>) -> Option<Principal> {
+        self.principal.as_ref().map(|p| p.principal(permissions))
     }
 
     /// When the saved caller's login ends (its `exp` claim), if it has one.
@@ -901,9 +941,10 @@ impl Paused {
             .and_then(|p| login_expires_at(&p.claims))
     }
 
-    /// The conversation and the caller, ready to continue.
-    pub(crate) fn chat(&self) -> Result<Chat> {
-        chat_from_json(&self.chat, self.principal.clone().map(Principal::from))
+    /// The conversation and the caller (with the permissions of
+    /// `permissions`, the mapping in force now), ready to continue.
+    pub(crate) fn chat(&self, permissions: Option<&PermissionMap>) -> Result<Chat> {
+        chat_from_json(&self.chat, self.principal(permissions))
     }
 }
 
@@ -981,6 +1022,39 @@ fn same_email(a: &Value, b: &Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// F-009: the caller is kept without the mapped permissions and gets
+    /// the mapping in force when it is read back; one saved mapped (before
+    /// this was so) keeps only what the mapping in force still grants.
+    #[test]
+    fn a_saved_caller_gets_the_permission_mapping_in_force() {
+        let map = |v: Value| -> PermissionMap { serde_json::from_value(v).unwrap() };
+        let before = map(json!({ "user": ["reports:approve", "reports:read"] }));
+        let after = map(json!({ "user": ["reports:read"] }));
+        let mut p = Principal::new("alice", ["user"]);
+        p.permissions.insert("own:write".into());
+        before.apply(&mut p);
+        let perms = |p: Principal| p.permissions.into_iter().collect::<Vec<_>>();
+
+        let saved = SavedPrincipal::new(&p, Some(&before));
+        assert_eq!(saved.permissions.iter().collect::<Vec<_>>(), ["own:write"]);
+        assert_eq!(
+            perms(saved.principal(Some(&after))),
+            ["own:write", "reports:read"]
+        );
+        assert_eq!(perms(saved.principal(None)), ["own:write"]);
+        assert_eq!(
+            perms(saved.principal(Some(&before))),
+            ["own:write", "reports:approve", "reports:read"]
+        );
+
+        // Saved by an earlier version: mapped, without `unmapped`.
+        let mut legacy = serde_json::to_value(SavedPrincipal::new(&p, None)).unwrap();
+        legacy.as_object_mut().unwrap().remove("unmapped");
+        let legacy: SavedPrincipal = serde_json::from_value(legacy).unwrap();
+        assert_eq!(perms(legacy.principal(Some(&after))), ["reports:read"]);
+        assert!(perms(legacy.principal(None)).is_empty());
+    }
 
     #[tokio::test]
     async fn the_memory_store_hands_a_run_out_once() {
