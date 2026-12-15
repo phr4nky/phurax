@@ -3523,7 +3523,8 @@ tx.commit().await?; // the order and its message, or neither
   ever sent for data that was not committed, and none is lost while the broker is down.
 - A relay on every instance sends committed rows in order and deletes them. Rows are claimed so
   that other relays skip them (`FOR UPDATE SKIP LOCKED`, `READPAST` on SQL Server, a lease on
-  MongoDB that is renewed while a pass runs), so instances share the work.
+  MongoDB and SQLite that is renewed while a pass runs), so instances share the work. On SQLite
+  neither sends nor idempotent handlers hold the database's write lock.
 - Delivery is **at least once**: a crash between sending and deleting sends a message again, with
   the same message id, so `idempotent` consumers skip it. `outbox.publish_with_id` records your own
   id.

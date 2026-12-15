@@ -726,15 +726,13 @@ async fn outbox(db: &Db, run: &str) {
     assert_eq!(trace, serde_json::json!([["traceparent", "00-abc-def-01"]]));
     assert_eq!(rows[0].payload, b"{\"n\":1}");
     assert_eq!((rows[0].message_id.as_str(), rows[0].attempts), ("o1", 0));
-    if phurax::db::KIND != "sqlite" {
-        // Claimed rows are skipped by other relays, not waited for.
-        let other = tokio::time::timeout(Duration::from_secs(10), db.claim_outbox(10, 5))
-            .await
-            .expect("a second relay must not block")
-            .unwrap();
-        assert!(other.rows().is_empty(), "{:?}", other.rows());
-        other.finish(&[]).await.unwrap();
-    }
+    // Claimed rows are skipped by other relays, not waited for.
+    let other = tokio::time::timeout(Duration::from_secs(10), db.claim_outbox(10, 5))
+        .await
+        .expect("a second relay must not block")
+        .unwrap();
+    assert!(other.rows().is_empty(), "{:?}", other.rows());
+    other.finish(&[]).await.unwrap();
     batch.failed(rows[0].id, 0.0, "broker down").await.unwrap();
     batch.finish(&[rows[1].id]).await.unwrap();
 
@@ -833,18 +831,16 @@ async fn outbox_order(
         b.rows().iter().map(|r| r.message_id.clone()).collect()
     };
 
-    if phurax::db::KIND != "sqlite" {
-        // A relay holds `a`; a second one must not send `b` meanwhile.
-        let first = db.claim_outbox(1, 5).await.unwrap();
-        assert_eq!(message_ids(&*first), ["a"]);
-        let second = tokio::time::timeout(Duration::from_secs(10), db.claim_outbox(10, 5))
-            .await
-            .expect("a second relay must not block")
-            .unwrap();
-        assert_eq!(message_ids(&*second), ["t"], "`b` overtook `a`");
-        second.finish(&[]).await.unwrap();
-        first.finish(&[]).await.unwrap();
-    }
+    // A relay holds `a`; a second one must not send `b` meanwhile.
+    let first = db.claim_outbox(1, 5).await.unwrap();
+    assert_eq!(message_ids(&*first), ["a"]);
+    let second = tokio::time::timeout(Duration::from_secs(10), db.claim_outbox(10, 5))
+        .await
+        .expect("a second relay must not block")
+        .unwrap();
+    assert_eq!(message_ids(&*second), ["t"], "`b` overtook `a`");
+    second.finish(&[]).await.unwrap();
+    first.finish(&[]).await.unwrap();
 
     // `a` fails and waits for its retry: `b` waits too, `t` does not.
     let mut batch = db.claim_outbox(10, 5).await.unwrap();
