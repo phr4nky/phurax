@@ -1659,7 +1659,9 @@ async fn login(&self, Json(form): Json<Login>) -> Result<Session> { … }
 ```
 
 - **Separate counters:** each endpoint counts per principal. Anonymous requests count per client
-  address, with `X-Forwarded-For` honored only behind `trusted_proxies`.
+  address, with `X-Forwarded-For` honored only behind `trusted_proxies`. All principals of one
+  client address (network) together get ten times the limit, so own accounts cannot multiply it
+  without end; behind a proxy, configure `trusted_proxies` so clients are told apart.
 - **Refused requests count:** the limit is checked before the access rule, so failed attempts use
   up the budget too and a brute-force attempt is limited whether it succeeds or not.
 - **Same store and answer as the global limits:** memory or Redis, `429` with `Retry-After`, an
@@ -3280,7 +3282,10 @@ tx.commit().await?;
   available. Tables use `PRIMARY KEY (id)` or, better for tenants, `PRIMARY KEY ((tenant), id)`;
   `list_all`, `page` and `count` read the whole table (or partition), so query large tables with
   `find` on the partition key. An unscoped `find` that needs filtering says so with
-  `.allow_filtering()`. Writes are lightweight transactions (`IF NOT EXISTS`, `IF EXISTS`). In
+  `.allow_filtering()`. Writes are lightweight transactions (`IF NOT EXISTS`, `IF EXISTS`), agreed
+  across all datacenters (`SERIAL`; `db.serial_consistency = "local_serial"` lets each datacenter
+  decide alone, faster but two of them may then both insert the same key). A revoked API key or a
+  deleted subject key is written to a quorum in every datacenter before the call returns. In
   prod, a connection without `db.tls = true` stops the start unless `db.allow_plaintext = true`.
 
 ### Scheduled jobs

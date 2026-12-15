@@ -136,18 +136,70 @@ impl Redactor {
         for kind in &self.kinds {
             let mut out = String::with_capacity(text.len());
             let mut last = 0;
-            for m in kind.pattern.find_iter(&text) {
-                if kind.check.is_some_and(|check| !check(m.as_str())) {
-                    continue;
-                }
-                out.push_str(&text[last..m.start()]);
-                out.push_str(&found.placeholder(&kind.label, m.as_str()));
-                last = m.end();
+            for r in kind.hits(&text) {
+                out.push_str(&text[last..r.start]);
+                out.push_str(&found.placeholder(&kind.label, &text[r.clone()]));
+                last = r.end;
             }
             out.push_str(&text[last..]);
             text = out;
         }
         text
+    }
+}
+
+impl Kind {
+    /// Where the kind's values are in a text. A match its check refuses
+    /// may hold a value with more digits or words before or after it
+    /// (`4111 1111 1111 1111 12/27`): the parts of it that begin and end at
+    /// a word's edge are tried too, longest first.
+    fn hits(&self, text: &str) -> Vec<std::ops::Range<usize>> {
+        let mut out = Vec::new();
+        for m in self.pattern.find_iter(text) {
+            if self.check.is_none_or(|check| check(m.as_str())) {
+                out.push(m.range());
+            } else {
+                self.hits_within(text, m.range(), &mut out);
+            }
+        }
+        out
+    }
+
+    fn hits_within(
+        &self,
+        text: &str,
+        within: std::ops::Range<usize>,
+        out: &mut Vec<std::ops::Range<usize>>,
+    ) {
+        let b = text.as_bytes();
+        let word = |i: usize| b.get(i).is_some_and(u8::is_ascii_alphanumeric);
+        let starts: Vec<usize> = within
+            .clone()
+            .filter(|&i| word(i) && (i == 0 || !word(i - 1)))
+            .collect();
+        let ends: Vec<usize> = (within.start + 1..=within.end)
+            .rev()
+            .filter(|&i| word(i - 1) && !word(i))
+            .collect();
+        let mut from = within.start;
+        for &start in &starts {
+            if start < from {
+                continue;
+            }
+            let hit = ends.iter().copied().find(|&end| {
+                end > start
+                    && (start, end) != (within.start, within.end)
+                    && self
+                        .pattern
+                        .find_at(&text[..end], start)
+                        .is_some_and(|m| m.range() == (start..end))
+                    && self.check.is_none_or(|check| check(&text[start..end]))
+            });
+            if let Some(end) = hit {
+                out.push(start..end);
+                from = end;
+            }
+        }
     }
 }
 
@@ -158,11 +210,7 @@ impl Redactor {
     pub(crate) fn find(&self, text: &str) -> Vec<(std::ops::Range<usize>, String)> {
         let mut found: Vec<(std::ops::Range<usize>, String)> = Vec::new();
         for kind in &self.kinds {
-            for m in kind.pattern.find_iter(text) {
-                if kind.check.is_some_and(|check| !check(m.as_str())) {
-                    continue;
-                }
-                let r = m.range();
+            for r in kind.hits(text) {
                 if found
                     .iter()
                     .all(|(o, _)| r.end <= o.start || r.start >= o.end)
@@ -907,6 +955,33 @@ pub(crate) mod tests {
         );
     }
 
+    /// F-025: a card number or IBAN with more digits or words right before
+    /// or after it is found, not missed because the longer match fails its
+    /// check.
+    #[test]
+    fn values_next_to_more_digits_are_found() {
+        for (text, want) in [
+            ("card 4111 1111 1111 1111 12/27", "card [CARD_1] 12/27"),
+            ("card 4111111111111111 123", "card [CARD_1] 123"),
+            ("card 12 4111 1111 1111 1111 ok", "card 12 [CARD_1] ok"),
+            (
+                "IBAN DE89 3704 0044 0532 0130 00 1234 ok",
+                "IBAN [IBAN_1] 1234 ok",
+            ),
+            (
+                "card 4111 1111 1111 1111, cvc 123",
+                "card [CARD_1], cvc 123",
+            ),
+        ] {
+            assert_eq!(redact(text).0, want, "{text}");
+        }
+        // A number that holds no valid value stays.
+        assert_eq!(
+            redact("order 1234 5678 9012 3456 7").0,
+            "order 1234 5678 9012 3456 7"
+        );
+    }
+
     /// A placeholder inside a tag the text ends in (no `>`) stays:
     /// a renderer closes that tag with its own markup.
     /// F-018/F-023: a value is put back only where a later redaction (of
@@ -947,7 +1022,8 @@ pub(crate) mod tests {
             assert!(!sent.contains("4111111111111111"), "{json}");
         }
         // Values that are found again are put back, also next to others.
-        assert_eq!(found.restore("[CARD_1] 9"), "[CARD_1] 9");
+        // F-025: a card number followed by more digits is found again.
+        assert_eq!(found.restore("[CARD_1] 9"), "4111111111111111 9");
         assert_eq!(
             found.restore("Card [CARD_1], mail [EMAIL_1]."),
             "Card 4111111111111111, mail ada@example.com."
@@ -958,13 +1034,11 @@ pub(crate) mod tests {
         );
         assert_eq!(
             found.restore_all("x [CARD_1] 9 and [EMAIL_1]"),
-            "x [CARD_1] 9 and ada@example.com"
+            "x 4111111111111111 9 and ada@example.com"
         );
-        // A stream piece: the end of the text before counts.
-        assert_eq!(
-            found.restore_after("total 9 ", "[CARD_1] ok"),
-            "[CARD_1] ok"
-        );
+        // A stream piece: the end of the text before counts (a digit glued
+        // to the value makes it another number).
+        assert_eq!(found.restore_after("total 9", "[CARD_1] ok"), "[CARD_1] ok");
         assert_eq!(
             found.restore_after("total: ", "[CARD_1] ok"),
             "4111111111111111 ok"

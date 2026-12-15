@@ -37,6 +37,7 @@
 //! # password = "…"             # replaces the URL's password (PHURAX_DB_PASSWORD, secrets)
 //! # keyspace = "app"           # replaces the URL's path
 //! # local_datacenter = "dc1"   # prefer the nodes of this datacenter
+//! # serial_consistency = "local_serial"  # default "serial": conditional writes agree across datacenters
 //! # tls = true                 # TLS with the system roots, network.ca_certs and tls_ca
 //! # tls_ca = "/etc/ssl/cassandra-ca.pem"
 //! migrate_at_start = true      # default: true in dev/test, false in prod
@@ -150,6 +151,9 @@ struct Shared {
     keyspace: String,
     /// Primary keys of the tables used by repositories.
     tables: Mutex<HashMap<String, Arc<TableKey>>>,
+    /// The consistency of [`Db::lwt_everywhere`], once read from the
+    /// keyspace's replication.
+    everywhere: Mutex<Option<scylla::statement::Consistency>>,
 }
 
 impl std::fmt::Debug for Db {
@@ -168,6 +172,7 @@ impl Db {
                 session: RwLock::new(Arc::new(session)),
                 keyspace: keyspace.into(),
                 tables: Mutex::new(HashMap::new()),
+                everywhere: Mutex::new(None),
             }),
         }
     }
@@ -230,6 +235,70 @@ impl Db {
             Error::internal(anyhow::anyhow!("a conditional statement returned no row"))
         })?;
         Ok((column::<bool>(&row, "[applied]")?, row))
+    }
+
+    /// [`lwt`](Self::lwt) whose write, once agreed, is acknowledged by a
+    /// quorum in every datacenter (`EACH_QUORUM`; `QUORUM` for a keyspace
+    /// that is not replicated per datacenter, where Cassandra refuses
+    /// `EACH_QUORUM` and both are the same): a read at LOCAL_QUORUM in any
+    /// datacenter sees it as soon as this returns. For changes that take a
+    /// right away (a revoked API key, a deleted subject key).
+    pub(crate) async fn lwt_everywhere(
+        &self,
+        cql: &str,
+        values: impl SerializeRow,
+    ) -> Result<(bool, Row)> {
+        let mut statement = scylla::statement::Statement::new(cql);
+        statement.set_consistency(self.everywhere().await?);
+        let result = self
+            .session()
+            .execute_unpaged(statement, values)
+            .await
+            .map_err(Error::internal)?;
+        let row = rows_of(result)?.into_iter().next().ok_or_else(|| {
+            Error::internal(anyhow::anyhow!("a conditional statement returned no row"))
+        })?;
+        Ok((column::<bool>(&row, "[applied]")?, row))
+    }
+
+    /// `EACH_QUORUM` for a keyspace with `NetworkTopologyStrategy`, else
+    /// `QUORUM` (read once).
+    async fn everywhere(&self) -> Result<scylla::statement::Consistency> {
+        use scylla::statement::Consistency;
+        if let Some(c) = *self
+            .shared
+            .everywhere
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+        {
+            return Ok(c);
+        }
+        let row = self
+            .first(
+                "SELECT replication FROM system_schema.keyspaces WHERE keyspace_name = ?",
+                (self.keyspace(),),
+            )
+            .await?;
+        let replication: HashMap<String, String> = match row {
+            Some(r) => r
+                .get::<Option<HashMap<String, String>>>("replication")?
+                .unwrap_or_default(),
+            None => HashMap::new(),
+        };
+        let c = if replication
+            .get("class")
+            .is_some_and(|c| c.ends_with("NetworkTopologyStrategy"))
+        {
+            Consistency::EachQuorum
+        } else {
+            Consistency::Quorum
+        };
+        *self
+            .shared
+            .everywhere
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(c);
+        Ok(c)
     }
 
     /// Runs a schema statement (not prepared) and waits until the nodes

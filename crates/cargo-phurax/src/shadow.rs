@@ -38,13 +38,14 @@ pub fn alias_sources(cwd: &Path, cargo_home: Option<&Path>, env: Option<&str>) -
     let mut found = Vec::new();
     for dir in dirs {
         for name in ["config.toml", "config"] {
-            for (file, doc) in with_includes(&dir.join(name)) {
-                if doc
-                    .get("alias")
-                    .and_then(|a| a.as_table_like())
-                    .is_some_and(|a| a.contains_key("phurax"))
-                {
-                    found.push(crate::term::safe(&file.display().to_string()));
+            for (file, alias) in with_includes(&dir.join(name)) {
+                let file = crate::term::safe(&file.display().to_string());
+                match alias {
+                    Alias::Defined => found.push(file),
+                    Alias::Unchecked => found.push(format!(
+                        "{file} (too large to check here; cargo reads it whole)"
+                    )),
+                    Alias::None => {}
                 }
             }
         }
@@ -59,26 +60,51 @@ pub fn alias_sources(cwd: &Path, cargo_home: Option<&Path>, env: Option<&str>) -
 const MAX_INCLUDE_DEPTH: usize = 16;
 const MAX_INCLUDED_FILES: usize = 64;
 
+/// The largest configuration file that is parsed, and the bytes parsed for
+/// one file with its `include`s: parsing TOML takes many times the file's
+/// size in memory (a dense 4 MiB file over a gigabyte), and this runs on
+/// every start, in any checkout. Cargo's own files are a few KiB.
+const MAX_CONFIG_BYTES: u64 = 128 << 10;
+const MAX_CHAIN_BYTES: u64 = 512 << 10;
+
+/// Whether a configuration file defines `alias.phurax`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Alias {
+    None,
+    Defined,
+    /// Not parsed (larger than [`MAX_CONFIG_BYTES`], or past
+    /// [`MAX_CHAIN_BYTES`]): cargo reads it, so it may define one.
+    Unchecked,
+}
+
 /// A cargo configuration file as cargo reads it: `file` and, depth first,
 /// the files its `include` names (a string, or a list of strings or of
 /// `{ path = …, optional = … }` tables; relative to the including file;
 /// only names ending in `.toml`, as cargo requires), nested. Each file
 /// once (a cycle, which cargo refuses, ends), at most
 /// [`MAX_INCLUDE_DEPTH`] deep and [`MAX_INCLUDED_FILES`] files. Files that
-/// are missing, not regular files (a link to one is read, as cargo does),
-/// larger than [`crate::fsx::MAX_READ`] or not TOML (cargo fails on those
-/// before any alias) are left out.
-pub fn with_includes(file: &Path) -> Vec<(PathBuf, toml_edit::DocumentMut)> {
+/// are missing, not regular files (a link to one is read, as cargo does) or
+/// not TOML (cargo fails on those before any alias) are left out. With each
+/// file: whether it defines `alias.phurax` ([`Alias::Unchecked`] for one
+/// too large to parse, whose `include`s are not followed). A parsed file
+/// is dropped before the next is read.
+pub fn with_includes(file: &Path) -> Vec<(PathBuf, Alias)> {
     let mut out = Vec::new();
     let mut seen = Vec::new();
     let mut todo = vec![(file.to_path_buf(), 0usize)];
+    let mut budget = MAX_CHAIN_BYTES;
     while let Some((file, depth)) = todo.pop() {
         if seen.len() >= MAX_INCLUDED_FILES || seen.contains(&file) {
             continue;
         }
         seen.push(file.clone());
-        let Some(doc) = read_config(&file) else {
-            continue;
+        let doc = match read_config(&file, &mut budget) {
+            Read::Doc(doc) => doc,
+            Read::TooLarge => {
+                out.push((file, Alias::Unchecked));
+                continue;
+            }
+            Read::Skip => continue,
         };
         if depth < MAX_INCLUDE_DEPTH {
             let base = file.parent().unwrap_or(Path::new(""));
@@ -91,7 +117,17 @@ pub fn with_includes(file: &Path) -> Vec<(PathBuf, toml_edit::DocumentMut)> {
             next.reverse();
             todo.extend(next);
         }
-        out.push((file, doc));
+        let alias = if doc
+            .get("alias")
+            .and_then(|a| a.as_table_like())
+            .is_some_and(|a| a.contains_key("phurax"))
+        {
+            Alias::Defined
+        } else {
+            Alias::None
+        };
+        drop(doc);
+        out.push((file, alias));
     }
     out
 }
@@ -127,22 +163,45 @@ fn includes(doc: &toml_edit::DocumentMut) -> Vec<String> {
         .collect()
 }
 
+/// What reading a configuration file gave.
+enum Read {
+    Doc(toml_edit::DocumentMut),
+    /// Missing, not a regular file, or not TOML.
+    Skip,
+    /// Larger than [`MAX_CONFIG_BYTES`] or than what is left of the chain's
+    /// budget.
+    TooLarge,
+}
+
 /// One configuration file, if it is a regular file (following links, as
 /// cargo does) of a sane size and TOML. A link to `/dev/zero` or a FIFO is
-/// not read: this runs on every start, in any checkout.
-fn read_config(file: &Path) -> Option<toml_edit::DocumentMut> {
+/// not read: this runs on every start, in any checkout. `budget`: bytes
+/// still to parse for this chain, lowered by what is read.
+fn read_config(file: &Path, budget: &mut u64) -> Read {
     use std::io::Read as _;
-    let meta = std::fs::metadata(file).ok()?;
-    if !meta.is_file() || meta.len() > crate::fsx::MAX_READ {
-        return None;
+    let Ok(meta) = std::fs::metadata(file) else {
+        return Read::Skip;
+    };
+    if !meta.is_file() {
+        return Read::Skip;
+    }
+    let max = MAX_CONFIG_BYTES.min(*budget);
+    if meta.len() > max {
+        return Read::TooLarge;
     }
     let mut text = String::new();
-    std::fs::File::open(file)
-        .ok()?
-        .take(crate::fsx::MAX_READ)
-        .read_to_string(&mut text)
-        .ok()?;
-    text.parse().ok()
+    let Ok(f) = std::fs::File::open(file) else {
+        return Read::Skip;
+    };
+    if f.take(max + 1).read_to_string(&mut text).is_err() {
+        return Read::Skip;
+    }
+    // The file may have grown since its size was read.
+    if text.len() as u64 > max {
+        return Read::TooLarge;
+    }
+    *budget -= text.len() as u64;
+    text.parse().map_or(Read::Skip, Read::Doc)
 }
 
 /// A shell function (sh, bash, zsh) that sends `cargo phurax …` to the
@@ -301,6 +360,41 @@ mod tests {
         std::os::unix::fs::symlink("/dev/zero", cargo.join("config.toml")).unwrap();
         std::fs::write(cargo.join("config"), "include = [\"/dev/zero.toml\"]\n").unwrap();
         assert!(alias_sources(&root.path().join("p"), None, None).is_empty());
+    }
+
+    /// F-015: a configuration too large to parse here is named as one
+    /// that may define the alias (cargo reads it whole), and a long chain
+    /// of includes is parsed only up to its budget.
+    #[test]
+    fn large_configurations_are_named_unparsed() {
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join("p");
+        let cargo = project.join(".cargo");
+        std::fs::create_dir_all(&cargo).unwrap();
+        let filler = |n: u64| "[t]\n".to_string() + &"# x\n".repeat((n / 4) as usize);
+        std::fs::write(
+            cargo.join("config.toml"),
+            filler(MAX_CONFIG_BYTES) + "[alias]\nphurax = \"x\"\n",
+        )
+        .unwrap();
+        let found = alias_sources(&project, None, None);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].contains("too large to check"), "{found:?}");
+        // Eight files of 100 KiB: what is past the budget is not parsed.
+        let names: Vec<String> = (0..8).map(|i| format!("\"f{i}.toml\"")).collect();
+        std::fs::write(
+            cargo.join("config.toml"),
+            format!("include = [{}]\n", names.join(",")),
+        )
+        .unwrap();
+        for i in 0..8 {
+            std::fs::write(cargo.join(format!("f{i}.toml")), filler(100 << 10)).unwrap();
+        }
+        let files = with_includes(&cargo.join("config.toml"));
+        assert_eq!(files.len(), 9, "{files:?}");
+        let parsed = files.iter().filter(|(_, a)| *a == Alias::None).count();
+        assert_eq!(parsed, 1 + 5, "{files:?}");
+        assert_eq!(alias_sources(&project, None, None).len(), 3);
     }
 
     #[test]

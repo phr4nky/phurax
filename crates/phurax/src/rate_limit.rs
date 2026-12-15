@@ -55,6 +55,11 @@ const WINDOW_SECS: u64 = 60;
 /// Default network size of an IPv6 client.
 const IPV6_PREFIX: u8 = 64;
 
+/// How many times its `#[rate_limit]` the requests of all principals from
+/// one client address (network) may make of an endpoint: each principal
+/// has the limit, and own accounts cannot multiply it without end.
+const ACCOUNTS_PER_ADDRESS: u64 = 10;
+
 /// The counter key of a client address: IPv4 (also IPv4-mapped IPv6) as
 /// is, IPv6 as its `/prefix` network, so the addresses of one network
 /// share one budget.
@@ -895,39 +900,54 @@ pub async fn __endpoint(
         .unwrap_or_else(fallback_limits);
     // The counter's owner, kept apart from its name: a subject that
     // contains `:ip:` is still that principal's.
-    let (who, owner) = match (
-        req.extensions().get::<Principal>(),
-        req.extensions().get::<phurax_web::hardening::ClientIp>(),
-    ) {
-        (Some(p), _) => {
-            let who = format!("principal:{}", p.subject);
-            (who.clone(), who)
-        }
-        (None, Some(ip)) => (
+    let ip = req.extensions().get::<phurax_web::hardening::ClientIp>();
+    let address = ip.map(|ip| {
+        (
             address_key(ip.0, limits.ipv6_prefix),
             network_owner(ip.0, limits.ipv6_prefix),
-        ),
+        )
+    });
+    let mut counters = Vec::with_capacity(2);
+    match (req.extensions().get::<Principal>(), &address) {
+        (Some(p), address) => {
+            let who = format!("principal:{}", p.subject);
+            counters.push((who.clone(), who, limit.max));
+            // F-014: accounts of one client share a budget of their own
+            // too, or each further account would add the whole limit.
+            if let Some((key, owner)) = address {
+                counters.push((
+                    format!("principals:{key}"),
+                    owner.clone(),
+                    limit.max.saturating_mul(ACCOUNTS_PER_ADDRESS),
+                ));
+            }
+        }
+        (None, Some((key, owner))) => counters.push((key.clone(), owner.clone(), limit.max)),
         // No address known (e.g. in-process tests): one shared counter.
-        (None, None) => ("anonymous".to_string(), "anonymous".to_string()),
-    };
+        (None, None) => counters.push(("anonymous".into(), "anonymous".into(), limit.max)),
+    }
     let period = limit.period_secs.max(1);
     let now = unix_now();
     let window = now / period;
     let scope = format!("endpoint:{action}");
-    let key = format!("{scope}:{who}");
-    let n = limits
-        .hit_period(
-            RateKey {
-                key: &key,
-                owner: &owner,
-                scope: &scope,
-            },
-            window,
-            period,
-            limit.max,
-        )
-        .await;
-    if n <= limit.max {
+    let mut over = false;
+    for (who, owner, max) in &counters {
+        let key = format!("{scope}:{who}");
+        let n = limits
+            .hit_period(
+                RateKey {
+                    key: &key,
+                    owner,
+                    scope: &scope,
+                },
+                window,
+                period,
+                *max,
+            )
+            .await;
+        over |= n > *max;
+    }
+    if !over {
         return next.run(req).await;
     }
     let retry_after = ((window + 1) * period).saturating_sub(now).max(1);

@@ -840,6 +840,14 @@ impl Leaks {
         if let Some((begin, _)) = markup::open_construct(held) {
             cut = cut.min(begin);
         }
+        // Nor is a complete image or tag cut in two: withholding a leak in
+        // its second piece could move where it ends (F-020).
+        while !held.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        if let Some(begin) = markup::construct_across(held, cut) {
+            cut = begin;
+        }
         while !held.is_char_boundary(cut) {
             cut -= 1;
         }

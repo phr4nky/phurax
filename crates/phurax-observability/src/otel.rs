@@ -409,7 +409,7 @@ pub(crate) fn log_layer(config: &Config) -> Result<Option<(LogLayer, Option<Stri
         )
         .build();
     let provider = SdkLoggerProvider::builder()
-        .with_log_processor(processor)
+        .with_log_processor(CutLogs::new(processor))
         .with_resource(resource(&cfg))
         .build();
     let layer = OpenTelemetryTracingBridge::new(&provider);
@@ -473,7 +473,7 @@ where
         )
         .build();
     let provider = SdkTracerProvider::builder()
-        .with_span_processor(processor)
+        .with_span_processor(CutSpans(processor))
         .with_sampler(Sampler::ParentBased(Box::new(Sampler::TraceIdRatioBased(
             ratio,
         ))))
@@ -644,12 +644,320 @@ pub fn continue_trace_from<'a>(
     }
 }
 
+/// The longest string a queued log record or span keeps (bytes), as the
+/// audit trail and security events cut theirs: a record waits in the
+/// export queue (2048 of them) while the collector is slow or down, and
+/// request-derived fields (a path of up to 64 KiB) would otherwise make
+/// the queue hold that much each.
+const MAX_QUEUED_STRING: usize = 2048;
+
+/// `text` cut to [`MAX_QUEUED_STRING`] bytes at a character boundary, with
+/// `…` to show it was cut.
+fn cut(text: &str) -> Option<String> {
+    if text.len() <= MAX_QUEUED_STRING {
+        return None;
+    }
+    let mut end = MAX_QUEUED_STRING;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    Some(format!("{}…", &text[..end]))
+}
+
+/// Cuts every string of a log value; `true` if one was cut.
+fn cut_any(value: &mut opentelemetry::logs::AnyValue) -> bool {
+    use opentelemetry::logs::AnyValue;
+    match value {
+        AnyValue::String(s) => match cut(s.as_str()) {
+            Some(c) => {
+                *s = c.into();
+                true
+            }
+            None => false,
+        },
+        AnyValue::Bytes(b) if b.len() > MAX_QUEUED_STRING => {
+            b.truncate(MAX_QUEUED_STRING);
+            true
+        }
+        AnyValue::ListAny(items) => items.iter_mut().fold(false, |c, v| cut_any(v) | c),
+        AnyValue::Map(map) => map.values_mut().fold(false, |c, v| cut_any(v) | c),
+        _ => false,
+    }
+}
+
+fn any_too_long(value: &opentelemetry::logs::AnyValue) -> bool {
+    use opentelemetry::logs::AnyValue;
+    match value {
+        AnyValue::String(s) => s.as_str().len() > MAX_QUEUED_STRING,
+        AnyValue::Bytes(b) => b.len() > MAX_QUEUED_STRING,
+        AnyValue::ListAny(items) => items.iter().any(any_too_long),
+        AnyValue::Map(map) => map.values().any(any_too_long),
+        _ => false,
+    }
+}
+
+/// Cuts the strings of every log record before the batch processor queues
+/// it (see [`MAX_QUEUED_STRING`]).
+#[derive(Debug)]
+struct CutLogs<P> {
+    inner: P,
+    /// An empty record, for one whose attributes must be cut: the SDK has
+    /// no way to change an attribute in place.
+    empty: opentelemetry_sdk::logs::SdkLogRecord,
+}
+
+impl<P> CutLogs<P> {
+    fn new(inner: P) -> Self {
+        use opentelemetry::logs::{Logger as _, LoggerProvider as _};
+        let empty = SdkLoggerProvider::builder()
+            .build()
+            .logger("phurax")
+            .create_log_record();
+        Self { inner, empty }
+    }
+
+    fn cut_record(&self, data: &mut opentelemetry_sdk::logs::SdkLogRecord) {
+        use opentelemetry::logs::LogRecord as _;
+        if let Some(body) = data.body()
+            && any_too_long(body)
+        {
+            let mut body = body.clone();
+            cut_any(&mut body);
+            data.set_body(body);
+        }
+        if !data.attributes_iter().any(|(_, v)| any_too_long(v)) {
+            return;
+        }
+        let mut out = self.empty.clone();
+        if let Some(name) = data.event_name() {
+            out.set_event_name(name);
+        }
+        if let Some(target) = data.target() {
+            out.set_target(target.clone());
+        }
+        if let Some(t) = data.timestamp() {
+            out.set_timestamp(t);
+        }
+        if let Some(t) = data.observed_timestamp() {
+            out.set_observed_timestamp(t);
+        }
+        if let Some(t) = data.severity_text() {
+            out.set_severity_text(t);
+        }
+        if let Some(n) = data.severity_number() {
+            out.set_severity_number(n);
+        }
+        if let Some(body) = data.body() {
+            out.set_body(body.clone());
+        }
+        if let Some(c) = data.trace_context() {
+            out.set_trace_context(c.trace_id, c.span_id, c.trace_flags);
+        }
+        for (key, value) in data.attributes_iter() {
+            let mut value = value.clone();
+            cut_any(&mut value);
+            out.add_attribute(key.clone(), value);
+        }
+        *data = out;
+    }
+}
+
+impl<P: opentelemetry_sdk::logs::LogProcessor> opentelemetry_sdk::logs::LogProcessor
+    for CutLogs<P>
+{
+    fn emit(
+        &self,
+        data: &mut opentelemetry_sdk::logs::SdkLogRecord,
+        scope: &opentelemetry::InstrumentationScope,
+    ) {
+        self.cut_record(data);
+        self.inner.emit(data, scope);
+    }
+
+    fn force_flush(&self) -> OTelSdkResult {
+        self.inner.force_flush()
+    }
+
+    fn shutdown_with_timeout(&self, timeout: Duration) -> OTelSdkResult {
+        self.inner.shutdown_with_timeout(timeout)
+    }
+
+    fn event_enabled(
+        &self,
+        level: opentelemetry::logs::Severity,
+        target: &str,
+        name: Option<&str>,
+    ) -> bool {
+        self.inner.event_enabled(level, target, name)
+    }
+
+    fn set_resource(&mut self, resource: &Resource) {
+        self.inner.set_resource(resource);
+    }
+}
+
+/// Cuts every string of a span attribute value.
+fn cut_value(value: &mut opentelemetry::Value) {
+    use opentelemetry::{Array, Value};
+    match value {
+        Value::String(s) => {
+            if let Some(c) = cut(s.as_str()) {
+                *s = c.into();
+            }
+        }
+        Value::Array(Array::String(items)) => {
+            for s in items {
+                if let Some(c) = cut(s.as_str()) {
+                    *s = c.into();
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Cuts the strings of every span (attributes, event names and attributes)
+/// before the batch processor queues it (see [`MAX_QUEUED_STRING`]).
+#[derive(Debug)]
+struct CutSpans<P>(P);
+
+impl<P: opentelemetry_sdk::trace::SpanProcessor> opentelemetry_sdk::trace::SpanProcessor
+    for CutSpans<P>
+{
+    fn on_start(&self, span: &mut opentelemetry_sdk::trace::Span, cx: &opentelemetry::Context) {
+        self.0.on_start(span, cx);
+    }
+
+    fn on_end(&self, mut span: opentelemetry_sdk::trace::SpanData) {
+        if let Some(c) = cut(&span.name) {
+            span.name = c.into();
+        }
+        for kv in &mut span.attributes {
+            cut_value(&mut kv.value);
+        }
+        for event in &mut span.events.events {
+            if let Some(c) = cut(&event.name) {
+                event.name = c.into();
+            }
+            for kv in &mut event.attributes {
+                cut_value(&mut kv.value);
+            }
+        }
+        for link in &mut span.links.links {
+            for kv in &mut link.attributes {
+                cut_value(&mut kv.value);
+            }
+        }
+        self.0.on_end(span);
+    }
+
+    fn force_flush(&self) -> OTelSdkResult {
+        self.0.force_flush()
+    }
+
+    fn shutdown_with_timeout(&self, timeout: Duration) -> OTelSdkResult {
+        self.0.shutdown_with_timeout(timeout)
+    }
+
+    fn set_resource(&mut self, resource: &Resource) {
+        self.0.set_resource(resource);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn config(text: &str) -> Config {
         Config::from_toml_str(text, phurax_core::Profile::Prod).unwrap()
+    }
+
+    /// Keeps what reaches it, as the batch processor's queue would.
+    #[derive(Debug, Default, Clone)]
+    struct Kept {
+        logs: std::sync::Arc<Mutex<Vec<opentelemetry_sdk::logs::SdkLogRecord>>>,
+        spans: std::sync::Arc<Mutex<Vec<opentelemetry_sdk::trace::SpanData>>>,
+    }
+
+    impl opentelemetry_sdk::logs::LogProcessor for Kept {
+        fn emit(
+            &self,
+            data: &mut opentelemetry_sdk::logs::SdkLogRecord,
+            _: &opentelemetry::InstrumentationScope,
+        ) {
+            self.logs.lock().unwrap().push(data.clone());
+        }
+        fn force_flush(&self) -> OTelSdkResult {
+            Ok(())
+        }
+        fn shutdown_with_timeout(&self, _: Duration) -> OTelSdkResult {
+            Ok(())
+        }
+    }
+
+    impl opentelemetry_sdk::trace::SpanProcessor for Kept {
+        fn on_start(&self, _: &mut opentelemetry_sdk::trace::Span, _: &opentelemetry::Context) {}
+        fn on_end(&self, span: opentelemetry_sdk::trace::SpanData) {
+            self.spans.lock().unwrap().push(span);
+        }
+        fn force_flush(&self) -> OTelSdkResult {
+            Ok(())
+        }
+        fn shutdown_with_timeout(&self, _: Duration) -> OTelSdkResult {
+            Ok(())
+        }
+    }
+
+    /// F-027: log records and spans hold request-derived strings cut to
+    /// 2048 bytes while they wait for the collector; the rest stays.
+    #[test]
+    fn queued_records_keep_strings_cut() {
+        use opentelemetry::logs::{AnyValue, LogRecord as _, Logger as _, LoggerProvider as _};
+        use opentelemetry::trace::{Span as _, Tracer as _};
+        let long = format!("/{}", "é".repeat(40_000));
+        let kept = Kept::default();
+        let provider = SdkLoggerProvider::builder()
+            .with_log_processor(CutLogs::new(kept.clone()))
+            .build();
+        let logger = provider.logger("t");
+        let mut record = logger.create_log_record();
+        record.set_body(AnyValue::String(long.clone().into()));
+        record.set_severity_text("WARN");
+        record.add_attribute("path", long.clone());
+        record.add_attribute("status", 429i64);
+        logger.emit(record);
+        let logs = kept.logs.lock().unwrap();
+        let r = &logs[0];
+        let size = |v: &AnyValue| match v {
+            AnyValue::String(s) => s.as_str().len(),
+            _ => 0,
+        };
+        assert!(size(r.body().unwrap()) <= MAX_QUEUED_STRING + 3);
+        assert_eq!(r.severity_text(), Some("WARN"));
+        let attrs: Vec<_> = r.attributes_iter().collect();
+        assert_eq!(attrs.len(), 2);
+        assert!(
+            size(&attrs[0].1) <= MAX_QUEUED_STRING + 3,
+            "{}",
+            size(&attrs[0].1)
+        );
+        assert!(matches!(attrs[0].1, AnyValue::String(ref s) if s.as_str().starts_with("/é")));
+        assert_eq!(attrs[1].1, AnyValue::Int(429));
+        drop(logs);
+
+        let provider = SdkTracerProvider::builder()
+            .with_span_processor(CutSpans(kept.clone()))
+            .build();
+        let tracer = provider.tracer("t");
+        let mut span = tracer.start("request");
+        span.set_attribute(opentelemetry::KeyValue::new("path", long.clone()));
+        span.add_event(long.clone(), vec![opentelemetry::KeyValue::new("p", long)]);
+        span.end();
+        let spans = kept.spans.lock().unwrap();
+        let s = &spans[0];
+        assert!(s.attributes[0].value.as_str().len() <= MAX_QUEUED_STRING + 3);
+        assert!(s.events.events[0].name.len() <= MAX_QUEUED_STRING + 3);
+        assert!(s.events.events[0].attributes[0].value.as_str().len() <= MAX_QUEUED_STRING + 3);
     }
 
     #[test]
