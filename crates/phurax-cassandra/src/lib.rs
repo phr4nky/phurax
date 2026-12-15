@@ -37,6 +37,7 @@
 //! # password = "…"             # replaces the URL's password (PHURAX_DB_PASSWORD, secrets)
 //! # keyspace = "app"           # replaces the URL's path
 //! # local_datacenter = "dc1"   # prefer the nodes of this datacenter
+//! # serial_consistency = "local_serial"  # default "serial": conditional writes agree across datacenters
 //! # tls = true                 # TLS with the system roots, network.ca_certs and tls_ca
 //! # tls_ca = "/etc/ssl/cassandra-ca.pem"
 //! migrate_at_start = true      # default: true in dev/test, false in prod
