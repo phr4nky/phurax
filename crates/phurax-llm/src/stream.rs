@@ -1067,7 +1067,7 @@ mod tests {
         );
         assert_eq!(
             redaction.restore("card [CARD_1] 9 ok"),
-            "card [CARD_1] 9 ok"
+            "card 4111111111111111 9 ok"
         );
     }
 
