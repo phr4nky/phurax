@@ -814,6 +814,9 @@ All notable changes to this project are documented here. The format follows
   every parsed cargo configuration of an `include` chain (64 files of 4 MiB: tens of GB) and left
   files over 4 MiB out although cargo reads them. It now parses at most 128 KiB a file and 512 KiB
   a chain, one file at a time, and names a file it does not parse as one that may define the alias.
+- Observability: with OTLP export on and the collector slow or down, the log and span export queues
+  (2048 entries each) kept request-derived strings uncut, such as request paths of up to 64 KiB.
+  Strings of queued log records and spans are now cut to 2048 bytes, as in the audit trail.
 - Rate limits: `#[rate_limit]` counted only per principal when a credential came along, so each
   further own account (or API key) from one client added the whole limit of an endpoint. All
   principals of one client address (network) now share ten times the limit as well.
