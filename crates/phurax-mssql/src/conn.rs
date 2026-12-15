@@ -656,6 +656,8 @@ mod tests {
             "DECLARE @n INT; SET @n = 1; SELECT @n",
             "SELECT 'BEGIN TRAN; SET NOCOUNT ON' AS note",
             "SELECT [transaction], [cursor] FROM t",
+            // The lock a scoped delete takes before its owner check.
+            "SELECT [id] FROM [t] WITH (UPDLOCK, HOLDLOCK) WHERE [id] = @P1",
         ] {
             assert!(!changes_session(sql), "{sql}");
         }

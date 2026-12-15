@@ -159,8 +159,9 @@ The `oidc` extension verifies bearer tokens against your identity provider's JWK
   mobile apps whose ID tokens carry the API's audience (`id_token_clients = ["my-spa"]`); it is
   not on by default there because providers whose access tokens carry none of these claims would
   be refused. Further providers (`[auth.oidc.issuers.<name>]`) have their own list, empty by
-  default. Outside dev/test, every provider whose check is off only because the key is unset is
-  named in a startup warning; setting the key (to the client ids, or `[]`) silences it;
+  default. Outside dev/test, the application does not start while a provider's check is off only
+  because the key is unset; set it to the client ids, or to `[]` to accept the risk (dev/test only
+  warn);
 - tokens bound to a client certificate (`cnf.x5t#S256`, RFC 8705) are accepted only over a TLS
   connection presenting that certificate;
 - tokens of `[auth.oidc]` whose `sub` or tenant starts with `oidc:`, `mtls:` or `api-key:` are
@@ -481,9 +482,10 @@ What every call gets:
   right around it would make the value part of another e-mail address or host
   (`[EMAIL_1].evil.example`, `[IBAN_1]@evil.example`, `x.[EMAIL_1]`; streams hold a placeholder back
   until the next characters decide this, at most 256 bytes, or the answer ends). There a placeholder
-  stays a placeholder, also across stream pieces; `<[EMAIL_1]>` alone gets the value back. A value
-  with a markup character (`` < > " ' ` = [ ] \ ``, or a leading `(` or trailing `)`) is never put
-  back, and an own pattern that can match one (`TICKET-\\S+`, `.+`) is a startup error: name the
+  stays a placeholder, also across stream pieces, and in a structured answer, in a string that
+  continues a URL begun in the string before it; `<[EMAIL_1]>` alone gets the value back. A value
+  with a markup character (`` < > " ' ` = [ ] \ ! ``, or a leading `(` or trailing `)`) is never
+  put back, and an own pattern that can match one (`TICKET-\\S+`, `.+`) is a startup error: name the
   characters instead (`TICKET-[A-Za-z0-9-]+`). The built-in patterns match ASCII digits only.
   Invisible and bidirectional control characters are removed from the messages.
 - **Answers are checked before they leave.** Secrets (private keys, AWS, GitHub, Anthropic,
@@ -497,7 +499,8 @@ What every call gets:
   answers hold back the last 48 bytes and the word being written (a word past 8 KiB goes out in
   part, but never through a JSON web token or connection string), so a secret never goes out in
   part. Keys of `[llm.models]` kept in the secret store are withheld at their current value, also
-  after a rotation. `extract` checks the decoded JSON as well (every string, key and number), so
+  after a rotation. `extract` checks the decoded JSON as well (every string, key and number, one by
+  one and joined in the order they are written, so an image split across strings is found), so
   JSON escapes cannot hide what the text check would find; card numbers written as JSON numbers
   are found too and replaced by the withheld string.
 - **No data out through images.** Images and HTML in answers that would make a frontend load
@@ -510,7 +513,8 @@ What every call gets:
   `<meta>`. When the answer has an image, reference definitions (`[1]: https://…`) to other hosts
   are withheld too; a stream that has sent such a definition withholds every later image. Text that steers the model could otherwise put conversation data into a URL
   that the frontend fetches. Targets are judged as a renderer reads them, with character references
-  such as `&#58;` (any number of leading zeros) and Markdown escapes decoded, at any length;
+  such as `&#58;` (any number of leading zeros, and HTML's legacy names without `;`, `&amp#58;`)
+  and Markdown escapes decoded, at any length;
   anything the guard cannot read whole, or that CommonMark and HTML read differently (such as an
   HTML attribute value across lines, which a renderer may end in Markdown), is withheld,
   and what is left is checked again. In streams, an unfinished image, tag or link is held back;
@@ -533,6 +537,10 @@ What every call gets:
   a cache read counts a tenth (Anthropic) or half (others), a cache write a quarter more (double
   for `"1h"`). `reply.usage` has `cache_read_tokens`, `cache_write_tokens` and `counted_tokens`.
   Keep the system prompt the same for every call (no dates, names or ids in it) so it caches.
+  A tenant's conversations (chats with a tenant, e.g. of a logged-in principal with one) are
+  cached up to their last turn only when `cache` is set explicitly: the provider's cache is shared
+  by everything sent under one API key, and a cache hit (cheaper, faster) would confirm another
+  tenant's exact guess. Keep tenant data out of the system prompt if it must not be cached.
 - **Fallback.** A model that is unavailable (timeout, `429`, `5xx`, overloaded) or refuses hands
   over to the next model in its `fallback` list; `4xx` errors do not fall back. Anthropic models
   that support it also fall back on refusals server-side (`server_fallback = false` turns it off).
@@ -745,7 +753,8 @@ pub struct OrderAgent;
 
 ```toml
 [llm.approvals]
-mode = "auto"           # default; "human": every call waits for a person
+mode = "auto"           # default in dev/test only (required elsewhere);
+                        # "human": every call waits for a person
 reviewer = "haiku"      # a [llm.models] key; default: the agent's model
 
 [llm.approvals.policies]
@@ -760,8 +769,8 @@ OrderAgent = "Cancel only orders the customer names, at most one per request."
   try to talk the reviewer into the call (claiming the user agreed, say): the reviewer is a model,
   not a proof. Use `mode = "human"` for calls that must never be argued into. A failed review
   counts as unsure. The user's own words can still talk
-  a model round: in prod, an agent with `approve` tools logs a startup warning while `mode` is
-  left unset; set `mode = "human"`, or `mode = "auto"` to keep the reviewer and silence it.
+  a model round: outside dev and test, an agent with `approve` tools does not start while `mode`
+  is left unset; set `mode = "human"`, or knowingly `mode = "auto"` to keep the reviewer.
 - **A person only when unsure.** If the reviewer is unsure and the agent names `approvers`, the
   run pauses; without `approvers` an unsure call is refused and nobody ever waits.
 - The reviewer's tokens count against the caller's budget and use, like every other call.
@@ -788,8 +797,8 @@ let reply = self.agent.approval_reply(&principal, &id).await?;
 - **The answer is the caller's.** The continued run uses the caller's rights and puts its data
   back, so `approve` and `reject` give the approver only the outcome (steps, usage, the next
   waiting call) with an empty `text`. The caller gets the full answer once with
-  `approval_reply` (same subject and tenant, within `ttl_secs`; `404` for anyone else, before
-  the decision and on a second fetch).
+  `approval_reply` (same subject, tenant and identity source, within `ttl_secs`; `404` for anyone
+  else, before the decision and on a second fetch).
 - **Four eyes.** Only a principal with one of the `approvers` roles decides, never the caller
   itself (not its subject, nor a credential with the same verified `email` claim), and only in
   the caller's tenant (`403` otherwise); a call of a caller without a tenant is decided only by
@@ -1130,11 +1139,13 @@ let hits = self.knowledge.search(Some(&principal), "refunds", 10).await?;   // p
   deeper than 32 or are drawn more than 100,000 times, whose page tree loops, or that is encrypted
   with object streams (save it without encryption), is refused with `400`; extracted text is cut at
   `max_pdf_text_bytes` (8 MiB). The work of loading and the work the parser will repeat (each
-  XObject draw, each `/Contents` reference of a page, fonts per page, colour profiles) count
-  together against `max_pdf_work_bytes` (1 GiB); more than that or `max_pdf_pages` (2000) is refused
-  with `400`. A parse peaks at about twice its work budget and two run at once: on Linux the budget
-  is lowered at startup, with a warning, so that both fit in half of the memory the process may use
-  (64 MiB under the 512Mi of `cargo-phurax kube`): the tightest memory limit of its own cgroup or
+  XObject draw, each `/Contents` reference of a page, fonts per page, colour profiles, soft masks
+  copied at every `q`) count together against `max_pdf_work_bytes` (1 GiB); more than that or
+  `max_pdf_pages` (2000) is refused with `400`. A parse peaks at about twice its work budget and two
+  run at once: on Linux the budget, and `max_pdf_decompressed_bytes` with it (every stream is
+  decoded once to check it), is lowered at startup, with a warning, so that both fit in half of the
+  memory the process may use (64 MiB under the 512Mi of `cargo-phurax kube`): the tightest memory
+  limit of its own cgroup or
   any cgroup above it (cgroup v2 or v1, found through `/proc/self/cgroup`, so a systemd
   `MemoryMax` or a container without its own cgroup namespace counts too) and the host's memory.
   Where neither can be read (not Linux) the configured budget is used as it is. Give the process
@@ -1484,7 +1495,9 @@ max_request_bytes = 1048576      # read to fingerprint a request (default http.m
   `422`. A retry while the first request still runs gets `409` with `Retry-After`.
 - **Failures are not kept:** `5xx`, `408`, `409`, `425` and `429` release the key, and so does a
   request that was cancelled or panicked, so the retry runs again. Make such handlers
-  transactional. Other client errors (`4xx`) are kept like successes.
+  transactional. Other client errors (`4xx`) are kept like successes, but those of anonymous
+  callers for 5 minutes at most: any request gets one, so they would let anonymous clients fill
+  the store for `ttl_secs`. A later retry runs again.
 - **Large responses:** a response over `max_response_bytes`, or over what is left of the caller's
   `max_memory_bytes_per_caller` in the memory store (655 KiB by default), is sent but not kept. The
   key stays used and a retry gets `409` instead of a second run, so return an id and let the client
@@ -1515,8 +1528,10 @@ max_request_bytes = 1048576      # read to fingerprint a request (default http.m
   holding nothing still gets a key. Refusals are counted
   (`http_server_idempotency_store_full_total`, `reason` = `caller_share`, `network_share`,
   `anonymous_share`, `store_full`) and logged. A few hundred accounts still fill the memory store
-  until their keys expire, and an integration that sends more than its share of keys per
-  `ttl_secs` gets `429`, so in prod the memory store logs a warning at startup. Use `redis`
+  until their keys expire, anonymous clients from a few dozen networks the anonymous half (with
+  successful answers, or with client errors for as long as they keep sending), and an integration
+  that sends more than its share of keys per `ttl_secs` gets `429`, so in prod the memory store logs
+  a warning at startup. Use `redis`
   (shared; key names are SHA-256 hashes, the values hold the kept responses; Redis 5+) for endpoints with
   side effects, with many clients or with more than one instance. The store fails closed: while it
   is unreachable, requests with a key get `503`. A running request holds its key for the request
@@ -1626,8 +1641,13 @@ addresses. Configuration errors name the key, never the value you set.
   verified identities, not addresses. Users behind one NAT don't share a budget, and changing
   addresses doesn't buy one user more. A request refused by `per_principal` does not count
   toward `per_tenant`, so one member over its own limit cannot lock the rest of its tenant out.
-  Principals that an endpoint attaches itself, after the global layers ran (a redeemed WebSocket
-  ticket, the subject of a signed link), are counted there against both limits.
+  Principals that an endpoint attaches itself, after the global layers ran, are counted there: a
+  redeemed WebSocket ticket as its subject, against both limits; the holder of a signed link in the
+  link's own namespace (signing key, subject and client network), so a link cannot spend the budget
+  of the user it was made for.
+- **Public endpoints:** on a `#[permit_all]` endpoint with `#[rate_limit]` (a login), every request
+  also counts against its client address, with or without a token: own accounts' tokens do not add
+  budgets.
 - **Over the limit:** the answer is `429` with `Retry-After`. Each refusal is written to the
   `phurax::audit` log and counted in `http_server_rate_limited_total{scope}`.
 - **Shared counters:** `store = "redis"` shares the counters between instances. Keys hold SHA-256
@@ -1944,8 +1964,9 @@ rp_id = "example.com"                    # the domain the passkeys belong to
 origins = ["https://app.example.com"]    # pages that run the ceremonies
 rp_name = "Example"
 user_verification = "required"           # or "preferred"
-snapshot_max_age_secs = 604800           # refuse passkey logins once the last identity-provider
-                                         # login is older (7 days); passkey logins do not renew it
+snapshot_max_age_secs = 604800           # refuse passkey logins and end passkey sessions once
+                                         # the last identity-provider login is older (7 days);
+                                         # passkey logins do not renew it
 register_max_auth_age_secs = 300         # adding a passkey needs a login this recent (30..=86400)
 ```
 
@@ -2030,7 +2051,12 @@ allowed_types = ["image/png", "image/jpeg", "application/pdf"]   # default: imag
   be an image or plain text. They are recognised wherever they appear in a text file (any case,
   any element, comments, processing instructions), also after the first bytes while the file is
   read: text, CSV, Markdown or JSON uploads that contain HTML tags are refused with `415`. Any
-  element with an event-handler attribute (`on…`) counts as markup, whatever its name.
+  element with an event-handler attribute (`on…`) counts as markup, whatever its name. Text must
+  be UTF-8 without NUL bytes to its end, not only in its first bytes; a text start followed by
+  binary data is refused with `415` while it is read. An office type is checked in the archive,
+  not taken from the client: an OpenDocument file names its type in its first entry (`mimetype`),
+  an Office Open XML file holds `[Content_Types].xml` and a part in `word/`, `xl/` or `ppt/`; any
+  other ZIP is only `application/zip`.
 - **Limits as the bytes arrive.** Each file, the whole request, the number of files and fields
   are counted while reading (`413`), so an upload never fills memory or disk. Only endpoints that
   take `Uploads` accept bodies larger than `http.max_body_bytes`; every other endpoint keeps it,
@@ -2040,9 +2066,11 @@ allowed_types = ["image/png", "image/jpeg", "application/pdf"]   # default: imag
 - **No client paths.** `part.file_name()` is the last segment of the client's name without
   control or bidirectional characters (show it, never write to it). Its extension is the client's
   and may contradict the checked type (`x.html` holding a GIF): `part.safe_file_name()` and
-  `saved.safe_file_name()` add the type's extension when it does (`x.html.gif`), the name to use for
-  a download. `part.save(dir)` stores the
-  file under a random name, returns its size and SHA-256, removes a partial file when anything
+  `saved.safe_file_name()` add the type's extension when it does (`x.html.gif`) and replace `"`,
+  `\`, `;`, `,`, `=`, `*` and `%` with `_`: the name to use for a download, as the quoted
+  `filename="…"` of `Content-Disposition` (send non-ASCII names also as `filename*`).
+  `part.save(dir)` stores the file under a random name, returns its size and SHA-256, removes a
+  partial file when anything
   fails, and logs an audit event `upload.save`; on a text field it refuses with `400` (read it
   with `part.text()`). For other storage (S3 …) read
   `part.chunk().await?` piece by piece; `part.bytes()` and `part.text()` read small parts whole.
@@ -2175,7 +2203,8 @@ ticket_store = "memory"  # or "redis"
 
 ### TLS and mTLS between services
 
-`cargo-phurax add tls`. The application terminates TLS itself, for traffic that must stay
+`cargo-phurax add tls`. Without the feature, `[server.tls]` and `[auth.mtls]` are a start error,
+not ignored. The application terminates TLS itself, for traffic that must stay
 encrypted inside the cluster (no sidecar, no plaintext hop after the ingress), and verified client
 certificates become principals, so services pass the same access rules as users:
 
@@ -2274,7 +2303,8 @@ async fn list(&self, principal: Principal) -> Result<Vec<Invoice>> { … }   // 
 
 ### HTTP/3
 
-`cargo-phurax add http3`. The same router is also served over QUIC on a UDP port:
+`cargo-phurax add http3`. Without the feature, `[server.http3] enabled = true` is a start error.
+The same router is also served over QUIC on a UDP port:
 
 ```toml
 [server.http3]
@@ -2667,7 +2697,8 @@ Server-side request forgery is refused by default:
   `allow_private_networks = true` switches the check off.
 - Response bodies are limited (`max_response_bytes`, 10 MiB) and requests time out (connect
   5 s, total 30 s). Upstream answers never reach your callers: timeouts, connection errors,
-  `429` and `5xx` become `503` (retryable with `#[retry]`), other `4xx` become `500`; the
+  `408`, `429` and `5xx` become `503` (retryable with `#[retry]`), other `4xx` become `500`
+  that `#[retry]` and `#[circuit_breaker]` leave alone (the upstream rejected the input); the
   upstream body is logged at debug level only.
 
 Defaults for all clients go in `[rest_client]`; the default `RestClient` (absolute URLs only) is
@@ -2743,9 +2774,11 @@ let stock: Stock = self.inventory.get("/stock/42").on_behalf_of(&principal).send
   (`azp`); with `actor = true` the application's client-credentials token is sent as
   `actor_token`, so providers that support it add an `act` claim.
 - **Explicit.** A client with only `token_exchange` refuses requests without `.on_behalf_of(…)`;
-  callers without an access token (API keys, test identities) get `403`. A refused exchange is
-  `503` with the OAuth2 error code; the provider's description, which may echo the token, is not
-  passed on.
+  callers without an access token (API keys, test identities) get `403`. An exchange refused for
+  the caller's token (`invalid_grant` …) is `500` and is neither retried nor counted by
+  `#[circuit_breaker]`; a refusal of the application's own credentials (`invalid_client` …) is
+  `503`. The log names the OAuth2 error code; the provider's description, which may echo the
+  token, is not passed on.
 - `Principal::access_token` holds the caller's token for this; it is never serialized and
   `Debug` prints `AccessToken(***)`.
 
@@ -3380,7 +3413,9 @@ impl Billing {
   accepts can be published and dead-lettered; give topics a broker-side `max.message.bytes` at
   least that large.
 - NATS: queue groups, or durable JetStream consumers with `messaging.nats.jetstream = true`
-  (publish waits for the stream's acknowledgement, consumers ack after handling); Kafka and NATS
+  (publish waits for the stream's acknowledgement, consumers ack after handling; one durable per
+  group and topic, named `<group>-<topic>` with `.` as `_`: two pairs with the same name, or a
+  durable on the server made for another topic or group, are a start error); Kafka and NATS
   Dev Services start automatically in dev and test.
 - Transport security: TLS and SASL (SCRAM, PLAIN over TLS) for Kafka, TLS/mTLS, token and
   user/password for NATS. In `prod` an unencrypted broker connection is a startup error unless
@@ -3843,12 +3878,14 @@ exclude = ["llm"]                          # leave out actions (`llm` covers `ll
   dropped fairly. Failures below High severity (refused requests and logins, rate limits) hold at
   most half of the queue, and all other events at most the other half. Each half only makes room
   within itself, so successes, account changes and audited actions never push out queued failures
-  and never take the room later failures need. Within each half every source (client address, an
-  IPv6 client by its /64; without one the user; without either the action) gets a fair share: a
-  source holding at least two more events than the new event's source loses its oldest one, else
-  the new event's source its own oldest, and a new source when all hold about as many is dropped
-  itself. So a flood from one source pushes out only its own events, and a flood from many sources
-  cannot push out events queued before it. The drops are counted
+  and never take the room later failures need. Within each half every network gets a fair share: a
+  source is the client address (an IPv6 client by its /64; without one the user; without either the
+  action), and the sources of one IPv6 /48 or IPv4 /24 share one network. The heaviest source of a
+  network holding at least two more events than the new event's network (and more than 8) loses its
+  oldest one, else the heaviest source of the new event's own network, and a new network when all
+  hold about as many is dropped itself. So a flood from one network, however many addresses it uses,
+  pushes out only its own events, and a flood from many networks leaves every network queued before
+  it at least 8 of its events. The drops are counted
   (`security_events_dropped_total`), and a `security_events.dropped` event (severity High, the
   count under `unmapped`) follows as soon as there is room.
 - `sink = "log"` writes each event as field `ocsf` on the log target `phurax::security_events`,
@@ -4064,7 +4101,7 @@ with the name of the variable to set.
 | `redis.url`            | Dev Service in dev/test                  |
 | `auth.oidc.issuer`     | Keycloak Dev Service in dev/test; `https` required in prod |
 | `auth.oidc.audience`   | required in prod                         |
-| `auth.oidc.id_token_clients` | `[auth.session] client_id` when sessions are on (`[]`: off) |
+| `auth.oidc.id_token_clients` | `[auth.session] client_id` when sessions are on; otherwise required outside dev/test (`[]`: off) |
 | `devservices.enabled`  | `true`                                   |
 | `openapi.public`       | `true` in dev/test; `false` in prod (`/q/openapi` answers `401` without a login) |
 | `openapi.swagger_ui`   | `true` in dev/test, `false` in prod      |

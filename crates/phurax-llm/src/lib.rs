@@ -614,9 +614,10 @@ pub struct LlmConfig {
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ApprovalsConfig {
-    /// `"auto"` (default: a reviewer model decides, a person only when it
-    /// is unsure and the agent names approvers) or `"human"` (always a
-    /// person).
+    /// `"auto"` (a reviewer model decides, a person only when it is unsure
+    /// and the agent names approvers) or `"human"` (always a person). The
+    /// default `"auto"` holds in dev and test only: elsewhere an agent with
+    /// `approve` tools does not start until `mode` is set.
     pub mode: Option<String>,
     /// The `[llm.models]` key of the reviewer (default: the agent's model).
     pub reviewer: Option<String>,
@@ -696,8 +697,11 @@ pub struct ModelConfig {
     pub server_fallback: Option<bool>,
     /// Anthropic: prompt caching, `"5m"` (default), `"1h"` or `"off"`. The
     /// system prompt and tools are cached, and conversations of more than
-    /// one message up to their last turn. OpenAI-compatible providers cache
-    /// on their own.
+    /// one message up to their last turn; a tenant's conversations only
+    /// when `cache` is set explicitly, as the provider's cache is shared by
+    /// all requests under one API key and a cache hit would confirm another
+    /// tenant's guess of a recent conversation. OpenAI-compatible providers
+    /// cache on their own.
     pub cache: Option<String>,
     /// Mock: the fixed answer (default: echo of the last user message).
     pub reply: Option<String>,
@@ -1903,6 +1907,7 @@ impl Prepared<'_> {
             max_tokens: llm.max_tokens_for(chat, route, self.admitted.purpose),
             schema: chat.schema.as_ref(),
             tools: &chat.tools,
+            tenant_scoped: chat.tenant.is_some(),
         }
     }
 
@@ -2067,6 +2072,7 @@ fn route(
             key,
             effort: m.effort.clone(),
             server_fallback: m.server_fallback.unwrap_or(true),
+            cache_tenants: m.cache.is_some(),
         }),
         "openai" => Box::new(provider::OpenAi {
             route: name.to_string(),

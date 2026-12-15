@@ -28,10 +28,12 @@
 //!   login (roles, tenant, permissions), refreshed at every such login; a
 //!   running passkey session reads it again at each request, so a newer
 //!   identity-provider login (say, after a demotion) reaches it at once. A
-//!   passkey login is refused once that login is older than
-//!   `snapshot_max_age_secs` (default 7 days): the user logs in at the
-//!   identity provider again, so a user disabled or demoted there loses the
-//!   old roles. Passkey logins never make the snapshot younger.
+//!   passkey login is refused, and a running passkey session ends (like an
+//!   expired one, whatever `[auth.session] max_age_secs` says), once that
+//!   login is older than `snapshot_max_age_secs` (default 7 days): the user
+//!   logs in at the identity provider again, so a user disabled or demoted
+//!   there loses the old roles. Passkey logins never make the snapshot
+//!   younger.
 //! - Adding or removing a passkey needs an authentication at the identity
 //!   provider at most `register_max_auth_age_secs` old (default 5 minutes;
 //!   `auth_time` of the access token or of the login's verified ID token,
@@ -287,15 +289,36 @@ impl Passkeys {
         self.cfg.register_max_auth_age_secs
     }
 
+    #[cfg(test)]
+    pub(crate) fn snapshot_max_age_secs(&self) -> u64 {
+        self.cfg.snapshot_max_age_secs
+    }
+
     /// Whether passkey `id` is still registered for `subject`.
     #[cfg(test)]
     pub(crate) async fn is_active(&self, subject: &str, id: &str) -> Result<bool> {
         Ok(self.active_snapshot(subject, id).await?.is_some())
     }
 
+    /// Whether `snapshot` (the user's last identity-provider login) is older
+    /// than `snapshot_max_age_secs`: the user may have been disabled or
+    /// demoted there since, so it no longer authorizes anything.
+    fn too_old(&self, snapshot: &Snapshot) -> bool {
+        now().saturating_sub(snapshot.taken) > self.cfg.snapshot_max_age_secs
+    }
+
+    /// When `snapshot` becomes too old (Unix seconds).
+    pub(crate) fn snapshot_expires(&self, snapshot: &Snapshot) -> u64 {
+        snapshot
+            .taken
+            .saturating_add(self.cfg.snapshot_max_age_secs)
+    }
+
     /// The current snapshot of `subject` (from the user's latest login through
-    /// the identity provider) if passkey `id` is still registered for them;
-    /// `None` once it was removed.
+    /// the identity provider) if passkey `id` is still registered for them
+    /// and that login is at most `snapshot_max_age_secs` old; `None` once the
+    /// passkey was removed or the login is too old. Every use of a passkey
+    /// session's principal goes through here, not only the passkey login.
     pub(crate) async fn active_snapshot(
         &self,
         subject: &str,
@@ -311,7 +334,14 @@ impl Passkeys {
             .get::<Credential>(&key("cred", id))
             .await?
             .is_some_and(|c| c.subject == subject);
-        Ok(registered.then_some(user.snapshot))
+        if !registered {
+            return Ok(None);
+        }
+        if self.too_old(&user.snapshot) {
+            tracing::info!(target: "phurax::audit", action = "session.passkey_snapshot_expired", subject, "passkey session ended: the identity-provider login behind it is too old");
+            return Ok(None);
+        }
+        Ok(Some(user.snapshot))
     }
 
     fn uv_required(&self) -> bool {
@@ -644,7 +674,7 @@ impl Passkeys {
         }
         // Roles from an old identity-provider login: the user may have been
         // disabled or demoted there since.
-        if now().saturating_sub(user.snapshot.taken) > self.cfg.snapshot_max_age_secs {
+        if self.too_old(&user.snapshot) {
             tracing::info!(target: "phurax::audit", action = "passkey.refused", ceremony = "login", subject = %cred.subject, reason = "identity-provider login too old", "passkey refused");
             return Err(Error::unauthorized(
                 "your last login at the identity provider is too old for a passkey login: \
@@ -850,7 +880,7 @@ pub(crate) mod tests {
     }
 
     /// Sets when alice's snapshot was taken.
-    async fn age_snapshot(pk: &Passkeys, taken: u64) {
+    pub(crate) async fn age_snapshot(pk: &Passkeys, taken: u64) {
         let k = key("user", "alice");
         let mut user: User = pk.get(&k).await.unwrap().unwrap();
         user.snapshot.taken = taken;

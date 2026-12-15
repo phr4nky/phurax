@@ -100,6 +100,12 @@ impl Table<'_> {
         )
     }
 
+    /// [`Table::find_by_id`] with the rows locked until the transaction
+    /// ends. Parameters: id, [tenant, tenant].
+    pub fn find_by_id_for_update(&self) -> String {
+        format!("{} FOR UPDATE", self.find_by_id())
+    }
+
     /// Parameters: [tenant, tenant].
     pub fn list_all(&self) -> String {
         format!(
@@ -315,6 +321,19 @@ mod tests {
         assert!(
             t.delete()
                 .ends_with(&format!(r#"WHERE "ID" = :1 AND {}"#, exact(2)))
+        );
+    }
+
+    #[test]
+    fn scoped_delete_locks_the_rows_it_checks() {
+        let t = table(Some("tenant"));
+        assert_eq!(
+            t.find_by_id_for_update(),
+            format!("{} FOR UPDATE", t.find_by_id())
+        );
+        assert!(
+            t.find_by_id_for_update()
+                .contains(&format!(r#"WHERE "ID" = :1 AND {}"#, exact(2)))
         );
     }
 

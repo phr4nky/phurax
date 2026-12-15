@@ -102,7 +102,9 @@ tenant_claim = "tid"
   tokens (`id_token_clients`, by default the `[auth.session] client_id`) must carry an access-token
   claim (`scope`, `scp`, `client_id`, `cid`, `azpacr`, `appidacr` or `token_use`). Give the API its
   own audience (an app registration of its own in Entra ID); set `id_token_clients = []` only if
-  your provider issues access tokens without any of these claims for that client.
+  your provider issues access tokens without any of these claims for that client. Without
+  `[auth.session]`, `id_token_clients` must be set outside dev/test (to the client ids, or `[]`),
+  and always under each `[auth.oidc.issuers.<name>]`, which never inherits it.
 
 Several providers, for example staff and partners:
 

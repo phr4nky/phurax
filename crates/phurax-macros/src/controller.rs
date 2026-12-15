@@ -784,6 +784,7 @@ fn expand_route(
                     ::phurax::rate_limit::__endpoint(
                         #action,
                         ::phurax::web::EndpointLimit { max: #max, period_secs: #period },
+                        __ACCESS,
                         __req,
                         __next,
                     )

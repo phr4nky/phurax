@@ -341,7 +341,7 @@ impl Agent {
                     "[llm.approvals] mode = \"human\" needs approvers: the roles of the people who decide (approvers = [\"support-lead\"]), or use mode = \"auto\"".into(),
                 ));
             }
-            if let Some(warning) = auto_approval_warning(
+            if let Some(refusal) = implicit_auto_approval(
                 &spec,
                 inner.approval_mode,
                 container.config().profile(),
@@ -350,7 +350,7 @@ impl Agent {
                     .get_opt::<String>("llm.approvals.mode")?
                     .is_some(),
             ) {
-                tracing::warn!(agent = spec.name, "{warning}");
+                return Err(Error::config(refusal));
             }
             if let Some(r) = &inner.approval_reviewer
                 && !llm.models().iter().any(|m| m == r)
@@ -1265,8 +1265,9 @@ impl Agent {
     }
 
     /// The answer of a run continued after the decision on the call `id`,
-    /// for the caller it runs for (same subject and tenant): the text with
-    /// its data put back, the steps, and the next call that waits, if any.
+    /// for the caller it runs for (same subject, identity source and
+    /// tenant): the text with its data put back, the steps, and the next
+    /// call that waits, if any.
     /// Handed out once, kept for `[llm.approvals] ttl_secs`; `404` before
     /// the decision, for anyone else, after it was fetched or expired.
     pub async fn approval_reply(&self, requester: &Principal, id: &str) -> Result<AgentReply> {
@@ -1280,8 +1281,12 @@ impl Agent {
             Some(v) => serde_json::from_str(&v).map_err(Error::internal)?,
             None => return Err(missing()),
         };
+        // The same subject from another identity source (an API key or a
+        // second issuer naming the same subject) is someone else. A reply
+        // saved without its source (before this check) is nobody's.
         if saved.agent != self.spec.name
             || saved.requested_by != requester.subject
+            || saved.source.as_deref() != Some(identity_source(requester).as_str())
             || saved.tenant != requester.tenant
         {
             return Err(missing());
@@ -1401,6 +1406,7 @@ impl Agent {
                 .as_ref()
                 .map(|p| p.subject.clone())
                 .unwrap_or_default(),
+            requester.as_ref().map(identity_source).unwrap_or_default(),
             requester.and_then(|p| p.tenant),
             &reply,
         );
@@ -1592,11 +1598,13 @@ impl Agent {
     }
 }
 
-/// The startup warning for an agent whose `approve` tools a reviewer model
-/// decides on in prod only because `[llm.approvals] mode` was left at its
-/// default: a model can be talked round by the text it judges. Setting
-/// `mode = "auto"` explicitly says that is intended and silences it.
-fn auto_approval_warning(
+/// The start error for an agent whose `approve` tools a reviewer model
+/// would decide on outside dev and test only because `[llm.approvals]
+/// mode` was left at its default (F-008): a model can be talked round by
+/// the text it judges, so nobody gets that without choosing it. Setting
+/// `mode` explicitly (`"human"`, or knowingly `"auto"`) starts as before;
+/// dev and test keep the default.
+fn implicit_auto_approval(
     spec: &AgentSpec,
     mode: Mode,
     profile: phurax_core::Profile,
@@ -1605,16 +1613,38 @@ fn auto_approval_warning(
     (!spec.approve.is_empty()
         && mode == Mode::Auto
         && !mode_set
-        && profile == phurax_core::Profile::Prod)
-        .then(|| {
-            format!(
-                "#[agent] {}: the calls of {:?} are approved by a reviewer model (the default \
-                 [llm.approvals] mode = \"auto\"), which the user's own words may talk round; \
-                 set mode = \"human\" to have a person decide, or mode = \"auto\" to keep this \
-                 and silence the warning",
-                spec.name, spec.approve
-            )
-        })
+        && !matches!(
+            profile,
+            phurax_core::Profile::Dev | phurax_core::Profile::Test
+        ))
+    .then(|| {
+        format!(
+            "#[agent] {}: the calls of {:?} need someone to approve them, and [llm.approvals] \
+             mode is not set: choose it - mode = \"human\" to have a person decide (with \
+             approvers = [\"<role>\"] on the agent), or mode = \"auto\" to let a reviewer model \
+             decide, which the user's own words may talk round (dev and test default to \"auto\")",
+            spec.name, spec.approve
+        )
+    })
+}
+
+/// Where a principal's identity comes from, for telling two callers with
+/// the same subject apart (K05): the token issuer (`iss`, which the
+/// framework verified on every token login) first, so a token cannot pass
+/// for another source with an `auth` claim of its own; else the marker of
+/// the framework's own authenticators (`auth`: an API key, a signed link)
+/// or a client certificate (`mtls`); empty for test identities.
+fn identity_source(p: &Principal) -> String {
+    let claim = |name: &str| p.claims.get(name).and_then(serde_json::Value::as_str);
+    if let Some(iss) = claim("iss") {
+        format!("iss={iss}")
+    } else if let Some(auth) = claim("auth") {
+        format!("auth={auth}")
+    } else if p.claims.get("mtls").is_some() {
+        "mtls".to_string()
+    } else {
+        String::new()
+    }
 }
 
 /// Where the answer of a run continued after a decision waits for its caller.
@@ -1627,6 +1657,9 @@ fn reply_key(id: &str) -> String {
 struct SavedReply {
     agent: String,
     requested_by: String,
+    /// The requester's [`identity_source`].
+    #[serde(default)]
+    source: Option<String>,
     tenant: Option<String>,
     text: String,
     model: String,
@@ -1639,10 +1672,17 @@ struct SavedReply {
 }
 
 impl SavedReply {
-    fn new(agent: &str, requested_by: String, tenant: Option<String>, reply: &AgentReply) -> Self {
+    fn new(
+        agent: &str,
+        requested_by: String,
+        source: String,
+        tenant: Option<String>,
+        reply: &AgentReply,
+    ) -> Self {
         Self {
             agent: agent.to_string(),
             requested_by,
+            source: Some(source),
             tenant,
             text: reply.text.clone(),
             model: reply.model.clone(),
@@ -1818,10 +1858,10 @@ pub(crate) fn asked_by_user(chat: &Chat) -> String {
 mod tests {
     use super::*;
 
-    /// K10: in prod, `approve` tools left to the default reviewer model get
-    /// a startup warning; an explicit `mode` or another profile does not.
+    /// K10/F-008: in prod, `approve` tools left to the default reviewer
+    /// model are a start error; an explicit `mode`, dev or test is not.
     #[test]
-    fn default_auto_approval_in_prod_is_warned_about() {
+    fn default_auto_approval_in_prod_is_refused() {
         use phurax_core::Profile;
         let spec = AgentSpec {
             name: "A",
@@ -1835,16 +1875,35 @@ mod tests {
             approve: &["t"],
             approvers: &[],
         };
-        let warning = auto_approval_warning(&spec, Mode::Auto, Profile::Prod, false).unwrap();
-        assert!(warning.contains("[llm.approvals] mode"), "{warning}");
-        assert!(auto_approval_warning(&spec, Mode::Auto, Profile::Prod, true).is_none());
-        assert!(auto_approval_warning(&spec, Mode::Auto, Profile::Dev, false).is_none());
-        assert!(auto_approval_warning(&spec, Mode::Human, Profile::Prod, false).is_none());
+        let refusal = implicit_auto_approval(&spec, Mode::Auto, Profile::Prod, false).unwrap();
+        assert!(refusal.contains("[llm.approvals]"), "{refusal}");
+        assert!(refusal.contains("mode = \"human\""), "{refusal}");
+        assert!(implicit_auto_approval(&spec, Mode::Auto, Profile::Test, false).is_none());
+        assert!(implicit_auto_approval(&spec, Mode::Auto, Profile::Prod, true).is_none());
+        assert!(implicit_auto_approval(&spec, Mode::Auto, Profile::Dev, false).is_none());
+        assert!(implicit_auto_approval(&spec, Mode::Human, Profile::Prod, false).is_none());
         let plain = AgentSpec {
             approve: &[],
             ..spec
         };
-        assert!(auto_approval_warning(&plain, Mode::Auto, Profile::Prod, false).is_none());
+        assert!(implicit_auto_approval(&plain, Mode::Auto, Profile::Prod, false).is_none());
+    }
+
+    /// K05: a token's own `auth` claim does not make it another source.
+    #[test]
+    fn identity_sources_prefer_the_verified_issuer() {
+        let with = |claims: serde_json::Value| {
+            let mut p = Principal::new("sam", Vec::<String>::new());
+            p.claims = claims;
+            identity_source(&p)
+        };
+        assert_eq!(with(serde_json::json!({"auth": "api_key"})), "auth=api_key");
+        assert_eq!(
+            with(serde_json::json!({"iss": "https://idp.example", "auth": "api_key"})),
+            "iss=https://idp.example"
+        );
+        assert_eq!(with(serde_json::json!({"mtls": {"client": "c"}})), "mtls");
+        assert_eq!(with(serde_json::Value::Null), "");
     }
 
     /// K49: two agents with the same name do not start.

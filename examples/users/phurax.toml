@@ -11,3 +11,7 @@ title = "Users API"
 
 [prod]
 db.migrate_at_start = false
+# Clients whose ID tokens carry this API's audience; their untyped ID tokens are no bearer
+# tokens. No frontend of this example receives ID tokens for the API audience, and Keycloak
+# types its tokens anyway, so the list is empty. Prod refuses to start while it is unset.
+auth.oidc.id_token_clients = []

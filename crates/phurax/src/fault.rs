@@ -19,7 +19,8 @@
 //! timeouts, unavailable dependencies) are retried and counted by the
 //! breaker – a `404` or a validation error is an answer, not a fault. So
 //! are internal errors the input caused (see [`is_transient`]): a database
-//! constraint or data violation, JSON that does not parse. The breaker is
+//! constraint or data violation, JSON that does not parse, an upstream that
+//! rejects the request with a `4xx` (through the REST client). The breaker is
 //! one per annotated method, shared by every caller in the process, so a
 //! caller must not be able to open it for everyone with bad input.
 
@@ -80,8 +81,11 @@ fn jitter(d: Duration) -> Duration {
 /// server-side faults, not answers. Internal errors that the input caused
 /// are answers too, though they are `500` responses: a database constraint
 /// or data violation (SQLSTATE classes `22` and `23`: a foreign key, a
-/// check, a value too long; through the SQL database features) and JSON
-/// that does not parse or does not fit its type.
+/// check, a value too long; through the SQL database features), JSON
+/// that does not parse or does not fit its type, and an upstream's `4xx`
+/// answer other than `408` and `429` (`phurax_client::UpstreamRejected`,
+/// feature `rest-client`): the upstream works and rejected what the caller
+/// sent.
 pub fn is_transient(e: &Error) -> bool {
     e.status().is_server_error() && !caused_by_input(e)
 }
@@ -93,6 +97,10 @@ fn caused_by_input(e: &Error) -> bool {
     };
     if let Some(json) = inner.downcast_ref::<serde_json::Error>() {
         return !json.is_io();
+    }
+    #[cfg(feature = "rest-client")]
+    if let Some(rejected) = inner.downcast_ref::<phurax_client::UpstreamRejected>() {
+        return rejected.is_rejection();
     }
     #[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlite"))]
     if let Some(phurax_sqlx::sqlx::Error::Database(db)) =
@@ -364,6 +372,64 @@ mod tests {
                 .await;
         }
         assert_eq!(cb.state(), CircuitState::Closed);
+    }
+
+    /// F-016: an upstream that rejects the request (`400`, `404`, `422`
+    /// …) is an answer to the caller's input: not retried, not counted by
+    /// the breaker every caller shares. `408`, `429` and `5xx` (and a
+    /// hand-made rejection with a non-`4xx` status) still are.
+    #[cfg(feature = "rest-client")]
+    #[tokio::test]
+    async fn upstream_rejections_are_neither_retried_nor_counted() {
+        use phurax_client::UpstreamRejected;
+        use phurax_client::reqwest::StatusCode;
+        let rejected =
+            |s: u16| Error::internal(UpstreamRejected::new(StatusCode::from_u16(s).unwrap(), "x"));
+        let policy = RetryPolicy {
+            max_retries: 3,
+            delay: Duration::from_millis(1),
+            backoff: 1.0,
+            max_delay: Duration::from_millis(1),
+            jitter: false,
+        };
+        let cb = CircuitBreaker::new(2, 60_000);
+        let calls = AtomicU32::new(0);
+        for status in [400, 404, 422, 400, 422, 403, 409] {
+            calls.store(0, Ordering::SeqCst);
+            let e = cb
+                .call(
+                    "t",
+                    retry(policy, "t", || async {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        Err::<(), _>(rejected(status))
+                    }),
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(e.status().as_u16(), 500);
+            assert!(!is_transient(&e), "{status}");
+            assert_eq!(calls.load(Ordering::SeqCst), 1, "{status} was retried");
+        }
+        assert_eq!(cb.state(), CircuitState::Closed);
+        // A mark with a status that says "try again" (or a 5xx) is ignored.
+        for status in [408, 429, 500, 503] {
+            assert!(is_transient(&rejected(status)), "{status}");
+        }
+        // A failing upstream still is retried and opens the breaker.
+        for _ in 0..2 {
+            calls.store(0, Ordering::SeqCst);
+            let _ = cb
+                .call(
+                    "t",
+                    retry(policy, "t", || async {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        Err::<(), _>(rejected(502))
+                    }),
+                )
+                .await;
+            assert_eq!(calls.load(Ordering::SeqCst), 4);
+        }
+        assert_eq!(cb.state(), CircuitState::Open);
     }
 
     /// K72: errors the input caused (a constraint violation, JSON that

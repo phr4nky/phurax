@@ -411,18 +411,31 @@ impl<'a, E: Entity<D>, D: Dialect> Ops<'a, E, D> {
         );
         let mut binder = Binder::default();
         entity.bind_columns(&mut binder)?;
-        if D::RETURNING {
+        if D::RETURNING && self.tenant.is_none() {
             let sql = format!("{insert} RETURNING {}", Self::columns());
             let row = D::fetch_one(Exec::Pool(self.db.pool()), sql, binder.args).await?;
             return E::from_row(&row);
         }
+        // Scoped (or without RETURNING): the stored row is read back with
+        // the exact tenant filter and checked in Rust inside the insert's
+        // transaction, which commits only if it is the tenant's. RETURNING
+        // would report the values sent, not what the column kept (a
+        // trigger, a column that converts or truncates the id).
         let mut tx = self.db.begin().await?;
         D::execute(Exec::Conn(&mut *tx), insert, binder.args).await?;
         let stored = self
             .find_by_id_in(Exec::Conn(&mut *tx), entity.id())
             .await?;
-        tx.commit().await?;
-        stored.ok_or_else(not_found::<E>)
+        match inserted(self.tenant, stored) {
+            Ok(e) => {
+                tx.commit().await?;
+                Ok(e)
+            }
+            Err(e) => {
+                tx.rollback().await?;
+                Err(e)
+            }
+        }
     }
 
     async fn update(&self, entity: &E) -> Result<E> {
@@ -501,8 +514,42 @@ impl<'a, E: Entity<D>, D: Dialect> Ops<'a, E, D> {
         let mut b = Binder::<D>::default();
         b.push(id)?;
         self.bind_tenant(&mut b)?;
-        if self.tenant.is_none() || !D::RETURNING {
+        if self.tenant.is_none() {
             return Ok(D::execute(Exec::Pool(self.db.pool()), sql, b.args).await? > 0);
+        }
+        if !D::RETURNING {
+            // Scoped without RETURNING (MySQL): the rows the filter matches
+            // are locked and checked exactly in Rust first; rows of another
+            // tenant are not deleted.
+            let lock = format!(
+                "{}{}{} FOR UPDATE",
+                Self::select(),
+                Self::id_filter(1),
+                self.tenant_filter(2, false)?
+            );
+            let mut lb = Binder::<D>::default();
+            lb.push(id)?;
+            self.bind_tenant(&mut lb)?;
+            let mut tx = self.db.begin().await?;
+            let rows = D::fetch_all(Exec::Conn(&mut *tx), lock, lb.args)
+                .await?
+                .iter()
+                .map(E::from_row)
+                .collect::<Result<Vec<_>>>()?;
+            if !rows.iter().all(|e| owns(self.tenant, e)) {
+                tx.rollback().await?;
+                return Ok(false);
+            }
+            let deleted = D::execute(Exec::Conn(&mut *tx), sql, b.args).await?;
+            if deleted != rows.len() as u64 {
+                // A row appeared after the check: undo, do not guess.
+                tx.rollback().await?;
+                return Err(Error::conflict(
+                    "the row changed during the delete; retry the request",
+                ));
+            }
+            tx.commit().await?;
+            return Ok(deleted > 0);
         }
         // Scoped: the deleted row is checked exactly in Rust as well, and
         // a row of another tenant is rolled back.
@@ -539,6 +586,26 @@ fn tenant_eq<E: Entity<D>, D: Dialect>(param: usize) -> Result<String> {
     let col = E::TENANT_COLUMN
         .ok_or_else(|| Error::internal(anyhow::anyhow!("entity has no tenant column")))?;
     Ok(D::exact_eq(&D::quote(col), param))
+}
+
+/// The row an insert read back (with the exact tenant filter), if it is the
+/// tenant's.
+///
+/// A tenant column that cannot hold the id exactly (a character set without
+/// its characters, a too short column with MySQL's strict mode off, a
+/// trigger) stores another value, possibly another tenant's id. That is an
+/// error, and the insert's transaction rolls back.
+fn inserted<E: Entity<D>, D: Dialect>(tenant: Option<&str>, stored: Option<E>) -> Result<E> {
+    match (tenant, stored) {
+        (_, Some(e)) if owns(tenant, &e) => Ok(e),
+        (None, _) => Err(not_found::<E>()),
+        (Some(_), _) => Err(Error::internal(anyhow::anyhow!(
+            "the inserted {} was stored with a tenant id other than the scope's; the insert was \
+             rolled back. Make the tenant column hold every tenant id exactly (a Unicode \
+             character set such as utf8mb4, long enough, strict sql_mode on MySQL)",
+            short_name::<E>()
+        ))),
+    }
 }
 
 /// Whether a row read in the scope of `tenant` belongs to it, compared
@@ -697,6 +764,11 @@ impl<E: Entity<D>, D: Dialect> Scoped<'_, E, D> {
     }
 
     /// Inserts a row; `403` if the entity's tenant is not this tenant.
+    ///
+    /// The row is read back in the insert's transaction: if the tenant
+    /// column stored another value than the tenant id (a column that cannot
+    /// hold its characters or its length), the insert is rolled back and
+    /// fails with `500`.
     ///
     /// The key is unique across tenants: `409` for an id another tenant
     /// already uses tells the caller that the id exists. Let the server
@@ -1226,6 +1298,47 @@ mod tenant_tests {
         let mine = repo.tenant(&acme);
         assert_eq!(mine.list_all().await.unwrap(), vec![plan.clone()]);
         assert_eq!(mine.count().await.unwrap(), 1);
+    }
+
+    /// A tenant column that stores another value than the one inserted (a
+    /// non-Unicode column with best-fit conversion, truncation with strict
+    /// mode off; here a trigger does it): the scoped insert must not leave
+    /// a row in the other tenant behind.
+    #[tokio::test]
+    async fn persist_rolls_back_a_row_stored_for_another_tenant() {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        for sql in [
+            "CREATE TABLE docs (id TEXT PRIMARY KEY, tenant TEXT NOT NULL, title TEXT NOT NULL)",
+            "CREATE TRIGGER best_fit AFTER INSERT ON docs WHEN NEW.tenant = 'acāme' \
+             BEGIN UPDATE docs SET tenant = 'acame' WHERE id = NEW.id; END",
+        ] {
+            sqlx::query(sql).execute(&pool).await.unwrap();
+        }
+        let repo = Repository::<Doc, Sqlite>::new(Db::new(pool.clone()));
+        let attacker = Tenant::new_unchecked("acāme");
+        let err = repo
+            .tenant(&attacker)
+            .persist(&doc("1", "acāme"))
+            .await
+            .unwrap_err();
+        assert_eq!(err.status(), 500, "{err}");
+        // Nothing was planted in tenant `acame`.
+        let victim = Tenant::new_unchecked("acame");
+        assert_eq!(repo.tenant(&victim).count().await.unwrap(), 0);
+        let (n,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM docs")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(n, 0);
+
+        // Other tenants still insert as before.
+        let acme = Tenant::new_unchecked("acme");
+        let plan = doc("2", "acme");
+        assert_eq!(repo.tenant(&acme).persist(&plan).await.unwrap(), plan);
     }
 }
 

@@ -15,7 +15,8 @@
 //! - ID tokens and other non-access tokens (`typ` header or claim) are rejected,
 //!   as are untyped tokens with ID-token claims (`nonce`, `at_hash`, …); a
 //!   minimal ID token (code flow, no `nonce`) is told apart only for the
-//!   clients in `id_token_clients`,
+//!   clients in `id_token_clients`, which outside `dev`/`test` must be set
+//!   (or `[]`) unless `[auth.session]` provides its client as the default,
 //! - outside `dev`/`test` the issuer, JWKS URL and discovered `jwks_uri` must be
 //!   `https`, redirects are not followed, and the discovery document's
 //!   `issuer` must match the configured one,
@@ -36,15 +37,16 @@
 //! ```
 //!
 //! `id_token_clients` defaults to the `[auth.session] client_id` when
-//! sessions are on, and to none otherwise. Without sessions, list the client
-//! ids of single-page or mobile apps whose ID tokens carry the API's
-//! audience (an app registered with the same client id as the API): their
-//! ID tokens are then refused as access tokens unless they carry an
-//! access-token claim (`scope`, `scp`, `client_id`, …). It is not on by
-//! default without sessions because identity providers that issue access
-//! tokens without any of those claims would see them refused. Outside
-//! dev/test, a provider whose check is off only because the key is unset is
-//! named in a startup warning; set the key (or `[]`) to silence it.
+//! sessions are on. Without sessions, and for every provider under
+//! `[auth.oidc.issuers.<name>]`, there is no default: list the client ids
+//! of single-page or mobile apps whose ID tokens carry the API's audience
+//! (an app registered with the same client id as the API): their ID tokens
+//! are then refused as access tokens unless they carry an access-token
+//! claim (`scope`, `scp`, `client_id`, …). Outside dev/test the application
+//! does not start while a provider's key is unset and no default applies;
+//! `[]` turns the check off and accepts the risk (for identity providers
+//! that issue access tokens without any of those claims). In dev/test an
+//! unset key is named in a warning.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -160,10 +162,11 @@ pub struct OidcConfig {
     /// taken as an ID token, and refused, unless it carries a claim only
     /// access tokens have (`scope`, `scp`, `client_id`, `cid`, `azpacr`,
     /// `appidacr`, or `token_use = "access"`). Unset: the
-    /// `[auth.session] client_id` when sessions are on, otherwise none;
-    /// `[]` turns the check off. Set it explicitly when an app's client id
-    /// is the API's audience and sessions are off (each provider under
-    /// `[auth.oidc.issuers.<name>]` has its own list, none by default).
+    /// `[auth.session] client_id` when sessions are on; `[]` turns the
+    /// check off. Outside dev/test it must be set whenever no session
+    /// default applies (sessions off, and always for each provider under
+    /// `[auth.oidc.issuers.<name>]`, which has its own list), or the
+    /// application does not start.
     #[serde(default)]
     pub id_token_clients: Option<Vec<String>>,
 }
@@ -1118,8 +1121,9 @@ fn id_token_clients(oidc: &OidcConfig, config: &Config) -> Result<Vec<String>> {
 /// The `id_token_clients` keys of the providers whose ID-token check is off
 /// only because nothing was configured (no list, no session login client):
 /// an ID token of an app registered with the API's audience as its client id
-/// is then taken as an access token. Named in a startup warning outside
-/// dev/test; setting the key (to the app's client ids, or `[]`) silences it.
+/// would then be taken as an access token. Outside dev/test the extension
+/// refuses to start while any is left; in dev/test they are named in a
+/// warning. Setting the key (to the app's client ids, or `[]`) clears it.
 fn id_token_check_unset(oidc: &OidcConfig, config: &Config) -> Result<Vec<String>> {
     let mut unset = Vec::new();
     for (section, provider) in oidc.providers() {
@@ -1163,14 +1167,15 @@ impl Extension for OidcExtension {
         }
         let mut oidc: OidcConfig = config.get_section("auth.oidc")?;
         let dev = config.profile().is_dev_or_test();
-        if !dev {
-            for key in id_token_check_unset(&oidc, config)? {
+        let unset = id_token_check_unset(&oidc, config)?;
+        if dev {
+            for key in &unset {
                 tracing::warn!(
                     key,
                     "`{key}` is not set: if a single-page or mobile app is registered at the \
                      identity provider with this API's audience as its client id, its ID tokens \
                      are accepted as access tokens. List such client ids there, or set it to `[]` \
-                     if there are none"
+                     if there are none; outside dev/test the application does not start without it"
                 );
             }
         }
@@ -1204,6 +1209,17 @@ impl Extension for OidcExtension {
                     )));
                 }
             }
+        }
+        // Off only because nothing was configured: refused, so an app's ID
+        // token never passes as an access token unless someone said so.
+        if let Some(key) = unset.first() {
+            return Err(Error::config(format!(
+                "`{key}` must be set outside dev/test: unset, an ID token of a single-page or \
+                 mobile app registered at the identity provider with this API's audience as its \
+                 client id is accepted as an access token. Set it in phurax.toml to the client \
+                 ids of apps whose ID tokens carry the API's audience, or to `[]` if there are \
+                 none (this accepts the risk)"
+            )));
         }
         container.insert(Verifier::with_network(oidc, false, &network)?);
         Ok(())
@@ -1948,8 +1964,8 @@ pub(crate) mod tests {
     }
 
     /// Providers whose ID-token check is off only because nothing was
-    /// configured are named at startup; an explicit list (also `[]`) or the
-    /// session's own client silences it.
+    /// configured are found; an explicit list (also `[]`) or the session's
+    /// own client clears it.
     #[test]
     fn an_unset_id_token_check_is_named() {
         let unset = |toml: &str| {
@@ -1969,6 +1985,58 @@ pub(crate) mod tests {
             unset(&format!("{base}id_token_clients = []\n{partner}")),
             ["auth.oidc.issuers.partner.id_token_clients"]
         );
+    }
+
+    /// Outside dev/test the extension refuses to start while a provider's
+    /// ID-token check is off only because `id_token_clients` is unset;
+    /// an explicit list, also `[]`, or the session's login client starts.
+    /// dev/test keep starting (with a warning).
+    #[tokio::test]
+    async fn an_unset_id_token_check_refuses_to_start_outside_dev() {
+        let register = |toml: String, profile: phurax_core::Profile| async move {
+            let config = Config::from_toml_str(&toml, profile).unwrap();
+            let container = Arc::new(Container::new(config));
+            OidcExtension.register(&container).await
+        };
+        let base = "[auth.oidc]\nissuer = \"https://idp.example\"\naudience = \"orders\"\n";
+        let prod = phurax_core::Profile::Prod;
+        let err = register(base.into(), prod).await.unwrap_err().to_string();
+        assert!(err.contains("`auth.oidc.id_token_clients`"), "{err}");
+        assert!(err.contains("[]"), "{err}");
+        assert!(
+            register(format!("{base}id_token_clients = []\n"), prod)
+                .await
+                .is_ok()
+        );
+        assert!(
+            register(format!("{base}id_token_clients = [\"spa\"]\n"), prod)
+                .await
+                .is_ok()
+        );
+        let session = "[auth.session]\nenabled = true\nclient_id = \"web\"\n";
+        assert!(register(format!("{base}{session}"), prod).await.is_ok());
+        // A further provider never inherits the session's client.
+        let partner =
+            "[auth.oidc.issuers.partner]\nissuer = \"https://p.example\"\naudience = \"orders\"\n";
+        let err = register(format!("{base}{session}{partner}"), prod)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("`auth.oidc.issuers.partner.id_token_clients`"),
+            "{err}"
+        );
+        assert!(
+            register(
+                format!("{base}{session}{partner}id_token_clients = []\n"),
+                prod
+            )
+            .await
+            .is_ok()
+        );
+        // dev/test stay convenient.
+        let test = phurax_core::Profile::Test;
+        assert!(register(base.into(), test).await.is_ok());
     }
 
     /// An ID token without `nonce` for a client that receives ID tokens is

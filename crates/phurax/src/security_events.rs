@@ -24,14 +24,17 @@
 //! half of the queue, so the other half stays for the rest (successful logins, account
 //! changes, high-severity events). Each half only makes room within
 //! itself: those other events never push out queued failures, not even
-//! the failures of their own source. Within each half, each source gets a
-//! fair share: its client address (an IPv6 client by its `/64`), without
-//! one its user, without either its action. When a half is full, a source
-//! holding at least two more events than the new event's source loses its
-//! oldest one, else the new event's source loses its own oldest, and a new
-//! source when all hold about as many is dropped itself. So a flood from
-//! one source pushes out only its own older events, and a flood from many
-//! sources cannot push out the events queued before it. Dropped events are
+//! the failures of their own source. Within each half, each network gets a
+//! fair share: a source is its client address (an IPv6 client by its
+//! `/64`), without one its user, without either its action, and the
+//! sources of one IPv6 `/48` or IPv4 `/24` share one network. When a half
+//! is full, the heaviest source of a network holding at least two more
+//! events than the new event's network (and more than 8) loses its oldest
+//! one, else the heaviest source of the new event's own network, and a new
+//! network when all hold about as many is dropped itself. So a flood from
+//! one network (however many addresses) pushes out only its own older
+//! events, and a flood from many networks leaves each network queued before
+//! it at least 8 of its events (fewer in a small queue). Dropped events are
 //! counted (`security_events_dropped_total`), and a
 //! `security_events.dropped` event with the count follows as soon as there
 //! is room again, so the SIEM sees the gap.
@@ -363,6 +366,49 @@ fn emit_log(event: &Value) {
     tracing::info!(target: "phurax::security_events", ocsf = %event, "security event");
 }
 
+/// Events of each network a flood of new networks never pushes out (at
+/// most an eighth of the part each, at least 1): a flood of one event each
+/// from thousands of networks leaves every earlier network this much of its
+/// detail, not only its newest event.
+const KEPT_PER_NETWORK: usize = 8;
+
+/// The network a source (tagged by [`source_of`]) shares its fair share
+/// with: an IPv6 `/64` by its `/48`, an IPv4 address by its `/24`, as the
+/// idempotency store groups anonymous callers; any other source (a user,
+/// an action) is its own network. One holder of a `/48` (65,536 `/64`s)
+/// thus competes as one source, not as thousands.
+fn network_of(source: &str) -> String {
+    use std::net::{Ipv4Addr, Ipv6Addr};
+    let mut chars = source.chars();
+    let (Some(tag), rest) = (chars.next(), chars.as_str()) else {
+        return source.to_string();
+    };
+    let Some(ip) = rest.strip_prefix("ip:") else {
+        return source.to_string();
+    };
+    if let Some(v6) = ip
+        .strip_suffix("/64")
+        .and_then(|n| n.parse::<Ipv6Addr>().ok())
+    {
+        let net = Ipv6Addr::from(u128::from(v6) & (u128::MAX << 80));
+        return format!("{tag}net:{net}/48");
+    }
+    if let Ok(v4) = ip.parse::<Ipv4Addr>() {
+        let net = Ipv4Addr::from(u32::from(v4) & 0xffff_ff00);
+        return format!("{tag}net:{net}/24");
+    }
+    source.to_string()
+}
+
+/// The sources of one network in one part of the queue.
+#[derive(Default)]
+struct Network {
+    /// Waiting events of all its sources.
+    held: usize,
+    /// Its sources by number of waiting events; the last is the heaviest.
+    by_count: BTreeSet<(usize, String)>,
+}
+
 /// The source of `security_events.dropped` events: never evicted.
 const GAP_SOURCE: &str = "\0gap";
 
@@ -458,12 +504,15 @@ fn source_of(event: &Value, part: Part) -> String {
 /// Events waiting for the collector: at most `cap`, of which cheap failures
 /// (see [`Part`]) hold at most half.
 ///
-/// When a part is full, a source holding at least two more events than the
-/// new event's source loses its oldest one; else the new event's source
-/// loses its own oldest; a new source when every source holds about as
-/// many as it does is dropped itself. So a flood from one source pushes
-/// out only its own older events, and a flood from many sources (one event
-/// each) cannot push out the events queued before it: it is dropped and
+/// When a part is full, the rule works per network (see [`network_of`]):
+/// the heaviest source of a network holding at least two more events than
+/// the new event's network, and more than [`KEPT_PER_NETWORK`], loses its
+/// oldest one; else the heaviest source of the new event's own network; a
+/// new network when every network holds about as many as it does is
+/// dropped itself. So a flood from one network (thousands of `/64`s of one
+/// `/48`) pushes out only its own older events, and a flood from many
+/// networks (one event each) leaves every earlier network
+/// [`KEPT_PER_NETWORK`] events: the rest of the flood is dropped and
 /// counted. The rule is the same for both parts, a part only ever makes
 /// room within itself, and each part holds at most half of the queue: a
 /// flood of successes or audited actions (reserved) never pushes out queued
@@ -474,9 +523,11 @@ struct Pending {
     events: BTreeMap<u64, (String, Value)>,
     /// Per source: its events, oldest first.
     sources: HashMap<String, VecDeque<u64>>,
-    /// Sources by number of waiting events, per part; the last is the
-    /// heaviest.
+    /// Networks (see [`network_of`]) by number of waiting events, per
+    /// part; the last is the heaviest.
     by_count: [BTreeSet<(usize, String)>; 2],
+    /// Per network: its waiting events and sources.
+    networks: HashMap<String, Network>,
     /// Waiting events per part.
     held: [usize; 2],
     next: u64,
@@ -497,6 +548,7 @@ impl Pending {
             events: BTreeMap::new(),
             sources: HashMap::new(),
             by_count: [BTreeSet::new(), BTreeSet::new()],
+            networks: HashMap::new(),
             held: [0, 0],
             next: 0,
             cap,
@@ -523,14 +575,40 @@ impl Pending {
         let Some(part) = Part::of_source(source) else {
             return;
         };
-        let index = &mut self.by_count[part as usize];
-        if before > 0 {
-            index.remove(&(before, source.to_string()));
-        }
         let now = self.sources.get(source).map_or(0, VecDeque::len);
-        if now > 0 {
-            index.insert((now, source.to_string()));
+        let name = network_of(source);
+        let net = self.networks.entry(name.clone()).or_default();
+        let net_before = net.held;
+        if before > 0 {
+            net.by_count.remove(&(before, source.to_string()));
         }
+        if now > 0 {
+            net.by_count.insert((now, source.to_string()));
+        }
+        net.held = net.held + now - before;
+        let net_now = net.held;
+        if net_now == 0 {
+            self.networks.remove(&name);
+        }
+        let index = &mut self.by_count[part as usize];
+        if net_before > 0 {
+            index.remove(&(net_before, name.clone()));
+        }
+        if net_now > 0 {
+            index.insert((net_now, name));
+        }
+    }
+
+    fn network_held(&self, network: &str) -> usize {
+        self.networks.get(network).map_or(0, |n| n.held)
+    }
+
+    /// The heaviest source of `network`.
+    fn heaviest_in(&self, network: &str) -> Option<String> {
+        self.networks
+            .get(network)
+            .and_then(|n| n.by_count.last())
+            .map(|(_, source)| source.clone())
     }
 
     fn insert(&mut self, source: String, event: Value) {
@@ -588,20 +666,32 @@ impl Pending {
         metrics::counter!("security_events_dropped_total").increment(1);
     }
 
-    /// Makes room in `part` for an event of `source` (of that part): the
-    /// oldest event of a source holding at least two more goes, else
-    /// `source`'s own oldest; `false` when neither (drop the new event).
+    /// Makes room in `part` for an event of `source` (of that part), by
+    /// network (see [`network_of`]): the heaviest source of a network
+    /// holding at least two more than `source`'s network, and more than
+    /// [`KEPT_PER_NETWORK`], loses its oldest event; else the heaviest
+    /// source of `source`'s own network; `false` when neither (drop the new
+    /// event).
     fn evict_fair(&mut self, part: Part, source: &str) -> bool {
-        let own = self.count_of(source);
+        let part_cap = match part {
+            Part::Cheap => self.cheap_cap,
+            Part::Reserved => self.reserved_cap,
+        };
+        let floor = KEPT_PER_NETWORK.min(part_cap / 8).max(1);
+        let own_network = network_of(source);
+        let own = self.network_held(&own_network);
         let heavier = match self.by_count[part as usize].last() {
-            Some((held, other)) if other != source && *held > own + 1 => Some(other.clone()),
+            Some((held, other)) if *other != own_network && *held > (own + 1).max(floor) => {
+                Some(other.clone())
+            }
             _ => None,
         };
-        match heavier {
-            Some(other) => self.drop_oldest(&other),
-            None if own > 0 => self.drop_oldest(source),
-            None => false,
-        }
+        let victim = match heavier {
+            Some(other) => self.heaviest_in(&other),
+            None if own > 0 => self.heaviest_in(&own_network),
+            None => None,
+        };
+        victim.is_some_and(|v| self.drop_oldest(&v))
     }
 
     /// Queues `event` after the report of an earlier gap; when the queue
@@ -671,6 +761,7 @@ impl Pending {
         );
         self.sources.clear();
         self.by_count = [BTreeSet::new(), BTreeSet::new()];
+        self.networks.clear();
         self.held = [0, 0];
         out
     }
@@ -999,6 +1090,63 @@ mod tests {
         for a in ["login.refused", "api_key.refused"] {
             assert!(actions(&p).iter().any(|k| k == a), "{a}");
         }
+    }
+
+    /// K33: a flood of one refusal each from thousands of `/64`s (one
+    /// IPv6 `/48`) while the collector is down cut every earlier source's
+    /// queued events down to one. Sources share fairness per network (an
+    /// IPv6 `/48`, an IPv4 `/24`), so such a flood competes as one source;
+    /// and a flood from many networks leaves each earlier network at least
+    /// [`KEPT_PER_NETWORK`] of its events.
+    #[test]
+    fn a_flood_from_one_network_keeps_earlier_sources_detail() {
+        // 80 places for cheap events.
+        let mut p = Pending::new(160, "shop".into());
+        let count = |p: &Pending, a: &str| actions(p).iter().filter(|k| *k == a).count();
+        // A brute force from one address, and refused API keys of a user.
+        for _ in 0..30 {
+            p.push(audit("WARN", "login.refused", Some("198.51.100.1"), None));
+        }
+        for _ in 0..10 {
+            p.push(audit("WARN", "api_key.refused", None, Some("bob")));
+        }
+        // 5000 /64s of one /48, one refusal each.
+        for i in 0..5000 {
+            let ip = format!("2001:db8:ff:{:x}::1", i);
+            p.push(audit("WARN", "http.refused", Some(&ip), None));
+        }
+        assert_eq!(p.held[Part::Cheap as usize], 80);
+        // The /48 counts as one source: it takes the room that was free,
+        // then pushes out only its own events, not all but one event of
+        // each earlier source.
+        assert_eq!(count(&p, "login.refused"), 30);
+        assert_eq!(count(&p, "api_key.refused"), 10);
+        assert_eq!(count(&p, "http.refused"), 40);
+
+        // A flood from 5000 /48s (one event each): every earlier network
+        // keeps at least KEPT_PER_NETWORK events.
+        let mut p = Pending::new(160, "shop".into());
+        for _ in 0..30 {
+            p.push(audit("WARN", "login.refused", Some("198.51.100.1"), None));
+        }
+        for _ in 0..30 {
+            p.push(audit("WARN", "login.refused", Some("192.0.2.1"), None));
+        }
+        for _ in 0..5 {
+            p.push(audit("WARN", "api_key.refused", None, Some("bob")));
+        }
+        for i in 0..5000 {
+            let ip = format!("2001:db8:{:x}:{:x}::1", 1 + i / 256, i % 256);
+            p.push(audit("WARN", "http.refused", Some(&ip), None));
+        }
+        assert_eq!(p.held[Part::Cheap as usize], 80);
+        assert!(
+            count(&p, "login.refused") >= 2 * KEPT_PER_NETWORK,
+            "{:?}",
+            actions(&p)
+        );
+        assert_eq!(count(&p, "api_key.refused"), 5);
+        assert_eq!(p.count_of(GAP_SOURCE), 1);
     }
 
     /// K65: anonymous successes (a public `#[audited]` endpoint) are cheap,

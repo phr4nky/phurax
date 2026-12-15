@@ -217,6 +217,7 @@ impl PhuraxBuilder {
         for ext in &self.extensions {
             ext.configure(&mut config).await?;
         }
+        transport_features(&config)?;
         // Before any extension opens a connection: the TLS policy of the
         // process (post-quantum key exchange).
         let network = phurax_core::NetworkConfig::load(&config)?;
@@ -545,6 +546,31 @@ impl App {
         }
         result
     }
+}
+
+/// Refuses `[server.tls]`, `[auth.mtls]` and an enabled `[server.http3]`
+/// when the feature that reads them is not compiled in: without it the
+/// server would answer plain HTTP, without client certificates, in every
+/// profile.
+#[allow(unused_variables)]
+fn transport_features(config: &Config) -> Result<()> {
+    #[cfg(not(feature = "tls"))]
+    for section in ["server.tls", "auth.mtls"] {
+        if config.contains(section) {
+            return Err(Error::config(format!(
+                "[{section}] needs the `tls` feature of phurax (`cargo-phurax add tls`): \
+                 without it the server would answer plain HTTP"
+            )));
+        }
+    }
+    #[cfg(not(feature = "http3"))]
+    if config.contains("server.http3") && config.get_or("server.http3.enabled", false)? {
+        return Err(Error::config(
+            "[server.http3] needs the `http3` feature of phurax (`cargo-phurax add http3`), \
+             or set server.http3.enabled = false",
+        ));
+    }
+    Ok(())
 }
 
 fn binds_loopback(config: &Config) -> Result<bool> {
@@ -923,5 +949,64 @@ mod host_tests {
         ] {
             assert!(!is_local_host(bad), "{bad}");
         }
+    }
+}
+
+#[cfg(test)]
+mod feature_tests {
+    use super::*;
+
+    /// Builds a bare application from `text` in `profile`.
+    async fn build(text: &str, profile: Profile) -> Result<App> {
+        Phurax::builder_bare()
+            .config(Config::from_toml_str(text, profile).unwrap())
+            .build()
+            .await
+    }
+
+    /// `[server.tls]` (with or without client certificates) and
+    /// `[auth.mtls]` without the `tls` feature: refused in every profile,
+    /// never served as plain HTTP without client authentication.
+    #[cfg(not(feature = "tls"))]
+    #[tokio::test]
+    async fn tls_settings_without_the_tls_feature_are_refused() {
+        for profile in [Profile::Dev, Profile::Test, Profile::Prod] {
+            for (text, section) in [
+                (
+                    "[server.tls]\ncert_file = \"a.pem\"\nkey_file = \"b.pem\"\n\
+                     client_auth = \"require\"\nclient_ca_file = \"ca.pem\"\n",
+                    "[server.tls]",
+                ),
+                ("[server.tls]\n", "[server.tls]"),
+                (
+                    "[auth.mtls.clients.billing]\nsubject = \"billing\"\n",
+                    "[auth.mtls]",
+                ),
+            ] {
+                let err = build(text, profile).await.err().expect(text).to_string();
+                assert!(err.contains(section), "{profile:?} {text}: {err}");
+                assert!(err.contains("`tls` feature"), "{profile:?} {text}: {err}");
+            }
+        }
+    }
+
+    /// An enabled `[server.http3]` without the `http3` feature: refused in
+    /// every profile. Switched off, it changes nothing and is accepted.
+    #[cfg(not(feature = "http3"))]
+    #[tokio::test]
+    async fn http3_settings_without_the_http3_feature_are_refused() {
+        for profile in [Profile::Dev, Profile::Test, Profile::Prod] {
+            let text = "[server.http3]\nenabled = true\ncert_file = \"a\"\nkey_file = \"b\"\n";
+            let err = build(text, profile).await.err().expect(text).to_string();
+            assert!(err.contains("[server.http3]"), "{profile:?}: {err}");
+            assert!(err.contains("`http3` feature"), "{profile:?}: {err}");
+            let off = build("[server.http3]\nenabled = false\n", profile).await;
+            assert!(off.is_ok(), "{profile:?}: {:?}", off.err());
+        }
+    }
+
+    #[tokio::test]
+    async fn no_transport_settings_build() {
+        assert!(build("", Profile::Test).await.is_ok());
     }
 }

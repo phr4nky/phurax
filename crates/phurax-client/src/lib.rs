@@ -40,8 +40,11 @@
 //! - Response bodies are limited (`max_response_bytes`, 10 MiB); timeouts
 //!   for connecting (5 s) and the whole request (30 s).
 //! - Failures map to Phurax errors without leaking upstream bodies:
-//!   timeouts, connection errors, `429` and `5xx` answers are `503`
-//!   (retryable with `#[retry]`), other `4xx` answers are `500`.
+//!   timeouts, connection errors, `408`, `429` and `5xx` answers are `503`
+//!   (retryable with `#[retry]`), other `4xx` answers are `500` with an
+//!   [`UpstreamRejected`] source: the upstream rejected the request, it is
+//!   not down, so `#[retry]` does not repeat it and `#[circuit_breaker]`
+//!   does not count it (a caller cannot open the breaker with bad input).
 //!
 //! Outgoing authentication (see [`auth`]): `[rest_clients.<name>.oauth2]`
 //! fetches and caches client-credentials tokens,
@@ -1233,10 +1236,57 @@ pub struct Response {
     pub body: Vec<u8>,
 }
 
+/// The source of the `500` for a `4xx` answer of an upstream (other than
+/// `408` and `429`): the upstream works and rejected the request, mostly
+/// for its content. Phurax's fault tolerance treats it as caused by the
+/// input: `#[retry]` does not repeat the call and
+/// `#[circuit_breaker]` does not count it. Find it with
+/// `anyhow::Error::downcast_ref` on the source of `Error::Internal`.
+#[derive(Debug)]
+pub struct UpstreamRejected {
+    status: StatusCode,
+    message: String,
+}
+
+impl UpstreamRejected {
+    /// An upstream's rejection of a request with `status` (a hand-written
+    /// client can mark its `4xx` answers the same way). `message` is shown
+    /// in the log only, never to the caller.
+    pub fn new(status: StatusCode, message: impl Into<String>) -> Self {
+        Self {
+            status,
+            message: message.into(),
+        }
+    }
+
+    /// The status the upstream answered.
+    pub fn status(&self) -> StatusCode {
+        self.status
+    }
+
+    /// Whether the status is a rejection of the request: a `4xx` other
+    /// than `408 Request Timeout` and `429 Too Many Requests` (those say
+    /// "try again later", and stay retryable).
+    pub fn is_rejection(&self) -> bool {
+        self.status.is_client_error()
+            && self.status != StatusCode::REQUEST_TIMEOUT
+            && self.status != StatusCode::TOO_MANY_REQUESTS
+    }
+}
+
+impl std::fmt::Display for UpstreamRejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for UpstreamRejected {}
+
 impl Response {
-    /// `Ok(self)` for 2xx; otherwise the matching error (`503` for 429/5xx,
-    /// `500` for other answers). The upstream body is logged at debug level
-    /// only, never returned.
+    /// `Ok(self)` for 2xx; otherwise the matching error (`503` for
+    /// 408/429/5xx, `500` with an [`UpstreamRejected`] source for other
+    /// `4xx`, a plain `500` for `1xx`/`3xx`). The upstream body is logged at debug level only, never
+    /// returned.
     pub fn ok(self) -> Result<Self> {
         if self.status.is_success() {
             return Ok(self);
@@ -1247,10 +1297,19 @@ impl Response {
         );
         tracing::warn!(client = %self.client, target = %self.target, status = self.status.as_u16(), "unexpected answer");
         tracing::debug!(client = %self.client, body = %String::from_utf8_lossy(&self.body[..self.body.len().min(2048)]), "unexpected answer body");
-        if self.status.is_server_error() || self.status == StatusCode::TOO_MANY_REQUESTS {
-            Err(Error::unavailable(msg))
+        let status = self.status;
+        if status.is_server_error()
+            || status == StatusCode::REQUEST_TIMEOUT
+            || status == StatusCode::TOO_MANY_REQUESTS
+        {
+            return Err(Error::unavailable(msg));
+        }
+        let rejected = UpstreamRejected::new(status, msg);
+        if rejected.is_rejection() {
+            Err(Error::internal(rejected))
         } else {
-            Err(Error::internal(std::io::Error::other(msg)))
+            // 1xx/3xx answers: a plain `500`, as before.
+            Err(Error::internal(std::io::Error::other(rejected.message)))
         }
     }
 
@@ -1398,6 +1457,48 @@ mod tests {
             ..Default::default()
         };
         RestClient::new("t", &cfg, profile).unwrap()
+    }
+
+    fn answer(status: u16) -> Response {
+        Response {
+            client: "t".into(),
+            target: "GET https://api.partner.example/x".into(),
+            status: StatusCode::from_u16(status).unwrap(),
+            headers: Default::default(),
+            body: b"upstream detail".to_vec(),
+        }
+    }
+
+    /// F-016: an upstream `4xx` (but `408`/`429`) is a `500` marked as a
+    /// rejection, so `#[retry]`/`#[circuit_breaker]` leave it alone; `408`,
+    /// `429` and `5xx` stay `503` (retryable). No upstream body leaks.
+    #[test]
+    fn upstream_rejections_are_marked() {
+        for status in [400, 401, 403, 404, 409, 422] {
+            let e = answer(status).ok().unwrap_err();
+            assert_eq!(e.status(), StatusCode::INTERNAL_SERVER_ERROR, "{status}");
+            let Error::Internal(inner) = &e else {
+                panic!("{status}: {e:?}")
+            };
+            let rejected = inner.downcast_ref::<UpstreamRejected>().unwrap();
+            assert_eq!(rejected.status().as_u16(), status);
+            assert!(rejected.is_rejection());
+            assert!(!e.to_string().contains("upstream detail"));
+        }
+        for status in [408, 429, 500, 502, 503] {
+            let e = answer(status).ok().unwrap_err();
+            assert_eq!(e.status(), StatusCode::SERVICE_UNAVAILABLE, "{status}");
+            assert!(!e.to_string().contains("upstream detail"));
+        }
+        for status in [300, 304, 307] {
+            let e = answer(status).ok().unwrap_err();
+            assert_eq!(e.status(), StatusCode::INTERNAL_SERVER_ERROR, "{status}");
+            let Error::Internal(inner) = &e else {
+                panic!("{status}: {e:?}")
+            };
+            assert!(inner.downcast_ref::<UpstreamRejected>().is_none());
+        }
+        assert!(answer(204).ok().is_ok());
     }
 
     /// A resolver that fails every lookup with `message`.

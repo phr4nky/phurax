@@ -344,7 +344,23 @@ async fn prod_requires_an_audience_and_https() {
         .err()
         .expect("must not start with an http issuer");
     assert!(err.to_string().contains("https"), "{err}");
-    assert!(build(ISSUER, Some("my-api")).await.is_ok());
+    let err = build(ISSUER, Some("my-api"))
+        .await
+        .err()
+        .expect("must not start while the ID-token check is off only by default");
+    assert!(
+        err.to_string().contains("auth.oidc.id_token_clients"),
+        "{err}"
+    );
+    let explicit = Phurax::builder_bare()
+        .profile(phurax::Profile::Prod)
+        .set("auth.oidc.issuer", ISSUER)
+        .set("auth.oidc.audience", "my-api")
+        .set("auth.oidc.id_token_clients", toml::Value::Array(vec![]))
+        .extension(OidcExtension)
+        .build()
+        .await;
+    assert!(explicit.is_ok());
 }
 
 #[phurax::test]

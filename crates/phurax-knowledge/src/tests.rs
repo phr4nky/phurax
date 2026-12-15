@@ -1273,6 +1273,41 @@ async fn repeatedly_drawn_xobjects_are_refused() {
     assert_eq!(add_pdf(&k, page(3)).await.unwrap(), 1);
 }
 
+/// F-012: every `q` deep-copies the soft-mask dictionary an ExtGState set,
+/// and the copies stay until the matching `Q`. Each element of an array in
+/// it is a whole parsed object in every copy (120 bytes in lopdf 0.42), not
+/// the 8 bytes the check counted: 100 unmatched `q` after a soft mask with
+/// 10,000 numbers held about 120 MB while about 8 MB were charged.
+#[tokio::test]
+async fn copied_soft_masks_are_charged_at_their_size() {
+    let page = |saves: usize| {
+        let mut content = b"/G0 gs\n".to_vec();
+        content.extend(b"q\n".repeat(saves));
+        content.extend(TEXT);
+        let numbers = "0 ".repeat(10_000);
+        page_pdf(
+            "<< /Font << /F1 5 0 R >> /ExtGState << /G0 6 0 R >> >>",
+            stream("", &content),
+            vec![
+                HELVETICA.to_vec(),
+                format!("<< /Type /ExtGState /SMask << /S /Luminosity /X [{numbers}] >> >>")
+                    .into_bytes(),
+            ],
+        )
+    };
+    let k = pdf_knowledge(KnowledgeConfig {
+        max_pdf_work_bytes: 16 << 20,
+        ..Default::default()
+    });
+    let err = add_pdf(&k, page(100)).await.unwrap_err();
+    assert_eq!(err.status(), 400);
+    assert!(
+        err.to_string().contains("max_pdf_work_bytes = 16777216"),
+        "{err}"
+    );
+    assert_eq!(add_pdf(&k, page(3)).await.unwrap(), 1);
+}
+
 /// Every `q` copies the graphics state, with the decoded ICC profile of
 /// its colour space: 2,000 copies of a 1 MiB profile were 2 GiB of memory.
 #[tokio::test]
@@ -1497,4 +1532,38 @@ fn tenants_are_detected_from_the_auth_configuration() {
     ));
     assert!(!on("[auth.oidc]\nroles_claim = \"groups\"\n"));
     assert!(!on(""));
+}
+
+/// F-007: under a small memory limit the decompression limit is lowered
+/// with the work budget. The check decodes every stream (one at a time, up
+/// to `max_pdf_decompressed_bytes`) outside the work budget, while the
+/// loaded document is held: with 128 MiB per parse, two parses under 256Mi
+/// would need more than the memory the fit protects.
+#[test]
+fn decompression_limit_fits_the_memory_limit() {
+    const MIB: usize = 1 << 20;
+    let mut config = KnowledgeConfig::default();
+    crate::fit_to_memory(&mut config, Some(256 * MIB as u64));
+    assert_eq!(config.max_pdf_work_bytes, 32 * MIB);
+    assert_eq!(config.max_pdf_decompressed_bytes, 32 * MIB);
+    // The check holds the loaded document (within the work budget) and
+    // one decoded stream: two parses stay within half the limit.
+    assert!(
+        2 * (config.max_pdf_work_bytes + config.max_pdf_decompressed_bytes) <= 128 * MIB,
+        "{config:?}"
+    );
+    // Configured values are upper bounds; no limit leaves them as they are.
+    let mut small = KnowledgeConfig {
+        max_pdf_decompressed_bytes: MIB,
+        ..Default::default()
+    };
+    crate::fit_to_memory(&mut small, Some(256 * MIB as u64));
+    assert_eq!(small.max_pdf_decompressed_bytes, MIB);
+    let mut free = KnowledgeConfig::default();
+    crate::fit_to_memory(&mut free, None);
+    assert_eq!(free.max_pdf_decompressed_bytes, 128 * MIB);
+    assert_eq!(free.max_pdf_work_bytes, 1 << 30);
+    let mut big = KnowledgeConfig::default();
+    crate::fit_to_memory(&mut big, Some(64 << 30));
+    assert_eq!(big.max_pdf_decompressed_bytes, 128 * MIB);
 }

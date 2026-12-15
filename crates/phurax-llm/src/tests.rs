@@ -425,7 +425,12 @@ async fn prompt_caching_is_asked_for_and_counted_by_price() {
         json!({"type": "ephemeral"})
     );
     assert!(seen[0].2.get("cache_control").is_none(), "one question");
-    assert_eq!(seen[1].2["cache_control"], json!({"type": "ephemeral"}));
+    // A tenant's conversation: only its system prompt (K19).
+    assert!(seen[1].2.get("cache_control").is_none());
+    assert_eq!(
+        seen[1].2["system"][0]["cache_control"],
+        json!({"type": "ephemeral"})
+    );
 
     // OpenAI-compatible providers report what they read from their cache.
     fake.queue(503, json!({}));
@@ -442,6 +447,59 @@ async fn prompt_caching_is_asked_for_and_counted_by_price() {
     assert_eq!(local.usage.cache_read_tokens, 60);
     // 40 plain + 60 read (half: their discounts differ by model) + 3
     assert_eq!(local.usage.counted_tokens, 40 + 30 + 3);
+}
+
+/// K19: the provider's cache is shared by everything sent under one API
+/// key, so a cache hit on a conversation tells a caller that someone sent
+/// exactly that conversation shortly before. A tenant's conversation is
+/// therefore not cached up to its last turn unless the model's `cache`
+/// is set explicitly; the system prompt and tools (the application's own
+/// text) still are.
+#[tokio::test]
+async fn tenant_conversations_are_cached_only_when_asked_for() {
+    let (fake, base) = fake().await;
+    let acme = Tenant::new_unchecked("acme");
+    let conversation = || {
+        Chat::new()
+            .system("Long rules.")
+            .user("MARKER-GUESS")
+            .assistant("ok")
+            .user("More?")
+    };
+    let claude = |cache: &str| {
+        let toml = format!(
+            "[llm]\ndefault = \"claude\"\n[llm.models.claude]\nprovider = \"anthropic\"\n\
+             model = \"claude-opus-5-5\"\napi_key = \"sk-test\"\nbase_url = \"{base}/a/v1\"\n{cache}"
+        );
+        Llm::from_config(&Config::from_toml_str(&toml, Profile::Test).unwrap()).unwrap()
+    };
+    let llm = claude("");
+    for chat in [conversation().tenant(&acme), conversation()] {
+        fake.queue(200, anthropic_text("ok", 10, 4));
+        llm.chat(chat).await.unwrap();
+    }
+    // An explicit setting caches tenants' conversations again.
+    fake.queue(200, anthropic_text("ok", 10, 4));
+    claude("cache = \"5m\"")
+        .chat(conversation().tenant(&acme))
+        .await
+        .unwrap();
+    let seen = fake.seen();
+    let [.., tenant, untenanted, explicit] = seen.as_slice() else {
+        panic!("three requests");
+    };
+    assert!(
+        tenant.2.get("cache_control").is_none(),
+        "a tenant's conversation is not cached by default: {}",
+        tenant.2
+    );
+    assert_eq!(
+        tenant.2["system"][0]["cache_control"],
+        json!({"type": "ephemeral"}),
+        "the application's system prompt still is"
+    );
+    assert_eq!(untenanted.2["cache_control"], json!({"type": "ephemeral"}));
+    assert_eq!(explicit.2["cache_control"], json!({"type": "ephemeral"}));
 }
 
 #[test]
@@ -2238,11 +2296,20 @@ mod agents {
         assert_eq!(outcome.text, "");
         assert!(outcome.pending.is_none());
         assert_eq!(outcome.steps.len(), 2);
-        // The caller gets it, once; nobody else.
+        // The caller gets it, once; nobody else. K05: not even the same
+        // subject and tenant from another identity source (an API key or
+        // another issuer's token naming "sam").
+        let from = |claims: Value| {
+            let mut p = support("acme");
+            p.claims = claims;
+            p
+        };
         for other in [
             lead("acme"),
             support("globex"),
             Principal::new("sam", ["support"]),
+            from(json!({"auth": "api_key", "api_key_id": "k1"})),
+            from(json!({"iss": "https://other-idp.example", "sub": "sam"})),
         ] {
             assert_eq!(
                 status(agent.approval_reply(&other, &pending.id).await.unwrap_err()),
@@ -2369,6 +2436,61 @@ mod agents {
     }
 
     const HUMAN: &str = "[llm.approvals]\nmode = \"human\"\n";
+
+    /// F-008: outside dev and test an agent with `approve` tools does not
+    /// start while `[llm.approvals] mode` is left at its default: nobody
+    /// chose to let a reviewer model decide those calls. Choosing either
+    /// mode keeps today's behaviour; dev and test keep the default.
+    #[tokio::test]
+    async fn approve_tools_in_prod_need_an_explicit_mode() {
+        let prod = |extra: &str| {
+            Config::from_toml_str(
+                &format!(
+                    r#"
+[llm]
+default = "claude"
+
+[llm.models.claude]
+provider = "anthropic"
+model = "claude-opus-5-5"
+api_key = "sk-test"
+base_url = "https://llm.example.com/a/v1"
+{extra}
+"#
+                ),
+                Profile::Prod,
+            )
+            .unwrap()
+        };
+        let c = container(prod("")).await;
+        let Err(err) = Agent::build(&c, APPROVING).await else {
+            panic!("an approve tool left to the default reviewer must not start in prod");
+        };
+        let err = err.to_string();
+        assert!(
+            err.contains("ApprovingAgent")
+                && err.contains("[llm.approvals]")
+                && err.contains("mode = \"human\"")
+                && err.contains("mode = \"auto\""),
+            "{err}"
+        );
+        // Without approve tools nothing needs deciding.
+        let plain = AgentSpec {
+            approve: &[],
+            approvers: &[],
+            ..APPROVING
+        };
+        Agent::build(&c, plain).await.unwrap();
+        // An explicit choice starts, either way.
+        let c = container(prod("[llm.approvals]\nmode = \"auto\"\n")).await;
+        Agent::build(&c, APPROVING).await.unwrap();
+        let c = container(prod(HUMAN)).await;
+        Agent::build(&c, APPROVING).await.unwrap();
+        // Dev and test keep the default.
+        let (_fake, base) = fake().await;
+        let c = container(config(&base, "")).await;
+        Agent::build(&c, APPROVING).await.unwrap();
+    }
 
     fn verdict(decision: &str, reason: &str) -> Value {
         anthropic_text(

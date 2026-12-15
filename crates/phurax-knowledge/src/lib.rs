@@ -123,6 +123,9 @@ pub struct KnowledgeConfig {
     pub max_pdf_bytes: usize,
     /// The most bytes all streams of a PDF may decompress to, together
     /// (default 128 MiB): a small compressed file cannot exhaust memory.
+    /// Lowered like `max_pdf_work_bytes` to fit the process's memory limit
+    /// (to the same value: 32 MiB under 256Mi, 64 MiB under 512Mi), with a
+    /// warning, since every stream is decoded once to check it.
     pub max_pdf_decompressed_bytes: usize,
     /// The most bytes of text extracted from a PDF (default 8 MiB).
     pub max_pdf_text_bytes: usize,
@@ -191,6 +194,38 @@ impl Default for KnowledgeConfig {
             vision_model: None,
             multi_tenant: None,
         }
+    }
+}
+
+/// Lowers the PDF budgets that bound a parse's memory to what fits
+/// `memory_limit` (see `media::fit_work_budget`), with a warning; the
+/// configured values stay upper bounds.
+fn fit_to_memory(config: &mut KnowledgeConfig, memory_limit: Option<u64>) {
+    let fitted = media::fit_work_budget(config.max_pdf_work_bytes, memory_limit);
+    if fitted < config.max_pdf_work_bytes {
+        tracing::warn!(
+            configured = config.max_pdf_work_bytes,
+            used = fitted,
+            "knowledge.max_pdf_work_bytes lowered to fit the process's memory limit (its \
+             cgroup's or the host's: two PDF parses at about twice their work budget in half \
+             of it); give the process more memory to read larger PDFs"
+        );
+        config.max_pdf_work_bytes = fitted;
+    }
+    // The check decodes every stream once, outside the work budget, while
+    // the loaded document (within it) is held: one stream's stages, at most
+    // `max_pdf_decompressed_bytes`, on top. Kept within the work budget the
+    // fit allows, the check peaks at twice it like the parse.
+    let fitted = media::fit_work_budget(config.max_pdf_decompressed_bytes, memory_limit);
+    if fitted < config.max_pdf_decompressed_bytes {
+        tracing::warn!(
+            configured = config.max_pdf_decompressed_bytes,
+            used = fitted,
+            "knowledge.max_pdf_decompressed_bytes lowered to fit the process's memory limit \
+             (its cgroup's or the host's, as knowledge.max_pdf_work_bytes); give the process \
+             more memory to read PDFs with larger streams"
+        );
+        config.max_pdf_decompressed_bytes = fitted;
     }
 }
 
@@ -398,17 +433,7 @@ impl Knowledge {
             tracing::warn!("{}", media::PANIC_ABORT);
         }
         let mut config = config;
-        let fitted = media::fit_work_budget(config.max_pdf_work_bytes, media::memory_limit());
-        if fitted < config.max_pdf_work_bytes {
-            tracing::warn!(
-                configured = config.max_pdf_work_bytes,
-                used = fitted,
-                "knowledge.max_pdf_work_bytes lowered to fit the process's memory limit (its \
-                 cgroup's or the host's: two PDF parses at about twice their work budget in half \
-                 of it); give the process more memory to read larger PDFs"
-            );
-            config.max_pdf_work_bytes = fitted;
-        }
+        fit_to_memory(&mut config, media::memory_limit());
         Ok(Self {
             inner: Arc::new(Inner { llm, store, config }),
         })
