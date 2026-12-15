@@ -288,7 +288,14 @@ async fn app(tls: &Tls) -> (TestApp, u16) {
 }
 
 async fn app_with(tls: &Tls, extra: &[(&str, toml::Value)]) -> (TestApp, u16) {
-    let mut builder = Phurax::builder_bare();
+    app_from(tls, Phurax::builder_bare(), extra).await
+}
+
+async fn app_from(
+    tls: &Tls,
+    mut builder: phurax::PhuraxBuilder,
+    extra: &[(&str, toml::Value)],
+) -> (TestApp, u16) {
     for (k, v) in extra {
         builder = builder.set(k, v.clone());
     }
@@ -420,6 +427,39 @@ async fn sessions_are_refused_where_they_must_be() {
     // Over TCP the extractor refuses: no session without HTTP/3.
     let res = reqwest::get(app.url("/live/echo")).await.unwrap();
     assert_eq!(res.status(), 400);
+}
+
+/// A refused session is audited with the client's address (the QUIC peer),
+/// so the audit trail counts it against that client, not against one
+/// shared empty source.
+#[phurax::test]
+async fn refused_sessions_are_audited_with_the_client_address() {
+    let tls = tls();
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink: phurax::core::audit::AuditSink = {
+        let seen = seen.clone();
+        Arc::new(move |_level, fields| {
+            if fields.get("action").and_then(|a| a.as_str()) == Some("webtransport.refused") {
+                seen.lock().unwrap().push(fields);
+            }
+        })
+    };
+    phurax::core::audit::add_sink(sink.clone());
+    // With the default extensions: logging forwards `phurax::audit` events.
+    let (_app, port) = app_from(&tls, Phurax::builder(), &[("log.level", "error".into())]).await;
+    let client = connect(&tls, port).await;
+    let (status, _, _) = client
+        .session("/live/echo", Some("https://evil.example"))
+        .await;
+    assert_eq!(status, 403);
+    phurax::core::audit::clear_sink(&sink);
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    assert_eq!(
+        seen[0].get("client_ip").and_then(|ip| ip.as_str()),
+        Some("127.0.0.1"),
+        "{seen:?}"
+    );
 }
 
 /// Before a session, a stream that never sends its request headers is no

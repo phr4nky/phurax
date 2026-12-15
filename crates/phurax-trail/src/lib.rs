@@ -604,6 +604,11 @@ fn verify_chain(
     let mut signed = 0;
     let mut last_signed = None;
     let mut prev: Option<(u64, String)> = None;
+    // A writer signs its whole chain with one key, the one its start
+    // record names (or, without the start record in the input, the first
+    // signed record): a record signed with another key, trusted or not,
+    // was not written by it.
+    let mut chain_key = None::<&str>;
     // A writer ends its chain with the stop record and never writes after
     // it: a later record was appended to a finished chain.
     let mut stopped_at = None::<u64>;
@@ -658,28 +663,36 @@ fn verify_chain(
                     )),
                 }
             }
-            let ok = keys.get(key_id).is_some_and(|public| {
-                let message = if value["v"] == json!(1) {
-                    let at = value["at"].as_str().unwrap_or_default();
-                    signed_message(chain, seq, kind, record_prev, at)
-                } else {
-                    value.as_object().map(signed_content).unwrap_or_default()
-                };
-                let sig = B64
-                    .decode(value["sig"].as_str().unwrap_or_default())
-                    .unwrap_or_default();
-                let public = B64.decode(public).unwrap_or_default();
-                value["alg"] == ALGORITHM
-                    && UnparsedPublicKey::new(&ML_DSA_65, public)
-                        .verify(&message, &sig)
-                        .is_ok()
-            });
+            let pinned = *chain_key.get_or_insert(key_id) == key_id;
+            let ok = pinned
+                && keys.get(key_id).is_some_and(|public| {
+                    let message = if value["v"] == json!(1) {
+                        let at = value["at"].as_str().unwrap_or_default();
+                        signed_message(chain, seq, kind, record_prev, at)
+                    } else {
+                        value.as_object().map(signed_content).unwrap_or_default()
+                    };
+                    let sig = B64
+                        .decode(value["sig"].as_str().unwrap_or_default())
+                        .unwrap_or_default();
+                    let public = B64.decode(public).unwrap_or_default();
+                    value["alg"] == ALGORITHM
+                        && UnparsedPublicKey::new(&ML_DSA_65, public)
+                            .verify(&message, &sig)
+                            .is_ok()
+                });
             if value["v"] == json!(1) {
                 check_v1_fields(chain, seq, kind, value, seq == last, report);
             }
             if ok {
                 signed += 1;
                 last_signed = Some(seq);
+            } else if !pinned {
+                report.errors.push(format!(
+                    "{chain}: record {seq} is signed with key `{key_id}`, but the chain with \
+                     key `{}`",
+                    chain_key.unwrap_or_default()
+                ));
             } else if keys.contains_key(key_id) {
                 report.errors.push(format!(
                     "{chain}: the signature of record {seq} is not valid"
@@ -871,6 +884,33 @@ mod tests {
 
     fn key_from(seed: &[u8]) -> SigningKey {
         SigningKey::from_seed("t1", seed).unwrap()
+    }
+
+    #[test]
+    fn a_record_signed_with_another_trusted_key_fails() {
+        let (lines, mut trusted) = trail();
+        let other = SigningKey::from_seed("t2", &[7u8; SEED_LEN]).unwrap();
+        trusted.insert("t2".into(), other.public_key());
+        assert!(check(&lines, &trusted).ok());
+        // The holder of the second key rewrites the chain from record 1
+        // on and signs the checkpoint and stop record with it.
+        let mut w = Writer::new("orders/abc", key("t1"));
+        let mut forged = vec![w.start("2026-12-09T10:00:00Z", Map::new()).unwrap()];
+        let mut w = Writer { key: other, ..w };
+        forged.push(
+            w.event("2026-12-09T10:00:01Z", json!({"action": "order.cancel"}))
+                .unwrap(),
+        );
+        forged.push(w.checkpoint("2026-12-09T10:01:00Z").unwrap());
+        forged.push(w.stop("2026-12-09T10:02:00Z").unwrap());
+        let r = check(&forged, &trusted);
+        assert!(
+            r.errors.iter().any(
+                |e| e.contains("record 2 is signed with key `t2`, but the chain with key `t1`")
+            ),
+            "{r:?}"
+        );
+        assert_eq!(r.heads, vec![("orders/abc".to_string(), 0)], "{r:?}");
     }
 
     #[test]
