@@ -802,6 +802,17 @@ All notable changes to this project are documented here. The format follows
 - `cargo-phurax` runs as `cargo-phurax <command>` as well as `cargo phurax <command>`.
 
 ### Security
+- LLM: a streamed answer could go out cut inside a complete image or tag; when the next piece held a
+  leak whose withholding took a `](` or `>` away, the joined text became an image to a host the
+  whole answer never named (the whole-answer check withheld it). A stream now waits with an image
+  or tag until it can send it whole.
+- LLM: a card number or IBAN directly followed or preceded by more digits or words
+  (`4111 1111 1111 1111 12/27`) was sent to the provider in clear, because the longer match failed
+  its Luhn or IBAN check and no shorter one was tried. The parts of such a match that begin and end
+  at a word's edge are now tried too.
+- Rate limits: `#[rate_limit]` counted only per principal when a credential came along, so each
+  further own account (or API key) from one client added the whole limit of an endpoint. All
+  principals of one client address (network) now share ten times the limit as well.
 - CLI: `audit` without `--checkout-config` copied the `[graph] targets` of the checkout's
   `deny.toml` into cargo-deny's configuration as they were; cargo-deny passes each one on to
   `cargo fetch --target`, so a target starting with `-` became an option of cargo. Empty targets

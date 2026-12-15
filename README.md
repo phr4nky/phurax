@@ -1659,7 +1659,9 @@ async fn login(&self, Json(form): Json<Login>) -> Result<Session> { … }
 ```
 
 - **Separate counters:** each endpoint counts per principal. Anonymous requests count per client
-  address, with `X-Forwarded-For` honored only behind `trusted_proxies`.
+  address, with `X-Forwarded-For` honored only behind `trusted_proxies`. All principals of one
+  client address (network) together get ten times the limit, so own accounts cannot multiply it
+  without end; behind a proxy, configure `trusted_proxies` so clients are told apart.
 - **Refused requests count:** the limit is checked before the access rule, so failed attempts use
   up the budget too and a brute-force attempt is limited whether it succeeds or not.
 - **Same store and answer as the global limits:** memory or Redis, `429` with `Retry-After`, an

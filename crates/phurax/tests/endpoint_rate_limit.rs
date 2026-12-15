@@ -183,3 +183,20 @@ async fn redis_counters_are_shared() {
     assert_eq!(post(&a, "/account/export", Some(&dave)).await.status(), 429);
     assert_eq!(post(&b, "/account/export", Some(&dave)).await.status(), 429);
 }
+
+/// F-014: own accounts from one client address share a budget of ten times
+/// the endpoint's limit, so more accounts do not multiply it without end.
+#[phurax::test]
+async fn accounts_of_one_address_share_a_budget() {
+    let app = app("memory").await;
+    let mut statuses = Vec::new();
+    for _ in 0..11 {
+        let user = unique("mallory");
+        for _ in 0..2 {
+            statuses.push(post(&app, "/account/export", Some(&user)).await.status());
+        }
+    }
+    let passed = statuses.iter().filter(|s| s.as_u16() == 200).count();
+    assert_eq!(passed, 20, "{statuses:?}");
+    assert!(statuses[20..].iter().all(|s| s.as_u16() == 429), "{statuses:?}");
+}
