@@ -237,7 +237,11 @@ impl ApiKeyStore for Db {
         if key.revoked {
             return Ok(false);
         }
-        Ok(self.lwt(KEYS_REVOKE, (id, &key.secret_hash)).await?.0)
+        // Seen by every datacenter's next read (F-023).
+        Ok(self
+            .lwt_everywhere(KEYS_REVOKE, (id, &key.secret_hash))
+            .await?
+            .0)
     }
 
     async fn list_api_keys(&self) -> Result<Vec<ApiKeyRecord>> {
@@ -266,8 +270,9 @@ impl ApiKeyStore for Db {
 
 // ------------------------------------------------------------ subject keys
 //
-// Conditional writes (Paxos): of two instances creating a key for the same
-// subject, exactly one succeeds; a delete is seen by every later read.
+// Conditional writes (Paxos at SERIAL, across datacenters): of two instances
+// creating a key for the same subject, exactly one succeeds; a delete is
+// seen by every later read.
 
 const SUBJECT_KEYS_CREATE: &str = "CREATE TABLE IF NOT EXISTS phurax_subject_keys (
     subject text PRIMARY KEY,
@@ -282,8 +287,9 @@ impl SubjectKeyStore for Db {
     }
 
     async fn get_subject_key(&self, subject: &str) -> Result<Option<String>> {
-        // The delete is a conditional write: a read at the default consistency
-        // (LOCAL_QUORUM) after it no longer sees the key.
+        // The delete is a conditional write acknowledged by a quorum in
+        // every datacenter: a read at LOCAL_QUORUM after it no longer sees
+        // the key, wherever it runs.
         match self
             .first(
                 "SELECT wrapped_key FROM phurax_subject_keys WHERE subject = ?",
@@ -309,8 +315,9 @@ impl SubjectKeyStore for Db {
     }
 
     async fn delete_subject_key(&self, subject: &str) -> Result<bool> {
+        // Seen by every datacenter's next read (F-023).
         Ok(self
-            .lwt(
+            .lwt_everywhere(
                 "DELETE FROM phurax_subject_keys WHERE subject = ? IF EXISTS",
                 (subject,),
             )

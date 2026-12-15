@@ -5,7 +5,9 @@ use std::time::Duration;
 
 use phurax_core::{Config, Error, Result};
 use scylla::client::caching_session::CachingSession;
+use scylla::client::execution_profile::ExecutionProfile;
 use scylla::client::session_builder::SessionBuilder;
+use scylla::statement::{Consistency, SerialConsistency};
 
 /// The form of `db.url`, for error messages.
 pub(crate) const URL_FORM: &str =
@@ -131,6 +133,7 @@ pub(crate) fn check_keyspace(name: &str) -> Result<()> {
 pub(crate) struct Connector {
     keyspace: Option<String>,
     local_datacenter: Option<String>,
+    serial: SerialConsistency,
     tls: Option<Arc<rustls::ClientConfig>>,
 }
 
@@ -141,6 +144,7 @@ pub(crate) struct Settings {
     pub credentials: Option<(String, String)>,
     pub keyspace: String,
     local_datacenter: Option<String>,
+    serial: SerialConsistency,
     tls: Option<Arc<rustls::ClientConfig>>,
 }
 
@@ -161,8 +165,8 @@ pub(crate) fn check_plaintext(tls: bool, prod: bool, allow_plaintext: bool) -> R
 }
 
 impl Connector {
-    /// Reads `db.keyspace`, `db.local_datacenter`, `db.tls`, `db.tls_ca`
-    /// (and `network.ca_certs` for TLS).
+    /// Reads `db.keyspace`, `db.local_datacenter`, `db.serial_consistency`,
+    /// `db.tls`, `db.tls_ca` (and `network.ca_certs` for TLS).
     pub fn from_config(config: &Config) -> Result<Self> {
         let keyspace: Option<String> = config.get_opt("db.keyspace")?;
         if let Some(k) = &keyspace {
@@ -183,6 +187,11 @@ impl Connector {
         Ok(Self {
             keyspace,
             local_datacenter: config.get_opt("db.local_datacenter")?,
+            serial: serial_consistency(
+                config
+                    .get_opt::<String>("db.serial_consistency")?
+                    .as_deref(),
+            )?,
             tls,
         })
     }
@@ -218,8 +227,26 @@ impl Connector {
             credentials,
             keyspace,
             local_datacenter: self.local_datacenter.clone(),
+            serial: self.serial,
             tls: self.tls.clone(),
         })
+    }
+}
+
+/// `db.serial_consistency`: `"serial"` (the default) or `"local_serial"`.
+/// The driver's default, `LOCAL_SERIAL`, runs the Paxos round of a
+/// conditional write in the local datacenter only, so two datacenters may
+/// both apply `IF NOT EXISTS` for the same key (two entities, two subject
+/// keys, a cluster lock held twice). `SERIAL` agrees across all of them;
+/// in a single datacenter both are the same.
+fn serial_consistency(value: Option<&str>) -> Result<SerialConsistency> {
+    match value {
+        None | Some("serial") => Ok(SerialConsistency::Serial),
+        Some("local_serial") => Ok(SerialConsistency::LocalSerial),
+        Some(other) => Err(Error::config(format!(
+            "db.serial_consistency: `{other}` is unknown (use \"serial\", the default, or \
+             \"local_serial\" if each datacenter may decide conditional writes alone)"
+        ))),
     }
 }
 
@@ -269,9 +296,16 @@ fn tls_config(config: &Config, ca: Option<&str>) -> Result<Arc<rustls::ClientCon
 
 /// Opens a session (without a keyspace).
 pub(crate) async fn open(settings: &Settings) -> Result<CachingSession> {
+    // Reads and writes at LOCAL_QUORUM (the driver's default), conditional
+    // writes agreed at `db.serial_consistency`.
+    let profile = ExecutionProfile::builder()
+        .consistency(Consistency::LocalQuorum)
+        .serial_consistency(Some(settings.serial))
+        .build();
     let mut builder = SessionBuilder::new()
         .known_nodes(&settings.hosts)
-        .connection_timeout(Duration::from_secs(5));
+        .connection_timeout(Duration::from_secs(5))
+        .default_execution_profile_handle(profile.into_handle());
     if let Some((user, password)) = &settings.credentials {
         builder = builder.user(user, password);
     }
@@ -383,6 +417,7 @@ mod tests {
         let c = Connector {
             keyspace: None,
             local_datacenter: None,
+            serial: SerialConsistency::Serial,
             tls: None,
         };
         assert!(c.settings("cassandra://h", None).is_err());
@@ -399,6 +434,19 @@ mod tests {
             c.settings("cassandra://h/k", None).unwrap().keyspace,
             "other"
         );
+    }
+
+    /// F-023: conditional writes agree across datacenters unless
+    /// `db.serial_consistency = "local_serial"` says each may decide alone.
+    #[test]
+    fn serial_consistency_is_serial_by_default() {
+        assert_eq!(serial_consistency(None).unwrap(), SerialConsistency::Serial);
+        assert_eq!(
+            serial_consistency(Some("local_serial")).unwrap(),
+            SerialConsistency::LocalSerial
+        );
+        let e = serial_consistency(Some("quorum")).unwrap_err().to_string();
+        assert!(e.contains("db.serial_consistency"), "{e}");
     }
 
     #[test]

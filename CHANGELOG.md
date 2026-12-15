@@ -817,6 +817,12 @@ All notable changes to this project are documented here. The format follows
 - Observability: with OTLP export on and the collector slow or down, the log and span export queues
   (2048 entries each) kept request-derived strings uncut, such as request paths of up to 64 KiB.
   Strings of queued log records and spans are now cut to 2048 bytes, as in the audit trail.
+- Cassandra: conditional writes ran at the driver's default `LOCAL_SERIAL`, so with a keyspace
+  replicated to several datacenters two of them could both apply `IF NOT EXISTS` for the same key
+  (two subject keys, a cluster lock held twice, an entity overwritten), and a revoked API key or a
+  deleted subject key could still be read in another datacenter. Conditional writes now run at
+  `SERIAL` (new key `db.serial_consistency`, `"serial"` or `"local_serial"`), and revocations and
+  subject-key deletions are acknowledged by a quorum in every datacenter.
 - Rate limits: `#[rate_limit]` counted only per principal when a credential came along, so each
   further own account (or API key) from one client added the whole limit of an endpoint. All
   principals of one client address (network) now share ten times the limit as well.

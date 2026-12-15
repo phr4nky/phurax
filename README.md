@@ -3282,7 +3282,10 @@ tx.commit().await?;
   available. Tables use `PRIMARY KEY (id)` or, better for tenants, `PRIMARY KEY ((tenant), id)`;
   `list_all`, `page` and `count` read the whole table (or partition), so query large tables with
   `find` on the partition key. An unscoped `find` that needs filtering says so with
-  `.allow_filtering()`. Writes are lightweight transactions (`IF NOT EXISTS`, `IF EXISTS`). In
+  `.allow_filtering()`. Writes are lightweight transactions (`IF NOT EXISTS`, `IF EXISTS`), agreed
+  across all datacenters (`SERIAL`; `db.serial_consistency = "local_serial"` lets each datacenter
+  decide alone, faster but two of them may then both insert the same key). A revoked API key or a
+  deleted subject key is written to a quorum in every datacenter before the call returns. In
   prod, a connection without `db.tls = true` stops the start unless `db.allow_plaintext = true`.
 
 ### Scheduled jobs
