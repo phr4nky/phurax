@@ -2513,6 +2513,207 @@ mod agents {
         );
     }
 
+    /// F-008: a caller without a tenant is decided only by approvers
+    /// without one, also when its budget is booked to a tenant
+    /// (`Chat::tenant`); that tenant counts only for a run without a caller.
+    #[tokio::test]
+    async fn a_tenantless_callers_call_is_not_decided_by_a_tenants_approver() {
+        let (fake, base) = fake().await;
+        let c = container(config(&base, HUMAN)).await;
+        let agent = Agent::build(&c, APPROVING).await.unwrap();
+        let acme = phurax_core::Tenant::new_unchecked("acme");
+        fake.queue(
+            200,
+            tool_use(json!([
+                {"type": "tool_use", "id": "tu_2", "name": "t_cancel", "input": {"order": 111}},
+            ])),
+        );
+        let global = Principal::new("sam", ["support"]);
+        let reply = agent
+            .chat(
+                Chat::new()
+                    .user("Cancel the order")
+                    .tenant(&acme)
+                    .on_behalf_of(&global),
+            )
+            .await
+            .unwrap();
+        let pending = reply.pending.expect("paused");
+        assert_eq!(
+            pending.tenant, None,
+            "the caller's tenant, not the budget's"
+        );
+        let status = |e: Error| e.status().as_u16();
+        assert_eq!(
+            status(
+                agent
+                    .pending_approval(&lead("acme"), &pending.id)
+                    .await
+                    .unwrap_err()
+            ),
+            403
+        );
+        assert_eq!(
+            status(agent.approve(&lead("acme"), &pending.id).await.unwrap_err()),
+            403
+        );
+        assert_eq!(cancelled(111), 0);
+        let global_lead = Principal::new("lee", ["support-lead"]);
+        assert_eq!(
+            agent
+                .pending_approval(&global_lead, &pending.id)
+                .await
+                .unwrap()
+                .id,
+            pending.id
+        );
+        fake.queue(200, anthropic_text("Cancelled.", 30, 6));
+        agent.approve(&global_lead, &pending.id).await.unwrap();
+        assert_eq!(cancelled(111), 1);
+
+        // Without a caller at all, the tenant set on the chat counts.
+        const OPEN: AgentSpec = AgentSpec {
+            name: "OpenApprovingAgent",
+            approve: &["t_open_note"],
+            tools: &["t_open_note"],
+            ..APPROVING
+        };
+        let agent = Agent::build(&c, OPEN).await.unwrap();
+        fake.queue(
+            200,
+            tool_use(json!([
+                {"type": "tool_use", "id": "tu_1", "name": "t_open_note", "input": {}},
+            ])),
+        );
+        let reply = agent
+            .chat(Chat::new().user("Leave a note").tenant(&acme))
+            .await
+            .unwrap();
+        let pending = reply.pending.expect("paused");
+        assert_eq!(pending.tenant.as_deref(), Some("acme"));
+        assert_eq!(
+            status(
+                agent
+                    .pending_approval(&global_lead, &pending.id)
+                    .await
+                    .unwrap_err()
+            ),
+            403
+        );
+        assert!(
+            agent
+                .pending_approval(&lead("acme"), &pending.id)
+                .await
+                .is_ok()
+        );
+    }
+
+    fn open_note(_: &Arc<Container>) -> BoxFuture<'_, Result<ToolFn>> {
+        Box::pin(async { Ok(ToolFn::new(|_, _, _: Value| async { Ok(json!("noted")) })) })
+    }
+    tool!("t_open_note", Access::Public, open_note);
+
+    /// Orders `t_close` closed.
+    static CLOSED: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+
+    fn close(_: &Arc<Container>) -> BoxFuture<'_, Result<ToolFn>> {
+        Box::pin(async {
+            Ok(ToolFn::new(|_, _, args: Value| async move {
+                CLOSED
+                    .lock()
+                    .unwrap()
+                    .push(args["order"].as_u64().unwrap_or(0));
+                Ok(json!({"closed": args["order"]}))
+            }))
+        })
+    }
+    tool!("t_close", Access::Permissions(&["orders:close"]), close);
+
+    /// F-009: a paused run keeps its caller without the permissions
+    /// `[auth.permissions]` added; the mapping in force when it is approved
+    /// applies. A permission removed from the mapping in between no longer
+    /// lets the guarded tool run; with the same mapping it runs.
+    #[tokio::test]
+    async fn a_paused_run_gets_the_permission_mapping_of_its_approval() {
+        const CLOSING: AgentSpec = AgentSpec {
+            name: "ClosingAgent",
+            approve: &["t_close"],
+            tools: &["t_close"],
+            ..APPROVING
+        };
+        let (fake, base) = fake().await;
+        let granting = format!("{HUMAN}\n[auth.permissions]\nsupport = [\"orders:close\"]\n");
+        let reduced = format!("{HUMAN}\n[auth.permissions]\nsupport = [\"orders:read\"]\n");
+        let before = container(config(&base, &granting)).await;
+        let after = container(config(&base, &reduced)).await;
+        let pausing = Agent::build(&before, CLOSING).await.unwrap();
+        let deciding = Agent::build(&after, CLOSING).await.unwrap();
+        // The caller as a request sees it: the mapped permission added.
+        let map: phurax_core::PermissionMap =
+            before.config().get_section("auth.permissions").unwrap();
+        let mut caller = support("acme");
+        map.apply(&mut caller);
+        assert!(caller.permissions.contains("orders:close"));
+        let pause = |order: u64| {
+            fake.queue(
+                200,
+                tool_use(json!([
+                    {"type": "tool_use", "id": "tu_1", "name": "t_close", "input": {"order": order}},
+                ])),
+            );
+            pausing.run(&caller, "Close the order")
+        };
+        let closed = |order: u64| {
+            CLOSED
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|o| **o == order)
+                .count()
+        };
+
+        // Decided where the mapping no longer grants it (another instance,
+        // or after a restart, sharing the store): the tool is refused.
+        let pending = pause(121).await.unwrap().pending.expect("paused");
+        let stored = before
+            .try_get::<Llm>()
+            .unwrap()
+            .inner
+            .approvals
+            .get(&pending.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            !stored.contains("orders:close"),
+            "kept without the mapped permission"
+        );
+        after
+            .try_get::<Llm>()
+            .unwrap()
+            .inner
+            .approvals
+            .put_paused(
+                &pending.id,
+                "acme\0sam",
+                stored,
+                std::time::Duration::from_secs(60),
+            )
+            .await
+            .unwrap();
+        fake.queue(200, anthropic_text("I could not close it.", 30, 6));
+        let outcome = deciding.approve(&lead("acme"), &pending.id).await.unwrap();
+        assert_eq!(outcome.steps.last().map(|s| s.ok), Some(false));
+        assert_eq!(closed(121), 0, "the removed permission does not come back");
+
+        // The same mapping: it runs.
+        let pending = pause(122).await.unwrap().pending.expect("paused");
+        fake.queue(200, anthropic_text("Closed.", 30, 6));
+        let outcome = pausing.approve(&lead("acme"), &pending.id).await.unwrap();
+        assert_eq!(outcome.steps.last().map(|s| s.ok), Some(true));
+        assert_eq!(closed(122), 1);
+    }
+
     #[tokio::test]
     async fn approval_declarations_are_checked() {
         let (_fake, base) = fake().await;

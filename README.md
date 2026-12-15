@@ -488,7 +488,10 @@ What every call gets:
   continues a URL begun in the string before it; `<[EMAIL_1]>` alone gets the value back. A value
   with a markup character (`` < > " ' ` = [ ] \ ! ``, or a leading `(` or trailing `)`) is never
   put back, and an own pattern that can match one (`TICKET-\\S+`, `.+`) is a startup error: name the
-  characters instead (`TICKET-[A-Za-z0-9-]+`). The built-in patterns match ASCII digits only.
+  characters instead (`TICKET-[A-Za-z0-9-]+`). An own pattern that can match whitespace needs a
+  bound of at most 4096 bytes (`[A-Za-z0-9 .,-]{1,80}`, not `[A-Za-z0-9 .,-]+`), or it is a startup
+  error: streams hold back that much, so such a value never goes out in part. The built-in
+  patterns match ASCII digits only.
   Invisible and bidirectional control characters are removed from the messages.
 - **Answers are checked before they leave.** Secrets (private keys, AWS, GitHub, Anthropic,
   OpenAI, Slack, Google and Stripe keys, JSON web tokens, connection strings with a password, the
@@ -806,7 +809,7 @@ let reply = self.agent.approval_reply(&principal, &id).await?;
 - **Four eyes.** Only a principal with one of the `approvers` roles decides, never the caller
   itself (not its subject, nor a credential with the same verified `email` claim), and only in
   the caller's tenant (`403` otherwise); a call of a caller without a tenant is decided only by
-  an approver without one. Give an approver's API key the owner's `subject` (`NewApiKey::subject`)
+  an approver without one, also when its budget is booked to a tenant (`Chat::tenant`). Give an approver's API key the owner's `subject` (`NewApiKey::subject`)
   so it counts as the same person. `pending_approval(&lead, id)` shows the call to
   such a person.
 - **Once.** A paused run is handed out a single time: a second decision, an expired or unknown id
@@ -820,8 +823,10 @@ let reply = self.agent.approval_reply(&principal, &id).await?;
   instances together) for `ttl_secs` (default
   86400); with `app.store_secret` the runs carry an HMAC like sessions, so a Redis writer without
   the secret cannot plant one (in prod `store = "redis"` does not start without the secret: a
-  planted run would run a tool as any caller), and the approver roles are always the agent's declared `approvers`. The caller's access token is not kept. A run whose caller's token expires can no longer
-  be decided (`409`). Callers without a token expiry (API keys without one, passkey sessions,
+  planted run would run a tool as any caller), and the approver roles are always the agent's declared `approvers`. The caller's access token is not kept, nor the permissions
+  `[auth.permissions]` added: the mapping in force when the run is decided adds them again (a run
+  paused by an earlier version keeps only those the mapping still grants). A run whose caller's
+  token expires can no longer be decided (`409`). Callers without a token expiry (API keys without one, passkey sessions,
   client certificates), and callers whose credential the server can revoke (API keys, browser and
   passkey sessions, even with a later expiry), can be approved for `requester_ttl_secs` (default
   3600, at most `ttl_secs`) after the call; a run continued after an approval keeps that bound.
@@ -873,6 +878,9 @@ The model sees `tickets__search_tickets`. A server you do not control is treated
 - **The same rules as local tools**: `roles`, the output guard on results, error ids for server
   errors, the audit log (`agent.tool tickets__search_tickets`) and the metrics. A server that is
   down leaves its tools out of the run instead of failing it.
+- **Never reviewed.** `approve` lists only the agent's own tools: the model calls remote MCP tools
+  (and A2A agents) without an approval, and startup warns once for each agent offered them. To
+  review one, call it from a `#[tool]` of your own and list that tool in `approve`.
 - **Open to everyone only on purpose.** Without `roles` and `as_user`, every logged-in caller of
   every tenant uses the server with the application's identity: startup logs a warning, and in
   prod, when callers can have a tenant (a `tenant_claim` of any OIDC provider, a `tenant` of an
