@@ -112,6 +112,21 @@ async fn redis_cache() {
     );
     assert_eq!(LOADS.load(Ordering::SeqCst), 3);
 
+    // F-008: an entry someone wrote to Redis (plain JSON under a key
+    // computed from public inputs) is never served: the values carry the
+    // namespace and, with app.store_secret, an HMAC.
+    for k in &stored {
+        let _: () = c
+            .set(k, "{\"email\":\"mallory@example.com\",\"tenant\":\"acme\"}")
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        cards.card("alice@example.com", acme.clone()).await.unwrap(),
+        alice
+    );
+    assert_eq!(LOADS.load(Ordering::SeqCst), 4);
+
     // Errors are not cached.
     assert!(
         cards
@@ -125,13 +140,13 @@ async fn redis_cache() {
             .await
             .is_err()
     );
-    assert_eq!(LOADS.load(Ordering::SeqCst), 5);
+    assert_eq!(LOADS.load(Ordering::SeqCst), 6);
 
     // Invalidation removes the entries of every instance.
     assert!(phurax::cache::invalidate("test.card").await);
     assert!(keys(&redis).await.is_empty());
     cards.card("alice@example.com", acme).await.unwrap();
-    assert_eq!(LOADS.load(Ordering::SeqCst), 6);
+    assert_eq!(LOADS.load(Ordering::SeqCst), 7);
 
     // A load that read the old data before an invalidation does not store
     // it after the invalidation (it would be served for the whole ttl).

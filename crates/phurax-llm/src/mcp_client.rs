@@ -141,7 +141,8 @@ pub struct McpClientConfig {
     /// Without `roles` and `as_user`, every logged-in caller (of every
     /// tenant) uses the server with the application's identity: `true`
     /// says that is intended. Otherwise startup warns, and in prod with
-    /// `auth.oidc.tenant_claim` refuses to start.
+    /// tenants (a `tenant_claim` of any OIDC provider, a `tenant` of an API
+    /// key or mTLS client, or `[auth.api_keys]` on) refuses to start.
     pub any_caller: bool,
 }
 
@@ -525,7 +526,7 @@ fn valid_part(s: &str) -> bool {
 /// A remote MCP server or A2A agent offered to everyone: no `roles` and no
 /// `as_user` (`open`), so every logged-in caller of every tenant uses it
 /// with the application's identity. Warned about, unless `any_caller =
-/// true`; in prod with tenants (`auth.oidc.tenant_claim`) a startup error.
+/// true`; in prod with tenants (any of [`tenant_sources`]) a startup error.
 pub(crate) fn check_audience(
     config: &Config,
     section: &str,
@@ -541,14 +542,34 @@ pub(crate) fn check_audience(
          every tenant) uses it with the application's identity; set roles = [\"…\"], or \
          as_user = true (token exchange), or any_caller = true if that is intended"
     );
-    let tenanted = config
-        .get_opt::<String>("auth.oidc.tenant_claim")?
-        .is_some();
-    if tenanted && config.profile() == phurax_core::Profile::Prod {
-        return Err(Error::config(message));
+    let sources = tenant_sources(config);
+    if !sources.is_empty() && config.profile() == phurax_core::Profile::Prod {
+        return Err(Error::config(format!(
+            "{message} (callers have tenants: {})",
+            sources.join(", ")
+        )));
     }
     tracing::warn!("{message}");
     Ok(())
+}
+
+/// The settings that can give callers a tenant (`Principal::tenant`): a
+/// `tenant_claim` of any OIDC provider (`[auth.oidc]`,
+/// `[auth.oidc.issuers.<name>]`), a `tenant` of a key or client declared
+/// under `[auth]` (`[auth.api_keys.keys.<name>]`,
+/// `[auth.mtls.clients.<name>]`), and `[auth.api_keys] enabled = true`:
+/// keys issued at runtime may carry a tenant. Empty if none can.
+pub(crate) fn tenant_sources(config: &Config) -> Vec<String> {
+    config
+        .entries()
+        .into_iter()
+        .filter(|(key, value)| {
+            key.starts_with("auth.")
+                && ((key.ends_with(".tenant_claim") || key.ends_with(".tenant")) && value.is_str()
+                    || key == "auth.api_keys.enabled" && value.as_bool() == Some(true))
+        })
+        .map(|(key, _)| key)
+        .collect()
 }
 
 /// Every `[mcp_clients]` server, by name.
@@ -639,6 +660,41 @@ mod tests {
         assert!(
             check_audience(&config("", Profile::Prod), "a2a_clients", "b", true, false).is_ok()
         );
+    }
+
+    /// F-002: every source of tenants counts, not only
+    /// `auth.oidc.tenant_claim`: further OIDC providers, API keys (declared
+    /// with a tenant, or issued at runtime) and mTLS clients.
+    #[test]
+    fn every_tenant_source_counts_in_prod() {
+        use phurax_core::Profile;
+        for tenanted in [
+            "[auth.oidc]\ntenant_claim = \"tenant\"\n",
+            "[auth.oidc.issuers.directory]\nissuer = \"https://idp\"\ntenant_claim = \"org\"\n",
+            "[auth.api_keys]\nenabled = true\n",
+            "[auth.api_keys.keys.billing]\nid = \"3f9c0a7d5e2b4c18\"\nhash = \"sha256:00\"\n\
+             tenant = \"acme\"\n",
+            "[auth.mtls.clients.billing]\nname = \"billing.internal\"\ntenant = \"acme\"\n",
+        ] {
+            let prod = Config::from_toml_str(tenanted, Profile::Prod).unwrap();
+            let err = check_audience(&prod, "a2a_clients", "b", true, false)
+                .expect_err(tenanted)
+                .to_string();
+            assert!(err.contains("any_caller = true"), "{err}");
+            assert!(check_audience(&prod, "a2a_clients", "b", true, true).is_ok());
+        }
+        for untenanted in [
+            "",
+            "[auth.oidc]\nroles_claim = \"groups\"\n",
+            "[auth.api_keys]\nenabled = false\n",
+            "[auth.mtls.clients.billing]\nname = \"billing.internal\"\n",
+        ] {
+            let prod = Config::from_toml_str(untenanted, Profile::Prod).unwrap();
+            assert!(
+                check_audience(&prod, "a2a_clients", "b", true, false).is_ok(),
+                "{untenanted}"
+            );
+        }
     }
 
     /// V1: sessions (and definitions) are kept for at most `MAX_CALLERS`

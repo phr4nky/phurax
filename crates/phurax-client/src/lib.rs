@@ -22,7 +22,9 @@
 //!   rebinding and for every redirect. IP literals (including IPv4 mapped
 //!   into IPv6, NAT64, 6to4 and the decimal forms URLs allow) are checked
 //!   before the request.
-//! - A named client's `base_url` host is trusted (an operator wrote it);
+//! - A named client's `base_url` origin is trusted (an operator wrote it):
+//!   its host skips the address check on that scheme and port only, other
+//!   ports or schemes of the host are checked like any other host;
 //!   paths cannot leave its origin and path (`//evil.example` and `.`/`..`
 //!   segments, also percent-encoded or as `..;`, are refused), and absolute URLs and
 //!   redirects to other hosts, or outside the base path, need
@@ -76,7 +78,8 @@ pub use ssrf::{AddressPolicy, Network};
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ClientConfig {
-    /// Base URL of a named client; its host is trusted.
+    /// Base URL of a named client; its origin (scheme, host, port) is
+    /// trusted.
     pub base_url: Option<String>,
     /// Whole request, in seconds (default 30).
     pub timeout_secs: Option<u64>,
@@ -264,12 +267,32 @@ fn check_url(
         .map_err(|reason| format!("{reason} addresses are not reachable"))
 }
 
-/// Why a redirect must not be followed, or `None`.
+/// The address rules for `url`: the base URL's host is exempt from the
+/// address check on the base URL's origin (scheme, host and port) only;
+/// anywhere else, also on another port or scheme of the same host, `open`
+/// applies, the rules without that exemption.
+fn policy_for<'a>(
+    url: &Url,
+    base: Option<&Url>,
+    trusted: &'a AddressPolicy,
+    open: &'a AddressPolicy,
+) -> &'a AddressPolicy {
+    if base.is_some_and(|b| b.origin() == url.origin()) {
+        trusted
+    } else {
+        open
+    }
+}
+
+/// Why a redirect must not be followed, or `None`. `policy` holds the
+/// exemption of the base URL's host, `open` does not (see [`policy_for`]).
+#[allow(clippy::too_many_arguments)]
 fn redirect_refusal(
     url: &Url,
     previous: &[Url],
     max_redirects: usize,
     policy: &AddressPolicy,
+    open: &AddressPolicy,
     allow_http: bool,
     base: Option<&Url>,
     allowed_hosts: &[String],
@@ -280,7 +303,7 @@ fn redirect_refusal(
     if url.scheme() == "http" && previous.iter().any(|p| p.scheme() == "https") {
         return Some("redirect from https to http refused".into());
     }
-    if let Err(e) = check_url(url, policy, allow_http) {
+    if let Err(e) = check_url(url, policy_for(url, base, policy, open), allow_http) {
         return Some(format!("redirect refused: {e}"));
     }
     if let Err(e) = target_allowed(url, base, allowed_hosts) {
@@ -289,11 +312,28 @@ fn redirect_refusal(
     None
 }
 
+/// Whether following a redirect to `url` would carry the exemption of the
+/// base URL's host (which a client's resolver grants by name) onto another
+/// origin of that host, another port or scheme, where it does not apply.
+fn stretches_trust(url: &Url, base: Option<&Url>, policy: &AddressPolicy) -> bool {
+    let host = url
+        .host_str()
+        .unwrap_or("")
+        .trim_start_matches('[')
+        .trim_end_matches(']');
+    base.is_some_and(|b| b.origin() != url.origin()) && policy.is_trusted(host)
+}
+
 /// What a client's redirect policy checks.
 #[derive(Clone)]
 struct Redirects {
     max: usize,
     policy: Arc<AddressPolicy>,
+    /// `policy` without the exemption of the base URL's host.
+    open: Arc<AddressPolicy>,
+    /// Whether the client's resolver exempts the base URL's host (the
+    /// client for requests to the base URL's origin).
+    trusts_base: bool,
     allow_http: bool,
     base: Option<Url>,
     allowed_hosts: Vec<String>,
@@ -309,10 +349,23 @@ impl Redirects {
                 attempt.previous(),
                 self.max,
                 &self.policy,
+                &self.open,
                 self.allow_http,
                 self.base.as_ref(),
                 &self.allowed_hosts,
             )
+            .or_else(|| {
+                (self.trusts_base
+                    && stretches_trust(attempt.url(), self.base.as_ref(), &self.policy))
+                .then(|| {
+                    format!(
+                        "redirect to `{}` refused: only the origin of base_url skips the address \
+                         check, not another port or scheme of its host (request that URL \
+                         directly, or point base_url at it)",
+                        attempt.url().origin().ascii_serialization()
+                    )
+                })
+            })
             .or_else(|| {
                 (strict && leaves_origin(attempt.url(), attempt.previous())).then(|| {
                     "redirect to another origin refused: the request carries headers, a token \
@@ -496,11 +549,18 @@ pub struct RestClient {
 
 struct Inner {
     name: String,
+    /// For the base URL's origin: its host is exempt from the address
+    /// check. Without a base URL, for every request.
     http: reqwest::Client,
     /// Follows redirects inside the first request's origin only.
     http_strict: reqwest::Client,
+    /// For every other origin (with a base URL): no exemption, also not on
+    /// another port or scheme of the base URL's host.
+    http_open: Option<(reqwest::Client, reqwest::Client)>,
     base: Option<Url>,
     policy: Arc<AddressPolicy>,
+    /// `policy` without the exemption of the base URL's host.
+    open_policy: Arc<AddressPolicy>,
     allowed_hosts: Vec<String>,
     allow_http: bool,
     max_response_bytes: usize,
@@ -570,6 +630,9 @@ impl RestClient {
             allowed_networks: networks,
             trusted_hosts: Vec::new(),
         };
+        // The base URL is trusted by origin, not by host name: everything
+        // else, also another port or scheme of its host, keeps the checks.
+        let open_policy = Arc::new(policy.clone());
         if let Some(b) = &base {
             if b.scheme() == "http" && !allow_http {
                 return Err(err(
@@ -627,6 +690,8 @@ impl RestClient {
         let redirects = Redirects {
             max: cfg.max_redirects.unwrap_or(5),
             policy: policy.clone(),
+            open: open_policy.clone(),
+            trusts_base: true,
             allow_http,
             base: base.clone(),
             allowed_hosts: allowed_hosts.clone(),
@@ -634,26 +699,37 @@ impl RestClient {
         // Two clients, as a redirect policy cannot see the request: one for
         // requests that carry nothing meant for their target alone, one that
         // stays on the origin of the first request (see `Request::strict`).
-        let build = |strict: bool| -> Result<reqwest::Client> {
+        // The resolver sees host names only, not ports: requests to the base
+        // URL's origin get clients whose resolver exempts its host, all
+        // others clients whose resolver checks every host.
+        let build = |strict: bool, trusted: bool| -> Result<reqwest::Client> {
+            let mut redirects = redirects.clone();
+            redirects.trusts_base = trusted;
             let builder = egress
-                .builder(&policy)?
+                .builder(if trusted { &policy } else { &open_policy })?
                 .connect_timeout(connect_timeout)
                 .timeout(timeout)
                 .user_agent(cfg.user_agent.clone().unwrap_or_else(|| "phurax".into()))
-                .redirect(redirects.clone().policy(strict));
+                .redirect(redirects.policy(strict));
             auth::apply_tls(name, cfg.tls.as_ref(), builder)?
                 .build()
                 .map_err(|e| err(e.to_string()))
         };
-        let http = build(false)?;
-        let http_strict = build(true)?;
+        let http = build(false, true)?;
+        let http_strict = build(true, true)?;
+        let http_open = match &base {
+            Some(_) => Some((build(false, false)?, build(true, false)?)),
+            None => None,
+        };
         Ok(Self {
             inner: Arc::new(Inner {
                 name: name.to_string(),
                 http,
                 http_strict,
+                http_open,
                 base,
                 policy,
+                open_policy,
                 allowed_hosts,
                 allow_http,
                 max_response_bytes: cfg.max_response_bytes.unwrap_or(10 << 20),
@@ -718,7 +794,13 @@ impl RestClient {
             }
             (None, Err(e)) => return Err(refuse(format!("not an absolute URL ({e})"))),
         };
-        check_url(&url, &self.inner.policy, self.inner.allow_http).map_err(refuse)?;
+        let policy = policy_for(
+            &url,
+            self.inner.base.as_ref(),
+            &self.inner.policy,
+            &self.inner.open_policy,
+        );
+        check_url(&url, policy, self.inner.allow_http).map_err(refuse)?;
         Ok(url)
     }
 
@@ -986,11 +1068,20 @@ impl Request {
                     .iter()
                     .any(|safe| k.eq_ignore_ascii_case(safe))
             });
-        let http = if own_only {
-            &inner.http_strict
-        } else {
-            &inner.http
+        // The base URL's host is exempt from the address check on its
+        // origin only (see `policy_for`).
+        let (plain, strict) = match &inner.http_open {
+            Some((plain, strict))
+                if inner
+                    .base
+                    .as_ref()
+                    .is_some_and(|b| b.origin() != url.origin()) =>
+            {
+                (plain, strict)
+            }
+            _ => (&inner.http, &inner.http_strict),
         };
+        let http = if own_only { strict } else { plain };
         let build = |token: Option<&str>| {
             let mut req = http.request(self.method.clone(), url.clone());
             for (k, v) in &self.headers {
@@ -1922,6 +2013,7 @@ mod tests {
                 &prev,
                 5,
                 &policy(),
+                &policy(),
                 false,
                 None,
                 hosts,
@@ -1944,6 +2036,7 @@ mod tests {
                 &prev,
                 5,
                 &policy(),
+                &policy(),
                 false,
                 Some(&base),
                 hosts,
@@ -1953,6 +2046,70 @@ mod tests {
         assert!(refusal("https://api.example.com/admin", &[]).is_some());
         assert!(refusal("https://evil.example/", &[]).is_some());
         assert!(refusal("https://api.example.com/admin", &["api.example.com".into()]).is_none());
+    }
+
+    /// F-001: the base URL's host is exempt from the address check on the
+    /// base URL's origin only; a redirect that would carry the exemption to
+    /// another port or scheme of the host is refused.
+    #[test]
+    fn the_base_host_is_trusted_on_its_origin_only() {
+        let base = Url::parse("https://payments.internal:8443/api/").unwrap();
+        let trusted = AddressPolicy {
+            trusted_hosts: vec!["payments.internal".into()],
+            ..policy()
+        };
+        let open = policy();
+        let at = |u: &str| Url::parse(u).unwrap();
+        for same in [
+            "https://payments.internal:8443/api/x",
+            "https://PAYMENTS.internal:8443/other",
+        ] {
+            assert!(std::ptr::eq(
+                policy_for(&at(same), Some(&base), &trusted, &open),
+                &trusted
+            ));
+            assert!(!stretches_trust(&at(same), Some(&base), &trusted));
+        }
+        for other in [
+            "https://payments.internal/admin",
+            "https://payments.internal:9000/admin",
+            "http://payments.internal:8443/admin",
+        ] {
+            assert!(std::ptr::eq(
+                policy_for(&at(other), Some(&base), &trusted, &open),
+                &open
+            ));
+            assert!(
+                stretches_trust(&at(other), Some(&base), &trusted),
+                "{other}"
+            );
+        }
+        assert!(!stretches_trust(
+            &at("https://api.example.com/"),
+            Some(&base),
+            &trusted
+        ));
+        assert!(std::ptr::eq(
+            policy_for(&at("https://api.example.com/"), None, &trusted, &open),
+            &open
+        ));
+        // An IP literal base: another port of it is checked by check_url.
+        let base = Url::parse("http://10.0.0.5:8080/").unwrap();
+        let trusted = AddressPolicy {
+            trusted_hosts: vec!["10.0.0.5".into()],
+            ..policy()
+        };
+        let other = at("http://10.0.0.5:22/");
+        assert!(
+            check_url(
+                &other,
+                policy_for(&other, Some(&base), &trusted, &open),
+                true
+            )
+            .is_err()
+        );
+        let same = at("http://10.0.0.5:8080/x");
+        assert!(check_url(&same, policy_for(&same, Some(&base), &trusted, &open), true).is_ok());
     }
 
     #[test]

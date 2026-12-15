@@ -81,7 +81,10 @@ fn jitter(d: Duration) -> Duration {
 /// server-side faults, not answers. Internal errors that the input caused
 /// are answers too, though they are `500` responses: a database constraint
 /// or data violation (SQLSTATE classes `22` and `23`: a foreign key, a
-/// check, a value too long; through the SQL database features), JSON
+/// check, a value too long; through the SQL database features, the same
+/// errors of SQL Server (`phurax_mssql::is_input_error`) and Oracle
+/// (`phurax_oracle::is_input_error`), a MongoDB document that fails
+/// validation, a Cassandra statement whose values are `Invalid`), JSON
 /// that does not parse or does not fit its type, and an upstream's `4xx`
 /// answer other than `408` and `429` (`phurax_client::UpstreamRejected`,
 /// feature `rest-client`): the upstream works and rejected what the caller
@@ -112,7 +115,59 @@ fn caused_by_input(e: &Error) -> bool {
                 .code()
                 .is_some_and(|c| c.starts_with("22") || c.starts_with("23"));
     }
+    #[cfg(feature = "mssql")]
+    if let Some(e) = inner.downcast_ref::<phurax_mssql::tiberius::error::Error>() {
+        return phurax_mssql::is_input_error(e);
+    }
+    #[cfg(feature = "oracle")]
+    if let Some(e) = inner.downcast_ref::<phurax_oracle::oracle::Error>() {
+        return phurax_oracle::is_input_error(e);
+    }
+    #[cfg(feature = "mongodb")]
+    if let Some(e) = inner.downcast_ref::<phurax_mongodb::mongodb::error::Error>() {
+        return mongodb_input_error(e);
+    }
+    #[cfg(feature = "cassandra")]
+    if let Some(e) = inner.downcast_ref::<phurax_cassandra::scylla::errors::ExecutionError>() {
+        return cassandra_input_error(e);
+    }
     false
+}
+
+/// A MongoDB write the document caused: it failed the collection's
+/// validation (`121`, `$jsonSchema`) or is larger than a document may be
+/// (`10334`).
+#[cfg(feature = "mongodb")]
+fn mongodb_input_error(e: &phurax_mongodb::mongodb::error::Error) -> bool {
+    use phurax_mongodb::mongodb::error::{ErrorKind, WriteFailure};
+    const INPUT: [i32; 2] = [121, 10334];
+    match e.kind.as_ref() {
+        ErrorKind::Write(WriteFailure::WriteError(w)) => INPUT.contains(&w.code),
+        ErrorKind::InsertMany(m) => m
+            .write_errors
+            .as_ref()
+            .is_some_and(|w| !w.is_empty() && w.iter().all(|w| INPUT.contains(&w.code))),
+        ErrorKind::Command(c) => INPUT.contains(&c.code),
+        _ => false,
+    }
+}
+
+/// A Cassandra statement its values made invalid: the node answered
+/// `Invalid` (an empty or `null` key, a value the column does not take, a
+/// batch too large), or the driver refused the values before sending
+/// them (they do not serialize, or the key is too long).
+#[cfg(feature = "cassandra")]
+fn cassandra_input_error(e: &phurax_cassandra::scylla::errors::ExecutionError) -> bool {
+    use phurax_cassandra::scylla::errors::{
+        BadQuery, DbError, ExecutionError, RequestAttemptError,
+    };
+    matches!(
+        e,
+        ExecutionError::LastAttemptError(RequestAttemptError::DbError(DbError::Invalid, _))
+            | ExecutionError::BadQuery(
+                BadQuery::SerializationError(_) | BadQuery::ValuesTooLongForKey(..)
+            )
+    )
 }
 
 /// Runs `op` until it succeeds, fails with a client error, or the retries
@@ -498,6 +553,95 @@ mod tests {
             assert!(is_transient(&down));
             let _ = cb.call("t", async { Err::<(), _>(down) }).await;
             assert_eq!(cb.state(), CircuitState::Open);
+        }
+    }
+
+    /// F-009: constraint and data errors of the other database features
+    /// are answers too: a caller who sends a missing foreign key, a `NULL`
+    /// or a value too long must not open a breaker shared by everyone.
+    #[cfg(any(
+        feature = "mssql",
+        feature = "oracle",
+        feature = "mongodb",
+        feature = "cassandra"
+    ))]
+    #[tokio::test]
+    async fn constraint_errors_of_every_database_do_not_open_the_breaker() {
+        let cb = CircuitBreaker::new(1, 60_000);
+        let mut input: Vec<Error> = Vec::new();
+        let mut faults: Vec<Error> = Vec::new();
+        #[cfg(feature = "oracle")]
+        {
+            use phurax_oracle::oracle;
+            #[allow(deprecated)]
+            let ora = |code: i32| {
+                Error::internal(oracle::Error::OciError(oracle::DbError::new(
+                    code,
+                    0,
+                    format!("ORA-{code:05}"),
+                    "dpiStmt_execute",
+                    "execute",
+                )))
+            };
+            // Parent key not found, child record found, NULL, check, too
+            // long, precision, not a number, bad dates.
+            for code in [
+                2291, 2292, 1400, 1407, 2290, 12899, 1438, 1722, 1840, 1841, 1858,
+            ] {
+                input.push(ora(code));
+            }
+            // A session killed, the listener gone: faults.
+            faults.push(ora(28));
+            faults.push(ora(12541));
+        }
+        #[cfg(feature = "mongodb")]
+        {
+            use phurax_mongodb::{bson, mongodb};
+            let write = |code: i32| {
+                let w: mongodb::error::WriteError =
+                    bson::from_document(bson::doc! { "code": code, "errmsg": "failed" }).unwrap();
+                Error::internal(mongodb::error::Error::from(
+                    mongodb::error::ErrorKind::Write(mongodb::error::WriteFailure::WriteError(w)),
+                ))
+            };
+            // Document failed validation ($jsonSchema), document too large.
+            input.push(write(121));
+            input.push(write(10334));
+            // Not primary: a fault.
+            faults.push(write(10107));
+        }
+        #[cfg(feature = "cassandra")]
+        {
+            use phurax_cassandra::scylla::errors::{
+                BadQuery, DbError, ExecutionError, RequestAttemptError,
+            };
+            input.push(Error::internal(ExecutionError::LastAttemptError(
+                RequestAttemptError::DbError(DbError::Invalid, "Key may not be empty".into()),
+            )));
+            input.push(Error::internal(ExecutionError::BadQuery(
+                BadQuery::ValuesTooLongForKey(70_000, 65_535),
+            )));
+            faults.push(Error::internal(ExecutionError::LastAttemptError(
+                RequestAttemptError::DbError(DbError::Overloaded, "overloaded".into()),
+            )));
+        }
+        #[cfg(feature = "mssql")]
+        {
+            // Server errors cannot be built outside tiberius (see the
+            // codes' test in phurax-mssql); a broken connection is a fault.
+            faults.push(Error::internal(phurax_mssql::tiberius::error::Error::Io {
+                kind: std::io::ErrorKind::ConnectionReset,
+                message: "reset".into(),
+            }));
+        }
+        for e in input {
+            assert_eq!(e.status().as_u16(), 500);
+            assert!(!is_transient(&e), "{e}");
+            let _ = cb.call("t", async { Err::<(), _>(e) }).await;
+        }
+        assert_eq!(cb.state(), CircuitState::Closed);
+        for e in faults {
+            assert!(is_transient(&e), "{e}");
         }
     }
 

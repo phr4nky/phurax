@@ -106,15 +106,17 @@ pub struct OidcConfig {
     /// Expected `aud` claim, if any.
     #[serde(default)]
     pub audience: Option<String>,
-    /// Dotted path to the roles array in the claims.
+    /// Dotted path to the roles array in the claims. A string there is one
+    /// role (split on spaces only for `scope`/`scp`).
     #[serde(default = "default_roles_claim")]
     pub roles_claim: String,
     /// Dotted path to the tenant claim. An empty (or blank) value counts
     /// as no tenant.
     #[serde(default)]
     pub tenant_claim: Option<String>,
-    /// Dotted path to granted permissions (array or space-separated string,
-    /// e.g. `scope` or `permissions`). Off by default.
+    /// Dotted path to granted permissions: an array, or a space-separated
+    /// string in a scope claim (`scope`, `scp`); a string in any other claim
+    /// is one permission. E.g. `scope` or `permissions`. Off by default.
     #[serde(default)]
     pub permissions_claim: Option<String>,
     /// `true` reads values of `permissions_claim` that end in `*` (`documents:*`,
@@ -823,7 +825,7 @@ impl Verifier {
     }
 
     fn principal(&self, claims: serde_json::Value) -> Principal {
-        let mut roles = string_set(claim_path(&claims, &self.config.roles_claim));
+        let mut roles = claim_set(&claims, &self.config.roles_claim);
         if !self.config.role_mapping.is_empty() {
             roles = roles
                 .iter()
@@ -836,7 +838,7 @@ impl Verifier {
             roles.clear();
         }
         let mut permissions = match self.config.permissions_claim.as_deref() {
-            Some(path) if self.trusted_claims => string_set(claim_path(&claims, path)),
+            Some(path) if self.trusted_claims => claim_set(&claims, path),
             _ => BTreeSet::new(),
         };
         if !self.config.permissions_claim_wildcards {
@@ -911,7 +913,6 @@ fn signs_with(jwk: &jsonwebtoken::jwk::Jwk, alg: Algorithm) -> bool {
     }
 }
 
-/// Reads an array of strings or a space-separated string.
 /// The `iss` claim of a token whose signature has not been checked yet.
 fn unverified_issuer(token: &str) -> std::result::Result<String, Rejected> {
     use base64::Engine;
@@ -928,13 +929,21 @@ fn unverified_issuer(token: &str) -> std::result::Result<String, Rejected> {
         .ok_or_else(malformed)
 }
 
-fn string_set(value: Option<&serde_json::Value>) -> BTreeSet<String> {
-    match value {
+/// Reads the claim at `path`: an array of strings, or a string. A string
+/// is one value (a role or group may hold spaces: `"Billing admin"` is not
+/// `admin`), except in scope claims (`scope`, `scp`, also nested), which
+/// are space-separated lists (RFC 6749 3.3, RFC 9068 2.2.3).
+fn claim_set(claims: &serde_json::Value, path: &str) -> BTreeSet<String> {
+    let scope_like = matches!(path.rsplit('.').next(), Some("scope" | "scp"));
+    match claim_path(claims, path) {
         Some(serde_json::Value::Array(a)) => a
             .iter()
             .filter_map(|r| r.as_str().map(String::from))
             .collect(),
-        Some(serde_json::Value::String(s)) => s.split_whitespace().map(String::from).collect(),
+        Some(serde_json::Value::String(s)) if scope_like => {
+            s.split_whitespace().map(String::from).collect()
+        }
+        Some(serde_json::Value::String(s)) => BTreeSet::from([s.clone()]),
         _ => BTreeSet::new(),
     }
 }
@@ -1514,6 +1523,61 @@ pub(crate) mod tests {
         let p = verifier(true).principal(claims);
         assert!(p.has_permission("documents:delete"));
         assert!(p.has_permission("admin:all"));
+    }
+
+    /// F-006: a string in a roles (or groups, or permissions) claim is one
+    /// value; only scope-like claims (`scope`, `scp`) are space-separated
+    /// lists (RFC 6749 3.3, RFC 9068 2.2.3).
+    #[test]
+    fn only_scope_claims_are_split_on_spaces() {
+        let verifier = |extra: &str| {
+            Verifier::new(
+                toml::from_str(&format!("issuer = \"x\"\nroles_claim = \"roles\"\n{extra}"))
+                    .unwrap(),
+            )
+        };
+        let p = verifier("permissions_claim = \"permissions\"\n").principal(serde_json::json!({
+            "sub": "1",
+            "roles": "Billing admin",
+            "permissions": "reports:read admin:all",
+        }));
+        assert!(!p.has_role("admin"), "{:?}", p.roles);
+        assert!(!p.has_role("Billing"), "{:?}", p.roles);
+        assert!(p.has_role("Billing admin"), "{:?}", p.roles);
+        assert!(!p.has_permission("admin:all"));
+        assert!(!p.has_permission("reports:read"));
+        // role_mapping matches the whole value.
+        let p =
+            verifier("[role_mapping]\n\"admin\" = \"admin\"\n\"Billing admin\" = \"billing\"\n")
+                .principal(serde_json::json!({ "sub": "1", "roles": "Billing admin" }));
+        assert!(!p.has_role("admin"), "{:?}", p.roles);
+        assert!(p.has_role("billing"), "{:?}", p.roles);
+        // Scope claims stay lists, also nested and as `scp` (Entra).
+        for (claim, claims) in [
+            (
+                "scope",
+                serde_json::json!({ "sub": "1", "scope": "openid reports:read" }),
+            ),
+            (
+                "scp",
+                serde_json::json!({ "sub": "1", "scp": "reports:read openid" }),
+            ),
+            (
+                "ext.scope",
+                serde_json::json!({ "sub": "1", "ext": { "scope": "reports:read" } }),
+            ),
+        ] {
+            let p = verifier(&format!("permissions_claim = \"{claim}\"\n")).principal(claims);
+            assert!(
+                p.has_permission("reports:read"),
+                "{claim}: {:?}",
+                p.permissions
+            );
+        }
+        // Arrays are unchanged.
+        let p =
+            verifier("").principal(serde_json::json!({ "sub": "1", "roles": ["admin", "user"] }));
+        assert!(p.has_role("admin") && p.has_role("user"));
     }
 
     // ------------------------------------------- enterprise identity providers

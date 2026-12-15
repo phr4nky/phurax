@@ -2171,15 +2171,12 @@ fn api_diff(base: &Path, profile: &str, check: bool, format: DiffFormat) -> Resu
     };
     match format {
         DiffFormat::Text => {
-            if old["profile"].as_str().is_some_and(|p| p != profile) {
-                println!(
-                    "note: {name} was saved with profile {}, compared with {profile}",
-                    old["profile"].as_str().unwrap_or_default()
-                );
+            if let Some(note) = api_diff::profile_note(&name, &old, profile) {
+                println!("{note}");
             }
             print!("{}", result.text(&name));
         }
-        DiffFormat::Json => println!("{}", serde_json::to_string_pretty(&result.json(&name))?),
+        DiffFormat::Json => println!("{}", api_diff::json_text(&result.json(&name))?),
     }
     let failing = result.failing();
     if check && failing > 0 {

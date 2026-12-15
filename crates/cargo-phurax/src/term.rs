@@ -35,6 +35,25 @@ pub fn safe_lines(s: &str) -> String {
     escape(s, |c| c == '\n')
 }
 
+/// Serialized JSON with every character of [`unsafe_char`] that JSON lets
+/// through raw (DEL, C1 controls, the line and paragraph separators, the
+/// bidirectional marks) written as a `\uXXXX` escape: the same document,
+/// safe to write to a terminal. Outside strings JSON holds only ASCII
+/// punctuation, digits, letters and whitespace, so only string contents
+/// change.
+pub fn safe_json(json: &str) -> String {
+    let mut out = String::with_capacity(json.len());
+    for c in json.chars() {
+        if unsafe_char(c) && !c.is_ascii_whitespace() {
+            // All of them are in the Basic Multilingual Plane.
+            out.push_str(&format!("\\u{:04x}", u32::from(c)));
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 fn escape(s: &str, keep: impl Fn(char) -> bool) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
@@ -62,5 +81,17 @@ mod tests {
         assert_eq!(safe("a\u{2028}b"), "a\\u{2028}b");
         // Several lines keep their breaks, nothing else.
         assert_eq!(safe_lines("a\nb\u{1b}[2J\r"), "a\nb\\u{1b}[2J\\u{d}");
+    }
+
+    #[test]
+    fn json_keeps_its_meaning_and_loses_raw_controls() {
+        let v = serde_json::json!({"a": "x\u{1b}\u{7f}\u{9b}\u{202e}\u{2028}\n"});
+        let text = safe_json(&serde_json::to_string_pretty(&v).unwrap());
+        assert!(
+            !text.chars().any(|c| unsafe_char(c) && c != '\n'),
+            "{text:?}"
+        );
+        assert!(text.contains("\\u007f\\u009b\\u202e\\u2028"), "{text}");
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&text).unwrap(), v);
     }
 }

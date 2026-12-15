@@ -14,20 +14,26 @@
 //! rate limits and idempotency records.
 //!
 //! Every key starts with `phurax:<namespace>:`, and values that grant
-//! access (WebSocket tickets, sessions, passkeys) also carry the namespace,
-//! so a record copied under another application's key is refused.
+//! access or are served to callers (WebSocket tickets, sessions, passkeys,
+//! `#[cached(store = "redis")]` values, idempotency records) also carry the
+//! namespace, so a record copied under another application's key is
+//! refused.
 //!
 //! The namespace only keeps honest applications apart. With
 //! `app.store_secret` (at least 32 bytes, e.g. `PHURAX_APP__STORE_SECRET`,
 //! the same on every instance) these values also carry an HMAC-SHA256 over
 //! the namespace, the key and the value: a client that can write to the
 //! Redis but does not know the secret can no longer plant a WebSocket
-//! ticket, session or passkey record. Setting or changing the secret ends
-//! the stored sessions, tickets and passkeys.
+//! ticket, session, passkey record, cached value or idempotency record.
+//! Setting or changing the secret ends the stored sessions, tickets and
+//! passkeys, and empties the caches and idempotency records.
 //!
 //! In prod the secret is required as soon as one of these stores is in
-//! Redis (`auth.session.store = "redis"`, which also holds passkeys, or
-//! `http.websockets.ticket_store = "redis"`): the start fails without it.
+//! Redis (`auth.session.store = "redis"`, which also holds passkeys,
+//! `http.websockets.ticket_store = "redis"` or
+//! `http.idempotency.store = "redis"`): the start fails without it. Redis
+//! caches without it stay off (every call computes its value, an error is
+//! logged), since a Redis may be configured for other stores only.
 //! `app.allow_store_without_secret = true` starts anyway (namespace binding
 //! only, with a warning), for a Redis that only this application can write.
 //!
@@ -72,6 +78,12 @@ pub(crate) struct Binding {
 impl Binding {
     /// The namespace and `app.store_secret` of the configuration.
     pub(crate) fn load(config: &Config) -> Result<Self> {
+        Self::load_for(config, "sessions, passkeys and WebSocket tickets")
+    }
+
+    /// [`Binding::load`] for a store whose values are `what` (named in the
+    /// start error and the warning).
+    pub(crate) fn load_for(config: &Config, what: &str) -> Result<Self> {
         let namespace = app_namespace(config)?;
         let secret = config.get_opt::<String>("app.store_secret")?;
         if let Some(secret) = &secret
@@ -84,19 +96,18 @@ impl Binding {
         }
         if secret.is_none() && !config.profile().is_dev_or_test() {
             if !config.get_or("app.allow_store_without_secret", false)? {
-                return Err(Error::config(
-                    "app.store_secret is not set: sessions, passkeys and WebSocket tickets in Redis \
-                     would be bound to the namespace only, so anyone who can write to that Redis could \
-                     forge them; set PHURAX_APP__STORE_SECRET (32+ bytes, the same on every instance; \
-                     e.g. `openssl rand -base64 48`), or set app.allow_store_without_secret = true for \
-                     a Redis only this application can write",
-                ));
+                return Err(Error::config(format!(
+                    "app.store_secret is not set: {what} in Redis would be bound to the namespace \
+                     only, so anyone who can write to that Redis could forge them; set \
+                     PHURAX_APP__STORE_SECRET (32+ bytes, the same on every instance; e.g. \
+                     `openssl rand -base64 48`), or set app.allow_store_without_secret = true for \
+                     a Redis only this application can write"
+                )));
             }
             tracing::warn!(
-                "app.store_secret is not set (app.allow_store_without_secret = true): sessions, \
-                 passkeys and WebSocket tickets in Redis are bound to the namespace only, so anyone \
-                 who can write to that Redis can forge them; set PHURAX_APP__STORE_SECRET (32+ bytes, \
-                 the same on every instance)"
+                "app.store_secret is not set (app.allow_store_without_secret = true): {what} in \
+                 Redis are bound to the namespace only, so anyone who can write to that Redis can \
+                 forge them; set PHURAX_APP__STORE_SECRET (32+ bytes, the same on every instance)"
             );
         }
         Ok(Self::new(namespace, secret.as_deref()))

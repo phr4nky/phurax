@@ -457,8 +457,9 @@ pub struct A2aClientConfig {
     pub restore_pii: bool,
     /// Without `roles` and `as_user`, every logged-in caller (of every
     /// tenant) uses the agent with the application's identity: `true` says
-    /// that is intended. Otherwise startup warns, and in prod with
-    /// `auth.oidc.tenant_claim` refuses to start.
+    /// that is intended. Otherwise startup warns, and in prod with tenants
+    /// (a `tenant_claim` of any OIDC provider, a `tenant` of an API key or
+    /// mTLS client, or `[auth.api_keys]` on) refuses to start.
     pub any_caller: bool,
 }
 

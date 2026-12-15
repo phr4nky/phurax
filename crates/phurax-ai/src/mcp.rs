@@ -110,6 +110,9 @@ struct State {
     sweep_at: std::sync::atomic::AtomicUsize,
     /// Requests to clients (elicitation, sampling) awaiting an answer.
     pending: Arc<crate::ask::Pending>,
+    /// `http.request_timeout_secs` (`None` if 0): streamed tool calls run
+    /// past their handler, so they are held to it here.
+    call_timeout: Option<Duration>,
 }
 
 /// Serves the `#[tools]` of the application over MCP.
@@ -188,6 +191,13 @@ impl Extension for McpExtension {
             tracing::info!(tools = ?withheld, "MCP does not serve tools that agents call only after approval ([mcp] serve_approval_tools)");
         }
         let prod = container.config().profile() == phurax_core::Profile::Prod;
+        // The hardening layer's default; it only bounds the handler, which
+        // returns a streamed call's event stream at once.
+        let call_timeout = container
+            .config()
+            .get_opt::<u64>("http.request_timeout_secs")?
+            .unwrap_or(30);
+        let call_timeout = (call_timeout > 0).then(|| Duration::from_secs(call_timeout));
         let output_guard = config.output_guard.unwrap_or(if prod {
             OutputGuard::Block
         } else {
@@ -205,6 +215,7 @@ impl Extension for McpExtension {
             calls: Mutex::new(Calls::default()),
             sweep_at: std::sync::atomic::AtomicUsize::new(RATE_ENTRIES),
             pending: Arc::default(),
+            call_timeout,
         });
         let _ = self.state.set(state.clone());
         let post_state = state.clone();
@@ -507,6 +518,13 @@ async fn handle(state: Arc<State>, req: Request) -> Response {
 
 /// Runs a tool call and streams its progress notifications, then the
 /// response, as Server-Sent Events.
+///
+/// The call runs in its own task, past the handler and so past the
+/// hardening layer's request timeout. It is cancelled when the client goes
+/// away (its event stream is dropped), when it runs longer than
+/// `http.request_timeout_secs` (time spent waiting for the client's
+/// answers to elicitation or sampling requests not counted; the client
+/// gets an error), and when the caller's credential ends.
 fn stream_call(
     state: Arc<State>,
     id: Value,
@@ -518,10 +536,30 @@ fn stream_call(
     let (tx, rx) = tokio::sync::mpsc::channel::<Value>(64);
     let progress = Progress::streaming(token, tx.clone(), who.clone(), state.pending.clone());
     let until = principal.as_ref().and_then(Principal::revalidate_at);
+    let limit = state.call_timeout;
     tokio::spawn(async move {
+        let paused = progress.clone();
         let running = call(&state, &id, params, principal, &who, progress);
-        let Some(response) = while_credential_holds(until, running).await else {
-            return;
+        let timed = within_time_limit(limit, || paused.waited(), running);
+        let outcome = tokio::select! {
+            outcome = while_credential_holds(until, timed) => outcome,
+            // The receiver (the client's event stream) is gone: nobody
+            // waits for the result, so the call stops here.
+            () = tx.closed() => {
+                tracing::info!(target: "phurax::audit", action = "mcp.call_cancelled", "streamed tool call stopped: the client disconnected");
+                return;
+            }
+        };
+        let response = match outcome {
+            None => return,
+            Some(Some(response)) => response,
+            Some(None) => {
+                tracing::warn!(
+                    ?limit,
+                    "streamed tool call took too long (http.request_timeout_secs)"
+                );
+                error_msg(&id, -32000, "the tool call took too long")
+            }
         };
         // Waits for room: the final response must not be dropped.
         let _ = tx.send(response).await;
@@ -534,6 +572,30 @@ fn stream_call(
     Sse::new(events)
         .keep_alive(KeepAlive::default())
         .into_response()
+}
+
+/// Runs a streamed tool call for at most `limit` plus the time it spent
+/// waiting for its client (`waited`). `None` if it ran out of time.
+async fn within_time_limit<F: std::future::Future>(
+    limit: Option<Duration>,
+    waited: impl Fn() -> Duration,
+    call: F,
+) -> Option<F::Output> {
+    let Some(limit) = limit else {
+        return Some(call.await);
+    };
+    let started = Instant::now();
+    let mut call = std::pin::pin!(call);
+    loop {
+        // Recomputed after every wake-up: a wait for the client extends it.
+        let budget = limit + waited();
+        let left = budget
+            .checked_sub(started.elapsed())
+            .filter(|l| !l.is_zero())?;
+        if let Ok(out) = tokio::time::timeout(left, call.as_mut()).await {
+            return Some(out);
+        }
+    }
 }
 
 /// Runs a streamed tool call only until `until`, the caller's
@@ -1215,6 +1277,128 @@ mod tests {
         );
     }
 
+    /// Sets its flag when dropped: shows that a tool's future was cancelled.
+    struct DropFlag(Arc<std::sync::atomic::AtomicBool>);
+
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// A state serving one public tool, `stuck`, that never finishes; the
+    /// flag is set once its call is dropped.
+    fn stuck_tool_state() -> (Arc<State>, Arc<std::sync::atomic::AtomicBool>) {
+        let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = dropped.clone();
+        let tool = ToolFn::new(move |_, _, _| {
+            let guard = DropFlag(flag.clone());
+            async move {
+                let _guard = guard;
+                std::future::pending::<()>().await;
+                Ok(Value::Null)
+            }
+        });
+        let reg: &'static ToolRegistration = Box::leak(Box::new(ToolRegistration {
+            name: "stuck",
+            description: None,
+            access: Access::Public,
+            read_only: true,
+            destructive: false,
+            outbound: false,
+            input_schema: || json!({ "type": "object" }),
+            handler: "Test::stuck",
+            asks: false,
+            build: |_| Box::pin(async { unreachable!("built by the test") }),
+        }));
+        let s = state(McpConfig::default());
+        let _ = s.tools.set(vec![(reg, tool)]);
+        (Arc::new(s), dropped)
+    }
+
+    async fn eventually(flag: &std::sync::atomic::AtomicBool) -> bool {
+        for _ in 0..200 {
+            if flag.load(std::sync::atomic::Ordering::SeqCst) {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        false
+    }
+
+    /// F-010: a streamed tool call whose client went away (its event stream
+    /// was dropped) is cancelled, not left running with nobody listening.
+    #[tokio::test]
+    async fn a_dropped_stream_cancels_the_tool_call() {
+        let (s, dropped) = stuck_tool_state();
+        let res = stream_call(
+            s,
+            json!(1),
+            json!({ "name": "stuck", "arguments": {} }),
+            None,
+            "anonymous".into(),
+            Some(json!("t")),
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            !dropped.load(std::sync::atomic::Ordering::SeqCst),
+            "still running"
+        );
+        drop(res);
+        assert!(eventually(&dropped).await, "the tool call kept running");
+    }
+
+    /// F-010: a streamed tool call is held to `http.request_timeout_secs`
+    /// like a plain one: it is stopped and the client gets an error.
+    #[tokio::test]
+    async fn a_streamed_call_is_held_to_the_request_timeout() {
+        let (s, dropped) = stuck_tool_state();
+        let mut s = Arc::into_inner(s).unwrap();
+        s.call_timeout = Some(Duration::from_millis(100));
+        let res = stream_call(
+            Arc::new(s),
+            json!(7),
+            json!({ "name": "stuck", "arguments": {} }),
+            None,
+            "anonymous".into(),
+            Some(json!("t")),
+        );
+        let body = tokio::time::timeout(
+            Duration::from_secs(5),
+            axum::body::to_bytes(res.into_body(), 1 << 20),
+        )
+        .await
+        .expect("the stream ended")
+        .unwrap();
+        let body = String::from_utf8_lossy(&body);
+        assert!(body.contains("the tool call took too long"), "{body}");
+        assert!(body.contains("\"id\":7"), "{body}");
+        assert!(dropped.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    /// Time spent waiting for the client does not count against the limit;
+    /// without a limit a call runs to its end.
+    #[tokio::test]
+    async fn waiting_for_the_client_does_not_count_against_the_limit() {
+        let limit = Some(Duration::from_millis(100));
+        let started = Instant::now();
+        let stopped =
+            within_time_limit(limit, || Duration::ZERO, std::future::pending::<()>()).await;
+        assert!(stopped.is_none());
+        assert!(started.elapsed() < Duration::from_secs(5));
+        // Waited 300ms for the client: a 250ms call still finishes.
+        let done = within_time_limit(limit, || Duration::from_millis(300), async {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            "marker"
+        })
+        .await;
+        assert_eq!(done, Some("marker"));
+        assert_eq!(
+            within_time_limit(None, || Duration::ZERO, async { "marker" }).await,
+            Some("marker")
+        );
+    }
+
     fn container(toml: &str, profile: phurax_core::Profile) -> Arc<Container> {
         Arc::new(Container::new(
             phurax_core::Config::from_toml_str(toml, profile).unwrap(),
@@ -1290,6 +1474,7 @@ mod tests {
             calls: Mutex::new(Calls::default()),
             sweep_at: std::sync::atomic::AtomicUsize::new(RATE_ENTRIES),
             pending: Arc::default(),
+            call_timeout: None,
         }
     }
 

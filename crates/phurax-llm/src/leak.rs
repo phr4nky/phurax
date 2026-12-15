@@ -155,7 +155,7 @@ pub(crate) const MAX_LEAK: usize = 48;
 const SECRETS: [(&str, &str); 10] = [
     (
         "PRIVATE_KEY",
-        r"-----BEGIN [A-Z ]*PRIVATE KEY-----(?s:.*?)(?:-----END [A-Z ]*PRIVATE KEY-----|\z)",
+        r"-----BEGIN [A-Z ]*PRIVATE KEY(?: BLOCK)?-----(?s:.*?)(?:-----END [A-Z ]*PRIVATE KEY(?: BLOCK)?-----|\z)",
     ),
     ("AWS_KEY", r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"),
     (
@@ -246,7 +246,8 @@ impl Leaks {
         if target.contains(['\n', '\r']) {
             return false;
         }
-        let lower = target.to_ascii_lowercase();
+        // A URL parser drops every tab (`data:image/\tsvg+xml` is SVG).
+        let lower = target.replace('\t', "").to_ascii_lowercase();
         if lower.starts_with("data:image/") && !lower.starts_with("data:image/svg") {
             return true;
         }
@@ -1179,6 +1180,49 @@ mod tests {
         // A finished URL path after `://` does not hold the word back.
         let held = format!("https://example.com/{}", "z".repeat(9000));
         assert_eq!(l.safe_cut(&held), held.len() - MAX_LEAK);
+    }
+
+    /// F-018: OpenPGP private keys (`... PRIVATE KEY BLOCK-----`) are
+    /// withheld like the PEM ones, whole up to their end.
+    #[test]
+    fn pgp_private_keys_are_withheld() {
+        let l = leaks();
+        let text = "Key: -----BEGIN PGP PRIVATE KEY BLOCK-----\n\nlQOYBGMARKER\n=ab12\n\
+                    -----END PGP PRIVATE KEY BLOCK----- done";
+        let (out, kinds) = l.redact(text, None);
+        assert_eq!(kinds, ["PRIVATE_KEY"], "{out}");
+        assert_eq!(out, "Key: [WITHHELD_PRIVATE_KEY] done");
+        // Without its end, everything after the beginning is withheld.
+        let (out, _) = l.redact(
+            "Key: -----BEGIN PGP PRIVATE KEY BLOCK-----\nlQOYBGMARKER",
+            None,
+        );
+        assert_eq!(out, "Key: [WITHHELD_PRIVATE_KEY]");
+        // A public key block is no secret.
+        let public =
+            "-----BEGIN PGP PUBLIC KEY BLOCK-----\nmQINBG\n-----END PGP PUBLIC KEY BLOCK-----";
+        assert_eq!(l.redact(public, None).0, public);
+    }
+
+    /// K15: a tab (or `&Tab;`) inside the media type of a data URL is
+    /// dropped by a browser's URL parser, so `data:image/\tsvg+xml` is an
+    /// SVG image and is withheld like `data:image/svg+xml`.
+    #[test]
+    fn svg_data_urls_with_tabs_are_withheld() {
+        let l = leaks();
+        for text in [
+            "![x](data:image/\tsvg+xml;base64,AAAA)",
+            "![x](data:image/s\tvg+xml;base64,AAAA)",
+            "![x](data:\timage/svg+xml;base64,AAAA)",
+            "![x](data:image/&Tab;svg+xml;base64,AAAA)",
+            "<img src=\"data:image/\tsvg+xml;base64,AAAA\">",
+        ] {
+            let (out, kinds) = l.redact(&format!("Look: {text} done"), None);
+            assert_eq!(out, "Look: [WITHHELD_IMAGE] done", "{text}");
+            assert_eq!(kinds, ["IMAGE"]);
+        }
+        let png = "![dot](data:image/png;base64,iVBORw0KGgo=)";
+        assert_eq!(l.redact(png, None).0, png);
     }
 
     fn leaks() -> Leaks {

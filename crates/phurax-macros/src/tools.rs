@@ -15,6 +15,7 @@ struct ToolOptions {
     name: Option<LitStr>,
     read_only: bool,
     destructive: bool,
+    outbound: bool,
 }
 
 fn parse_tool(attr: &syn::Attribute) -> syn::Result<ToolOptions> {
@@ -28,6 +29,7 @@ fn parse_tool(attr: &syn::Attribute) -> syn::Result<ToolOptions> {
             match key.to_string().as_str() {
                 "read_only" => opts.read_only = true,
                 "destructive" => opts.destructive = true,
+                "outbound" => opts.outbound = true,
                 "name" => {
                     input.parse::<Token![=]>()?;
                     opts.name = Some(input.parse()?);
@@ -35,7 +37,8 @@ fn parse_tool(attr: &syn::Attribute) -> syn::Result<ToolOptions> {
                 _ => {
                     return Err(syn::Error::new(
                         key.span(),
-                        "unknown #[tool] option; supported: name = \"…\", read_only, destructive",
+                        "unknown #[tool] option; supported: name = \"…\", read_only, destructive, \
+                         outbound",
                     ));
                 }
             }
@@ -457,6 +460,7 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
             Kind::Tool(opts) => {
                 let read_only = opts.read_only;
                 let destructive = opts.destructive;
+                let outbound = opts.outbound;
                 quote_spanned! {span=>
                     #[allow(non_snake_case)]
                     fn #schema_fn() -> ::phurax::ai::__private::Value {
@@ -470,6 +474,7 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
                             access: #access_tokens,
                             read_only: #read_only,
                             destructive: #destructive,
+                            outbound: #outbound,
                             input_schema: #schema_fn,
                             handler: #handler,
                             asks: #asks,

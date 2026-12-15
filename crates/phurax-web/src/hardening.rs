@@ -25,7 +25,7 @@
 //!
 //! [http.rate_limit]
 //! requests_per_minute = 600         # per client IP, 0 = off (default)
-//! trusted_proxies = ["10.0.0.1", "10.0.5.0/28"]  # X-Forwarded-For only behind these (only the proxies, not a whole pod network)
+//! trusted_proxies = ["10.0.0.1", "10.0.5.0/28"]  # X-Forwarded-For / Forwarded only behind these (only the proxies, not a whole pod network)
 //! per_principal = 300               # per authenticated subject (phurax)
 //! per_tenant = 3000                 # per tenant (phurax)
 //! store = "redis"                   # share those counters between instances
@@ -778,8 +778,11 @@ fn cors_layer(cfg: &CorsConfig, profile: Profile) -> Result<Option<CorsLayer>> {
 }
 
 /// The client's address, as a request extension: the peer, or behind a
-/// trusted proxy (`http.rate_limit.trusted_proxies`) the last
-/// `X-Forwarded-For` entry that is not itself a trusted proxy.
+/// trusted proxy (`http.rate_limit.trusted_proxies`) the last entry of
+/// `X-Forwarded-For`, or the `for` of the last RFC 7239 `Forwarded`
+/// element, that is not itself a trusted proxy. A proxy that sends both
+/// must name the same client in both; if they disagree (the proxy wrote one
+/// and passed the client's other one on) the address is the peer's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ClientIp(pub IpAddr);
 
@@ -798,27 +801,63 @@ fn client_ip(req: &Request, trusted: &[phurax_core::IpNet]) -> Option<IpAddr> {
     // in an entry the client wrote (left of the ones the proxies appended)
     // must not hide the entries after it, or every such request would count
     // as the proxy itself.
-    let entries = req
-        .headers()
-        .get_all("x-forwarded-for")
-        .iter()
-        .flat_map(|value| value.as_bytes().split(|b| *b == b','))
-        .collect::<Vec<_>>();
+    let split = |name: &'static str| {
+        req.headers()
+            .get_all(name)
+            .iter()
+            .flat_map(|value| value.as_bytes().split(|b| *b == b','))
+            .collect::<Vec<_>>()
+    };
     // From the right: each entry was added by the hop after it, so the
     // entries are believable only while that hop is a trusted proxy. An
     // entry that does not parse stops the walk at the last trusted hop;
     // skipping it would make an earlier, client-written entry the address.
-    let mut last_trusted = peer;
-    for entry in entries.into_iter().rev() {
-        let Some(ip) = std::str::from_utf8(entry).ok().and_then(forwarded_ip) else {
-            return Some(last_trusted);
-        };
-        if !is_trusted(&ip) {
-            return Some(ip);
+    let walk = |entries: Vec<Option<IpAddr>>| {
+        let mut last_trusted = peer;
+        for entry in entries.into_iter().rev() {
+            let Some(ip) = entry else {
+                return last_trusted;
+            };
+            if !is_trusted(&ip) {
+                return ip;
+            }
+            last_trusted = ip;
         }
-        last_trusted = ip;
-    }
-    Some(peer)
+        peer
+    };
+    let xff = split("x-forwarded-for");
+    let xff = (!xff.is_empty()).then(|| {
+        walk(
+            xff.into_iter()
+                .map(|e| std::str::from_utf8(e).ok().and_then(forwarded_ip))
+                .collect(),
+        )
+    });
+    // `Forwarded` counts once an element names a client (`for`); one that
+    // names none (only `proto`, say), or a client that is not an address
+    // (`unknown`, `_hidden`), ends the walk like an entry that does not
+    // parse.
+    let elements = split("forwarded")
+        .into_iter()
+        .map(|e| match std::str::from_utf8(e) {
+            Ok(e) => e.split(';').find_map(|pair| {
+                let (k, v) = pair.split_once('=')?;
+                k.trim()
+                    .eq_ignore_ascii_case("for")
+                    .then(|| forwarded_ip(v.trim().trim_matches('"')))
+            }),
+            Err(_) => Some(None),
+        })
+        .collect::<Vec<_>>();
+    let forwarded = elements
+        .iter()
+        .any(Option::is_some)
+        .then(|| walk(elements.into_iter().map(Option::flatten).collect()));
+    Some(match (xff, forwarded) {
+        (Some(a), Some(b)) if a != b => peer,
+        (Some(ip), _) | (None, Some(ip)) => ip,
+        (None, None) => peer,
+    })
 }
 
 /// `true` if the peer is a trusted proxy and says the client reached it
@@ -1067,7 +1106,8 @@ struct RateLimiter {
 
 impl RateLimiter {
     /// The client address: the peer, or behind a trusted proxy the last
-    /// X-Forwarded-For entry that is not itself a trusted proxy.
+    /// `X-Forwarded-For` entry (or `Forwarded: for=`) that is not itself a
+    /// trusted proxy ([`ClientIp`]).
     fn client(&self, req: &Request) -> Option<IpAddr> {
         client_ip(req, &self.trusted)
     }
@@ -1272,6 +1312,137 @@ mod tests {
             .insert(ConnectInfo(SocketAddr::new(peer.parse().unwrap(), 4711)));
         let trusted: Vec<phurax_core::IpNet> = trusted.iter().map(|t| t.parse().unwrap()).collect();
         client_ip(&req, &trusted)
+    }
+
+    fn behind(peer: &str, headers: &[(&str, &str)]) -> Option<IpAddr> {
+        let mut b = Request::builder();
+        for (k, v) in headers {
+            b = b.header(*k, *v);
+        }
+        let mut req = b.body(axum::body::Body::empty()).unwrap();
+        req.extensions_mut()
+            .insert(ConnectInfo(SocketAddr::new(peer.parse().unwrap(), 4711)));
+        let trusted: Vec<phurax_core::IpNet> = vec!["10.0.0.1".parse().unwrap()];
+        client_ip(&req, &trusted)
+    }
+
+    /// A trusted proxy that names the client only in RFC 7239 `Forwarded`
+    /// and passes the client's `X-Forwarded-For` on: the client must not
+    /// pick its own address with the header the proxy did not write. Nor
+    /// the other way round; two chains that disagree name the proxy.
+    #[test]
+    fn forwarded_for_names_the_client() {
+        let ip = |s: &str| Some(s.parse::<IpAddr>().unwrap());
+        // Only `Forwarded`, the client's `X-Forwarded-For` passed on.
+        assert_eq!(
+            behind(
+                "10.0.0.1",
+                &[
+                    ("x-forwarded-for", "198.51.100.66"),
+                    ("forwarded", "for=203.0.113.5;proto=https")
+                ]
+            ),
+            ip("10.0.0.1")
+        );
+        assert_eq!(
+            behind("10.0.0.1", &[("forwarded", "for=203.0.113.5;proto=https")]),
+            ip("203.0.113.5")
+        );
+        // The proxy's element is the last one; quoted IPv6 with a port.
+        assert_eq!(
+            behind(
+                "10.0.0.1",
+                &[(
+                    "forwarded",
+                    "for=198.51.100.66, For=\"[2001:db8::1]:4711\";proto=https"
+                )]
+            ),
+            ip("2001:db8::1")
+        );
+        assert_eq!(
+            behind(
+                "10.0.0.1",
+                &[
+                    ("forwarded", "for=198.51.100.66"),
+                    ("forwarded", "for=203.0.113.5")
+                ]
+            ),
+            ip("203.0.113.5")
+        );
+        // A trusted hop in the chain is walked past, as in X-Forwarded-For.
+        assert_eq!(
+            behind(
+                "10.0.0.1",
+                &[("forwarded", "for=203.0.113.5, for=10.0.0.1")]
+            ),
+            ip("203.0.113.5")
+        );
+        // The proxy's element names no client (or `unknown`, or an
+        // obfuscated one): the walk ends at the proxy, not at an element
+        // the client wrote.
+        for last in ["proto=https", "for=unknown", "for=_hidden"] {
+            assert_eq!(
+                behind(
+                    "10.0.0.1",
+                    &[("forwarded", &format!("for=198.51.100.66, {last}"))]
+                ),
+                ip("10.0.0.1"),
+                "{last}"
+            );
+        }
+        // A byte that is not text in an element the client wrote does not
+        // hide the element the proxy appended.
+        let mut req = Request::builder().body(axum::body::Body::empty()).unwrap();
+        req.headers_mut().insert(
+            "forwarded",
+            axum::http::HeaderValue::from_bytes(b"for=\xa0, for=203.0.113.5").unwrap(),
+        );
+        req.extensions_mut().insert(ConnectInfo(SocketAddr::new(
+            "10.0.0.1".parse().unwrap(),
+            4711,
+        )));
+        let trusted: Vec<phurax_core::IpNet> = vec!["10.0.0.1".parse().unwrap()];
+        assert_eq!(client_ip(&req, &trusted), ip("203.0.113.5"));
+        // `Forwarded` without any `for` (only `proto`): X-Forwarded-For
+        // names the client.
+        assert_eq!(
+            behind(
+                "10.0.0.1",
+                &[
+                    ("x-forwarded-for", "203.0.113.5"),
+                    ("forwarded", "proto=https")
+                ]
+            ),
+            ip("203.0.113.5")
+        );
+        // Both, in agreement (a proxy that writes both).
+        assert_eq!(
+            behind(
+                "10.0.0.1",
+                &[
+                    ("x-forwarded-for", "203.0.113.5"),
+                    ("forwarded", "for=203.0.113.5;proto=https")
+                ]
+            ),
+            ip("203.0.113.5")
+        );
+        // Only X-Forwarded-For from the proxy, the client's `Forwarded`
+        // passed on: it cannot pick its address either.
+        assert_eq!(
+            behind(
+                "10.0.0.1",
+                &[
+                    ("x-forwarded-for", "203.0.113.5"),
+                    ("forwarded", "for=198.51.100.66")
+                ]
+            ),
+            ip("10.0.0.1")
+        );
+        // Not behind a trusted proxy: ignored.
+        assert_eq!(
+            behind("203.0.113.9", &[("forwarded", "for=198.51.100.66")]),
+            ip("203.0.113.9")
+        );
     }
 
     #[test]

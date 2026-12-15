@@ -18,6 +18,23 @@ fn snake_case(s: &str) -> String {
     out
 }
 
+/// Whether the field carries the marker `#[name]`. Any other form of it
+/// (`#[name(...)]`, `#[name = ...]`) is an error rather than ignored: an
+/// ignored `#[tenant(...)]` would make tenant data `Unscoped`.
+fn marked(f: &syn::Field, name: &str) -> syn::Result<bool> {
+    let mut found = false;
+    for a in f.attrs.iter().filter(|a| a.path().is_ident(name)) {
+        if !matches!(a.meta, Meta::Path(_)) {
+            return Err(syn::Error::new(
+                a.span(),
+                format!("#[{name}] takes no arguments: write `#[{name}]` on the field"),
+            ));
+        }
+        found = true;
+    }
+    Ok(found)
+}
+
 pub fn expand(item: TokenStream) -> syn::Result<TokenStream> {
     let input: DeriveInput = syn::parse2(item)?;
     let ident = &input.ident;
@@ -39,6 +56,26 @@ pub fn expand(item: TokenStream) -> syn::Result<TokenStream> {
             "#[derive(Entity)] works on structs with named fields",
         ));
     };
+
+    // A helper attribute in the wrong place would be ignored as well.
+    for a in &input.attrs {
+        for name in ["id", "tenant"] {
+            if a.path().is_ident(name) {
+                return Err(syn::Error::new(
+                    a.span(),
+                    format!("#[{name}] goes on a field, not on the struct"),
+                ));
+            }
+        }
+    }
+    for f in &fields.named {
+        if let Some(a) = f.attrs.iter().find(|a| a.path().is_ident("entity")) {
+            return Err(syn::Error::new(
+                a.span(),
+                "#[entity(...)] goes on the struct, not on a field",
+            ));
+        }
+    }
 
     let mut table = format!("{}s", snake_case(&ident.to_string()));
     for a in input.attrs.iter().filter(|a| a.path().is_ident("entity")) {
@@ -63,10 +100,7 @@ pub fn expand(item: TokenStream) -> syn::Result<TokenStream> {
 
     let mut id_field = None;
     for f in &fields.named {
-        if f.attrs
-            .iter()
-            .any(|a| matches!(&a.meta, Meta::Path(p) if p.is_ident("id")))
-        {
+        if marked(f, "id")? {
             if id_field.is_some() {
                 return Err(syn::Error::new(
                     f.span(),
@@ -97,10 +131,7 @@ pub fn expand(item: TokenStream) -> syn::Result<TokenStream> {
 
     let mut tenant_field = None;
     for f in &fields.named {
-        if f.attrs
-            .iter()
-            .any(|a| matches!(&a.meta, Meta::Path(p) if p.is_ident("tenant")))
-        {
+        if marked(f, "tenant")? {
             if tenant_field.is_some() {
                 return Err(syn::Error::new(
                     f.span(),
@@ -188,8 +219,92 @@ pub fn expand(item: TokenStream) -> syn::Result<TokenStream> {
 
 #[cfg(test)]
 mod tests {
+    use quote::quote;
+
     #[test]
     fn snake() {
         assert_eq!(super::snake_case("UserAccount"), "user_account");
+    }
+
+    fn error(item: proc_macro2::TokenStream) -> String {
+        super::expand(item)
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default()
+    }
+
+    /// F-003: a `#[tenant]` or `#[id]` with arguments is refused, rather
+    /// than ignored (which made a tenant-scoped entity `Unscoped`).
+    #[test]
+    fn marker_attributes_with_arguments_are_refused() {
+        for attr in [
+            quote!(#[tenant(column = "org")]),
+            quote!(#[tenant = "org"]),
+            quote!(#[tenant()]),
+        ] {
+            let e = error(quote! {
+                struct Doc {
+                    id: i64,
+                    #attr
+                    org: String,
+                }
+            });
+            assert!(e.contains("#[tenant] takes no arguments"), "{attr}: {e}");
+        }
+        for attr in [quote!(#[id(auto)]), quote!(#[id = "key"])] {
+            let e = error(quote! {
+                struct Doc {
+                    #attr
+                    key: i64,
+                }
+            });
+            assert!(e.contains("#[id] takes no arguments"), "{attr}: {e}");
+        }
+        for attr in [quote!(#[entity]), quote!(#[entity = "docs"])] {
+            let e = error(quote! {
+                #attr
+                struct Doc {
+                    id: i64,
+                }
+            });
+            assert!(!e.is_empty(), "{attr}");
+        }
+    }
+
+    /// Helper attributes in the wrong place are refused, not ignored.
+    #[test]
+    fn misplaced_helper_attributes_are_refused() {
+        let e = error(quote! {
+            #[tenant]
+            struct Doc {
+                id: i64,
+                org: String,
+            }
+        });
+        assert!(e.contains("#[tenant] goes on a field"), "{e}");
+        let e = error(quote! {
+            struct Doc {
+                #[entity(table = "x")]
+                id: i64,
+            }
+        });
+        assert!(e.contains("goes on the struct"), "{e}");
+    }
+
+    /// The plain markers still work.
+    #[test]
+    fn plain_markers_are_accepted() {
+        let out = super::expand(quote! {
+            struct Doc {
+                #[id]
+                key: i64,
+                #[tenant]
+                org: String,
+            }
+        })
+        .unwrap()
+        .to_string();
+        assert!(out.contains("TenantScoped"), "{out}");
+        assert!(out.contains("ID_COLUMN : & 'static str = \"key\""), "{out}");
     }
 }

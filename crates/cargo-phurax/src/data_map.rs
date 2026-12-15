@@ -367,12 +367,19 @@ pub fn markdown(map: &Value) -> String {
     out
 }
 
-/// The summary for the terminal: findings and counts.
+/// The summary for the terminal: findings and counts. Subjects and
+/// messages quote what the application reports: each finding is one line
+/// with control and bidi characters as visible escapes (`term::safe`).
 pub fn summary(map: &Value, findings: &[Finding]) -> String {
+    use crate::term::safe;
     let mut out = String::new();
     for f in findings {
         let level = if f.level == "error" { "ERROR" } else { "warn" };
-        out.push_str(&format!("  {level:<6} {}: {}\n", f.subject, f.message));
+        out.push_str(&format!(
+            "  {level:<6} {}: {}\n",
+            safe(&f.subject),
+            safe(&f.message)
+        ));
     }
     let count = |k: &Value| k.as_array().map_or(0, Vec::len);
     out.push_str(&format!(
@@ -488,6 +495,24 @@ mod tests {
         assert!(md.contains("- **ERROR** GET /customers/{id}"));
         let s = summary(&map, &findings);
         assert!(s.contains("1 error(s), 3 warning(s)"), "{s}");
+    }
+
+    /// Subjects and messages of findings name what the application
+    /// reports: the terminal summary writes control and bidi characters in
+    /// them as visible escapes.
+    #[test]
+    fn the_summary_escapes_what_the_application_reports() {
+        let findings = vec![Finding {
+            level: "error",
+            subject: "GET /x\u{1b}]0;T\u{7}".into(),
+            message: "a\u{9b}31m\u{202e}\nforged".into(),
+        }];
+        let s = summary(&json!({}), &findings);
+        for c in ['\u{1b}', '\u{7}', '\u{9b}', '\u{202e}'] {
+            assert!(!s.contains(c), "{s:?}");
+        }
+        assert!(s.contains("GET /x\\u{1b}]0;T\\u{7}"), "{s}");
+        assert_eq!(s.lines().count(), 2, "{s}");
     }
 
     #[test]

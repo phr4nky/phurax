@@ -10,6 +10,7 @@ one only silences the message.
 | `only tools ask the client (\`Ask\`)` | Take `ask: Ask` in a `#[tool]`; prompts and resources answer right away. | Calling a tool from the prompt to get at `Ask`. |
 | `endpoint … declares no access rule` (also `RPC …`, `tool …`, `query …`, `mutation …`) | Add the rule the feature needs: `#[permissions_allowed("res:action")]`, `#[roles_allowed("role")]` or `#[authenticated]`. Ask the user if it is unclear. | `#[permit_all]` to get past the compiler. |
 | `unknown data class or option` / `#[data] needs a class` | Pick the class: `personal` (identifies a person), `sensitive` (health, biometrics, beliefs, financial accounts …), `secret` (credentials); options `subject`, `encrypted`, `purpose`, `retention`. | Removing `#[data]` from the field. |
+| `#[tenant] takes no arguments` / `#[id] takes no arguments` / `#[tenant] goes on a field, not on the struct` / `#[entity(...)] goes on the struct, not on a field` | Write the plain marker on the field (`#[tenant] org_id: String`); the table name goes in `#[entity(table = "…")]` on the struct. | — |
 | `retention \`…\` is not a period` | A number with `d`, `w`, `m` or `y`: `retention = "30d"`, `"7y"`; ask the owner how long the data is needed. | A huge period to pass. |
 | `#[derive(Classified)] without classified fields` | Mark the fields that hold such data, or drop the derive if the struct holds none. | — |
 | `conflicting implementations of trait \`Debug\`` (with `Classified`) | Remove `Debug` from the derive list: `Classified` writes a `Debug` that redacts classified fields. | Removing `Classified`. |
@@ -95,6 +96,7 @@ A start error is a `configuration error:` line that names the key or environment
 | `a2a: agents.<Agent>.description is missing` | Write what the agent does for other agents. Don't paste its instructions: they are the system prompt and stay private. |
 | `mcp_clients.<name>: tools is empty` | List exactly the tools the agents need (`tools = ["search_tickets"]`). Don't list every tool the server has: each one is something a manipulated model can call. |
 | `#[agent] …: the MCP server \`x\` is not configured` | Add `[mcp_clients.x]` with `client` (a `[rest_clients]` entry) and `tools`. |
+| `mcp_clients.<name>: neither roles nor as_user is set … (callers have tenants: …)` (prod; same for `a2a_clients`) | Give the server `roles = ["…"]`, or `as_user = true` so each user calls it with an exchanged token. `any_caller = true` only if every caller of every tenant may use it with the application's identity. |
 | `http.load_shedding.max_in_flight = … is where the adaptive limit starts` / `set min_limit …` / `queue_ms … at most 10000` | Keep `min_limit <= max_in_flight <= max_limit` and a short `queue_ms` (50). A long queue is the overload load shedding avoids. |
 | A key is missing | Add it to `phurax.toml`, or set `PHURAX_SECTION__KEY`. Secrets only by environment or `[secrets]`. |
 | `prod` refuses to start (issuer not https, no audience, plaintext broker, …) | Set the value it asks for. These checks exist so that an unsafe configuration cannot reach production; do not switch profiles to avoid them. |
@@ -109,6 +111,7 @@ A start error is a `configuration error:` line that names the key or environment
 | `app.name (or app.namespace) must be set in prod when Redis is used` | Set `[app] name = "orders"` (or `PHURAX_APP__NAME`); staging and prod on one Redis need two values. |
 | `app.store_secret must be at least 32 bytes` | `PHURAX_APP__STORE_SECRET=$(openssl rand -base64 48)`, the same on every instance. |
 | `app.store_secret is not set: sessions, passkeys and WebSocket tickets in Redis …` (prod) | Set `PHURAX_APP__STORE_SECRET` (32+ bytes, the same on every instance), or `app.allow_store_without_secret = true` for a Redis only this application can write. |
+| `app.store_secret is not set: idempotency records (http.idempotency.store = "redis") …` (prod) | Set `PHURAX_APP__STORE_SECRET` (32+ bytes, the same on every instance), or `app.allow_store_without_secret = true` for a Redis only this application can write. Without the secret, `#[cached(store = "redis")]` caches stay off and log an error. |
 | `app.store_secret is not set: llm.approvals.store = "redis" …` (prod) | Set `PHURAX_APP__STORE_SECRET` (32+ bytes, the same on every instance), or keep paused runs in `[llm.approvals] store = "memory"`. |
 | `mcp.resource is missing` (prod with OIDC) | Set `[mcp] resource` to the public URL of the MCP endpoint, e.g. `"https://api.example.com/mcp"`. |
 | `grpc.max_health_watchers and max_health_watchers_per_client must be at least 1` | Use a positive number (defaults 100 and a tenth of it). To turn gRPC Health off, set `[grpc] health = false`. |

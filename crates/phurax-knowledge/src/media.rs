@@ -573,15 +573,46 @@ fn check_references(doc: &pdf_extract::Document) -> std::result::Result<(), Refu
 }
 
 /// What the parser pays to read a stream once (its raw bytes plus all its
-/// decoded stages), by object id.
-type Costs = HashMap<pdf_extract::ObjectId, usize>;
+/// decoded stages), by the stream's object id. Look costs up with
+/// [`Costs::of`], never by the id a reference names: lopdf and pdf-extract
+/// read a stream through objects that are only references to it (`6 0 R`,
+/// object 6 being `7 0 R`), and a lookup under the first id found nothing
+/// (F-021, F-022).
+#[derive(Default)]
+struct Costs(HashMap<pdf_extract::ObjectId, usize>);
+
+impl Costs {
+    /// What reading the object `id` costs once, if it is a stream or the
+    /// first of a chain of references to one: the stream lopdf's
+    /// `get_object(id)` (and pdf-extract's `maybe_deref`) reads.
+    fn of(&self, doc: &pdf_extract::Document, id: pdf_extract::ObjectId) -> Option<usize> {
+        self.0.get(&chain_end(doc, id)).copied()
+    }
+}
+
+/// The id of the object a chain of objects that are only references ends
+/// at, starting at `id` (`id` itself when that is no reference): what
+/// lopdf's `get_object(id)` returns, and where it reads a stream named by
+/// `id`. `check_references` has refused chains longer than
+/// `MAX_REFERENCE_CHAIN` and circles, so this follows every chain to the
+/// object lopdf finds (or to the missing id lopdf fails on).
+fn chain_end(doc: &pdf_extract::Document, id: pdf_extract::ObjectId) -> pdf_extract::ObjectId {
+    let mut id = id;
+    for _ in 0..=MAX_REFERENCE_CHAIN {
+        match doc.objects.get(&id) {
+            Some(pdf_extract::Object::Reference(next)) => id = *next,
+            _ => break,
+        }
+    }
+    id
+}
 
 /// Every stream of the loaded (decrypted) document, decoded with its
 /// filters as the parser would: together at most `max` bytes. Returns what
 /// each stream costs to read once.
 fn check_streams(doc: &pdf_extract::Document, max: usize) -> std::result::Result<Costs, Refused> {
     let mut total = 0usize;
-    let mut costs = Costs::new();
+    let mut costs = Costs::default();
     for (id, object) in &doc.objects {
         if let Ok(stream) = object.as_stream() {
             let left = max.saturating_sub(total);
@@ -589,7 +620,9 @@ fn check_streams(doc: &pdf_extract::Document, max: usize) -> std::result::Result
                 .ok_or(Refused::Decompressed(max))?
                 .cost;
             total += decoded;
-            costs.insert(*id, stream.content.len().saturating_add(decoded));
+            costs
+                .0
+                .insert(*id, stream.content.len().saturating_add(decoded));
         }
     }
     Ok(costs)
@@ -633,10 +666,14 @@ fn check_fonts(doc: &pdf_extract::Document) -> std::result::Result<Fonts, Refuse
                     continue;
                 }
                 let parse = match grammar {
-                    // pdf-extract parses only a CFF program of this subtype.
+                    // pdf-extract parses only a CFF program of this subtype
+                    // (read as it reads it: `/#FE#FF#00T...` is `Type1C`).
                     fonts::Grammar::Cff => {
                         let subtype = stream.dict.get(b"Subtype").and_then(|s| doc.dereference(s));
-                        if !matches!(subtype, Ok((_, Object::Name(n))) if n == b"Type1C") {
+                        let Ok((_, Object::Name(n))) = subtype else {
+                            continue;
+                        };
+                        if fonts::name_text(n).as_deref() != Some("Type1C") {
                             continue;
                         }
                         fonts::cff(&font_data(stream))
@@ -875,7 +912,8 @@ fn unlzw(input: &[u8], max: usize, early_change: bool) -> Option<Vec<u8>> {
 /// walks every code range of a Type0 `/Encoding` for it and sorts a
 /// simple font's width map when its code has no width, decodes a colour profile at
 /// every `cs`/`CS` and copies the whole graphics state (profiles, colours,
-/// soft mask) at every `q`. All of that is counted in bytes against
+/// soft mask) at every `q`; it converts each page's `/MediaBox` and
+/// `/ArtBox` into vectors. All of that is counted in bytes against
 /// `max_pdf_work_bytes` before the parser starts, so its CPU time and
 /// memory are bounded however the file repeats its streams.
 fn check_pages(
@@ -895,12 +933,15 @@ fn check_pages(
             continue;
         };
         let resources = inherited_resources(doc, page)?.unwrap_or(&empty);
+        // Its /MediaBox and /ArtBox are converted to numbers on every page.
+        work.charge(page_boxes(doc, page).saturating_mul(BOX_NUMBER_WORK))?;
         // The page's content is every stream of its /Contents decoded and
         // joined, a stream named again decoded again: charged before it is
-        // built.
+        // built. An array lists ids as they are written (a reference-only
+        // object among them): `Costs::of` finds the stream lopdf reads.
         let parts = doc.get_page_contents(page_id);
         let cost = parts.iter().fold(0usize, |sum, id| {
-            sum.saturating_add(costs.get(id).copied().unwrap_or(0))
+            sum.saturating_add(costs.of(doc, *id).unwrap_or(0))
                 .saturating_add(1)
         });
         work.charge(cost)?;
@@ -940,6 +981,41 @@ fn check_pages(
         work.page_maps = 0;
     }
     Ok(())
+}
+
+/// The numbers pdf-extract converts into a vector for a page's boxes on
+/// every page (`output_doc_inner`): its `/MediaBox`, its own or the first
+/// up the `/Parent` chain that is an array (`get_inherited`), and its own
+/// `/ArtBox`. A shared box of millions of numbers was converted again for
+/// each page without being charged (V-K03). The tree has no loop here
+/// (`inherited_resources` ran first); the walk is bounded anyway.
+fn page_boxes(doc: &pdf_extract::Document, page: &pdf_extract::Dictionary) -> usize {
+    let len = |node: &pdf_extract::Dictionary, key: &[u8]| {
+        node.get(key)
+            .ok()
+            .and_then(|b| doc.dereference(b).ok())
+            .and_then(|(_, b)| b.as_array().ok())
+            .map(Vec::len)
+    };
+    let mut media = None;
+    let mut node = page;
+    for _ in 0..MAX_PAGE_TREE_DEPTH {
+        media = len(node, b"MediaBox");
+        if media.is_some() {
+            break;
+        }
+        match node
+            .get(b"Parent")
+            .and_then(|p| p.as_reference())
+            .and_then(|p| doc.get_dictionary(p))
+        {
+            Ok(parent) => node = parent,
+            Err(_) => break,
+        }
+    }
+    media
+        .unwrap_or(0)
+        .saturating_add(len(page, b"ArtBox").unwrap_or(0))
 }
 
 /// A page's `/Resources`, its own or up the `/Parent` chain, which must
@@ -1221,6 +1297,12 @@ const VISIT_WORK: usize = 16;
 /// about 450 ns measured, over three million references in random order).
 const FOLLOW_WORK: usize = 1024;
 
+/// The work of converting one number of a page's `/MediaBox` or `/ArtBox`
+/// into the vector pdf-extract builds on every page (`page_boxes`): an
+/// `Object` read and a number written, about 3 ns measured (3 million
+/// numbers in 8.7 ms), counted generously like a visit.
+const BOX_NUMBER_WORK: usize = VISIT_WORK;
+
 impl<'a> Work<'a> {
     /// `loaded`: what loading the file cost, already used.
     fn new(
@@ -1356,9 +1438,7 @@ impl<'a> Work<'a> {
                 return Err(Refused::FormDraws);
             }
             // Decoded (and parsed) again at every draw.
-            let cost = id
-                .and_then(|id| self.costs.get(&id).copied())
-                .unwrap_or(stream.content.len());
+            let cost = self.stream_cost(id, stream);
             self.charge(cost)?;
             let inner = stream
                 .dict
@@ -1666,9 +1746,9 @@ impl<'a> Work<'a> {
 
         let doc = self.doc;
         let deref = |o: &'a Object| doc.dereference(o).map_or(o, |(_, o)| o);
-        let is_type0 = font
-            .get(b"Subtype")
-            .is_ok_and(|o| matches!(deref(o), Object::Name(n) if n == b"Type0"));
+        let is_type0 = font.get(b"Subtype").is_ok_and(
+            |o| matches!(deref(o), Object::Name(n) if fonts::name_text(n).as_deref() == Some("Type0")),
+        );
         if !is_type0 {
             return 0;
         }
@@ -1717,12 +1797,14 @@ impl<'a> Work<'a> {
                 .ok()
                 .map(|o| doc.dereference(o).map_or(o, |(_, o)| o))
         };
+        // As pdf-extract reads the names it decides by (`fonts::name_text`).
         let name = |key: &[u8]| match get(key) {
-            Some(Object::Name(n)) => Some(n.as_slice()),
+            Some(Object::Name(n)) => fonts::name_text(n),
             _ => None,
         };
         let subtype = name(b"Subtype");
-        if subtype == Some(b"Type0") {
+        let subtype = subtype.as_deref();
+        if subtype == Some("Type0") {
             return;
         }
         let widths = match get(b"Widths") {
@@ -1750,7 +1832,7 @@ impl<'a> Work<'a> {
         let named_table = match encoding {
             Some(Object::Name(_)) => true,
             Some(Object::Dictionary(d)) => d.get(b"BaseEncoding").is_ok(),
-            None => subtype == Some(b"TrueType"),
+            None => subtype == Some("TrueType"),
             _ => false,
         };
         let core = match (first, last_set, widths) {
@@ -1764,8 +1846,8 @@ impl<'a> Work<'a> {
             _ => {
                 load.widths = 256;
                 let base = name(b"BaseFont").unwrap_or_default();
-                let latin =
-                    fonts::LATIN_CORE_FONTS.contains(&base) && font.get(b"FontDescriptor").is_err();
+                let latin = fonts::LATIN_CORE_FONTS.contains(&base.as_str())
+                    && font.get(b"FontDescriptor").is_err();
                 if latin {
                     for code in 32..=126 {
                         load.set_width(code);
@@ -1773,7 +1855,7 @@ impl<'a> Work<'a> {
                 }
                 // A table to match the metrics against: any encoding, a
                 // TrueType font's, or a Type1 program's.
-                Some(encoding.is_some() || subtype == Some(b"TrueType") || !latin)
+                Some(encoding.is_some() || subtype == Some("TrueType") || !latin)
             }
         };
         let mut code = 0i64;
@@ -1803,8 +1885,20 @@ impl<'a> Work<'a> {
             .saturating_add(load.widths.saturating_mul(fonts::WIDTH_ENTRY_BYTES));
     }
 
+    /// What reading `stream` once costs: its decoded cost when `id` names
+    /// it (looked up with `Costs::of`), else its raw bytes.
+    fn stream_cost(
+        &self,
+        id: Option<pdf_extract::ObjectId>,
+        stream: &pdf_extract::Stream,
+    ) -> usize {
+        id.and_then(|id| self.costs.of(self.doc, id))
+            .unwrap_or(stream.content.len())
+    }
+
     /// The bytes of an object and (with `follow`) of all objects it refers
-    /// to, streams at what they cost to read. The walk itself is charged
+    /// to, streams at what they cost to read, once for every reference to
+    /// them. The walk itself is charged
     /// as it goes (`VISIT_WORK`, `FOLLOW_WORK`) and stops above the limit:
     /// the next `charge` then refuses.
     fn size(&mut self, object: &pdf_extract::Object, follow: bool) -> usize {
@@ -1820,14 +1914,23 @@ impl<'a> Work<'a> {
             }
             total = total.saturating_add(match object {
                 Object::Reference(r) => {
-                    if follow
-                        && seen.insert(*r)
-                        && let Ok(o) = self.doc.get_object(*r)
-                    {
-                        self.used = self.used.saturating_add(FOLLOW_WORK);
-                        todo.push((Some(*r), o));
+                    let mut cost = 8usize;
+                    if follow && let Ok(o) = self.doc.get_object(*r) {
+                        // The stream is found (and its cost looked up)
+                        // where the chain of references ends.
+                        let end = chain_end(self.doc, *r);
+                        if seen.insert(end) {
+                            self.used = self.used.saturating_add(FOLLOW_WORK);
+                            todo.push((Some(end), o));
+                        } else if let Object::Stream(stream) = o {
+                            // pdf-extract decodes a stream at every use (a
+                            // colour space whose ICC alternate and tint
+                            // function are one stream decodes it twice);
+                            // what it refers to is counted once.
+                            cost = cost.saturating_add(self.stream_cost(Some(end), stream));
+                        }
                     }
-                    8
+                    cost
                 }
                 Object::Array(items) => {
                     todo.extend(items.iter().map(|o| (None, o)));
@@ -1839,8 +1942,7 @@ impl<'a> Work<'a> {
                 }
                 Object::Stream(stream) => {
                     todo.extend(stream.dict.iter().map(|(_, o)| (None, o)));
-                    id.and_then(|id| self.costs.get(&id).copied())
-                        .unwrap_or(stream.content.len())
+                    self.stream_cost(id, stream)
                 }
                 Object::String(s, _) => s.len() + 8,
                 Object::Name(n) => n.len() + 8,
@@ -3304,12 +3406,19 @@ mod tests {
             .obj(5, FONT.as_bytes())
             .obj(8, format!("[{}]", "0 ".repeat(n)).as_bytes());
         let (fonts, select) = match kind {
-            SharedWidths::Cid => {
+            SharedWidths::Cid | SharedWidths::CidNamed(_) => {
+                let subtype = match kind {
+                    SharedWidths::CidNamed(subtype) => subtype,
+                    _ => "Type0",
+                };
                 let pairs: Vec<String> = (0..k).map(|i| format!("{} 8 0 R", i * n)).collect();
                 pdf.obj(
                     6,
-                    b"<< /Type /Font /Subtype /Type0 /BaseFont /Foo /Encoding /Identity-H \
-                      /DescendantFonts [7 0 R] >>",
+                    format!(
+                        "<< /Type /Font /Subtype /{subtype} /BaseFont /Foo /Encoding /Identity-H \
+                         /DescendantFonts [7 0 R] >>"
+                    )
+                    .as_bytes(),
                 )
                 .obj(
                     7,
@@ -3361,7 +3470,56 @@ mod tests {
     #[derive(Clone, Copy)]
     enum SharedWidths {
         Cid,
+        /// `Cid` with the Type0 font's `/Subtype` written as this name.
+        CidNamed(&'static str),
         Type3,
+    }
+
+    /// `text` as a PDF name written in UTF-16BE with a byte order mark
+    /// (`#FE#FF#00T#00y...`): lopdf keeps those bytes, pdf-extract decodes
+    /// them back to `text`.
+    fn utf16_name(text: &str) -> String {
+        let mut name = String::from("#FE#FF");
+        for c in text.chars() {
+            assert!(c.is_ascii_alphanumeric() || c == '-');
+            name.push_str(&format!("#00{c}"));
+        }
+        name
+    }
+
+    /// F-014: pdf-extract decodes the font names it decides by (`/Subtype`,
+    /// a `/FontFile3`'s `/Subtype`, `/BaseFont`) from UTF-16BE when they
+    /// start with a byte order mark; the checks read them the same way. A
+    /// Type0 font or a Type1C program named so is charged (refused) exactly
+    /// like the plainly named one, and a core font named so has its
+    /// metrics' widths.
+    #[test]
+    fn utf16_font_names_are_read_as_the_parser_reads_them() {
+        let small = PdfLimits {
+            work_bytes: 64 * MIB,
+            ..limits()
+        };
+        let type0: &'static str = utf16_name("Type0").leak();
+        for kind in [SharedWidths::Cid, SharedWidths::CidNamed(type0)] {
+            let bytes = shared_widths(kind, 1000, 4000, 1);
+            let err = checks(&bytes, small).unwrap_err();
+            assert!(matches!(err, Refused::Work(_)), "{err:?}");
+        }
+        let large = fonts::cff_program(u16::MAX, 255);
+        for subtype in ["Type1C".to_owned(), utf16_name("Type1C")] {
+            let bytes = cff_font_names(&large, &subtype, 100, 20);
+            let err = checks(&bytes, limits()).unwrap_err();
+            assert!(matches!(err, Refused::Work(_)), "{subtype}: {err:?}");
+        }
+        // A core font without widths has a width for every printable code,
+        // whichever way its name is written.
+        let n = 128 << 10;
+        for base in ["Helvetica".to_owned(), utf16_name("Helvetica")] {
+            let font = format!("<< /Type /Font /Subtype /Type1 /BaseFont /{base} >>");
+            let bytes = font_page(&font, b"", &shows_code(b'a', n), 1);
+            assert!(checks(&bytes, small).is_ok(), "{base}");
+            assert!(extract(&bytes, small).unwrap().contains("aaaa"), "{base}");
+        }
     }
 
     /// F-014: pdf-extract fills a CIDFont's width map with every element
@@ -3694,7 +3852,7 @@ mod tests {
     #[test]
     fn a_font_named_many_times_is_walked_once() {
         let (doc, resources) = walked_doc(10_000, 64, false);
-        let (costs, fonts) = (Costs::new(), Fonts::new());
+        let (costs, fonts) = (Costs::default(), Fonts::new());
         let mut work = Work::new(&doc, &costs, &fonts, usize::MAX, 0);
         let size = work.measure(&resources, b"Font", b"F0");
         let load = work.font_load(&resources, b"F0");
@@ -3715,7 +3873,7 @@ mod tests {
     #[test]
     fn resource_walks_stop_at_the_limit() {
         let (doc, resources) = walked_doc(100_000, 2, true);
-        let (costs, fonts) = (Costs::new(), Fonts::new());
+        let (costs, fonts) = (Costs::default(), Fonts::new());
         let max = MIB;
         let step = FOLLOW_WORK + 2 * VISIT_WORK;
         let mut work = Work::new(&doc, &costs, &fonts, max, 0);
@@ -3765,7 +3923,7 @@ mod tests {
         for refs in [1 << 16, 1 << 20, 3 << 20] {
             for shuffled in [false, true] {
                 let (doc, resources) = walked_doc(refs, 1, shuffled);
-                let (costs, fonts) = (Costs::new(), Fonts::new());
+                let (costs, fonts) = (Costs::default(), Fonts::new());
                 let mut best = f64::MAX;
                 for _ in 0..3 {
                     let mut work = Work::new(&doc, &costs, &fonts, usize::MAX, 0);
@@ -4055,5 +4213,294 @@ mod tests {
         assert_eq!(fit_work_budget(work, None), work);
         assert_eq!(fit_work_budget(16 * MIB, Some(512 * MIB as u64)), 16 * MIB);
         assert_eq!(fit_work_budget(work, Some(1)), 1);
+    }
+
+    // ---- Variants of F-014: what the checks look up ------------------------
+
+    /// A document of `pages` pages (objects 100 on), each `page`, under a
+    /// page tree node (object 2) with the entries `node`; object 4 is the
+    /// stream `content`. More objects are added before the table.
+    fn pages_pdf(node: &str, page: &str, pages: usize, content: &[u8]) -> Pdf {
+        let kids: Vec<String> = (0..pages).map(|i| format!("{} 0 R", 100 + i)).collect();
+        let mut pdf = Pdf::new();
+        pdf.obj(1, b"<< /Type /Catalog /Pages 2 0 R >>")
+            .obj(
+                2,
+                format!(
+                    "<< /Type /Pages /Kids [{}] /Count {pages} {node} >>",
+                    kids.join(" ")
+                )
+                .as_bytes(),
+            )
+            .stream(4, "/Filter /FlateDecode", &zlib(content));
+        for i in 0..pages {
+            pdf.obj(u32::try_from(100 + i).unwrap(), page.as_bytes());
+        }
+        pdf
+    }
+
+    /// F-021: a page's `/Contents` array may list an object that is only a
+    /// reference to the stream (`6 0 R`, object 6 being `7 0 R`). lopdf
+    /// decodes the stream at every listing; the checks looked its cost up
+    /// under the id that was listed, found none and charged nothing. Here
+    /// the stream inflates to 8 MiB and then fails on a filter lopdf cannot
+    /// decode, so the page keeps only its few raw bytes: twenty listings
+    /// are 160 MiB of inflating, whichever id lists it.
+    #[test]
+    fn contents_listed_through_reference_objects_are_charged() {
+        let small = PdfLimits {
+            work_bytes: 64 * MIB,
+            ..limits()
+        };
+        let data = zeros(8 * MIB);
+        let pdf = |item: &str, copies: usize| {
+            let refs = vec![item; copies].join(" ");
+            let page = format!(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents [{refs}] >>"
+            );
+            let mut pdf = pages_pdf("", &page, 1, b"");
+            pdf.obj(6, b"7 0 R").obj(8, b"6 0 R").stream(
+                7,
+                "/Filter [/FlateDecode /DCTDecode]",
+                &data,
+            );
+            pdf.table("/Root 1 0 R")
+        };
+        for item in ["7 0 R", "6 0 R", "8 0 R"] {
+            checks(&pdf(item, 1), small).unwrap_or_else(|e| panic!("{item}: {e:?}"));
+            let err = checks(&pdf(item, 20), small)
+                .expect_err(&format!("20 listings of {item} passed the checks"));
+            assert!(matches!(err, Refused::Work(_)), "{item}: {err:?}");
+        }
+    }
+
+    /// F-022: a resource's stream reached through an object that is only a
+    /// reference was charged at its raw (compressed) length: an ICC profile
+    /// inflating to 16 MiB, decoded at `cs` and copied at every `q`, or a
+    /// font program decoded at every build, cost the checks a few KB. Each
+    /// is charged decoded, whichever id names it.
+    #[test]
+    fn streams_behind_reference_objects_are_charged_decoded() {
+        let small = PdfLimits {
+            work_bytes: 64 * MIB,
+            ..limits()
+        };
+        let data = zeros(16 * MIB);
+        let icc = |r: &str, saves: usize| {
+            let mut content = b"/CS0 cs".to_vec();
+            for _ in 0..saves {
+                content.extend_from_slice(b" q");
+            }
+            let page = format!(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R \
+                 /Resources << /ColorSpace << /CS0 [/ICCBased {r}] >> >> >>"
+            );
+            let mut pdf = pages_pdf("", &page, 1, &content);
+            pdf.obj(6, b"7 0 R")
+                .obj(8, b"6 0 R")
+                .stream(7, "/N 1 /Filter /FlateDecode", &data);
+            pdf.table("/Root 1 0 R")
+        };
+        let font = |r: &str, pages: usize| {
+            let page = "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R \
+                        /Resources << /Font << /F1 5 0 R >> >> >>";
+            let mut pdf = pages_pdf("", page, pages, b"BT /F1 12 Tf (A) Tj ET");
+            pdf.obj(
+                5,
+                format!(
+                    "<< /Type /Font /Subtype /TrueType /BaseFont /Foo /FirstChar 65 \
+                     /LastChar 65 /Widths [500] /FontDescriptor << /Type /FontDescriptor \
+                     /FontName /Foo /Flags 32 /FontFile2 {r} >> >>"
+                )
+                .as_bytes(),
+            )
+            .obj(6, b"7 0 R")
+            .obj(8, b"6 0 R")
+            .stream(7, "/Filter /FlateDecode", &data);
+            pdf.table("/Root 1 0 R")
+        };
+        for r in ["7 0 R", "6 0 R", "8 0 R"] {
+            checks(&icc(r, 0), small).unwrap_or_else(|e| panic!("icc {r}: {e:?}"));
+            checks(&font(r, 1), small).unwrap_or_else(|e| panic!("font {r}: {e:?}"));
+            for (what, bytes) in [("icc", icc(r, 8)), ("font", font(r, 8))] {
+                let err = checks(&bytes, small)
+                    .expect_err(&format!("{what} behind {r} passed the checks"));
+                assert!(matches!(err, Refused::Work(_)), "{what} {r}: {err:?}");
+            }
+        }
+    }
+
+    /// A Separation colour space whose ICC alternate and tint function are
+    /// the same stream: pdf-extract decodes (and copies at every `q`) the
+    /// stream once for each use, the checks counted it once.
+    #[test]
+    fn a_stream_used_twice_by_a_colour_space_is_charged_twice() {
+        let small = PdfLimits {
+            work_bytes: 36 * MIB,
+            ..limits()
+        };
+        let data = zeros(8 * MIB);
+        let pdf = |alternate: &str| {
+            let page = format!(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R \
+                 /Resources << /ColorSpace << /CS0 [/Separation /Spot [/ICCBased {alternate}] \
+                 7 0 R] >> >> >>"
+            );
+            let function = "/FunctionType 0 /Domain [0 1] /Range [0 1] /Size [2] \
+                            /BitsPerSample 8 /N 1 /Filter /FlateDecode";
+            let mut pdf = pages_pdf("", &page, 1, b"/CS0 cs q q");
+            pdf.stream(7, function, &data).stream(8, function, &data);
+            pdf.table("/Root 1 0 R")
+        };
+        // Two streams (the control) and one stream used twice cost alike.
+        for alternate in ["8 0 R", "7 0 R"] {
+            let err = checks(&pdf(alternate), small)
+                .expect_err(&format!("alternate {alternate} passed the checks"));
+            assert!(matches!(err, Refused::Work(_)), "{alternate}: {err:?}");
+        }
+    }
+
+    /// V-K03: pdf-extract converts a page's `/MediaBox` (its own or
+    /// inherited) and its `/ArtBox` into a vector of numbers on every page.
+    /// One array of 100 000 numbers shared by 100 pages was converted 100
+    /// times and never charged.
+    #[test]
+    fn page_boxes_are_charged_on_every_page() {
+        let small = PdfLimits {
+            work_bytes: 64 * MIB,
+            ..limits()
+        };
+        let numbers = format!("[{}]", "0 ".repeat(100_000));
+        let pdf = |node: &str, page: &str, pages: usize| {
+            let page = format!("<< /Type /Page /Parent 2 0 R {page} /Contents 4 0 R >>");
+            let mut pdf = pages_pdf(node, &page, pages, b"");
+            pdf.obj(9, numbers.as_bytes());
+            pdf.table("/Root 1 0 R")
+        };
+        let media = "/MediaBox [0 0 612 792]";
+        checks(&pdf(media, "", 100), small).unwrap();
+        checks(&pdf("/MediaBox 9 0 R", "", 2), small).unwrap();
+        checks(&pdf(media, "/ArtBox 9 0 R", 2), small).unwrap();
+        for (node, page) in [
+            ("/MediaBox 9 0 R", ""),
+            ("", "/MediaBox 9 0 R"),
+            (media, "/ArtBox 9 0 R"),
+        ] {
+            let err = checks(&pdf(node, page, 100), small)
+                .expect_err(&format!("{node} {page} passed the checks"));
+            assert!(matches!(err, Refused::Work(_)), "{node} {page}: {err:?}");
+        }
+    }
+
+    /// Appends an object with the header `header` (`n 0 obj ... endobj`)
+    /// listed in the cross-reference table as object `listed`.
+    fn listed_as(pdf: &mut Pdf, listed: u32, header: u32, body: &str) {
+        pdf.at.insert(listed, pdf.out.len());
+        pdf.out
+            .extend_from_slice(format!("{header} 0 obj\n{body}\nendobj\n").as_bytes());
+    }
+
+    /// Padding that no entry names, so that streams may claim it.
+    fn padding(pdf: &mut Pdf, n: usize) {
+        pdf.out.extend_from_slice(b"999 0 obj\n<");
+        pdf.out.extend(std::iter::repeat_n(b'0', n));
+        pdf.out.extend_from_slice(b">\nendobj\n");
+    }
+
+    fn preflight_of(bytes: &[u8], work: usize) -> std::result::Result<(), Refused> {
+        load::preflight(bytes, &mut load::Budget::new(128 * MIB, work))
+    }
+
+    /// V-S07: when several cross-reference entries hold objects with the
+    /// same number, lopdf keeps the last one, and copies that one's data
+    /// (its `/Length` resolved after the load) once for every entry of
+    /// that number that had none. The preflight charged each entry by its
+    /// own `/Length`: 64 entries whose length names no object and a last
+    /// one whose 1 MiB length is found only after the load were charged
+    /// 1 MiB, and lopdf copied 64 MiB.
+    #[test]
+    fn duplicate_object_numbers_are_charged_as_the_loader_copies() {
+        let pdf = |k: u32| {
+            let mut pdf = Pdf::new();
+            pdf.obj(1, b"<< /Type /Catalog /Pages 2 0 R >>")
+                .obj(2, b"<< /Type /Pages /Kids [] /Count 0 >>");
+            // Entry 7 holds object 6: `7 0 R` does not resolve while the
+            // loader parses, only in the loaded document (entry 200).
+            listed_as(&mut pdf, 7, 6, "1");
+            listed_as(&mut pdf, 200, 7, &MIB.to_string());
+            for i in 0..k {
+                let length = if i + 1 == k { "7 0 R" } else { "998 0 R" };
+                listed_as(
+                    &mut pdf,
+                    10 + i,
+                    5,
+                    &format!("<< /Length {length} >>\nstream\nx\nendstream"),
+                );
+            }
+            padding(&mut pdf, 2 * MIB);
+            pdf.table("/Root 1 0 R")
+        };
+        for k in [1, 64] {
+            let bytes = pdf(k);
+            // lopdf copies the last object's 1 MiB for every entry.
+            let doc = pdf_extract::Document::load_mem(&bytes).unwrap();
+            let stream = doc.get_object((5, 0)).unwrap().as_stream().unwrap();
+            assert_eq!(stream.content.len(), MIB, "{k}");
+            let result = preflight_of(&bytes, 32 * MIB);
+            if k == 1 {
+                result.unwrap();
+            } else {
+                let err = result.expect_err("the copies passed the preflight");
+                assert!(matches!(err, Refused::Work(_)), "{err:?}");
+            }
+        }
+    }
+
+    /// An object stream lopdf cannot read (here without `/First`) is left
+    /// out of the loaded document, so an earlier object of its number
+    /// stays: the preflight took the object stream's place for it and
+    /// resolved the `/Length` of 64 streams to nothing, where lopdf found
+    /// 1 MiB for each.
+    #[test]
+    fn object_streams_the_loader_drops_do_not_replace_objects() {
+        let pdf = |k: u32| {
+            let mut pdf = Pdf::new();
+            pdf.obj(1, b"<< /Type /Catalog /Pages 2 0 R >>")
+                .obj(2, b"<< /Type /Pages /Kids [] /Count 0 >>");
+            listed_as(&mut pdf, 6, 7, &MIB.to_string());
+            listed_as(
+                &mut pdf,
+                7,
+                7,
+                "<< /Type /ObjStm /N 1 /Length 3 >>\nstream\nabc\nendstream",
+            );
+            for i in 0..k {
+                listed_as(
+                    &mut pdf,
+                    10 + i,
+                    10 + i,
+                    "<< /Length 7 0 R >>\nstream\nx\nendstream",
+                );
+            }
+            padding(&mut pdf, 2 * MIB);
+            pdf.table("/Root 1 0 R")
+        };
+        for k in [1, 64] {
+            let bytes = pdf(k);
+            let doc = pdf_extract::Document::load_mem(&bytes).unwrap();
+            assert!(matches!(
+                doc.objects.get(&(7, 0)),
+                Some(pdf_extract::Object::Integer(_))
+            ));
+            let stream = doc.get_object((10, 0)).unwrap().as_stream().unwrap();
+            assert_eq!(stream.content.len(), MIB, "{k}");
+            let result = preflight_of(&bytes, 32 * MIB);
+            if k == 1 {
+                result.unwrap();
+            } else {
+                let err = result.expect_err("the copies passed the preflight");
+                assert!(matches!(err, Refused::Work(_)), "{err:?}");
+            }
+        }
     }
 }

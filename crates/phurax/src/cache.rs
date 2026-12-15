@@ -42,8 +42,18 @@
 //!   appear in Redis key names, and tenants stay apart exactly as in memory.
 //!   The length keeps caches apart whose names start the same (`Cards` and
 //!   `Cards::card`): invalidating one never touches the other's keys.
-//! - Values are JSON. A value that no longer decodes (the type changed in a
-//!   new release) counts as a miss and is replaced.
+//! - Values are JSON, sealed like sessions (see [`crate::namespace`]): bound
+//!   to the application's namespace and the entry's key, and with
+//!   `app.store_secret` an HMAC-SHA256 over both and the value. An entry
+//!   someone else wrote to the Redis (the key names follow from public
+//!   inputs), one moved to another key, one from before the seal and one
+//!   that no longer decodes (the type changed in a new release) count as a
+//!   miss and are replaced. In prod, Redis caches need `app.store_secret`
+//!   (or `app.allow_store_without_secret = true`), as sessions do: without
+//!   it they store and serve nothing (every call computes its value) and
+//!   an error naming the setting is logged at most every 30 s per cache. A
+//!   too-short secret stops the start. Setting or changing the secret
+//!   empties the caches in effect.
 //! - Values larger than `max_value_bytes` are returned but not stored.
 //! - If Redis cannot be reached, the value is computed (a cache never turns
 //!   an outage of Redis into an outage of the application); a warning is
@@ -336,11 +346,36 @@ mod redis_store {
     use tokio::sync::OnceCell;
 
     use super::{CacheStats, Clear, registry};
+    use crate::namespace::Binding;
 
     struct Shared {
         conn: ConnectionManager,
         prefix: String,
         max_value_bytes: usize,
+        /// Seals the values: namespace, key and `app.store_secret`. `Err`
+        /// (why) in prod without the secret: the caches are off.
+        binding: std::result::Result<Binding, String>,
+    }
+
+    /// `value` as stored under `key`: its JSON, sealed by `binding`.
+    pub(super) fn seal_value<V: Serialize>(
+        binding: &Binding,
+        key: &str,
+        value: &V,
+    ) -> serde_json::Result<Vec<u8>> {
+        Ok(binding.seal(key, &serde_json::to_vec(value)?))
+    }
+
+    /// The value stored under `key`, `None` if this application did not
+    /// seal it for this key (written by someone else, moved, from before
+    /// the seal) or it no longer decodes.
+    pub(super) fn open_value<V: DeserializeOwned>(
+        binding: &Binding,
+        key: &str,
+        stored: &[u8],
+    ) -> Option<V> {
+        let json = binding.open(key, stored)?;
+        serde_json::from_slice(&json).ok()
     }
 
     static SHARED: RwLock<Option<Arc<Shared>>> = RwLock::new(None);
@@ -362,6 +397,7 @@ mod redis_store {
             None => default_prefix(&crate::namespace::app_namespace(config)?),
         };
         let max: i64 = config.get_or("cache.redis.max_value_bytes", 1_048_576i64)?;
+        let binding = binding(config)?;
         if prefix.is_empty() || prefix.contains(['*', '?', '[', ']', '\\']) {
             return Err(phurax_core::Error::config(
                 "cache.redis.prefix must not be empty or contain glob characters (* ? [ ] \\)",
@@ -376,8 +412,23 @@ mod redis_store {
             conn: redis.connection(),
             prefix,
             max_value_bytes: max as usize,
+            binding,
         }));
         Ok(())
+    }
+
+    /// How cached values are sealed. As for sessions, in prod a value a
+    /// Redis writer could plant needs the HMAC of `app.store_secret` (or
+    /// the explicit opt-out). Without it the start goes on (this Redis may
+    /// serve other stores only) and Redis caches stay off (`Ok(Err(why))`);
+    /// a secret that is set but invalid stops the start.
+    pub(super) fn binding(config: &Config) -> Result<std::result::Result<Binding, String>> {
+        let secret_set = config.get_opt::<String>("app.store_secret")?.is_some();
+        match Binding::load_for(config, "cached values (#[cached(store = \"redis\")])") {
+            Ok(b) => Ok(Ok(b)),
+            Err(e) if !secret_set => Ok(Err(e.to_string())),
+            Err(e) => Err(e),
+        }
     }
 
     pub(crate) fn default_prefix(namespace: &str) -> String {
@@ -570,6 +621,19 @@ mod redis_store {
             generation_key(&shared.prefix, self.name())
         }
 
+        /// The cache is off (prod without `app.store_secret`): logged as an
+        /// error at most every 30 s.
+        fn refuse(&self, why: &str) {
+            let mut last = self.last_warning.lock().unwrap_or_else(|e| e.into_inner());
+            if last.is_none_or(|t| t.elapsed() > Duration::from_secs(30)) {
+                *last = Some(Instant::now());
+                tracing::error!(
+                    cache = self.name(),
+                    "Redis cache is off, computing every value: {why}"
+                );
+            }
+        }
+
         fn warn(&self, what: &str, error: &dyn std::fmt::Display) {
             let mut last = self.last_warning.lock().unwrap_or_else(|e| e.into_inner());
             if last.is_none_or(|t| t.elapsed() > Duration::from_secs(30)) {
@@ -672,6 +736,15 @@ mod redis_store {
                 self.misses.fetch_add(1, Ordering::Relaxed);
                 return compute.await;
             };
+            let binding = match &shared.binding {
+                Ok(b) => b,
+                Err(why) => {
+                    // Fail closed: nothing unauthenticated is stored or served.
+                    self.misses.fetch_add(1, Ordering::Relaxed);
+                    self.refuse(why);
+                    return compute.await;
+                }
+            };
             let mut conn = shared.conn.clone();
             let gkey = self.generation_key(&shared);
             // The entry and the generation it belongs to, read together.
@@ -685,14 +758,15 @@ mod redis_store {
                     generation = Some(g.unwrap_or_default());
                     value
                 }) {
-                Ok(Some(bytes)) => match serde_json::from_slice::<V>(&bytes) {
-                    Ok(v) => {
+                Ok(Some(bytes)) => match open_value::<V>(binding, &rkey, &bytes) {
+                    Some(v) => {
                         self.hits.fetch_add(1, Ordering::Relaxed);
                         return Ok(v);
                     }
-                    Err(e) => {
-                        tracing::debug!(cache = self.name(), error = %e, "stale cache entry replaced")
-                    }
+                    None => tracing::debug!(
+                        cache = self.name(),
+                        "cache entry not sealed by this application for its key, or stale: replaced"
+                    ),
                 },
                 Ok(None) => {}
                 Err(e) => self.warn("Redis is unavailable", &e),
@@ -703,7 +777,7 @@ mod redis_store {
             let Some(generation) = generation else {
                 return Ok(value);
             };
-            match serde_json::to_vec(&value) {
+            match seal_value(binding, &rkey, &value) {
                 Ok(bytes) if bytes.len() <= shared.max_value_bytes => {
                     let ttl_ms = self.ttl.as_millis().max(1) as u64;
                     if let Err(e) = redis::Script::new(SET_IF_GENERATION)
@@ -887,6 +961,65 @@ mod tests {
             out.push(h.await.unwrap());
         }
         out
+    }
+
+    /// F-008: a value in Redis is served only if this application sealed
+    /// it for this key: a planted or moved entry is a miss, as is an entry
+    /// from before the seal (plain JSON) or one that no longer decodes.
+    #[cfg(feature = "redis")]
+    #[test]
+    fn redis_values_are_sealed_for_their_key() {
+        use crate::namespace::Binding;
+        use redis_store::{open_value, seal_value};
+        let secret = "0123456789abcdef0123456789abcdef";
+        let app = Binding::new("shop".into(), Some(secret));
+        let key = "phurax:shop:cache:4:card:ab12";
+        let sealed = seal_value(&app, key, &vec!["admin".to_string()]).unwrap();
+        assert_eq!(
+            open_value::<Vec<String>>(&app, key, &sealed),
+            Some(vec!["admin".to_string()])
+        );
+        // Plain JSON written by a Redis client (or by an older release).
+        assert_eq!(open_value::<Vec<String>>(&app, key, b"[\"admin\"]"), None);
+        // Sealed without the secret (a writer who knows the namespace).
+        let forged = seal_value(&Binding::new("shop".into(), None), key, &vec!["admin"]).unwrap();
+        assert_eq!(open_value::<Vec<String>>(&app, key, &forged), None);
+        // Moved to another entry, or another application's.
+        assert_eq!(
+            open_value::<Vec<String>>(&app, "phurax:shop:cache:4:card:cd34", &sealed),
+            None
+        );
+        let admin = Binding::new("admin".into(), Some(secret));
+        assert_eq!(open_value::<Vec<String>>(&admin, key, &sealed), None);
+        // Sealed, but of another type: a miss as before.
+        assert_eq!(open_value::<u32>(&app, key, &sealed), None);
+        // Without a secret (dev, test, or the explicit opt-out): bound to
+        // the namespace.
+        let plain = Binding::new("shop".into(), None);
+        let v = seal_value(&plain, key, &7u32).unwrap();
+        assert_eq!(open_value::<u32>(&plain, key, &v), Some(7));
+        assert_eq!(open_value::<u32>(&plain, key, b"7"), None);
+
+        // In prod without app.store_secret the caches are off (the start
+        // goes on); with it, or the explicit opt-out, or in dev, they work;
+        // a short secret stops the start.
+        let load = |toml: &str, profile| {
+            redis_store::binding(&phurax_core::Config::from_toml_str(toml, profile).unwrap())
+        };
+        let ns = "[app]\nnamespace = \"shop\"\n";
+        let off = load(ns, phurax_core::Profile::Prod)
+            .unwrap()
+            .err()
+            .expect("off");
+        assert!(off.contains("app.store_secret"), "{off}");
+        assert!(off.contains("cached values"), "{off}");
+        let with = format!("{ns}store_secret = \"{secret}\"");
+        assert!(load(&with, phurax_core::Profile::Prod).unwrap().is_ok());
+        let opt_out = format!("{ns}allow_store_without_secret = true");
+        assert!(load(&opt_out, phurax_core::Profile::Prod).unwrap().is_ok());
+        assert!(load(ns, phurax_core::Profile::Dev).unwrap().is_ok());
+        let short = format!("{ns}store_secret = \"short\"");
+        assert!(load(&short, phurax_core::Profile::Prod).is_err());
     }
 
     #[cfg(feature = "redis")]

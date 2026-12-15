@@ -177,7 +177,9 @@ enum Segment {
 /// moby/patternmatcher reads it: `filepath.Clean`ed (`.` and empty
 /// segments dropped, `..` goes up), `\` escapes, `[…]` classes as in Go's
 /// regexp. `None` for syntax the CLI does not follow Docker in (an unclosed
-/// or POSIX class, `**` inside a segment): the caller takes the safe
+/// or POSIX class, `**` inside a segment, and whatever Go's regexp reads
+/// otherwise than a glob: a class that can match `/`, `\` before a letter
+/// or digit, see [`crate::glob::compile`]): the caller takes the safe
 /// reading.
 fn docker_pattern(pattern: &str) -> Option<Vec<Segment>> {
     let mut out = Vec::new();
@@ -519,21 +521,55 @@ fn not_committable(dir: &Path, key: &Path, allow: bool) -> Result<Option<String>
     }
 }
 
-/// The warning for a CA key in a git work tree that may have come with the
-/// checkout or may leave with the next commit: git tracks it (everyone who
-/// can read the repository can sign certificates this CA's trust accepts),
-/// git does not ignore it (`git add -A` would commit it), or git cannot
-/// tell (fail closed: warn rather than stay silent).
+/// The warning for a CA key that may have come with the checkout or may
+/// leave with the next commit, so that others can sign certificates this
+/// CA's trust accepts.
+///
+/// In a git work tree: git tracks it, git does not ignore it (`git add -A`
+/// would commit it), or git cannot tell (fail closed: warn rather than
+/// stay silent). Outside one git cannot tell where it came from: a key in a
+/// Cargo project may have come with a downloaded source archive (a crate
+/// package, a zip of the repository) and is warned about too. Anywhere, a
+/// key other users can read is not one `pki ca` wrote (it writes the key
+/// for the owner only).
 fn tracked_ca_key(dir: &Path) -> Option<String> {
-    let key = dir.canonicalize().ok()?.join("ca.key");
-    let (root, git_dir) = work_tree(key.parent()?)?;
-    let rel = key.strip_prefix(&root).ok()?;
-    let problem = match git_tracks(&root, &git_dir, rel) {
+    let dir = dir.canonicalize().ok()?;
+    let key = dir.join("ca.key");
+    let problem = match work_tree(&dir) {
+        Some((root, git_dir)) => git_provenance(&root, &git_dir, &key),
+        None => dir
+            .ancestors()
+            .find(|d| d.join("Cargo.toml").is_file())
+            .map(|project| {
+                format!(
+                    "is not in a git work tree but in the Cargo project {}: nothing tells where \
+                     it came from, and it may have come with a downloaded source archive, \
+                     whose every reader can sign certificates with this CA",
+                    project.display()
+                )
+            }),
+    }
+    .or_else(|| readable_by_others(&key));
+    Some(
+        crate::term::safe(&format!(
+            "warning: {} {}. Trust only a CA you created: create one outside the repository \
+         (`pki ca --dir`), trust that one, and keep its key out of the repository and its \
+         history.",
+            key.display(),
+            problem?
+        )) + "\n\n",
+    )
+}
+
+/// [`tracked_ca_key`] in the git work tree `root`.
+fn git_provenance(root: &Path, git_dir: &Path, key: &Path) -> Option<String> {
+    let rel = key.strip_prefix(root).ok()?;
+    let problem = match git_tracks(root, git_dir, rel) {
         Some(true) => {
             "is committed to git: it may have come with the checkout, and everyone who can \
              read the repository can sign certificates with this CA"
         }
-        Some(false) => match git_ignores(&root, &git_dir, rel) {
+        Some(false) => match git_ignores(root, git_dir, rel) {
             Some(true) => return None,
             Some(false) => {
                 "is in a git work tree and not ignored: `git add -A` would commit it, and \
@@ -549,12 +585,27 @@ fn tracked_ca_key(dir: &Path) -> Option<String> {
              or a repository git refuses): it may have come with the checkout"
         }
     };
-    Some(format!(
-        "warning: {} {problem}. Trust only a CA you created: create one outside the repository \
-         (`pki ca --dir`), trust that one, and keep its key out of the repository and its \
-         history.\n\n",
-        crate::term::safe(&key.display().to_string())
-    ))
+    Some(problem.to_string())
+}
+
+/// The problem with a CA key that other users can read: `pki ca` writes it
+/// for the owner only, so it was copied or unpacked from somewhere else.
+#[cfg(unix)]
+fn readable_by_others(key: &Path) -> Option<String> {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = fs::symlink_metadata(key).ok()?.permissions().mode() & 0o777;
+    (mode & 0o077 != 0).then(|| {
+        format!(
+            "has mode {mode:03o}, so other users can read it: `pki ca` writes it for the owner \
+             only (600), so it was copied or unpacked from somewhere else, and every user who \
+             can read it can sign certificates with this CA (`chmod 600` it if you created it)"
+        )
+    })
+}
+
+#[cfg(not(unix))]
+fn readable_by_others(_key: &Path) -> Option<String> {
+    None
 }
 
 fn validity(params: &mut rcgen::CertificateParams, days: u32) -> Result<()> {
@@ -1253,11 +1304,15 @@ mod tests {
         for (rules, rel, want) in [
             ("/pki/\n![c]a.key", "pki/ca.key", true),
             ("/pki/\n!pki/[c]a.key", "pki/ca.key", false),
+            // A negated class can match `/` in Docker: taken to include
+            // again, whether or not it matches the key's own name.
             ("/pki/\n!pki/[^x]a.key", "pki/ca.key", false),
-            ("/pki/\n!pki/[^c]a.key", "pki/ca.key", true),
+            ("/pki/\n!pki/[^c]a.key", "pki/ca.key", false),
             ("[p]ki", "pki/ca.key", true),
             ("[a-p]ki/*.key", "pki/ca.key", true),
-            ("p\\ki", "pki/ca.key", true),
+            // `\k` is no literal `k` in Docker's regexp: never trusted.
+            ("p\\ki", "pki/ca.key", false),
+            ("p\\-ki", "p-ki/ca.key", true),
             ("\\*", "pki/ca.key", false),
             // A comment only at the start of the line.
             ("  # x\npki", "pki/ca.key", true),
@@ -1270,6 +1325,71 @@ mod tests {
             ("pki\n!pk**", "pki/ca.key", false),
         ] {
             assert_eq!(docker_ignores(rules, rel), want, "{rules:?} {rel}");
+        }
+    }
+
+    /// Docker reads a pattern as a Go regexp: a negated class there also
+    /// matches `/` (`!pki[^x]ca.key` includes `pki/ca.key` again), and `\a`
+    /// is BEL, not `a` (`pki/c\a.key` does not exclude `pki/ca.key`). The
+    /// CLI does not guess: such a line never excludes and always includes
+    /// again.
+    #[test]
+    fn dockerignore_regexp_differences_fail_closed() {
+        for (rules, rel, want) in [
+            ("/pki/\n!pki[^x]ca.key", "pki/ca.key", false),
+            ("pki/c\\a.key", "pki/ca.key", false),
+            ("pki/c\\d.key", "pki/c1.key", false),
+            ("**/*\\.key", "pki/ca.key", true),
+            ("pki\\/ca.key\n/pki/", "pki/ca.key", true),
+            ("/pki/\n!pki\\/ca.key", "pki/ca.key", false),
+        ] {
+            assert_eq!(docker_ignores(rules, rel), want, "{rules:?} {rel}");
+        }
+        let project = tmp();
+        fs::write(project.join("Cargo.toml"), "[package]\nname = \"x\"\n").unwrap();
+        fs::write(project.join("Dockerfile"), "FROM scratch\nCOPY . .\n").unwrap();
+        let dir = project.join("pki");
+        for rules in ["/pki/\n!pki[^x]ca.key\n", "pki/c\\a.key\n"] {
+            fs::write(project.join(".dockerignore"), rules).unwrap();
+            let err = ca(&dir, "test CA", 30, false, false)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("does not exclude"), "{rules:?}: {err}");
+            assert!(!dir.join("ca.key").exists());
+        }
+        fs::remove_dir_all(project).unwrap();
+    }
+
+    /// Outside a git work tree `pki issue` cannot ask git where the CA key
+    /// came from: a key in a project (a downloaded source archive) or one
+    /// other users can read (not written by `pki ca`) is warned about.
+    #[test]
+    fn issue_warns_about_a_ca_of_unknown_origin_outside_git() {
+        let project = tmp();
+        fs::write(project.join("Cargo.toml"), "[package]\nname = \"x\"\n").unwrap();
+        let dir = project.join("pki");
+        ca(&dir, "test CA", 30, false, false).unwrap();
+        let out = issue(&dir, "a.internal", &[], Usage::Server, 30, false).unwrap();
+        assert!(
+            out.starts_with("warning:") && out.contains("not in a git work tree"),
+            "{out}"
+        );
+        fs::remove_dir_all(project).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = tmp();
+            ca(&dir, "test CA", 30, false, false).unwrap();
+            let out = issue(&dir, "b.internal", &[], Usage::Server, 30, false).unwrap();
+            assert!(!out.contains("warning"), "{out}");
+            fs::set_permissions(dir.join("ca.key"), fs::Permissions::from_mode(0o644)).unwrap();
+            let out = issue(&dir, "c.internal", &[], Usage::Server, 30, false).unwrap();
+            assert!(
+                out.starts_with("warning:") && out.contains("other users can read it"),
+                "{out}"
+            );
+            fs::remove_dir_all(dir).unwrap();
         }
     }
 

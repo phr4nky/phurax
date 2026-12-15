@@ -166,6 +166,23 @@ impl Drop for Open<'_> {
     }
 }
 
+/// A wait for the client's answer: it does not count against the call's
+/// time limit (`http.request_timeout_secs`).
+struct ClientWait<'a>(&'a ProgressSink);
+
+impl<'a> ClientWait<'a> {
+    fn begin(sink: &'a ProgressSink) -> Self {
+        sink.begin_wait();
+        ClientWait(sink)
+    }
+}
+
+impl Drop for ClientWait<'_> {
+    fn drop(&mut self) {
+        self.0.end_wait();
+    }
+}
+
 /// Asks the MCP client that called a tool: the user (elicitation) or its
 /// model (sampling). A tool takes it as a parameter (`ask: Ask`); its calls
 /// are then answered as a Server-Sent Events stream, over which the requests
@@ -289,6 +306,7 @@ impl Ask {
         let _open = Open(&sink.pending, id.clone());
         let request = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
         let gone = || Error::bad_request(format!("the client did not answer {method}"));
+        let _waiting = ClientWait::begin(sink);
         tokio::time::timeout(timeout, sink.tx.send(request))
             .await
             .map_err(|_| gone())?
