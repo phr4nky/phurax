@@ -53,7 +53,10 @@
 //! - Server errors (`5xx`) and the "try again" statuses `408`, `409`, `425`
 //!   and `429` are not kept: the key is released and a retry runs again (make
 //!   such handlers transactional). So is a request that was cancelled or
-//!   panicked.
+//!   panicked. Other client errors (`4xx`) of anonymous callers are kept for
+//!   5 minutes at most (`ANONYMOUS_CLIENT_ERROR_TTL`), not `ttl_secs`: any
+//!   request gets one, so they would let anonymous clients fill the store
+//!   for free; a later retry runs again.
 //! - A response larger than `max_response_bytes`, or than what is left of
 //!   the caller's share of the memory store (`max_memory_bytes_per_caller`,
 //!   a hundredth of `max_memory_bytes`: 655 KiB by default), is sent, not
@@ -82,9 +85,11 @@
 //!   hundred. Refusals are counted
 //!   (`http_server_idempotency_store_full_total`, by `reason`:
 //!   `caller_share`, `network_share`, `anonymous_share`, `store_full`) and
-//!   logged. What remains: anonymous clients from many networks fill the
-//!   anonymous half (then only anonymous new keys get `429`), and a few
-//!   hundred accounts fill the memory store for `ttl_secs`. Use the Redis store for endpoints with side effects, with
+//!   logged. What remains: anonymous clients from a few dozen networks
+//!   fill the anonymous half (then only anonymous new keys get `429`) for
+//!   `ttl_secs` with successful answers, or with client errors for as long
+//!   as they keep sending (each is kept 5 minutes), and a few hundred
+//!   accounts fill the memory store for `ttl_secs`. Use the Redis store for endpoints with side effects, with
 //!   many clients or more than one instance (in prod the memory store logs
 //!   a warning at startup), or size `max_entries` and `max_memory_bytes`
 //!   for the keys of one `ttl_secs`.
@@ -1037,17 +1042,18 @@ fn caller(req: &Request, ipv6_prefix: u8) -> Option<(String, String)> {
         .map(|ip| address_caller(ip.0, ipv6_prefix))
 }
 
-/// Where a principal's identity comes from: the authenticator (`auth`
-/// claim: an API key, ...), else the token issuer (`iss`), else a client
-/// certificate (`mtls`). The same subject from two sources (two identity
+/// Where a principal's identity comes from: the verified token issuer
+/// (`iss`), else the authenticator (`auth` claim: an API key, ...), else a
+/// client certificate (`mtls`). The issuer comes first, so a token's own
+/// `auth` claim cannot pass for another source. The same subject from two sources (two identity
 /// providers, an API key with an operator-chosen subject) is two callers,
 /// whose keys never meet.
 fn identity_source(p: &Principal) -> String {
     let claim = |name: &str| p.claims.get(name).and_then(serde_json::Value::as_str);
-    if let Some(auth) = claim("auth") {
-        format!("auth={auth}")
-    } else if let Some(iss) = claim("iss") {
+    if let Some(iss) = claim("iss") {
         format!("iss={iss}")
+    } else if let Some(auth) = claim("auth") {
+        format!("auth={auth}")
     } else if p.claims.get("mtls").is_some() {
         "mtls".to_string()
     } else {
@@ -1091,6 +1097,28 @@ fn nonce() -> u64 {
         .map(|d| d.as_nanos() as u64)
         .unwrap_or_default();
     nanos ^ COUNTER.fetch_add(1, Ordering::Relaxed).rotate_left(48) ^ u64::from(std::process::id())
+}
+
+/// How long a client error (`4xx`) of an anonymous caller is kept, at most
+/// (the endpoint's `ttl_secs` when shorter). Any request gets a `4xx` (an
+/// empty body, a missing field), so keeping them for `ttl_secs` (24 hours)
+/// let anonymous clients from a few dozen networks fill the anonymous half
+/// of the store with answers that cost them nothing. A retry within these
+/// minutes still gets the answer back; a later one runs again and gets the
+/// same refusal. Successful answers and every answer to a principal keep
+/// `ttl_secs`.
+pub const ANONYMOUS_CLIENT_ERROR_TTL: Duration = Duration::from_secs(300);
+
+/// How long a response with `status` to `quota` is kept: `ttl`, shorter
+/// for a client error of an anonymous caller (see
+/// [`ANONYMOUS_CLIENT_ERROR_TTL`]). Both stores get the shorter ttl, so
+/// their anonymous shares are freed as early.
+fn kept_for(status: StatusCode, quota: &str, ttl: Duration) -> Duration {
+    if status.is_client_error() && is_anonymous(quota) {
+        ttl.min(ANONYMOUS_CLIENT_ERROR_TTL)
+    } else {
+        ttl
+    }
 }
 
 /// Statuses that ask the client to try again: never kept.
@@ -1483,7 +1511,11 @@ pub async fn __endpoint(
         held.release().await;
         return res;
     }
-    let ttl = Duration::from_secs(rule.ttl_secs.max(1));
+    let ttl = kept_for(
+        res.status(),
+        &held.caller,
+        Duration::from_secs(rule.ttl_secs.max(1)),
+    );
     let (res_parts, body) = res.into_parts();
     match buffer(body, keys.max_response_bytes).await {
         Ok(Buffered::Complete(body)) => {
@@ -2873,6 +2905,11 @@ mod tests {
             staff,
             scope(serde_json::json!({ "iss": "https://staff.invalid", "jti": "x" }))
         );
+        // A token's own `auth` claim does not move it into the API-key scope.
+        assert_eq!(
+            staff,
+            scope(serde_json::json!({ "iss": "https://staff.invalid", "auth": "api_key" }))
+        );
         // Fields cannot run into each other.
         assert_ne!(
             scope(serde_json::json!({ "iss": "a:1" })),
@@ -2994,6 +3031,127 @@ mod tests {
                 .push(format!("remove_for {caller}"));
             self.inner.remove(key, current)
         }
+    }
+
+    /// Records the ttl each completed key is kept for, per caller.
+    #[derive(Default)]
+    struct Ttls {
+        inner: MemoryIdempotencyStore,
+        kept: Mutex<Vec<(String, Duration)>>,
+    }
+
+    impl IdempotencyStore for Ttls {
+        fn put_new<'a>(
+            &'a self,
+            key: &'a str,
+            value: &'a [u8],
+            ttl: Duration,
+        ) -> BoxFuture<'a, Result<Option<Vec<u8>>>> {
+            self.inner.put_new(key, value, ttl)
+        }
+        fn put_new_for<'a>(
+            &'a self,
+            caller: &'a str,
+            key: &'a str,
+            value: &'a [u8],
+            ttl: Duration,
+        ) -> BoxFuture<'a, Result<Option<Vec<u8>>>> {
+            self.inner.put_new_for(caller, key, value, ttl)
+        }
+        fn replace<'a>(
+            &'a self,
+            key: &'a str,
+            current: &'a [u8],
+            value: &'a [u8],
+            ttl: Duration,
+        ) -> BoxFuture<'a, Result<()>> {
+            self.inner.replace(key, current, value, ttl)
+        }
+        fn remove<'a>(&'a self, key: &'a str, current: &'a [u8]) -> BoxFuture<'a, Result<()>> {
+            self.inner.remove(key, current)
+        }
+        fn replace_for<'a>(
+            &'a self,
+            caller: &'a str,
+            key: &'a str,
+            current: &'a [u8],
+            value: &'a [u8],
+            ttl: Duration,
+        ) -> BoxFuture<'a, Result<()>> {
+            self.kept.lock().unwrap().push((caller.to_string(), ttl));
+            self.inner.replace(key, current, value, ttl)
+        }
+    }
+
+    /// K30: anonymous clients from about 31 networks could fill the
+    /// anonymous half for `ttl_secs` (24 h) with kept 4xx answers, which
+    /// any request gets. Client errors of anonymous callers are kept only
+    /// for [`ANONYMOUS_CLIENT_ERROR_TTL`]; their successful answers and
+    /// every answer of a principal keep the endpoint's ttl.
+    #[tokio::test]
+    async fn anonymous_client_errors_are_kept_briefly() {
+        let store = Arc::new(Ttls::default());
+        let keys = IdempotencyKeys::new(store.clone(), 1024 * 1024, Duration::from_secs(60));
+        let router = axum::Router::new()
+            .route(
+                "/order",
+                axum::routing::post(|body: Bytes| async move {
+                    if body.is_empty() {
+                        (StatusCode::UNPROCESSABLE_ENTITY, "invalid order")
+                    } else {
+                        (StatusCode::CREATED, "ordered")
+                    }
+                }),
+            )
+            .layer(axum::middleware::from_fn(|req, next| {
+                __endpoint(
+                    "order",
+                    "/order",
+                    EndpointIdempotency {
+                        required: true,
+                        ttl_secs: 86_400,
+                    },
+                    req,
+                    next,
+                )
+            }));
+        let send = |key: &str, body: &'static str, principal: bool| {
+            let mut req = Request::post("/order")
+                .header(IDEMPOTENCY_KEY, key)
+                .body(Body::from(body))
+                .unwrap();
+            req.extensions_mut().insert(keys.clone());
+            req.extensions_mut().insert(phurax_web::hardening::ClientIp(
+                "198.51.100.7".parse().unwrap(),
+            ));
+            if principal {
+                req.extensions_mut()
+                    .insert(Principal::new("alice", ["user"]));
+            }
+            tower::ServiceExt::oneshot(router.clone(), req)
+        };
+        let day = Duration::from_secs(86_400);
+        let status = |s: StatusCode| s.as_u16();
+        assert_eq!(
+            status(send("a-422", "", false).await.unwrap().status()),
+            422
+        );
+        assert_eq!(
+            status(send("a-201", "x", false).await.unwrap().status()),
+            201
+        );
+        assert_eq!(status(send("p-422", "", true).await.unwrap().status()), 422);
+        // A retry within the short ttl is still replayed.
+        let retry = send("a-422", "", false).await.unwrap();
+        assert_eq!(retry.headers()[IDEMPOTENT_REPLAYED], "true");
+        let kept = store.kept.lock().unwrap().clone();
+        assert_eq!(kept.len(), 3, "{kept:?}");
+        assert!(kept[0].0.starts_with("address:"));
+        assert_eq!(kept[0].1, ANONYMOUS_CLIENT_ERROR_TTL, "anonymous 4xx");
+        assert_eq!(kept[1].1, day, "anonymous 2xx");
+        assert!(kept[2].0.starts_with("principal:"));
+        assert_eq!(kept[2].1, day, "principal 4xx");
+        assert!(ANONYMOUS_CLIENT_ERROR_TTL < day);
     }
 
     /// A store that fails its first `n` replaces (a Redis blip).

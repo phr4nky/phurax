@@ -20,6 +20,9 @@ pub(crate) struct ProviderRequest<'a> {
     pub(crate) max_tokens: u32,
     pub(crate) schema: Option<&'a Value>,
     pub(crate) tools: &'a [ToolSpec],
+    /// Whether the chat runs for a tenant: its conversation is cached only
+    /// when the model's cache was asked for explicitly (K19).
+    pub(crate) tenant_scoped: bool,
 }
 
 /// What a provider answered.
@@ -408,6 +411,8 @@ pub(crate) struct Anthropic {
     pub(crate) effort: Option<String>,
     pub(crate) server_fallback: bool,
     pub(crate) cache: CacheTtl,
+    /// `cache` was set explicitly: tenants' conversations are cached too.
+    pub(crate) cache_tenants: bool,
 }
 
 pub(crate) const ANTHROPIC_VERSION: &str = "2026-10-21";
@@ -503,8 +508,13 @@ impl Anthropic {
         }
         // A conversation is sent again with its next turn: cache it up to
         // its last block (automatic caching moves the breakpoint along).
+        // Not a tenant's, unless asked for (K19): the provider's cache is
+        // shared by everything sent under the API key, so a hit (cheaper,
+        // faster) would confirm to another tenant that exactly this
+        // conversation was sent a moment ago.
         if let Some(cache) = &cache
             && req.messages.len() > 1
+            && (!req.tenant_scoped || self.cache_tenants)
         {
             body["cache_control"] = cache.clone();
         }
@@ -1535,6 +1545,7 @@ mod tests {
             max_tokens: 500,
             schema,
             tools: &[],
+            tenant_scoped: false,
         }
     }
 
@@ -1633,6 +1644,7 @@ mod tests {
             effort: effort.map(String::from),
             server_fallback: true,
             cache: CacheTtl::Off,
+            cache_tenants: false,
         }
     }
 
@@ -1666,6 +1678,16 @@ mod tests {
             body["tools"].as_array().unwrap().last().unwrap()["cache_control"],
             hour
         );
+        // A tenant's conversation: only with an explicit setting (K19).
+        r.system = Some("Be brief.");
+        r.tenant_scoped = true;
+        let (body, _) = claude.body(&r);
+        assert!(body.get("cache_control").is_none());
+        assert_eq!(body["system"][0]["cache_control"], hour);
+        claude.cache_tenants = true;
+        let (body, _) = claude.body(&r);
+        assert_eq!(body["cache_control"], hour);
+        r.system = None;
         // Off: plain strings, no markers.
         claude.cache = CacheTtl::Off;
         let (body, _) = claude.body(&r);

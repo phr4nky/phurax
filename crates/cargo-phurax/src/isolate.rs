@@ -164,15 +164,26 @@ fn path_dependencies(
     found
 }
 
-/// The member directories `pattern` (relative to `root`, glob syntax of
-/// cargo's `glob` crate) names. A wildcard segment is matched against the
-/// directory entries; one the CLI cannot read matches all of them, so no
-/// directory cargo would take is skipped. A symbolic link to a directory
-/// among the matches is refused.
-fn member_dirs(root: &Path, pattern: &str) -> Result<Vec<PathBuf>> {
+/// The member directories `pattern` (glob syntax of cargo's `glob` crate)
+/// names, joined to `root` as cargo joins it (`Path::join`): an absolute
+/// pattern (on Windows also one with a drive prefix) replaces the root, `..`
+/// goes up. A wildcard segment is matched against the directory entries;
+/// one the CLI cannot read matches all of them, so no directory cargo would
+/// take is skipped. A symbolic link to a directory among the matches is
+/// refused, and so is listing a directory for which `inside` fails.
+fn member_dirs(
+    root: &Path,
+    pattern: &str,
+    inside: &dyn Fn(&Path) -> Result<()>,
+) -> Result<Vec<PathBuf>> {
     let mut dirs = vec![root.to_path_buf()];
-    for segment in pattern.split('/').filter(|s| !s.is_empty()) {
-        if !crate::glob::is_pattern(segment) {
+    for component in Path::new(pattern).components() {
+        // A part of a `&str`: the root (and a drive prefix) and `..` are
+        // joined by `resolve`, as is a segment without wildcards.
+        let segment = component.as_os_str().to_str().unwrap_or_default();
+        if !matches!(component, std::path::Component::Normal(_))
+            || !crate::glob::is_pattern(segment)
+        {
             dirs = dirs
                 .iter()
                 .map(|d| resolve(d, segment))
@@ -183,6 +194,10 @@ fn member_dirs(root: &Path, pattern: &str) -> Result<Vec<PathBuf>> {
         let items = crate::glob::compile(segment, crate::glob::Dialect::Cargo);
         let mut next = Vec::new();
         let mut todo: Vec<PathBuf> = std::mem::take(&mut dirs);
+        // No directory outside the checkout is listed, let alone walked.
+        for d in &todo {
+            inside(d)?;
+        }
         if deep {
             next.extend(todo.iter().cloned());
         }
@@ -225,6 +240,89 @@ fn member_dirs(root: &Path, pattern: &str) -> Result<Vec<PathBuf>> {
     Ok(dirs)
 }
 
+/// The strings in the array `key` of the `[workspace]` table `ws`.
+fn workspace_list(ws: &toml_edit::Item, key: &str) -> Vec<String> {
+    ws.get(key)
+        .and_then(|v| v.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_str().map(str::to_string))
+        .collect()
+}
+
+/// `path` with `.` and `..` taken out lexically.
+fn lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in path.components() {
+        match c {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            _ => out.push(c.as_os_str()),
+        }
+    }
+    out
+}
+
+/// Whether cargo leaves the package `manifest` out of the workspace whose
+/// `[workspace]` table in `root` is `ws`: it lies below an `exclude` entry
+/// and below no `members` entry, both joined to `root` as written (cargo
+/// compares the paths without expanding wildcards; an explicit member is
+/// never excluded). Where cargo's comparison and the CLI's could differ
+/// (an `exclude` entry with `..`), the package counts as not excluded, so
+/// it is checked.
+fn is_excluded(root: &Path, ws: &toml_edit::Item, manifest: &Path) -> bool {
+    let excluded = workspace_list(ws, "exclude").iter().any(|e| {
+        !Path::new(e)
+            .components()
+            .any(|c| c == std::path::Component::ParentDir)
+            && manifest.starts_with(root.join(e))
+    });
+    let explicit = workspace_list(ws, "members").iter().any(|m| {
+        let joined = root.join(m);
+        manifest.starts_with(&joined) || manifest.starts_with(lexical(&joined))
+    });
+    excluded && !explicit
+}
+
+/// The `package.workspace` of a manifest.
+fn root_pointer(doc: &toml_edit::DocumentMut) -> Option<&str> {
+    doc.get("package")
+        .and_then(|p| p.get("workspace"))
+        .and_then(|w| w.as_str())
+}
+
+/// The workspace root of the package in `dir` (manifest `doc`), found as
+/// cargo finds it: `dir` itself for a `[workspace]`, the directory its
+/// `package.workspace` names, else the nearest ancestor that is a workspace
+/// not excluding the package or a package naming its root with
+/// `package.workspace` (`dir` if there is none). Every ancestor manifest
+/// cargo reads on the way must be a regular file.
+fn workspace_root(dir: &Path, doc: &toml_edit::DocumentMut) -> Result<PathBuf> {
+    if doc.get("workspace").is_some() {
+        return Ok(dir.to_path_buf());
+    }
+    if let Some(rel) = root_pointer(doc) {
+        return resolve(dir, rel);
+    }
+    let manifest = dir.join("Cargo.toml");
+    for d in dir.ancestors().skip(1) {
+        let Some(m) = regular_file(&d.join("Cargo.toml"))? else {
+            continue;
+        };
+        let doc = read_manifest(&m)?;
+        if let Some(ws) = doc.get("workspace") {
+            if !is_excluded(d, ws, &manifest) {
+                return Ok(d.to_path_buf());
+            }
+        } else if let Some(rel) = root_pointer(&doc) {
+            return resolve(d, rel);
+        }
+    }
+    Ok(dir.to_path_buf())
+}
+
 /// Checks the files `cargo metadata` reads for the project in `dir` (the
 /// directory of its `Cargo.toml`, see [`manifest_dir`]) before cargo runs:
 /// the manifests of the workspace root (also one above `dir`, which cargo
@@ -246,34 +344,25 @@ pub fn check_workspace(dir: &Path) -> Result<()> {
         )
     })?;
     let start_doc = read_manifest(&start)?;
-    // The workspace root, found as cargo finds it.
-    let explicit = start_doc
-        .get("package")
-        .and_then(|p| p.get("workspace"))
-        .and_then(|w| w.as_str());
-    let root = if start_doc.get("workspace").is_some() {
-        dir.to_path_buf()
-    } else if let Some(rel) = explicit {
-        resolve(dir, rel)?
-    } else {
-        let mut root = dir.to_path_buf();
-        for d in dir.ancestors().skip(1) {
-            if let Some(m) = regular_file(&d.join("Cargo.toml"))?
-                && read_manifest(&m)?.get("workspace").is_some()
-            {
-                root = d.to_path_buf();
-                break;
-            }
-        }
-        root
-    };
+    let root = workspace_root(dir, &start_doc)?;
     regular_file(&root.join("Cargo.lock"))?;
     let tree = dir
         .ancestors()
         .find(|d| std::fs::symlink_metadata(d.join(".git")).is_ok());
+    // A workspace root above the git work tree widens the checkout to it
+    // only when it is one: a `[workspace]` manifest that is a regular file
+    // (the developer's own workspace around the checkout). A
+    // `package.workspace` in the checkout naming any other ancestor (`/`)
+    // does not.
+    let root_is_workspace = || -> Result<bool> {
+        Ok(match regular_file(&root.join("Cargo.toml"))? {
+            Some(m) => read_manifest(&m)?.get("workspace").is_some(),
+            None => false,
+        })
+    };
     let boundary = match tree {
         Some(t) if root.starts_with(t) => t.to_path_buf(),
-        _ if dir.starts_with(&root) => root.clone(),
+        _ if dir.starts_with(&root) && root_is_workspace()? => root.clone(),
         Some(t) => t.to_path_buf(),
         None => dir.to_path_buf(),
     };
@@ -301,24 +390,12 @@ pub fn check_workspace(dir: &Path) -> Result<()> {
         .transpose()?
         && let Some(ws) = root_doc.get("workspace")
     {
-        let list = |key: &str| -> Vec<String> {
-            ws.get(key)
-                .and_then(|v| v.as_array())
-                .into_iter()
-                .flatten()
-                .filter_map(|v| v.as_str().map(str::to_string))
-                .collect()
-        };
-        let excluded: Vec<PathBuf> = list("exclude")
-            .iter()
-            .map(|e| resolve(&root, e))
-            .collect::<Result<_>>()?;
-        for pattern in list("members") {
-            for member in member_dirs(&root, &pattern)? {
-                if excluded.iter().any(|e| member.starts_with(e)) {
+        for pattern in workspace_list(ws, "members") {
+            for member in member_dirs(&root, &pattern, &inside)? {
+                let manifest = member.join("Cargo.toml");
+                if is_excluded(&root, ws, &manifest) {
                     continue;
                 }
-                let manifest = member.join("Cargo.toml");
                 inside(&manifest)?;
                 if regular_file(&manifest)?.is_some() {
                     queue.push(manifest);
@@ -336,6 +413,24 @@ pub fn check_workspace(dir: &Path) -> Result<()> {
         }
         let doc = read_manifest(&manifest)?;
         let dir = manifest.parent().unwrap_or(&root);
+        // A path dependency outside the workspace root: cargo looks for its
+        // own workspace root to tell whether it is a member, reading the
+        // manifests above it and the one its `package.workspace` names.
+        if !dir.starts_with(&root) {
+            let other_dir = workspace_root(dir, &doc)?;
+            let other = other_dir.join("Cargo.toml");
+            if other != manifest {
+                // An ancestor's manifest is read by any cargo run below
+                // it (and was checked on the way up); one named by
+                // `package.workspace` elsewhere must be in the checkout.
+                if !dir.starts_with(&other_dir) {
+                    inside(&other)?;
+                }
+                if let Some(m) = regular_file(&other)? {
+                    read_manifest(&m)?;
+                }
+            }
+        }
         for (base, rel) in path_dependencies(&doc, dir, &root) {
             let dep = resolve(&base, &rel)?.join("Cargo.toml");
             inside(&dep)?;
@@ -635,6 +730,245 @@ mod tests {
         );
         let e = format!("{:#}", check_workspace(&project).unwrap_err());
         assert!(e.contains("symbolic link") && !e.contains("MARKER"), "{e}");
+    }
+
+    /// Workspace members are joined to the root as cargo joins them: an
+    /// absolute member replaces the root and `..` goes up, so a member
+    /// written that way gets the same checks as one written relative to the
+    /// root (F-011).
+    #[cfg(unix)]
+    #[test]
+    fn absolute_and_parent_members_are_checked_where_cargo_reads_them() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let secret = base.join("secret.txt");
+        std::fs::write(&secret, "MARKER_LINE = not toml\n").unwrap();
+        let elsewhere = base.join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::fs::write(elsewhere.join("Cargo.toml"), "[package]\nname = \"e\"\n").unwrap();
+        let with_members = |name: &str, members: &[String]| {
+            let root = base.join(name);
+            workspace(&root);
+            let list: Vec<String> = members.iter().map(|m| format!("{m:?}")).collect();
+            std::fs::write(
+                root.join("Cargo.toml"),
+                format!("[workspace]\nmembers = [{}]\n", list.join(", ")),
+            )
+            .unwrap();
+            root
+        };
+        let refused = |start: &Path, what: &str, why: &str| {
+            let e = format!("{:#}", check_workspace(start).unwrap_err());
+            assert!(!e.contains("MARKER"), "{what}: {e}");
+            assert!(e.contains(why), "{what}: {e}");
+        };
+
+        // The checkout's own member, by absolute path, with a linked manifest.
+        let root = base.join("abs-link");
+        let member = root.join("crates/b");
+        let root = with_members("abs-link", &[member.display().to_string()]);
+        std::fs::remove_file(member.join("Cargo.toml")).unwrap();
+        symlink(&secret, member.join("Cargo.toml")).unwrap();
+        refused(&root, "absolute member, linked manifest", "symbolic link");
+        // The same with a glob below the absolute part.
+        let root = base.join("abs-glob");
+        let root = with_members("abs-glob", &[format!("{}/crates/*", root.display())]);
+        std::fs::remove_file(root.join("crates/b/Cargo.toml")).unwrap();
+        symlink(&secret, root.join("crates/b/Cargo.toml")).unwrap();
+        refused(&root, "absolute glob, linked manifest", "symbolic link");
+        // An absolute member outside the checkout.
+        let root = with_members("abs-out", &[elsewhere.display().to_string()]);
+        refused(&root, "absolute member outside", "outside the checkout");
+        let root = with_members("abs-out-glob", &[format!("{}/*", base.display())]);
+        refused(&root, "absolute glob outside", "outside the checkout");
+        // `..` out of the root, also after a glob.
+        let root = with_members("parent", &["../elsewhere".to_string()]);
+        refused(&root, "parent member outside", "outside the checkout");
+        let root = with_members("parent-glob", &["crates/*/../../../elsewhere".to_string()]);
+        refused(&root, "parent after glob", "outside the checkout");
+        // An absolute member inside the checkout with a real manifest is fine.
+        let root = base.join("abs-ok");
+        let member = root.join("crates/b");
+        let root = with_members("abs-ok", &[member.display().to_string()]);
+        check_workspace(&root).unwrap();
+        let root = with_members("parent-ok", &["crates/a/../b".to_string()]);
+        check_workspace(&root).unwrap();
+
+        // Control, end to end: cargo reads the absolute member's linked
+        // manifest and quotes its line.
+        let project = base.join("e2e");
+        std::fs::create_dir_all(project.join("src")).unwrap();
+        std::fs::create_dir_all(project.join("m")).unwrap();
+        std::fs::write(
+            project.join("Cargo.toml"),
+            format!(
+                "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+                 [workspace]\nmembers = [{:?}]\n",
+                project.join("m").display().to_string()
+            ),
+        )
+        .unwrap();
+        std::fs::write(project.join("src/main.rs"), "fn main() {}\n").unwrap();
+        symlink(&secret, project.join("m/Cargo.toml")).unwrap();
+        let out = cargo_outside(&project, None, &["metadata", "--format-version", "1"])
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("MARKER_LINE"),
+            "control: cargo no longer reads absolute members"
+        );
+        refused(&project, "end to end", "symbolic link");
+    }
+
+    /// The workspace root and its members as cargo finds them: `exclude`
+    /// does not remove an explicit member, an excluded package belongs to
+    /// the next workspace further up, and an ancestor package with
+    /// `package.workspace` names the root. Each case let cargo read (and
+    /// quote) a linked manifest the check never looked at.
+    #[cfg(unix)]
+    #[test]
+    fn the_root_and_members_are_the_ones_cargo_loads() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let secret = base.join("secret.txt");
+        std::fs::write(&secret, "MARKER_LINE = not toml\n").unwrap();
+        let w = |p: PathBuf, text: &str| {
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, text).unwrap();
+        };
+        let linked = |p: PathBuf| {
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            symlink(&secret, p).unwrap();
+        };
+        let refused = |start: &Path, what: &str| {
+            let e = format!("{:#}", check_workspace(start).unwrap_err());
+            assert!(
+                !e.contains("MARKER") && e.contains("symbolic link"),
+                "{what}: {e}"
+            );
+        };
+        let pkg = "[package]\nname = \"p\"\n";
+
+        // (a) An explicit member that is also excluded, or below an exclude.
+        for (name, member) in [("a", "crates/old"), ("a2", "crates/old/sub")] {
+            let root = base.join(name);
+            std::fs::create_dir_all(root.join(".git")).unwrap();
+            w(
+                root.join("Cargo.toml"),
+                &format!("[workspace]\nmembers = [{member:?}]\nexclude = [\"crates/old\"]\n"),
+            );
+            linked(root.join(member).join("Cargo.toml"));
+            refused(&root, name);
+        }
+        // A glob match that is excluded is not read by cargo, so not checked.
+        let root = base.join("a3");
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        w(
+            root.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"crates/*\"]\nexclude = [\"crates/old\"]\n",
+        );
+        linked(root.join("crates/old/Cargo.toml"));
+        check_workspace(&root).unwrap();
+
+        // (b) Excluded by the nearest workspace: the one above is the root.
+        let root = base.join("b");
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        w(
+            root.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"mid/x\", \"other\"]\n",
+        );
+        w(
+            root.join("mid/Cargo.toml"),
+            "[workspace]\nmembers = []\nexclude = [\"x\"]\n",
+        );
+        w(root.join("mid/x/Cargo.toml"), pkg);
+        linked(root.join("other/Cargo.toml"));
+        refused(&root.join("mid/x"), "b");
+
+        // (c) An ancestor package naming its workspace root.
+        let root = base.join("c");
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        w(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"top\"\nworkspace = \"ptr\"\n",
+        );
+        w(root.join("sub/Cargo.toml"), pkg);
+        linked(root.join("ptr/Cargo.toml"));
+        refused(&root.join("sub"), "c");
+        // ... also one outside the checkout.
+        let root = base.join("c2");
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        w(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"top\"\nworkspace = \"../c2-root\"\n",
+        );
+        w(root.join("sub/Cargo.toml"), pkg);
+        w(base.join("c2-root/Cargo.toml"), "[package]\nname = \"r\"\n");
+        let e = format!("{:#}", check_workspace(&root.join("sub")).unwrap_err());
+        assert!(e.contains("outside the checkout"), "c2: {e}");
+
+        // (d) A path dependency outside the workspace root: cargo looks for
+        // its workspace root and reads the manifests above it (F-018).
+        let tree = base.join("d");
+        std::fs::create_dir_all(tree.join(".git")).unwrap();
+        w(
+            tree.join("ws/Cargo.toml"),
+            "[workspace]\nmembers = [\"app\"]\n",
+        );
+        w(
+            tree.join("ws/app/Cargo.toml"),
+            "[package]\nname = \"app\"\n[dependencies]\nx = { path = \"../../vendor/x\" }\n",
+        );
+        w(
+            tree.join("vendor/x/Cargo.toml"),
+            "[package]\nname = \"x\"\n",
+        );
+        check_workspace(&tree.join("ws")).unwrap();
+        linked(tree.join("vendor/Cargo.toml"));
+        refused(&tree.join("ws"), "d: ancestor of a path dependency");
+        // ... and the root its `package.workspace` names.
+        std::fs::remove_file(tree.join("vendor/Cargo.toml")).unwrap();
+        w(
+            tree.join("vendor/x/Cargo.toml"),
+            "[package]\nname = \"x\"\nworkspace = \"../xr\"\n",
+        );
+        linked(tree.join("vendor/xr/Cargo.toml"));
+        refused(
+            &tree.join("ws"),
+            "d: package.workspace of a path dependency",
+        );
+    }
+
+    /// `package.workspace` naming an ancestor above the git work tree that
+    /// is no workspace does not widen the checkout to that ancestor.
+    #[cfg(unix)]
+    #[test]
+    fn an_explicit_root_above_the_checkout_must_be_a_workspace() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let other = base.join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("Cargo.toml"), "[package]\nname = \"o\"\n").unwrap();
+        let root = base.join("co");
+        workspace(&root);
+        std::fs::write(
+            root.join("tools/t1/Cargo.toml"),
+            "[package]\nname = \"t1\"\nworkspace = \"../../..\"\n\
+             [dependencies]\no = { path = \"../../../other\" }\n",
+        )
+        .unwrap();
+        let e = format!("{:#}", check_workspace(&root.join("tools/t1")).unwrap_err());
+        assert!(e.contains("outside the checkout"), "{e}");
+        // The developer's own workspace around the checkout still counts.
+        std::fs::write(
+            base.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"co/tools/t1\"]\n",
+        )
+        .unwrap();
+        check_workspace(&root.join("tools/t1")).unwrap();
     }
 
     #[test]

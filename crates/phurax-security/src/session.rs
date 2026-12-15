@@ -1212,8 +1212,10 @@ impl Sessions {
                 }
                 _ => None,
             };
+            // So does one whose identity-provider login is older than
+            // `snapshot_max_age_secs` (`active_snapshot` checks it).
             let Some(current) = current else {
-                tracing::info!(target: "phurax::audit", action = "session.passkey_removed", "session ended: its passkey was removed");
+                tracing::info!(target: "phurax::audit", action = "session.passkey_ended", "session ended: its passkey was removed or its identity-provider login is too old");
                 self.store.delete(&store_key("session", id)).await?;
                 return Ok(None);
             };
@@ -1230,9 +1232,14 @@ impl Sessions {
             // minutes (the client reconnects with the session if it still
             // holds). It is not an `exp`: the session itself lasts longer,
             // and a paused agent run of this caller is not cut to minutes.
+            let snapshot_expires = self
+                .passkeys
+                .as_ref()
+                .map_or(t, |p| p.snapshot_expires(&current));
             let check = (record.created + self.cfg.max_age_secs)
                 .min(record.last_seen + self.cfg.idle_timeout_secs)
-                .min(t + PASSKEY_PRINCIPAL_SECS);
+                .min(t + PASSKEY_PRINCIPAL_SECS)
+                .min(snapshot_expires);
             principal.claims["revalidate_at"] = serde_json::json!(check);
             principal.claims[SESSION_CLAIM] = serde_json::json!(session_ref(id));
             if let Some(credential) = &record.passkey_credential {
@@ -2158,6 +2165,52 @@ pub(crate) mod tests {
         // sees that its rights no longer hold; the new principal's do.
         assert_eq!(s.principal_still_valid(&before).await.unwrap(), Some(false));
         assert_eq!(s.principal_still_valid(&after).await.unwrap(), Some(true));
+    }
+
+    /// A running passkey session ends once the user's identity-provider
+    /// login behind it is older than `snapshot_max_age_secs`, even while
+    /// the session itself is within `max_age_secs`: a user disabled or
+    /// demoted at the identity provider does not keep the old roles.
+    #[tokio::test]
+    async fn a_passkey_session_ends_when_its_identity_provider_login_is_too_old() {
+        let s = passkey_sessions(Arc::new(Gated::new()));
+        let pk = s.passkeys.as_ref().unwrap();
+        let a = crate::passkeys::tests::registered(pk).await;
+        let max = pk.snapshot_max_age_secs();
+        let t = now();
+        let record = Record {
+            access_token: String::new(),
+            refresh_token: None,
+            id_token: None,
+            access_expires: u64::MAX,
+            created: t,
+            last_seen: t,
+            csrf: "TEST-csrf".into(),
+            passkey: Some(Snapshot::of(&crate::passkeys::tests::alice())),
+            passkey_credential: Some(crate::webauthn::b64(&a.id)),
+            auth_time: None,
+        };
+        let id = "TEST-old-snapshot-session";
+        s.create(id, "alice", &record).await.unwrap();
+        // Almost too old: still served, but checked again by the time the
+        // snapshot runs out.
+        let taken = t - max + 30;
+        crate::passkeys::tests::age_snapshot(pk, taken).await;
+        let (before, _) = s.principal(id).await.unwrap().expect("control: served");
+        let check = before.claims["revalidate_at"].as_u64().unwrap();
+        assert!(check <= taken + max, "{check} > {}", taken + max);
+        assert_eq!(s.principal_still_valid(&before).await.unwrap(), Some(true));
+        // Too old: the session ends like an expired one.
+        crate::passkeys::tests::age_snapshot(pk, t - max - 1).await;
+        assert!(s.principal(id).await.unwrap().is_none(), "old roles served");
+        assert_eq!(s.principal_still_valid(&before).await.unwrap(), Some(false));
+        assert!(
+            s.store
+                .get(&store_key("session", id))
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]

@@ -1091,6 +1091,24 @@ fn shown(operand: &pdf_extract::Object, codes: &mut [usize]) -> usize {
 /// Bytes a copy of the graphics state costs besides what it holds.
 const STATE_BYTES: usize = 256;
 
+/// A parsed object in memory (`size_of` 120 bytes in lopdf 0.42): what
+/// every value of a deep-copied dictionary or array takes.
+const PARSED_OBJECT: usize = std::mem::size_of::<pdf_extract::Object>();
+
+/// A dictionary entry in memory besides its key's bytes and its value: the
+/// key's `Vec` (24 bytes), the stored hash (8) and the index table's slot
+/// (8 and a control byte), rounded up.
+const COPY_ENTRY_BYTES: usize = 48;
+
+/// What the graphics-state changes of one content stream cost: `work`
+/// charged as it is done, `peak` the most the copies `q` saved hold at once
+/// (held while the stream is read, see [`Work::hold`]).
+#[derive(Clone, Copy, Default)]
+struct StateCost {
+    work: usize,
+    peak: usize,
+}
+
 /// The work of showing one byte of text, at every draw of the stream that
 /// shows it: pdf-extract transforms the position, looks up the width and
 /// the text of the code and writes it (about 40 to 130 ns measured, most
@@ -1126,7 +1144,7 @@ struct Work<'a> {
     /// The steps of each XObject, by object id.
     steps: HashMap<pdf_extract::ObjectId, Rc<Steps>>,
     /// The state work of an XObject with given resources.
-    state: HashMap<(pdf_extract::ObjectId, usize), usize>,
+    state: HashMap<(pdf_extract::ObjectId, usize), StateCost>,
     /// What a resource costs (`measure`), by the object it names (`target`):
     /// walked once however many names, resources and pages refer to it.
     measured: HashMap<usize, usize>,
@@ -1280,7 +1298,10 @@ impl<'a> Work<'a> {
                 cost
             }
         };
-        self.charge(state)?;
+        self.charge(state.work)?;
+        // The copies `q` saves stay on the parser's stack until their `Q`
+        // (or the stream's end), while the XObjects it draws are read.
+        self.hold(state.peak)?;
         self.page_text = self.page_text.saturating_add(steps.text);
         for (sum, &n) in self.page_codes.iter_mut().zip(&steps.codes) {
             *sum = sum.saturating_add(n);
@@ -1372,32 +1393,38 @@ impl<'a> Work<'a> {
             path.pop();
             self.release(drawn.size);
         }
+        self.release(state.peak);
         Ok(())
     }
 
     /// What making colour spaces and copying the graphics state costs in
-    /// one content stream (each starts with a fresh state); stops counting
-    /// above the limit.
-    fn state_cost(&mut self, steps: &Steps, resources: &'a pdf_extract::Dictionary) -> usize {
+    /// one content stream (each starts with a fresh state), and the most
+    /// the copies saved by `q` hold at once; stops counting above the
+    /// limit.
+    fn state_cost(&mut self, steps: &Steps, resources: &'a pdf_extract::Dictionary) -> StateCost {
         let mut cost = 0usize;
         let mut held = Held::default();
-        let mut saved = Vec::new();
+        let mut saved: Vec<(Held, usize)> = Vec::new();
+        let mut copies = 0usize;
+        let mut peak = 0usize;
         for state in &steps.state {
             match state {
                 Change::Save => {
-                    cost = cost.saturating_add(
-                        STATE_BYTES
-                            .saturating_add(held.fill_space)
-                            .saturating_add(held.stroke_space)
-                            .saturating_add(held.fill)
-                            .saturating_add(held.stroke)
-                            .saturating_add(held.smask),
-                    );
-                    saved.push(held);
+                    let copy = STATE_BYTES
+                        .saturating_add(held.fill_space)
+                        .saturating_add(held.stroke_space)
+                        .saturating_add(held.fill)
+                        .saturating_add(held.stroke)
+                        .saturating_add(held.smask);
+                    cost = cost.saturating_add(copy);
+                    copies = copies.saturating_add(copy);
+                    peak = peak.max(copies);
+                    saved.push((held, copy));
                 }
                 Change::Restore => {
-                    if let Some(h) = saved.pop() {
+                    if let Some((h, copy)) = saved.pop() {
                         held = h;
+                        copies -= copy;
                     }
                 }
                 Change::FillSpace(name) | Change::StrokeSpace(name) => {
@@ -1426,10 +1453,12 @@ impl<'a> Work<'a> {
                 break;
             }
         }
-        cost
+        StateCost { work: cost, peak }
     }
 
-    /// The size of the soft mask an ExtGState sets (copied with the state).
+    /// The size in memory of the soft mask an ExtGState sets: pdf-extract
+    /// deep-copies the dictionary at `gs` and with the state at every `q`
+    /// (see [`Work::copy_size`]).
     fn smask(&mut self, resources: &'a pdf_extract::Dictionary, name: &[u8]) -> Option<usize> {
         let doc = self.doc;
         let state = resources
@@ -1443,7 +1472,51 @@ impl<'a> Work<'a> {
             .and_then(|(_, s)| s.as_dict().ok())?;
         let smask = state.get(b"SMask").ok()?;
         let smask = doc.dereference(smask).map_or(smask, |(_, s)| s);
-        Some(self.size(smask, false))
+        Some(self.copy_size(smask))
+    }
+
+    /// The bytes a deep copy (`clone`) of a parsed object takes, references
+    /// not followed: every object in it a whole `Object` (`PARSED_OBJECT`,
+    /// 120 bytes in lopdf 0.42, also a number in an array), every
+    /// dictionary entry its key and `COPY_ENTRY_BYTES` more, strings, names
+    /// and stream contents their bytes. The walk is charged as it goes
+    /// (`VISIT_WORK`) and stops above the limit.
+    fn copy_size(&mut self, object: &pdf_extract::Object) -> usize {
+        use pdf_extract::Object;
+
+        let mut total = 0usize;
+        let mut todo = vec![object];
+        while let Some(object) = todo.pop() {
+            self.used = self.used.saturating_add(VISIT_WORK);
+            if total > self.max || self.used > self.max {
+                break;
+            }
+            let own = match object {
+                Object::Array(items) => {
+                    todo.extend(items);
+                    0
+                }
+                Object::Dictionary(dict) => {
+                    todo.extend(dict.iter().map(|(_, o)| o));
+                    dict.iter()
+                        .map(|(k, _)| k.len().saturating_add(COPY_ENTRY_BYTES))
+                        .fold(0, usize::saturating_add)
+                }
+                Object::Stream(stream) => {
+                    todo.extend(stream.dict.iter().map(|(_, o)| o));
+                    stream
+                        .dict
+                        .iter()
+                        .map(|(k, _)| k.len().saturating_add(COPY_ENTRY_BYTES))
+                        .fold(stream.content.len(), usize::saturating_add)
+                }
+                Object::String(s, _) => s.len(),
+                Object::Name(n) => n.len(),
+                _ => 0,
+            };
+            total = total.saturating_add(PARSED_OBJECT).saturating_add(own);
+        }
+        total
     }
 
     /// The named resource of a category, as the resources write it.

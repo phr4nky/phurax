@@ -52,11 +52,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use phurax_core::{Error, Result};
-use reqwest::Url;
+use reqwest::{StatusCode, Url};
 use serde::Deserialize;
 
-use crate::check_url;
 use crate::ssrf::AddressPolicy;
+use crate::{UpstreamRejected, check_url};
 
 /// `[rest_clients.<name>.oauth2]`: the client credentials grant (RFC 6749 §4.4).
 #[derive(Clone, Default, Deserialize)]
@@ -332,12 +332,20 @@ impl TokenSource {
         if let Some(audience) = &self.cfg.audience {
             grant.push(("audience", audience));
         }
-        self.fetch_with(grant).await
+        // A refusal here is the application's own identity: the same for
+        // every caller, so a fault (`503`, retried, counted by breakers).
+        self.fetch_with(grant, false).await
     }
 
     /// Posts `grant` to the token endpoint, authenticated as the client;
-    /// returns the access token and its lifetime.
-    async fn fetch_with(&self, mut form: Vec<(&str, &str)>) -> Result<(Arc<str>, Duration)> {
+    /// returns the access token and its lifetime. `for_caller`: the grant
+    /// carries the caller's token (token exchange), so the endpoint refusing
+    /// it is the caller's fault – see [`caller_refused`].
+    async fn fetch_with(
+        &self,
+        mut form: Vec<(&str, &str)>,
+        for_caller: bool,
+    ) -> Result<(Arc<str>, Duration)> {
         let unavailable = |why: &str| {
             tracing::warn!(client = %self.client, token_url = %self.url, why, "OAuth2 token request failed");
             Error::unavailable(format!(
@@ -393,11 +401,19 @@ impl TokenSource {
                 .and_then(|v| v["error"].as_str().map(str::to_string))
                 .filter(|c| c.len() <= 64 && c.bytes().all(|b| b.is_ascii_graphic()))
                 .unwrap_or_default();
-            return Err(unavailable(&format!(
+            let why = format!(
                 "token endpoint answered {}{}{code}",
                 status.as_u16(),
                 if code.is_empty() { "" } else { ": " }
-            )));
+            );
+            if for_caller && caller_refused(status, &code) {
+                tracing::warn!(client = %self.client, token_url = %self.url, why, "token exchange refused the caller's token");
+                return Err(Error::internal(UpstreamRejected::new(
+                    status,
+                    format!("REST client `{}`: no access token ({why})", self.client),
+                )));
+            }
+            return Err(unavailable(&why));
         }
         let parsed: TokenResponse = serde_json::from_slice(&bytes)
             .map_err(|_| unavailable("the token response is not an OAuth2 token"))?;
@@ -513,7 +529,7 @@ impl TokenExchange {
             form.push(("actor_token", actor));
             form.push(("actor_token_type", ACCESS_TOKEN_TYPE));
         }
-        let (token, lifetime) = self.endpoint.fetch_with(form).await?;
+        let (token, lifetime) = self.endpoint.fetch_with(form, true).await?;
         let valid_for = lifetime
             .saturating_sub(self.endpoint.margin)
             .max(lifetime / 2);
@@ -544,6 +560,21 @@ impl TokenExchange {
     }
 }
 
+/// Whether the token endpoint's refusal of a token exchange is about the
+/// caller's token (`invalid_grant`, `invalid_request`, `invalid_target`,
+/// `invalid_scope` …): a `4xx` other than `408`/`429`. Not when it refuses
+/// the application itself – `401` or the codes `invalid_client`,
+/// `unauthorized_client`, `unsupported_grant_type` (RFC 6749 §5.2): that
+/// fails for every caller alike and stays a fault (`503`).
+fn caller_refused(status: StatusCode, code: &str) -> bool {
+    UpstreamRejected::new(status, "").is_rejection()
+        && status != StatusCode::UNAUTHORIZED
+        && !matches!(
+            code,
+            "invalid_client" | "unauthorized_client" | "unsupported_grant_type"
+        )
+}
+
 fn form_encode(s: &str) -> String {
     url::form_urlencoded::byte_serialize(s.as_bytes()).collect()
 }
@@ -551,6 +582,32 @@ fn form_encode(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_refusals_of_the_callers_token_are_the_callers_fault() {
+        let s = |n| StatusCode::from_u16(n).unwrap();
+        for (status, code) in [
+            (400, "invalid_grant"),
+            (400, ""),
+            (400, "invalid_target"),
+            (403, ""),
+        ] {
+            assert!(caller_refused(s(status), code), "{status} {code}");
+        }
+        for (status, code) in [
+            (401, ""),
+            (401, "invalid_client"),
+            (400, "invalid_client"),
+            (400, "unauthorized_client"),
+            (400, "unsupported_grant_type"),
+            (408, ""),
+            (429, ""),
+            (500, "invalid_grant"),
+            (503, ""),
+        ] {
+            assert!(!caller_refused(s(status), code), "{status} {code}");
+        }
+    }
 
     #[test]
     fn debug_hides_the_secret() {

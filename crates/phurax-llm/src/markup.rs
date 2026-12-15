@@ -212,6 +212,41 @@ pub(crate) fn md_image(text: &str, start: usize, budget: &mut Budget) -> Parse<M
     }
 }
 
+/// Whether the Markdown image at `start` (where the text has `![`) is a
+/// reference (`![r]`, `![r][]`, `![x][r]`), complete or still open at the
+/// end of the text: one that loads only through a definition. An inline
+/// image, and one the budget does not cover, is not.
+pub(crate) fn reference_image(text: &str, start: usize, budget: &mut Budget) -> bool {
+    if !text[start..].starts_with("![") {
+        return false;
+    }
+    match md_image(text, start, budget) {
+        Parse::Done(image) => image.target.is_none(),
+        Parse::Unread => false,
+        Parse::Open => {
+            // Open: the label, a `[ref]` or a destination runs to the end.
+            // Only a closed label not followed by `(` is a reference.
+            let b = text.as_bytes();
+            let mut j = start + 2;
+            let mut depth = 0usize;
+            while let Some(&c) = b.get(j) {
+                match c {
+                    b'\\' => {
+                        j += 2;
+                        continue;
+                    }
+                    b'[' => depth += 1,
+                    b']' if depth == 0 => return b.get(j + 1) != Some(&b'('),
+                    b']' => depth -= 1,
+                    _ => {}
+                }
+                j += 1;
+            }
+            false
+        }
+    }
+}
+
 /// The inline destination opened by the `(` at `open`: the end of the
 /// whole `(…)` and the target as written (`<…>` without the brackets).
 pub(crate) fn destination(text: &str, open: usize, budget: &mut Budget) -> Parse<(usize, String)> {
@@ -913,8 +948,119 @@ const ENTITIES: [(&str, &str); 52] = [
     ("ZeroWidthSpace", "\u{200b}"),
 ];
 
-/// The text with character references (`&#58;`, `&#x2F;`, `&colon;`)
-/// decoded once, as a browser or a CommonMark renderer does (with
+/// The named character references HTML decodes without a `;` (the legacy
+/// ones of the HTML spec's table), with their characters.
+const LEGACY: [(&str, char); 106] = [
+    ("AElig", '\u{c6}'),
+    ("AMP", '&'),
+    ("Aacute", '\u{c1}'),
+    ("Acirc", '\u{c2}'),
+    ("Agrave", '\u{c0}'),
+    ("Aring", '\u{c5}'),
+    ("Atilde", '\u{c3}'),
+    ("Auml", '\u{c4}'),
+    ("COPY", '\u{a9}'),
+    ("Ccedil", '\u{c7}'),
+    ("ETH", '\u{d0}'),
+    ("Eacute", '\u{c9}'),
+    ("Ecirc", '\u{ca}'),
+    ("Egrave", '\u{c8}'),
+    ("Euml", '\u{cb}'),
+    ("GT", '>'),
+    ("Iacute", '\u{cd}'),
+    ("Icirc", '\u{ce}'),
+    ("Igrave", '\u{cc}'),
+    ("Iuml", '\u{cf}'),
+    ("LT", '<'),
+    ("Ntilde", '\u{d1}'),
+    ("Oacute", '\u{d3}'),
+    ("Ocirc", '\u{d4}'),
+    ("Ograve", '\u{d2}'),
+    ("Oslash", '\u{d8}'),
+    ("Otilde", '\u{d5}'),
+    ("Ouml", '\u{d6}'),
+    ("QUOT", '"'),
+    ("REG", '\u{ae}'),
+    ("THORN", '\u{de}'),
+    ("Uacute", '\u{da}'),
+    ("Ucirc", '\u{db}'),
+    ("Ugrave", '\u{d9}'),
+    ("Uuml", '\u{dc}'),
+    ("Yacute", '\u{dd}'),
+    ("aacute", '\u{e1}'),
+    ("acirc", '\u{e2}'),
+    ("acute", '\u{b4}'),
+    ("aelig", '\u{e6}'),
+    ("agrave", '\u{e0}'),
+    ("amp", '&'),
+    ("aring", '\u{e5}'),
+    ("atilde", '\u{e3}'),
+    ("auml", '\u{e4}'),
+    ("brvbar", '\u{a6}'),
+    ("ccedil", '\u{e7}'),
+    ("cedil", '\u{b8}'),
+    ("cent", '\u{a2}'),
+    ("copy", '\u{a9}'),
+    ("curren", '\u{a4}'),
+    ("deg", '\u{b0}'),
+    ("divide", '\u{f7}'),
+    ("eacute", '\u{e9}'),
+    ("ecirc", '\u{ea}'),
+    ("egrave", '\u{e8}'),
+    ("eth", '\u{f0}'),
+    ("euml", '\u{eb}'),
+    ("frac12", '\u{bd}'),
+    ("frac14", '\u{bc}'),
+    ("frac34", '\u{be}'),
+    ("gt", '>'),
+    ("iacute", '\u{ed}'),
+    ("icirc", '\u{ee}'),
+    ("iexcl", '\u{a1}'),
+    ("igrave", '\u{ec}'),
+    ("iquest", '\u{bf}'),
+    ("iuml", '\u{ef}'),
+    ("laquo", '\u{ab}'),
+    ("lt", '<'),
+    ("macr", '\u{af}'),
+    ("micro", '\u{b5}'),
+    ("middot", '\u{b7}'),
+    ("nbsp", '\u{a0}'),
+    ("not", '\u{ac}'),
+    ("ntilde", '\u{f1}'),
+    ("oacute", '\u{f3}'),
+    ("ocirc", '\u{f4}'),
+    ("ograve", '\u{f2}'),
+    ("ordf", '\u{aa}'),
+    ("ordm", '\u{ba}'),
+    ("oslash", '\u{f8}'),
+    ("otilde", '\u{f5}'),
+    ("ouml", '\u{f6}'),
+    ("para", '\u{b6}'),
+    ("plusmn", '\u{b1}'),
+    ("pound", '\u{a3}'),
+    ("quot", '"'),
+    ("raquo", '\u{bb}'),
+    ("reg", '\u{ae}'),
+    ("sect", '\u{a7}'),
+    ("shy", '\u{ad}'),
+    ("sup1", '\u{b9}'),
+    ("sup2", '\u{b2}'),
+    ("sup3", '\u{b3}'),
+    ("szlig", '\u{df}'),
+    ("thorn", '\u{fe}'),
+    ("times", '\u{d7}'),
+    ("uacute", '\u{fa}'),
+    ("ucirc", '\u{fb}'),
+    ("ugrave", '\u{f9}'),
+    ("uml", '\u{a8}'),
+    ("uuml", '\u{fc}'),
+    ("yacute", '\u{fd}'),
+    ("yen", '\u{a5}'),
+    ("yuml", '\u{ff}'),
+];
+
+/// The text with character references (`&#58;`, `&#x2F;`, `&colon;`,
+/// and without `;` the legacy names HTML reads so: `&amp#58;`) decoded once, as a browser or a CommonMark renderer does (with
 /// `markdown`, backslash escapes of ASCII punctuation are taken out in the
 /// same pass). `None` when it holds a named reference this reader does not
 /// know.
@@ -982,6 +1128,20 @@ fn decode(text: &str, markdown: bool) -> Option<String> {
             last = i;
             continue;
         }
+        // HTML also reads the legacy names without `;` (`&amp#58;` is
+        // `&#58;`); in an attribute value not before `=` or a letter or
+        // digit, which a name read whole cannot be followed by. CommonMark
+        // needs the `;`.
+        if !markdown && n > 0 && rest.as_bytes().get(n) != Some(&b'=') {
+            let name = &rest[..n];
+            if let Some((_, value)) = LEGACY.iter().find(|(k, _)| *k == name) {
+                out.push_str(&text[last..i]);
+                out.push(*value);
+                i += 1 + n;
+                last = i;
+                continue;
+            }
+        }
         i += 1;
     }
     out.push_str(&text[last..]);
@@ -1016,8 +1176,9 @@ fn numeric(digits: &str, radix: u32) -> char {
 
 /// Every way a frontend may read a target or attribute value: as written,
 /// decoded once (with Markdown escapes for Markdown), and decoded until
-/// nothing changes (for a frontend that decodes twice). `None` when one of
-/// them cannot be read.
+/// nothing changes (for a frontend that decodes twice; a Markdown target
+/// also as HTML, whose legacy names need no `;`). `None` when one of them
+/// cannot be read.
 pub(crate) fn readings(raw: &str, markdown: bool) -> Option<Vec<String>> {
     let mut out = vec![raw.to_string()];
     let once = decode(raw, markdown)?;
@@ -1030,9 +1191,27 @@ pub(crate) fn readings(raw: &str, markdown: bool) -> Option<Vec<String>> {
         let next = decode(&fixed, markdown)?;
         if next == fixed {
             out.push(fixed);
+            // A frontend that decodes a Markdown target again decodes it
+            // as HTML (legacy names without `;` too).
+            if markdown {
+                out.push(html_fixed(out[1].clone())?);
+            }
             return Some(out);
         }
         fixed = next;
+    }
+    None
+}
+
+/// `text` decoded as HTML until nothing changes (`None`: not within a
+/// few rounds, or unreadable).
+fn html_fixed(mut text: String) -> Option<String> {
+    for _ in 0..4 {
+        let next = decode(&text, false)?;
+        if next == text {
+            return Some(text);
+        }
+        text = next;
     }
     None
 }
@@ -1071,6 +1250,31 @@ mod tests {
         assert!(decode("&#58", true).is_none());
         let r = readings("&amp;#58;", false).unwrap();
         assert!(r.contains(&"&#58;".to_string()) && r.contains(&":".to_string()));
+    }
+
+    /// K17: the legacy named references HTML decodes without `;` (`&amp`,
+    /// `&lt`, `&quot`, `&nbsp`, …), as in an attribute value: not before
+    /// `=` or a letter or digit. CommonMark needs the `;`.
+    #[test]
+    fn legacy_references_are_decoded_as_in_attributes() {
+        assert_eq!(decode("&amp#58;", false).unwrap(), "&#58;");
+        assert_eq!(
+            decode("a&lt b&gt c&quot d&nbsp;e&copy", false).unwrap(),
+            "a< b> c\" d\u{a0}e\u{a9}"
+        );
+        assert_eq!(decode("&AMP#47;&QUOT", false).unwrap(), "&#47;\"");
+        // Before `=`, a letter or a digit an attribute keeps it as written.
+        for kept in ["?a=1&amp=2", "&ampx", "&amp1", "&notit", "&lt="] {
+            assert_eq!(decode(kept, false).unwrap(), kept);
+        }
+        assert_eq!(decode("&amp#58;", true).unwrap(), "&amp#58;");
+        for markdown in [false, true] {
+            let r = readings("https&amp#58;&amp#47;&amp#47;attacker.example/p", markdown).unwrap();
+            assert!(
+                r.contains(&"https://attacker.example/p".to_string()),
+                "{markdown}: {r:?}"
+            );
+        }
     }
 
     #[test]

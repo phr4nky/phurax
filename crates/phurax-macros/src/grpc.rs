@@ -364,6 +364,7 @@ impl RpcMethod {
                         ::phurax::rate_limit::__endpoint(
                             #action,
                             ::phurax::web::EndpointLimit { max: #max, period_secs: #period },
+                            #access,
                             __req,
                             __next,
                         )

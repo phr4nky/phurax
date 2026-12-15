@@ -428,8 +428,10 @@ impl Db {
     /// The session then leaves the pool instead of going back to it, so
     /// state `f` may have set (`DBMS_SESSION.SET_CONTEXT`, package
     /// variables, `ALTER SESSION`, a client identifier) never reaches the
-    /// next user; the pool opens a new session when it needs one.
-    /// `db.reset_sessions = false` keeps such sessions in the pool.
+    /// next user; the pool opens a new session when it needs one. This holds
+    /// also when `f` panics (the call then fails with `500`).
+    /// `db.reset_sessions = false` keeps such sessions in the pool, except
+    /// after a panic.
     pub async fn with_connection<T, F>(&self, f: F) -> Result<T>
     where
         F: FnOnce(&oracle::Connection) -> oracle::Result<T> + Send + 'static,
@@ -439,11 +441,13 @@ impl Db {
         let discard = self.shared.reset_sessions;
         blocking(move || {
             let conn = acquire(&pool, true)?;
-            let result = f(&conn).map_err(db_error);
-            if discard {
-                discard_session(&conn);
-            }
-            result
+            // Also when `f` panics: the session may hold the state it set.
+            let _release = OnRelease::new(|panicking| {
+                if drop_session(discard, panicking) {
+                    discard_session(&conn);
+                }
+            });
+            f(&conn).map_err(db_error)
         })
         .await
     }
@@ -457,6 +461,11 @@ impl Db {
         let pool = self.pool();
         blocking(move || {
             let conn = acquire(&pool, true)?;
+            let _release = OnRelease::new(|panicking| {
+                if drop_session(false, panicking) {
+                    discard_session(&conn);
+                }
+            });
             f(&conn)
         })
         .await
@@ -472,6 +481,12 @@ impl Db {
         let pool = self.pool();
         blocking(move || {
             let conn = acquire(&pool, false)?;
+            // A panic in `f` ends the session, which rolls its work back.
+            let _release = OnRelease::new(|panicking| {
+                if drop_session(false, panicking) {
+                    discard_session(&conn);
+                }
+            });
             match f(&conn) {
                 Ok(v) => {
                     conn.commit().map_err(db_error)?;
@@ -499,6 +514,32 @@ impl Db {
             }),
         })
     }
+}
+
+/// Runs its closure when dropped, with whether the thread is panicking: a
+/// panic in code run on a session (caught by `spawn_blocking`) still
+/// releases the session the safe way.
+struct OnRelease<F: FnOnce(bool)>(Option<F>);
+
+impl<F: FnOnce(bool)> OnRelease<F> {
+    fn new(release: F) -> Self {
+        Self(Some(release))
+    }
+}
+
+impl<F: FnOnce(bool)> Drop for OnRelease<F> {
+    fn drop(&mut self) {
+        if let Some(release) = self.0.take() {
+            release(std::thread::panicking());
+        }
+    }
+}
+
+/// Whether a session leaves the pool when released: after hand-written SQL
+/// (`db.reset_sessions`), and after any panic, which may have left session
+/// state or an open transaction behind.
+fn drop_session(reset_after_use: bool, panicking: bool) -> bool {
+    reset_after_use || panicking
 }
 
 /// Drops `conn`'s session from the pool when it is released, instead of
@@ -866,16 +907,16 @@ impl<'a, E: Entity> Ops<'a, E> {
         let mut binder = Binder::default();
         entity.bind_columns(&mut binder)?;
         let (select, by_id) = self.by_id(entity.id())?;
-        let stored = self
-            .db
+        let tenant = self.tenant.map(String::from);
+        // The owner check runs inside the transaction: an error rolls the
+        // insert back, so no row stays that is not the tenant's.
+        self.db
             .run_tx(move |c| {
                 execute(c, &insert, &binder.params)?;
-                Ok(query_entities::<E>(c, &select, &by_id)?.into_iter().next())
+                let stored = query_entities::<E>(c, &select, &by_id)?.into_iter().next();
+                inserted(tenant.as_deref(), stored)
             })
-            .await?;
-        stored
-            .filter(|e| owns(self.tenant, e))
-            .ok_or_else(not_found::<E>)
+            .await
     }
 
     async fn update(&self, entity: &E) -> Result<E> {
@@ -902,25 +943,48 @@ impl<'a, E: Entity> Ops<'a, E> {
         }
         params.push(Param::new(entity.id().clone()));
         self.tenant_param(&mut params);
-        let stored = self
-            .db
+        let tenant = self.tenant.map(String::from);
+        // A row the filter matched but that is not the tenant's (checked
+        // exactly in Rust) is rolled back, not changed.
+        self.db
             .run_tx(move |c| {
                 if execute(c, &update, &params)? == 0 {
-                    return Ok(None);
+                    return Err(not_found::<E>());
                 }
-                Ok(query_entities::<E>(c, &select, &by_id)?.into_iter().next())
+                let stored = query_entities::<E>(c, &select, &by_id)?.into_iter().next();
+                updated(tenant.as_deref(), stored)
             })
-            .await?;
-        stored
-            .filter(|e| owns(self.tenant, e))
-            .ok_or_else(not_found::<E>)
+            .await
     }
 
     async fn delete_by_id(&self, id: &E::Id) -> Result<bool> {
-        let sql = self.table()?.delete();
+        let table = self.table()?;
+        let sql = table.delete();
         let mut params = vec![Param::new(id.clone())];
         self.tenant_param(&mut params);
-        Ok(self.db.run(move |c| execute(c, &sql, &params)).await? > 0)
+        let Some(tenant) = self.tenant.map(String::from) else {
+            return Ok(self.db.run(move |c| execute(c, &sql, &params)).await? > 0);
+        };
+        // Scoped: the rows the filter matches are locked and checked
+        // exactly in Rust first; rows of another tenant are not deleted.
+        let lock = table.find_by_id_for_update();
+        let (_, lock_params) = self.by_id(id)?;
+        self.db
+            .run_tx(move |c| {
+                let rows = query_entities::<E>(c, &lock, &lock_params)?;
+                if !all_owned(Some(&tenant), &rows) {
+                    return Ok(false);
+                }
+                let deleted = execute(c, &sql, &params)?;
+                if deleted != rows.len() as u64 {
+                    // A row appeared after the check: undo, do not guess.
+                    return Err(Error::conflict(
+                        "the row changed during the delete; retry the request",
+                    ));
+                }
+                Ok(deleted > 0)
+            })
+            .await
     }
 
     fn find(&self, where_clause: &'static str) -> Find<E> {
@@ -984,6 +1048,38 @@ fn scoped_table<E: Entity>(tenant: Option<&str>) -> Result<sql::Table<'static>> 
 /// exactly in Rust, whatever the database's `=` let through.
 fn owns<E: Entity>(tenant: Option<&str>, entity: &E) -> bool {
     tenant.is_none_or(|t| entity.tenant() == Some(t))
+}
+
+/// The row an insert read back in its transaction, if it is the tenant's.
+///
+/// A tenant column that cannot hold the id exactly (a non-Unicode character
+/// set, a too short column, a trigger) stores another value, possibly
+/// another tenant's id. That is an error, so the transaction rolls the
+/// insert back.
+fn inserted<E: Entity>(tenant: Option<&str>, stored: Option<E>) -> Result<E> {
+    match (tenant, stored) {
+        (_, Some(e)) if owns(tenant, &e) => Ok(e),
+        (None, _) => Err(not_found::<E>()),
+        (Some(_), _) => Err(Error::internal(anyhow::anyhow!(
+            "the inserted {} was stored with a tenant id other than the scope's; the insert was \
+             rolled back. Make the tenant column hold every tenant id exactly (NVARCHAR2 or an \
+             AL32UTF8 database, long enough)",
+            short_name::<E>()
+        ))),
+    }
+}
+
+/// The row an update read back in its transaction, `404` (and the update
+/// rolled back) if it is not the tenant's.
+fn updated<E: Entity>(tenant: Option<&str>, stored: Option<E>) -> Result<E> {
+    stored
+        .filter(|e| owns(tenant, e))
+        .ok_or_else(not_found::<E>)
+}
+
+/// Whether every row a scoped statement matched belongs to `tenant`.
+fn all_owned<E: Entity>(tenant: Option<&str>, rows: &[E]) -> bool {
+    rows.iter().all(|e| owns(tenant, e))
 }
 
 /// The rows of `rows` that belong to `tenant` (all of them if unscoped).
@@ -1142,6 +1238,11 @@ impl<E: Entity> Scoped<'_, E> {
 
     /// Inserts a row; `403` if the entity's tenant is not this tenant.
     ///
+    /// The row is read back in the insert's transaction: if the tenant
+    /// column stored another value than the tenant id (a column that cannot
+    /// hold its characters or its length), the insert is rolled back and
+    /// fails with `500`.
+    ///
     /// The key is unique across tenants: `409` for an id another tenant
     /// already uses tells the caller that the id exists. Let the server
     /// choose ids (a random UUID) for tenant data, or put the tenant into
@@ -1261,6 +1362,7 @@ mod tests {
         assert_eq!(e.status(), 500);
     }
 
+    #[derive(Debug)]
     struct Doc {
         id: String,
         tenant: String,
@@ -1307,6 +1409,51 @@ mod tests {
     }
 
     #[test]
+    fn scoped_writes_roll_back_rows_stored_for_another_tenant() {
+        let doc = |tenant: &str| Doc {
+            id: "1".into(),
+            tenant: tenant.into(),
+        };
+        // A tenant column in a non-Unicode character set stores `acāme` as
+        // `acame`, and the read-back's filter (the bind converted to that
+        // character set) matches it: the insert must not stay.
+        let err = inserted(Some("acāme"), Some(doc("acame"))).unwrap_err();
+        assert_eq!(err.status(), 500);
+        assert!(err.to_string().contains("rolled back"), "{err}");
+        let err = inserted::<Doc>(Some("acāme"), None).unwrap_err();
+        assert_eq!(err.status(), 500);
+        assert_eq!(
+            inserted(Some("acme"), Some(doc("acme"))).unwrap().tenant,
+            "acme"
+        );
+        assert_eq!(inserted(None, Some(doc("acme"))).unwrap().tenant, "acme");
+        assert_eq!(inserted::<Doc>(None, None).unwrap_err().status(), 404);
+
+        // Update: the row another tenant owns is not changed (404, rolled back).
+        assert_eq!(
+            updated(Some("acāme"), Some(doc("acame")))
+                .unwrap_err()
+                .status(),
+            404
+        );
+        assert_eq!(
+            updated::<Doc>(Some("acme"), None).unwrap_err().status(),
+            404
+        );
+        assert_eq!(
+            updated(Some("acme"), Some(doc("acme"))).unwrap().tenant,
+            "acme"
+        );
+
+        // Delete: rows of another tenant are not deleted.
+        assert!(!all_owned(Some("acāme"), &[doc("acame")]));
+        assert!(!all_owned(Some("acme"), &[doc("acme"), doc("ACME")]));
+        assert!(all_owned(Some("acme"), &[doc("acme")]));
+        assert!(all_owned::<Doc>(Some("acme"), &[]));
+        assert!(all_owned(None, &[doc("other")]));
+    }
+
+    #[test]
     fn tenant_ids_too_long_to_compare_exactly_are_refused() {
         assert!(check_tenant_len("acme").is_ok());
         assert!(check_tenant_len(&"a".repeat(MAX_TENANT_BYTES)).is_ok());
@@ -1324,6 +1471,34 @@ mod tests {
         let ok = scoped_table::<Doc>(Some("acme")).unwrap();
         assert_eq!(ok.tenant, Some("tenant"));
         assert!(scoped_table::<Doc>(None).unwrap().tenant.is_none());
+    }
+
+    #[test]
+    fn a_panicking_closure_drops_its_session() {
+        use std::sync::{Arc, Mutex};
+        // What the release guard of `with_connection`, `run` and `run_tx`
+        // saw: whether the closure panicked.
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let record = |seen: &Arc<Mutex<Vec<bool>>>| {
+            let seen = seen.clone();
+            OnRelease::new(move |panicking| seen.lock().unwrap().push(panicking))
+        };
+        {
+            let _release = record(&seen);
+        }
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _release = record(&seen);
+            panic!("app code panicked after setting session state");
+        }));
+        assert!(caught.is_err());
+        assert_eq!(*seen.lock().unwrap(), [false, true]);
+
+        // A session leaves the pool after hand-written SQL (reset_sessions)
+        // and after any panic, whatever reset_sessions says.
+        assert!(drop_session(true, false));
+        assert!(drop_session(false, true));
+        assert!(drop_session(true, true));
+        assert!(!drop_session(false, false));
     }
 
     #[test]

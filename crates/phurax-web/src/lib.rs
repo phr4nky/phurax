@@ -59,10 +59,15 @@ pub trait SignedUrlVerifier: Send + Sync {
 #[doc(hidden)]
 pub trait RouteLimiter: Send + Sync {
     /// The refusal (`429`) if `principal` is over a limit, after counting
-    /// this request.
+    /// this request. `link` is the grant the access guard just verified
+    /// when `principal` is a signed link's subject (never a claim of the
+    /// principal: a token can carry any claim), `client` the client
+    /// address: a link's holder is counted apart from its subject.
     fn refuse<'a>(
         &'a self,
         principal: &'a phurax_core::Principal,
+        link: Option<&'a phurax_core::SignedUrlGrant>,
+        client: Option<std::net::IpAddr>,
         path: &'a str,
     ) -> BoxFuture<'a, Option<Response>>;
 }
@@ -76,9 +81,11 @@ pub struct __RouteLimits(pub Arc<dyn RouteLimiter>);
 /// attached, if any.
 fn route_limit(
     req: &axum::extract::Request,
+    link: Option<phurax_core::SignedUrlGrant>,
 ) -> impl std::future::Future<Output = Option<Response>> + Send + use<> {
     // Taken out first: the request (its body) is not `Sync`, so no
     // reference to it may live across the await.
+    let client = req.extensions().get::<hardening::ClientIp>().map(|ip| ip.0);
     let found = req.extensions().get::<__RouteLimits>().cloned().zip(
         req.extensions()
             .get::<phurax_core::Principal>()
@@ -87,7 +94,10 @@ fn route_limit(
     );
     async move {
         let (limits, (principal, path)) = found?;
-        limits.0.refuse(&principal, &path).await
+        limits
+            .0
+            .refuse(&principal, link.as_ref(), client, &path)
+            .await
     }
 }
 
@@ -104,7 +114,7 @@ pub async fn __websocket_route(
     #[cfg(feature = "ws")]
     let req = {
         let (req, admitted) = ws::admit_ticket(req);
-        if admitted && let Some(refused) = route_limit(&req).await {
+        if admitted && let Some(refused) = route_limit(&req, None).await {
             return refused;
         }
         req
@@ -137,7 +147,8 @@ pub struct __SignedUrls(pub Arc<dyn SignedUrlVerifier>);
 /// log as `signed_url.refused`); a valid one replaces the request's
 /// principal with the link's (its subject, no roles, marked as a link's, see
 /// [`via_signed_url`]; none without a subject), counted against the global
-/// per-principal and per-tenant limits.
+/// per-principal limit in the link's own namespace (by its grant, never as
+/// the subject it was made for).
 #[doc(hidden)]
 pub async fn __guard(
     access: Access,
@@ -162,7 +173,7 @@ pub async fn __guard(
                             "signed_url": { "kid": grant.key_id, "exp": grant.expires_at },
                         });
                         req.extensions_mut().insert(p);
-                        limited = route_limit(&req).await;
+                        limited = route_limit(&req, Some(grant.clone())).await;
                     }
                     None => {
                         req.extensions_mut().remove::<phurax_core::Principal>();

@@ -111,6 +111,7 @@ fn options(cfg: &NatsConfig) -> async_nats::ConnectOptions {
 struct JetStream {
     context: jetstream::Context,
     stream: String,
+    claimed: Claimed,
 }
 
 pub(crate) struct NatsBroker {
@@ -145,6 +146,77 @@ fn durable_name(group: &str, topic: &str) -> String {
             }
         })
         .collect()
+}
+
+/// The description a phurax durable carries: group and topic exactly
+/// (`{:?}` quotes and escapes them, so it is injective where
+/// [`durable_name`] is not).
+fn consumer_description(group: &str, topic: &str) -> String {
+    format!("{DESCRIPTION_PREFIX}group {group:?}, topic {topic:?}")
+}
+
+const DESCRIPTION_PREFIX: &str = "phurax: ";
+
+/// [`durable_name`] maps `.` to `_` and joins with `-`, so `orders.placed`
+/// and `orders_placed` (or groups `x.y` and `x_y`) share one name, and
+/// `get_or_create_consumer` hands back an existing durable without comparing
+/// its configuration. A durable found on the server is therefore used only
+/// if it filters exactly this topic and, when it carries a phurax
+/// description, that description names exactly this group and topic.
+/// Durables created before descriptions were set are recognised by their
+/// filter alone, so existing deployments keep their position. Anything else
+/// is a start error instead of one handler receiving another topic's
+/// messages.
+fn check_durable(existing: &jetstream::consumer::Config, group: &str, topic: &str) -> Result<()> {
+    let name = durable_name(group, topic);
+    let fix = "rename the group or topic so their durable names differ, or delete the \
+               durable consumer if it is stale (`nats consumer rm`)";
+    let ours = consumer_description(group, topic);
+    if let Some(other) = existing
+        .description
+        .as_deref()
+        .filter(|d| *d != ours)
+        .and_then(|d| d.strip_prefix(DESCRIPTION_PREFIX))
+    {
+        return Err(Error::config(format!(
+            "JetStream durable consumer `{name}` belongs to another consumer ({other}), not \
+             group {group:?}, topic {topic:?}: {fix}"
+        )));
+    }
+    if existing.filter_subject != topic {
+        return Err(Error::config(format!(
+            "JetStream durable consumer `{name}` filters subject `{}`, not topic `{topic}`: {fix}",
+            existing.filter_subject
+        )));
+    }
+    Ok(())
+}
+
+/// Durable names taken by the consumers of this process, with the group
+/// and topic that took them: a second (group, topic) pair mapping to the
+/// same name is refused at start.
+#[derive(Default)]
+struct Claimed(std::sync::Mutex<std::collections::HashMap<String, (String, String)>>);
+
+impl Claimed {
+    fn claim(&self, group: &str, topic: &str) -> Result<String> {
+        let name = durable_name(group, topic);
+        let mut map = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match map.get(&name) {
+            Some((g, t)) if g != group || t != topic => Err(Error::config(format!(
+                "JetStream consumers group {g:?}, topic {t:?} and group {group:?}, topic {topic:?} \
+                 would share the durable consumer `{name}` (`.` becomes `_`, `-` joins group and \
+                 topic): rename one group or topic"
+            ))),
+            _ => {
+                map.insert(name.clone(), (group.to_string(), topic.to_string()));
+                Ok(name)
+            }
+        }
+    }
 }
 
 /// Without configured subjects (dev/test), the stream stores all subjects
@@ -215,7 +287,11 @@ impl NatsBroker {
                     ))
                 })?;
             }
-            Some(JetStream { context, stream })
+            Some(JetStream {
+                context,
+                stream,
+                claimed: Claimed::default(),
+            })
         } else {
             None
         };
@@ -318,12 +394,13 @@ impl Broker for NatsBroker {
                 .get_stream(&js.stream)
                 .await
                 .map_err(Error::internal)?;
-            let name = durable_name(group, topic);
+            let name = js.claimed.claim(group, topic)?;
             let consumer: jetstream::consumer::PullConsumer = stream
                 .get_or_create_consumer(
                     &name,
                     jetstream::consumer::pull::Config {
                         durable_name: Some(name.clone()),
+                        description: Some(consumer_description(group, topic)),
                         filter_subject: topic.to_string(),
                         ack_policy: jetstream::consumer::AckPolicy::Explicit,
                         ..Default::default()
@@ -333,6 +410,7 @@ impl Broker for NatsBroker {
                 .map_err(|e| {
                     Error::config(format!("cannot create JetStream consumer `{name}`: {e}"))
                 })?;
+            check_durable(&consumer.cached_info().config, group, topic)?;
             let mut messages = consumer.messages().await.map_err(Error::internal)?;
             let topic = topic.to_string();
             return Ok(tokio::spawn(async move {
@@ -501,6 +579,80 @@ mod tests {
             ..Default::default()
         };
         assert!(check_security(&no_password, "tls://h", Profile::Dev, false).is_err());
+    }
+
+    /// K22: `durable_name` is lossy (`orders.placed` and `orders_placed`
+    /// both map to `billing-orders_placed`), and `get_or_create_consumer`
+    /// hands back an existing durable without comparing its filter. Two
+    /// colliding consumers in one process are refused before the server is
+    /// asked.
+    #[test]
+    fn colliding_durables_in_one_process_are_refused() {
+        let claimed = Claimed::default();
+        assert!(claimed.claim("billing", "orders.placed").is_ok());
+        // The same group and topic again (a second handler instance): fine.
+        assert!(claimed.claim("billing", "orders.placed").is_ok());
+        let err = claimed
+            .claim("billing", "orders_placed")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("orders.placed") && err.contains("orders_placed"),
+            "{err}"
+        );
+        // `-` joins group and topic: (a-b, c) and (a, b-c) collide too.
+        assert!(claimed.claim("a-b", "c").is_ok());
+        assert!(claimed.claim("a", "b-c").is_err());
+        // Groups collide like topics: `x.y` and `x_y` on one topic.
+        assert!(claimed.claim("x.y", "t").is_ok());
+        assert!(claimed.claim("x_y", "t").is_err());
+    }
+
+    /// K22: a durable found on the server must belong to this group and
+    /// topic; one created for another topic (or another group) is refused
+    /// instead of consumed with its old filter.
+    #[test]
+    fn existing_durable_of_another_topic_is_refused() {
+        use jetstream::consumer::Config as C;
+        let ours = C {
+            durable_name: Some(durable_name("billing", "orders_placed")),
+            description: Some(consumer_description("billing", "orders_placed")),
+            filter_subject: "orders_placed".into(),
+            ..Default::default()
+        };
+        assert!(check_durable(&ours, "billing", "orders_placed").is_ok());
+        // Created by `orders.placed` in the same group: same name, other topic.
+        let other_topic = C {
+            description: Some(consumer_description("billing", "orders.placed")),
+            filter_subject: "orders.placed".into(),
+            ..ours.clone()
+        };
+        let err = check_durable(&other_topic, "billing", "orders_placed")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("orders.placed"), "{err}");
+        // Created by group `x.y`; same topic and filter, other group.
+        let other_group = C {
+            description: Some(consumer_description("x.y", "t")),
+            filter_subject: "t".into(),
+            ..Default::default()
+        };
+        assert!(check_durable(&other_group, "x_y", "t").is_err());
+        // A durable from before this check (no description) is still used
+        // when its filter is exactly the topic ...
+        let legacy = C {
+            filter_subject: "orders_placed".into(),
+            ..Default::default()
+        };
+        assert!(check_durable(&legacy, "billing", "orders_placed").is_ok());
+        // ... and refused when it filters another subject.
+        let legacy_other = C {
+            filter_subject: "orders.placed".into(),
+            ..Default::default()
+        };
+        assert!(check_durable(&legacy_other, "billing", "orders_placed").is_err());
+        let unfiltered = C::default();
+        assert!(check_durable(&unfiltered, "billing", "orders_placed").is_err());
     }
 
     #[test]

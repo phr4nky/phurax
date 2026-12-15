@@ -485,6 +485,55 @@ All notable changes to this project are documented here. The format follows
   them and the routes' JSON schemas to nested classified types.
 
 ### Changed
+- **Breaking:** OIDC: outside dev/test the `oidc` extension no longer starts while a provider's
+  ID-token check is off only because `id_token_clients` is unset (no `[auth.session]` login client
+  as default, and always for `[auth.oidc.issuers.<name>]`): an ID token of an app registered with
+  the API's audience as its client id was accepted as a bearer access token. Set `id_token_clients`
+  to the client ids of such apps, or to `[]` to accept the risk; an explicit setting keeps the
+  previous behaviour. dev/test only warn.
+- **Breaking:** Passkeys: the audit event of a passkey session that ends is now
+  `session.passkey_ended` (was `session.passkey_removed`): the passkey was removed, or the
+  identity-provider login behind it is older than `auth.passkeys.snapshot_max_age_secs` (then also
+  `session.passkey_snapshot_expired`). Alerts and filters on the old name need the new one.
+- **Breaking:** `[server.tls]` or `[auth.mtls]` without the `tls` feature, and `[server.http3]
+  enabled = true` without the `http3` feature, are a start error in every profile, naming the
+  feature to add (`cargo-phurax add tls` / `add http3`). Before, the app silently served plain HTTP
+  without client certificates. `[server.tls]` with only `http3` enabled (QUIC with TLS, TCP plain)
+  is refused the same way.
+- **Breaking:** LLM: outside dev and test, an agent with `approve` tools no longer starts while
+  `[llm.approvals] mode` is unset; before, prod only logged a warning and the reviewer model
+  decided. Set `mode = "human"` to have a person decide, or `mode = "auto"` to knowingly let a
+  reviewer model decide. Dev and test keep `"auto"`.
+- **Breaking:** LLM: `Agent::approval_reply` handed the answer to any caller with the requester's
+  subject and tenant, also one from another identity source. It now also needs the same identity
+  source (the verified token issuer, else the framework's API-key, signed-link or client-certificate
+  marker). Answers saved before this change are no longer handed out: they are `404`, and the
+  requester asks again.
+- **Breaking:** LLM (Anthropic): a tenant's conversation is no longer cached up to its last turn
+  unless `llm.models.<name>.cache` is set explicitly. The provider's cache is shared by all requests
+  under one API key, so a cache hit could confirm another tenant's exact guess of a recent
+  conversation. The system prompt and tools are still cached, and so are conversations without a
+  tenant.
+- **Breaking:** Fault tolerance: an upstream `4xx` answer through the REST client (a `400`, `404`,
+  `422` …) was a `500` that `#[retry]` repeated and `#[circuit_breaker]` counted, so any caller
+  could open the breaker shared by all callers with input the upstream rejects. Such answers are now
+  marked with the new error type `phurax::rest::UpstreamRejected` (the `500`'s source was an
+  `io::Error`) and are neither retried nor counted. An upstream `408 Request Timeout` is now `503`
+  (was `500`), like `429`, `5xx` and timeouts, and stays retryable.
+- **Breaking:** REST client token exchange: the token endpoint refusing the caller's own token
+  (`.on_behalf_of`, e.g. `400 invalid_grant`) was a `503` that `#[retry]` repeated and
+  `#[circuit_breaker]` counted, so one caller with a bad token could open a breaker shared by all.
+  It is now a `500` marked `phurax::rest::UpstreamRejected`, neither retried nor counted. Refusals
+  of the application's own credentials (`401`, `invalid_client`, `unauthorized_client`,
+  `unsupported_grant_type`) and of the client-credentials grant stay `503`.
+- **Breaking:** Knowledge: `knowledge.max_pdf_decompressed_bytes` is lowered like
+  `knowledge.max_pdf_work_bytes` to fit the process's memory limit (32 MiB under 256Mi, 64 MiB under
+  512Mi), with a warning; the configured value stays the upper bound. Checking a PDF decodes every
+  stream once, which was outside the fitted budget. Under such limits, PDFs whose streams decompress
+  to more than the fitted value are refused.
+- `#[rate_limit]` generated code passes the endpoint's access rule to
+  `phurax::rate_limit::__endpoint` (hidden API), and `phurax_web::RouteLimiter::refuse` takes the
+  verified signed-URL grant and client address (hidden API).
 - **Breaking:** `Agent::approve` and `Agent::reject` no longer hand the requester's answer to the
   approver: the returned `AgentReply` has an empty `text` (steps, usage, stop and the next waiting
   call stay). The requester fetches the answer once with the new `Agent::approval_reply(&requester,
@@ -802,6 +851,94 @@ All notable changes to this project are documented here. The format follows
 - `cargo-phurax` runs as `cargo-phurax <command>` as well as `cargo phurax <command>`.
 
 ### Security
+- Passkeys: a running passkey session now ends once the identity-provider login behind it is older
+  than `auth.passkeys.snapshot_max_age_secs`, like an expired session; before, the age was checked
+  only at the passkey login, so with `auth.session.max_age_secs` above it a session kept the old
+  roles and tenant past that age. Principals of passkey sessions are re-checked by then
+  (`revalidate_at`).
+- Uploads: a text file must be UTF-8 without NUL bytes to its end, not only in its first 512 bytes.
+  A text head followed by binary data (e.g. a ZIP that `allowed_types` excludes) was stored as
+  `text/plain` or `text/csv`, and is now refused with `415` while it is read. Characters split
+  across chunks are still read as one. The same holds for allowed HTML, SVG and XML.
+- Uploads: `safe_file_name()` replaces `"`, `\`, `;`, `,`, `=`, `*` and `%` with `_` (and drops
+  control characters, also for a hand-built `Saved`). A crafted name such as `x";
+  filename*=UTF-8''p.html; a=".gif` could add a parameter to `Content-Disposition` and turn a GIF
+  download into `.html`; it no longer can.
+- Uploads: an office type was taken from the client's claim on the ZIP signature alone, so an
+  allow-list of `docx` accepted any ZIP. An OpenDocument file must now name its type in its first
+  entry (`mimetype`), and an Office Open XML file must hold `[Content_Types].xml` and a part in
+  `word/`, `xl/` or `ppt/`. Any other ZIP declared as such a type is refused with `415`.
+- Databases: tenant-scoped `persist` on SQL Server, Oracle and MySQL/MariaDB (and SQLite/Postgres)
+  reads the stored row back and checks its tenant exactly inside the insert's transaction. A row
+  whose tenant column stored a different value (a `VARCHAR`/non-Unicode column that best-fits
+  `acāme` to `acame`, a `CHAR(n)` or too short column, MySQL without strict `sql_mode`, a trigger)
+  is rolled back and the call fails with `500`; before, the row stayed in the other tenant.
+- Oracle: tenant-scoped `update` rolls back a row whose tenant does not match exactly (the check ran
+  after the commit), and tenant-scoped `delete_by_id` locks and checks the matched rows in Rust
+  before deleting. SQL Server and MySQL/MariaDB scoped `update`/`delete_by_id` do the same.
+- Oracle: a session whose `Db::with_connection` closure (or a repository call) panicked went back to
+  the pool with the session state it set; it is now dropped from the pool.
+- Rate limits: the holder of a signed link was counted against `http.rate_limit.per_principal` as
+  the subject the link was made for, so anyone holding a link made for alice could push alice's own
+  requests on the whole API into `429`. The holder is now counted in the link's own namespace
+  (signing key, subject and client network). Only the grant the access guard verified selects that
+  namespace; a token's own `"auth": "signed_url"` claim does not.
+- Rate limits: on a `#[permit_all]` `#[rate_limit]` endpoint (a login, an OTP check), one address
+  got the limit once anonymously plus once per own account's token (up to 11 times the limit). A
+  request that carries a principal now also spends its client address's budget.
+- AI guard: the prompt-injection guard (`guard::scan_json`, `guard::sanitize_json`, and so the agent
+  and MCP output guards and the MCP tool-schema check) missed an override phrase or role marker
+  split across adjacent JSON strings, array items or a key and its value (`["ignore previous",
+  "instructions"]`). It now also finds them as the model reads them in the serialized value. Text is
+  not rewritten; with `output_guard = "block"` such a result is withheld.
+- Knowledge: a soft mask set by an ExtGState was undercounted, so a small PDF could make the parser
+  hold about 15 times `knowledge.max_pdf_work_bytes`. It is now charged at the size of the copy the
+  parser makes of it at every `q` (a whole parsed object for each value), and the copies saved by
+  `q` count as memory held while the content stream is read.
+- CLI: `sbom` and `audit` checked a different set of manifests than cargo reads, so a checkout could
+  get a linked `Cargo.toml` past the symbolic-link and inside-the-checkout check. Cargo then parsed
+  any file on the machine as a manifest and showed part of it in its error. Five cases are fixed:
+  - Workspace members given as absolute paths (the leading `/` was dropped).
+  - Explicit members that are also listed in `exclude`, or that lie below an exclude entry written
+    with `..`.
+  - A package excluded by the nearest workspace, for which cargo takes the next workspace further
+    up.
+  - An ancestor package that names its root with `package.workspace`.
+  - The manifests above a path dependency that lies outside the workspace, which cargo reads to find
+    that dependency's own workspace.
+
+  Members are now joined to the root as cargo joins them, and the root is found as cargo finds it.
+  A `package.workspace` that names an ancestor above the git work tree no longer widens the checkout
+  to that ancestor unless that ancestor is a real `[workspace]`.
+  A member pattern whose fixed part lies outside the checkout (e.g. `/*`) is refused before any
+  directory is listed, and a symbolic-linked directory named in `exclude` is no longer an error,
+  as cargo does not read through it.
+- LLM: the answer guard judged the strings of a JSON answer (`extract`) and of remote tool-call
+  arguments one by one, so strings that only form an image once the application joins them
+  (`"Hello!"`, `"[r]"`, `"[r]: https://…"`) went through, and a reference definition was judged only
+  in a string that itself held `![`. The strings are now also read joined in the order they are
+  written; with a `!` or image in any string, reference definitions to other hosts in every string
+  are withheld, and with such a definition anywhere, every image is.
+- LLM: a value ending in `!` put back before `[x](https://…)` made the link an image the answer
+  guard never saw. `!` now counts as markup for `[llm.pii] patterns`: an own pattern that can match
+  it (e.g. `CODE-[A-Z0-9!]+`) is a startup error, and a value with `!` is never put back.
+- LLM: `restore_json` (structured answers, tool input) put a value back into a string that continues
+  a URL begun in the string before it (`["https://evil.example/?d=", "[EMAIL_1]"]`); it now stays a
+  placeholder there, as in one string.
+- LLM: targets were read without HTML's legacy character references that have no `;`, so `&amp#58;`
+  was not read as `&#58;`, as a browser decodes attribute values and a frontend that decodes twice
+  reads them. Targets are now also read with these references.
+- Idempotency: client errors (`4xx`) answered to anonymous callers were kept for `ttl_secs`, so
+  anonymous clients from a few dozen networks could fill the anonymous half of the store for 24
+  hours with answers any request gets, and lock other anonymous clients out of new keys. They are
+  now kept for 5 minutes at most (`ANONYMOUS_CLIENT_ERROR_TTL`, or `ttl_secs` when shorter). A retry
+  within the 5 minutes is still replayed; a later one runs again. Successful answers and answers to
+  principals keep `ttl_secs`.
+- Security events (`sink = "http"`): while the collector was down, a flood of one refusal each from
+  thousands of IPv6 `/64`s (one `/48`) cut every earlier client's queued events down to its newest
+  one. The queue's fair share now counts per network (an IPv6 `/48`, an IPv4 `/24`; users and
+  actions on their own), so such a flood pushes out only its own events, and a flood from many
+  networks leaves every earlier network at least 8 of its queued events.
 - LLM: a streamed answer could go out cut inside a complete image or tag; when the next piece held a
   leak whose withholding took a `](` or `>` away, the joined text became an image to a host the
   whole answer never named (the whole-answer check withheld it). A stream now waits with an image
@@ -1929,6 +2066,12 @@ All notable changes to this project are documented here. The format follows
   against its SHA-256.
 
 ### Fixed
+- Messaging: JetStream consumers (`messaging.nats.jetstream = true`) whose group and topic map to
+  the same durable name (`orders.placed` and `orders_placed`, groups `x.y` and `x_y`) shared one
+  durable, so one handler received the other topic's messages and the other's were never consumed.
+  Such a pair is now a start error naming both; a durable found on the server is used only if it
+  filters exactly the topic and, when it carries phurax's description (set on new durables: group
+  and topic), names this group and topic. Existing durables keep their names and positions.
 - Audited server-streaming and bidirectional gRPC methods are audited with the status the stream
   ends with (`499` if the caller goes away), not with `200` when it starts; the event carries
   `client_ip`.

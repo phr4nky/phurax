@@ -101,14 +101,37 @@ fn network_owner(ip: IpAddr, ipv6_prefix: u8) -> String {
     }
 }
 
+/// The counter name and owner of a signed link's holder (F-003): the
+/// link (signing key and subject) and the client network, never the bare
+/// subject. A link is a credential anyone holding it may use, so its
+/// holders must not spend the budget of the subject it was made for (who
+/// could then be locked out of the whole API by someone holding a link
+/// to one file), nor that of other holders of links for that subject.
+/// Only the grant the access guard verified selects this namespace: a
+/// token's own `"auth": "signed_url"` claim leaves its subject's counter
+/// as it is. Parts are quoted so that no subject or key id can name
+/// another link's counter.
+fn link_key(
+    grant: &phurax_core::SignedUrlGrant,
+    client: Option<IpAddr>,
+    ipv6_prefix: u8,
+) -> (String, String) {
+    let subject = grant.subject.as_deref().unwrap_or("");
+    let at = client.map_or_else(|| "-".to_string(), |ip| address_key(ip, ipv6_prefix));
+    let key = format!("signed_url:{at}:{:?}:{subject:?}", grant.key_id);
+    let owner = client.map_or_else(|| key.clone(), |ip| network_owner(ip, ipv6_prefix));
+    (key, owner)
+}
+
 /// One counter with who and what it limits, for a bounded store such as
 /// [`MemoryRateStore`].
 #[derive(Clone, Copy, Debug)]
 pub struct RateKey<'a> {
     /// The counter's name, as in [`RateStore::hit`].
     pub key: &'a str,
-    /// The client the counter belongs to: `net:<IPv6 /48 or IPv4 /24>`,
-    /// `principal:<subject>`, `tenant:<id>`. A bounded store makes room
+    /// The client the counter belongs to: `net:<IPv6 /48 or IPv4 /24>`
+    /// (also a signed link's holder), `principal:<subject>`, `tenant:<id>`,
+    /// or a signed link's own key when no address is known. A bounded store makes room
     /// by taking counters from the owners that hold the most.
     pub owner: &'a str,
     /// What is limited, from a fixed set: `endpoint:<action>`,
@@ -775,14 +798,27 @@ impl RateLimits {
         }
     }
 
-    /// `Some(scope)` if the principal is over one of its limits.
-    async fn exceeded(&self, principal: &Principal, window: u64) -> Option<&'static str> {
+    /// `Some(scope)` if the principal is over one of its limits. `link`:
+    /// the verified grant (and client address) when the principal is a
+    /// signed link's subject, counted in the link's own namespace.
+    async fn exceeded(
+        &self,
+        principal: &Principal,
+        link: Option<(&phurax_core::SignedUrlGrant, Option<IpAddr>)>,
+        window: u64,
+    ) -> Option<&'static str> {
         let mut over = None;
         if self.per_principal > 0 {
-            let key = format!("principal:{}", principal.subject);
+            let (key, owner) = match link {
+                Some((grant, client)) => link_key(grant, client, self.ipv6_prefix),
+                None => {
+                    let key = format!("principal:{}", principal.subject);
+                    (key.clone(), key)
+                }
+            };
             let key = RateKey {
                 key: &key,
-                owner: &key,
+                owner: &owner,
                 scope: "principal",
             };
             let n = self.hit(key, window, self.per_principal).await;
@@ -815,10 +851,15 @@ impl RateLimits {
 impl RateLimits {
     /// Counts a request of `principal` to `path`: the `429` if it is over a
     /// limit.
-    async fn refusal(&self, principal: &Principal, path: &str) -> Option<Response> {
+    async fn refusal(
+        &self,
+        principal: &Principal,
+        link: Option<(&phurax_core::SignedUrlGrant, Option<IpAddr>)>,
+        path: &str,
+    ) -> Option<Response> {
         let now = unix_now();
         let window = now / WINDOW_SECS;
-        let scope = self.exceeded(principal, window).await?;
+        let scope = self.exceeded(principal, link, window).await?;
         let retry_after = ((window + 1) * WINDOW_SECS).saturating_sub(now).max(1);
         tracing::warn!(target: "phurax::audit", action = "rate_limit", scope, subject = %principal.subject, tenant = principal.tenant.as_deref().unwrap_or(""), path = %path, "rate limit exceeded");
         Some(too_many(scope, retry_after))
@@ -831,9 +872,11 @@ impl phurax_web::RouteLimiter for RateLimits {
     fn refuse<'a>(
         &'a self,
         principal: &'a Principal,
+        link: Option<&'a phurax_core::SignedUrlGrant>,
+        client: Option<IpAddr>,
         path: &'a str,
     ) -> BoxFuture<'a, Option<Response>> {
-        Box::pin(self.refusal(principal, path))
+        Box::pin(self.refusal(principal, link.map(|g| (g, client)), path))
     }
 }
 
@@ -844,7 +887,9 @@ async fn limit(limits: RateLimits, req: Request, next: Next) -> Response {
     let Some(principal) = req.extensions().get::<Principal>().cloned() else {
         return next.run(req).await;
     };
-    match limits.refusal(&principal, req.uri().path()).await {
+    // Principals of the authentication layers: their subject's counter,
+    // whatever their claims say (signed links are counted on their route).
+    match limits.refusal(&principal, None, req.uri().path()).await {
         Some(refused) => refused,
         None => next.run(req).await,
     }
@@ -885,11 +930,14 @@ fn fallback_limits() -> RateLimits {
         .clone()
 }
 
-/// The `#[rate_limit]` of one endpoint (generated code).
+/// The `#[rate_limit]` of one endpoint (generated code). `access` is the
+/// endpoint's rule: on a `#[permit_all]` endpoint a request is counted
+/// against its client address even when it carries a principal.
 #[doc(hidden)]
 pub async fn __endpoint(
     action: &'static str,
     limit: phurax_web::EndpointLimit,
+    access: phurax_core::Access,
     req: Request,
     next: Next,
 ) -> Response {
@@ -909,6 +957,17 @@ pub async fn __endpoint(
     });
     let mut counters = Vec::with_capacity(2);
     match (req.extensions().get::<Principal>(), &address) {
+        // K32: an endpoint anyone may call (a login, an OTP check) has one
+        // budget per client address. A principal is no reason to grant
+        // more: tokens of own accounts would each add the whole limit.
+        (Some(p), address) if access == phurax_core::Access::Public => {
+            let who = format!("principal:{}", p.subject);
+            counters.push((who.clone(), who, limit.max));
+            let (key, owner) = address
+                .clone()
+                .unwrap_or_else(|| ("anonymous".into(), "anonymous".into()));
+            counters.push((key, owner, limit.max));
+        }
         (Some(p), address) => {
             let who = format!("principal:{}", p.subject);
             counters.push((who.clone(), who, limit.max));
@@ -1116,22 +1175,22 @@ mod tests {
         let limits = RateLimits::new(2, 3, Arc::new(MemoryRateStore::default()));
         let alice = principal("alice", Some("acme"));
         let bob = principal("bob", Some("acme"));
-        assert_eq!(limits.exceeded(&alice, 1).await, None);
-        assert_eq!(limits.exceeded(&alice, 1).await, None);
-        assert_eq!(limits.exceeded(&alice, 1).await, Some("principal"));
+        assert_eq!(limits.exceeded(&alice, None, 1).await, None);
+        assert_eq!(limits.exceeded(&alice, None, 1).await, None);
+        assert_eq!(limits.exceeded(&alice, None, 1).await, Some("principal"));
         // Alice's refused requests did not spend acme's budget (3): Bob gets
         // its last request, then acme's budget is used up.
         for _ in 0..100 {
-            assert_eq!(limits.exceeded(&alice, 1).await, Some("principal"));
+            assert_eq!(limits.exceeded(&alice, None, 1).await, Some("principal"));
         }
-        assert_eq!(limits.exceeded(&bob, 1).await, None);
-        assert_eq!(limits.exceeded(&bob, 1).await, Some("tenant"));
+        assert_eq!(limits.exceeded(&bob, None, 1).await, None);
+        assert_eq!(limits.exceeded(&bob, None, 1).await, Some("tenant"));
         // A new window starts from zero.
-        assert_eq!(limits.exceeded(&alice, 2).await, None);
+        assert_eq!(limits.exceeded(&alice, None, 2).await, None);
         // Without a tenant only the principal limit applies.
         let solo = principal("carol", None);
         for _ in 0..2 {
-            assert_eq!(limits.exceeded(&solo, 1).await, None);
+            assert_eq!(limits.exceeded(&solo, None, 1).await, None);
         }
     }
 
@@ -1231,12 +1290,180 @@ mod tests {
         assert_eq!(call().await, StatusCode::TOO_MANY_REQUESTS);
     }
 
+    /// Signed links made for `alice` by key `k1`.
+    struct AliceLinks;
+    impl phurax_web::SignedUrlVerifier for AliceLinks {
+        fn verify(
+            &self,
+            _: &axum::http::Method,
+            uri: &axum::http::Uri,
+        ) -> std::result::Result<phurax_core::SignedUrlGrant, &'static str> {
+            if uri.query() != Some("sig=x") {
+                return Err("no signature");
+            }
+            Ok(phurax_core::SignedUrlGrant::__verified(
+                Some("alice".into()),
+                "k1".into(),
+                u64::MAX / 2,
+            ))
+        }
+    }
+
+    /// A request to `path` from `ip`, logged in as `login` (with `claims`)
+    /// if given.
+    fn request(path: &str, ip: &str, login: Option<(&str, serde_json::Value)>) -> Request {
+        let mut req = Request::builder()
+            .uri(path)
+            .body(axum::body::Body::empty())
+            .unwrap();
+        req.extensions_mut()
+            .insert(phurax_web::hardening::ClientIp(ip.parse().unwrap()));
+        if let Some((sub, claims)) = login {
+            let mut p = principal(sub, None);
+            p.claims = claims;
+            req.extensions_mut().insert(p);
+        }
+        req
+    }
+
+    async fn status(router: &axum::Router, req: Request) -> StatusCode {
+        tower::ServiceExt::oneshot(router.clone(), req)
+            .await
+            .unwrap()
+            .status()
+    }
+
+    /// F-003: an anonymous holder of a signed link made for `alice` is
+    /// counted in the link's own namespace: however often it uses the
+    /// link, alice's own (logged-in) requests keep their budget. A token
+    /// that carries `"auth": "signed_url"` itself is still counted as its
+    /// subject: only the framework's verified grant moves a request into
+    /// the link namespace.
+    #[tokio::test]
+    async fn a_signed_link_does_not_spend_its_subjects_budget() {
+        let limits = RateLimits::new(2, 0, Arc::new(MemoryRateStore::default()));
+        let router = axum::Router::new()
+            .route(
+                "/file",
+                axum::routing::get(|p: Principal| async move { p.subject }),
+            )
+            .route_layer(axum::middleware::from_fn(|req: Request, next: Next| {
+                phurax_web::__guard(phurax_core::Access::SignedUrl, None, req, next)
+            }))
+            .route("/api", axum::routing::get(|| async { "marker" }))
+            .layer(axum::Extension(phurax_web::__SignedUrls(Arc::new(
+                AliceLinks,
+            ))));
+        let router = limit_router(router, limits);
+        let link = || request("/file?sig=x", "203.0.113.9", None);
+        let alice = || {
+            request(
+                "/api",
+                "198.51.100.7",
+                Some(("alice", serde_json::json!({}))),
+            )
+        };
+        // The link holder is limited (2 a minute) ...
+        assert_eq!(status(&router, link()).await, StatusCode::OK);
+        assert_eq!(status(&router, link()).await, StatusCode::OK);
+        for _ in 0..10 {
+            assert_eq!(status(&router, link()).await, StatusCode::TOO_MANY_REQUESTS);
+        }
+        // ... and alice still has her whole budget.
+        assert_eq!(status(&router, alice()).await, StatusCode::OK);
+        assert_eq!(status(&router, alice()).await, StatusCode::OK);
+        assert_eq!(
+            status(&router, alice()).await,
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        // A token's own `auth` claim escapes nothing: bob is counted as bob.
+        let forged = serde_json::json!({
+            "sub": "bob",
+            "auth": "signed_url",
+            "signed_url": { "kid": "k1", "exp": u64::MAX / 2 },
+        });
+        let bob = || request("/api", "198.51.100.8", Some(("bob", forged.clone())));
+        assert_eq!(status(&router, bob()).await, StatusCode::OK);
+        assert_eq!(status(&router, bob()).await, StatusCode::OK);
+        assert_eq!(status(&router, bob()).await, StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    /// F-003 (sibling): a route that attaches a principal itself (a
+    /// redeemed WebSocket ticket) is counted as that principal, whatever
+    /// its claims say; only a verified grant counts as a link.
+    #[tokio::test]
+    async fn route_principals_count_as_links_only_with_a_grant() {
+        let limits = RateLimits::new(1, 0, Arc::new(MemoryRateStore::default()));
+        let mut ticket = principal("alice", None);
+        ticket.claims = serde_json::json!({ "auth": "signed_url" });
+        let limiter: &dyn phurax_web::RouteLimiter = &limits;
+        assert!(limiter.refuse(&ticket, None, None, "/ws").await.is_none());
+        // Alice's own counter is spent: a ticket's claim did not move it.
+        let own = principal("alice", None);
+        assert_eq!(
+            limits.exceeded(&own, None, unix_now() / WINDOW_SECS).await,
+            Some("principal")
+        );
+        // A verified link for alice is counted apart from her.
+        let grant = phurax_core::SignedUrlGrant::__verified(Some("alice".into()), "k1".into(), 1);
+        let ip: IpAddr = "203.0.113.9".parse().unwrap();
+        assert!(
+            limiter
+                .refuse(&own, Some(&grant), Some(ip), "/file")
+                .await
+                .is_none()
+        );
+        assert!(
+            limiter
+                .refuse(&own, Some(&grant), Some(ip), "/file")
+                .await
+                .is_some()
+        );
+    }
+
+    /// K32: on a `#[permit_all]` `#[rate_limit]` endpoint (a login) one
+    /// client address gets the endpoint's limit, however many own accounts'
+    /// tokens it sends along: they do not add a budget each.
+    #[tokio::test]
+    async fn own_tokens_do_not_multiply_a_public_endpoints_limit() {
+        let limits = RateLimits::new(0, 0, Arc::new(MemoryRateStore::default()));
+        let endpoint = phurax_web::EndpointLimit {
+            max: 5,
+            period_secs: 60,
+        };
+        let router = axum::Router::new()
+            .route("/login", axum::routing::post(|| async { "marker" }))
+            .route_layer(axum::middleware::from_fn(
+                move |req: Request, next: Next| {
+                    __endpoint("login", endpoint, phurax_core::Access::Public, req, next)
+                },
+            ))
+            .layer(axum::Extension(limits));
+        let mut admitted = 0;
+        let post = |login: Option<(&str, serde_json::Value)>| {
+            let mut req = request("/login", "203.0.113.9", login);
+            *req.method_mut() = axum::http::Method::POST;
+            req
+        };
+        for _ in 0..5 {
+            admitted += u32::from(status(&router, post(None)).await == StatusCode::OK);
+        }
+        for account in 0..10 {
+            let sub = format!("mallory-{account}");
+            for _ in 0..5 {
+                let req = post(Some((&sub, serde_json::json!({}))));
+                admitted += u32::from(status(&router, req).await == StatusCode::OK);
+            }
+        }
+        assert_eq!(admitted, 5, "one address, one login budget");
+    }
+
     #[tokio::test]
     async fn an_unreachable_store_still_limits() {
         let limits = RateLimits::new(1, 0, Arc::new(Broken));
         let alice = principal("alice", None);
-        assert_eq!(limits.exceeded(&alice, 1).await, None);
-        assert_eq!(limits.exceeded(&alice, 1).await, Some("principal"));
+        assert_eq!(limits.exceeded(&alice, None, 1).await, None);
+        assert_eq!(limits.exceeded(&alice, None, 1).await, Some("principal"));
     }
 
     #[cfg(feature = "redis")]

@@ -684,7 +684,37 @@ impl<'a, E: Entity<Backend>> Ops<'a, E> {
 
     // Writes run as one batch with a SELECT of the stored row (instead of
     // `OUTPUT INSERTED`, which SQL Server refuses on tables with triggers).
-    // An error in the write (duplicate key) fails the whole call.
+    // An error in the write (duplicate key) fails the whole call. Scoped
+    // writes run in a transaction that commits only after the stored row
+    // passed the exact owner check in Rust, so a row the tenant does not
+    // own (a VARCHAR tenant column stores `acāme` as `acame`) never stays.
+
+    /// Runs the batch `sql` in a transaction and commits only if `check`
+    /// accepts the first row it returns; otherwise rolls back.
+    async fn fetch_checked<T>(
+        &self,
+        sql: &str,
+        params: &[ColumnData<'static>],
+        check: impl FnOnce(Option<E>) -> Result<T>,
+    ) -> Result<T> {
+        let mut tx = self.db.begin().await?;
+        let row = tx
+            .fetch(sql, &as_params(params))
+            .await?
+            .first()
+            .map(E::from_row)
+            .transpose()?;
+        match check(row) {
+            Ok(v) => {
+                tx.commit().await?;
+                Ok(v)
+            }
+            Err(e) => {
+                tx.rollback().await?;
+                Err(e)
+            }
+        }
+    }
 
     async fn persist(&self, entity: &E) -> Result<E> {
         self.check_owner(entity)?;
@@ -702,6 +732,11 @@ impl<'a, E: Entity<Backend>> Ops<'a, E> {
             Self::columns(),
             self.select_by_id(Self::id_param()?, tenant_param)?,
         );
+        if self.tenant.is_some() {
+            return self
+                .fetch_checked(&sql, &b.params, |row| inserted(self.tenant, row))
+                .await;
+        }
         let row = self
             .db
             .fetch(&sql, &b.params)
@@ -709,7 +744,7 @@ impl<'a, E: Entity<Backend>> Ops<'a, E> {
             .first()
             .map(E::from_row)
             .transpose()?;
-        self.owned(row).ok_or_else(not_found::<E>)
+        inserted(None, row)
     }
 
     async fn update(&self, entity: &E) -> Result<E> {
@@ -740,6 +775,11 @@ impl<'a, E: Entity<Backend>> Ops<'a, E> {
             quote(E::TABLE),
             self.select_by_id(id_param, tenant_param)?,
         );
+        if self.tenant.is_some() {
+            return self
+                .fetch_checked(&sql, &b.params, |row| updated(self.tenant, row))
+                .await;
+        }
         let row = self
             .db
             .fetch(&sql, &b.params)
@@ -747,7 +787,7 @@ impl<'a, E: Entity<Backend>> Ops<'a, E> {
             .first()
             .map(E::from_row)
             .transpose()?;
-        self.owned(row).ok_or_else(not_found::<E>)
+        updated(None, row)
     }
 
     async fn delete_by_id(&self, id: &E::Id) -> Result<bool> {
@@ -760,7 +800,33 @@ impl<'a, E: Entity<Backend>> Ops<'a, E> {
         let mut b = Binder::default();
         b.push(id);
         self.bind_tenant(&mut b);
-        Ok(self.db.run(&sql, &b.params).await? > 0)
+        if self.tenant.is_none() {
+            return Ok(self.db.run(&sql, &b.params).await? > 0);
+        }
+        // Scoped: the rows the filter matches are locked and checked
+        // exactly in Rust first; rows of another tenant are not deleted.
+        let lock = locked_by_id::<E>(1, 2)?;
+        let mut tx = self.db.begin().await?;
+        let rows = tx
+            .fetch(&lock, &as_params(&b.params))
+            .await?
+            .iter()
+            .map(E::from_row)
+            .collect::<Result<Vec<_>>>()?;
+        if !all_owned(self.tenant, &rows) {
+            tx.rollback().await?;
+            return Ok(false);
+        }
+        let deleted = tx.run(&sql, &as_params(&b.params)).await?;
+        if deleted != rows.len() as u64 {
+            // A row appeared after the check: undo, do not guess.
+            tx.rollback().await?;
+            return Err(Error::conflict(
+                "the row changed during the delete; retry the request",
+            ));
+        }
+        tx.commit().await?;
+        Ok(deleted > 0)
     }
 
     fn find(&self, where_clause: &'static str) -> Find<E> {
@@ -794,6 +860,50 @@ fn tenant_eq<E: Entity<Backend>>(param: usize) -> Result<String> {
 /// exactly in Rust, whatever the database's `=` let through.
 fn owns<E: Entity<Backend>>(tenant: Option<&str>, entity: &E) -> bool {
     tenant.is_none_or(|t| entity.tenant() == Some(t))
+}
+
+/// `SELECT … WITH (UPDLOCK, HOLDLOCK) WHERE [id] = @Pid AND <tenant>`: the
+/// rows a scoped delete would match, locked until the transaction ends.
+fn locked_by_id<E: Entity<Backend>>(id_param: usize, tenant_param: usize) -> Result<String> {
+    Ok(format!(
+        "SELECT {} FROM {} WITH (UPDLOCK, HOLDLOCK){} AND {}",
+        Ops::<E>::columns(),
+        quote(E::TABLE),
+        Ops::<E>::id_filter(id_param),
+        tenant_eq::<E>(tenant_param)?
+    ))
+}
+
+/// The row an insert read back, if it is the tenant's.
+///
+/// A tenant column that cannot hold the id exactly (`VARCHAR`, which stores
+/// characters outside its code page as a best-fit look-alike; a too short
+/// column; a trigger) stores another value, possibly another tenant's id.
+/// That is an error, and the scoped insert's transaction rolls back.
+fn inserted<E: Entity<Backend>>(tenant: Option<&str>, stored: Option<E>) -> Result<E> {
+    match (tenant, stored) {
+        (_, Some(e)) if owns(tenant, &e) => Ok(e),
+        (None, _) => Err(not_found::<E>()),
+        (Some(_), _) => Err(Error::internal(anyhow::anyhow!(
+            "the inserted {} was stored with a tenant id other than the scope's; the insert was \
+             rolled back. Make the tenant column hold every tenant id exactly (NVARCHAR, long \
+             enough)",
+            short_name::<E>()
+        ))),
+    }
+}
+
+/// The row an update read back, `404` (and the scoped update rolled back)
+/// if it is not the tenant's.
+fn updated<E: Entity<Backend>>(tenant: Option<&str>, stored: Option<E>) -> Result<E> {
+    stored
+        .filter(|e| owns(tenant, e))
+        .ok_or_else(not_found::<E>)
+}
+
+/// Whether every row a scoped statement matched belongs to `tenant`.
+fn all_owned<E: Entity<Backend>>(tenant: Option<&str>, rows: &[E]) -> bool {
+    rows.iter().all(|e| owns(tenant, e))
 }
 
 impl<E: Entity<Backend>> Repository<E> {
@@ -945,6 +1055,11 @@ impl<E: Entity<Backend>> Scoped<'_, E> {
 
     /// Inserts a row; `403` if the entity's tenant is not this tenant.
     ///
+    /// The row is read back in the insert's transaction: if the tenant
+    /// column stored another value than the tenant id (a column that cannot
+    /// hold its characters or its length), the insert is rolled back and
+    /// fails with `500`.
+    ///
     /// The key is unique across tenants: `409` for an id another tenant
     /// already uses tells the caller that the id exists. Let the server
     /// choose ids (a random UUID) for tenant data, or put the tenant into
@@ -1066,6 +1181,7 @@ impl<E: Entity<Backend>> Find<E> {
 mod tests {
     use super::*;
 
+    #[derive(Debug)]
     struct Doc {
         id: String,
         tenant: String,
@@ -1113,6 +1229,59 @@ mod tests {
             assert!(!owns(Some(other), &row), "{other}");
         }
         assert!(owns::<Doc>(None, &row));
+    }
+
+    #[test]
+    fn scoped_writes_roll_back_rows_stored_for_another_tenant() {
+        let doc = |tenant: &str| Doc {
+            id: "1".into(),
+            tenant: tenant.into(),
+        };
+        // A VARCHAR tenant column stores `acāme` as `acame` (best fit): the
+        // read-back in the insert's transaction finds no row of the tenant
+        // (or one the Rust check refuses), and that rolls the insert back.
+        let err = inserted::<Doc>(Some("acāme"), None).unwrap_err();
+        assert_eq!(err.status(), 500);
+        assert!(err.to_string().contains("rolled back"), "{err}");
+        let err = inserted(Some("acāme"), Some(doc("acame"))).unwrap_err();
+        assert_eq!(err.status(), 500);
+        assert_eq!(
+            inserted(Some("acme"), Some(doc("acme"))).unwrap().tenant,
+            "acme"
+        );
+        assert_eq!(inserted(None, Some(doc("acme"))).unwrap().tenant, "acme");
+        assert_eq!(inserted::<Doc>(None, None).unwrap_err().status(), 404);
+
+        assert_eq!(
+            updated(Some("acāme"), Some(doc("acame")))
+                .unwrap_err()
+                .status(),
+            404
+        );
+        assert_eq!(
+            updated::<Doc>(Some("acme"), None).unwrap_err().status(),
+            404
+        );
+        assert_eq!(
+            updated(Some("acme"), Some(doc("acme"))).unwrap().tenant,
+            "acme"
+        );
+
+        assert!(!all_owned(Some("acāme"), &[doc("acame")]));
+        assert!(!all_owned(Some("acme"), &[doc("acme"), doc("ACME")]));
+        assert!(all_owned(Some("acme"), &[doc("acme")]));
+        assert!(all_owned::<Doc>(Some("acme"), &[]));
+    }
+
+    #[test]
+    fn scoped_delete_locks_the_rows_it_checks() {
+        assert_eq!(
+            locked_by_id::<Doc>(1, 2).unwrap(),
+            format!(
+                "SELECT [id], [tenant] FROM [docs] WITH (UPDLOCK, HOLDLOCK) WHERE [id] = @P1 AND {}",
+                tenant_eq::<Doc>(2).unwrap()
+            )
+        );
     }
 
     #[test]

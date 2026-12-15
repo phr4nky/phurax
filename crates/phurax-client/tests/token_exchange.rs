@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use axum::Router;
 use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{get, post};
-use phurax_client::{ClientConfig, RestClient, TokenExchangeConfig};
+use phurax_client::{ClientConfig, RestClient, TokenExchangeConfig, UpstreamRejected};
 use phurax_core::{AccessToken, Principal, Profile};
 
 /// base64("orders:s3cret").
@@ -284,8 +284,8 @@ async fn the_callers_token_is_never_passed_on() {
     let err = inventory.get("/whoami").send().await.unwrap_err();
     assert!(err.to_string().contains("on_behalf_of"), "{err}");
 
-    // A refused exchange: 503 with the OAuth2 error code, never the token
-    // the endpoint echoed.
+    // A refused exchange: the OAuth2 error code in the log message, never
+    // the token the endpoint echoed (status: see below).
     let mut mallory = Principal::new("mallory", ["user"]);
     mallory.access_token = Some(AccessToken::new("mallory-secret-token"));
     let err = inventory
@@ -294,7 +294,6 @@ async fn the_callers_token_is_never_passed_on() {
         .send()
         .await
         .unwrap_err();
-    assert_eq!(err.status(), StatusCode::SERVICE_UNAVAILABLE);
     let msg = err.to_string();
     assert!(msg.contains("invalid_grant"), "{msg}");
     assert!(!msg.contains("mallory-secret"), "{msg}");
@@ -304,6 +303,50 @@ async fn the_callers_token_is_never_passed_on() {
     // Debug output hides the token and the secret.
     assert!(!format!("{:?}", user("alice")).contains("alice-token"));
     assert!(!format!("{:?}", exchange(addr, true)).contains("s3cret"));
+}
+
+/// F-016 sibling: the token endpoint refusing the caller's own token
+/// (`400 invalid_grant`) is caused by the caller: a `500` marked
+/// `UpstreamRejected`, so `#[retry]` does not repeat it and a shared
+/// `#[circuit_breaker]` does not count it. A refusal of the application's
+/// own client credentials (`invalid_client`) is the service's fault for
+/// every caller and stays `503`.
+#[tokio::test]
+async fn a_refused_callers_token_is_the_callers_fault() {
+    let seen = Arc::new(Mutex::new(Seen::default()));
+    let addr = servers(seen.clone()).await;
+    let inventory = client(addr, Some(exchange(addr, false)));
+    let mut mallory = Principal::new("mallory", ["user"]);
+    mallory.access_token = Some(AccessToken::new("mallory-secret-token"));
+    let err = inventory
+        .get("/whoami")
+        .on_behalf_of(&mallory)
+        .send()
+        .await
+        .unwrap_err();
+    assert_eq!(err.status(), StatusCode::INTERNAL_SERVER_ERROR, "{err}");
+    let phurax_core::Error::Internal(inner) = &err else {
+        panic!("{err:?}")
+    };
+    let rejected = inner.downcast_ref::<UpstreamRejected>().expect("marked");
+    assert_eq!(rejected.status().as_u16(), 400);
+    assert!(rejected.is_rejection());
+    assert!(!err.to_string().contains("mallory-secret"), "{err}");
+
+    // The application's own credentials refused: every caller fails alike.
+    for actor in [false, true] {
+        let mut wrong = exchange(addr, actor);
+        wrong.client_secret = "wrong".into();
+        let err = client(addr, Some(wrong))
+            .get("/whoami")
+            .on_behalf_of(&user("alice"))
+            .send()
+            .await
+            .unwrap_err();
+        assert_eq!(err.status(), StatusCode::SERVICE_UNAVAILABLE, "{err}");
+        assert!(err.to_string().contains("invalid_client"), "{err}");
+    }
+    assert!(seen.lock().unwrap().service.is_empty());
 }
 
 #[test]

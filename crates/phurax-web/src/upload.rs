@@ -30,7 +30,11 @@
 //!   client claims; the claim must agree, and the type must be in
 //!   `allowed_types` (or the narrower [`Uploads::accept`]). HTML, SVG and
 //!   XML (active content a browser would run) are refused unless allowed
-//!   by name. `415` otherwise.
+//!   by name. Text stays UTF-8 without NUL to its end; an OpenDocument file
+//!   names its type in its first entry (`mimetype`), an Office Open XML
+//!   file holds `[Content_Types].xml` and a part in `word/`, `xl/` or
+//!   `ppt/` (any other ZIP is only `application/zip`). `415` otherwise,
+//!   also when this shows only while the file is read.
 //! - **Limits while reading.** Each file, the whole request and the number
 //!   of files are limited as the bytes arrive (`413`), so a large upload
 //!   never fills memory or disk. Only `multipart/form-data` requests may be
@@ -537,6 +541,151 @@ struct TextScan {
     handlers: HandlerScan,
 }
 
+/// A text file's UTF-8 check while it is read: the start of a character
+/// cut at the end of the last chunk (at most three bytes), so a character
+/// split across chunks is read as one.
+#[derive(Default)]
+struct Utf8Scan {
+    pending: Vec<u8>,
+}
+
+impl Utf8Scan {
+    /// `false` when `data` (after what came before) is not UTF-8 or holds
+    /// NUL.
+    fn feed(&mut self, mut data: &[u8]) -> bool {
+        if data.contains(&0) {
+            return false;
+        }
+        if let Some(&lead) = self.pending.first() {
+            let width = match lead {
+                0xC2..=0xDF => 2,
+                0xE0..=0xEF => 3,
+                0xF0..=0xF4 => 4,
+                _ => return false,
+            };
+            let take = (width - self.pending.len()).min(data.len());
+            self.pending.extend_from_slice(&data[..take]);
+            data = &data[take..];
+            match std::str::from_utf8(&self.pending) {
+                Ok(_) => self.pending.clear(),
+                // Still cut: wait for the next chunk.
+                Err(e) if e.error_len().is_none() => return true,
+                Err(_) => return false,
+            }
+        }
+        match std::str::from_utf8(data) {
+            Ok(_) => true,
+            Err(e) if e.error_len().is_none() => {
+                self.pending = data[e.valid_up_to()..].to_vec();
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// `true` when the text did not end inside a character.
+    fn finished(&self) -> bool {
+        self.pending.is_empty()
+    }
+}
+
+/// The directory of the main part of an Office Open XML type, `None` for
+/// other types.
+fn ooxml_main(content_type: &str) -> Option<&'static [u8]> {
+    match content_type {
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document" => Some(b"word/"),
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" => Some(b"xl/"),
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation" => {
+            Some(b"ppt/")
+        }
+        _ => None,
+    }
+}
+
+/// `true` for an OpenDocument type.
+fn is_odf(content_type: &str) -> bool {
+    content_type.starts_with("application/vnd.oasis.opendocument.")
+}
+
+/// The content of an OpenDocument file's `mimetype` entry: the first entry
+/// of the archive, stored uncompressed, so it is in the first bytes.
+fn odf_mimetype(head: &[u8]) -> Option<&[u8]> {
+    let u16_at = |i: usize| Some(u16::from_le_bytes(head.get(i..i + 2)?.try_into().ok()?));
+    let u32_at = |i: usize| Some(u32::from_le_bytes(head.get(i..i + 4)?.try_into().ok()?));
+    if !head.starts_with(b"PK\x03\x04") || u16_at(8)? != 0 {
+        return None;
+    }
+    let size = usize::try_from(u32_at(18)?).ok()?;
+    let name_len = usize::from(u16_at(26)?);
+    let extra_len = usize::from(u16_at(28)?);
+    if head.get(30..30 + name_len)? != b"mimetype" {
+        return None;
+    }
+    let start = 30 + name_len + extra_len;
+    head.get(start..start + size)
+}
+
+/// An Office Open XML file's check while it is read: its archive must hold
+/// `[Content_Types].xml` and a part in the type's directory (`word/`,
+/// `xl/`, `ppt/`), seen in the local file headers as they arrive.
+struct OoxmlScan {
+    main: &'static [u8],
+    carry: Vec<u8>,
+    content_types: bool,
+    main_part: bool,
+}
+
+/// The name that marks an Office Open XML package.
+const CONTENT_TYPES: &[u8] = b"[Content_Types].xml";
+
+/// Bytes kept from chunk to chunk: a local file header (30 bytes) and the
+/// part of its name that is compared, less one.
+const OOXML_CARRY: usize = 30 + CONTENT_TYPES.len() - 1;
+
+impl OoxmlScan {
+    fn new(main: &'static [u8]) -> Self {
+        Self {
+            main,
+            carry: Vec::new(),
+            content_types: false,
+            main_part: false,
+        }
+    }
+
+    fn feed(&mut self, data: &[u8]) {
+        if self.done() {
+            return;
+        }
+        let mut window = std::mem::take(&mut self.carry);
+        window.extend_from_slice(data);
+        let mut i = 0;
+        while let Some(at) = window[i..].windows(4).position(|w| w == b"PK\x03\x04") {
+            let h = i + at;
+            i = h + 1;
+            let Some(len) = window.get(h + 26..h + 28) else {
+                break;
+            };
+            let name_len = usize::from(u16::from_le_bytes([len[0], len[1]]));
+            let wanted = if name_len == CONTENT_TYPES.len() {
+                name_len
+            } else {
+                name_len.min(self.main.len())
+            };
+            let Some(name) = window.get(h + 30..h + 30 + wanted) else {
+                break;
+            };
+            self.content_types |= name == CONTENT_TYPES;
+            self.main_part |= name_len > self.main.len() && name == self.main;
+        }
+        let keep = window.len().saturating_sub(OOXML_CARRY);
+        self.carry = window.split_off(keep);
+    }
+
+    fn done(&self) -> bool {
+        self.content_types && self.main_part
+    }
+}
+
 /// Bytes read before a file's type is decided.
 const SNIFF_BYTES: usize = 512;
 
@@ -624,6 +773,8 @@ impl Uploads {
                 limit: cfg.max_field_bytes,
                 config: cfg,
                 scan: None,
+                utf8: None,
+                ooxml: None,
             }));
         };
         self.files += 1;
@@ -657,6 +808,19 @@ impl Uploads {
                 handlers,
             }
         });
+        // Text (also allowed markup) is UTF-8 without NUL to its end, not
+        // only in the first bytes: a text head before a ZIP is no text.
+        let utf8 = matches!(family(content_type), Some(Family::Text | Family::Active)).then(|| {
+            let mut utf8 = Utf8Scan::default();
+            utf8.feed(&head);
+            utf8
+        });
+        // An Office Open XML type is checked in the archive as it is read.
+        let ooxml = ooxml_main(content_type).map(|main| {
+            let mut scan = OoxmlScan::new(main);
+            scan.feed(&head);
+            scan
+        });
         Ok(Some(Upload {
             name,
             file_name: Some(clean_name(&raw_name)),
@@ -667,6 +831,8 @@ impl Uploads {
             limit: cfg.max_file_bytes,
             config: cfg,
             scan,
+            utf8,
+            ooxml,
         }))
     }
 
@@ -685,7 +851,9 @@ impl Uploads {
         let content_type = match (found, claimed) {
             (Family::Exact(t), None) => t,
             (Family::Exact(t), Some(c)) if c == t => t,
-            (Family::Zip, Some(c)) if family(c) == Some(Family::Zip) => c,
+            // An OpenDocument file names its type in its first entry.
+            (Family::Zip, Some(c)) if is_odf(c) && odf_mimetype(head) == Some(c.as_bytes()) => c,
+            (Family::Zip, Some(c)) if family(c) == Some(Family::Zip) && !is_odf(c) => c,
             (Family::Zip, None) => "application/zip",
             (Family::Active, Some(c)) if family(c) == Some(Family::Active) => c,
             (Family::Active, None) => "text/html",
@@ -746,17 +914,27 @@ fn extensions(content_type: &str) -> &'static [&'static str] {
     }
 }
 
-/// `name` (cleaned) with an extension that agrees with the checked
-/// `content_type`: kept when it already does, else the type's usual one is
-/// added (`x.html` checked as `image/gif` becomes `x.html.gif`), within 255
-/// characters.
+/// Characters a safe name never holds: they end a quoted string (`"`,
+/// `\`), start another header parameter (`;`, `,`, `=`) or mark an
+/// RFC 8187 extended value (`*`, `%`).
+const HEADER_UNSAFE: &[char] = &['"', '\\', ';', ',', '=', '*', '%'];
+
+/// `name` cleaned (as [`clean_name`]), with every [`HEADER_UNSAFE`]
+/// character replaced by `_`, and with an extension that agrees with the
+/// checked `content_type`: kept when it already does, else the type's usual
+/// one is added (`x.html` checked as `image/gif` becomes `x.html.gif`),
+/// within 255 characters.
 fn safe_name(name: &str, content_type: &str) -> String {
+    let name: String = clean_name(name)
+        .chars()
+        .map(|c| if HEADER_UNSAFE.contains(&c) { '_' } else { c })
+        .collect();
     let exts = extensions(content_type);
     let agrees = name
         .rsplit_once('.')
         .is_some_and(|(_, ext)| exts.iter().any(|e| ext.eq_ignore_ascii_case(e)));
     if agrees {
-        return name.to_string();
+        return name;
     }
     let ext = exts[0];
     let base: String = name.chars().take(255 - ext.len() - 1).collect();
@@ -777,6 +955,12 @@ pub struct Upload {
     /// previous chunk, to see tags split across chunks, and the event
     /// handler tokenizer); `None` when not.
     scan: Option<TextScan>,
+    /// A text file checked for UTF-8 without NUL as it is read; `None`
+    /// when not.
+    utf8: Option<Utf8Scan>,
+    /// An Office Open XML file checked for its package parts as it is
+    /// read; `None` when not.
+    ooxml: Option<OoxmlScan>,
 }
 
 /// A file [`Upload::save`] stored.
@@ -802,8 +986,13 @@ pub struct Saved {
 impl Saved {
     /// [`file_name`](Self::file_name) with an extension that agrees with
     /// the checked [`content_type`](Self::content_type) (`x.html` stored as
-    /// `image/gif` becomes `x.html.gif`): the name to offer for a download
-    /// (`Content-Disposition`), so the file never opens as another type.
+    /// `image/gif` becomes `x.html.gif`) and without `"`, `\`, `;`, `,`,
+    /// `=`, `*`, `%` or control characters (each replaced by `_`): the name
+    /// to offer for a download, as the quoted `filename="…"` of
+    /// `Content-Disposition`, so the file never opens as another type and
+    /// the name cannot end the quoted string or add a parameter (such as a
+    /// `filename*` with another extension). It may hold other non-ASCII
+    /// characters: send those as an RFC 8187 `filename*` as well.
     pub fn safe_file_name(&self) -> String {
         safe_name(&self.file_name, self.content_type)
     }
@@ -827,7 +1016,10 @@ impl Upload {
     /// [`file_name`](Self::file_name) with an extension that agrees with the
     /// checked [`content_type`](Self::content_type): kept when it already
     /// does, else the type's usual extension is added (`x.html` checked as
-    /// `image/gif` becomes `x.html.gif`). `None` for a text field.
+    /// `image/gif` becomes `x.html.gif`). `"`, `\`, `;`, `,`, `=`, `*` and
+    /// `%` are replaced by `_`, so the name can be quoted in a
+    /// `Content-Disposition` header (see [`Saved::safe_file_name`]). `None`
+    /// for a text field.
     pub fn safe_file_name(&self) -> Option<String> {
         self.file_name
             .as_deref()
@@ -850,6 +1042,20 @@ impl Upload {
             return Ok(Some(std::mem::take(&mut self.head)));
         }
         let chunk = self.field.chunk().await.map_err(|e| bad(e, &self.config))?;
+        if chunk.is_none() && self.utf8.as_ref().is_some_and(|u| !u.finished()) {
+            return Err(self.not_text());
+        }
+        if chunk.is_none() && self.ooxml.as_ref().is_some_and(|o| !o.done()) {
+            let main = self
+                .ooxml
+                .as_ref()
+                .map_or("", |o| std::str::from_utf8(o.main).unwrap_or_default());
+            return Err(unsupported(format!(
+                "the file is a ZIP archive but not a {} document (it needs \
+                 [Content_Types].xml and a part in {main})",
+                self.content_type
+            )));
+        }
         if let Some(c) = &chunk {
             self.read += c.len() as u64;
             if self.read > self.limit {
@@ -859,6 +1065,12 @@ impl Upload {
                     "a form field"
                 };
                 return Err(too_large(what, self.limit));
+            }
+            if let Some(ooxml) = self.ooxml.as_mut() {
+                ooxml.feed(c);
+            }
+            if self.utf8.as_mut().is_some_and(|u| !u.feed(c)) {
+                return Err(self.not_text());
             }
             if let Some(scan) = self.scan.as_mut() {
                 let mut window = std::mem::take(&mut scan.carry);
@@ -872,6 +1084,15 @@ impl Upload {
             }
         }
         Ok(chunk)
+    }
+
+    /// A text file whose later bytes are not UTF-8 or hold NUL.
+    fn not_text(&self) -> phurax_core::Error {
+        unsupported(format!(
+            "the file is not text to its end (bytes that are not UTF-8, or NUL) and is not \
+             accepted as {}",
+            self.content_type
+        ))
     }
 
     /// Everything, in memory (within the limits).
@@ -1086,11 +1307,27 @@ mod tests {
 
     /// An upload of one file, delivered in `chunk`-byte pieces.
     fn uploads(file: &[u8], chunk: usize) -> Uploads {
-        let mut body = b"--b\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a.txt\"\r\n\
-Content-Type: text/plain\r\n\r\n"
-            .to_vec();
+        typed_uploads(file, chunk, "text/plain", UploadConfig::default())
+    }
+
+    /// An upload of one file declared as `content_type`, delivered in
+    /// `chunk`-byte pieces.
+    fn typed_uploads(
+        file: &[u8],
+        chunk: usize,
+        content_type: &str,
+        config: UploadConfig,
+    ) -> Uploads {
+        let mut body = format!(
+            "--b\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a.txt\"\r\n\
+             Content-Type: {content_type}\r\n\r\n"
+        )
+        .into_bytes();
         body.extend_from_slice(file);
         body.extend_from_slice(b"\r\n--b--\r\n");
+        if chunk >= body.len() {
+            return raw_uploads(&body, config);
+        }
         let pieces: Vec<Result<Bytes, std::io::Error>> = body
             .chunks(chunk)
             .map(|c| Ok(Bytes::copy_from_slice(c)))
@@ -1104,7 +1341,7 @@ Content-Type: text/plain\r\n\r\n"
                 }),
                 "b",
             ),
-            config: Arc::new(UploadConfig::default()),
+            config: Arc::new(config),
             accept: None,
             files: 0,
             fields: 0,
@@ -1236,6 +1473,187 @@ Content-Type: image/png\r\n\r\n\x89PNG\r\n\x1a\nMARKER"
         let mut u = uploads(&text, 7);
         let mut file = u.next().await.unwrap().unwrap();
         assert_eq!(file.bytes().await.unwrap().len(), text.len());
+    }
+
+    /// A text head followed by bytes that are not text (a ZIP, NUL, broken
+    /// UTF-8) is refused while reading, as text and as markup, and nothing
+    /// stays on disk; characters split across chunks are still text.
+    #[tokio::test]
+    async fn text_stays_text_to_its_end() {
+        let dir = std::env::temp_dir().join(format!("phurax-upload-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let head = b"name,amount\n".repeat(1000);
+        let tails: [&[u8]; 5] = [
+            b"PK\x03\x04\x14\x00\x00\x00\x08\x00binary",
+            b"more,1\n\0\n",
+            b"caf\xC3(\n",
+            b"\xFF\xFEx",
+            // A character cut at the very end.
+            b"ok,1\n\xE2\x82",
+        ];
+        for tail in tails {
+            let mut file = head.clone();
+            file.extend_from_slice(tail);
+            for chunk in [7, 13, 512] {
+                let mut u = uploads(&file, chunk);
+                let part = u.next().await.unwrap().unwrap();
+                assert_eq!(part.content_type(), "text/plain");
+                let err = part.save(&dir).await.unwrap_err();
+                assert_eq!(err.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE, "{err}");
+                assert!(
+                    err.to_string().contains("not text"),
+                    "{tail:?} {chunk}: {err}"
+                );
+            }
+            // Declared as CSV or as allowed markup: the same.
+            for t in ["text/csv", "text/html"] {
+                let config = UploadConfig {
+                    allowed_types: vec!["text/csv".into(), "text/html".into()],
+                    ..Default::default()
+                };
+                let mut f = if t == "text/html" {
+                    b"<html><body>".to_vec()
+                } else {
+                    Vec::new()
+                };
+                f.extend_from_slice(&file);
+                let mut u = typed_uploads(&f, 64, t, config);
+                let mut part = u.next().await.unwrap().unwrap();
+                assert_eq!(part.content_type(), t);
+                let err = part.bytes().await.unwrap_err();
+                assert!(err.to_string().contains("not text"), "{t} {tail:?}: {err}");
+            }
+        }
+        let mut left = tokio::fs::read_dir(&dir).await.unwrap();
+        assert!(left.next_entry().await.unwrap().is_none(), "nothing kept");
+        // A file that is only a cut character.
+        let mut u = uploads(b"ab\xC3", 64);
+        let mut part = u.next().await.unwrap().unwrap();
+        assert!(part.bytes().await.is_err());
+        // Multibyte characters split by every chunk boundary stay text.
+        let text = "Grüße, €5, 𝄞 ok\n".repeat(200);
+        for chunk in [1, 2, 3, 5, 7, 13, 512] {
+            let mut u = uploads(text.as_bytes(), chunk);
+            let part = u.next().await.unwrap().unwrap();
+            let saved = part.save(&dir).await.unwrap();
+            assert_eq!(saved.bytes, text.len() as u64, "{chunk}");
+            assert_eq!(tokio::fs::read(&saved.path).await.unwrap(), text.as_bytes());
+        }
+        tokio::fs::remove_dir_all(&dir).await.unwrap();
+    }
+
+    /// A ZIP of stored entries, each with its local file header.
+    fn zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for (name, data) in entries {
+            out.extend_from_slice(b"PK\x03\x04\x14\x00\x00\x00\x00\x00\x00\x00\x00\x00");
+            out.extend_from_slice(&[0; 4]); // CRC-32 (not checked here)
+            out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(name.as_bytes());
+            out.extend_from_slice(data);
+        }
+        out.extend_from_slice(b"PK\x05\x06");
+        out.extend_from_slice(&[0; 18]);
+        out
+    }
+
+    /// An office type is taken from the archive, not from the client's
+    /// claim: any ZIP declared as DOCX or ODT is refused, a ZIP that is
+    /// such a document is accepted.
+    #[tokio::test]
+    async fn office_types_are_checked_in_the_archive() {
+        const DOCX: &str =
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+        const XLSX: &str = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
+        const ODT: &str = "application/vnd.oasis.opendocument.text";
+        const ODS: &str = "application/vnd.oasis.opendocument.spreadsheet";
+        let config = || UploadConfig {
+            allowed_types: [DOCX, XLSX, ODT, ODS, "application/zip"]
+                .map(String::from)
+                .to_vec(),
+            ..Default::default()
+        };
+        let filler = vec![b'x'; 3000];
+        let docx = zip(&[
+            ("[Content_Types].xml", b"<Types/>"),
+            ("_rels/.rels", b"<Relationships/>"),
+            ("docProps/app.xml", &filler),
+            ("word/document.xml", b"<w:document/>"),
+        ]);
+        let xlsx = zip(&[
+            ("[Content_Types].xml", b"<Types/>"),
+            ("xl/workbook.xml", b"<workbook/>"),
+        ]);
+        let odt = zip(&[("mimetype", ODT.as_bytes()), ("content.xml", b"<x/>")]);
+        let plain = zip(&[("marker.txt", b"PHURAX_MARKER"), ("filler", &filler)]);
+        let no_main = zip(&[("[Content_Types].xml", b"<Types/>"), ("filler", &filler)]);
+        for chunk in [7, 64, 100_000] {
+            for (file, declared, ok) in [
+                (&docx, DOCX, true),
+                (&xlsx, XLSX, true),
+                (&odt, ODT, true),
+                (&plain, "application/zip", true),
+                (&docx, "application/zip", true),
+                (&plain, DOCX, false),
+                (&plain, ODT, false),
+                (&no_main, DOCX, false),
+                (&xlsx, DOCX, false),
+                (&docx, XLSX, false),
+                (&odt, ODS, false),
+                (&odt, DOCX, false),
+                (&docx, ODT, false),
+            ] {
+                let result = async {
+                    let mut u = typed_uploads(file, chunk, declared, config());
+                    let mut part = u.next().await?.unwrap();
+                    assert_eq!(part.content_type(), declared);
+                    part.bytes().await
+                }
+                .await;
+                match (ok, result) {
+                    (true, Ok(bytes)) => assert_eq!(bytes.len(), file.len()),
+                    (false, Err(e)) => {
+                        assert_eq!(e.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE, "{e}")
+                    }
+                    (ok, r) => panic!(
+                        "{declared} {chunk}: expected ok={ok}, got {:?}",
+                        r.map(|b| b.len())
+                    ),
+                }
+            }
+        }
+    }
+
+    /// Safe names never hold what ends a quoted string or starts another
+    /// header parameter: a crafted name cannot add `filename*=` and turn a
+    /// GIF download into HTML.
+    #[test]
+    fn safe_file_names_cannot_break_a_header_parameter() {
+        let raw = "x\"; filename*=UTF-8''p.html; a=\".gif";
+        let name = safe_name(&clean_name(raw), "image/gif");
+        for bad in ['"', '\\', ';', '%', '*', ',', '='] {
+            assert!(!name.contains(bad), "{bad} in {name}");
+        }
+        assert!(name.ends_with(".gif"), "{name}");
+        assert_eq!(name, "x__ filename__UTF-8''p.html_ a__.gif");
+        // Also for a name set by hand on `Saved`.
+        let saved = Saved {
+            path: PathBuf::new(),
+            id: String::new(),
+            file_name: "a\\b\"c%2e\nd*.png".into(),
+            content_type: "image/png",
+            bytes: 0,
+            sha256: String::new(),
+        };
+        assert_eq!(saved.safe_file_name(), "b_c_2ed_.png");
+        // Readable names stay as they are.
+        assert_eq!(
+            safe_name("Rechnung März (2).pdf", "application/pdf"),
+            "Rechnung März (2).pdf"
+        );
     }
 
     /// A client name whose extension contradicts the checked type gets the
