@@ -974,7 +974,14 @@ pub async fn __endpoint(
             counters.push((who.clone(), who, limit.max));
             // F-014: accounts of one client share a budget of their own
             // too, or each further account would add the whole limit.
-            if let Some((key, owner)) = address {
+            // A request the access guard (inside this layer) will refuse
+            // does no work and counts only against its principal: an
+            // account without the role cannot spend the budget of the
+            // address's other accounts. Signed links are verified only by
+            // the guard, so they always count.
+            let refused =
+                access != phurax_core::Access::SignedUrl && access.check(Some(p)).is_err();
+            if let Some((key, owner)) = address.as_ref().filter(|_| !refused) {
                 counters.push((
                     format!("principals:{key}"),
                     owner.clone(),
@@ -990,6 +997,12 @@ pub async fn __endpoint(
     let now = unix_now();
     let window = now / period;
     let scope = format!("endpoint:{action}");
+    // The counters in order, the principal's own first: once one refuses,
+    // the request is not charged to the next. A principal over its own
+    // limit would otherwise keep filling the budget it shares with others
+    // (`principals:<addr>`, or the address of a public endpoint) and lock
+    // every other account at its address out (as `exceeded` does for
+    // tenants).
     let mut over = false;
     for (who, owner, max) in &counters {
         let key = format!("{scope}:{who}");
@@ -1005,7 +1018,10 @@ pub async fn __endpoint(
                 *max,
             )
             .await;
-        over |= n > *max;
+        if n > *max {
+            over = true;
+            break;
+        }
     }
     if !over {
         return next.run(req).await;
