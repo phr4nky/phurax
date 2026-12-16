@@ -374,8 +374,35 @@ struct Recheck {
     intermediates: Vec<CertificateDer<'static>>,
     /// The generation of the lists the certificate was last verified with.
     verified: AtomicU64,
+    /// The earliest `notAfter` (Unix seconds) of the chain's other
+    /// certificates that were still valid when it was last verified: once
+    /// past, the chain is verified again, so an intermediate that expires
+    /// ends the connection as a new handshake would refuse it.
+    next_expiry: AtomicU64,
     /// Set once a check failed: the connection's certificate stays refused.
     refused: AtomicBool,
+}
+
+impl Recheck {
+    /// The earliest `notAfter` of the intermediates not yet past it at `now`
+    /// (Unix seconds; `u64::MAX` for none). An expired one cannot be in a
+    /// path that verified at `now`; one that is not in the path only causes
+    /// a check that passes.
+    fn next_expiry(intermediates: &[CertificateDer<'_>], now: u64) -> u64 {
+        intermediates
+            .iter()
+            .filter_map(|c| not_after(c.as_ref()))
+            .map(unix_secs)
+            .filter(|t| *t >= now)
+            .min()
+            .unwrap_or(u64::MAX)
+    }
+}
+
+/// Seconds since the Unix epoch (0 before it).
+fn unix_secs(t: SystemTime) -> u64 {
+    t.duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
 }
 
 impl PeerCertificate {
@@ -395,11 +422,16 @@ impl PeerCertificate {
     }
 
     /// Whether the certificate still holds: not past its `notAfter`, still
-    /// issued by a root of the `client_ca_file` and not revoked by the
-    /// `client_crl_files` loaded since the connection was verified. Once `false`, it stays `false` for
+    /// issued by a root of the `client_ca_file` through intermediates that
+    /// have not expired, and not revoked by the `client_crl_files` loaded
+    /// since the connection was verified. Once `false`, it stays `false` for
     /// this connection.
     pub fn is_current(&self) -> bool {
-        if self.not_after.is_some_and(|t| t <= SystemTime::now()) {
+        self.is_current_at(SystemTime::now())
+    }
+
+    fn is_current_at(&self, now: SystemTime) -> bool {
+        if self.not_after.is_some_and(|t| t <= now) {
             return false;
         }
         let Some(r) = &self.recheck else {
@@ -408,15 +440,27 @@ impl PeerCertificate {
         if r.refused.load(Ordering::Relaxed) {
             return false;
         }
+        let secs = unix_secs(now);
         let generation = r.crls.generation();
-        if r.verified.load(Ordering::Acquire) == generation {
+        // webpki refuses a certificate once the time is past its `notAfter`.
+        if r.verified.load(Ordering::Acquire) == generation
+            && secs <= r.next_expiry.load(Ordering::Acquire)
+        {
             return true;
         }
         let ok = r
             .crls
-            .verify_client_cert(&self.der, &r.intermediates, UnixTime::now())
+            .verify_client_cert(
+                &self.der,
+                &r.intermediates,
+                UnixTime::since_unix_epoch(Duration::from_secs(secs)),
+            )
             .is_ok();
         if ok {
+            r.next_expiry.store(
+                Recheck::next_expiry(&r.intermediates, secs),
+                Ordering::Release,
+            );
             r.verified.store(generation, Ordering::Release);
         } else {
             r.refused.store(true, Ordering::Relaxed);
@@ -465,6 +509,10 @@ impl PeerCertificate {
         peer.recheck = revocation.0.as_ref().map(|crls| {
             Arc::new(Recheck {
                 crls: crls.clone(),
+                next_expiry: AtomicU64::new(Recheck::next_expiry(
+                    intermediates,
+                    unix_secs(SystemTime::now()),
+                )),
                 intermediates: intermediates
                     .iter()
                     .map(|c| c.clone().into_owned())
@@ -1226,6 +1274,77 @@ mod tests {
         std::fs::write(&ca, "MARKER not a bundle").unwrap();
         revocation.0.as_ref().unwrap().reload_if_changed();
         assert!(verify(&client_a) && !verify(&client_b));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An intermediate that expires while a connection is open ends it, as
+    /// a new handshake would refuse the chain, also when the CA and
+    /// revocation files never change. Another certificate the client sent
+    /// that is not in the path does not end it when it expires.
+    #[test]
+    fn an_expired_intermediate_ends_the_connection() {
+        let ca_params = |name: &str, not_after| {
+            let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+            params
+                .distinguished_name
+                .push(rcgen::DnType::CommonName, name);
+            params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+            params.key_usages = vec![rcgen::KeyUsagePurpose::KeyCertSign];
+            params.not_after = not_after;
+            params
+        };
+        let far = rcgen::date_time_ymd(2090, 1, 1);
+        let root_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let root_params = ca_params("MARKER root", far);
+        let root_pem = root_params.self_signed(&root_key).unwrap().pem();
+        let root = rcgen::Issuer::new(root_params, root_key);
+        // The intermediate ends in 2040, the leaf only in 2050.
+        let mid_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let mid_params = ca_params("MARKER intermediate", rcgen::date_time_ymd(2040, 1, 1));
+        let mid = mid_params.signed_by(&mid_key, &root).unwrap().der().clone();
+        let mid_issuer = rcgen::Issuer::new(mid_params, mid_key);
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let mut leaf = rcgen::CertificateParams::new(vec!["svc.example".to_string()]).unwrap();
+        leaf.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth];
+        leaf.not_after = rcgen::date_time_ymd(2050, 1, 1);
+        let leaf = leaf.signed_by(&key, &mid_issuer).unwrap().der().clone();
+        // Not in the path: an unrelated CA certificate that ends in 2035.
+        let extra_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let extra = ca_params("MARKER unrelated", rcgen::date_time_ymd(2035, 1, 1))
+            .self_signed(&extra_key)
+            .unwrap()
+            .der()
+            .clone();
+
+        let dir = std::env::temp_dir().join(format!("phurax-tls-mid-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ca = dir.join("ca.crt");
+        std::fs::write(&ca, root_pem).unwrap();
+        let cfg = TlsConfig {
+            client_ca_file: Some(ca.to_str().unwrap().to_string()),
+            client_auth: ClientAuth::Require,
+            ..TlsConfig::default()
+        };
+        let (_, revocation) = cfg
+            .client_verifier_with_revocation(phurax_core::tls_provider())
+            .unwrap();
+        let open =
+            PeerCertificate::from_chain(&[leaf, extra, mid], &revocation, revocation.generation())
+                .unwrap();
+        let at = |y: u64| std::time::UNIX_EPOCH + Duration::from_secs((y - 1970) * 31_556_952);
+        assert!(open.is_current_at(SystemTime::now()));
+        assert!(
+            open.is_current_at(at(2037)),
+            "the unrelated certificate is not in the path"
+        );
+        assert!(
+            !open.is_current_at(at(2041)),
+            "the intermediate has expired"
+        );
+        assert!(
+            !open.is_current_at(SystemTime::now()),
+            "the connection stays refused"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

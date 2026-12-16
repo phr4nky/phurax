@@ -725,6 +725,9 @@ pub(crate) fn prepare(
         parts.headers.insert(header::HOST, v);
     }
     parts.extensions.insert(ConnectInfo(remote));
+    // h3 sets it too; the client address relies on it (forwarding headers
+    // are not read over HTTP/3).
+    parts.version = axum::http::Version::HTTP_3;
     // Only the listener sets it: a value from elsewhere never stays.
     parts.extensions.remove::<PeerCertificate>();
     parts
