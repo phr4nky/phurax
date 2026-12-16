@@ -888,9 +888,9 @@ The model sees `tickets__search_tickets`. A server you do not control is treated
   `any_caller = true` (the same holds for `[a2a_clients]`).
 - **As the user**, with `as_user = true`: each user gets their own MCP session and a token
   exchanged for that server (RFC 8693); the user's own token never reaches it. The server's tool
-  list is read and kept per caller (tenant and subject), so one user never sees the tool
+  list is read and kept per caller (tenant, subject and identity source), so one user never sees the tool
   descriptions another user was shown.
-- Streamable HTTP with `Mcp-Session-Id` sessions, one per caller (tenant and subject) also
+- Streamable HTTP with `Mcp-Session-Id` sessions, one per caller (tenant, subject and identity source) also
   without `as_user`, so what a server keeps in a session never passes between tenants (a session
   the server forgot is started again), JSON or SSE answers.
 
@@ -948,7 +948,7 @@ The model sees the tool `billing__ask`. The remote card is untrusted:
 - Its endpoint must be on the REST client's own origin, so a card can't redirect calls (or the
   user's exchanged token) elsewhere.
 - A description that looks like a prompt injection makes the agent unusable.
-- With `as_user = true` the card is read and kept per caller (tenant and subject).
+- With `as_user = true` the card is read and kept per caller (tenant, subject and identity source).
 - Answers pass the output guard like any tool result. A failed task is an error the model sees.
 
 ##### AG-UI: streaming agent runs to a web frontend
@@ -1709,7 +1709,10 @@ async fn login(&self, Json(form): Json<Login>) -> Result<Session> { … }
   client address (network) together get ten times the limit, so own accounts cannot multiply it
   without end; behind a proxy, configure `trusted_proxies` so clients are told apart.
 - **Refused requests count:** the limit is checked before the access rule, so failed attempts use
-  up the budget too and a brute-force attempt is limited whether it succeeds or not.
+  up the budget too and a brute-force attempt is limited whether it succeeds or not. A request
+  refused by a principal's own limit, or one the access rule will refuse, counts only for that
+  principal, not toward the share of its client address, so one account cannot lock the others at
+  its address out.
 - **Same store and answer as the global limits:** memory or Redis, `429` with `Retry-After`, an
   audit entry and `http_server_rate_limited_total{scope="endpoint"}`.
 - **Visible:** `cargo-phurax routes` shows the limit, and OpenAPI documents the `429` and
@@ -2259,10 +2262,11 @@ glob (a class that can match `/` such as `[^x]`, a backslash before a letter or 
 `^` outside a class) never counts as excluding a key and always as including it again. Use
 `--dir` outside the repository, or `--allow-unignored` to turn the refusal into a warning.
 `pki issue` reads `ca.crt` and `ca.key` only as regular files (no symbolic link, at most 4 MiB) and
-warns when `ca.key` sits in a git work tree that tracks it (it may have come with the checkout),
-does not ignore it, or cannot tell; outside git, when it sits in a Cargo project (it may have come
-with a downloaded source archive); and anywhere, when other users can read it (`pki ca` writes it
-with mode 600). `pki` never lets git discover a repository inside the key directory,
+refuses to sign with a `ca.key` in a git work tree that tracks it (it may have come with the
+checkout, whose every reader holds it), does not ignore it, or cannot tell (`--allow-unignored`
+signs with a warning instead). It warns when `ca.key` sits outside git in a Cargo project (it may
+have come with a downloaded source archive), and anywhere when other users can read it (`pki ca`
+writes it with mode 600). `pki` never lets git discover a repository inside the key directory,
 and writes no file through a symbolic link.
 
 ```toml
@@ -2372,7 +2376,8 @@ trailers are forwarded.
     datagrams a session has not read are kept per connection, the oldest dropped first.
   - One client address (IPv6 per `http.rate_limit.ipv6_prefix` network) holds at most
     `http.max_connections_per_client` connections over TCP and HTTP/3 together; `trusted_proxies`
-    are exempt. A QUIC connection counts once its address is proven: from its first packet after a
+    are exempt. Phurax terminates QUIC itself, so on HTTP/3 the client address is always the QUIC
+    peer: `X-Forwarded-For` and `Forwarded` are ignored there, even from a `trusted_proxies` peer. A QUIC connection counts once its address is proven: from its first packet after a
     QUIC retry, otherwise once its handshake is done (a client then over its share is closed with
     `H3_EXCESSIVE_LOAD`).
   - Each address may have one unproven handshake under way. It takes no place, so a spoofed packet
@@ -2939,9 +2944,11 @@ pub struct Customer {
   `yanked`, `unmaintained`, `unsound` and the other lint settings), but without `db-path`,
   `db-urls` and `git-fetch-with-cli`, so cargo-deny uses the RustSec database in
   `$CARGO_HOME/advisory-dbs`, and without `[[licenses.clarify]]` entries whose `license-files`
-  are not plain relative paths (absolute, `..`), which cargo-deny would open outside the crate;
-  it names the keys and entries it left out, and refuses a `[graph] targets`
-  entry that is empty or starts with `-` (cargo-deny passes it on to `cargo fetch --target`).
+  and `[[bans.build.bypass]]` entries whose `allow` paths are not plain relative paths (absolute,
+  `..`) or are links out of the checkout in the project's crates, which cargo-deny would open
+  outside the crate; it names the keys and entries it left out, and refuses a `[graph] targets`
+  entry that is no target triple (empty, starting with `-`, a path, or a `.json` file:
+  cargo-deny passes it on to `cargo fetch --target`).
   cargo-audit starts outside the
   project with the project's `Cargo.lock` (which must exist), `--db $CARGO_HOME/advisory-db` and
   the RustSec URL, and gets only `[advisories] ignore` of the project's `.cargo/audit.toml` (as
@@ -2954,7 +2961,9 @@ pub struct Customer {
   `--checkout-config`: the manifests of the workspace root (also one above the directory you start
   in), of its members (globs included) and of every path dependency, and `Cargo.lock`; each must
   be a regular file inside the checkout (the git work tree, else the workspace root), reached
-  without a link. When cargo fails, only its first `error:` line is shown, never the file lines
+  without a link. `audit` also checks the files of the project's crates that cargo-deny opens
+  and hashes: each `license-file`, build script, and `LICENSE*`/`COPYING*` entry must lead (links
+  followed) to a regular file inside the checkout. When cargo fails, only its first `error:` line is shown, never the file lines
   it quotes below; run the command it names for the details. A TOML error
   in `deny.toml` or `.cargo/audit.toml` names the line and column, not the line's content. Names
   from the checkout (keys, file names, `package.name`), errors and the output of cargo-deny and

@@ -363,7 +363,8 @@ fn refused(route: &str, res: &phurax_client::Response) -> Error {
             v.pointer("/error/type")
                 .or_else(|| v.pointer("/error/code"))
                 .and_then(Value::as_str)
-                .map(str::to_string)
+                // The provider's text: bounded and on one line in a log.
+                .map(crate::telemetry::untrusted)
         })
         .unwrap_or_default();
     let status = res.status.as_u16();
@@ -807,12 +808,14 @@ impl Anthropic {
                     .map_err(|_| bad_answer(&self.route, "a batch message"))
                     .and_then(|m| anthropic_reply(&self.route, m)),
                 Some("errored") => {
-                    let kind = result["error"]["error"]["type"]
-                        .as_str()
-                        .or_else(|| result["error"]["type"].as_str())
-                        .unwrap_or("error");
+                    let kind = crate::telemetry::untrusted(
+                        result["error"]["error"]["type"]
+                            .as_str()
+                            .or_else(|| result["error"]["type"].as_str())
+                            .unwrap_or("error"),
+                    );
                     tracing::warn!(model = %self.route, batch = %id, error_type = %kind, "LLM batch request failed");
-                    Err(match kind {
+                    Err(match kind.as_str() {
                         "invalid_request_error" => Error::internal(anyhow::anyhow!(
                             "LLM model `{}`: the provider refused the request ({kind})",
                             self.route
@@ -826,7 +829,7 @@ impl Anthropic {
                 other => Err(Error::unavailable(format!(
                     "LLM model `{}`: the batch request was {}",
                     self.route,
-                    other.unwrap_or("lost")
+                    crate::telemetry::untrusted(other.unwrap_or("lost"))
                 ))),
             });
         }
@@ -907,12 +910,9 @@ impl AnthropicStream {
                 }
             }
             "error" => {
-                self.error = Some(
-                    event["error"]["type"]
-                        .as_str()
-                        .unwrap_or("error")
-                        .to_string(),
-                );
+                self.error = Some(crate::telemetry::untrusted(
+                    event["error"]["type"].as_str().unwrap_or("error"),
+                ));
             }
             _ => {}
         }
@@ -1737,5 +1737,50 @@ mod tests {
         );
         assert_eq!(body["messages"][2]["role"], "assistant");
         assert_eq!(body["response_format"]["json_schema"]["strict"], true);
+    }
+
+    /// F-011: an error type the provider sends (here in a stream `error`
+    /// event) is logged bounded and on one line: it cannot forge a line in
+    /// a text log.
+    #[test]
+    fn provider_error_types_cannot_forge_log_lines() {
+        #[derive(Clone, Default)]
+        struct Buf(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Buf {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let buf = Buf::default();
+        let writer = buf.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .compact()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        let kind = format!(
+            "x\n2026-12-16T00:00:00Z  INFO phurax::audit: FORGED MARKER\r\u{2028}{}",
+            "y".repeat(500)
+        );
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let deltas = Deltas::new(tx, None, None);
+        let err = tracing::subscriber::with_default(subscriber, || {
+            let mut answer = AnthropicStream::default();
+            answer.event(&json!({"type": "error", "error": {"type": kind}}), &deltas);
+            answer.finish("main", false).err().unwrap()
+        });
+        let log = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        assert_eq!(log.trim_end().lines().count(), 1, "{log}");
+        assert!(log.contains("x?2026-12-16T00:00:00Z"), "{log}");
+        assert!(!log.contains(&"y".repeat(100)), "bounded: {log}");
+        let err = format!("{err:?}");
+        assert!(
+            !err.contains('\n') && !err.contains(&"y".repeat(100)),
+            "{err}"
+        );
     }
 }

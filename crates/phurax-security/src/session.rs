@@ -1008,16 +1008,17 @@ impl Sessions {
                     tracing::warn!(%url, why, "OIDC discovery for sessions failed");
                     Error::unavailable("the identity provider is not reachable")
                 };
-                let d: Endpoints = self
+                let res = self
                     .http
                     .get(&url)
                     .send()
                     .await
                     .and_then(|r| r.error_for_status())
-                    .map_err(|e| fail(e.to_string()))?
-                    .json()
-                    .await
                     .map_err(|e| fail(e.to_string()))?;
+                let d: Endpoints = crate::read_capped(res, crate::MAX_IDP_DOCUMENT)
+                    .await
+                    .and_then(|b| serde_json::from_slice(&b).map_err(|e| e.to_string()))
+                    .map_err(fail)?;
                 if d.issuer.trim_end_matches('/') != self.issuer {
                     return Err(fail(format!("discovery names issuer {}", d.issuer)));
                 }
@@ -1153,10 +1154,18 @@ impl Sessions {
                 Error::unavailable("the identity provider is not reachable")
             })?;
         let status = res.status();
-        let bytes = res
-            .bytes()
+        // An answer too large for a token response is no token response:
+        // not buffered, and the session is kept like on an outage.
+        let bytes = crate::read_capped(res, crate::MAX_TOKEN_RESPONSE)
             .await
-            .map_err(|_| Error::unavailable("the identity provider is not reachable"))?;
+            .map_err(|why| {
+                tracing::warn!(
+                    status = status.as_u16(),
+                    why,
+                    "token endpoint answer unreadable"
+                );
+                Error::unavailable("the identity provider is not reachable")
+            })?;
         // An outage or rate limit of the identity provider is no refusal: a
         // refresh then keeps the session (only a refusal ends it).
         if status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS {
@@ -2670,6 +2679,50 @@ pub(crate) mod tests {
                 let err = result.err().unwrap_or_else(|| panic!("{status}: served"));
                 assert_eq!(err.status(), StatusCode::SERVICE_UNAVAILABLE, "{status}");
                 assert!(stored.is_some(), "{status}: the session ended");
+            }
+        }
+    }
+
+    /// F-015: a token endpoint answer larger than `MAX_TOKEN_RESPONSE` is
+    /// not buffered: the refresh fails like on an outage and the session
+    /// stays. Control: the same answer within the limit refreshes it.
+    #[tokio::test]
+    async fn an_oversized_token_response_is_refused() {
+        for (len, served) in [(4096, true), (crate::MAX_TOKEN_RESPONSE + 1, false)] {
+            let token = access_token(serde_json::json!({}));
+            let json =
+                format!(r#"{{"access_token":"{token}","token_type":"Bearer","expires_in":300}}"#);
+            let body = crate::tests::padded(&json, len);
+            let head = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                body.len()
+            );
+            let base = crate::tests::idp_answering(head, body).await;
+            let s = oidc_sessions().await;
+            let _ = s.endpoints.set(Endpoints {
+                issuer: crate::tests::STAFF.into(),
+                authorization_endpoint: "https://login.corp.example/auth".into(),
+                token_endpoint: format!("{base}/token"),
+                end_session_endpoint: None,
+            });
+            let mut record = oidc_record(access_token(serde_json::json!({})));
+            record.access_expires = now();
+            record.refresh_token = Some("TEST-refresh-token".into());
+            let id = "TEST-refresh-big";
+            s.create(id, "alice", &record).await.unwrap();
+            let result = s.principal(id).await;
+            assert!(
+                s.store
+                    .get(&store_key("session", id))
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
+            if served {
+                assert!(result.unwrap().is_some(), "{len}");
+            } else {
+                let err = result.err().unwrap_or_else(|| panic!("{len}: served"));
+                assert_eq!(err.status(), StatusCode::SERVICE_UNAVAILABLE, "{len}");
             }
         }
     }

@@ -37,6 +37,11 @@
 //!   request open for that long, even if it keeps sending HTTP/2 `PING` or
 //!   `WINDOW_UPDATE` frames. Upgraded connections (WebSockets) have their
 //!   own idle limit (`http.websockets.idle_timeout_secs`).
+//! - An HTTP/2 connection carries at most 100 requests at once (as an
+//!   HTTP/3 connection by default), so `max_connections_per_client` also
+//!   bounds a client's open requests. The server sends a `PING` every
+//!   `header_read_timeout_secs` and closes a connection whose peer does not
+//!   answer within that time.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -52,6 +57,14 @@ use axum::extract::ConnectInfo;
 use phurax_core::{Config, Error, Result};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::time::Instant;
+
+/// Requests one HTTP/2 connection carries at once (the default
+/// `server.http3.max_streams` of an HTTP/3 connection).
+const HTTP2_MAX_STREAMS: u32 = 100;
+
+/// Streams a client may open and reset before the server accepted them
+/// (rapid reset, CVE-2023-44487), per HTTP/2 connection.
+const HTTP2_MAX_PENDING_RESETS: usize = 20;
 
 /// The limits of the TCP listener (`[http]` `max_connections`,
 /// `max_connections_per_client`, `header_read_timeout_secs`,
@@ -184,7 +197,18 @@ impl ConnectionLimits {
             .http1()
             .timer(hyper_util::rt::TokioTimer::new())
             .header_read_timeout(self.header_read_timeout);
-        builder.http2().timer(hyper_util::rt::TokioTimer::new());
+        // hyper's default lets one HTTP/2 connection carry 200 requests at
+        // once, so the per-client connection cap would not bound a client's
+        // open requests; as many as one HTTP/3 connection (`max_streams`).
+        // Keep-alive PINGs find dead peers holding streams; their answers
+        // do not keep an idle connection open (`watchdog`).
+        builder
+            .http2()
+            .timer(hyper_util::rt::TokioTimer::new())
+            .max_concurrent_streams(HTTP2_MAX_STREAMS)
+            .max_pending_accept_reset_streams(HTTP2_MAX_PENDING_RESETS)
+            .keep_alive_interval(self.header_read_timeout)
+            .keep_alive_timeout(self.header_read_timeout);
         builder
     }
 }
@@ -1064,6 +1088,43 @@ mod tests {
         }
         assert!(answered, "the request was served");
         pinger.abort();
+        task.abort();
+    }
+
+    /// An HTTP/2 connection announces at most 100 concurrent streams, not
+    /// hyper's default of 200.
+    #[tokio::test]
+    async fn http2_limits_concurrent_streams() {
+        let (addr, task) = start(limits(100, 5_000, None)).await;
+        let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut hello = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
+        hello.extend(h2_frame(0x4, 0, 0, &[]));
+        s.write_all(&hello).await.unwrap();
+        let mut got = Vec::new();
+        let settings = tokio::time::timeout(Duration::from_secs(5), async {
+            let mut buf = [0u8; 4096];
+            loop {
+                // The server's first frame is its SETTINGS (stream 0, no ACK).
+                if got.len() >= 9 {
+                    let len =
+                        usize::from(got[0]) << 16 | usize::from(got[1]) << 8 | usize::from(got[2]);
+                    if got.len() >= 9 + len {
+                        assert_eq!((got[3], got[4]), (0x4, 0), "SETTINGS first");
+                        return got[9..9 + len].to_vec();
+                    }
+                }
+                let n = s.read(&mut buf).await.unwrap();
+                assert!(n > 0, "closed before SETTINGS");
+                got.extend_from_slice(&buf[..n]);
+            }
+        })
+        .await
+        .unwrap();
+        let max =
+            settings.as_chunks::<6>().0.iter().find_map(|e| {
+                (e[..2] == [0, 3]).then(|| u32::from_be_bytes([e[2], e[3], e[4], e[5]]))
+            });
+        assert_eq!(max, Some(HTTP2_MAX_STREAMS));
         task.abort();
     }
 

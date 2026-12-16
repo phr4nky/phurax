@@ -493,8 +493,59 @@ fn audit_never_lets_cargo_audit_read_the_checkouts_config() {
     assert!(!audit.contains("example.invalid"), "{audit}");
 }
 
+/// A package of the checkout whose `license-file` or build script leads
+/// out of it (`/dev/zero`, `..`), or whose directory holds a `LICENSE*`
+/// link out of it, stops `audit` before cargo-deny starts, also with
+/// `--checkout-config`: cargo-deny would read the file (forever, for
+/// `/dev/zero`) and print a hash of it.
+#[test]
+fn audit_refuses_crate_files_outside_the_checkout_before_cargo_deny() {
+    for extra in [&[][..], &["--checkout-config"][..]] {
+        for case in ["license-file", "build", "license-link"] {
+            let s = setup();
+            std::fs::write(s.outside.join("secret"), "TOKEN=MARKER123\n").unwrap();
+            let manifest = s.checkout.join("Cargo.toml");
+            let (license_file, build) = match case {
+                "license-file" => ("\"/dev/zero\"".to_string(), s.checkout.join("build.rs")),
+                "build" => ("null".to_string(), s.checkout.join("../outside/secret")),
+                _ => {
+                    std::os::unix::fs::symlink(
+                        s.outside.join("secret"),
+                        s.checkout.join("LICENSE"),
+                    )
+                    .unwrap();
+                    ("null".to_string(), s.checkout.join("build.rs"))
+                }
+            };
+            let meta = format!(
+                r#"{{"packages":[{{"name":"p","version":"0.1.0","source":null,"license":null,"license_file":{license_file},"manifest_path":"{}","targets":[{{"kind":["custom-build"],"src_path":"{}"}}]}}],"workspace_members":[],"resolve":{{"nodes":[]}},"version":1}}"#,
+                manifest.display(),
+                build.display()
+            );
+            tool(&s.bin, "cargo", &s.log, &meta);
+            let mut args = vec!["audit"];
+            args.extend_from_slice(extra);
+            let out = run(&s, &s.checkout, &args);
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(!out.status.success(), "{case} {extra:?}: {err}");
+            assert!(
+                err.contains("inside the checkout"),
+                "{case} {extra:?}: {err}"
+            );
+            assert!(!err.contains("MARKER123"), "{case} {extra:?}: {err}");
+            let runs = started(&s);
+            assert!(
+                runs.iter().all(|(_, cmd)| !cmd.starts_with("cargo-deny")),
+                "{case} {extra:?}: {runs:?}"
+            );
+        }
+    }
+}
+
 /// `--checkout-config` keeps the old behaviour: the tools read the
-/// project's own configuration.
+/// project's own configuration. cargo-phurax first runs `cargo metadata`
+/// in the project (with its configuration too) to check the crate files
+/// cargo-deny will open.
 #[test]
 fn audit_with_checkout_config_reads_the_projects_tool_config() {
     let s = setup();
@@ -503,9 +554,11 @@ fn audit_with_checkout_config_reads_the_projects_tool_config() {
     let out = run(&s, &s.checkout, &["audit", "--checkout-config"]);
     assert!(out.status.success(), "{out:?}");
     let runs = started(&s);
-    assert_eq!(runs.len(), 1, "{runs:?}");
+    assert_eq!(runs.len(), 2, "{runs:?}");
     assert_eq!(Path::new(&runs[0].0), s.checkout);
-    assert_eq!(runs[0].1, "cargo-deny deny --locked check");
+    assert!(runs[0].1.contains(" metadata "), "{runs:?}");
+    assert_eq!(Path::new(&runs[1].0), s.checkout);
+    assert_eq!(runs[1].1, "cargo-deny deny --locked check");
 }
 
 /// End to end with the installed cargo-deny (skipped without it): a

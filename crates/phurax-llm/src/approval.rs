@@ -73,6 +73,13 @@ pub struct PendingApproval {
     pub reason: Option<String>,
 }
 
+impl PendingApproval {
+    /// Whether this is the call waiting under `id` and has not expired.
+    pub(crate) fn waits(&self, id: &str) -> bool {
+        self.id == id && self.expires_at > now_secs()
+    }
+}
+
 /// Who decides on calls of `approve` tools.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Mode {
@@ -302,10 +309,12 @@ impl ApprovalStore for MemoryApprovalStore {
 
 #[cfg(feature = "redis")]
 pub(crate) mod redis_store {
-    use std::time::Duration;
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
 
     use phurax_core::{BoxFuture, Config, Error, Result};
-    use phurax_redis::redis::{self, AsyncCommands, aio::ConnectionManager};
+    use phurax_redis::redis::{self, aio::ConnectionManager};
     use sha2::{Digest, Sha256};
 
     use super::{ApprovalStore, Refusal, refused};
@@ -327,11 +336,20 @@ pub(crate) mod redis_store {
     /// `…:llm:approval-owner:<SHA-256 of the caller>`, and
     /// `…:llm:approval-meta:<id>` says where to strike it off when it is
     /// taken. One script checks and stores, so instances never overshoot.
+    ///
+    /// Handed out once also against a Redis writer: the HMAC stops a planted
+    /// run but not an authentic one written back after it was taken. So a
+    /// take leaves `…:llm:approval-taken:<id>` for the rest of the run's
+    /// lifetime, and the instance remembers the ids it took too (which a
+    /// writer cannot delete); a run read back under a taken id is ignored.
+    /// After its lifetime a run is refused by its own `expires_at`.
     pub(crate) struct RedisApprovalStore {
         pub(crate) connection: ConnectionManager,
         pub(crate) binding: Binding,
         /// Runs and bytes in all, runs and bytes of one caller.
         pub(crate) limits: [usize; 4],
+        /// Ids this instance took, until the end of their run's lifetime.
+        pub(crate) taken: Mutex<HashMap<String, Instant>>,
     }
 
     impl RedisApprovalStore {
@@ -341,7 +359,35 @@ pub(crate) mod redis_store {
                 connection,
                 binding,
                 limits: super::LIMITS,
+                taken: Mutex::default(),
             }
+        }
+
+        /// Whether this instance took `id` within its run's lifetime.
+        fn took(&self, id: &str) -> bool {
+            let taken = self.taken.lock().unwrap_or_else(|e| e.into_inner());
+            taken.get(id).is_some_and(|until| *until > Instant::now())
+        }
+
+        /// Remembers that `id` was taken, for `left` (its run's lifetime);
+        /// at most as many ids as runs may wait, the oldest go first.
+        fn remember(&self, id: &str, left: Duration) {
+            let now = Instant::now();
+            let mut taken = self.taken.lock().unwrap_or_else(|e| e.into_inner());
+            if taken.len() >= self.limits[0].max(1) {
+                taken.retain(|_, until| *until > now);
+                while taken.len() >= self.limits[0].max(1) {
+                    let Some(first) = taken
+                        .iter()
+                        .min_by_key(|(_, until)| **until)
+                        .map(|(k, _)| k.clone())
+                    else {
+                        break;
+                    };
+                    taken.remove(&first);
+                }
+            }
+            taken.insert(id.to_string(), now + left);
         }
 
         fn key(&self, id: &str) -> String {
@@ -464,10 +510,23 @@ return 0
 
     /// Takes a run or answer (`KEYS[1]`) and strikes it off the lists
     /// `KEYS[2]` names (`KEYS[3]` all, `KEYS[4]` their bytes; a caller's
-    /// list only under the prefix `ARGV[1]`).
+    /// list only under the prefix `ARGV[1]`). Leaves `KEYS[5]` for the rest
+    /// of its lifetime: a value found under a taken key (written back) is
+    /// deleted and not handed out. Returns the value and the milliseconds
+    /// it had left, or nil.
     pub(crate) const TAKE: &str = r"
 local value = redis.call('GET', KEYS[1])
-if value then redis.call('DEL', KEYS[1]) end
+local left = 0
+if value then
+  left = redis.call('PTTL', KEYS[1])
+  if left <= 0 then left = 86400000 end
+  redis.call('DEL', KEYS[1])
+  if redis.call('EXISTS', KEYS[5]) == 1 then
+    value = false
+  else
+    redis.call('SET', KEYS[5], '1', 'PX', left)
+  end
+end
 local where = redis.call('GET', KEYS[2])
 if where then
   redis.call('DEL', KEYS[2])
@@ -482,7 +541,14 @@ if where then
     end
   end
 end
-return value
+if value then return {value, left} end
+return false
+";
+
+    /// Reads a run or answer (`KEYS[1]`) unless it was taken (`KEYS[2]`).
+    pub(crate) const GET: &str = r"
+if redis.call('EXISTS', KEYS[2]) == 1 then return false end
+return redis.call('GET', KEYS[1])
 ";
 
     pub(crate) fn key(namespace: &str, id: &str) -> String {
@@ -636,9 +702,17 @@ return value
 
         fn get<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<Option<String>>> {
             Box::pin(async move {
+                if self.took(id) {
+                    return Ok(None);
+                }
                 let mut c = self.connection.clone();
                 let key = self.key(id);
-                let value: Option<String> = c.get(&key).await.map_err(Error::internal)?;
+                let value: Option<String> = redis::Script::new(GET)
+                    .key(&key)
+                    .key(self.index(&format!("taken:{id}")))
+                    .invoke_async(&mut c)
+                    .await
+                    .map_err(Error::internal)?;
                 Ok(opened(&self.binding, &key, value))
             })
         }
@@ -647,16 +721,30 @@ return value
             Box::pin(async move {
                 let mut c = self.connection.clone();
                 let key = self.key(id);
-                let value: Option<String> = redis::Script::new(TAKE)
+                let taken: Option<(String, u64)> = redis::Script::new(TAKE)
                     .key(&key)
                     .key(self.index(&format!("meta:{id}")))
                     .key(self.index("all"))
                     .key(self.index("bytes"))
+                    .key(self.index(&format!("taken:{id}")))
                     .arg(self.index("owner:"))
                     .invoke_async(&mut c)
                     .await
                     .map_err(Error::internal)?;
-                Ok(opened(&self.binding, &key, value))
+                let Some((value, left)) = taken else {
+                    return Ok(None);
+                };
+                let value = opened(&self.binding, &key, Some(value));
+                if value.is_none() {
+                    // Not this application's: nothing was taken.
+                    return Ok(None);
+                }
+                // Taken before by this instance: written back since.
+                if self.took(id) {
+                    return Ok(None);
+                }
+                self.remember(id, Duration::from_millis(left));
+                Ok(value)
             })
         }
     }
@@ -1133,15 +1221,11 @@ mod tests {
         s.put_paused("e2", "eve", "x".into(), ttl).await.unwrap();
     }
 
-    /// F-009: the Redis store has the same bounds, for all instances
-    /// together; a taken run frees its place. Needs Docker (a Dev Service
-    /// Redis), skipped without.
+    /// A connection to a Dev Service Redis; `None` without Docker.
     #[cfg(feature = "redis")]
-    #[tokio::test]
-    async fn the_redis_store_bounds_paused_runs() {
+    async fn redis() -> Option<phurax_redis::redis::aio::ConnectionManager> {
         use phurax_core::{Config, Profile};
         use phurax_redis::redis::{self, aio::ConnectionManager};
-        use redis_store::{Binding, RedisApprovalStore};
 
         let config = Config::from_toml_str("", Profile::Test).unwrap();
         let image = phurax_devservices::image(&config, "redis", "redis:7-alpine").unwrap();
@@ -1150,7 +1234,7 @@ mod tests {
             Ok(running) => running,
             Err(e) => {
                 eprintln!("skipped, no Docker: {e}");
-                return;
+                return None;
             }
         };
         let url = format!("redis://{}:{}", running.host, running.port);
@@ -1165,11 +1249,27 @@ mod tests {
         })
         .await
         .unwrap();
+        Some(connection)
+    }
+
+    /// F-009: the Redis store has the same bounds, for all instances
+    /// together; a taken run frees its place. Needs Docker (a Dev Service
+    /// Redis), skipped without.
+    #[cfg(feature = "redis")]
+    #[tokio::test]
+    async fn the_redis_store_bounds_paused_runs() {
+        use phurax_redis::redis;
+        use redis_store::{Binding, RedisApprovalStore};
+
+        let Some(connection) = redis().await else {
+            return;
+        };
         let namespace = format!("approvals-{}-{}", std::process::id(), new_id());
         let store = |namespace: &str| RedisApprovalStore {
             connection: connection.clone(),
             binding: Binding::new(namespace.to_string(), None),
             limits: [4, 1000, 2, 100],
+            taken: Default::default(),
         };
         bounds_paused_runs(&store(&namespace)).await;
         // Another instance sees the same bounds: ann is still at its own.
@@ -1230,6 +1330,94 @@ mod tests {
                 .all(|k| !k.contains("ann") && !k.contains("eve")),
             "{keys:?}"
         );
+        let _: () = redis::cmd("DEL")
+            .arg(&keys)
+            .query_async(&mut c)
+            .await
+            .unwrap();
+    }
+
+    /// F-010: a decided run written back to Redis (an authentic, sealed
+    /// copy read while it waited) is not handed out again: not by the
+    /// instance that took it, not by another one, also when the writer
+    /// deletes the taken marker too (for the instance that took it). Needs
+    /// Docker, skipped without.
+    #[cfg(feature = "redis")]
+    #[tokio::test]
+    async fn a_taken_run_written_back_to_redis_is_not_handed_out_again() {
+        use phurax_redis::redis;
+        use redis_store::{Binding, RedisApprovalStore, key};
+
+        let Some(connection) = redis().await else {
+            return;
+        };
+        let namespace = format!("replant-{}-{}", std::process::id(), new_id());
+        let secret = "MARKER-store-secret-0123456789abcdef";
+        let store = || {
+            RedisApprovalStore::new(
+                connection.clone(),
+                Binding::new(namespace.clone(), Some(secret)),
+            )
+        };
+        let (one, two) = (store(), store());
+        let ttl = Duration::from_secs(60);
+        let id = new_id();
+        one.put_paused(&id, "acme\0sam", "{\"run\":1}".into(), ttl)
+            .await
+            .unwrap();
+        let mut c = connection.clone();
+        let sealed: String = redis::cmd("GET")
+            .arg(key(&namespace, &id))
+            .query_async(&mut c)
+            .await
+            .unwrap();
+        assert_eq!(one.take(&id).await.unwrap().as_deref(), Some("{\"run\":1}"));
+        let plant = |c: &mut redis::aio::ConnectionManager| {
+            let mut c = c.clone();
+            let (k, v) = (key(&namespace, &id), sealed.clone());
+            async move {
+                let _: () = redis::cmd("SET")
+                    .arg(k)
+                    .arg(v)
+                    .query_async(&mut c)
+                    .await
+                    .unwrap();
+            }
+        };
+        plant(&mut c).await;
+        assert_eq!(two.get(&id).await.unwrap(), None);
+        assert_eq!(two.take(&id).await.unwrap(), None);
+        plant(&mut c).await;
+        assert_eq!(one.get(&id).await.unwrap(), None);
+        assert_eq!(one.take(&id).await.unwrap(), None);
+        // The writer deletes the marker as well: the instance that took the
+        // run still knows.
+        plant(&mut c).await;
+        let _: () = redis::cmd("DEL")
+            .arg(format!("phurax:{namespace}:llm:approval-taken:{id}"))
+            .query_async(&mut c)
+            .await
+            .unwrap();
+        assert_eq!(one.get(&id).await.unwrap(), None);
+        assert_eq!(one.take(&id).await.unwrap(), None);
+        // Other runs are untouched.
+        let other = new_id();
+        two.put_paused(&other, "acme\0sam", "{\"run\":2}".into(), ttl)
+            .await
+            .unwrap();
+        assert_eq!(
+            one.get(&other).await.unwrap().as_deref(),
+            Some("{\"run\":2}")
+        );
+        assert_eq!(
+            one.take(&other).await.unwrap().as_deref(),
+            Some("{\"run\":2}")
+        );
+        let keys: Vec<String> = redis::cmd("KEYS")
+            .arg(format!("phurax:{namespace}*"))
+            .query_async(&mut c)
+            .await
+            .unwrap();
         let _: () = redis::cmd("DEL")
             .arg(&keys)
             .query_async(&mut c)

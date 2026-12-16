@@ -62,7 +62,10 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use phurax_core::{Component, Config, Container, Error, Extension, Principal, Profile, Result};
 use serde::Deserialize;
+use serde_json::value::RawValue;
 use serde_json::{Value, json};
+
+use crate::mcp_client::{each_item, object, text as json_str};
 
 use crate::agent::{Agent, AgentSpec, agents};
 
@@ -558,19 +561,35 @@ impl A2aClient {
         if self.config.as_user {
             req = req.on_behalf_of(self.caller(principal)?);
         }
-        let card: Value = req.send_json().await?;
+        // Read as JSON text: only the fields used below are parsed.
+        let card: Box<RawValue> = req.send_json().await?;
+        #[derive(Default, Deserialize)]
+        struct Card<'a> {
+            #[serde(borrow, default)]
+            url: Option<&'a RawValue>,
+            #[serde(borrow, default)]
+            skills: Option<&'a RawValue>,
+            #[serde(borrow, default)]
+            description: Option<&'a RawValue>,
+            #[serde(borrow, default)]
+            name: Option<&'a RawValue>,
+        }
+        #[derive(Default, Deserialize)]
+        struct Skill<'a> {
+            #[serde(borrow, default)]
+            description: Option<&'a RawValue>,
+        }
+        let card: Card = object(Some(&card));
         let unusable = |why: &str| {
             tracing::warn!(agent = %self.name, why, "remote A2A agent is not usable");
             Error::unavailable(format!("A2A agent `{}` is not usable: {why}", self.name))
         };
-        let endpoint = card["url"]
-            .as_str()
-            .ok_or_else(|| unusable("its card has no url"))?;
+        let endpoint = json_str(card.url).ok_or_else(|| unusable("its card has no url"))?;
         // The card is data from the remote: its endpoint must not send us
         // (and the caller's token) anywhere else.
         let url = self
             .rest
-            .url(endpoint)
+            .url(&endpoint)
             .map_err(|_| unusable("its card points to another host"))?;
         let base = self
             .rest
@@ -579,16 +598,14 @@ impl A2aClient {
         if url.origin() != base.origin() {
             return Err(unusable("its card points to another origin"));
         }
-        let skills = card["skills"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|s| s["description"].as_str())
-            .collect::<Vec<_>>()
-            .join(" ");
+        let mut skills = Vec::new();
+        each_item(card.skills, |s| {
+            skills.extend(json_str(object::<Skill>(Some(s)).description));
+        });
+        let skills = skills.join(" ");
         let description = format!(
             "{} {skills}",
-            card["description"].as_str().unwrap_or_default()
+            json_str(card.description).unwrap_or_default()
         )
         .trim()
         .to_string();
@@ -599,7 +616,8 @@ impl A2aClient {
         }
         // The name goes into the tool description as well: checked like
         // it, then kept to a plain name.
-        let raw = card["name"].as_str().unwrap_or(&self.name);
+        let raw = json_str(card.name);
+        let raw = raw.as_deref().unwrap_or(&self.name);
         let scan = phurax_ai::guard::scan(raw);
         if !scan.is_clean() {
             tracing::warn!(agent = %self.name, findings = ?scan.findings, "remote A2A agent name looks like a prompt injection");
@@ -647,10 +665,36 @@ impl A2aClient {
         if self.config.as_user {
             req = req.on_behalf_of(self.caller(principal)?);
         }
-        let answer: Value = req.send_json().await?;
-        if let Some(error) = answer.get("error") {
-            let message: String = error["message"]
-                .as_str()
+        // Read as JSON text: only the fields used below are parsed.
+        let answer: Box<RawValue> = req.send_json().await?;
+        #[derive(Default, Deserialize)]
+        struct Answer<'a> {
+            #[serde(borrow, default, deserialize_with = "crate::mcp_client::present")]
+            error: Option<&'a RawValue>,
+            #[serde(borrow, default)]
+            result: Option<&'a RawValue>,
+        }
+        #[derive(Default, Deserialize)]
+        struct Fields<'a> {
+            #[serde(borrow, default)]
+            kind: Option<&'a RawValue>,
+            #[serde(borrow, default)]
+            message: Option<&'a RawValue>,
+            #[serde(borrow, default)]
+            parts: Option<&'a RawValue>,
+            #[serde(borrow, default)]
+            status: Option<&'a RawValue>,
+            #[serde(borrow, default)]
+            state: Option<&'a RawValue>,
+            #[serde(borrow, default)]
+            artifacts: Option<&'a RawValue>,
+            #[serde(borrow, default)]
+            text: Option<&'a RawValue>,
+        }
+        let answer: Answer = object(Some(&answer));
+        if let Some(error) = answer.error {
+            let message: String = json_str(object::<Fields>(Some(error)).message)
+                .as_deref()
                 .unwrap_or("error")
                 .chars()
                 .take(200)
@@ -660,28 +704,25 @@ impl A2aClient {
                 self.name
             )));
         }
-        let result = &answer["result"];
-        let parts = |v: &Value| {
-            v["parts"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|p| p["text"].as_str())
-                .collect::<Vec<_>>()
-                .join("\n")
+        let result: Fields = object(answer.result);
+        // The texts of the `parts` of an object (a message, an artifact).
+        let parts = |v: Option<&RawValue>| {
+            let mut texts = Vec::new();
+            each_item(object::<Fields>(v).parts, |p| {
+                texts.extend(json_str(object::<Fields>(Some(p)).text));
+            });
+            texts.join("\n")
         };
-        match result["kind"].as_str() {
-            Some("message") => Ok(parts(result)),
+        match json_str(result.kind).as_deref() {
+            Some("message") => Ok(parts(answer.result)),
             Some("task") => {
-                let state = result["status"]["state"].as_str().unwrap_or("unknown");
-                let artifacts = result["artifacts"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .map(parts)
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                let status = parts(&result["status"]["message"]);
+                let status: Fields = object(result.status);
+                let state = json_str(status.state);
+                let state = state.as_deref().unwrap_or("unknown");
+                let mut artifacts = Vec::new();
+                each_item(result.artifacts, |a| artifacts.push(parts(Some(a))));
+                let artifacts = artifacts.join("\n");
+                let status = parts(status.message);
                 match state {
                     "completed" => Ok(if artifacts.is_empty() {
                         status

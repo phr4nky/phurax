@@ -827,6 +827,8 @@ fn cors_layer(cfg: &CorsConfig, profile: Profile) -> Result<Option<CorsLayer>> {
 /// `X-Forwarded-For`, or the `for` of the last RFC 7239 `Forwarded`
 /// element, that is not itself a trusted proxy. With
 /// `http.rate_limit.forwarded_header` only the header named there is read.
+/// Over HTTP/3 it is always the peer: Phurax ends QUIC itself, so no proxy
+/// in front of it wrote those headers.
 /// Without it, a proxy that sends both must name the same client in both; if
 /// they disagree (the proxy wrote one and passed the client's other one on)
 /// the address is the peer's.
@@ -845,7 +847,10 @@ fn client_ip(
         .get::<ConnectInfo<SocketAddr>>()
         .map(|c| c.0.ip().to_canonical())?;
     let is_trusted = |ip: &IpAddr| phurax_core::net::is_trusted_proxy(trusted, *ip);
-    if !is_trusted(&peer) {
+    // HTTP/3: Phurax ends QUIC itself, so a hop in front of the UDP port
+    // only forwards packets and never writes these headers; whatever they
+    // say the client wrote.
+    if !is_trusted(&peer) || req.version() == axum::http::Version::HTTP_3 {
         return Some(peer);
     }
     // Split the raw bytes, not the header as text: a byte that is not text
@@ -931,7 +936,10 @@ fn forwarded_https(req: &Request, trusted: &[phurax_core::IpNet]) -> bool {
     else {
         return false;
     };
-    if !phurax_core::net::is_trusted_proxy(trusted, peer) {
+    // HTTP/3 is always TLS, and its headers come from the client ([`client_ip`]).
+    if !phurax_core::net::is_trusted_proxy(trusted, peer)
+        || req.version() == axum::http::Version::HTTP_3
+    {
         return false;
     }
     // The last element of the raw bytes: one that is not text in a part the
@@ -1408,6 +1416,39 @@ mod tests {
             .insert(ConnectInfo(SocketAddr::new(peer.parse().unwrap(), 4711)));
         let trusted: Vec<phurax_core::IpNet> = trusted.iter().map(|t| t.parse().unwrap()).collect();
         client_ip(&req, &trusted, None)
+    }
+
+    /// Over HTTP/3 the forwarding headers are the client's own (Phurax ends
+    /// QUIC itself): a peer listed as a trusted proxy does not make them the
+    /// client address or the scheme.
+    #[test]
+    fn http3_requests_ignore_forwarding_headers() {
+        let ip = |s: &str| Some(s.parse::<IpAddr>().unwrap());
+        let trusted: Vec<phurax_core::IpNet> = vec!["10.0.0.1".parse().unwrap()];
+        let req = |version| {
+            let mut req = Request::builder()
+                .version(version)
+                .header("x-forwarded-for", "198.51.100.66")
+                .header("forwarded", "for=198.51.100.66;proto=https")
+                .header("x-forwarded-proto", "https")
+                .body(axum::body::Body::empty())
+                .unwrap();
+            req.extensions_mut().insert(ConnectInfo(SocketAddr::new(
+                "10.0.0.1".parse().unwrap(),
+                4711,
+            )));
+            req
+        };
+        let h3 = req(axum::http::Version::HTTP_3);
+        assert_eq!(client_ip(&h3, &trusted, None), ip("10.0.0.1"));
+        for header in [ForwardedHeader::XForwardedFor, ForwardedHeader::Forwarded] {
+            assert_eq!(client_ip(&h3, &trusted, Some(header)), ip("10.0.0.1"));
+        }
+        assert!(!forwarded_https(&h3, &trusted));
+        // Over TCP the trusted proxy is still believed.
+        let h2 = req(axum::http::Version::HTTP_2);
+        assert_eq!(client_ip(&h2, &trusted, None), ip("198.51.100.66"));
+        assert!(forwarded_https(&h2, &trusted));
     }
 
     fn behind(peer: &str, headers: &[(&str, &str)]) -> Option<IpAddr> {

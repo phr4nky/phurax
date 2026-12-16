@@ -38,6 +38,13 @@ impl Account {
         Ok("ok")
     }
 
+    #[post("/admin")]
+    #[roles_allowed("admin")]
+    #[rate_limit(per_hour = 2)]
+    async fn admin(&self) -> Result<&'static str> {
+        Ok("ok")
+    }
+
     #[get("/free")]
     #[authenticated]
     async fn free(&self) -> Result<&'static str> {
@@ -201,5 +208,50 @@ async fn accounts_of_one_address_share_a_budget() {
     assert!(
         statuses[20..].iter().all(|s| s.as_u16() == 429),
         "{statuses:?}"
+    );
+}
+
+/// F-005: requests an account's own limit refuses do not spend the budget
+/// it shares with the other accounts at its address: one account cannot
+/// lock out every other account behind the same NAT or IPv6 network.
+#[phurax::test]
+async fn one_account_cannot_exhaust_its_address() {
+    let app = app("memory").await;
+    let (mallory, victim) = (unique("mallory"), unique("victim"));
+    let mut statuses = Vec::new();
+    // More requests than the shared budget (10 times the limit of 2).
+    for _ in 0..25 {
+        statuses.push(post(&app, "/account/export", Some(&mallory)).await.status());
+    }
+    assert!(
+        statuses[..2].iter().all(|s| s.as_u16() == 200)
+            && statuses[2..].iter().all(|s| s.as_u16() == 429),
+        "{statuses:?}"
+    );
+    assert_eq!(
+        post(&app, "/account/export", Some(&victim)).await.status(),
+        200
+    );
+}
+
+/// F-005: requests the access rule refuses count against the principal
+/// (they stay limited) but not against the budget of its address.
+#[phurax::test]
+async fn forbidden_requests_do_not_exhaust_the_address() {
+    let app = app("memory").await;
+    let mallory = format!("{}; user", unique("mallory"));
+    let admin = format!("{}; admin", unique("admin"));
+    let mut statuses = Vec::new();
+    for _ in 0..25 {
+        statuses.push(post(&app, "/account/admin", Some(&mallory)).await.status());
+    }
+    assert!(
+        statuses[..2].iter().all(|s| s.as_u16() == 403)
+            && statuses[2..].iter().all(|s| s.as_u16() == 429),
+        "{statuses:?}"
+    );
+    assert_eq!(
+        post(&app, "/account/admin", Some(&admin)).await.status(),
+        200
     );
 }

@@ -98,6 +98,11 @@ const MAX_STALE: Duration = Duration::from_secs(60 * 60);
 /// Minimum time between two JWKS/discovery fetches, successful or not.
 const MIN_FETCH_INTERVAL: Duration = Duration::from_secs(5);
 
+/// Largest discovery document or JWKS read from an identity provider.
+pub(crate) const MAX_IDP_DOCUMENT: usize = 1 << 20;
+/// Largest token endpoint answer: three tokens with their claims.
+pub(crate) const MAX_TOKEN_RESPONSE: usize = 256 << 10;
+
 /// Settings under `auth.oidc`.
 #[derive(Clone, Debug, Deserialize)]
 pub struct OidcConfig {
@@ -301,6 +306,26 @@ pub(crate) fn idp_client(
         })
 }
 
+/// The body of an identity provider's answer, at most `max` bytes: a
+/// larger one (declared or sent) is refused before it is buffered, so a
+/// compromised or misbehaving provider cannot exhaust memory.
+pub(crate) async fn read_capped(
+    mut res: reqwest::Response,
+    max: usize,
+) -> std::result::Result<Vec<u8>, String> {
+    if res.content_length().is_some_and(|l| l > max as u64) {
+        return Err(format!("response larger than {max} bytes"));
+    }
+    let mut out = Vec::new();
+    while let Some(chunk) = res.chunk().await.map_err(|e| e.to_string())? {
+        if out.len() + chunk.len() > max {
+            return Err(format!("response larger than {max} bytes"));
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
+}
+
 /// Verifies bearer tokens.
 pub struct Verifier {
     config: OidcConfig,
@@ -457,15 +482,16 @@ impl Verifier {
             "{}/.well-known/openid-configuration",
             self.config.issuer.trim_end_matches('/')
         );
-        let d: Discovery = self
+        let res = self
             .http
             .get(&url)
             .send()
             .await
             .and_then(|r| r.error_for_status())
-            .map_err(|e| Rejected(format!("OIDC discovery failed: {e}")))?
-            .json()
+            .map_err(|e| Rejected(format!("OIDC discovery failed: {e}")))?;
+        let d: Discovery = read_capped(res, MAX_IDP_DOCUMENT)
             .await
+            .and_then(|b| serde_json::from_slice(&b).map_err(|e| e.to_string()))
             .map_err(|e| Rejected(format!("invalid discovery document: {e}")))?;
         if d.issuer.trim_end_matches('/') != self.config.issuer.trim_end_matches('/') {
             return Err(Rejected(format!(
@@ -493,15 +519,16 @@ impl Verifier {
     async fn fetch_keys(&self) -> std::result::Result<(), Rejected> {
         let url = self.jwks_url().await?;
         self.check_scheme("the JWKS URL", &url)?;
-        let set: JwkSet = self
+        let res = self
             .http
             .get(&url)
             .send()
             .await
             .and_then(|r| r.error_for_status())
-            .map_err(|e| Rejected(format!("JWKS fetch failed: {e}")))?
-            .json()
+            .map_err(|e| Rejected(format!("JWKS fetch failed: {e}")))?;
+        let set: JwkSet = read_capped(res, MAX_IDP_DOCUMENT)
             .await
+            .and_then(|b| serde_json::from_slice(&b).map_err(|e| e.to_string()))
             .map_err(|e| Rejected(format!("invalid JWKS: {e}")))?;
         *self.keys.write().await = Some(Keys {
             set,
@@ -1435,6 +1462,130 @@ pub(crate) mod tests {
             seen.try_recv().unwrap(),
             "GET http://login.corp.invalid/realms/main/certs HTTP/1.1"
         );
+    }
+
+    /// A local identity provider that answers every request with `head`
+    /// and then `body`, sent in 64 KiB pieces (chunked when `head` says so).
+    pub(crate) async fn idp_answering(head: String, body: Vec<u8>) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let body = Arc::new(body);
+        tokio::spawn(async move {
+            while let Ok((mut tcp, _)) = listener.accept().await {
+                let (head, body) = (head.clone(), Arc::clone(&body));
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let mut read = 0;
+                    while !buf[..read].windows(4).any(|w| w == b"\r\n\r\n") {
+                        match tcp.read(&mut buf[read..]).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => read += n,
+                        }
+                    }
+                    let chunked = head.contains("transfer-encoding: chunked");
+                    let _ = tcp.write_all(head.as_bytes()).await;
+                    for piece in body.chunks(64 << 10) {
+                        let sent = if chunked {
+                            let mut c = format!("{:x}\r\n", piece.len()).into_bytes();
+                            c.extend_from_slice(piece);
+                            c.extend_from_slice(b"\r\n");
+                            tcp.write_all(&c).await
+                        } else {
+                            tcp.write_all(piece).await
+                        };
+                        if sent.is_err() {
+                            return;
+                        }
+                    }
+                    if chunked {
+                        let _ = tcp.write_all(b"0\r\n\r\n").await;
+                    }
+                    let _ = tcp.shutdown().await;
+                });
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    /// A valid JSON document `json` padded with whitespace to `len` bytes.
+    pub(crate) fn padded(json: &str, len: usize) -> Vec<u8> {
+        let mut body = json.as_bytes().to_vec();
+        body.resize(len.max(json.len()), b' ');
+        body
+    }
+
+    fn json_head(len: Option<usize>) -> String {
+        match len {
+            Some(n) => format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {n}\r\nconnection: close\r\n\r\n"
+            ),
+            None => "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n".into(),
+        }
+    }
+
+    fn local_oidc(issuer: String, jwks_url: Option<String>) -> OidcConfig {
+        OidcConfig {
+            issuer,
+            audience: None,
+            roles_claim: default_roles_claim(),
+            tenant_claim: None,
+            permissions_claim: None,
+            permissions_claim_wildcards: false,
+            jwks_url,
+            leeway: 30,
+            role_mapping: BTreeMap::new(),
+            issuers: BTreeMap::new(),
+            shared_subjects: false,
+            trust_roles: false,
+            id_token_clients: None,
+        }
+    }
+
+    /// F-015: a JWKS larger than `MAX_IDP_DOCUMENT` is refused, whether its
+    /// size is declared or it is streamed without one; it is not buffered.
+    #[tokio::test]
+    async fn an_oversized_jwks_is_refused() {
+        let ok = padded(r#"{"keys":[]}"#, 1024);
+        let big = padded(r#"{"keys":[]}"#, MAX_IDP_DOCUMENT + 1);
+        for (len, body, accepted) in [
+            (Some(ok.len()), ok.clone(), true),
+            (None, ok, true),
+            (Some(big.len()), big.clone(), false),
+            (None, big, false),
+        ] {
+            let base = idp_answering(json_head(len), body).await;
+            let v = Verifier::new_allowing_http(local_oidc(
+                base.clone(),
+                Some(format!("{base}/certs")),
+            ));
+            let result = v.fetch_keys().await;
+            assert_eq!(result.is_ok(), accepted, "{len:?}");
+            if let Err(e) = result {
+                assert!(e.0.contains("larger than"), "{}", e.0);
+                assert!(v.keys.read().await.is_none());
+            }
+        }
+    }
+
+    /// F-015: so is a discovery document larger than `MAX_IDP_DOCUMENT`.
+    #[tokio::test]
+    async fn an_oversized_discovery_document_is_refused() {
+        for (extra, accepted) in [(0, true), (MAX_IDP_DOCUMENT, false)] {
+            // The document names another issuer: a document that is read
+            // ends in the issuer mismatch, an oversized one before it.
+            let doc =
+                r#"{"issuer":"http://other.invalid","jwks_uri":"http://other.invalid/certs"}"#;
+            let body = padded(doc, doc.len() + extra);
+            let base = idp_answering(json_head(Some(body.len())), body).await;
+            let v = Verifier::new_allowing_http(local_oidc(base, None));
+            let err = v.jwks_url().await.unwrap_err().0;
+            if accepted {
+                assert!(err.contains("names issuer"), "{err}");
+            } else {
+                assert!(err.contains("larger than"), "{err}");
+            }
+        }
     }
 
     /// Tests start applications in parallel, and each one writes the realm

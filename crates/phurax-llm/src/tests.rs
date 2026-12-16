@@ -2513,6 +2513,57 @@ mod agents {
         );
     }
 
+    /// F-010: a run past its `expires_at` is gone, also when the store
+    /// still hands it out (a copy written back to Redis after it was
+    /// decided, which the HMAC does not stop): not shown, not decided.
+    #[tokio::test]
+    async fn an_expired_run_is_not_decided_even_if_the_store_returns_it() {
+        let (fake, base) = fake().await;
+        let c = container(config(&base, HUMAN)).await;
+        let llm = c.try_get::<Llm>().unwrap();
+        let agent = Agent::build(&c, APPROVING).await.unwrap();
+        let pending = paused(&fake, &agent, 140).await.pending.unwrap();
+        let store = &llm.inner.approvals;
+        let mut stored: Value =
+            serde_json::from_str(&store.get(&pending.id).await.unwrap().unwrap()).unwrap();
+        stored["pending"]["expires_at"] = json!(crate::approval::now_secs() - 1);
+        store
+            .put(
+                &pending.id,
+                stored.to_string(),
+                std::time::Duration::from_secs(60),
+            )
+            .await
+            .unwrap();
+        let status = |e: Error| e.status().as_u16();
+        assert_eq!(
+            status(
+                agent
+                    .pending_approval(&lead("acme"), &pending.id)
+                    .await
+                    .unwrap_err()
+            ),
+            404
+        );
+        assert_eq!(
+            status(agent.approve(&lead("acme"), &pending.id).await.unwrap_err()),
+            404
+        );
+        assert_eq!(cancelled(140), 0);
+        // Nor a run filed under another id than its own.
+        let pending = paused(&fake, &agent, 141).await.pending.unwrap();
+        let stored = store.get(&pending.id).await.unwrap().unwrap();
+        store
+            .put("apr_other", stored, std::time::Duration::from_secs(60))
+            .await
+            .unwrap();
+        assert_eq!(
+            status(agent.approve(&lead("acme"), "apr_other").await.unwrap_err()),
+            404
+        );
+        assert_eq!(cancelled(141), 0);
+    }
+
     /// F-008: a caller without a tenant is decided only by approvers
     /// without one, also when its budget is booked to a tenant
     /// (`Chat::tenant`); that tenant counts only for a run without a caller.
@@ -4332,13 +4383,19 @@ tools = ["search_tickets", "poisoned", "chatty", "not_offered"]
         );
     }
 
-    /// Callers are told apart by tenant and subject together.
+    /// Callers are told apart by tenant, subject and identity source
+    /// together.
     #[test]
     fn caller_keys_never_collide() {
         use crate::mcp_client::caller_key;
         let p = |tenant: Option<&str>, subject: &str| {
             let mut p = Principal::new(subject, ["support"]);
             p.tenant = tenant.map(String::from);
+            p
+        };
+        let with_claims = |claims: Value| {
+            let mut p = p(Some("a"), "c");
+            p.claims = claims;
             p
         };
         let keys = [
@@ -4348,6 +4405,12 @@ tools = ["search_tickets", "poisoned", "chatty", "not_offered"]
             caller_key(true, Some(&p(Some(""), "c"))),
             caller_key(true, None),
             caller_key(false, None),
+            // F-002: the same tenant and subject from another identity
+            // source (a second issuer, an API key, a client certificate).
+            caller_key(true, Some(&with_claims(json!({"iss": "https://idp-a"})))),
+            caller_key(true, Some(&with_claims(json!({"iss": "https://idp-b"})))),
+            caller_key(true, Some(&with_claims(json!({"auth": "api_key"})))),
+            caller_key(true, Some(&with_claims(json!({"mtls": {}})))),
         ];
         let distinct: std::collections::HashSet<_> = keys.iter().collect();
         assert_eq!(distinct.len(), keys.len(), "{keys:?}");

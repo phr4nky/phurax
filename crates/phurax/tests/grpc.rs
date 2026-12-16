@@ -158,6 +158,13 @@ impl Orders {
         Ok(Empty {})
     }
 
+    #[rpc]
+    #[authenticated]
+    #[rate_limit(per_minute = 1)]
+    async fn limited_own(&self, _request: Empty) -> Result<Empty> {
+        Ok(Empty {})
+    }
+
     /// Counts up to `n`.
     #[rpc]
     #[authenticated]
@@ -439,6 +446,28 @@ async fn deadlines_and_rate_limits() {
     assert_eq!(limited().await.unwrap_err().code, Code::ResourceExhausted);
 }
 
+/// F-005: calls an account's own limit refuses do not spend the budget it
+/// shares with the other accounts at its address, so one account cannot
+/// lock them out.
+#[phurax::test]
+async fn one_account_cannot_exhaust_its_address() {
+    let app = start("").await;
+    let own = |user: &str| {
+        app.grpc("shop.v1.Orders/LimitedOwn")
+            .header(TEST_USER_HEADER, user)
+            .call::<_, Empty>(&Empty {})
+    };
+    own("mallory-grpc").await.unwrap();
+    // More refused calls than the shared budget (10 times the limit).
+    for _ in 0..15 {
+        assert_eq!(
+            own("mallory-grpc").await.unwrap_err().code,
+            Code::ResourceExhausted
+        );
+    }
+    own("victim-grpc").await.unwrap();
+}
+
 #[phurax::test]
 async fn services_are_listed_and_described() {
     let routes: Vec<_> = phurax::web::routes()
@@ -454,7 +483,7 @@ async fn services_are_listed_and_described() {
         ),
         "{routes:?}"
     );
-    assert_eq!(routes.len(), 9);
+    assert_eq!(routes.len(), 10);
 
     let files = phurax::grpc::proto_files();
     let proto = &files["shop.v1.proto"];

@@ -906,6 +906,69 @@ All notable changes to this project are documented here. The format follows
 - `cargo-phurax` runs as `cargo-phurax <command>` as well as `cargo phurax <command>`.
 
 ### Security
+- `#[rate_limit]` on an endpoint that is not `#[permit_all]` let one account lock out every other account at its
+  client address. Its requests kept counting against the budget the address's accounts share after its own limit had
+  refused them. Requests the account's own limit refuses, and requests the access rule refuses with 403, now count
+  only against that account. On public endpoints a principal over its limit no longer spends another address's
+  budget. Applies to REST and gRPC.
+- Answers of the identity provider (OIDC discovery document, JWKS, token endpoint) were read into memory without a
+  size limit. Discovery documents and key sets over 1 MiB and token responses over 256 KiB are now refused before
+  they are buffered. Token verification or the login then fails as when the identity provider is unreachable.
+- Knowledge ingestion charged a PDF page's content to `max_pdf_work_bytes` only by its decoded bytes,
+  although pdf-extract parses it again on every page into objects many times that size. A small content
+  stream shared by many pages, or one page listed again and again in `/Kids`, could make the parser do
+  hundreds of times the budget's work and hold the tenant's PDF slot past the timeout. Each page is now
+  charged what parsing its content builds, as Form XObjects already were at every draw, and such files are
+  refused before parsing.
+- HTTP/2 connections now carry at most 100 requests at once, the same as HTTP/3. Before, hyper's default of 200
+  streams per connection applied, so `http.max_connections_per_client` did not bound how many requests one address
+  could have open (about 51,200 instead of 256). The server also limits streams that are reset before they are
+  accepted, and it sends keep-alive pings every `http.header_read_timeout_secs`, closing connections whose peer
+  does not answer.
+- An open mTLS connection now ends when an intermediate CA certificate in the client's chain expires. Before, only
+  the leaf's expiry was checked between reloads of `client_ca_file` / `client_crl_files`, so requests kept being
+  served after an intermediate had expired. Now the chain is verified again when one of its certificates expires,
+  over TCP and over HTTP/3.
+- Over HTTP/3 the client address is now always the QUIC peer. Phurax terminates QUIC itself, so a hop in front of
+  the UDP port cannot be an HTTP proxy. Before, a client could choose its rate-limit and audit address with
+  `X-Forwarded-For` or `Forwarded` if that hop was listed in `http.rate_limit.trusted_proxies`.
+- MCP client: a remote server's `tools/list` pages were all kept as parsed JSON values before
+  the allow-list was applied, so ten 10 MiB pages could take more than a gigabyte of memory. Each
+  page is now read on its own and only the first definition of each allowed tool is parsed and
+  kept (at most 1 MiB each). Reading stops once every allowed tool is found.
+- MCP and A2A clients: a whole answer (every SSE event, the agent card, `message/send` answers)
+  was parsed into JSON values and the result was cloned, which made a 10 MiB body take about
+  340 MB. Only the reply to the request is read now, other events and unused fields are skipped
+  without being parsed, and the result is no longer cloned. A tool's `structuredContent` over
+  1 MiB gives way to the result's text.
+- Agent approvals: a paused run was not checked against its own `expires_at` when it was shown or
+  decided, and someone who could write to the approval Redis (without `app.store_secret`) could
+  write a decided run's sealed copy back so that it waited again. Expired runs and runs filed under
+  another id are now refused. Taking a run leaves a marker in Redis for the rest of its lifetime,
+  and the instance remembers the ids it took, so a copy written back is not handed out again.
+- LLM providers: error types from a provider (error answers, failed batch requests, stream error
+  events) were logged as they came, so line breaks could forge lines in a text-format log. They
+  are now cut to 64 characters with control characters replaced, like tool names.
+- MCP and A2A clients and the A2A/AG-UI run limit told callers apart by tenant and subject only,
+  so the same subject from two identity sources (a second issuer with `shared_subjects`, an API
+  key or client certificate with the same subject) shared an MCP session, tool list, agent card
+  and run-limit window. The identity source is now part of the key, as for approval replies.
+- `cargo-phurax audit` let cargo-deny read files that a checkout's crates named outside the checkout:
+  a `license-file` or build script with an absolute path or `..`, or a committed `LICENSE*`/`COPYING*`
+  link. cargo-deny then printed a hash of a file anywhere on the machine, or read `/dev/zero` until
+  memory ran out. `audit` now refuses such a project before cargo-deny starts, also with
+  `--checkout-config`.
+- `cargo-phurax audit` without `--checkout-config` passed `[[licenses.clarify]]` `license-files` and
+  `[[bans.build.bypass]]` `allow` paths from the checkout's deny.toml to cargo-deny when they were
+  committed links out of the checkout. cargo-deny then hashed the target and printed the hash. Those
+  entries are now left out with a note, as clarify entries with absolute or `..` paths already were.
+- `cargo-phurax audit` without `--checkout-config` accepted a `[graph] targets` entry from the
+  checkout's deny.toml that was a path to a `.json` target specification. cargo-deny passed it to
+  `cargo fetch --target`, and older cargo versions then read the file outside the checkout and quoted
+  it. Only target triples (letters, digits, `_`, `.`, `-`, not ending in `.json`) are accepted now.
+- `cargo-phurax pki issue` signed certificates with a `ca.key` that git tracks or does not ignore and
+  only printed a warning. A CA key that came with a checkout is held by every reader of the
+  repository. `pki issue` now refuses unless `--allow-unignored` is given, as `pki ca` already did.
 - SQLite: the outbox no longer holds the database write lock while it sends, and an idempotent
   handler no longer runs inside an open write transaction; other writers were blocked for the
   whole send or handler (`database is locked`) and the handler could not write itself.
