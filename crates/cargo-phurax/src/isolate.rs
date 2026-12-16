@@ -334,8 +334,8 @@ fn workspace_root(dir: &Path, doc: &toml_edit::DocumentMut) -> Result<PathBuf> {
 /// valid TOML: a link committed as a member's `Cargo.toml` or as
 /// `Cargo.lock` would otherwise put a line of any file the user can read
 /// (`/proc/self/environ`, a credentials file) into the output of `sbom`
-/// and `audit`.
-pub fn check_workspace(dir: &Path) -> Result<()> {
+/// and `audit`. Returns the checkout's directory.
+pub fn check_workspace(dir: &Path) -> Result<PathBuf> {
     let start = dir.join("Cargo.toml");
     regular_file(&start)?.with_context(|| {
         format!(
@@ -439,7 +439,167 @@ pub fn check_workspace(dir: &Path) -> Result<()> {
             }
         }
     }
-    Ok(())
+    Ok(boundary)
+}
+
+/// A package of the project itself (one without a `source` in `cargo
+/// metadata`: a workspace member or path dependency) and the files of its
+/// manifest that cargo-deny opens.
+#[derive(Debug, Default)]
+struct LocalCrate {
+    name: String,
+    dir: PathBuf,
+    license_file: Option<PathBuf>,
+    build_scripts: Vec<PathBuf>,
+}
+
+/// The project's own packages, from `cargo metadata`, and the checkout
+/// they lie in. cargo-deny reads files in their directories: the
+/// `license-file`, every `LICENSE*` and `COPYING*` entry, the build script
+/// (to hash it), and the paths `[[licenses.clarify]]` and
+/// `[[bans.build.bypass]]` name. It follows links, and quotes the path
+/// with a hash of the content in its output (one that never ends,
+/// `/dev/zero`, it reads forever), so each must lead to a regular file of
+/// the checkout.
+#[derive(Debug, Default)]
+pub struct LocalCrates {
+    /// The checkout, with every link resolved.
+    checkout: PathBuf,
+    crates: Vec<LocalCrate>,
+}
+
+/// Where `path` leads with every link followed, and what is there; `None`
+/// if nothing is (cargo-deny then reads nothing either).
+fn target_of(path: &Path) -> Result<Option<(PathBuf, std::fs::Metadata)>> {
+    let safe = || crate::term::safe(&path.display().to_string());
+    match std::fs::canonicalize(path).and_then(|t| std::fs::metadata(&t).map(|m| (t, m))) {
+        Ok(found) => Ok(Some(found)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("cannot read {}", safe())),
+    }
+}
+
+impl LocalCrates {
+    /// The packages without a `source` in `meta` (`cargo metadata`
+    /// output), in `checkout` (see [`check_workspace`]).
+    pub fn from_metadata(checkout: &Path, meta: &serde_json::Value) -> Result<Self> {
+        let checkout = std::fs::canonicalize(checkout).with_context(|| {
+            format!(
+                "cannot read {}",
+                crate::term::safe(&checkout.display().to_string())
+            )
+        })?;
+        let mut crates = Vec::new();
+        for p in meta["packages"].as_array().into_iter().flatten() {
+            if !p["source"].is_null() {
+                continue;
+            }
+            let Some(dir) = p["manifest_path"]
+                .as_str()
+                .and_then(|m| Path::new(m).parent())
+            else {
+                continue;
+            };
+            let build_scripts = p["targets"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|t| {
+                    t["kind"]
+                        .as_array()
+                        .is_some_and(|k| k.iter().any(|k| k == "custom-build"))
+                })
+                .filter_map(|t| t["src_path"].as_str().map(PathBuf::from))
+                .collect();
+            crates.push(LocalCrate {
+                name: p["name"].as_str().unwrap_or_default().to_string(),
+                dir: dir.to_path_buf(),
+                // Relative to the crate's directory; an absolute one
+                // replaces it, as in cargo-deny.
+                license_file: p["license_file"].as_str().map(|f| dir.join(f)),
+                build_scripts,
+            });
+        }
+        Ok(Self { checkout, crates })
+    }
+
+    /// Whether `path` leads to a regular file of the checkout, or to
+    /// nothing.
+    fn reads_inside(&self, path: &Path) -> Result<bool> {
+        Ok(match target_of(path)? {
+            None => true,
+            Some((target, meta)) => meta.is_file() && target.starts_with(&self.checkout),
+        })
+    }
+
+    /// Refuses a package whose manifest names a `license-file` or build
+    /// script, or whose directory holds a `LICENSE*` or `COPYING*` entry,
+    /// that leads anywhere but to a regular file of the checkout (an
+    /// absolute path, `..`, a link): cargo-deny would read it, hash it and
+    /// quote path and hash. Like [`check_workspace`], also with
+    /// `--checkout-config`: these are files of the checkout, not its
+    /// configuration.
+    pub fn check(&self) -> Result<()> {
+        let refuse = |what: &str, path: &Path| {
+            anyhow::anyhow!(
+                "{} ({what}) does not lead to a regular file inside the checkout ({}): \
+                 cargo-deny would read it and print a hash of its content. Replace it with a \
+                 file in the checkout itself",
+                crate::term::safe(&path.display().to_string()),
+                crate::term::safe(&self.checkout.display().to_string())
+            )
+        };
+        for c in &self.crates {
+            if let Some(f) = &c.license_file
+                && !self.reads_inside(f)?
+            {
+                return Err(refuse("package.license-file", f));
+            }
+            for b in &c.build_scripts {
+                if !self.reads_inside(b)? {
+                    return Err(refuse("package.build", b));
+                }
+            }
+            // cargo-deny takes every entry whose name starts with
+            // `LICENSE` or `COPYING` that is a file once links are
+            // followed, and skips the others.
+            let entries = std::fs::read_dir(&c.dir).with_context(|| {
+                format!(
+                    "cannot read {}",
+                    crate::term::safe(&c.dir.display().to_string())
+                )
+            })?;
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let Some(name) = name.to_str() else {
+                    continue;
+                };
+                if !(name.starts_with("LICENSE") || name.starts_with("COPYING")) {
+                    continue;
+                }
+                let path = entry.path();
+                if let Some((target, meta)) = target_of(&path)?
+                    && meta.is_file()
+                    && !target.starts_with(&self.checkout)
+                {
+                    return Err(refuse("license file", &path));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether the crate-relative path `rel` (one without `..`, `.` or a
+    /// root, see `clarify_reads_inside` in main.rs) leads to a regular file
+    /// of the checkout, or to nothing, in every package of the project
+    /// named `name` (every package if the name is unknown). A package
+    /// from a registry or git is not the checkout's: it is not looked at.
+    pub fn crate_file_inside(&self, name: Option<&str>, rel: &str) -> bool {
+        self.crates
+            .iter()
+            .filter(|c| name.is_none_or(|n| n == c.name))
+            .all(|c| self.reads_inside(&c.dir.join(rel)).unwrap_or(false))
+    }
 }
 
 /// A directory to start cargo from in which it finds none of the project's
@@ -544,6 +704,104 @@ pub fn config_hint(configs: &[PathBuf]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `cargo metadata` output for one package of the project (`c`, no
+    /// `source`) and one from a registry, which is not looked at.
+    fn local_metadata(
+        dir: &Path,
+        license_file: Option<&str>,
+        build: Option<&Path>,
+    ) -> serde_json::Value {
+        let mut targets =
+            vec![serde_json::json!({"kind": ["lib"], "src_path": dir.join("src/lib.rs")})];
+        if let Some(b) = build {
+            targets.push(serde_json::json!({"kind": ["custom-build"], "src_path": b}));
+        }
+        serde_json::json!({"packages": [
+            {"name": "c", "source": null, "manifest_path": dir.join("Cargo.toml"),
+             "license_file": license_file, "targets": targets},
+            {"name": "reg", "source": "registry+https://github.com/rust-lang/crates.io-index",
+             "manifest_path": "/nonexistent/reg/Cargo.toml", "license_file": "/dev/zero",
+             "targets": [{"kind": ["custom-build"], "src_path": "/dev/zero"}]}
+        ]})
+    }
+
+    /// The files of the project's crates that cargo-deny opens (the
+    /// `license-file`, the build script, `LICENSE*`/`COPYING*` entries,
+    /// paths of clarify and bypass entries) must lead to regular files of
+    /// the checkout: an absolute path, `..` out of it or a committed link
+    /// would make cargo-deny read and hash a file outside (or read
+    /// `/dev/zero` forever).
+    #[cfg(unix)]
+    #[test]
+    fn crate_files_cargo_deny_reads_stay_in_the_checkout() {
+        use std::os::unix::fs::symlink;
+        let root = tempfile::tempdir().unwrap();
+        let outside = root.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("secret"), "TOKEN=MARKER123\n").unwrap();
+        let checkout = root.path().join("checkout");
+        let c = checkout.join("crates/c");
+        std::fs::create_dir_all(checkout.join(".git")).unwrap();
+        std::fs::create_dir_all(c.join("src")).unwrap();
+        std::fs::write(checkout.join("LICENSE"), "MIT\n").unwrap();
+        std::fs::write(c.join("LICENSE-MIT"), "MIT\n").unwrap();
+        std::fs::write(c.join("build.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(c.join("README"), "x\n").unwrap();
+        symlink(outside.join("secret"), c.join("lic")).unwrap();
+        // A link to a file of the checkout leads inside it.
+        symlink(checkout.join("LICENSE"), c.join("COPYING")).unwrap();
+        let check = |lf: Option<&str>, build: Option<&Path>| {
+            LocalCrates::from_metadata(&checkout, &local_metadata(&c, lf, build))
+                .unwrap()
+                .check()
+                .map_err(|e| format!("{e:#}"))
+        };
+        for lf in [
+            None,
+            Some("LICENSE-MIT"),
+            Some("../../LICENSE"),
+            Some("missing"),
+        ] {
+            check(lf, Some(&c.join("build.rs"))).unwrap();
+        }
+        for (lf, build) in [
+            (Some("/dev/zero"), None),
+            (Some("../../../outside/secret"), None),
+            (Some(outside.join("secret").to_str().unwrap()), None),
+            (Some("lic"), None),
+            // Inside, but no file: a directory.
+            (Some("src"), None),
+            (None, Some(c.join("../../../outside/secret"))),
+            (None, Some(PathBuf::from("/dev/zero"))),
+            (None, Some(c.join("lic"))),
+        ] {
+            let e = check(lf, build.as_deref()).unwrap_err();
+            assert!(e.contains("inside the checkout"), "{e}");
+            assert!(!e.contains("MARKER123"), "{e}");
+        }
+        // A LICENSE* entry linked outside: cargo-deny finds it by name.
+        symlink(outside.join("secret"), c.join("LICENSE-APACHE")).unwrap();
+        let e = check(None, None).unwrap_err();
+        assert!(
+            e.contains("LICENSE-APACHE") && e.contains("license file"),
+            "{e}"
+        );
+        std::fs::remove_file(c.join("LICENSE-APACHE")).unwrap();
+        // One linked to a device is no file to cargo-deny, which skips it.
+        symlink("/dev/zero", c.join("LICENSE-ZERO")).unwrap();
+        check(None, None).unwrap();
+
+        let local = LocalCrates::from_metadata(&checkout, &local_metadata(&c, None, None)).unwrap();
+        assert!(local.crate_file_inside(Some("c"), "LICENSE-MIT"));
+        assert!(local.crate_file_inside(Some("c"), "missing"));
+        assert!(!local.crate_file_inside(Some("c"), "lic"));
+        assert!(!local.crate_file_inside(None, "lic"));
+        assert!(!local.crate_file_inside(Some("c"), "src"));
+        // Not a package of the project: cargo-deny reads it from the
+        // registry's copy, not from the checkout.
+        assert!(local.crate_file_inside(Some("reg"), "lic"));
+    }
 
     #[test]
     fn cargo_never_starts_inside_the_project() {

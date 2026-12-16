@@ -2954,8 +2954,13 @@ fn parse_checkout_toml(path: &Path, text: &str) -> Result<DocumentMut> {
 /// by cargo-phurax from the project's deny.toml (`source`, if any): its
 /// policy, and in `[advisories]` only the keys in [`DENY_ADVISORY_KEYS`],
 /// so the advisory database is cargo-deny's default (the RustSec
-/// database in `$CARGO_HOME/advisory-dbs`). Also the keys left out.
-fn isolated_deny_config(source: Option<(&Path, &str)>) -> Result<(String, Vec<String>)> {
+/// database in `$CARGO_HOME/advisory-dbs`). Paths it names in the
+/// project's own crates (`local`) must lead to regular files of the
+/// checkout. Also the keys left out.
+fn isolated_deny_config(
+    local: &isolate::LocalCrates,
+    source: Option<(&Path, &str)>,
+) -> Result<(String, Vec<String>)> {
     let mut out = DocumentMut::new();
     let mut dropped = Vec::new();
     let Some((path, text)) = source else {
@@ -2968,8 +2973,15 @@ fn isolated_deny_config(source: Option<(&Path, &str)>) -> Result<(String, Vec<St
             let table = licenses
                 .as_table_like_mut()
                 .with_context(|| format!("{}: [licenses] is not a table", path.display()))?;
-            keep_checkout_clarify(table, &mut dropped);
+            keep_checkout_clarify(local, table, &mut dropped);
             out.insert(key, licenses);
+        } else if key == "bans" {
+            let mut bans = item.clone();
+            let table = bans
+                .as_table_like_mut()
+                .with_context(|| format!("{}: [bans] is not a table", path.display()))?;
+            keep_checkout_bypass(local, table, &mut dropped);
+            out.insert(key, bans);
         } else if DENY_POLICY_TABLES.contains(&key) {
             if key == "graph" {
                 check_deny_targets(path, item)?;
@@ -2996,15 +3008,27 @@ fn isolated_deny_config(source: Option<(&Path, &str)>) -> Result<(String, Vec<St
 }
 
 /// Refuses a `[graph] targets` entry (a target triple, or a table with
-/// one in `triple`) that is empty or starts with `-`: cargo-deny passes
-/// each one on to `cargo fetch --target`, where it would be read as an
-/// option. The error does not quote the entry.
+/// one in `triple`) that is no target triple: empty, starting with `-`, or
+/// with a character other than ASCII letters, digits, `_`, `.` and `-`, or
+/// ending in `.json`. cargo-deny passes each one on to `cargo fetch
+/// --target`, where a leading `-` would be read as an option, and a path
+/// (`/elsewhere/spec.json`) as a target specification file outside the
+/// checkout that rustc reads and quotes in its error. The error does not
+/// quote the entry.
 fn check_deny_targets(path: &Path, graph: &Item) -> Result<()> {
     let Some(targets) = graph.as_table_like().and_then(|t| t.get("targets")) else {
         return Ok(());
     };
     let bad = || anyhow::anyhow!("{}: graph.targets holds a non-target", path.display());
-    let ok = |t: Option<&str>| t.is_some_and(|t| !t.is_empty() && !t.starts_with('-'));
+    let ok = |t: Option<&str>| {
+        t.is_some_and(|t| {
+            !t.is_empty()
+                && !t.starts_with('-')
+                && !t.to_ascii_lowercase().ends_with(".json")
+                && t.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "_.-".contains(c))
+        })
+    };
     if let Some(tables) = targets.as_array_of_tables() {
         for t in tables {
             if !ok(t.get("triple").and_then(Item::as_str)) {
@@ -3027,18 +3051,24 @@ fn check_deny_targets(path: &Path, graph: &Item) -> Result<()> {
 }
 
 /// Leaves in `licenses` only the `clarify` entries whose `license-files`
-/// are plain relative paths. cargo-deny opens each of them (joined to the
-/// crate's directory, which an absolute path replaces) to hash it, and
-/// quotes the path and hash in its output: an absolute path or one with
-/// `..` would make it read a file outside the crates, also one that never
-/// ends (`/dev/zero`). The entries left out are added to `dropped`.
-fn keep_checkout_clarify(licenses: &mut dyn toml_edit::TableLike, dropped: &mut Vec<String>) {
+/// are plain relative paths that lead to regular files of the checkout in
+/// the project's own crates (`local`). cargo-deny opens each of them
+/// (joined to the crate's directory, which an absolute path replaces) to
+/// hash it, and quotes the path and hash in its output: an absolute path,
+/// one with `..` or a link would make it read a file outside the crates,
+/// also one that never ends (`/dev/zero`). The entries left out are added
+/// to `dropped`.
+fn keep_checkout_clarify(
+    local: &isolate::LocalCrates,
+    licenses: &mut dyn toml_edit::TableLike,
+    dropped: &mut Vec<String>,
+) {
     let Some(clarify) = licenses.get_mut("clarify") else {
         return;
     };
     let mut i = 0;
     let mut keep = |entry: Option<&dyn toml_edit::TableLike>| {
-        let ok = entry.is_some_and(clarify_reads_inside);
+        let ok = entry.is_some_and(|e| paths_read_inside(local, e, "license-files"));
         if !ok {
             let name = entry
                 .and_then(|e| e.get("crate"))
@@ -3062,19 +3092,78 @@ fn keep_checkout_clarify(licenses: &mut dyn toml_edit::TableLike, dropped: &mut 
     }
 }
 
-/// Whether every `license-files` path of a `[[licenses.clarify]]` entry
-/// stays in the crate's directory: relative, without `..`, `.` or a root
-/// or drive prefix.
-fn clarify_reads_inside(entry: &dyn toml_edit::TableLike) -> bool {
-    let Some(files) = entry.get("license-files") else {
+/// Leaves in `bans` only the `build.bypass` entries whose `allow` paths
+/// are plain relative paths that lead to regular files of the checkout in
+/// the project's own crates (`local`): cargo-deny hashes an allowed file
+/// that has a `checksum` (following a link) and prints the hash when it
+/// differs. The entries left out are added to `dropped`.
+fn keep_checkout_bypass(
+    local: &isolate::LocalCrates,
+    bans: &mut dyn toml_edit::TableLike,
+    dropped: &mut Vec<String>,
+) {
+    let Some(build) = bans.get_mut("build").and_then(Item::as_table_like_mut) else {
+        return;
+    };
+    let Some(bypass) = build.get_mut("bypass") else {
+        return;
+    };
+    let mut i = 0;
+    let mut keep = |entry: Option<&dyn toml_edit::TableLike>| {
+        let ok = entry.is_some_and(|e| paths_read_inside(local, e, "allow"));
+        if !ok {
+            let name = entry
+                .and_then(|e| e.get("crate").or_else(|| e.get("name")))
+                .and_then(|c| c.as_str())
+                .map(|c| format!(" ({c})"))
+                .unwrap_or_default();
+            dropped.push(format!("bans.build.bypass[{i}]{name}"));
+        }
+        i += 1;
+        ok
+    };
+    match bypass {
+        Item::ArrayOfTables(entries) => entries.retain(|t| keep(Some(t))),
+        Item::Value(Value::Array(entries)) => {
+            entries.retain(|v| keep(v.as_inline_table().map(|t| t as _)));
+        }
+        _ => {
+            build.remove("bypass");
+            dropped.push("bans.build.bypass".to_string());
+        }
+    }
+}
+
+/// The crate name of a cargo-deny package spec entry (`crate = "name"`,
+/// `"name@version"`, `"name:version"`, or `name = "name"`), if it has one.
+fn spec_name(entry: &dyn toml_edit::TableLike) -> Option<&str> {
+    if let Some(spec) = entry.get("crate").and_then(|c| c.as_str()) {
+        return spec.split(['@', ':']).next();
+    }
+    entry.get("name").and_then(|n| n.as_str())
+}
+
+/// Whether every path in the list `key` of a `[[licenses.clarify]]` or
+/// `[[bans.build.bypass]]` entry stays in the crate's directory: relative,
+/// without `..`, `.` or a root or drive prefix, and leading (links
+/// followed) to a regular file of the checkout, or to nothing, in each of
+/// the project's own crates the entry names (`local`).
+fn paths_read_inside(
+    local: &isolate::LocalCrates,
+    entry: &dyn toml_edit::TableLike,
+    key: &str,
+) -> bool {
+    let Some(files) = entry.get(key) else {
         return true;
     };
+    let name = spec_name(entry);
     let plain = |p: &str| {
         !p.is_empty()
             && !p.contains('\\')
             && Path::new(p)
                 .components()
                 .all(|c| matches!(c, std::path::Component::Normal(_)))
+            && local.crate_file_inside(name, p)
     };
     let path_of = |f: &Value| {
         f.as_inline_table()
@@ -3334,7 +3423,7 @@ fn audit(checkout_config: bool) -> Result<()> {
     let lock = project_lockfile(&dir)?;
     // cargo-deny runs cargo on the manifests itself, also with
     // `--checkout-config`.
-    isolate::check_workspace(&dir)?;
+    let checkout = isolate::check_workspace(&dir)?;
     // The tools themselves, run as cargo runs a subcommand (first argument
     // its name), not `cargo deny`: the checkout's aliases cannot redirect
     // them.
@@ -3349,6 +3438,13 @@ fn audit(checkout_config: bool) -> Result<()> {
         )
     };
     if let Some(deny) = installed_tool("cargo-deny") {
+        // The files of the project's crates that cargo-deny opens (license
+        // files, build scripts) are checked like the manifests, also with
+        // `--checkout-config`; for that the metadata is made either way.
+        let metadata = cargo_metadata(&["--locked"], checkout_config)?;
+        let local =
+            isolate::LocalCrates::from_metadata(&checkout, &serde_json::from_slice(&metadata)?)?;
+        local.check()?;
         // Both files live until cargo-deny has finished.
         let files = if checkout_config {
             None
@@ -3356,8 +3452,10 @@ fn audit(checkout_config: bool) -> Result<()> {
             let source = project_deny_config(&dir)?
                 .map(|p| fsx::read_checkout(&p).map(|t| (p, t)))
                 .transpose()?;
-            let (config, dropped) =
-                isolated_deny_config(source.as_ref().map(|(p, t)| (p.as_path(), t.as_str())))?;
+            let (config, dropped) = isolated_deny_config(
+                &local,
+                source.as_ref().map(|(p, t)| (p.as_path(), t.as_str())),
+            )?;
             if let Some((p, _)) = &source {
                 note_dropped(p, &dropped);
             }
@@ -3368,11 +3466,7 @@ fn audit(checkout_config: bool) -> Result<()> {
                     term::safe(&p.display().to_string())
                 );
             }
-            let meta = TempFile::create(
-                "cargo-phurax-metadata",
-                "json",
-                &cargo_metadata(&["--locked"], false)?,
-            )?;
+            let meta = TempFile::create("cargo-phurax-metadata", "json", &metadata)?;
             let config = TempFile::create("cargo-phurax-deny", "toml", config.as_bytes())?;
             Some((meta, config))
         };
@@ -3550,7 +3644,8 @@ mod tests {
              git-fetch-with-cli = true, ignore = [\"RUSTSEC-2000-0001\", \"RUSTSEC-2000-0003\"] }\n\
              licenses.allow = [\"MIT\"]\nbans.multiple-versions = \"deny\"\nwhatever = 1\n",
         ] {
-            let (out, dropped) = isolated_deny_config(Some((p, text))).unwrap();
+            let (out, dropped) =
+                isolated_deny_config(&Default::default(), Some((p, text))).unwrap();
             for bad in [
                 "db-path",
                 "db-urls",
@@ -3576,14 +3671,22 @@ mod tests {
             }
         }
         // No deny.toml: cargo-deny's defaults.
-        assert_eq!(isolated_deny_config(None).unwrap().0.trim(), "");
+        assert_eq!(
+            isolated_deny_config(&Default::default(), None)
+                .unwrap()
+                .0
+                .trim(),
+            ""
+        );
         // Not TOML: refused, not passed on.
-        assert!(isolated_deny_config(Some((p, "[advisories"))).is_err());
+        assert!(isolated_deny_config(&Default::default(), Some((p, "[advisories"))).is_err());
     }
 
-    /// A `[graph] targets` entry of the checkout's deny.toml that is empty
-    /// or starts with `-` is refused: cargo-deny passes each one on to
-    /// `cargo fetch --target`, where it would be read as an option.
+    /// A `[graph] targets` entry of the checkout's deny.toml that is no
+    /// target triple is refused: cargo-deny passes each one on to `cargo
+    /// fetch --target`, where a leading `-` would be read as an option and
+    /// a path or `.json` name as a target specification file (outside the
+    /// checkout) that rustc reads and quotes.
     #[test]
     fn isolated_deny_config_refuses_targets_that_read_as_options() {
         use super::isolated_deny_config;
@@ -3600,8 +3703,16 @@ mod tests {
             "graph.targets = [\"--config=x\"]\n",
             "graph = { targets = [\"--config=x\"] }\n",
             "[[graph.targets]]\ntriple = \"--config=x\"\n",
+            "[graph]\ntargets = [\"/etc/--config/spec.json\"]\n",
+            "[graph]\ntargets = [\"--config.json\"]\n",
+            "[graph]\ntargets = [\"x86_64-unknown-linux-gnu.json\"]\n",
+            "[graph]\ntargets = [\"x86_64-unknown-linux-gnu.JSON\"]\n",
+            "[graph]\ntargets = [\"../--config/x86_64-unknown-linux-gnu\"]\n",
+            "[graph]\ntargets = [\"--config\\\\x\"]\n",
+            "[graph]\ntargets = [{ triple = \"/tmp/--config.json\" }]\n",
+            "[graph]\ntargets = [\"x86_64 --config\"]\n",
         ] {
-            let err = isolated_deny_config(Some((p, text)))
+            let err = isolated_deny_config(&Default::default(), Some((p, text)))
                 .map(|(out, _)| out)
                 .expect_err(text);
             let err = format!("{err:#}");
@@ -3612,9 +3723,11 @@ mod tests {
             "[graph]\ntargets = [\"x86_64-unknown-linux-gnu\", \
              { triple = \"aarch64-apple-darwin\", features = [\"neon\"] }]\n",
             "[[graph.targets]]\ntriple = \"x86_64-unknown-linux-gnu\"\n",
+            "[graph]\ntargets = [\"thumbv7em-none-eabihf\", \"wasm32-wasip1\", \"x86_64-pc-windows-msvc\"]\n",
+            "[graph]\ntargets = [\"aarch64-unknown-linux-gnu_ilp32\", \"x86_64-unknown-linux-gnu.2.17\"]\n",
             "[graph]\nall-features = true\n",
         ] {
-            let (out, _) = isolated_deny_config(Some((p, text))).unwrap();
+            let (out, _) = isolated_deny_config(&Default::default(), Some((p, text))).unwrap();
             assert!(out.contains("graph"), "{out}");
         }
     }
@@ -3640,7 +3753,7 @@ mod tests {
             license-files = [{ path = \"./LICENSE\", hash = 0 }]\n\
             [[licenses.clarify]]\ncrate = \"odd\"\nexpression = \"MIT\"\nlicense-files = \"/etc/passwd\"\n\
             [[licenses.clarify]]\ncrate = \"nopath\"\nexpression = \"MIT\"\nlicense-files = [{ hash = 0 }]\n";
-        let (out, dropped) = isolated_deny_config(Some((p, text))).unwrap();
+        let (out, dropped) = isolated_deny_config(&Default::default(), Some((p, text))).unwrap();
         let doc: toml_edit::DocumentMut = out.parse().unwrap();
         let kept = doc["licenses"]["clarify"].as_array_of_tables().unwrap();
         assert_eq!(kept.len(), 1, "{out}");
@@ -3666,17 +3779,89 @@ mod tests {
         let text = "licenses.clarify = [\
             { crate = \"a\", expression = \"MIT\", license-files = [{ path = \"LICENSE\", hash = 1 }] },\
             { crate = \"b\", expression = \"MIT\", license-files = [{ path = \"/dev/zero\", hash = 0 }] }]\n";
-        let (out, dropped) = isolated_deny_config(Some((p, text))).unwrap();
+        let (out, dropped) = isolated_deny_config(&Default::default(), Some((p, text))).unwrap();
         assert!(!out.contains("/dev/zero") && out.contains("\"a\""), "{out}");
         assert_eq!(dropped, ["licenses.clarify[1] (b)"]);
 
         // `clarify` that is no list at all is left out whole.
-        let (out, dropped) =
-            isolated_deny_config(Some((p, "[licenses]\nclarify = \"/dev/zero\"\n"))).unwrap();
+        let (out, dropped) = isolated_deny_config(
+            &Default::default(),
+            Some((p, "[licenses]\nclarify = \"/dev/zero\"\n")),
+        )
+        .unwrap();
         assert!(!out.contains("/dev/zero"), "{out}");
         assert_eq!(dropped, ["licenses.clarify"]);
         // `licenses` that is no table is refused.
-        assert!(isolated_deny_config(Some((p, "licenses = 1\n"))).is_err());
+        assert!(isolated_deny_config(&Default::default(), Some((p, "licenses = 1\n"))).is_err());
+    }
+
+    /// A `[[licenses.clarify]]` `license-files` path or a
+    /// `[[bans.build.bypass]]` `allow` path that is plain but a committed
+    /// link out of the checkout in one of the project's crates: the entry is
+    /// left out (cargo-deny would open it, following the link, and print a
+    /// hash of the file). So is a bypass path that is not plain.
+    #[cfg(unix)]
+    #[test]
+    fn isolated_deny_config_drops_entries_naming_links_out_of_the_checkout() {
+        use super::isolated_deny_config;
+        let root = tempfile::tempdir().unwrap();
+        let outside = root.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("secret"), "TOKEN=MARKER123\n").unwrap();
+        let checkout = root.path().join("checkout");
+        let c = checkout.join("c");
+        std::fs::create_dir_all(checkout.join(".git")).unwrap();
+        std::fs::create_dir_all(&c).unwrap();
+        std::fs::write(c.join("LICENSE"), "MIT\n").unwrap();
+        std::fs::write(c.join("tool.sh"), "#!/bin/sh\n").unwrap();
+        std::os::unix::fs::symlink(outside.join("secret"), c.join("notes.txt")).unwrap();
+        let meta = serde_json::json!({"packages": [
+            {"name": "c", "source": null, "manifest_path": c.join("Cargo.toml"),
+             "license_file": null, "targets": []}]});
+        let local = crate::isolate::LocalCrates::from_metadata(&checkout, &meta).unwrap();
+        let p = std::path::Path::new("deny.toml");
+        let text = "[licenses]\nallow = [\"MIT\"]\n\
+            [[licenses.clarify]]\ncrate = \"c\"\nexpression = \"MIT\"\n\
+            license-files = [{ path = \"LICENSE\", hash = 1 }]\n\
+            [[licenses.clarify]]\ncrate = \"c@0.1.0\"\nexpression = \"MIT\"\n\
+            license-files = [{ path = \"notes.txt\", hash = 1 }]\n\
+            [[licenses.clarify]]\ncrate = \"registry-crate\"\nexpression = \"MIT\"\n\
+            license-files = [{ path = \"notes.txt\", hash = 1 }]\n\
+            [bans]\nmultiple-versions = \"deny\"\n\
+            [bans.build]\ninclude-workspace = true\n\
+            [[bans.build.bypass]]\ncrate = \"c\"\nallow = [{ path = \"tool.sh\", checksum = \"00\" }]\n\
+            [[bans.build.bypass]]\nname = \"c\"\nallow = [{ path = \"notes.txt\", checksum = \"00\" }]\n\
+            [[bans.build.bypass]]\ncrate = \"c:0.1\"\nallow = [{ path = \"../outside/secret\" }]\n\
+            [[bans.build.bypass]]\ncrate = \"c\"\nbuild-script = \"00\"\n";
+        let (out, dropped) = isolated_deny_config(&local, Some((p, text))).unwrap();
+        let doc: toml_edit::DocumentMut = out.parse().unwrap();
+        let clarify = doc["licenses"]["clarify"].as_array_of_tables().unwrap();
+        // The registry crate's entry stays: its files are not the checkout's.
+        assert_eq!(clarify.len(), 2, "{out}");
+        let bypass = doc["bans"]["build"]["bypass"].as_array_of_tables().unwrap();
+        assert_eq!(bypass.len(), 2, "{out}");
+        assert!(
+            out.contains("tool.sh") && out.contains("build-script"),
+            "{out}"
+        );
+        assert!(out.contains("multiple-versions"), "{out}");
+        assert!(!out.contains("outside"), "{out}");
+        assert_eq!(
+            dropped,
+            [
+                "licenses.clarify[1] (c@0.1.0)",
+                "bans.build.bypass[1] (c)",
+                "bans.build.bypass[2] (c:0.1)"
+            ]
+        );
+        // `bypass` that is no list is left out whole.
+        let (out, dropped) =
+            isolated_deny_config(&local, Some((p, "[bans.build]\nbypass = \"/dev/zero\"\n")))
+                .unwrap();
+        assert!(!out.contains("/dev/zero"), "{out}");
+        assert_eq!(dropped, ["bans.build.bypass"]);
+        // `bans` that is no table is refused.
+        assert!(isolated_deny_config(&local, Some((p, "bans = 1\n"))).is_err());
     }
 
     /// What cargo-deny and cargo-audit print reaches the terminal with
@@ -3736,7 +3921,10 @@ mod tests {
         let p = std::path::Path::new("deny.toml");
         let text = "[licenses]\nallow = []\nPATH=/usr/bin\0TOKEN=MARKER123\0HOME=/x\n";
         let errors = [
-            format!("{:#}", isolated_deny_config(Some((p, text))).unwrap_err()),
+            format!(
+                "{:#}",
+                isolated_deny_config(&Default::default(), Some((p, text))).unwrap_err()
+            ),
             format!("{:#}", audit_toml_ignores(p, text).unwrap_err()),
         ];
         for e in errors {

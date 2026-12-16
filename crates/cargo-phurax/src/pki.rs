@@ -526,17 +526,31 @@ fn not_committable(dir: &Path, key: &Path, allow: bool) -> Result<Option<String>
 /// CA's trust accepts.
 ///
 /// In a git work tree: git tracks it, git does not ignore it (`git add -A`
-/// would commit it), or git cannot tell (fail closed: warn rather than
-/// stay silent). Outside one git cannot tell where it came from: a key in a
+/// would commit it), or git cannot tell (fail closed). These are refused
+/// unless `allow` (`--allow-unignored`), as [`not_committable`] refuses to
+/// write a key there: a CA key committed to the checkout is one its every
+/// reader holds. Outside one git cannot tell where it came from: a key in a
 /// Cargo project may have come with a downloaded source archive (a crate
-/// package, a zip of the repository) and is warned about too. Anywhere, a
-/// key other users can read is not one `pki ca` wrote (it writes the key
-/// for the owner only).
-fn tracked_ca_key(dir: &Path) -> Option<String> {
-    let dir = dir.canonicalize().ok()?;
+/// package, a zip of the repository) and is warned about. Anywhere, a key
+/// other users can read is not one `pki ca` wrote (it writes the key for
+/// the owner only): warned about too.
+fn tracked_ca_key(dir: &Path, allow: bool) -> Result<Option<String>> {
+    let Ok(dir) = dir.canonicalize() else {
+        return Ok(None);
+    };
     let key = dir.join("ca.key");
-    let problem = match work_tree(&dir) {
-        Some((root, git_dir)) => git_provenance(&root, &git_dir, &key),
+    let tree = work_tree(&dir);
+    if let Some((root, git_dir)) = &tree
+        && let Some(problem) = git_provenance(root, git_dir, &key)
+    {
+        let text = ca_key_problem(&key, &problem);
+        if !allow {
+            bail!("{text} (--allow-unignored signs with it anyway)");
+        }
+        return Ok(Some(format!("warning: {text}\n\n")));
+    }
+    let problem = match tree {
+        Some(_) => None,
         None => dir
             .ancestors()
             .find(|d| d.join("Cargo.toml").is_file())
@@ -550,15 +564,16 @@ fn tracked_ca_key(dir: &Path) -> Option<String> {
             }),
     }
     .or_else(|| readable_by_others(&key));
-    Some(
-        crate::term::safe(&format!(
-            "warning: {} {}. Trust only a CA you created: create one outside the repository \
-         (`pki ca --dir`), trust that one, and keep its key out of the repository and its \
-         history.",
-            key.display(),
-            problem?
-        )) + "\n\n",
-    )
+    Ok(problem.map(|p| format!("warning: {}\n\n", ca_key_problem(&key, &p))))
+}
+
+/// What [`tracked_ca_key`] says about `key`; names come from the checkout.
+fn ca_key_problem(key: &Path, problem: &str) -> String {
+    crate::term::safe(&format!(
+        "{} {problem}. Trust only a CA you created: create one outside the repository (`pki ca \
+         --dir`), trust that one, and keep its key out of the repository and its history.",
+        key.display()
+    ))
 }
 
 /// [`tracked_ca_key`] in the git work tree `root`.
@@ -720,7 +735,7 @@ pub fn issue(
     };
     let ca_cert = read("ca.crt")?;
     let ca_key = CaKey::read(&read("ca.key")?)?;
-    let tracked = tracked_ca_key(dir);
+    let tracked = tracked_ca_key(dir, allow_unignored)?;
     let mut params = rcgen::CertificateParams::new(names.clone())?;
     params.distinguished_name = rcgen::DistinguishedName::new();
     params
@@ -914,7 +929,16 @@ mod tests {
             out.contains("warning") && out.contains("could not tell"),
             "{out}"
         );
-        // `pki issue` cannot tell where that CA key came from: it warns.
+        // `pki issue` cannot tell where that CA key came from: it refuses,
+        // and warns when allowed.
+        let err = issue(&dir, "a.internal", &[], Usage::Server, 30, false)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("could not tell whether it tracks") && err.contains("--allow-unignored"),
+            "{err}"
+        );
+        assert!(!dir.join("a.internal.key").exists(), "nothing signed");
         let out = issue(&dir, "a.internal", &[], Usage::Server, 30, true).unwrap();
         assert!(
             out.contains("ca.key is in a git work tree and git could not tell whether it tracks"),
@@ -923,10 +947,12 @@ mod tests {
         fs::remove_dir_all(repo).unwrap();
     }
 
-    /// `pki issue` reads the CA only from regular files, and warns when
-    /// git tracks the CA key or does not ignore it.
+    /// `pki issue` reads the CA only from regular files, and refuses to
+    /// sign with a CA key git tracks or does not ignore (a CA that came
+    /// with the checkout, whose every reader can sign with it), unless
+    /// `--allow-unignored`, which warns instead.
     #[test]
-    fn issue_reads_the_ca_from_regular_files_and_warns_when_it_is_committed() {
+    fn issue_reads_the_ca_from_regular_files_and_refuses_a_committed_ca_key() {
         let dir = tmp();
         ca(&dir, "test CA", 30, false, false).unwrap();
         #[cfg(unix)]
@@ -995,6 +1021,14 @@ mod tests {
         let pki = repo.join("pki");
         ca(&pki, "test CA", 30, false, true).unwrap();
         // Untracked but not ignored: the next `git add -A` commits it.
+        let err = issue(&pki, "c.internal", &[], Usage::Server, 30, false)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("ca.key is in a git work tree and not ignored"),
+            "{err}"
+        );
+        assert!(!pki.join("c.internal.key").exists(), "nothing signed");
         let out = issue(&pki, "c.internal", &[], Usage::Server, 30, true).unwrap();
         assert!(
             out.contains("ca.key is in a git work tree and not ignored"),
@@ -1004,11 +1038,24 @@ mod tests {
         fs::write(repo.join(".gitignore"), "/pki/\n").unwrap();
         let out = issue(&pki, "d.internal", &[], Usage::Server, 30, false).unwrap();
         assert!(!out.contains("warning"), "{out}");
-        // Committed (as by a checkout that ships its CA): warned even though
-        // .gitignore covers it.
+        // Committed (as by a checkout that ships its CA): refused even
+        // though .gitignore covers it, warned with --allow-unignored.
         assert!(git(&["add", "-f", "pki/ca.key"]));
+        let err = issue(&pki, "e.internal", &[], Usage::Server, 30, false)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("ca.key is committed to git")
+                && err.contains("Trust only a CA you created")
+                && err.contains("--allow-unignored"),
+            "{err}"
+        );
+        assert!(!pki.join("e.internal.key").exists(), "nothing signed");
         let out = issue(&pki, "e.internal", &[], Usage::Server, 30, true).unwrap();
-        assert!(out.contains("ca.key is committed to git"), "{out}");
+        assert!(
+            out.starts_with("warning:") && out.contains("ca.key is committed to git"),
+            "{out}"
+        );
         fs::remove_dir_all(repo).unwrap();
     }
 
