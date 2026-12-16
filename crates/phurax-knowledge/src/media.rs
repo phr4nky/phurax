@@ -922,7 +922,8 @@ fn unlzw(input: &[u8], max: usize, early_change: bool) -> Option<Vec<u8>> {
 /// in a content stream draws the named XObject of the current resources,
 /// and an XObject without its own resources uses the caller's.
 ///
-/// The parser decodes and parses each drawn XObject again at every draw,
+/// The parser decodes and parses a page's content again on every page that
+/// lists it and each drawn XObject again at every draw,
 /// loads each font again for every name a page selects it by (parsing its
 /// CMaps and Type1 program, filling a map entry for every code of its
 /// `/ToUnicode`, held until the next page, building a simple font's
@@ -974,9 +975,14 @@ fn check_pages(
         work.page_codes = [0; 256];
         work.page_misses = [0; 256];
         // Parsing the content builds far more than its bytes: what it
-        // builds must fit before it is parsed (here and by the parser).
+        // builds must fit before it is parsed (here and by the parser),
+        // and is charged on every page that lists it, as an XObject is at
+        // every draw. Charged only by its decoded bytes, one small stream
+        // shared by many pages (or one page listed again in `/Kids`) was
+        // parsed hundreds of times the budget (F-003).
         let size = load::parsed_size(&content, true);
         work.hold(size)?;
+        work.charge(size)?;
         let steps = Rc::new(steps_of(&content, size));
         work.charge(steps.kept)?;
         work.stream(None, &steps, resources, &mut Vec::new())?;
@@ -4467,6 +4473,77 @@ mod tests {
                 .expect_err(&format!("{node} {page} passed the checks"));
             assert!(matches!(err, Refused::Work(_)), "{node} {page}: {err:?}");
         }
+    }
+
+    /// F-003: pdf-extract decodes and parses a page's content again on
+    /// every page that lists it. The checks held its parsed size but
+    /// charged only its decoded bytes: twenty pages sharing one Flate
+    /// stream of 128 KiB of path operators (about 19 MiB parsed, each)
+    /// passed with 64 MiB, and parsing them built about 380 MiB, twice. A
+    /// page listed again and again in `/Kids` is the same.
+    #[test]
+    fn shared_page_content_is_charged_on_every_page() {
+        let small = PdfLimits {
+            work_bytes: 64 * MIB,
+            ..limits()
+        };
+        let paths = b"0 0 m\n".repeat(MIB / 8 / 6);
+        let page = "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R >>";
+        // Its parsing builds more than its decoded bytes, a page fits.
+        assert!(load::parsed_size(&paths, true) > 100 * paths.len());
+        checks(&pages_pdf("", page, 1, &paths).table("/Root 1 0 R"), small).unwrap();
+        // Twenty pages sharing it.
+        let err = checks(&pages_pdf("", page, 20, &paths).table("/Root 1 0 R"), small)
+            .expect_err("twenty pages sharing one content stream passed the checks");
+        assert!(matches!(err, Refused::Work(_)), "{err:?}");
+        // One page listed twenty times in /Kids.
+        let mut pdf = Pdf::new();
+        pdf.obj(1, b"<< /Type /Catalog /Pages 2 0 R >>")
+            .obj(
+                2,
+                format!(
+                    "<< /Type /Pages /Kids [{}] /Count 20 >>",
+                    vec!["3 0 R"; 20].join(" ")
+                )
+                .as_bytes(),
+            )
+            .obj(3, page.as_bytes())
+            .stream(4, "/Filter /FlateDecode", &zlib(&paths));
+        // lopdf visits at most as many kids as the file has objects.
+        for n in 10..40 {
+            pdf.obj(n, b"0");
+        }
+        let bytes = pdf.table("/Root 1 0 R");
+        let doc = pdf_extract::Document::load_mem(&bytes).unwrap();
+        assert_eq!(doc.page_iter().count(), 20);
+        let err = checks(&bytes, small).expect_err("a page listed twenty times passed the checks");
+        assert!(matches!(err, Refused::Work(_)), "{err:?}");
+        // An ordinary document of many pages, each with its own text, is
+        // read with the same budget.
+        let mut pdf = Pdf::new();
+        let kids: Vec<String> = (0..50).map(|i| format!("{} 0 R", 100 + 2 * i)).collect();
+        pdf.obj(1, b"<< /Type /Catalog /Pages 2 0 R >>")
+            .obj(
+                2,
+                format!("<< /Type /Pages /Kids [{}] /Count 50 >>", kids.join(" ")).as_bytes(),
+            )
+            .obj(5, FONT.as_bytes());
+        for i in 0..50u32 {
+            let text = format!("BT /F1 12 Tf 72 720 Td (Page number {i}) Tj ET");
+            pdf.obj(
+                100 + 2 * i,
+                format!(
+                    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents {} 0 R \
+                     /Resources << /Font << /F1 5 0 R >> >> >>",
+                    101 + 2 * i
+                )
+                .as_bytes(),
+            )
+            .stream(101 + 2 * i, "/Filter /FlateDecode", &zlib(text.as_bytes()));
+        }
+        let text = extract(&pdf.table("/Root 1 0 R"), small).unwrap();
+        assert!(text.contains("Page number 0"), "{text:?}");
+        assert!(text.contains("Page number 49"), "{text:?}");
     }
 
     /// Appends an object with the header `header` (`n 0 obj ... endobj`)
