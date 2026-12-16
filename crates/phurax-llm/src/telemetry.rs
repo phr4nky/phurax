@@ -177,8 +177,8 @@ pub(crate) fn agent(name: &str, model: Option<&str>) -> Span {
 pub(crate) fn tool(name: &str, call_id: &str, kind: &'static str) -> Span {
     // Both come from the model: bounded, and without line breaks or other
     // control characters (a text log writes span fields as they are).
-    let name = from_model(name);
-    let call_id = from_model(call_id);
+    let name = untrusted(name);
+    let call_id = untrusted(call_id);
     tracing::info_span!(
         "gen_ai.tool",
         otel.name = %format_args!("execute_tool {name}"),
@@ -192,10 +192,11 @@ pub(crate) fn tool(name: &str, call_id: &str, kind: &'static str) -> Span {
     )
 }
 
-/// A name the model chose, fit for a span: at most 64 characters, control
-/// characters and line or paragraph separators replaced by `?`, so it
-/// cannot forge a line in a text log.
-fn from_model(value: &str) -> String {
+/// A value the model or a provider chose (a tool name, an error type), fit
+/// for a span or log field: at most 64 characters, control characters and
+/// line or paragraph separators replaced by `?`, so it cannot forge a line
+/// in a text log.
+pub(crate) fn untrusted(value: &str) -> String {
     value
         .chars()
         .take(64)
@@ -224,11 +225,11 @@ mod tests {
     #[test]
     fn names_from_the_model_hold_no_line_breaks() {
         assert_eq!(
-            from_model("lookup\n2026-12-13T00:00:00Z  INFO phurax::audit: MARKER\r\u{2028}\u{1b}"),
+            untrusted("lookup\n2026-12-13T00:00:00Z  INFO phurax::audit: MARKER\r\u{2028}\u{1b}"),
             "lookup?2026-12-13T00:00:00Z  INFO phurax::audit: MARKER???"
         );
-        assert_eq!(from_model(&"x".repeat(100)).len(), 64);
-        assert_eq!(from_model("get_order"), "get_order");
+        assert_eq!(untrusted(&"x".repeat(100)).len(), 64);
+        assert_eq!(untrusted("get_order"), "get_order");
         // As the compact text log writes it: one line per event.
         #[derive(Clone, Default)]
         struct Buf(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);

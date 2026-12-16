@@ -75,7 +75,8 @@ pub(crate) const RUNS_PER_MINUTE: u32 = 30;
 /// Callers a [`RunLimit`] keeps at most.
 const MAX_CALLERS: usize = 10_000;
 
-/// A fixed one-minute window of runs per caller (its tenant and subject),
+/// A fixed one-minute window of runs per caller (its tenant, subject and
+/// identity source),
 /// for the transports that start agent runs (A2A, AG-UI). `0`: no limit.
 /// At most [`MAX_CALLERS`] callers are kept: with more within a minute, the
 /// one whose window began first is forgotten.
@@ -97,8 +98,14 @@ impl RunLimit {
         if self.per_minute == 0 {
             return true;
         }
-        let who = serde_json::to_string(&(&principal.tenant, &principal.subject))
-            .unwrap_or_else(|_| principal.subject.clone());
+        // The same subject from another identity source is someone else
+        // (as for paused runs, [`identity_source`]): its own window.
+        let who = serde_json::to_string(&(
+            &principal.tenant,
+            &principal.subject,
+            identity_source(principal),
+        ))
+        .unwrap_or_else(|_| principal.subject.clone());
         let minute = std::time::Duration::from_secs(60);
         let now = std::time::Instant::now();
         let mut runs = self.runs.lock().unwrap_or_else(|e| e.into_inner());
@@ -1368,7 +1375,9 @@ impl Agent {
             .await?
             .ok_or_else(|| Error::not_found("no tool call waits for approval under this id"))?;
         let paused: Paused = serde_json::from_str(&value).map_err(Error::internal)?;
-        if paused.pending.agent != self.spec.name {
+        // Past its expiry a run is gone, also when a store still hands it
+        // out (a copy written back to Redis after it was decided).
+        if paused.pending.agent != self.spec.name || !paused.pending.waits(id) {
             return Err(Error::not_found(
                 "no tool call waits for approval under this id",
             ));
@@ -1427,6 +1436,11 @@ impl Agent {
             .await?
             .ok_or_else(|| Error::not_found("no tool call waits for approval under this id"))?;
         let paused: Paused = serde_json::from_str(&value).map_err(Error::internal)?;
+        if paused.pending.agent != self.spec.name || !paused.pending.waits(id) {
+            return Err(Error::not_found(
+                "no tool call waits for approval under this id",
+            ));
+        }
         let outcome = match decision {
             Decision::Approve => "approved",
             Decision::Reject(_) => "rejected",
@@ -1691,7 +1705,7 @@ fn implicit_auto_approval(
 /// for another source with an `auth` claim of its own; else the marker of
 /// the framework's own authenticators (`auth`: an API key, a signed link)
 /// or a client certificate (`mtls`); empty for test identities.
-fn identity_source(p: &Principal) -> String {
+pub(crate) fn identity_source(p: &Principal) -> String {
     let claim = |name: &str| p.claims.get(name).and_then(serde_json::Value::as_str);
     if let Some(iss) = claim("iss") {
         format!("iss={iss}")
@@ -2034,8 +2048,8 @@ mod tests {
         assert!(err.contains("#[agent] OrderAgent"), "{err}");
     }
 
-    /// K68: runs over A2A and AG-UI are limited per caller (tenant and
-    /// subject), not for everyone together.
+    /// K68: runs over A2A and AG-UI are limited per caller (tenant,
+    /// subject and identity source), not for everyone together.
     #[test]
     fn runs_are_limited_per_caller() {
         let limit = RunLimit::new(2);
@@ -2048,6 +2062,14 @@ mod tests {
         assert!(!limit.allow(&sam));
         assert!(limit.allow(&ann));
         assert!(limit.allow(&sam_globex));
+        // F-002: the same subject from another identity source (a second
+        // issuer, an API key) has a window of its own.
+        let mut sam_issuer = sam.clone();
+        sam_issuer.claims = serde_json::json!({"iss": "https://other-idp"});
+        let mut sam_key = sam.clone();
+        sam_key.claims = serde_json::json!({"auth": "api_key"});
+        assert!(limit.allow(&sam_issuer));
+        assert!(limit.allow(&sam_key));
         let off = RunLimit::new(0);
         assert!((0..100).all(|_| off.allow(&sam)));
     }

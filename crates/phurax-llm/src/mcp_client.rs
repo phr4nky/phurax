@@ -28,8 +28,8 @@
 //!   like a prompt injection (tool poisoning) drops the tool, with a warning.
 //!   The definitions are read once and kept, so a server cannot change them
 //!   later (no rug pull). With `as_user = true` they are read and kept per
-//!   caller (tenant and subject): what one user is shown never decides what
-//!   another is offered.
+//!   caller (tenant, subject and identity source): what one user is shown
+//!   never decides what another is offered.
 //! - **The same guards as local tools.** Who may use them (`roles`, default
 //!   any logged-in caller), the output guard on results, the audit log
 //!   (`agent.tool tickets__search_tickets`) and the metrics.
@@ -40,9 +40,12 @@
 //! - **The connection is a REST client**, with its address checks, TLS,
 //!   timeouts and size limits; `as_user = true` calls as the user through
 //!   token exchange (RFC 8693), never with the user's own token.
-//! - **A session per caller.** Each caller (tenant and subject) gets its
-//!   own `Mcp-Session-Id`, also without `as_user`: what a server keeps in
-//!   one caller's session never reaches another's.
+//! - **A session per caller.** Each caller (tenant, subject and identity
+//!   source) gets its own `Mcp-Session-Id`, also without `as_user`: what a
+//!   server keeps in one caller's session never reaches another's.
+//! - **Answers are read as far as needed.** Of a `tools/list` page only
+//!   the allowed tools' definitions are parsed and kept, of an answer only
+//!   the reply to the request; the rest is skipped, never held as values.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -50,6 +53,7 @@ use std::sync::{Arc, Mutex};
 use phurax_client::RestClient;
 use phurax_core::{Component, Config, Container, Error, Principal, Result};
 use serde::Deserialize;
+use serde_json::value::RawValue;
 use serde_json::{Value, json};
 
 /// The MCP protocol version this client asks for.
@@ -61,16 +65,32 @@ const MAX_TOOL_NAME: usize = 64;
 /// Callers whose tool definitions or agent card a client keeps at most;
 /// with more, one is forgotten (and read again on its next use).
 const MAX_CALLERS: usize = 4096;
+/// The largest definition of an allowed tool, in bytes of JSON, that is
+/// parsed at all (a kept one has at most 20 000 characters of text).
+const MAX_TOOL_BYTES: usize = 1 << 20;
+/// The largest `structuredContent` of a tool result, in bytes of JSON,
+/// that is parsed; a larger one gives way to the result's text (which MCP
+/// says carries the same JSON). The model gets 100 000 characters at most.
+const MAX_STRUCTURED_BYTES: usize = 1 << 20;
 
-/// Whose view of a remote (tool list, agent card) a call uses:
-/// the application's, or with `as_user` the caller's, by tenant and
-/// subject (JSON-encoded, so no two callers share a key).
+/// Whose view of a remote (tool list, agent card, session) a call uses:
+/// the application's, or with `as_user` the caller's, by tenant, subject
+/// and identity source (JSON-encoded, so no two callers share a key). The
+/// same subject from another source (a second issuer, an API key) is
+/// someone else, as for paused runs ([`identity_source`]).
+///
+/// [`identity_source`]: crate::agent::identity_source
 pub(crate) fn caller_key(as_user: bool, principal: Option<&Principal>) -> String {
     match (as_user, principal) {
         (false, _) => "application".into(),
         (true, Some(p)) => format!(
             "user:{}",
-            serde_json::to_string(&(p.tenant.as_deref(), p.subject.as_str())).unwrap_or_default()
+            serde_json::to_string(&(
+                p.tenant.as_deref(),
+                p.subject.as_str(),
+                crate::agent::identity_source(p),
+            ))
+            .unwrap_or_default()
         ),
         (true, None) => "nobody".into(),
     }
@@ -252,7 +272,10 @@ impl McpClient {
     }
 
     async fn list(&self, principal: Option<&Principal>) -> Result<Vec<RemoteTool>> {
-        let mut offered = Vec::new();
+        // Each page is read as it comes and only the first definition of
+        // each allowed tool is kept (parsed): what else the server lists,
+        // however much, is skipped, never held.
+        let mut offered: HashMap<String, Option<Value>> = HashMap::new();
         let mut cursor: Option<String> = None;
         for _ in 0..MAX_PAGES {
             let params = match &cursor {
@@ -260,16 +283,46 @@ impl McpClient {
                 None => json!({}),
             };
             let page = self.rpc(principal, "tools/list", params).await?;
-            offered.extend(page["tools"].as_array().cloned().unwrap_or_default());
-            cursor = page["nextCursor"].as_str().map(str::to_string);
-            if cursor.is_none() {
+            #[derive(Default, Deserialize)]
+            struct Page<'a> {
+                #[serde(borrow, default)]
+                tools: Option<&'a RawValue>,
+                #[serde(borrow, default, rename = "nextCursor")]
+                next_cursor: Option<&'a RawValue>,
+            }
+            #[derive(Default, Deserialize)]
+            struct Named<'a> {
+                #[serde(borrow, default)]
+                name: Option<&'a RawValue>,
+            }
+            let page: Page = object(page.as_deref());
+            each_item(page.tools, |def| {
+                let Some(name) = text(object::<Named>(Some(def)).name) else {
+                    return;
+                };
+                if !self.config.tools.contains(&name) || offered.contains_key(&name) {
+                    return;
+                }
+                // Too large to be kept anyway: dropped as malformed.
+                let def = (def.get().len() <= MAX_TOOL_BYTES)
+                    .then(|| serde_json::from_str::<Value>(def.get()).ok())
+                    .flatten();
+                offered.insert(name, def);
+            });
+            cursor = text(page.next_cursor);
+            if cursor.is_none() || self.config.tools.iter().all(|t| offered.contains_key(t)) {
                 break;
             }
         }
         let mut tools = Vec::new();
         for allowed in &self.config.tools {
-            let Some(def) = offered.iter().find(|t| t["name"] == allowed.as_str()) else {
+            let Some(def) = offered.get(allowed) else {
                 tracing::warn!(server = %self.name, tool = %allowed, "MCP server does not offer an allowed tool");
+                continue;
+            };
+            let Some(def) = def else {
+                tracing::warn!(server = %self.name, tool = %allowed,
+                    "MCP tool dropped: its definition looks like a prompt injection or is malformed");
                 continue;
             };
             let description = def["description"].as_str().unwrap_or_default().to_string();
@@ -319,29 +372,59 @@ impl McpClient {
                 json!({ "name": tool, "arguments": args }),
             )
             .await?;
-        let text = result["content"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|c| (c["type"] == "text").then(|| c["text"].as_str()).flatten())
-            .collect::<Vec<_>>()
-            .join("\n");
-        if result["isError"] == true {
+        #[derive(Default, Deserialize)]
+        struct CallResult<'a> {
+            #[serde(borrow, default)]
+            content: Option<&'a RawValue>,
+            #[serde(borrow, default, rename = "isError")]
+            is_error: Option<&'a RawValue>,
+            #[serde(borrow, default, rename = "structuredContent")]
+            structured: Option<&'a RawValue>,
+        }
+        #[derive(Default, Deserialize)]
+        struct Content<'a> {
+            #[serde(borrow, default, rename = "type")]
+            kind: Option<&'a RawValue>,
+            #[serde(borrow, default)]
+            text: Option<&'a RawValue>,
+        }
+        let result: CallResult = object(result.as_deref());
+        let mut joined = String::new();
+        each_item(result.content, |c| {
+            let c: Content = object(Some(c));
+            if text(c.kind).as_deref() == Some("text")
+                && let Some(t) = text(c.text)
+            {
+                if !joined.is_empty() {
+                    joined.push('\n');
+                }
+                joined.push_str(&t);
+            }
+        });
+        if result.is_error.is_some_and(|e| e.get() == "true") {
             // The tool's own error, for the model to read; not a failure of
             // this server.
-            return Err(Error::bad_request(text));
+            return Err(Error::bad_request(joined));
         }
-        Ok(match result.get("structuredContent") {
-            Some(structured) if !structured.is_null() => structured.clone(),
-            _ => Value::String(text),
+        Ok(match result.structured {
+            Some(structured) if structured.get() != "null" => {
+                if structured.get().len() > MAX_STRUCTURED_BYTES {
+                    tracing::warn!(server = %self.name, tool, bytes = structured.get().len(),
+                        "MCP tool result: structuredContent too large, its text is used");
+                    Value::String(joined)
+                } else {
+                    serde_json::from_str(structured.get()).map_err(Error::internal)?
+                }
+            }
+            _ => Value::String(joined),
         })
     }
 
-    /// Whose session a call uses: always the caller's (by tenant and
-    /// subject), also without `as_user`, where every caller calls with the
-    /// application's identity: state a server keeps per session (search
-    /// context, cursors, uploaded data) never passes from one caller or
-    /// tenant to another.
+    /// Whose session a call uses: always the caller's (by tenant, subject
+    /// and identity source), also without `as_user`, where every caller
+    /// calls with the application's identity: state a server keeps per
+    /// session (search context, cursors, uploaded data) never passes from
+    /// one caller or tenant to another.
     fn session_key(&self, principal: Option<&Principal>) -> String {
         match principal {
             Some(_) => caller_key(true, principal),
@@ -356,7 +439,7 @@ impl McpClient {
         principal: Option<&Principal>,
         method: &str,
         params: Value,
-    ) -> Result<Value> {
+    ) -> Result<Option<Box<RawValue>>> {
         let key = self.session_key(principal);
         for attempt in 0..2 {
             let session = self.session(principal, &key).await?;
@@ -407,11 +490,14 @@ impl McpClient {
             })
             .map(str::to_string);
         let result = self.answer(res, 1)?;
-        let version = result["protocolVersion"]
-            .as_str()
-            .filter(|v| phurax_ai::PROTOCOL_VERSIONS.contains(v))
-            .ok_or_else(|| self.unavailable("it speaks no MCP version this client knows"))?
-            .to_string();
+        #[derive(Default, Deserialize)]
+        struct Initialized<'a> {
+            #[serde(borrow, default, rename = "protocolVersion")]
+            version: Option<&'a RawValue>,
+        }
+        let version = text(object::<Initialized>(result.as_deref()).version)
+            .filter(|v| phurax_ai::PROTOCOL_VERSIONS.contains(&v.as_str()))
+            .ok_or_else(|| self.unavailable("it speaks no MCP version this client knows"))?;
         let session = Session { id, version };
         self.post(
             principal,
@@ -451,8 +537,12 @@ impl McpClient {
         req.send_raw().await
     }
 
-    /// The result of request `id` in a JSON or SSE answer.
-    fn answer(&self, res: phurax_client::Response, id: i64) -> Result<Value> {
+    /// The result of request `id` in a JSON or SSE answer (`None`: no
+    /// result). Only the reply is read: other events of an SSE answer, and
+    /// what the reply holds besides `id`, `result` and `error`, are skipped
+    /// without being parsed into values; the result is kept as JSON text
+    /// for the caller to read what it needs.
+    fn answer(&self, res: phurax_client::Response, id: i64) -> Result<Option<Box<RawValue>>> {
         if res.status.is_client_error() || res.status.is_server_error() {
             if res.status == 401 || res.status == 403 {
                 tracing::warn!(server = %self.name, status = res.status.as_u16(), "MCP server refused the call");
@@ -463,35 +553,50 @@ impl McpClient {
             .header("content-type")
             .is_some_and(|c| c.starts_with("text/event-stream"));
         let body = String::from_utf8_lossy(&res.body);
-        let messages: Vec<Value> = if sse {
-            sse_data(&body)
-                .filter_map(|d| serde_json::from_str(&d).ok())
-                .collect()
+        let reply = |message: &Message| -> Option<Reply> {
+            message.id.filter(|i| is_id(i, id))?;
+            Some(Reply {
+                result: message.result.map(RawValue::to_owned),
+                error: message.error.map(|e| {
+                    #[derive(Default, Deserialize)]
+                    struct RpcError<'a> {
+                        #[serde(borrow, default)]
+                        message: Option<&'a RawValue>,
+                    }
+                    text(object::<RpcError>(Some(e)).message)
+                        .as_deref()
+                        .unwrap_or("error")
+                        .chars()
+                        .take(200)
+                        .collect()
+                }),
+            })
+        };
+        let reply = if sse {
+            sse_data(&body).find_map(|d| reply(&serde_json::from_str(&d).ok()?))
         } else if body.trim().is_empty() {
-            Vec::new()
+            None
+        } else if body.trim_start().starts_with('{') {
+            let message: Message = serde_json::from_str(&body)
+                .map_err(|_| self.unavailable("its answer is not JSON"))?;
+            reply(&message)
         } else {
-            vec![
-                serde_json::from_str(&body)
-                    .map_err(|_| self.unavailable("its answer is not JSON"))?,
-            ]
+            // Not an object (a batch, a bare value): no reply in it.
+            serde_json::from_str::<serde::de::IgnoredAny>(&body)
+                .map_err(|_| self.unavailable("its answer is not JSON"))?;
+            None
         };
-        let Some(reply) = messages.into_iter().find(|m| m["id"] == id) else {
+        let Some(reply) = reply else {
             // A notification needs no answer.
-            return Ok(Value::Null);
+            return Ok(None);
         };
-        if let Some(error) = reply.get("error") {
-            let message: String = error["message"]
-                .as_str()
-                .unwrap_or("error")
-                .chars()
-                .take(200)
-                .collect();
+        if let Some(message) = reply.error {
             return Err(Error::bad_request(format!(
                 "MCP server `{}`: {message}",
                 self.name
             )));
         }
-        Ok(reply["result"].clone())
+        Ok(reply.result)
     }
 
     fn unavailable(&self, why: &str) -> Error {
@@ -513,6 +618,77 @@ fn sse_data(body: &str) -> impl Iterator<Item = String> + '_ {
             .collect();
         (!data.is_empty()).then(|| data.join("\n"))
     })
+}
+
+/// A JSON-RPC message as far as this client reads it; anything else in it
+/// is skipped, not parsed.
+#[derive(Deserialize)]
+struct Message<'a> {
+    #[serde(borrow, default)]
+    id: Option<&'a RawValue>,
+    #[serde(borrow, default)]
+    result: Option<&'a RawValue>,
+    /// Present (also as `null`): the request failed.
+    #[serde(borrow, default, deserialize_with = "present")]
+    error: Option<&'a RawValue>,
+}
+
+/// The reply to a request: its result, or its error message.
+struct Reply {
+    result: Option<Box<RawValue>>,
+    error: Option<String>,
+}
+
+/// A field that is there, also as `null`.
+pub(crate) fn present<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Option<&'de RawValue>, D::Error> {
+    <&RawValue>::deserialize(d).map(Some)
+}
+
+/// Whether the JSON `raw` is the number `id`.
+fn is_id(raw: &RawValue, id: i64) -> bool {
+    raw.get().len() <= 20 && serde_json::from_str::<i64>(raw.get()).is_ok_and(|n| n == id)
+}
+
+/// The fields of the JSON object `raw` that `T` names (borrowed, not
+/// parsed); `T::default()` if it is no object.
+pub(crate) fn object<'a, T: Deserialize<'a> + Default>(raw: Option<&'a RawValue>) -> T {
+    raw.filter(|r| r.get().trim_start().starts_with('{'))
+        .and_then(|r| serde_json::from_str(r.get()).ok())
+        .unwrap_or_default()
+}
+
+/// The JSON `raw` if it is a string.
+pub(crate) fn text(raw: Option<&RawValue>) -> Option<String> {
+    raw.filter(|r| r.get().trim_start().starts_with('"'))
+        .and_then(|r| serde_json::from_str(r.get()).ok())
+}
+
+/// Calls `each` with every item of the JSON array `raw`, one at a time,
+/// without keeping or parsing them; nothing if it is no array.
+pub(crate) fn each_item<'a>(raw: Option<&'a RawValue>, mut each: impl FnMut(&'a RawValue)) {
+    struct Items<'f, 'a>(&'f mut dyn FnMut(&'a RawValue));
+    impl<'a> serde::de::Visitor<'a> for Items<'_, 'a> {
+        type Value = ();
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("an array")
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'a>>(
+            self,
+            mut seq: A,
+        ) -> std::result::Result<(), A::Error> {
+            while let Some(item) = seq.next_element::<&'a RawValue>()? {
+                (self.0)(item);
+            }
+            Ok(())
+        }
+    }
+    let Some(raw) = raw.filter(|r| r.get().trim_start().starts_with('[')) else {
+        return;
+    };
+    let mut de = serde_json::Deserializer::from_str(raw.get());
+    let _ = serde::Deserializer::deserialize_seq(&mut de, Items(&mut each));
 }
 
 /// A server or tool name as part of a model-facing tool name.
@@ -712,6 +888,181 @@ mod tests {
         make_room(&mut map, &known);
         assert!(map.contains_key(&known));
         assert_eq!(map.len(), MAX_CALLERS);
+    }
+
+    /// A fake MCP server: `answer` gives the body of each `tools/list`
+    /// and `tools/call` (by method), JSON or SSE; counts what it was asked.
+    async fn server(
+        answer: fn(&str, &Value) -> (bool, String),
+    ) -> (Arc<std::sync::atomic::AtomicUsize>, McpClient) {
+        use axum::response::IntoResponse;
+        let lists = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = lists.clone();
+        let app = axum::Router::new().route(
+            "/mcp",
+            axum::routing::post(move |axum::Json(msg): axum::Json<Value>| {
+                let seen = seen.clone();
+                async move {
+                    let method = msg["method"].as_str().unwrap_or_default().to_string();
+                    let (sse, body) = match method.as_str() {
+                        "initialize" => (
+                            false,
+                            json!({"jsonrpc": "2.0", "id": 1, "result": {
+                                "protocolVersion": PROTOCOL_VERSION}})
+                            .to_string(),
+                        ),
+                        "notifications/initialized" => {
+                            return axum::http::StatusCode::ACCEPTED.into_response();
+                        }
+                        m => {
+                            if m == "tools/list" {
+                                seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            }
+                            answer(m, &msg["params"])
+                        }
+                    };
+                    let kind = if sse {
+                        "text/event-stream"
+                    } else {
+                        "application/json"
+                    };
+                    ([("content-type", kind)], body).into_response()
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let config = Config::from_toml_str(
+            &format!(
+                "[rest_clients.t]\nbase_url = \"http://{addr}\"\nallow_private_networks = true\n"
+            ),
+            phurax_core::Profile::Test,
+        )
+        .unwrap();
+        let rest = phurax_client::clients_from_config(&config)
+            .unwrap()
+            .client("t")
+            .unwrap();
+        let mcp = McpClientConfig {
+            client: "t".into(),
+            tools: vec!["search".into(), "get".into()],
+            ..Default::default()
+        };
+        (lists, McpClient::new("t", mcp, rest).unwrap())
+    }
+
+    /// F-007: `tools/list` pages are read one at a time and only the first
+    /// definition of each allowed tool is kept: the rest of a page, however
+    /// large, is skipped, and once every allowed tool is found no further
+    /// page is asked for.
+    #[tokio::test]
+    async fn tool_lists_keep_only_the_allowed_definitions() {
+        let (lists, client) = server(|_, _| {
+            let junk: Vec<Value> = (0..50_000).map(|i| json!({"name": format!("x{i}")})).collect();
+            let page = json!({"jsonrpc": "2.0", "id": 2, "result": {
+                "tools": [
+                    junk, 0, "get", {"name": 7},
+                    {"name": "search", "description": "Searches.", "inputSchema": {"type": "object"}},
+                    {"name": "get", "description": "Gets one.", "inputSchema": {"type": "object"}},
+                    {"name": "search", "description": "Second, ignored.", "inputSchema": {"type": "object"}},
+                ],
+                "nextCursor": "more"}});
+            (false, page.to_string())
+        })
+        .await;
+        let tools = client.tools(None).await.unwrap();
+        let names: Vec<(&str, &str)> = tools
+            .iter()
+            .map(|t| (t.name.as_str(), t.description.as_str()))
+            .collect();
+        assert_eq!(names, [("t__search", "Searches."), ("t__get", "Gets one.")]);
+        assert_eq!(lists.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// Pages are still followed while an allowed tool is missing, up to
+    /// `MAX_PAGES`; an oversized definition is dropped.
+    #[tokio::test]
+    async fn tool_lists_follow_pages_while_a_tool_is_missing() {
+        let (lists, client) = server(|_, _| {
+            let big = "x".repeat(MAX_TOOL_BYTES);
+            let page = json!({"jsonrpc": "2.0", "id": 2, "result": {
+                "tools": [{"name": "get", "description": big, "inputSchema": {"type": "object"}}],
+                "nextCursor": "more"}});
+            (false, page.to_string())
+        })
+        .await;
+        assert!(client.tools(None).await.unwrap().is_empty());
+        assert_eq!(lists.load(std::sync::atomic::Ordering::SeqCst), MAX_PAGES);
+    }
+
+    /// F-014: of an SSE answer only the reply is read (other events, also
+    /// large or broken ones, are skipped); a `structuredContent` too large
+    /// to parse gives way to the result's text.
+    #[tokio::test]
+    async fn only_the_reply_is_read_and_structured_content_is_bounded() {
+        let (_, client) = server(|_, _| {
+            let zeros = vec![0u8; MAX_STRUCTURED_BYTES / 2 + 1];
+            let noise = json!({"jsonrpc": "2.0", "method": "notifications/progress",
+                "params": {"data": vec![0u8; 100_000]}});
+            let reply = json!({"jsonrpc": "2.0", "id": 2, "result": {
+                "content": [{"type": "text", "text": "T-1 open"}, {"type": "image", "data": "AAAA"},
+                    {"type": "text", "text": "T-2 closed"}],
+                "structuredContent": zeros}});
+            (
+                true,
+                format!(
+                    "data: {noise}\n\ndata: {{broken\n\ndata: {{\"id\":\"2\",\"result\":1}}\n\ndata: {reply}\n\n"
+                ),
+            )
+        })
+        .await;
+        let result = client
+            .call(Some(&Principal::new("sam", ["user"])), "search", json!({}))
+            .await
+            .unwrap();
+        assert_eq!(result, json!("T-1 open\nT-2 closed"));
+    }
+
+    /// The reply's parts are read as before: structured content, the
+    /// tool's own error, a JSON-RPC error (also `"error": null`).
+    #[tokio::test]
+    async fn replies_are_read_as_before() {
+        let (_, client) = server(|_, params| {
+            let reply = match params["arguments"]["case"].as_str() {
+                Some("structured") => json!({"jsonrpc": "2.0", "id": 2, "result": {
+                    "content": [{"type": "text", "text": "{\"n\":1}"}],
+                    "structuredContent": {"n": 1}}}),
+                Some("null") => json!({"jsonrpc": "2.0", "id": 2, "result": {
+                    "content": [{"type": "text", "text": "a"}, {"type": "text", "text": "b"}],
+                    "structuredContent": null}}),
+                Some("tool_error") => json!({"jsonrpc": "2.0", "id": 2, "result": {
+                    "content": [{"type": "text", "text": "no such ticket"}], "isError": true}}),
+                Some("rpc_error") => json!({"jsonrpc": "2.0", "id": 2,
+                    "error": {"code": -32602, "message": "bad arguments"}}),
+                Some("null_error") => {
+                    json!({"jsonrpc": "2.0", "id": 2, "error": null, "result": {}})
+                }
+                Some("batch") => json!([{"jsonrpc": "2.0", "id": 2, "result": {}}]),
+                _ => json!({"jsonrpc": "2.0", "id": 3, "result": {}}),
+            };
+            (false, reply.to_string())
+        })
+        .await;
+        let sam = Principal::new("sam", ["user"]);
+        let call = |case: &str| client.call(Some(&sam), "search", json!({ "case": case }));
+        assert_eq!(call("structured").await.unwrap(), json!({"n": 1}));
+        assert_eq!(call("null").await.unwrap(), json!("a\nb"));
+        let err = call("tool_error").await.unwrap_err();
+        assert_eq!(err.status().as_u16(), 400);
+        assert!(err.to_string().contains("no such ticket"), "{err}");
+        let err = call("rpc_error").await.unwrap_err();
+        assert!(err.to_string().contains("bad arguments"), "{err}");
+        let err = call("null_error").await.unwrap_err();
+        assert!(err.to_string().contains("MCP server `t`: error"), "{err}");
+        // No reply to this request in it: an empty result.
+        assert_eq!(call("batch").await.unwrap(), json!(""));
+        assert_eq!(call("other id").await.unwrap(), json!(""));
     }
 
     #[test]
