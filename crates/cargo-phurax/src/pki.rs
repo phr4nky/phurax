@@ -1,6 +1,7 @@
 //! `cargo-phurax pki`: an internal certificate authority for service-to-
 //! service TLS and mTLS, with ML-DSA-65 (FIPS 204) signatures by default.
 
+use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -111,11 +112,15 @@ fn work_tree(dir: &Path) -> Option<(PathBuf, PathBuf)> {
     })
 }
 
-/// The exit code of `git <args> -- <rel>` in the work tree `root`, with
+/// The exit code of `git <args> -- <path>` in the work tree `root`, with
 /// the git directory given explicitly (no discovery), no fsmonitor and no
-/// hooks; `None` if git could not be started.
-fn git_status(root: &Path, git_dir: &Path, args: &[&str], rel: &Path) -> Option<i32> {
-    let status = std::process::Command::new("git")
+/// hooks; `None` if git could not be started. git comes from PATH's
+/// absolute directories only, and runs with only those in PATH: a relative
+/// entry (`.`, an empty one) would start the work tree's own `git` (F-001).
+fn git_status(root: &Path, git_dir: &Path, args: &[&str], path: &OsStr) -> Option<i32> {
+    let git = crate::program_on_path("git")?;
+    let path_env = std::env::join_paths(crate::absolute_path_dirs()).ok()?;
+    let status = std::process::Command::new(git)
         .args([
             "-c",
             "core.fsmonitor=false",
@@ -130,12 +135,18 @@ fn git_status(root: &Path, git_dir: &Path, args: &[&str], rel: &Path) -> Option<
         .arg(root)
         .args(args)
         .arg("--")
-        .arg(rel)
+        .arg(path)
         .current_dir(root)
+        .env("PATH", path_env)
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
         .env_remove("GIT_INDEX_FILE")
         .env_remove("GIT_COMMON_DIR")
+        // Pathspec magic as written below, not switched off or globbed.
+        .env_remove("GIT_LITERAL_PATHSPECS")
+        .env_remove("GIT_GLOB_PATHSPECS")
+        .env_remove("GIT_NOGLOB_PATHSPECS")
+        .env_remove("GIT_ICASE_PATHSPECS")
         .env("GIT_CEILING_DIRECTORIES", root)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -148,17 +159,23 @@ fn git_status(root: &Path, git_dir: &Path, args: &[&str], rel: &Path) -> Option<
 /// `Some(true)`: ignored, `Some(false)`: not ignored, `None`: git could not
 /// tell (no git installed, not a repository, a repository git refuses).
 fn git_ignores(root: &Path, git_dir: &Path, rel: &Path) -> Option<bool> {
-    match git_status(root, git_dir, &["check-ignore", "-q"], rel) {
+    match git_status(root, git_dir, &["check-ignore", "-q"], rel.as_os_str()) {
         Some(0) => Some(true),
         Some(1) => Some(false),
         _ => None,
     }
 }
 
-/// Whether git tracks `rel` in the work tree `root` (`None`: git could not
-/// tell).
+/// Whether git tracks `rel`, in any case variant of its name, in the work
+/// tree `root` (`None`: git could not tell). On a case-insensitive file
+/// system a committed `pki/CA.KEY` is the file `pki/ca.key`, which git
+/// asked for that exact name neither tracks nor (with `/pki/` in
+/// .gitignore) fails to ignore (F-015); a case variant is refused on any
+/// file system.
 fn git_tracks(root: &Path, git_dir: &Path, rel: &Path) -> Option<bool> {
-    match git_status(root, git_dir, &["ls-files", "--error-unmatch"], rel) {
+    let mut spec = std::ffi::OsString::from(":(icase,literal)");
+    spec.push(rel.as_os_str());
+    match git_status(root, git_dir, &["ls-files", "--error-unmatch"], &spec) {
         Some(0) => Some(true),
         Some(1) => Some(false),
         _ => None,
@@ -468,7 +485,15 @@ fn not_committable(dir: &Path, key: &Path, allow: bool) -> Result<Option<String>
     if let Some((root, git_dir)) = &tree
         && let Ok(rel) = key_abs.strip_prefix(root)
     {
+        // git ignores no tracked file; a tracked case variant of the name
+        // is the same file on a case-insensitive file system (F-015).
+        let tracked = git_tracks(root, git_dir, rel) == Some(true);
         match git_ignores(root, git_dir, rel) {
+            Some(true) if tracked => problems.push(
+                "git tracks a file of this name (in some letter case) in the git work tree: \
+                 `git add -A` would commit the private key"
+                    .to_string(),
+            ),
             Some(true) => {}
             Some(false) => problems.push(
                 "it would be written into a git work tree and is not ignored: `git add -A` \
@@ -1055,6 +1080,71 @@ mod tests {
         assert!(
             out.starts_with("warning:") && out.contains("ca.key is committed to git"),
             "{out}"
+        );
+        fs::remove_dir_all(repo).unwrap();
+    }
+
+    /// On a case-insensitive file system a committed `pki/CA.KEY` is the
+    /// file `pki/ca.key`, and `/pki/` in .gitignore made it look ignored
+    /// and untracked (F-015). Any case variant in the index is refused,
+    /// for `pki issue` and for `pki ca` writing a key there. The variant is
+    /// put into the index only, so this runs on case-sensitive systems too.
+    #[test]
+    fn a_committed_case_variant_of_the_ca_key_is_refused() {
+        let repo = tmp();
+        let git = |args: &[&str]| {
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(args)
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        };
+        if git(&["init", "-q"]).is_none() {
+            return;
+        }
+        let empty = repo.join(".git/no-excludes");
+        fs::write(&empty, "").unwrap();
+        assert!(git(&["config", "core.excludesFile", empty.to_str().unwrap()]).is_some());
+        fs::write(repo.join(".gitignore"), "/pki/\n/certs/\n").unwrap();
+        let pki = repo.join("pki");
+        ca(&pki, "test CA", 30, false, false).unwrap();
+        issue(&pki, "a.internal", &[], Usage::Server, 30, false).unwrap();
+        let blob = git(&["hash-object", "-w", "pki/ca.key"]).unwrap();
+        let cacheinfo = format!("100644,{blob},pki/CA.KEY");
+        assert!(git(&["update-index", "--add", "--cacheinfo", &cacheinfo]).is_some());
+        let err = issue(&pki, "b.internal", &[], Usage::Server, 30, false)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("ca.key is committed to git"), "{err}");
+        assert!(!pki.join("b.internal.key").exists(), "nothing signed");
+
+        // `pki ca` into a directory where git tracks `Ca.Key`.
+        assert!(
+            git(&[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("100644,{blob},certs/Ca.Key")
+            ])
+            .is_some()
+        );
+        let certs = repo.join("certs");
+        let err = ca(&certs, "test CA", 30, false, false)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("git tracks a file of this name"), "{err}");
+        assert!(!certs.join("ca.key").exists(), "no key written");
+        // A name git would read as a glob matches nothing else.
+        assert_eq!(
+            git_tracks(
+                &repo.canonicalize().unwrap(),
+                &repo.join(".git"),
+                Path::new("pki/*.KEY")
+            ),
+            Some(false)
         );
         fs::remove_dir_all(repo).unwrap();
     }

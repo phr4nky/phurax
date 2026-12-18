@@ -443,18 +443,23 @@ pub fn check_workspace(dir: &Path) -> Result<PathBuf> {
 }
 
 /// A package of the project itself (one without a `source` in `cargo
-/// metadata`: a workspace member or path dependency) and the files of its
-/// manifest that cargo-deny opens.
+/// metadata`: a workspace member or path dependency) or a git dependency,
+/// and the files of its manifest that cargo-deny opens.
 #[derive(Debug, Default)]
 struct LocalCrate {
     name: String,
     dir: PathBuf,
+    /// Where its files must lead: the checkout, or for a git dependency
+    /// its git checkout (with every link resolved).
+    root: Option<PathBuf>,
     license_file: Option<PathBuf>,
     build_scripts: Vec<PathBuf>,
 }
 
-/// The project's own packages, from `cargo metadata`, and the checkout
-/// they lie in. cargo-deny reads files in their directories: the
+/// The project's own packages and its git dependencies, from `cargo
+/// metadata`, and the checkout they lie in. cargo-deny reads files in
+/// their directories (also of a git dependency, whose repository anyone
+/// may have written (F-010)): the
 /// `license-file`, every `LICENSE*` and `COPYING*` entry, the build script
 /// (to hash it), and the paths `[[licenses.clarify]]` and
 /// `[[bans.build.bypass]]` name. It follows links, and quotes the path
@@ -479,9 +484,29 @@ fn target_of(path: &Path) -> Result<Option<(PathBuf, std::fs::Metadata)>> {
     }
 }
 
+/// The git checkout cargo made for a git dependency in `dir` (canonical):
+/// the `<cargo home>/git/checkouts/<name>/<revision>` directory above it,
+/// where a workspace's crates share license files. Without one, `dir`
+/// itself. The nearest such directory: one committed inside the
+/// repository only narrows it.
+fn git_checkout_root(dir: &Path) -> PathBuf {
+    dir.ancestors()
+        .find(|d| {
+            d.parent().and_then(Path::parent).is_some_and(|c| {
+                c.file_name().is_some_and(|n| n == "checkouts")
+                    && c.parent()
+                        .and_then(Path::file_name)
+                        .is_some_and(|n| n == "git")
+            })
+        })
+        .unwrap_or(dir)
+        .to_path_buf()
+}
+
 impl LocalCrates {
     /// The packages without a `source` in `meta` (`cargo metadata`
-    /// output), in `checkout` (see [`check_workspace`]).
+    /// output), in `checkout` (see [`check_workspace`]), and those from
+    /// git, each in its git checkout. Registry packages are not looked at.
     pub fn from_metadata(checkout: &Path, meta: &serde_json::Value) -> Result<Self> {
         let checkout = std::fs::canonicalize(checkout).with_context(|| {
             format!(
@@ -491,7 +516,8 @@ impl LocalCrates {
         })?;
         let mut crates = Vec::new();
         for p in meta["packages"].as_array().into_iter().flatten() {
-            if !p["source"].is_null() {
+            let git = p["source"].as_str().is_some_and(|s| s.starts_with("git+"));
+            if !p["source"].is_null() && !git {
                 continue;
             }
             let Some(dir) = p["manifest_path"]
@@ -499,6 +525,16 @@ impl LocalCrates {
                 .and_then(|m| Path::new(m).parent())
             else {
                 continue;
+            };
+            // A git dependency's files lead into its own git checkout; one
+            // that is not there has nothing cargo-deny could read.
+            let root = if git {
+                match std::fs::canonicalize(dir) {
+                    Ok(d) => Some(git_checkout_root(&d)),
+                    Err(_) => continue,
+                }
+            } else {
+                None
             };
             let build_scripts = p["targets"]
                 .as_array()
@@ -514,6 +550,7 @@ impl LocalCrates {
             crates.push(LocalCrate {
                 name: p["name"].as_str().unwrap_or_default().to_string(),
                 dir: dir.to_path_buf(),
+                root,
                 // Relative to the crate's directory; an absolute one
                 // replaces it, as in cargo-deny.
                 license_file: p["license_file"].as_str().map(|f| dir.join(f)),
@@ -523,12 +560,16 @@ impl LocalCrates {
         Ok(Self { checkout, crates })
     }
 
-    /// Whether `path` leads to a regular file of the checkout, or to
-    /// nothing.
-    fn reads_inside(&self, path: &Path) -> Result<bool> {
+    /// Where the files of `c` must lead.
+    fn root_of<'a>(&'a self, c: &'a LocalCrate) -> &'a Path {
+        c.root.as_deref().unwrap_or(&self.checkout)
+    }
+
+    /// Whether `path` leads to a regular file below `root`, or to nothing.
+    fn reads_inside(root: &Path, path: &Path) -> Result<bool> {
         Ok(match target_of(path)? {
             None => true,
-            Some((target, meta)) => meta.is_file() && target.starts_with(&self.checkout),
+            Some((target, meta)) => meta.is_file() && target.starts_with(root),
         })
     }
 
@@ -540,24 +581,33 @@ impl LocalCrates {
     /// `--checkout-config`: these are files of the checkout, not its
     /// configuration.
     pub fn check(&self) -> Result<()> {
-        let refuse = |what: &str, path: &Path| {
-            anyhow::anyhow!(
+        let refuse = |c: &LocalCrate, what: &str, path: &Path| match &c.root {
+            None => anyhow::anyhow!(
                 "{} ({what}) does not lead to a regular file inside the checkout ({}): \
                  cargo-deny would read it and print a hash of its content. Replace it with a \
                  file in the checkout itself",
                 crate::term::safe(&path.display().to_string()),
                 crate::term::safe(&self.checkout.display().to_string())
-            )
+            ),
+            Some(root) => anyhow::anyhow!(
+                "{} ({what}) of the git dependency {} does not lead to a regular file inside \
+                 its git checkout ({}): cargo-deny would read it and print a hash of its \
+                 content. Do not audit with this dependency",
+                crate::term::safe(&path.display().to_string()),
+                crate::term::safe(&c.name),
+                crate::term::safe(&root.display().to_string())
+            ),
         };
         for c in &self.crates {
+            let root = self.root_of(c);
             if let Some(f) = &c.license_file
-                && !self.reads_inside(f)?
+                && !Self::reads_inside(root, f)?
             {
-                return Err(refuse("package.license-file", f));
+                return Err(refuse(c, "package.license-file", f));
             }
             for b in &c.build_scripts {
-                if !self.reads_inside(b)? {
-                    return Err(refuse("package.build", b));
+                if !Self::reads_inside(root, b)? {
+                    return Err(refuse(c, "package.build", b));
                 }
             }
             // cargo-deny takes every entry whose name starts with
@@ -580,9 +630,9 @@ impl LocalCrates {
                 let path = entry.path();
                 if let Some((target, meta)) = target_of(&path)?
                     && meta.is_file()
-                    && !target.starts_with(&self.checkout)
+                    && !target.starts_with(root)
                 {
-                    return Err(refuse("license file", &path));
+                    return Err(refuse(c, "license file", &path));
                 }
             }
         }
@@ -590,15 +640,15 @@ impl LocalCrates {
     }
 
     /// Whether the crate-relative path `rel` (one without `..`, `.` or a
-    /// root, see `clarify_reads_inside` in main.rs) leads to a regular file
-    /// of the checkout, or to nothing, in every package of the project
-    /// named `name` (every package if the name is unknown). A package
-    /// from a registry or git is not the checkout's: it is not looked at.
+    /// root, see `paths_read_inside` in main.rs) leads to a regular file
+    /// of the checkout (of its git checkout for a git dependency), or to
+    /// nothing, in every package named `name` (every package if the name
+    /// is unknown). A package from a registry is not looked at.
     pub fn crate_file_inside(&self, name: Option<&str>, rel: &str) -> bool {
         self.crates
             .iter()
             .filter(|c| name.is_none_or(|n| n == c.name))
-            .all(|c| self.reads_inside(&c.dir.join(rel)).unwrap_or(false))
+            .all(|c| Self::reads_inside(self.root_of(c), &c.dir.join(rel)).unwrap_or(false))
     }
 }
 
@@ -801,6 +851,90 @@ mod tests {
         // Not a package of the project: cargo-deny reads it from the
         // registry's copy, not from the checkout.
         assert!(local.crate_file_inside(Some("reg"), "lic"));
+    }
+
+    /// A git dependency is read by cargo-deny like the project's crates
+    /// (F-010): its `license-file`, `LICENSE*` entries and clarify paths
+    /// must lead to regular files of its git checkout. An absolute
+    /// `license-file` or a link out of it is refused, a shared license
+    /// file at the root of the git checkout is not.
+    #[cfg(unix)]
+    #[test]
+    fn git_dependency_files_cargo_deny_reads_stay_in_its_git_checkout() {
+        use std::os::unix::fs::symlink;
+        let root = tempfile::tempdir().unwrap();
+        let outside = root.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("secret"), "TOKEN=MARKER123\n").unwrap();
+        let checkout = root.path().join("checkout");
+        std::fs::create_dir_all(checkout.join(".git")).unwrap();
+        let git_root = root.path().join("cargo/git/checkouts/dep-0123/abcdef0");
+        let g = git_root.join("crates/g");
+        std::fs::create_dir_all(&g).unwrap();
+        std::fs::write(git_root.join("LICENSE"), "MIT\n").unwrap();
+        std::fs::write(g.join("LICENSE-MIT"), "MIT\n").unwrap();
+        symlink(outside.join("secret"), g.join("lic")).unwrap();
+        let meta = |license_file: Option<&str>| {
+            serde_json::json!({"packages": [
+                {"name": "g", "source": "git+https://example.invalid/dep#abcdef0",
+                 "manifest_path": g.join("Cargo.toml"), "license_file": license_file,
+                 "targets": [{"kind": ["lib"], "src_path": g.join("src/lib.rs")}]},
+                {"name": "gone", "source": "git+https://example.invalid/gone#abcdef0",
+                 "manifest_path": root.path().join("nonexistent/Cargo.toml"),
+                 "license_file": "/dev/zero", "targets": []},
+                {"name": "reg", "source": "registry+https://github.com/rust-lang/crates.io-index",
+                 "manifest_path": "/nonexistent/reg/Cargo.toml", "license_file": "/dev/zero",
+                 "targets": []}
+            ]})
+        };
+        let check = |lf: Option<&str>| {
+            LocalCrates::from_metadata(&checkout, &meta(lf))
+                .unwrap()
+                .check()
+                .map_err(|e| format!("{e:#}"))
+        };
+        for lf in [None, Some("LICENSE-MIT"), Some("../../LICENSE")] {
+            check(lf).unwrap();
+        }
+        let secret = outside.join("secret");
+        for lf in [
+            "/dev/zero",
+            secret.to_str().unwrap(),
+            "../../../../../../../outside/secret",
+            "lic",
+        ] {
+            let e = check(Some(lf)).unwrap_err();
+            assert!(e.contains("git dependency g"), "{e}");
+            assert!(!e.contains("MARKER123"), "{e}");
+        }
+        symlink(&secret, g.join("LICENSE-APACHE")).unwrap();
+        let e = check(None).unwrap_err();
+        assert!(e.contains("LICENSE-APACHE"), "{e}");
+        std::fs::remove_file(g.join("LICENSE-APACHE")).unwrap();
+
+        // Clarify and bypass paths: those of the git dependency are checked.
+        let local = LocalCrates::from_metadata(&checkout, &meta(None)).unwrap();
+        assert!(local.crate_file_inside(Some("g"), "LICENSE-MIT"));
+        assert!(!local.crate_file_inside(Some("g"), "lic"));
+        assert!(!local.crate_file_inside(None, "lic"));
+        assert!(local.crate_file_inside(Some("reg"), "lic"));
+    }
+
+    #[test]
+    fn git_checkout_roots() {
+        let p = Path::new("/h/.cargo/git/checkouts/dep-0123/abcdef0/crates/g");
+        assert_eq!(
+            git_checkout_root(p),
+            Path::new("/h/.cargo/git/checkouts/dep-0123/abcdef0")
+        );
+        // A layout committed inside the repository only narrows it.
+        let p = Path::new("/h/.cargo/git/checkouts/dep-0123/abcdef0/git/checkouts/x/y/g");
+        assert_eq!(
+            git_checkout_root(p),
+            Path::new("/h/.cargo/git/checkouts/dep-0123/abcdef0/git/checkouts/x/y")
+        );
+        // Elsewhere (vendored): the crate's directory.
+        assert_eq!(git_checkout_root(Path::new("/v/g")), Path::new("/v/g"));
     }
 
     #[test]

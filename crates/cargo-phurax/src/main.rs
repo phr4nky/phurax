@@ -2816,18 +2816,43 @@ fn sbom_document(meta: &serde_json::Value, package: Option<&str>) -> Result<serd
 /// checkout's `.cargo/config.toml` would shadow it with code of the
 /// checkout. Relative PATH entries (`.`) are skipped for the same reason.
 fn installed_tool(name: &str) -> Option<PathBuf> {
-    let exe = format!("{name}{}", std::env::consts::EXE_SUFFIX);
     let home = std::env::var_os("CARGO_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cargo")));
+    find_program(
+        name,
+        absolute_path_dirs()
+            .into_iter()
+            .chain(home.map(|h| h.join("bin"))),
+    )
+}
+
+/// The absolute directories of PATH. A relative one (`.`, or an empty
+/// entry) names the directory a program starts in, which is the checkout
+/// where cargo-phurax runs its tools: the checkout's own `git` would run.
+pub(crate) fn absolute_path_dirs() -> Vec<PathBuf> {
     std::env::var_os("PATH")
         .map(|p| std::env::split_paths(&p).collect::<Vec<_>>())
         .unwrap_or_default()
         .into_iter()
-        .chain(home.map(|h| h.join("bin")))
+        .filter(|d| d.is_absolute())
+        .collect()
+}
+
+/// The first file `name` (with the platform's executable suffix) in the
+/// absolute directories of `dirs`.
+fn find_program(name: &str, dirs: impl IntoIterator<Item = PathBuf>) -> Option<PathBuf> {
+    let exe = format!("{name}{}", std::env::consts::EXE_SUFFIX);
+    dirs.into_iter()
         .filter(|d| d.is_absolute())
         .map(|d| d.join(&exe))
         .find(|f| f.is_file())
+}
+
+/// A program from PATH's absolute directories (see
+/// [`absolute_path_dirs`]), never from the directory it would start in.
+pub(crate) fn program_on_path(name: &str) -> Option<PathBuf> {
+    find_program(name, absolute_path_dirs())
 }
 
 /// A file in the temporary directory, created new (never through an
@@ -3793,6 +3818,60 @@ mod tests {
         assert_eq!(dropped, ["licenses.clarify"]);
         // `licenses` that is no table is refused.
         assert!(isolated_deny_config(&Default::default(), Some((p, "licenses = 1\n"))).is_err());
+    }
+
+    /// Clarify and bypass entries naming a git dependency are checked in
+    /// its git checkout (F-010): cargo-deny reads the paths there, so a
+    /// committed link out of it is left out. A registry crate's entry is
+    /// kept, as before.
+    #[cfg(unix)]
+    #[test]
+    fn isolated_deny_config_drops_git_dependency_entries_leading_out() {
+        use super::isolated_deny_config;
+        let root = tempfile::tempdir().unwrap();
+        let outside = root.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("secret"), "TOKEN=MARKER123\n").unwrap();
+        let checkout = root.path().join("checkout");
+        std::fs::create_dir_all(checkout.join(".git")).unwrap();
+        let g = root.path().join("cargo/git/checkouts/g-0123/abcdef0");
+        std::fs::create_dir_all(&g).unwrap();
+        std::fs::write(g.join("LICENSE"), "MIT\n").unwrap();
+        std::os::unix::fs::symlink(outside.join("secret"), g.join("COPYRIGHT")).unwrap();
+        std::os::unix::fs::symlink("/dev/zero", g.join("zero")).unwrap();
+        let meta = serde_json::json!({"packages": [
+            {"name": "g", "source": "git+https://example.invalid/g#abcdef0",
+             "manifest_path": g.join("Cargo.toml"), "license_file": null, "targets": []}]});
+        let local = crate::isolate::LocalCrates::from_metadata(&checkout, &meta).unwrap();
+        local.check().unwrap();
+        let text = "[[licenses.clarify]]\ncrate = \"g\"\nexpression = \"MIT\"\n\
+            license-files = [{ path = \"LICENSE\", hash = 1 }]\n\
+            [[licenses.clarify]]\ncrate = \"g\"\nexpression = \"MIT\"\n\
+            license-files = [{ path = \"COPYRIGHT\", hash = 1 }]\n\
+            [[licenses.clarify]]\ncrate = \"g@0.1.0\"\nexpression = \"MIT\"\n\
+            license-files = [{ path = \"zero\", hash = 1 }]\n\
+            [[licenses.clarify]]\ncrate = \"registry-crate\"\nexpression = \"MIT\"\n\
+            license-files = [{ path = \"LICENSE\", hash = 1 }]\n\
+            [[bans.build.bypass]]\ncrate = \"g\"\nallow = [{ path = \"COPYRIGHT\", checksum = \"00\" }]\n";
+        let (out, dropped) =
+            isolated_deny_config(&local, Some((std::path::Path::new("deny.toml"), text))).unwrap();
+        assert!(!out.contains("COPYRIGHT") && !out.contains("zero"), "{out}");
+        assert_eq!(
+            dropped,
+            [
+                "licenses.clarify[1] (g)",
+                "licenses.clarify[2] (g@0.1.0)",
+                "bans.build.bypass[0] (g)"
+            ]
+        );
+        let doc: toml_edit::DocumentMut = out.parse().unwrap();
+        assert_eq!(
+            doc["licenses"]["clarify"]
+                .as_array_of_tables()
+                .unwrap()
+                .len(),
+            2
+        );
     }
 
     /// A `[[licenses.clarify]]` `license-files` path or a

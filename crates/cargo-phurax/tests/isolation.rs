@@ -697,3 +697,47 @@ fn audit_with_real_cargo_deny_runs_nothing_from_the_checkout() {
         );
     }
 }
+
+/// `pki ca` asks git whether the key would be committed, in the work tree.
+/// A relative PATH entry (`.`, an empty one) would start the work tree's
+/// own `git` there (F-001): git comes from absolute PATH entries only.
+#[test]
+fn pki_never_runs_a_git_of_the_work_tree() {
+    let s = setup();
+    let has_git = Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&s.checkout)
+        .status()
+        .is_ok_and(|st| st.success());
+    if !has_git {
+        return;
+    }
+    let marker = s.outside.join("MARKER");
+    let fake = s.checkout.join("git");
+    std::fs::write(
+        &fake,
+        format!("#!/bin/sh\ntouch '{}'\nexit 0\n", marker.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = std::env::var("PATH").unwrap_or_default();
+    for (i, prefix) in [".:", ":"].into_iter().enumerate() {
+        let dir = s.checkout.join(format!("pki{i}"));
+        let out = Command::new(env!("CARGO_BIN_EXE_cargo-phurax"))
+            .args(["pki", "ca", "--dir"])
+            .arg(&dir)
+            .current_dir(&s.outside)
+            .env("PATH", format!("{prefix}{path}"))
+            .env("HOME", &s.home)
+            .env_remove("XDG_CONFIG_HOME")
+            .output()
+            .unwrap();
+        assert!(!marker.exists(), "the work tree's git ran");
+        // The real git answered: the key would not be ignored.
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success() && err.contains("not ignored"),
+            "{err}"
+        );
+    }
+}
