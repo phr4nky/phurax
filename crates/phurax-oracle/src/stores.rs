@@ -663,6 +663,71 @@ const SUBJECT_KEYS_CREATE: &[&str] = &["CREATE TABLE phurax_subject_keys (
     created_at TIMESTAMP DEFAULT SYS_EXTRACT_UTC(SYSTIMESTAMP) NOT NULL
 )"];
 
+/// Rows of `phurax_subject_keys` the database matched for a subject.
+macro_rules! select_subject {
+    ($columns:literal, $suffix:literal) => {
+        concat!(
+            "SELECT ",
+            $columns,
+            " FROM phurax_subject_keys WHERE subject = :1 AND ",
+            binary_eq!("subject", ":2"),
+            $suffix
+        )
+    };
+}
+
+const SUBJECT_KEY_GET: &str = select_subject!("subject, wrapped_key", "");
+const SUBJECT_KEY_STORED: &str = select_subject!("subject", "");
+const SUBJECT_KEY_LOCK: &str = select_subject!("subject", " FOR UPDATE");
+const SUBJECT_KEY_DELETE: &str = concat!(
+    "DELETE FROM phurax_subject_keys WHERE subject = :1 AND ",
+    binary_eq!("subject", ":2")
+);
+
+/// The value of the row whose stored subject is `subject`, compared
+/// exactly in Rust; `None` when the database matched no row.
+///
+/// The subject column is `VARCHAR2` in the database character set: in a
+/// non-Unicode one (`WE8MSWIN1252`) characters it cannot hold are replaced
+/// when the id is bound and stored, so two ids can become the same stored
+/// value and share a row. A row matched only after that conversion is an
+/// error, never another subject's key to read, keep or delete (F-013).
+fn exact_subject<T>(subject: &str, rows: Vec<(String, T)>) -> Result<Option<T>> {
+    if rows.is_empty() {
+        return Ok(None);
+    }
+    rows.into_iter()
+        .find(|(stored, _)| stored == subject)
+        .map(|(_, v)| Some(v))
+        .ok_or_else(|| {
+            Error::internal(anyhow::anyhow!(
+                "phurax_subject_keys holds the subject id only in another form (the database \
+                 character set cannot hold it); nothing was read or changed. Use an AL32UTF8 \
+                 database or subject ids it can hold (ASCII)"
+            ))
+        })
+}
+
+/// The rows `sql` matched for `subject`.
+fn subject_rows<T: oracle::RowValue>(
+    c: &oracle::Connection,
+    sql: &str,
+    subject: &str,
+) -> Result<Vec<T>> {
+    c.query_as::<T>(sql, &[&subject, &subject])
+        .map_err(db_error)?
+        .map(|r| r.map_err(db_error))
+        .collect()
+}
+
+/// The stored subjects `sql` matched for `subject`, for [`exact_subject`].
+fn stored_subjects(c: &oracle::Connection, sql: &str, subject: &str) -> Result<Vec<(String, ())>> {
+    Ok(subject_rows::<String>(c, sql, subject)?
+        .into_iter()
+        .map(|s| (s, ()))
+        .collect())
+}
+
 #[async_trait]
 impl SubjectKeyStore for Db {
     async fn create_subject_keys(&self) -> Result<()> {
@@ -672,37 +737,31 @@ impl SubjectKeyStore for Db {
     async fn get_subject_key(&self, subject: &str) -> Result<Option<String>> {
         let subject = subject.to_string();
         self.run(move |c| {
-            let rows = c
-                .query(
-                    concat!(
-                        "SELECT wrapped_key FROM phurax_subject_keys WHERE subject = :1 AND ",
-                        binary_eq!("subject", ":2")
-                    ),
-                    &[&subject, &subject],
-                )
-                .map_err(db_error)?;
-            match rows.into_iter().next() {
-                Some(row) => row
-                    .map_err(db_error)?
-                    .get::<_, String>(0)
-                    .map(Some)
-                    .map_err(db_error),
-                None => Ok(None),
-            }
+            let rows = subject_rows::<(String, String)>(c, SUBJECT_KEY_GET, &subject)?;
+            exact_subject(&subject, rows)
         })
         .await
     }
 
     async fn insert_subject_key(&self, subject: &str, wrapped: &str) -> Result<bool> {
         let (subject, wrapped) = (subject.to_string(), wrapped.to_string());
-        self.run(move |c| {
-            match c.execute(
+        // In one transaction, read back: a row stored under another form of
+        // the id is rolled back, and a duplicate must be this id's own row
+        // (F-013).
+        self.run_tx(move |c| {
+            let inserted = match c.execute(
                 "INSERT INTO phurax_subject_keys (subject, wrapped_key) VALUES (:1, :2)",
                 &[&subject, &wrapped],
             ) {
-                Ok(_) => Ok(true),
-                Err(e) if is_code(&e, DUPLICATE) => Ok(false),
-                Err(e) => Err(db_error(e)),
+                Ok(_) => true,
+                Err(e) if is_code(&e, DUPLICATE) => false,
+                Err(e) => return Err(db_error(e)),
+            };
+            match exact_subject(&subject, stored_subjects(c, SUBJECT_KEY_STORED, &subject)?)? {
+                Some(()) => Ok(inserted),
+                None => Err(Error::internal(anyhow::anyhow!(
+                    "the stored subject key could not be read back"
+                ))),
             }
         })
         .await
@@ -710,15 +769,15 @@ impl SubjectKeyStore for Db {
 
     async fn delete_subject_key(&self, subject: &str) -> Result<bool> {
         let subject = subject.to_string();
-        self.run(move |c| {
+        // Only a row whose stored subject is exactly this id, locked while
+        // it is compared (F-013).
+        self.run_tx(move |c| {
+            let stored = stored_subjects(c, SUBJECT_KEY_LOCK, &subject)?;
+            if exact_subject(&subject, stored)?.is_none() {
+                return Ok(false);
+            }
             let stmt = c
-                .execute(
-                    concat!(
-                        "DELETE FROM phurax_subject_keys WHERE subject = :1 AND ",
-                        binary_eq!("subject", ":2")
-                    ),
-                    &[&subject, &subject],
-                )
+                .execute(SUBJECT_KEY_DELETE, &[&subject, &subject])
                 .map_err(db_error)?;
             Ok(rows_affected(&stmt)? == 1)
         })
@@ -738,6 +797,52 @@ mod tests {
             binary_eq!("subject", ":2"),
             "NLSSORT(subject, 'NLS_SORT=BINARY') = NLSSORT(:2, 'NLS_SORT=BINARY')"
         );
+    }
+
+    /// Subject keys are read, kept and deleted only for the exact id, not
+    /// for another id the database character set made equal to it (F-013).
+    #[test]
+    fn subject_keys_compare_the_exact_id() {
+        let rows = |stored: &[&str]| {
+            stored
+                .iter()
+                .map(|s| (s.to_string(), format!("key of {s}")))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(exact_subject("acme", rows(&[])).unwrap(), None);
+        assert_eq!(
+            exact_subject("acme", rows(&["acme"])).unwrap().as_deref(),
+            Some("key of acme")
+        );
+        // `acāme` as WE8MSWIN1252 may store it: another subject's row.
+        for stored in ["ac\u{bf}me", "acame", "ac?me"] {
+            assert!(exact_subject("ac\u{101}me", rows(&[stored])).is_err());
+        }
+        assert!(exact_subject("acme", rows(&["ACME"])).is_err());
+        assert_eq!(
+            exact_subject("acme", rows(&["ACME", "acme"]))
+                .unwrap()
+                .as_deref(),
+            Some("key of acme")
+        );
+        // Every statement on the table bounds the subject byte for byte.
+        for s in [
+            SUBJECT_KEY_GET,
+            SUBJECT_KEY_STORED,
+            SUBJECT_KEY_LOCK,
+            SUBJECT_KEY_DELETE,
+        ] {
+            assert!(
+                s.contains(concat!(
+                    "WHERE subject = :1 AND ",
+                    binary_eq!("subject", ":2")
+                )),
+                "{s}"
+            );
+        }
+        assert!(SUBJECT_KEY_GET.starts_with("SELECT subject, wrapped_key FROM"));
+        assert!(SUBJECT_KEY_STORED.starts_with("SELECT subject FROM"));
+        assert!(SUBJECT_KEY_LOCK.ends_with(" FOR UPDATE"));
     }
 
     #[test]

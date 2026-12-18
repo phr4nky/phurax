@@ -115,3 +115,43 @@ async fn retries_timeouts_and_breakers() {
     assert_eq!(get().await.0, 503);
     assert_eq!(up.broken_calls.load(Ordering::SeqCst), 4);
 }
+
+trait Target: Send + Sync + 'static {
+    const UP: bool;
+}
+struct Down;
+impl Target for Down {
+    const UP: bool = false;
+}
+struct Up;
+impl Target for Up {
+    const UP: bool = true;
+}
+
+struct Gateway<T>(std::marker::PhantomData<T>);
+
+impl<T: Target> Gateway<T> {
+    #[circuit_breaker(failures = 2, open_for = "1m")]
+    async fn charge(&self) -> Result<()> {
+        if T::UP {
+            Ok(())
+        } else {
+            Err(Error::unavailable("down"))
+        }
+    }
+}
+
+/// F-014: the breaker of a method in a generic `impl<T>` is one per `Self`
+/// type: `Gateway<Down>` opening leaves `Gateway<Up>` closed.
+#[tokio::test]
+async fn each_instantiation_of_a_generic_impl_has_its_own_breaker() {
+    let down = Gateway::<Down>(std::marker::PhantomData);
+    let up = Gateway::<Up>(std::marker::PhantomData);
+    for _ in 0..2 {
+        assert_eq!(down.charge().await.unwrap_err().status().as_u16(), 503);
+    }
+    // Open: fails fast.
+    let open = down.charge().await.unwrap_err();
+    assert!(open.to_string().contains("circuit open"), "{open}");
+    up.charge().await.unwrap();
+}

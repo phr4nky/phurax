@@ -21,8 +21,9 @@
 //! are internal errors the input caused (see [`is_transient`]): a database
 //! constraint or data violation, JSON that does not parse, an upstream that
 //! rejects the request with a `4xx` (through the REST client). The breaker is
-//! one per annotated method, shared by every caller in the process, so a
-//! caller must not be able to open it for everyone with bad input.
+//! one per annotated method (and `Self` type, also in a generic impl),
+//! shared by every caller in the process, so a caller must not be able to
+//! open it for everyone with bad input.
 
 use std::future::Future;
 use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
@@ -200,10 +201,12 @@ const HALF_OPEN: u8 = 2;
 
 /// A circuit breaker: after `failures` consecutive server errors it opens
 /// and fails fast with `503` for `open_for`; then one trial call decides
-/// whether it closes again. One instance per annotated method.
+/// whether it closes again. One instance per annotated method (and `Self`
+/// type).
 pub struct CircuitBreaker {
     failures: u32,
     open_for_ms: u64,
+    owners: crate::cache::PerOwner,
     state: AtomicU8,
     consecutive: AtomicU32,
     opened_at_ms: AtomicU64,
@@ -233,10 +236,21 @@ impl CircuitBreaker {
         Self {
             failures,
             open_for_ms,
+            owners: crate::cache::PerOwner::new(),
             state: AtomicU8::new(CLOSED),
             consecutive: AtomicU32::new(0),
             opened_at_ms: AtomicU64::new(0),
         }
+    }
+
+    /// The breaker of a method for its `Self` type `owner` (generated
+    /// code): one per type also in a generic impl, so `Repo<A>` failing
+    /// does not open `Repo<B>`'s breaker (F-014).
+    #[doc(hidden)]
+    pub fn __owned_by(&'static self, owner: &'static str) -> &'static Self {
+        self.owners
+            .get(owner, || Self::new(self.failures, self.open_for_ms))
+            .unwrap_or(self)
     }
 
     /// The current state.

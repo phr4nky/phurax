@@ -172,9 +172,16 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
     let fn_name = sig.ident.to_string();
     // The default name of a method includes its type (`module::Type::fn`):
     // same-named methods of two types in one module must not share a cache
-    // (in Redis they would serve each other's values).
-    let owned_by = if name.is_none() && method {
-        quote!(.__owned_by(::core::any::type_name::<Self>(), #fn_name))
+    // (in Redis they would serve each other's values). The static below is
+    // one for every instantiation of a generic impl, which this attribute
+    // cannot see: the cache is picked per `Self` type at run time (F-006).
+    let owned_by = if method {
+        let named = if name.is_none() {
+            quote!(::core::option::Option::Some(#fn_name))
+        } else {
+            quote!(::core::option::Option::None)
+        };
+        quote!(.__owned_by(::core::any::type_name::<Self>(), #named))
     } else {
         quote!()
     };

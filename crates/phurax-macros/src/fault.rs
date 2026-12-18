@@ -195,9 +195,11 @@ pub fn expand(kind: &str, attr: TokenStream, item: TokenStream) -> syn::Result<T
         }
     };
     let mut clones = Vec::new();
+    let mut method = false;
     for input in &sig.inputs {
         match input {
             FnArg::Receiver(r) => {
+                method = true;
                 if !matches!(r.kind, syn::ReceiverKind::Reference(_, _, None))
                     || r.mutability.is_some()
                 {
@@ -257,10 +259,18 @@ pub fn expand(kind: &str, attr: TokenStream, item: TokenStream) -> syn::Result<T
     };
     if let Some((failures, open_ms)) = breaker {
         let failures = failures as u32;
+        // The static is one for every instantiation of a generic impl,
+        // which this attribute cannot see: the breaker of a method is
+        // picked per `Self` type at run time (F-014).
+        let owned_by = if method {
+            quote!(.__owned_by(::core::any::type_name::<Self>()))
+        } else {
+            quote!()
+        };
         call = quote! {{
             static __PHURAX_BREAKER: ::phurax::fault::CircuitBreaker =
                 ::phurax::fault::CircuitBreaker::new(#failures, #open_ms);
-            __PHURAX_BREAKER.call(#name, async { #call }).await
+            __PHURAX_BREAKER #owned_by .call(#name, async { #call }).await
         }};
     }
     f.block = syn::parse_quote!({ #call });

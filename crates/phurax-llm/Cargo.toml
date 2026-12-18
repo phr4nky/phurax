@@ -21,6 +21,7 @@ phurax-web.workspace = true
 futures-util.workspace = true
 axum.workspace = true
 phurax-redis = { workspace = true, optional = true }
+aho-corasick = "1"
 anyhow.workspace = true
 async-trait.workspace = true
 inventory.workspace = true

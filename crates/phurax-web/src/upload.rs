@@ -30,9 +30,11 @@
 //!   client claims; the claim must agree, and the type must be in
 //!   `allowed_types` (or the narrower [`Uploads::accept`]). HTML, SVG and
 //!   XML (active content a browser would run) are refused unless allowed
-//!   by name. Text stays UTF-8 without NUL to its end; an OpenDocument file
-//!   names its type in its first entry (`mimetype`), an Office Open XML
-//!   file holds `[Content_Types].xml` and a part in `word/`, `xl/` or
+//!   by name. Text stays UTF-8 without NUL to its end, and text that is
+//!   not allowed markup holds no control characters but tab, LF and CR
+//!   (ESC would let a browser read it in another charset); an OpenDocument
+//!   file names its type in its first entry (`mimetype`), an Office Open
+//!   XML file holds `[Content_Types].xml` and a part in `word/`, `xl/` or
 //!   `ppt/` (any other ZIP is only `application/zip`). `415` otherwise,
 //!   also when this shows only while the file is read.
 //! - **Limits while reading.** Each file, the whole request and the number
@@ -393,6 +395,24 @@ fn has_markup(text: &[u8]) -> bool {
         }
     }
     false
+}
+
+/// Whether text holds a control character other than tab, LF and CR (C0
+/// or DEL). ESC switches a stateful charset: `<scr` ESC `(B` `ipt>` is no
+/// tag here but `<script>` to a browser reading it as ISO-2022-JP, so the
+/// markup scan only holds for text without it (F-007). The others have no
+/// place in text either.
+fn has_control(text: &[u8]) -> bool {
+    text.iter()
+        .any(|b| (*b < 0x20 && !matches!(b, b'\t' | b'\n' | b'\r')) || *b == 0x7F)
+}
+
+/// A text file with a control character (see [`has_control`]).
+fn control_refused(content_type: &str) -> phurax_core::Error {
+    unsupported(format!(
+        "the file is not text (it holds control characters such as ESC) and is not accepted \
+         as {content_type}"
+    ))
 }
 
 /// Bytes of the end of one chunk kept to find markup split across chunks.
@@ -797,6 +817,9 @@ impl Uploads {
             return Err(too_large("a file", cfg.max_file_bytes));
         }
         let content_type = self.decide(declared.as_deref(), &head)?;
+        if family(content_type) == Some(Family::Text) && has_control(&head) {
+            return Err(control_refused(content_type));
+        }
         let read = head.len() as u64;
         // Text stays text to its end: markup after the first bytes is
         // refused while reading, like markup at the start.
@@ -1073,6 +1096,9 @@ impl Upload {
                 return Err(self.not_text());
             }
             if let Some(scan) = self.scan.as_mut() {
+                if has_control(c) {
+                    return Err(control_refused(self.content_type));
+                }
                 let mut window = std::mem::take(&mut scan.carry);
                 window.extend_from_slice(c);
                 if scan.handlers.feed(c) || has_markup(&window) {
@@ -1473,6 +1499,73 @@ Content-Type: image/png\r\n\r\n\x89PNG\r\n\x1a\nMARKER"
         let mut u = uploads(&text, 7);
         let mut file = u.next().await.unwrap().unwrap();
         assert_eq!(file.bytes().await.unwrap().len(), text.len());
+    }
+
+    /// Text with ESC (or another control character but tab, LF, CR) is
+    /// refused, at the start or later, in every text type: `<scr` ESC `(B`
+    /// `ipt>` is `<script>` to a browser reading ISO-2022-JP (F-007).
+    #[tokio::test]
+    async fn text_with_control_characters_is_refused() {
+        let config = || UploadConfig {
+            allowed_types: [
+                "text/plain",
+                "text/csv",
+                "text/markdown",
+                "application/json",
+            ]
+            .map(String::from)
+            .to_vec(),
+            ..Default::default()
+        };
+        let types = [
+            "text/plain",
+            "text/csv",
+            "text/markdown",
+            "application/json",
+        ];
+        for control in [0x1B_u8, 0x01, 0x08, 0x0B, 0x0C, 0x7F] {
+            let mut late = b"\"plain line\"\n".repeat(300);
+            late.extend_from_slice(b"<scr");
+            late.push(control);
+            late.extend_from_slice(b"(Bipt>MARKER</scr");
+            late.push(control);
+            late.extend_from_slice(b"(Bipt>\n");
+            for t in types {
+                // In the first bytes: refused when the part is opened.
+                let early = &late[late.len() - 30..];
+                let err = match typed_uploads(early, 64, t, config()).next().await {
+                    Err(e) => e,
+                    Ok(_) => panic!("{t} {control:#x}: accepted"),
+                };
+                assert_eq!(err.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+                assert!(err.to_string().contains("control"), "{t}: {err}");
+                // Later, however it is split: refused while reading.
+                for chunk in [7, 13, 512] {
+                    let mut u = typed_uploads(&late, chunk, t, config());
+                    let mut part = u.next().await.unwrap().unwrap();
+                    assert_eq!(part.content_type(), t);
+                    let err = part.bytes().await.unwrap_err();
+                    assert_eq!(err.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+                    assert!(err.to_string().contains("control"), "{t} {chunk}: {err}");
+                }
+            }
+        }
+        // Tab, LF and CR stay text.
+        let text = b"a\tb\r\nc,d\n".repeat(500);
+        for t in types {
+            let mut u = typed_uploads(&text, 13, t, config());
+            let mut part = u.next().await.unwrap().unwrap();
+            assert_eq!(part.bytes().await.unwrap().len(), text.len(), "{t}");
+        }
+        // Allowed markup is markup already: not checked for them.
+        let config = UploadConfig {
+            allowed_types: vec!["text/html".into()],
+            ..Default::default()
+        };
+        let html = b"<html><body>\x1b(B</body></html>";
+        let mut u = typed_uploads(html, 64, "text/html", config);
+        let mut part = u.next().await.unwrap().unwrap();
+        assert_eq!(part.bytes().await.unwrap().len(), html.len());
     }
 
     /// A text head followed by bytes that are not text (a ZIP, NUL, broken

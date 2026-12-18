@@ -12,7 +12,9 @@
 //!   apart, and nothing is shared between different arguments. `Principal`
 //!   parameters are refused at compile time (pass the subject or tenant).
 //! - The receiver (`&self`) is **not** part of the key: there is one cache
-//!   per method, shared by every instance of the type. That fits
+//!   per method, shared by every instance of the type (in a generic
+//!   `impl<T>`, one per `Self` type: `Repo<A>` and `Repo<B>` have their own
+//!   caches, named after each type). That fits
 //!   components (one instance per container); a type you build several
 //!   times with different state (a client per tenant) must pass what tells
 //!   the instances apart as a parameter, or not use `#[cached]`.
@@ -75,6 +77,7 @@
 //! max_value_bytes = 1048576
 //! ```
 
+use std::any::Any;
 use std::collections::HashMap;
 use std::future::Future;
 use std::hash::Hash;
@@ -99,6 +102,46 @@ static REGISTRY: Mutex<Vec<&'static dyn Clear>> = Mutex::new(Vec::new());
 /// they would otherwise share entries).
 fn owned_name(owned: &OnceLock<&'static str>, owner: &str, method: &str) {
     owned.get_or_init(|| Box::leak(format!("{owner}::{method}").into_boxed_str()));
+}
+
+/// The instance of a generated static for one `Self` type (F-006, F-014):
+/// a static in a method of a generic `impl<T>` is one for every `T`, and
+/// an attribute cannot see the impl it is in. The first type uses the
+/// static itself (a non-generic impl never gets further); every other type
+/// gets its own instance, made once and kept for the process.
+pub(crate) struct PerOwner {
+    first: OnceLock<&'static str>,
+    others: Mutex<Vec<(&'static str, &'static (dyn Any + Send + Sync))>>,
+}
+
+impl PerOwner {
+    pub(crate) const fn new() -> Self {
+        Self {
+            first: OnceLock::new(),
+            others: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// `None` for the first owner (the static itself serves it), else the
+    /// instance of `owner` (`type_name::<Self>()`), made by `make`.
+    pub(crate) fn get<T: Any + Send + Sync>(
+        &self,
+        owner: &'static str,
+        make: impl FnOnce() -> T,
+    ) -> Option<&'static T> {
+        let first = *self.first.get_or_init(|| owner);
+        if std::ptr::eq(first, owner) || first == owner {
+            return None;
+        }
+        let mut others = self.others.lock().unwrap_or_else(|e| e.into_inner());
+        let found = others.iter().find(|(o, _)| *o == owner).map(|(_, t)| *t);
+        let any = found.unwrap_or_else(|| {
+            let made: &'static (dyn Any + Send + Sync) = Box::leak(Box::new(make()));
+            others.push((owner, made));
+            made
+        });
+        any.downcast_ref::<T>()
+    }
 }
 
 fn registry() -> std::sync::MutexGuard<'static, Vec<&'static dyn Clear>> {
@@ -184,6 +227,7 @@ struct Entry<V> {
 pub struct Cache<K, V> {
     name: &'static str,
     owned: OnceLock<&'static str>,
+    owners: PerOwner,
     ttl: Duration,
     max: usize,
     map: Mutex<Option<HashMap<K, Entry<V>>>>,
@@ -198,6 +242,7 @@ impl<K, V> Cache<K, V> {
         Self {
             name,
             owned: OnceLock::new(),
+            owners: PerOwner::new(),
             ttl,
             max,
             map: Mutex::new(None),
@@ -205,13 +250,6 @@ impl<K, V> Cache<K, V> {
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
         }
-    }
-
-    /// Names the cache of a method after its type (generated code).
-    #[doc(hidden)]
-    pub fn __owned_by(&'static self, owner: &str, method: &str) -> &'static Self {
-        owned_name(&self.owned, owner, method);
-        self
     }
 
     fn name(&self) -> &'static str {
@@ -249,6 +287,21 @@ where
     K: Hash + Eq + Clone + Send + 'static,
     V: Clone + Send + Sync + 'static,
 {
+    /// The cache of a method for its `Self` type `owner` (generated code):
+    /// one per type also in a generic impl (F-006). Without a `name = "…"`
+    /// (`method` given) it is named after the type.
+    #[doc(hidden)]
+    pub fn __owned_by(&'static self, owner: &'static str, method: Option<&str>) -> &'static Self {
+        let this = self
+            .owners
+            .get(owner, || Self::new(self.name, self.ttl, self.max))
+            .unwrap_or(self);
+        if let Some(method) = method {
+            owned_name(&this.owned, owner, method);
+        }
+        this
+    }
+
     /// The cached value for `key`, or the result of `compute` (cached when
     /// it is `Ok`).
     pub async fn get_or_try_insert<F>(&'static self, key: K, compute: F) -> Result<V>
@@ -581,6 +634,7 @@ mod redis_store {
     pub struct RedisCache<K, V> {
         name: &'static str,
         owned: OnceLock<&'static str>,
+        owners: super::PerOwner,
         ttl: Duration,
         inflight: Mutex<Option<HashMap<K, Arc<OnceCell<V>>>>>,
         registered: Once,
@@ -595,6 +649,7 @@ mod redis_store {
             Self {
                 name,
                 owned: OnceLock::new(),
+                owners: super::PerOwner::new(),
                 ttl,
                 inflight: Mutex::new(None),
                 registered: Once::new(),
@@ -602,13 +657,6 @@ mod redis_store {
                 misses: AtomicU64::new(0),
                 last_warning: Mutex::new(None),
             }
-        }
-
-        /// Names the cache of a method after its type (generated code).
-        #[doc(hidden)]
-        pub fn __owned_by(&'static self, owner: &str, method: &str) -> &'static Self {
-            super::owned_name(&self.owned, owner, method);
-            self
         }
 
         fn name(&self) -> &'static str {
@@ -669,6 +717,26 @@ mod redis_store {
         K: Hash + Eq + Clone + Serialize + Send + 'static,
         V: Clone + Serialize + DeserializeOwned + Send + Sync + 'static,
     {
+        /// The cache of a method for its `Self` type `owner` (generated
+        /// code): one per type also in a generic impl, and so its own keys
+        /// in Redis (F-006). Without a `name = "…"` (`method` given) it is
+        /// named after the type.
+        #[doc(hidden)]
+        pub fn __owned_by(
+            &'static self,
+            owner: &'static str,
+            method: Option<&str>,
+        ) -> &'static Self {
+            let this = self
+                .owners
+                .get(owner, || Self::new(self.name, self.ttl))
+                .unwrap_or(self);
+            if let Some(method) = method {
+                super::owned_name(&this.owned, owner, method);
+            }
+            this
+        }
+
         fn redis_key(&self, shared: &Shared, key: &K) -> Option<String> {
             let bytes = serde_json::to_vec(key).ok()?;
             let hash = Sha256::digest(&bytes);
@@ -833,7 +901,7 @@ impl<K, V> RedisCache<K, V> {
     }
 
     #[doc(hidden)]
-    pub fn __owned_by(&'static self, _: &str, _: &str) -> &'static Self {
+    pub fn __owned_by(&'static self, _: &'static str, _: Option<&str>) -> &'static Self {
         self
     }
 

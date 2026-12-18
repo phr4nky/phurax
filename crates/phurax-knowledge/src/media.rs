@@ -288,6 +288,9 @@ enum Refused {
     /// Objects that are only a reference to another one follow each other
     /// more than `MAX_REFERENCE_CHAIN` times, or in a circle.
     References,
+    /// The parser would panic on a value of the wrong kind, formatting it
+    /// into its message (see `Steps::panics`).
+    Malformed,
     /// The parser could not read it.
     Unreadable(String),
     /// The parser panicked, at this place in its source (`file:line`).
@@ -347,6 +350,12 @@ impl Refused {
                 "its objects refer to each other in chains of more than \
                  {MAX_REFERENCE_CHAIN} references or in a circle (a hostile or broken file)"
             ),
+            Refused::Malformed => {
+                "a text operator of one of its pages shows something that is not a string, \
+                 or one of its fonts has a /Differences, /Encoding or /ToUnicode of the wrong \
+                 kind (a hostile or broken file)"
+                    .into()
+            }
             Refused::Panicked(at) => {
                 // Never the panic message: it can hold the file's bytes.
                 tracing::warn!(doc = %id, at = ?at, "the PDF parser stopped (it panicked)");
@@ -1091,6 +1100,13 @@ struct Steps {
     draws_and_fonts: Vec<Step>,
     /// Operators that copy or replace parts of the graphics state.
     state: Vec<Change>,
+    /// A `Tj` whose operand is not a string: pdf-extract panics there, and
+    /// the panic formats the whole operation into its message before any
+    /// hook can drop it. A dictionary that wraps a string of 0x80 bytes
+    /// takes about 18 times its bytes that way (300 MB for 16 MB, accepted
+    /// at a 64 MiB budget, against the `PEAK_PER_WORK` model): refused
+    /// before the parser runs, as the file fails there anyway (F-017).
+    panics: bool,
 }
 
 enum Step {
@@ -1143,6 +1159,14 @@ fn steps_of(content: &[u8], size: usize) -> Steps {
             ("sc" | "scn", _) => steps.state.push(Change::FillColor(op.operands.len())),
             ("SC" | "SCN", _) => steps.state.push(Change::StrokeColor(op.operands.len())),
             ("gs", Some(name)) => steps.state.push(Change::ExtGState(name)),
+            ("Tj", _)
+                if op
+                    .operands
+                    .first()
+                    .is_some_and(|o| !matches!(o, pdf_extract::Object::String(..))) =>
+            {
+                steps.panics = true;
+            }
             ("Tj" | "TJ" | "'" | "\"", _) => {
                 if steps.codes.is_empty() {
                     steps.codes = vec![0; 256];
@@ -1292,6 +1316,14 @@ struct FontLoad {
     with_width: [u64; 4],
     /// A simple font with more `/Widths` than codes.
     too_many_widths: bool,
+    /// pdf-extract panics building it on a value it formats into the
+    /// message (a `/Differences` element that is neither a number nor a
+    /// name, an unknown encoding name, a `/ToUnicode` or Type0
+    /// `/Encoding` of another kind): refused like `Steps::panics` (F-017).
+    panics: bool,
+    /// The names of its `/Differences`: pdf-extract may normalise the
+    /// `/ToUnicode` entry of each name's code (F-009).
+    names: usize,
 }
 
 impl FontLoad {
@@ -1395,6 +1427,9 @@ impl<'a> Work<'a> {
         resources: &'a pdf_extract::Dictionary,
         path: &mut Vec<Option<pdf_extract::ObjectId>>,
     ) -> std::result::Result<(), Refused> {
+        if steps.panics {
+            return Err(Refused::Malformed);
+        }
         let key = id.map(|id| (id, key_of(resources)));
         let state = match key.and_then(|k| self.state.get(&k)) {
             Some(&cost) => cost,
@@ -1431,6 +1466,9 @@ impl<'a> Work<'a> {
                         let load = self.font_load(resources, name);
                         if load.too_many_widths {
                             return Err(Refused::FontWidths);
+                        }
+                        if load.panics {
+                            return Err(Refused::Malformed);
                         }
                         self.charge(load.work)?;
                         for (code, most) in self.page_misses.iter_mut().enumerate() {
@@ -1688,6 +1726,7 @@ impl<'a> Work<'a> {
         let mut load = FontLoad::default();
         if let Ok(dict) = doc.dereference(font).and_then(|(_, f)| f.as_dict()) {
             self.simple_font(dict, &mut load);
+            self.font_kinds(dict, &mut load);
             let entries = self.cid_widths(dict);
             load.work = load
                 .work
@@ -1698,6 +1737,8 @@ impl<'a> Work<'a> {
         }
         let mut seen = HashSet::new();
         let mut parsed = HashSet::new();
+        // The longest string of a `/ToUnicode` it refers to.
+        let mut longest = 0usize;
         let mut todo: Vec<&Object> = vec![font];
         while let Some(object) = todo.pop() {
             self.used = self.used.saturating_add(VISIT_WORK);
@@ -1739,6 +1780,7 @@ impl<'a> Work<'a> {
                 load.work = load.work.saturating_add(parse.work);
                 match role.as_slice() {
                     b"ToUnicode" => {
+                        longest = longest.max(parse.longest);
                         let codes = usize::try_from(parse.codes).unwrap_or(usize::MAX);
                         load.work = load
                             .work
@@ -1755,8 +1797,58 @@ impl<'a> Work<'a> {
                 break;
             }
         }
+        // For a `/Differences` name whose glyph differs from the text the
+        // `/ToUnicode` map has for its code, pdf-extract normalises that
+        // text (NFKC) to compare them: an entry of megabytes of combining
+        // marks, collected and ordered at every name (F-009).
+        load.work = load.work.saturating_add(
+            load.names
+                .saturating_mul(longest)
+                .saturating_mul(fonts::NORMALIZE_BYTE_WORK),
+        );
         self.loads.insert(key, load);
         load
+    }
+
+    /// What pdf-extract does with a font's names and the kinds of its
+    /// entries at every build, into `load`: it turns `/BaseFont` and
+    /// `/Subtype` into text (F-009), and panics on a `/ToUnicode` that is
+    /// neither a stream nor `Identity-H`, or a Type0 `/Encoding` that is
+    /// neither a name nor a stream, formatting the value into its message
+    /// (F-017).
+    fn font_kinds(&self, font: &'a pdf_extract::Dictionary, load: &mut FontLoad) {
+        use pdf_extract::Object;
+
+        let doc = self.doc;
+        let get = |key: &[u8]| {
+            font.get(key)
+                .ok()
+                .map(|o| doc.dereference(o).map_or(o, |(_, o)| o))
+        };
+        let name = |key: &[u8]| match get(key) {
+            Some(Object::Name(n)) => n.as_slice(),
+            _ => &[],
+        };
+        let text = name(b"BaseFont")
+            .len()
+            .saturating_add(name(b"Subtype").len());
+        load.work = load
+            .work
+            .saturating_add(text.saturating_mul(fonts::TEXT_BYTE_WORK));
+        let to_unicode = match get(b"ToUnicode") {
+            None | Some(Object::Stream(_)) => true,
+            Some(Object::Name(n)) => fonts::name_text(n).as_deref() == Some("Identity-H"),
+            Some(_) => false,
+        };
+        let type0 = fonts::name_text(name(b"Subtype")).as_deref() == Some("Type0");
+        let encoding = !type0
+            || matches!(
+                get(b"Encoding"),
+                None | Some(Object::Name(_) | Object::Stream(_))
+            );
+        if !to_unicode || !encoding {
+            load.panics = true;
+        }
     }
 
     /// The entries pdf-extract 0.12 puts into a Type0 font's width map when
@@ -1861,6 +1953,41 @@ impl<'a> Work<'a> {
             None => subtype == Some("TrueType"),
             _ => false,
         };
+        // A table it has none for panics, formatting the name (F-017).
+        let base_encoding = encoding_dict
+            .and_then(|d| d.get(b"BaseEncoding").ok())
+            .map(|o| doc.dereference(o).map_or(o, |(_, o)| o));
+        for table in [encoding, base_encoding].into_iter().flatten() {
+            if let Object::Name(n) = table
+                && !matches!(
+                    n.as_slice(),
+                    b"MacRomanEncoding" | b"MacExpertEncoding" | b"WinAnsiEncoding"
+                )
+            {
+                load.panics = true;
+            }
+        }
+        // Names it turns into text once per build: the encoding's `/Type`
+        // and the descriptor's `/CharSet` (F-009).
+        let mut text = encoding_dict
+            .and_then(|d| d.get(b"Type").ok())
+            .and_then(|t| t.as_name().ok())
+            .map_or(0, <[u8]>::len);
+        if let Some(Object::Dictionary(descriptor)) = get(b"FontDescriptor")
+            && let Some(Object::String(s, _)) = descriptor
+                .get(b"CharSet")
+                .ok()
+                .map(|o| doc.dereference(o).map_or(o, |(_, o)| o))
+        {
+            text = text.saturating_add(s.len());
+        }
+        // And at every name of `/Differences`: the name (the same object
+        // named by many elements is converted again at each), and the
+        // `/BaseFont` searched for `FontAwesome` when the glyph is unknown.
+        let base = match get(b"BaseFont") {
+            Some(Object::Name(n)) => n.len(),
+            _ => 0,
+        };
         let core = match (first, last_set, widths) {
             (Some(first), true, Some(n)) => {
                 load.widths = n;
@@ -1888,7 +2015,9 @@ impl<'a> Work<'a> {
         for item in differences.into_iter().flatten() {
             match doc.dereference(item).map_or(item, |(_, o)| o) {
                 Object::Integer(i) => code = *i,
-                Object::Name(_) => {
+                Object::Name(n) => {
+                    load.names = load.names.saturating_add(1);
+                    text = text.saturating_add(n.len()).saturating_add(base);
                     if core.is_some()
                         && let Ok(c) = usize::try_from(code)
                         && c < 256
@@ -1897,7 +2026,8 @@ impl<'a> Work<'a> {
                     }
                     code = code.saturating_add(1);
                 }
-                _ => {}
+                // Panics, formatting the element (F-017).
+                _ => load.panics = true,
             }
         }
         load.work = load.work.saturating_add(fonts::simple_font_work(
@@ -1905,6 +2035,7 @@ impl<'a> Work<'a> {
             core,
             differences.map_or(0, Vec::len),
             widths.unwrap_or(0),
+            text,
         ));
         load.maps = load
             .maps
@@ -3819,6 +3950,133 @@ mod tests {
         assert!(extract(&bytes, small).is_ok());
     }
 
+    /// A simple font whose `/Differences` names object 9, a name of `len`
+    /// bytes, `refs` times (`[0 9 0 R 9 0 R ...]`), on `pages` pages.
+    fn shared_names_font(refs: usize, len: usize, pages: usize) -> Vec<u8> {
+        let font = format!(
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Foo /Encoding << /Differences [0{}] >> >>",
+            " 9 0 R".repeat(refs)
+        );
+        let mut pdf = font_pdf(&font, b"", b"BT /F1 12 Tf (a) Tj ET", pages);
+        let mut name = b"/".to_vec();
+        name.extend(std::iter::repeat_n(b'q', len));
+        pdf.obj(9, &name);
+        pdf.table("/Root 1 0 R")
+    }
+
+    /// A simple font with `names` elements `65 /A` in its `/Differences`
+    /// and a `/ToUnicode` that maps code 65 to `marks` combining acute
+    /// accents (which NFKC must collect and order before it can compare).
+    fn normalised_font(names: usize, marks: usize) -> Vec<u8> {
+        let font = format!(
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Foo /ToUnicode 6 0 R \
+             /Encoding << /Differences [{}] >> >>",
+            "65 /A ".repeat(names)
+        );
+        let cmap = format!("1 beginbfchar <41> <{}> endbfchar", "0301".repeat(marks));
+        font_page(&font, cmap.as_bytes(), b"BT /F1 12 Tf (A) Tj ET", 1)
+    }
+
+    /// F-009: pdf-extract turns every `/Differences` name into text at
+    /// every element that names it (a vector for each byte, about 8 ns per
+    /// byte), also when all elements refer to one name object, which the
+    /// walk over the font counts once: 10,000 references to a 10 MB name
+    /// took 14 minutes per page and passed a 64 MiB budget. Each element
+    /// is charged at the name it names (and the `/BaseFont` compared with
+    /// it), and at the longest `/ToUnicode` entry pdf-extract may
+    /// normalise for it.
+    #[test]
+    fn difference_names_are_charged_at_every_element() {
+        let small = PdfLimits {
+            work_bytes: 64 * MIB,
+            ..limits()
+        };
+        let err = refused(&shared_names_font(1000, 1 << 20, 1), small);
+        assert!(matches!(err, Refused::Work(_)), "{err:?}");
+        // A long `/BaseFont` compared at every unknown name.
+        let font = format!(
+            "<< /Type /Font /Subtype /Type1 /BaseFont /{} /Encoding << /Differences [0{}] >> >>",
+            "q".repeat(1 << 20),
+            " /qq".repeat(1000)
+        );
+        let err = refused(&font_page(&font, b"", b"BT /F1 12 Tf (a) Tj ET", 1), small);
+        assert!(matches!(err, Refused::Work(_)), "{err:?}");
+        // A ToUnicode entry of 64K combining marks, normalised at every
+        // name of its code.
+        let err = refused(&normalised_font(1000, 1 << 16), small);
+        assert!(matches!(err, Refused::Work(_)), "{err:?}");
+        // Short names named often, and long ones named once, are read.
+        assert!(extract(&shared_names_font(1000, 8, 1), small).is_ok());
+        assert!(extract(&shared_names_font(1, 1 << 20, 1), small).is_ok());
+        assert!(extract(&normalised_font(1000, 4), small).is_ok());
+        assert!(extract(&normalised_font(1, 1 << 16), small).is_ok());
+    }
+
+    /// F-017: pdf-extract panics on a `Tj` whose operand is not a string,
+    /// and on font entries of the wrong kind, and std formats the value
+    /// into the panic's message before the hook can drop it: a dictionary
+    /// wrapping 16 MB of 0x80 bytes peaked at 300 MB, beyond what the work
+    /// budget models. Such files are refused before the parser runs; the
+    /// parser fails on them anyway.
+    #[test]
+    fn values_the_parser_panics_on_are_refused_before_it_runs() {
+        let shows = |operand: &[u8], op: &str| {
+            let mut content = b"BT /F1 12 Tf ".to_vec();
+            content.extend_from_slice(operand);
+            content.extend_from_slice(format!(" {op} ET").as_bytes());
+            font_page(FONT, b"", &content, 1)
+        };
+        let mut wrapped = b"<< /K (".to_vec();
+        wrapped.extend(std::iter::repeat_n(0x80, 1 << 20));
+        wrapped.extend_from_slice(b") >>");
+        for operand in [&wrapped[..], b"/Name", b"[(a)]", b"12"] {
+            let err = checks(&shows(operand, "Tj"), limits()).unwrap_err();
+            assert!(matches!(err, Refused::Malformed), "{err:?}");
+        }
+        // `TJ` with anything, and `Tj` with a string, are read.
+        assert!(extract(&shows(&wrapped, "TJ"), limits()).is_ok());
+        assert!(extract(&shows(b"(a)", "Tj"), limits()).is_ok());
+        assert!(extract(&shows(b"<61>", "Tj"), limits()).is_ok());
+        // Font entries of the wrong kind, on the font's first use.
+        let simple = |encoding: &str| {
+            format!("<< /Type /Font /Subtype /Type1 /BaseFont /Foo /Encoding {encoding} >>")
+        };
+        for font in [
+            simple("<< /Differences [0 << /K (a) >>] >>"),
+            simple("<< /Differences [0 (a)] >>"),
+            simple("/StandardEncoding"),
+            simple("<< /BaseEncoding /Foo >>"),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Foo /ToUnicode << /K (a) >> >>".into(),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Foo /ToUnicode /Identity-V >>".into(),
+            TYPE0.replace("/Encoding 6 0 R", "/Encoding [(a)]"),
+        ] {
+            let err = checks(&font_page(&font, b"", TEXT, 1), limits()).unwrap_err();
+            assert!(matches!(err, Refused::Malformed), "{font}: {err:?}");
+        }
+        for font in [
+            simple("<< /Differences [0 /a 32 /space] /BaseEncoding /WinAnsiEncoding >>"),
+            simple("/MacRomanEncoding"),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /ToUnicode /Identity-H >>".into(),
+        ] {
+            assert!(
+                extract(&font_page(&font, b"", TEXT, 1), limits()).is_ok(),
+                "{font}"
+            );
+        }
+    }
+
+    /// F-018: cff-parser checks the String INDEX entry a code names to be
+    /// UTF-8 at each of up to 256 codes: a program whose glyphs all name
+    /// one entry of a megabyte checks 256 MB at every build. Charged per
+    /// code; built once, it is read.
+    #[test]
+    fn cff_glyph_names_are_charged_per_code() {
+        let named = fonts::cff_program_named(300, 1, 1 << 20);
+        let err = refused(&cff_font_names(&named, "Type1C", 10, 10), limits());
+        assert!(matches!(err, Refused::Work(_)), "{err:?}");
+        assert!(extract(&cff_font_names(&named, "Type1C", 1, 1), limits()).is_ok());
+    }
+
     /// The work charged for text and font builds against the time of the
     /// whole read on this machine (`cargo test --release -- --ignored`):
     /// at least half a byte per nanosecond, a quarter for text (charged
@@ -3854,6 +4112,15 @@ mod tests {
             (
                 "CFF programs",
                 cff_font_names(&fonts::cff_program(u16::MAX, 255), "Type1C", 20, 10),
+            ),
+            ("shared glyph names", shared_names_font(200, 1 << 20, 1)),
+            (
+                "normalised ToUnicode entries",
+                normalised_font(200, 1 << 16),
+            ),
+            (
+                "CFF glyph names",
+                cff_font_names(&fonts::cff_program_named(300, 1, 1 << 20), "Type1C", 4, 4),
             ),
         ];
         for (name, bytes) in cases {

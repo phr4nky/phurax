@@ -21,7 +21,7 @@ use std::collections::BTreeSet;
 use std::sync::Mutex;
 
 use async_trait::async_trait;
-use phurax_core::{Error, Result};
+use phurax_core::{Error, Principal, Result};
 use phurax_sqlx::sqlx::{self, PgPool, Row};
 
 use crate::store::{Hit, KnowledgeStore, Passage, Query, Readers};
@@ -250,6 +250,53 @@ impl PgStore {
     }
 }
 
+/// The caller's permissions as the statements compare them with a
+/// passage's, as `Principal::has_permission` does: a grant covers the
+/// same permission (`exact`, a wildcard grant matching itself too), `*`
+/// covers every one (`all`), and `documents:*` every longer permission
+/// that starts with `documents:` (`prefixes`).
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Granted {
+    exact: Vec<String>,
+    all: bool,
+    prefixes: Vec<String>,
+}
+
+impl Granted {
+    fn of(principal: Option<&Principal>) -> Self {
+        let mut granted = Granted::default();
+        for p in principal.iter().flat_map(|p| &p.permissions) {
+            granted.exact.push(p.clone());
+            if p == "*" {
+                granted.all = true;
+            } else if let Some(prefix) = p.strip_suffix('*')
+                && prefix.ends_with(':')
+            {
+                granted.prefixes.push(prefix.to_string());
+            }
+        }
+        granted
+    }
+}
+
+/// Who may read a passage, as a condition: of no tenant or the caller's
+/// (`$3`), public, or for a caller (`$4`) with one of its roles (`$5`) or
+/// a permission it has been granted (`Granted`: `$n` exact, `$n+1` all,
+/// `$n+2` the prefixes). Every reader is decided in the query, so the
+/// `LIMIT` counts only passages the caller may read: rows guarded by
+/// permissions it lacks no longer crowd readable ones out (F-008).
+fn readers_sql(n: usize) -> String {
+    let (all, prefixes) = (n + 1, n + 2);
+    format!(
+        "(tenant = '' OR tenant = $3)
+           AND (public OR ($4 AND (roles && $5 OR permissions && ${n} OR ${all}
+                OR EXISTS (SELECT 1 FROM unnest(permissions) AS p(name),
+                                         unnest(${prefixes}::text[]) AS g(prefix)
+                           WHERE length(p.name) > length(g.prefix)
+                             AND left(p.name, length(g.prefix)) = g.prefix))))"
+    )
+}
+
 /// The search statement: by index for `Some(dims)`, else exact.
 fn search_sql(indexed: Option<usize>) -> String {
     let (size, distance) = match indexed {
@@ -259,13 +306,13 @@ fn search_sql(indexed: Option<usize>) -> String {
         ),
         None => (String::new(), "embedding <=> $1::vector".to_string()),
     };
+    let readers = readers_sql(7);
     format!(
         "SELECT tenant, doc_id, title, source, body, public, roles, permissions,
                 1 - ({distance}) AS score
          FROM phurax_knowledge
          WHERE model = $2 {size}
-           AND (tenant = '' OR tenant = $3)
-           AND (public OR ($4 AND (roles && $5 OR cardinality(permissions) > 0)))
+           AND {readers}
          ORDER BY {distance}
          LIMIT $6"
     )
@@ -330,8 +377,8 @@ impl KnowledgeStore for PgStore {
             .map(|p| p.roles.iter().cloned().collect())
             .unwrap_or_default();
         let signed_in = q.principal.is_some();
-        // Tenant, public and roles are decided here; permissions (which may
-        // be granted by wildcards) in Rust, on a wider candidate set.
+        let granted = Granted::of(q.principal);
+        // Every reader is decided in the query; checked again below.
         let dims = q.vector.len();
         let indexed = match self.index {
             Index::Hnsw { .. } if self.lock_indexed().contains(&dims) => Some(dims),
@@ -345,7 +392,10 @@ impl KnowledgeStore for PgStore {
             .bind(tenant.unwrap_or_default())
             .bind(signed_in)
             .bind(&roles)
-            .bind((q.limit * 4) as i64);
+            .bind((q.limit * 4) as i64)
+            .bind(&granted.exact)
+            .bind(granted.all)
+            .bind(&granted.prefixes);
         let rows = match (indexed, self.index) {
             (Some(_), Index::Hnsw { ef_search }) => self.fetch_hnsw(query, ef_search).await?,
             _ => query.fetch_all(&self.pool).await.map_err(db_error)?,
@@ -376,7 +426,9 @@ impl KnowledgeStore for PgStore {
         // Any of the words; they are letters and digits only (store::words),
         // so nothing in them is tsquery syntax. Bound in any case.
         let terms = q.words.join(" | ");
-        let rows = sqlx::query(WORDS_SQL)
+        let granted = Granted::of(q.principal);
+        // Built from integers only (words_sql).
+        let rows = sqlx::query(sqlx::AssertSqlSafe(words_sql()))
             .bind(vector_text(q.vector))
             .bind(q.model)
             .bind(tenant.unwrap_or_default())
@@ -386,6 +438,9 @@ impl KnowledgeStore for PgStore {
             .bind(&self.text_search)
             .bind(terms)
             .bind(q.vector.len() as i32)
+            .bind(&granted.exact)
+            .bind(granted.all)
+            .bind(&granted.prefixes)
             .fetch_all(&self.pool)
             .await
             .map_err(db_error)?;
@@ -411,14 +466,18 @@ impl KnowledgeStore for PgStore {
 
 /// Full-text search: passages with any of the words, by how well they
 /// match (`ts_rank_cd`), with their cosine similarity as score.
-const WORDS_SQL: &str = "SELECT tenant, doc_id, title, source, body, public, roles, permissions,
+fn words_sql() -> String {
+    let readers = readers_sql(10);
+    format!(
+        "SELECT tenant, doc_id, title, source, body, public, roles, permissions,
         1 - (embedding <=> $1::vector) AS score
  FROM phurax_knowledge, to_tsquery($7::regconfig, $8) AS q
  WHERE model = $2 AND dims = $9 AND tsv @@ q
-   AND (tenant = '' OR tenant = $3)
-   AND (public OR ($4 AND (roles && $5 OR cardinality(permissions) > 0)))
+   AND {readers}
  ORDER BY ts_rank_cd(tsv, q) DESC
- LIMIT $6";
+ LIMIT $6"
+    )
+}
 
 /// A passage row as a hit and who may read it.
 fn hit_from_row(row: &sqlx::postgres::PgRow) -> Result<(Hit, Readers)> {
@@ -462,5 +521,79 @@ mod tests {
             exact.contains("ORDER BY embedding <=> $1::vector"),
             "{exact}"
         );
+    }
+
+    /// F-008: every statement decides permissions in the query (before
+    /// its `LIMIT`), with the caller's grants bound after its own
+    /// parameters; none admits any row that merely has permissions.
+    #[test]
+    fn searches_decide_permissions_in_the_query() {
+        for (sql, first) in [
+            (search_sql(Some(8)), 7),
+            (search_sql(None), 7),
+            (words_sql(), 10),
+        ] {
+            assert!(!sql.contains("cardinality"), "{sql}");
+            assert!(sql.contains(&readers_sql(first)), "{sql}");
+            let last = (1..20)
+                .rev()
+                .find(|n| sql.contains(&format!("${n}")))
+                .unwrap();
+            assert_eq!(last, first + 2, "{sql}");
+        }
+    }
+
+    /// The bound grants select what `Principal::has_permission` allows
+    /// (the condition of `readers_sql`, evaluated here as SQL does).
+    #[test]
+    fn bound_grants_match_has_permission() {
+        let covered = |g: &Granted, required: &str| {
+            g.exact.iter().any(|e| e == required)
+                || g.all
+                || g.prefixes.iter().any(|prefix| {
+                    required.chars().count() > prefix.chars().count()
+                        && required.starts_with(prefix.as_str())
+                })
+        };
+        let grants: [&[&str]; 7] = [
+            &[],
+            &["docs:read"],
+            &["docs:*"],
+            &["*"],
+            &["docs*", "a:b:*"],
+            &[":*", "x"],
+            &["ü:*"],
+        ];
+        let required = [
+            "docs:read",
+            "docs:",
+            "docs",
+            "docs:*",
+            "docsX:read",
+            "docs*",
+            "a:b:c",
+            "a:b:",
+            "a:c",
+            ":",
+            ":x",
+            "x",
+            "*",
+            "ü:a",
+            "ü:",
+            "",
+        ];
+        for grant in grants {
+            let mut principal = Principal::new("sam", Vec::<String>::new());
+            principal.permissions = grant.iter().map(|g| (*g).to_string()).collect();
+            let g = Granted::of(Some(&principal));
+            for r in required {
+                assert_eq!(
+                    covered(&g, r),
+                    principal.has_permission(r),
+                    "{grant:?} {r:?}"
+                );
+            }
+        }
+        assert_eq!(Granted::of(None), Granted::default());
     }
 }
