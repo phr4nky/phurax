@@ -378,6 +378,58 @@ async fn failed_calls_still_count_against_the_budget() {
     assert_eq!(llm.used_today(Some("acme")).await.unwrap(), used + 51);
 }
 
+/// F-019: an attempt that failed before a fallback answered (overloaded,
+/// timed out, unreachable) counts its reservation, as a call that fails
+/// altogether does; the answer of the fallback counts what it used.
+#[tokio::test]
+async fn failed_attempts_before_a_fallback_count_against_the_budget() {
+    let (fake, base) = fake().await;
+    let llm = Llm::from_config(&config_with(
+        &base,
+        "answer_guard = \"off\"\nmax_tokens = 50",
+        "[llm.budget]\ntokens_per_day = 1000",
+    ))
+    .unwrap();
+    let acme = Tenant::new_unchecked("acme");
+    fake.queue(
+        529,
+        json!({"type": "error", "error": {"type": "overloaded_error", "message": "x"}}),
+    );
+    fake.queue(200, openai_text("from local"));
+    let reply = llm
+        .chat(Chat::new().user("Hi").tenant(&acme))
+        .await
+        .unwrap();
+    assert_eq!(reply.model, "local");
+    // The fallback's 7 + 3, and the reservation ("Hi" and max_tokens) of
+    // the attempt that failed.
+    assert_eq!(llm.used_today(Some("acme")).await.unwrap(), 10 + 51);
+
+    // Streamed: the same.
+    fake.queue(503, json!({}));
+    let sse = format!(
+        "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+        json!({"model": "llama3.3", "choices": [{"index": 0, "delta": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}]}),
+        json!({"model": "llama3.3", "choices": [], "usage": {"prompt_tokens": 5, "completion_tokens": 2}})
+    );
+    fake.queue(200, Value::String(sse));
+    let mut stream = llm
+        .chat_stream(Chat::new().user("Hi").tenant(&acme))
+        .await
+        .unwrap();
+    while stream.next().await.is_some() {}
+    assert_eq!(stream.reply().unwrap().model, "local");
+    assert_eq!(llm.used_today(Some("acme")).await.unwrap(), 61 + 7 + 51);
+
+    // Both failed: each attempt counts its reservation.
+    fake.queue(503, json!({}));
+    fake.queue(503, json!({}));
+    llm.chat(Chat::new().user("Hi").tenant(&acme))
+        .await
+        .unwrap_err();
+    assert_eq!(llm.used_today(Some("acme")).await.unwrap(), 119 + 2 * 51);
+}
+
 #[tokio::test]
 async fn prompt_caching_is_asked_for_and_counted_by_price() {
     let (fake, base) = fake().await;

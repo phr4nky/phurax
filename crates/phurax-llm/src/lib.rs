@@ -1500,12 +1500,28 @@ impl Llm {
     /// counts at least its reservation: a stream that broke off still
     /// delivered text, a timeout still made the model work.
     async fn settle(&self, admitted: &Admitted<'_>, used: u64, failed: bool) {
+        self.settle_attempts(admitted, used, failed, 0).await;
+    }
+
+    /// [`settle`](Self::settle) for a call that tried other models first:
+    /// each of the `earlier` attempts that failed (a timeout, an overloaded
+    /// or unreachable model) counts its reservation too, as a call that
+    /// fails altogether does; it said nothing about its tokens, and the
+    /// model may still have worked (F-019).
+    async fn settle_attempts(
+        &self,
+        admitted: &Admitted<'_>,
+        used: u64,
+        failed: bool,
+        earlier: u64,
+    ) {
         let reserved = admitted.reserved;
         let charge = if failed || used == 0 {
             used.max(reserved)
         } else {
             used
         };
+        let charge = charge.saturating_add(earlier.saturating_mul(reserved));
         self.settle_exactly(admitted, charge).await;
     }
 
@@ -1751,6 +1767,8 @@ impl Llm {
         let mut outcome: Result<(provider::ProviderReply, &Route)> =
             Err(Error::unavailable("no LLM model answered"));
         let last = prepared.candidates.len() - 1;
+        // Attempts that failed before the next model was tried.
+        let mut failed = 0;
         for (i, &route) in prepared.candidates.iter().enumerate() {
             let attempt = Instant::now();
             let request = prepared.request(&chat, route, self);
@@ -1776,13 +1794,19 @@ impl Llm {
             let try_next = i < last && retryable && !deltas.as_ref().is_some_and(|d| d.sent());
             if try_next {
                 tracing::info!(model = %route.name, outcome = label, "LLM falling back to the next model");
+                failed += u64::from(result.is_err());
                 continue;
             }
             outcome = result.map(|r| (r, route));
             break;
         }
-        self.settle(&prepared.admitted, usage.counted_tokens, outcome.is_err())
-            .await;
+        self.settle_attempts(
+            &prepared.admitted,
+            usage.counted_tokens,
+            outcome.is_err(),
+            failed,
+        )
+        .await;
         let cancelled = deltas.as_ref().is_some_and(|d| d.closed());
         if let Some(deltas) = &deltas {
             deltas.flush();
