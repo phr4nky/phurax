@@ -906,6 +906,47 @@ All notable changes to this project are documented here. The format follows
 - `cargo-phurax` runs as `cargo-phurax <command>` as well as `cargo phurax <command>`.
 
 ### Security
+- Knowledge ingestion charged a simple font's `/Differences` array per element only, and a glyph name object
+  shared by many elements once. pdf-extract converts the name it points to on every element, and scans the
+  `/BaseFont` and normalises the `/ToUnicode` entry each time, so a PDF within `max_pdf_work_bytes` could keep a
+  parser thread busy for hours and hold its PDF slot past the timeout; two tenants could block PDF ingestion for
+  everyone. Every element is now charged the bytes it makes pdf-extract handle. CFF glyph names are charged per
+  code. Text operators and font encodings of a kind pdf-extract panics on (where the panic message would format
+  a large value outside the memory budget) are refused before parsing.
+- PII redaction (`[llm.pii]`, on by default) took time quadratic in the number of distinct values in a request:
+  one message with tens of thousands of distinct e-mail or IP addresses could block a worker for minutes before
+  any budget was charged. Known values are now replaced in one pass and placeholders looked up by hash; 90,000
+  distinct addresses take well under a second. When two known values overlap, the longest one starting first
+  is replaced.
+- `Redaction::restore_json` (used by `extract`) ignored object keys, so a placeholder in a value whose key ended
+  in a URL or an open tag was restored. Keys now count as the text before their value.
+- With `fallback`, attempts that failed (timeout, 429/5xx) before another model answered were not charged to the
+  tenant budget. Each now counts its reservation, as a call that fails altogether does.
+- The Postgres knowledge store let every passage guarded by a permission into the search's `LIMIT` and dropped
+  the unreadable ones afterwards, so passages behind permissions the caller lacks could push readable ones out of
+  the results. Permissions, wildcard grants included, are now decided in the query, as tenant, public and roles
+  already were.
+- Text uploads (text/plain, text/csv, text/markdown, application/json) with control characters other than tab,
+  LF and CR are refused with 415. ESC let a browser read such a file as ISO-2022-JP, where an escape sequence
+  inside a tag name hid a `<script>` tag from the markup scan.
+- `#[cached]` and `#[circuit_breaker]` methods in a generic `impl<T>` shared one cache or breaker (and one cache
+  name and Redis key prefix) across all `T`. Each `Self` type now has its own.
+- Oracle: `phurax_subject_keys` compared subject ids in the database character set, so on a non-Unicode
+  database (WE8MSWIN1252, WE8ISO8859P1) erasing one subject could delete the key of another whose id converts
+  to the same text. Subject keys are now read, inserted and deleted only for the exact id, compared in Rust; an
+  id the character set cannot hold is refused.
+- Audit trail: refusals from many networks could use up the places kept for first refusals while the writer was
+  behind. An eighth of them is now kept for refusals that name a caller, one per caller and action per minute.
+- `cargo-phurax pki` started `git` through relative PATH entries with the work tree as working directory, so a
+  `git` in the checkout ran when PATH contained `.` or an empty entry. git is now taken from absolute PATH
+  directories only.
+- `cargo-phurax pki issue` and `pki ca` asked git about the key's exact path, so on a case-insensitive file
+  system a committed `pki/CA.KEY` with `/pki/` in `.gitignore` was used. A key git tracks in any letter case is
+  now refused.
+- `cargo-phurax audit` checked the files cargo-deny reads only for the project's own crates. For git
+  dependencies, a `license-file`, `LICENSE*`/`COPYING*` link or clarify/bypass path leading out of the
+  dependency's git checkout (an outside file hashed, `/dev/zero`) is now refused or the entry dropped. Registry
+  crates are not checked.
 - `#[rate_limit]` on an endpoint that is not `#[permit_all]` let one account lock out every other account at its
   client address. Its requests kept counting against the budget the address's accounts share after its own limit had
   refused them. Requests the account's own limit refuses, and requests the access rule refuses with 403, now count
