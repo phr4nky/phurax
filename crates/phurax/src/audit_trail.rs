@@ -29,6 +29,9 @@
 //! of each source (client address, an IPv6 client by its `/64`; else the
 //! subject) and action in a minute, so a flood of cheap `401`s does not
 //! hide the first refused login or API key of the same or another client.
+//! An eighth of those is kept for the first refusal of each caller the
+//! event names (`subject`) and action in a minute ([`CALLER_SEEN`] of
+//! them), which refusals from many networks cannot use up.
 //! Other events (those of authenticated callers) take at most
 //! [`PER_PRINCIPAL`] places per caller and [`PRINCIPAL_EVENTS`] together,
 //! an eighth of which is kept for callers with fewer than
@@ -114,6 +117,10 @@ const WINDOW: Duration = Duration::from_secs(60);
 /// Past half of it, new pairs count per network (an IPv6 `/48`, an IPv4
 /// `/24`) and action, so many addresses of one network cannot use it up.
 const SEEN: usize = 16_384;
+/// Most (caller, action) pairs of refusals that name a caller (`subject`)
+/// remembered per window for the places kept for them; past that, none
+/// counts as first there.
+pub const CALLER_SEEN: usize = 2048;
 /// Most actions counted separately in a gap record.
 const DROPPED_ACTIONS: usize = 100;
 
@@ -128,6 +135,11 @@ struct Refusals {
     /// Most first refusals of one network (all its actions together) under
     /// pressure: a 128th of the places left then (at least 1).
     network_firsts: usize,
+    /// Places of the first-refusal half kept for the first refusal of a
+    /// caller the event names: an eighth. Refusals that only
+    /// a client address tells apart, from however many networks, cannot
+    /// take them (F-020).
+    caller_firsts: usize,
     tally: Mutex<Tally>,
     /// Most events of one caller waiting (events that are no refusals).
     per_principal: usize,
@@ -142,6 +154,9 @@ struct Refusals {
 struct Tally {
     window: Option<Instant>,
     seen: HashSet<(String, String)>,
+    /// The (caller, action) pairs that took a place kept for callers in
+    /// this window, at most [`CALLER_SEEN`].
+    callers: HashSet<(String, String)>,
     /// First refusals per network under pressure, in this window.
     firsts: HashMap<String, usize>,
     /// Dropped refusals per action, per (source, action), and once that is
@@ -185,6 +200,7 @@ impl Refusals {
             max,
             max_repeated: max - max / 2,
             network_firsts: (max / 2 - max / 4).div_ceil(128).max(1),
+            caller_firsts: max / 2 / 8,
             tally: Mutex::new(Tally::default()),
             per_principal: PER_PRINCIPAL,
             principal_events: PRINCIPAL_EVENTS,
@@ -290,15 +306,36 @@ impl Refusals {
     /// instead, and one network (all its actions together) gets at most
     /// `network_firsts` of them: a flood from many addresses or actions of
     /// one network gets a few first refusals, not thousands, and the rest
-    /// of the reservation needs at least 128 networks.
-    fn first(&self, pair: &(String, String), waiting: usize) -> bool {
+    /// of the reservation needs at least 128 networks. The last
+    /// `caller_firsts` places are only for the first refusal of a `caller`
+    /// (the `subject` it names) and action, so a flood from many networks
+    /// that uses up [`SEEN`] and the other places still leaves an
+    /// authenticated caller's first refusal a place (F-020).
+    fn first(&self, pair: &(String, String), caller: Option<&str>, waiting: usize) -> bool {
         let now = Instant::now();
         let mut t = self.tally();
         if t.window.is_none_or(|w| now.duration_since(w) >= WINDOW) {
             t.window = Some(now);
             t.seen.clear();
+            t.callers.clear();
             t.firsts.clear();
         }
+        let by_source =
+            waiting < self.max - self.caller_firsts && self.first_of_source(&mut t, pair, waiting);
+        let Some(caller) = caller else {
+            return by_source;
+        };
+        if t.callers.len() >= CALLER_SEEN {
+            return by_source;
+        }
+        // Remembered also when its source had a place: one first per caller
+        // and action, not one of each kind.
+        t.callers.insert((caller.to_string(), pair.1.clone())) || by_source
+    }
+
+    /// [`Refusals::first`] by the refusal's source (its client address or
+    /// network).
+    fn first_of_source(&self, t: &mut Tally, pair: &(String, String), waiting: usize) -> bool {
         if t.seen.contains(pair) || t.seen.len() >= SEEN {
             return false;
         }
@@ -706,8 +743,9 @@ fn queue_sink(
         });
         if let Some(pair) = &pair {
             let waiting = refusals.waiting.fetch_add(1, Ordering::Relaxed);
+            let caller = principal_of(&fields);
             let room = waiting < refusals.max_repeated
-                || (waiting < refusals.max && refusals.first(pair, waiting));
+                || (waiting < refusals.max && refusals.first(pair, caller.as_deref(), waiting));
             if !room {
                 refusals.waiting.fetch_sub(1, Ordering::Relaxed);
                 refusals.dropped(pair.clone());
@@ -1316,5 +1354,59 @@ mod tests {
         assert_eq!(r["by_network"][0]["network"], "2001:db8:1::/48", "{r}");
         assert_eq!(r["by_network"][0]["action"], "http.refused", "{r}");
         assert_eq!(r["other"], 0);
+    }
+
+    /// F-020: refusals from many IPv6 networks that use up the places kept
+    /// for first refusals (and [`SEEN`]) while the writer stalls still
+    /// leave the first refusal of each authenticated caller and action a
+    /// place; the anonymous ones are counted in the gap record.
+    #[tokio::test]
+    async fn many_networks_cannot_use_up_the_places_kept_for_callers() {
+        let (tx, mut rx) = mpsc::channel::<Message>(QUEUE);
+        let dropped = Arc::new(AtomicU64::new(0));
+        let refusals = Arc::new(Refusals::new(REFUSALS));
+        assert_eq!(refusals.caller_firsts, REFUSALS / 16);
+        let sink = queue_sink(tx, dropped.clone(), refusals.clone());
+        // The writer stalls: cheap 401s fill the repeated half, refusals
+        // from 8192 /64s of one /48 the first half of `SEEN`, then 130 /48s
+        // with 64 actions each take every first they can.
+        for _ in 0..REFUSALS / 2 {
+            sink("WARN", event("http.refused", 401, Some("2001:db8:1:1::1")));
+        }
+        for i in 0..SEEN / 2 {
+            let ip = format!("2001:db8:1:{:x}::1", i + 2);
+            sink("WARN", event("http.refused", 401, Some(&ip)));
+        }
+        for net in 0..130 {
+            for a in 0..64 {
+                let ip = format!("2001:db9:{net:x}:{a:x}::1");
+                sink("WARN", event(&format!("x{a}.refused"), 401, Some(&ip)));
+            }
+        }
+        let waiting = refusals.waiting.load(Ordering::Relaxed);
+        assert_eq!(waiting, REFUSALS - refusals.caller_firsts);
+        // An anonymous client's first refusal finds no place (it is
+        // counted); an authenticated caller's does, once per action, from
+        // anywhere.
+        let before = dropped.load(Ordering::Relaxed);
+        sink("WARN", event("api_key.refused", 401, Some("198.51.100.4")));
+        assert_eq!(dropped.load(Ordering::Relaxed), before + 1);
+        let denied = || by("alice", event("policy.denied", 403, None));
+        sink("WARN", denied());
+        sink("WARN", denied());
+        sink(
+            "WARN",
+            by(
+                "bob",
+                event("websocket.refused", 403, Some("2001:db9:1:1::9")),
+            ),
+        );
+        let kept = drain(&mut rx, &refusals);
+        assert_eq!(kept.iter().filter(|a| *a == "policy.denied").count(), 1);
+        assert!(kept.iter().any(|a| a == "websocket.refused"), "kept");
+        assert!(!kept.iter().any(|a| a == "api_key.refused"));
+        assert_eq!(dropped.load(Ordering::Relaxed), before + 2);
+        // The places kept for callers are bounded per window as well.
+        assert!(refusals.tally().callers.len() <= CALLER_SEEN);
     }
 }
