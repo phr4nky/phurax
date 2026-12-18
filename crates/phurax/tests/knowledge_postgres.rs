@@ -105,7 +105,7 @@ async fn filters_replaces_and_removes(k: &Knowledge) {
     assert!(hits.iter().all(|h| h.title != "Refunds B"), "{hits:?}");
     assert!(hits[0].score > 0.3, "{hits:?}");
 
-    // Permissions with wildcards, decided outside SQL.
+    // Permissions with wildcards, decided in the query.
     let mut reader = caller(&b, &["user"]);
     assert!(
         k.search(Some(&reader), "refunds paid", 10)
@@ -448,4 +448,94 @@ async fn full_text_search_in_postgres() {
 
     drop(app);
     drop_database(&server, &database).await;
+}
+
+/// F-008: passages guarded by permissions the caller lacks are filtered in
+/// the query, before its `LIMIT` (four times the candidates): many of them
+/// closer to the question do not crowd out the one passage the caller may
+/// read (by a wildcard grant), by meaning or by words.
+#[phurax::test]
+async fn unreadable_passages_do_not_crowd_out_readable_ones() {
+    if !docker_available() {
+        eprintln!("skipped: Docker is not available");
+        return;
+    }
+    for (index, search) in [("exact", "vector"), ("exact", "hybrid"), ("hnsw", "vector")] {
+        let app = TestApp::start_with(builder(index).set("knowledge.search", search)).await;
+        let k = app.container().get::<Knowledge>().await.unwrap();
+        let id = run_id();
+        let tenant = Tenant::new_unchecked(format!("p{id}"));
+        for i in 0..150 {
+            k.add(
+                Document::new(
+                    format!("secret{i}"),
+                    "Payroll",
+                    format!("When is payroll paid out? Batch b{i}x."),
+                )
+                .tenant(&tenant)
+                .permissions(["secret:read"]),
+            )
+            .await
+            .unwrap();
+        }
+        k.add(
+            Document::new(
+                "handbook",
+                "Handbook",
+                "Payroll questions go to the finance desk.",
+            )
+            .tenant(&tenant)
+            .permissions(["handbook:read"]),
+        )
+        .await
+        .unwrap();
+
+        let mut reader = caller(&format!("p{id}"), &["user"]);
+        reader.permissions.insert("handbook:*".into());
+        let hits = k
+            .search(Some(&reader), "When is payroll paid out?", 3)
+            .await
+            .unwrap();
+        assert_eq!(hits.len(), 1, "{index} {search}: {hits:?}");
+        assert_eq!(hits[0].doc_id, "handbook", "{index} {search}");
+        // Exact grants and `*` read the guarded passages.
+        reader.permissions.insert("secret:read".into());
+        let hits = k
+            .search(Some(&reader), "When is payroll paid out?", 3)
+            .await
+            .unwrap();
+        assert!(
+            hits.iter().any(|h| h.doc_id.starts_with("secret")),
+            "{hits:?}"
+        );
+        let mut all = caller(&format!("p{id}"), &["user"]);
+        all.permissions.insert("*".into());
+        let hits = k
+            .search(Some(&all), "When is payroll paid out?", 3)
+            .await
+            .unwrap();
+        assert_eq!(hits.len(), 3, "{hits:?}");
+        // No permission, nothing.
+        assert!(
+            k.search(
+                Some(&caller(&format!("p{id}"), &["user"])),
+                "When is payroll paid out?",
+                3
+            )
+            .await
+            .unwrap()
+            .is_empty()
+        );
+
+        let db = app.container().get::<phurax::db::Db>().await.unwrap();
+        phurax::db::sqlx::query("DELETE FROM phurax_knowledge WHERE tenant = $1")
+            .bind(format!("p{id}"))
+            .execute(db.pool())
+            .await
+            .unwrap();
+        phurax::db::sqlx::query("VACUUM phurax_knowledge")
+            .execute(db.pool())
+            .await
+            .unwrap();
+    }
 }

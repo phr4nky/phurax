@@ -197,16 +197,32 @@ const CORE_METRICS_MATCHED_WORK: usize = 64 << 10;
 const DIFFERENCE_WORK: usize = 32;
 const WIDTH_READ_WORK: usize = 32;
 
+/// A byte of a name or string pdf-extract turns into text (`pdf_to_utf8`:
+/// a vector for each byte, then decoded as UTF-16; measured 8 to 17 ns per
+/// byte), or compares (a `/BaseFont` searched for `FontAwesome`). What it
+/// holds meanwhile (up to five bytes per byte) is less than this.
+pub(super) const TEXT_BYTE_WORK: usize = 16;
+
+/// A byte of a `/ToUnicode` entry that pdf-extract normalises (NFKC) to
+/// compare it with the glyph a `/Differences` name gives the same code
+/// (measured up to about 4 ns per byte, for combining marks it must
+/// collect and order).
+pub(super) const NORMALIZE_BYTE_WORK: usize = 8;
+
 /// What pdf-extract does each time it builds a simple font (once for every
 /// name a page selects it by): `named_table` when it makes a table from a
 /// named encoding; `core` when the widths come from the core metrics
 /// (`Some(true)`: matched against a table); `differences` and `widths`:
-/// the elements of those arrays.
+/// the elements of those arrays; `text`: the bytes of names it turns into
+/// text (`TEXT_BYTE_WORK`), every `/Differences` name counted at each
+/// element that names it, however many elements refer to one object
+/// (F-009).
 pub(super) fn simple_font_work(
     named_table: bool,
     core: Option<bool>,
     differences: usize,
     widths: usize,
+    text: usize,
 ) -> usize {
     let table = if named_table { ENCODING_TABLE_WORK } else { 0 };
     let core = match core {
@@ -219,6 +235,7 @@ pub(super) fn simple_font_work(
         .saturating_add(core)
         .saturating_add(differences.saturating_mul(DIFFERENCE_WORK))
         .saturating_add(widths.saturating_mul(WIDTH_READ_WORK))
+        .saturating_add(text.saturating_mul(TEXT_BYTE_WORK))
 }
 
 /// A CFF font program (`/FontFile3` of `/Subtype /Type1C`) read by
@@ -241,22 +258,43 @@ const CFF_CODE_WORK: usize = 8;
 const CFF_MAX_GLYPHS: usize = u16::MAX as usize;
 const CFF_MAX_CODES: usize = 255 * 256;
 
+/// A byte of a String INDEX entry that cff-parser checks to be UTF-8
+/// (`string_by_id`): 0.02 ns per byte of ASCII measured, charged as
+/// generously as text of multi-byte characters costs (glyph names are
+/// short).
+const CFF_STRING_BYTE_WORK: usize = 1;
+
+/// The codes of a CFF program pdf-extract looks up a glyph name for: its
+/// code-to-string map has a `u8` key.
+const CFF_NAMED_CODES: usize = 256;
+
 /// What pdf-extract does with a CFF font program each time it builds the
 /// font (once for every name a page selects it by): cff-parser's
 /// `Table::parse` walks the charset (one step per glyph), and
 /// `get_code_to_sid_table` copies the charset into a vector, expands the
 /// encoding into one and inserts every code into a map. Neither has a
 /// limit: 65,535 glyphs and an encoding of 255 ranges of 256 codes take
-/// milliseconds per build. The glyphs and codes are read from the
-/// program's header (`cff_counts`); one this reader cannot follow (which
-/// cff-parser then fails on, or reads with numbers no real font uses) is
-/// charged as the largest program could cost.
+/// milliseconds per build. Then the glyph name of each of up to 256 codes
+/// is checked to be UTF-8 (`string_by_id`, the whole String INDEX entry
+/// at every code that names it: 256 codes naming one entry of megabytes
+/// check it 256 times), charged at the longest entry for every code
+/// (F-018). The glyphs, codes and entries are read from the program's
+/// header (`cff_counts`); one this reader cannot follow (which cff-parser
+/// then fails on, or reads with numbers no real font uses) is charged as
+/// the largest program could cost, an entry as long as the program.
 pub(super) fn cff(data: &[u8]) -> Parse {
-    let (glyphs, codes) = cff_counts(data).unwrap_or((CFF_MAX_GLYPHS, CFF_MAX_CODES));
+    let (glyphs, codes, longest) =
+        cff_counts(data).unwrap_or((CFF_MAX_GLYPHS, CFF_MAX_CODES, data.len()));
+    let named = codes.min(CFF_NAMED_CODES);
     Parse {
         work: CFF_WORK
             .saturating_add(glyphs.saturating_mul(CFF_GLYPH_WORK))
-            .saturating_add(codes.saturating_mul(CFF_CODE_WORK)),
+            .saturating_add(codes.saturating_mul(CFF_CODE_WORK))
+            .saturating_add(
+                named
+                    .saturating_mul(longest)
+                    .saturating_mul(CFF_STRING_BYTE_WORK),
+            ),
         ..Parse::default()
     }
 }
@@ -334,15 +372,17 @@ fn be(data: &[u8], at: usize, size: usize) -> Option<usize> {
     Some(bytes.iter().fold(0, |n, &b| (n << 8) | usize::from(b)))
 }
 
-/// The glyphs (the CharStrings count) and the codes of the encoding of a
-/// CFF program, read as cff-parser 0.2 reads them: the header, the Name
-/// INDEX skipped, the first Top DICT (the last charset, encoding and
-/// CharStrings offsets in it, each a single integer), the String and
-/// Global Subrs INDEXes, the CharStrings INDEX and the encoding (the
-/// standard encoding: 255 codes; format 0: its codes; format 1: every
-/// code of its ranges). `None` where cff-parser fails or this reader does
-/// not follow it (an offset written as a real).
-fn cff_counts(data: &[u8]) -> Option<(usize, usize)> {
+/// The glyphs (the CharStrings count), the codes of the encoding and the
+/// longest String INDEX entry (bytes) its encoding can name (none for the
+/// standard and expert encodings) of a CFF program, read as
+/// cff-parser 0.2 reads them: the header, the Name INDEX skipped, the
+/// first Top DICT (the last charset, encoding and CharStrings offsets in
+/// it, each a single integer), the String and Global Subrs INDEXes, the
+/// CharStrings INDEX and the encoding (the standard encoding: 255 codes;
+/// format 0: its codes; format 1: every code of its ranges). `None` where
+/// cff-parser fails or this reader does not follow it (an offset written
+/// as a real).
+fn cff_counts(data: &[u8]) -> Option<(usize, usize, usize)> {
     if *data.first()? != 1 {
         return None;
     }
@@ -415,13 +455,19 @@ fn cff_counts(data: &[u8]) -> Option<(usize, usize)> {
     }
     let char_strings = char_strings.filter(|&o| o != 0)?;
     let strings = CffIndex::read(data, top.end)?;
+    // An entry cff-parser cannot find is never checked (pdf-extract fails).
+    let longest = (0..strings.count)
+        .filter_map(|i| strings.get(data, i).map(<[u8]>::len))
+        .max()
+        .unwrap_or(0);
     CffIndex::read(data, strings.end)?;
     let glyphs = CffIndex::read(data, char_strings)?.count;
     if glyphs == 0 {
         return None;
     }
     let codes = match encoding {
-        None | Some(0 | 1) => 255,
+        // The standard and expert encodings name only standard strings.
+        None | Some(0 | 1) => return Some((glyphs, 255, 0)),
         Some(at) => {
             let format = *data.get(at)? & 0x7f;
             let count = usize::from(*data.get(at + 1)?);
@@ -436,7 +482,7 @@ fn cff_counts(data: &[u8]) -> Option<(usize, usize)> {
             }
         }
     };
-    Some((glyphs, codes))
+    Some((glyphs, codes, longest))
 }
 
 /// Which parser reads the stream.
@@ -469,6 +515,9 @@ pub(super) struct Parse {
     /// The values read, at every level.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(super) values: usize,
+    /// The bytes of its longest string, at any level: no entry of a
+    /// `/ToUnicode` map is longer (`NORMALIZE_BYTE_WORK`).
+    pub(super) longest: usize,
 }
 
 impl Parse {
@@ -596,6 +645,9 @@ pub(super) fn scan(data: &[u8], grammar: Grammar) -> Parse {
                 return out;
             }
             at = next;
+            if let Token::Str(_, len) = token {
+                out.longest = out.longest.max(len);
+            }
             token
         };
         match stack.last_mut() {
@@ -1060,22 +1112,46 @@ impl Reader {
 /// pdf-extract read it without failing.
 #[cfg(test)]
 pub(super) fn cff_program(glyphs: u16, ranges: u8) -> Vec<u8> {
+    cff_program_named(glyphs, ranges, 0)
+}
+
+/// `cff_program`, with `name` > 0: every glyph named by a format 0
+/// charset as the one String INDEX entry, `name` bytes of `q` (an unknown
+/// glyph name).
+#[cfg(test)]
+pub(super) fn cff_program_named(glyphs: u16, ranges: u8, name: usize) -> Vec<u8> {
     let int = |n: usize| {
         let mut v = vec![29];
         v.extend_from_slice(&i32::try_from(n).unwrap().to_be_bytes());
         v
     };
+    // The String INDEX: empty, or one entry (offsets of 4 bytes).
+    let mut strings = vec![0u8, 0];
+    if name > 0 {
+        strings = vec![0, 1, 4];
+        strings.extend_from_slice(&1u32.to_be_bytes());
+        strings.extend_from_slice(&u32::try_from(name + 1).unwrap().to_be_bytes());
+        strings.extend(std::iter::repeat_n(b'q', name));
+    }
     // The header, the Name INDEX ("Foo"), the Top DICT INDEX (three
-    // offsets of 5 bytes and their operators) and the empty String and
-    // Global Subrs INDEXes.
-    let charset_at = 4 + 8 + 23 + 2 + 2;
-    let mut charset = vec![2u8];
-    let mut left = usize::from(glyphs) - 1;
-    while left > 0 {
-        let n = left.min(300);
-        charset.extend_from_slice(&1u16.to_be_bytes());
-        charset.extend_from_slice(&u16::try_from(n - 1).unwrap().to_be_bytes());
-        left -= n;
+    // offsets of 5 bytes and their operators), the String INDEX and the
+    // empty Global Subrs INDEX.
+    let charset_at = 4 + 8 + 23 + strings.len() + 2;
+    let mut charset = Vec::new();
+    if name > 0 {
+        charset.push(0);
+        for _ in 1..glyphs {
+            charset.extend_from_slice(&391u16.to_be_bytes());
+        }
+    } else {
+        charset.push(2);
+        let mut left = usize::from(glyphs) - 1;
+        while left > 0 {
+            let n = left.min(300);
+            charset.extend_from_slice(&1u16.to_be_bytes());
+            charset.extend_from_slice(&u16::try_from(n - 1).unwrap().to_be_bytes());
+            left -= n;
+        }
     }
     let encoding_at = charset_at + charset.len();
     let mut encoding = Vec::new();
@@ -1097,7 +1173,8 @@ pub(super) fn cff_program(glyphs: u16, ranges: u8) -> Vec<u8> {
     out.extend_from_slice(b"Foo");
     out.extend_from_slice(&[0, 1, 1, 1, 1 + u8::try_from(dict.len()).unwrap()]);
     out.extend(dict);
-    out.extend_from_slice(&[0, 0, 0, 0]);
+    out.extend(strings);
+    out.extend_from_slice(&[0, 0]);
     assert_eq!(out.len(), charset_at);
     out.extend(charset);
     out.extend(encoding);
@@ -1711,18 +1788,18 @@ mod tests {
     /// the largest program.
     #[test]
     fn cff_programs_are_counted_from_their_header() {
-        assert_eq!(cff_counts(&cff_program(300, 0)), Some((300, 255)));
-        assert_eq!(cff_counts(&cff_program(1000, 3)), Some((1000, 3 * 256)));
+        assert_eq!(cff_counts(&cff_program(300, 0)), Some((300, 255, 0)));
+        assert_eq!(cff_counts(&cff_program(1000, 3)), Some((1000, 3 * 256, 0)));
         assert_eq!(
             cff_counts(&cff_program(u16::MAX, 255)),
-            Some((CFF_MAX_GLYPHS, CFF_MAX_CODES))
+            Some((CFF_MAX_GLYPHS, CFF_MAX_CODES, 0))
         );
         // A format 1 range ends at code 255.
         let mut data = cff_program(1000, 1);
         let at = data.len() - (1000 + 1) - 3 - 2;
         assert_eq!(&data[at..at + 2], &[0, 255]);
         data[at] = 200;
-        assert_eq!(cff_counts(&data), Some((1000, 56)));
+        assert_eq!(cff_counts(&data), Some((1000, 56, 0)));
         // Cut short, not CFF, or empty: the largest program.
         let largest = cff(&[]).work;
         let program = cff_program(300, 0);
@@ -1732,8 +1809,38 @@ mod tests {
             &[],
         ] {
             assert_eq!(cff_counts(data), None);
-            assert_eq!(cff(data).work, largest);
+            // Its strings as long as the program.
+            assert_eq!(cff(data).work, largest + 256 * data.len());
         }
         assert!(cff(&program).work < largest / 16);
+    }
+
+    /// F-018: pdf-extract checks the String INDEX entry a code names to be
+    /// UTF-8 at every code (up to 256): one entry of megabytes named by
+    /// every glyph is charged for each code.
+    #[test]
+    fn cff_string_entries_are_charged_per_code() {
+        let named = cff_program_named(300, 1, 1 << 20);
+        assert_eq!(cff_counts(&named), Some((300, 256, 1 << 20)));
+        assert!(cff(&named).work >= 256 << 20);
+        // The standard encoding names only standard strings.
+        let standard = cff_program_named(300, 0, 1 << 20);
+        assert_eq!(cff_counts(&standard), Some((300, 255, 0)));
+        // Short glyph names cost little.
+        assert!(
+            cff(&cff_program_named(300, 1, 16)).work < cff(&cff_program(300, 1)).work + (8 << 10)
+        );
+    }
+
+    /// F-009: the longest string of a CMap bounds what a `/ToUnicode`
+    /// entry pdf-extract normalises can hold.
+    #[test]
+    fn the_longest_string_is_counted() {
+        let long = format!("<{}>", "0301".repeat(1000));
+        let text = format!(
+            "1 beginbfchar <41> {long} endbfchar 1 beginbfrange <42> <43> [<0041> {long}] endbfrange"
+        );
+        assert_eq!(cmap(&text).longest, 2000);
+        assert_eq!(cmap("1 beginbfchar <41> (AB) endbfchar").longest, 2);
     }
 }
