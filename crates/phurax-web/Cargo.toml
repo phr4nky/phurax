@@ -29,10 +29,10 @@ multer = { version = "3", optional = true }
 sha2 = "0.11"
 base64 = "0.23"
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"], optional = true }
-h3 = { version = "0.0.8", optional = true }
-h3-quinn = { version = "0.0.10", optional = true }
+h3 = { version = "0.0.9", optional = true }
+h3-quinn = { version = "0.0.12", optional = true }
 h3-webtransport = { version = "0.1.2", optional = true }
-h3-datagram = { version = "0.0.2", optional = true }
+h3-datagram = { version = "0.0.3", optional = true }
 rustls = { workspace = true, optional = true }
 bytes = { version = "1", optional = true }
 tower.workspace = true
