@@ -432,7 +432,8 @@ default = "claude"
 [llm.models.claude]
 provider = "anthropic"
 model = "claude-opus-5-5"
-fallback = ["local"]              # tried when claude is unavailable or refuses
+fallback = ["local"]              # tried when claude is unavailable or refuses; a failed attempt
+                                  # counts its reservation against the budget
 # api_key: the secret llm.models.claude.api_key (rotated without a restart)
 
 [llm.models.local]
@@ -2081,8 +2082,10 @@ allowed_types = ["image/png", "image/jpeg", "application/pdf"]   # default: imag
   any element, comments, processing instructions), also after the first bytes while the file is
   read: text, CSV, Markdown or JSON uploads that contain HTML tags are refused with `415`. Any
   element with an event-handler attribute (`on…`) counts as markup, whatever its name. Text must
-  be UTF-8 without NUL bytes to its end, not only in its first bytes; a text start followed by
-  binary data is refused with `415` while it is read. An office type is checked in the archive,
+  be UTF-8 without NUL bytes and without control characters other than tab, LF and CR (ESC would
+  let a browser read the file as ISO-2022-JP, where an escape inside a tag name hides the tag) to
+  its end, not only in its first bytes; a text start followed by binary data is refused with
+  `415` while it is read. An office type is checked in the archive,
   not taken from the client: an OpenDocument file names its type in its first entry (`mimetype`),
   an Office Open XML file holds `[Content_Types].xml` and a part in `word/`, `xl/` or `ppt/`; any
   other ZIP is only `application/zip`.
@@ -2261,9 +2264,10 @@ Docker reads ignore patterns as Go regular expressions; a line it would match di
 glob (a class that can match `/` such as `[^x]`, a backslash before a letter or digit such as `\a`,
 `^` outside a class) never counts as excluding a key and always as including it again. Use
 `--dir` outside the repository, or `--allow-unignored` to turn the refusal into a warning.
+`pki` starts git only from absolute `PATH` directories, never through `.` or an empty entry.
 `pki issue` reads `ca.crt` and `ca.key` only as regular files (no symbolic link, at most 4 MiB) and
-refuses to sign with a `ca.key` in a git work tree that tracks it (it may have come with the
-checkout, whose every reader holds it), does not ignore it, or cannot tell (`--allow-unignored`
+refuses to sign with a `ca.key` in a git work tree that tracks it in any letter case (it may have
+come with the checkout, whose every reader holds it), does not ignore it, or cannot tell (`--allow-unignored`
 signs with a warning instead). It warns when `ca.key` sits outside git in a Cargo project (it may
 have come with a downloaded source archive), and anywhere when other users can read it (`pki ca`
 writes it with mode 600). `pki` never lets git discover a repository inside the key directory,
@@ -2963,7 +2967,9 @@ pub struct Customer {
   be a regular file inside the checkout (the git work tree, else the workspace root), reached
   without a link. `audit` also checks the files of the project's crates that cargo-deny opens
   and hashes: each `license-file`, build script, and `LICENSE*`/`COPYING*` entry must lead (links
-  followed) to a regular file inside the checkout. When cargo fails, only its first `error:` line is shown, never the file lines
+  followed) to a regular file inside the checkout; for a git dependency, inside its git checkout
+  (a `deny.toml` clarify or bypass entry for it that leads out is dropped). Registry crates are
+  not checked. When cargo fails, only its first `error:` line is shown, never the file lines
   it quotes below; run the command it names for the details. A TOML error
   in `deny.toml` or `.cargo/audit.toml` names the line and column, not the line's content. Names
   from the checkout (keys, file names, `package.name`), errors and the output of cargo-deny and
@@ -3322,7 +3328,9 @@ tx.commit().await?;
   Empty strings are `NULL`; store ids as `String`. Hand-written
   SQL runs in `db.with_connection(|c| …)` or `tx.with(|c| …)` (the driver is synchronous; Phurax
   runs it off the async threads). The framework's own lookups compare bytes
-  (`NLSSORT(…, 'NLS_SORT=BINARY')`), whatever the NLS settings. In prod, `oracle://` (without TLS)
+  (`NLSSORT(…, 'NLS_SORT=BINARY')`), whatever the NLS settings, and subject keys for erasure are
+  compared again in Rust: an id the database character set cannot hold (non-ASCII in WE8MSWIN1252)
+  is refused, never matched to another subject. Prefer an AL32UTF8 database. In prod, `oracle://` (without TLS)
   stops the start unless `db.allow_plaintext = true` (for example when the server enforces native
   network encryption): use `oracles://`, which checks that the server certificate matches the host
   (`ssl_server_dn_match=true` is added unless the URL sets it; set `ssl_server_cert_dn=…` for a
@@ -3859,7 +3867,10 @@ characters escaped (`\u{1b}`), so a tampered log cannot hide its errors on the t
   of cheap `401`s does not hide a refused login. Under pressure (many sources, or half of those
   places taken) first refusals count per network (IPv6 `/48`, IPv4 `/24`) and action, and one
   network gets at most a 128th of the remaining first-refusal places (64 by default) across all its
-  actions, so many addresses of one network cannot use up the places. The `audit_trail.dropped`
+  actions, so many addresses of one network cannot use up the places. An eighth of the
+  first-refusal places is kept for refusals that name a caller (`subject`), one per caller and
+  action in a minute, so refusals from many networks cannot hide an authenticated caller's; set
+  `subject` on your own refusal events only to an authenticated caller. The `audit_trail.dropped`
   record counts every dropped refusal per action (`refusals.by_action`, and `refusals.other_actions`
   past 100 actions), per client and action (`refusals.by_source`, the most frequent 1000), and past
   that per network and action (`refusals.by_network`). Every other event (an authenticated
@@ -4028,8 +4039,9 @@ impl Payments {
   error the input caused: a database constraint or data violation (SQLSTATE `22`/`23`: foreign
   key, check, value too long; the same errors of SQL Server and Oracle, a MongoDB document that
   fails validation, a Cassandra statement the node finds `Invalid`) or JSON that does not parse.
-- There is one breaker per annotated method, shared by every caller in the process: put it on the
-  call to the other system, not on a method whose failures callers can cause.
+- There is one breaker per annotated method (per `Self` type in a generic `impl<T>`), shared by every
+  caller in the process: put it on the call to the other system, not on a method whose failures
+  callers can cause.
 - Retries wait with exponential backoff (capped by `max_delay`, default 10 s) and ±25 % jitter.
   At most 10 retries; arguments are cloned for every attempt.
 - A timeout and an open breaker are `503` responses with an error id; the cause (and nothing from
@@ -4055,6 +4067,9 @@ impl Catalog {
   different state (a client per tenant) must pass what tells them apart as a parameter.
 - Errors are never cached. Concurrent calls with the same key wait for one computation.
 - Entries expire after `ttl` (default 1 min); at most `max` (default 10 000) are kept.
+- In a generic `impl<T>` each `Self` type has its own cache (`"module::Repo<module::A>::method"`;
+  in Redis, its own keys). With `name = "…"` the types share that name, and in Redis its entries:
+  leave the name out there. Associated functions without `self` have one cache for all types.
 - `phurax::cache::invalidate("module::fn").await` (methods: `"module::Type::method"`; or the
   `name = "…"` you gave) and
   `phurax::cache::invalidate_all().await` empty caches after writes; `/q/dev/caches` shows hit
