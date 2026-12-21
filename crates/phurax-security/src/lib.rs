@@ -70,7 +70,7 @@ pub mod passkeys;
 pub mod session;
 mod webauthn;
 
-pub use dpop::{Dpop, DpopConfig, DpopMode};
+pub use dpop::{Dpop, DpopConfig, DpopMode, ReplayStore};
 
 /// Algorithms accepted for signatures.
 const ALLOWED: &[Algorithm] = &[
@@ -1053,7 +1053,7 @@ async fn check_request(verifier: &Verifier, dpop: &Dpop, mut req: Request, next:
     let principal = match verifier.verify(&token).await {
         Ok(p) => p,
         Err(Rejected(reason)) => {
-            tracing::debug!(%reason, "access token rejected");
+            tracing::debug!(reason = %phurax_core::log::text(&reason), "access token rejected");
             return unauthorized();
         }
     };
@@ -1129,8 +1129,14 @@ async fn check_request(verifier: &Verifier, dpop: &Dpop, mut req: Request, next:
                 jkt: &jkt,
                 subject: &principal.subject,
             });
+            // The shared replay store is asked once the request is no longer
+            // borrowed (the body is not `Sync`).
+            let checked = match checked {
+                Ok(fresh) => dpop.first_use_shared(fresh).await,
+                Err(e) => Err(e),
+            };
             if let Err(Rejected(reason)) = checked {
-                tracing::debug!(%reason, "DPoP proof rejected");
+                tracing::debug!(reason = %phurax_core::log::text(&reason), "DPoP proof rejected");
                 return challenge(DPOP_CHALLENGE);
             }
         }
@@ -1218,7 +1224,18 @@ impl Extension for OidcExtension {
         oidc.id_token_clients = Some(id_token_clients(&oidc, config)?);
         let network = phurax_core::NetworkConfig::load(config)?;
         let dpop: DpopConfig = config.get_section("auth.dpop")?;
-        container.insert(Dpop::new(dpop, dev)?);
+        // Seen proofs go to the session store when it is shared by the
+        // instances (Redis), so a replay to another instance is refused; the
+        // session extension connects it.
+        let sessions_cfg: session::SessionConfig = config.get_section("auth.session")?;
+        let shared = dpop
+            .replay_store
+            .uses_session_store(sessions_cfg.enabled && sessions_cfg.store == "redis")?;
+        let mut checker = Dpop::new(dpop, dev)?;
+        if shared {
+            checker = checker.with_shared_replay_store();
+        }
+        container.insert(checker);
         if dev {
             container.insert(Verifier::with_network(oidc, true, &network)?);
             return Ok(());
@@ -1258,6 +1275,20 @@ impl Extension for OidcExtension {
             )));
         }
         container.insert(Verifier::with_network(oidc, false, &network)?);
+        Ok(())
+    }
+
+    async fn on_start(&self, container: &Arc<Container>) -> Result<()> {
+        if let Some(dpop) = container.try_get::<Dpop>()
+            && dpop.needs_replay_store()
+            && !dpop.replay_store_connected()
+        {
+            return Err(Error::config(
+                "auth.dpop.replay_store uses the session store, but no session store was \
+                 connected: enable [auth.session] with store = \"redis\", or set \
+                 auth.dpop.replay_store = \"memory\"",
+            ));
+        }
         Ok(())
     }
 
