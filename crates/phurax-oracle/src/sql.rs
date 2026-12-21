@@ -128,13 +128,20 @@ impl Table<'_> {
         )
     }
 
-    /// Parameters: [tenant, tenant].
+    /// Parameters: [tenant, tenant]. Scoped, it returns the stored tenant
+    /// value with its count (one group: the filter compares the bytes), so
+    /// the repository counts only exact matches; a lossy character set can
+    /// make the filter match another tenant's id.
     pub fn count(&self) -> String {
-        format!(
-            "SELECT COUNT(*) FROM {}{}",
-            quote(self.table),
-            self.tenant_filter(1, true)
-        )
+        match self.tenant {
+            None => format!("SELECT COUNT(*) FROM {}", quote(self.table)),
+            Some(col) => format!(
+                "SELECT {col}, COUNT(*) FROM {}{} GROUP BY {col}",
+                quote(self.table),
+                self.tenant_filter(1, true),
+                col = quote(col)
+            ),
+        }
     }
 
     /// Parameters: all columns in order.
@@ -305,9 +312,14 @@ mod tests {
             r#"WHERE {} ORDER BY "ID" OFFSET :3 ROWS FETCH NEXT :4 ROWS ONLY"#,
             exact(1)
         )));
+        // Scoped: the stored tenant value comes back with its count, so the
+        // repository counts only exact matches (as it filters rows).
         assert_eq!(
             t.count(),
-            format!(r#"SELECT COUNT(*) FROM "APP"."DOCS" WHERE {}"#, exact(1))
+            format!(
+                r#"SELECT "TENANT", COUNT(*) FROM "APP"."DOCS" WHERE {} GROUP BY "TENANT""#,
+                exact(1)
+            )
         );
         // The tenant column keeps its value.
         assert_eq!(t.update_columns(Some("tenant")), vec![2, 3]);

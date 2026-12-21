@@ -969,13 +969,26 @@ impl<'a, E: Entity> Ops<'a, E> {
         let sql = self.table()?.count();
         let mut params = Vec::new();
         self.tenant_param(&mut params);
+        let tenant = self.tenant.map(String::from);
         self.db
             .run(move |c| {
                 let rows = query_rows(c, &sql, &params)?;
-                let row = rows
-                    .first()
-                    .ok_or_else(|| Error::internal(anyhow::anyhow!("COUNT returned no row")))?;
-                row.get::<usize, i64>(0).map_err(db_error)
+                if tenant.is_none() {
+                    let row = rows
+                        .first()
+                        .ok_or_else(|| Error::internal(anyhow::anyhow!("COUNT returned no row")))?;
+                    return row.get::<usize, i64>(0).map_err(db_error);
+                }
+                let groups = rows
+                    .iter()
+                    .map(|r| {
+                        Ok((
+                            r.get::<usize, Option<String>>(0).map_err(db_error)?,
+                            r.get::<usize, i64>(1).map_err(db_error)?,
+                        ))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                Ok(exact_count(tenant.as_deref(), groups))
             })
             .await
     }
@@ -1159,6 +1172,16 @@ fn updated<E: Entity>(tenant: Option<&str>, stored: Option<E>) -> Result<E> {
 /// Whether every row a scoped statement matched belongs to `tenant`.
 fn all_owned<E: Entity>(tenant: Option<&str>, rows: &[E]) -> bool {
     rows.iter().all(|e| owns(tenant, e))
+}
+
+/// The rows counted per stored tenant value that belong to `tenant`,
+/// compared exactly in Rust (all of them if unscoped).
+fn exact_count(tenant: Option<&str>, groups: Vec<(Option<String>, i64)>) -> i64 {
+    groups
+        .into_iter()
+        .filter(|(stored, _)| tenant.is_none_or(|t| stored.as_deref() == Some(t)))
+        .map(|(_, n)| n)
+        .sum()
 }
 
 /// The rows of `rows` that belong to `tenant` (all of them if unscoped).
@@ -1657,5 +1680,22 @@ mod tests {
         let mut b = Binder::default();
         b.bind("password", &"s3cret".to_string()).unwrap();
         assert!(!format!("{b:?}").contains("s3cret"));
+    }
+
+    /// F-015: a tenant column in a non-Unicode character set converts a
+    /// tenant id lossily (`acāme` becomes `acame`): the SQL filter then
+    /// matches another tenant's rows. Only groups whose stored tenant value
+    /// equals the scope exactly are counted.
+    #[test]
+    fn scoped_counts_only_exact_tenant_matches() {
+        let groups = vec![
+            (Some("acame".to_string()), 7),
+            (Some("ac\u{101}me".to_string()), 2),
+            (None, 5),
+        ];
+        assert_eq!(exact_count(Some("ac\u{101}me"), groups.clone()), 2);
+        assert_eq!(exact_count(Some("acame"), groups.clone()), 7);
+        assert_eq!(exact_count(Some("ACAME"), groups.clone()), 0);
+        assert_eq!(exact_count(Some("other"), Vec::new()), 0);
     }
 }
