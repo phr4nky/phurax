@@ -477,7 +477,7 @@ impl Knowledge {
             .put(tenant.as_deref(), &doc.id, passages)
             .await?;
         metrics::counter!("knowledge_passages_added_total").increment(n as u64);
-        tracing::info!(target: "phurax::audit", action = "knowledge.add", doc = %doc.id,
+        tracing::info!(target: "phurax::audit", action = "knowledge.add", doc = %phurax_core::log::text(&doc.id),
             kind = doc.content.kind(), tenant = tenant.as_deref().unwrap_or(""), passages = n,
             "audit");
         Ok(n)
@@ -547,7 +547,7 @@ impl Knowledge {
             .iter()
             .any(|f| !matches!(f, phurax_ai::guard::Finding::InvisibleCharacters { .. }));
         if suspicious {
-            tracing::warn!(doc = %doc.id, findings = ?scan.findings,
+            tracing::warn!(doc = %phurax_core::log::text(&doc.id), findings = ?scan.findings,
                 "possible prompt injection in a document title");
             if self.inner.config.injection == "reject" {
                 return Err(Error::bad_request(format!(
@@ -580,7 +580,7 @@ impl Knowledge {
         for (i, text) in texts.iter_mut().enumerate() {
             let scan = phurax_ai::guard::scan(&format!("Title: {title}\n\n{text}"));
             if suspicious(&scan) {
-                tracing::warn!(doc = %id, passage = i, findings = ?scan.findings,
+                tracing::warn!(doc = %phurax_core::log::text(&id), passage = i, findings = ?scan.findings,
                     "possible prompt injection in a document");
                 if cfg.injection == "reject" {
                     return Err(Error::bad_request(format!(
@@ -596,7 +596,7 @@ impl Knowledge {
         // Across passage boundaries: the text as a whole.
         let scan = phurax_ai::guard::scan(&format!("Title: {title}\n\n{text}"));
         if suspicious(&scan) {
-            tracing::warn!(doc = %id, findings = ?scan.findings,
+            tracing::warn!(doc = %phurax_core::log::text(&id), findings = ?scan.findings,
                 "possible prompt injection in a document, across passages");
             if cfg.injection == "reject" {
                 return Err(Error::bad_request(format!(
@@ -634,7 +634,7 @@ impl Knowledge {
     /// `true` if it existed.
     pub async fn remove(&self, tenant: Option<&Tenant>, id: &str) -> Result<bool> {
         let removed = self.inner.store.remove(tenant.map(Tenant::id), id).await?;
-        tracing::info!(target: "phurax::audit", action = "knowledge.remove", doc = %id,
+        tracing::info!(target: "phurax::audit", action = "knowledge.remove", doc = %phurax_core::log::text(&id),
             tenant = tenant.map(Tenant::id).unwrap_or(""), removed, "audit");
         Ok(removed)
     }
@@ -846,7 +846,7 @@ impl Knowledge {
                 .iter()
                 .any(|f| !before.contains(f) && !alone.contains(f))
             {
-                tracing::warn!(doc = %hit.doc_id,
+                tracing::warn!(doc = %phurax_core::log::text(&hit.doc_id),
                     "possible prompt injection across the passages of an answer");
                 if reject {
                     continue;

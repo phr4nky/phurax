@@ -7,6 +7,15 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- `[auth.dpop] replay_store = "auto" | "memory" | "session"`: DPoP proofs are remembered in the
+  Redis session store when one is configured (`auto`, the default), so a proof is accepted once
+  across all instances. `session` requires the Redis session store; Redis down refuses the proof.
+- `cargo-phurax pki trust-ca [--dir pki]` records a CA key created elsewhere; `pki ca` records the
+  keys it creates under the user's data directory (`cargo-phurax/pki-ca`).
+- `phurax::core::log::{text, untrusted, is_unsafe, Text}`: writes control, bidi and invisible
+  characters of untrusted text as `\u{..}` for log fields.
+- `phurax::core::audit::{spawn, spawn_blocking, Scope}`: tasks a request starts keep its audit
+  scope (client address, request id, forwarding conflict).
 - `http.rate_limit.forwarded_header = "x-forwarded-for" | "forwarded"`: with `trusted_proxies`
   set, only the named header gives the client address. Unset, both headers are read as before and
   prod warns at startup.
@@ -490,6 +499,16 @@ All notable changes to this project are documented here. The format follows
   them and the routes' JSON schemas to nested classified types.
 
 ### Changed
+
+- **Breaking:** `phurax_client::AddressPolicy` has a new public field `proxy`; struct literals
+  without `..Default::default()` must add `proxy: None`.
+- Streams, sockets and streamed agent runs opened with an identity-provider (OIDC) browser session
+  now end within 5 minutes, as those of passkey sessions did; clients reconnect.
+- `pki issue` warns about every CA key `pki ca` did not create for this user (also outside a Cargo
+  project and in a git work tree that ignores it); the warning about keys outside git is gone.
+- With `[auth.session] store = "redis"`, DPoP requests now depend on Redis (see `replay_store`).
+- Log and audit fields with text from clients, peers or models write control characters as
+  `\u{..}`; tool names and error types used to show `?` for them.
 - SQLite outbox and idempotent messages: rows are leased for 60 s (renewed while the batch runs)
   instead of being held under the write lock. `phurax_outbox` gains the columns `lease` and
   `lease_until` (added on startup), a new table `phurax_processed_leases`.
@@ -906,6 +925,41 @@ All notable changes to this project are documented here. The format follows
 - `cargo-phurax` runs as `cargo-phurax <command>` as well as `cargo phurax <command>`.
 
 ### Security
+
+- LLM answer guard: a Markdown image nested in another image's alt text could be read by the guard
+  and by CommonMark renderers as different images, so an image to another host could pass. Images
+  whose alt text holds unescaped brackets, a backtick, `<`, `$` or escaped brackets/parentheses
+  are now withheld whatever their target; the fuzz oracle also parses with math extensions.
+- mTLS: `client_crl_files` were applied to the client certificate only; a revoked intermediate CA
+  still admitted its certificates. The whole chain is now checked, and an expired list of an upper
+  CA refuses the certificates under it.
+- OIDC cookie sessions had no `revalidate_at`, so their streams and sockets outlived a logout
+  until the access token expired. They are now re-checked within 5 minutes.
+- DPoP: seen proofs were kept per process, so a captured proof could be replayed once against each
+  further instance. They are now shared through the Redis session store when one is configured.
+- Erasure accepted wrapped subject keys under any authenticating hybrid key, including one whose
+  signing key only seal-only services hold, so such a service could plant a subject key and read
+  data sealed for it. Only the primary, AES keys and hybrid keys whose signing key this instance
+  holds are accepted.
+- Audit events of tasks a request spawned (MCP and LLM streams, AG-UI, batches, WebSocket and
+  WebTransport handlers) lost the request's client address and id. They now keep the scope.
+- Conflicting forwarding headers behind a trusted proxy fell back to the proxy's address without a
+  trace and shared its rate-limit, WebSocket and MCP buckets. Audit and refusal events now record
+  the conflict and both addresses, and such requests get their own bucket in the global rate
+  limit, the WebSocket connection cap and the anonymous MCP key.
+- Text formats of the log: subjects, tenants, document ids, upstream and model error text and
+  other untrusted values could carry line breaks or invisible characters and forge or hide log
+  lines. They are escaped everywhere through `phurax::core::log`.
+- REST clients with `proxy = true` exempted the egress proxy's host from the address check on
+  every port, so with `no_proxy` covering it other services on that host were reachable. Only the
+  proxy port is exempt now.
+- Oracle: the tenant-scoped `count` trusted the database's comparison, which can be lossy under a
+  non-Unicode charset; it now counts only rows whose stored tenant matches exactly.
+- `cargo-phurax audit` with `[bans.build]`: a FIFO, device or a link out of the checkout in a
+  build-script crate could make cargo-deny hang or read outside the checkout. Such checkouts are
+  refused.
+- `cargo-phurax pki issue` treated a git ignore rule as proof that a CA key was the user's own, so
+  a key shipped in a source archive with a planted repository signed without a warning.
 - Knowledge ingestion charged a simple font's `/Differences` array per element only, and a glyph name object
   shared by many elements once. pdf-extract converts the name it points to on every element, and scans the
   `/BaseFont` and normalises the `/ToUnicode` entry each time, so a PDF within `max_pdf_work_bytes` could keep a
@@ -2349,6 +2403,11 @@ All notable changes to this project are documented here. The format follows
   against its SHA-256.
 
 ### Fixed
+
+- WebTransport builds again with h3-webtransport 0.1.3 (stream classification moved to
+  `BiStreamResolver`); the first frame of a new stream is now read in its own task, bounded by
+  the idle timeout, so a silent stream holds up no other stream.
+- The SQL Server-only test build no longer fails on an unused `mut` (fault tests).
 - Fault tolerance: constraint and data errors of SQL Server (547, 515, 2628/8152, 245, 8114,
   241/242, overflows, division by zero), Oracle (ORA-02291/02292, ORA-01400/01407, ORA-02290,
   ORA-12899, ORA-01438, ORA-01722, date conversion errors, ORA-01476), MongoDB (121 document

@@ -163,16 +163,8 @@ impl Egress<'_> {
     /// and connects as this egress says.
     pub(crate) fn builder(&self, policy: &AddressPolicy) -> Result<reqwest::ClientBuilder> {
         let mut policy = policy.clone();
+        self.exempt_proxy(&mut policy);
         let builder = if self.proxied {
-            // The proxy is operator configuration, and usually internal:
-            // its own address is not subject to the check.
-            let host = self
-                .network
-                .proxy
-                .as_deref()
-                .and_then(|p| Url::parse(p).ok())
-                .and_then(|u| u.host_str().map(str::to_string));
-            policy.trusted_hosts.extend(host);
             self.network.route(reqwest::Client::builder())?
         } else {
             // Environment proxies are ignored: a proxy would resolve names
@@ -183,6 +175,32 @@ impl Egress<'_> {
             .trust(builder.dns_resolver(Arc::new(GuardedResolver {
                 policy: Arc::new(policy),
             })))
+    }
+}
+
+impl Egress<'_> {
+    /// The proxy is operator configuration, and usually internal: the
+    /// connection to it is not subject to the address check. Only that
+    /// connection: `policy.proxy` holds host and port, the resolver exempts
+    /// the name (it sees no port), and [`check_url`] refuses request targets
+    /// on the proxy's host but another port.
+    pub(crate) fn exempt_proxy(&self, policy: &mut AddressPolicy) {
+        if !self.proxied {
+            return;
+        }
+        policy.proxy = self
+            .network
+            .proxy
+            .as_deref()
+            .and_then(|p| Url::parse(p).ok())
+            .and_then(|u| {
+                let host = u.host_str()?.trim_start_matches('[').trim_end_matches(']');
+                // reqwest's default port for a SOCKS proxy is 1080.
+                let port = u
+                    .port_or_known_default()
+                    .or_else(|| u.scheme().starts_with("socks").then_some(1080))?;
+                Some((host.to_string(), port))
+            });
     }
 }
 
@@ -198,7 +216,7 @@ impl Resolve for GuardedResolver {
         Box::pin(async move {
             let addrs: Vec<SocketAddr> =
                 tokio::net::lookup_host((host.as_str(), 0)).await?.collect();
-            if !policy.is_trusted(&host) {
+            if !policy.resolver_trusts(&host) {
                 for a in &addrs {
                     if let Err(reason) = policy.check(a.ip()) {
                         tracing::warn!(host = %host, ip = %a.ip(), reason, "request refused (SSRF protection)");
@@ -238,6 +256,11 @@ fn check_url(
     }
     if !url.username().is_empty() || url.password().is_some() {
         return Err("credentials in the URL are not allowed".into());
+    }
+    if let Some(why) =
+        policy.proxy_refusal(url.host_str().unwrap_or(""), url.port_or_known_default())
+    {
+        return Err(why);
     }
     let ip = match url.host() {
         Some(url::Host::Ipv4(v4)) => IpAddr::V4(v4),
@@ -629,7 +652,9 @@ impl RestClient {
             allow_private_networks: cfg.allow_private_networks.unwrap_or(false),
             allowed_networks: networks,
             trusted_hosts: Vec::new(),
+            proxy: None,
         };
+        egress.exempt_proxy(&mut policy);
         // The base URL is trusted by origin, not by host name: everything
         // else, also another port or scheme of its host, keeps the checks.
         let open_policy = Arc::new(policy.clone());
@@ -753,7 +778,7 @@ impl RestClient {
     /// Resolves a path against the base URL, or checks an absolute URL.
     pub fn url(&self, path_or_url: &str) -> Result<Url> {
         let refuse = |why: String| {
-            tracing::warn!(client = %self.inner.name, target = %path_or_url, why = %why, "request refused (SSRF protection)");
+            tracing::warn!(client = %self.inner.name, target = %phurax_core::log::text(path_or_url), why = %phurax_core::log::text(&why), "request refused (SSRF protection)");
             Error::bad_request(format!("the request target is not allowed: {why}"))
         };
         let url = match (&self.inner.base, Url::parse(path_or_url)) {
@@ -1295,16 +1320,16 @@ fn transport_error(client: &str, target: &str, e: &reqwest::Error) -> Error {
     // answer would tell the caller which names exist inside the network.
     // The log keeps the reason.
     if detail.contains("resolves to a") {
-        tracing::warn!(client, target, error = %detail, "request refused (SSRF protection)");
+        tracing::warn!(client, target, error = %phurax_core::log::text(&detail), "request refused (SSRF protection)");
         return unreachable_target(client, target);
     }
     // Redirects are refused by the policy from the Location URL alone.
     // (Matched by kind, not by text: the text holds the URL.)
     if e.is_redirect() {
-        tracing::warn!(client, target, error = %detail, "request refused");
+        tracing::warn!(client, target, error = %phurax_core::log::text(&detail), "request refused");
         return Error::bad_request("the request target is not allowed");
     }
-    tracing::warn!(client, target, error = %detail, timeout = e.is_timeout(), "rest call failed");
+    tracing::warn!(client, target, error = %phurax_core::log::text(&detail), timeout = e.is_timeout(), "rest call failed");
     unreachable_target(client, target)
 }
 
@@ -1387,7 +1412,9 @@ impl Response {
             self.client, self.target, self.status
         );
         tracing::warn!(client = %self.client, target = %self.target, status = self.status.as_u16(), "unexpected answer");
-        tracing::debug!(client = %self.client, body = %String::from_utf8_lossy(&self.body[..self.body.len().min(2048)]), "unexpected answer body");
+        // The upstream chose the body: escaped, or a line break in it would
+        // forge lines in a text log.
+        tracing::debug!(client = %self.client, body = %phurax_core::log::text(String::from_utf8_lossy(&self.body[..self.body.len().min(2048)])), "unexpected answer body");
         let status = self.status;
         if status.is_server_error()
             || status == StatusCode::REQUEST_TIMEOUT
@@ -1672,6 +1699,202 @@ mod tests {
             ..Default::default()
         };
         assert!(check_url(&Url::parse("http://localhost/").unwrap(), &trusted, true).is_ok());
+    }
+
+    /// Records the fields of every event as the text formats write them
+    /// (a `%` field arrives through `record_debug` as its Display text).
+    #[derive(Clone, Default)]
+    struct Fields(Arc<std::sync::Mutex<Vec<String>>>);
+
+    impl Fields {
+        /// Runs `f` with this subscriber. tracing caches per callsite
+        /// whether anyone wants it; with a single dispatcher alive it asks
+        /// only the registering thread's, so a test without a subscriber
+        /// running at the same time could switch the callsite off. A second
+        /// dispatcher that is never dropped makes it ask every one.
+        fn capture(&self, f: impl FnOnce()) {
+            static KEEP: std::sync::OnceLock<tracing::Dispatch> = std::sync::OnceLock::new();
+            KEEP.get_or_init(|| tracing::Dispatch::new(Fields::default()));
+            tracing::subscriber::with_default(self.clone(), || {
+                tracing::callsite::rebuild_interest_cache();
+                f()
+            });
+        }
+    }
+
+    impl tracing::Subscriber for Fields {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn register_callsite(
+            &self,
+            _: &'static tracing::Metadata<'static>,
+        ) -> tracing::subscriber::Interest {
+            tracing::subscriber::Interest::always()
+        }
+        fn max_level_hint(&self) -> Option<tracing::level_filters::LevelFilter> {
+            Some(tracing::level_filters::LevelFilter::TRACE)
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            struct V<'a>(&'a mut Vec<String>);
+            impl tracing::field::Visit for V<'_> {
+                fn record_debug(&mut self, f: &tracing::field::Field, v: &dyn std::fmt::Debug) {
+                    self.0.push(format!("{}={v:?}", f.name()));
+                }
+            }
+            event.record(&mut V(&mut self.0.lock().unwrap()));
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    /// F-009: an upstream's error body cannot forge a line in a text log:
+    /// line breaks, ESC and bidirectional overrides are escaped.
+    #[test]
+    fn the_upstream_body_is_logged_escaped() {
+        let fields = Fields::default();
+        let mut res = answer(502);
+        res.body =
+            b"oops\n2026-12-21T00:00:00Z  INFO phurax::audit: MARKER\r\x1b[2K\xe2\x80\xae".to_vec();
+        fields.capture(|| {
+            let _ = res.ok();
+        });
+        let seen = fields.0.lock().unwrap().join("\n");
+        let body = seen
+            .lines()
+            .find(|l| l.starts_with("body="))
+            .unwrap_or_else(|| panic!("{seen}"));
+        assert_eq!(
+            body,
+            "body=oops\\u{a}2026-12-21T00:00:00Z  INFO phurax::audit: MARKER\\u{d}\\u{1b}[2K\\u{202e}"
+        );
+    }
+
+    /// F-009: a refused target (from a remote A2A card, say) is logged
+    /// escaped, not as the raw input.
+    #[test]
+    fn a_refused_target_is_logged_escaped() {
+        let fields = Fields::default();
+        let c = client(Some("https://api.example.com/v1"), Profile::Prod);
+        fields.capture(|| {
+            assert!(
+                c.url("https://attacker.example/\nINFO forged MARKER")
+                    .is_err()
+            );
+        });
+        let seen = fields.0.lock().unwrap().clone();
+        let target = seen.iter().find(|l| l.starts_with("target=")).unwrap();
+        assert_eq!(
+            target,
+            "target=https://attacker.example/\\u{a}INFO forged MARKER"
+        );
+    }
+
+    fn behind_proxy(proxy: &str) -> RestClient {
+        let network = phurax_core::NetworkConfig {
+            proxy: Some(proxy.into()),
+            no_proxy: vec![".corp.invalid".into(), "localhost".into()],
+            ..Default::default()
+        };
+        let cfg = ClientConfig {
+            base_url: Some("http://api.partner.invalid/v1".into()),
+            allowed_hosts: Some(vec!["proxy.corp.invalid".into(), "localhost".into()]),
+            allow_http: Some(true),
+            proxy: Some(true),
+            ..Default::default()
+        };
+        RestClient::with_network("t", &cfg, Profile::Test, &network).unwrap()
+    }
+
+    /// F-008: the egress proxy's host is exempt from the address check for
+    /// the proxy connection only. Another port of it (sent directly when
+    /// `no_proxy` covers the host) is refused, also through a redirect.
+    #[test]
+    fn the_proxy_host_is_exempt_on_the_proxy_port_only() {
+        let c = behind_proxy("http://proxy.corp.invalid:3128");
+        for target in [
+            "http://proxy.corp.invalid:8080/marker",
+            "http://proxy.corp.invalid/marker",
+            "https://proxy.corp.invalid/marker",
+            "http://PROXY.corp.invalid.:22/marker",
+        ] {
+            let err = c.url(target).unwrap_err();
+            assert_eq!(err.status(), StatusCode::BAD_REQUEST, "{target}");
+            assert!(err.to_string().contains("egress proxy"), "{target}: {err}");
+        }
+        // The proxy's own port is the proxy connection itself.
+        assert!(c.url("http://proxy.corp.invalid:3128/").is_ok());
+        let inner = &c.inner;
+        let redirect = Url::parse("http://proxy.corp.invalid:8080/marker").unwrap();
+        let refusal = redirect_refusal(
+            &redirect,
+            &[Url::parse("http://api.partner.invalid/v1/x").unwrap()],
+            5,
+            &inner.policy,
+            &inner.open_policy,
+            true,
+            inner.base.as_ref(),
+            &inner.allowed_hosts,
+        );
+        assert!(refusal.is_some_and(|r| r.contains("egress proxy")));
+        // Without a proxy nothing changes.
+        assert!(
+            AddressPolicy::default()
+                .proxy_refusal("proxy.corp.invalid", Some(1))
+                .is_none()
+        );
+    }
+
+    /// F-008: the resolver still skips the check for the proxy's name, so
+    /// an internal proxy stays reachable.
+    #[tokio::test]
+    async fn the_proxy_connection_itself_still_works() {
+        use std::str::FromStr;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut tcp, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let mut read = 0;
+                    while !buf[..read].windows(4).any(|w| w == b"\r\n\r\n") {
+                        match tcp.read(&mut buf[read..]).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => read += n,
+                        }
+                    }
+                    let _ = tcp
+                        .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 9\r\nconnection: close\r\n\r\nvia proxy")
+                        .await;
+                });
+            }
+        });
+        // The proxy by name: `localhost` resolves to loopback, refused for
+        // any other name or port.
+        let c = behind_proxy(&format!("http://localhost:{port}"));
+        let res = c.get("/me").send().await.unwrap();
+        assert_eq!(res.text(), "via proxy");
+        assert!(c.url(&format!("http://localhost:{}/", port + 1)).is_err());
+        let resolver = |proxy: Option<(String, u16)>| GuardedResolver {
+            policy: Arc::new(AddressPolicy {
+                proxy,
+                ..Default::default()
+            }),
+        };
+        let name = || Name::from_str("localhost").unwrap();
+        assert!(
+            resolver(Some(("localhost".into(), port)))
+                .resolve(name())
+                .await
+                .is_ok()
+        );
+        assert!(resolver(None).resolve(name()).await.is_err());
     }
 
     #[test]
@@ -1997,6 +2220,7 @@ mod tests {
             allow_private_networks: false,
             allowed_networks: Vec::new(),
             trusted_hosts: Vec::new(),
+            proxy: None,
         }
     }
 

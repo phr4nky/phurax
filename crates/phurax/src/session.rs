@@ -55,6 +55,14 @@ impl Extension for SessionExtension {
                  loses registered passkeys at every restart",
             ));
         }
+        // Seen DPoP proofs are shared through the Redis session store
+        // (`[auth.dpop] replay_store`), so a replay to another instance is
+        // refused.
+        if cfg.store == "redis"
+            && let Some(dpop) = container.try_get::<phurax_security::Dpop>()
+        {
+            dpop.connect_replay_store(store.clone());
+        }
         let network = phurax_core::NetworkConfig::load(config)?;
         // `#[middleware(global)]` runs around the login and passkey
         // endpoints too (resolved in `on_start`).
@@ -358,6 +366,29 @@ return 0
             })
         }
 
+        /// `SET … NX`: of instances recording the same DPoP proof, one wins.
+        fn put_if_absent<'a>(
+            &'a self,
+            k: &'a str,
+            value: Vec<u8>,
+            ttl: Duration,
+        ) -> BoxFuture<'a, Result<bool>> {
+            Box::pin(async move {
+                let mut c = self.conn.clone();
+                let k = key(&self.binding.namespace, k);
+                let set = redis::cmd("SET")
+                    .arg(&k)
+                    .arg(self.binding.seal(&k, &value))
+                    .arg("NX")
+                    .arg("PX")
+                    .arg((ttl.as_millis() as u64).max(1))
+                    .query_async::<Option<String>>(&mut c)
+                    .await
+                    .map_err(unavailable)?;
+                Ok(set.is_some())
+            })
+        }
+
         fn replace<'a>(
             &'a self,
             k: &'a str,
@@ -636,6 +667,10 @@ mod tests {
                 .unwrap()
         );
         assert_eq!(store.get("session:a").await.unwrap(), None);
+        // A DPoP proof recorded by one instance is refused to the next.
+        let jti = "dpop-jti:TEST-proof";
+        assert!(store.put_if_absent(jti, vec![1], ttl).await.unwrap());
+        assert!(!store.put_if_absent(jti, vec![1], ttl).await.unwrap());
     }
 
     /// One subject logging in again and again ends its own oldest sessions

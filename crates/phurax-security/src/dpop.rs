@@ -10,6 +10,7 @@
 //! mode = "allow"                          # default: bound tokens need proofs; "require": every token
 //! public_url = "https://api.example.com"  # how clients reach this API (required outside dev/test)
 //! max_age_secs = 60                       # how old a proof may be
+//! replay_store = "auto"                   # "memory" | "session": where seen proofs are shared
 //! ```
 //!
 //! The proof is checked as RFC 9449 §4.3 says: one `DPoP` header, a JWT of
@@ -19,9 +20,16 @@
 //! token (`ath`), by the key the token is bound to (`cnf.jkt`, the key's
 //! RFC 7638 thumbprint).
 //!
-//! Seen `jti` values are kept in memory per instance: a proof replayed to
-//! another instance within `max_age_secs` is not detected there. Keep
-//! `max_age_secs` short. They are kept per subject (the token's `sub`, over
+//! Seen `jti` values are kept in memory per instance. With
+//! `replay_store = "session"` they are also stored in the session store
+//! (`[auth.session] store = "redis"`, shared by all instances) with an
+//! atomic set-if-absent, so a proof replayed to another instance is refused
+//! there too; when that store cannot be reached, proofs are refused (fail
+//! closed). `"auto"` (the default) does this whenever the session store is
+//! Redis and keeps proofs in memory only otherwise; `"memory"` never uses
+//! the session store. In memory only, a proof replayed to another instance
+//! within `max_age_secs` is not detected there: keep `max_age_secs` short,
+//! or use sticky routing. In memory they are kept per subject (the token's `sub`, over
 //! all its keys) with a quota per subject and a bound overall. Over either,
 //! the oldest proofs of that subject (or of the subject with the most) are
 //! forgotten early and that subject's proofs older than them are refused:
@@ -33,8 +41,8 @@
 //! resolve them while `htu` comparison would.
 
 use std::collections::{BTreeSet, HashMap};
-use std::sync::{Arc, LazyLock, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
 use jsonwebtoken::{DecodingKey, Validation};
@@ -43,6 +51,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+use crate::session::SessionStore;
 use crate::{ALLOWED, Rejected};
 
 /// Whether tokens must be bound to a key.
@@ -57,6 +66,41 @@ pub enum DpopMode {
     Require,
 }
 
+/// Where seen proofs (`jti`) are remembered against replays.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ReplayStore {
+    /// `session` when the session store is shared by the instances
+    /// (`[auth.session] enabled = true, store = "redis"`), `memory`
+    /// otherwise.
+    #[default]
+    Auto,
+    /// In this instance's memory only: a proof replayed to another
+    /// instance within `max_age_secs` is not detected there.
+    Memory,
+    /// Also in the session store, which must be Redis: a replay to any
+    /// instance is refused; without the store, every proof is refused.
+    Session,
+}
+
+impl ReplayStore {
+    /// Whether seen proofs go to the session store, given whether that store
+    /// is shared by the instances (Redis). `session` without one is a
+    /// configuration error, not a silent fallback to memory.
+    pub fn uses_session_store(self, shared_session_store: bool) -> Result<bool> {
+        match self {
+            Self::Memory => Ok(false),
+            Self::Auto => Ok(shared_session_store),
+            Self::Session if shared_session_store => Ok(true),
+            Self::Session => Err(Error::config(
+                "auth.dpop.replay_store = \"session\" needs a session store shared by all \
+                 instances: set [auth.session] enabled = true and store = \"redis\" (with \
+                 [redis] url), or use replay_store = \"memory\" for a single instance",
+            )),
+        }
+    }
+}
+
 /// `[auth.dpop]`.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -68,6 +112,9 @@ pub struct DpopConfig {
     pub public_url: Option<String>,
     /// How old a proof may be, in seconds (default 60, at most 300).
     pub max_age_secs: u64,
+    /// Where seen proofs are remembered: `auto` (default), `memory` or
+    /// `session`.
+    pub replay_store: ReplayStore,
 }
 
 impl Default for DpopConfig {
@@ -76,6 +123,7 @@ impl Default for DpopConfig {
             mode: DpopMode::Allow,
             public_url: None,
             max_age_secs: 60,
+            replay_store: ReplayStore::Auto,
         }
     }
 }
@@ -93,6 +141,9 @@ const MAX_SEEN_PER_SUBJECT: usize = 20_000;
 const MAX_PROOF: usize = 8 * 1024;
 /// How far in the future `iat` may be (clock skew).
 const FUTURE_SKEW: u64 = 5;
+/// How much longer than on this instance's clock a proof is kept in the
+/// shared replay store: covers instances whose clocks are behind.
+const SHARED_CLOCK_MARGIN: u64 = 60;
 
 /// Checks DPoP proofs.
 pub struct Dpop {
@@ -103,6 +154,19 @@ pub struct Dpop {
     dev: bool,
     /// Proofs seen, per subject.
     seen: Mutex<Seen>,
+    /// Proofs must also be recorded in the shared store (`replay_store`
+    /// resolved to `session`); refused while it is not connected.
+    shared_required: bool,
+    /// The session store shared by the instances, once connected.
+    shared: OnceLock<Arc<dyn SessionStore>>,
+}
+
+/// A proof that passed every check of this instance, to be recorded in the
+/// shared store ([`Dpop::first_use_shared`]).
+#[derive(Debug)]
+pub(crate) struct Fresh {
+    id: ProofId,
+    until: u64,
 }
 
 /// A remembered proof: SHA-256 over its key's thumbprint and its `jti`
@@ -321,7 +385,35 @@ impl Dpop {
             base,
             dev,
             seen: Mutex::new(Seen::default()),
+            shared_required: false,
+            shared: OnceLock::new(),
         })
+    }
+
+    /// Records seen proofs also in the session store shared by the
+    /// instances (`replay_store` resolved to `session`): until it is
+    /// connected ([`connect_replay_store`](Self::connect_replay_store)) and
+    /// while it fails, every proof is refused.
+    pub fn with_shared_replay_store(mut self) -> Self {
+        self.shared_required = true;
+        self
+    }
+
+    /// Whether seen proofs must go to the shared store.
+    pub fn needs_replay_store(&self) -> bool {
+        self.shared_required
+    }
+
+    /// Whether the shared store is connected.
+    pub fn replay_store_connected(&self) -> bool {
+        self.shared.get().is_some()
+    }
+
+    /// Connects the session store shared by the instances (the Redis
+    /// session store); the first one connected stays. Its
+    /// [`put_if_absent`](SessionStore::put_if_absent) must be atomic.
+    pub fn connect_replay_store(&self, store: Arc<dyn SessionStore>) {
+        let _ = self.shared.set(store);
     }
 
     /// The mode.
@@ -360,8 +452,10 @@ impl Dpop {
         Ok(url.to_string())
     }
 
-    /// Checks a proof (RFC 9449 §4.3).
-    pub(crate) fn check(&self, p: Proof<'_>) -> std::result::Result<(), Rejected> {
+    /// Checks a proof (RFC 9449 §4.3) against this instance's memory; with a
+    /// shared replay store, [`first_use_shared`](Self::first_use_shared)
+    /// must accept the result too.
+    pub(crate) fn check(&self, p: Proof<'_>) -> std::result::Result<Fresh, Rejected> {
         if p.proof.len() > MAX_PROOF {
             return Err(reject("too large"));
         }
@@ -440,12 +534,42 @@ impl Dpop {
         let jti = text("jti")
             .filter(|j| !j.is_empty() && j.len() <= 256)
             .ok_or_else(|| reject("no jti"))?;
-        self.first_use(
-            p.subject,
-            &thumb,
-            jti,
-            iat + self.config.max_age_secs + FUTURE_SKEW,
-        )
+        let until = iat + self.config.max_age_secs + FUTURE_SKEW;
+        self.first_use(p.subject, &thumb, jti, until)?;
+        Ok(Fresh {
+            id: proof_id(&thumb, jti),
+            until,
+        })
+    }
+
+    /// Records a proof [`check`](Self::check) accepted in the shared store
+    /// (set if absent, until it is too old anyway), so a replay to another
+    /// instance is refused. Without a shared store (`replay_store` resolved
+    /// to `memory`) it accepts. Fails closed: a store not connected or not
+    /// reachable refuses the proof.
+    pub(crate) async fn first_use_shared(&self, fresh: Fresh) -> std::result::Result<(), Rejected> {
+        if !self.shared_required {
+            return Ok(());
+        }
+        let Some(store) = self.shared.get() else {
+            tracing::warn!(
+                "DPoP: auth.dpop.replay_store needs the session store, which is not connected; \
+                 proof refused"
+            );
+            return Err(reject("the shared replay store is not connected"));
+        };
+        let key = format!("dpop-jti:{}", b64(&fresh.id));
+        // Kept a while past the proof's end on this clock: an instance whose
+        // clock is behind still finds it while it would accept the proof.
+        let ttl = Duration::from_secs(fresh.until.saturating_sub(now()) + SHARED_CLOCK_MARGIN);
+        match store.put_if_absent(&key, vec![1], ttl).await {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(reject("replayed (jti seen before by another instance)")),
+            Err(e) => {
+                tracing::warn!(error = %phurax_core::log::text(&e), "DPoP: replay store unavailable; proof refused");
+                Err(reject("the shared replay store is unavailable"))
+            }
+        }
     }
 
     /// Remembers a proof of key `jkt` until it is too old anyway; refuses
@@ -626,7 +750,11 @@ pub(crate) mod tests {
     }
 
     fn check(d: &Dpop, proof: &str, jkt: &str) -> std::result::Result<(), Rejected> {
-        d.check(Proof {
+        d.check(request(proof, jkt)).map(|_| ())
+    }
+
+    fn request<'a>(proof: &'a str, jkt: &'a str) -> Proof<'a> {
+        Proof {
             proof,
             method: "POST",
             path: "/orders",
@@ -634,7 +762,124 @@ pub(crate) mod tests {
             token: "the-token",
             jkt,
             subject: "alice",
-        })
+        }
+    }
+
+    /// Both checks, as the middleware runs them.
+    async fn check_all(d: &Dpop, proof: &str, jkt: &str) -> std::result::Result<(), Rejected> {
+        let fresh = d.check(request(proof, jkt))?;
+        d.first_use_shared(fresh).await
+    }
+
+    /// A store shared by instances, as Redis is: atomic set-if-absent;
+    /// `fail` makes it unreachable.
+    #[derive(Default)]
+    struct SharedStore {
+        keys: Mutex<HashMap<String, Vec<u8>>>,
+        fail: std::sync::atomic::AtomicBool,
+    }
+
+    impl SessionStore for SharedStore {
+        fn put<'a>(
+            &'a self,
+            k: &'a str,
+            v: Vec<u8>,
+            _: Duration,
+        ) -> phurax_core::BoxFuture<'a, Result<()>> {
+            Box::pin(async move {
+                self.keys.lock().unwrap().insert(k.into(), v);
+                Ok(())
+            })
+        }
+        fn get<'a>(&'a self, k: &'a str) -> phurax_core::BoxFuture<'a, Result<Option<Vec<u8>>>> {
+            Box::pin(async move { Ok(self.keys.lock().unwrap().get(k).cloned()) })
+        }
+        fn take<'a>(&'a self, k: &'a str) -> phurax_core::BoxFuture<'a, Result<Option<Vec<u8>>>> {
+            Box::pin(async move { Ok(self.keys.lock().unwrap().remove(k)) })
+        }
+        fn delete<'a>(&'a self, k: &'a str) -> phurax_core::BoxFuture<'a, Result<()>> {
+            Box::pin(async move {
+                self.keys.lock().unwrap().remove(k);
+                Ok(())
+            })
+        }
+        fn put_if_absent<'a>(
+            &'a self,
+            k: &'a str,
+            v: Vec<u8>,
+            _: Duration,
+        ) -> phurax_core::BoxFuture<'a, Result<bool>> {
+            Box::pin(async move {
+                if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
+                    return Err(Error::unavailable("TEST: store down"));
+                }
+                let mut keys = self.keys.lock().unwrap();
+                if keys.contains_key(k) {
+                    return Ok(false);
+                }
+                keys.insert(k.into(), v);
+                Ok(true)
+            })
+        }
+    }
+
+    /// F-010: two instances sharing the session store: a proof used on one
+    /// is refused on the other. Fails closed when the store is unreachable
+    /// or not connected. Control: in memory only (the default without a
+    /// shared session store) the second instance does not know the proof.
+    #[tokio::test]
+    async fn a_proof_replayed_to_another_instance_is_refused_with_a_shared_store() {
+        let key = ClientKey::new();
+        let store = Arc::new(SharedStore::default());
+        let instance = || {
+            let d = dpop().with_shared_replay_store();
+            d.connect_replay_store(store.clone());
+            d
+        };
+        let (a, b) = (instance(), instance());
+        let proof = key.proof("POST", "https://api.example.com/v1/orders", "the-token");
+        assert!(check_all(&a, &proof, &key.jkt()).await.is_ok());
+        let err = check_all(&b, &proof, &key.jkt()).await.unwrap_err();
+        assert!(err.0.contains("replayed"), "{}", err.0);
+        // Still refused on the first instance.
+        assert!(check_all(&a, &proof, &key.jkt()).await.is_err());
+        // A fresh proof passes on the other instance.
+        let other = key.proof("POST", "https://api.example.com/v1/orders", "the-token");
+        assert!(check_all(&b, &other, &key.jkt()).await.is_ok());
+        // Store unreachable: refused, not accepted from memory alone.
+        store.fail.store(true, std::sync::atomic::Ordering::SeqCst);
+        let third = key.proof("POST", "https://api.example.com/v1/orders", "the-token");
+        let err = check_all(&a, &third, &key.jkt()).await.unwrap_err();
+        assert!(err.0.contains("unavailable"), "{}", err.0);
+        // Required but never connected: refused.
+        let lone = dpop().with_shared_replay_store();
+        let fourth = key.proof("POST", "https://api.example.com/v1/orders", "the-token");
+        assert!(check_all(&lone, &fourth, &key.jkt()).await.is_err());
+
+        // Control: memory only (default), the replay is not seen elsewhere.
+        let (m1, m2) = (dpop(), dpop());
+        assert!(!m1.needs_replay_store());
+        let proof = key.proof("POST", "https://api.example.com/v1/orders", "the-token");
+        assert!(check_all(&m1, &proof, &key.jkt()).await.is_ok());
+        assert!(check_all(&m1, &proof, &key.jkt()).await.is_err());
+        assert!(check_all(&m2, &proof, &key.jkt()).await.is_ok());
+    }
+
+    #[test]
+    fn the_replay_store_follows_the_session_store() {
+        assert!(!ReplayStore::Auto.uses_session_store(false).unwrap());
+        assert!(ReplayStore::Auto.uses_session_store(true).unwrap());
+        assert!(!ReplayStore::Memory.uses_session_store(true).unwrap());
+        assert!(ReplayStore::Session.uses_session_store(true).unwrap());
+        let err = ReplayStore::Session
+            .uses_session_store(false)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("store = \"redis\""), "{err}");
+        let cfg: DpopConfig = toml::from_str("replay_store = \"session\"").unwrap();
+        assert_eq!(cfg.replay_store, ReplayStore::Session);
+        assert_eq!(DpopConfig::default().replay_store, ReplayStore::Auto);
+        assert!(toml::from_str::<DpopConfig>("replay_store = \"redis\"").is_err());
     }
 
     #[test]

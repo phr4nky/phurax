@@ -112,10 +112,10 @@ const LOGIN_TTL: Duration = Duration::from_secs(600);
 const REFRESH_MARGIN: u64 = 30;
 /// `last_seen` is written at most this often (fewer store writes).
 const TOUCH_INTERVAL: u64 = 60;
-/// How long the principal of a passkey session is valid for long-lived
-/// connections (its `revalidate_at`): they close then, as with a short
-/// access token.
-const PASSKEY_PRINCIPAL_SECS: u64 = 300;
+/// How long the principal of a session (passkey or identity-provider login)
+/// is valid for long-lived connections (its `revalidate_at`): they close
+/// then, as with a short access token, so a logout reaches them.
+const SESSION_PRINCIPAL_SECS: u64 = 300;
 
 /// `[auth.session]`.
 #[derive(Clone, Deserialize)]
@@ -313,6 +313,29 @@ pub trait SessionStore: Send + Sync + 'static {
             }
             self.put(key, value, ttl).await?;
             Ok(true)
+        })
+    }
+    /// Stores `value` under `key` for `ttl` only if `key` holds no value;
+    /// `false` if it does. Atomic: of concurrent calls for one key, also
+    /// from other instances sharing the store, exactly one gets `true`.
+    /// Remembers used DPoP proofs across instances (`[auth.dpop]
+    /// replay_store`).
+    ///
+    /// The provided method refuses with an error: a read, then a write,
+    /// would let two instances both accept the same proof. Stores shared by
+    /// instances override it (Redis: `SET … NX`).
+    fn put_if_absent<'a>(
+        &'a self,
+        key: &'a str,
+        value: Vec<u8>,
+        ttl: Duration,
+    ) -> BoxFuture<'a, Result<bool>> {
+        let _ = (key, value, ttl);
+        Box::pin(async {
+            Err(Error::config(
+                "this session store has no atomic put_if_absent: set auth.dpop.replay_store = \
+                 \"memory\", or use auth.session.store = \"redis\"",
+            ))
         })
     }
     /// Stores `value` under `key` for `ttl` only if `key` still holds
@@ -1124,7 +1147,7 @@ impl Sessions {
                     tracing::warn!(target: "phurax::audit", action = "login.id_token_refused", "ID token of another subject than the access token ignored");
                 }
                 Err(crate::Rejected(reason)) => {
-                    tracing::warn!(target: "phurax::audit", action = "login.id_token_refused", %reason, "ID token not accepted: its auth_time is ignored");
+                    tracing::warn!(target: "phurax::audit", action = "login.id_token_refused", reason = %phurax_core::log::text(&reason), "ID token not accepted: its auth_time is ignored");
                 }
             }
         }
@@ -1245,10 +1268,7 @@ impl Sessions {
                 .passkeys
                 .as_ref()
                 .map_or(t, |p| p.snapshot_expires(&current));
-            let check = (record.created + self.cfg.max_age_secs)
-                .min(record.last_seen + self.cfg.idle_timeout_secs)
-                .min(t + PASSKEY_PRINCIPAL_SECS)
-                .min(snapshot_expires);
+            let check = self.revalidate_at(&record, t).min(snapshot_expires);
             principal.claims["revalidate_at"] = serde_json::json!(check);
             principal.claims[SESSION_CLAIM] = serde_json::json!(session_ref(id));
             if let Some(credential) = &record.passkey_credential {
@@ -1271,14 +1291,14 @@ impl Sessions {
         let mut principal = match self.verifier.verify_checked(&record.access_token).await {
             Ok(p) => p,
             Err(crate::Unverified::Invalid(crate::Rejected(reason))) => {
-                tracing::debug!(%reason, "session token rejected");
+                tracing::debug!(reason = %phurax_core::log::text(&reason), "session token rejected");
                 self.store.delete(&store_key("session", id)).await?;
                 return Ok(None);
             }
             // An identity-provider outage says nothing about the token: the
             // request fails, the session stays for when the keys are back.
             Err(crate::Unverified::KeysUnavailable(crate::Rejected(reason))) => {
-                tracing::warn!(%reason, "session token not checked: signing keys unavailable");
+                tracing::warn!(reason = %phurax_core::log::text(&reason), "session token not checked: signing keys unavailable");
                 return Err(Error::unavailable("the identity provider is not reachable"));
             }
         };
@@ -1290,6 +1310,17 @@ impl Sessions {
         }
         if principal.claims.is_object() {
             principal.claims[SESSION_CLAIM] = serde_json::json!(session_ref(id));
+            // As for passkey sessions: streams opened with the session close
+            // within minutes (and at its idle or absolute end), not at the
+            // access token's `exp`, so a logout reaches them.
+            let check = principal
+                .claims
+                .get("revalidate_at")
+                .and_then(serde_json::Value::as_u64)
+                .map_or(self.revalidate_at(&record, t), |c| {
+                    c.min(self.revalidate_at(&record, t))
+                });
+            principal.claims["revalidate_at"] = serde_json::json!(check);
         }
         let info = SessionInfo {
             csrf_token: record.csrf.clone(),
@@ -1305,6 +1336,15 @@ impl Sessions {
                 .map_or(0, |a| a.min(record.created)),
         };
         Ok(Some((principal, info)))
+    }
+
+    /// When the principal of a session must be checked again (its
+    /// `revalidate_at` claim): the session's absolute or idle end, at most
+    /// [`SESSION_PRINCIPAL_SECS`] from `t`.
+    fn revalidate_at(&self, record: &Record, t: u64) -> u64 {
+        (record.created + self.cfg.max_age_secs)
+            .min(record.last_seen + self.cfg.idle_timeout_secs)
+            .min(t + SESSION_PRINCIPAL_SECS)
     }
 
     /// Renews the access token; `None` ends the session.
@@ -1577,11 +1617,11 @@ async fn callback(
         .await?;
     let principal = s.verifier.verify_checked(&t.access_token).await.map_err(|e| match e {
         crate::Unverified::Invalid(crate::Rejected(reason)) => {
-            tracing::warn!(target: "phurax::audit", action = "login.refused", %reason, "login refused: the access token is not accepted");
+            tracing::warn!(target: "phurax::audit", action = "login.refused", reason = %phurax_core::log::text(&reason), "login refused: the access token is not accepted");
             Error::unauthorized("the login could not be completed")
         }
         crate::Unverified::KeysUnavailable(crate::Rejected(reason)) => {
-            tracing::warn!(%reason, "login not completed: signing keys unavailable");
+            tracing::warn!(reason = %phurax_core::log::text(&reason), "login not completed: signing keys unavailable");
             Error::unavailable("the identity provider is not reachable")
         }
     })?;
@@ -1608,7 +1648,7 @@ async fn callback(
     if let Some(passkeys) = &s.passkeys {
         passkeys.refresh(&principal).await?;
     }
-    tracing::info!(target: "phurax::audit", action = "login", subject = %principal.subject, "session login");
+    tracing::info!(target: "phurax::audit", action = "login", subject = %phurax_core::log::text(&principal.subject), "session login");
     let mut res = redirect(&pending.return_to, StatusCode::SEE_OTHER);
     set_cookie(&mut res, SESSION_COOKIE, &id, s.cfg.max_age_secs);
     clear_cookie(&mut res, LOGIN_COOKIE);
@@ -1857,7 +1897,7 @@ async fn passkey_login(
         auth_time: None,
     };
     s.create(&id, &principal.subject, &record).await?;
-    tracing::info!(target: "phurax::audit", action = "login", subject = %principal.subject, "session login with a passkey");
+    tracing::info!(target: "phurax::audit", action = "login", subject = %phurax_core::log::text(&principal.subject), "session login with a passkey");
     let mut res = json_no_store(serde_json::json!({
         "authenticated": true,
         "subject": principal.subject,
@@ -1919,7 +1959,7 @@ pub async fn authenticate_session(
             .and_then(|v| v.to_str().ok())
             .is_some_and(|t| constant_time_eq(t.as_bytes(), info.csrf_token.as_bytes()));
         if cross_site || !token_ok {
-            tracing::warn!(target: "phurax::audit", action = "csrf.refused", subject = %principal.subject, method = %req.method(), path = %req.uri().path(), cross_site, "request refused: missing or invalid CSRF token");
+            tracing::warn!(target: "phurax::audit", action = "csrf.refused", subject = %phurax_core::log::text(&principal.subject), method = %req.method(), path = %req.uri().path(), cross_site, "request refused: missing or invalid CSRF token");
             return forbidden(
                 "missing or invalid CSRF token (send the X-CSRF-Token header from /auth/session)",
             );
@@ -2155,6 +2195,8 @@ pub(crate) mod tests {
         s.create(id, "alice", &record).await.unwrap();
         let (before, _) = s.principal(id).await.unwrap().unwrap();
         assert!(before.roles.contains("admin"), "control: admin at first");
+        let check = before.claims["revalidate_at"].as_u64().unwrap();
+        assert!(check <= now() + SESSION_PRINCIPAL_SECS, "{check}");
         assert_eq!(before.tenant.as_deref(), Some("t1"));
 
         // An IdP login of alice after the demotion refreshes her snapshot.
@@ -2531,6 +2573,80 @@ pub(crate) mod tests {
             passkey_credential: None,
             auth_time: None,
         }
+    }
+
+    /// F-013: the principal of an identity-provider session (no passkey)
+    /// gets a `revalidate_at` like a passkey session's: streams opened with
+    /// it close within `SESSION_PRINCIPAL_SECS` and by the session's idle and
+    /// absolute end, not at the access token's (here one hour) `exp`, so a
+    /// logout reaches them.
+    #[tokio::test]
+    async fn an_identity_provider_session_principal_is_checked_again_within_minutes() {
+        let t = now();
+        // An access token valid for an hour.
+        let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::RS256);
+        header.kid = Some("test-key".into());
+        let long = jsonwebtoken::encode(
+            &header,
+            &serde_json::json!({
+                "iss": crate::tests::STAFF, "sub": "alice", "aud": "orders",
+                "scope": "openid", "exp": t + 3600,
+                // A claim of that name in the token does not lift the cap.
+                "revalidate_at": t + 7200
+            }),
+            &jsonwebtoken::EncodingKey::from_rsa_pem(include_bytes!(
+                "../tests/fixtures/test-only-private.pem"
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        let s = oidc_sessions().await;
+        let id = "TEST-oidc-revalidate";
+        s.create(id, "alice", &oidc_record(long.clone()))
+            .await
+            .unwrap();
+        let (p, info) = s.principal(id).await.unwrap().expect("control: served");
+        assert!(!info.via_passkey);
+        assert_eq!(
+            p.expires_at(),
+            Some(std::time::UNIX_EPOCH + Duration::from_secs(t + 3600))
+        );
+        let check = p.claims["revalidate_at"].as_u64().expect("revalidate_at");
+        let after = now();
+        assert!(check <= after + SESSION_PRINCIPAL_SECS, "{check}");
+        assert!(check >= t + SESSION_PRINCIPAL_SECS - 1, "{check}");
+        let bound = p.revalidate_at().unwrap();
+        assert!(
+            bound <= std::time::UNIX_EPOCH + Duration::from_secs(after + SESSION_PRINCIPAL_SECS),
+            "streams outlive the session check"
+        );
+
+        // A session near its absolute or idle end: capped there.
+        let mut cfg = s.cfg.clone();
+        cfg.idle_timeout_secs = 120;
+        let short = Sessions::new(
+            cfg,
+            crate::tests::STAFF,
+            s.verifier.clone(),
+            Arc::new(MemorySessionStore::new(100)),
+            true,
+        );
+        let id = "TEST-oidc-idle";
+        short
+            .create(id, "alice", &oidc_record(long.clone()))
+            .await
+            .unwrap();
+        let (p, _) = short.principal(id).await.unwrap().unwrap();
+        let check = p.claims["revalidate_at"].as_u64().unwrap();
+        // `last_seen` is 10 s old (not touched yet): idle end = last_seen + 120.
+        assert!(check <= now() + 120, "{check} past the idle end");
+        let mut record = oidc_record(long);
+        record.created = t - short.cfg.max_age_secs + 50;
+        let id = "TEST-oidc-max-age";
+        short.create(id, "alice", &record).await.unwrap();
+        let (p, _) = short.principal(id).await.unwrap().unwrap();
+        let check = p.claims["revalidate_at"].as_u64().unwrap();
+        assert!(check <= t + 50, "{check} past the absolute end");
     }
 
     /// The identity provider's keys cannot be fetched (an outage, or a

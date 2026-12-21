@@ -393,7 +393,17 @@ async fn handle(state: Arc<State>, req: Request) -> Response {
         .extensions()
         .get::<phurax_web::hardening::ClientIp>()
         .map(|c| c.0);
-    let who = caller(principal.as_ref(), client);
+    let mut who = caller(principal.as_ref(), client);
+    // Forwarding headers that disagreed: attributed to the proxy, but not
+    // counted with the proxy's other anonymous callers.
+    if principal.is_none()
+        && req
+            .extensions()
+            .get::<phurax_web::hardening::ForwardedConflict>()
+            .is_some()
+    {
+        who.push_str("#forwarded-conflict");
+    }
     if state.require_auth && principal.is_none() {
         return unauthorized(state, &headers);
     }
@@ -537,7 +547,8 @@ fn stream_call(
     let progress = Progress::streaming(token, tx.clone(), who.clone(), state.pending.clone());
     let until = principal.as_ref().and_then(Principal::revalidate_at);
     let limit = state.call_timeout;
-    tokio::spawn(async move {
+    // In the request's audit scope: the call's audit events name the client.
+    phurax_core::audit::spawn(async move {
         let paused = progress.clone();
         let running = call(&state, &id, params, principal, &who, progress);
         let timed = within_time_limit(limit, || paused.waited(), running);

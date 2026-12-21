@@ -277,7 +277,7 @@ impl Flags {
     fn warn_unknown(&self, name: &str) {
         let mut warned = self.inner.warned.write().unwrap_or_else(|e| e.into_inner());
         if warned.len() < 1000 && warned.insert(name.to_string()) {
-            tracing::warn!(flag = %name.chars().take(64).collect::<String>(),
+            tracing::warn!(flag = %phurax_core::log::untrusted(name),
                 "feature flag is not configured: it is off (add [flags.<name>])");
         }
     }

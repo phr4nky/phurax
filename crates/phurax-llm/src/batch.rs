@@ -39,7 +39,8 @@ impl Llm {
             )));
         }
         let llm = self.clone();
-        tokio::spawn(async move { llm.run_batch(chats).await })
+        // In the caller's audit scope: the batch's audit events name the client.
+        phurax_core::audit::spawn(async move { llm.run_batch(chats).await })
             .await
             .map_err(|e| Error::internal(anyhow::anyhow!("the LLM batch stopped: {e}")))
     }

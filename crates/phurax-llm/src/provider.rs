@@ -1775,7 +1775,7 @@ mod tests {
         });
         let log = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
         assert_eq!(log.trim_end().lines().count(), 1, "{log}");
-        assert!(log.contains("x?2026-12-16T00:00:00Z"), "{log}");
+        assert!(log.contains("x\\u{a}2026-12-16T00:00:00Z"), "{log}");
         assert!(!log.contains(&"y".repeat(100)), "bounded: {log}");
         let err = format!("{err:?}");
         assert!(

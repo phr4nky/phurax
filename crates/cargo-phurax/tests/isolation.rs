@@ -542,6 +542,69 @@ fn audit_refuses_crate_files_outside_the_checkout_before_cargo_deny() {
     }
 }
 
+/// With `[bans.build]` in deny.toml cargo-deny opens every file of a
+/// crate with a build script, following links: a link out of the checkout
+/// (it would read and classify the file) or a FIFO from an archive (it
+/// would block forever) stops `audit` before cargo-deny starts, in both
+/// modes. Without the bad entry cargo-deny runs.
+#[test]
+fn audit_refuses_entries_cargo_deny_build_checks_cannot_open_safely() {
+    for extra in [&[][..], &["--checkout-config"][..]] {
+        for case in ["link", "fifo", "clean"] {
+            let s = setup();
+            std::fs::write(s.outside.join("secret"), "TOKEN=MARKER123\n").unwrap();
+            std::fs::write(
+                s.checkout.join("deny.toml"),
+                "[bans.build]\ninclude-workspace = true\n",
+            )
+            .unwrap();
+            std::fs::write(s.checkout.join("build.rs"), "fn main() {}\n").unwrap();
+            std::fs::create_dir_all(s.checkout.join("assets")).unwrap();
+            match case {
+                "link" => std::os::unix::fs::symlink(
+                    s.outside.join("secret"),
+                    s.checkout.join("assets/notes"),
+                )
+                .unwrap(),
+                "fifo" => {
+                    let made = Command::new("mkfifo")
+                        .arg(s.checkout.join("assets/pipe"))
+                        .status()
+                        .is_ok_and(|st| st.success());
+                    if !made {
+                        eprintln!("mkfifo not available: FIFO case skipped");
+                        continue;
+                    }
+                }
+                _ => {}
+            }
+            let manifest = s.checkout.join("Cargo.toml");
+            let meta = format!(
+                r#"{{"packages":[{{"name":"p","version":"0.1.0","source":null,"license":null,"license_file":null,"manifest_path":"{}","targets":[{{"kind":["custom-build"],"src_path":"{}"}}]}}],"workspace_members":[],"resolve":{{"nodes":[]}},"version":1}}"#,
+                manifest.display(),
+                s.checkout.join("build.rs").display()
+            );
+            tool(&s.bin, "cargo", &s.log, &meta);
+            let mut args = vec!["audit"];
+            args.extend_from_slice(extra);
+            let out = run(&s, &s.checkout, &args);
+            let err = String::from_utf8_lossy(&out.stderr);
+            let deny_ran = started(&s)
+                .iter()
+                .any(|(_, cmd)| cmd.starts_with("cargo-deny"));
+            if case == "clean" {
+                assert!(out.status.success(), "{extra:?}: {err}");
+                assert!(deny_ran, "{extra:?}: {err}");
+                continue;
+            }
+            assert!(!out.status.success(), "{case} {extra:?}: {err}");
+            assert!(err.contains("[bans.build]"), "{case} {extra:?}: {err}");
+            assert!(!err.contains("MARKER123"), "{case} {extra:?}: {err}");
+            assert!(!deny_ran, "{case} {extra:?}: {err}");
+        }
+    }
+}
+
 /// `--checkout-config` keeps the old behaviour: the tools read the
 /// project's own configuration. cargo-phurax first runs `cargo metadata`
 /// in the project (with its configuration too) to check the crate files

@@ -19,7 +19,11 @@
 //!   a hybrid primary key needs a sender key pair (`verify_key`, and
 //!   `signing_key` where keys are created), and a stored key of a hybrid key
 //!   without `verify_key` is refused, so a database writer with the public
-//!   key cannot plant a subject key it knows.
+//!   key cannot plant a subject key it knows. Stored keys unwrap only under
+//!   keys this instance wraps with: the primary key, AES keys, and hybrid
+//!   keys with `signing_key` here (a hybrid primary rotated out keeps its
+//!   `signing_key`). A key of an intake service (only `verify_key` here) is
+//!   refused: it seals values for you, but never subject keys.
 //! - Opened keys are cached for `[erasure] cache_secs` (60): an erasure takes
 //!   effect at once on the instance that runs it and within that time on the
 //!   others.
@@ -211,7 +215,7 @@ impl Erasure {
         let bytes = self
             .inner
             .encryption
-            .open_bytes_authenticated(&wrap_context(subject), wrapped)?;
+            .open_bytes_wrapped(&wrap_context(subject), wrapped)?;
         let key: [u8; 32] = bytes.try_into().map_err(|_| {
             Error::internal(std::io::Error::other(
                 "erasure: a subject key is not 32 bytes",
@@ -890,5 +894,115 @@ mod tests {
         let planted = writer.seal_bytes(&wrap_context("c-2"), &[7u8; 32]).unwrap();
         assert!(store.insert_subject_key("c-2", &planted).await.unwrap());
         assert!(a.seal("c-2", "t.c", &1).await.is_err());
+    }
+
+    /// An intake service holds a hybrid key's `signing_key` (it seals,
+    /// the back office opens): its values authenticate, but it never wraps
+    /// subject keys. A subject key it planted must not be used, or it reads
+    /// what the back office seals for the subject.
+    #[tokio::test]
+    async fn a_subject_key_planted_under_an_intake_key_is_refused() {
+        let (public, private) = crate::encryption::generate_key_pair().unwrap();
+        let (signing, verify) = crate::encryption::generate_signing_key().unwrap();
+        let aes = crate::encryption::generate_key().unwrap();
+        let back_office = encryption(&format!(
+            "[encryption]\nprimary = \"k1\"\n[encryption.keys.k1]\nkey = \"{aes}\"\n\
+             [encryption.keys.pq]\npublic_key = \"{public}\"\nprivate_key = \"{private}\"\n\
+             verify_key = \"{verify}\"\n"
+        ))
+        .unwrap();
+        let intake = encryption(&format!(
+            "[encryption.keys.pq]\npublic_key = \"{public}\"\nsigning_key = \"{signing}\"\n"
+        ))
+        .unwrap();
+        // The intake's ordinary values still open in the back office.
+        let card = intake.seal("cards.number", "MARKER").unwrap();
+        assert_eq!(
+            back_office.open::<String>("cards.number", &card).unwrap(),
+            "MARKER"
+        );
+        let store: Arc<dyn SubjectKeyStore> = Arc::new(MemoryStore::default());
+        let known = [0x41u8; 32];
+        let planted = intake.seal_bytes(&wrap_context("c-1"), &known).unwrap();
+        assert!(store.insert_subject_key("c-1", &planted).await.unwrap());
+        let a = Erasure::new(back_office, store.clone(), Duration::ZERO).unwrap();
+        match a.seal("c-1", "customers.email", "MARKER").await {
+            Ok(sealed) => {
+                let leaked: String = Encryption::from_data_key(&known)
+                    .open("customers.email", &sealed)
+                    .unwrap();
+                panic!("sealed under the planted key: {leaked}");
+            }
+            Err(e) => assert!(e.to_string().contains("subject key"), "{e}"),
+        }
+        // Other subjects get keys wrapped by the AES primary.
+        let ok = a.seal("c-2", "customers.email", "ada").await.unwrap();
+        assert_eq!(
+            a.open::<String>("c-2", "customers.email", &ok)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("ada")
+        );
+    }
+
+    /// Rotation: keys wrapped under an AES key that was primary before
+    /// still unwrap, and so do keys of the current primary.
+    #[tokio::test]
+    async fn subject_keys_wrapped_by_a_rotated_out_primary_still_unwrap() {
+        let old = crate::encryption::generate_key().unwrap();
+        let new = crate::encryption::generate_key().unwrap();
+        let store: Arc<dyn SubjectKeyStore> = Arc::new(MemoryStore::default());
+        let before = encryption(&format!(
+            "[encryption]\nprimary = \"k1\"\n[encryption.keys.k1]\nkey = \"{old}\"\n"
+        ))
+        .unwrap();
+        let a = Erasure::new(before, store.clone(), Duration::ZERO).unwrap();
+        let sealed = a.seal("c-1", "t.c", &42).await.unwrap();
+        let after = encryption(&format!(
+            "[encryption]\nprimary = \"k2\"\n[encryption.keys.k1]\nkey = \"{old}\"\n\
+             [encryption.keys.k2]\nkey = \"{new}\"\n"
+        ))
+        .unwrap();
+        let b = Erasure::new(after, store.clone(), Duration::ZERO).unwrap();
+        assert_eq!(
+            b.open::<i32>("c-1", "t.c", &sealed).await.unwrap(),
+            Some(42)
+        );
+        let fresh = b.seal("c-2", "t.c", &7).await.unwrap();
+        assert!(
+            store
+                .get_subject_key("c-2")
+                .await
+                .unwrap()
+                .unwrap()
+                .starts_with("pxe1.k2.")
+        );
+        assert_eq!(b.open::<i32>("c-2", "t.c", &fresh).await.unwrap(), Some(7));
+    }
+
+    /// A hybrid primary rotated out keeps unwrapping where its
+    /// `signing_key` stays configured (this instance wrapped with it).
+    #[tokio::test]
+    async fn subject_keys_of_a_rotated_out_hybrid_primary_still_unwrap() {
+        let (public, private) = crate::encryption::generate_key_pair().unwrap();
+        let (signing, verify) = crate::encryption::generate_signing_key().unwrap();
+        let aes = crate::encryption::generate_key().unwrap();
+        let pq = format!(
+            "[encryption.keys.pq1]\npublic_key = \"{public}\"\nprivate_key = \"{private}\"\n\
+             signing_key = \"{signing}\"\nverify_key = \"{verify}\"\n"
+        );
+        let store: Arc<dyn SubjectKeyStore> = Arc::new(MemoryStore::default());
+        let a = Erasure::new(encryption(&pq).unwrap(), store.clone(), Duration::ZERO).unwrap();
+        let sealed = a.seal("c-1", "t.c", &42).await.unwrap();
+        let after = encryption(&format!(
+            "[encryption]\nprimary = \"k2\"\n[encryption.keys.k2]\nkey = \"{aes}\"\n{pq}"
+        ))
+        .unwrap();
+        let b = Erasure::new(after, store, Duration::ZERO).unwrap();
+        assert_eq!(
+            b.open::<i32>("c-1", "t.c", &sealed).await.unwrap(),
+            Some(42)
+        );
     }
 }

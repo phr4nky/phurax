@@ -187,6 +187,7 @@ token to the client's key (`cnf.jkt`), and the client signs a short proof for ev
 mode = "allow"                          # default; "require": only bound tokens are accepted
 public_url = "https://api.example.com"  # how clients reach this API (required outside dev/test)
 max_age_secs = 60
+replay_store = "auto"                   # "memory" | "session"; see below
 ```
 
 - A bound token is accepted only as `Authorization: DPoP <token>` with exactly one `DPoP` proof:
@@ -197,7 +198,12 @@ max_age_secs = 60
   stolen one is useless without the key.
 - `mode = "require"` refuses every token that is not bound. Failures answer `401` with
   `WWW-Authenticate: DPoP error="invalid_dpop_proof"`.
-- Seen proofs are remembered per instance and per token subject (up to 20,000 per subject over all
+- With `replay_store = "auto"` (default) seen proofs go to the Redis session store when
+  `[auth.session] store = "redis"` (one `SET NX` per proof), so a proof is accepted once across
+  all instances; while Redis is unreachable DPoP requests are refused. `"session"` requires the
+  Redis session store (startup error without it); `"memory"`, and `"auto"` without Redis, keep
+  them per instance as below.
+- In memory, seen proofs are remembered per instance and per token subject (up to 20,000 per subject over all
   its keys and 500,000 in all). Beyond that the oldest proofs of that subject, or of the subject
   holding the most, are forgotten early, and that subject's proofs older than the forgotten ones
   are refused from then on, so a forgotten proof can never be replayed and a flood only delays the
@@ -517,7 +523,10 @@ What every call gets:
   (SVG `filter`, `fill`, `mask`, `clip-path`, `marker-*`, `cursor`; `url(#id)` stays), event
   handlers, and elements such as `<script>`, `<style>`, `<iframe>`, `<object>`, `<link>` and
   `<meta>`. When the answer has an image, reference definitions (`[1]: https://…`) to other hosts
-  are withheld too; a stream that has sent such a definition withholds every later image. Text that steers the model could otherwise put conversation data into a URL
+  are withheld too; a stream that has sent such a definition withholds every later image. An
+  image whose alt text holds an unescaped `[` or `]`, a backtick, `<`, `$` or an escaped bracket or
+  parenthesis (`\[`, `\]`, `\(`, `\)`) is withheld whatever its target, because renderers
+  (CommonMark, math extensions) disagree about where such an image ends. Text that steers the model could otherwise put conversation data into a URL
   that the frontend fetches. Targets are judged as a renderer reads them, with character references
   such as `&#58;` (any number of leading zeros, and HTML's legacy names without `;`, `&amp#58;`)
   and Markdown escapes decoded, at any length;
@@ -2141,10 +2150,10 @@ impl Live {
   forwarded address behind `trusted_proxies`; `429` beyond).
 - A socket without traffic for `idle_timeout_secs` (default 300, `0`: never) is closed, so send
   pings to keep a quiet one open. A socket closes at `principal.revalidate_at()`: when the
-  credential it was opened with expires (a token's `exp`, also through a ticket or a browser
-  session), and for passkey sessions after at most 5 minutes, API keys and client certificates
-  after at most 15 (a certificate at its `notAfter` if earlier), so a logout, a removed passkey,
-  a revoked key or certificate reaches open sockets; the client reconnects.
+  credential it was opened with expires (a token's `exp`, also through a ticket), for browser
+  sessions (passkey or identity-provider login) after at most 5 minutes, API keys and client
+  certificates after at most 15 (a certificate at its `notAfter` if earlier), so a logout, a
+  removed passkey, a revoked key or certificate reaches open sockets; the client reconnects.
   `principal.expires_at()` is the credential's own end.
 - When the token expires or the socket goes idle, the connection itself is closed, so tasks you
   gave the socket (or its halves) see it end too. This needs phurax's listener (`App::serve`) and
@@ -2158,7 +2167,7 @@ impl Live {
   A streamed MCP tool call is the exception: the call behind the stream is held to it, apart from
   time spent waiting for the client's answers.
   Server-sent event streams end when the caller's credential expires or must be checked again
-  (`principal.revalidate_at()`: a token's `exp`, passkey sessions after 5 minutes, API keys and
+  (`principal.revalidate_at()`: a token's `exp`, browser sessions after 5 minutes, API keys and
   client certificates after 15), on every route (controllers, MCP progress streams, AG-UI,
   `into_sse()`, your own routers); `EventSource` reconnects, other clients must reconnect
   themselves. A signed link's stream ends when the link expires. `phurax_web::sse::end_at_expiry` /
@@ -2268,9 +2277,12 @@ glob (a class that can match `/` such as `[^x]`, a backslash before a letter or 
 `pki issue` reads `ca.crt` and `ca.key` only as regular files (no symbolic link, at most 4 MiB) and
 refuses to sign with a `ca.key` in a git work tree that tracks it in any letter case (it may have
 come with the checkout, whose every reader holds it), does not ignore it, or cannot tell (`--allow-unignored`
-signs with a warning instead). It warns when `ca.key` sits outside git in a Cargo project (it may
-have come with a downloaded source archive), and anywhere when other users can read it (`pki ca`
-writes it with mode 600). `pki` never lets git discover a repository inside the key directory,
+signs with a warning instead). It warns about a `ca.key` that `pki ca` did not create for this
+user, wherever it sits and whatever git says (it may have come with a downloaded source archive):
+`pki ca` records each key it creates (by its SHA-256) under `$XDG_DATA_HOME/cargo-phurax/pki-ca`
+(else `~/.local/share/cargo-phurax/pki-ca`, on Windows `%LOCALAPPDATA%\cargo-phurax\pki-ca`), and
+`cargo-phurax pki trust-ca [--dir pki]` records a key you created elsewhere or with an older
+version. It also warns anywhere when other users can read it (`pki ca` writes it with mode 600). `pki` never lets git discover a repository inside the key directory,
 and writes no file through a symbolic link.
 
 ```toml
@@ -2314,11 +2326,13 @@ async fn list(&self, principal: Principal) -> Result<Vec<Invoice>> { … }   // 
   client certificates, on new connections and on open ones; a bundle that does not load keeps the
   old one.
 - **Revocation:** with `client_crl_files`, a revoked client certificate fails the handshake, and
-  a certificate whose issuer has no list among the files is refused. The lists are read again when
+  a certificate whose issuer has no list among the files is refused. Intermediates are checked
+  too: a list of a root or upper CA among the files refuses the intermediates it revokes (a CA
+  above the leaf issuer without a list of its own is not refused). The lists are read again when
   the files change (every `reload_secs`; by content, also when a copy keeps an older modification
   time), so a newly revoked certificate is refused without a restart; a changed list that does not
   load keeps the old one. An expired list (past its `nextUpdate`) refuses the client certificates
-  of its issuer (others with a current list still pass) and logs an error, so publish the next
+  of its issuer and every certificate under it (others with a current list still pass) and logs an error, so publish the next
   list before `nextUpdate`. No OCSP.
 - **Open connections:** the certificate is checked again on every request of an open connection
   (TCP and HTTP/3). Once it is past its `notAfter`, or no longer verifies after a changed list or
@@ -2441,7 +2455,7 @@ async fn live(&self, wt: WebTransport, principal: Principal) -> Result<axum::res
   - At most `max_pending_streams` (32) streams wait for the endpoint; further ones are reset.
   - Stream counts, the idle timeout and connection limits come from `[server.http3]`.
   - A session ends at `principal.revalidate_at()`: when the credential it was opened with expires
-    (a token's `exp`, a signed link's expiry), and for passkey sessions after at most 5 minutes,
+    (a token's `exp`, a signed link's expiry), and for browser sessions (passkey or identity-provider login) after at most 5 minutes,
     API keys and client certificates after at most 15.
     The session's QUIC connection is closed then, including streams held by spawned tasks, also
     after the handler returned; a session handed to spawned tasks counts against the connection
@@ -2952,7 +2966,10 @@ pub struct Customer {
   `..`) or are links out of the checkout in the project's crates, which cargo-deny would open
   outside the crate; it names the keys and entries it left out, and refuses a `[graph] targets`
   entry that is no target triple (empty, starting with `-`, a path, or a `.json` file:
-  cargo-deny passes it on to `cargo fetch --target`).
+  cargo-deny passes it on to `cargo fetch --target`). With `[bans.build]` in the policy it refuses
+  a checkout where a build-script or proc-macro crate's directory holds a FIFO, socket or device,
+  or a link that leads out of the checkout or to something that is not a regular file: cargo-deny
+  would open them while scanning for build-time executables.
   cargo-audit starts outside the
   project with the project's `Cargo.lock` (which must exist), `--db $CARGO_HOME/advisory-db` and
   the RustSec URL, and gets only `[advisories] ignore` of the project's `.cargo/audit.toml` (as
@@ -3805,6 +3822,10 @@ self.erasure.erase(&customer.id).await?;   // `open` returns None from now on
   pair (`verify_key`, plus `signing_key` where keys are created) and does not start without it;
   stored keys of a hybrid key without `verify_key` are refused. Otherwise anyone holding the
   public key (a database writer) could plant a subject key and read what is sealed for it.
+  Stored keys are unwrapped only under the primary, an AES key, or a hybrid key whose
+  `signing_key` this instance has: a key planted under a hybrid key whose signing key sits only
+  with seal-only services is refused. After rotating away from a hybrid primary, keep its
+  `signing_key` configured (or reseal the subject keys).
 - Erasing is logged on `phurax::audit` (with the audit trail: signed proof of when it happened).
 - Instances cache opened subject keys for `[erasure] cache_secs` (60, at most 3600): an erasure
   takes effect at once where it runs and within that time everywhere else. Do not reuse the id of
@@ -4344,7 +4365,9 @@ registry = "registry.corp.example/mirror"  # Dev Service images from the interna
 
 - **Network:** REST clients trust `ca_certs` too and use the proxy when they ask for it
   (`[rest_clients.<name>] proxy = true`); such a client reaches only its `base_url` and
-  `allowed_hosts`, because behind a proxy the address check is the proxy's job.
+  `allowed_hosts`, because behind a proxy the address check is the proxy's job. The proxy's own
+  host is reachable only on the proxy port: a request or redirect to another port of it is
+  refused (`400`), also when `no_proxy` covers that host.
 - **Post-quantum TLS:** outgoing TLS offers the hybrid key exchange X25519MLKEM768 (X25519 with
   ML-KEM-768, FIPS 203) first, so traffic recorded today cannot be decrypted later by a quantum
   computer; servers without it still connect over X25519. `post_quantum = "require"` refuses them
@@ -4466,6 +4489,14 @@ logs_level = "info"    # least severe level exported (default: log.level)
 - **Correlated:** every `tracing` event becomes an OpenTelemetry log record with its fields as
   attributes. A record written during a request carries that request's trace and span id, so
   the collector links it to the trace.
+- **No forged lines:** text that comes from clients, peers, upstream services or models
+  (subjects, tenants, document ids, error messages) is written with control, bidi and invisible
+  characters as `\u{..}`, so a value cannot start a new line or hide part of one in the text
+  formats. Do the same in your own fields: `error = %phurax::core::log::text(&e)`.
+- **Spawned tasks:** a task a request starts keeps the request's client address and id in its
+  audit events when started with `phurax::core::audit::spawn(fut)` (or
+  `audit::Scope::current()` and `.enter(fut)`); the framework's own streams (MCP, AG-UI, LLM
+  streams and batches, WebSockets, WebTransport) do this.
 - **Audit events:** `phurax::audit` and `phurax::security_events` events are always exported at
   `info`, whatever `logs_level` or `RUST_LOG` says (unless `RUST_LOG` names such a target itself).
 - **No feedback loop:** events of the exporter's own HTTP stack and of the OpenTelemetry SDK are

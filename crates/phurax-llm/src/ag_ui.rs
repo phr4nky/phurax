@@ -266,7 +266,8 @@ async fn handle(state: Arc<State>, name: String, req: Request) -> Response {
     let run = id(&input["runId"]);
 
     let (tx, rx) = mpsc::unbounded_channel::<Value>();
-    tokio::spawn(async move {
+    // In the request's audit scope: the run's audit events name the client.
+    phurax_core::audit::spawn(async move {
         let Some(agent) = state.agent(&name).and_then(|s| s.agent.get()) else {
             let _ = tx.send(json!({"type": "RUN_ERROR", "message": "not ready"}));
             return;

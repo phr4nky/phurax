@@ -358,15 +358,15 @@ impl Refused {
             }
             Refused::Panicked(at) => {
                 // Never the panic message: it can hold the file's bytes.
-                tracing::warn!(doc = %id, at = ?at, "the PDF parser stopped (it panicked)");
+                tracing::warn!(doc = %phurax_core::log::text(&id), at = ?at, "the PDF parser stopped (it panicked)");
                 return Error::bad_request(format!("document `{id}`: the PDF could not be read"));
             }
             Refused::Unreadable(e) => {
-                tracing::warn!(doc = %id, error = %e, "a PDF could not be read");
+                tracing::warn!(doc = %phurax_core::log::text(&id), error = %e, "a PDF could not be read");
                 return Error::bad_request(format!("document `{id}`: the PDF could not be read"));
             }
         };
-        tracing::warn!(doc = %id, why = %why, "a PDF was refused");
+        tracing::warn!(doc = %phurax_core::log::text(&id), why = %why, "a PDF was refused");
         Error::bad_request(format!("document `{id}`: the PDF was refused: {why}"))
     }
 }
@@ -424,7 +424,7 @@ pub(crate) async fn pdf_text(
                 let _slot = slot;
                 let (text, problems) = quietly(|| silently(|| extract(&bytes, limits)));
                 if problems > 0 {
-                    tracing::debug!(doc = %doc, problems,
+                    tracing::debug!(doc = %phurax_core::log::text(&doc), problems,
                         "the PDF parser reported problems with the file (not logged one by one)");
                 }
                 let _ = sent.send(text);

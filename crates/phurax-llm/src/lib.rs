@@ -1184,7 +1184,8 @@ impl Llm {
     pub async fn chat_stream(&self, chat: Chat) -> Result<ChatStream> {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let llm = self.clone();
-        tokio::spawn(async move {
+        // In the caller's audit scope: the chat's audit events name the client.
+        phurax_core::audit::spawn(async move {
             let item = match llm.run_inner(chat, Some(tx.clone())).await {
                 Ok((mut reply, redaction)) => {
                     if llm.inner.restore {
@@ -1261,9 +1262,9 @@ impl Llm {
         tracing::info!(
             target: "phurax::audit",
             action = "llm.embed",
-            purpose = req.purpose.as_deref().unwrap_or(""),
-            subject = %admitted.subject,
-            tenant = %admitted.tenant,
+            purpose = %phurax_core::log::text(req.purpose.as_deref().unwrap_or("")),
+            subject = %phurax_core::log::text(&admitted.subject),
+            tenant = %phurax_core::log::text(&admitted.tenant),
             model = %name,
             texts = texts.len(),
             input_tokens = tokens,
@@ -1428,7 +1429,7 @@ impl Llm {
                 continue;
             }
             let used = inner.store.used(key, day).await.map_err(|e| {
-                tracing::warn!(error = %e, "LLM budget store unreachable");
+                tracing::warn!(error = %phurax_core::log::text(&e), "LLM budget store unreachable");
                 Error::unavailable("the LLM token budget cannot be checked")
             })?;
             if used >= *limit {
@@ -1474,10 +1475,10 @@ impl Llm {
                 }
                 // A budget without a limit only counts: the call goes on.
                 Err(e) if *limit == 0 => {
-                    tracing::warn!(error = %e, tenant = %admitted.tenant, "LLM tokens could not be counted");
+                    tracing::warn!(error = %phurax_core::log::text(&e), tenant = %phurax_core::log::text(&admitted.tenant), "LLM tokens could not be counted");
                 }
                 Err(e) => {
-                    tracing::warn!(error = %e, "LLM budget store unreachable");
+                    tracing::warn!(error = %phurax_core::log::text(&e), "LLM budget store unreachable");
                     refusal = Some(Error::unavailable("the LLM token budget cannot be checked"));
                     break;
                 }
@@ -1486,7 +1487,7 @@ impl Llm {
         if let Some(refusal) = refusal {
             for key in done {
                 if let Err(e) = store.release(key, admitted.day, tokens).await {
-                    tracing::warn!(error = %e, tenant = %admitted.tenant, "LLM token reservation could not be given back");
+                    tracing::warn!(error = %phurax_core::log::text(&e), tenant = %phurax_core::log::text(&admitted.tenant), "LLM token reservation could not be given back");
                 }
             }
             return Err(refusal);
@@ -1541,7 +1542,7 @@ impl Llm {
                 Ok(())
             };
             if let Err(e) = result {
-                tracing::warn!(error = %e, tenant = %admitted.tenant, "LLM tokens could not be counted");
+                tracing::warn!(error = %phurax_core::log::text(&e), tenant = %phurax_core::log::text(&admitted.tenant), "LLM tokens could not be counted");
             }
         }
     }
@@ -1981,9 +1982,9 @@ impl Prepared<'_> {
         tracing::info!(
             target: "phurax::audit",
             action = "llm",
-            purpose = chat.purpose.as_deref().unwrap_or(""),
-            subject = %self.admitted.subject,
-            tenant = %self.admitted.tenant,
+            purpose = %phurax_core::log::text(chat.purpose.as_deref().unwrap_or("")),
+            subject = %phurax_core::log::text(&self.admitted.subject),
+            tenant = %phurax_core::log::text(&self.admitted.tenant),
             requested = %self.name,
             model = answered,
             fallback = answered != self.name,
@@ -2036,9 +2037,9 @@ impl Refusal {
         tracing::warn!(
             target: "phurax::audit",
             action = "llm",
-            purpose = %self.purpose,
-            subject = %self.subject,
-            tenant = %self.tenant,
+            purpose = %phurax_core::log::text(&self.purpose),
+            subject = %phurax_core::log::text(&self.subject),
+            tenant = %phurax_core::log::text(&self.tenant),
             reason = why,
             outcome = "refused",
             "audit"

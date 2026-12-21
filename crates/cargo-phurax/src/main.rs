@@ -169,6 +169,15 @@ enum PkiCmd {
         #[arg(long)]
         allow_unignored: bool,
     },
+    /// Record the CA key in --dir as your own (created with an earlier
+    /// cargo-phurax or on another machine): `pki issue` warns about a CA key
+    /// `pki ca` did not create for you, which may have come with a source
+    /// archive.
+    TrustCa {
+        /// Directory of the CA.
+        #[arg(long, default_value = "pki")]
+        dir: PathBuf,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1192,6 +1201,9 @@ fn main() {
         } => {
             pki::issue(&dir, &name, &extra, usage, days, allow_unignored).map(|out| print!("{out}"))
         }
+        Cmd::Pki {
+            action: PkiCmd::TrustCa { dir },
+        } => pki::trust_ca(&dir).map(|out| print!("{out}")),
         Cmd::ApiKey {
             name,
             permissions,
@@ -3032,6 +3044,27 @@ fn isolated_deny_config(
     Ok((out.to_string(), dropped))
 }
 
+/// Whether a deny.toml (`text`) has a `[bans.build]` table, which makes
+/// cargo-deny walk the directories of crates that run at build time and
+/// open their files (see `LocalCrates::check_build_scan`): `Some(true)`
+/// when it walks every crate (`include-dependencies` other than `false`,
+/// or a file that does not parse), `None` without the table.
+fn deny_build_scan(text: &str) -> Option<bool> {
+    let Ok(doc) = text.parse::<DocumentMut>() else {
+        return Some(true);
+    };
+    let build = doc
+        .get("bans")
+        .and_then(Item::as_table_like)?
+        .get("build")?;
+    Some(
+        build
+            .as_table_like()
+            .and_then(|b| b.get("include-dependencies"))
+            .is_some_and(|d| d.as_bool() != Some(false)),
+    )
+}
+
 /// Refuses a `[graph] targets` entry (a target triple, or a table with
 /// one in `triple`) that is no target triple: empty, starting with `-`, or
 /// with a character other than ASCII letters, digits, `_`, `.` and `-`, or
@@ -3470,8 +3503,18 @@ fn audit(checkout_config: bool) -> Result<()> {
         let local =
             isolate::LocalCrates::from_metadata(&checkout, &serde_json::from_slice(&metadata)?)?;
         local.check()?;
+        // `[bans.build]` makes cargo-deny open every file of the crates it
+        // covers: checked in the configuration it really gets.
+        let build_scan = |text: Option<&str>| match text.and_then(deny_build_scan) {
+            Some(all) => local.check_build_scan(all),
+            None => Ok(()),
+        };
         // Both files live until cargo-deny has finished.
         let files = if checkout_config {
+            let source = project_deny_config(&dir)?
+                .map(|p| fsx::read_checkout(&p))
+                .transpose()?;
+            build_scan(source.as_deref())?;
             None
         } else {
             let source = project_deny_config(&dir)?
@@ -3484,6 +3527,7 @@ fn audit(checkout_config: bool) -> Result<()> {
             if let Some((p, _)) = &source {
                 note_dropped(p, &dropped);
             }
+            build_scan(Some(&config))?;
             if let Some(p) = project_deny_exceptions(&dir)? {
                 eprintln!(
                     "note: cargo-deny also applies the license exceptions of {} (it always \
@@ -3712,6 +3756,35 @@ mod tests {
     /// fetch --target`, where a leading `-` would be read as an option and
     /// a path or `.json` name as a target specification file (outside the
     /// checkout) that rustc reads and quotes.
+    #[test]
+    fn deny_build_scan_finds_the_build_check() {
+        use super::deny_build_scan;
+        assert_eq!(deny_build_scan(""), None);
+        assert_eq!(
+            deny_build_scan("[bans]\nmultiple-versions = \"deny\"\n"),
+            None
+        );
+        assert_eq!(deny_build_scan("[bans.build]\n"), Some(false));
+        assert_eq!(
+            deny_build_scan("[bans.build]\ninclude-workspace = true\n"),
+            Some(false)
+        );
+        assert_eq!(
+            deny_build_scan("bans = { build = { include-dependencies = true } }\n"),
+            Some(true)
+        );
+        assert_eq!(
+            deny_build_scan("[bans]\nbuild.include-dependencies = false\n"),
+            Some(false)
+        );
+        assert_eq!(
+            deny_build_scan("[bans.build]\ninclude-dependencies = \"yes\"\n"),
+            Some(true)
+        );
+        // What cargo-deny cannot parse either: checked as fully as possible.
+        assert_eq!(deny_build_scan("[bans"), Some(true));
+    }
+
     #[test]
     fn isolated_deny_config_refuses_targets_that_read_as_options() {
         use super::isolated_deny_config;

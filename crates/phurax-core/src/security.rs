@@ -234,8 +234,9 @@ impl Principal {
     /// (WebSocket, WebTransport, server-sent events, other streamed response
     /// bodies, gRPC streams, streamed MCP tool calls) ends: [`expires_at`](Self::expires_at), or earlier
     /// for credentials that must be checked again while in use (claim
-    /// `revalidate_at`: passkey sessions after 5 minutes and API keys after
-    /// 15, so a logout, a removed passkey or a revoked key reaches open
+    /// `revalidate_at`: browser sessions, passkey or identity-provider
+    /// login, after 5 minutes and API keys after 15, so a logout, a removed
+    /// passkey or a revoked key reaches open
     /// connections; the client reconnects if the credential still holds).
     /// It does not end the credential itself.
     pub fn revalidate_at(&self) -> Option<std::time::SystemTime> {
@@ -285,7 +286,7 @@ impl Principal {
                 target: "phurax::audit",
                 action = "policy.denied",
                 policy = name,
-                subject = %self.subject,
+                subject = %crate::log::text(&self.subject),
                 tenant = self.tenant.as_deref(),
                 outcome = "denied",
                 "policy denied access"

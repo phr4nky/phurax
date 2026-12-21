@@ -862,7 +862,7 @@ impl RateLimits {
         let window = now / WINDOW_SECS;
         let scope = self.exceeded(principal, link, window).await?;
         let retry_after = ((window + 1) * WINDOW_SECS).saturating_sub(now).max(1);
-        tracing::warn!(target: "phurax::audit", action = "rate_limit", scope, subject = %principal.subject, tenant = principal.tenant.as_deref().unwrap_or(""), path = %path, "rate limit exceeded");
+        tracing::warn!(target: "phurax::audit", action = "rate_limit", scope, subject = %phurax_core::log::text(&principal.subject), tenant = principal.tenant.as_deref().unwrap_or(""), path = %path, "rate limit exceeded");
         Some(too_many(scope, retry_after))
     }
 }

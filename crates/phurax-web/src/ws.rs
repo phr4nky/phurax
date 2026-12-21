@@ -29,9 +29,9 @@
 //! - A socket on which nothing was sent or received for `idle_timeout_secs`
 //!   (default 300, `0` = never) is closed: send pings to keep a quiet one
 //!   open. A socket opened with a credential that expires (a token's `exp`,
-//!   also through a ticket or a session, or a signed link's expiry) is
-//!   closed when it expires, one opened with a passkey session, an API key
-//!   or a client certificate after 5 or 15 minutes (see
+//!   also through a ticket, or a signed link's expiry) is closed when it
+//!   expires, one opened with a browser session (passkey or identity-provider
+//!   login), an API key or a client certificate after 5 or 15 minutes (see
 //!   `Principal::revalidate_at`); the client reconnects with a fresh one.
 //! - Closing the connection on idle or expiry needs phurax's listener
 //!   (`App::serve`, `phurax_web::serve`) and HTTP/1.1. Under another server
@@ -122,7 +122,7 @@ pub struct WsPolicy {
     max_message_bytes: usize,
     connections: Arc<Semaphore>,
     per_client: usize,
-    clients: Arc<Mutex<HashMap<IpAddr, usize>>>,
+    clients: Arc<Mutex<HashMap<ClientKey, usize>>>,
     ipv6_prefix: u8,
     idle: Option<Duration>,
 }
@@ -135,9 +135,14 @@ impl Default for WsPolicy {
 
 /// One client's place among its open sockets; given back on drop.
 struct ClientSlot {
-    clients: Arc<Mutex<HashMap<IpAddr, usize>>>,
-    key: IpAddr,
+    clients: Arc<Mutex<HashMap<ClientKey, usize>>>,
+    key: ClientKey,
 }
+
+/// A client's address (network) and whether its forwarding headers
+/// disagreed: such requests are counted apart from the proxy's own address
+/// they are attributed to (see `hardening::client_addr`).
+type ClientKey = (IpAddr, bool);
 
 impl Drop for ClientSlot {
     fn drop(&mut self) {
@@ -163,7 +168,11 @@ impl WsPolicy {
         else {
             return Ok(None);
         };
-        let key = crate::hardening::rate_key(ip, self.ipv6_prefix);
+        let conflict = parts
+            .extensions
+            .get::<crate::hardening::ForwardedConflict>()
+            .is_some();
+        let key = (crate::hardening::rate_key(ip, self.ipv6_prefix), conflict);
         let mut clients = self.clients.lock().unwrap_or_else(|e| e.into_inner());
         let n = clients.entry(key).or_insert(0);
         if *n >= self.per_client {
@@ -273,8 +282,16 @@ impl WsUpgrade {
         let idle = self.idle;
         let connection = self.connection;
         let expires_at = self.expires_at;
+        // axum runs the socket on a task of its own, outside the request's
+        // audit scope: carry it over, so the handler's audit events (and
+        // `websocket.expired`) still name the client.
+        let scope = phurax_core::audit::Scope::current();
         self.inner.on_upgrade(move |socket| async move {
-            supervise(handler(socket), idle, connection, expires_at).await;
+            let run = supervise(handler(socket), idle, connection, expires_at);
+            match scope {
+                Some(scope) => scope.enter(run).await,
+                None => run.await,
+            }
             drop(permit);
             drop(client);
         })
@@ -848,7 +865,7 @@ impl WsTickets {
     /// key on the handshake.
     pub async fn issue(&self, principal: &Principal) -> Result<WsTicket> {
         if certificate_binding(&principal.claims).is_err() {
-            tracing::warn!(target: "phurax::audit", action = "websocket.refused", subject = %principal.subject, "WebSocket ticket refused: the token is bound to a key (cnf)");
+            tracing::warn!(target: "phurax::audit", action = "websocket.refused", subject = %phurax_core::log::text(&principal.subject), "WebSocket ticket refused: the token is bound to a key (cnf)");
             return Err(Error::forbidden(
                 "a token bound to a key (DPoP, cnf.jkt) gets no WebSocket ticket: the ticket \
                  could not keep the binding. Open the WebSocket with the token and a DPoP proof \
@@ -858,7 +875,7 @@ impl WsTickets {
         let held = self.store.hold(&principal.subject, self.ttl).await?;
         if held > self.max_per_subject {
             self.store.release(&principal.subject).await?;
-            tracing::warn!(target: "phurax::audit", action = "websocket.refused", subject = %principal.subject, limit = self.max_per_subject, "WebSocket ticket refused: too many unused tickets");
+            tracing::warn!(target: "phurax::audit", action = "websocket.refused", subject = %phurax_core::log::text(&principal.subject), limit = self.max_per_subject, "WebSocket ticket refused: too many unused tickets");
             return Err(Error::too_many_requests(
                 "too many unused WebSocket tickets: use or let them expire first",
             ));
@@ -925,7 +942,7 @@ impl WsTickets {
         // The count is a limit, not a ledger: a lost release only delays
         // the next ticket until the count expires.
         if let Err(e) = self.store.release(&carried.subject).await {
-            tracing::warn!(error = %e, "WebSocket ticket count not released");
+            tracing::warn!(error = %phurax_core::log::text(&e), "WebSocket ticket count not released");
         }
         let bound = match certificate_binding(&carried.claims) {
             Ok(None) => true,
@@ -933,7 +950,7 @@ impl WsTickets {
             Err(()) => false,
         };
         if !bound {
-            tracing::warn!(target: "phurax::audit", action = "websocket.refused", subject = %carried.subject, with_certificate = presented.is_some(), "WebSocket ticket refused: the token's client certificate (cnf.x5t#S256) is not the connection's");
+            tracing::warn!(target: "phurax::audit", action = "websocket.refused", subject = %phurax_core::log::text(&carried.subject), with_certificate = presented.is_some(), "WebSocket ticket refused: the token's client certificate (cnf.x5t#S256) is not the connection's");
             return Ok(None);
         }
         let mut principal: Principal = carried.into();
@@ -946,12 +963,12 @@ impl WsTickets {
             let ended = match checks.still_valid(&principal).await {
                 Ok(valid) => valid == Some(false),
                 Err(e) => {
-                    tracing::warn!(error = %e, "WebSocket ticket: the credential could not be checked");
+                    tracing::warn!(error = %phurax_core::log::text(&e), "WebSocket ticket: the credential could not be checked");
                     true
                 }
             };
             if ended {
-                tracing::warn!(target: "phurax::audit", action = "websocket.refused", subject = %principal.subject, "WebSocket ticket refused: its credential ended since it was issued (logout, revoked key)");
+                tracing::warn!(target: "phurax::audit", action = "websocket.refused", subject = %phurax_core::log::text(&principal.subject), "WebSocket ticket refused: its credential ended since it was issued (logout, revoked key)");
                 return Ok(None);
             }
         }
@@ -1380,6 +1397,87 @@ mod tests {
         drop(b);
         // Without a known address only the global limit counts.
         assert!(p.client_slot(&parts(None, "x")).unwrap().is_none());
+    }
+
+    /// Sockets whose forwarding headers disagreed are attributed to the
+    /// proxy but counted apart from the proxy's own (F-005).
+    #[test]
+    fn conflicting_forwarding_headers_do_not_take_the_proxys_slots() {
+        let p = WsPolicy::from_config(
+            &WsConfig {
+                max_connections_per_client: 1,
+                ..Default::default()
+            },
+            64,
+        );
+        let from = |conflict: bool| {
+            let mut parts = parts(None, "api.example.com");
+            parts
+                .extensions
+                .insert(crate::hardening::ClientIp("10.0.0.1".parse().unwrap()));
+            if conflict {
+                parts
+                    .extensions
+                    .insert(crate::hardening::ForwardedConflict {
+                        x_forwarded_for: "198.51.100.66".parse().unwrap(),
+                        forwarded: "192.0.2.1".parse().unwrap(),
+                    });
+            }
+            parts
+        };
+        let _conflicting = p.client_slot(&from(true)).unwrap();
+        assert!(p.client_slot(&from(true)).is_err());
+        assert!(p.client_slot(&from(false)).unwrap().is_some());
+    }
+
+    /// The socket's handler runs on a task axum spawns: it still sees the
+    /// request's audit scope, so its audit events name the client (F-007).
+    #[tokio::test]
+    async fn socket_handlers_run_in_the_request_scope() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (seen_tx, seen_rx) = tokio::sync::oneshot::channel();
+        let seen_tx = Arc::new(Mutex::new(Some(seen_tx)));
+        let router = axum::Router::new().route(
+            "/ws",
+            axum::routing::get(move |ws: WsUpgrade| {
+                let seen_tx = seen_tx.clone();
+                async move {
+                    ws.on_upgrade(move |_socket| async move {
+                        if let Some(tx) = seen_tx.lock().unwrap().take() {
+                            let _ = tx.send(phurax_core::audit::client_ip());
+                        }
+                    })
+                }
+            }),
+        );
+        let config = phurax_core::Config::from_toml_str("", phurax_core::Profile::Test).unwrap();
+        let router = crate::hardening::harden(router, &config).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await
+        });
+        let mut tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        tcp.write_all(
+            b"GET /ws HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\n\
+              Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
+              Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let mut buf = [0u8; 12];
+        tcp.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"HTTP/1.1 101");
+        let seen = tokio::time::timeout(Duration::from_secs(10), seen_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(seen, Some("127.0.0.1".parse().unwrap()));
+        server.abort();
     }
 
     #[test]

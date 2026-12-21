@@ -139,7 +139,15 @@ pub struct AddressPolicy {
     /// Internal ranges that are reachable nonetheless.
     pub allowed_networks: Vec<Network>,
     /// Host names exempt from the address check (the configured base URL).
+    /// By name only: the base URL's origin is enforced by the client, which
+    /// uses this policy for that origin alone.
     pub trusted_hosts: Vec<String>,
+    /// The egress proxy (host, port) of a client that goes through it. Its
+    /// name is exempt in the resolver, which must reach it, but a request
+    /// target on that host is allowed only on the proxy's own port (see
+    /// [`AddressPolicy::proxy_refusal`]): no other service of an internal
+    /// proxy host is reached past the check.
+    pub proxy: Option<(String, u16)>,
 }
 
 impl AddressPolicy {
@@ -159,6 +167,39 @@ impl AddressPolicy {
         self.trusted_hosts
             .iter()
             .any(|h| h.eq_ignore_ascii_case(host))
+    }
+
+    /// Whether the resolver skips the address check for `host`: a trusted
+    /// host, or the egress proxy's. The resolver sees no port, so request
+    /// targets on the proxy's host are limited by [`proxy_refusal`]
+    /// before they are sent.
+    ///
+    /// [`proxy_refusal`]: AddressPolicy::proxy_refusal
+    pub fn resolver_trusts(&self, host: &str) -> bool {
+        self.is_trusted(host) || self.is_proxy_host(host)
+    }
+
+    /// `Some(reason)` for a request target on the egress proxy's host but
+    /// not on its port: the resolver exempts the proxy's name for every
+    /// port, so such a target (sent directly when `[network] no_proxy`
+    /// covers the host) would skip the address check.
+    pub fn proxy_refusal(&self, host: &str, port: Option<u16>) -> Option<String> {
+        let (_, proxy_port) = self.proxy.as_ref()?;
+        let host = host.trim_start_matches('[').trim_end_matches(']');
+        (self.is_proxy_host(host) && port != Some(*proxy_port) && !self.is_trusted(host)).then(
+            || {
+                format!(
+                    "`{host}` is the egress proxy's host, reachable on the proxy port                      {proxy_port} only (name the other service by a host name of its own)"
+                )
+            },
+        )
+    }
+
+    fn is_proxy_host(&self, host: &str) -> bool {
+        let host = host.trim_end_matches('.');
+        self.proxy
+            .as_ref()
+            .is_some_and(|(h, _)| h.trim_end_matches('.').eq_ignore_ascii_case(host))
     }
 }
 

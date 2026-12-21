@@ -17,12 +17,18 @@
 //!   `reload_secs`, 60), so rotated Kubernetes secrets take effect without a
 //!   restart; a broken pair keeps the old one and is logged.
 //! - With `client_crl_files`, client certificates are checked against those
-//!   certificate revocation lists: a revoked one fails the handshake. Only
-//!   the client certificate itself is checked, and one whose issuer has no
-//!   list among the files is refused too. An expired list (past its
-//!   `nextUpdate`) refuses the client certificates of its issuer (those of
-//!   other issuers with a current list still pass), and says so in the log:
-//!   publish the next list in time. The files are read again when they
+//!   certificate revocation lists: a revoked one fails the handshake. The
+//!   client certificate needs a list of its issuer among the files (without
+//!   one it is refused). The intermediates of its chain are checked too:
+//!   one revoked by a list of its issuer among the files (the root's list,
+//!   say) refuses every certificate under it; an intermediate whose issuer
+//!   has no list among the files is not refused for that, so a setup with
+//!   only the client certificates' issuer's list keeps working. Add the
+//!   root's (and upper intermediates') lists to have intermediates checked.
+//!   An expired list (past its `nextUpdate`) refuses the certificates of
+//!   its issuer and those under them (those of other issuers with a current
+//!   list still pass), and says so in the log: publish the next list in
+//!   time. The files are read again when they
 //!   change (every `reload_secs`), so a newly revoked certificate is refused
 //!   without a restart; a list that does not load keeps the old one.
 //! - `client_ca_file` is read again the same way, with or without
@@ -231,24 +237,45 @@ impl TlsConfig {
                 crls.extend(pem);
             }
         }
-        let mut verifier = WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider);
-        if !crls.is_empty() {
-            // An expired list no longer says whether a certificate was
-            // revoked since: refuse instead of trusting it forever.
-            verifier = verifier
-                .with_crls(crls)
-                .only_check_end_entity_revocation()
-                .enforce_revocation_expiration();
-        }
-        let verifier = if auth == ClientAuth::Optional {
-            verifier.allow_unauthenticated()
-        } else {
-            verifier
+        let roots = Arc::new(roots);
+        let builder = || {
+            let verifier =
+                WebPkiClientVerifier::builder_with_provider(roots.clone(), provider.clone());
+            if auth == ClientAuth::Optional {
+                verifier.allow_unauthenticated()
+            } else {
+                verifier
+            }
         };
-        verifier
-            .build()
-            .map(Some)
-            .map_err(|e| Error::config(format!("server.tls.client_ca_file: {e}")))
+        let build = |verifier: rustls::server::ClientCertVerifierBuilder| {
+            verifier
+                .build()
+                .map_err(|e| Error::config(format!("server.tls.client_ca_file: {e}")))
+        };
+        if crls.is_empty() {
+            return build(builder()).map(Some);
+        }
+        // An expired list no longer says whether a certificate was revoked
+        // since: refuse instead of trusting it forever. The client
+        // certificate needs a list of its issuer ...
+        let end_entity = build(
+            builder()
+                .with_crls(crls.clone())
+                .only_check_end_entity_revocation()
+                .enforce_revocation_expiration(),
+        )?;
+        // ... and no certificate of the chain may be revoked by a list of
+        // its issuer. An intermediate whose issuer has no list among the
+        // files passes, so a setup with only the leaf issuer's list keeps
+        // working (rustls applies one unknown-status policy to the whole
+        // chain, hence two verifiers).
+        let chain = build(
+            builder()
+                .with_crls(crls)
+                .allow_unknown_revocation_status()
+                .enforce_revocation_expiration(),
+        )?;
+        Ok(Some(Arc::new(LeafAndChain { end_entity, chain })))
     }
 
     fn rustls(&self) -> Result<(rustls::ServerConfig, Arc<Reloading>, Revocation)> {
@@ -792,6 +819,64 @@ impl ClientCertVerifier for CrlReloading {
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
         self.inner().supported_verify_schemes()
+    }
+}
+
+/// Client certificates checked against the revocation lists twice: the
+/// leaf must have a list of its issuer and not be revoked (`end_entity`),
+/// and no certificate of the chain may be revoked by a list of its issuer
+/// that the files hold (`chain`). Both must accept.
+#[derive(Debug)]
+struct LeafAndChain {
+    end_entity: Arc<dyn ClientCertVerifier>,
+    chain: Arc<dyn ClientCertVerifier>,
+}
+
+impl ClientCertVerifier for LeafAndChain {
+    fn offer_client_auth(&self) -> bool {
+        self.end_entity.offer_client_auth()
+    }
+
+    fn client_auth_mandatory(&self) -> bool {
+        self.end_entity.client_auth_mandatory()
+    }
+
+    fn root_hint_subjects(&self) -> &[DistinguishedName] {
+        self.end_entity.root_hint_subjects()
+    }
+
+    fn verify_client_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        now: UnixTime,
+    ) -> std::result::Result<ClientCertVerified, rustls::Error> {
+        self.end_entity
+            .verify_client_cert(end_entity, intermediates, now)?;
+        self.chain
+            .verify_client_cert(end_entity, intermediates, now)
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+        self.end_entity.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+        self.end_entity.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.end_entity.supported_verify_schemes()
     }
 }
 
@@ -1344,6 +1429,136 @@ mod tests {
         assert!(
             !open.is_current_at(SystemTime::now()),
             "the connection stays refused"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// F-003: with `client_crl_files`, the whole chain is checked: a client
+    /// certificate under an intermediate its root's list revokes is refused
+    /// (in new handshakes and, after a reload, on open connections). The
+    /// leaf rules stay: a revoked leaf is refused, and so is a leaf whose
+    /// issuer has no list. A setup with only the leaf issuer's list keeps
+    /// working: an intermediate without a list from its issuer passes.
+    #[test]
+    fn a_revoked_intermediate_is_refused() {
+        let ca_params = |name: &str, serial: u64| {
+            let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+            params
+                .distinguished_name
+                .push(rcgen::DnType::CommonName, name);
+            params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+            params.key_usages = vec![
+                rcgen::KeyUsagePurpose::KeyCertSign,
+                rcgen::KeyUsagePurpose::CrlSign,
+            ];
+            params.serial_number = Some(rcgen::SerialNumber::from(serial));
+            params
+        };
+        let crl = |issuer: &rcgen::Issuer<'_, rcgen::KeyPair>, revoked: &[u64]| {
+            rcgen::CertificateRevocationListParams {
+                this_update: rcgen::date_time_ymd(2024, 1, 1),
+                next_update: rcgen::date_time_ymd(2099, 1, 1),
+                crl_number: rcgen::SerialNumber::from(1u64),
+                issuing_distribution_point: None,
+                revoked_certs: revoked
+                    .iter()
+                    .map(|serial| rcgen::RevokedCertParams {
+                        serial_number: rcgen::SerialNumber::from(*serial),
+                        revocation_time: rcgen::date_time_ymd(2024, 1, 1),
+                        reason_code: Some(rcgen::RevocationReason::KeyCompromise),
+                        invalidity_date: None,
+                    })
+                    .collect(),
+                key_identifier_method: rcgen::KeyIdMethod::Sha256,
+            }
+            .signed_by(issuer)
+            .unwrap()
+            .pem()
+            .unwrap()
+        };
+        let root_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let root_params = ca_params("MARKER root", 1);
+        let root_pem = root_params.self_signed(&root_key).unwrap().pem();
+        let root = rcgen::Issuer::new(root_params, root_key);
+        let mid_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let mid_params = ca_params("MARKER intermediate", 0x42);
+        let mid = mid_params.signed_by(&mid_key, &root).unwrap().der().clone();
+        let mid_issuer = rcgen::Issuer::new(mid_params, mid_key);
+        let leaf = |serial: u64| {
+            let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+            let mut p = rcgen::CertificateParams::new(vec!["svc.example".to_string()]).unwrap();
+            p.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth];
+            p.serial_number = Some(rcgen::SerialNumber::from(serial));
+            p.signed_by(&key, &mid_issuer).unwrap().der().clone()
+        };
+        let (valid, revoked) = (leaf(7), leaf(666));
+
+        let dir = std::env::temp_dir().join(format!("phurax-tls-chain-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ca = dir.join("ca.crt");
+        std::fs::write(&ca, &root_pem).unwrap();
+        let (mid_crl, root_crl) = (dir.join("mid.crl"), dir.join("root.crl"));
+        std::fs::write(&mid_crl, crl(&mid_issuer, &[666])).unwrap();
+        let setup = |files: &[&std::path::Path]| {
+            let cfg = TlsConfig {
+                client_ca_file: Some(ca.to_str().unwrap().to_string()),
+                client_auth: ClientAuth::Require,
+                client_crl_files: files
+                    .iter()
+                    .map(|f| f.to_str().unwrap().to_string())
+                    .collect(),
+                ..TlsConfig::default()
+            };
+            let (verifier, revocation) = cfg
+                .client_verifier_with_revocation(phurax_core::tls_provider())
+                .unwrap();
+            (verifier.unwrap(), revocation)
+        };
+        let verify = |v: &Arc<dyn ClientCertVerifier>, leaf: &CertificateDer<'_>| {
+            v.verify_client_cert(leaf, std::slice::from_ref(&mid), UnixTime::now())
+                .is_ok()
+        };
+
+        // Only the leaf issuer's list (an existing setup): still works.
+        let (v, _) = setup(&[&mid_crl]);
+        assert!(verify(&v, &valid), "a leaf-only list setup broke");
+        assert!(!verify(&v, &revoked), "a revoked leaf passed");
+
+        // The root's list does not revoke the intermediate: valid chain.
+        std::fs::write(&root_crl, crl(&root, &[])).unwrap();
+        let (v, revocation) = setup(&[&mid_crl, &root_crl]);
+        assert!(verify(&v, &valid), "a valid chain was refused");
+        assert!(!verify(&v, &revoked), "a revoked leaf passed");
+        let open = PeerCertificate::from_chain(
+            &[valid.clone(), mid.clone()],
+            &revocation,
+            revocation.generation(),
+        )
+        .unwrap();
+        assert!(open.is_current());
+
+        // The root revokes the intermediate: refused, also on the open
+        // connection once the list is read again.
+        std::fs::write(&root_crl, crl(&root, &[0x42])).unwrap();
+        revocation.0.as_ref().unwrap().reload_if_changed();
+        assert!(
+            !verify(&v, &valid),
+            "a leaf under a revoked intermediate passed"
+        );
+        assert!(!open.is_current(), "the open connection kept going");
+        let (v, _) = setup(&[&mid_crl, &root_crl]);
+        assert!(
+            !verify(&v, &valid),
+            "a leaf under a revoked intermediate passed"
+        );
+
+        // No list for the leaf's issuer: refused as before, even though the
+        // root's list vouches for the intermediate.
+        std::fs::write(&root_crl, crl(&root, &[])).unwrap();
+        let (v, _) = setup(&[&root_crl]);
+        assert!(
+            !verify(&v, &valid),
+            "a leaf without a list for its issuer passed"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

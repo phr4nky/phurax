@@ -292,3 +292,49 @@ async fn server_sent_events_end_when_the_credential_expires() {
     .await;
     assert!(open.is_err(), "a stream without expiry was ended");
 }
+
+/// The audit event of an event stream that ends at its credential's expiry
+/// is raised while the body streams, after the handler returned: it still
+/// names the client (F-007).
+#[tokio::test]
+async fn expired_event_streams_are_audited_with_the_client_address() {
+    use std::sync::{Arc, Mutex};
+    let seen: Arc<Mutex<Vec<serde_json::Map<String, serde_json::Value>>>> = Arc::default();
+    let sink: phurax::core::audit::AuditSink = {
+        let seen = seen.clone();
+        Arc::new(move |_level, fields| {
+            if fields.get("action").and_then(|a| a.as_str()) == Some("sse.expired") {
+                seen.lock().unwrap().push(fields);
+            }
+        })
+    };
+    phurax::core::audit::add_sink(sink.clone());
+    let app = TestApp::start_with(
+        Phurax::builder()
+            .config(Config::from_toml_str("", Profile::Test).unwrap())
+            .extension(TestIdentity)
+            .extension(ExpiringIdentity),
+    )
+    .await;
+    let r = reqwest::Client::new()
+        .get(app.url("/plain/forever"))
+        .header("x-expires-in", "1")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    tokio::time::timeout(std::time::Duration::from_secs(8), r.text())
+        .await
+        .expect("the stream outlived the credential")
+        .unwrap();
+    phurax::core::audit::clear_sink(&sink);
+    let seen = seen.lock().unwrap();
+    assert!(!seen.is_empty(), "no sse.expired event");
+    for record in seen.iter() {
+        assert_eq!(
+            record.get("client_ip").and_then(|ip| ip.as_str()),
+            Some("127.0.0.1"),
+            "{record:?}"
+        );
+    }
+}

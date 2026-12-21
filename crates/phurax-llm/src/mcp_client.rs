@@ -591,9 +591,12 @@ impl McpClient {
             return Ok(None);
         };
         if let Some(message) = reply.error {
+            // The server chose the text: escaped, so a log line that
+            // writes this error (`error = %e`) cannot be broken by it.
             return Err(Error::bad_request(format!(
-                "MCP server `{}`: {message}",
-                self.name
+                "MCP server `{}`: {}",
+                self.name,
+                phurax_core::log::text(&message)
             )));
         }
         Ok(reply.result)

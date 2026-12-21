@@ -129,7 +129,7 @@ impl RunLimit {
         let ok = entry.1 <= self.per_minute;
         if !ok {
             tracing::warn!(target: "phurax::audit", action = "rate_limit", scope = "agent_runs",
-                subject = %principal.subject, limit = self.per_minute, "agent run limit exceeded");
+                subject = %phurax_core::log::text(&principal.subject), limit = self.per_minute, "agent run limit exceeded");
         }
         ok
     }
@@ -509,8 +509,8 @@ impl Agent {
                     kind: ToolKind::Remote(server, t.remote_name.clone()),
                 })),
                 Err(e) => {
-                    tracing::warn!(agent = self.spec.name, server = server.name(), error = %e,
-                    "MCP server unavailable; its tools are not offered")
+                    tracing::warn!(agent = self.spec.name, server = server.name(),
+                    error = %phurax_core::log::text(&e), "MCP server unavailable; its tools are not offered")
                 }
             }
         }
@@ -535,8 +535,8 @@ impl Agent {
                     handler: format!("a2a:{}", remote.name()),
                     kind: ToolKind::Agent(remote),
                 }),
-                Err(e) => tracing::warn!(agent = self.spec.name, remote = remote.name(), error = %e,
-                    "A2A agent unavailable; it is not offered"),
+                Err(e) => tracing::warn!(agent = self.spec.name, remote = remote.name(),
+                    error = %phurax_core::log::text(&e), "A2A agent unavailable; it is not offered"),
             }
         }
         offered
@@ -1130,7 +1130,8 @@ impl Agent {
                 (verdict.decision, reason)
             }
             Err(e) => {
-                tracing::warn!(agent = self.spec.name, tool = %call.name, error = %e, "automatic review failed");
+                tracing::warn!(agent = self.spec.name, tool = %phurax_core::log::untrusted(&call.name),
+                    error = %phurax_core::log::text(&e), "automatic review failed");
                 (
                     VerdictKind::Unsure,
                     "the automatic review failed".to_string(),
