@@ -546,6 +546,61 @@ fn not_committable(dir: &Path, key: &Path, allow: bool) -> Result<Option<String>
     }
 }
 
+/// The directory where `pki ca` records the CA keys it created, outside
+/// every project: `$XDG_DATA_HOME/cargo-phurax/pki-ca`, else
+/// `~/.local/share/cargo-phurax/pki-ca` (`%LOCALAPPDATA%` on Windows).
+/// `None` without such a directory.
+#[cfg(not(test))]
+fn ca_records() -> Option<PathBuf> {
+    let absolute = |v: &str| {
+        std::env::var_os(v)
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+    };
+    let base = absolute("XDG_DATA_HOME")
+        .or_else(|| absolute("HOME").map(|h| h.join(".local").join("share")))
+        .or_else(|| absolute("LOCALAPPDATA"))?;
+    Some(base.join("cargo-phurax").join("pki-ca"))
+}
+
+/// Tests keep their records in a directory of their own.
+#[cfg(test)]
+fn ca_records() -> Option<PathBuf> {
+    Some(std::env::temp_dir().join(format!("phurax-pki-records-{}", std::process::id())))
+}
+
+/// The record of the CA key `pem` in [`ca_records`]: named by the SHA-256
+/// of its DER encoding (PEM line breaks do not matter).
+fn ca_record(pem: &str) -> Option<PathBuf> {
+    use sha2::Digest as _;
+    let der = pem_der(pem)?;
+    let hex: String = sha2::Sha256::digest(&der)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    Some(ca_records()?.join(hex))
+}
+
+/// Records that the CA key `pem` (in `dir`) is this user's own. An error
+/// says why it could not be recorded.
+fn record_ca(pem: &str, dir: &Path) -> Result<()> {
+    let path = ca_record(pem).context(
+        "no directory to record CA keys in (set HOME or XDG_DATA_HOME, or LOCALAPPDATA)",
+    )?;
+    if fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) {
+        return Ok(());
+    }
+    if let Some(parent) = path.parent() {
+        crate::fsx::create_dir_all(parent)?;
+    }
+    crate::fsx::create_new(&path, format!("{}\n", dir.display()).as_bytes(), true)
+}
+
+/// Whether `pki ca` (or `pki trust-ca`) recorded the CA key `pem`.
+fn recorded_ca(pem: &str) -> bool {
+    ca_record(pem).is_some_and(|p| fs::symlink_metadata(p).is_ok_and(|m| m.is_file()))
+}
+
 /// The warning for a CA key that may have come with the checkout or may
 /// leave with the next commit, so that others can sign certificates this
 /// CA's trust accepts.
@@ -554,18 +609,19 @@ fn not_committable(dir: &Path, key: &Path, allow: bool) -> Result<Option<String>
 /// would commit it), or git cannot tell (fail closed). These are refused
 /// unless `allow` (`--allow-unignored`), as [`not_committable`] refuses to
 /// write a key there: a CA key committed to the checkout is one its every
-/// reader holds. Outside one git cannot tell where it came from: a key in a
-/// Cargo project may have come with a downloaded source archive (a crate
-/// package, a zip of the repository) and is warned about. Anywhere, a key
+/// reader holds. That git ignores it says nothing about where it came from:
+/// a source archive can ship the key with a `.git` that ignores it (F-017).
+/// So a key `pki ca` did not record as created by this user (`own`) is
+/// warned about wherever it is: it may have come with a downloaded source
+/// archive (a crate package, a zip of the repository). Anywhere, a key
 /// other users can read is not one `pki ca` wrote (it writes the key for
 /// the owner only): warned about too.
-fn tracked_ca_key(dir: &Path, allow: bool) -> Result<Option<String>> {
+fn tracked_ca_key(dir: &Path, own: bool, allow: bool) -> Result<Option<String>> {
     let Ok(dir) = dir.canonicalize() else {
         return Ok(None);
     };
     let key = dir.join("ca.key");
-    let tree = work_tree(&dir);
-    if let Some((root, git_dir)) = &tree
+    if let Some((root, git_dir)) = &work_tree(&dir)
         && let Some(problem) = git_provenance(root, git_dir, &key)
     {
         let text = ca_key_problem(&key, &problem);
@@ -574,22 +630,42 @@ fn tracked_ca_key(dir: &Path, allow: bool) -> Result<Option<String>> {
         }
         return Ok(Some(format!("warning: {text}\n\n")));
     }
-    let problem = match tree {
-        Some(_) => None,
-        None => dir
-            .ancestors()
-            .find(|d| d.join("Cargo.toml").is_file())
-            .map(|project| {
-                format!(
-                    "is not in a git work tree but in the Cargo project {}: nothing tells where \
-                     it came from, and it may have come with a downloaded source archive, \
-                     whose every reader can sign certificates with this CA",
-                    project.display()
-                )
-            }),
-    }
-    .or_else(|| readable_by_others(&key));
+    let problem = (!own)
+        .then(|| {
+            format!(
+                "was not created by `cargo-phurax pki ca` for this user (no record in {}): it \
+                 may have come with a downloaded source archive, whose every reader can sign \
+                 certificates with this CA (if you created it elsewhere and keep it safe, \
+                 record it with `cargo-phurax pki trust-ca --dir {}`)",
+                ca_records().map_or_else(|| "-".to_string(), |p| p.display().to_string()),
+                dir.display()
+            )
+        })
+        .or_else(|| readable_by_others(&key));
     Ok(problem.map(|p| format!("warning: {}\n\n", ca_key_problem(&key, &p))))
+}
+
+/// `cargo-phurax pki trust-ca`: records the CA key in `dir` as this user's
+/// own (one created with an earlier cargo-phurax, or on another machine),
+/// so `pki issue` signs with it without the warning about its origin.
+pub fn trust_ca(dir: &Path) -> Result<String> {
+    let path = dir.join("ca.key");
+    let pem = crate::fsx::read_checkout(&path).with_context(|| {
+        format!(
+            "cannot read {}",
+            crate::term::safe(&path.display().to_string())
+        )
+    })?;
+    CaKey::read(&pem)?;
+    let dir = dir
+        .canonicalize()
+        .with_context(|| format!("cannot read {}", dir.display()))?;
+    record_ca(&pem, &dir)?;
+    Ok(format!(
+        "{} recorded as your own CA key; `cargo-phurax pki issue` signs with it without the \
+         warning about its origin.\n",
+        crate::term::safe(&path.display().to_string())
+    ))
 }
 
 /// What [`tracked_ca_key`] says about `key`; names come from the checkout.
@@ -700,11 +776,24 @@ pub fn ca(
     let cert = params.self_signed(&key)?;
     let (crt, key_path) = (dir.join("ca.crt"), dir.join("ca.key"));
     // The key first: a CA certificate without its key is useless.
-    create(&key_path, &key.serialize_pem(), true)?;
+    let pem = key.serialize_pem();
+    create(&key_path, &pem, true)?;
     create(&crt, &cert.pem(), false)?;
+    // `pki issue` trusts only keys recorded as created here.
+    let note = match dir
+        .canonicalize()
+        .map_err(anyhow::Error::from)
+        .and_then(|d| record_ca(&pem, &d))
+    {
+        Ok(()) => String::new(),
+        Err(e) => format!(
+            "note: cannot record the key as yours ({e:#}): `pki issue` will warn about its \
+             origin until `cargo-phurax pki trust-ca` records it.\n\n"
+        ),
+    };
     let algorithm = if classic { "ECDSA P-256" } else { "ML-DSA-65" };
     Ok(format!(
-        "{}Internal CA `{name}` ({algorithm}, {days} days):\n\n  {}  trust it: [server.tls] \
+        "{}{note}Internal CA `{name}` ({algorithm}, {days} days):\n\n  {}  trust it: [server.tls] \
          client_ca_file, [rest_clients.<name>.tls] ca_cert\n  {}  keep it offline or in your \
          secret store; it signs every certificate\n\nIssue certificates with `cargo-phurax pki \
          issue <dns-name>`.\n",
@@ -759,8 +848,9 @@ pub fn issue(
         })
     };
     let ca_cert = read("ca.crt")?;
-    let ca_key = CaKey::read(&read("ca.key")?)?;
-    let tracked = tracked_ca_key(dir, allow_unignored)?;
+    let ca_pem = read("ca.key")?;
+    let ca_key = CaKey::read(&ca_pem)?;
+    let tracked = tracked_ca_key(dir, recorded_ca(&ca_pem), allow_unignored)?;
     let mut params = rcgen::CertificateParams::new(names.clone())?;
     params.distinguished_name = rcgen::DistinguishedName::new();
     params
@@ -1497,9 +1587,10 @@ mod tests {
         fs::remove_dir_all(project).unwrap();
     }
 
-    /// Outside a git work tree `pki issue` cannot ask git where the CA key
-    /// came from: a key in a project (a downloaded source archive) or one
-    /// other users can read (not written by `pki ca`) is warned about.
+    /// A CA key `pki ca` did not create for this user (a downloaded source
+    /// archive) is warned about; one it created signs without a warning,
+    /// also in a Cargo project outside git. One other users can read (not
+    /// as `pki ca` wrote it) is warned about either way.
     #[test]
     fn issue_warns_about_a_ca_of_unknown_origin_outside_git() {
         let project = tmp();
@@ -1507,10 +1598,17 @@ mod tests {
         let dir = project.join("pki");
         ca(&dir, "test CA", 30, false, false).unwrap();
         let out = issue(&dir, "a.internal", &[], Usage::Server, 30, false).unwrap();
+        assert!(!out.contains("warning"), "{out}");
+        forget_record(&dir);
+        let out = issue(&dir, "a2.internal", &[], Usage::Server, 30, false).unwrap();
         assert!(
-            out.starts_with("warning:") && out.contains("not in a git work tree"),
+            out.starts_with("warning:") && out.contains("not created by `cargo-phurax pki ca`"),
             "{out}"
         );
+        // `pki trust-ca` records a key the developer vouches for.
+        assert!(trust_ca(&dir).unwrap().contains("recorded"));
+        let out = issue(&dir, "a3.internal", &[], Usage::Server, 30, false).unwrap();
+        assert!(!out.contains("warning"), "{out}");
         fs::remove_dir_all(project).unwrap();
 
         #[cfg(unix)]
@@ -1528,6 +1626,66 @@ mod tests {
             );
             fs::remove_dir_all(dir).unwrap();
         }
+    }
+
+    /// Removes the record `pki ca` kept of the key in `dir`: the key is
+    /// then one that came from elsewhere (an archive).
+    fn forget_record(dir: &Path) {
+        let key = fs::read_to_string(dir.join("ca.key")).unwrap();
+        fs::remove_file(ca_record(&key).unwrap()).unwrap();
+    }
+
+    /// A source archive ships `pki/ca.key` (mode 600) and a planted `.git`
+    /// that ignores `pki/` and tracks nothing: git status alone said the
+    /// key is the developer's own, and `pki issue` signed without a
+    /// warning (F-017). The key `pki ca` created in the same layout signs
+    /// without one.
+    #[test]
+    fn a_planted_git_does_not_vouch_for_an_archive_ca_key() {
+        let repo = tmp();
+        let git = |args: &[&str]| {
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(args)
+                .output()
+                .is_ok_and(|o| o.status.success())
+        };
+        if !git(&["init", "-q"]) {
+            return;
+        }
+        let empty = repo.join(".git/no-excludes");
+        fs::write(&empty, "").unwrap();
+        assert!(git(&[
+            "config",
+            "core.excludesFile",
+            empty.to_str().unwrap()
+        ]));
+        fs::write(repo.join(".git/info/exclude"), "/pki/\n").unwrap();
+        let pki = repo.join("pki");
+        // The developer's own CA: no warning.
+        ca(&pki, "test CA", 30, false, false).unwrap();
+        let out = issue(&pki, "own.internal", &[], Usage::Server, 30, false).unwrap();
+        assert!(!out.contains("warning"), "{out}");
+        // The archive's CA: same files and mode, but not created here.
+        forget_record(&pki);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(pki.join("ca.key"))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o077, 0);
+        }
+        let out = issue(&pki, "svc.internal", &[], Usage::Server, 30, false).unwrap();
+        assert!(
+            out.starts_with("warning:")
+                && out.contains("not created by `cargo-phurax pki ca`")
+                && out.contains("Trust only a CA you created"),
+            "{out}"
+        );
+        fs::remove_dir_all(repo).unwrap();
     }
 
     #[test]

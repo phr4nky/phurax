@@ -454,6 +454,8 @@ struct LocalCrate {
     root: Option<PathBuf>,
     license_file: Option<PathBuf>,
     build_scripts: Vec<PathBuf>,
+    /// A proc-macro: runs at build time like a build script.
+    proc_macro: bool,
 }
 
 /// The project's own packages and its git dependencies, from `cargo
@@ -547,7 +549,13 @@ impl LocalCrates {
                 })
                 .filter_map(|t| t["src_path"].as_str().map(PathBuf::from))
                 .collect();
+            let proc_macro = p["targets"].as_array().into_iter().flatten().any(|t| {
+                t["kind"]
+                    .as_array()
+                    .is_some_and(|k| k.iter().any(|k| k == "proc-macro"))
+            });
             crates.push(LocalCrate {
+                proc_macro,
                 name: p["name"].as_str().unwrap_or_default().to_string(),
                 dir: dir.to_path_buf(),
                 root,
@@ -633,6 +641,67 @@ impl LocalCrates {
                     && !target.starts_with(root)
                 {
                     return Err(refuse(c, "license file", &path));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// With `[bans.build]` in the configuration cargo-deny walks the
+    /// directory of each crate that runs at build time (a build script or
+    /// proc-macro; every crate with `include-dependencies`, `all`) without
+    /// following links, and opens every entry that is no directory, links
+    /// followed, to look for executables. Refuses an entry there that is
+    /// neither a regular file nor a directory (a FIFO from an archive would
+    /// block cargo-deny forever, a device could) and a link that leads out
+    /// of the checkout (its git checkout for a git dependency) or to
+    /// anything but a regular file or directory: cargo-deny would read the
+    /// start of the file it leads to and classify it in its output. A
+    /// dangling link is opened by nobody. Unreadable directories are
+    /// skipped, as cargo-deny does.
+    pub fn check_build_scan(&self, all: bool) -> Result<()> {
+        for c in &self.crates {
+            if !(all || c.proc_macro || !c.build_scripts.is_empty()) {
+                continue;
+            }
+            let root = self.root_of(c);
+            let mut dirs = vec![c.dir.clone()];
+            while let Some(dir) = dirs.pop() {
+                let Ok(entries) = std::fs::read_dir(&dir) else {
+                    continue;
+                };
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    let Ok(kind) = entry.file_type() else {
+                        continue;
+                    };
+                    let ok = if kind.is_dir() {
+                        dirs.push(path.clone());
+                        true
+                    } else if kind.is_file() {
+                        true
+                    } else if kind.is_symlink() {
+                        match target_of(&path)? {
+                            None => true,
+                            Some((target, meta)) => {
+                                (meta.is_file() || meta.is_dir()) && target.starts_with(root)
+                            }
+                        }
+                    } else {
+                        false
+                    };
+                    if !ok {
+                        return Err(anyhow::anyhow!(
+                            "{} in the crate {} is no regular file or directory of {}, or a link \
+                             leading elsewhere: cargo-deny's [bans.build] check opens every \
+                             file of the crate (a FIFO blocks it forever, a link makes it read \
+                             a file outside). Remove the entry, or audit with a deny.toml \
+                             without [bans.build]",
+                            crate::term::safe(&path.display().to_string()),
+                            crate::term::safe(&c.name),
+                            crate::term::safe(&root.display().to_string())
+                        ));
+                    }
                 }
             }
         }
@@ -918,6 +987,82 @@ mod tests {
         assert!(!local.crate_file_inside(Some("g"), "lic"));
         assert!(!local.crate_file_inside(None, "lic"));
         assert!(local.crate_file_inside(Some("reg"), "lic"));
+    }
+
+    /// `[bans.build]` makes cargo-deny walk the directory of each crate
+    /// with a build script (every local crate with `include-dependencies`)
+    /// and open every entry that is no directory, following links: a FIFO
+    /// from an archive blocks it forever, a link out of the checkout makes
+    /// it read and classify a file there. Both are refused before it runs.
+    #[cfg(unix)]
+    #[test]
+    fn entries_cargo_deny_build_checks_open_stay_regular_and_inside() {
+        use std::os::unix::fs::symlink;
+        let root = tempfile::tempdir().unwrap();
+        let outside = root.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("secret"), "TOKEN=MARKER123\n").unwrap();
+        let checkout = root.path().join("checkout");
+        let c = checkout.join("crates/c");
+        std::fs::create_dir_all(checkout.join(".git")).unwrap();
+        std::fs::create_dir_all(c.join("src/deep")).unwrap();
+        std::fs::write(checkout.join("README.md"), "x\n").unwrap();
+        std::fs::write(c.join("build.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(c.join("src/lib.rs"), "\n").unwrap();
+        // Links inside the checkout, to a file, a directory or nothing.
+        symlink(checkout.join("README.md"), c.join("README.md")).unwrap();
+        symlink(c.join("src"), c.join("src-link")).unwrap();
+        symlink(c.join("missing"), c.join("dangling")).unwrap();
+        let with_build = LocalCrates::from_metadata(
+            &checkout,
+            &local_metadata(&c, None, Some(&c.join("build.rs"))),
+        )
+        .unwrap();
+        let without_build =
+            LocalCrates::from_metadata(&checkout, &local_metadata(&c, None, None)).unwrap();
+        // A normal crate passes.
+        with_build.check_build_scan(false).unwrap();
+        with_build.check_build_scan(true).unwrap();
+
+        let refused = |local: &LocalCrates, all: bool| {
+            local
+                .check_build_scan(all)
+                .map_err(|e| format!("{e:#}"))
+                .unwrap_err()
+        };
+        symlink(outside.join("secret"), c.join("src/deep/notes")).unwrap();
+        let e = refused(&with_build, false);
+        assert!(e.contains("notes") && e.contains("[bans.build]"), "{e}");
+        assert!(!e.contains("MARKER123"), "{e}");
+        // Without a build script cargo-deny walks the crate only with
+        // include-dependencies.
+        without_build.check_build_scan(false).unwrap();
+        refused(&without_build, true);
+        std::fs::remove_file(c.join("src/deep/notes")).unwrap();
+        // Links to a device, and to a directory outside.
+        symlink("/dev/zero", c.join("zero")).unwrap();
+        assert!(refused(&with_build, false).contains("zero"));
+        std::fs::remove_file(c.join("zero")).unwrap();
+        symlink(&outside, c.join("out")).unwrap();
+        refused(&with_build, false);
+        std::fs::remove_file(c.join("out")).unwrap();
+        with_build.check_build_scan(false).unwrap();
+
+        // A FIFO (an archive can hold one; git cannot).
+        let made = std::process::Command::new("mkfifo")
+            .arg(c.join("src/pipe"))
+            .status()
+            .is_ok_and(|s| s.success());
+        if made {
+            let e = refused(&with_build, false);
+            assert!(e.contains("pipe"), "{e}");
+            // A link to it is refused too.
+            std::fs::rename(c.join("src/pipe"), checkout.join("pipe")).unwrap();
+            symlink(checkout.join("pipe"), c.join("pipe-link")).unwrap();
+            assert!(refused(&with_build, false).contains("pipe-link"));
+        } else {
+            eprintln!("mkfifo not available: FIFO case skipped");
+        }
     }
 
     #[test]
