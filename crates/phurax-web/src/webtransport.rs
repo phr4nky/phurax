@@ -220,8 +220,14 @@ impl WebTransport {
         F: FnOnce(Session) -> Fut + Send + 'static,
         Fut: Future<Output = ()> + Send + 'static,
     {
+        // The session runs after the request's audit scope ended: carry it
+        // over, so the handler's audit events still name the client.
+        let scope = phurax_core::audit::Scope::current();
         *self.slot.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(Accepted {
-            handler: Box::new(move |s| Box::pin(handler(s))),
+            handler: Box::new(move |s| match scope {
+                Some(scope) => Box::pin(scope.enter(handler(s))),
+                None => Box::pin(handler(s)),
+            }),
             expires_at: self.expires_at,
         });
         StatusCode::OK.into_response()
@@ -537,7 +543,7 @@ pub(crate) async fn connection(
             Ok(Some(r)) => r,
             Ok(None) => continue,
             Err(e) => {
-                tracing::debug!(%remote, error = %e, "invalid HTTP/3 request");
+                tracing::debug!(%remote, error = %phurax_core::log::text(&e), "invalid HTTP/3 request");
                 continue;
             }
         };
@@ -550,7 +556,7 @@ pub(crate) async fn connection(
                 if let Err(e) =
                     crate::http3::request(router, req, stream, remote, peer, limit).await
                 {
-                    tracing::debug!(%remote, error = %e, "HTTP/3 request failed");
+                    tracing::debug!(%remote, error = %phurax_core::log::text(&e), "HTTP/3 request failed");
                 }
             });
             continue;
@@ -573,14 +579,16 @@ pub(crate) async fn connection(
                         )
                         .await;
                     }
-                    Err(e) => tracing::debug!(%remote, error = %e, "WebTransport session failed"),
+                    Err(e) => {
+                        tracing::debug!(%remote, error = %phurax_core::log::text(&e), "WebTransport session failed")
+                    }
                 }
                 return Ok(());
             }
             Err(res) => {
                 let (mut send, _recv) = stream.split();
                 if let Err(e) = crate::http3::respond(&mut send, res, limit).await {
-                    tracing::debug!(%remote, error = %e, "HTTP/3 response failed");
+                    tracing::debug!(%remote, error = %phurax_core::log::text(&e), "HTTP/3 response failed");
                 }
             }
         }
@@ -675,21 +683,32 @@ async fn run(
         loop {
             tokio::select! {
                 accepted = wt.accept_bi() => match accepted {
-                    Ok(Some(AcceptedBi::BidiStream(sid, s))) if sid == id => {
-                        activity.touch();
-                        // Full: the stream is dropped, which resets it.
-                        let _ = bi_tx.try_send(BiStream(Box::pin(s), activity.clone(), alive.clone()));
-                    }
-                    Ok(Some(AcceptedBi::BidiStream(..))) => {}
-                    Ok(Some(AcceptedBi::Request(req, stream))) => {
+                    // The first frame says whether the stream belongs to a
+                    // session or is a plain request; it is read in its own
+                    // task, bounded by `idle`, so a client that opens a
+                    // stream and sends nothing holds up no other stream.
+                    Ok(Some(resolver)) => {
                         let router = router.clone();
                         let peer = peer.clone();
-                        let busy = activity.busy();
+                        let activity = activity.clone();
                         let alive = alive.clone();
+                        let bi_tx = bi_tx.clone();
                         tokio::spawn(async move {
-                            let _busy = busy;
-                            let _alive = alive;
-                            let _ = other_request(router, req, stream, remote, peer, idle).await;
+                            // A stream that never says what it is does not
+                            // count as activity of the session.
+                            match tokio::time::timeout(idle, resolver.resolve()).await {
+                                Ok(Ok(AcceptedBi::BidiStream(sid, s))) if sid == id => {
+                                    activity.touch();
+                                    // Full: the stream is dropped, which resets it.
+                                    let _ = bi_tx.try_send(BiStream(Box::pin(s), activity.clone(), alive.clone()));
+                                }
+                                Ok(Ok(AcceptedBi::Request(req, stream))) => {
+                                    let _busy = activity.busy();
+                                    let _alive = alive;
+                                    let _ = other_request(router, req, stream, remote, peer, idle).await;
+                                }
+                                Ok(Ok(AcceptedBi::BidiStream(..))) | Ok(Err(_)) | Err(_) => {}
+                            }
                         });
                     }
                     Ok(None) | Err(_) => break,

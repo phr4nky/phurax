@@ -332,6 +332,7 @@ fn harden_with(mut router: Router, config: &Config, upload_routes: UploadRoutes)
             forwarded_header,
             ipv6_prefix,
             windows: Mutex::new(Windows::new()),
+            conflicts: Mutex::new(Windows::new()),
         });
         router = router.layer(axum::middleware::from_fn(
             move |req: Request, next: Next| {
@@ -350,9 +351,14 @@ fn harden_with(mut router: Router, config: &Config, upload_routes: UploadRoutes)
     ));
     router = router.layer(axum::middleware::from_fn(
         move |mut req: Request, next: Next| {
-            let ip = client_ip(&req, &trusted, forwarded_header);
+            let addr = client_addr(&req, &trusted, forwarded_header);
+            let ip = addr.map(|a| a.ip);
+            let conflict = addr.and_then(|a| a.conflict);
             if let Some(ip) = ip {
                 req.extensions_mut().insert(ClientIp(ip));
+            }
+            if let Some(conflict) = conflict {
+                req.extensions_mut().insert(conflict);
             }
             // Behind a TLS-terminating proxy: the scheme the client used,
             // believed only from a trusted proxy (WebSocket origin check).
@@ -363,11 +369,20 @@ fn harden_with(mut router: Router, config: &Config, upload_routes: UploadRoutes)
             let method = req.method().clone();
             let path = req.uri().path().to_string();
             async move {
-                let (res, audited) = phurax_core::audit::request_scope(ip, next.run(req)).await;
+                let scope = phurax_core::audit::Scope::with_conflict(ip, conflict);
+                let (res, audited) =
+                    phurax_core::audit::run_scope(scope.clone(), next.run(req)).await;
                 if !audited {
-                    refusals.report(ip, &method, &path, refused_status(&res), Instant::now());
+                    // Inside the scope: the report carries a forwarding
+                    // conflict's candidates too.
+                    scope.sync(|| {
+                        refusals.report(ip, &method, &path, refused_status(&res), Instant::now());
+                    });
                 }
-                res
+                // A streamed body (SSE, gRPC streams, any body hyper polls
+                // after the handler returned) is polled inside the scope:
+                // audit events it raises still name the client.
+                in_scope_body(res, scope)
             }
         },
     ));
@@ -383,6 +398,44 @@ fn refused_status(res: &Response) -> StatusCode {
         return status;
     }
     res.status()
+}
+
+/// The response with its body polled inside the request's audit scope.
+fn in_scope_body(res: Response, scope: phurax_core::audit::Scope) -> Response {
+    use http_body::Body as _;
+    if res.body().is_end_stream() {
+        return res;
+    }
+    res.map(|inner| axum::body::Body::new(ScopedBody { inner, scope }))
+}
+
+/// A response body whose every poll runs inside a request's audit scope.
+struct ScopedBody {
+    inner: axum::body::Body,
+    scope: phurax_core::audit::Scope,
+}
+
+impl http_body::Body for ScopedBody {
+    type Data = axum::body::Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<std::result::Result<http_body::Frame<Self::Data>, Self::Error>>>
+    {
+        let this = self.get_mut();
+        this.scope
+            .sync(|| std::pin::Pin::new(&mut this.inner).poll_frame(cx))
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        self.inner.size_hint()
+    }
 }
 
 /// How long one client's repeated refusals (same status) are reported once.
@@ -831,17 +884,56 @@ fn cors_layer(cfg: &CorsConfig, profile: Profile) -> Result<Option<CorsLayer>> {
 /// in front of it wrote those headers.
 /// Without it, a proxy that sends both must name the same client in both; if
 /// they disagree (the proxy wrote one and passed the client's other one on)
-/// the address is the peer's.
+/// the address is the peer's, and the request also carries a
+/// [`ForwardedConflict`] extension naming both candidates (see
+/// `client_addr` for why).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ClientIp(pub IpAddr);
 
+/// Request extension (and audit scope field) set when the forwarding
+/// headers named different clients; see [`ClientIp`].
+pub use phurax_core::audit::ForwardedConflict;
+
+/// The client address of a request and, when the forwarding headers
+/// disagreed, both candidates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ClientAddr {
+    ip: IpAddr,
+    conflict: Option<ForwardedConflict>,
+}
+
 /// The client address in canonical form (an IPv4-mapped IPv6 address as
 /// IPv4), so one client has one address whatever socket it came through.
+#[cfg(test)]
 fn client_ip(
     req: &Request,
     trusted: &[phurax_core::IpNet],
     header: Option<ForwardedHeader>,
 ) -> Option<IpAddr> {
+    client_addr(req, trusted, header).map(|a| a.ip)
+}
+
+/// [`ClientIp`], and the candidates when the forwarding headers disagree.
+///
+/// A disagreement (only with `forwarded_header` unset) means one of the two
+/// headers was written by the client and passed on by the proxy, and
+/// nothing in the request says which one the proxy wrote: each walk already
+/// stops at the first entry not from a trusted proxy, so both candidates
+/// look equally "appended by the proxy". Believing either would let the
+/// client pick its address, so the address stays the peer's (the proxy).
+/// The disagreement is not allowed to erase attribution though: both
+/// candidates go into the audit scope (`forwarded_conflict = true`,
+/// `forwarded_candidates`) of every audit and refusal record of the request,
+/// and the built-in rate limiter and WebSocket per-client slots count such
+/// requests apart from the proxy's own address, so a client that sends a
+/// conflicting header neither hides nor shares a bucket with honest
+/// requests from the proxy. Setting `http.rate_limit.forwarded_header` ends
+/// the ambiguity.
+fn client_addr(
+    req: &Request,
+    trusted: &[phurax_core::IpNet],
+    header: Option<ForwardedHeader>,
+) -> Option<ClientAddr> {
     let peer = req
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
@@ -850,8 +942,9 @@ fn client_ip(
     // HTTP/3: Phurax ends QUIC itself, so a hop in front of the UDP port
     // only forwards packets and never writes these headers; whatever they
     // say the client wrote.
+    let only = |ip| Some(ClientAddr { ip, conflict: None });
     if !is_trusted(&peer) || req.version() == axum::http::Version::HTTP_3 {
-        return Some(peer);
+        return only(peer);
     }
     // Split the raw bytes, not the header as text: a byte that is not text
     // in an entry the client wrote (left of the ones the proxies appended)
@@ -918,11 +1011,17 @@ fn client_ip(
         .iter()
         .any(Option::is_some)
         .then(|| walk(elements.into_iter().map(Option::flatten).collect()));
-    Some(match (xff, forwarded) {
-        (Some(a), Some(b)) if a != b => peer,
-        (Some(ip), _) | (None, Some(ip)) => ip,
-        (None, None) => peer,
-    })
+    match (xff, forwarded) {
+        (Some(a), Some(b)) if a != b => Some(ClientAddr {
+            ip: peer,
+            conflict: Some(ForwardedConflict {
+                x_forwarded_for: a,
+                forwarded: b,
+            }),
+        }),
+        (Some(ip), _) | (None, Some(ip)) => only(ip),
+        (None, None) => only(peer),
+    }
 }
 
 /// `true` if the peer is a trusted proxy and says the client reached it
@@ -1171,14 +1270,19 @@ struct RateLimiter {
     forwarded_header: Option<ForwardedHeader>,
     ipv6_prefix: u8,
     windows: Mutex<Windows>,
+    /// Requests whose forwarding headers disagreed, by the proxy's address:
+    /// apart from the proxy's own requests (`client_addr`). Not by the
+    /// candidates: one of them is the client's choice, and a bucket per
+    /// chosen address would be no limit at all.
+    conflicts: Mutex<Windows>,
 }
 
 impl RateLimiter {
     /// The client address: the peer, or behind a trusted proxy the last
     /// `X-Forwarded-For` entry (or `Forwarded: for=`) that is not itself a
     /// trusted proxy ([`ClientIp`]).
-    fn client(&self, req: &Request) -> Option<IpAddr> {
-        client_ip(req, &self.trusted, self.forwarded_header)
+    fn client(&self, req: &Request) -> Option<ClientAddr> {
+        client_addr(req, &self.trusted, self.forwarded_header)
     }
 
     async fn check(&self, req: Request, next: Next) -> Response {
@@ -1189,8 +1293,13 @@ impl RateLimiter {
         let Some(client) = self.client(&req) else {
             return next.run(req).await;
         };
-        let retry_after = self.windows.lock().unwrap_or_else(|e| e.into_inner()).hit(
-            rate_key(client, self.ipv6_prefix),
+        let windows = if client.conflict.is_some() {
+            &self.conflicts
+        } else {
+            &self.windows
+        };
+        let retry_after = windows.lock().unwrap_or_else(|e| e.into_inner()).hit(
+            rate_key(client.ip, self.ipv6_prefix),
             self.limit,
             RATE_CLIENTS,
             Instant::now(),
@@ -1486,8 +1595,26 @@ mod tests {
             ("x-forwarded-for", "198.51.100.66"),
             ("forwarded", "for=203.0.113.5;proto=https"),
         ];
-        // Unset: they disagree, so the proxy's address counts.
+        // Unset: they disagree, so the proxy's address counts (the client
+        // must not pick its address), but both candidates are kept for the
+        // audit records and the rate limiter (F-005).
         assert_eq!(behind("10.0.0.1", &both), ip("10.0.0.1"));
+        let mut req = Request::builder().body(axum::body::Body::empty()).unwrap();
+        for (k, v) in both {
+            req.headers_mut().insert(k, HeaderValue::from_static(v));
+        }
+        req.extensions_mut().insert(ConnectInfo(SocketAddr::new(
+            "10.0.0.1".parse().unwrap(),
+            4711,
+        )));
+        let trusted: Vec<phurax_core::IpNet> = vec!["10.0.0.1".parse().unwrap()];
+        assert_eq!(
+            client_addr(&req, &trusted, None).and_then(|a| a.conflict),
+            Some(ForwardedConflict {
+                x_forwarded_for: "198.51.100.66".parse().unwrap(),
+                forwarded: "203.0.113.5".parse().unwrap(),
+            })
+        );
         assert_eq!(with(ForwardedHeader::Forwarded, &both), ip("203.0.113.5"));
         assert_eq!(
             with(ForwardedHeader::XForwardedFor, &both),
@@ -1904,6 +2031,7 @@ mod tests {
             forwarded_header: None,
             ipv6_prefix: IPV6_PREFIX,
             windows: Mutex::new(Windows::new()),
+            conflicts: Mutex::new(Windows::new()),
         });
         let marker = || async { "marker" };
         let router = axum::Router::new()
@@ -2351,5 +2479,194 @@ mod tests {
         };
         assert!(has(Profile::Prod));
         assert!(!has(Profile::Dev));
+    }
+
+    /// A request through the hardened router from `peer` with `headers`.
+    fn from_peer(uri: &str, peer: &str, headers: &[(&str, &str)]) -> Request {
+        let mut b = Request::builder().uri(uri);
+        for (k, v) in headers {
+            b = b.header(*k, *v);
+        }
+        let mut req = b.body(axum::body::Body::empty()).unwrap();
+        req.extensions_mut()
+            .insert(ConnectInfo(SocketAddr::new(peer.parse().unwrap(), 4711)));
+        req
+    }
+
+    /// A body hyper polls after the handler returned (an event stream, a
+    /// gRPC stream) still runs inside the request's audit scope, so audit
+    /// events raised while it streams name the client (F-007).
+    #[tokio::test]
+    async fn streamed_bodies_are_polled_in_the_request_scope() {
+        use http_body_util::BodyExt;
+        let seen: Arc<Mutex<Vec<Option<IpAddr>>>> = Arc::default();
+        let router = {
+            let seen = seen.clone();
+            Router::new()
+                .route(
+                    "/stream",
+                    axum::routing::get(move || {
+                        let seen = seen.clone();
+                        async move {
+                            seen.lock().unwrap().push(phurax_core::audit::client_ip());
+                            let chunks = futures_util::stream::iter(0..3).map(move |i| {
+                                seen.lock().unwrap().push(phurax_core::audit::client_ip());
+                                Ok::<_, std::convert::Infallible>(format!("MARKER {i}\n"))
+                            });
+                            axum::body::Body::from_stream(chunks)
+                        }
+                    }),
+                )
+                .route("/plain", axum::routing::get(|| async { "MARKER" }))
+        };
+        use futures_util::StreamExt as _;
+        let config = Config::from_toml_str("", Profile::Test).unwrap();
+        let router = harden(router, &config).unwrap();
+        let res =
+            tower::ServiceExt::oneshot(router.clone(), from_peer("/stream", "203.0.113.5", &[]))
+                .await
+                .unwrap();
+        // The request's future has ended; the body has not been read yet.
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        let body = res.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&body[..], b"MARKER 0\nMARKER 1\nMARKER 2\n");
+        let ip: IpAddr = "203.0.113.5".parse().unwrap();
+        assert_eq!(*seen.lock().unwrap(), vec![Some(ip); 4]);
+        // A buffered body passes through unchanged (size and content).
+        let res = tower::ServiceExt::oneshot(router, from_peer("/plain", "203.0.113.5", &[]))
+            .await
+            .unwrap();
+        assert_eq!(
+            http_body::Body::size_hint(res.body()).exact(),
+            Some("MARKER".len() as u64)
+        );
+        assert_eq!(
+            &res.into_body().collect().await.unwrap().to_bytes()[..],
+            b"MARKER"
+        );
+    }
+
+    /// Forwarding headers that disagree behind a trusted proxy: the client
+    /// cannot pick its address (the proxy's counts), but both candidates
+    /// reach the audit scope and the request extension, and such requests
+    /// do not share the proxy's rate-limit bucket (F-005).
+    #[tokio::test]
+    async fn conflicting_forwarding_headers_keep_attribution_and_their_own_bucket() {
+        /// What the handler saw: scope address, scope conflict, extension.
+        type Seen = (Option<IpAddr>, Option<ForwardedConflict>, bool);
+        let seen: Arc<Mutex<Vec<Seen>>> = Arc::default();
+        let router = {
+            let seen = seen.clone();
+            Router::new().route(
+                "/x",
+                axum::routing::get(move |req: Request| {
+                    let seen = seen.clone();
+                    async move {
+                        let scope = phurax_core::audit::Scope::current().unwrap();
+                        seen.lock().unwrap().push((
+                            scope.client_ip(),
+                            scope.forwarded_conflict(),
+                            req.extensions().get::<ForwardedConflict>().is_some(),
+                        ));
+                        "MARKER"
+                    }
+                }),
+            )
+        };
+        let config = Config::from_toml_str(
+            "[http.rate_limit]\nrequests_per_minute = 2\ntrusted_proxies = [\"10.0.0.1\"]\n",
+            Profile::Test,
+        )
+        .unwrap();
+        let router = harden(router, &config).unwrap();
+        let conflicting = [
+            ("x-forwarded-for", "198.51.100.66"),
+            ("forwarded", "for=192.0.2.1"),
+        ];
+        let call = |headers: &'static [(&'static str, &'static str)]| {
+            let router = router.clone();
+            async move {
+                tower::ServiceExt::oneshot(router, from_peer("/x", "10.0.0.1", headers))
+                    .await
+                    .unwrap()
+                    .status()
+                    .as_u16()
+            }
+        };
+        let conflicting: &'static [(&str, &str)] = Box::leak(Box::new(conflicting));
+        // The proxy's own request (no forwarding header) counts as the proxy.
+        assert_eq!(call(&[]).await, 200);
+        // Conflicting requests: their own bucket.
+        assert_eq!(call(conflicting).await, 200);
+        assert_eq!(call(conflicting).await, 200);
+        assert_eq!(call(conflicting).await, 429);
+        // ... which they did not take from the proxy's own requests.
+        assert_eq!(call(&[]).await, 200);
+        let proxy: IpAddr = "10.0.0.1".parse().unwrap();
+        let conflict = ForwardedConflict {
+            x_forwarded_for: "198.51.100.66".parse().unwrap(),
+            forwarded: "192.0.2.1".parse().unwrap(),
+        };
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![
+                (Some(proxy), None, false),
+                (Some(proxy), Some(conflict), true),
+                (Some(proxy), Some(conflict), true),
+                (Some(proxy), None, false),
+            ]
+        );
+        // The candidates are reported by the header that named them, and
+        // the reverse disagreement is a conflict as well.
+        let trusted: Vec<phurax_core::IpNet> = vec!["10.0.0.1".parse().unwrap()];
+        let addr = |headers: &[(&str, &str)]| {
+            client_addr(&from_peer("/", "10.0.0.1", headers), &trusted, None).unwrap()
+        };
+        assert_eq!(
+            addr(&[
+                ("forwarded", "for=198.51.100.66"),
+                ("x-forwarded-for", "192.0.2.1")
+            ]),
+            ClientAddr {
+                ip: proxy,
+                conflict: Some(ForwardedConflict {
+                    x_forwarded_for: "192.0.2.1".parse().unwrap(),
+                    forwarded: "198.51.100.66".parse().unwrap(),
+                }),
+            }
+        );
+        // Agreement, or a single header: no conflict, the client counts.
+        let client: IpAddr = "198.51.100.66".parse().unwrap();
+        assert_eq!(
+            addr(&[
+                ("forwarded", "for=198.51.100.66"),
+                ("x-forwarded-for", "198.51.100.66")
+            ]),
+            ClientAddr {
+                ip: client,
+                conflict: None
+            }
+        );
+        assert_eq!(
+            addr(&[("x-forwarded-for", "198.51.100.66")]),
+            ClientAddr {
+                ip: client,
+                conflict: None
+            }
+        );
+        // With forwarded_header set, the other header is ignored: no conflict.
+        let only = client_addr(
+            &from_peer("/", "10.0.0.1", conflicting),
+            &trusted,
+            Some(ForwardedHeader::XForwardedFor),
+        )
+        .unwrap();
+        assert_eq!(
+            only,
+            ClientAddr {
+                ip: client,
+                conflict: None
+            }
+        );
     }
 }

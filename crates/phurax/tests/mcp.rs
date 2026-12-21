@@ -679,6 +679,62 @@ async fn tool_calls_stream_progress_over_sse() {
     assert_eq!(plain["result"]["content"][0]["text"], "3");
 }
 
+/// A streamed tool call runs on a task of its own: its audit record still
+/// names the client address, like the record of the same call answered
+/// with JSON (F-007).
+#[phurax::test]
+async fn streamed_tool_calls_are_audited_with_the_client_address() {
+    use std::sync::{Arc, Mutex};
+    let seen: Arc<Mutex<Vec<serde_json::Map<String, Value>>>> = Arc::default();
+    let sink: phurax::core::audit::AuditSink = {
+        let seen = seen.clone();
+        Arc::new(move |_level, fields| {
+            let subject = fields.get("subject").and_then(Value::as_str);
+            if subject.is_some_and(|s| s.starts_with("scope-marker-"))
+                && fields.get("route").and_then(Value::as_str) == Some("tools/call reindex")
+            {
+                seen.lock().unwrap().push(fields);
+            }
+        })
+    };
+    phurax::core::audit::add_sink(sink.clone());
+    let app = app("").await;
+    let body = json!({ "jsonrpc": "2.0", "id": 12, "method": "tools/call",
+        "params": { "name": "reindex", "arguments": {}, "_meta": { "progressToken": "p2" } } });
+    let res = reqwest::Client::new()
+        .post(app.url("/mcp"))
+        .header(TEST_USER_HEADER, "scope-marker-sse; support")
+        .header("accept", "application/json, text/event-stream")
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        res.headers()["content-type"]
+            .to_str()
+            .unwrap()
+            .starts_with("text/event-stream")
+    );
+    let text = res.text().await.unwrap();
+    assert!(text.contains("\"id\":12"), "{text}");
+    let (status, _, plain) = rpc(&app, Some("scope-marker-json; support"), body).await;
+    assert_eq!(status, 200);
+    assert_eq!(plain["result"]["content"][0]["text"], "3");
+    phurax::core::audit::clear_sink(&sink);
+    let seen = seen.lock().unwrap();
+    for subject in ["scope-marker-sse", "scope-marker-json"] {
+        let record = seen
+            .iter()
+            .find(|f| f.get("subject").and_then(Value::as_str) == Some(subject))
+            .unwrap_or_else(|| panic!("no audit record for {subject}: {seen:?}"));
+        assert_eq!(
+            record.get("client_ip").and_then(Value::as_str),
+            Some("127.0.0.1"),
+            "{subject}: {record:?}"
+        );
+    }
+}
+
 /// A chunked body (no Content-Length) over a lowered `http.max_body_bytes`
 /// gets 413, not the MCP endpoint's own larger cap.
 #[phurax::test]
