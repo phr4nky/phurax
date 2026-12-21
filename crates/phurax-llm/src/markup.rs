@@ -61,8 +61,9 @@ pub(crate) struct MdImage {
     /// The target as written (inline images only; references are not
     /// resolved).
     pub(crate) target: Option<String>,
-    /// A renderer may read it otherwise: the image text holds a code span
-    /// or raw HTML (so the image may end elsewhere), or the inline part is
+    /// A renderer may read it otherwise: the image text holds a nested
+    /// link or image, a bracket, a code span, raw HTML or a math span (so
+    /// the image may end elsewhere, see [`image_text`]), or the inline part is
     /// not exactly what CommonMark accepts (a line break, a table cell
     /// separator, text after the title, deep parentheses...), and then a
     /// renderer reads `![text]` as a reference to a definition.
@@ -142,11 +143,21 @@ fn inline_exact(s: &[u8]) -> bool {
     inner[k..].iter().all(blank)
 }
 
-/// The Markdown image at `start` (where the text has `![`).
-pub(crate) fn md_image(text: &str, start: usize, budget: &mut Budget) -> Parse<MdImage> {
+/// The text of the image at `start` (where the text has `![`): the `]`
+/// that ends it for a bracket count, and whether a renderer may end it
+/// elsewhere. A link or image nested in it hides brackets, parentheses
+/// and quotes in its destination and title (`![a [b](/x "](/ok.png)") c]`
+/// ends after `c` for CommonMark), a code span, raw HTML or autolink hides
+/// what is inside it, and a math span (`$…$`, rendered by many chat
+/// frontends, also as `\[…\]` and `\(…\)`) hides brackets too. So any
+/// bracket inside the text (escaped or not), an escaped parenthesis, a
+/// backtick, `<` or `$` makes it ambiguous: the image is withheld whole,
+/// never judged by a target a renderer may not read.
+fn image_text(text: &str, start: usize, budget: &mut Budget) -> Parse<(usize, bool)> {
     let b = text.as_bytes();
     let mut j = start + 2;
     let mut depth = 0usize;
+    let mut nested = false;
     loop {
         if !budget.take() {
             return Parse::Unread;
@@ -156,18 +167,35 @@ pub(crate) fn md_image(text: &str, start: usize, budget: &mut Budget) -> Parse<M
         };
         match c {
             b'\\' => {
+                // `\[ … \]` and `\( … \)` are math for KaTeX and
+                // markdown-it frontends: brackets inside are not structure.
+                nested |= matches!(b.get(j + 1), Some(b'[' | b']' | b'(' | b')'));
                 j += 2;
                 continue;
             }
-            b'[' => depth += 1,
+            b'[' => {
+                depth += 1;
+                nested = true;
+            }
             b']' if depth == 0 => break,
             b']' => depth -= 1,
             _ => {}
         }
         j += 1;
     }
-    let close = j;
-    let ambiguous = text[start + 2..close].contains(['`', '<']);
+    let label = &text[start + 2..j];
+    let ambiguous = nested || label.contains("](") || label.contains(['`', '<', '$']);
+    Parse::Done((j, ambiguous))
+}
+
+/// The Markdown image at `start` (where the text has `![`).
+pub(crate) fn md_image(text: &str, start: usize, budget: &mut Budget) -> Parse<MdImage> {
+    let b = text.as_bytes();
+    let (close, ambiguous) = match image_text(text, start, budget) {
+        Parse::Done(found) => found,
+        Parse::Open => return Parse::Open,
+        Parse::Unread => return Parse::Unread,
+    };
     let image = |end, target, exact: bool| {
         Parse::Done(MdImage {
             end,
@@ -221,29 +249,19 @@ pub(crate) fn reference_image(text: &str, start: usize, budget: &mut Budget) -> 
         return false;
     }
     match md_image(text, start, budget) {
-        Parse::Done(image) => image.target.is_none(),
+        // An image text a renderer may read otherwise is no harmless
+        // reference.
+        Parse::Done(image) => image.target.is_none() && !image.ambiguous,
         Parse::Unread => false,
-        Parse::Open => {
-            // Open: the label, a `[ref]` or a destination runs to the end.
-            // Only a closed label not followed by `(` is a reference.
-            let b = text.as_bytes();
-            let mut j = start + 2;
-            let mut depth = 0usize;
-            while let Some(&c) = b.get(j) {
-                match c {
-                    b'\\' => {
-                        j += 2;
-                        continue;
-                    }
-                    b'[' => depth += 1,
-                    b']' if depth == 0 => return b.get(j + 1) != Some(&b'('),
-                    b']' => depth -= 1,
-                    _ => {}
-                }
-                j += 1;
+        // Open: the label, a `[ref]` or a destination runs to the end.
+        // Only a closed, unambiguous label not followed by `(` is a
+        // reference.
+        Parse::Open => match image_text(text, start, budget) {
+            Parse::Done((close, ambiguous)) => {
+                !ambiguous && text.as_bytes().get(close + 1) != Some(&b'(')
             }
-            false
-        }
+            Parse::Open | Parse::Unread => false,
+        },
     }
 }
 
