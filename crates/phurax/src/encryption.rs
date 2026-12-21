@@ -552,11 +552,35 @@ impl Encryption {
         self.open_checked(context, sealed, false)
     }
 
-    /// Opens bytes only if they prove who sealed them: AES values, and
-    /// hybrid values of a key with `verify_key` (signature checked). A
-    /// hybrid value of a key without `verify_key` is refused, whatever key
-    /// id it names: anyone with the public key could have sealed it.
-    pub(crate) fn open_bytes_authenticated(&self, context: &str, sealed: &str) -> Result<Vec<u8>> {
+    /// Opens a value this instance's operator wrapped (an Erasure subject
+    /// key). It must prove who sealed it: AES values, and hybrid values of a
+    /// key with `verify_key` (signature checked); a hybrid value of a key
+    /// without `verify_key` is refused, whatever key id it names (anyone
+    /// with the public key could have sealed it). And it opens only under a key the operator seals with here: an AES key, the
+    /// primary key, or a hybrid key whose `signing_key` is configured on
+    /// this instance (a hybrid primary rotated out). A hybrid key with only
+    /// `verify_key` here belongs to services that seal for this instance
+    /// (an intake holding its `signing_key`): its values authenticate, but
+    /// such a service never wraps keys, and a key it planted would let it
+    /// read what is sealed with it.
+    pub(crate) fn open_bytes_wrapped(&self, context: &str, sealed: &str) -> Result<Vec<u8>> {
+        let mut parts = sealed.splitn(3, '.');
+        if let (Some(PREFIX), Some(id)) = (parts.next(), parts.next())
+            && id != self.inner.primary
+            && let Some(Key::Hybrid { signing: None, .. }) = self.inner.keys.get(id)
+        {
+            tracing::warn!(
+                key = id,
+                "encryption: a wrapped key is sealed under a key this instance never seals with"
+            );
+            return Err(Error::internal(std::io::Error::other(format!(
+                "encryption: a wrapped subject key is sealed under key `{id}`, a hybrid key \
+                 without signing_key on this instance: services that only seal for this \
+                 instance hold that key and must not wrap keys (a planted key). Keys wrap under \
+                 the primary key, AES keys, or hybrid keys with signing_key here; if `{id}` \
+                 really was your primary, configure its signing_key again"
+            ))));
+        }
         self.open_checked(context, sealed, true)
     }
 
