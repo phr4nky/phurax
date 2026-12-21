@@ -3,7 +3,7 @@
 //! A streamed response (one whose length is not known up front: Server-Sent
 //! Events, NDJSON, chunked downloads, …) of a request with a principal whose
 //! credential expires or must be checked again ([`Principal::revalidate_at`]:
-//! a token's `exp`, passkey sessions after 5 minutes, API keys after 15)
+//! a token's `exp`, browser sessions after 5 minutes, API keys after 15)
 //! ends at that time, as WebSockets and WebTransport sessions close then.
 //! The stream (and everything it holds) is dropped then.
 //!

@@ -29,7 +29,7 @@
 //! - The access rule runs before the request message, or the first message
 //!   of a request stream, is read.
 //! - Streams end with the caller's credential, as WebSockets and event
-//!   streams do: at [`Principal::revalidate_at`] (a token's `exp`, passkey
+//!   streams do: at [`Principal::revalidate_at`] (a token's `exp`, browser
 //!   sessions after 5 minutes, API keys after 15) a response stream ends
 //!   with `UNAUTHENTICATED`, and so does a call still reading its request
 //!   stream; the caller calls again with a valid credential.
@@ -1081,7 +1081,7 @@ fn frame_of(message: &impl prost::Message) -> Result<Bytes, Status> {
 }
 
 /// When a stream of the caller ends: at [`Principal::revalidate_at`] (a
-/// token's `exp`, passkey sessions after 5 minutes, API keys after 15), as
+/// token's `exp`, browser sessions after 5 minutes, API keys after 15), as
 /// WebSockets and event streams end then. The caller calls again, and the
 /// new call is authenticated again.
 fn credential_end(principal: Option<&Principal>) -> Option<tokio::time::Instant> {
