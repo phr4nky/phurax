@@ -497,10 +497,12 @@ pub async fn serve(
                     if (!proven || slot.is_some())
                         && let Err(e) = connection(router, conn, remote, &cfg, verified_at).await
                     {
-                        tracing::debug!(%remote, error = %e, "HTTP/3 connection ended");
+                        tracing::debug!(%remote, error = %phurax_core::log::text(&e), "HTTP/3 connection ended");
                     }
                 }
-                Ok(Err(e)) => tracing::debug!(%remote, error = %e, "QUIC handshake failed"),
+                Ok(Err(e)) => {
+                    tracing::debug!(%remote, error = %phurax_core::log::text(&e), "QUIC handshake failed")
+                }
                 // Dropping the handshake closes it.
                 Err(_) => tracing::debug!(%remote, "QUIC handshake not done in time"),
             }
@@ -650,11 +652,13 @@ async fn connection(
                 Ok(Some((req, stream))) => {
                     let _busy = idle.busy();
                     if let Err(e) = request(router, req, stream, remote, peer, limit).await {
-                        tracing::debug!(%remote, error = %e, "HTTP/3 request failed");
+                        tracing::debug!(%remote, error = %phurax_core::log::text(&e), "HTTP/3 request failed");
                     }
                 }
                 Ok(None) => {}
-                Err(e) => tracing::debug!(%remote, error = %e, "invalid HTTP/3 request"),
+                Err(e) => {
+                    tracing::debug!(%remote, error = %phurax_core::log::text(&e), "invalid HTTP/3 request")
+                }
             }
         });
     }

@@ -527,7 +527,7 @@ pub fn prompt_arguments(schema: &Value) -> Vec<Value> {
 pub fn decode_args<T: DeserializeOwned>(args: Value) -> Result<T> {
     serde_json::from_value(args).map_err(|e| {
         let full = e.to_string();
-        tracing::debug!(error = %full, "invalid tool arguments");
+        tracing::debug!(error = %phurax_core::log::text(&full), "invalid tool arguments");
         Error::bad_request(format!("invalid tool arguments: {}", redact(&full)))
     })
 }

@@ -205,7 +205,7 @@ impl Processed {
             )
             .await?
         {
-            tracing::debug!(consumer, message_id = %id, "duplicate message skipped");
+            tracing::debug!(consumer, message_id = %phurax_core::log::text(&id), "duplicate message skipped");
         }
         Ok(())
     }

@@ -339,7 +339,7 @@ async fn identify(
                     tracing::warn!(
                         target: "phurax::audit",
                         action = "mtls.cross_site",
-                        subject = %client.principal.subject,
+                        subject = %phurax_core::log::text(&client.principal.subject),
                         method = %req.method(),
                         path = %req.uri().path(),
                         outcome = "refused",

@@ -728,7 +728,7 @@ fn bad(e: multer::Error, cfg: &UploadConfig) -> phurax_core::Error {
             too_large("a part of the upload", cfg.max_file_bytes)
         }
         other => {
-            tracing::debug!(error = %other, "a malformed upload");
+            tracing::debug!(error = %phurax_core::log::text(&other), "a malformed upload");
             phurax_core::Error::bad_request("the upload is not valid multipart/form-data")
         }
     }

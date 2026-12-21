@@ -582,7 +582,7 @@ impl Passkeys {
                 return Err(e);
             }
         }
-        tracing::info!(target: "phurax::audit", action = "passkey.registered", subject = %p.subject, "passkey registered");
+        tracing::info!(target: "phurax::audit", action = "passkey.registered", subject = %phurax_core::log::text(&p.subject), "passkey registered");
         Ok(id)
     }
 
@@ -669,13 +669,13 @@ impl Passkeys {
         // A counter that does not grow: a cloned authenticator.
         if (parsed.sign_count != 0 || cred.sign_count != 0) && parsed.sign_count <= cred.sign_count
         {
-            tracing::error!(target: "phurax::audit", action = "passkey.cloned", subject = %cred.subject, "passkey signature counter went back: possible cloned authenticator");
+            tracing::error!(target: "phurax::audit", action = "passkey.cloned", subject = %phurax_core::log::text(&cred.subject), "passkey signature counter went back: possible cloned authenticator");
             return Err(refuse(Refused("signature counter did not increase")));
         }
         // Roles from an old identity-provider login: the user may have been
         // disabled or demoted there since.
         if self.too_old(&user.snapshot) {
-            tracing::info!(target: "phurax::audit", action = "passkey.refused", ceremony = "login", subject = %cred.subject, reason = "identity-provider login too old", "passkey refused");
+            tracing::info!(target: "phurax::audit", action = "passkey.refused", ceremony = "login", subject = %phurax_core::log::text(&cred.subject), reason = "identity-provider login too old", "passkey refused");
             return Err(Error::unauthorized(
                 "your last login at the identity provider is too old for a passkey login: \
                  log in at the identity provider once, then the passkey works again",
@@ -693,7 +693,7 @@ impl Passkeys {
                 "the passkey was changed or removed during the login",
             )));
         }
-        tracing::info!(target: "phurax::audit", action = "login", subject = %cred.subject, "passkey login");
+        tracing::info!(target: "phurax::audit", action = "login", subject = %phurax_core::log::text(&cred.subject), "passkey login");
         Ok((user.snapshot.principal(), id))
     }
 

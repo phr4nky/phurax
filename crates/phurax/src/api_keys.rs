@@ -337,7 +337,7 @@ impl ApiKeys {
         store
             .insert_api_key(&record, new.expires_in.map(|d| d.as_secs() as i64))
             .await?;
-        tracing::info!(target: "phurax::audit", action = "api_key.issued", key_id = %id, name = %new.name, "API key issued");
+        tracing::info!(target: "phurax::audit", action = "api_key.issued", key_id = %id, name = %phurax_core::log::text(&new.name), "API key issued");
         Ok(IssuedApiKey { id, key })
     }
 

@@ -193,22 +193,11 @@ pub(crate) fn tool(name: &str, call_id: &str, kind: &'static str) -> Span {
 }
 
 /// A value the model or a provider chose (a tool name, an error type), fit
-/// for a span or log field: at most 64 characters, control characters and
-/// line or paragraph separators replaced by `?`, so it cannot forge a line
-/// in a text log.
-pub(crate) fn untrusted(value: &str) -> String {
-    value
-        .chars()
-        .take(64)
-        .map(|c| {
-            if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') {
-                '?'
-            } else {
-                c
-            }
-        })
-        .collect()
-}
+/// for a span or log field: at most 64 characters, control characters, line
+/// and paragraph separators and bidirectional or invisible characters
+/// escaped, so it cannot forge a line in a text log. The one escaper of the
+/// framework, [`phurax_core::log`].
+pub(crate) use phurax_core::log::untrusted;
 
 /// Marks a span as failed.
 pub(crate) fn failed(span: &Span, error: &'static str) {
@@ -226,7 +215,7 @@ mod tests {
     fn names_from_the_model_hold_no_line_breaks() {
         assert_eq!(
             untrusted("lookup\n2026-12-13T00:00:00Z  INFO phurax::audit: MARKER\r\u{2028}\u{1b}"),
-            "lookup?2026-12-13T00:00:00Z  INFO phurax::audit: MARKER???"
+            "lookup\\u{a}2026-12-13T00:00:00Z  INFO phurax::audit: MARKER\\u{d}\\u{2028}\\u{1b}"
         );
         assert_eq!(untrusted(&"x".repeat(100)).len(), 64);
         assert_eq!(untrusted("get_order"), "get_order");
@@ -256,6 +245,6 @@ mod tests {
         });
         let log = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
         assert_eq!(log.trim_end().lines().count(), 1, "{log}");
-        assert!(log.contains("lookup?FORGED MARKER"), "{log}");
+        assert!(log.contains("lookup\\u{a}FORGED MARKER"), "{log}");
     }
 }
