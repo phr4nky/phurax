@@ -582,6 +582,10 @@ mod tests {
     #[tokio::test]
     async fn constraint_errors_of_every_database_do_not_open_the_breaker() {
         let cb = CircuitBreaker::new(1, 60_000);
+        #[cfg_attr(
+            not(any(feature = "oracle", feature = "mongodb", feature = "cassandra")),
+            allow(unused_mut)
+        )]
         let mut input: Vec<Error> = Vec::new();
         let mut faults: Vec<Error> = Vec::new();
         #[cfg(feature = "oracle")]
