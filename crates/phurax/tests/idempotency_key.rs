@@ -687,9 +687,10 @@ async fn redis_bytes_are_bounded_per_caller_and_in_total() {
                 .extension(TestIdentity),
         )
     };
-    // A caller's share holds one receipt (about 600 bytes with the key
-    // and the 256 bytes counted per key), not two.
-    let app = start(1100, 1 << 20).await;
+    // Sealed, a receipt counts about 650 bytes (with the key and the 256
+    // bytes per key) and a running request about 470. A caller's share holds
+    // a receipt and a running request, not two receipts.
+    let app = start(1200, 1 << 20).await;
     let alice = unique("alice");
     let (k1, p1) = (unique("key"), payment(&unique("r")));
     let first = pay(&app, "/payments", Some(&alice), Some(&k1), &p1).await;
@@ -702,8 +703,9 @@ async fn redis_bytes_are_bounded_per_caller_and_in_total() {
     let replay = pay(&app, "/payments", Some(&alice), Some(&k1), &p1).await;
     assert_eq!(replay.headers()["idempotent-replayed"], "true");
 
-    // The whole store holds about two receipts: then new keys get 503.
-    let app = start(1 << 20, 1300).await;
+    // The whole store holds two receipts, and no running request next to
+    // them: then new keys get 503.
+    let app = start(1 << 20, 1500).await;
     let mut kept = Vec::new();
     let refused = loop {
         let (who, key, p) = (unique("u"), unique("key"), payment(&unique("r")));
