@@ -196,7 +196,10 @@ pub fn inventory(config: Option<&Config>) -> Vec<CryptoAsset> {
         .unwrap_or_default();
     let configured = |section: &str| config.is_some_and(|c| c.contains(section));
     let mut out = tls(network.post_quantum);
-    out.extend(tokens_and_sessions(configured("auth.session")));
+    out.extend(tokens_and_sessions(
+        configured("auth.session"),
+        only_ml_dsa_tokens(config),
+    ));
     out.extend(proofs(configured("auth.passkeys"), configured("auth.dpop")));
     out.extend(webhook_signatures(config));
     out.extend(hashes(configured("auth.api_keys")));
@@ -269,10 +272,7 @@ fn proofs(passkeys: bool, dpop: bool) -> Vec<CryptoAsset> {
                 "auth.passkeys",
                 0,
             )
-            .waiting(
-                "authenticators and browsers offer no post-quantum passkeys yet (COSE ML-DSA is \
-                 a draft)",
-            ),
+            .waiting("authenticators and browsers offer no post-quantum passkeys yet"),
         );
     }
     if cfg!(feature = "oidc") && dpop {
@@ -284,7 +284,7 @@ fn proofs(passkeys: bool, dpop: bool) -> Vec<CryptoAsset> {
                 "auth.dpop",
                 0,
             )
-            .waiting("no post-quantum JOSE algorithm (ML-DSA) is standardised yet"),
+            .waiting("Phurax verifies no ML-DSA proofs yet (RFC 9964)"),
         );
     }
     out
@@ -513,25 +513,49 @@ fn key_exchange(group: &str) -> CryptoAsset {
     CryptoAsset::new(group, primitive, purpose, TLS_SOURCE, level)
 }
 
+/// Whether every identity provider is set to `post_quantum = "require"`.
+fn only_ml_dsa_tokens(config: Option<&Config>) -> bool {
+    let Some(oidc) = config.and_then(|c| c.get_section::<Value>("auth.oidc").ok()) else {
+        return false;
+    };
+    let requires = |provider: &Value| provider["post_quantum"] == "require";
+    let further = oidc["issuers"].as_object();
+    requires(&oidc) && further.is_none_or(|all| all.values().all(requires))
+}
+
 /// Access token signatures and, with `[auth.session]`, browser sessions.
-fn tokens_and_sessions(sessions: bool) -> Vec<CryptoAsset> {
+fn tokens_and_sessions(sessions: bool, only_ml_dsa: bool) -> Vec<CryptoAsset> {
     if !cfg!(feature = "oidc") {
         return Vec::new();
     }
     let mut out = vec![
         CryptoAsset::new(
-            "RS256, RS384, RS512, PS256, PS384, PS512, ES256, ES384, EdDSA",
+            "ML-DSA-44, ML-DSA-65, ML-DSA-87",
             "signature",
-            "verifying access tokens (JWT); HS* and none are refused",
+            "verifying access tokens (JWT) with post-quantum signatures",
             "oidc",
-            0,
+            // Of the weakest one accepted, ML-DSA-44.
+            2,
         )
-        .detail(
-            "the identity provider chooses the algorithm; post-quantum JWT signatures \
-             (ML-DSA) are not standardised yet",
-        )
-        .waiting("ML-DSA for JOSE is not standardised yet; the identity provider signs"),
+        .detail("RFC 9964; the identity provider chooses the algorithm"),
     ];
+    if !only_ml_dsa {
+        out.push(
+            CryptoAsset::new(
+                "RS256, RS384, RS512, PS256, PS384, PS512, ES256, ES384, EdDSA",
+                "signature",
+                "verifying access tokens (JWT); HS* and none are refused",
+                "oidc",
+                0,
+            )
+            .detail("the identity provider chooses the algorithm")
+            .external(
+                "the identity provider signs: once it uses ML-DSA (RFC 9964), set \
+                 `post_quantum = \"require\"` under [auth.oidc] and every \
+                 [auth.oidc.issuers.<name>]",
+            ),
+        );
+    }
     if sessions {
         out.push(CryptoAsset::new(
             "AES-256-GCM",
@@ -696,6 +720,27 @@ mod tests {
         assert!(blocking.iter().all(|a| a.source == "network.post_quantum"));
         let require = inventory(Some(&config("[network]\npost_quantum = \"require\"")));
         assert!(require.iter().all(|a| !a.blocks_migration()));
+    }
+
+    #[cfg(feature = "oidc")]
+    #[test]
+    fn classical_token_signatures_count_until_every_provider_requires_ml_dsa() {
+        let provider = |name: &str, extra: &str| {
+            format!("[auth.oidc{name}]\nissuer = \"https://idp{name}.example\"\n{extra}\n")
+        };
+        let require = "post_quantum = \"require\"";
+        let weak = |toml: &str| {
+            let all = inventory(Some(&config(toml)));
+            assert!(all.iter().any(|a| a.source == "oidc" && a.quantum_safe()));
+            all.into_iter()
+                .find(|a| a.source == "oidc" && !a.quantum_safe())
+        };
+        let default = weak(&provider("", "")).unwrap();
+        assert_eq!(default.migration.kind(), "external");
+        assert_eq!(weak(&provider("", require)), None);
+        let partner = |extra| provider("", require) + &provider(".issuers.partner", extra);
+        assert!(weak(&partner("")).is_some());
+        assert_eq!(weak(&partner(require)), None);
     }
 
     #[cfg(feature = "webhooks")]

@@ -142,8 +142,15 @@ components – each with a message that says how to fix it.
 
 The `oidc` extension verifies bearer tokens against your identity provider's JWKS:
 
-- only asymmetric algorithms (RS\*, PS\*, ES\*, EdDSA) – `HS*` and `none` are rejected, which rules
-  out algorithm-confusion attacks;
+- only asymmetric algorithms (RS\*, PS\*, ES\*, EdDSA, ML-DSA) – `HS*` and `none` are rejected, which
+  rules out algorithm-confusion attacks;
+- post-quantum signatures: tokens signed with ML-DSA-44, ML-DSA-65 or ML-DSA-87 (RFC 9964, `AKP`
+  keys in the JWKS) are accepted without configuration. Once your identity provider signs with
+  ML-DSA, set `auth.oidc.post_quantum = "require"` (and the same for each
+  `[auth.oidc.issuers.<name>]`): classical signatures are then refused, even with a key the
+  provider still publishes. The tokens are larger (an ML-DSA-65 signature adds about 4.4 KB to
+  every request); check the header limits of proxies in front of the application. DPoP proofs
+  and passkeys still use classical signatures;
 - issuer, expiry and not-before always checked;
 - outside dev/test `auth.oidc.audience` is mandatory and tokens must carry a matching `aud`, so
   tokens issued to other clients of the same identity provider are rejected;
@@ -3012,8 +3019,9 @@ pub struct Customer {
   returns the same list.
 - **Quantum readiness.** Every algorithm a quantum computer breaks says what replacing it takes:
   `FIX` (this application can, and how: `[network] post_quantum = "require"`, `whsec_` instead of
-  `whsk_` webhook keys), `WAIT` (no post-quantum replacement yet: JWT and DPoP signatures, passkeys)
-  or `EXT` (others decide: certificates of the servers it calls, Ed25519 webhooks from a sender).
+  `whsk_` webhook keys), `WAIT` (no post-quantum replacement yet: DPoP proofs, passkeys) or `EXT` (others
+  decide: the identity provider that signs access tokens, certificates of the servers it calls,
+  Ed25519 webhooks from a sender).
   Its own `[server.tls]` certificates count by their algorithm: ML-DSA from `cargo-phurax pki` is
   quantum-safe, classical ones are `FIX`. A file counts as ML-DSA only when the first certificate's
   key is ML-DSA and every certificate in it is signed with ML-DSA (a classical key signed by an
@@ -4200,6 +4208,7 @@ with the name of the variable to set.
 | `auth.oidc.issuer`     | Keycloak Dev Service in dev/test; `https` required in prod |
 | `auth.oidc.audience`   | required in prod                         |
 | `auth.oidc.id_token_clients` | `[auth.session] client_id` when sessions are on; otherwise required outside dev/test (`[]`: off) |
+| `auth.oidc.post_quantum` | `allow`; `require`: only tokens signed with ML-DSA |
 | `devservices.enabled`  | `true`                                   |
 | `openapi.public`       | `true` in dev/test; `false` in prod (`/q/openapi` answers `401` without a login) |
 | `openapi.swagger_ui`   | `true` in dev/test, `false` in prod      |
@@ -4657,7 +4666,7 @@ cargo-phurax kube --image ghcr.io/acme/orders:1.4.0 --namespace shop \
 Next:
 
 - **Security**
-  - Post-quantum signatures (ML-DSA) for access tokens, once JOSE standardises them
+  - Post-quantum signatures (ML-DSA) for DPoP proofs
 
 ## License
 
