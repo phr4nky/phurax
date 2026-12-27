@@ -3221,9 +3221,9 @@ A [skill](https://agentskills.io) is a folder of instructions an agent loads whe
 for it. The Phurax skill teaches an agent the whole loop, from a new project to a deployed one:
 
 ```sh
-cargo-phurax skill              # into .claude/skills/phurax of this project (new projects have it)
-cargo-phurax skill --global     # for all your projects: ~/.claude/skills/phurax
-cargo-phurax skill --dir .agents/skills   # any other skills directory
+cargo-phurax skill              # this project: .claude/skills (Claude Code) and .agents/skills (Codex)
+cargo-phurax skill --global     # all your projects: the same directories in your home
+cargo-phurax skill --dir DIR    # only into another skills directory
 ```
 
 - **A short guide** (`SKILL.md`): the workflow, which access rule to choose, the rules the build

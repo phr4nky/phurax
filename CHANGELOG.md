@@ -7,6 +7,8 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- Skill recipe `post_quantum.rs`: a REST API with post-quantum TLS, sealed values and tokens; it
+  runs in the tests with the configuration it shows.
 - Post-quantum access tokens: tokens and ID tokens signed with ML-DSA-44, ML-DSA-65 or ML-DSA-87
   (RFC 9964, `AKP` keys in the JWKS) are verified. `[auth.oidc] post_quantum = "require"`, also per
   `[auth.oidc.issuers.<name>]`, refuses classical signatures; the default `"allow"` accepts both.
@@ -506,6 +508,9 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
+- `cargo-phurax new` and `cargo-phurax skill` install the skill for Codex as well
+  (`.agents/skills`, next to `.claude/skills`; `--global`: both in the home directory). `--dir`
+  still writes only to the directory it names.
 - **Breaking:** `phurax_client::AddressPolicy` has a new public field `proxy`; struct literals
   without `..Default::default()` must add `proxy: None`.
 - Streams, sockets and streamed agent runs opened with an identity-provider (OIDC) browser session

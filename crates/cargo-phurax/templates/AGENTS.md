@@ -2,10 +2,11 @@
 
 This is a [Phurax](https://github.com/phr4nky/phurax) application. Notes for AI coding agents.
 
-**Read the Phurax skill first:** `.claude/skills/phurax/SKILL.md`. It has the workflow, recipes
-that are compiled and tested with the framework (`recipes/`), every feature with its exact
-attribute and config key (`references/reference.md`) and the fixes for build errors
-(`references/errors.md`). `cargo-phurax skill` updates it.
+**Read the Phurax skill first:** `.agents/skills/phurax/SKILL.md` (the same files are in
+`.claude/skills/phurax`). It has the workflow, recipes that are compiled and tested with the
+framework (`recipes/`: REST, pagination, post-quantum cryptography, databases, gRPC, …), every
+feature with its exact attribute and config key (`references/reference.md`) and the fixes for
+build errors (`references/errors.md`). `cargo-phurax skill` updates both copies.
 
 ## Commands
 Call the CLI as `cargo-phurax <command>`, never `cargo phurax <command>`: in a checkout someone

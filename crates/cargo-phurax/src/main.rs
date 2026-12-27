@@ -236,12 +236,14 @@ enum Cmd {
         quantum: bool,
     },
     /// Install the Phurax skill for coding agents (guide, reference, tested
-    /// recipes) into .claude/skills of this project.
+    /// recipes) into .claude/skills (Claude Code) and .agents/skills (Codex)
+    /// of this project.
     Skill {
-        /// Install for all projects of this user (~/.claude/skills).
+        /// Install for all projects of this user (~/.claude/skills and
+        /// ~/.agents/skills).
         #[arg(long)]
         global: bool,
-        /// Another skills directory, e.g. `.agents/skills`.
+        /// Only into this skills directory, e.g. `.agents/skills`.
         #[arg(long, value_name = "DIR")]
         dir: Option<PathBuf>,
     },
@@ -1093,17 +1095,7 @@ fn main() {
         Cmd::Dev { bin } => dev(bin.as_deref()),
         Cmd::Routes { json } => routes(json),
         Cmd::Verify { quantum } => verify(quantum),
-        Cmd::Skill { global, dir } => skill::skills_dir(global, dir.as_deref())
-            .and_then(|skills| skill::install(&skills))
-            .map(|target| {
-                println!(
-                    "Installed the Phurax skill in {} ({} files).\nAgents that read skills from \
-                     this directory now know how to build with Phurax; run the command again \
-                     after updating cargo-phurax.",
-                    target.display(),
-                    skill::FILES.len()
-                )
-            }),
+        Cmd::Skill { global, dir } => install_skill(global, dir.as_deref()),
         Cmd::Proto { output } => proto(&output),
         Cmd::Sbom {
             output,
@@ -1420,6 +1412,22 @@ fn phurax_dependency(source: &Source, features: &[&str]) -> Result<String> {
     Ok(table.to_string())
 }
 
+/// `cargo-phurax skill`.
+fn install_skill(global: bool, dir: Option<&Path>) -> Result<()> {
+    for skills in skill::skills_dirs(global, dir)? {
+        println!(
+            "Installed the Phurax skill in {} ({} files).",
+            skill::install(&skills)?.display(),
+            skill::FILES.len()
+        );
+    }
+    println!(
+        "Agents that read skills from there now know how to build with Phurax; run the command \
+         again after updating cargo-phurax."
+    );
+    Ok(())
+}
+
 fn new_project(name: &str, ext: &[String], source: &Source) -> Result<()> {
     if !valid_name(name) {
         bail!(
@@ -1470,7 +1478,9 @@ serde_json = "1"
     )?;
     // Claude Code reads CLAUDE.md; one source for all agents.
     fsx::write(dir.join("CLAUDE.md"), "@AGENTS.md\n")?;
-    skill::install(&dir.join(skill::PROJECT_DIR))?;
+    for skills in skill::DIRS {
+        skill::install(&dir.join(skills))?;
+    }
     fsx::write(
         dir.join(".gitignore"),
         include_str!("../templates/gitignore"),
@@ -1486,7 +1496,7 @@ serde_json = "1"
     }
     println!(
         "Created {name}.\n\n  cd {name}\n  cargo-phurax dev\n\nThen open http://127.0.0.1:8080/hello/world\n\n\
-         Coding agents: AGENTS.md and the Phurax skill (.claude/skills/phurax) are in the project;\n\
+         Coding agents: AGENTS.md and the Phurax skill are in the project (Claude Code, Codex);\n\
          `cargo-phurax verify` checks their work."
     );
     Ok(())
@@ -4348,6 +4358,15 @@ mod tests {
             let git = std::fs::read_to_string(root.join("shop/.gitignore")).unwrap();
             for line in [".env", ".env.*", "/pki/", "*.key"] {
                 assert!(git.lines().any(|l| l == line), ".gitignore: {line}");
+            }
+            // Claude Code and Codex each find the skill where they look.
+            for skills in super::skill::DIRS {
+                assert!(
+                    root.join("shop")
+                        .join(skills)
+                        .join("phurax/SKILL.md")
+                        .is_file()
+                );
             }
             // A project directory planted as a link is refused.
             let elsewhere = root.join("elsewhere");
