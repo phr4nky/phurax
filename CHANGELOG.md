@@ -2410,6 +2410,10 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- Audit events are no longer lost when a library on the same thread has just asked whether a
+  disabled log target is enabled (`log::log_enabled!`, e.g. in HTTP and database clients). The
+  next `phurax::audit` event could be missing from the log, the audit trail and the security
+  event stream.
 - WebTransport builds again with h3-webtransport 0.1.3 (stream classification moved to
   `BiStreamResolver`); the first frame of a new stream is now read in its own task, bounded by
   the idle timeout, so a silent stream holds up no other stream.

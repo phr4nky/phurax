@@ -347,13 +347,7 @@ pub fn init_logging(config: &Config) -> Result<()> {
     let mut layers = vec![fmt];
     // `phurax::audit` events also go to the audit trail, when one runs. Its
     // own filter keeps every other callsite as cheap as before.
-    layers.push(
-        AuditForward
-            .with_filter(tracing_subscriber::filter::filter_fn(|m| {
-                m.target() == "phurax::audit"
-            }))
-            .boxed(),
-    );
+    layers.push(AuditForward.with_filter(AuditOnly).boxed());
     #[cfg(feature = "otel")]
     if let Some(otel) = otel::layer::<Registry>(config)? {
         layers.push(otel.with_filter(filter()).boxed());
@@ -378,6 +372,37 @@ pub fn init_logging(config: &Config) -> Result<()> {
     // `try_init` fails if a subscriber already exists (e.g. in tests); that is fine.
     let _ = tracing_subscriber::registry().with(layers).try_init();
     Ok(())
+}
+
+/// Lets only `phurax::audit` events through, and has every layer's filter
+/// evaluated again for each of them.
+///
+/// A library that only asks whether a log target is enabled
+/// (`log::log_enabled!`) leaves the "disabled" answer of the per-layer
+/// filters behind on its thread. An event whose callsite is always enabled
+/// does not ask the filters again, takes that answer for its own and is
+/// lost. `Interest::sometimes` makes it ask.
+struct AuditOnly;
+
+impl<S> tracing_subscriber::layer::Filter<S> for AuditOnly {
+    fn enabled(
+        &self,
+        meta: &tracing::Metadata<'_>,
+        _: &tracing_subscriber::layer::Context<'_, S>,
+    ) -> bool {
+        meta.target() == "phurax::audit"
+    }
+
+    fn callsite_enabled(
+        &self,
+        meta: &'static tracing::Metadata<'static>,
+    ) -> tracing::subscriber::Interest {
+        if meta.target() == "phurax::audit" {
+            tracing::subscriber::Interest::sometimes()
+        } else {
+            tracing::subscriber::Interest::never()
+        }
+    }
 }
 
 /// Hands `phurax::audit` events to [`phurax_core::audit::forward`].

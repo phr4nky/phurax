@@ -3723,6 +3723,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "axum",
+ "log",
  "metrics",
  "metrics-exporter-prometheus",
  "opentelemetry",
