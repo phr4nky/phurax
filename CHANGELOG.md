@@ -7,6 +7,7 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- Documentation in `docs/`, one page per topic; the README is a short overview that links them.
 - Post-quantum access tokens: tokens and ID tokens signed with ML-DSA-44, ML-DSA-65 or ML-DSA-87
   (RFC 9964, `AKP` keys in the JWKS) are verified. `[auth.oidc] post_quantum = "require"`, also per
   `[auth.oidc.issuers.<name>]`, refuses classical signatures; the default `"allow"` accepts both.

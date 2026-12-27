@@ -24,7 +24,7 @@
 //! }
 //! ```
 //!
-//! See the README for the full guide.
+//! See `docs/` in the repository for the full guide.
 
 // The standard gRPC services use the crate's own macros, which name `::phurax`.
 extern crate self as phurax;
