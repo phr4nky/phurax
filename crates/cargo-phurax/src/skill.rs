@@ -11,8 +11,10 @@ use anyhow::{Context, Result, bail};
 /// Directory name of the skill.
 pub const NAME: &str = "phurax";
 
-/// Where Claude Code looks for the skills of a project.
-pub const PROJECT_DIR: &str = ".claude/skills";
+/// Where coding agents look for skills, in a project and in the user's home:
+/// Claude Code in the first, Codex and others that follow the open layout in
+/// the second. Neither reads the other's.
+pub const DIRS: [&str; 2] = [".claude/skills", ".agents/skills"];
 
 /// The files of the skill: path inside the skill directory → content.
 pub const FILES: &[(&str, &str)] = &[
@@ -33,6 +35,10 @@ pub const FILES: &[(&str, &str)] = &[
     (
         "recipes/pagination.rs",
         include_str!("../skill/recipes/pagination.rs"),
+    ),
+    (
+        "recipes/post_quantum.rs",
+        include_str!("../skill/recipes/post_quantum.rs"),
     ),
     (
         "recipes/postgres.rs",
@@ -58,19 +64,19 @@ pub const FILES: &[(&str, &str)] = &[
     ),
 ];
 
-/// The directory that holds skills: `--dir`, the user's home with
-/// `--global`, else the project.
-pub fn skills_dir(global: bool, dir: Option<&Path>) -> Result<PathBuf> {
+/// The directories that hold skills: `--dir`, else [`DIRS`] of the user's
+/// home with `--global`, else of the project.
+pub fn skills_dirs(global: bool, dir: Option<&Path>) -> Result<Vec<PathBuf>> {
     match (dir, global) {
         (Some(_), true) => bail!("use either --global or --dir, not both"),
-        (Some(dir), false) => Ok(dir.to_path_buf()),
+        (Some(dir), false) => Ok(vec![dir.to_path_buf()]),
         (None, true) => {
             let home = std::env::var_os("HOME")
                 .or_else(|| std::env::var_os("USERPROFILE"))
                 .context("cannot find the home directory: pass --dir <skills directory>")?;
-            Ok(PathBuf::from(home).join(PROJECT_DIR))
+            Ok(DIRS.map(|d| Path::new(&home).join(d)).to_vec())
         }
-        (None, false) => Ok(PathBuf::from(PROJECT_DIR)),
+        (None, false) => Ok(DIRS.map(PathBuf::from).to_vec()),
     }
 }
 
@@ -334,13 +340,13 @@ mod tests {
     #[test]
     fn where_skills_go() {
         assert_eq!(
-            skills_dir(false, None).unwrap(),
-            PathBuf::from(".claude/skills")
+            skills_dirs(false, None).unwrap(),
+            [".claude/skills", ".agents/skills"].map(PathBuf::from)
         );
         assert_eq!(
-            skills_dir(false, Some(Path::new(".agents/skills"))).unwrap(),
-            PathBuf::from(".agents/skills")
+            skills_dirs(false, Some(Path::new("other/skills"))).unwrap(),
+            [PathBuf::from("other/skills")]
         );
-        assert!(skills_dir(true, Some(Path::new("x"))).is_err());
+        assert!(skills_dirs(true, Some(Path::new("x"))).is_err());
     }
 }

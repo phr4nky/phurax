@@ -32,6 +32,7 @@ tracing-subscriber.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
+log = "0.4"
 opentelemetry_sdk = { workspace = true, features = ["metrics", "testing"] }
 
 [lints]

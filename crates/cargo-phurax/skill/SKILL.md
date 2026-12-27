@@ -1,6 +1,6 @@
 ---
 name: phurax
-description: Build, extend, test and deploy backend services in Rust with Phurax, the security-first framework (REST, gRPC, messaging, scheduled jobs, PostgreSQL, MySQL, SQLite, SQL Server, Oracle, MongoDB, Cassandra, MCP servers). Use it whenever the project depends on `phurax` (Cargo.toml, phurax.toml), or the user asks for a new service, API, microservice, backend or MCP server in Rust, or wants an endpoint, consumer, job, entity or access rule added to one. Also use it for Phurax compile errors and for "is this endpoint protected?" questions.
+description: Build, extend, test and deploy backend services in Rust with Phurax, the security-first framework (REST, GraphQL, gRPC, WebSockets, messaging, jobs, SQL and NoSQL databases, MCP servers, post-quantum cryptography: ML-KEM, ML-DSA). Use it whenever the project depends on `phurax` (Cargo.toml, phurax.toml), or the user asks for a new service, API, microservice, backend or MCP server in Rust, or wants an endpoint, consumer, job, entity or access rule added to one. Also use it for Phurax compile errors and for "is this endpoint protected?" questions.
 ---
 
 # Building services with Phurax
@@ -37,6 +37,7 @@ cargo-phurax verify --quantum               # also: no replaceable quantum-vulne
 | REST endpoints, config, validation, errors, access rules, a policy per resource, middleware, lost updates (`If-Match`) | `oidc` as soon as an endpoint is protected | `recipes/rest.rs` |
 | Tests through HTTP with a test identity, without Docker | none | `recipes/api_test.rs` |
 | A list endpoint with pages (keyset pagination, sealed cursors, `Link` headers) | `pagination` | `recipes/pagination.rs` |
+| Post-quantum cryptography: TLS, sealed values, tokens, and the check that proves it | `oidc`, `encryption` | `recipes/post_quantum.rs` |
 | Tables, queries, migrations, data per tenant | `postgres` (or `mysql`, `sqlite`, `mssql`, `oracle`, `mongodb`, `cassandra`: one per project, see "Persistence" in `references/reference.md`) | `recipes/postgres.rs` (on another SQL database only the placeholders differ) |
 | Events between services, scheduled jobs | `nats` or `kafka` | `recipes/events_jobs.rs` |
 | gRPC, unary and streaming | `grpc` | `recipes/grpc.rs` |

@@ -8,6 +8,8 @@ All notable changes to this project are documented here. The format follows
 ### Added
 
 - Documentation in `docs/`, one page per topic; the README is a short overview that links them.
+- Skill recipe `post_quantum.rs`: a REST API with post-quantum TLS, sealed values and tokens; it
+  runs in the tests with the configuration it shows.
 - Post-quantum access tokens: tokens and ID tokens signed with ML-DSA-44, ML-DSA-65 or ML-DSA-87
   (RFC 9964, `AKP` keys in the JWKS) are verified. `[auth.oidc] post_quantum = "require"`, also per
   `[auth.oidc.issuers.<name>]`, refuses classical signatures; the default `"allow"` accepts both.
@@ -507,6 +509,9 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
+- `cargo-phurax new` and `cargo-phurax skill` install the skill for Codex as well
+  (`.agents/skills`, next to `.claude/skills`; `--global`: both in the home directory). `--dir`
+  still writes only to the directory it names.
 - **Breaking:** `phurax_client::AddressPolicy` has a new public field `proxy`; struct literals
   without `..Default::default()` must add `proxy: None`.
 - Streams, sockets and streamed agent runs opened with an identity-provider (OIDC) browser session
@@ -2411,6 +2416,10 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- Audit events are no longer lost when a library on the same thread has just asked whether a
+  disabled log target is enabled (`log::log_enabled!`, e.g. in HTTP and database clients). The
+  next `phurax::audit` event could be missing from the log, the audit trail and the security
+  event stream.
 - WebTransport builds again with h3-webtransport 0.1.3 (stream classification moved to
   `BiStreamResolver`); the first frame of a new stream is now read in its own task, bounded by
   the idle timeout, so a silent stream holds up no other stream.

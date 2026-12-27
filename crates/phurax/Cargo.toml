@@ -368,6 +368,10 @@ name = "skill_recipes"
 required-features = ["security", "testing"]
 
 [[test]]
+name = "skill_recipe_post_quantum"
+required-features = ["encryption", "security", "testing"]
+
+[[test]]
 name = "skill_recipes_compile"
 required-features = ["postgres", "nats", "grpc", "security"]
 
