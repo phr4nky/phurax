@@ -157,7 +157,7 @@ fn status(block: &[u8]) -> u16 {
 
 struct Client {
     conn: quinn::Connection,
-    _endpoint: quinn::Endpoint,
+    endpoint: quinn::Endpoint,
 }
 
 async fn connect(tls: &Tls, port: u16) -> Client {
@@ -210,10 +210,7 @@ async fn try_connect(tls: &Tls, port: u16, ping: bool) -> Result<Client, String>
     control.write_all(&out).await.map_err(|e| e.to_string())?;
     std::mem::forget(control); // the control stream stays open
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    Ok(Client {
-        conn,
-        _endpoint: endpoint,
-    })
+    Ok(Client { conn, endpoint })
 }
 
 impl Client {
@@ -453,7 +450,11 @@ async fn refused_sessions_are_audited_with_the_client_address() {
         .await;
     assert_eq!(status, 403);
     phurax::core::audit::clear_sink(&sink);
-    let seen = seen.lock().unwrap();
+    // The sink is global: only the refusal of this client counts, not one of
+    // a test that runs at the same time.
+    let remote = client.endpoint.local_addr().unwrap().to_string();
+    let mut seen = seen.lock().unwrap();
+    seen.retain(|f| f.get("remote").and_then(|r| r.as_str()) == Some(remote.as_str()));
     assert_eq!(seen.len(), 1, "{seen:?}");
     assert_eq!(
         seen[0].get("client_ip").and_then(|ip| ip.as_str()),
