@@ -7,6 +7,12 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- Post-quantum access tokens: tokens and ID tokens signed with ML-DSA-44, ML-DSA-65 or ML-DSA-87
+  (RFC 9964, `AKP` keys in the JWKS) are verified. `[auth.oidc] post_quantum = "require"`, also per
+  `[auth.oidc.issuers.<name>]`, refuses classical signatures; the default `"allow"` accepts both.
+  The crypto inventory lists ML-DSA for access tokens, and classical token signatures as `EXT`
+  (the identity provider decides) instead of `WAIT`; with `require` at every provider they are gone.
+  `phurax_security::OidcConfig` gains the field `post_quantum`.
 - `[auth.dpop] replay_store = "auto" | "memory" | "session"`: DPoP proofs are remembered in the
   Redis session store when one is configured (`auto`, the default), so a proof is accepted once
   across all instances. `session` requires the Redis session store; Redis down refuses the proof.

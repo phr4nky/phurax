@@ -2663,11 +2663,10 @@ pub(crate) mod tests {
             return;
         };
         let s = oidc_sessions().await;
-        let jwks: crate::JwkSet =
-            serde_json::from_str(include_str!("../tests/fixtures/test-only-jwks.json")).unwrap();
+        let jwks = include_bytes!("../tests/fixtures/test-only-jwks.json");
         let keys = |fetched| crate::Keys {
-            set: jwks.clone(),
             fetched,
+            ..crate::Keys::parse(jwks).unwrap()
         };
         // The JWKS URL does not resolve: every fetch fails.
         *s.verifier.jwks_url.write().await = Some("https://jwks.unreachable.invalid/certs".into());

@@ -7,8 +7,10 @@
 //! continue anonymously and only reach `#[permit_all]` endpoints.
 //!
 //! Hardening built in:
-//! - only asymmetric algorithms (RS*, PS*, ES*, EdDSA); `HS*` and `none` are
-//!   rejected, which rules out algorithm-confusion attacks,
+//! - only asymmetric algorithms (RS*, PS*, ES*, EdDSA, and the post-quantum
+//!   ML-DSA-44/65/87 of RFC 9964); `HS*` and `none` are rejected, which rules
+//!   out algorithm-confusion attacks; `post_quantum = "require"` accepts
+//!   ML-DSA only,
 //! - issuer, expiry and not-before are always checked (30 s leeway),
 //! - outside `dev`/`test` an `audience` is mandatory and the `aud` claim is
 //!   required, so tokens issued to other clients of the same IdP are rejected,
@@ -34,6 +36,7 @@
 //! permissions_claim_wildcards = false             # default: `x:*` / `*` from tokens are ignored
 //! jwks_url = "…"                                  # optional, default from discovery
 //! id_token_clients = ["my-spa"]                   # clients whose ID tokens could reach the API
+//! post_quantum = "allow"                          # default; "require": only ML-DSA signatures
 //! ```
 //!
 //! `id_token_clients` defaults to the `[auth.session] client_id` when
@@ -66,6 +69,7 @@ use serde::Deserialize;
 use tokio::sync::RwLock;
 
 pub mod dpop;
+mod ml_dsa;
 pub mod passkeys;
 pub mod session;
 mod webauthn;
@@ -176,6 +180,23 @@ pub struct OidcConfig {
     /// application does not start.
     #[serde(default)]
     pub id_token_clients: Option<Vec<String>>,
+    /// Which signatures this provider's tokens may have. `"require"`
+    /// refuses all but ML-DSA, so a quantum computer that breaks a
+    /// classical key the provider still publishes cannot forge tokens.
+    /// Every provider under `[auth.oidc.issuers.<name>]` has its own.
+    #[serde(default)]
+    pub post_quantum: PostQuantumSignatures,
+}
+
+/// `auth.oidc.post_quantum`: the token signatures that are accepted.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum PostQuantumSignatures {
+    /// Classical signatures (RSA, ECDSA, EdDSA) and ML-DSA.
+    #[default]
+    Allow,
+    /// Only ML-DSA (RFC 9964): `ML-DSA-44`, `ML-DSA-65`, `ML-DSA-87`.
+    Require,
 }
 
 /// The roles a mapped value grants: one name or a list.
@@ -282,7 +303,107 @@ fn default_leeway() -> u64 {
 
 struct Keys {
     set: JwkSet,
+    /// The `AKP` keys, which `JwkSet` does not read.
+    ml_dsa: Vec<ml_dsa::Key>,
     fetched: Instant,
+}
+
+impl Keys {
+    /// From a JWKS document, fetched now.
+    fn parse(jwks: &[u8]) -> serde_json::Result<Self> {
+        let raw: serde_json::Value = serde_json::from_slice(jwks)?;
+        Ok(Self {
+            ml_dsa: ml_dsa::keys(&raw),
+            set: serde_json::from_slice(jwks)?,
+            fetched: Instant::now(),
+        })
+    }
+
+    /// The key a token names; without a `kid`, the only one for `alg`.
+    fn find(&self, kid: Option<&str>, alg: TokenAlg) -> Option<FoundKey> {
+        fn pick<'a, K>(
+            mut usable: impl Iterator<Item = &'a K>,
+            kid: Option<&str>,
+            id: impl Fn(&K) -> Option<&str>,
+        ) -> Option<&'a K> {
+            match kid {
+                Some(kid) => usable.find(|k| id(k) == Some(kid)),
+                None => usable.next().filter(|_| usable.next().is_none()),
+            }
+        }
+        match alg {
+            TokenAlg::Classical(alg) => {
+                let usable = self.set.keys.iter().filter(|j| signs_with(j, alg));
+                let jwk = pick(usable, kid, |j| j.common.key_id.as_deref())?;
+                Some(
+                    DecodingKey::from_jwk(jwk)
+                        .map(VerifyKey::Classical)
+                        .map_err(|e| Rejected(format!("unusable key: {e}"))),
+                )
+            }
+            TokenAlg::MlDsa(alg) => {
+                let usable = self.ml_dsa.iter().filter(|k| k.alg == alg);
+                let key = pick(usable, kid, |k| k.kid.as_deref())?;
+                Some(Ok(VerifyKey::MlDsa(key.clone())))
+            }
+        }
+    }
+}
+
+/// The signature algorithm of a token.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TokenAlg {
+    Classical(Algorithm),
+    MlDsa(ml_dsa::MlDsa),
+}
+
+impl TokenAlg {
+    /// Empty claim rules for tokens with this algorithm.
+    fn validation(self) -> Validation {
+        match self {
+            Self::Classical(alg) => Validation::new(alg),
+            Self::MlDsa(_) => {
+                // `jsonwebtoken` has no name for ML-DSA. Without an
+                // algorithm it would refuse every token; `VerifyKey::decode`
+                // does not ask it.
+                let mut rules = Validation::new(Algorithm::EdDSA);
+                rules.algorithms.clear();
+                rules
+            }
+        }
+    }
+}
+
+/// What a token's header says.
+struct TokenHeader {
+    alg: TokenAlg,
+    kid: Option<String>,
+    typ: Option<String>,
+}
+
+/// A key of the identity provider that verifies tokens.
+enum VerifyKey {
+    Classical(DecodingKey),
+    MlDsa(ml_dsa::Key),
+}
+
+/// A matching key, or why it cannot be used.
+type FoundKey = std::result::Result<VerifyKey, Rejected>;
+
+impl VerifyKey {
+    /// The claims of a token this key signed, checked as `rules` says.
+    fn decode(
+        &self,
+        token: &str,
+        rules: &Validation,
+    ) -> std::result::Result<serde_json::Value, String> {
+        match self {
+            Self::Classical(key) => jsonwebtoken::decode(token, key, rules)
+                .map(|data| data.claims)
+                .map_err(|e| e.to_string()),
+            Self::MlDsa(key) => key.decode(token, rules),
+        }
+    }
 }
 
 /// The HTTP client for the identity provider: no redirects, `https` only
@@ -526,48 +647,33 @@ impl Verifier {
             .await
             .and_then(|r| r.error_for_status())
             .map_err(|e| Rejected(format!("JWKS fetch failed: {e}")))?;
-        let set: JwkSet = read_capped(res, MAX_IDP_DOCUMENT)
+        let keys = read_capped(res, MAX_IDP_DOCUMENT)
             .await
-            .and_then(|b| serde_json::from_slice(&b).map_err(|e| e.to_string()))
+            .and_then(|b| Keys::parse(&b).map_err(|e| e.to_string()))
             .map_err(|e| Rejected(format!("invalid JWKS: {e}")))?;
-        *self.keys.write().await = Some(Keys {
-            set,
-            fetched: Instant::now(),
-        });
+        *self.keys.write().await = Some(keys);
         Ok(())
     }
 
     async fn key_for(
         &self,
         kid: Option<&str>,
-        alg: Algorithm,
-    ) -> std::result::Result<DecodingKey, Unverified> {
+        alg: TokenAlg,
+    ) -> std::result::Result<VerifyKey, Unverified> {
         // A key whose cache has expired, kept in case the refresh fails.
-        let mut stale: Option<jsonwebtoken::jwk::Jwk> = None;
+        let mut stale: Option<FoundKey> = None;
         for attempt in 0..2 {
             let refresh = {
                 let keys = self.keys.read().await;
                 match keys.as_ref() {
                     None => true,
                     Some(k) => {
-                        let usable: Vec<&jsonwebtoken::jwk::Jwk> =
-                            k.set.keys.iter().filter(|j| signs_with(j, alg)).collect();
-                        let found = match kid {
-                            Some(kid) => usable
-                                .iter()
-                                .find(|j| j.common.key_id.as_deref() == Some(kid))
-                                .copied(),
-                            None if usable.len() == 1 => usable.first().copied(),
-                            None => None,
-                        };
-                        if let Some(jwk) = found {
+                        if let Some(found) = k.find(kid, alg) {
                             if k.fetched.elapsed() < JWKS_TTL {
-                                return DecodingKey::from_jwk(jwk).map_err(|e| {
-                                    Unverified::Invalid(Rejected(format!("unusable key: {e}")))
-                                });
+                                return found.map_err(Unverified::Invalid);
                             }
                             if k.fetched.elapsed() < MAX_STALE {
-                                stale = Some(jwk.clone());
+                                stale = Some(found);
                             }
                         }
                         attempt == 0 && k.fetched.elapsed() > REFRESH_COOLDOWN
@@ -582,7 +688,7 @@ impl Verifier {
                 // The IdP is unreachable: keep accepting tokens signed with a
                 // key we already trusted instead of locking everybody out.
                 return match stale {
-                    Some(jwk) => Self::stale_key(&e.0, &jwk),
+                    Some(key) => Self::stale_key(&e.0, key),
                     None => Err(Unverified::KeysUnavailable(e)),
                 };
             }
@@ -599,7 +705,7 @@ impl Verifier {
             .is_some_and(|k| k.fetched.elapsed() < JWKS_TTL);
         if !fresh {
             return match stale {
-                Some(jwk) => Self::stale_key("the last JWKS fetch failed", &jwk),
+                Some(key) => Self::stale_key("the last JWKS fetch failed", key),
                 None => Err(Unverified::KeysUnavailable(Rejected(
                     "the identity provider's signing keys could not be fetched".into(),
                 ))),
@@ -610,13 +716,9 @@ impl Verifier {
         )))
     }
 
-    fn stale_key(
-        why: &str,
-        jwk: &jsonwebtoken::jwk::Jwk,
-    ) -> std::result::Result<DecodingKey, Unverified> {
+    fn stale_key(why: &str, key: FoundKey) -> std::result::Result<VerifyKey, Unverified> {
         tracing::warn!(error = %why, "JWKS refresh failed; using cached keys");
-        DecodingKey::from_jwk(jwk)
-            .map_err(|e| Unverified::Invalid(Rejected(format!("unusable key: {e}"))))
+        key.map_err(Unverified::Invalid)
     }
 
     /// Verifies a token and maps its claims to a [`Principal`].
@@ -651,12 +753,21 @@ impl Verifier {
     }
 
     async fn verify_own(&self, token: &str) -> std::result::Result<Principal, Unverified> {
-        let header = Self::access_header(token)?;
+        let header = self.access_header(token)?;
         let key = self.key_for(header.kid.as_deref(), header.alg).await?;
         Ok(self.check_access(token, &header, &key)?)
     }
 
-    fn access_header(token: &str) -> std::result::Result<jsonwebtoken::Header, Rejected> {
+    /// The header of a token whose algorithm this provider accepts.
+    fn token_header(&self, token: &str) -> std::result::Result<TokenHeader, Rejected> {
+        if let Some(header) = ml_dsa::header(token) {
+            let (alg, header) = header.map_err(Rejected)?;
+            return Ok(TokenHeader {
+                alg: TokenAlg::MlDsa(alg),
+                kid: header.kid,
+                typ: header.typ,
+            });
+        }
         let header = jsonwebtoken::decode_header(token)
             .map_err(|e| Rejected(format!("malformed token: {e}")))?;
         if !ALLOWED.contains(&header.alg) {
@@ -665,6 +776,22 @@ impl Verifier {
                 header.alg
             )));
         }
+        if self.config.post_quantum == PostQuantumSignatures::Require {
+            return Err(Rejected(format!(
+                "algorithm {:?} is not accepted: post_quantum = \"require\" takes only ML-DSA \
+                 signatures from {}",
+                header.alg, self.config.issuer
+            )));
+        }
+        Ok(TokenHeader {
+            alg: TokenAlg::Classical(header.alg),
+            kid: header.kid,
+            typ: header.typ,
+        })
+    }
+
+    fn access_header(&self, token: &str) -> std::result::Result<TokenHeader, Rejected> {
+        let header = self.token_header(token)?;
         if let Some(typ) = &header.typ {
             let typ = typ.to_ascii_lowercase();
             let typ = typ.strip_prefix("application/").unwrap_or(&typ);
@@ -680,10 +807,10 @@ impl Verifier {
     fn check_access(
         &self,
         token: &str,
-        header: &jsonwebtoken::Header,
-        key: &DecodingKey,
+        header: &TokenHeader,
+        key: &VerifyKey,
     ) -> std::result::Result<Principal, Rejected> {
-        let mut validation = Validation::new(header.alg);
+        let mut validation = header.alg.validation();
         validation.set_issuer(&[self.config.issuer.as_str()]);
         validation.leeway = self.config.leeway;
         validation.validate_nbf = true;
@@ -699,15 +826,15 @@ impl Verifier {
                 validation.validate_aud = false;
             }
         }
-        let data = jsonwebtoken::decode::<serde_json::Value>(token, key, &validation)
+        let claims = key
+            .decode(token, &validation)
             .map_err(|e| Rejected(format!("invalid token: {e}")))?;
         // jsonwebtoken also accepts an array `iss` with one matching element,
         // and an empty `sub`: neither is a token this API should trust.
-        if !data.claims.get("iss").is_some_and(|v| v.is_string()) {
+        if !claims.get("iss").is_some_and(|v| v.is_string()) {
             return Err(Rejected("the iss claim must be a single string".into()));
         }
-        if data
-            .claims
+        if claims
             .get("sub")
             .and_then(|v| v.as_str())
             .is_none_or(|s| s.trim().is_empty())
@@ -716,7 +843,7 @@ impl Verifier {
         }
         // Keycloak marks its tokens with a `typ` claim: `Bearer` for access
         // tokens, `ID`, `Refresh`, `Logout` … for the others.
-        let keycloak_typ = data.claims.get("typ").and_then(|v| v.as_str());
+        let keycloak_typ = claims.get("typ").and_then(|v| v.as_str());
         if let Some(typ) = keycloak_typ
             && !typ.eq_ignore_ascii_case("bearer")
         {
@@ -733,16 +860,14 @@ impl Verifier {
                 t.eq_ignore_ascii_case("at+jwt") || t.eq_ignore_ascii_case("application/at+jwt")
             });
         if !typed_access
-            && let Some(claim) = ID_TOKEN_CLAIMS
-                .iter()
-                .find(|c| data.claims.get(**c).is_some())
+            && let Some(claim) = ID_TOKEN_CLAIMS.iter().find(|c| claims.get(**c).is_some())
         {
             return Err(Rejected(format!(
                 "the token carries the ID-token claim `{claim}`: an ID token is not an access token"
             )));
         }
         // Amazon Cognito names the kind of token.
-        if let Some(token_use) = data.claims.get("token_use")
+        if let Some(token_use) = claims.get("token_use")
             && token_use.as_str() != Some("access")
         {
             return Err(Rejected(format!(
@@ -753,11 +878,9 @@ impl Verifier {
         // in) looks like a minimal access token. For audiences that are
         // clients receiving ID tokens, an access token must show what it is.
         if !typed_access
-            && let Some(client) = self.id_token_client(&data.claims)
-            && !ACCESS_TOKEN_CLAIMS
-                .iter()
-                .any(|c| data.claims.get(*c).is_some())
-            && data.claims.get("token_use").is_none()
+            && let Some(client) = self.id_token_client(&claims)
+            && !ACCESS_TOKEN_CLAIMS.iter().any(|c| claims.get(*c).is_some())
+            && claims.get("token_use").is_none()
         {
             return Err(Rejected(format!(
                 "the token is issued to the client {client:?}, which receives ID tokens, and \
@@ -766,7 +889,7 @@ impl Verifier {
                  set `auth.oidc.id_token_clients = []` or give the API its own audience"
             )));
         }
-        let principal = self.principal(data.claims);
+        let principal = self.principal(claims);
         if self.namespace.is_none() {
             for (what, value) in [
                 ("sub", Some(principal.subject.as_str())),
@@ -802,27 +925,20 @@ impl Verifier {
         if client_id.is_empty() {
             return Err(Rejected("no client id to check the ID token's aud".into()));
         }
-        let header = jsonwebtoken::decode_header(token)
-            .map_err(|e| Rejected(format!("malformed ID token: {e}")))?;
-        if !ALLOWED.contains(&header.alg) {
-            return Err(Rejected(format!(
-                "algorithm {:?} is not accepted",
-                header.alg
-            )));
-        }
+        let header = self.token_header(token)?;
         let key = self
             .key_for(header.kid.as_deref(), header.alg)
             .await
             .map_err(Unverified::into_rejected)?;
-        let mut validation = Validation::new(header.alg);
+        let mut validation = header.alg.validation();
         validation.set_issuer(&[self.config.issuer.as_str()]);
         validation.leeway = self.config.leeway;
         validation.validate_nbf = true;
         validation.set_required_spec_claims(&["exp", "iss", "sub", "aud"]);
         validation.set_audience(&[client_id]);
-        let claims = jsonwebtoken::decode::<serde_json::Value>(token, &key, &validation)
-            .map_err(|e| Rejected(format!("invalid ID token: {e}")))?
-            .claims;
+        let claims = key
+            .decode(token, &validation)
+            .map_err(|e| Rejected(format!("invalid ID token: {e}")))?;
         if !claims.get("iss").is_some_and(|v| v.is_string()) {
             return Err(Rejected("the iss claim must be a single string".into()));
         }
@@ -1435,6 +1551,7 @@ mod devservice {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::ml_dsa::tests::Signer;
 
     /// The identity provider is often reachable through the egress proxy
     /// only: `.invalid` never resolves, so keys prove the proxy was asked.
@@ -1478,6 +1595,7 @@ pub(crate) mod tests {
             shared_subjects: false,
             trust_roles: false,
             id_token_clients: None,
+            post_quantum: PostQuantumSignatures::Allow,
         };
         let network = phurax_core::NetworkConfig {
             proxy: Some(format!("http://127.0.0.1:{port}")),
@@ -1570,6 +1688,7 @@ pub(crate) mod tests {
             shared_subjects: false,
             trust_roles: false,
             id_token_clients: None,
+            post_quantum: PostQuantumSignatures::Allow,
         }
     }
 
@@ -1668,6 +1787,7 @@ pub(crate) mod tests {
             shared_subjects: false,
             trust_roles: false,
             id_token_clients: None,
+            post_quantum: PostQuantumSignatures::Allow,
         });
         let p = v.principal(serde_json::json!({
             "sub": "123", "preferred_username": "alice",
@@ -1796,10 +1916,7 @@ pub(crate) mod tests {
             ),
         ] {
             *provider.jwks_url.write().await = Some("https://unused.invalid/certs".into());
-            *provider.keys.write().await = Some(Keys {
-                set: serde_json::from_str(jwks).unwrap(),
-                fetched: Instant::now(),
-            });
+            *provider.keys.write().await = Some(Keys::parse(jwks.as_bytes()).unwrap());
         }
         v
     }
@@ -1828,21 +1945,143 @@ pub(crate) mod tests {
             // The JWKS URL does not resolve: every refresh fails.
             *v.jwks_url.write().await = Some("https://jwks.unreachable.invalid/certs".into());
             *v.keys.write().await = Some(Keys {
-                set: serde_json::from_str(jwks).unwrap(),
                 fetched,
+                ..Keys::parse(jwks.as_bytes()).unwrap()
             });
             v
         };
+        const RS256: TokenAlg = TokenAlg::Classical(Algorithm::RS256);
         // Positive: past the TTL, within MAX_STALE, the cached key is used.
         let v = verifier(staff, old).await;
-        assert!(v.key_for(Some("test-key"), Algorithm::RS256).await.is_ok());
+        assert!(v.key_for(Some("test-key"), RS256).await.is_ok());
         // Past MAX_STALE: refused.
         let v = verifier(staff, too_old).await;
-        assert!(v.key_for(Some("test-key"), Algorithm::RS256).await.is_err());
+        assert!(v.key_for(Some("test-key"), RS256).await.is_err());
         // The last good set no longer has the key (the IdP withdrew it):
         // refused, however recent that fetch.
         let v = verifier(other, old).await;
-        assert!(v.key_for(Some("test-key"), Algorithm::RS256).await.is_err());
+        assert!(v.key_for(Some("test-key"), RS256).await.is_err());
+    }
+
+    const PQ: &str = "https://pq.example.com";
+
+    /// A provider with an ML-DSA key and, still published, an RSA key.
+    async fn pq_provider(extra: &str) -> Verifier {
+        let config = format!("issuer = \"{PQ}\"\naudience = \"orders\"\n{extra}");
+        let config = toml::from_str(&config).unwrap();
+        let v = Verifier::with_network(config, false, &Default::default()).unwrap();
+        let mut jwks: serde_json::Value =
+            serde_json::from_str(include_str!("../tests/fixtures/test-only-jwks.json")).unwrap();
+        let keys = jwks["keys"].as_array_mut().unwrap();
+        keys.push(Signer::new("ML-DSA-65", 1).jwk("pq"));
+        keys.push(Signer::new("ML-DSA-87", 1).jwk("pq-87"));
+        *v.jwks_url.write().await = Some("https://unused.invalid/certs".into());
+        *v.keys.write().await = Some(Keys::parse(jwks.to_string().as_bytes()).unwrap());
+        v
+    }
+
+    fn pq_claims() -> serde_json::Value {
+        let exp = jsonwebtoken::get_current_timestamp() + 300;
+        serde_json::json!({ "iss": PQ, "sub": "alice", "aud": "orders", "exp": exp })
+    }
+
+    #[tokio::test]
+    async fn ml_dsa_tokens_are_accepted() {
+        use serde_json::json;
+        let v = pq_provider("").await;
+        let idp = Signer::new("ML-DSA-65", 1);
+        let named = json!({ "kid": "pq", "typ": "at+jwt" });
+        let token = idp.token(named, &pq_claims());
+        assert_eq!(v.verify(&token).await.unwrap().subject, "alice");
+        // Without a kid, the only key of that algorithm.
+        let token = idp.token(json!({}), &pq_claims());
+        assert!(v.verify(&token).await.is_ok());
+        let token = Signer::new("ML-DSA-87", 1).token(json!({ "kid": "pq-87" }), &pq_claims());
+        assert!(v.verify(&token).await.is_ok());
+        // Next to them, classical tokens still work, and logins read ID tokens.
+        assert!(v.verify(&sign(Key::Staff, pq_claims())).await.is_ok());
+        let id_token = idp.token(json!({ "kid": "pq" }), &pq_claims());
+        assert!(v.verify_id_token(&id_token, "orders").await.is_ok());
+        assert!(v.verify_id_token(&id_token, "other").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn forged_ml_dsa_tokens_are_refused() {
+        use base64::Engine;
+        use serde_json::json;
+        let v = pq_provider("").await;
+        let idp = Signer::new("ML-DSA-65", 1);
+        let kid = || json!({ "kid": "pq" });
+        let good = idp.token(kid(), &pq_claims());
+        assert!(v.verify(&good).await.is_ok());
+
+        let encode = |v: serde_json::Value| {
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(v.to_string())
+        };
+        let parts: Vec<&str> = good.split('.').collect();
+        let mut admin = pq_claims();
+        admin["sub"] = "admin".into();
+        let with = |name: &str, value: serde_json::Value| {
+            let mut claims = pq_claims();
+            claims[name] = value;
+            idp.token(kid(), &claims)
+        };
+        let rs256 = encode(json!({ "alg": "RS256", "kid": "pq" }));
+        for (what, token) in [
+            (
+                "another key",
+                Signer::new("ML-DSA-65", 2).token(kid(), &pq_claims()),
+            ),
+            (
+                "altered claims",
+                format!("{}.{}.{}", parts[0], encode(admin), parts[2]),
+            ),
+            ("no signature", format!("{}.{}.", parts[0], parts[1])),
+            ("a fourth part", format!("{good}.x")),
+            (
+                "another algorithm's key",
+                Signer::new("ML-DSA-87", 1).token(kid(), &pq_claims()),
+            ),
+            (
+                "the kid of an RSA key",
+                idp.token(json!({ "kid": "test-key" }), &pq_claims()),
+            ),
+            (
+                "an ML-DSA key as RSA",
+                format!("{rs256}.{}.{}", parts[1], parts[2]),
+            ),
+            (
+                "a critical extension",
+                idp.token(json!({ "kid": "pq", "crit": ["x"] }), &pq_claims()),
+            ),
+            (
+                "an ID token type",
+                idp.token(json!({ "kid": "pq", "typ": "id+jwt" }), &pq_claims()),
+            ),
+            ("an ID token", with("nonce", "n".into())),
+            ("expired", with("exp", 1.into())),
+            ("another audience", with("aud", "billing".into())),
+            ("another issuer", with("iss", STAFF.into())),
+            ("an issuer list", with("iss", json!([PQ]))),
+            ("an empty subject", with("sub", " ".into())),
+        ] {
+            assert!(v.verify(&token).await.is_err(), "{what} was accepted");
+        }
+    }
+
+    /// `require` refuses classical signatures although the provider still
+    /// publishes the RSA key that made them: no downgrade.
+    #[tokio::test]
+    async fn requiring_post_quantum_signatures_refuses_classical_ones() {
+        let v = pq_provider("post_quantum = \"require\"").await;
+        let classical = sign(Key::Staff, pq_claims());
+        let err = v.verify(&classical).await.unwrap_err();
+        assert!(err.0.contains("post_quantum"), "{}", err.0);
+        assert!(v.verify_id_token(&classical, "orders").await.is_err());
+        let kid = serde_json::json!({ "kid": "pq" });
+        let token = Signer::new("ML-DSA-65", 1).token(kid, &pq_claims());
+        assert!(v.verify(&token).await.is_ok());
+        assert!(toml::from_str::<OidcConfig>("issuer = \"x\"\npost_quantum = \"on\"").is_err());
     }
 
     pub(crate) enum Key {
