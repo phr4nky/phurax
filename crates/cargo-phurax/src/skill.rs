@@ -186,6 +186,7 @@ mod tests {
                 .collect();
         let mut dirs = vec![
             root.join("crates"),
+            root.join("docs"),
             root.join("examples"),
             root.join(".github"),
         ];

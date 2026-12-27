@@ -3,4 +3,4 @@
 ## Checklist
 - [ ] `cargo fmt`, `cargo clippy --workspace --all-targets --all-features -- -D warnings`, `cargo test --workspace --all-features`
 - [ ] Tests added (security-relevant changes: a test that shows the attack fails)
-- [ ] README / CHANGELOG updated for user-visible changes
+- [ ] `docs/` / CHANGELOG updated for user-visible changes

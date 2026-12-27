@@ -46,7 +46,8 @@ hotfix/*   ──PR──▶  main (urgent fixes only), then back-merge into dev
   `crates/phurax/tests/ui` (`TRYBUILD=overwrite cargo test -p phurax --test ui` regenerates the
   expected output), end-to-end tests in `crates/phurax/tests` or the examples.
 - Security-relevant changes need a test showing the attack is blocked.
-- Update the README and `CHANGELOG.md` for user-visible changes.
+- Update the matching page in `docs/` and `CHANGELOG.md` for user-visible changes. A new page also
+  needs a link in the README. The website is generated from `docs/`.
 - Use conventional commit messages, e.g. `feat(openapi): add query parameter docs`.
 
 ## Design principles

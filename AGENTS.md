@@ -40,6 +40,7 @@ on every backend it touches.
 - Databases: `phurax-core/src/db.rs` is the contract every backend implements (names `phurax::db` exports, stores for outbox, handled messages, cluster locks, API keys, subject keys for `Erasure`); `phurax-sqlx` (PostgreSQL, MySQL, SQLite over one generic core and a `Dialect` per database), `phurax-mssql`, `phurax-oracle`, `phurax-mongodb`, `phurax-cassandra`. The facade picks `phurax::db` in `build.rs` (`cfg(phurax_db = "…")`, `phurax_db_tx` when the backend has transactions); `#[derive(Entity)]` emits only `::phurax::db::…` paths
 - `crates/phurax-{security,redis,openapi,observability,devservices,messaging}` – extensions (`messaging`: NATS/Kafka consumers, `#[consumer]` in `phurax-macros/src/consumer.rs`)
 - `crates/cargo-phurax` – CLI (`new`, `add`, `list`, `dev`, `verify`, `skill`, `routes`, `proto`, `sbom`, `cbom`, `audit`, `kube`, `pki` in `pki.rs`, `aibom`, `third-parties`, `data-map` in `data_map.rs`; the register itself in `phurax/src/third_parties.rs`; `threat-model` in `threat_model.rs`, a table of STRIDE rules over the app's self-report, whose `hardening` section is built in `phurax/src/introspect.rs`; `api-diff` in `api_diff.rs`, fed by the self-report in `phurax/src/app.rs`); templates in `templates/`; the skill for coding agents in `skill/` (recipes compiled by `crates/phurax/tests/skill_recipes*.rs`; `references/reference.md` is a copy of `llms.txt`, kept equal by a test)
+- `docs/` – the documentation, one page per topic, linked from the README; the website is generated from it
 - `examples/` – `hello` (minimal), `users` (Postgres, Redis, OIDC, OpenAPI)
 - `crates/phurax-ai` – MCP server (`mcp.rs`), prompt-injection guards (`guard.rs`); `#[tools]`/`#[tool]` in `phurax-macros/src/tools.rs`
 - `crates/phurax-llm` – LLM gateway `Llm`: providers (`provider.rs`: Anthropic Messages API, OpenAI-compatible, mock), PII placeholders (`pii.rs`), tenant token budgets (`budget.rs`), governance (`governance.rs`, AI-BOM and governance findings in `aibom.rs`), agents and their tool loop (`agent.rs`; `#[agent]` in `phurax-macros/src/agent.rs`), embeddings (`Llm::embed`), test sets and the judge (`eval.rs`)
@@ -64,7 +65,8 @@ on every backend it touches.
 3. **Errors must say how to fix them.** Compile errors (`syn::Error`) and startup errors
    (`Error::Config`) name the attribute, key or environment variable to add.
 4. **Low learning curve.** Prefer one obvious idiom over options. New public API needs a doc
-   comment and, when user-facing, a README entry.
+   comment and, when user-facing, an entry in the matching page of `docs/`. The README stays
+   short: it links every page of `docs/`.
 5. **Keep the build clean**: `cargo fmt`, clippy with `-D warnings`, all tests green. `unsafe` is
    denied workspace-wide.
 6. Use `phurax.toml`, `PHURAX_*` and the `phurax` name consistently.

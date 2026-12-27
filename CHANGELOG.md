@@ -7,6 +7,7 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- Documentation in `docs/`, one page per topic; the README is a short overview that links them.
 - Skill recipe `post_quantum.rs`: a REST API with post-quantum TLS, sealed values and tokens; it
   runs in the tests with the configuration it shows.
 - Post-quantum access tokens: tokens and ID tokens signed with ML-DSA-44, ML-DSA-65 or ML-DSA-87

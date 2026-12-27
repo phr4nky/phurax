@@ -100,7 +100,7 @@ Key facts for code generation:
 
 ## Docs
 
-- [README](https://github.com/phr4nky/phurax/blob/main/README.md): guide and reference
+- [README](https://github.com/phr4nky/phurax/blob/main/README.md): overview, links every page of the documentation
 - [AGENTS.md](https://github.com/phr4nky/phurax/blob/main/AGENTS.md): rules for contributing agents
 - [examples/users](https://github.com/phr4nky/phurax/tree/main/examples/users): complete application
 
