@@ -84,7 +84,12 @@ impl Body {
 }
 
 /// The whole body; an error beyond `limit` bytes.
-pub async fn to_bytes(body: Body, limit: usize) -> Result<Bytes, Error> {
+pub async fn to_bytes(mut body: Body, limit: usize) -> Result<Bytes, Error> {
+    if let Kind::Full(bytes) = &mut body.0
+        && bytes.as_ref().is_none_or(|b| b.len() <= limit)
+    {
+        return Ok(bytes.take().unwrap_or_default());
+    }
     let all = Limited::new(body, limit).collect().await;
     all.map(|all| all.to_bytes()).map_err(Error::new)
 }

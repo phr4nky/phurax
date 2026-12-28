@@ -529,6 +529,12 @@ All notable changes to this project are documented here. The format follows
     routes. An origin that is not allowed gets no CORS header at all.
   - The log event `response failed` for `5xx` comes from `phurax_observability` instead of
     `tower_http::trace::on_failure`, with the fields `status` and `latency_ms`.
+- Requests cost less in the framework: 2.7 instead of 4.4 µs with `log.level = "info"`, 2.1 instead
+  of 2.8 µs with `"error"`. The JSON of a request's span is no longer parsed and rewritten when its
+  status is recorded; metric handles, random bytes for request ids and complete response bodies are
+  reused. Log lines (up to the order of a span's fields), metrics, headers and ETags are the same.
+- `http.request_timeout_secs` counts from the first time a handler waits, so a handler that never
+  waits needs no timer (it could not be interrupted before either).
 - `cargo-phurax new` and `cargo-phurax skill` install the skill for Codex as well
   (`.agents/skills`, next to `.claude/skills`; `--global`: both in the home directory). `--dir`
   still writes only to the directory it names.

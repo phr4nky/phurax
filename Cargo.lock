@@ -3497,6 +3497,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "getrandom 0.4.4",
  "inventory",
  "jiff",
  "phurax-http",

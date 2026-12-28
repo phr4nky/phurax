@@ -27,6 +27,7 @@ regex.workspace = true
 toml.workspace = true
 tracing.workspace = true
 uuid.workspace = true
+getrandom = "0.4"
 tokio = { workspace = true, features = ["sync", "time", "rt"] }
 sqlx = { workspace = true, optional = true }
 redis = { workspace = true, optional = true }
