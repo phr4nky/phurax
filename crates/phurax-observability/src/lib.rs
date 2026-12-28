@@ -41,6 +41,9 @@ pub use metrics;
 #[cfg(feature = "otel")]
 mod otel_metrics;
 
+mod span_fields;
+
+use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
@@ -50,7 +53,7 @@ use phurax_core::{Config, Container, Extension, HealthStatus, Profile, RequestId
 use phurax_http::Router;
 use phurax_http::body::{Body, Bytes, HttpBody};
 use phurax_http::extract::{MatchedPath, Request};
-use phurax_http::http::StatusCode;
+use phurax_http::http::{HeaderValue, StatusCode};
 use phurax_http::middleware::Next;
 use phurax_http::response::{IntoResponse, Response};
 use tracing_subscriber::layer::SubscriberExt;
@@ -190,33 +193,49 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 
 /// Takes the caller's `X-Request-Id` if it is a plain token, or makes one;
 /// puts it into the request and the response.
-async fn request_id(mut req: Request, next: phurax_http::middleware::Next) -> Response {
-    let id = req
-        .headers()
-        .get(RequestId::HEADER)
-        .and_then(|v| v.to_str().ok())
-        .and_then(RequestId::from_header)
-        .unwrap_or_else(RequestId::random);
-    req.extensions_mut().insert(id.clone());
-    let mut response = next.run(req).await;
-    if let Ok(value) = phurax_http::http::HeaderValue::from_str(id.as_str()) {
-        response.headers_mut().insert(RequestId::HEADER, value);
-    }
-    response
+/// The id, the span and the metrics of every request, in one layer.
+struct Observe<F> {
+    make_span: F,
+    metrics: bool,
 }
 
-/// Runs the request in `span`, and what its body does while it is sent; the
-/// span ends with the body.
-async fn in_span(span: tracing::Span, req: Request, next: Next) -> Response {
-    use tracing::Instrument as _;
-    let started = Instant::now();
-    let res = next.run(req).instrument(span.clone()).await;
-    span.in_scope(|| record_response(&res, started.elapsed(), &span));
-    // Nothing runs while a complete body is sent.
-    if res.body().is_complete() {
-        return res;
+impl<F> phurax_http::middleware::Layer for Observe<F>
+where
+    F: Fn(&Request) -> tracing::Span + Send + Sync + 'static,
+{
+    fn call(&self, mut req: Request, next: Next) -> phurax_http::BoxFuture<Response> {
+        use tracing::Instrument as _;
+        let started = Instant::now();
+        let id = req
+            .headers()
+            .get(RequestId::HEADER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(RequestId::from_header)
+            .unwrap_or_else(RequestId::random);
+        req.extensions_mut().insert(id.clone());
+        let span = (self.make_span)(&req);
+        let labels = self.metrics.then(|| {
+            let route = req.extensions().get::<MatchedPath>().cloned();
+            (method_label(req.method()), route)
+        });
+        Box::pin(async move {
+            let mut res = next.run(req).instrument(span.clone()).await;
+            let latency = started.elapsed();
+            if let Some((method, route)) = labels {
+                count_request(method, route, res.status(), latency);
+            }
+            span.in_scope(|| record_response(&res, latency, &span));
+            if let Ok(value) = HeaderValue::from_str(id.as_str()) {
+                res.headers_mut().insert(RequestId::HEADER, value);
+            }
+            // Nothing runs while a complete body is sent; the span of
+            // another body ends with it.
+            if res.body().is_complete() {
+                return res;
+            }
+            res.map(|inner| Body::new(SpannedBody { inner, span }))
+        })
     }
-    res.map(|inner| Body::new(SpannedBody { inner, span }))
 }
 
 /// A body whose stream runs in the request's span.
@@ -390,7 +409,11 @@ pub fn init_logging(config: &Config) -> Result<()> {
     }
     let fmt = tracing_subscriber::fmt::layer();
     let fmt: BoxedLayer = if format == "json" {
-        fmt.json().flatten_event(true).with_filter(filter()).boxed()
+        fmt.json()
+            .flatten_event(true)
+            .fmt_fields(span_fields::SpanFields)
+            .with_filter(filter())
+            .boxed()
     } else {
         fmt.compact().with_filter(filter()).boxed()
     };
@@ -554,10 +577,7 @@ impl Extension for ObservabilityExtension {
     }
 
     fn wrap(&self, router: Router, container: &Arc<Container>) -> Result<Router> {
-        let mut router = router;
-        if container.config().get_or("metrics.enabled", true)? && prometheus().is_some() {
-            router = router.layer(phurax_http::middleware::from_fn(track_metrics));
-        }
+        let metrics = container.config().get_or("metrics.enabled", true)? && prometheus().is_some();
         #[cfg(feature = "otel")]
         let make_span = {
             let incoming = Arc::new(otel::IncomingContext::load(container.config())?);
@@ -565,15 +585,7 @@ impl Extension for ObservabilityExtension {
         };
         #[cfg(not(feature = "otel"))]
         let make_span = request_span as fn(&Request) -> tracing::Span;
-        Ok(router
-            .layer(phurax_http::middleware::from_fn(
-                move |req: Request, next: Next| {
-                    let span = make_span(&req);
-                    in_span(span, req, next)
-                },
-            ))
-            // Outside the trace layer, so the span has the id.
-            .layer(phurax_http::middleware::from_fn(request_id)))
+        Ok(router.layer(Observe { make_span, metrics }))
     }
 
     async fn on_stop(&self) {
@@ -619,37 +631,62 @@ async fn readiness(container: Arc<Container>) -> Response {
 
 /// A bounded label for the HTTP method: clients can send any method token,
 /// and every distinct label value would be a new series kept forever.
-fn method_label(method: &phurax_http::http::Method) -> String {
+fn method_label(method: &phurax_http::http::Method) -> &'static str {
     use phurax_http::http::Method;
     match *method {
-        Method::GET
-        | Method::HEAD
-        | Method::POST
-        | Method::PUT
-        | Method::PATCH
-        | Method::DELETE
-        | Method::OPTIONS
-        | Method::TRACE
-        | Method::CONNECT => method.as_str().to_string(),
-        _ => "other".to_string(),
+        Method::GET => "GET",
+        Method::HEAD => "HEAD",
+        Method::POST => "POST",
+        Method::PUT => "PUT",
+        Method::PATCH => "PATCH",
+        Method::DELETE => "DELETE",
+        Method::OPTIONS => "OPTIONS",
+        Method::TRACE => "TRACE",
+        Method::CONNECT => "CONNECT",
+        _ => "other",
     }
 }
 
-async fn track_metrics(req: Request, next: Next) -> Response {
-    let start = Instant::now();
-    let method = method_label(req.method());
-    let route = req
-        .extensions()
-        .get::<MatchedPath>()
-        .map(|p| p.as_str().to_string())
-        .unwrap_or_else(|| "unmatched".to_string());
-    let response = next.run(req).await;
-    let status = response.status().as_u16().to_string();
-    let labels = [("method", method), ("route", route), ("status", status)];
-    metrics::counter!("http_server_requests_total", &labels).increment(1);
-    metrics::histogram!("http_server_request_duration_seconds", &labels)
-        .record(start.elapsed().as_secs_f64());
-    response
+/// The metrics of one combination of labels.
+type Series = (metrics::Counter, metrics::Histogram);
+/// By method and status, then by route.
+type AllSeries = HashMap<(&'static str, u16), HashMap<Arc<str>, Series>>;
+
+thread_local! {
+    /// The recorder's handles: looking them up
+    /// there costs more than the update. Per thread, so requests do not wait
+    /// for each other; as bounded as the metrics themselves.
+    static SERIES: std::cell::RefCell<AllSeries> = std::cell::RefCell::default();
+}
+
+fn count_request(
+    method: &'static str,
+    route: Option<MatchedPath>,
+    status: StatusCode,
+    latency: std::time::Duration,
+) {
+    let route = route.as_ref().map_or("unmatched", MatchedPath::as_str);
+    let count = |(counter, histogram): &Series| {
+        counter.increment(1);
+        histogram.record(latency.as_secs_f64());
+    };
+    SERIES.with_borrow_mut(|series| {
+        let routes = series.entry((method, status.as_u16())).or_default();
+        if let Some(series) = routes.get(route) {
+            return count(series);
+        }
+        let labels = [
+            ("method", method.to_string()),
+            ("route", route.to_string()),
+            ("status", status.as_u16().to_string()),
+        ];
+        let new = (
+            metrics::counter!("http_server_requests_total", &labels),
+            metrics::histogram!("http_server_request_duration_seconds", &labels),
+        );
+        count(&new);
+        routes.insert(route.into(), new);
+    });
 }
 
 #[cfg(test)]

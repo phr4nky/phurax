@@ -449,10 +449,22 @@ async fn add_etag(res: Response, max: usize) -> Response {
         Ok(b) => b,
         Err(e) => return Error::internal(e).into_response(),
     };
-    parts
-        .headers
-        .insert(header::ETAG, ETag::from_bytes(&bytes).to_header_value());
+    parts.headers.insert(header::ETAG, hashed(&bytes));
     Response::from_parts(parts, Body::from(bytes))
+}
+
+/// `ETag::from_bytes(bytes)` as a header, without the strings in between.
+fn hashed(bytes: &[u8]) -> HeaderValue {
+    use base64::Engine as _;
+    // 22 characters for 128 bits, in quotes.
+    let mut tag = [b'"'; 24];
+    let digest = Sha256::digest(bytes);
+    let written = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .encode_slice(&digest[..HASH_BYTES], &mut tag[1..23]);
+    match (written, HeaderValue::from_bytes(&tag)) {
+        (Ok(22), Ok(value)) => value,
+        _ => ETag::from_bytes(bytes).to_header_value(),
+    }
 }
 
 fn not_modified(res: Response) -> Response {
@@ -496,6 +508,13 @@ mod tests {
         Tag {
             weak,
             opaque: s.as_bytes().into(),
+        }
+    }
+
+    #[test]
+    fn the_automatic_etag_is_the_one_of_from_bytes() {
+        for body in [&b""[..], b"a", &[0xff; 1000]] {
+            assert_eq!(hashed(body), ETag::from_bytes(body).to_header_value());
         }
     }
 

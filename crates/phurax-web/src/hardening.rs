@@ -589,10 +589,18 @@ impl Refusals {
 }
 
 async fn timeout(limit: Duration, req: Request, next: Next) -> Response {
-    let path = req.uri().path().to_string();
-    match tokio::time::timeout(limit, next.run(req)).await {
+    let uri = req.uri().path_and_query().cloned();
+    let mut answer = next.run(req);
+    // Many answers are ready at once and need no timer.
+    let first = std::future::poll_fn(|cx| std::task::Poll::Ready(answer.as_mut().poll(cx))).await;
+    if let std::task::Poll::Ready(res) = first {
+        return res;
+    }
+    match tokio::time::timeout(limit, answer).await {
         Ok(res) => res,
         Err(_) => {
+            // Without the query, which may hold secrets.
+            let path = uri.as_ref().map_or("/", |uri| uri.path());
             tracing::warn!(%path, ?limit, "request timed out");
             Problem::new(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -747,10 +755,10 @@ fn security_headers(cfg: &HeadersConfig, profile: Profile) -> Result<SecurityHea
 async fn apply_headers(headers: &SecurityHeaders, req: Request, next: Next) -> Response {
     let mut res = next.run(req).await;
     let h = res.headers_mut();
+    // Room for all of them and a few of the outer layers at once.
+    h.reserve(headers.fixed.len() + 4);
     for (name, value) in &headers.fixed {
-        if !h.contains_key(name) {
-            h.insert(name.clone(), value.clone());
-        }
+        h.entry(name).or_insert_with(|| value.clone());
     }
     if !h.contains_key(header::CONTENT_SECURITY_POLICY) {
         let html = h
