@@ -514,6 +514,8 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
+- The minimum supported Rust version is 1.95 (was 1.94): Tokio's dependency parking_lot 0.13 needs
+  it.
 - **Breaking:** Phurax has its own HTTP layer on hyper, the crate `phurax-http`, in place of axum and
   tower. The same application answers about 40 % more requests per second and spends 2.8 instead of
   7.0 µs per request in the framework. Controllers do not change. Own routers and middleware
