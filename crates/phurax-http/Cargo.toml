@@ -1,0 +1,33 @@
+[package]
+name = "phurax-http"
+description = "Experiment: Phurax's own routing and middleware on hyper, without axum and tower"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+# An experiment to measure and decide on, not a crate to depend on.
+publish = false
+
+[dependencies]
+bytes = "1"
+http = "1"
+http-body.workspace = true
+http-body-util.workspace = true
+hyper = { workspace = true, features = ["server", "http1", "http2"] }
+percent-encoding = "2"
+phurax-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+axum.workspace = true
+futures-util.workspace = true
+hyper-util = { workspace = true, features = ["server-auto", "service", "tokio", "http1", "http2"] }
+phurax = { workspace = true, features = ["testing"] }
+tokio = { workspace = true, features = ["io-util"] }
+tower = { workspace = true, features = ["util"] }
+
+[lints]
+workspace = true

@@ -51,6 +51,7 @@ on every backend it touches.
 - `crates/phurax/src/deprecation.rs` – `#[api_deprecated]` at runtime (headers, `410` with `[http.deprecation] enforce_sunset`, metric, caller log); attribute checks in `phurax-macros/src/deprecation.rs`, dates and header values in `phurax-web/src/deprecation.rs`
 - `crates/phurax/src/pagination.rs` – keyset pagination (feature `pagination`): `PageRequest<K>` extractor, `Page<T>` responder with `Link` headers, sealed cursors; `#[controller]` marks `RouteInfo::paginated` (OpenAPI `cursor`/`limit`, `__page_schema_of!`)
 - `crates/phurax-trail` – audit trail format (records, chain, ML-DSA-65 checkpoints, verifier), shared by `phurax/src/audit_trail.rs` (writer, fed by a tracing layer in `phurax-observability`) and `cargo-phurax audit-trail`
+- `crates/phurax-http` – experiment, unused and unpublished: own routing and middleware on hyper, and a measurement against axum (results in its `README.md`)
 - `crates/phurax-knowledge` – `Knowledge`: chunking (`chunk.rs`), `KnowledgeStore` with readers and the memory store (`store.rs`), pgvector store (`postgres.rs`)
 
 ## Rules
