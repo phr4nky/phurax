@@ -1675,20 +1675,35 @@ mod tests {
         assert_eq!(out, "[WITHHELD_IMAGE] end");
     }
 
-    /// The image reader stays linear on text made to slow it down.
+    /// The image reader stays linear on text made to slow it down: four
+    /// times the text takes about four times as long (quadratic: sixteen).
+    /// Compared with itself, since a time limit depends on the machine.
     #[test]
     fn reading_images_is_linear() {
         let l = leaks();
-        for text in [
-            "![".repeat(300_000),
-            "![a](".repeat(120_000),
-            "<a ".repeat(200_000),
-            "<a x=\"".repeat(100_000),
-        ] {
+        let time = |text: &str| {
             let started = std::time::Instant::now();
-            let _ = l.redact(&text, None);
-            let _ = l.safe_cut(&text, None);
-            assert!(started.elapsed().as_secs() < 10, "{}", &text[..10]);
+            let _ = l.redact(text, None);
+            let _ = l.safe_cut(text, None);
+            started.elapsed()
+        };
+        for (piece, n) in [
+            ("![", 75_000),
+            ("![a](", 30_000),
+            ("<a ", 50_000),
+            ("<a x=\"", 25_000),
+        ] {
+            let (short, long) = (piece.repeat(n), piece.repeat(4 * n));
+            // Other tests take the processor away at times: one undisturbed
+            // round is enough, quadratic work fails every round.
+            let mut factors = Vec::new();
+            let linear = (0..5).any(|_| {
+                let factor = time(&long).as_secs_f64() / time(&short).as_secs_f64();
+                factors.push(factor);
+                factor < 8.0
+            });
+            println!("{piece}: {factors:.1?}");
+            assert!(linear, "{piece}: {factors:.1?}");
         }
     }
 

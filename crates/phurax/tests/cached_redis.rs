@@ -41,6 +41,11 @@ impl Cards {
     }
 }
 
+/// The caches of a process share one Redis connection, that of the application
+/// started last, and it ends with the runtime of the test that started it.
+/// Each test holds this to its end, so none loses its connection to another.
+static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 async fn keys(redis: &Redis) -> Vec<String> {
     let mut c = redis.connection();
     let mut keys: Vec<String> = c.keys("phurax:*:cache:9:test.card:*").await.unwrap();
@@ -50,6 +55,7 @@ async fn keys(redis: &Redis) -> Vec<String> {
 
 #[tokio::test]
 async fn redis_cache() {
+    let _alone = ONE_AT_A_TIME.lock().await;
     let app = Phurax::builder()
         .config(Config::from_toml_str("", Profile::Test).unwrap())
         .set("server.port", 0i64)
@@ -181,6 +187,7 @@ async fn redis_cache() {
 /// revokes a role) still invalidates the entries other instances stored.
 #[tokio::test]
 async fn invalidation_reaches_redis_from_an_instance_that_never_used_the_cache() {
+    let _alone = ONE_AT_A_TIME.lock().await;
     let app = Phurax::builder()
         .config(Config::from_toml_str("", Profile::Test).unwrap())
         .set("server.port", 0i64)
