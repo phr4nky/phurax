@@ -188,7 +188,8 @@ pub struct OidcConfig {
     pub post_quantum: PostQuantumSignatures,
 }
 
-/// `auth.oidc.post_quantum`: the token signatures that are accepted.
+/// `auth.oidc.post_quantum` and `auth.dpop.post_quantum`: the signatures that
+/// are accepted on tokens and on DPoP proofs.
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum PostQuantumSignatures {
@@ -1122,9 +1123,6 @@ fn understood_binding(cnf: &serde_json::Value) -> bool {
     })
 }
 
-/// The challenge for a missing or invalid DPoP proof (RFC 9449 §7.1).
-const DPOP_CHALLENGE: &str = "DPoP error=\"invalid_dpop_proof\", algs=\"ES256 ES384 RS256 RS384 RS512 PS256 PS384 PS512 EdDSA\"";
-
 /// The middleware: verifies the bearer token, if any, and attaches the
 /// principal. Tokens bound to a key (`cnf.jkt`) need a DPoP proof, tokens
 /// bound to a client certificate (`cnf.x5t#S256`) that certificate; any
@@ -1213,25 +1211,25 @@ async fn check_request(verifier: &Verifier, dpop: &Dpop, mut req: Request, next:
         // A bound token without its proof is as good as stolen.
         ("bearer", Some(_)) => {
             tracing::debug!("a DPoP-bound token was sent as a bearer token");
-            return challenge(DPOP_CHALLENGE);
+            return challenge(dpop.challenge());
         }
         ("bearer", None) if dpop.mode() == DpopMode::Require => {
             tracing::debug!("auth.dpop.mode = require: a token without key binding");
-            return challenge(DPOP_CHALLENGE);
+            return challenge(dpop.challenge());
         }
         ("bearer", None) => {}
         (_, None) => {
             tracing::debug!("the DPoP scheme with a token not bound to a key");
-            return challenge(DPOP_CHALLENGE);
+            return challenge(dpop.challenge());
         }
         (_, Some(jkt)) => {
             let mut proofs = req.headers().get_all("dpop").iter();
             let (Some(proof), None) = (proofs.next(), proofs.next()) else {
                 tracing::debug!("not exactly one DPoP header");
-                return challenge(DPOP_CHALLENGE);
+                return challenge(dpop.challenge());
             };
             let Ok(proof) = proof.to_str() else {
-                return challenge(DPOP_CHALLENGE);
+                return challenge(dpop.challenge());
             };
             let checked = dpop.check(dpop::Proof {
                 proof,
@@ -1253,7 +1251,7 @@ async fn check_request(verifier: &Verifier, dpop: &Dpop, mut req: Request, next:
             };
             if let Err(Rejected(reason)) = checked {
                 tracing::debug!(reason = %phurax_core::log::text(&reason), "DPoP proof rejected");
-                return challenge(DPOP_CHALLENGE);
+                return challenge(dpop.challenge());
             }
         }
     }

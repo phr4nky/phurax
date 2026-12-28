@@ -11,6 +11,7 @@
 //! public_url = "https://api.example.com"  # how clients reach this API (required outside dev/test)
 //! max_age_secs = 60                       # how old a proof may be
 //! replay_store = "auto"                   # "memory" | "session": where seen proofs are shared
+//! post_quantum = "allow"                  # default; "require": only proofs signed with ML-DSA
 //! ```
 //!
 //! The proof is checked as RFC 9449 §4.3 says: one `DPoP` header, a JWT of
@@ -18,7 +19,9 @@
 //! in its header (never a private or symmetric key), for this method and
 //! URL (`htm`, `htu`), recent (`iat`), not seen before (`jti`), for this
 //! token (`ath`), by the key the token is bound to (`cnf.jkt`, the key's
-//! RFC 7638 thumbprint).
+//! RFC 7638 thumbprint). Proofs signed with ML-DSA (RFC 9964, an `AKP` key
+//! in the header) are accepted like the others; `post_quantum = "require"`
+//! accepts only those.
 //!
 //! Seen `jti` values are kept in memory per instance. With
 //! `replay_store = "session"` they are also stored in the session store
@@ -52,7 +55,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::session::SessionStore;
-use crate::{ALLOWED, Rejected};
+use crate::{ALLOWED, PostQuantumSignatures, Rejected, ml_dsa};
 
 /// Whether tokens must be bound to a key.
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
@@ -115,6 +118,10 @@ pub struct DpopConfig {
     /// Where seen proofs are remembered: `auto` (default), `memory` or
     /// `session`.
     pub replay_store: ReplayStore,
+    /// `allow` (default) or `require`: only proofs signed with ML-DSA, so a
+    /// quantum computer that computes a client's classical key from a proof
+    /// cannot use the tokens bound to it.
+    pub post_quantum: PostQuantumSignatures,
 }
 
 impl Default for DpopConfig {
@@ -124,6 +131,7 @@ impl Default for DpopConfig {
             public_url: None,
             max_age_secs: 60,
             replay_store: ReplayStore::Auto,
+            post_quantum: PostQuantumSignatures::Allow,
         }
     }
 }
@@ -138,7 +146,10 @@ const MAX_SEEN: usize = 500_000;
 /// other subjects are not affected.
 const MAX_SEEN_PER_SUBJECT: usize = 20_000;
 /// A proof's most bytes.
-const MAX_PROOF: usize = 8 * 1024;
+///
+/// One signed with ML-DSA-87 has about 11.5 KB: the public key, encoded
+/// twice, and the signature.
+const MAX_PROOF: usize = 16 * 1024;
 /// How far in the future `iat` may be (clock skew).
 const FUTURE_SKEW: u64 = 5;
 /// How much longer than on this instance's clock a proof is kept in the
@@ -336,13 +347,15 @@ pub fn thumbprint(jwk: &Value) -> Option<String> {
         "EC" => json!({"crv": s("crv")?, "kty": "EC", "x": s("x")?, "y": s("y")?}),
         "RSA" => json!({"e": s("e")?, "kty": "RSA", "n": s("n")?}),
         "OKP" => json!({"crv": s("crv")?, "kty": "OKP", "x": s("x")?}),
+        // ML-DSA (RFC 9964): the algorithm belongs to the key.
+        "AKP" => json!({"alg": s("alg")?, "kty": "AKP", "pub": s("pub")?}),
         _ => return None,
     };
     Some(b64(&Sha256::digest(canonical.to_string().as_bytes())))
 }
 
 /// Members only private or symmetric keys have.
-const PRIVATE: &[&str] = &["d", "p", "q", "dp", "dq", "qi", "oth", "k"];
+const PRIVATE: &[&str] = &["d", "p", "q", "dp", "dq", "qi", "oth", "k", "priv"];
 
 fn reject(why: impl Into<String>) -> Rejected {
     Rejected(format!("DPoP proof: {}", why.into()))
@@ -421,6 +434,66 @@ impl Dpop {
         self.config.mode
     }
 
+    /// The challenge for a missing or invalid proof (RFC 9449 §7.1), with the
+    /// algorithms this API accepts.
+    pub(crate) fn challenge(&self) -> &'static str {
+        match self.config.post_quantum {
+            PostQuantumSignatures::Allow => {
+                "DPoP error=\"invalid_dpop_proof\", algs=\"ES256 ES384 RS256 RS384 RS512 PS256 \
+                 PS384 PS512 EdDSA ML-DSA-44 ML-DSA-65 ML-DSA-87\""
+            }
+            PostQuantumSignatures::Require => {
+                "DPoP error=\"invalid_dpop_proof\", algs=\"ML-DSA-44 ML-DSA-65 ML-DSA-87\""
+            }
+        }
+    }
+
+    /// The claims of a proof whose signature the key in its own header made.
+    fn signed_claims(&self, proof: &str, jwk: &Value) -> std::result::Result<Value, Rejected> {
+        // The claims are checked by `check`, not by the JWT rules.
+        let lenient = |alg| {
+            let mut validation = Validation::new(alg);
+            validation.set_required_spec_claims::<&str>(&[]);
+            validation.validate_exp = false;
+            validation.validate_nbf = false;
+            validation.validate_aud = false;
+            validation
+        };
+        if let Some(header) = ml_dsa::header(proof) {
+            let (alg, _) = header.map_err(reject)?;
+            let key = ml_dsa::Key::from_jwk(jwk)
+                .filter(|key| key.alg == alg)
+                .ok_or_else(|| reject("the jwk is no usable key for the proof's algorithm"))?;
+            // `Validation` needs an algorithm; ML-DSA keys carry their own.
+            return key
+                .decode(proof, &lenient(jsonwebtoken::Algorithm::EdDSA))
+                .map_err(|e| reject(format!("signature: {e}")));
+        }
+        let header =
+            jsonwebtoken::decode_header(proof).map_err(|e| reject(format!("malformed: {e}")))?;
+        if self.config.post_quantum == PostQuantumSignatures::Require {
+            return Err(reject(format!(
+                "algorithm {:?} is not accepted: auth.dpop.post_quantum = \"require\" takes only \
+                 ML-DSA signatures",
+                header.alg
+            )));
+        }
+        if !ALLOWED.contains(&header.alg) {
+            return Err(reject(format!(
+                "algorithm {:?} is not accepted",
+                header.alg
+            )));
+        }
+        let jwk = header
+            .jwk
+            .as_ref()
+            .ok_or_else(|| reject("no jwk in the header"))?;
+        let key = DecodingKey::from_jwk(jwk).map_err(|e| reject(format!("unusable jwk: {e}")))?;
+        jsonwebtoken::decode::<Value>(proof, &key, &lenient(header.alg))
+            .map(|token| token.claims)
+            .map_err(|e| reject(format!("signature: {e}")))
+    }
+
     /// The URL a proof for this request must name.
     fn expected_url(
         &self,
@@ -481,27 +554,7 @@ impl Dpop {
         if PRIVATE.iter().any(|m| jwk_raw.get(m).is_some()) {
             return Err(reject("the jwk is a private or symmetric key"));
         }
-        let header =
-            jsonwebtoken::decode_header(p.proof).map_err(|e| reject(format!("malformed: {e}")))?;
-        if !ALLOWED.contains(&header.alg) {
-            return Err(reject(format!(
-                "algorithm {:?} is not accepted",
-                header.alg
-            )));
-        }
-        let jwk = header
-            .jwk
-            .as_ref()
-            .ok_or_else(|| reject("no jwk in the header"))?;
-        let key = DecodingKey::from_jwk(jwk).map_err(|e| reject(format!("unusable jwk: {e}")))?;
-        let mut validation = Validation::new(header.alg);
-        validation.set_required_spec_claims::<&str>(&[]);
-        validation.validate_exp = false;
-        validation.validate_nbf = false;
-        validation.validate_aud = false;
-        let claims = jsonwebtoken::decode::<Value>(p.proof, &key, &validation)
-            .map_err(|e| reject(format!("signature: {e}")))?
-            .claims;
+        let claims = self.signed_claims(p.proof, jwk_raw)?;
         // The key the token is bound to.
         let thumb = thumbprint(jwk_raw).ok_or_else(|| reject("unusable jwk"))?;
         if thumb != p.jkt {
@@ -678,6 +731,7 @@ fn has_dot_segment(path: &str) -> bool {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::ml_dsa::tests::Signer;
     use aws_lc_rs::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair};
     use jsonwebtoken::{Algorithm, EncodingKey, Header};
 
@@ -1096,7 +1150,7 @@ pub(crate) mod tests {
                 key.jkt(),
             ),
             ("not a jwt", "x.y.z".into(), key.jkt()),
-            ("too large", "a".repeat(9000), key.jkt()),
+            ("too large", "a".repeat(MAX_PROOF + 1), key.jkt()),
         ];
         for (what, proof, jkt) in cases {
             assert!(check(&d, &proof, &jkt).is_err(), "{what} was accepted");
@@ -1113,6 +1167,135 @@ pub(crate) mod tests {
         .unwrap();
         assert!(check(&d, &hs, &key.jkt()).is_err());
         let _ = Algorithm::ES256;
+    }
+
+    fn require_ml_dsa() -> Dpop {
+        let config = DpopConfig {
+            public_url: Some("https://api.example.com/v1".into()),
+            post_quantum: PostQuantumSignatures::Require,
+            ..DpopConfig::default()
+        };
+        Dpop::new(config, false).unwrap()
+    }
+
+    /// A client's ML-DSA key as it stands in a proof, without the members
+    /// only a JWKS has.
+    fn proof_jwk(signer: &Signer) -> Value {
+        let full = signer.jwk("");
+        json!({"kty": "AKP", "alg": full["alg"], "pub": full["pub"]})
+    }
+
+    fn ml_dsa_claims() -> Value {
+        json!({
+            "htm": "POST", "htu": "https://api.example.com/v1/orders", "iat": now(),
+            "jti": uuid(), "ath": b64(&Sha256::digest(b"the-token")),
+        })
+    }
+
+    fn ml_dsa_proof(signer: &Signer, jwk: Value) -> String {
+        signer.token(json!({"typ": "dpop+jwt", "jwk": jwk}), &ml_dsa_claims())
+    }
+
+    /// RFC 9964, appendix A.1: the key ids are the keys' thumbprints.
+    #[test]
+    fn ml_dsa_thumbprints_follow_rfc_9964() {
+        let examples: Vec<Value> =
+            serde_json::from_str(include_str!("../tests/fixtures/rfc9964-jose.json")).unwrap();
+        assert_eq!(examples.len(), 3);
+        for example in &examples {
+            let jwk = &example["jwk"];
+            assert_eq!(thumbprint(jwk).as_deref(), jwk["kid"].as_str());
+        }
+    }
+
+    #[test]
+    fn ml_dsa_proofs_pass_once() {
+        for alg in ["ML-DSA-44", "ML-DSA-65", "ML-DSA-87"] {
+            let signer = Signer::new(alg, 7);
+            let jwk = proof_jwk(&signer);
+            let jkt = thumbprint(&jwk).unwrap();
+            for d in [dpop(), require_ml_dsa()] {
+                let proof = ml_dsa_proof(&signer, jwk.clone());
+                check(&d, &proof, &jkt).unwrap_or_else(|e| panic!("{alg}: {}", e.0));
+                let err = check(&d, &proof, &jkt).unwrap_err();
+                assert!(err.0.contains("replayed"), "{alg}: {}", err.0);
+            }
+        }
+    }
+
+    #[test]
+    fn forged_ml_dsa_proofs_are_refused() {
+        let (victim, thief) = (Signer::new("ML-DSA-65", 7), Signer::new("ML-DSA-65", 8));
+        let jwk = proof_jwk(&victim);
+        let jkt = thumbprint(&jwk).unwrap();
+        let with = |name: &str, value: Value| {
+            let mut jwk = jwk.clone();
+            jwk[name] = value;
+            jwk
+        };
+        let good = ml_dsa_proof(&victim, jwk.clone());
+        let (signed, signature) = good.rsplit_once('.').unwrap();
+        let other_claims = {
+            let mut parts = good.split('.');
+            let head = parts.next().unwrap();
+            let mut claims = ml_dsa_claims();
+            claims["htm"] = json!("DELETE");
+            format!("{head}.{}.{signature}", b64(claims.to_string().as_bytes()))
+        };
+        let smaller = Signer::new("ML-DSA-44", 7);
+        let ec = ClientKey::new();
+        let cases = [
+            // The victim's public key is no secret: naming it is not enough.
+            ("signed by a thief", ml_dsa_proof(&thief, jwk.clone())),
+            (
+                "the thief's own key",
+                ml_dsa_proof(&thief, proof_jwk(&thief)),
+            ),
+            ("changed claims", other_claims),
+            ("no signature", format!("{signed}.")),
+            ("cut signature", good[..good.len() - 8].to_string()),
+            (
+                "a private key",
+                ml_dsa_proof(&victim, with("priv", json!("AAAA"))),
+            ),
+            (
+                "a cut key",
+                ml_dsa_proof(&victim, with("pub", json!("AAAA"))),
+            ),
+            ("a key of another set", ml_dsa_proof(&smaller, jwk.clone())),
+            (
+                "an elliptic curve key",
+                ml_dsa_proof(&victim, ec.jwk.clone()),
+            ),
+            (
+                "critical extensions",
+                victim.token(
+                    json!({"typ": "dpop+jwt", "jwk": jwk, "crit": ["x"]}),
+                    &ml_dsa_claims(),
+                ),
+            ),
+            (
+                "another type",
+                victim.token(json!({"typ": "JWT", "jwk": jwk}), &ml_dsa_claims()),
+            ),
+        ];
+        for (what, proof) in cases {
+            assert!(check(&dpop(), &proof, &jkt).is_err(), "{what} was accepted");
+        }
+        assert!(check(&dpop(), &good, &jkt).is_ok());
+    }
+
+    #[test]
+    fn requiring_ml_dsa_refuses_classical_proofs() {
+        let key = ClientKey::new();
+        let proof = key.proof("POST", "https://api.example.com/v1/orders", "the-token");
+        let err = check(&require_ml_dsa(), &proof, &key.jkt()).unwrap_err();
+        assert!(err.0.contains("auth.dpop.post_quantum"), "{}", err.0);
+        assert!(check(&dpop(), &proof, &key.jkt()).is_ok());
+        assert!(!require_ml_dsa().challenge().contains("ES256"));
+        let cfg: DpopConfig = toml::from_str("post_quantum = \"require\"").unwrap();
+        assert_eq!(cfg.post_quantum, PostQuantumSignatures::Require);
+        assert!(toml::from_str::<DpopConfig>("post_quantum = \"on\"").is_err());
     }
 
     #[test]

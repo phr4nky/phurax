@@ -68,6 +68,7 @@ with the name of the variable to set.
 | `auth.oidc.audience`   | required in prod                         |
 | `auth.oidc.id_token_clients` | `[auth.session] client_id` when sessions are on; otherwise required outside dev/test (`[]`: off) |
 | `auth.oidc.post_quantum` | `allow`; `require`: only tokens signed with ML-DSA |
+| `auth.dpop.post_quantum` | `allow`; `require`: only DPoP proofs signed with ML-DSA |
 | `devservices.enabled`  | `true`                                   |
 | `openapi.public`       | `true` in dev/test; `false` in prod (`/q/openapi` answers `401` without a login) |
 | `openapi.swagger_ui`   | `true` in dev/test, `false` in prod      |

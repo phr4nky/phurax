@@ -23,6 +23,7 @@
 //! - Login: access tokens signed with ML-DSA (RFC 9964) are accepted as they
 //!   are. `[auth.oidc] post_quantum = "require"` refuses all others: set it
 //!   only once the identity provider signs with ML-DSA, or nobody gets in.
+//!   DPoP proofs have the same switch under `[auth.dpop]`, for the clients.
 //! - Inbound TLS usually ends at the ingress: it must offer X25519MLKEM768.
 //!   To end it here: `cargo-phurax add tls`; for internal services
 //!   `cargo-phurax pki` issues ML-DSA-65 certificates.

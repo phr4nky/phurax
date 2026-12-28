@@ -200,7 +200,14 @@ pub fn inventory(config: Option<&Config>) -> Vec<CryptoAsset> {
         configured("auth.session"),
         only_ml_dsa_tokens(config),
     ));
-    out.extend(proofs(configured("auth.passkeys"), configured("auth.dpop")));
+    out.extend(proofs(
+        configured("auth.passkeys"),
+        configured("auth.dpop"),
+        config.is_some_and(|c| {
+            c.get_opt::<String>("auth.dpop.post_quantum")
+                .is_ok_and(|v| v.as_deref() == Some("require"))
+        }),
+    ));
     out.extend(webhook_signatures(config));
     out.extend(hashes(configured("auth.api_keys")));
     #[cfg(feature = "tls")]
@@ -261,7 +268,7 @@ pub fn inventory(config: Option<&Config>) -> Vec<CryptoAsset> {
 }
 
 /// Passkeys and DPoP: signatures made by the users' devices and clients.
-fn proofs(passkeys: bool, dpop: bool) -> Vec<CryptoAsset> {
+fn proofs(passkeys: bool, dpop: bool, only_ml_dsa: bool) -> Vec<CryptoAsset> {
     let mut out = Vec::new();
     if cfg!(feature = "oidc") && passkeys {
         out.push(
@@ -278,13 +285,29 @@ fn proofs(passkeys: bool, dpop: bool) -> Vec<CryptoAsset> {
     if cfg!(feature = "oidc") && dpop {
         out.push(
             CryptoAsset::new(
+                "ML-DSA-44, ML-DSA-65, ML-DSA-87 (DPoP proofs)",
+                "signature",
+                "verifying DPoP proofs with post-quantum signatures",
+                "auth.dpop",
+                // Of the weakest one accepted, ML-DSA-44.
+                2,
+            )
+            .detail("RFC 9964; the client chooses the algorithm"),
+        );
+    }
+    if cfg!(feature = "oidc") && dpop && !only_ml_dsa {
+        out.push(
+            CryptoAsset::new(
                 "ES256, EdDSA, RS*, PS* (DPoP proofs)",
                 "signature",
                 "verifying DPoP proofs that bind access tokens to the client's key",
                 "auth.dpop",
                 0,
             )
-            .waiting("Phurax verifies no ML-DSA proofs yet (RFC 9964)"),
+            .external(
+                "the clients sign: once all of them use ML-DSA keys (RFC 9964), set \
+                 `post_quantum = \"require\"` under [auth.dpop]",
+            ),
         );
     }
     out
@@ -741,6 +764,24 @@ mod tests {
         let partner = |extra| provider("", require) + &provider(".issuers.partner", extra);
         assert!(weak(&partner("")).is_some());
         assert_eq!(weak(&partner(require)), None);
+    }
+
+    #[cfg(feature = "oidc")]
+    #[test]
+    fn classical_dpop_proofs_count_until_ml_dsa_is_required() {
+        let dpop = |toml: &str| -> Vec<CryptoAsset> {
+            let all = inventory(Some(&config(toml)));
+            all.into_iter()
+                .filter(|a| a.source == "auth.dpop")
+                .collect()
+        };
+        let default = dpop("[auth.dpop]\nmode = \"require\"\n");
+        assert_eq!(default.len(), 2);
+        assert!(default[0].quantum_safe());
+        assert_eq!(default[1].migration.kind(), "external");
+        let require = dpop("[auth.dpop]\npost_quantum = \"require\"\n");
+        assert_eq!(require.len(), 1);
+        assert!(require[0].quantum_safe());
     }
 
     #[cfg(feature = "webhooks")]
