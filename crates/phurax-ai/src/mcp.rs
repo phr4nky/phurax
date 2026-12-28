@@ -43,13 +43,13 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use axum::Router;
-use axum::body::Body;
-use axum::extract::Request;
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
-use axum::response::sse::{Event, KeepAlive, Sse};
-use axum::response::{IntoResponse, Response};
 use phurax_core::{Access, Container, Extension, Principal, Result};
+use phurax_http::Router;
+use phurax_http::body::Body;
+use phurax_http::extract::Request;
+use phurax_http::http::{HeaderMap, HeaderValue, StatusCode, header};
+use phurax_http::response::sse::{Event, KeepAlive, Sse};
+use phurax_http::response::{IntoResponse, Response};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -226,20 +226,22 @@ impl Extension for McpExtension {
         let chain = self.middleware.clone();
         let mut router = Router::new().route(
             &config.path,
-            axum::routing::post(move |req: Request| {
+            phurax_http::routing::post(move |req: Request| {
                 let state = post_state.clone();
                 async move { handle(state, req).await }
             })
             .get(method_not_allowed)
             .delete(method_not_allowed)
-            .layer(axum::middleware::from_fn(
-                move |req: Request, next: axum::middleware::Next| chain.clone().run(req, next),
+            .layer(phurax_http::middleware::from_fn(
+                move |req: Request, next: phurax_http::middleware::Next| {
+                    chain.clone().run(req, next)
+                },
             )),
         );
         if state.issuer.is_some() {
             router = router.route(
                 "/.well-known/oauth-protected-resource",
-                axum::routing::get(move |headers: HeaderMap| {
+                phurax_http::routing::get(move |headers: HeaderMap| {
                     let state = meta_state.clone();
                     async move { protected_resource_metadata(&state, &headers) }
                 }),
@@ -409,7 +411,7 @@ async fn handle(state: Arc<State>, req: Request) -> Response {
     }
     // At most MAX_BODY, and never more than `http.max_body_bytes`.
     let max = phurax_web::hardening::MaxBodyBytes::limit(req.extensions(), MAX_BODY);
-    let body = match axum::body::to_bytes(Body::new(req.into_body()), max).await {
+    let body = match phurax_http::body::to_bytes(Body::new(req.into_body()), max).await {
         Ok(b) => b,
         Err(_) => {
             return rpc_error(
@@ -1376,7 +1378,7 @@ mod tests {
         );
         let body = tokio::time::timeout(
             Duration::from_secs(5),
-            axum::body::to_bytes(res.into_body(), 1 << 20),
+            phurax_http::body::to_bytes(res.into_body(), 1 << 20),
         )
         .await
         .expect("the stream ended")

@@ -50,12 +50,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use axum::Router;
-use axum::extract::Request;
-use axum::http::{HeaderMap, Method, header};
-use axum::middleware::Next;
-use axum::response::{IntoResponse, Response};
 use phurax_core::{Container, Error, Principal, Result};
+use phurax_http::Router;
+use phurax_http::extract::Request;
+use phurax_http::http::{HeaderMap, Method, header};
+use phurax_http::middleware::Next;
+use phurax_http::response::{IntoResponse, Response};
 use phurax_web::tls::{ClientAuth, PeerCertificate, TlsConfig};
 use serde::Deserialize;
 
@@ -327,7 +327,7 @@ async fn identify(
                 "client certificate expired or revoked since the connection was opened"
             );
             return phurax_core::error::Problem::new(
-                axum::http::StatusCode::UNAUTHORIZED,
+                phurax_http::http::StatusCode::UNAUTHORIZED,
                 Some("client certificate no longer valid".into()),
             )
             .into_response();
@@ -346,7 +346,7 @@ async fn identify(
                         "cross-site request with a client certificate refused"
                     );
                     return phurax_core::error::Problem::new(
-                        axum::http::StatusCode::FORBIDDEN,
+                        phurax_http::http::StatusCode::FORBIDDEN,
                         Some("cross-site request refused".into()),
                     )
                     .into_response();
@@ -398,7 +398,7 @@ impl phurax_core::Extension for MtlsExtension {
             .get_or("auth.api_keys.header", "x-api-key".to_string())?;
         let header: Arc<str> = header.to_ascii_lowercase().into();
         let clients = Arc::new(clients);
-        Ok(router.layer(axum::middleware::from_fn(
+        Ok(router.layer(phurax_http::middleware::from_fn(
             move |req: Request, next: Next| identify(clients.clone(), header.clone(), req, next),
         )))
     }

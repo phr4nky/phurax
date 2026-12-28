@@ -85,14 +85,14 @@ async fn jwks_server() -> String {
 async fn jwks_server_with(jwks: String) -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let router = axum::Router::new().route(
+    let router = phurax_http::Router::new().route(
         "/jwks",
-        axum::routing::get(move || {
+        phurax_http::routing::get(move || {
             let jwks = jwks.clone();
             async move { ([("content-type", "application/json")], jwks) }
         }),
     );
-    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    tokio::spawn(async move { phurax_http::serve(listener, router).await.unwrap() });
     format!("http://{addr}/jwks")
 }
 

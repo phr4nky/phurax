@@ -509,6 +509,21 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
+- **Breaking:** Phurax has its own HTTP layer on hyper, the crate `phurax-http`, in place of axum and
+  tower. The same application answers about 40 % more requests per second and spends 2.8 instead of
+  7.0 µs per request in the framework. Controllers do not change. Own routers and middleware
+  (`Extension::routes`, `Extension::wrap`, `App::router`) use `phurax::http` where they used `axum`:
+  the names are the same (`Router`, `routing::get`, `extract::Path`, `middleware::from_fn`, …).
+  - Tower layers and services no longer fit into a router; write them with `middleware::from_fn`.
+  - In tests, `app.router().oneshot(request)` needs no `tower::ServiceExt`.
+  - `from_fn` takes functions of the request and `Next` only, without extractors before them.
+  - The answer to an invalid path parameter names the parameter, no longer the submitted value.
+  - Server-sent events: a line break in an event's name or id becomes a space instead of a panic.
+  - CORS: only real preflight requests (`OPTIONS` with `Origin` and
+    `Access-Control-Request-Method`) are answered by CORS itself; other `OPTIONS` requests reach the
+    routes. An origin that is not allowed gets no CORS header at all.
+  - The log event `response failed` for `5xx` comes from `phurax_observability` instead of
+    `tower_http::trace::on_failure`, with the fields `status` and `latency_ms`.
 - `cargo-phurax new` and `cargo-phurax skill` install the skill for Codex as well
   (`.agents/skills`, next to `.claude/skills`; `--global`: both in the home directory). `--dir`
   still writes only to the directory it names.

@@ -3,10 +3,10 @@
 
 use std::time::Duration;
 
-use axum::response::{IntoResponse, Redirect};
-use axum::routing::get;
 use phurax::prelude::*;
 use phurax::{Config, Profile};
+use phurax_http::response::{IntoResponse, Redirect};
+use phurax_http::routing::get;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Deserialize, Serialize, PartialEq)]
@@ -34,12 +34,12 @@ impl Proxy {
 }
 
 async fn upstream() -> std::net::SocketAddr {
-    let router = axum::Router::new()
+    let router = phurax_http::Router::new()
         .route(
             "/v1/users/{id}",
             get(
-                |axum::extract::Path(id): axum::extract::Path<u32>| async move {
-                    axum::Json(User {
+                |phurax_http::extract::Path(id): phurax_http::extract::Path<u32>| async move {
+                    phurax_http::Json(User {
                         id,
                         name: format!("user {id}"),
                     })
@@ -48,20 +48,20 @@ async fn upstream() -> std::net::SocketAddr {
         )
         .route(
             "/v1/missing",
-            get(|| async { axum::http::StatusCode::NOT_FOUND }),
+            get(|| async { phurax_http::http::StatusCode::NOT_FOUND }),
         )
         .route(
             "/v1/boom",
             get(|| async {
                 (
-                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                    phurax_http::http::StatusCode::INTERNAL_SERVER_ERROR,
                     "stack trace: password=hunter2",
                 )
             }),
         )
         .route(
             "/v1/teapot",
-            get(|| async { axum::http::StatusCode::IM_A_TEAPOT }),
+            get(|| async { phurax_http::http::StatusCode::IM_A_TEAPOT }),
         )
         .route("/v1/big", get(|| async { "x".repeat(2 << 20) }))
         .route(
@@ -73,7 +73,7 @@ async fn upstream() -> std::net::SocketAddr {
         )
         .route(
             "/v1/echo",
-            get(|q: axum::extract::RawQuery| async move { q.0.unwrap_or_default() }),
+            get(|q: phurax_http::extract::RawQuery| async move { q.0.unwrap_or_default() }),
         )
         .route(
             "/v1/hop",
@@ -81,7 +81,7 @@ async fn upstream() -> std::net::SocketAddr {
         )
         .route(
             "/v1/escape",
-            get(|headers: axum::http::HeaderMap| async move {
+            get(|headers: phurax_http::http::HeaderMap| async move {
                 let host = headers["host"].to_str().unwrap().to_string();
                 let port = host.rsplit(':').next().unwrap().to_string();
                 Redirect::temporary(&format!("http://localhost:{port}/v1/users/3")).into_response()
@@ -93,7 +93,7 @@ async fn upstream() -> std::net::SocketAddr {
         );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    tokio::spawn(async move { phurax_http::serve(listener, router).await.unwrap() });
     addr
 }
 

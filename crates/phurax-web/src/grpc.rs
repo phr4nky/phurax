@@ -57,17 +57,17 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
-use axum::body::{Body, Bytes};
-use axum::extract::{FromRequest, FromRequestParts, Request};
-use axum::http::header::{CONTENT_TYPE, RETRY_AFTER};
-use axum::http::request::Parts;
-use axum::http::{HeaderMap, HeaderValue, StatusCode, Version};
-use axum::middleware::Next;
-use axum::response::{IntoResponse, Response};
 use futures_util::{Stream, StreamExt as _};
 use http_body_util::BodyExt;
 use phurax_core::error::Problem;
 use phurax_core::{Access, Error, Principal};
+use phurax_http::body::{Body, Bytes};
+use phurax_http::extract::{FromRequest, FromRequestParts, Request};
+use phurax_http::http::header::{CONTENT_TYPE, RETRY_AFTER};
+use phurax_http::http::request::Parts;
+use phurax_http::http::{HeaderMap, HeaderValue, StatusCode, Version};
+use phurax_http::middleware::Next;
+use phurax_http::response::{IntoResponse, Response};
 use tracing::Instrument;
 
 #[doc(hidden)]
@@ -394,7 +394,7 @@ struct WebBody {
 
 impl http_body::Body for WebBody {
     type Data = Bytes;
-    type Error = axum::Error;
+    type Error = phurax_http::Error;
 
     fn poll_frame(
         mut self: Pin<&mut Self>,
@@ -644,7 +644,7 @@ impl AuditedBody {
 
 impl http_body::Body for AuditedBody {
     type Data = Bytes;
-    type Error = axum::Error;
+    type Error = phurax_http::Error;
 
     fn poll_frame(
         mut self: Pin<&mut Self>,
@@ -2743,8 +2743,6 @@ mod tests {
     mod stream_audit {
         use std::sync::{Arc, Mutex};
 
-        use tower::ServiceExt as _;
-
         use super::*;
 
         static RPC: Rpc = Rpc {
@@ -2797,10 +2795,10 @@ mod tests {
         async fn audited(items: fn() -> Vec<Result<String, Error>>, read: bool) -> Vec<u64> {
             let seen = Arc::new(Mutex::new(Vec::new()));
             let _guard = tracing::subscriber::set_default(Capture(seen.clone()));
-            let app = axum::Router::new()
+            let app = phurax_http::Router::new()
                 .route(
                     RPC.path,
-                    axum::routing::post(move |req: Request| async move {
+                    phurax_http::routing::post(move |req: Request| async move {
                         __call::<String, ResponseStream<String>, _, _>(
                             &RPC,
                             req,
@@ -2813,11 +2811,11 @@ mod tests {
                         .await
                     }),
                 )
-                .route_layer(axum::middleware::from_fn(|req, next| {
+                .route_layer(phurax_http::middleware::from_fn(|req, next| {
                     __guard(&RPC, true, req, next)
                 }));
             let frame = frame_of(&"marker".to_string()).unwrap();
-            let req = axum::http::Request::post(RPC.path)
+            let req = phurax_http::http::Request::post(RPC.path)
                 .body(Body::from(frame))
                 .unwrap();
             let res = app.oneshot(req).await.unwrap();

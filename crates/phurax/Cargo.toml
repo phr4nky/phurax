@@ -121,7 +121,7 @@ hyper = { workspace = true, optional = true, features = ["client", "http2"] }
 hyper-util = { workspace = true, optional = true, features = ["tokio"] }
 http-body-util = { workspace = true, optional = true }
 http-body.workspace = true
-axum.workspace = true
+phurax-http.workspace = true
 inventory.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -166,7 +166,6 @@ toml.workspace = true
 url.workspace = true
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "handshake"] }
 futures-util = { workspace = true, features = ["sink"] }
-tower.workspace = true
 
 [lints]
 workspace = true

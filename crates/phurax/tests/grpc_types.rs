@@ -200,7 +200,7 @@ impl Shipping {
 
 #[phurax::test]
 async fn a_tonic_client_sends_and_gets_enums_and_maps() {
-    use axum::http::uri::PathAndQuery;
+    use phurax_http::http::uri::PathAndQuery;
     let app = TestApp::start().await;
     let channel = tonic::transport::Endpoint::from_shared(app.url(""))
         .unwrap()

@@ -56,15 +56,15 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use axum::Router;
-use axum::extract::Request;
-use axum::http::{HeaderValue, StatusCode, header};
-use axum::middleware::Next;
-use axum::response::{IntoResponse, Response};
 use jsonwebtoken::jwk::JwkSet;
 use jsonwebtoken::{Algorithm, DecodingKey, Validation};
 use phurax_core::error::Problem;
 use phurax_core::{Config, Container, Error, Extension, Principal, Result};
+use phurax_http::Router;
+use phurax_http::extract::Request;
+use phurax_http::http::{HeaderValue, StatusCode, header};
+use phurax_http::middleware::Next;
+use phurax_http::response::{IntoResponse, Response};
 use serde::Deserialize;
 use tokio::sync::RwLock;
 
@@ -1419,7 +1419,7 @@ impl Extension for OidcExtension {
         let dpop = container
             .try_get::<Dpop>()
             .ok_or_else(|| Error::Injection("DPoP settings missing".into()))?;
-        Ok(router.layer(axum::middleware::from_fn(
+        Ok(router.layer(phurax_http::middleware::from_fn(
             move |req: Request, next: Next| {
                 authenticate_with(verifier.clone(), dpop.clone(), req, next)
             },
@@ -2583,14 +2583,15 @@ pub(crate) mod tests {
     /// certificate on the connection.
     #[tokio::test]
     async fn certificate_bound_tokens_need_their_certificate() {
-        use tower::ServiceExt;
         let v = Arc::new(two_providers().await);
         let app = Router::new()
             .route(
                 "/",
-                axum::routing::get(|p: axum::Extension<Principal>| async move { p.0.subject }),
+                phurax_http::routing::get(|p: phurax_http::Extension<Principal>| async move {
+                    p.0.subject
+                }),
             )
-            .layer(axum::middleware::from_fn(
+            .layer(phurax_http::middleware::from_fn(
                 move |req: Request, next: Next| authenticate(v.clone(), req, next),
             ));
         let bound = sign(
@@ -2601,9 +2602,9 @@ pub(crate) mod tests {
             }),
         );
         let call = |cert: Option<&str>| {
-            let mut req = axum::http::Request::get("/")
+            let mut req = phurax_http::http::Request::get("/")
                 .header("authorization", format!("Bearer {bound}"))
-                .body(axum::body::Body::empty())
+                .body(phurax_http::body::Body::empty())
                 .unwrap();
             if let Some(c) = cert {
                 req.extensions_mut()
@@ -2632,7 +2633,6 @@ pub(crate) mod tests {
     /// not ignored: the token is not used as a plain bearer token.
     #[tokio::test]
     async fn unknown_key_bindings_are_refused() {
-        use tower::ServiceExt;
         let v = Arc::new(two_providers().await);
         let dpop = Arc::new(
             Dpop::new(
@@ -2647,9 +2647,11 @@ pub(crate) mod tests {
         let app = Router::new()
             .route(
                 "/",
-                axum::routing::get(|p: axum::Extension<Principal>| async move { p.0.subject }),
+                phurax_http::routing::get(|p: phurax_http::Extension<Principal>| async move {
+                    p.0.subject
+                }),
             )
-            .layer(axum::middleware::from_fn(
+            .layer(phurax_http::middleware::from_fn(
                 move |req: Request, next: Next| {
                     authenticate_with(v.clone(), dpop.clone(), req, next)
                 },
@@ -2662,14 +2664,14 @@ pub(crate) mod tests {
             sign(Key::Staff, claims)
         };
         let call = |scheme: &str, token: &str, proof: Option<String>| {
-            let mut req = axum::http::Request::get("/")
+            let mut req = phurax_http::http::Request::get("/")
                 .header("host", "api.example.com")
                 .header("authorization", format!("{scheme} {token}"));
             if let Some(proof) = proof {
                 req = req.header("dpop", proof);
             }
             app.clone()
-                .oneshot(req.body(axum::body::Body::empty()).unwrap())
+                .oneshot(req.body(phurax_http::body::Body::empty()).unwrap())
         };
         let key = dpop::tests::ClientKey::new();
         for (what, cnf) in [

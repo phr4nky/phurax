@@ -17,7 +17,7 @@ http-client = ["dep:reqwest"]
 [dependencies]
 anyhow.workspace = true
 async-trait.workspace = true
-axum.workspace = true
+phurax-http.workspace = true
 inventory.workspace = true
 jiff.workspace = true
 serde.workspace = true

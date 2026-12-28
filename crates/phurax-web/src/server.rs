@@ -52,9 +52,9 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use axum::Router;
-use axum::extract::ConnectInfo;
 use phurax_core::{Config, Error, Result};
+use phurax_http::Router;
+use phurax_http::extract::ConnectInfo;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::time::Instant;
 
@@ -326,7 +326,7 @@ struct Progressing {
 }
 
 impl http_body::Body for Progressing {
-    type Data = axum::body::Bytes;
+    type Data = phurax_http::body::Bytes;
     type Error = hyper::Error;
 
     fn poll_frame(
@@ -351,13 +351,13 @@ impl http_body::Body for Progressing {
 
 /// A response body that keeps its request counted as open.
 struct Counted {
-    inner: axum::body::Body,
+    inner: phurax_http::body::Body,
     _open: OpenRequest,
 }
 
 impl http_body::Body for Counted {
-    type Data = axum::body::Bytes;
-    type Error = axum::Error;
+    type Data = phurax_http::body::Bytes;
+    type Error = phurax_http::Error;
 
     fn poll_frame(
         mut self: Pin<&mut Self>,
@@ -633,35 +633,37 @@ impl Slot {
         io: IO,
         addr: SocketAddr,
         router: Router,
-        extensions: axum::http::Extensions,
+        extensions: phurax_http::http::Extensions,
     ) where
         IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
         let activity = self.activity.clone();
         let marker = activity.clone();
-        let service = tower::service_fn(move |req: axum::http::Request<hyper::body::Incoming>| {
-            // Counted from the head until the response body is done
-            // (or the request is dropped).
-            let open = OpenRequest::new(marker.clone());
-            let mut req = req.map(|inner| {
-                axum::body::Body::new(Progressing {
-                    inner,
-                    activity: marker.clone(),
-                })
-            });
-            req.extensions_mut().insert(ConnectInfo(addr));
-            req.extensions_mut()
-                .insert(ConnectionActivity(marker.clone()));
-            req.extensions_mut().extend(extensions.clone());
-            let response = tower::ServiceExt::oneshot(router.clone(), req);
-            async move {
-                let response = response.await?;
-                Ok::<_, std::convert::Infallible>(
-                    response.map(|inner| axum::body::Body::new(Counted { inner, _open: open })),
-                )
-            }
-        });
-        let service = hyper_util::service::TowerToHyperService::new(service);
+        let service =
+            hyper::service::service_fn(
+                move |req: phurax_http::http::Request<hyper::body::Incoming>| {
+                    // Counted from the head until the response body is done
+                    // (or the request is dropped).
+                    let open = OpenRequest::new(marker.clone());
+                    let mut req = req.map(|inner| {
+                        phurax_http::body::Body::new(Progressing {
+                            inner,
+                            activity: marker.clone(),
+                        })
+                    });
+                    req.extensions_mut().insert(ConnectInfo(addr));
+                    req.extensions_mut()
+                        .insert(ConnectionActivity(marker.clone()));
+                    req.extensions_mut().extend(extensions.clone());
+                    let response = phurax_http::Router::oneshot(router.clone(), req);
+                    async move {
+                        let response = response.await?;
+                        Ok::<_, std::convert::Infallible>(response.map(|inner| {
+                            phurax_http::body::Body::new(Counted { inner, _open: open })
+                        }))
+                    }
+                },
+            );
         let limits = (self.header_read_timeout, self.idle_timeout);
         let io = Tracked {
             inner: io,
@@ -834,7 +836,7 @@ pub async fn serve_with(
     accept_loop(listener, limits, shutdown, move |tcp, addr, slot| {
         let router = router.clone();
         async move {
-            slot.serve(tcp, addr, router, axum::http::Extensions::new())
+            slot.serve(tcp, addr, router, phurax_http::http::Extensions::new())
                 .await;
         }
     })
@@ -861,7 +863,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let router = Router::new().route(
             "/",
-            axum::routing::get(|ConnectInfo(peer): ConnectInfo<SocketAddr>| async move {
+            phurax_http::routing::get(|ConnectInfo(peer): ConnectInfo<SocketAddr>| async move {
                 peer.ip().to_string()
             }),
         );
@@ -1135,7 +1137,7 @@ mod tests {
         let router = Router::new()
             .route(
                 "/up",
-                axum::routing::get(|mut req: axum::extract::Request| async move {
+                phurax_http::routing::get(|mut req: phurax_http::extract::Request| async move {
                     let on = hyper::upgrade::on(&mut req);
                     tokio::spawn(async move {
                         if let Ok(up) = on.await {
@@ -1144,15 +1146,15 @@ mod tests {
                             while matches!(io.read(&mut b).await, Ok(n) if n > 0) {}
                         }
                     });
-                    axum::response::Response::builder()
-                        .status(axum::http::StatusCode::SWITCHING_PROTOCOLS)
+                    phurax_http::response::Response::builder()
+                        .status(phurax_http::http::StatusCode::SWITCHING_PROTOCOLS)
                         .header("connection", "upgrade")
                         .header("upgrade", "test")
-                        .body(axum::body::Body::empty())
+                        .body(phurax_http::body::Body::empty())
                         .unwrap()
                 }),
             )
-            .route("/", axum::routing::get(|| async { "ok" }));
+            .route("/", phurax_http::routing::get(|| async { "ok" }));
         let task = tokio::spawn(async move {
             serve_with(
                 router,
@@ -1243,7 +1245,7 @@ mod tests {
         let tx = Arc::new(Mutex::new(Some(tx)));
         let router = Router::new().route(
             "/up",
-            axum::routing::get(move |mut req: axum::extract::Request| {
+            phurax_http::routing::get(move |mut req: phurax_http::extract::Request| {
                 let tx = tx.clone();
                 async move {
                     let activity = req.extensions().get::<ConnectionActivity>().cloned();
@@ -1259,11 +1261,11 @@ mod tests {
                     if let (Some(a), Some(tx)) = (activity, tx.lock().unwrap().take()) {
                         let _ = tx.send(a);
                     }
-                    axum::response::Response::builder()
-                        .status(axum::http::StatusCode::SWITCHING_PROTOCOLS)
+                    phurax_http::response::Response::builder()
+                        .status(phurax_http::http::StatusCode::SWITCHING_PROTOCOLS)
                         .header("connection", "upgrade")
                         .header("upgrade", "test")
-                        .body(axum::body::Body::empty())
+                        .body(phurax_http::body::Body::empty())
                         .unwrap()
                 }
             }),

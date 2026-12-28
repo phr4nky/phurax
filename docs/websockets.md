@@ -39,7 +39,7 @@ impl Live {
   `principal.expires_at()` is the credential's own end.
 - When the token expires or the socket goes idle, the connection itself is closed, so tasks you
   gave the socket (or its halves) see it end too. This needs phurax's listener (`App::serve`) and
-  HTTP/1.1. Under another server (plain `axum::serve`) or over HTTP/2, only the handler is stopped
+  HTTP/1.1. Under another server (plain `phurax::http::serve`) or over HTTP/2, only the handler is stopped
   and the idle timeout does not apply; a warning is logged once.
 - When the server terminates TLS itself, or a proxy in `http.rate_limit.trusted_proxies` reports
   https (its own last `X-Forwarded-Proto` value or `Forwarded: proto=`), a handshake from the

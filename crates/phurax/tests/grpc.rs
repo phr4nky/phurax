@@ -668,7 +668,7 @@ async fn request_streams_are_guarded_message_by_message() {
 /// A stock gRPC client streams in both directions, message by message.
 #[phurax::test]
 async fn a_tonic_client_can_stream() {
-    use axum::http::uri::PathAndQuery;
+    use phurax_http::http::uri::PathAndQuery;
     use std::sync::atomic::Ordering;
     let app = start("[http]\nmax_body_bytes = 2048\n").await;
     let channel = tonic::transport::Endpoint::from_shared(app.url(""))
@@ -772,7 +772,7 @@ async fn a_tonic_client_can_stream() {
 /// A stock gRPC client understands the service.
 #[phurax::test]
 async fn a_tonic_client_can_call_the_service() {
-    use axum::http::uri::PathAndQuery;
+    use phurax_http::http::uri::PathAndQuery;
     let app = start("").await;
     let channel = tonic::transport::Endpoint::from_shared(app.url(""))
         .unwrap()
@@ -874,7 +874,7 @@ async fn gzip_requests_are_limited_after_decompression() {
             tonic::Request::new(GetOrder {
                 id: "o-tonic".into(),
             }),
-            axum::http::uri::PathAndQuery::from_static("/shop.v1.Orders/GetOrder"),
+            phurax_http::http::uri::PathAndQuery::from_static("/shop.v1.Orders/GetOrder"),
             tonic_prost::ProstCodec::default(),
         )
         .await

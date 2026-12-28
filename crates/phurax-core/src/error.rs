@@ -5,8 +5,8 @@
 //! their message to the client: they are logged with an error id and the
 //! client only sees that id.
 
-use axum::http::StatusCode;
-use axum::response::{IntoResponse, Response};
+use phurax_http::http::StatusCode;
+use phurax_http::response::{IntoResponse, Response};
 use serde::Serialize;
 
 /// Result type used throughout Phurax.
@@ -183,7 +183,10 @@ impl IntoResponse for Problem {
         let body = serde_json::to_vec(&self).unwrap_or_default();
         (
             status,
-            [(axum::http::header::CONTENT_TYPE, "application/problem+json")],
+            [(
+                phurax_http::http::header::CONTENT_TYPE,
+                "application/problem+json",
+            )],
             body,
         )
             .into_response()

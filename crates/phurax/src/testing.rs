@@ -12,10 +12,10 @@
 use std::net::SocketAddr;
 
 use async_trait::async_trait;
-use axum::Router;
-use axum::extract::Request;
-use axum::middleware::Next;
 use phurax_core::{Config, Container, Error, Extension, Principal, Profile, Result};
+use phurax_http::Router;
+use phurax_http::extract::Request;
+use phurax_http::middleware::Next;
 
 use crate::PhuraxBuilder;
 
@@ -261,8 +261,9 @@ impl GrpcCall {
             Err(e) => return transport(&e),
         };
         let connection = tokio::spawn(connection);
-        let mut request = axum::http::Request::post(format!("http://{}{}", self.addr, self.path))
-            .header("te", "trailers");
+        let mut request =
+            phurax_http::http::Request::post(format!("http://{}{}", self.addr, self.path))
+                .header("te", "trailers");
         if !self
             .headers
             .iter()
@@ -273,7 +274,9 @@ impl GrpcCall {
         for (name, value) in &self.headers {
             request = request.header(name, value);
         }
-        let request = match request.body(http_body_util::Full::new(axum::body::Bytes::from(body))) {
+        let request = match request.body(http_body_util::Full::new(phurax_http::body::Bytes::from(
+            body,
+        ))) {
             Ok(request) => request,
             Err(e) => return transport(&e),
         };
@@ -379,7 +382,7 @@ impl Extension for TestIdentity {
     }
 
     fn wrap(&self, router: Router, _: &std::sync::Arc<Container>) -> Result<Router> {
-        Ok(router.layer(axum::middleware::from_fn(
+        Ok(router.layer(phurax_http::middleware::from_fn(
             |mut req: Request, next: Next| async move {
                 let principal = req
                     .headers()

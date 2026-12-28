@@ -143,7 +143,7 @@ async fn health_reports_the_readiness_checks() {
     wait().await;
 
     // A stock client (tonic) watches: the first message is the current status.
-    use axum::http::uri::PathAndQuery;
+    use phurax_http::http::uri::PathAndQuery;
     let channel = tonic::transport::Endpoint::from_shared(app.url(""))
         .unwrap()
         .connect()

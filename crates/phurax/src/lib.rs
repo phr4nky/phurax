@@ -71,8 +71,8 @@ pub use phurax_web::{Created, ETag, IfMatch, NoContent, Tagged};
 /// Middleware around endpoints: `#[middleware]` on `impl Middleware for
 /// Type`, `#[with(Type)]` on a controller or endpoint.
 pub mod middleware {
-    pub use axum::response::{IntoResponse, Response};
     pub use phurax_core::RequestId;
+    pub use phurax_http::response::{IntoResponse, Response};
     #[doc(hidden)]
     pub use phurax_web::middleware::{__global, __run, GlobalChain, MiddlewareRegistration};
     pub use phurax_web::middleware::{Middleware, Next, Request, global_names, principal};
@@ -92,12 +92,15 @@ pub use phurax_knowledge as knowledge;
 pub use phurax_llm as llm;
 pub use phurax_macros::{agent, tool, tools};
 
-/// Request extractors and response types from axum.
-pub use axum::{Json, extract::Query};
 /// Data classification: `#[derive(Classified)]` with `#[data(personal)]`,
 /// `#[data(sensitive)]`, `#[data(secret)]` on fields (see [`data`]).
 pub use phurax_core::data::Classified;
 pub use phurax_core::validate::{FieldError, Validate};
+/// The HTTP layer, for what `#[controller]` does not cover: own routes and
+/// middleware of an [`Extension`](crate::core::Extension), extractors, responses.
+pub use phurax_http as http;
+/// Request extractors and response types.
+pub use phurax_http::{Json, extract::Query};
 pub use phurax_macros::Classified;
 pub use phurax_macros::Validate;
 
@@ -313,7 +316,7 @@ pub mod session;
 /// (`Principal::revalidate_at`: a token's `exp`, browser sessions after 5
 /// minutes, API keys after 15); a browser's `EventSource` reconnects.
 pub mod sse {
-    pub use axum::response::sse::{Event, KeepAlive, Sse};
+    pub use phurax_http::response::sse::{Event, KeepAlive, Sse};
 }
 
 /// Everything an application usually needs: `use phurax::prelude::*;`
@@ -381,8 +384,8 @@ pub mod prelude {
 
 #[doc(hidden)]
 pub mod __private {
-    pub use axum;
     pub use inventory;
+    pub use phurax_http as http;
     #[cfg(feature = "grpc")]
     pub use phurax_web::grpc::__prost as prost;
     pub use serde;

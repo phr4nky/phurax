@@ -255,10 +255,10 @@ async fn test_servers_on_localhost_refuse_other_hosts() {
         .build()
         .await
         .unwrap();
-    let res = tower::ServiceExt::oneshot(
+    let res = phurax_http::Router::oneshot(
         app.router(),
-        phurax::__private::axum::http::Request::get("/h/ok")
-            .body(phurax::__private::axum::body::Body::empty())
+        phurax::__private::http::http::Request::get("/h/ok")
+            .body(phurax::__private::http::body::Body::empty())
             .unwrap(),
     )
     .await

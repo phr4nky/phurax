@@ -51,11 +51,11 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use axum::body::Bytes;
-use axum::extract::{FromRequest, Request};
-use axum::http::{StatusCode, header};
-use axum::response::{IntoResponse, Response};
 use phurax_core::error::Problem;
+use phurax_http::body::Bytes;
+use phurax_http::extract::{FromRequest, Request};
+use phurax_http::http::{StatusCode, header};
+use phurax_http::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;

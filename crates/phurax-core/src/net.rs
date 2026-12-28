@@ -418,17 +418,20 @@ pub const FORWARDING_HEADERS: [&str; 9] = [
 /// A heuristic: a source-NAT hop that adds no header (a cloud load
 /// balancer, a Kubernetes node port) makes an outside client look like a
 /// direct private peer. Grant access on it only after an explicit opt-in.
-pub fn direct_peer<B>(req: &axum::http::Request<B>, trusted: &[IpNet]) -> Option<std::net::IpAddr> {
+pub fn direct_peer<B>(
+    req: &phurax_http::http::Request<B>,
+    trusted: &[IpNet],
+) -> Option<std::net::IpAddr> {
     let ip = req
         .extensions()
-        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()?
+        .get::<phurax_http::extract::ConnectInfo<std::net::SocketAddr>>()?
         .0
         .ip()
         .to_canonical();
     let forwarded = FORWARDING_HEADERS
         .iter()
         .any(|h| req.headers().contains_key(*h));
-    let old_http = req.version() < axum::http::Version::HTTP_11;
+    let old_http = req.version() < phurax_http::http::Version::HTTP_11;
     (!is_trusted_proxy(trusted, ip) && !forwarded && !old_http).then_some(ip)
 }
 

@@ -25,19 +25,19 @@ impl Ping {
 async fn exporting_logs_does_not_feed_itself() {
     let posts = Arc::new(AtomicUsize::new(0));
     let seen = posts.clone();
-    let collector = axum::Router::new()
+    let collector = phurax_http::Router::new()
         .route(
             "/v1/logs",
-            axum::routing::post(move || {
+            phurax_http::routing::post(move || {
                 seen.fetch_add(1, Ordering::SeqCst);
                 async { "" }
             }),
         )
-        .route("/v1/traces", axum::routing::post(|| async { "" }))
-        .route("/v1/metrics", axum::routing::post(|| async { "" }));
+        .route("/v1/traces", phurax_http::routing::post(|| async { "" }))
+        .route("/v1/metrics", phurax_http::routing::post(|| async { "" }));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let collector_addr = listener.local_addr().unwrap();
-    tokio::spawn(async move { axum::serve(listener, collector).await.unwrap() });
+    tokio::spawn(async move { phurax_http::serve(listener, collector).await.unwrap() });
 
     let toml = format!(
         "[log]\nlevel = \"debug\"\n[otel]\nendpoint = \"http://{collector_addr}\"\nlogs_level = \"trace\"\n"

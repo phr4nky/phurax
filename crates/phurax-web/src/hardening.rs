@@ -41,15 +41,15 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use axum::Router;
-use axum::extract::{ConnectInfo, DefaultBodyLimit, Request};
-use axum::http::{HeaderName, HeaderValue, Method, StatusCode, header};
-use axum::middleware::Next;
-use axum::response::{IntoResponse, Response};
+use crate::cors::{Cors, Rules};
 use phurax_core::error::Problem;
 use phurax_core::{Config, Error, Profile, Result};
+use phurax_http::Router;
+use phurax_http::extract::{ConnectInfo, DefaultBodyLimit, Request};
+use phurax_http::http::{HeaderName, HeaderValue, Method, StatusCode, header};
+use phurax_http::middleware::Next;
+use phurax_http::response::{IntoResponse, Response};
 use serde::Deserialize;
-use tower_http::cors::{AllowOrigin, CorsLayer};
 
 /// Content Security Policy for responses that set none: nothing may load.
 pub const DEFAULT_CSP: &str =
@@ -217,13 +217,13 @@ fn harden_with(mut router: Router, config: &Config, upload_routes: UploadRoutes)
     // CORS, rate limit.
     if http.etags.enabled {
         let max = http.etags.max_body_bytes;
-        router = router.layer(axum::middleware::from_fn(
+        router = router.layer(phurax_http::middleware::from_fn(
             move |req: Request, next: Next| crate::conditional::conditional_get(max, req, next),
         ));
     }
     if http.request_timeout_secs > 0 {
         let limit = Duration::from_secs(http.request_timeout_secs);
-        router = router.layer(axum::middleware::from_fn(
+        router = router.layer(phurax_http::middleware::from_fn(
             move |req: Request, next: Next| timeout(limit, req, next),
         ));
     }
@@ -232,7 +232,7 @@ fn harden_with(mut router: Router, config: &Config, upload_routes: UploadRoutes)
     // the headers (a shed 503 carries them). Authentication runs inside it.
     if let Some(shedder) = crate::shedding::Shedder::from_config(&http.load_shedding)? {
         let shedder = Arc::new(shedder);
-        router = router.layer(axum::middleware::from_fn(
+        router = router.layer(phurax_http::middleware::from_fn(
             move |req: Request, next: Next| {
                 let shedder = shedder.clone();
                 async move { shedder.handle(req, next).await }
@@ -250,7 +250,7 @@ fn harden_with(mut router: Router, config: &Config, upload_routes: UploadRoutes)
     };
     router = router
         .layer(DefaultBodyLimit::max(max))
-        .layer(axum::middleware::from_fn(
+        .layer(phurax_http::middleware::from_fn(
             move |req: Request, next: Next| {
                 #[cfg(feature = "uploads")]
                 let (req, max) = with_uploads(&uploads.0, &uploads.1, max, req);
@@ -268,7 +268,7 @@ fn harden_with(mut router: Router, config: &Config, upload_routes: UploadRoutes)
     // the request. So it stays when `[http.headers] enabled = false`.
     {
         let api_key_header = api_key_header.clone();
-        router = router.layer(axum::middleware::from_fn(
+        router = router.layer(phurax_http::middleware::from_fn(
             move |req: Request, next: Next| {
                 let api_key_header = api_key_header.clone();
                 async move { no_store_with_credentials(&api_key_header, req, next).await }
@@ -278,7 +278,7 @@ fn harden_with(mut router: Router, config: &Config, upload_routes: UploadRoutes)
     if http.headers.enabled {
         let headers = security_headers(&http.headers, profile)?;
         let headers = Arc::new(headers);
-        router = router.layer(axum::middleware::from_fn(
+        router = router.layer(phurax_http::middleware::from_fn(
             move |req: Request, next: Next| {
                 let headers = headers.clone();
                 async move { apply_headers(&headers, req, next).await }
@@ -301,14 +301,14 @@ fn harden_with(mut router: Router, config: &Config, upload_routes: UploadRoutes)
             .unwrap_or(IPV6_PREFIX)
             .clamp(1, 128);
         let policy = crate::ws::WsPolicy::from_config(&http.websockets, ipv6_prefix);
-        router = router.layer(axum::Extension(policy));
+        router = router.layer(phurax_http::Extension(policy));
     }
     if let Some(cors) = cors_layer(&http.cors, profile)? {
         router = router.layer(cors);
         // The Dev UI (configuration, captured mails) is for the developer's
         // own browser tab only: no other site may read it through CORS,
         // whatever `allowed_origins` says.
-        router = router.layer(axum::middleware::from_fn(no_cors_for_dev_ui));
+        router = router.layer(phurax_http::middleware::from_fn(no_cors_for_dev_ui));
     }
     let trusted: Arc<[phurax_core::IpNet]> = phurax_core::net::trusted_proxies(config)?.into();
     let forwarded_header = http.rate_limit.forwarded_header;
@@ -334,7 +334,7 @@ fn harden_with(mut router: Router, config: &Config, upload_routes: UploadRoutes)
             windows: Mutex::new(Windows::new()),
             conflicts: Mutex::new(Windows::new()),
         });
-        router = router.layer(axum::middleware::from_fn(
+        router = router.layer(phurax_http::middleware::from_fn(
             move |req: Request, next: Next| {
                 let limiter = limiter.clone();
                 async move { limiter.check(req, next).await }
@@ -349,7 +349,7 @@ fn harden_with(mut router: Router, config: &Config, upload_routes: UploadRoutes)
             .unwrap_or(IPV6_PREFIX)
             .clamp(1, 128),
     ));
-    router = router.layer(axum::middleware::from_fn(
+    router = router.layer(phurax_http::middleware::from_fn(
         move |mut req: Request, next: Next| {
             let addr = client_addr(&req, &trusted, forwarded_header);
             let ip = addr.map(|a| a.ip);
@@ -406,18 +406,18 @@ fn in_scope_body(res: Response, scope: phurax_core::audit::Scope) -> Response {
     if res.body().is_end_stream() {
         return res;
     }
-    res.map(|inner| axum::body::Body::new(ScopedBody { inner, scope }))
+    res.map(|inner| phurax_http::body::Body::new(ScopedBody { inner, scope }))
 }
 
 /// A response body whose every poll runs inside a request's audit scope.
 struct ScopedBody {
-    inner: axum::body::Body,
+    inner: phurax_http::body::Body,
     scope: phurax_core::audit::Scope,
 }
 
 impl http_body::Body for ScopedBody {
-    type Data = axum::body::Bytes;
-    type Error = axum::Error;
+    type Data = phurax_http::body::Bytes;
+    type Error = phurax_http::Error;
 
     fn poll_frame(
         self: std::pin::Pin<&mut Self>,
@@ -613,7 +613,7 @@ impl MaxBodyBytes {
     /// How many body bytes a handler that reads the body itself may read:
     /// `http.max_body_bytes` (set on every request by the hardening layer),
     /// and never more than the handler's own `cap`. Without the layer, `cap`.
-    pub fn limit(extensions: &axum::http::Extensions, cap: usize) -> usize {
+    pub fn limit(extensions: &phurax_http::http::Extensions, cap: usize) -> usize {
         extensions.get::<Self>().map_or(cap, |m| m.0.min(cap))
     }
 }
@@ -648,7 +648,7 @@ fn with_uploads(
 /// Whether the request was routed to an endpoint that takes `Uploads`.
 #[cfg(feature = "uploads")]
 fn takes_uploads(routes: &UploadRoutes, req: &Request) -> bool {
-    let Some(path) = req.extensions().get::<axum::extract::MatchedPath>() else {
+    let Some(path) = req.extensions().get::<phurax_http::extract::MatchedPath>() else {
         return false;
     };
     routes.contains(&(req.method().as_str().to_string(), path.as_str().to_string()))
@@ -815,7 +815,7 @@ fn valid_origin(origin: &str) -> bool {
         && !rest.contains(['/', '?', '#', '*', ' '])
 }
 
-fn cors_layer(cfg: &CorsConfig, profile: Profile) -> Result<Option<CorsLayer>> {
+fn cors_layer(cfg: &CorsConfig, profile: Profile) -> Result<Option<Cors>> {
     if cfg.allowed_origins.is_empty() {
         return Ok(None);
     }
@@ -826,7 +826,7 @@ fn cors_layer(cfg: &CorsConfig, profile: Profile) -> Result<Option<CorsLayer>> {
              every website act with the user's credentials; list the origins instead",
         ));
     }
-    let origin = if any {
+    let origins = if any {
         if cfg.allowed_origins.len() > 1 {
             return Err(Error::config(
                 "http.cors.allowed_origins: \"*\" cannot be combined with other origins",
@@ -835,7 +835,7 @@ fn cors_layer(cfg: &CorsConfig, profile: Profile) -> Result<Option<CorsLayer>> {
         if profile == Profile::Prod {
             tracing::warn!("http.cors.allowed_origins = [\"*\"]: every website may read responses");
         }
-        AllowOrigin::any()
+        None
     } else {
         let mut list = Vec::new();
         for o in &cfg.allowed_origins {
@@ -846,7 +846,7 @@ fn cors_layer(cfg: &CorsConfig, profile: Profile) -> Result<Option<CorsLayer>> {
             }
             list.push(header_value("cors.allowed_origins", o)?);
         }
-        AllowOrigin::list(list)
+        Some(list)
     };
     let methods = cfg
         .allowed_methods
@@ -864,15 +864,14 @@ fn cors_layer(cfg: &CorsConfig, profile: Profile) -> Result<Option<CorsLayer>> {
             })
             .collect::<Result<Vec<_>>>()
     };
-    Ok(Some(
-        CorsLayer::new()
-            .allow_origin(origin)
-            .allow_methods(methods)
-            .allow_headers(names("allowed_headers", &cfg.allowed_headers)?)
-            .expose_headers(names("exposed_headers", &cfg.exposed_headers)?)
-            .allow_credentials(cfg.allow_credentials)
-            .max_age(Duration::from_secs(cfg.max_age_secs)),
-    ))
+    Ok(Some(Cors::new(Rules {
+        origins,
+        credentials: cfg.allow_credentials,
+        methods,
+        headers: names("allowed_headers", &cfg.allowed_headers)?,
+        exposed: names("exposed_headers", &cfg.exposed_headers)?,
+        max_age_secs: cfg.max_age_secs,
+    })))
 }
 
 /// The client's address, as a request extension: the peer, or behind a
@@ -943,7 +942,7 @@ fn client_addr(
     // only forwards packets and never writes these headers; whatever they
     // say the client wrote.
     let only = |ip| Some(ClientAddr { ip, conflict: None });
-    if !is_trusted(&peer) || req.version() == axum::http::Version::HTTP_3 {
+    if !is_trusted(&peer) || req.version() == phurax_http::http::Version::HTTP_3 {
         return only(peer);
     }
     // Split the raw bytes, not the header as text: a byte that is not text
@@ -1037,7 +1036,7 @@ fn forwarded_https(req: &Request, trusted: &[phurax_core::IpNet]) -> bool {
     };
     // HTTP/3 is always TLS, and its headers come from the client ([`client_ip`]).
     if !phurax_core::net::is_trusted_proxy(trusted, peer)
-        || req.version() == axum::http::Version::HTTP_3
+        || req.version() == phurax_http::http::Version::HTTP_3
     {
         return false;
     }
@@ -1259,8 +1258,8 @@ pub fn is_health_route(req: &Request) -> bool {
 /// and for routes with a parameter or a catch-all.
 pub(crate) fn fixed_route(req: &Request) -> Option<&str> {
     req.extensions()
-        .get::<axum::extract::MatchedPath>()
-        .map(axum::extract::MatchedPath::as_str)
+        .get::<phurax_http::extract::MatchedPath>()
+        .map(phurax_http::extract::MatchedPath::as_str)
         .filter(|t| !t.contains('{'))
 }
 
@@ -1459,8 +1458,11 @@ mod tests {
                 .unwrap();
         let router = harden(
             Router::new()
-                .route("/q/dev/mail.json", axum::routing::get(|| async { "mail" }))
-                .route("/api/x", axum::routing::get(|| async { "x" })),
+                .route(
+                    "/q/dev/mail.json",
+                    phurax_http::routing::get(|| async { "mail" }),
+                )
+                .route("/api/x", phurax_http::routing::get(|| async { "x" })),
             &config,
         )
         .unwrap();
@@ -1474,9 +1476,12 @@ mod tests {
                 if method == "OPTIONS" {
                     b = b.header("access-control-request-method", "GET");
                 }
-                tower::ServiceExt::oneshot(router, b.body(axum::body::Body::empty()).unwrap())
-                    .await
-                    .unwrap()
+                phurax_http::Router::oneshot(
+                    router,
+                    b.body(phurax_http::body::Body::empty()).unwrap(),
+                )
+                .await
+                .unwrap()
             }
         };
         let api = get("/api/x", "GET").await;
@@ -1520,7 +1525,7 @@ mod tests {
         for v in xff {
             b = b.header("x-forwarded-for", *v);
         }
-        let mut req = b.body(axum::body::Body::empty()).unwrap();
+        let mut req = b.body(phurax_http::body::Body::empty()).unwrap();
         req.extensions_mut()
             .insert(ConnectInfo(SocketAddr::new(peer.parse().unwrap(), 4711)));
         let trusted: Vec<phurax_core::IpNet> = trusted.iter().map(|t| t.parse().unwrap()).collect();
@@ -1540,7 +1545,7 @@ mod tests {
                 .header("x-forwarded-for", "198.51.100.66")
                 .header("forwarded", "for=198.51.100.66;proto=https")
                 .header("x-forwarded-proto", "https")
-                .body(axum::body::Body::empty())
+                .body(phurax_http::body::Body::empty())
                 .unwrap();
             req.extensions_mut().insert(ConnectInfo(SocketAddr::new(
                 "10.0.0.1".parse().unwrap(),
@@ -1548,14 +1553,14 @@ mod tests {
             )));
             req
         };
-        let h3 = req(axum::http::Version::HTTP_3);
+        let h3 = req(phurax_http::http::Version::HTTP_3);
         assert_eq!(client_ip(&h3, &trusted, None), ip("10.0.0.1"));
         for header in [ForwardedHeader::XForwardedFor, ForwardedHeader::Forwarded] {
             assert_eq!(client_ip(&h3, &trusted, Some(header)), ip("10.0.0.1"));
         }
         assert!(!forwarded_https(&h3, &trusted));
         // Over TCP the trusted proxy is still believed.
-        let h2 = req(axum::http::Version::HTTP_2);
+        let h2 = req(phurax_http::http::Version::HTTP_2);
         assert_eq!(client_ip(&h2, &trusted, None), ip("198.51.100.66"));
         assert!(forwarded_https(&h2, &trusted));
     }
@@ -1565,7 +1570,7 @@ mod tests {
         for (k, v) in headers {
             b = b.header(*k, *v);
         }
-        let mut req = b.body(axum::body::Body::empty()).unwrap();
+        let mut req = b.body(phurax_http::body::Body::empty()).unwrap();
         req.extensions_mut()
             .insert(ConnectInfo(SocketAddr::new(peer.parse().unwrap(), 4711)));
         let trusted: Vec<phurax_core::IpNet> = vec!["10.0.0.1".parse().unwrap()];
@@ -1583,7 +1588,7 @@ mod tests {
             for (k, v) in headers {
                 b = b.header(*k, *v);
             }
-            let mut req = b.body(axum::body::Body::empty()).unwrap();
+            let mut req = b.body(phurax_http::body::Body::empty()).unwrap();
             req.extensions_mut().insert(ConnectInfo(SocketAddr::new(
                 "10.0.0.1".parse().unwrap(),
                 4711,
@@ -1599,7 +1604,9 @@ mod tests {
         // must not pick its address), but both candidates are kept for the
         // audit records and the rate limiter (F-005).
         assert_eq!(behind("10.0.0.1", &both), ip("10.0.0.1"));
-        let mut req = Request::builder().body(axum::body::Body::empty()).unwrap();
+        let mut req = Request::builder()
+            .body(phurax_http::body::Body::empty())
+            .unwrap();
         for (k, v) in both {
             req.headers_mut().insert(k, HeaderValue::from_static(v));
         }
@@ -1731,10 +1738,12 @@ mod tests {
         }
         // A byte that is not text in an element the client wrote does not
         // hide the element the proxy appended.
-        let mut req = Request::builder().body(axum::body::Body::empty()).unwrap();
+        let mut req = Request::builder()
+            .body(phurax_http::body::Body::empty())
+            .unwrap();
         req.headers_mut().insert(
             "forwarded",
-            axum::http::HeaderValue::from_bytes(b"for=\xa0, for=203.0.113.5").unwrap(),
+            phurax_http::http::HeaderValue::from_bytes(b"for=\xa0, for=203.0.113.5").unwrap(),
         );
         req.extensions_mut().insert(ConnectInfo(SocketAddr::new(
             "10.0.0.1".parse().unwrap(),
@@ -1808,10 +1817,13 @@ mod tests {
         );
         // A byte that is not text in an entry the client wrote does not
         // hide the entry the proxy appended after it.
-        let mut req = Request::builder().body(axum::body::Body::empty()).unwrap();
+        let mut req = Request::builder()
+            .body(phurax_http::body::Body::empty())
+            .unwrap();
         req.headers_mut().insert(
             "x-forwarded-for",
-            axum::http::HeaderValue::from_bytes(b"marker\xa0, 198.51.100.77, 203.0.113.5").unwrap(),
+            phurax_http::http::HeaderValue::from_bytes(b"marker\xa0, 198.51.100.77, 203.0.113.5")
+                .unwrap(),
         );
         req.extensions_mut().insert(ConnectInfo(SocketAddr::new(
             "10.0.0.1".parse().unwrap(),
@@ -1821,10 +1833,12 @@ mod tests {
         assert_eq!(client_ip(&req, &trusted, None), ip("203.0.113.5"));
         // Such an entry right of the appended ones ends the walk like any
         // other that does not parse.
-        let mut req = Request::builder().body(axum::body::Body::empty()).unwrap();
+        let mut req = Request::builder()
+            .body(phurax_http::body::Body::empty())
+            .unwrap();
         req.headers_mut().insert(
             "x-forwarded-for",
-            axum::http::HeaderValue::from_bytes(b"203.0.113.5, \xa0").unwrap(),
+            phurax_http::http::HeaderValue::from_bytes(b"203.0.113.5, \xa0").unwrap(),
         );
         req.extensions_mut().insert(ConnectInfo(SocketAddr::new(
             "10.0.0.1".parse().unwrap(),
@@ -1970,23 +1984,23 @@ mod tests {
             handler: "Marker::get",
             access: phurax_core::Access::Roles(&["admin"]),
         };
-        let router = axum::Router::new()
+        let router = phurax_http::Router::new()
             .route(
                 "/test.v1.Marker/Get",
-                axum::routing::post(|| async { "marker" }),
+                phurax_http::routing::post(|| async { "marker" }),
             )
-            .route_layer(axum::middleware::from_fn(|req: Request, next: Next| {
-                crate::grpc::__guard(&RPC, false, req, next)
-            }))
-            .route_layer(axum::middleware::from_fn(crate::grpc::__gate));
+            .route_layer(phurax_http::middleware::from_fn(
+                |req: Request, next: Next| crate::grpc::__guard(&RPC, false, req, next),
+            ))
+            .route_layer(phurax_http::middleware::from_fn(crate::grpc::__gate));
         let call = |principal: Option<phurax_core::Principal>, web: bool| {
             let mut req = Request::builder()
                 .method("POST")
                 .uri("/test.v1.Marker/Get")
                 .version(if web {
-                    axum::http::Version::HTTP_11
+                    phurax_http::http::Version::HTTP_11
                 } else {
-                    axum::http::Version::HTTP_2
+                    phurax_http::http::Version::HTTP_2
                 })
                 .header(
                     "content-type",
@@ -1996,13 +2010,13 @@ mod tests {
                         "application/grpc"
                     },
                 )
-                .body(axum::body::Body::empty())
+                .body(phurax_http::body::Body::empty())
                 .unwrap();
             if let Some(p) = principal {
                 req.extensions_mut().insert(p);
             }
             let router = router.clone();
-            async move { tower::ServiceExt::oneshot(router, req).await.unwrap() }
+            async move { phurax_http::Router::oneshot(router, req).await.unwrap() }
         };
         for web in [false, true] {
             let res = call(None, web).await;
@@ -2034,37 +2048,37 @@ mod tests {
             conflicts: Mutex::new(Windows::new()),
         });
         let marker = || async { "marker" };
-        let router = axum::Router::new()
-            .route("/q/health", axum::routing::get(marker))
-            .route("/q/health/ready", axum::routing::get(marker))
-            .route("/q/health/live", axum::routing::get(marker))
+        let router = phurax_http::Router::new()
+            .route("/q/health", phurax_http::routing::get(marker))
+            .route("/q/health/ready", phurax_http::routing::get(marker))
+            .route("/q/health/live", phurax_http::routing::get(marker))
             // Application routes a `/q/health/…` path can reach.
-            .route("/{a}/{b}/{c}", axum::routing::get(marker))
-            .route("/files/{*path}", axum::routing::get(marker))
+            .route("/{a}/{b}/{c}", phurax_http::routing::get(marker))
+            .route("/files/{*path}", phurax_http::routing::get(marker))
             .fallback(marker)
-            .layer(axum::middleware::from_fn(
+            .layer(phurax_http::middleware::from_fn(
                 move |req: Request, next: Next| {
                     let limiter = limiter.clone();
                     async move { limiter.check(req, next).await }
                 },
             ));
-        let call =
-            |path: &str| {
-                let mut req = Request::builder()
-                    .uri(path)
-                    .body(axum::body::Body::empty())
-                    .unwrap();
-                req.extensions_mut().insert(axum::extract::ConnectInfo(
+        let call = |path: &str| {
+            let mut req = Request::builder()
+                .uri(path)
+                .body(phurax_http::body::Body::empty())
+                .unwrap();
+            req.extensions_mut()
+                .insert(phurax_http::extract::ConnectInfo(
                     std::net::SocketAddr::from(([203, 0, 113, 7], 4711)),
                 ));
-                let router = router.clone();
-                async move {
-                    tower::ServiceExt::oneshot(router, req)
-                        .await
-                        .unwrap()
-                        .status()
-                }
-            };
+            let router = router.clone();
+            async move {
+                phurax_http::Router::oneshot(router, req)
+                    .await
+                    .unwrap()
+                    .status()
+            }
+        };
         assert_eq!(call("/q/healthz").await, StatusCode::OK);
         for path in [
             "/q/healthz",
@@ -2103,7 +2117,7 @@ mod tests {
         let with = |name: &str, value: &str| {
             Request::builder()
                 .header(name, value)
-                .body(axum::body::Body::empty())
+                .body(phurax_http::body::Body::empty())
                 .unwrap()
         };
         assert!(carries_credentials(
@@ -2132,16 +2146,16 @@ mod tests {
         let config =
             Config::from_toml_str("[http.headers]\nenabled = false\n", Profile::Prod).unwrap();
         let router = harden(
-            Router::new().route("/me", axum::routing::get(|| async { "personal" })),
+            Router::new().route("/me", phurax_http::routing::get(|| async { "personal" })),
             &config,
         )
         .unwrap();
         let req = Request::builder()
             .uri("/me")
             .header("authorization", "Bearer marker")
-            .body(axum::body::Body::empty())
+            .body(phurax_http::body::Body::empty())
             .unwrap();
-        let res = tower::ServiceExt::oneshot(router, req).await.unwrap();
+        let res = phurax_http::Router::oneshot(router, req).await.unwrap();
         assert_eq!(res.headers()[header::CACHE_CONTROL], "no-store");
         assert!(res.headers().get(header::CONTENT_SECURITY_POLICY).is_none());
     }
@@ -2150,7 +2164,7 @@ mod tests {
     async fn no_store_reaches_the_response() {
         let config = Config::from_toml_str("", Profile::Test).unwrap();
         let router = harden(
-            Router::new().route("/me", axum::routing::get(|| async { "personal" })),
+            Router::new().route("/me", phurax_http::routing::get(|| async { "personal" })),
             &config,
         )
         .unwrap();
@@ -2161,18 +2175,18 @@ mod tests {
             let req = Request::builder()
                 .uri("/me")
                 .header(name, value)
-                .body(axum::body::Body::empty())
+                .body(phurax_http::body::Body::empty())
                 .unwrap();
-            let res = tower::ServiceExt::oneshot(router.clone(), req)
+            let res = phurax_http::Router::oneshot(router.clone(), req)
                 .await
                 .unwrap();
             assert_eq!(res.headers()[header::CACHE_CONTROL], "no-store", "{name}");
         }
         let req = Request::builder()
             .uri("/me")
-            .body(axum::body::Body::empty())
+            .body(phurax_http::body::Body::empty())
             .unwrap();
-        let res = tower::ServiceExt::oneshot(router, req).await.unwrap();
+        let res = phurax_http::Router::oneshot(router, req).await.unwrap();
         assert!(res.headers().get(header::CACHE_CONTROL).is_none());
     }
 
@@ -2183,7 +2197,7 @@ mod tests {
             for (k, v) in headers {
                 b = b.header(*k, *v);
             }
-            let mut req = b.body(axum::body::Body::empty()).unwrap();
+            let mut req = b.body(phurax_http::body::Body::empty()).unwrap();
             req.extensions_mut()
                 .insert(ConnectInfo(SocketAddr::new(peer.parse().unwrap(), 4711)));
             req
@@ -2228,7 +2242,7 @@ mod tests {
         let router = harden(
             Router::new().route(
                 "/ws",
-                axum::routing::get(|ws: crate::ws::WsUpgrade| async move {
+                phurax_http::routing::get(|ws: crate::ws::WsUpgrade| async move {
                     ws.on_upgrade(|_| async {})
                 }),
             ),
@@ -2250,12 +2264,12 @@ mod tests {
                     HeaderValue::from_bytes(p.as_bytes()).unwrap(),
                 );
             }
-            let mut req = b.body(axum::body::Body::empty()).unwrap();
+            let mut req = b.body(phurax_http::body::Body::empty()).unwrap();
             req.extensions_mut()
                 .insert(ConnectInfo(SocketAddr::new(peer.parse().unwrap(), 4711)));
             let router = router.clone();
             async move {
-                tower::ServiceExt::oneshot(router, req)
+                phurax_http::Router::oneshot(router, req)
                     .await
                     .unwrap()
                     .status()
@@ -2296,7 +2310,7 @@ mod tests {
 
     #[test]
     fn the_body_limit_never_grows_past_a_handlers_cap() {
-        let mut ext = axum::http::Extensions::new();
+        let mut ext = phurax_http::http::Extensions::new();
         assert_eq!(MaxBodyBytes::limit(&ext, 4096), 4096);
         ext.insert(MaxBodyBytes(1024));
         assert_eq!(MaxBodyBytes::limit(&ext, 4096), 1024);
@@ -2317,8 +2331,8 @@ mod tests {
             format!("{max:?}")
         };
         let router = Router::new()
-            .route("/files/{bucket}", axum::routing::post(seen))
-            .route("/json", axum::routing::post(seen));
+            .route("/files/{bucket}", phurax_http::routing::post(seen))
+            .route("/json", phurax_http::routing::post(seen));
         let uploads: UploadRoutes = [("POST".to_string(), "/files/{bucket}".to_string())].into();
         let router = harden_with(router, &config, uploads).unwrap();
         let call = |path: &'static str, length: usize| {
@@ -2329,11 +2343,13 @@ mod tests {
                     .uri(path)
                     .header("content-type", "multipart/form-data; boundary=x")
                     .header("content-length", length.to_string())
-                    .body(axum::body::Body::from(vec![b'a'; length]))
+                    .body(phurax_http::body::Body::from(vec![b'a'; length]))
                     .unwrap();
-                let res = tower::ServiceExt::oneshot(router, req).await.unwrap();
+                let res = phurax_http::Router::oneshot(router, req).await.unwrap();
                 let status = res.status();
-                let body = axum::body::to_bytes(res.into_body(), 4096).await.unwrap();
+                let body = phurax_http::body::to_bytes(res.into_body(), 4096)
+                    .await
+                    .unwrap();
                 (status, String::from_utf8_lossy(&body).to_string())
             }
         };
@@ -2391,14 +2407,14 @@ mod tests {
             // No Content-Length: the size is only known while reading.
             let pieces: Vec<std::result::Result<Vec<u8>, std::io::Error>> =
                 body.chunks(512).map(|c| Ok(c.to_vec())).collect();
-            req.body(axum::body::Body::from_stream(futures_util::stream::iter(
-                pieces,
-            )))
+            req.body(phurax_http::body::Body::from_stream(
+                futures_util::stream::iter(pieces),
+            ))
         } else {
             req.header("content-length", body.len().to_string())
-                .body(axum::body::Body::from(body))
+                .body(phurax_http::body::Body::from(body))
         };
-        let res = tower::ServiceExt::oneshot(router.clone(), req.unwrap())
+        let res = phurax_http::Router::oneshot(router.clone(), req.unwrap())
             .await
             .unwrap();
         res.status()
@@ -2414,8 +2430,8 @@ mod tests {
         )
         .unwrap();
         let router = Router::new()
-            .route("/tagged", axum::routing::post(read_uploads))
-            .route("/untagged", axum::routing::post(read_uploads));
+            .route("/tagged", phurax_http::routing::post(read_uploads))
+            .route("/untagged", phurax_http::routing::post(read_uploads));
         let tagged: UploadRoutes = [("POST".to_string(), "/tagged".to_string())].into();
         let router = harden_with(router, &config, tagged).unwrap();
         let png = b"\x89PNG\r\n\x1a\nMARKER";
@@ -2461,7 +2477,7 @@ mod tests {
         );
         // Without the hardening layer the settings are unknown: refused,
         // not read with built-in defaults.
-        let bare = Router::new().route("/untagged", axum::routing::post(read_uploads));
+        let bare = Router::new().route("/untagged", phurax_http::routing::post(read_uploads));
         assert_eq!(
             send_upload(&bare, "/untagged", one_file("image/png", png, 100), false).await,
             StatusCode::INTERNAL_SERVER_ERROR
@@ -2487,7 +2503,7 @@ mod tests {
         for (k, v) in headers {
             b = b.header(*k, *v);
         }
-        let mut req = b.body(axum::body::Body::empty()).unwrap();
+        let mut req = b.body(phurax_http::body::Body::empty()).unwrap();
         req.extensions_mut()
             .insert(ConnectInfo(SocketAddr::new(peer.parse().unwrap(), 4711)));
         req
@@ -2505,7 +2521,7 @@ mod tests {
             Router::new()
                 .route(
                     "/stream",
-                    axum::routing::get(move || {
+                    phurax_http::routing::get(move || {
                         let seen = seen.clone();
                         async move {
                             seen.lock().unwrap().push(phurax_core::audit::client_ip());
@@ -2513,17 +2529,17 @@ mod tests {
                                 seen.lock().unwrap().push(phurax_core::audit::client_ip());
                                 Ok::<_, std::convert::Infallible>(format!("MARKER {i}\n"))
                             });
-                            axum::body::Body::from_stream(chunks)
+                            phurax_http::body::Body::from_stream(chunks)
                         }
                     }),
                 )
-                .route("/plain", axum::routing::get(|| async { "MARKER" }))
+                .route("/plain", phurax_http::routing::get(|| async { "MARKER" }))
         };
         use futures_util::StreamExt as _;
         let config = Config::from_toml_str("", Profile::Test).unwrap();
         let router = harden(router, &config).unwrap();
         let res =
-            tower::ServiceExt::oneshot(router.clone(), from_peer("/stream", "203.0.113.5", &[]))
+            phurax_http::Router::oneshot(router.clone(), from_peer("/stream", "203.0.113.5", &[]))
                 .await
                 .unwrap();
         // The request's future has ended; the body has not been read yet.
@@ -2533,7 +2549,7 @@ mod tests {
         let ip: IpAddr = "203.0.113.5".parse().unwrap();
         assert_eq!(*seen.lock().unwrap(), vec![Some(ip); 4]);
         // A buffered body passes through unchanged (size and content).
-        let res = tower::ServiceExt::oneshot(router, from_peer("/plain", "203.0.113.5", &[]))
+        let res = phurax_http::Router::oneshot(router, from_peer("/plain", "203.0.113.5", &[]))
             .await
             .unwrap();
         assert_eq!(
@@ -2559,7 +2575,7 @@ mod tests {
             let seen = seen.clone();
             Router::new().route(
                 "/x",
-                axum::routing::get(move |req: Request| {
+                phurax_http::routing::get(move |req: Request| {
                     let seen = seen.clone();
                     async move {
                         let scope = phurax_core::audit::Scope::current().unwrap();
@@ -2586,7 +2602,7 @@ mod tests {
         let call = |headers: &'static [(&'static str, &'static str)]| {
             let router = router.clone();
             async move {
-                tower::ServiceExt::oneshot(router, from_peer("/x", "10.0.0.1", headers))
+                phurax_http::Router::oneshot(router, from_peer("/x", "10.0.0.1", headers))
                     .await
                     .unwrap()
                     .status()

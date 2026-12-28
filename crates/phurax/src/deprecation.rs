@@ -27,13 +27,13 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
-use axum::Router;
-use axum::extract::Request;
-use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
-use axum::middleware::Next;
-use axum::response::{IntoResponse, Response};
 use phurax_core::error::Problem;
 use phurax_core::{Container, Extension, Principal, Result};
+use phurax_http::Router;
+use phurax_http::extract::Request;
+use phurax_http::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
+use phurax_http::middleware::Next;
+use phurax_http::response::{IntoResponse, Response};
 use phurax_web::Deprecation;
 use serde::Deserialize;
 
@@ -240,7 +240,7 @@ impl Extension for DeprecationExtension {
             .try_get::<DeprecationPolicy>()
             .map(|p| (*p).clone())
             .unwrap_or_default();
-        Ok(router.layer(axum::Extension(policy)))
+        Ok(router.layer(phurax_http::Extension(policy)))
     }
 }
 

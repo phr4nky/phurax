@@ -503,7 +503,10 @@ mod tests {
         }
         struct Plain;
         let err = (&&Probe(&Always)).__phurax_validate().unwrap_err();
-        assert_eq!(err.status(), axum::http::StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(
+            err.status(),
+            phurax_http::http::StatusCode::UNPROCESSABLE_ENTITY
+        );
         assert!({
             #[allow(clippy::needless_borrow)]
             let ok = (&&Probe(&Plain)).__phurax_validate().is_ok();

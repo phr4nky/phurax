@@ -5,6 +5,7 @@
 | `phurax`              | the facade applications depend on; features = extensions |
 | `phurax-core`         | config, DI container, errors, security model, extension API |
 | `phurax-macros`       | `#[service]`, `#[controller]`, `#[derive(Entity)]`, …     |
+| `phurax-http`         | HTTP layer on hyper: routing, extractors, responses, middleware |
 | `phurax-web`          | router assembly, responses, server, Security Dev UI      |
 | `phurax-security`     | OIDC / JWT                                               |
 | `phurax-sqlx`         | PostgreSQL, MySQL/MariaDB, SQLite: entities, repositories |

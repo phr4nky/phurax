@@ -60,21 +60,20 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use axum::Router;
-use axum::body::Body;
-use axum::extract::FromRequestParts;
-use axum::http::request::Parts;
-use axum::http::{Method, Request, StatusCode, header};
-use axum::response::{IntoResponse, Response};
 use bytes::{Buf, Bytes};
 use h3_datagram::datagram_handler::{DatagramReader, DatagramSender};
 use h3_datagram::quic_traits::DatagramConnectionExt;
 use h3_webtransport::server::{AcceptedBi, WebTransportSession};
 use phurax_core::{BoxFuture, Error, Result};
+use phurax_http::Router;
+use phurax_http::body::Body;
+use phurax_http::extract::FromRequestParts;
+use phurax_http::http::request::Parts;
+use phurax_http::http::{Method, Request, StatusCode, header};
+use phurax_http::response::{IntoResponse, Response};
 use serde::Deserialize;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::mpsc;
-use tower::ServiceExt;
 
 use crate::http3::{Http3Config, Stream};
 use crate::tls::PeerCertificate;

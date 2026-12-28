@@ -84,20 +84,23 @@ impl phurax::core::Extension for ExpiringIdentity {
         true
     }
 
-    fn routes(&self, _: &std::sync::Arc<phurax::core::Container>) -> Result<Option<axum::Router>> {
-        Ok(Some(axum::Router::new().route(
+    fn routes(
+        &self,
+        _: &std::sync::Arc<phurax::core::Container>,
+    ) -> Result<Option<phurax_http::Router>> {
+        Ok(Some(phurax_http::Router::new().route(
             "/plain/forever",
-            axum::routing::get(|| async { Sse::new(endless_ticks()) }),
+            phurax_http::routing::get(|| async { Sse::new(endless_ticks()) }),
         )))
     }
 
     fn wrap(
         &self,
-        router: axum::Router,
+        router: phurax_http::Router,
         _: &std::sync::Arc<phurax::core::Container>,
-    ) -> Result<axum::Router> {
-        Ok(router.layer(axum::middleware::from_fn(
-            |mut req: axum::extract::Request, next: axum::middleware::Next| async move {
+    ) -> Result<phurax_http::Router> {
+        Ok(router.layer(phurax_http::middleware::from_fn(
+            |mut req: phurax_http::extract::Request, next: phurax_http::middleware::Next| async move {
                 let secs = req
                     .headers()
                     .get("x-expires-in")

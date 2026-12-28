@@ -1,59 +1,103 @@
 //! Request and response bodies.
 
+use std::borrow::Cow;
 use std::pin::Pin;
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, ready};
 
-use bytes::Bytes;
-use http_body::{Body as HttpBody, Frame, SizeHint};
+pub use bytes::Bytes;
+use futures_util::stream::{Stream, TryStream, TryStreamExt};
+pub use http_body::Body as HttpBody;
+use http_body::{Frame, SizeHint};
 use http_body_util::combinators::UnsyncBoxBody;
-use http_body_util::{BodyExt, LengthLimitError, Limited};
-use phurax_core::Error;
+use http_body_util::{BodyExt, Limited, StreamBody};
 
-type BoxError = Box<dyn std::error::Error + Send + Sync>;
+use crate::{BoxError, Error};
 
 /// A body: complete in memory, a request's as it arrives, or a stream. Only
-/// the stream is boxed.
+/// the last is boxed.
 pub struct Body(Kind);
 
 enum Kind {
     Full(Option<Bytes>),
     Incoming(hyper::body::Incoming),
-    Stream(UnsyncBoxBody<Bytes, BoxError>),
+    Stream(UnsyncBoxBody<Bytes, Error>),
+}
+
+/// `value` as a `T`, if it is one.
+fn cast<T: 'static, V: 'static>(value: V) -> Result<T, V> {
+    let mut value = Some(value);
+    let any: &mut dyn std::any::Any = &mut value;
+    if let Some(same) = any.downcast_mut::<Option<T>>().and_then(Option::take) {
+        return Ok(same);
+    }
+    match value {
+        Some(value) => Err(value),
+        None => unreachable!("only taken when the types are equal"),
+    }
 }
 
 impl Body {
-    /// No bytes.
-    pub fn empty() -> Self {
-        Self(Kind::Full(None))
-    }
-
-    /// A body produced piece by piece.
-    pub fn stream<B>(body: B) -> Self
+    /// Any body; a `Body` stays as it is.
+    pub fn new<B>(body: B) -> Self
     where
         B: HttpBody<Data = Bytes> + Send + 'static,
         B::Error: Into<BoxError>,
     {
-        Self(Kind::Stream(body.map_err(Into::into).boxed_unsync()))
+        let body = match cast::<Self, B>(body) {
+            Ok(body) => return body,
+            Err(body) => body,
+        };
+        match cast::<hyper::body::Incoming, B>(body) {
+            Ok(body) => Self(Kind::Incoming(body)),
+            Err(body) => Self(Kind::Stream(body.map_err(Error::new).boxed_unsync())),
+        }
     }
 
-    /// The whole body, `413` beyond `max` bytes.
-    pub(crate) async fn read(self, max: usize) -> Result<Bytes, Error> {
-        let too_large = || Error::too_large("the body is too large");
-        // Refused by its length before a byte is read, when it has one.
-        if self.size_hint().lower() > max as u64 {
-            return Err(too_large());
-        }
-        match Limited::new(self, max).collect().await {
-            Ok(all) => Ok(all.to_bytes()),
-            Err(e) if e.is::<LengthLimitError>() => Err(too_large()),
-            Err(_) => Err(Error::bad_request("the body could not be read")),
-        }
+    /// No bytes.
+    pub const fn empty() -> Self {
+        Self(Kind::Full(None))
+    }
+
+    /// A body produced piece by piece.
+    pub fn from_stream<S>(stream: S) -> Self
+    where
+        S: TryStream + Send + 'static,
+        S::Ok: Into<Bytes>,
+        S::Error: Into<BoxError>,
+    {
+        Self::new(StreamBody::new(
+            stream
+                .map_ok(|piece| Frame::data(piece.into()))
+                .map_err(Error::new),
+        ))
+    }
+
+    /// Whether all of it is in memory, so sending it runs no code.
+    pub fn is_complete(&self) -> bool {
+        matches!(self.0, Kind::Full(_))
+    }
+
+    /// The data as a stream; trailers are dropped.
+    pub fn into_data_stream(self) -> BodyDataStream {
+        BodyDataStream(self)
     }
 }
 
-impl From<Vec<u8>> for Body {
-    fn from(bytes: Vec<u8>) -> Self {
-        Bytes::from(bytes).into()
+/// The whole body; an error beyond `limit` bytes.
+pub async fn to_bytes(body: Body, limit: usize) -> Result<Bytes, Error> {
+    let all = Limited::new(body, limit).collect().await;
+    all.map(|all| all.to_bytes()).map_err(Error::new)
+}
+
+impl std::fmt::Debug for Body {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Body")
+    }
+}
+
+impl Default for Body {
+    fn default() -> Self {
+        Self::empty()
     }
 }
 
@@ -63,25 +107,45 @@ impl From<Bytes> for Body {
     }
 }
 
-impl From<hyper::body::Incoming> for Body {
-    fn from(body: hyper::body::Incoming) -> Self {
-        Self(Kind::Incoming(body))
+impl From<()> for Body {
+    fn from((): ()) -> Self {
+        Self::empty()
     }
 }
 
+impl From<Cow<'static, str>> for Body {
+    fn from(text: Cow<'static, str>) -> Self {
+        match text {
+            Cow::Borrowed(text) => text.into(),
+            Cow::Owned(text) => text.into(),
+        }
+    }
+}
+
+macro_rules! from_bytes {
+    ($($ty:ty),*) => {$(
+        impl From<$ty> for Body {
+            fn from(data: $ty) -> Self {
+                Bytes::from(data).into()
+            }
+        }
+    )*};
+}
+from_bytes!(&'static str, &'static [u8], String, Vec<u8>);
+
 impl HttpBody for Body {
     type Data = Bytes;
-    type Error = BoxError;
+    type Error = Error;
 
     fn poll_frame(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
-    ) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
+    ) -> Poll<Option<Result<Frame<Bytes>, Error>>> {
         match &mut self.0 {
             Kind::Full(bytes) => Poll::Ready(bytes.take().map(|b| Ok(Frame::data(b)))),
             Kind::Incoming(body) => Pin::new(body)
                 .poll_frame(cx)
-                .map(|frame| frame.map(|f| f.map_err(Into::into))),
+                .map(|frame| frame.map(|f| f.map_err(Error::new))),
             Kind::Stream(body) => Pin::new(body).poll_frame(cx),
         }
     }
@@ -99,6 +163,27 @@ impl HttpBody for Body {
             Kind::Full(bytes) => SizeHint::with_exact(bytes.as_ref().map_or(0, |b| b.len() as u64)),
             Kind::Incoming(body) => body.size_hint(),
             Kind::Stream(body) => body.size_hint(),
+        }
+    }
+}
+
+/// The data of a [`Body`], see [`Body::into_data_stream`].
+#[derive(Debug)]
+pub struct BodyDataStream(Body);
+
+impl Stream for BodyDataStream {
+    type Item = Result<Bytes, Error>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        loop {
+            match ready!(Pin::new(&mut self.0).poll_frame(cx)?) {
+                Some(frame) => {
+                    if let Ok(data) = frame.into_data() {
+                        return Poll::Ready(Some(Ok(data)));
+                    }
+                }
+                None => return Poll::Ready(None),
+            }
         }
     }
 }

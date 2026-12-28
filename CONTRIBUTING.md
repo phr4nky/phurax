@@ -55,7 +55,7 @@ hotfix/*   ──PR──▶  main (urgent fixes only), then back-merge into dev
 - **Deny by default.** Safe behaviour must not depend on remembering something.
 - **One idiom per task.** Fewer choices, shorter learning curve.
 - **Errors explain the fix.**
-- **Build on the ecosystem** (Tokio, Axum, Tower, Serde, SQLx) instead of reinventing it.
+- **Build on the ecosystem** (Tokio, hyper, Serde, SQLx) instead of reinventing it.
 - **Agents are users too.** Predictable conventions and machine-readable output help AI tools and
   people alike. See [AGENTS.md](AGENTS.md).
 

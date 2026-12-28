@@ -26,12 +26,12 @@ use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use axum::extract::Request;
-use axum::http::{HeaderValue, StatusCode, header};
-use axum::middleware::Next;
-use axum::response::{IntoResponse, Response};
 use phurax_core::error::Problem;
 use phurax_core::{Error, Result};
+use phurax_http::extract::Request;
+use phurax_http::http::{HeaderValue, StatusCode, header};
+use phurax_http::middleware::Next;
+use phurax_http::response::{IntoResponse, Response};
 use serde::Deserialize;
 use tokio::sync::Notify;
 
@@ -261,7 +261,7 @@ impl Shedder {
             return true;
         }
         req.extensions()
-            .get::<axum::extract::MatchedPath>()
+            .get::<phurax_http::extract::MatchedPath>()
             .is_some_and(|t| self.exempt.iter().any(|p| covers(p, t.as_str())))
     }
 
@@ -386,7 +386,7 @@ impl Shedder {
         let started = Instant::now();
         let waited = Arc::new(AtomicU64::new(0));
         let req = req.map(|body| {
-            axum::body::Body::new(ClientPaced {
+            phurax_http::body::Body::new(ClientPaced {
                 inner: body,
                 waited: waited.clone(),
                 pending_since: None,
@@ -402,13 +402,14 @@ impl Shedder {
     }
 }
 
-type Polled = Option<std::result::Result<http_body::Frame<axum::body::Bytes>, axum::Error>>;
+type Polled =
+    Option<std::result::Result<http_body::Frame<phurax_http::body::Bytes>, phurax_http::Error>>;
 
 /// A request body that adds up how long reading it waited for the client,
 /// and gives the request's slot back while it does. What arrives while the
 /// slot is given back is handed on once the request has a slot again.
 struct ClientPaced {
-    inner: axum::body::Body,
+    inner: phurax_http::body::Body,
     waited: Arc<AtomicU64>,
     pending_since: Option<Instant>,
     slot: Arc<Slot>,
@@ -419,8 +420,8 @@ struct ClientPaced {
 }
 
 impl http_body::Body for ClientPaced {
-    type Data = axum::body::Bytes;
-    type Error = axum::Error;
+    type Data = phurax_http::body::Bytes;
+    type Error = phurax_http::Error;
 
     fn poll_frame(
         mut self: std::pin::Pin<&mut Self>,
@@ -664,14 +665,14 @@ mod tests {
     async fn a_slow_client_body_does_not_count_as_latency() {
         let shedder = Arc::new(shedder("mode = \"adaptive\"").unwrap().unwrap());
         let layer = shedder.clone();
-        let router = axum::Router::new()
+        let router = phurax_http::Router::new()
             .route(
                 "/",
-                axum::routing::post(
-                    |body: axum::body::Bytes| async move { body.len().to_string() },
-                ),
+                phurax_http::routing::post(|body: phurax_http::body::Bytes| async move {
+                    body.len().to_string()
+                }),
             )
-            .layer(axum::middleware::from_fn(
+            .layer(phurax_http::middleware::from_fn(
                 move |req: Request, next: Next| {
                     let shedder = layer.clone();
                     async move { shedder.handle(req, next).await }
@@ -680,15 +681,15 @@ mod tests {
         // The client trickles its body: 3 pieces, 100 ms apart.
         let pieces = futures_util::StreamExt::then(futures_util::stream::iter(0..3), |_| async {
             tokio::time::sleep(Duration::from_millis(100)).await;
-            Ok::<_, std::io::Error>(axum::body::Bytes::from_static(b"marker"))
+            Ok::<_, std::io::Error>(phurax_http::body::Bytes::from_static(b"marker"))
         });
         let req = Request::builder()
             .method("POST")
             .uri("/")
-            .body(axum::body::Body::from_stream(pieces))
+            .body(phurax_http::body::Body::from_stream(pieces))
             .unwrap();
         let started = Instant::now();
-        let res = tower::ServiceExt::oneshot(router, req).await.unwrap();
+        let res = phurax_http::Router::oneshot(router, req).await.unwrap();
         assert_eq!(res.status(), StatusCode::OK);
         assert!(started.elapsed() >= ms(300));
         let g = shedder.adaptive.as_ref().unwrap().lock().unwrap();
@@ -711,15 +712,15 @@ mod tests {
                 .unwrap(),
         );
         let layer = shedder.clone();
-        let router = axum::Router::new()
+        let router = phurax_http::Router::new()
             .route(
                 "/",
-                axum::routing::post(
-                    |body: axum::body::Bytes| async move { body.len().to_string() },
-                ),
+                phurax_http::routing::post(|body: phurax_http::body::Bytes| async move {
+                    body.len().to_string()
+                }),
             )
-            .route("/fast", axum::routing::get(|| async { "fast" }))
-            .layer(axum::middleware::from_fn(
+            .route("/fast", phurax_http::routing::get(|| async { "fast" }))
+            .layer(phurax_http::middleware::from_fn(
                 move |req: Request, next: Next| {
                     let shedder = layer.clone();
                     async move { shedder.handle(req, next).await }
@@ -731,21 +732,21 @@ mod tests {
                 if i == 1 {
                     tokio::time::sleep(Duration::from_millis(400)).await;
                 }
-                Ok::<_, std::io::Error>(axum::body::Bytes::from_static(b"marker"))
+                Ok::<_, std::io::Error>(phurax_http::body::Bytes::from_static(b"marker"))
             });
         let slow = Request::builder()
             .method("POST")
             .uri("/")
-            .body(axum::body::Body::from_stream(pieces))
+            .body(phurax_http::body::Body::from_stream(pieces))
             .unwrap();
-        let slow = tokio::spawn(tower::ServiceExt::oneshot(router.clone(), slow));
+        let slow = tokio::spawn(phurax_http::Router::oneshot(router.clone(), slow));
         tokio::time::sleep(ms(100)).await;
         for _ in 0..3 {
             let fast = Request::builder()
                 .uri("/fast")
-                .body(axum::body::Body::empty())
+                .body(phurax_http::body::Body::empty())
                 .unwrap();
-            let res = tower::ServiceExt::oneshot(router.clone(), fast)
+            let res = phurax_http::Router::oneshot(router.clone(), fast)
                 .await
                 .unwrap();
             assert_eq!(
@@ -756,7 +757,9 @@ mod tests {
         }
         let res = slow.await.unwrap().unwrap();
         assert_eq!(res.status(), StatusCode::OK);
-        let body = axum::body::to_bytes(res.into_body(), 64).await.unwrap();
+        let body = phurax_http::body::to_bytes(res.into_body(), 64)
+            .await
+            .unwrap();
         assert_eq!(&body[..], b"12");
         assert_eq!(shedder.in_flight.load(Ordering::Acquire), 0);
     }
@@ -783,10 +786,10 @@ mod tests {
             most_in_flight.clone(),
             shedder.clone(),
         );
-        let router = axum::Router::new()
+        let router = phurax_http::Router::new()
             .route(
                 "/",
-                axum::routing::post(move |body: axum::body::Bytes| {
+                phurax_http::routing::post(move |body: phurax_http::body::Bytes| {
                     let (r, m, f, s) = (r.clone(), m.clone(), f.clone(), s.clone());
                     async move {
                         let now = r.fetch_add(1, Ordering::AcqRel) + 1;
@@ -798,7 +801,7 @@ mod tests {
                     }
                 }),
             )
-            .layer(axum::middleware::from_fn(
+            .layer(phurax_http::middleware::from_fn(
                 move |req: Request, next: Next| {
                     let shedder = layer.clone();
                     async move { shedder.handle(req, next).await }
@@ -814,15 +817,15 @@ mod tests {
                     if i == 1 {
                         tokio::time::sleep_until(start + ms(200)).await;
                     }
-                    Ok::<_, std::io::Error>(axum::body::Bytes::from_static(b"marker"))
+                    Ok::<_, std::io::Error>(phurax_http::body::Bytes::from_static(b"marker"))
                 },
             );
             let req = Request::builder()
                 .method("POST")
                 .uri("/")
-                .body(axum::body::Body::from_stream(pieces))
+                .body(phurax_http::body::Body::from_stream(pieces))
                 .unwrap();
-            calls.push(tokio::spawn(tower::ServiceExt::oneshot(
+            calls.push(tokio::spawn(phurax_http::Router::oneshot(
                 router.clone(),
                 req,
             )));
@@ -868,7 +871,7 @@ mod tests {
         let hit = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let seen = hit.clone();
         let marker = || async { "marker" };
-        let mut router = axum::Router::new();
+        let mut router = phurax_http::Router::new();
         for route in [
             "/q/health",
             "/q/health/ready",
@@ -880,19 +883,21 @@ mod tests {
             "/{a}/{b}/{c}",
             "/{a}/{b}",
         ] {
-            router = router.route(route, axum::routing::get(marker));
+            router = router.route(route, phurax_http::routing::get(marker));
         }
-        let router = router.fallback(marker).layer(axum::middleware::from_fn(
-            move |req: Request, next: Next| {
-                seen.store(s.is_exempt(&req), Ordering::Release);
-                next.run(req)
-            },
-        ));
+        let router = router
+            .fallback(marker)
+            .layer(phurax_http::middleware::from_fn(
+                move |req: Request, next: Next| {
+                    seen.store(s.is_exempt(&req), Ordering::Release);
+                    next.run(req)
+                },
+            ));
         let req = Request::builder()
             .uri(path)
-            .body(axum::body::Body::empty())
+            .body(phurax_http::body::Body::empty())
             .unwrap();
-        tower::ServiceExt::oneshot(router, req).await.unwrap();
+        phurax_http::Router::oneshot(router, req).await.unwrap();
         hit.load(Ordering::Acquire)
     }
 

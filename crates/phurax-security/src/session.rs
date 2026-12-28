@@ -81,16 +81,16 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use aws_lc_rs::aead::{AES_256_GCM, Aad, LessSafeKey, NONCE_LEN, Nonce, UnboundKey};
-use axum::Router;
-use axum::extract::{Query, Request, State};
-use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
-use axum::middleware::Next;
-use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use phurax_core::error::Problem;
 use phurax_core::{BoxFuture, Error, Principal, Result};
+use phurax_http::Router;
+use phurax_http::extract::{Query, Request, State};
+use phurax_http::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
+use phurax_http::middleware::Next;
+use phurax_http::response::{IntoResponse, Response};
+use phurax_http::routing::{delete, get, post};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -1656,8 +1656,8 @@ async fn callback(
 }
 
 async fn session_info(
-    principal: Option<axum::Extension<Principal>>,
-    info: Option<axum::Extension<SessionInfo>>,
+    principal: Option<phurax_http::Extension<Principal>>,
+    info: Option<phurax_http::Extension<SessionInfo>>,
 ) -> Response {
     let body = match (principal, info) {
         (Some(p), Some(i)) => serde_json::json!({
@@ -1671,15 +1671,15 @@ async fn session_info(
         }),
         _ => serde_json::json!({ "authenticated": false }),
     };
-    let mut res = axum::Json(body).into_response();
+    let mut res = phurax_http::Json(body).into_response();
     no_store(&mut res);
     res
 }
 
 async fn logout(
     State(s): State<Arc<Sessions>>,
-    principal: Option<axum::Extension<Principal>>,
-    info: Option<axum::Extension<SessionInfo>>,
+    principal: Option<phurax_http::Extension<Principal>>,
+    info: Option<phurax_http::Extension<SessionInfo>>,
     headers: HeaderMap,
 ) -> Result<Response> {
     let mut hint = None;
@@ -1729,7 +1729,8 @@ async fn logout(
         (None, Some(after)) => after.clone(),
         (None, None) => "/".to_string(),
     };
-    let mut res = axum::Json(serde_json::json!({ "logout_url": logout_url })).into_response();
+    let mut res =
+        phurax_http::Json(serde_json::json!({ "logout_url": logout_url })).into_response();
     clear_cookie(&mut res, SESSION_COOKIE);
     no_store(&mut res);
     Ok(res)
@@ -1744,8 +1745,8 @@ fn passkeys(s: &Sessions) -> Result<&Passkeys> {
 }
 
 type SessionUser = (
-    Option<axum::Extension<Principal>>,
-    Option<axum::Extension<SessionInfo>>,
+    Option<phurax_http::Extension<Principal>>,
+    Option<phurax_http::Extension<SessionInfo>>,
 );
 
 /// The session's principal; `fresh` also requires a session from the
@@ -1761,7 +1762,7 @@ fn session_user((p, i): SessionUser, fresh: bool) -> Result<Principal> {
 }
 
 fn json_no_store(body: serde_json::Value) -> Response {
-    let mut res = axum::Json(body).into_response();
+    let mut res = phurax_http::Json(body).into_response();
     no_store(&mut res);
     res
 }
@@ -1790,8 +1791,8 @@ fn recently_authenticated(s: &Sessions, info: Option<&SessionInfo>, ceremony: &s
 
 async fn passkey_register_options(
     State(s): State<Arc<Sessions>>,
-    principal: Option<axum::Extension<Principal>>,
-    info: Option<axum::Extension<SessionInfo>>,
+    principal: Option<phurax_http::Extension<Principal>>,
+    info: Option<phurax_http::Extension<SessionInfo>>,
 ) -> Result<Response> {
     let fresh = info.as_ref().map(|i| i.0.clone());
     let p = session_user((principal, info), true)?;
@@ -1801,10 +1802,10 @@ async fn passkey_register_options(
 
 async fn passkey_register(
     State(s): State<Arc<Sessions>>,
-    principal: Option<axum::Extension<Principal>>,
-    info: Option<axum::Extension<SessionInfo>>,
-    unmapped: Option<axum::Extension<UnmappedPrincipal>>,
-    axum::Json(body): axum::Json<serde_json::Value>,
+    principal: Option<phurax_http::Extension<Principal>>,
+    info: Option<phurax_http::Extension<SessionInfo>>,
+    unmapped: Option<phurax_http::Extension<UnmappedPrincipal>>,
+    phurax_http::Json(body): phurax_http::Json<serde_json::Value>,
 ) -> Result<Response> {
     let fresh = info.as_ref().map(|i| i.0.clone());
     let mut p = session_user((principal, info), true)?;
@@ -1814,7 +1815,7 @@ async fn passkey_register(
     // a reduced mapping also reduces passkey sessions (as `refresh` at each
     // login stores the unmapped principal). Only ever fewer than `p`.
     match unmapped {
-        Some(axum::Extension(UnmappedPrincipal(u))) if u.subject == p.subject => {
+        Some(phurax_http::Extension(UnmappedPrincipal(u))) if u.subject == p.subject => {
             p.permissions.retain(|perm| u.permissions.contains(perm));
         }
         _ => {}
@@ -1825,8 +1826,8 @@ async fn passkey_register(
 
 async fn passkey_list(
     State(s): State<Arc<Sessions>>,
-    principal: Option<axum::Extension<Principal>>,
-    info: Option<axum::Extension<SessionInfo>>,
+    principal: Option<phurax_http::Extension<Principal>>,
+    info: Option<phurax_http::Extension<SessionInfo>>,
 ) -> Result<Response> {
     let p = session_user((principal, info), false)?;
     let list = passkeys(&s)?.list(&p.subject).await?;
@@ -1835,9 +1836,9 @@ async fn passkey_list(
 
 async fn passkey_remove(
     State(s): State<Arc<Sessions>>,
-    principal: Option<axum::Extension<Principal>>,
-    info: Option<axum::Extension<SessionInfo>>,
-    axum::extract::Path(id): axum::extract::Path<String>,
+    principal: Option<phurax_http::Extension<Principal>>,
+    info: Option<phurax_http::Extension<SessionInfo>>,
+    phurax_http::extract::Path(id): phurax_http::extract::Path<String>,
 ) -> Result<Response> {
     let fresh = info.as_ref().map(|i| i.0.clone());
     let p = session_user((principal, info), false)?;
@@ -1874,7 +1875,7 @@ async fn passkey_login_options(
 async fn passkey_login(
     State(s): State<Arc<Sessions>>,
     headers: HeaderMap,
-    axum::Json(body): axum::Json<serde_json::Value>,
+    phurax_http::Json(body): phurax_http::Json<serde_json::Value>,
 ) -> Result<Response> {
     refuse_cross_site(&headers)?;
     let binding = cookie(&headers, PASSKEY_COOKIE).unwrap_or_default();
@@ -3042,9 +3043,9 @@ pub(crate) mod tests {
         let remove = |info: SessionInfo| {
             passkey_remove(
                 State(s.clone()),
-                Some(axum::Extension(crate::passkeys::tests::alice())),
-                Some(axum::Extension(info)),
-                axum::extract::Path(id.clone()),
+                Some(phurax_http::Extension(crate::passkeys::tests::alice())),
+                Some(phurax_http::Extension(info)),
+                phurax_http::extract::Path(id.clone()),
             )
         };
         for (what, i) in [
@@ -3155,7 +3156,7 @@ pub(crate) mod tests {
                 format!("{SESSION_COOKIE}={cookie}").parse().unwrap(),
             );
             let info = principal.as_ref().map(|_| {
-                axum::Extension(SessionInfo {
+                phurax_http::Extension(SessionInfo {
                     csrf_token: "TEST-csrf".into(),
                     expires_in_secs: 60,
                     via_passkey: true,
@@ -3164,7 +3165,7 @@ pub(crate) mod tests {
             });
             logout(
                 State(s.clone()),
-                principal.map(axum::Extension),
+                principal.map(phurax_http::Extension),
                 info,
                 headers,
             )

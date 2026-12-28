@@ -4,8 +4,8 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Instant;
 
-use axum::Router;
 use phurax_core::{Access, Config, Container, Error, Extension, Profile, Result};
+use phurax_http::Router;
 
 /// Entry point of a Phurax application.
 pub struct Phurax;
@@ -322,8 +322,9 @@ impl PhuraxBuilder {
                 // also when it adds no forwarding header.
                 let trusted: Arc<[phurax_core::IpNet]> =
                     phurax_core::net::trusted_proxies(container.config())?.into();
-                router = router.merge(dev_ui.layer(axum::middleware::from_fn(
-                    move |req: axum::extract::Request, next: axum::middleware::Next| {
+                router = router.merge(dev_ui.layer(phurax_http::middleware::from_fn(
+                    move |req: phurax_http::extract::Request,
+                          next: phurax_http::middleware::Next| {
                         local_peer_only(trusted.clone(), req, next)
                     },
                 )));
@@ -333,15 +334,18 @@ impl PhuraxBuilder {
         // Inside authentication: streamed responses of every route (event
         // streams, MCP, AG-UI, gRPC, own routers) end when the caller's
         // credential expires or must be checked again, as WebSockets do.
-        router = router.layer(axum::middleware::from_fn(phurax_web::sse::__end_at_expiry));
+        router = router.layer(phurax_http::middleware::from_fn(
+            phurax_web::sse::__end_at_expiry,
+        ));
         // Role → permission mapping. Added before the extensions' layers, so it
         // runs after authentication and before the endpoints' access checks.
         let permissions: phurax_core::PermissionMap =
             container.config().get_section("auth.permissions")?;
         if !permissions.is_empty() {
             let permissions = Arc::new(permissions);
-            router = router.layer(axum::middleware::from_fn(
-                move |mut req: axum::extract::Request, next: axum::middleware::Next| {
+            router = router.layer(phurax_http::middleware::from_fn(
+                move |mut req: phurax_http::extract::Request,
+                      next: phurax_http::middleware::Next| {
                     let permissions = permissions.clone();
                     async move {
                         if let Some(p) = req.extensions_mut().get_mut::<phurax_core::Principal>() {
@@ -364,8 +368,8 @@ impl PhuraxBuilder {
             // request without `Host` in process (`App::router`); a browser
             // always sends one.
             let missing_ok = profile == Profile::Test;
-            router = router.layer(axum::middleware::from_fn(
-                move |req: axum::extract::Request, next: axum::middleware::Next| {
+            router = router.layer(phurax_http::middleware::from_fn(
+                move |req: phurax_http::extract::Request, next: phurax_http::middleware::Next| {
                     local_host_only(missing_ok, req, next)
                 },
             ));
@@ -408,7 +412,7 @@ pub struct App {
 }
 
 impl App {
-    /// The complete router (useful for in-process tests with `tower::ServiceExt`).
+    /// The complete router (for in-process tests: `app.router().oneshot(request)`).
     pub fn router(&self) -> Router {
         self.router.clone()
     }
@@ -481,7 +485,7 @@ impl App {
         #[cfg(feature = "http3")]
         let shared_limits = limits.clone();
         #[cfg(feature = "tls")]
-        let serve_tcp = |router: axum::Router, listener: tokio::net::TcpListener| {
+        let serve_tcp = |router: phurax_http::Router, listener: tokio::net::TcpListener| {
             let tls = tls.clone();
             async move {
                 match tls {
@@ -493,7 +497,7 @@ impl App {
             }
         };
         #[cfg(not(feature = "tls"))]
-        let serve_tcp = |router: axum::Router, listener: tokio::net::TcpListener| {
+        let serve_tcp = |router: phurax_http::Router, listener: tokio::net::TcpListener| {
             phurax_web::serve_with_limits(router, listener, limits)
         };
         if profile == Profile::Dev {
@@ -511,12 +515,12 @@ impl App {
                     tracing::info!("HTTP/3 on udp {udp}");
                     let mut tcp = self.router.clone();
                     if let Some(alt_svc) = cfg.alt_svc(udp.port()) {
-                        tcp = tcp.layer(axum::middleware::map_response(
-                            move |mut res: axum::response::Response| {
+                        tcp = tcp.layer(phurax_http::middleware::map_response(
+                            move |mut res: phurax_http::response::Response| {
                                 let alt_svc = alt_svc.clone();
                                 async move {
                                     res.headers_mut()
-                                        .entry(axum::http::header::ALT_SVC)
+                                        .entry(phurax_http::http::header::ALT_SVC)
                                         .or_insert(alt_svc);
                                     res
                                 }
@@ -598,18 +602,18 @@ fn is_local_host(host: &str) -> bool {
 
 async fn local_host_only(
     missing_ok: bool,
-    req: axum::extract::Request,
-    next: axum::middleware::Next,
-) -> axum::response::Response {
+    req: phurax_http::extract::Request,
+    next: phurax_http::middleware::Next,
+) -> phurax_http::response::Response {
     let host = req
         .headers()
-        .get(axum::http::header::HOST)
+        .get(phurax_http::http::header::HOST)
         .map(|v| v.to_str().unwrap_or("-"))
         .or_else(|| req.uri().authority().map(|a| a.as_str()));
     if host.map_or(missing_ok, is_local_host) {
         next.run(req).await
     } else {
-        axum::response::IntoResponse::into_response(Error::forbidden(
+        phurax_http::response::IntoResponse::into_response(Error::forbidden(
             "the dev or test server only answers requests for localhost",
         ))
     }
@@ -624,19 +628,19 @@ async fn local_host_only(
 /// newer), and, from a browser, an `Origin` on this machine (another site
 /// cannot read the Dev UI through the developer's browser). Without a known
 /// peer (no `ConnectInfo`) the answer is `false`.
-fn is_local_request(req: &axum::extract::Request, trusted: &[phurax_core::IpNet]) -> bool {
+fn is_local_request(req: &phurax_http::extract::Request, trusted: &[phurax_core::IpNet]) -> bool {
     // Not a trusted proxy, no forwarding header, not HTTP/1.0.
     let direct_loopback =
         phurax_core::net::direct_peer(req, trusted).is_some_and(|ip| ip.is_loopback());
     let host = req
         .headers()
-        .get(axum::http::header::HOST)
+        .get(phurax_http::http::header::HOST)
         .and_then(|v| v.to_str().ok())
         .or_else(|| req.uri().authority().map(|a| a.as_str()))
         .unwrap_or("");
     let foreign_origin = req
         .headers()
-        .get(axum::http::header::ORIGIN)
+        .get(phurax_http::http::header::ORIGIN)
         .is_some_and(|o| {
             o.to_str()
                 .ok()
@@ -649,13 +653,13 @@ fn is_local_request(req: &axum::extract::Request, trusted: &[phurax_core::IpNet]
 /// Guards the Dev UI (`/q/dev/*`) in every profile and on every bind address.
 async fn local_peer_only(
     trusted: Arc<[phurax_core::IpNet]>,
-    req: axum::extract::Request,
-    next: axum::middleware::Next,
-) -> axum::response::Response {
+    req: phurax_http::extract::Request,
+    next: phurax_http::middleware::Next,
+) -> phurax_http::response::Response {
     if is_local_request(&req, &trusted) {
         next.run(req).await
     } else {
-        axum::response::IntoResponse::into_response(Error::forbidden(
+        phurax_http::response::IntoResponse::into_response(Error::forbidden(
             "the Dev UI only answers clients on this machine (http://localhost:<port>/q/dev, \
              HTTP/1.1 or newer, not through a proxy); to reach it from elsewhere, e.g. from outside a dev container, set \
              [devui] allow_remote = true (dev profile only, no authentication)",
@@ -847,17 +851,17 @@ mod report_tests {
 #[cfg(test)]
 mod host_tests {
     use super::{is_local_host, is_local_request};
-    use axum::extract::ConnectInfo;
+    use phurax_http::extract::ConnectInfo;
     use std::net::SocketAddr;
 
-    fn local(req: &axum::extract::Request) -> bool {
+    fn local(req: &phurax_http::extract::Request) -> bool {
         is_local_request(req, &[])
     }
 
-    fn request(peer: Option<&str>, host: &str) -> axum::extract::Request {
-        let mut req = axum::http::Request::get("/q/dev/config.json")
+    fn request(peer: Option<&str>, host: &str) -> phurax_http::extract::Request {
+        let mut req = phurax_http::http::Request::get("/q/dev/config.json")
             .header("host", host)
-            .body(axum::body::Body::empty())
+            .body(phurax_http::body::Body::empty())
             .unwrap();
         if let Some(peer) = peer {
             req.extensions_mut()
@@ -908,7 +912,7 @@ mod host_tests {
         // A proxy that adds no forwarding header and rewrites Host to
         // localhost: nginx's bare `proxy_pass` speaks HTTP/1.0 upstream.
         let mut req = request(Some("127.0.0.1:5000"), "127.0.0.1:8080");
-        *req.version_mut() = axum::http::Version::HTTP_10;
+        *req.version_mut() = phurax_http::http::Version::HTTP_10;
         assert!(!local(&req), "HTTP/1.0 from a proxy");
         // One listed in trusted_proxies is never a local client, whatever
         // it sends.

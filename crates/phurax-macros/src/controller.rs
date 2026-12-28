@@ -546,9 +546,9 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
                 this: ::std::sync::Arc<Self>,
                 __global: &[::std::sync::Arc<dyn ::phurax::middleware::Middleware>],
                 __named: &[::std::sync::Arc<dyn ::phurax::middleware::Middleware>],
-            ) -> #p::axum::Router {
+            ) -> #p::http::Router {
                 #[allow(unused_mut)]
-                let mut router = #p::axum::Router::new();
+                let mut router = #p::http::Router::new();
                 #(#route_regs)*
                 router
             }
@@ -640,7 +640,7 @@ fn expand_route(
                                         use ::phurax::core::validate::{ViaNothing as _, ViaValidate as _};
                                         (&&::phurax::core::validate::Probe(&#local.0)).__phurax_validate()
                                     } {
-                                        return #p::axum::response::IntoResponse::into_response(__err);
+                                        return #p::http::response::IntoResponse::into_response(__err);
                                     }
                                     let #local: #ty = ::core::convert::From::from(#local.0);
                                 });
@@ -661,7 +661,7 @@ fn expand_route(
                                     use ::phurax::core::validate::{ViaNothing as _, ViaValidate as _};
                                     (&&::phurax::core::validate::Probe(&#local.0)).__phurax_validate()
                                 } {
-                                    return #p::axum::response::IntoResponse::into_response(__err);
+                                    return #p::http::response::IntoResponse::into_response(__err);
                                 }
                             });
                         }
@@ -698,12 +698,12 @@ fn expand_route(
         0 => quote!(),
         1 => {
             let (id, ty) = &ordered[0];
-            quote!(#p::axum::extract::Path(#id): #p::axum::extract::Path<#ty>,)
+            quote!(#p::http::extract::Path(#id): #p::http::extract::Path<#ty>,)
         }
         _ => {
             let ids = ordered.iter().map(|(i, _)| i);
             let tys = ordered.iter().map(|(_, t)| t);
-            quote!(#p::axum::extract::Path((#(#ids),*)): #p::axum::extract::Path<(#(#tys),*)>,)
+            quote!(#p::http::extract::Path((#(#ids),*)): #p::http::extract::Path<(#(#tys),*)>,)
         }
     };
 
@@ -756,7 +756,7 @@ fn expand_route(
     };
     let convert = match reply_kind(&value_ty) {
         ReplyKind::NoContent => quote!(::phurax::web::no_content()),
-        ReplyKind::Raw => quote!(#p::axum::response::IntoResponse::into_response(__value)),
+        ReplyKind::Raw => quote!(#p::http::response::IntoResponse::into_response(__value)),
         ReplyKind::Json => quote!(::phurax::web::json(&__value)),
     };
     let bind = if matches!(reply_kind(&value_ty), ReplyKind::NoContent) {
@@ -768,7 +768,7 @@ fn expand_route(
         quote! {
             match __result {
                 ::std::result::Result::Ok(#bind) => #convert,
-                ::std::result::Result::Err(__err) => #p::axum::response::IntoResponse::into_response(__err),
+                ::std::result::Result::Err(__err) => #p::http::response::IntoResponse::into_response(__err),
             }
         }
     } else {
@@ -779,8 +779,8 @@ fn expand_route(
     // too (a brute-force attempt is limited whether it succeeds or not).
     let rate_layer = match r.rate_limit {
         Some((max, period)) => quote! {
-            .route_layer(#p::axum::middleware::from_fn(
-                |__req: #p::axum::extract::Request, __next: #p::axum::middleware::Next| {
+            .route_layer(#p::http::middleware::from_fn(
+                |__req: #p::http::extract::Request, __next: #p::http::middleware::Next| {
                     ::phurax::rate_limit::__endpoint(
                         #action,
                         ::phurax::web::EndpointLimit { max: #max, period_secs: #period },
@@ -798,8 +798,8 @@ fn expand_route(
     // request now.
     let idempotent_layer = match r.idempotent {
         Some((required, ttl)) => quote! {
-            .route_layer(#p::axum::middleware::from_fn(
-                |__req: #p::axum::extract::Request, __next: #p::axum::middleware::Next| {
+            .route_layer(#p::http::middleware::from_fn(
+                |__req: #p::http::extract::Request, __next: #p::http::middleware::Next| {
                     ::phurax::idempotency_key::__endpoint(
                         #action,
                         #path,
@@ -834,8 +834,8 @@ fn expand_route(
             quote! {
                 .route_layer({
                     let __dep = ::phurax::deprecation::__prepare(#d, #verb_upper, #path);
-                    #p::axum::middleware::from_fn(
-                        move |__req: #p::axum::extract::Request, __next: #p::axum::middleware::Next| {
+                    #p::http::middleware::from_fn(
+                        move |__req: #p::http::extract::Request, __next: #p::http::middleware::Next| {
                             ::phurax::deprecation::__endpoint(::std::sync::Arc::clone(&__dep), __req, __next)
                         }
                     )
@@ -858,7 +858,7 @@ fn expand_route(
     // principal. Every other endpoint leaves a ticket anonymous.
     let websocket_layer = if inputs.iter().any(|i| i == "WsUpgrade") {
         quote! {
-            .route_layer(#p::axum::middleware::from_fn(::phurax::web::__websocket_route))
+            .route_layer(#p::http::middleware::from_fn(::phurax::web::__websocket_route))
         }
     } else {
         quote!()
@@ -868,7 +868,7 @@ fn expand_route(
         {
             let __this = ::std::sync::Arc::clone(&this);
             const __ACCESS: ::phurax::core::Access = #access;
-            router = router.route(#path, #p::axum::routing::#verb_fn(
+            router = router.route(#path, #p::http::routing::#verb_fn(
                 move |#principal_param #path_extractor #(#other_params)*| {
                     #[allow(unused_variables)]
                     let __this = ::std::sync::Arc::clone(&__this);
@@ -877,7 +877,7 @@ fn expand_route(
                         // Checked again here (defense in depth); the route
                         // layer below already ran it before any extractor.
                         match #access_check {
-                            ::std::result::Result::Err(__err) => #p::axum::response::IntoResponse::into_response(__err),
+                            ::std::result::Result::Err(__err) => #p::http::response::IntoResponse::into_response(__err),
                             ::std::result::Result::Ok(()) => {
                                 #(#prepare)*
                                 let __result = #call;
@@ -895,14 +895,14 @@ fn expand_route(
                     __global.iter().cloned()
                         #(.chain(::std::iter::once(::std::sync::Arc::clone(&__named[#with]))))*
                         .collect();
-                #p::axum::middleware::from_fn(
-                    move |__req: #p::axum::extract::Request, __next: #p::axum::middleware::Next| {
+                #p::http::middleware::from_fn(
+                    move |__req: #p::http::extract::Request, __next: #p::http::middleware::Next| {
                         ::phurax::middleware::__run(::std::sync::Arc::clone(&__chain), __req, __next)
                     }
                 )
             })
-            .route_layer(#p::axum::middleware::from_fn(
-                |__req: #p::axum::extract::Request, __next: #p::axum::middleware::Next| {
+            .route_layer(#p::http::middleware::from_fn(
+                |__req: #p::http::extract::Request, __next: #p::http::middleware::Next| {
                     ::phurax::web::__guard(__ACCESS, #audit_meta, __req, __next)
                 }
             ))#deprecation_layer #rate_layer #websocket_layer);

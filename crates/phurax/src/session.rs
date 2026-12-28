@@ -5,10 +5,10 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use axum::Router;
-use axum::extract::Request;
-use axum::middleware::Next;
 use phurax_core::{Container, Error, Extension, Result};
+use phurax_http::Router;
+use phurax_http::extract::Request;
+use phurax_http::middleware::Next;
 use phurax_security::session::{
     MemorySessionStore, SessionConfig, SessionStore, Sessions, authenticate_session,
 };
@@ -86,9 +86,11 @@ impl Extension for SessionExtension {
             .try_get::<SessionMiddleware>()
             .map(|m| m.0.clone())
             .unwrap_or_default();
-        Ok(Some(sessions.routes().layer(axum::middleware::from_fn(
-            move |req: Request, next: Next| chain.clone().run(req, next),
-        ))))
+        Ok(Some(sessions.routes().layer(
+            phurax_http::middleware::from_fn(move |req: Request, next: Next| {
+                chain.clone().run(req, next)
+            }),
+        )))
     }
 
     async fn on_start(&self, container: &Arc<Container>) -> Result<()> {
@@ -106,7 +108,7 @@ impl Extension for SessionExtension {
         let Some(sessions) = container.try_get::<Sessions>() else {
             return Ok(router);
         };
-        Ok(router.layer(axum::middleware::from_fn(
+        Ok(router.layer(phurax_http::middleware::from_fn(
             move |req: Request, next: Next| authenticate_session(sessions.clone(), req, next),
         )))
     }

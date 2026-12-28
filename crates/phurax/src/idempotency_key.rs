@@ -123,14 +123,14 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
-use axum::Router;
-use axum::body::{Body, Bytes, HttpBody};
-use axum::extract::Request;
-use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
-use axum::middleware::Next;
-use axum::response::{IntoResponse, Response};
 use phurax_core::error::Problem;
 use phurax_core::{BoxFuture, Container, Error, Extension, Principal, Result};
+use phurax_http::Router;
+use phurax_http::body::{Body, Bytes, HttpBody};
+use phurax_http::extract::Request;
+use phurax_http::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
+use phurax_http::middleware::Next;
+use phurax_http::response::{IntoResponse, Response};
 use phurax_web::EndpointIdempotency;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -1296,12 +1296,12 @@ struct Prefixed {
 
 impl HttpBody for Prefixed {
     type Data = Bytes;
-    type Error = axum::Error;
+    type Error = phurax_http::Error;
 
     fn poll_frame(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
-    ) -> Poll<Option<std::result::Result<http_body::Frame<Bytes>, axum::Error>>> {
+    ) -> Poll<Option<std::result::Result<http_body::Frame<Bytes>, phurax_http::Error>>> {
         if let Some(head) = self.head.take() {
             return Poll::Ready(Some(Ok(http_body::Frame::data(head))));
         }
@@ -1316,7 +1316,7 @@ enum Buffered {
     TooLarge(Body),
 }
 
-async fn buffer(mut body: Body, max: usize) -> std::result::Result<Buffered, axum::Error> {
+async fn buffer(mut body: Body, max: usize) -> std::result::Result<Buffered, phurax_http::Error> {
     let mut buf: Vec<u8> = Vec::new();
     while let Some(frame) = poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)).await {
         if let Ok(data) = frame?.into_data() {
@@ -1402,7 +1402,7 @@ pub async fn __endpoint(
         tracing::warn!(
             endpoint = action,
             "idempotency: an anonymous request with an Idempotency-Key has no client address, refused with 503 \
-             (serve the app with phurax's server, or with axum's `into_make_service_with_connect_info`, so the \
+             (serve the app with phurax's server, or with `phurax::http::serve(..).connect_info()`, so the \
              client address is known; or require authentication on this endpoint)"
         );
         count("no_scope");
@@ -1417,7 +1417,7 @@ pub async fn __endpoint(
     let max_body =
         phurax_web::hardening::MaxBodyBytes::limit(req.extensions(), keys.max_request_bytes);
     let (parts, body) = req.into_parts();
-    let Ok(bytes) = axum::body::to_bytes(body, max_body).await else {
+    let Ok(bytes) = phurax_http::body::to_bytes(body, max_body).await else {
         return problem(
             StatusCode::PAYLOAD_TOO_LARGE,
             &format!("the request body is larger than {max_body} bytes"),
@@ -1709,7 +1709,7 @@ impl Extension for IdempotencyKeyExtension {
         let keys = container
             .try_get::<IdempotencyKeys>()
             .ok_or_else(|| Error::Injection("idempotency keys missing".into()))?;
-        Ok(router.layer(axum::Extension((*keys).clone())))
+        Ok(router.layer(phurax_http::Extension((*keys).clone())))
     }
 }
 
@@ -2939,15 +2939,15 @@ mod tests {
         use std::sync::atomic::AtomicUsize;
         static RUNS: AtomicUsize = AtomicUsize::new(0);
         let router = |required: bool| {
-            axum::Router::new()
+            phurax_http::Router::new()
                 .route(
                     "/pay",
-                    axum::routing::post(|| async {
+                    phurax_http::routing::post(|| async {
                         RUNS.fetch_add(1, Ordering::SeqCst);
                         "paid"
                     }),
                 )
-                .layer(axum::middleware::from_fn(move |req, next| {
+                .layer(phurax_http::middleware::from_fn(move |req, next| {
                     __endpoint(
                         "pay",
                         "/pay",
@@ -2965,7 +2965,7 @@ mod tests {
             if let Some(k) = key {
                 req = req.header(IDEMPOTENCY_KEY, k);
             }
-            tower::ServiceExt::oneshot(router(required), req.body(Body::empty()).unwrap())
+            phurax_http::Router::oneshot(router(required), req.body(Body::empty()).unwrap())
         };
         for required in [true, false] {
             for _ in 0..2 {
@@ -3194,10 +3194,10 @@ mod tests {
     async fn anonymous_client_errors_are_kept_briefly() {
         let store = Arc::new(Ttls::default());
         let keys = IdempotencyKeys::new(store.clone(), 1024 * 1024, Duration::from_secs(60));
-        let router = axum::Router::new()
+        let router = phurax_http::Router::new()
             .route(
                 "/order",
-                axum::routing::post(|body: Bytes| async move {
+                phurax_http::routing::post(|body: Bytes| async move {
                     if body.is_empty() {
                         (StatusCode::UNPROCESSABLE_ENTITY, "invalid order")
                     } else {
@@ -3205,7 +3205,7 @@ mod tests {
                     }
                 }),
             )
-            .layer(axum::middleware::from_fn(|req, next| {
+            .layer(phurax_http::middleware::from_fn(|req, next| {
                 __endpoint(
                     "order",
                     "/order",
@@ -3230,7 +3230,7 @@ mod tests {
                 req.extensions_mut()
                     .insert(Principal::new("alice", ["user"]));
             }
-            tower::ServiceExt::oneshot(router.clone(), req)
+            phurax_http::Router::oneshot(router.clone(), req)
         };
         let day = Duration::from_secs(86_400);
         let status = |s: StatusCode| s.as_u16();

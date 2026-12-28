@@ -41,14 +41,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use aws_lc_rs::{aead, hkdf};
-use axum::Router;
-use axum::extract::{FromRequestParts, MatchedPath, OriginalUri};
-use axum::http::request::Parts;
-use axum::http::{HeaderValue, header};
-use axum::response::{IntoResponse, Response};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use phurax_core::{Config, Container, Error, Extension, Principal, Result};
+use phurax_http::Router;
+use phurax_http::extract::{FromRequestParts, MatchedPath};
+use phurax_http::http::request::Parts;
+use phurax_http::http::{HeaderValue, header};
+use phurax_http::response::{IntoResponse, Response};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
@@ -601,11 +601,7 @@ where
                     "pagination: `PageRequest` works in endpoints only (no matched route)",
                 ))
             })?;
-        let uri = parts
-            .extensions
-            .get::<OriginalUri>()
-            .map(|u| u.0.clone())
-            .unwrap_or_else(|| parts.uri.clone());
+        let uri = parts.uri.clone();
         let (cursor, limit, kept) = parse_query(uri.query().unwrap_or(""))?;
         let limit = parse_limit(
             limit.as_deref(),
@@ -725,7 +721,7 @@ impl Extension for PaginationExtension {
         let pagination = container
             .try_get::<Pagination>()
             .ok_or_else(|| Error::Injection("pagination keys missing".into()))?;
-        Ok(router.layer(axum::Extension((*pagination).clone())))
+        Ok(router.layer(phurax_http::Extension((*pagination).clone())))
     }
 }
 

@@ -84,11 +84,11 @@ fn proof(method: &str, url: &str, token: &str) -> String {
 async fn app(extra: &[(&str, &str)]) -> TestApp {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let router = axum::Router::new().route(
+    let router = phurax_http::Router::new().route(
         "/jwks",
-        axum::routing::get(|| async { ([("content-type", "application/json")], JWKS) }),
+        phurax_http::routing::get(|| async { ([("content-type", "application/json")], JWKS) }),
     );
-    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    tokio::spawn(async move { phurax_http::serve(listener, router).await.unwrap() });
     let mut builder = Phurax::builder_bare()
         .set("auth.oidc.issuer", ISSUER)
         .set("auth.oidc.jwks_url", format!("http://{addr}/jwks"))

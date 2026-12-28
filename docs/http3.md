@@ -69,7 +69,7 @@ use phurax::webtransport::WebTransport;
 
 #[get("/live")]
 #[authenticated]
-async fn live(&self, wt: WebTransport, principal: Principal) -> Result<axum::response::Response> {
+async fn live(&self, wt: WebTransport, principal: Principal) -> Result<phurax::http::response::Response> {
     Ok(wt.on_session(move |session| async move {
         loop {
             tokio::select! {

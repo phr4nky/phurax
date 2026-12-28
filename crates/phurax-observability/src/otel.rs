@@ -55,7 +55,6 @@
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
-use axum::http::HeaderMap;
 use opentelemetry::propagation::{Extractor, Injector, TextMapPropagator};
 use opentelemetry::trace::TracerProvider as _;
 use opentelemetry_appender_tracing::layer::OpenTelemetryTracingBridge;
@@ -66,6 +65,7 @@ use opentelemetry_sdk::logs::{LogBatch, LogExporter, SdkLogger, SdkLoggerProvide
 use opentelemetry_sdk::propagation::TraceContextPropagator;
 use opentelemetry_sdk::trace::{Sampler, SdkTracerProvider};
 use phurax_core::{Config, Error, Result};
+use phurax_http::http::HeaderMap;
 use serde::Deserialize;
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 
@@ -631,8 +631,8 @@ pub fn continue_trace_from<'a>(
     let mut h = HeaderMap::new();
     for (k, v) in &map {
         if let (Ok(name), Ok(value)) = (
-            axum::http::HeaderName::from_bytes(k.as_bytes()),
-            axum::http::HeaderValue::from_str(v),
+            phurax_http::http::HeaderName::from_bytes(k.as_bytes()),
+            phurax_http::http::HeaderValue::from_str(v),
         ) {
             h.append(name, value);
         }

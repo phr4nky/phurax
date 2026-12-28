@@ -6,10 +6,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use axum::Router;
-use axum::extract::Request;
-use axum::middleware::Next;
 use phurax_core::{Container, Error, Extension, Result};
+use phurax_http::Router;
+use phurax_http::extract::Request;
+use phurax_http::middleware::Next;
 use phurax_web::ws::{MemoryTicketStore, TicketStore, WsTickets, redeem_tickets};
 
 /// Registers [`WsTickets`] and redeems tickets on WebSocket handshakes.
@@ -53,7 +53,7 @@ impl Extension for WsTicketsExtension {
         let tickets = container
             .try_get::<WsTickets>()
             .ok_or_else(|| Error::Injection("WebSocket tickets missing".into()))?;
-        Ok(router.layer(axum::middleware::from_fn(
+        Ok(router.layer(phurax_http::middleware::from_fn(
             move |req: Request, next: Next| redeem_tickets(tickets.clone(), req, next),
         )))
     }

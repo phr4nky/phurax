@@ -30,7 +30,7 @@ tokio.workspace = true
 tracing.workspace = true
 uuid.workspace = true
 base64 = "0.23"
-axum.workspace = true
+phurax-http.workspace = true
 metrics.workspace = true
 async-nats = { workspace = true, optional = true }
 rdkafka = { workspace = true, optional = true }

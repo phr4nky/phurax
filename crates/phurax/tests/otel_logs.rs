@@ -28,10 +28,10 @@ impl Orders {
 async fn log_events_are_exported_with_the_trace() {
     let logs: Arc<Mutex<Vec<Vec<u8>>>> = Arc::default();
     let sink = logs.clone();
-    let collector = axum::Router::new()
+    let collector = phurax_http::Router::new()
         .route(
             "/v1/logs",
-            axum::routing::post(move |body: axum::body::Bytes| {
+            phurax_http::routing::post(move |body: phurax_http::body::Bytes| {
                 let sink = sink.clone();
                 async move {
                     sink.lock().unwrap().push(body.to_vec());
@@ -39,11 +39,11 @@ async fn log_events_are_exported_with_the_trace() {
                 }
             }),
         )
-        .route("/v1/traces", axum::routing::post(|| async { "" }))
-        .route("/v1/metrics", axum::routing::post(|| async { "" }));
+        .route("/v1/traces", phurax_http::routing::post(|| async { "" }))
+        .route("/v1/metrics", phurax_http::routing::post(|| async { "" }));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let collector_addr = listener.local_addr().unwrap();
-    tokio::spawn(async move { axum::serve(listener, collector).await.unwrap() });
+    tokio::spawn(async move { phurax_http::serve(listener, collector).await.unwrap() });
 
     let toml = format!(
         "[log]\nlevel = \"debug\"\n[otel]\nendpoint = \"http://{collector_addr}\"\nservice_name = \"logs-test\"\nlogs_level = \"info\"\n\

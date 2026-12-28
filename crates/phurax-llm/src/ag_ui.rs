@@ -35,12 +35,12 @@
 use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
-use axum::Router;
-use axum::body::Body;
-use axum::extract::{Path, Request};
-use axum::http::{StatusCode, header};
-use axum::response::{IntoResponse, Response};
 use phurax_core::{Container, Error, Extension, Principal, Result};
+use phurax_http::Router;
+use phurax_http::body::Body;
+use phurax_http::extract::{Path, Request};
+use phurax_http::http::{StatusCode, header};
+use phurax_http::response::{IntoResponse, Response};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -137,12 +137,14 @@ impl Extension for AgUiExtension {
         Ok(Some(
             Router::new().route(
                 "/ag-ui/{agent}",
-                axum::routing::post(move |Path(name): Path<String>, req: Request| {
+                phurax_http::routing::post(move |Path(name): Path<String>, req: Request| {
                     let state = state.clone();
                     async move { handle(state, name, req).await }
                 })
-                .layer(axum::middleware::from_fn(
-                    move |req: Request, next: axum::middleware::Next| chain.clone().run(req, next),
+                .layer(phurax_http::middleware::from_fn(
+                    move |req: Request, next: phurax_http::middleware::Next| {
+                        chain.clone().run(req, next)
+                    },
                 )),
             ),
         ))
@@ -252,7 +254,7 @@ async fn handle(state: Arc<State>, name: String, req: Request) -> Response {
     }
     // At most MAX_BODY, and never more than `http.max_body_bytes`.
     let max = phurax_web::hardening::MaxBodyBytes::limit(req.extensions(), MAX_BODY);
-    let Ok(body) = axum::body::to_bytes(req.into_body(), max).await else {
+    let Ok(body) = phurax_http::body::to_bytes(req.into_body(), max).await else {
         return refuse(StatusCode::PAYLOAD_TOO_LARGE, "request too large");
     };
     let Ok(input) = serde_json::from_slice::<Value>(&body) else {

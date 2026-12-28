@@ -56,11 +56,11 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
-use axum::Router;
-use axum::extract::{Path, Request};
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
-use axum::response::{IntoResponse, Response};
 use phurax_core::{Component, Config, Container, Error, Extension, Principal, Profile, Result};
+use phurax_http::Router;
+use phurax_http::extract::{Path, Request};
+use phurax_http::http::{HeaderMap, HeaderValue, StatusCode, header};
+use phurax_http::response::{IntoResponse, Response};
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use serde_json::{Value, json};
@@ -185,25 +185,27 @@ impl Extension for A2aExtension {
         let mut router = Router::new()
             .route(
                 "/a2a/{agent}/.well-known/agent-card.json",
-                axum::routing::get(move |Path(name): Path<String>, headers: HeaderMap| {
+                phurax_http::routing::get(move |Path(name): Path<String>, headers: HeaderMap| {
                     let state = card_state.clone();
                     async move { card_response(&state, &name, &headers) }
                 }),
             )
             .route(
                 "/a2a/{agent}",
-                axum::routing::post(move |Path(name): Path<String>, req: Request| {
+                phurax_http::routing::post(move |Path(name): Path<String>, req: Request| {
                     let state = post_state.clone();
                     async move { handle(&state, &name, req).await }
                 })
-                .layer(axum::middleware::from_fn(
-                    move |req: Request, next: axum::middleware::Next| chain.clone().run(req, next),
+                .layer(phurax_http::middleware::from_fn(
+                    move |req: Request, next: phurax_http::middleware::Next| {
+                        chain.clone().run(req, next)
+                    },
                 )),
             );
         if state.agents.len() == 1 {
             router = router.route(
                 "/.well-known/agent-card.json",
-                axum::routing::get(move |headers: HeaderMap| {
+                phurax_http::routing::get(move |headers: HeaderMap| {
                     let state = root_state.clone();
                     async move {
                         let name = state.agents.keys().next().cloned().unwrap_or_default();
@@ -335,7 +337,7 @@ async fn handle(state: &ServerState, name: &str, req: Request) -> Response {
     };
     // At most MAX_BODY, and never more than `http.max_body_bytes`.
     let max = phurax_web::hardening::MaxBodyBytes::limit(req.extensions(), MAX_BODY);
-    let body = match axum::body::to_bytes(req.into_body(), max).await {
+    let body = match phurax_http::body::to_bytes(req.into_body(), max).await {
         Ok(b) => b,
         Err(_) => {
             return rpc_error(

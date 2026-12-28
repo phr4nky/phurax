@@ -87,9 +87,9 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
             pub fn __phurax_grpc_router(
                 this: ::std::sync::Arc<Self>,
                 __global: &[::std::sync::Arc<dyn ::phurax::middleware::Middleware>],
-            ) -> #p::axum::Router {
+            ) -> #p::http::Router {
                 #[allow(unused_mut)]
-                let mut router = #p::axum::Router::new();
+                let mut router = #p::http::Router::new();
                 #(#regs)*
                 router
             }
@@ -359,8 +359,8 @@ impl RpcMethod {
         // Outside the access guard, so refused calls count too.
         let rate_layer = match self.rate_limit {
             Some((max, period)) => quote! {
-                .route_layer(#p::axum::middleware::from_fn(
-                    |__req: #p::axum::extract::Request, __next: #p::axum::middleware::Next| {
+                .route_layer(#p::http::middleware::from_fn(
+                    |__req: #p::http::extract::Request, __next: #p::http::middleware::Next| {
                         ::phurax::rate_limit::__endpoint(
                             #action,
                             ::phurax::web::EndpointLimit { max: #max, period_secs: #period },
@@ -383,8 +383,8 @@ impl RpcMethod {
                     handler: #action,
                     access: #access,
                 };
-                router = router.route(#path, #p::axum::routing::post(
-                    move |__req: #p::axum::extract::Request| {
+                router = router.route(#path, #p::http::routing::post(
+                    move |__req: #p::http::extract::Request| {
                         let __this = ::std::sync::Arc::clone(&__this);
                         async move {
                             #security_gate
@@ -392,7 +392,7 @@ impl RpcMethod {
                                 &__RPC,
                                 __req,
                                 #[allow(unused_mut, unused_variables)]
-                                move |mut __parts: #p::axum::http::request::Parts, __message: #request_ty| async move {
+                                move |mut __parts: #p::http::http::request::Parts, __message: #request_ty| async move {
                                     #validate
                                     #(let #extra_ids = ::phurax::grpc::__extract::<#extra_tys>(&mut __parts).await?;)*
                                     #[allow(clippy::useless_conversion)]
@@ -414,17 +414,17 @@ impl RpcMethod {
                 .route_layer({
                     let __chain: ::std::sync::Arc<[::std::sync::Arc<dyn ::phurax::middleware::Middleware>]> =
                         __global.iter().cloned().collect();
-                    #p::axum::middleware::from_fn(
-                        move |__req: #p::axum::extract::Request, __next: #p::axum::middleware::Next| {
+                    #p::http::middleware::from_fn(
+                        move |__req: #p::http::extract::Request, __next: #p::http::middleware::Next| {
                             ::phurax::middleware::__run(::std::sync::Arc::clone(&__chain), __req, __next)
                         }
                     )
                 })
-                .route_layer(#p::axum::middleware::from_fn(
-                    |__req: #p::axum::extract::Request, __next: #p::axum::middleware::Next| {
+                .route_layer(#p::http::middleware::from_fn(
+                    |__req: #p::http::extract::Request, __next: #p::http::middleware::Next| {
                         ::phurax::grpc::__guard(&__RPC, #audited, __req, __next)
                     }
-                ))#rate_layer.route_layer(#p::axum::middleware::from_fn(::phurax::grpc::__gate)));
+                ))#rate_layer.route_layer(#p::http::middleware::from_fn(::phurax::grpc::__gate)));
             }
         }
     }

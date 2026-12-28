@@ -49,10 +49,11 @@ type Received = Arc<Mutex<Vec<(Option<String>, Value)>>>;
 async fn collector() -> (String, Received) {
     let received: Received = Arc::default();
     let keep = received.clone();
-    let router = axum::Router::new().route(
+    let router = phurax_http::Router::new().route(
         "/ocsf",
-        axum::routing::post(
-            move |headers: axum::http::HeaderMap, axum::Json(batch): axum::Json<Vec<Value>>| {
+        phurax_http::routing::post(
+            move |headers: phurax_http::http::HeaderMap,
+                  phurax_http::Json(batch): phurax_http::Json<Vec<Value>>| {
                 let keep = keep.clone();
                 async move {
                     let auth = headers
@@ -63,14 +64,14 @@ async fn collector() -> (String, Received) {
                     for event in batch {
                         kept.push((auth.clone(), event));
                     }
-                    axum::http::StatusCode::NO_CONTENT
+                    phurax_http::http::StatusCode::NO_CONTENT
                 }
             },
         ),
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/ocsf", listener.local_addr().unwrap());
-    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    tokio::spawn(async move { phurax_http::serve(listener, router).await.unwrap() });
     (url, received)
 }
 

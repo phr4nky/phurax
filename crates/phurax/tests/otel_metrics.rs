@@ -24,10 +24,10 @@ impl Orders {
 async fn metrics_go_to_otlp_and_prometheus() {
     let bodies: Arc<Mutex<Vec<Vec<u8>>>> = Arc::default();
     let sink = bodies.clone();
-    let collector = axum::Router::new()
+    let collector = phurax_http::Router::new()
         .route(
             "/v1/metrics",
-            axum::routing::post(move |body: axum::body::Bytes| {
+            phurax_http::routing::post(move |body: phurax_http::body::Bytes| {
                 let sink = sink.clone();
                 async move {
                     sink.lock().unwrap().push(body.to_vec());
@@ -35,10 +35,10 @@ async fn metrics_go_to_otlp_and_prometheus() {
                 }
             }),
         )
-        .route("/v1/traces", axum::routing::post(|| async { "" }));
+        .route("/v1/traces", phurax_http::routing::post(|| async { "" }));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let collector_addr = listener.local_addr().unwrap();
-    tokio::spawn(async move { axum::serve(listener, collector).await.unwrap() });
+    tokio::spawn(async move { phurax_http::serve(listener, collector).await.unwrap() });
 
     let toml = format!(
         "[otel]\nendpoint = \"http://{collector_addr}\"\nservice_name = \"metrics-test\"\nmetrics_interval_secs = 1\n"

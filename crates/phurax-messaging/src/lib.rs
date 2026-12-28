@@ -1265,7 +1265,7 @@ impl Extension for MessagingExtension {
 
     /// `/q/asyncapi`: on by default in dev/test; in prod only with
     /// `messaging.asyncapi.enabled = true` (it shows the topology).
-    fn routes(&self, container: &Arc<Container>) -> Result<Option<axum::Router>> {
+    fn routes(&self, container: &Arc<Container>) -> Result<Option<phurax_http::Router>> {
         let config = container.config();
         if !active(config)? {
             return Ok(None);
@@ -1275,11 +1275,11 @@ impl Extension for MessagingExtension {
             return Ok(None);
         }
         let doc = Arc::new(asyncapi_document(config)?);
-        Ok(Some(axum::Router::new().route(
+        Ok(Some(phurax_http::Router::new().route(
             "/q/asyncapi",
-            axum::routing::get(move || {
+            phurax_http::routing::get(move || {
                 let doc = doc.clone();
-                async move { axum::Json((*doc).clone()) }
+                async move { phurax_http::Json((*doc).clone()) }
             }),
         )))
     }
