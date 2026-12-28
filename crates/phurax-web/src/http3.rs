@@ -73,16 +73,15 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use axum::Router;
-use axum::body::Body;
-use axum::extract::ConnectInfo;
-use axum::http::{HeaderValue, Request, header};
 use bytes::{Buf, Bytes};
 use http_body_util::BodyExt;
 use phurax_core::{Config, Error, Result};
+use phurax_http::Router;
+use phurax_http::body::Body;
+use phurax_http::extract::ConnectInfo;
+use phurax_http::http::{HeaderValue, Request, header};
 use rustls::pki_types::CertificateDer;
 use serde::Deserialize;
-use tower::ServiceExt;
 
 use crate::tls::PeerCertificate;
 
@@ -413,7 +412,7 @@ pub async fn serve(
     let cfg = Arc::new(cfg);
     // Every request checks its connection's certificate again: one that
     // expired or was revoked since the handshake is refused.
-    let router = router.layer(axum::middleware::from_fn(
+    let router = router.layer(phurax_http::middleware::from_fn(
         crate::tls::refuse_ended_certificate,
     ));
     tokio::pin!(shutdown);
@@ -718,7 +717,7 @@ pub(crate) type SendHalf = h3::server::RequestStream<h3_quinn::SendStream<Bytes>
 /// What every request over HTTP/3 gets: `Host` from `:authority` (endpoints
 /// read `Host`), the client address and its verified certificate.
 pub(crate) fn prepare(
-    parts: &mut axum::http::request::Parts,
+    parts: &mut phurax_http::http::request::Parts,
     remote: SocketAddr,
     peer: Option<&PeerCertificate>,
 ) {
@@ -731,7 +730,7 @@ pub(crate) fn prepare(
     parts.extensions.insert(ConnectInfo(remote));
     // h3 sets it too; the client address relies on it (forwarding headers
     // are not read over HTTP/3).
-    parts.version = axum::http::Version::HTTP_3;
+    parts.version = phurax_http::http::Version::HTTP_3;
     // Only the listener sets it: a value from elsewhere never stays.
     parts.extensions.remove::<PeerCertificate>();
     parts
@@ -791,7 +790,7 @@ type BodyError = Box<dyn std::error::Error + Send + Sync>;
 /// nothing of for `stall` resets the stream (`H3_REQUEST_CANCELLED`).
 pub(crate) async fn respond(
     send: &mut SendHalf,
-    res: axum::response::Response,
+    res: phurax_http::response::Response,
     stall: Duration,
 ) -> std::result::Result<(), h3::error::StreamError> {
     /// Resets the stream when the client did not take a write in time.
@@ -808,7 +807,7 @@ pub(crate) async fn respond(
         };
     }
     let (parts, mut body) = res.into_parts();
-    within!(send.send_response(axum::http::Response::from_parts(parts, ())));
+    within!(send.send_response(phurax_http::http::Response::from_parts(parts, ())));
     while let Some(frame) = body.frame().await {
         let Ok(frame) = frame else {
             // The body failed midway: end the stream with an error.

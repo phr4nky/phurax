@@ -1172,13 +1172,19 @@ mod tests {
             .put_paused("a3", "ann", "x".into(), ttl)
             .await
             .unwrap_err();
-        assert_eq!(err.status(), axum::http::StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            err.status(),
+            phurax_http::http::StatusCode::TOO_MANY_REQUESTS
+        );
         // Bytes of one caller.
         let err = s
             .put_paused("b1", "bob", "x".repeat(101), ttl)
             .await
             .unwrap_err();
-        assert_eq!(err.status(), axum::http::StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            err.status(),
+            phurax_http::http::StatusCode::TOO_MANY_REQUESTS
+        );
         s.put_paused("b1", "bob", "x".repeat(10), ttl)
             .await
             .unwrap();
@@ -1188,7 +1194,10 @@ mod tests {
             .put_paused("d1", "dee", "x".into(), ttl)
             .await
             .unwrap_err();
-        assert_eq!(err.status(), axum::http::StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            err.status(),
+            phurax_http::http::StatusCode::TOO_MANY_REQUESTS
+        );
         // A decision frees its place; its answer is kept regardless and
         // counts in all.
         assert!(s.take("a1").await.unwrap().is_some());
@@ -1279,7 +1288,10 @@ mod tests {
             .put_paused("a4", "ann", "x".into(), ttl)
             .await
             .unwrap_err();
-        assert_eq!(err.status(), axum::http::StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            err.status(),
+            phurax_http::http::StatusCode::TOO_MANY_REQUESTS
+        );
         // Deciding on every run empties the lists.
         for id in ["a2", "b1", "c1", "d1"] {
             assert!(other.take(id).await.unwrap().is_some(), "{id}");

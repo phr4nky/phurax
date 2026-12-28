@@ -19,7 +19,7 @@ impl Live {
     /// Echoes streams (both kinds) and datagrams.
     #[get("/echo")]
     #[permit_all]
-    async fn echo(&self, wt: WebTransport) -> Result<axum::response::Response> {
+    async fn echo(&self, wt: WebTransport) -> Result<phurax_http::response::Response> {
         Ok(wt.on_session(|session| async move {
             loop {
                 tokio::select! {
@@ -50,14 +50,14 @@ impl Live {
     /// Hands the session to a task that echoes datagrams, and returns.
     #[get("/spawn")]
     #[permit_all]
-    async fn spawn(&self, wt: WebTransport) -> Result<axum::response::Response> {
+    async fn spawn(&self, wt: WebTransport) -> Result<phurax_http::response::Response> {
         Ok(wt.on_session(spawn_echo))
     }
 
     /// Ends the session at once.
     #[get("/done")]
     #[permit_all]
-    async fn done(&self, wt: WebTransport) -> Result<axum::response::Response> {
+    async fn done(&self, wt: WebTransport) -> Result<phurax_http::response::Response> {
         Ok(wt.on_session(|_session| async {
             tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         }))
@@ -66,7 +66,7 @@ impl Live {
     /// Holds the session and never returns.
     #[get("/hold")]
     #[permit_all]
-    async fn hold(&self, wt: WebTransport) -> Result<axum::response::Response> {
+    async fn hold(&self, wt: WebTransport) -> Result<phurax_http::response::Response> {
         Ok(wt.on_session(|_session| std::future::pending::<()>()))
     }
 
@@ -639,7 +639,7 @@ mod signed_links {
     impl Links {
         #[get("/spawn")]
         #[signed_url]
-        async fn spawn(&self, wt: WebTransport) -> Result<axum::response::Response> {
+        async fn spawn(&self, wt: WebTransport) -> Result<phurax_http::response::Response> {
             Ok(wt.on_session(spawn_echo))
         }
     }

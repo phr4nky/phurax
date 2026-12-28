@@ -45,14 +45,14 @@ use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use async_trait::async_trait;
-use axum::Router;
-use axum::extract::{MatchedPath, Request};
-use axum::http::StatusCode;
-use axum::middleware::Next;
-use axum::response::{IntoResponse, Response};
 use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
 use phurax_core::{Config, Container, Extension, HealthStatus, Profile, RequestId, Result};
-use tower_http::trace::TraceLayer;
+use phurax_http::Router;
+use phurax_http::body::{Body, Bytes, HttpBody};
+use phurax_http::extract::{MatchedPath, Request};
+use phurax_http::http::StatusCode;
+use phurax_http::middleware::Next;
+use phurax_http::response::{IntoResponse, Response};
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::{EnvFilter, Layer, Registry};
@@ -92,7 +92,7 @@ fn traced_request_span(req: &Request, incoming: &otel::IncomingContext) -> traci
     let span = request_span(req);
     let peer = req
         .extensions()
-        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .get::<phurax_http::extract::ConnectInfo<std::net::SocketAddr>>()
         .map(|c| c.0.ip());
     otel::set_parent_from(&span, req.headers(), peer, incoming);
     span
@@ -154,7 +154,7 @@ impl MetricsAccess {
             Self::Everyone => true,
             Self::Token(token) => req
                 .headers()
-                .get(axum::http::header::AUTHORIZATION)
+                .get(phurax_http::http::header::AUTHORIZATION)
                 .and_then(|v| v.to_str().ok())
                 .and_then(|v| v.strip_prefix("Bearer "))
                 .is_some_and(|given| constant_time_eq(given.as_bytes(), token.as_bytes())),
@@ -190,7 +190,7 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 
 /// Takes the caller's `X-Request-Id` if it is a plain token, or makes one;
 /// puts it into the request and the response.
-async fn request_id(mut req: Request, next: axum::middleware::Next) -> Response {
+async fn request_id(mut req: Request, next: phurax_http::middleware::Next) -> Response {
     let id = req
         .headers()
         .get(RequestId::HEADER)
@@ -199,10 +199,56 @@ async fn request_id(mut req: Request, next: axum::middleware::Next) -> Response 
         .unwrap_or_else(RequestId::random);
     req.extensions_mut().insert(id.clone());
     let mut response = next.run(req).await;
-    if let Ok(value) = axum::http::HeaderValue::from_str(id.as_str()) {
+    if let Ok(value) = phurax_http::http::HeaderValue::from_str(id.as_str()) {
         response.headers_mut().insert(RequestId::HEADER, value);
     }
     response
+}
+
+/// Runs the request in `span`, and what its body does while it is sent; the
+/// span ends with the body.
+async fn in_span(span: tracing::Span, req: Request, next: Next) -> Response {
+    use tracing::Instrument as _;
+    let started = Instant::now();
+    let res = next.run(req).instrument(span.clone()).await;
+    span.in_scope(|| record_response(&res, started.elapsed(), &span));
+    // Nothing runs while a complete body is sent.
+    if res.body().is_complete() {
+        return res;
+    }
+    res.map(|inner| Body::new(SpannedBody { inner, span }))
+}
+
+/// A body whose stream runs in the request's span.
+struct SpannedBody {
+    inner: Body,
+    span: tracing::Span,
+}
+
+impl HttpBody for SpannedBody {
+    type Data = Bytes;
+    type Error = phurax_http::Error;
+
+    fn poll_frame(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<std::result::Result<http_body::Frame<Bytes>, Self::Error>>> {
+        let this = self.get_mut();
+        let _in_span = this.span.enter();
+        let frame = std::pin::Pin::new(&mut this.inner).poll_frame(cx);
+        if let std::task::Poll::Ready(Some(Err(e))) = &frame {
+            tracing::error!(error = %e, "response body failed");
+        }
+        frame
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        self.inner.size_hint()
+    }
 }
 
 fn record_response(res: &Response, latency: std::time::Duration, span: &tracing::Span) {
@@ -210,6 +256,11 @@ fn record_response(res: &Response, latency: std::time::Duration, span: &tracing:
     span.record("http.response.status_code", status.as_u16());
     if status.is_server_error() {
         span.record("otel.status_code", "ERROR");
+        tracing::error!(
+            status = status.as_u16(),
+            latency_ms = latency.as_millis() as u64,
+            "response failed"
+        );
     }
     tracing::debug!(
         status = status.as_u16(),
@@ -297,7 +348,7 @@ const FORCED_TARGETS: [&str; 2] = ["phurax::audit", "phurax::security_events"];
 fn log_filter(env: Option<&str>, level: &str) -> EnvFilter {
     let Some((env, mut filter)) = env.and_then(|e| Some((e, EnvFilter::try_new(e).ok()?))) else {
         return EnvFilter::new(format!(
-            "{level},phurax::audit=info,phurax::security_events=info,tower_http=info,sqlx=warn"
+            "{level},phurax::audit=info,phurax::security_events=info,sqlx=warn"
         ));
     };
     // A directive is `target[span{field=value}]=level`, or a bare level.
@@ -467,16 +518,18 @@ impl Extension for ObservabilityExtension {
         let mut router = Router::new()
             .route(
                 "/q/health/live",
-                axum::routing::get(|| async { axum::Json(serde_json::json!({ "status": "UP" })) }),
+                phurax_http::routing::get(|| async {
+                    phurax_http::Json(serde_json::json!({ "status": "UP" }))
+                }),
             )
             .route(
                 "/q/health/ready",
-                axum::routing::get(move || readiness(ready_container.clone())),
+                phurax_http::routing::get(move || readiness(ready_container.clone())),
             );
         let health_container = container.clone();
         router = router.route(
             "/q/health",
-            axum::routing::get(move || readiness(health_container.clone())),
+            phurax_http::routing::get(move || readiness(health_container.clone())),
         );
         if container.config().get_or("metrics.enabled", true)?
             && let Some(handle) = prometheus()
@@ -484,7 +537,7 @@ impl Extension for ObservabilityExtension {
             let access = Arc::new(MetricsAccess::from_config(container.config())?);
             router = router.route(
                 "/q/metrics",
-                axum::routing::get(move |req: Request| {
+                phurax_http::routing::get(move |req: Request| {
                     let handle = handle.clone();
                     let access = access.clone();
                     async move {
@@ -503,7 +556,7 @@ impl Extension for ObservabilityExtension {
     fn wrap(&self, router: Router, container: &Arc<Container>) -> Result<Router> {
         let mut router = router;
         if container.config().get_or("metrics.enabled", true)? && prometheus().is_some() {
-            router = router.layer(axum::middleware::from_fn(track_metrics));
+            router = router.layer(phurax_http::middleware::from_fn(track_metrics));
         }
         #[cfg(feature = "otel")]
         let make_span = {
@@ -513,15 +566,14 @@ impl Extension for ObservabilityExtension {
         #[cfg(not(feature = "otel"))]
         let make_span = request_span as fn(&Request) -> tracing::Span;
         Ok(router
-            .layer(
-                TraceLayer::new_for_http()
-                    .make_span_with(make_span)
-                    .on_response(
-                        record_response as fn(&Response, std::time::Duration, &tracing::Span),
-                    ),
-            )
+            .layer(phurax_http::middleware::from_fn(
+                move |req: Request, next: Next| {
+                    let span = make_span(&req);
+                    in_span(span, req, next)
+                },
+            ))
             // Outside the trace layer, so the span has the id.
-            .layer(axum::middleware::from_fn(request_id)))
+            .layer(phurax_http::middleware::from_fn(request_id)))
     }
 
     async fn on_stop(&self) {
@@ -557,7 +609,7 @@ async fn readiness(container: Arc<Container>) -> Response {
     };
     (
         status,
-        axum::Json(serde_json::json!({
+        phurax_http::Json(serde_json::json!({
             "status": if up { "UP" } else { "DOWN" },
             "checks": checks,
         })),
@@ -567,8 +619,8 @@ async fn readiness(container: Arc<Container>) -> Response {
 
 /// A bounded label for the HTTP method: clients can send any method token,
 /// and every distinct label value would be a new series kept forever.
-fn method_label(method: &axum::http::Method) -> String {
-    use axum::http::Method;
+fn method_label(method: &phurax_http::http::Method) -> String {
+    use phurax_http::http::Method;
     match *method {
         Method::GET
         | Method::HEAD
@@ -610,16 +662,14 @@ mod metrics_access_tests {
     }
 
     fn req(peer: &str, headers: &[(&str, &str)]) -> Request {
-        let mut b = axum::http::Request::builder().uri("/q/metrics");
+        let mut b = phurax_http::http::Request::builder().uri("/q/metrics");
         for (k, v) in headers {
             b = b.header(*k, *v);
         }
-        let mut r = b.body(axum::body::Body::empty()).unwrap();
-        r.extensions_mut()
-            .insert(axum::extract::ConnectInfo(std::net::SocketAddr::new(
-                peer.parse().unwrap(),
-                4711,
-            )));
+        let mut r = b.body(phurax_http::body::Body::empty()).unwrap();
+        r.extensions_mut().insert(phurax_http::extract::ConnectInfo(
+            std::net::SocketAddr::new(peer.parse().unwrap(), 4711),
+        ));
         r
     }
 
@@ -663,7 +713,7 @@ mod metrics_access_tests {
         }
         // HTTP/1.0 is what nginx's `proxy_pass` sends, without any header.
         let mut old_http = req("10.0.0.5", &[]);
-        *old_http.version_mut() = axum::http::Version::HTTP_10;
+        *old_http.version_mut() = phurax_http::http::Version::HTTP_10;
         assert!(!prod.allows(&old_http));
         // A peer listed as a proxy forwards others' requests, headers or not.
         let behind = access(
@@ -680,7 +730,7 @@ mod metrics_access_tests {
         let mut no_peer = req("10.0.0.5", &[]);
         no_peer
             .extensions_mut()
-            .remove::<axum::extract::ConnectInfo<std::net::SocketAddr>>();
+            .remove::<phurax_http::extract::ConnectInfo<std::net::SocketAddr>>();
         assert!(!prod.allows(&no_peer));
 
         let token = access(
@@ -712,7 +762,7 @@ mod metrics_access_tests {
 #[cfg(test)]
 mod tests {
     use super::method_label;
-    use axum::http::Method;
+    use phurax_http::http::Method;
 
     struct Failing;
 
@@ -733,7 +783,7 @@ mod tests {
         container.add_health_check(std::sync::Arc::new(Failing));
         let response = super::readiness(container).await;
         assert_eq!(response.status(), 503);
-        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        let body = phurax_http::body::to_bytes(response.into_body(), usize::MAX)
             .await
             .unwrap();
         let body = String::from_utf8(body.to_vec()).unwrap();

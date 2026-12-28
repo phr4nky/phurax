@@ -6,11 +6,11 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use axum::Router;
-use axum::http::{HeaderMap, StatusCode};
-use axum::routing::{get, post};
 use phurax_client::{ClientConfig, OAuth2Config, RestClient, TlsConfig, clients_from_config};
 use phurax_core::Profile;
+use phurax_http::Router;
+use phurax_http::http::{HeaderMap, StatusCode};
+use phurax_http::routing::{get, post};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 // ------------------------------------------------------------------ OAuth2
@@ -86,7 +86,7 @@ async fn servers(calls: Arc<Calls>) -> SocketAddr {
         );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    tokio::spawn(async move { phurax_http::serve(listener, router).await.unwrap() });
     addr
 }
 

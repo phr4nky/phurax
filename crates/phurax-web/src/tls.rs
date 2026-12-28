@@ -55,8 +55,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime};
 
-use axum::Router;
 use phurax_core::{Config, Error, Result};
+use phurax_http::Router;
 use rustls::DigitallySignedStruct;
 use rustls::DistinguishedName;
 use rustls::SignatureScheme;
@@ -576,10 +576,10 @@ impl Revocation {
 /// loaded since the handshake), as a new handshake would. An HTTP/1.1
 /// connection is closed after the answer.
 pub(crate) async fn refuse_ended_certificate(
-    req: axum::extract::Request,
-    next: axum::middleware::Next,
-) -> axum::response::Response {
-    use axum::response::IntoResponse;
+    req: phurax_http::extract::Request,
+    next: phurax_http::middleware::Next,
+) -> phurax_http::response::Response {
+    use phurax_http::response::IntoResponse;
     let ended = req
         .extensions()
         .get::<PeerCertificate>()
@@ -595,10 +595,10 @@ pub(crate) async fn refuse_ended_certificate(
         "request refused: the connection's client certificate expired or was revoked"
     );
     let mut res = Error::unauthorized("the client certificate is no longer valid").into_response();
-    if req.version() <= axum::http::Version::HTTP_11 {
+    if req.version() <= phurax_http::http::Version::HTTP_11 {
         res.headers_mut().insert(
-            axum::http::header::CONNECTION,
-            axum::http::HeaderValue::from_static("close"),
+            phurax_http::http::header::CONNECTION,
+            phurax_http::http::HeaderValue::from_static("close"),
         );
     }
     res
@@ -1062,7 +1062,7 @@ async fn serve_tls(
     let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
     // Every request checks its connection's certificate again: one that
     // expired or was revoked since the handshake is refused.
-    let router = router.layer(axum::middleware::from_fn(refuse_ended_certificate));
+    let router = router.layer(phurax_http::middleware::from_fn(refuse_ended_certificate));
     let reload = tokio::spawn({
         let resolver = resolver.clone();
         let every = Duration::from_secs(cfg.reload_secs);
@@ -1096,7 +1096,7 @@ async fn serve_tls(
                 }
                 Err(_) => return,
             };
-            let mut extensions = axum::http::Extensions::new();
+            let mut extensions = phurax_http::http::Extensions::new();
             extensions.insert(crate::server::SecureTransport);
             if let Some(peer) = tls
                 .get_ref()
@@ -1621,17 +1621,16 @@ mod tests {
     /// every HTTP version; HTTP/1.1 connections are closed after the answer.
     #[tokio::test]
     async fn requests_with_an_ended_certificate_are_refused() {
-        use tower::ServiceExt;
         let router = Router::new()
-            .route("/", axum::routing::get(|| async { "ok" }))
-            .layer(axum::middleware::from_fn(refuse_ended_certificate));
-        let send = |peer: Option<PeerCertificate>, version: axum::http::Version| {
+            .route("/", phurax_http::routing::get(|| async { "ok" }))
+            .layer(phurax_http::middleware::from_fn(refuse_ended_certificate));
+        let send = |peer: Option<PeerCertificate>, version: phurax_http::http::Version| {
             let router = router.clone();
             async move {
-                let mut req = axum::http::Request::builder()
+                let mut req = phurax_http::http::Request::builder()
                     .uri("/")
                     .version(version)
-                    .body(axum::body::Body::empty())
+                    .body(phurax_http::body::Body::empty())
                     .unwrap();
                 if let Some(peer) = peer {
                     req.extensions_mut().insert(peer);
@@ -1641,20 +1640,28 @@ mod tests {
         };
         let expired = PeerCertificate::for_tests(outline(0x17, "200101000000Z", true));
         let valid = PeerCertificate::for_tests(outline(0x18, "20510101000000Z", true));
-        let res = send(Some(expired.clone()), axum::http::Version::HTTP_11).await;
+        let res = send(Some(expired.clone()), phurax_http::http::Version::HTTP_11).await;
         assert_eq!(res.status(), 401);
         assert_eq!(res.headers()["connection"], "close");
-        for version in [axum::http::Version::HTTP_2, axum::http::Version::HTTP_3] {
+        for version in [
+            phurax_http::http::Version::HTTP_2,
+            phurax_http::http::Version::HTTP_3,
+        ] {
             let res = send(Some(expired.clone()), version).await;
             assert_eq!(res.status(), 401);
             assert!(res.headers().get("connection").is_none());
         }
         assert_eq!(
-            send(Some(valid), axum::http::Version::HTTP_2)
+            send(Some(valid), phurax_http::http::Version::HTTP_2)
                 .await
                 .status(),
             200
         );
-        assert_eq!(send(None, axum::http::Version::HTTP_11).await.status(), 200);
+        assert_eq!(
+            send(None, phurax_http::http::Version::HTTP_11)
+                .await
+                .status(),
+            200
+        );
     }
 }

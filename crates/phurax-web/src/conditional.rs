@@ -19,15 +19,15 @@
 use std::convert::Infallible;
 use std::fmt;
 
-use axum::body::{Body, HttpBody};
-use axum::extract::{FromRequestParts, Request};
-use axum::http::header::{self, HeaderMap, HeaderValue};
-use axum::http::request::Parts;
-use axum::http::{Method, StatusCode};
-use axum::middleware::Next;
-use axum::response::{IntoResponse, IntoResponseParts, Response, ResponseParts};
 use base64::Engine as _;
 use phurax_core::{Error, Result};
+use phurax_http::body::{Body, HttpBody};
+use phurax_http::extract::{FromRequestParts, Request};
+use phurax_http::http::header::{self, HeaderMap, HeaderValue};
+use phurax_http::http::request::Parts;
+use phurax_http::http::{Method, StatusCode};
+use phurax_http::middleware::Next;
+use phurax_http::response::{IntoResponse, IntoResponseParts, Response, ResponseParts};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -404,7 +404,7 @@ pub(crate) async fn conditional_get(max: usize, mut req: Request, next: Next) ->
     if !head && req.method() != Method::GET {
         return next.run(req).await;
     }
-    // A HEAD is answered by the GET handler; axum would drop the body
+    // A HEAD is answered by the GET handler; the router drops the body
     // before this layer could hash it, so run it as the GET it stands for
     // and drop the body here.
     if head {
@@ -445,7 +445,7 @@ async fn add_etag(res: Response, max: usize) -> Response {
         return res;
     }
     let (mut parts, body) = res.into_parts();
-    let bytes = match axum::body::to_bytes(body, max).await {
+    let bytes = match phurax_http::body::to_bytes(body, max).await {
         Ok(b) => b,
         Err(e) => return Error::internal(e).into_response(),
     };

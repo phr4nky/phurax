@@ -13,7 +13,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use axum::Router;
+use phurax_http::Router;
 use serde::Serialize;
 
 use crate::{Config, Container, Result};

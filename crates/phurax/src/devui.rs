@@ -13,11 +13,11 @@ use std::fmt::Write as _;
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::Router;
-use axum::response::{Html, IntoResponse};
-use axum::routing::get;
 use phurax_core::config::{Value, env_name, mask_url_password};
 use phurax_core::{Access, Container};
+use phurax_http::Router;
+use phurax_http::response::{Html, IntoResponse};
+use phurax_http::routing::get;
 use serde_json::{Value as Json, json};
 
 /// What the Dev UI knows about the running application.

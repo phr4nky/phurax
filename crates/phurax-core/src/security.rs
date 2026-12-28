@@ -8,8 +8,8 @@
 
 use std::collections::BTreeSet;
 
-use axum::extract::{FromRequestParts, OptionalFromRequestParts};
-use axum::http::request::Parts;
+use phurax_http::extract::{FromRequestParts, OptionalFromRequestParts};
+use phurax_http::http::request::Parts;
 use serde::Serialize;
 
 use crate::{Error, Result};

@@ -19,7 +19,7 @@ phurax-ai.workspace = true
 base64 = "0.23"
 phurax-web.workspace = true
 futures-util.workspace = true
-axum.workspace = true
+phurax-http.workspace = true
 phurax-redis = { workspace = true, optional = true }
 aho-corasick = "1"
 anyhow.workspace = true
@@ -38,7 +38,7 @@ tracing.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
-axum.workspace = true
+phurax-http.workspace = true
 phurax-devservices.workspace = true
 pulldown-cmark = { version = "0.13", default-features = false }
 tracing-subscriber.workspace = true

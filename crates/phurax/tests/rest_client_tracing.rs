@@ -37,9 +37,9 @@ impl Gateway {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn trace_context_reaches_upstream() {
     // Upstream echoes the traceparent it received.
-    let upstream = axum::Router::new().route(
+    let upstream = phurax_http::Router::new().route(
         "/people/{who}/echo",
-        axum::routing::get(|h: axum::http::HeaderMap| async move {
+        phurax_http::routing::get(|h: phurax_http::http::HeaderMap| async move {
             h.get("traceparent")
                 .and_then(|v| v.to_str().ok())
                 .unwrap_or("-")
@@ -48,14 +48,14 @@ async fn trace_context_reaches_upstream() {
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let up = listener.local_addr().unwrap();
-    tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+    tokio::spawn(async move { phurax_http::serve(listener, upstream).await.unwrap() });
 
     // A fake OTLP collector keeps the exported spans.
     let bodies: std::sync::Arc<std::sync::Mutex<Vec<Vec<u8>>>> = Default::default();
     let sink = bodies.clone();
-    let collector = axum::Router::new().route(
+    let collector = phurax_http::Router::new().route(
         "/v1/traces",
-        axum::routing::post(move |body: axum::body::Bytes| {
+        phurax_http::routing::post(move |body: phurax_http::body::Bytes| {
             let sink = sink.clone();
             async move {
                 sink.lock().unwrap().push(body.to_vec());
@@ -65,7 +65,7 @@ async fn trace_context_reaches_upstream() {
     );
     let cl = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let collector_addr = cl.local_addr().unwrap();
-    tokio::spawn(async move { axum::serve(cl, collector).await.unwrap() });
+    tokio::spawn(async move { phurax_http::serve(cl, collector).await.unwrap() });
     let toml = format!(
         "[otel]\nendpoint = \"http://{collector_addr}\"\n\n\
          [rest_clients.internal]\nbase_url = \"http://{up}\"\n\n\

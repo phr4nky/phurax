@@ -7,7 +7,7 @@
 **The cloud-native, security-first enterprise framework for Rust that AI agents love to work with.**
 
 Declarative REST endpoints, dependency injection, typed configuration, Dev Services and a
-hot-restarting dev mode, built on Tokio, Axum, Tower, Serde and SQLx.
+hot-restarting dev mode, built on Tokio, hyper, Serde and SQLx.
 
 - **Deny by default, checked by the compiler.** An endpoint without an access rule
   [does not build](docs/security.md).

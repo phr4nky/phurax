@@ -125,8 +125,8 @@ async fn call(
     method: &str,
     path: &str,
     body: &[u8],
-) -> (u16, axum::http::HeaderMap, String) {
-    let req = axum::http::Request::builder()
+) -> (u16, phurax_http::http::HeaderMap, String) {
+    let req = phurax_http::http::Request::builder()
         .method(method)
         .uri(format!("https://localhost{path}"))
         .body(())
@@ -604,7 +604,7 @@ async fn a_stalled_request_body_does_not_keep_a_connection_open() {
     let app = app(&tls, &[("server.http3.idle_timeout_secs", 2.into())]).await;
     let port = h3_port(&app).await;
     let (conn, mut send) = pinging(&tls, port).await.unwrap();
-    let req = axum::http::Request::builder()
+    let req = phurax_http::http::Request::builder()
         .method("POST")
         .uri("https://localhost/echo")
         .body(())
@@ -629,7 +629,7 @@ async fn a_stalled_response_does_not_keep_a_connection_open() {
     let app = app(&tls, &[("server.http3.idle_timeout_secs", 2.into())]).await;
     let port = h3_port(&app).await;
     let (conn, mut send) = pinging(&tls, port).await.unwrap();
-    let req = axum::http::Request::builder()
+    let req = phurax_http::http::Request::builder()
         .uri("https://localhost/echo/big")
         .body(())
         .unwrap();
@@ -1002,7 +1002,7 @@ mod client_certificates {
         );
     }
     async fn get(send: &mut Sender, path: &str) -> Result<(u16, String), String> {
-        let req = axum::http::Request::builder()
+        let req = phurax_http::http::Request::builder()
             .uri(format!("https://localhost{path}"))
             .body(())
             .unwrap();

@@ -5,15 +5,15 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use axum::extract::{Form, Query, State};
-use axum::http::{HeaderMap, StatusCode};
-use axum::response::{IntoResponse, Redirect};
 use base64::Engine;
 use jsonwebtoken::{Algorithm, EncodingKey, Header};
 use phurax::prelude::*;
 use phurax::security::OidcExtension;
 use phurax::session::SessionExtension;
 use phurax::testing::TestApp;
+use phurax_http::extract::{Form, Query, State};
+use phurax_http::http::{HeaderMap, StatusCode};
+use phurax_http::response::{IntoResponse, Redirect};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
@@ -37,7 +37,7 @@ impl phurax::middleware::Middleware for Stamp {
         &self,
         req: phurax::middleware::Request,
         next: phurax::middleware::Next,
-    ) -> Result<axum::response::Response> {
+    ) -> Result<phurax_http::response::Response> {
         let mut res = next.run(req).await;
         res.headers_mut()
             .insert("x-global-middleware", "1".parse().expect("header"));
@@ -96,11 +96,11 @@ impl Idp {
         .unwrap()
     }
 
-    fn tokens(&self) -> axum::response::Response {
+    fn tokens(&self) -> phurax_http::response::Response {
         let n = self.refresh_tokens.lock().unwrap().len();
         let refresh = format!("refresh-{n}");
         self.refresh_tokens.lock().unwrap().push(refresh.clone());
-        axum::Json(json!({
+        phurax_http::Json(json!({
             "access_token": self.access_token("alice"),
             "token_type": "Bearer",
             "expires_in": *self.lifetime.lock().unwrap(),
@@ -114,7 +114,7 @@ impl Idp {
 async fn authorize(
     State(idp): State<Arc<Idp>>,
     Query(q): Query<HashMap<String, String>>,
-) -> axum::response::Response {
+) -> phurax_http::response::Response {
     assert_eq!(q["response_type"], "code");
     assert_eq!(q["client_id"], "web");
     assert_eq!(q["code_challenge_method"], "S256");
@@ -142,15 +142,15 @@ async fn token(
     State(idp): State<Arc<Idp>>,
     headers: HeaderMap,
     Form(f): Form<HashMap<String, String>>,
-) -> axum::response::Response {
+) -> phurax_http::response::Response {
     let refused = (
         StatusCode::BAD_REQUEST,
-        axum::Json(json!({"error": "invalid_grant", "error_description": "secret details"})),
+        phurax_http::Json(json!({"error": "invalid_grant", "error_description": "secret details"})),
     );
     if headers.get("authorization").and_then(|v| v.to_str().ok()) != Some(CLIENT_BASIC) {
         return (
             StatusCode::UNAUTHORIZED,
-            axum::Json(json!({"error": "invalid_client"})),
+            phurax_http::Json(json!({"error": "invalid_client"})),
         )
             .into_response();
     }
@@ -197,22 +197,22 @@ async fn mock_idp() -> (String, Arc<Idp>) {
         "end_session_endpoint": format!("{base}/logout"),
         "jwks_uri": format!("{base}/jwks"),
     });
-    let router = axum::Router::new()
+    let router = phurax_http::Router::new()
         .route(
             "/.well-known/openid-configuration",
-            axum::routing::get(move || {
+            phurax_http::routing::get(move || {
                 let d = discovery.clone();
-                async move { axum::Json(d) }
+                async move { phurax_http::Json(d) }
             }),
         )
         .route(
             "/jwks",
-            axum::routing::get(|| async { ([("content-type", "application/json")], JWKS) }),
+            phurax_http::routing::get(|| async { ([("content-type", "application/json")], JWKS) }),
         )
-        .route("/authorize", axum::routing::get(authorize))
-        .route("/token", axum::routing::post(token))
+        .route("/authorize", phurax_http::routing::get(authorize))
+        .route("/token", phurax_http::routing::post(token))
         .with_state(idp.clone());
-    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    tokio::spawn(async move { phurax_http::serve(listener, router).await.unwrap() });
     (base, idp)
 }
 

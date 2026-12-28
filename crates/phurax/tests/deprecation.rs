@@ -3,9 +3,9 @@
 //! `[http.deprecation] enforce_sunset`, untouched endpoints, and access rules
 //! that still apply.
 
-use axum::response::IntoResponse;
 use phurax::prelude::*;
 use phurax::testing::{TEST_USER_HEADER, TestApp, TestIdentity};
+use phurax_http::response::IntoResponse;
 
 #[service]
 struct UsersV1;

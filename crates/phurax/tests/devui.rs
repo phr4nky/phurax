@@ -127,7 +127,7 @@ async fn no_dev_ui_outside_dev() {
 /// Serves the dev application with every request rewritten to come from
 /// `peer`, as if the client sat elsewhere on the network.
 async fn serve_as_peer(extra: &str, peer: &str) -> String {
-    use axum::extract::ConnectInfo;
+    use phurax_http::extract::ConnectInfo;
     use std::net::SocketAddr;
     let config = format!(
         "{CONFIG}[server]\nhost = \"0.0.0.0\"\n{extra}\n\
@@ -140,8 +140,8 @@ async fn serve_as_peer(extra: &str, peer: &str) -> String {
         .await
         .unwrap();
     let peer: SocketAddr = peer.parse().unwrap();
-    let router = app.router().layer(axum::middleware::from_fn(
-        move |mut req: axum::extract::Request, next: axum::middleware::Next| async move {
+    let router = app.router().layer(phurax_http::middleware::from_fn(
+        move |mut req: phurax_http::extract::Request, next: phurax_http::middleware::Next| async move {
             req.extensions_mut().insert(ConnectInfo(peer));
             next.run(req).await
         },
@@ -149,12 +149,10 @@ async fn serve_as_peer(extra: &str, peer: &str) -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
-        axum::serve(
-            listener,
-            router.into_make_service_with_connect_info::<SocketAddr>(),
-        )
-        .await
-        .unwrap()
+        phurax_http::serve(listener, router)
+            .connect_info()
+            .await
+            .unwrap()
     });
     format!("http://{addr}")
 }

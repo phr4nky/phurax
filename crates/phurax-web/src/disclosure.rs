@@ -22,8 +22,8 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
-use axum::response::{IntoResponse, Response};
+use phurax_http::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
+use phurax_http::response::{IntoResponse, Response};
 use serde::Serialize;
 use serde_json::{Value, json};
 
@@ -402,7 +402,9 @@ mod tests {
             .into_response();
         assert_eq!(r.status(), StatusCode::CREATED);
         assert_eq!(r.headers()[HEADER], "mode=ai-modified, date=@1733900000");
-        let body = axum::body::to_bytes(r.into_body(), 1024).await.unwrap();
+        let body = phurax_http::body::to_bytes(r.into_body(), 1024)
+            .await
+            .unwrap();
         assert_eq!(&body[..], br#"{"text":"hi"}"#);
     }
 

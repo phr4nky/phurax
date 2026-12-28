@@ -898,12 +898,12 @@ mod tests {
     async fn server(
         answer: fn(&str, &Value) -> (bool, String),
     ) -> (Arc<std::sync::atomic::AtomicUsize>, McpClient) {
-        use axum::response::IntoResponse;
+        use phurax_http::response::IntoResponse;
         let lists = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let seen = lists.clone();
-        let app = axum::Router::new().route(
+        let app = phurax_http::Router::new().route(
             "/mcp",
-            axum::routing::post(move |axum::Json(msg): axum::Json<Value>| {
+            phurax_http::routing::post(move |phurax_http::Json(msg): phurax_http::Json<Value>| {
                 let seen = seen.clone();
                 async move {
                     let method = msg["method"].as_str().unwrap_or_default().to_string();
@@ -915,7 +915,7 @@ mod tests {
                             .to_string(),
                         ),
                         "notifications/initialized" => {
-                            return axum::http::StatusCode::ACCEPTED.into_response();
+                            return phurax_http::http::StatusCode::ACCEPTED.into_response();
                         }
                         m => {
                             if m == "tools/list" {
@@ -935,7 +935,7 @@ mod tests {
         );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        tokio::spawn(async move { phurax_http::serve(listener, app).await.unwrap() });
         let config = Config::from_toml_str(
             &format!(
                 "[rest_clients.t]\nbase_url = \"http://{addr}\"\nallow_private_networks = true\n"

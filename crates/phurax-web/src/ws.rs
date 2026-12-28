@@ -35,7 +35,7 @@
 //!   `Principal::revalidate_at`); the client reconnects with a fresh one.
 //! - Closing the connection on idle or expiry needs phurax's listener
 //!   (`App::serve`, `phurax_web::serve`) and HTTP/1.1. Under another server
-//!   (plain `axum::serve`) or over HTTP/2 only the handler is stopped: tasks
+//!   (plain `phurax_http::serve`) or over HTTP/2 only the handler is stopped: tasks
 //!   it gave the socket to keep it, and the idle timeout does not apply. A
 //!   warning is logged once when that happens.
 //! - When the server terminates TLS itself (`[server.tls]`), or a proxy in
@@ -68,20 +68,20 @@ use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use axum::extract::ws::WebSocketUpgrade;
-use axum::extract::{FromRequestParts, Request};
-use axum::http::request::Parts;
-use axum::http::{HeaderValue, header};
-use axum::middleware::Next;
-use axum::response::IntoResponse;
 use phurax_core::error::Problem;
 use phurax_core::{BoxFuture, Component, Container, Error, Principal, Result};
+use phurax_http::extract::ws::WebSocketUpgrade;
+use phurax_http::extract::{FromRequestParts, Request};
+use phurax_http::http::request::Parts;
+use phurax_http::http::{HeaderValue, header};
+use phurax_http::middleware::Next;
+use phurax_http::response::IntoResponse;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
-pub use axum::extract::ws::{CloseFrame, Message, Utf8Bytes, WebSocket};
+pub use phurax_http::extract::ws::{CloseFrame, Message, Utf8Bytes, WebSocket};
 /// The handshake answer returned by [`WsUpgrade::on_upgrade`].
-pub use axum::response::Response;
+pub use phurax_http::response::Response;
 
 /// `[http.websockets]`.
 #[derive(Clone, Debug, Deserialize)]
@@ -282,7 +282,7 @@ impl WsUpgrade {
         let idle = self.idle;
         let connection = self.connection;
         let expires_at = self.expires_at;
-        // axum runs the socket on a task of its own, outside the request's
+        // The socket runs on a task of its own, outside the request's
         // audit scope: carry it over, so the handler's audit events (and
         // `websocket.expired`) still name the client.
         let scope = phurax_core::audit::Scope::current();
@@ -355,15 +355,15 @@ async fn supervise(
 /// keep it, and the idle timeout does not apply.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Unenforced {
-    /// Not served by phurax's listener (e.g. plain `axum::serve`).
+    /// Not served by phurax's listener (e.g. plain `phurax_http::serve`).
     OtherServer,
     /// A WebSocket over HTTP/2 (RFC 8441): closing the connection would
     /// close its other requests too.
     Http2,
 }
 
-fn unenforced_close(version: axum::http::Version, built_in_listener: bool) -> Unenforced {
-    if built_in_listener && version != axum::http::Version::HTTP_11 {
+fn unenforced_close(version: phurax_http::http::Version, built_in_listener: bool) -> Unenforced {
+    if built_in_listener && version != phurax_http::http::Version::HTTP_11 {
         Unenforced::Http2
     } else {
         Unenforced::OtherServer
@@ -377,7 +377,7 @@ fn warn_unenforced(why: Unenforced) {
     match why {
         Unenforced::OtherServer => OTHER.call_once(|| {
             tracing::warn!(
-                "WebSocket served without phurax's listener (e.g. plain axum::serve): on idle \
+                "WebSocket served without phurax's listener (e.g. plain phurax_http::serve): on idle \
                  timeout or credential expiry only the handler is stopped; tasks it gave the \
                  socket to keep it open, and http.websockets.idle_timeout_secs does not apply. \
                  Serve the application with App::serve or phurax_web::serve"
@@ -427,7 +427,7 @@ impl<S: Send + Sync> FromRequestParts<S> for WsUpgrade {
             .map_err(|_| Error::unavailable("too many WebSocket connections").into_response())?;
         // An HTTP/1.1 connection carries only this socket after the
         // upgrade, so closing it closes nothing else.
-        let connection = (parts.version == axum::http::Version::HTTP_11)
+        let connection = (parts.version == phurax_http::http::Version::HTTP_11)
             .then(|| {
                 parts
                     .extensions
@@ -1045,7 +1045,7 @@ fn split_protocols(req: &Request) -> (Option<String>, Vec<String>) {
 /// (`POST`, `PUT`, `DELETE`, …) never are, whatever headers they carry, so a
 /// ticket cannot run a state-changing endpoint as its owner.
 fn is_handshake(req: &Request) -> bool {
-    use axum::http::{Method, Version};
+    use phurax_http::http::{Method, Version};
     let h = req.headers();
     let has_token = |name: header::HeaderName, token: &str| {
         h.get_all(name)
@@ -1128,7 +1128,7 @@ pub async fn redeem_tickets(tickets: Arc<WsTickets>, mut req: Request, next: Nex
         Ok(None) => {
             tracing::warn!(target: "phurax::audit", action = "websocket.refused", "WebSocket ticket refused: unknown, expired or used");
             Problem::new(
-                axum::http::StatusCode::UNAUTHORIZED,
+                phurax_http::http::StatusCode::UNAUTHORIZED,
                 Some("invalid or expired WebSocket ticket".into()),
             )
             .into_response()
@@ -1140,14 +1140,18 @@ pub async fn redeem_tickets(tickets: Arc<WsTickets>, mut req: Request, next: Nex
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::http::Request;
+    use phurax_http::http::Request;
 
-    fn handshake(method: &str, version: axum::http::Version, headers: &[(&str, &str)]) -> bool {
+    fn handshake(
+        method: &str,
+        version: phurax_http::http::Version,
+        headers: &[(&str, &str)],
+    ) -> bool {
         let mut b = Request::builder().method(method).version(version).uri("/x");
         for (n, v) in headers {
             b = b.header(*n, *v);
         }
-        is_handshake(&b.body(axum::body::Body::empty()).unwrap())
+        is_handshake(&b.body(phurax_http::body::Body::empty()).unwrap())
     }
 
     /// The per-subject counts of the memory store stay within its size: a
@@ -1219,7 +1223,7 @@ mod tests {
 
     #[test]
     fn tickets_are_redeemed_on_websocket_handshakes_only() {
-        use axum::http::Version;
+        use phurax_http::http::Version;
         let ws = [
             ("connection", "keep-alive, Upgrade"),
             ("upgrade", "websocket"),
@@ -1259,7 +1263,7 @@ mod tests {
     fn a_ticket_principal_is_only_admitted_on_websocket_routes() {
         let mut req = Request::builder()
             .uri("/x")
-            .body(axum::body::Body::empty())
+            .body(phurax_http::body::Body::empty())
             .unwrap();
         req.extensions_mut()
             .insert(TicketPrincipal(Principal::new("alice", ["trader"])));
@@ -1275,7 +1279,7 @@ mod tests {
         // A principal that is already there (bearer token) is kept.
         let mut req = Request::builder()
             .uri("/x")
-            .body(axum::body::Body::empty())
+            .body(phurax_http::body::Body::empty())
             .unwrap();
         req.extensions_mut().insert(Principal::new("bob", ["user"]));
         req.extensions_mut()
@@ -1430,16 +1434,16 @@ mod tests {
         assert!(p.client_slot(&from(false)).unwrap().is_some());
     }
 
-    /// The socket's handler runs on a task axum spawns: it still sees the
+    /// The socket's handler runs on a task of its own: it still sees the
     /// request's audit scope, so its audit events name the client (F-007).
     #[tokio::test]
     async fn socket_handlers_run_in_the_request_scope() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let (seen_tx, seen_rx) = tokio::sync::oneshot::channel();
         let seen_tx = Arc::new(Mutex::new(Some(seen_tx)));
-        let router = axum::Router::new().route(
+        let router = phurax_http::Router::new().route(
             "/ws",
-            axum::routing::get(move |ws: WsUpgrade| {
+            phurax_http::routing::get(move |ws: WsUpgrade| {
                 let seen_tx = seen_tx.clone();
                 async move {
                     ws.on_upgrade(move |_socket| async move {
@@ -1454,13 +1458,8 @@ mod tests {
         let router = crate::hardening::harden(router, &config).unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
-            axum::serve(
-                listener,
-                router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-            )
-            .await
-        });
+        let server =
+            tokio::spawn(async move { phurax_http::serve(listener, router).connect_info().await });
         let mut tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
         tcp.write_all(
             b"GET /ws HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\n\
@@ -1482,11 +1481,11 @@ mod tests {
 
     #[test]
     fn unenforced_closes_are_told_apart() {
-        use axum::http::Version;
+        use phurax_http::http::Version;
         assert_eq!(
             unenforced_close(Version::HTTP_11, false),
             Unenforced::OtherServer,
-            "plain axum::serve"
+            "plain phurax_http::serve"
         );
         assert_eq!(
             unenforced_close(Version::HTTP_2, false),
@@ -1665,7 +1664,6 @@ mod tests {
     /// connection presented.
     #[tokio::test]
     async fn the_middleware_checks_the_connection_certificate() {
-        use tower::ServiceExt as _;
         let tickets = Arc::new(tickets());
         let p = bound(serde_json::json!({ "x5t#S256": "thumbprint-a" }));
         let open = |cert: Option<&'static str>| {
@@ -1673,16 +1671,18 @@ mod tests {
             let p = p.clone();
             async move {
                 let t = tickets.issue(&p).await.unwrap();
-                let app = axum::Router::new()
+                let app = phurax_http::Router::new()
                     .route(
                         "/x",
-                        axum::routing::get(|req: axum::extract::Request| async move {
-                            let who = req.extensions().get::<TicketPrincipal>();
-                            who.map_or("anonymous".to_string(), |p| p.0.subject.clone())
-                        }),
+                        phurax_http::routing::get(
+                            |req: phurax_http::extract::Request| async move {
+                                let who = req.extensions().get::<TicketPrincipal>();
+                                who.map_or("anonymous".to_string(), |p| p.0.subject.clone())
+                            },
+                        ),
                     )
-                    .layer(axum::middleware::from_fn(
-                        move |req: axum::extract::Request, next: Next| {
+                    .layer(phurax_http::middleware::from_fn(
+                        move |req: phurax_http::extract::Request, next: Next| {
                             redeem_tickets(tickets.clone(), req, next)
                         },
                     ));
@@ -1693,7 +1693,7 @@ mod tests {
                     .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
                     .header("sec-websocket-version", "13")
                     .header("sec-websocket-protocol", &t.protocol)
-                    .body(axum::body::Body::empty())
+                    .body(phurax_http::body::Body::empty())
                     .unwrap();
                 if let Some(c) = cert {
                     req.extensions_mut()
@@ -1723,7 +1723,7 @@ mod tests {
             let err = tickets.issue(&bound(cnf.clone())).await.err();
             assert_eq!(
                 err.map(|e| e.status()),
-                Some(axum::http::StatusCode::FORBIDDEN),
+                Some(phurax_http::http::StatusCode::FORBIDDEN),
                 "{cnf}"
             );
         }

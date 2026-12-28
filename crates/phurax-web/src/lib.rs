@@ -2,6 +2,7 @@
 //! and the Security Dev UI.
 
 pub mod conditional;
+mod cors;
 pub mod deprecation;
 pub mod disclosure;
 #[cfg(feature = "grpc")]
@@ -32,11 +33,11 @@ pub use upload::{Saved, Upload, Uploads};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use axum::Router;
-use axum::http::StatusCode;
-use axum::response::{Html, IntoResponse, Response};
 use phurax_core::error::Problem;
 use phurax_core::{Access, BoxFuture, Container, Error, Result};
+use phurax_http::Router;
+use phurax_http::http::StatusCode;
+use phurax_http::response::{Html, IntoResponse, Response};
 use serde::Serialize;
 
 /// Verifies the signature of a signed URL (`#[signed_url]` endpoints). The
@@ -47,8 +48,8 @@ pub trait SignedUrlVerifier: Send + Sync {
     /// log only, never for the caller).
     fn verify(
         &self,
-        method: &axum::http::Method,
-        uri: &axum::http::Uri,
+        method: &phurax_http::http::Method,
+        uri: &phurax_http::http::Uri,
     ) -> std::result::Result<phurax_core::SignedUrlGrant, &'static str>;
 }
 
@@ -80,7 +81,7 @@ pub struct __RouteLimits(pub Arc<dyn RouteLimiter>);
 /// The refusal of the global limits for the principal a route just
 /// attached, if any.
 fn route_limit(
-    req: &axum::extract::Request,
+    req: &phurax_http::extract::Request,
     link: Option<phurax_core::SignedUrlGrant>,
 ) -> impl std::future::Future<Output = Option<Response>> + Send + use<> {
     // Taken out first: the request (its body) is not `Sync`, so no
@@ -108,8 +109,8 @@ fn route_limit(
 /// the `ws` feature there are no tickets and it does nothing.
 #[doc(hidden)]
 pub async fn __websocket_route(
-    req: axum::extract::Request,
-    next: axum::middleware::Next,
+    req: phurax_http::extract::Request,
+    next: phurax_http::middleware::Next,
 ) -> Response {
     #[cfg(feature = "ws")]
     let req = {
@@ -153,8 +154,8 @@ pub struct __SignedUrls(pub Arc<dyn SignedUrlVerifier>);
 pub async fn __guard(
     access: Access,
     audit: Option<(&'static str, &'static str)>,
-    mut req: axum::extract::Request,
-    next: axum::middleware::Next,
+    mut req: phurax_http::extract::Request,
+    next: phurax_http::middleware::Next,
 ) -> Response {
     // Only this guard creates grants: never trust one that is already there.
     req.extensions_mut().remove::<phurax_core::SignedUrlGrant>();
@@ -226,8 +227,8 @@ pub async fn __guard(
                     // Shared caches must not keep serving a link's response
                     // after it expired.
                     res.headers_mut()
-                        .entry(axum::http::header::CACHE_CONTROL)
-                        .or_insert(axum::http::HeaderValue::from_static("private"));
+                        .entry(phurax_http::http::header::CACHE_CONTROL)
+                        .or_insert(phurax_http::http::HeaderValue::from_static("private"));
                 }
                 res
             }
@@ -241,7 +242,7 @@ pub async fn __guard(
 }
 
 fn verify_signed_url(
-    req: &axum::extract::Request,
+    req: &phurax_http::extract::Request,
 ) -> std::result::Result<phurax_core::SignedUrlGrant, &'static str> {
     match req.extensions().get::<__SignedUrls>() {
         Some(v) => v.0.verify(req.method(), req.uri()),
@@ -439,7 +440,7 @@ pub fn json<T: Serialize + ?Sized>(value: &T) -> Response {
     match serde_json::to_vec(value) {
         Ok(body) => (
             StatusCode::OK,
-            [(axum::http::header::CONTENT_TYPE, "application/json")],
+            [(phurax_http::http::header::CONTENT_TYPE, "application/json")],
             body,
         )
             .into_response(),
@@ -551,14 +552,14 @@ pub fn security_dev_ui(extra: Vec<(String, String, String)>) -> Router {
     Router::new()
         .route(
             "/q/dev/security.json",
-            axum::routing::get(move || {
+            phurax_http::routing::get(move || {
                 let rows = json_rows.clone();
                 async move { json(&*rows) }
             }),
         )
         .route(
             "/q/dev/security",
-            axum::routing::get(move || {
+            phurax_http::routing::get(move || {
                 let rows = rows.clone();
                 let extra = extra.clone();
                 async move { Html(render_security_page(&rows, &extra)) }
@@ -620,7 +621,7 @@ td,th{{border-bottom:1px solid #ddd;padding:.4rem .6rem;text-align:left}}th{{bac
 #[doc(hidden)]
 pub struct JsonBody<T>(pub T);
 
-impl<T, S> axum::extract::FromRequest<S> for JsonBody<T>
+impl<T, S> phurax_http::extract::FromRequest<S> for JsonBody<T>
 where
     T: serde::de::DeserializeOwned,
     S: Send + Sync,
@@ -628,12 +629,12 @@ where
     type Rejection = Response;
 
     async fn from_request(
-        req: axum::extract::Request,
+        req: phurax_http::extract::Request,
         state: &S,
     ) -> std::result::Result<Self, Response> {
         let json = req
             .headers()
-            .get(axum::http::header::CONTENT_TYPE)
+            .get(phurax_http::http::header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.split(';').next())
             .map(|v| v.trim().to_ascii_lowercase())
@@ -647,7 +648,7 @@ where
             )
             .into_response());
         }
-        let bytes = axum::body::Bytes::from_request(req, state)
+        let bytes = phurax_http::body::Bytes::from_request(req, state)
             .await
             .map_err(|rejection| {
                 let status = rejection.status();

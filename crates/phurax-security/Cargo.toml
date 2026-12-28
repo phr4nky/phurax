@@ -15,7 +15,7 @@ devservices = ["dep:phurax-devservices"]
 phurax-core = { workspace = true, features = ["http-client"] }
 phurax-devservices = { workspace = true, optional = true }
 async-trait.workspace = true
-axum.workspace = true
+phurax-http.workspace = true
 jsonwebtoken.workspace = true
 reqwest.workspace = true
 serde.workspace = true
@@ -35,5 +35,4 @@ workspace = true
 
 [dev-dependencies]
 jsonwebtoken = { workspace = true, features = ["use_pem"] }
-tower.workspace = true
 toml.workspace = true

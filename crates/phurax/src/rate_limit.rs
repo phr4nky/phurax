@@ -43,13 +43,13 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
-use axum::Router;
-use axum::extract::Request;
-use axum::http::{HeaderValue, StatusCode, header};
-use axum::middleware::Next;
-use axum::response::{IntoResponse, Response};
 use phurax_core::error::Problem;
 use phurax_core::{BoxFuture, Container, Error, Extension, Principal, Result};
+use phurax_http::Router;
+use phurax_http::extract::Request;
+use phurax_http::http::{HeaderValue, StatusCode, header};
+use phurax_http::middleware::Next;
+use phurax_http::response::{IntoResponse, Response};
 
 const WINDOW_SECS: u64 = 60;
 
@@ -902,10 +902,10 @@ async fn limit(limits: RateLimits, req: Request, next: Next) -> Response {
 fn limit_router(router: Router, limits: RateLimits) -> Router {
     let route = phurax_web::__RouteLimits(Arc::new(limits.clone()));
     router
-        .layer(axum::middleware::from_fn(
+        .layer(phurax_http::middleware::from_fn(
             move |req: Request, next: Next| limit(limits.clone(), req, next),
         ))
-        .layer(axum::Extension(route))
+        .layer(phurax_http::Extension(route))
 }
 
 fn too_many(scope: &'static str, retry_after: u64) -> Response {
@@ -1087,7 +1087,7 @@ impl Extension for RateLimitExtension {
             .ok_or_else(|| Error::Injection("rate limits missing".into()))?;
         let limits = (*limits).clone();
         // `#[rate_limit]` endpoints count in the same store.
-        let with_store = |router: Router| router.layer(axum::Extension(limits.clone()));
+        let with_store = |router: Router| router.layer(phurax_http::Extension(limits.clone()));
         if !limits.enabled() {
             return Ok(with_store(router));
         }
@@ -1218,24 +1218,24 @@ mod tests {
     async fn only_health_probes_skip_the_principal_limit() {
         let limits = RateLimits::new(1, 0, Arc::new(MemoryRateStore::default()));
         let marker = || async { "marker" };
-        let router = axum::Router::new()
-            .route("/q/health", axum::routing::get(marker))
-            .route("/q/health/ready", axum::routing::get(marker))
+        let router = phurax_http::Router::new()
+            .route("/q/health", phurax_http::routing::get(marker))
+            .route("/q/health/ready", phurax_http::routing::get(marker))
             // Application routes a `/q/health/…` path can reach.
-            .route("/{a}/{b}/{c}", axum::routing::get(marker))
+            .route("/{a}/{b}/{c}", phurax_http::routing::get(marker))
             .fallback(marker)
-            .layer(axum::middleware::from_fn(
+            .layer(phurax_http::middleware::from_fn(
                 move |req: Request, next: Next| limit(limits.clone(), req, next),
             ));
         let call = |path: &str| {
             let mut req = Request::builder()
                 .uri(path)
-                .body(axum::body::Body::empty())
+                .body(phurax_http::body::Body::empty())
                 .unwrap();
             req.extensions_mut().insert(principal("alice", None));
             let router = router.clone();
             async move {
-                tower::ServiceExt::oneshot(router, req)
+                phurax_http::Router::oneshot(router, req)
                     .await
                     .unwrap()
                     .status()
@@ -1265,8 +1265,8 @@ mod tests {
         impl phurax_web::SignedUrlVerifier for Links {
             fn verify(
                 &self,
-                _: &axum::http::Method,
-                _: &axum::http::Uri,
+                _: &phurax_http::http::Method,
+                _: &phurax_http::http::Uri,
             ) -> std::result::Result<phurax_core::SignedUrlGrant, &'static str> {
                 Ok(phurax_core::SignedUrlGrant::__verified(
                     Some("alice".into()),
@@ -1276,27 +1276,31 @@ mod tests {
             }
         }
         let limits = RateLimits::new(2, 0, Arc::new(MemoryRateStore::default()));
-        let router = axum::Router::new()
+        let router = phurax_http::Router::new()
             .route(
                 "/file",
-                axum::routing::get(|p: Principal| async move {
+                phurax_http::routing::get(|p: Principal| async move {
                     assert!(phurax_web::via_signed_url(&p));
                     p.subject
                 }),
             )
-            .route_layer(axum::middleware::from_fn(|req: Request, next: Next| {
-                phurax_web::__guard(phurax_core::Access::SignedUrl, None, req, next)
-            }))
-            .layer(axum::Extension(phurax_web::__SignedUrls(Arc::new(Links))));
+            .route_layer(phurax_http::middleware::from_fn(
+                |req: Request, next: Next| {
+                    phurax_web::__guard(phurax_core::Access::SignedUrl, None, req, next)
+                },
+            ))
+            .layer(phurax_http::Extension(phurax_web::__SignedUrls(Arc::new(
+                Links,
+            ))));
         let router = limit_router(router, limits);
         let call = || {
             let req = Request::builder()
                 .uri("/file?sig=x")
-                .body(axum::body::Body::empty())
+                .body(phurax_http::body::Body::empty())
                 .unwrap();
             let router = router.clone();
             async move {
-                tower::ServiceExt::oneshot(router, req)
+                phurax_http::Router::oneshot(router, req)
                     .await
                     .unwrap()
                     .status()
@@ -1312,8 +1316,8 @@ mod tests {
     impl phurax_web::SignedUrlVerifier for AliceLinks {
         fn verify(
             &self,
-            _: &axum::http::Method,
-            uri: &axum::http::Uri,
+            _: &phurax_http::http::Method,
+            uri: &phurax_http::http::Uri,
         ) -> std::result::Result<phurax_core::SignedUrlGrant, &'static str> {
             if uri.query() != Some("sig=x") {
                 return Err("no signature");
@@ -1331,7 +1335,7 @@ mod tests {
     fn request(path: &str, ip: &str, login: Option<(&str, serde_json::Value)>) -> Request {
         let mut req = Request::builder()
             .uri(path)
-            .body(axum::body::Body::empty())
+            .body(phurax_http::body::Body::empty())
             .unwrap();
         req.extensions_mut()
             .insert(phurax_web::hardening::ClientIp(ip.parse().unwrap()));
@@ -1343,8 +1347,8 @@ mod tests {
         req
     }
 
-    async fn status(router: &axum::Router, req: Request) -> StatusCode {
-        tower::ServiceExt::oneshot(router.clone(), req)
+    async fn status(router: &phurax_http::Router, req: Request) -> StatusCode {
+        phurax_http::Router::oneshot(router.clone(), req)
             .await
             .unwrap()
             .status()
@@ -1359,16 +1363,18 @@ mod tests {
     #[tokio::test]
     async fn a_signed_link_does_not_spend_its_subjects_budget() {
         let limits = RateLimits::new(2, 0, Arc::new(MemoryRateStore::default()));
-        let router = axum::Router::new()
+        let router = phurax_http::Router::new()
             .route(
                 "/file",
-                axum::routing::get(|p: Principal| async move { p.subject }),
+                phurax_http::routing::get(|p: Principal| async move { p.subject }),
             )
-            .route_layer(axum::middleware::from_fn(|req: Request, next: Next| {
-                phurax_web::__guard(phurax_core::Access::SignedUrl, None, req, next)
-            }))
-            .route("/api", axum::routing::get(|| async { "marker" }))
-            .layer(axum::Extension(phurax_web::__SignedUrls(Arc::new(
+            .route_layer(phurax_http::middleware::from_fn(
+                |req: Request, next: Next| {
+                    phurax_web::__guard(phurax_core::Access::SignedUrl, None, req, next)
+                },
+            ))
+            .route("/api", phurax_http::routing::get(|| async { "marker" }))
+            .layer(phurax_http::Extension(phurax_web::__SignedUrls(Arc::new(
                 AliceLinks,
             ))));
         let router = limit_router(router, limits);
@@ -1448,18 +1454,18 @@ mod tests {
             max: 5,
             period_secs: 60,
         };
-        let router = axum::Router::new()
-            .route("/login", axum::routing::post(|| async { "marker" }))
-            .route_layer(axum::middleware::from_fn(
+        let router = phurax_http::Router::new()
+            .route("/login", phurax_http::routing::post(|| async { "marker" }))
+            .route_layer(phurax_http::middleware::from_fn(
                 move |req: Request, next: Next| {
                     __endpoint("login", endpoint, phurax_core::Access::Public, req, next)
                 },
             ))
-            .layer(axum::Extension(limits));
+            .layer(phurax_http::Extension(limits));
         let mut admitted = 0;
         let post = |login: Option<(&str, serde_json::Value)>| {
             let mut req = request("/login", "203.0.113.9", login);
-            *req.method_mut() = axum::http::Method::POST;
+            *req.method_mut() = phurax_http::http::Method::POST;
             req
         };
         for _ in 0..5 {

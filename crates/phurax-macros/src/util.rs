@@ -16,7 +16,7 @@ pub fn take_attrs(attrs: &mut Vec<Attribute>, names: &[&str]) -> Vec<Attribute> 
     taken
 }
 
-/// The last path segment of a type, e.g. `Json` for `axum::Json<T>`.
+/// The last path segment of a type, e.g. `Json` for `phurax_http::Json<T>`.
 pub fn last_ident(ty: &Type) -> Option<String> {
     match ty {
         Type::Path(p) => p.path.segments.last().map(|s| s.ident.to_string()),

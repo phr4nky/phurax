@@ -4,10 +4,10 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use axum::http::{HeaderMap, StatusCode};
 use phurax::db::Db;
 use phurax::prelude::*;
 use phurax::testing::TestApp;
+use phurax_http::http::{HeaderMap, StatusCode};
 use serde_json::{Value, json};
 
 const SECRET: &str = "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw";
@@ -64,20 +64,22 @@ struct Receiver {
 async fn receiver() -> (String, Arc<Receiver>) {
     let seen = Arc::new(Receiver::default());
     let (ok, down) = (seen.clone(), seen.clone());
-    let router = axum::Router::new()
+    let router = phurax_http::Router::new()
         .route(
             "/ok",
-            axum::routing::post(move |headers: HeaderMap, body: axum::body::Bytes| {
-                let ok = ok.clone();
-                async move {
-                    ok.ok.lock().unwrap().push((headers, body.to_vec()));
-                    StatusCode::NO_CONTENT
-                }
-            }),
+            phurax_http::routing::post(
+                move |headers: HeaderMap, body: phurax_http::body::Bytes| {
+                    let ok = ok.clone();
+                    async move {
+                        ok.ok.lock().unwrap().push((headers, body.to_vec()));
+                        StatusCode::NO_CONTENT
+                    }
+                },
+            ),
         )
         .route(
             "/down",
-            axum::routing::post(move || {
+            phurax_http::routing::post(move || {
                 let down = down.clone();
                 async move {
                     *down.down.lock().unwrap() += 1;
@@ -87,13 +89,13 @@ async fn receiver() -> (String, Arc<Receiver>) {
         )
         .route(
             "/redirect",
-            axum::routing::post(|| async {
+            phurax_http::routing::post(|| async {
                 (StatusCode::TEMPORARY_REDIRECT, [("location", "/ok")])
             }),
         );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    tokio::spawn(async move { phurax_http::serve(listener, router).await.unwrap() });
     (format!("http://{addr}"), seen)
 }
 

@@ -3,10 +3,10 @@
 use std::collections::VecDeque;
 use std::sync::Mutex;
 
-use axum::extract::State;
-use axum::http::{HeaderMap, StatusCode};
-use axum::routing::{get, post};
-use axum::{Json, Router};
+use phurax_http::extract::State;
+use phurax_http::http::{HeaderMap, StatusCode};
+use phurax_http::routing::{get, post};
+use phurax_http::{Json, Router};
 use serde_json::json;
 
 use super::*;
@@ -21,12 +21,12 @@ struct Fake {
 
 async fn answer(
     State(fake): State<Arc<Fake>>,
-    uri: axum::http::Uri,
+    uri: phurax_http::http::Uri,
     headers: HeaderMap,
-    body: axum::body::Bytes,
-) -> axum::response::Response {
+    body: phurax_http::body::Bytes,
+) -> phurax_http::response::Response {
     let body = serde_json::from_slice(&body).unwrap_or(Value::Null);
-    use axum::response::IntoResponse;
+    use phurax_http::response::IntoResponse;
     fake.seen
         .lock()
         .unwrap()
@@ -78,7 +78,7 @@ async fn fake() -> (Arc<Fake>, String) {
         .with_state(fake.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    tokio::spawn(async move { phurax_http::serve(listener, app).await.unwrap() });
     (fake, format!("http://{addr}"))
 }
 
@@ -3949,7 +3949,7 @@ judge = "Says 14 days."
 
 /// Agents with the tools of a remote MCP server.
 mod mcp_clients {
-    use axum::response::IntoResponse;
+    use phurax_http::response::IntoResponse;
 
     use super::agents::tool_use;
     use super::*;
@@ -3976,7 +3976,7 @@ mod mcp_clients {
         State(remote): State<Arc<Remote>>,
         headers: HeaderMap,
         Json(msg): Json<Value>,
-    ) -> axum::response::Response {
+    ) -> phurax_http::response::Response {
         let header = |n: &str| {
             headers
                 .get(n)
@@ -4094,7 +4094,7 @@ mod mcp_clients {
             .with_state(remote.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        tokio::spawn(async move { phurax_http::serve(listener, app).await.unwrap() });
         (remote, format!("http://{addr}"))
     }
 
@@ -4229,7 +4229,7 @@ tools = ["search_tickets", "poisoned", "chatty", "not_offered"]
         let app = Router::new().route("/mcp", post(hostile));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        tokio::spawn(async move { phurax_http::serve(listener, app).await.unwrap() });
         let (fake, llm) = fake().await;
         let agent = agent(mcp_config(&llm, &format!("http://{addr}"), "")).await;
         fake.queue(200, anthropic_text("No tickets.", 10, 5));
@@ -4573,8 +4573,8 @@ tools = ["search_tickets", "poisoned", "chatty", "not_offered"]
 
 /// Agents asking remote A2A agents, and publishing checks.
 mod a2a_clients {
-    use axum::extract::Path;
-    use axum::routing::get;
+    use phurax_http::extract::Path;
+    use phurax_http::routing::get;
 
     use super::agents::tool_use;
     use super::*;
@@ -4661,7 +4661,7 @@ mod a2a_clients {
                 ),
             )
             .with_state(remote.clone());
-        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        tokio::spawn(async move { phurax_http::serve(listener, app).await.unwrap() });
         (remote, base)
     }
 
@@ -5054,7 +5054,7 @@ mod streaming {
             .unwrap()
             .into_sse();
         assert_eq!(res.headers()["content-type"], "text/event-stream");
-        let body = axum::body::to_bytes(res.into_body(), 1 << 20)
+        let body = phurax_http::body::to_bytes(res.into_body(), 1 << 20)
             .await
             .unwrap();
         let body = String::from_utf8(body.to_vec()).unwrap();

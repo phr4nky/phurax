@@ -44,11 +44,11 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::Router;
-use axum::extract::Request;
-use axum::middleware::{Next, from_fn};
-use axum::routing::post;
 use phurax_core::{Access, Config, Container, Error, Profile, Result};
+use phurax_http::Router;
+use phurax_http::extract::Request;
+use phurax_http::middleware::{Next, from_fn};
+use phurax_http::routing::post;
 use phurax_web::grpc::{
     __call, __gate, __guard, Code, Descriptors, GrpcService, ResponseStream, Rpc, RpcInfo, Status,
     Streaming,
@@ -393,7 +393,7 @@ async fn check(
 
 /// Who holds a `Health/Watch` stream: the client address (an IPv6 client
 /// by its `/64`, so one host cannot count as many clients).
-fn watch_client(parts: &axum::http::request::Parts) -> String {
+fn watch_client(parts: &phurax_http::http::request::Parts) -> String {
     use std::net::IpAddr;
     match parts
         .extensions

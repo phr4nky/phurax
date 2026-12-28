@@ -28,9 +28,9 @@ async fn spans_are_exported_and_continue_the_trace() {
     // A fake OTLP/HTTP collector that keeps the raw protobuf bodies.
     let bodies: Arc<Mutex<Vec<Vec<u8>>>> = Arc::default();
     let sink = bodies.clone();
-    let collector = axum::Router::new().route(
+    let collector = phurax_http::Router::new().route(
         "/v1/traces",
-        axum::routing::post(move |body: axum::body::Bytes| {
+        phurax_http::routing::post(move |body: phurax_http::body::Bytes| {
             let sink = sink.clone();
             async move {
                 sink.lock().unwrap().push(body.to_vec());
@@ -40,7 +40,7 @@ async fn spans_are_exported_and_continue_the_trace() {
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let collector_addr = listener.local_addr().unwrap();
-    tokio::spawn(async move { axum::serve(listener, collector).await.unwrap() });
+    tokio::spawn(async move { phurax_http::serve(listener, collector).await.unwrap() });
 
     let toml = format!(
         "[otel]\nendpoint = \"http://{collector_addr}\"\nservice_name = \"otel-test\"\n\

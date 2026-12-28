@@ -60,12 +60,12 @@ use async_graphql::dynamic::{
 };
 use async_graphql::{ErrorExtensions, Name, Value as GqlValue};
 use async_trait::async_trait;
-use axum::Router;
-use axum::body::Bytes;
-use axum::extract::Request;
-use axum::http::{HeaderMap, StatusCode, header};
-use axum::response::{IntoResponse, Response};
 use phurax_core::{Access, BoxFuture, Container, Error, Extension, Principal, Result};
+use phurax_http::Router;
+use phurax_http::body::Bytes;
+use phurax_http::extract::Request;
+use phurax_http::http::{HeaderMap, StatusCode, header};
+use phurax_http::response::{IntoResponse, Response};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
@@ -813,7 +813,7 @@ async fn handle(state: Arc<State>, req: Request) -> Response {
         .extensions()
         .get::<phurax_web::hardening::MaxBodyBytes>()
         .map_or(DEFAULT_MAX_BODY, |m| m.0);
-    let body = match axum::body::to_bytes(req.into_body(), max).await {
+    let body = match phurax_http::body::to_bytes(req.into_body(), max).await {
         Ok(b) => b,
         Err(_) => {
             return bad(
@@ -1097,11 +1097,12 @@ impl Extension for GraphqlExtension {
         let _ = state.schema.set(schema);
         let _ = self.state.set(state.clone());
         let chain = state.middleware.clone();
-        let route = axum::routing::post(move |req: Request| handle(state.clone(), req)).layer(
-            axum::middleware::from_fn(move |req: Request, next: axum::middleware::Next| {
-                chain.clone().run(req, next)
-            }),
-        );
+        let route = phurax_http::routing::post(move |req: Request| handle(state.clone(), req))
+            .layer(phurax_http::middleware::from_fn(
+                move |req: Request, next: phurax_http::middleware::Next| {
+                    chain.clone().run(req, next)
+                },
+            ));
         Ok(Some(Router::new().route(&cfg.path, route)))
     }
 
@@ -1402,7 +1403,7 @@ mod tests {
             async move {
                 let res = execute(state, None, &body).await;
                 let status = res.status();
-                let body = axum::body::to_bytes(res.into_body(), 1 << 16)
+                let body = phurax_http::body::to_bytes(res.into_body(), 1 << 16)
                     .await
                     .unwrap();
                 (status, String::from_utf8_lossy(&body).to_string())

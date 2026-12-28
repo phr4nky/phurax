@@ -22,9 +22,9 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use axum::Router;
-use axum::response::{Html, IntoResponse};
 use phurax_core::{Access, Config, Container, Extension, Profile, Result};
+use phurax_http::Router;
+use phurax_http::response::{Html, IntoResponse};
 use phurax_web::RouteInfo;
 use serde_json::{Map, Value, json};
 
@@ -114,12 +114,12 @@ impl Extension for OpenApiExtension {
         let public = config.get_or("openapi.public", config.profile() != Profile::Prod)?;
         let mut router = Router::new().route(
             "/q/openapi",
-            axum::routing::get(move |req: axum::extract::Request| {
+            phurax_http::routing::get(move |req: phurax_http::extract::Request| {
                 let spec = spec.clone();
                 async move {
                     if !public && req.extensions().get::<phurax_core::Principal>().is_none() {
                         return phurax_core::error::Problem::new(
-                            axum::http::StatusCode::UNAUTHORIZED,
+                            phurax_http::http::StatusCode::UNAUTHORIZED,
                             Some(
                                 "the OpenAPI document needs a login in prod \
                                  (openapi.public = true publishes it)"
@@ -128,7 +128,7 @@ impl Extension for OpenApiExtension {
                         )
                         .into_response();
                     }
-                    axum::Json((*spec).clone()).into_response()
+                    phurax_http::Json((*spec).clone()).into_response()
                 }
             }),
         );
@@ -137,19 +137,22 @@ impl Extension for OpenApiExtension {
             router = router
                 .route(
                     "/q/swagger-ui",
-                    axum::routing::get(|| async {
+                    phurax_http::routing::get(|| async {
                         (
-                            [(axum::http::header::CONTENT_SECURITY_POLICY, SWAGGER_CSP)],
+                            [(
+                                phurax_http::http::header::CONTENT_SECURITY_POLICY,
+                                SWAGGER_CSP,
+                            )],
                             Html(SWAGGER_UI),
                         )
                     }),
                 )
                 .route(
                     "/q/swagger-ui/init.js",
-                    axum::routing::get(|| async {
+                    phurax_http::routing::get(|| async {
                         (
                             [(
-                                axum::http::header::CONTENT_TYPE,
+                                phurax_http::http::header::CONTENT_TYPE,
                                 "text/javascript; charset=utf-8",
                             )],
                             SWAGGER_INIT,
@@ -524,14 +527,14 @@ mod tests {
         let config = Config::from_toml_str(toml, profile).unwrap();
         let container = Arc::new(Container::new(config));
         let router = OpenApiExtension.routes(&container).unwrap().unwrap();
-        let mut req = axum::http::Request::get("/q/openapi")
-            .body(axum::body::Body::empty())
+        let mut req = phurax_http::http::Request::get("/q/openapi")
+            .body(phurax_http::body::Body::empty())
             .unwrap();
         if login {
             req.extensions_mut()
                 .insert(phurax_core::Principal::new("alice", ["user"]));
         }
-        tower::ServiceExt::oneshot(router, req)
+        phurax_http::Router::oneshot(router, req)
             .await
             .unwrap()
             .status()

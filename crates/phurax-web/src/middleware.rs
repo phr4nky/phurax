@@ -50,11 +50,11 @@
 
 use std::sync::{Arc, OnceLock};
 
-use axum::response::{IntoResponse, Response};
 use phurax_core::{BoxFuture, Container, Principal, Result};
+use phurax_http::response::{IntoResponse, Response};
 
 /// The HTTP request a middleware gets.
-pub type Request = axum::extract::Request;
+pub type Request = phurax_http::extract::Request;
 
 /// Code that runs around endpoints; implement it with `#[middleware]`.
 ///
@@ -75,7 +75,7 @@ pub trait Middleware: Send + Sync + 'static {
 pub struct Next {
     chain: Arc<[Arc<dyn Middleware>]>,
     index: usize,
-    inner: axum::middleware::Next,
+    inner: phurax_http::middleware::Next,
     principal: Option<Principal>,
 }
 
@@ -158,7 +158,7 @@ pub async fn __global(container: &Container) -> Result<Vec<Arc<dyn Middleware>>>
 pub async fn __run(
     chain: Arc<[Arc<dyn Middleware>]>,
     req: Request,
-    inner: axum::middleware::Next,
+    inner: phurax_http::middleware::Next,
 ) -> Response {
     if chain.is_empty() {
         return inner.run(req).await;
@@ -194,7 +194,7 @@ impl GlobalChain {
     }
 
     /// Runs the chain around the rest of the request.
-    pub async fn run(self, req: Request, inner: axum::middleware::Next) -> Response {
+    pub async fn run(self, req: Request, inner: phurax_http::middleware::Next) -> Response {
         match self.0.get() {
             Some(chain) => __run(chain.clone(), req, inner).await,
             None => phurax_core::Error::unavailable("the application is starting").into_response(),

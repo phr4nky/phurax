@@ -654,7 +654,7 @@ mod tests {
             .seal("c-9", "customers.email", "ada@example.com")
             .await
             .unwrap_err();
-        assert_eq!(err.status(), axum::http::StatusCode::CONFLICT);
+        assert_eq!(err.status(), phurax_http::http::StatusCode::CONFLICT);
         assert!(b.seal("c-9", "customers.email", "x").await.is_err());
         assert_eq!(
             a.open::<String>("c-9", "customers.email", &old)
@@ -723,7 +723,7 @@ mod tests {
         );
         assert!(store.get_subject_key("c-5").await.unwrap().is_some());
         let err = a.seal("c-5", "customers.email", "x").await.unwrap_err();
-        assert_eq!(err.status(), axum::http::StatusCode::CONFLICT);
+        assert_eq!(err.status(), phurax_http::http::StatusCode::CONFLICT);
         assert_eq!(
             a.open::<String>("c-5", "customers.email", &old)
                 .await

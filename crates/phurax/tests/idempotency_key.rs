@@ -5,8 +5,8 @@
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
-use phurax::__private::axum::http::{StatusCode, header};
-use phurax::__private::axum::response::IntoResponse;
+use phurax::__private::http::http::{StatusCode, header};
+use phurax::__private::http::response::IntoResponse;
 use phurax::prelude::*;
 use phurax::testing::{TEST_USER_HEADER, TestApp, TestIdentity};
 use serde::{Deserialize, Serialize};

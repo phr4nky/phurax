@@ -4,11 +4,11 @@
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
-use axum::Router;
-use axum::http::{HeaderMap, StatusCode};
-use axum::routing::{get, post};
 use phurax_client::{ClientConfig, RestClient, TokenExchangeConfig, UpstreamRejected};
 use phurax_core::{AccessToken, Principal, Profile};
+use phurax_http::Router;
+use phurax_http::http::{HeaderMap, StatusCode};
+use phurax_http::routing::{get, post};
 
 /// base64("orders:s3cret").
 const BASIC: &str = "Basic b3JkZXJzOnMzY3JldA==";
@@ -132,7 +132,7 @@ async fn servers(seen: Arc<Mutex<Seen>>) -> SocketAddr {
         );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    tokio::spawn(async move { phurax_http::serve(listener, router).await.unwrap() });
     addr
 }
 

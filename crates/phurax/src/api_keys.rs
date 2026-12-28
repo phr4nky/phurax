@@ -45,13 +45,13 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use phurax_core::db::{ApiKeyRecord, ApiKeyStore};
 
 use async_trait::async_trait;
-use axum::Router;
-use axum::extract::Request;
-use axum::http::{HeaderValue, StatusCode, header};
-use axum::middleware::Next;
-use axum::response::{IntoResponse, Response};
 use phurax_core::error::Problem;
 use phurax_core::{BoxFuture, Component, Container, Error, Extension, Principal, Result};
+use phurax_http::Router;
+use phurax_http::extract::Request;
+use phurax_http::http::{HeaderValue, StatusCode, header};
+use phurax_http::middleware::Next;
+use phurax_http::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -666,7 +666,7 @@ impl Extension for ApiKeyExtension {
         let cfg: ApiKeyConfig = container.config().get_section("auth.api_keys")?;
         let header: Arc<str> = cfg.header.to_ascii_lowercase().into();
         let keys = (*keys).clone();
-        Ok(router.layer(axum::middleware::from_fn(
+        Ok(router.layer(phurax_http::middleware::from_fn(
             move |req: Request, next: Next| authenticate(keys.clone(), header.clone(), req, next),
         )))
     }

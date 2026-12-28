@@ -23,14 +23,14 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use aws_lc_rs::hmac;
-use axum::Router;
-use axum::extract::Request;
-use axum::http::uri::PathAndQuery;
-use axum::http::{Method, Uri};
-use axum::middleware::Next;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use phurax_core::{BoxFuture, Component, Config, Container, Error, Result, SignedUrlGrant};
+use phurax_http::Router;
+use phurax_http::extract::Request;
+use phurax_http::http::uri::PathAndQuery;
+use phurax_http::http::{Method, Uri};
+use phurax_http::middleware::Next;
 use phurax_web::{__SignedUrls, SignedUrlVerifier};
 
 /// Domain separation: a signature of something else never verifies here.
@@ -464,7 +464,7 @@ impl phurax_core::Extension for SignedUrlsExtension {
             .try_get::<SignedUrls>()
             .ok_or_else(|| Error::Injection("SignedUrls missing".into()))?;
         let verifier = __SignedUrls(Arc::new((*signed).clone()));
-        Ok(router.layer(axum::middleware::from_fn(
+        Ok(router.layer(phurax_http::middleware::from_fn(
             move |mut req: Request, next: Next| {
                 req.extensions_mut().insert(verifier.clone());
                 next.run(req)

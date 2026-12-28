@@ -22,7 +22,7 @@ sha2 = "0.11"
 phurax-observability = { workspace = true, optional = true }
 
 [dev-dependencies]
-axum.workspace = true
+phurax-http.workspace = true
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
 

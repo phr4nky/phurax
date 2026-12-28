@@ -26,10 +26,10 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::SystemTime;
 
-use axum::body::{Body, Bytes};
-use axum::http::header;
-use axum::response::Response;
 use phurax_core::Principal;
+use phurax_http::body::{Body, Bytes};
+use phurax_http::http::header;
+use phurax_http::response::Response;
 
 /// Response extension: the body itself ends when the credential of its
 /// request ends (gRPC streams, with their own status), so [`end_at`] leaves
@@ -49,7 +49,7 @@ pub fn end_at_expiry(res: Response, principal: Option<&Principal>) -> Response {
 /// signed link it came with (a link without a subject leaves no principal),
 /// whichever comes first. WebSockets and WebTransport sessions close then.
 #[cfg(any(feature = "ws", feature = "webtransport"))]
-pub(crate) fn credential_end(extensions: &axum::http::Extensions) -> Option<SystemTime> {
+pub(crate) fn credential_end(extensions: &phurax_http::http::Extensions) -> Option<SystemTime> {
     let principal = extensions
         .get::<Principal>()
         .and_then(Principal::revalidate_at);
@@ -83,8 +83,8 @@ pub fn end_at(res: Response, at: Option<SystemTime>) -> Response {
 /// their streamed responses when the credential expires.
 #[doc(hidden)]
 pub async fn __end_at_expiry(
-    req: axum::extract::Request,
-    next: axum::middleware::Next,
+    req: phurax_http::extract::Request,
+    next: phurax_http::middleware::Next,
 ) -> Response {
     let principal = req.extensions().get::<Principal>().cloned();
     let res = next.run(req).await;
@@ -125,12 +125,12 @@ impl UntilExpiry {
 
 impl http_body::Body for UntilExpiry {
     type Data = Bytes;
-    type Error = axum::Error;
+    type Error = phurax_http::Error;
 
     fn poll_frame(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
-    ) -> Poll<Option<std::result::Result<http_body::Frame<Bytes>, axum::Error>>> {
+    ) -> Poll<Option<std::result::Result<http_body::Frame<Bytes>, phurax_http::Error>>> {
         if self.ended {
             return Poll::Ready(None);
         }
@@ -145,7 +145,7 @@ impl http_body::Body for UntilExpiry {
             tracing::info!(target: "phurax::audit", action = "stream.expired", "streamed response cut: its credential expired");
             // Not a normal end: the client must not take the cut body for a
             // complete one.
-            return Poll::Ready(Some(Err(axum::Error::new(std::io::Error::other(
+            return Poll::Ready(Some(Err(phurax_http::Error::new(std::io::Error::other(
                 "the credential of the streamed response expired",
             )))));
         }
@@ -173,10 +173,10 @@ impl http_body::Body for UntilExpiry {
 mod tests {
     use std::time::Duration;
 
-    use axum::response::IntoResponse;
-    use axum::response::sse::{Event, KeepAlive, Sse};
     use futures_util::StreamExt;
     use http_body_util::BodyExt;
+    use phurax_http::response::IntoResponse;
+    use phurax_http::response::sse::{Event, KeepAlive, Sse};
 
     use super::*;
 
@@ -325,15 +325,14 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn the_layer_reads_the_principal_of_the_request() {
-        use tower::ServiceExt;
         let p = principal(serde_json::json!({"revalidate_at": unix(Duration::from_secs(300))}));
-        let app = axum::Router::new()
-            .route("/events", axum::routing::get(|| async { endless() }))
-            .layer(axum::middleware::from_fn(__end_at_expiry))
-            .layer(axum::Extension(p));
+        let app = phurax_http::Router::new()
+            .route("/events", phurax_http::routing::get(|| async { endless() }))
+            .layer(phurax_http::middleware::from_fn(__end_at_expiry))
+            .layer(phurax_http::Extension(p));
         let res = app
             .oneshot(
-                axum::http::Request::get("/events")
+                phurax_http::http::Request::get("/events")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -354,7 +353,7 @@ mod tests {
     #[test]
     fn connections_end_with_the_credential_or_the_signed_link() {
         let at = |secs: u64| std::time::UNIX_EPOCH + Duration::from_secs(secs);
-        let mut ext = axum::http::Extensions::new();
+        let mut ext = phurax_http::http::Extensions::new();
         assert_eq!(super::credential_end(&ext), None);
         ext.insert(phurax_core::SignedUrlGrant::__verified(
             None,

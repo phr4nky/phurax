@@ -119,13 +119,13 @@ struct MockVault {
 
 #[cfg(feature = "vault")]
 async fn mock_vault(state: Arc<Mutex<MockVault>>) -> String {
-    use axum::Json;
-    use axum::http::{HeaderMap, StatusCode};
+    use phurax_http::Json;
+    use phurax_http::http::{HeaderMap, StatusCode};
     let login_state = state.clone();
-    let router = axum::Router::new()
+    let router = phurax_http::Router::new()
         .route(
             "/v1/auth/kubernetes/login",
-            axum::routing::post(move |Json(body): Json<serde_json::Value>| {
+            phurax_http::routing::post(move |Json(body): Json<serde_json::Value>| {
                 let state = login_state.clone();
                 async move {
                     if body["role"] != "orders" || body["jwt"] != "sa-jwt" {
@@ -140,7 +140,7 @@ async fn mock_vault(state: Arc<Mutex<MockVault>>) -> String {
         )
         .route(
             "/v1/kv/data/apps/orders",
-            axum::routing::get(move |headers: HeaderMap| {
+            phurax_http::routing::get(move |headers: HeaderMap| {
                 let state = state.clone();
                 async move {
                     let mut s = state.lock().unwrap();
@@ -156,7 +156,7 @@ async fn mock_vault(state: Arc<Mutex<MockVault>>) -> String {
         );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    tokio::spawn(async move { phurax_http::serve(listener, router).await.unwrap() });
     format!("http://{addr}")
 }
 
