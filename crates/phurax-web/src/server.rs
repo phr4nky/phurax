@@ -66,6 +66,11 @@ const HTTP2_MAX_STREAMS: u32 = 100;
 /// (rapid reset, CVE-2023-44487), per HTTP/2 connection.
 const HTTP2_MAX_PENDING_RESETS: usize = 20;
 
+/// The most bytes of a request's headers over HTTP/2 (the default
+/// `server.http3.max_header_bytes`). hyper's default of 16 KB is less than an
+/// access token and a DPoP proof with ML-DSA signatures need.
+const HTTP2_MAX_HEADER_BYTES: u32 = 64 * 1024;
+
 /// The limits of the TCP listener (`[http]` `max_connections`,
 /// `max_connections_per_client`, `header_read_timeout_secs`,
 /// `idle_timeout_secs`).
@@ -206,6 +211,7 @@ impl ConnectionLimits {
             .http2()
             .timer(hyper_util::rt::TokioTimer::new())
             .max_concurrent_streams(HTTP2_MAX_STREAMS)
+            .max_header_list_size(HTTP2_MAX_HEADER_BYTES)
             .max_pending_accept_reset_streams(HTTP2_MAX_PENDING_RESETS)
             .keep_alive_interval(self.header_read_timeout)
             .keep_alive_timeout(self.header_read_timeout);
@@ -1125,6 +1131,68 @@ mod tests {
                 (e[..2] == [0, 3]).then(|| u32::from_be_bytes([e[2], e[3], e[4], e[5]]))
             });
         assert_eq!(max, Some(HTTP2_MAX_STREAMS));
+        task.abort();
+    }
+
+    /// Headers with a post-quantum token and proof (about 20 KB) pass over
+    /// HTTP/2; there still is a limit.
+    #[tokio::test]
+    async fn http2_takes_post_quantum_headers_up_to_the_limit() {
+        let (addr, task) = start(limits(100, 5_000, None)).await;
+        for (bytes, accepted) in [(20_000usize, true), (80_000, false)] {
+            // GET http://x/ and `dpop: aaa…` as a literal, HPACK encoded.
+            let mut block = vec![0x82, 0x86, 0x84, 0x41, 1, b'x', 0, 4];
+            block.extend_from_slice(b"dpop");
+            block.push(0x7f);
+            let mut rest = bytes - 127;
+            while rest >= 128 {
+                block.push((rest % 128) as u8 | 0x80);
+                rest /= 128;
+            }
+            block.push(rest as u8);
+            block.extend(std::iter::repeat_n(b'a', bytes));
+            let mut out = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
+            out.extend(h2_frame(0x4, 0, 0, &[]));
+            let chunks: Vec<&[u8]> = block.chunks(16_000).collect();
+            for (i, chunk) in chunks.iter().enumerate() {
+                // HEADERS with END_STREAM, then CONTINUATION; the last one
+                // has END_HEADERS.
+                let (kind, stream_end) = if i == 0 { (0x1, 0x1) } else { (0x9, 0) };
+                let end = if i + 1 == chunks.len() { 0x4 } else { 0 };
+                out.extend(h2_frame(kind, stream_end | end, 1, chunk));
+            }
+            let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let (mut read, mut write) = s.split();
+            // The server may refuse before it has read everything.
+            let _ = write.write_all(&out).await;
+            let ok = tokio::time::timeout(Duration::from_secs(5), async {
+                let mut got = Vec::new();
+                let mut buf = [0u8; 4096];
+                loop {
+                    let mut at = 0;
+                    while got.len() >= at + 9 {
+                        let len = usize::from(got[at]) << 16
+                            | usize::from(got[at + 1]) << 8
+                            | usize::from(got[at + 2]);
+                        if got.len() < at + 9 + len {
+                            break;
+                        }
+                        // The response's HEADERS: `:status 200` is 0x88.
+                        if got[at + 3] == 0x1 {
+                            return got[at + 9] == 0x88;
+                        }
+                        at += 9 + len;
+                    }
+                    match read.read(&mut buf).await {
+                        Ok(n) if n > 0 => got.extend_from_slice(&buf[..n]),
+                        _ => return false,
+                    }
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(ok, accepted, "{bytes} bytes of headers");
+        }
         task.abort();
     }
 

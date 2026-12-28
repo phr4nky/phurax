@@ -195,3 +195,50 @@ async fn require_mode_and_the_public_url() {
     let local = proof("GET", &app.url("/orders/mine"), &bound);
     assert_eq!(call(&app, "DPoP", &bound, &[local]).await.0, 401);
 }
+
+/// A client with an ML-DSA key (RFC 9964), for each parameter set: its proofs
+/// are accepted once, also when classical ones no longer are.
+#[phurax::test]
+async fn post_quantum_proofs() {
+    use aws_lc_rs::signature::{
+        KeyPair, ML_DSA_44_SIGNING, ML_DSA_65_SIGNING, ML_DSA_87_SIGNING, PqdsaKeyPair,
+    };
+    let open = app(&[]).await;
+    let strict = app(&[("auth.dpop.post_quantum", "require")]).await;
+    for (alg, signing) in [
+        ("ML-DSA-44", &ML_DSA_44_SIGNING),
+        ("ML-DSA-65", &ML_DSA_65_SIGNING),
+        ("ML-DSA-87", &ML_DSA_87_SIGNING),
+    ] {
+        let pair = PqdsaKeyPair::from_seed(signing, &[9; 32]).unwrap();
+        let jwk = json!({"kty": "AKP", "alg": alg, "pub": b64(pair.public_key().as_ref())});
+        let bound = token(Some(&thumbprint(&jwk).unwrap()));
+        for app in [&open, &strict] {
+            let header = json!({"typ": "dpop+jwt", "alg": alg, "jwk": jwk});
+            let claims = json!({
+                "htm": "GET", "htu": app.url("/orders/mine"), "iat": now(),
+                "jti": uuid::Uuid::new_v4().to_string(),
+                "ath": b64(&Sha256::digest(bound.as_bytes())),
+            });
+            let part = |v: &Value| b64(v.to_string().as_bytes());
+            let message = format!("{}.{}", part(&header), part(&claims));
+            let mut signature = vec![0; signing.signature_len()];
+            pair.sign(message.as_bytes(), &mut signature).unwrap();
+            let proof = format!("{message}.{}", b64(&signature));
+            let sent = std::slice::from_ref(&proof);
+            assert_eq!(call(app, "DPoP", &bound, sent).await.0, 200, "{alg}");
+            assert_eq!(call(app, "DPoP", &bound, sent).await.0, 401, "{alg} again");
+        }
+    }
+    // A classical proof: accepted by default, refused with `require`.
+    let bound = token(Some(&thumbprint(&client_jwk()).unwrap()));
+    let classical = |app: &TestApp| proof("GET", &app.url("/orders/mine"), &bound);
+    let sent = [classical(&open)];
+    assert_eq!(call(&open, "DPoP", &bound, &sent).await.0, 200);
+    let (status, challenge) = call(&strict, "DPoP", &bound, &[classical(&strict)]).await;
+    assert_eq!(status, 401);
+    assert!(
+        challenge.contains("algs=\"ML-DSA-44 ML-DSA-65"),
+        "{challenge}"
+    );
+}

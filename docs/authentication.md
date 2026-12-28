@@ -10,7 +10,8 @@ The `oidc` extension verifies bearer tokens against your identity provider's JWK
   `[auth.oidc.issuers.<name>]`): classical signatures are then refused, even with a key the
   provider still publishes. The tokens are larger (an ML-DSA-65 signature adds about 4.4 KB to
   every request); check the header limits of proxies in front of the application. DPoP proofs
-  and passkeys still use classical signatures;
+  have [their own setting](#tokens-bound-to-the-clients-key-dpop); passkeys still use classical
+  signatures;
 - issuer, expiry and not-before always checked;
 - outside dev/test `auth.oidc.audience` is mandatory and tokens must carry a matching `aud`, so
   tokens issued to other clients of the same identity provider are rejected;
@@ -55,6 +56,7 @@ mode = "allow"                          # default; "require": only bound tokens 
 public_url = "https://api.example.com"  # how clients reach this API (required outside dev/test)
 max_age_secs = 60
 replay_store = "auto"                   # "memory" | "session"; see below
+post_quantum = "allow"                  # "require": only proofs signed with ML-DSA
 ```
 
 - A bound token is accepted only as `Authorization: DPoP <token>` with exactly one `DPoP` proof:
@@ -65,6 +67,13 @@ replay_store = "auto"                   # "memory" | "session"; see below
   stolen one is useless without the key.
 - `mode = "require"` refuses every token that is not bound. Failures answer `401` with
   `WWW-Authenticate: DPoP error="invalid_dpop_proof"`.
+- Post-quantum proofs, signed with ML-DSA-44, ML-DSA-65 or ML-DSA-87 (RFC 9964, an `AKP` key in the
+  proof's header), are accepted without configuration. Once every client uses such a key, set
+  `post_quantum = "require"`: classical proofs are then refused. The identity provider must be able
+  to bind tokens to `AKP` keys. A proof grows from under 1 KB to about 8.5 KB with ML-DSA-65 and
+  11.5 KB with ML-DSA-87, on every request: raise the header limits of proxies in front of the
+  application (nginx: `large_client_header_buffers`). Phurax takes proofs up to 16 KB and, over
+  HTTP/2, 64 KB of headers.
 - With `replay_store = "auto"` (default) seen proofs go to the Redis session store when
   `[auth.session] store = "redis"` (one `SET NX` per proof), so a proof is accepted once across
   all instances; while Redis is unreachable DPoP requests are refused. `"session"` requires the

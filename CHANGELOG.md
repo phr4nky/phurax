@@ -7,6 +7,11 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- Post-quantum DPoP proofs: proofs signed with ML-DSA-44, ML-DSA-65 or ML-DSA-87 (RFC 9964, `AKP`
+  keys) are verified. `[auth.dpop] post_quantum = "require"` refuses classical proofs; the default
+  `"allow"` accepts both. Proofs may have 16 KB (before: 8 KB) and the headers of an HTTP/2 request
+  64 KB (before: 16 KB), as over HTTP/3. The crypto inventory lists classical proofs as `EXT` (the
+  clients decide) instead of `WAIT`. `DpopConfig` gains the field `post_quantum`.
 - Documentation in `docs/`, one page per topic; the README is a short overview that links them.
 - Skill recipe `post_quantum.rs`: a REST API with post-quantum TLS, sealed values and tokens; it
   runs in the tests with the configuration it shows.

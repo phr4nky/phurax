@@ -121,7 +121,7 @@ The project's own rules: [security policy](SECURITY.md), [enterprise use](ENTERP
 Next:
 
 - **Security**
-  - Post-quantum signatures (ML-DSA) for DPoP proofs
+  - Post-quantum passkeys, once browsers and authenticators offer them
 
 ## License
 

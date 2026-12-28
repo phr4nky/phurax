@@ -67,7 +67,7 @@ pub(crate) fn header(token: &str) -> Option<Result<(MlDsa, Header), String>> {
     Some(Ok((alg, header)))
 }
 
-/// A public `AKP` key of a JWKS.
+/// A public `AKP` key, of a JWKS or a DPoP proof.
 #[derive(Clone)]
 pub(crate) struct Key {
     pub(crate) kid: Option<String>,
@@ -86,7 +86,7 @@ pub(crate) fn keys(jwks: &Value) -> Vec<Key> {
 }
 
 impl Key {
-    fn from_jwk(jwk: &Value) -> Option<Self> {
+    pub(crate) fn from_jwk(jwk: &Value) -> Option<Self> {
         let text = |k: &str| jwk.get(k).and_then(Value::as_str);
         if text("kty") != Some("AKP") {
             return None;

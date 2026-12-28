@@ -118,8 +118,8 @@
   returns the same list.
 - **Quantum readiness.** Every algorithm a quantum computer breaks says what replacing it takes:
   `FIX` (this application can, and how: `[network] post_quantum = "require"`, `whsec_` instead of
-  `whsk_` webhook keys), `WAIT` (no post-quantum replacement yet: DPoP proofs, passkeys) or `EXT` (others
-  decide: the identity provider that signs access tokens, certificates of the servers it calls,
+  `whsk_` webhook keys), `WAIT` (no post-quantum replacement yet: passkeys) or `EXT` (others decide:
+  the identity provider that signs access tokens, the clients that sign DPoP proofs, certificates of the servers it calls,
   Ed25519 webhooks from a sender).
   Its own `[server.tls]` certificates count by their algorithm: ML-DSA from `cargo-phurax pki` is
   quantum-safe, classical ones are `FIX`. A file counts as ML-DSA only when the first certificate's
