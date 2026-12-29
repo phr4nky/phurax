@@ -11,10 +11,12 @@ ARG EXAMPLE=hello
 
 FROM rust:1.100-slim-bookworm@sha256:47145dcd375f5f2a29b245a79009b5a341c6001cf42e9bff5f5e5ab9f4abf16a AS build
 ARG EXAMPLE
+# Own build directory per platform: a shared one mixes up their binaries.
+ARG TARGETARCH
 WORKDIR /src
 COPY . .
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/src/target \
+    --mount=type=cache,id=target-$TARGETARCH,target=/src/target \
     cargo build --release --locked -p "$EXAMPLE" \
     && mkdir -p /out/app \
     && cp "target/release/$EXAMPLE" /out/app/server \

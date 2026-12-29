@@ -33,6 +33,8 @@ hotfix/*   ──PR──▶  main (urgent fixes only), then back-merge into dev
 - A release starts from `develop`: `git switch -c release/x.y.z`, bump `version` in the root
   `Cargo.toml`, move the *Unreleased* entries in `CHANGELOG.md` under `## [x.y.z] - YYYY-MM-DD`,
   then open a pull request into `main`. Only fixes go onto a release branch.
+  Merge it with a merge commit, not squashed: `main` and `develop` then keep a common history. The
+  section becomes the text of the GitHub release, which holds at most 125,000 characters.
 - After the merge into `main` the *Release* workflow tags `vx.y.z`, publishes the GitHub release
   with the CHANGELOG section and opens the back-merge pull request `main` → `develop`.
 - Publishing to crates.io is a step by hand from the tag, after the *Release* workflow is green. It

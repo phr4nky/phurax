@@ -57,6 +57,11 @@ jobs:
             found { print }
           ' CHANGELOG.md > notes.md
           [ -s notes.md ] || echo "Release $TAG" > notes.md
+          # GitHub refuses longer notes, and the tag can not be moved: stop before it.
+          if [ "$(wc -m < notes.md)" -gt 120000 ]; then
+            echo "::error::The CHANGELOG section of $VERSION is too long for a GitHub release (125000 characters)"
+            exit 1
+          fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git tag -a "$TAG" -m "Release $TAG"
@@ -163,9 +168,10 @@ jobs:
         run: gh release upload "$TAG" "dist/$NAME.tar.gz" "dist/$NAME.cdx.json" "dist/$NAME.sha256" --clobber --repo "$GITHUB_REPOSITORY"
 
   # Build the example images like `binaries`: no id-token, no write
-  # access, no registry login. BuildKit writes each image (both platforms,
-  # with its SBOM and SLSA provenance attestations) as an OCI archive, which
-  # goes to `publish-images` with its SHA-256 sum.
+  # access, no registry login. BuildKit writes each image (one per platform,
+  # on a machine of that platform, with its SBOM and SLSA provenance
+  # attestations) as an OCI archive, which goes to `publish-images` with its
+  # SHA-256 sum.
   images:
     needs: tag
     if: needs.tag.outputs.released == 'true'
@@ -173,13 +179,16 @@ jobs:
       fail-fast: false
       matrix:
         example: [hello, users]
-    runs-on: ubuntu-24.04
+        machine:
+          - { os: ubuntu-24.04, arch: amd64 }
+          - { os: ubuntu-24.04-arm, arch: arm64 }
+    runs-on: ${{ matrix.machine.os }}
     permissions:
       contents: read
     env:
+      ARCHIVE: phurax-${{ matrix.example }}-${{ matrix.machine.arch }}
       IMAGE: ghcr.io/${{ github.repository_owner }}/phurax-${{ matrix.example }}
       TAG: ${{ needs.tag.outputs.tag }}
-      EXAMPLE: ${{ matrix.example }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -192,26 +201,27 @@ jobs:
           context: .
           file: examples/Dockerfile
           build-args: EXAMPLE=${{ matrix.example }}
-          platforms: linux/amd64,linux/arm64
+          platforms: linux/${{ matrix.machine.arch }}
           push: false
           tags: ${{ env.IMAGE }}:${{ env.TAG }}
-          outputs: type=oci,dest=image/phurax-${{ matrix.example }}.oci.tar
+          outputs: type=oci,dest=image/${{ env.ARCHIVE }}.oci.tar
           # BuildKit SBOM and SLSA provenance attestations, in the archive.
           sbom: true
           provenance: mode=max
       - name: Checksum
         working-directory: image
-        run: sha256sum "phurax-$EXAMPLE.oci.tar" > "phurax-$EXAMPLE.sha256"
+        run: sha256sum "$ARCHIVE.oci.tar" > "$ARCHIVE.sha256"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: image-${{ matrix.example }}
+          name: image-${{ matrix.example }}-${{ matrix.machine.arch }}
           path: image/
           if-no-files-found: error
           retention-days: 1
 
   # Push, sign and attest: holds the registry login and the signing
-  # identity, compiles and runs nothing of the build. Checks the archive
-  # against the sum the build wrote and pushes it unchanged (same digests).
+  # identity, compiles and runs nothing of the build. Checks the archives
+  # against the sums the build wrote, pushes them unchanged (same digests) and
+  # puts exactly them under one tag.
   publish-images:
     needs: [tag, images]
     if: needs.tag.outputs.released == 'true'
@@ -228,52 +238,66 @@ jobs:
     env:
       IMAGE: ghcr.io/${{ github.repository_owner }}/phurax-${{ matrix.example }}
       TAG: ${{ needs.tag.outputs.tag }}
-      ARCHIVE: phurax-${{ matrix.example }}.oci.tar
+      NAME: phurax-${{ matrix.example }}
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: image-${{ matrix.example }}
-          path: image
-      - name: Verify checksum
-        working-directory: image
+          name: image-${{ matrix.example }}-amd64
+          path: image/amd64
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: image-${{ matrix.example }}-arm64
+          path: image/arm64
+      - name: Verify checksums and read digests
         run: |
-          test -f "$ARCHIVE" && test -f "${ARCHIVE%.oci.tar}.sha256"
-          # Exactly the archive, nothing else listed.
-          test "$(wc -l < "${ARCHIVE%.oci.tar}.sha256")" -eq 1
-          sha256sum --strict -c "${ARCHIVE%.oci.tar}.sha256"
-      - name: Read digest
-        id: digest
-        working-directory: image
-        run: |
-          # The image index of the archive: one entry in its index.json.
-          tar -xOf "$ARCHIVE" index.json > index.json
-          test "$(jq '.manifests | length' index.json)" -eq 1
-          digest=$(jq -r '.manifests[0].digest' index.json)
-          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
-          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          for arch in amd64 arm64; do
+            (
+              cd "image/$arch"
+              test -f "$NAME-$arch.oci.tar" && test -f "$NAME-$arch.sha256"
+              # Exactly the archive, nothing else listed.
+              test "$(wc -l < "$NAME-$arch.sha256")" -eq 1
+              sha256sum --strict -c "$NAME-$arch.sha256"
+              # The image index of the archive: one entry in its index.json.
+              tar -xOf "$NAME-$arch.oci.tar" index.json > index.json
+              test "$(jq '.manifests | length' index.json)" -eq 1
+              digest=$(jq -r '.manifests[0].digest' index.json)
+              [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+              echo "$digest" > digest
+            )
+          done
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ github.token }}
       - name: Push
-        env:
-          DIGEST: ${{ steps.digest.outputs.digest }}
+        id: push
         run: |
-          # skopeo (on the runner image) copies every platform and the
-          # attestation manifests as they are; --preserve-digests fails
-          # rather than change a digest. It reads the login of docker/login-action.
-          skopeo copy --all --preserve-digests --digestfile pushed.digest \
-            "oci-archive:image/$ARCHIVE" "docker://$IMAGE:$TAG"
-          test "$(cat pushed.digest)" = "$DIGEST"
+          # skopeo (on the runner image) copies the image and its attestation
+          # manifests as they are; --preserve-digests fails rather than
+          # change a digest. It reads the login of docker/login-action.
+          for arch in amd64 arm64; do
+            digest=$(cat "image/$arch/digest")
+            skopeo copy --all --preserve-digests --digestfile pushed.digest \
+              "oci-archive:image/$arch/$NAME-$arch.oci.tar" "docker://$IMAGE:$TAG-$arch"
+            test "$(cat pushed.digest)" = "$digest"
+            skopeo inspect --raw "docker://$IMAGE@$digest" | jq -r '.manifests[].digest' >> expected
+          done
+          docker buildx imagetools create --tag "$IMAGE:$TAG" \
+            "$IMAGE@$(cat image/amd64/digest)" "$IMAGE@$(cat image/arm64/digest)"
+          # What gets signed: an index of exactly the manifests of both archives.
+          skopeo inspect --raw "docker://$IMAGE:$TAG" > index.json
+          diff <(jq -r '.manifests[].digest' index.json | sort) <(sort expected)
+          digest="sha256:$(sha256sum index.json | cut -d' ' -f1)"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
       - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
       - name: Sign (keyless, Sigstore)
         env:
-          DIGEST: ${{ steps.digest.outputs.digest }}
+          DIGEST: ${{ steps.push.outputs.digest }}
         run: cosign sign --yes "$IMAGE@$DIGEST"
       - name: Attest build provenance
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-name: ${{ env.IMAGE }}
-          subject-digest: ${{ steps.digest.outputs.digest }}
+          subject-digest: ${{ steps.push.outputs.digest }}
           push-to-registry: true

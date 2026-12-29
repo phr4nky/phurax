@@ -159,11 +159,13 @@ jobs:
 
   images:
     name: container images
-    runs-on: ubuntu-24.04
+    # Both platforms of the release, each on its own kind of machine.
+    runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         example: [hello, users]
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
