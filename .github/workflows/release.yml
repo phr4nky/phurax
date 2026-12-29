@@ -57,6 +57,11 @@ jobs:
             found { print }
           ' CHANGELOG.md > notes.md
           [ -s notes.md ] || echo "Release $TAG" > notes.md
+          # GitHub refuses longer notes, and the tag can not be moved: stop before it.
+          if [ "$(wc -m < notes.md)" -gt 120000 ]; then
+            echo "::error::The CHANGELOG section of $VERSION is too long for a GitHub release (125000 characters)"
+            exit 1
+          fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git tag -a "$TAG" -m "Release $TAG"

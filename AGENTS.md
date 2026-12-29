@@ -73,7 +73,8 @@ on every backend it touches.
    denied workspace-wide.
 6. Use `phurax.toml`, `PHURAX_*` and the `phurax` name consistently.
 7. Changes to macro diagnostics need updated `.stderr` files in `crates/phurax/tests/ui`.
-8. Record user-visible changes in `CHANGELOG.md` under *Unreleased*.
+8. Record user-visible changes in `CHANGELOG.md` under *Unreleased*. (`CHANGELOG-DEVELOPMENT.md` is the
+   closed log from before 0.1.0.)
 9. Keep agents current: a new user-facing feature gets an `llms.txt` entry (copy the file to
    `crates/cargo-phurax/skill/references/reference.md`), and a recipe in the skill when it is a
    common task. New diagnostics get a row in `skill/references/errors.md`.
