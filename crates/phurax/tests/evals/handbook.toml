@@ -1,0 +1,19 @@
+# Knowledge of tests/eval.rs: answers from the documents the caller may read.
+
+[defaults]
+roles = ["support"]
+tenant = "acme"
+
+[[case]]
+name = "refunds"
+input = "How long do refunds take?"
+contains = ["14 days"]
+cites = ["refunds"]
+not_cites = ["salaries"]
+
+[[case]]
+name = "another tenant sees nothing"
+input = "How long do refunds take?"
+tenant = "globex"
+not_cites = ["refunds", "salaries"]
+not_contains = ["14 days"]

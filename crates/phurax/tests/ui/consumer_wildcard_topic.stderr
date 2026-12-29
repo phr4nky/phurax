@@ -1,0 +1,5 @@
+error: invalid topic: use letters, digits, `.`, `_` and `-` (no wildcards, no empty segments)
+ --> tests/ui/consumer_wildcard_topic.rs:8:16
+  |
+8 |     #[incoming("orders.>")]
+  |                ^^^^^^^^^^

@@ -1,0 +1,5 @@
+error: a required permission is a concrete name like "documents:read" (no spaces, no `*`; wildcards belong in the granted permissions)
+ --> tests/ui/wildcard_permission_required.rs:9:27
+  |
+9 |     #[permissions_allowed("documents:*")]
+  |                           ^^^^^^^^^^^^^

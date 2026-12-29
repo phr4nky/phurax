@@ -1,0 +1,5 @@
+error: tool `wipe` declares no access rule. Phurax is deny-by-default, for agents too: add #[permit_all], #[authenticated], #[roles_allowed("role")] or #[permissions_allowed("resource:action")]
+  --> tests/ui/tool_without_access_rule.rs:10:14
+   |
+10 |     async fn wipe(&self) -> Result<()> {
+   |              ^^^^

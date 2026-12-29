@@ -7,6 +7,9 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true
+readme = "../README.md"
+keywords = ["cli", "framework", "security", "sbom", "agents"]
+categories = ["command-line-utilities", "development-tools::cargo-plugins"]
 
 [[bin]]
 name = "cargo-phurax"
@@ -18,8 +21,16 @@ clap.workspace = true
 notify.workspace = true
 serde_json.workspace = true
 toml_edit.workspace = true
+getrandom = "0.4"
+aws-lc-rs = "1"
+base64 = "0.23"
+phurax-trail.workspace = true
+sha2 = "0.11"
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem", "x509-parser"] }
 
 [dev-dependencies]
+webpki = { package = "rustls-webpki", version = "0.103", default-features = false, features = ["aws-lc-rs", "std"] }
+rustls-pki-types = "1"
 tempfile = "3"
 
 [lints]

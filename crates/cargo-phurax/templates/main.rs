@@ -25,7 +25,9 @@ impl GreetingService {
     #[get("/{name}")]
     #[permit_all]
     async fn hello(&self, name: String) -> Result<Greeting> {
-        Ok(Greeting { message: format!("{}, {name}!", self.config.greeting) })
+        Ok(Greeting {
+            message: format!("{}, {name}!", self.config.greeting),
+        })
     }
 }
 

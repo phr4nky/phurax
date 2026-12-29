@@ -1,0 +1,5 @@
+error: retention `forever` is not a period: a number with d (days), w (weeks), m (months) or y (years), e.g. retention = "30d" or retention = "7y"
+ --> tests/ui/classified_bad_retention.rs:5:34
+  |
+5 |     #[data(personal, retention = "forever")]
+  |                                  ^^^^^^^^^

@@ -1,0 +1,5 @@
+error: approve lists `cancel_order`, which is not in tools: add it to tools = [...]
+ --> tests/ui/agent_approve_not_in_tools.rs:4:44
+  |
+4 | #[agent(tools = ["find_order"], approve = ["cancel_order"], approvers = ["support-lead"])]
+  |                                            ^^^^^^^^^^^^^^

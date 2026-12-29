@@ -1,0 +1,5 @@
+error: the #[oneof] field `payment` takes no #[tag]: the variants of its #[grpc_oneof] enum have the field numbers
+ --> tests/ui/grpc_oneof_field_with_tag.rs:9:9
+  |
+9 |     pub payment: Option<Payment>,
+  |         ^^^^^^^

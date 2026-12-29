@@ -1,0 +1,5 @@
+error: #[derive(Classified)] without classified fields: mark the fields that hold personal, sensitive or secret data; use #[data(personal)], #[data(sensitive)] or #[data(secret)], with optional `subject`, `encrypted`, `purpose = "…"` and `retention = "30d"`
+ --> tests/ui/classified_without_fields.rs:4:8
+  |
+4 | struct Customer {
+  |        ^^^^^^^^

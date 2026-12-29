@@ -1,0 +1,5 @@
+error: #[agent] needs a doc comment: it is the agent's instructions (`/// You answer questions about orders. …`)
+ --> tests/ui/agent_without_doc.rs:4:12
+  |
+4 | pub struct OrderAgent;
+  |            ^^^^^^^^^^

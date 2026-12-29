@@ -1,0 +1,5 @@
+CREATE TABLE IF NOT EXISTS conformance_events (
+    id TEXT PRIMARY KEY,
+    at TIMESTAMPTZ NOT NULL,
+    later TIMESTAMPTZ
+);

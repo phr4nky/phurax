@@ -7,52 +7,169 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true
-readme = "../../README.md"
-keywords = ["framework", "web", "rest", "dependency-injection", "security"]
-categories = ["web-programming::http-server"]
+build = "build.rs"
+keywords = ["framework", "rest", "api", "security", "post-quantum"]
+categories = ["web-programming::http-server", "authentication", "asynchronous"]
+# They need files of the workspace.
+exclude = ["tests/"]
+
+[package.metadata.docs.rs]
+all-features = true
 
 [features]
 default = ["observability"]
 ## Logging, /q/health and /q/metrics.
 observability = ["dep:phurax-observability"]
+## OpenTelemetry tracing: OTLP export, W3C trace context (implies `observability`).
+otel = ["observability", "phurax-observability/otel", "phurax-messaging?/otel", "phurax-client?/otel"]
 ## Role-based access control (#[authenticated], #[roles_allowed]). Enabled by `oidc`.
-security = []
+security = ["dep:uuid"]
 ## OpenID Connect / JWT bearer authentication.
 oidc = ["security", "dep:phurax-security"]
-## PostgreSQL via SQLx, #[derive(Entity)] and Repository<T>.
-postgres = ["dep:phurax-sqlx", "phurax-core/sqlx"]
+## PostgreSQL: Db, #[derive(Entity)], Repository<T>, migrations. Enable one database feature.
+postgres = ["dep:phurax-sqlx", "phurax-sqlx/postgres", "phurax-core/sqlx", "phurax-knowledge?/postgres"]
+## MySQL 8 / MariaDB 10.6+ (same API as `postgres`, placeholders `?`).
+mysql = ["dep:phurax-sqlx", "phurax-sqlx/mysql", "phurax-core/sqlx"]
+## SQLite, bundled (same API as `postgres`, placeholders `?`).
+sqlite = ["dep:phurax-sqlx", "phurax-sqlx/sqlite", "phurax-core/sqlx"]
+## Microsoft SQL Server 2019+ / Azure SQL (pure Rust TDS, placeholders `@P1`).
+mssql = ["dep:phurax-mssql"]
+## Oracle Database 19c+ (needs the Oracle Instant Client at runtime, placeholders `:1`).
+oracle = ["dep:phurax-oracle"]
+## MongoDB 6+ (documents; transactions need a replica set).
+mongodb = ["dep:phurax-mongodb"]
+## Apache Cassandra 4+ / ScyllaDB (no transactions: no outbox or idempotent consumers).
+cassandra = ["dep:phurax-cassandra"]
 ## Redis client.
-redis = ["dep:phurax-redis", "phurax-core/redis"]
+redis = ["dep:phurax-redis", "phurax-core/redis", "phurax-llm?/redis", "dep:aws-lc-rs"]
+## REST client with SSRF protection: RestClient, #[rest_client("name")].
+rest-client = ["dep:phurax-client"]
+## Secrets from HashiCorp Vault (KV v2) via `[secrets.vault]`.
+vault = ["dep:reqwest", "dep:url", "phurax-core/http-client"]
+## AI security: MCP server for #[tools] with access rules, prompt-injection guards.
+ai = ["dep:phurax-ai"]
+## Alias of `ai`.
+mcp = ["ai"]
+## LLM gateway: `Llm` for Anthropic and OpenAI-compatible models, with tenant budgets,
+## PII redaction, fallback, audit and metrics.
+llm = ["dep:phurax-llm", "ai", "rest-client"]
+## Documents searched by meaning and answers with sources (`Knowledge`): `[knowledge]`.
+knowledge = ["dep:phurax-knowledge", "llm"]
 ## OpenAPI document and Swagger UI.
 openapi = ["dep:phurax-openapi"]
-## Dev Services: start Postgres, Redis and Keycloak in Docker for dev and test.
-devservices = ["dep:phurax-devservices", "phurax-sqlx?/devservices", "phurax-redis?/devservices", "phurax-security?/devservices"]
+## Messaging on NATS: #[consumer], #[incoming("topic")], Messaging::publish.
+nats = ["messaging", "phurax-messaging/nats"]
+## Messaging on Apache Kafka (consumer groups, at-least-once).
+kafka = ["messaging", "phurax-messaging/kafka"]
+## Broker-independent messaging API (enabled by `nats` or `kafka`).
+messaging = ["dep:phurax-messaging", "dep:uuid"]
+## Dev Services: start databases, Redis, Keycloak, NATS and Kafka in Docker for dev and test.
+devservices = ["dep:phurax-devservices", "phurax-sqlx?/devservices", "phurax-mssql?/devservices", "phurax-oracle?/devservices", "phurax-mongodb?/devservices", "phurax-cassandra?/devservices", "phurax-redis?/devservices", "phurax-security?/devservices", "phurax-messaging?/devservices"]
 ## Helpers for integration tests.
 testing = []
+## gRPC services: `#[grpc("package.Service")]`, `#[rpc]`, `#[grpc_message]`.
+grpc = ["phurax-web/grpc", "dep:hyper", "dep:hyper-util", "dep:http-body-util"]
+## WebSocket endpoints (`WsUpgrade`) with origin checks and limits.
+websockets = ["phurax-web/ws"]
+## File uploads (`Uploads`): multipart, streamed, limited, types checked by their bytes.
+uploads = ["phurax-web/uploads"]
+## HTTP/3 (QUIC) next to HTTP/1.1 and HTTP/2 (`[server.http3]`), announced with Alt-Svc.
+http3 = ["phurax-web/http3"]
+## WebTransport over HTTP/3: streams and datagrams with browsers (`WebTransport` extractor).
+webtransport = ["http3", "phurax-web/webtransport"]
+## Webhooks (Standard Webhooks): signed deliveries through the outbox, verified incoming ones.
+webhooks = ["dep:uuid", "dep:reqwest", "phurax-core/http-client", "dep:aws-lc-rs", "dep:base64"]
+## Mailer (`Mailer`): mails over SMTP with TLS, sent after the commit through the outbox; kept in memory in dev and test.
+mailer = ["dep:lettre", "dep:uuid", "dep:base64"]
+## Signed URLs (`SignedUrls`, `#[signed_url]`): time-limited links to GET endpoints that need no token (HMAC-SHA256, key rotation).
+signed-urls = ["dep:aws-lc-rs", "dep:base64"]
+## Field encryption (`Encryption`): AES-256-GCM or hybrid ML-KEM-768 + X25519, context-bound, key rotation, blind indexes.
+encryption = ["dep:aws-lc-rs", "dep:base64"]
+## Keyset pagination (`PageRequest<K>`, `Page<T>`): AES-256-GCM sealed cursors bound to endpoint, caller and expiry, `Link` headers.
+pagination = ["dep:aws-lc-rs", "dep:base64"]
+## TLS for the HTTP server with client certificates (`[server.tls]`) and mTLS identities (`[auth.mtls]`); ML-DSA certificates from `cargo-phurax pki`.
+tls = ["phurax-web/tls"]
+## Audit trail: `phurax::audit` events as hash-chained records with ML-DSA-65 signed checkpoints (`cargo-phurax audit-trail verify`).
+audit-trail = ["observability", "dep:phurax-trail", "dep:aws-lc-rs", "dep:base64", "dep:jiff"]
+## Security events for SIEMs: `phurax::audit` events (logins, refusals, rate limits, approvals) as OCSF 1.3, to the log or a collector over HTTPS.
+security-events = ["observability", "dep:reqwest", "phurax-core/http-client", "dep:jiff", "dep:uuid"]
+## Durable background tasks (`#[tasks]`, `#[task]`, `Tasks`): recorded in a transaction, run after the commit, retried.
+tasks = ["dep:uuid"]
+## GraphQL (`#[graphql]`, `#[query]`, `#[mutation]`): a schema from the Rust types, access rules per field.
+graphql = ["dep:async-graphql", "dep:schemars"]
 
 [dependencies]
+phurax-scheduler.workspace = true
 phurax-core.workspace = true
 phurax-macros.workspace = true
 phurax-web.workspace = true
 phurax-observability = { workspace = true, optional = true }
 phurax-security = { workspace = true, optional = true }
 phurax-sqlx = { workspace = true, optional = true }
+phurax-mssql = { workspace = true, optional = true }
+phurax-oracle = { workspace = true, optional = true }
+phurax-mongodb = { workspace = true, optional = true }
+phurax-cassandra = { workspace = true, optional = true }
+phurax-ai = { workspace = true, optional = true }
+phurax-llm = { workspace = true, optional = true }
+phurax-knowledge = { workspace = true, optional = true }
 phurax-redis = { workspace = true, optional = true }
+phurax-client = { workspace = true, optional = true }
 phurax-openapi = { workspace = true, optional = true }
 phurax-devservices = { workspace = true, optional = true }
+phurax-messaging = { workspace = true, optional = true }
+reqwest = { workspace = true, optional = true }
+url = { workspace = true, optional = true }
 async-trait.workspace = true
-axum.workspace = true
+hyper = { workspace = true, optional = true, features = ["client", "http2"] }
+hyper-util = { workspace = true, optional = true, features = ["tokio"] }
+http-body-util = { workspace = true, optional = true }
+http-body.workspace = true
+phurax-http.workspace = true
 inventory.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+sha2 = "0.11"
+uuid = { workspace = true, optional = true }
+phurax-trail = { workspace = true, optional = true }
+jiff = { workspace = true, optional = true }
+metrics.workspace = true
+toml.workspace = true
+aws-lc-rs = { version = "1", optional = true }
+base64 = { version = "0.23", optional = true }
+async-graphql = { version = "7.2", optional = true, default-features = false, features = ["dynamic-schema"] }
+schemars = { workspace = true, optional = true }
+lettre = { version = "0.11.26", optional = true, default-features = false, features = ["builder", "smtp-transport", "pool", "tokio1", "tokio1-rustls", "aws-lc-rs", "rustls-native-certs"] }
 
 [dev-dependencies]
+schemars.workspace = true
+uuid.workspace = true
+serde.workspace = true
 jsonwebtoken = { workspace = true, features = ["use_pem"] }
 serde_json.workspace = true
+jiff.workspace = true
 reqwest.workspace = true
 trybuild.workspace = true
+tonic = { version = "0.14", default-features = false, features = ["channel", "gzip"] }
+flate2 = "1"
+tonic-prost = "0.14"
+prost.workspace = true
+prost-reflect = "0.16"
+sha2 = "0.11"
+base64 = "0.23"
+aws-lc-rs = "1"
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
+h3 = "0.0.9"
+h3-quinn = "0.0.12"
+rustls.workspace = true
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
+bytes = "1"
+toml.workspace = true
+url.workspace = true
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "handshake"] }
+futures-util = { workspace = true, features = ["sink"] }
 
 [lints]
 workspace = true
@@ -60,3 +177,263 @@ workspace = true
 [[test]]
 name = "security"
 required-features = ["oidc", "testing"]
+
+[[test]]
+name = "dpop"
+required-features = ["oidc", "testing"]
+
+[[test]]
+name = "tasks"
+required-features = ["sqlite", "tasks", "testing"]
+
+[[test]]
+name = "graphql"
+required-features = ["graphql", "security", "testing"]
+
+[[test]]
+name = "audit_trail"
+required-features = ["audit-trail", "testing"]
+
+[[test]]
+name = "security_events"
+required-features = ["security-events", "testing"]
+
+[[test]]
+name = "signed_urls"
+required-features = ["signed-urls", "security", "testing"]
+
+[[test]]
+name = "pagination"
+required-features = ["pagination", "security", "testing"]
+
+[[test]]
+name = "encryption"
+required-features = ["encryption", "testing"]
+
+[[test]]
+name = "mailer"
+required-features = ["sqlite", "mailer", "testing"]
+
+[[test]]
+name = "webhooks"
+required-features = ["sqlite", "webhooks", "testing"]
+
+[[test]]
+name = "rest_client_tracing"
+required-features = ["rest-client", "otel"]
+
+[[test]]
+name = "otel"
+required-features = ["otel"]
+
+[[test]]
+name = "otel_logs"
+required-features = ["otel"]
+
+[[test]]
+name = "otel_logs_trace"
+required-features = ["otel"]
+
+[[test]]
+name = "otel_metrics"
+required-features = ["otel"]
+
+[[test]]
+name = "tenancy"
+required-features = ["postgres", "devservices", "testing", "security"]
+
+[[test]]
+name = "cached_redis"
+required-features = ["redis", "devservices"]
+
+[[test]]
+name = "cluster_jobs"
+required-features = ["postgres", "devservices"]
+
+[[test]]
+name = "ui_postgres"
+required-features = ["postgres"]
+
+[[test]]
+name = "mcp"
+required-features = ["ai", "security", "testing"]
+
+[[test]]
+name = "mcp_ask"
+required-features = ["ai", "security", "testing"]
+
+[[test]]
+name = "mcp_validation"
+required-features = ["ai", "testing"]
+
+[[test]]
+name = "policies"
+required-features = ["security", "testing"]
+
+[[test]]
+name = "endpoint_rate_limit"
+required-features = ["security", "testing"]
+
+[[test]]
+name = "deprecation"
+required-features = ["security", "testing"]
+
+[[test]]
+name = "grpc"
+required-features = ["grpc", "security", "testing"]
+
+[[test]]
+name = "grpc_std"
+required-features = ["grpc", "security", "testing"]
+
+[[test]]
+name = "grpc_types"
+required-features = ["grpc", "testing"]
+
+[[test]]
+name = "grpc_oneof"
+required-features = ["grpc", "testing"]
+
+[[test]]
+name = "asyncapi"
+required-features = ["nats"]
+
+[[test]]
+name = "uploads"
+required-features = ["uploads", "testing"]
+
+[[test]]
+name = "flags"
+required-features = ["testing"]
+
+[[test]]
+name = "secrets"
+required-features = ["testing"]
+
+[[test]]
+name = "rate_limit"
+required-features = ["security", "testing"]
+
+[[test]]
+name = "load_shedding"
+required-features = ["observability", "testing"]
+
+[[test]]
+name = "api_keys"
+required-features = ["security", "testing"]
+
+[[test]]
+name = "session"
+required-features = ["oidc", "testing"]
+
+[[test]]
+name = "mtls"
+required-features = ["tls", "security", "testing"]
+
+[[test]]
+name = "http3"
+required-features = ["http3", "testing"]
+
+[[test]]
+name = "webtransport"
+required-features = ["webtransport", "testing"]
+
+[[test]]
+name = "passkeys"
+required-features = ["oidc", "testing"]
+
+[[test]]
+name = "messaging"
+required-features = ["messaging", "devservices", "testing"]
+
+[[test]]
+name = "idempotent"
+required-features = ["postgres", "messaging", "devservices", "testing"]
+
+[[test]]
+name = "outbox"
+required-features = ["postgres", "messaging", "devservices", "testing"]
+
+[[test]]
+name = "rest_client"
+required-features = ["rest-client"]
+
+[[test]]
+name = "websockets"
+required-features = ["websockets", "security", "testing"]
+
+[[test]]
+name = "ws_tickets"
+required-features = ["websockets", "security", "testing"]
+
+[[test]]
+name = "skill_recipes"
+required-features = ["security", "testing"]
+
+[[test]]
+name = "skill_recipe_post_quantum"
+required-features = ["encryption", "security", "testing"]
+
+[[test]]
+name = "skill_recipes_compile"
+required-features = ["postgres", "nats", "grpc", "security"]
+
+[[test]]
+name = "db"
+required-features = ["testing"]
+
+[[test]]
+name = "db_mongodb"
+required-features = ["mongodb", "devservices", "testing"]
+
+[[test]]
+name = "db_mssql"
+required-features = ["mssql", "testing"]
+
+[[test]]
+name = "db_oracle"
+required-features = ["oracle", "testing"]
+
+[[test]]
+name = "db_cassandra"
+required-features = ["cassandra", "devservices", "testing"]
+
+[[test]]
+name = "middleware"
+required-features = ["security", "testing"]
+
+[[test]]
+name = "llm"
+required-features = ["llm", "security", "testing"]
+
+[[test]]
+name = "agent"
+required-features = ["llm", "security", "testing"]
+
+[[test]]
+name = "a2a"
+required-features = ["llm", "security", "testing"]
+
+[[test]]
+name = "ag_ui"
+required-features = ["llm", "security", "testing"]
+
+[[test]]
+name = "knowledge"
+required-features = ["knowledge", "security", "testing"]
+
+[[test]]
+name = "eval"
+required-features = ["knowledge", "security", "testing"]
+
+[[test]]
+name = "knowledge_postgres"
+required-features = ["knowledge", "postgres", "devservices", "testing"]
+
+[[test]]
+name = "llm_redis"
+required-features = ["llm", "redis", "devservices"]
+
+[[test]]
+name = "idempotency_key"
+required-features = ["security", "testing"]

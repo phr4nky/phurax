@@ -1,0 +1,5 @@
+target
+.git
+**/*.cdx.json
+.env
+.env.*

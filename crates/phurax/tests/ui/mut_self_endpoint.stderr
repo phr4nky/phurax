@@ -1,0 +1,5 @@
+error: endpoint methods take `&self`
+  --> tests/ui/mut_self_endpoint.rs:10:24
+   |
+10 |     async fn increment(&mut self) -> Result<()> {
+   |                        ^

@@ -16,7 +16,7 @@ pub fn take_attrs(attrs: &mut Vec<Attribute>, names: &[&str]) -> Vec<Attribute> 
     taken
 }
 
-/// The last path segment of a type, e.g. `Json` for `axum::Json<T>`.
+/// The last path segment of a type, e.g. `Json` for `phurax_http::Json<T>`.
 pub fn last_ident(ty: &Type) -> Option<String> {
     match ty {
         Type::Path(p) => p.path.segments.last().map(|s| s.ident.to_string()),
@@ -38,6 +38,11 @@ pub fn first_generic(ty: &Type) -> Option<&Type> {
         GenericArgument::Type(t) => Some(t),
         _ => None,
     })
+}
+
+/// A type as written, without spaces: `Vec<UserView>`.
+pub fn written(ty: &Type) -> String {
+    quote!(#ty).to_string().replace(' ', "")
 }
 
 pub fn is_unit(ty: &Type) -> bool {

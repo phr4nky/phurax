@@ -1,0 +1,5 @@
+CREATE TABLE conformance_events (
+    id VARCHAR2(64 CHAR) NOT NULL PRIMARY KEY,
+    at TIMESTAMP(6) WITH TIME ZONE NOT NULL,
+    later TIMESTAMP(6)
+);

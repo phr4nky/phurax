@@ -5,8 +5,8 @@
 //! their message to the client: they are logged with an error id and the
 //! client only sees that id.
 
-use axum::http::StatusCode;
-use axum::response::{IntoResponse, Response};
+use phurax_http::http::StatusCode;
+use phurax_http::response::{IntoResponse, Response};
 use serde::Serialize;
 
 /// Result type used throughout Phurax.
@@ -33,6 +33,28 @@ pub enum Error {
     /// 409 – the request conflicts with the current state.
     #[error("{0}")]
     Conflict(String),
+    /// 503 – a dependency is unavailable (timeout, open circuit breaker).
+    #[error("{0}")]
+    Unavailable(String),
+    /// 429 – the caller sent too many requests (a limit was reached).
+    #[error("{0}")]
+    TooManyRequests(String),
+    /// 413 – the request (an upload, a file in it) is too large.
+    #[error("{0}")]
+    PayloadTooLarge(String),
+    /// 415 – the request's content type, or a file's, is not accepted.
+    #[error("{0}")]
+    UnsupportedMediaType(String),
+    /// 412 – a precondition of the request (`If-Match`) does not hold: the
+    /// resource changed since the client read it.
+    #[error("{0}")]
+    PreconditionFailed(String),
+    /// 428 – the endpoint requires a conditional request (`If-Match`).
+    #[error("{0}")]
+    PreconditionRequired(String),
+    /// 422 – fields of the request failed validation (`#[derive(Validate)]`).
+    #[error("the request is invalid: {}", crate::validate::summary(.0))]
+    Validation(Vec<crate::validate::FieldError>),
     /// A configuration property is missing or invalid (startup error).
     #[error("configuration error: {0}")]
     Config(String),
@@ -65,6 +87,10 @@ impl Error {
     pub fn conflict(msg: impl Into<String>) -> Self {
         Self::Conflict(msg.into())
     }
+    /// 503 Service Unavailable (a dependency is down or too slow).
+    pub fn unavailable(msg: impl Into<String>) -> Self {
+        Self::Unavailable(msg.into())
+    }
     /// A configuration error.
     pub fn config(msg: impl Into<String>) -> Self {
         Self::Config(msg.into())
@@ -72,6 +98,31 @@ impl Error {
     /// 500 Internal Server Error from any error value.
     pub fn internal(err: impl Into<anyhow::Error>) -> Self {
         Self::Internal(err.into())
+    }
+
+    /// 413 Payload Too Large.
+    pub fn too_large(msg: impl Into<String>) -> Self {
+        Self::PayloadTooLarge(msg.into())
+    }
+
+    /// 415 Unsupported Media Type.
+    pub fn unsupported_media_type(msg: impl Into<String>) -> Self {
+        Self::UnsupportedMediaType(msg.into())
+    }
+
+    /// 412 Precondition Failed.
+    pub fn precondition_failed(msg: impl Into<String>) -> Self {
+        Self::PreconditionFailed(msg.into())
+    }
+
+    /// 428 Precondition Required.
+    pub fn precondition_required(msg: impl Into<String>) -> Self {
+        Self::PreconditionRequired(msg.into())
+    }
+
+    /// 429 Too Many Requests.
+    pub fn too_many_requests(msg: impl Into<String>) -> Self {
+        Self::TooManyRequests(msg.into())
     }
 
     /// The HTTP status code this error maps to.
@@ -82,6 +133,13 @@ impl Error {
             Self::Forbidden(_) => StatusCode::FORBIDDEN,
             Self::NotFound(_) => StatusCode::NOT_FOUND,
             Self::Conflict(_) => StatusCode::CONFLICT,
+            Self::Unavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
+            Self::TooManyRequests(_) => StatusCode::TOO_MANY_REQUESTS,
+            Self::PayloadTooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
+            Self::UnsupportedMediaType(_) => StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            Self::PreconditionFailed(_) => StatusCode::PRECONDITION_FAILED,
+            Self::PreconditionRequired(_) => StatusCode::PRECONDITION_REQUIRED,
+            Self::Validation(_) => StatusCode::UNPROCESSABLE_ENTITY,
             Self::Config(_) | Self::Injection(_) | Self::Internal(_) => {
                 StatusCode::INTERNAL_SERVER_ERROR
             }
@@ -100,6 +158,9 @@ pub struct Problem {
     pub detail: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error_id: Option<String>,
+    /// Field errors of a failed validation.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub errors: Vec<crate::validate::FieldError>,
 }
 
 impl Problem {
@@ -111,6 +172,7 @@ impl Problem {
             status: status.as_u16(),
             detail,
             error_id: None,
+            errors: Vec::new(),
         }
     }
 }
@@ -121,37 +183,53 @@ impl IntoResponse for Problem {
         let body = serde_json::to_vec(&self).unwrap_or_default();
         (
             status,
-            [(axum::http::header::CONTENT_TYPE, "application/problem+json")],
+            [(
+                phurax_http::http::header::CONTENT_TYPE,
+                "application/problem+json",
+            )],
             body,
         )
             .into_response()
     }
 }
 
+/// A random id that ties a 5xx answer to its log line. It carries no clock
+/// and no counter, so clients learn nothing about the server from it.
 fn error_id() -> String {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    use std::time::{SystemTime, UNIX_EPOCH};
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let millis = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or_default();
-    format!("{millis:x}-{:x}", COUNTER.fetch_add(1, Ordering::Relaxed))
+    uuid::Uuid::new_v4().simple().to_string()
 }
 
-impl IntoResponse for Error {
-    fn into_response(self) -> Response {
+impl Error {
+    /// What a client may see of this error: the problem body. Server errors
+    /// are logged here with an error id, and only that id is kept.
+    pub fn into_problem(self) -> Problem {
         let status = self.status();
-        let problem = if status.is_server_error() {
+        if status.is_server_error() {
             let id = error_id();
             tracing::error!(error_id = %id, error = ?self, "request failed");
             let mut p = Problem::new(status, None);
             p.error_id = Some(id);
             p
+        } else if let Self::Validation(mut errors) = self {
+            let mut p = Problem::new(status, Some("the request is invalid".into()));
+            if errors.len() > crate::validate::MAX_FIELD_ERRORS {
+                errors.truncate(crate::validate::MAX_FIELD_ERRORS);
+                p.detail = Some(format!(
+                    "the request is invalid (the first {} errors)",
+                    crate::validate::MAX_FIELD_ERRORS
+                ));
+            }
+            p.errors = errors;
+            p
         } else {
             Problem::new(status, Some(self.to_string()))
-        };
-        problem.into_response()
+        }
+    }
+}
+
+impl IntoResponse for Error {
+    fn into_response(self) -> Response {
+        self.into_problem().into_response()
     }
 }
 
@@ -160,7 +238,7 @@ impl From<sqlx::Error> for Error {
     fn from(err: sqlx::Error) -> Self {
         match &err {
             sqlx::Error::RowNotFound => Self::NotFound("resource not found".into()),
-            sqlx::Error::Database(db) if db.code().as_deref() == Some("23505") => {
+            sqlx::Error::Database(db) if db.is_unique_violation() => {
                 Self::Conflict("resource already exists".into())
             }
             _ => Self::Internal(err.into()),
@@ -201,5 +279,25 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
         let problem = Problem::new(StatusCode::INTERNAL_SERVER_ERROR, None);
         assert!(problem.detail.is_none());
+    }
+
+    #[test]
+    fn error_ids_are_random_and_reveal_no_time_or_count() {
+        let ids: Vec<String> = (0..3)
+            .map(|_| {
+                Error::internal(anyhow::anyhow!("boom"))
+                    .into_problem()
+                    .error_id
+                    .expect("server errors carry an error id")
+            })
+            .collect();
+        for id in &ids {
+            // 128 random bits as 32 hex digits: no separator, no clock, no counter.
+            assert_eq!(id.len(), 32, "{id}");
+            assert!(id.bytes().all(|b| b.is_ascii_hexdigit()), "{id}");
+            assert!(!id.contains('-'), "{id}");
+        }
+        assert_ne!(ids[0], ids[1]);
+        assert_ne!(ids[1], ids[2]);
     }
 }

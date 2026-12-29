@@ -1,0 +1,5 @@
+error: field `count` has no field number: add #[tag(N)]. Field numbers are the wire contract of a message; never change or reuse them
+ --> tests/ui/grpc_message_without_tag.rs:7:9
+  |
+7 |     pub count: u32,
+  |         ^^^^^

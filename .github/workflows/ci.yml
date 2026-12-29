@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, develop, "release/**", "hotfix/**"]
   pull_request:
   workflow_dispatch:
 
@@ -14,47 +14,180 @@ env:
   RUSTFLAGS: -D warnings
 
 jobs:
+  branch-policy:
+    name: branch policy
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Only release/* and hotfix/* may target main
+        env:
+          BASE: ${{ github.base_ref }}
+          HEAD: ${{ github.head_ref }}
+        run: |
+          if [ "$BASE" = "main" ]; then
+            case "$HEAD" in
+              release/*|hotfix/*) echo "ok: $HEAD -> main" ;;
+              *) echo "::error::PRs into main must come from release/* or hotfix/* (got $HEAD). Target develop instead."; exit 1 ;;
+            esac
+          fi
+
   check:
     name: fmt, clippy, test
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
       # Docker is available on GitHub runners, so the Dev Service tests run too.
       - run: cargo test --workspace --all-features
+      # The messaging test picks NATS by default; run it against Kafka as well.
+      - run: cargo test -p phurax --all-features --test messaging
+        env:
+          PHURAX_IT_BROKER: kafka
+      - run: cargo test -p phurax --all-features --test messaging publish_consume_and_dead_letter
+        env:
+          PHURAX_IT_BROKER: nats
+          PHURAX_IT_JETSTREAM: "1"
       # Compiler diagnostics depend on the feature set; check them with the defaults.
       - run: cargo test -p phurax --test ui
+      - run: cargo test -p phurax --features postgres --test ui_postgres
+
+  databases:
+    name: database ${{ matrix.db }}
+    runs-on: ubuntu-latest
+    # `--all-features` builds the facade against PostgreSQL (the first
+    # database feature wins); every other backend is checked here on its own.
+    strategy:
+      fail-fast: false
+      matrix:
+        db: [postgres, mysql, sqlite, mssql, oracle, mongodb, cassandra]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: ${{ matrix.db }}
+      - name: Oracle Instant Client
+        if: matrix.db == 'oracle'
+        run: |
+          sudo apt-get update && sudo apt-get install -y libaio1t64 unzip
+          sudo ln -sf /usr/lib/x86_64-linux-gnu/libaio.so.1t64 /usr/lib/x86_64-linux-gnu/libaio.so.1
+          # A fixed version with its SHA-256: never whatever "latest" is today.
+          # To update: download the new versioned zip, compute its sha256sum
+          # and change all three values.
+          IC_URL=https://download.oracle.com/otn_software/linux/instantclient/2326200/instantclient-basiclite-linux.x64-23.26.2.0.0.zip
+          IC_SHA256=c5e97765e633ad02597b8274c35efe5c10bd249a3285e34ee58fa7b318243225
+          IC_DIR=instantclient_23_26
+          curl -fsSLo /tmp/ic.zip "$IC_URL"
+          echo "$IC_SHA256  /tmp/ic.zip" | sha256sum --strict -c -
+          sudo unzip -q /tmp/ic.zip -d /opt/oracle
+          test -d "/opt/oracle/$IC_DIR"
+          echo "LD_LIBRARY_PATH=/opt/oracle/$IC_DIR" >> "$GITHUB_ENV"
+      - name: Clippy with ${{ matrix.db }}
+        env:
+          DB: ${{ matrix.db }}
+        run: |
+          FEATURES="$DB,devservices,testing,security"
+          if [ "$DB" != cassandra ]; then FEATURES="$FEATURES,nats"; fi
+          cargo clippy -p phurax --no-default-features --features "$FEATURES" --all-targets -- -D warnings
+      - name: Conformance test on ${{ matrix.db }}
+        env:
+          DB: ${{ matrix.db }}
+        run: cargo test -p phurax --no-default-features --features "$DB,devservices,testing" --test db
+      - name: Tests specific to ${{ matrix.db }}
+        if: hashFiles(format('crates/phurax/tests/db_{0}.rs', matrix.db)) != ''
+        env:
+          DB: ${{ matrix.db }}
+        run: cargo test -p phurax --no-default-features --features "$DB,devservices,testing" --test "db_$DB"
+      # Times must not depend on the machine's time zone (Oracle sessions run
+      # in UTC; the driver reports the client's offset).
+      - name: Time zone independence on ${{ matrix.db }}
+        if: matrix.db == 'oracle'
+        env:
+          DB: ${{ matrix.db }}
+          TZ: Asia/Kolkata
+        run: cargo test -p phurax --no-default-features --features "$DB,devservices,testing" --test db --test "db_$DB"
 
   msrv:
     name: minimum supported Rust version
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@1.94
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo check --workspace --all-features
+      # The version comes from Cargo.toml: one pinned as an action was replaced
+      # by an update with the newest stable Rust, and the job checked nothing.
+      - name: Install the rust-version of Cargo.toml
+        run: |
+          version="$(sed -n 's/^rust-version = "\([0-9.]*\)"$/\1/p' Cargo.toml)"
+          test -n "$version"
+          rustup toolchain install "$version" --profile minimal --no-self-update
+          echo "RUSTUP_TOOLCHAIN=$version" >> "$GITHUB_ENV"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Check that it is the one in use
+        run: |
+          rustc --version
+          rustc --version | grep -F "rustc $RUSTUP_TOOLCHAIN."
+      # --locked: the reviewed Cargo.lock has to build with it.
+      - run: cargo check --workspace --all-features --locked
 
   supply-chain:
     name: advisories, licenses, SBOM
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: EmbarkStudios/cargo-deny-action@v2
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - run: cargo run -p cargo-phurax -- phurax sbom
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: sbom
           path: sbom.cdx.json
+
+  images:
+    name: container images
+    # Both platforms of the release, each on its own kind of machine.
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        example: [hello, users]
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Build (not pushed)
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: examples/Dockerfile
+          build-args: EXAMPLE=${{ matrix.example }}
+          push: false
+          load: true
+          tags: phurax-${{ matrix.example }}:ci
+      - name: Runs as non-root and answers health checks
+        env:
+          EXAMPLE: ${{ matrix.example }}
+        run: |
+          test "$(docker inspect "phurax-$EXAMPLE:ci" --format '{{.Config.User}}')" = "nonroot:nonroot"
+          if [ "$EXAMPLE" = hello ]; then
+            docker run -d --name app -p 127.0.0.1:8080:8080 "phurax-$EXAMPLE:ci"
+            for i in $(seq 1 30); do curl -fsS localhost:8080/q/health/live && break; sleep 1; done
+            curl -fsS localhost:8080/q/health/ready
+            docker rm -f app
+          fi

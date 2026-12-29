@@ -1,38 +1,47 @@
+<p align="center">
+  <img src="assets/phurax-logo.png" alt="Phurax logo: an armoured crab next to #[phurax]" width="540">
+</p>
+
 # Phurax
 
-**Meet Phurax – the cloud-native, security-first enterprise framework for Rust that AI agents love to work with.**
+**The cloud-native, security-first enterprise framework for Rust that AI agents love to work with.**
 
-Phurax brings the developer experience of [Quarkus](https://quarkus.io) to Rust: declarative REST
-endpoints, dependency injection, typed configuration, Dev Services, a hot-restarting dev mode and
-extensions you switch on with one command. It is built on the crates you already trust – Tokio,
-Axum, Tower, Serde, SQLx – and adds what Rust lacks: one integrated, opinionated stack.
+Declarative REST endpoints, dependency injection, typed configuration, Dev Services and a
+hot-restarting dev mode, built on Tokio, hyper, Serde and SQLx.
 
-What sets it apart is security. Rust's memory safety is the foundation, not the whole promise:
-
-- **Deny by default, checked by the compiler.** An endpoint without an access rule does not build.
-- **Hardened authentication out of the box.** OIDC/JWT with algorithm pinning, issuer and expiry checks.
-- **Visible attack surface.** A Security Dev UI and `cargo phurax routes` list every endpoint and who may call it.
-- **Audit logging** with one attribute, **SBOM** generation and **dependency audits** in the CLI.
+- **Deny by default, checked by the compiler.** An endpoint without an access rule
+  [does not build](docs/security.md).
+- **Hardened authentication.** [OIDC/JWT and DPoP](docs/authentication.md),
+  [sessions and passkeys](docs/sessions.md), [API keys](docs/api-keys.md), [mTLS](docs/tls.md).
+- **Security reviews from the code.** A [threat model](docs/threat-model.md), a
+  [data map](docs/data-classification.md), an [API diff](docs/api-diff.md) and
+  [SBOM and CBOM](docs/audit.md) from the CLI.
+- **AI with guard rails.** [MCP tools](docs/mcp.md) under the same access rules, and an
+  [LLM gateway](docs/llm.md) with PII redaction and tenant budgets.
+- **Production behaviour built in.** [Idempotency keys](docs/idempotency.md),
+  [load shedding](docs/load-shedding.md), [tracing](docs/opentelemetry.md) and a signed
+  [audit trail](docs/audit-trail.md).
 
 > Status: early (0.1). APIs may still change. Feedback and contributions are welcome.
 
 ## Quickstart
 
 ```sh
-cargo install --git https://github.com/phr4nky/phurax cargo-phurax
-cargo phurax new hello
+cargo install --locked --git https://github.com/phr4nky/phurax cargo-phurax
+cargo-phurax new hello
 cd hello
-cargo phurax dev          # http://127.0.0.1:8080/hello/world
+cargo-phurax dev          # http://127.0.0.1:8080/hello/world, restarts on every change
 ```
 
-`cargo phurax dev` rebuilds and restarts on every change. Add capabilities as you need them:
+Add capabilities as you need them:
 
 ```sh
-cargo phurax add postgres oidc openapi
+cargo-phurax add postgres oidc openapi
 ```
 
-In dev and test, Postgres and Keycloak now start automatically in Docker (Dev Services). No
-setup, no `docker-compose.yml`.
+In dev and test, Postgres and Keycloak then start in Docker by themselves
+([Dev Services](docs/dev-services.md)). Always call the CLI as `cargo-phurax`, not
+`cargo phurax`: [why, and how to pin a version](docs/install.md).
 
 ## A tour in one file
 
@@ -89,203 +98,30 @@ async fn main() {
 That is the whole application: routing, JSON, DI, database access, authentication, role checks,
 audit trail, problem-details errors, health checks, metrics and an OpenAPI document.
 
-## Coming from Quarkus
+## Documentation
 
-| Quarkus                         | Phurax                                              |
-|---------------------------------|-----------------------------------------------------|
-| CDI / ArC `@ApplicationScoped`  | `#[service]`, `#[inject]` (resolved at startup, checked at compile time) |
-| JAX-RS `@Path`, `@GET`          | `#[controller("/path")]`, `#[get("/{id}")]`         |
-| `@RolesAllowed`, `@Authenticated`, `@PermitAll` | the same names – but mandatory          |
-| MicroProfile Config, `%dev.` profiles | `phurax.toml` with `[dev]`/`[test]`/`[prod]`, `PHURAX_*` env vars |
-| `@ConfigMapping`                | `#[config("prefix")]` struct                        |
-| Hibernate Panache               | `#[derive(Entity)]` + `Repository<T>`               |
-| Dev Services                    | Dev Services (Postgres, Redis, Keycloak)            |
-| `quarkus dev`                   | `cargo phurax dev`                                  |
-| `quarkus ext add`               | `cargo phurax add`                                  |
-| SmallRye Health / Metrics       | `/q/health/live`, `/q/health/ready`, `/q/metrics`   |
-| SmallRye OpenAPI                | `/q/openapi`, `/q/swagger-ui`                       |
-| GraalVM native image            | not needed – it's Rust                              |
+| Area | Pages |
+|---|---|
+| **Start** | [Installing the CLI](docs/install.md) · [Configuration](docs/configuration.md) · [Secrets](docs/secrets.md) · [Feature flags](docs/feature-flags.md) · [Dev Services](docs/dev-services.md) · [Testing](docs/testing.md) · [Extensions](docs/extensions.md) |
+| **Security** | [Security model](docs/security.md) · [Authentication](docs/authentication.md) · [Permissions](docs/permissions.md) · [Multi-tenancy](docs/multi-tenancy.md) · [API keys](docs/api-keys.md) · [Sessions and passkeys](docs/sessions.md) · [Signed URLs](docs/signed-urls.md) · [TLS and mTLS](docs/tls.md) · [HTTP hardening](docs/http-hardening.md) · [Field encryption](docs/field-encryption.md) |
+| **Evidence and reviews** | [Audit and supply chain](docs/audit.md) · [Audit trail](docs/audit-trail.md) · [Security events](docs/security-events.md) · [Data classification](docs/data-classification.md) · [Threat model](docs/threat-model.md) · [API changes](docs/api-diff.md) |
+| **APIs** | [gRPC](docs/grpc.md) · [GraphQL](docs/graphql.md) · [WebSockets and SSE](docs/websockets.md) · [HTTP/3 and WebTransport](docs/http3.md) · [REST client](docs/rest-client.md) · [File uploads](docs/uploads.md) |
+| **Endpoint behaviour** | [Validation](docs/validation.md) · [Pagination](docs/pagination.md) · [Middleware](docs/middleware.md) · [Idempotent requests](docs/idempotency.md) · [Conditional requests](docs/conditional-requests.md) · [Load shedding](docs/load-shedding.md) · [Retiring endpoints](docs/api-deprecation.md) |
+| **AI in your application** | [MCP](docs/mcp.md) · [LLM gateway](docs/llm.md) · [AI governance](docs/ai-governance.md) · [Agents](docs/llm-agents.md) · [Knowledge (RAG)](docs/knowledge.md) · [Evaluation](docs/evaluation.md) |
+| **Data and messaging** | [Databases](docs/databases.md) · [Messaging](docs/messaging.md) · [Transactional outbox](docs/outbox.md) · [Background tasks](docs/tasks.md) · [Scheduled jobs](docs/scheduled-jobs.md) · [Webhooks](docs/webhooks.md) · [Mail](docs/mail.md) · [Caching](docs/caching.md) · [Fault tolerance](docs/fault-tolerance.md) |
+| **Operations** | [OpenTelemetry](docs/opentelemetry.md) · [Container images](docs/containers.md) · [Kubernetes](docs/kubernetes.md) · [Enterprise environments](docs/enterprise.md) |
+| **For coding agents** | [Skill and verify](docs/agents.md) · [Crates](docs/crates.md) |
 
-## Security model
-
-### Deny by default, at compile time
-
-Every endpoint must say who may call it. Forgetting it is a build error, not a vulnerability:
-
-```text
-error: endpoint `list` declares no access rule. Phurax is deny-by-default: add #[permit_all],
-       #[authenticated] or #[roles_allowed("role")] to the method (or after #[controller] on the impl block)
-```
-
-The compiler also rejects path placeholders without a matching parameter, two conflicting access
-rules, role checks without an authentication mechanism, and injection of types that are not
-components – each with a message that says how to fix it.
-
-### Authentication
-
-The `oidc` extension verifies bearer tokens against your identity provider's JWKS:
-
-- only asymmetric algorithms (RS\*, PS\*, ES\*, EdDSA) – `HS*` and `none` are rejected, which rules
-  out algorithm-confusion attacks;
-- issuer, expiry and not-before always checked; audience when configured;
-- an invalid token is rejected even on public endpoints (no silent downgrade to anonymous);
-- key rotation handled with a rate-limited JWKS refresh;
-- roles and tenant read from configurable claims (Keycloak defaults).
-
-The handler receives the caller as a typed `Principal` parameter.
-
-### Errors that do not leak
-
-Handlers return `phurax::Result<T>`. Client errors become RFC 9457 problem-details responses.
-Internal errors are logged with an error id; the client only gets the id.
-
-### Audit, attack surface, supply chain
-
-- `#[audited]` writes one structured event per request (who, what, outcome) to the tracing target
-  `phurax::audit`.
-- `/q/dev/security` (dev profile) and `cargo phurax routes [--json]` show every endpoint with its rule.
-- `cargo phurax sbom` writes a CycloneDX SBOM; `cargo phurax audit` runs `cargo deny`/`cargo audit`.
-- `Repository::find` only accepts SQL clauses as string literals; values always go through `bind`.
-- Dev Service ports bind to `127.0.0.1`; the server binds to `127.0.0.1` in dev/test.
-
-See [SECURITY.md](SECURITY.md) for reporting vulnerabilities.
-
-## Built for AI agents (and humans)
-
-Phurax is deliberately easy for coding agents to get right:
-
-- **One way to do things.** Services, controllers, config, persistence – each has a single idiom.
-- **Errors explain the fix.** Compile and startup errors name the attribute, property or environment
-  variable to add.
-- **Machine-readable introspection.** `cargo phurax routes --json`, `/q/openapi`,
-  `/q/dev/security.json`.
-- **Guard rails instead of guidelines.** An agent cannot forget authorization; the build fails.
-- **Instructions included.** Every generated project has an `AGENTS.md`; this repository has
-  [AGENTS.md](AGENTS.md) and [llms.txt](llms.txt).
-
-## Extensions
-
-Enable with `cargo phurax add <name>` (or Cargo features of `phurax`):
-
-| Name            | Gives you                                                                 |
-|-----------------|---------------------------------------------------------------------------|
-| `observability` | (default) logs (pretty in dev, JSON in prod), `/q/health/*`, `/q/metrics` |
-| `postgres`      | `Db`, `#[derive(Entity)]`, `Repository<T>`, migrations at startup          |
-| `redis`         | injectable `Redis` client                                                 |
-| `oidc`          | bearer-token authentication, `#[authenticated]`, `#[roles_allowed]`       |
-| `openapi`       | `/q/openapi`, `/q/swagger-ui`; schemas for types with `#[derive(JsonSchema)]` |
-| `devservices`   | Docker containers for Postgres, Redis, Keycloak in dev and test            |
-| `testing`       | `TestApp`, `TestIdentity`                                                 |
-
-## Configuration
-
-```toml
-# phurax.toml
-[app]
-greeting = "Hello"
-
-[db]
-max_connections = 20
-
-[auth.oidc]
-issuer = "https://idp.example.com/realms/main"
-audience = "my-api"
-
-[dev]
-app.greeting = "Hello from dev mode"
-```
-
-Read a section with a typed struct:
-
-```rust
-#[config("app")]
-pub struct AppConfig {
-    pub greeting: String,
-}
-```
-
-Priority: file < profile section < environment (`PHURAX_DB__URL` sets `db.url`). The profile comes
-from `PHURAX_PROFILE` (`dev`, `test`, `prod`; default `prod`). Missing properties stop the startup
-with the name of the variable to set.
-
-| Key                    | Default                                  |
-|------------------------|------------------------------------------|
-| `server.host`          | `127.0.0.1` (dev/test), `0.0.0.0` (prod) |
-| `server.port`          | `8080` (random in test)                  |
-| `log.level` / `log.format` | `info` / `pretty` (dev/test), `json` (prod) |
-| `db.url`               | Dev Service in dev/test                  |
-| `db.migrate_at_start`  | `true` in dev/test, `false` in prod      |
-| `redis.url`            | Dev Service in dev/test                  |
-| `auth.oidc.issuer`     | Keycloak Dev Service in dev/test         |
-| `devservices.enabled`  | `true`                                   |
-
-## Dev Services
-
-With the `devservices` feature and Docker running, missing infrastructure starts by itself in dev
-and test:
-
-| Service  | Image                          | Notes                                             |
-|----------|--------------------------------|---------------------------------------------------|
-| Postgres | `postgres:17-alpine`           | sets `db.url`                                     |
-| Redis    | `redis:7-alpine`               | sets `redis.url`                                  |
-| Keycloak | `quay.io/keycloak/keycloak:26.4` | realm `phurax`, client `phurax-app`, users `alice/alice` (admin, user) and `bob/bob` (user) |
-
-Containers are reused across restarts. Remove them with
-`docker rm -f $(docker ps -aq --filter label=phurax.devservice)`.
-
-Get a token for the dev realm:
-
-```sh
-curl -s -d grant_type=password -d client_id=phurax-app -d username=alice -d password=alice \
-  http://localhost:<port>/realms/phurax/protocol/openid-connect/token
-```
-
-## Testing
-
-```rust
-use phurax::testing::{TestApp, TestIdentity, TEST_USER_HEADER};
-
-#[phurax::test]
-async fn admins_can_create_users() {
-    let app = TestApp::start_with(Phurax::builder().without("oidc").extension(TestIdentity)).await;
-    let resp = reqwest::Client::new()
-        .post(app.url("/api/users"))
-        .header(TEST_USER_HEADER, "alice; admin")
-        .json(&serde_json::json!({ "name": "Ada", "email": "ada@example.com" }))
-        .send().await.unwrap();
-    assert_eq!(resp.status(), 201);
-}
-```
-
-`TestApp` runs the real application on a random port in the `test` profile, with Dev Services.
-`TestIdentity` refuses to start outside the `test` profile.
-
-## Repository layout
-
-| Crate                 | Purpose                                                  |
-|-----------------------|----------------------------------------------------------|
-| `phurax`              | the facade applications depend on; features = extensions |
-| `phurax-core`         | config, DI container, errors, security model, extension API |
-| `phurax-macros`       | `#[service]`, `#[controller]`, `#[derive(Entity)]`, …     |
-| `phurax-web`          | router assembly, responses, server, Security Dev UI      |
-| `phurax-security`     | OIDC / JWT                                               |
-| `phurax-sqlx`         | Postgres, entities, repositories                         |
-| `phurax-redis`        | Redis                                                    |
-| `phurax-openapi`      | OpenAPI and Swagger UI                                   |
-| `phurax-observability`| logging, health, metrics                                 |
-| `phurax-devservices`  | Docker-based Dev Services                                |
-| `cargo-phurax`        | the CLI                                                  |
-| `examples/hello`      | minimal application                                      |
-| `examples/users`      | Postgres, Redis, OIDC, OpenAPI                           |
+The project's own rules: [security policy](SECURITY.md), [enterprise use](ENTERPRISE.md),
+[contributing](CONTRIBUTING.md), [changelog](CHANGELOG.md). For coding agents:
+[AGENTS.md](AGENTS.md) and [llms.txt](llms.txt).
 
 ## Roadmap
 
-- Multi-tenancy with enforced tenant isolation in repositories
-- Policy engine (attribute-based rules next to roles)
-- Build provenance (SLSA) for released binaries
-- Messaging extension (Kafka/NATS) with Dev Services
-- AI security extensions: MCP server support, prompt-injection guards, tool-call authorization
-- Full Dev UI (configuration, components, Dev Services)
+Next:
+
+- **Security**
+  - Post-quantum passkeys, once browsers and authenticators offer them
 
 ## License
 

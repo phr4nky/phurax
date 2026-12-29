@@ -1,0 +1,13 @@
+error[E0277]: `Plain` is not a middleware
+  --> tests/ui/with_not_a_middleware.rs:15:12
+   |
+15 |     #[with(Plain)]
+   |            ^^^^^ named in #[with(…)]
+   |
+help: the trait `Middleware` is not implemented for `Plain`
+  --> tests/ui/with_not_a_middleware.rs:5:1
+   |
+ 5 | struct Plain;
+   | ^^^^^^^^^^^^
+   = note: add `#[middleware] impl Middleware for Plain { async fn handle(&self, req: Request, next: Next) -> Result<Response> { … } }`
+   = note: required for the cast from `Arc<Plain>` to `Arc<(dyn Middleware + 'static)>`

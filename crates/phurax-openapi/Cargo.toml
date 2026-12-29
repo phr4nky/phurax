@@ -7,14 +7,18 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true
+readme = "../README.md"
 
 [dependencies]
 phurax-core.workspace = true
 phurax-web.workspace = true
 async-trait.workspace = true
-axum.workspace = true
+phurax-http.workspace = true
 schemars.workspace = true
 serde_json.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt"] }
 
 [lints]
 workspace = true

@@ -90,6 +90,8 @@ pub struct Config {
     root: Table,
     profile: Profile,
     source: Option<PathBuf>,
+    /// Keys whose values came from a secret source.
+    secret_keys: std::collections::BTreeSet<String>,
 }
 
 impl Config {
@@ -137,6 +139,7 @@ impl Config {
             root: base,
             profile,
             source: None,
+            secret_keys: Default::default(),
         })
     }
 
@@ -146,7 +149,19 @@ impl Config {
             root: Table::new(),
             profile,
             source: None,
+            secret_keys: Default::default(),
         }
+    }
+
+    /// Marks `key` as secret: its value is never shown (Dev UI).
+    pub fn mark_secret(&mut self, key: &str) {
+        self.secret_keys.insert(key.to_string());
+    }
+
+    /// `true` if the value of `key` is secret: by its name
+    /// ([`is_secret_key`]) or because it came from a secret source.
+    pub fn is_secret(&self, key: &str) -> bool {
+        is_secret_key(key) || self.secret_keys.contains(key)
     }
 
     /// The active profile.
@@ -215,8 +230,12 @@ impl Config {
         };
         value
             .map(|v| {
-                v.try_into::<T>()
-                    .map_err(|e| Error::config(format!("invalid value for `{key}`: {e}")))
+                v.try_into::<T>().map_err(|e| {
+                    Error::config(format!(
+                        "invalid value for `{key}`: {}",
+                        redact(&e.to_string())
+                    ))
+                })
             })
             .transpose()
     }
@@ -233,8 +252,9 @@ impl Config {
         };
         value.try_into::<T>().map_err(|e| {
             Error::config(format!(
-                "invalid configuration section `{key}`: {e} (set it in phurax.toml under [{key}] \
+                "invalid configuration section `{key}`: {} (set it in phurax.toml under [{key}] \
                  or via {}__<FIELD>)",
+                redact(&e.to_string()),
                 env_name(key)
             ))
         })
@@ -243,6 +263,27 @@ impl Config {
     /// Reads a property or returns `default`.
     pub fn get_or<T: DeserializeOwned>(&self, key: &str, default: T) -> Result<T> {
         Ok(self.get_opt(key)?.unwrap_or(default))
+    }
+
+    /// All leaf properties as `(dotted.key, value)`, sorted by key.
+    pub fn entries(&self) -> Vec<(String, Value)> {
+        fn walk(prefix: &str, table: &Table, out: &mut Vec<(String, Value)>) {
+            for (k, v) in table {
+                let key = if prefix.is_empty() {
+                    k.clone()
+                } else {
+                    format!("{prefix}.{k}")
+                };
+                match v {
+                    Value::Table(t) => walk(&key, t, out),
+                    other => out.push((key, other.clone())),
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk("", &self.root, &mut out);
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
     }
 
     /// Sets a property (highest priority). Used by Dev Services to inject
@@ -264,9 +305,237 @@ impl Config {
     }
 }
 
+/// `true` for keys whose values are secrets (`password`, `secret`, `token`,
+/// `key`, `credential`, `hmac`, `signing`, `salt`, `dsn`, `authorization`,
+/// `cookie`, …) and for every entry of a key ring such as
+/// `[signed_urls.keys]`, `[pagination.keys]` or `[encryption.keys]` (the entry
+/// name is only the key id). Such values are never shown in the Dev UI.
+pub fn is_secret_key(key: &str) -> bool {
+    const MARKERS: [&str; 24] = [
+        "password",
+        "passwd",
+        "secret",
+        "token",
+        "credential",
+        "private",
+        "apikey",
+        "api_key",
+        "api-key",
+        // Key material and values that act as credentials under other names:
+        // MAC and signing keys, salts and peppers, DSNs (Sentry: a URL whose
+        // user is the key), header values sent to upstreams.
+        "hmac",
+        "signing",
+        "salt",
+        "pepper",
+        "dsn",
+        "authorization",
+        "cookie",
+        "bearer",
+        "connection_string",
+        "connectionstring",
+        // Client libraries' settings that hold key material or logins
+        // (`messaging.kafka."ssl.key.pem"`, `"sasl.jaas.config"`).
+        ".pem",
+        "jaas",
+        "oauthbearer",
+        "keystore",
+        "passphrase",
+    ];
+    let k = key.to_ascii_lowercase();
+    MARKERS.iter().any(|m| k.contains(m))
+        || k.split(['.', '"']).any(|segment| {
+            segment == "key" || segment.ends_with("_key") || segment.ends_with("-key")
+        })
+        || is_key_ring_entry(&k)
+}
+
+/// `true` for a URL query parameter whose value is a credential
+/// (`password=`, `sslpassword=`, `token=`, `X-Amz-Signature=`, …).
+fn is_secret_param(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    is_secret_key(&n)
+        || [
+            "pass",
+            "pwd",
+            "sig",
+            "signature",
+            "auth",
+            "credential",
+            "key",
+        ]
+        .iter()
+        .any(|m| n == *m || n.ends_with(m))
+}
+
+/// `true` for an entry below a `keys` / `…_keys` table (`signed_urls.keys.k1`):
+/// its name is a key id, its value the key material.
+pub fn is_key_ring_entry(key: &str) -> bool {
+    let mut parents = key.split('.').rev().skip(1);
+    parents.any(|p| p.eq_ignore_ascii_case("keys") || p.to_ascii_lowercase().ends_with("_keys"))
+}
+
+/// Masks the credentials of a URL: the password in
+/// `postgres://user:pw@host/db`, a userinfo without a colon (a token, as in
+/// `https://TOKEN@host/repo`), and the values of query parameters such as
+/// `?password=…`, `?sslpassword=…` or `?token=…`.
+///
+/// The user information ends at the *last* `@`: a password may contain `/`,
+/// `?`, `#` or `@`, so cutting at those first would leak it. Everything
+/// before that `@` is hidden except a plain user name (text before the
+/// first `:` without `/`, `?` or `#`). So a URL with an `@` in its path or
+/// query may be masked more than needed, never less: when that `@` sits in
+/// the query, credential parameters after it are masked too.
+pub fn mask_url_password(value: &str) -> String {
+    let Some(scheme_end) = value.find("://") else {
+        return value.to_string();
+    };
+    let scheme = &value[..scheme_end];
+    let mut rest = &value[scheme_end + 3..];
+    let mut out = format!("{scheme}://");
+    // Set when the cut at the last `@` fell inside a query: what follows
+    // it is still query.
+    let mut in_query = false;
+    if let Some(at) = rest.rfind('@') {
+        let userinfo = &rest[..at];
+        let user = userinfo
+            .split_once(':')
+            .map(|(user, _)| user)
+            .filter(|user| !user.contains(['/', '?', '#']));
+        match user {
+            Some(user) => {
+                out.push_str(user);
+                out.push_str(":***");
+            }
+            None => out.push_str("***"),
+        }
+        out.push('@');
+        in_query = userinfo.contains('?') && !userinfo.contains('#');
+        rest = &rest[at + 1..];
+    }
+    let query_start = match rest.find('?') {
+        Some(q) => q + 1,
+        None if in_query && !rest.starts_with('#') => 0,
+        None => {
+            out.push_str(rest);
+            return out;
+        }
+    };
+    out.push_str(&rest[..query_start]);
+    let (query, fragment) = match rest[query_start..].find('#') {
+        Some(h) => (
+            &rest[query_start..query_start + h],
+            &rest[query_start + h..],
+        ),
+        None => (&rest[query_start..], ""),
+    };
+    let params: Vec<String> = query
+        .split('&')
+        .map(|pair| match pair.split_once('=') {
+            Some((name, _)) if is_secret_param(name) => format!("{name}=***"),
+            _ => pair.to_string(),
+        })
+        .collect();
+    out.push_str(&params.join("&"));
+    out.push_str(fragment);
+    out
+}
+
 /// The environment variable name for a config key: `db.url` → `PHURAX_DB__URL`.
 pub fn env_name(key: &str) -> String {
     format!("PHURAX_{}", key.replace('.', "__").to_ascii_uppercase())
+}
+
+/// Removes the offending value from a deserialization error. Serde quotes
+/// it (`invalid type: integer `123`, expected a string`, `invalid type:
+/// string "s3cr3t", expected u16`, `unknown variant `s3cr3t`, expected …`),
+/// and configuration values are often secrets that must not end up in
+/// startup logs.
+fn redact(msg: &str) -> String {
+    let msg = redact_quoted(msg);
+    let msg = redact_variant(&msg);
+    redact_backticked(&msg)
+}
+
+/// `string "…"` (serde's `Unexpected::Str` and friends): the quoted value
+/// goes, with escaped quotes inside it.
+fn redact_quoted(msg: &str) -> String {
+    let mut out = String::with_capacity(msg.len());
+    let mut rest = msg;
+    while let Some(i) = ["string \"", "character \""]
+        .iter()
+        .filter_map(|m| rest.find(m).map(|i| i + m.len()))
+        .min()
+    {
+        out.push_str(&rest[..i - 1]);
+        out.push_str("`<redacted>`");
+        let value = &rest[i..];
+        let mut end = value.len();
+        let mut escaped = false;
+        for (j, c) in value.char_indices() {
+            match c {
+                '\\' if !escaped => escaped = true,
+                '"' if !escaped => {
+                    end = j + 1;
+                    break;
+                }
+                _ => escaped = false,
+            }
+        }
+        rest = &value[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// `unknown variant `…`, expected …`: the name came from the configuration
+/// value.
+fn redact_variant(msg: &str) -> String {
+    let mut out = String::with_capacity(msg.len());
+    let mut rest = msg;
+    // (`unknown field` names a key, which the operator needs to see.)
+    while let Some(i) = rest
+        .find("unknown variant `")
+        .map(|i| i + "unknown variant `".len())
+    {
+        out.push_str(&rest[..i - 1]);
+        let Some(close) = rest[i..].find('`') else {
+            out.push_str("`<redacted>`");
+            rest = "";
+            break;
+        };
+        out.push_str("`<redacted>`");
+        rest = &rest[i + close + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn redact_backticked(msg: &str) -> String {
+    let mut out = String::with_capacity(msg.len());
+    let mut rest = msg;
+    while let Some(pos) = ["invalid type: ", "invalid value: ", "invalid length "]
+        .iter()
+        .filter_map(|m| rest.find(m).map(|i| (i, m.len())))
+        .min()
+    {
+        let (i, len) = pos;
+        out.push_str(&rest[..i + len]);
+        rest = &rest[i + len..];
+        // Copy the kind ("integer", "string" …) up to the opening backtick.
+        let Some(open) = rest.find('`') else { break };
+        if rest[..open].contains(',') {
+            continue;
+        }
+        let Some(close) = rest[open + 1..].find('`') else {
+            break;
+        };
+        out.push_str(&rest[..open]);
+        out.push_str("`<redacted>`");
+        rest = &rest[open + 1 + close + 1..];
+    }
+    out.push_str(rest);
+    out
 }
 
 fn parse_env_value(raw: &str) -> Value {
@@ -292,6 +561,130 @@ fn merge(base: &mut Table, other: Table) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn secrets_are_recognised_and_masked() {
+        assert!(is_secret_key("auth.oidc.client_secret"));
+        assert!(is_secret_key("db.password"));
+        assert!(is_secret_key("payment.api_key"));
+        assert!(is_secret_key("signing.key"));
+        assert!(!is_secret_key("server.port"));
+        assert!(!is_secret_key("app.keyboard_layout"));
+        // Key rings: the entry name is only the key id.
+        assert!(is_secret_key("signed_urls.keys.k1"));
+        assert!(is_secret_key("pagination.keys.p1"));
+        assert!(is_secret_key("encryption.keys.2026"));
+        assert!(!is_secret_key("pagination.current"));
+        assert!(!is_secret_key("app.keys"));
+        assert_eq!(
+            mask_url_password("postgres://app:s3cr3t@localhost:5432/app"),
+            "postgres://app:***@localhost:5432/app"
+        );
+        assert_eq!(
+            mask_url_password("redis://localhost:6379"),
+            "redis://localhost:6379"
+        );
+        // An `@` in the path: masked more than needed, never less.
+        assert_eq!(mask_url_password("http://h/p@x"), "http://***@x");
+        // A userinfo that is only a token.
+        assert_eq!(
+            mask_url_password("https://ghp_MARKER@github.com/o/r.git"),
+            "https://***@github.com/o/r.git"
+        );
+        assert_eq!(
+            mask_url_password("redis://MARKER@cache:6379"),
+            "redis://***@cache:6379"
+        );
+        // An `@` in the query after (or before) a credential parameter.
+        for url in [
+            "postgres://h/db?password=MARKER&user=a@b",
+            "postgres://h/db?user=a@b&password=MARKER",
+            "postgres://h/db?user=a@b&password=MARKER#f",
+            "postgres://u:p@h/db?mail=a@b&token=MARKER",
+            "postgres://u@h/db?mail=a@b?password=MARKER",
+        ] {
+            let masked = mask_url_password(url);
+            assert!(!masked.contains("MARKER"), "{url} -> {masked}");
+        }
+        assert_eq!(
+            mask_url_password("postgres://h/db?user=a@b&password=MARKER"),
+            "postgres://***@b&password=***"
+        );
+        // Passwords with delimiters: nothing of them is shown.
+        for (url, shown) in [
+            (
+                "postgres://app:abc/def@db:5432/x",
+                "postgres://app:***@db:5432/x",
+            ),
+            (
+                "postgres://app:abc?def@db:5432/x",
+                "postgres://app:***@db:5432/x",
+            ),
+            (
+                "postgres://app:abc#def@db:5432/x",
+                "postgres://app:***@db:5432/x",
+            ),
+            (
+                "postgres://app:a@b/c?d#e@db:5432/x",
+                "postgres://app:***@db:5432/x",
+            ),
+        ] {
+            assert_eq!(mask_url_password(url), shown, "{url}");
+        }
+        // Credentials in the query.
+        assert_eq!(
+            mask_url_password("postgres://h/db?sslmode=require&password=MARKER"),
+            "postgres://h/db?sslmode=require&password=***"
+        );
+        assert_eq!(
+            mask_url_password("redis://h:6379?token=MARKER#x"),
+            "redis://h:6379?token=***#x"
+        );
+        assert_eq!(
+            mask_url_password("https://s3/b?X-Amz-Signature=MARKER&x=1"),
+            "https://s3/b?X-Amz-Signature=***&x=1"
+        );
+        // Keys of client libraries that hold key material.
+        assert!(is_secret_key("messaging.kafka.\"ssl.key.pem\""));
+        assert!(is_secret_key("messaging.kafka.ssl.key.pem"));
+        assert!(is_secret_key("messaging.kafka.sasl.jaas.config"));
+        assert!(is_secret_key("messaging.kafka.\"sasl.oauthbearer.config\""));
+        assert!(!is_secret_key("messaging.kafka.bootstrap.servers"));
+    }
+
+    #[test]
+    fn keys_named_after_other_credentials_are_secret() {
+        for key in [
+            "app.hmac",
+            "app.hmac_secret_value",
+            "app.signing",
+            "app.signing_material",
+            "app.salt",
+            "users.password_salt",
+            "app.pepper",
+            "sentry.dsn",
+            "app.database_dsn",
+            "rest_clients.crm.headers.authorization",
+            "rest_clients.crm.headers.Authorization",
+            "rest_clients.crm.headers.cookie",
+            "app.session_cookie",
+            "app.connection_string",
+            "app.bearer",
+        ] {
+            assert!(is_secret_key(key), "{key}");
+        }
+        for key in ["server.port", "auth.session.max_age_secs", "app.design"] {
+            assert!(!is_secret_key(key), "{key}");
+        }
+    }
+
+    #[test]
+    fn entries_are_flattened() {
+        let c =
+            Config::from_toml_str("a = 1\n[b]\nc = \"x\"\n[b.d]\ne = true", Profile::Dev).unwrap();
+        let keys: Vec<String> = c.entries().into_iter().map(|(k, _)| k).collect();
+        assert_eq!(keys, ["a", "b.c", "b.d.e"]);
+    }
+
     use super::*;
 
     const TOML: &str = r#"
@@ -302,6 +695,57 @@ mod tests {
         app.greeting = "hello dev"
         server.port = 9000
     "#;
+
+    #[test]
+    fn errors_do_not_echo_values() {
+        let msg = "invalid type: integer `987654321`, expected a string in `password`";
+        assert_eq!(
+            redact(msg),
+            "invalid type: integer `<redacted>`, expected a string in `password`"
+        );
+        assert!(!redact("invalid value: string `hunter2`, expected u16").contains("hunter2"));
+    }
+
+    #[test]
+    fn string_values_in_real_errors_are_redacted() {
+        // What serde really prints for a secret where a number, a bool or an
+        // enum is expected.
+        #[derive(Debug, serde::Deserialize)]
+        #[allow(dead_code)]
+        enum Mode {
+            Fast,
+            Slow,
+        }
+        #[derive(Debug, serde::Deserialize)]
+        #[allow(dead_code)]
+        struct Section {
+            port: Option<u16>,
+            enabled: Option<bool>,
+            mode: Option<Mode>,
+        }
+        for toml in [
+            "[s]\nport = \"MARKER-s3cr3t\"\n",
+            "[s]\nenabled = \"MARKER-s3cr3t\"\n",
+            "[s]\nmode = \"MARKER-s3cr3t\"\n",
+            "[s]\nport = \"MARKER-\\\"quoted\\\"-s3cr3t\"\n",
+        ] {
+            let c = Config::from_toml_str(toml, Profile::Prod).unwrap();
+            let err = c.get_section::<Section>("s").unwrap_err().to_string();
+            assert!(!err.contains("MARKER") && !err.contains("s3cr3t"), "{err}");
+            let err = c.get::<u16>("s.port").map(|_| ()).err();
+            if let Some(err) = err {
+                assert!(!err.to_string().contains("MARKER"), "{err}");
+            }
+        }
+        assert_eq!(
+            redact("invalid type: string \"pw, with comma\", expected u16"),
+            "invalid type: string `<redacted>`, expected u16"
+        );
+        assert_eq!(
+            redact("unknown variant `pw`, expected `fast` or `slow`"),
+            "unknown variant `<redacted>`, expected `fast` or `slow`"
+        );
+    }
 
     #[test]
     fn profile_table_overrides_base() {

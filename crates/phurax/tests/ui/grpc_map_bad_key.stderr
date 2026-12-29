@@ -1,0 +1,13 @@
+error: map keys are String, bool, i32, i64, u32 or u64 (protobuf allows no other keys)
+ --> tests/ui/grpc_map_bad_key.rs:8:28
+  |
+8 |     pub by_weight: HashMap<f64, String>,
+  |                            ^^^
+
+warning: unused import: `std::collections::HashMap`
+ --> tests/ui/grpc_map_bad_key.rs:1:5
+  |
+1 | use std::collections::HashMap;
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^
+  |
+  = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default

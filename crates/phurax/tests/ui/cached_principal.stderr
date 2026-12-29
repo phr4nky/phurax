@@ -1,0 +1,5 @@
+error: #[cached] does not key by `Principal`: pass what the result depends on (the subject, a `Tenant`)
+ --> tests/ui/cached_principal.rs:8:35
+  |
+8 |     async fn me(&self, principal: Principal) -> Result<String> {
+  |                                   ^^^^^^^^^

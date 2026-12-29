@@ -1,0 +1,7 @@
+error: `order` sorts global middleware: add `global`, or remove `order` and choose the order with #[with(A, B)]
+ --> tests/ui/middleware_order_without_global.rs:7:1
+  |
+7 | #[middleware(order = 3)]
+  | ^^^^^^^^^^^^^^^^^^^^^^^^
+  |
+  = note: this error originates in the attribute macro `middleware` (in Nightly builds, run with -Z macro-backtrace for more info)

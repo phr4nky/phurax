@@ -1,0 +1,5 @@
+error: mutation `remove_book` declares no access rule. Phurax is deny-by-default: add #[permit_all], #[authenticated], #[roles_allowed("role")] or #[permissions_allowed("resource:action")]
+  --> tests/ui/graphql_without_access_rule.rs:10:14
+   |
+10 |     async fn remove_book(&self, id: i64) -> Result<bool> {
+   |              ^^^^^^^^^^^

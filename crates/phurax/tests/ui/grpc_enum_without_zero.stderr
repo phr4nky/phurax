@@ -1,0 +1,5 @@
+error: a #[grpc_enum] needs a variant numbered 0, the value when the field is not set (protobuf requires it): e.g. `Unspecified = 0`. Unknown numbers from newer clients decode as it too
+ --> tests/ui/grpc_enum_without_zero.rs:4:10
+  |
+4 | pub enum State {
+  |          ^^^^^

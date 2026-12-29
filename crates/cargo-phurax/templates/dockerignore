@@ -1,0 +1,8 @@
+# Kept out of every Docker build context (`COPY . .`): build output, local
+# secrets and the private keys of `cargo-phurax pki`.
+/target
+.git
+.env
+.env.*
+/pki/
+**/*.key

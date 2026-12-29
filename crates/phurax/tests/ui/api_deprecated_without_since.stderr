@@ -1,0 +1,5 @@
+error: #[api_deprecated] needs since = "YYYY-MM-DD": the day the endpoint is (or will be) deprecated
+ --> tests/ui/api_deprecated_without_since.rs:8:3
+  |
+8 | #[api_deprecated(sunset = "2027-06-30")]
+  |   ^^^^^^^^^^^^^^

@@ -1,0 +1,5 @@
+error: RPC `ping` declares no access rule. Phurax is deny-by-default: add #[permit_all], #[authenticated], #[roles_allowed("role")] or #[permissions_allowed("resource:action")] to the method (or after #[grpc] on the impl block)
+ --> tests/ui/grpc_missing_access_rule.rs:9:14
+  |
+9 |     async fn ping(&self, request: Ping) -> Result<Ping> {
+  |              ^^^^

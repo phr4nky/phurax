@@ -1,0 +1,52 @@
+[package]
+name = "phurax-llm"
+description = "LLM gateway for Phurax: Anthropic and OpenAI-compatible models with tenant budgets, PII redaction, fallback, audit and metrics"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+readme = "../README.md"
+
+[package.metadata.docs.rs]
+all-features = true
+
+[features]
+## Token budgets shared by all instances through Redis (`[llm.budget] store = "redis"`).
+redis = ["dep:phurax-redis"]
+
+[dependencies]
+phurax-core.workspace = true
+phurax-client.workspace = true
+phurax-ai.workspace = true
+base64 = "0.23"
+phurax-web.workspace = true
+futures-util.workspace = true
+phurax-http.workspace = true
+phurax-redis = { workspace = true, optional = true }
+aho-corasick = "1"
+anyhow.workspace = true
+async-trait.workspace = true
+inventory.workspace = true
+metrics.workspace = true
+regex.workspace = true
+regex-syntax.workspace = true
+schemars.workspace = true
+serde.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
+toml.workspace = true
+sha2 = "0.11"
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+phurax-http.workspace = true
+phurax-devservices.workspace = true
+pulldown-cmark = { version = "0.13", default-features = false }
+tracing-subscriber.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
+
+[lints]
+workspace = true

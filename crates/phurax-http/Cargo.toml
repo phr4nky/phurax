@@ -1,0 +1,38 @@
+[package]
+name = "phurax-http"
+description = "Phurax's HTTP layer on hyper: routing, extractors, responses, middleware"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+bytes = "1"
+futures-util.workspace = true
+http = "1"
+http-body.workspace = true
+http-body-util.workspace = true
+hyper = { workspace = true, features = ["server", "http1", "http2"] }
+hyper-util = { workspace = true, features = ["server-auto", "service", "tokio", "http1", "http2"] }
+percent-encoding = "2"
+pin-project-lite = "0.2"
+serde.workspace = true
+serde_json.workspace = true
+serde_urlencoded = "0.7"
+tokio.workspace = true
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"], optional = true }
+
+[package.metadata.docs.rs]
+all-features = true
+
+[features]
+## WebSockets (`extract::ws`).
+ws = ["dep:tokio-tungstenite", "futures-util/sink"]
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util", "io-util"] }
+
+[lints]
+workspace = true

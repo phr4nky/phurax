@@ -1,0 +1,5 @@
+error: a oneof variant holds one value: no Option, Vec (except Vec<u8>) or map (protobuf allows none in a oneof)
+ --> tests/ui/grpc_oneof_bad_variant.rs:6:11
+  |
+6 |     Ibans(Vec<String>),
+  |           ^^^

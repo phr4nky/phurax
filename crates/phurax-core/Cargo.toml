@@ -7,23 +7,36 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true
+readme = "../README.md"
+
+[package.metadata.docs.rs]
+all-features = true
 
 [features]
 sqlx = ["dep:sqlx"]
 redis = ["dep:redis"]
+## `NetworkConfig::apply` for reqwest clients.
+http-client = ["dep:reqwest"]
 
 [dependencies]
 anyhow.workspace = true
 async-trait.workspace = true
-axum.workspace = true
+phurax-http.workspace = true
 inventory.workspace = true
+jiff.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+regex.workspace = true
 toml.workspace = true
 tracing.workspace = true
+uuid.workspace = true
+getrandom = "0.4"
+tokio = { workspace = true, features = ["sync", "time", "rt"] }
 sqlx = { workspace = true, optional = true }
 redis = { workspace = true, optional = true }
+reqwest = { workspace = true, optional = true }
+rustls.workspace = true
 
 [dev-dependencies]
 tokio.workspace = true

@@ -1,0 +1,5 @@
+error: sunset = "2027-01-01" must be after since = "2027-06-30": an endpoint is deprecated first and removed later
+  --> tests/ui/api_deprecated_sunset_before_since.rs:10:53
+   |
+10 |     #[api_deprecated(since = "2027-06-30", sunset = "2027-01-01")]
+   |                                                     ^^^^^^^^^^^^
