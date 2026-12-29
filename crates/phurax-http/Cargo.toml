@@ -24,6 +24,9 @@ serde_urlencoded = "0.7"
 tokio.workspace = true
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"], optional = true }
 
+[package.metadata.docs.rs]
+all-features = true
+
 [features]
 ## WebSockets (`extract::ws`).
 ws = ["dep:tokio-tungstenite", "futures-util/sink"]

@@ -7,6 +7,7 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true
+readme = "../README.md"
 
 [dependencies]
 phurax-core = { workspace = true, features = ["http-client"] }
@@ -25,6 +26,9 @@ phurax-observability = { workspace = true, optional = true }
 phurax-http.workspace = true
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
+
+[package.metadata.docs.rs]
+all-features = true
 
 [features]
 ## W3C trace context (`traceparent`) on outgoing requests.

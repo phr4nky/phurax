@@ -19,9 +19,9 @@
 //! permissions = ["invoices:write"]
 //! ```
 //!
-//! With a database, [`ApiKeys::issue`] creates keys at runtime (table
-//! `phurax_api_keys`), [`ApiKeys::revoke`] withdraws them and
-//! [`ApiKeys::list`] shows them without secrets.
+//! With a database, `ApiKeys::issue` creates keys at runtime (table
+//! `phurax_api_keys`), `ApiKeys::revoke` withdraws them and
+//! `ApiKeys::list` shows them without secrets.
 //!
 //! - Only a SHA-256 hash of the secret is stored; the key is shown once.
 //!   Secrets carry 256 random bits, so a fast hash is enough: there is

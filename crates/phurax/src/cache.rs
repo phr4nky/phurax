@@ -44,7 +44,7 @@
 //!   appear in Redis key names, and tenants stay apart exactly as in memory.
 //!   The length keeps caches apart whose names start the same (`Cards` and
 //!   `Cards::card`): invalidating one never touches the other's keys.
-//! - Values are JSON, sealed like sessions (see [`crate::namespace`]): bound
+//! - Values are JSON, sealed like sessions (see `crate::namespace`): bound
 //!   to the application's namespace and the entry's key, and with
 //!   `app.store_secret` an HMAC-SHA256 over both and the value. An entry
 //!   someone else wrote to the Redis (the key names follow from public

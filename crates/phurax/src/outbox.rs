@@ -27,7 +27,7 @@
 //!   sends a message only while no older one is pending, whether that one
 //!   waits for its retry or another relay is sending it. After
 //!   `max_attempts` a message is given up (logged as an error, kept in the
-//!   table with `last_error`, counted by [`Outbox::failed`]) so it cannot
+//!   table with `last_error`, counted by `Outbox::failed`) so it cannot
 //!   block the outbox forever. Webhook deliveries, mails and tasks are
 //!   independent: they neither wait for other rows nor hold them up.
 //! - The trace context of the transaction is stored and continued when the

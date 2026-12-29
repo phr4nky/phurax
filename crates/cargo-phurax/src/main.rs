@@ -148,7 +148,7 @@ enum PkiCmd {
         #[arg(long)]
         allow_unignored: bool,
     },
-    /// Issue a certificate for a service: <name>.crt and <name>.key.
+    /// Issue a certificate for a service: `<name>.crt` and `<name>.key`.
     Issue {
         /// The DNS name (or IP address) clients use, e.g. billing.shop.internal.
         name: String,
@@ -247,7 +247,7 @@ enum Cmd {
         #[arg(long, value_name = "DIR")]
         dir: Option<PathBuf>,
     },
-    /// Write the .proto files of the #[grpc] services, for clients in any language.
+    /// Write the .proto files of the `#[grpc]` services, for clients in any language.
     #[command(after_help = BUILDS_AND_RUNS)]
     Proto {
         /// Output directory.
@@ -1290,8 +1290,8 @@ enum Source {
     /// A local checkout.
     Path(PathBuf),
     /// The public repository, pinned to the commit this cargo-phurax was
-    /// built from, else to its release tag (`v<version>`): a new project
-    /// never follows a moving branch.
+    /// built from: a new project never follows a moving branch. Built from a
+    /// package (crates.io), the release of the same version there.
     Upstream,
     /// A git repository given by the user (a mirror): taken as it is.
     Git(String),
@@ -1367,16 +1367,10 @@ fn git_url_credentials(url: &str) -> bool {
     !ssh || userinfo.contains(':') || userinfo.contains('%')
 }
 
-/// What pins a dependency on the public repository: the commit
-/// cargo-phurax was built from, else its release tag.
-fn upstream_pin() -> (&'static str, String) {
-    match option_env!("PHURAX_GIT_REV") {
-        Some(rev) => ("rev", rev.to_string()),
-        None => ("tag", format!("v{}", env!("CARGO_PKG_VERSION"))),
-    }
-}
+/// The commit cargo-phurax was built from; none in a build from a package.
+const BUILT_FROM: Option<&str> = option_env!("PHURAX_GIT_REV");
 
-fn phurax_dependency(source: &Source, features: &[&str]) -> Result<String> {
+fn phurax_dependency(source: &Source, rev: Option<&str>, features: &[&str]) -> Result<String> {
     let mut table = InlineTable::new();
     match source {
         Source::Path(p) => {
@@ -1391,9 +1385,12 @@ fn phurax_dependency(source: &Source, features: &[&str]) -> Result<String> {
             table.insert("path", Value::from(crate_dir.display().to_string()));
         }
         Source::Upstream => {
-            let (key, value) = upstream_pin();
-            table.insert("git", Value::from(GIT_URL));
-            table.insert(key, Value::from(value));
+            if let Some(rev) = rev {
+                table.insert("git", Value::from(GIT_URL));
+                table.insert("rev", Value::from(rev));
+            } else {
+                table.insert("version", Value::from(env!("CARGO_PKG_VERSION")));
+            }
         }
         Source::Git(url) => {
             table.insert("git", Value::from(url.as_str()));
@@ -1456,8 +1453,8 @@ phurax = {dev_dep}
 reqwest = {{ version = "0.13", default-features = false, features = ["json", "rustls"] }}
 serde_json = "1"
 "#,
-        dep = phurax_dependency(source, &[])?,
-        dev_dep = phurax_dependency(source, &["testing"])?,
+        dep = phurax_dependency(source, BUILT_FROM, &[])?,
+        dev_dep = phurax_dependency(source, BUILT_FROM, &["testing"])?,
     );
     fsx::write(dir.join("Cargo.toml"), manifest)?;
     fsx::write(
@@ -4178,17 +4175,20 @@ mod tests {
             Source::choose(None, None, None, None, None).unwrap(),
             Source::Upstream
         );
-        // Pinned: a commit or the release tag, never the moving branch.
-        let dep = phurax_dependency(&Source::Upstream, &[]).unwrap();
-        let (key, value) = super::upstream_pin();
+        // Pinned to the commit, never the moving branch.
+        let rev = "0123456789012345678901234567890123456789";
         assert_eq!(
-            dep,
-            format!(r#"{{ git = "{GIT_URL}", {key} = "{value}" }}"#)
+            phurax_dependency(&Source::Upstream, Some(rev), &[]).unwrap(),
+            format!(r#"{{ git = "{GIT_URL}", rev = "{rev}" }}"#)
         );
-        assert!(
-            (key == "rev" && value.len() >= 40)
-                || value == format!("v{}", env!("CARGO_PKG_VERSION")),
-            "{dep}"
+        assert!(super::BUILT_FROM.is_none_or(|rev| rev.len() >= 40));
+        // Installed from crates.io: the same version from there.
+        assert_eq!(
+            phurax_dependency(&Source::Upstream, None, &["testing"]).unwrap(),
+            format!(
+                r#"{{ version = "{}", features = ["testing"] }}"#,
+                env!("CARGO_PKG_VERSION")
+            )
         );
         // The environment is the workstation default; options win.
         assert_eq!(
@@ -4221,7 +4221,7 @@ mod tests {
             )
             .is_ok()
         );
-        let dep = phurax_dependency(&Source::Registry("corp".into()), &["testing"]).unwrap();
+        let dep = phurax_dependency(&Source::Registry("corp".into()), None, &["testing"]).unwrap();
         assert_eq!(
             dep,
             format!(
@@ -4229,7 +4229,7 @@ mod tests {
                 env!("CARGO_PKG_VERSION")
             )
         );
-        let dep = phurax_dependency(&Source::Git(mirror.into()), &[]).unwrap();
+        let dep = phurax_dependency(&Source::Git(mirror.into()), None, &[]).unwrap();
         assert_eq!(dep, format!(r#"{{ git = "{mirror}" }}"#));
         // Cargo.toml is committed: no passwords, and names that cannot
         // break out of the manifest.

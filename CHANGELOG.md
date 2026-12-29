@@ -514,6 +514,9 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
+- `cargo-phurax new` with a CLI installed from crates.io takes Phurax from crates.io in the same
+  version, no longer from the git tag. A CLI built from a git checkout still pins its commit.
+- Every package contains the license texts and a README; docs.rs builds with all features.
 - The minimum supported Rust version is 1.95 (was 1.94): Tokio's dependency parking_lot 0.13 needs
   it.
 - **Breaking:** Phurax has its own HTTP layer on hyper, the crate `phurax-http`, in place of axum and

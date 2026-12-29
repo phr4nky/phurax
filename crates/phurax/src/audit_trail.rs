@@ -5,7 +5,7 @@
 //! `cargo-phurax audit-trail verify` proves that no record of an exported log
 //! was altered, removed, inserted or reordered up to its last signed record;
 //! records cut after that and whole chains left out are only found against
-//! expectations from outside the log ([`Expect`]). See [`phurax_trail`] for
+//! expectations from outside the log (`Expect`). See [`phurax_trail`] for
 //! the format.
 //!
 //! ```toml
@@ -16,12 +16,12 @@
 //! checkpoint_every = 1000
 //! ```
 //!
-//! Events wait for the writer in a queue of [`QUEUE`] events; strings
-//! longer than [`MAX_FIELD_BYTES`] (a request path, a message) are cut
+//! Events wait for the writer in a queue of `QUEUE` events; strings
+//! longer than `MAX_FIELD_BYTES` (a request path, a message) are cut
 //! first and end with `…`, so the queue's memory is bounded too. Refusals,
 //! failures and events that name no caller (no `subject`: anything an
 //! anonymous client can provoke cheaply: refused requests and logins, rate
-//! limits, denied policies, anonymous calls) take at most [`REFUSALS`]
+//! limits, denied policies, anonymous calls) take at most `REFUSALS`
 //! places of it, so a flood of them cannot crowd out the successful actions
 //! of authenticated callers (`#[audited]` changes, approvals) logged
 //! meanwhile. Log your own events with a `subject` to keep them out of
@@ -30,18 +30,18 @@
 //! subject) and action in a minute, so a flood of cheap `401`s does not
 //! hide the first refused login or API key of the same or another client.
 //! An eighth of those is kept for the first refusal of each caller the
-//! event names (`subject`) and action in a minute ([`CALLER_SEEN`] of
+//! event names (`subject`) and action in a minute (`CALLER_SEEN` of
 //! them), which refusals from many networks cannot use up.
 //! Other events (those of authenticated callers) take at most
-//! [`PER_PRINCIPAL`] places per caller and [`PRINCIPAL_EVENTS`] together,
+//! `PER_PRINCIPAL` places per caller and `PRINCIPAL_EVENTS` together,
 //! an eighth of which is kept for callers with fewer than
-//! [`FEW_PER_PRINCIPAL`] events waiting: accounts that collude to fill the
+//! `FEW_PER_PRINCIPAL` events waiting: accounts that collude to fill the
 //! queue still leave room for the actions of about a thousand others.
 //! A flood beyond that never blocks the request that logs an event: the
 //! event is dropped and counted (`audit_trail_dropped_total`), and the next
 //! record of the chain is an `audit_trail.dropped` event with the count
 //! and, for dropped refusals, the counts per action and per source and
-//! action (the most frequent [`DROPPED_SOURCES`]), so the gap and who
+//! action (the most frequent `DROPPED_SOURCES`), so the gap and who
 //! caused it are in the signed trail itself.
 
 use std::collections::{HashMap, HashSet};

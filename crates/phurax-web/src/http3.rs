@@ -63,7 +63,7 @@
 //!   apply here too (and to WebTransport), with the same verifier as over
 //!   TCP, so `client_auth = "require"` cannot be bypassed over QUIC; the
 //!   verified certificate reaches the request as
-//!   [`PeerCertificate`](crate::tls::PeerCertificate), as over TCP.
+//!   [`PeerCertificate`], as over TCP.
 //! - The certificate and key are read again when their files change (every
 //!   `[server.tls] reload_secs`, 60), as over TCP; a broken pair keeps the
 //!   old one.

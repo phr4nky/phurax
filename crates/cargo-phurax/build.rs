@@ -5,7 +5,7 @@
 //! checkout of Phurax itself counts: `crates/phurax/Cargo.toml` next to this
 //! crate and `.git` at the workspace root (a `cargo install --git` checkout
 //! has both). A build from a package (crates.io, a vendored copy) records
-//! nothing, and new projects use the release tag instead.
+//! nothing, and new projects take the same version from crates.io.
 
 use std::fs;
 use std::path::{Path, PathBuf};

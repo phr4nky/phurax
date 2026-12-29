@@ -24,7 +24,7 @@
 //! self.mailer.send_now(mail).await?;
 //! ```
 //!
-//! - Mails sent with [`Mailer::send`] are rows in the transactional outbox:
+//! - Mails sent with `Mailer::send` are rows in the transactional outbox:
 //!   none for data that was rolled back, none lost while the mail server is
 //!   down; retried with the outbox backoff. A failing mail does not hold up
 //!   other messages. Every attempt carries the same `Message-ID`.
