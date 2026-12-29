@@ -104,7 +104,7 @@
 //!   Redis' own memory): past that new keys get `503`. It needs Redis 5 or
 //!   later (scripts that read the clock).
 //! - The Redis store seals its records like sessions (see
-//!   [`crate::namespace`]): bound to the namespace and the key, and with
+//!   `crate::namespace`): bound to the namespace and the key, and with
 //!   `app.store_secret` an HMAC-SHA256. A record a Redis writer without the
 //!   secret planted, one from before the seal and one under another secret
 //!   is never replayed: the key counts as free and the request runs. In

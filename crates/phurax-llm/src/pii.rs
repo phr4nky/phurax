@@ -301,7 +301,7 @@ pub struct Redaction {
     longest: usize,
     counts: BTreeMap<String, usize>,
     /// What found the values: a value is put back only where it finds it
-    /// again (see [`confirm`](Self::confirm)).
+    /// again (see `confirm`).
     redactor: Option<Redactor>,
     /// The values, to find wherever they are written (see
     /// [`index_known`](Self::index_known)).
@@ -438,12 +438,12 @@ impl Redaction {
     /// glued to text that would make its value part of a longer e-mail
     /// address or host stays one too: `[EMAIL_1].evil.example`,
     /// `[EMAIL_1]@x`, `[IBAN_1]@evil.example`, `x.[EMAIL_1]` (see
-    /// [`glued_after`](Self::glued_after)). Text that steers the model (a document, a tool
+    /// `glued_after`). Text that steers the model (a document, a tool
     /// result) could otherwise have it write the caller's data into a URL of
     /// its own, which a frontend fetches when it renders the answer.
     ///
     /// A value is also put back only where the redactor finds exactly it
-    /// again (see [`confirm`](Self::confirm)): `[CARD_1] 9` stays as it is.
+    /// again (see `confirm`): `[CARD_1] 9` stays as it is.
     ///
     /// ```
     /// # use phurax_llm::pii::{Redaction, Redactor};
@@ -468,7 +468,7 @@ impl Redaction {
 
     /// [`restore_after`](Self::restore_after); `complete` is `false` when
     /// more text may follow `text` (a stream): a placeholder whose end
-    /// cannot be judged yet (see [`glued_after`](Self::glued_after)) stays
+    /// cannot be judged yet (see `glued_after`) stays
     /// one. Streams hold such a placeholder back (see
     /// [`undecided`](Self::undecided)), so this only happens to text that
     /// cannot be held any longer.
@@ -733,7 +733,7 @@ impl Redaction {
 
     /// Where the first placeholder in `text` begins whose restore depends
     /// on text that has not arrived yet (see
-    /// [`glued_after`](Self::glued_after)): a stream holds it back from
+    /// `glued_after`): a stream holds it back from
     /// there. Only the last [`GLUE_SPAN`] bytes (and a placeholder) can
     /// hold one.
     pub(crate) fn undecided(&self, text: &str) -> Option<usize> {
@@ -761,7 +761,7 @@ impl Redaction {
     /// The text with every placeholder replaced, links included (for the
     /// conversation itself, which is redacted again before it is sent),
     /// where the redactor finds the value again (see
-    /// [`confirm`](Self::confirm)).
+    /// `confirm`).
     pub(crate) fn restore_all(&self, text: &str) -> String {
         if self.values.is_empty() || !text.contains('[') {
             return text.to_string();

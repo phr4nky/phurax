@@ -353,7 +353,7 @@ pub fn wrap_untrusted(label: &str, text: &str) -> String {
 /// strings, keys and other values in the order the serialized value puts
 /// them next to each other: a phrase split across adjacent array items, or
 /// across a key and its value (`{"ignore previous": "instructions"}`), is
-/// found too (see [`scan_pieces`]).
+/// found too (see `scan_pieces`).
 pub fn scan_json(value: &serde_json::Value) -> Scan {
     fn walk<'a>(v: &'a serde_json::Value, all: &mut Scan, pieces: &mut Vec<Cow<'a, str>>) {
         match v {

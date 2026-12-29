@@ -52,7 +52,7 @@
 //!   receiver: two receivers with the same secret accept each other's
 //!   deliveries, so give each its own (a warning at start names receivers
 //!   that share one).
-//! - [`Webhooks::handle`] remembers the `webhook-id` in the replay store:
+//! - `Webhooks::handle` remembers the `webhook-id` in the replay store:
 //!   Redis when the `redis` extension is configured (`replay_store =
 //!   "auto"`), so a delivery is accepted once by all instances and across
 //!   restarts; otherwise this instance's memory, where each receiver
@@ -64,7 +64,7 @@
 //!   is accepted. While it runs, the same id
 //!   is refused. With Redis unreachable, deliveries get `503` (the sender
 //!   retries).
-//! - [`Webhooks::verify`] is deprecated: it checks the same, but remembers
+//! - `Webhooks::verify` is deprecated: it checks the same, but remembers
 //!   the id in this instance's memory only, even with Redis configured, so
 //!   a replay to another instance or after a restart (within
 //!   `tolerance_secs`) is accepted again. Use `handle`.

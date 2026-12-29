@@ -212,7 +212,7 @@ fn fair(cap: usize, all: usize, before: usize, mine_before: usize, mine_after: u
 
 /// Paused runs in this instance's memory: at most 10 000 runs and 256 MiB,
 /// 100 runs and 16 MiB of one caller, and past half full a caller's fair
-/// share of what is left ([`admit`]); a run that would pause beyond that is
+/// share of what is left (`admit`); a run that would pause beyond that is
 /// refused (`429`).
 pub struct MemoryApprovalStore {
     runs: Mutex<HashMap<String, Stored>>,

@@ -1,5 +1,5 @@
 //! Erasure by deleting a key (crypto-shredding): personal data sealed under a
-//! key of its own per data subject (a customer, a patient). [`Erasure::erase`]
+//! key of its own per data subject (a customer, a patient). `Erasure::erase`
 //! deletes that key, and every value sealed for the subject becomes
 //! unreadable at once: in every table, in replicas, caches, exports and in
 //! backups taken before, without finding and rewriting each copy (the right
@@ -32,7 +32,7 @@
 //!   in-flight request, another instance) fails with `409` instead of quietly
 //!   creating a new key and storing the data again. If the delete does not
 //!   happen (a crash), the tombstone already blocks the key and calling
-//!   `erase` again finishes. [`Erasure::forget_erasure`] removes the
+//!   `erase` again finishes. `Erasure::forget_erasure` removes the
 //!   tombstone when the id may really be used again.
 //! - Backups of `phurax_subject_keys` itself still hold erased keys: keep
 //!   them shorter than your erasure deadline or
