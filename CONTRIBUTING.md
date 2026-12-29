@@ -35,6 +35,20 @@ hotfix/*   ──PR──▶  main (urgent fixes only), then back-merge into dev
   then open a pull request into `main`. Only fixes go onto a release branch.
 - After the merge into `main` the *Release* workflow tags `vx.y.z`, publishes the GitHub release
   with the CHANGELOG section and opens the back-merge pull request `main` → `develop`.
+- Publishing to crates.io is a step by hand from the tag, after the *Release* workflow is green. It
+  is final: a version can be yanked, but not deleted or replaced.
+
+  ```sh
+  git switch --detach vx.y.z
+  # Packages and builds every crate. --all-features: some build with none.
+  cargo publish --workspace --all-features --locked --dry-run
+  cargo publish --workspace --all-features --locked   # in the order of their dependencies
+  ```
+
+  crates.io takes 5 crates with new names at once and then one every 10 minutes. The first release
+  (23 crates) therefore stops with `429 Too Many Requests`: wait, and repeat the command with
+  `--exclude <crate>` for each crate that is already published, or ask help@crates.io for a higher
+  limit before.
 - CI rejects pull requests into `main` that do not come from `release/*` or `hotfix/*`.
 - Nobody commits to `main` or `develop` directly.
 

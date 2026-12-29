@@ -7,10 +7,14 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true
-readme = "../../README.md"
 build = "build.rs"
-keywords = ["framework", "web", "rest", "dependency-injection", "security"]
-categories = ["web-programming::http-server"]
+keywords = ["framework", "rest", "api", "security", "post-quantum"]
+categories = ["web-programming::http-server", "authentication", "asynchronous"]
+# They need files of the workspace.
+exclude = ["tests/"]
+
+[package.metadata.docs.rs]
+all-features = true
 
 [features]
 default = ["observability"]
